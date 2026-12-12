@@ -37,6 +37,15 @@ fn dingtalk_requires_a_complete_app_or_webhook() {
 }
 
 #[test]
+fn login_persists_explicit_dingtalk_and_telegram_display_names() {
+    let dir = tempfile::tempdir().unwrap();
+    im(dir.path(), &["login", "dingtalk", "--app-id", "fixture", "--app-secret", "fixture-secret", "--name", "My Ding"], None);
+    im(dir.path(), &["login", "telegram", "--token", "123:fixture", "--robot-code", "bot", "--name", "My Telegram"], None);
+    let status = im(dir.path(), &["status"], None);
+    assert!(status.contains("My Ding") && status.contains("My Telegram"), "{status}");
+}
+
+#[test]
 fn successful_login_prints_one_hint_in_the_saved_ui_language() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = ConfigManager::new(dir.path().to_owned());

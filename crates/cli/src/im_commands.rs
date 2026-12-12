@@ -142,7 +142,8 @@ async fn run_command(paths: &RuntimePaths, action: &ImCommands) -> Result<()> {
                         .save_account(AccountRecord {
                             channel_id: "dingtalk".into(),
                             account_id: acc_id.clone(),
-                            display_name: Some(acc_id),
+                            display_name: name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                                .map(str::to_owned).or(Some(acc_id)),
                             data,
                             updated_at: Utc::now(),
                         })
@@ -196,7 +197,8 @@ async fn run_command(paths: &RuntimePaths, action: &ImCommands) -> Result<()> {
                         .save_account(AccountRecord {
                             channel_id: "telegram".into(),
                             account_id: acc_id.clone(),
-                            display_name: robot_code.clone().or(Some(acc_id)),
+                            display_name: name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                                .map(str::to_owned).or_else(|| robot_code.clone()).or(Some(acc_id)),
                             data,
                             updated_at: Utc::now(),
                         })
