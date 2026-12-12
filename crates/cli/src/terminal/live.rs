@@ -1381,8 +1381,8 @@ impl State {
             let _ = actions.send(Action::Submit(text));
             return None;
         }
-        if text.trim().starts_with("/mcp ") {
-            return Some("While working, use /mcp or /mcp list|state|enable|disable|reconnect; other /mcp commands run after completion.".into());
+        if text.split_whitespace().next() == Some("/mcp") {
+            return Some("This /mcp command was not queued; try again after this turn. While working, use /mcp or /mcp list|state|enable|disable|reconnect.".into());
         }
         if text.trim() == "/background" {
             let _ = actions.send(Action::Detach);
@@ -7332,7 +7332,7 @@ mod mcp_started_tests {
         assert!(state.mcp_menu.is_none());
         assert!(receive.try_recv().is_err());
 
-        // Safe subcommands submit immediately; mutating subcommands are deferred.
+        // Live subcommands submit immediately; others must be re-entered.
         state.draft.set("/mcp disable foo");
         assert!(state.submit(&send).is_none());
         assert!(matches!(
@@ -7343,6 +7343,9 @@ mod mcp_started_tests {
         state.draft.set("/mcp remove foo");
         let refusal = state.submit(&send).expect("remove should be refused while working");
         assert!(refusal.contains("/mcp"), "{refusal}");
+        assert!(refusal.contains("not queued") && refusal.contains("try again"), "{refusal}");
+        assert!(receive.try_recv().is_err());
+        assert!(state.queued.is_empty());
 
         // Choice prompts take precedence over an open `/mcp` panel.
         state.draft.set("/mcp");
