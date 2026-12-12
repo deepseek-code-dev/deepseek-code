@@ -718,7 +718,7 @@ pub enum ImCommands {
     },
     /// Run built-in IM channels in the foreground and bridge messages to DeepSeek Code.
     Run {
-        /// Default workspace directory for new IM sessions (defaults to current directory).
+        /// Save the default workspace for new IM sessions (otherwise use the saved default or current directory).
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Override default model ID for IM sessions.
@@ -727,7 +727,7 @@ pub enum ImCommands {
     },
     /// Stop any running `dcl im run` daemon and start a new one.
     Restart {
-        /// Default workspace directory for new IM sessions (defaults to previous daemon's workspace or current directory).
+        /// Save the default workspace for new IM sessions (otherwise use the previous daemon's workspace, saved default or current directory).
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Override default model ID for IM sessions (defaults to previous daemon's model).

@@ -834,6 +834,22 @@ async fn wait_for_shutdown_signal() -> Result<()> {
     }
 }
 
+async fn daemon_workspace(state: &ImStateStore, workspace: Option<PathBuf>) -> Result<Option<PathBuf>> {
+    let path = match workspace {
+        Some(path) => path,
+        None => match state.read(|s| s.settings.default_workspace.clone()).await {
+            Some(saved) => saved,
+            None => std::env::current_dir()?,
+        },
+    };
+    let ws = path.canonicalize().with_context(|| format!("Invalid workspace: {}", path.display()))?;
+    if !ws.is_dir() {
+        bail!("Not a workspace directory: {}", ws.display());
+    }
+    state.update(|s| s.settings.default_workspace = Some(ws.clone())).await?;
+    Ok(Some(ws))
+}
+
 async fn run_daemon(
     paths: &RuntimePaths,
     im_dir: &Path,
@@ -859,20 +875,7 @@ async fn run_daemon(
         );
     }
 
-    // Set default workspace if provided (or fall back to current directory).
-    let default_ws = match workspace {
-        Some(w) => Some(std::fs::canonicalize(&w).with_context(|| format!("Invalid workspace: {}", w.display()))?),
-        None => std::env::current_dir().ok(),
-    };
-    if let Some(ref ws) = default_ws {
-        let _ = state
-            .update(|s| {
-                if s.settings.default_workspace.is_none() {
-                    s.settings.default_workspace = Some(ws.clone());
-                }
-            })
-            .await;
-    }
+    let default_ws = daemon_workspace(&state, workspace).await?;
 
     let db = paths.open_database()?;
     let app_config = paths.read_config().unwrap_or_default();
@@ -1854,6 +1857,18 @@ impl AgentPort for CliAgentPort {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn daemon_workspace_matches_the_persisted_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ImStateStore::open(dir.path().join("state.json")).unwrap();
+        let explicit = dir.path().canonicalize().unwrap();
+        daemon_workspace(&state, None).await.unwrap();
+        assert_eq!(daemon_workspace(&state, Some(explicit.clone())).await.unwrap(), Some(explicit.clone()));
+        assert_eq!(state.read(|s| s.settings.default_workspace.clone()).await, Some(explicit.clone()));
+        assert!(daemon_workspace(&state, Some(explicit.join("state.json"))).await.is_err());
+        assert_eq!(daemon_workspace(&state, None).await.unwrap(), Some(explicit));
+    }
 
     #[test]
     fn daemon_pid_guard_only_removes_matching_pid() {
