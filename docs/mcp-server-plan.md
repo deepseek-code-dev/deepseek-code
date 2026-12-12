@@ -34,7 +34,7 @@
 ### 权限
 
 - 默认 auto（现有的 `PermissionMode::Auto`）；可改为 bypass（`BypassPermissions`）或其他现有模式。
-- 新增 `yolo`：等于 bypass + `danger-full-access` 沙箱（与 `--full-access` 相同），不审批、不包沙箱。
+- 远程 MCP 不支持 `yolo`。CLI 的 `--yolo` 是本地启动参数 `--full-access` 的别名，远程配置不能授予该能力。旧配置若写了 `permission_mode: "yolo"`，打开会话时会报错；要保留此前实际的跳过审批行为，请显式改为 `bypass`，沙箱照原配置执行。
 - 沙箱与权限模式互相独立：沙箱只包住 Bash 等子进程（默认 workspace-write），bypass 下仍生效；`--full-access`（bypass + danger-full-access）才关闭。Write/Edit 在进程内执行，不受沙箱约束；bypass 还跳过 `.git` 等受保护路径的编辑确认。
 - bypass 基本不再审批：显式 deny 规则和被禁用的工具仍拒绝；明文 http 的 WebFetch 在有显式确认规则时仍询问。
 - 不另加 MCP 专属的路径边界，行为与 dcl 相同。
@@ -80,7 +80,7 @@
 | R4 | 401 带 resource_metadata；well-known 可公开访问；其他路径仍需凭据 | `server_mode` 单元测试 + 集成测试 |
 | R5 | `initialize`/`tools/list`/`tools/call` 符合 MCP 2025-06-18 | 集成测试；本地 MCP 客户端（dcl 自己 `mcp add --transport http`）端到端 |
 | R6 | 工具集合跟随模式；注解正确 | 单元测试 |
-| R7 | 调用走引擎权限：auto 下读放行、需确认的进入审批、超时返回提示；bypass 放行且 deny 规则仍生效；Bash 在 bypass 下仍在沙箱内；yolo 下 Bash 不包沙箱 | core 引擎测试（mock，不调模型；auto 分类器用本地 mock 端点） |
+| R7 | 调用走引擎权限：auto 下读放行、需确认的进入审批、超时返回提示；bypass 放行且 deny 规则仍生效；Bash 在 bypass 下仍在沙箱内；拒绝远程 yolo | core 引擎测试（mock，不调模型；auto 分类器用本地 mock 端点） |
 | R8 | ToolLoad 加载后 tools/list 变化并推 list_changed；`tool_load: false` 全常驻 | 集成测试 |
 | R9 | get_project_context 内容 | 单元测试 |
 | R10 | workspace_list/create/switch，root 限制 | 单元测试 + 集成测试 |
@@ -90,7 +90,7 @@
 ## 分步
 
 1. 协议 + OAuth + 只读工具 + get_project_context + workspace 三个工具；Gemini 实测 R12 的授权与读取部分。
-2. Edit/Write/Bash + 权限（auto/yolo/规则/审批）。
+2. Edit/Write/Bash + 权限（auto/bypass/规则/审批）。
 3. ToolLoad 与 list_changed。
 4. 文档（deepseek-code-docs）与回归清单。
 
@@ -101,7 +101,7 @@
 - 端点设置放在 `<data dir>/mcp/server/config.json`（`permission_mode`、`workspace_roots`），不放进模式定义；权限规则直接沿用 `settings.json` 的规则，不另设 `mcp.rules`。
 - 每个 MCP 会话用独立的 `PermissionManager`，模式只作用于该会话，不改 Desktop 的权限模式。
 - 审批通道（ask 推到 dcd 审批）未做：执行器以无审批宿主运行，需要确认的调用返回拒绝说明。属第 2 步。
-- `yolo` 目前按 bypass 运行；关沙箱需要把进程级的 full-access 改为按执行器生效（`sandbox::effective_policy` 三个调用点与 `PermissionManager` 的 full-access 判断）。属第 2 步。
+- `yolo` 不再隐式降为 bypass；执行器和 `get_project_context` 使用同一权限检查。
 - MCP 调用暂不写入 dcd 会话历史（R11 未做）。
 - 不提供需要模型或交互的工具：Agent、team、Workflow、AskUserQuestion、Enter/ExitPlanMode、CompactContext、Restart、ProposeGoal、ImageGeneration。
 
@@ -116,7 +116,7 @@
 - R9 get_project_context：`project_context_reports_instructions_and_mode`。
 - R10 workspace 三个工具：`workspaces_are_created_inside_roots_and_switched`（默认路径、多路径、根目录外与 `..` 拒绝、缺 name、切换与 current 标记）。
 
-未实现或未验证：R7（审批、yolo）、R8（ToolLoad、list_changed）、R11（会话历史）、R12（Gemini 实机）。
+未实现或未验证：R7（审批）、R8（ToolLoad、list_changed）、R11（会话历史）、R12（Gemini 实机）。
 
 ## Gemini 实测（2026-12-05）
 
@@ -132,4 +132,4 @@ Gemini 网页 Developer Mode 经 trycloudflare 隧道实测，litonglinux 账号
 
 证据：`mcp::server` 23 个测试（含 `a_client_continues_in_its_workspace_with_its_loaded_tools`、`sessions_of_one_client_share_its_executor`、`tool_results_are_the_text_the_model_gets`、`every_listed_schema_stays_inside_the_portable_subset`）；`mcp_endpoint_bridge` 2 个（含丢失会话恢复、无令牌 401、裸 `/api/mcp/code` 不是端点）；实机记录与脚本在 `~/code/deepseek-code-dev/mcp-gemini/`（`server.log`、`scripts/`）。
 
-R12 已验证：授权、列工具、读写文件、Bash、Gemini 一侧的确认。仍未实现或未验证：R7 的 dcd 审批通道与 yolo 关沙箱、R8 的 list_changed（ToolLoad 已按授权保存）、R11 会话历史。
+R12 已验证：授权、列工具、读写文件、Bash、Gemini 一侧的确认。仍未实现或未验证：R7 的 dcd 审批通道、R8 的 list_changed（ToolLoad 已按授权保存）、R11 会话历史。
