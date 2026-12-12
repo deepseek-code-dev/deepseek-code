@@ -123,7 +123,8 @@ async fn run_command(paths: &RuntimePaths, action: &ImCommands) -> Result<()> {
                         .map(str::trim)
                         .unwrap_or("")
                         .to_string();
-                    if key.is_empty() && webhook_url.as_deref().unwrap_or("").trim().is_empty() {
+                    let webhook = webhook_url.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                    if webhook.is_none() && (key.is_empty() || secret.is_empty()) {
                         bail!("Provide --app-id + --app-secret, or --webhook-url for dingtalk");
                     }
                     let acc_id = if !key.is_empty() {
@@ -135,7 +136,7 @@ async fn run_command(paths: &RuntimePaths, action: &ImCommands) -> Result<()> {
                         app_key: key,
                         app_secret: secret,
                         robot_code: robot_code.clone(),
-                        webhook_url: webhook_url.clone(),
+                        webhook_url: webhook.map(str::to_owned),
                     })?;
                     state
                         .save_account(AccountRecord {
