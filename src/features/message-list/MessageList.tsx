@@ -181,7 +181,7 @@ const MessageList = React.memo<MessageListProps>(({
                     </div>
                   </div>
                 )}
-                {contentBlocks(msg.content) ? <UserContentBlocks content={msg.content} /> : !!extractTextContent(msg.content).trim() && (
+                {contentBlocks(msg.content) ? <UserContentBlocks content={msg.content} attachments={msg.attachments} /> : !!extractTextContent(msg.content).trim() && (
                   <div className="max-w-[85%] w-fit">
                     <div
                       className="conversation-text bg-[var(--msg-user-bg)] text-deepseek-text px-4 py-[10px] text-[15px] leading-relaxed font-sans font-[400] whitespace-pre-wrap break-words relative overflow-hidden"

@@ -16,19 +16,30 @@ function EmbeddedImage({ block, label }: { block: Record<string, any>; label: st
   </div>;
 }
 
-export default function UserContentBlocks({ content }: { content: unknown }) {
+export default function UserContentBlocks({ content, attachments }: {
+  content: unknown;
+  attachments?: { file_name?: string; file_size?: number }[];
+}) {
   const blocks = contentBlocks(content) || [];
   const labels = blocks.filter(block => block?.type === 'text').flatMap(block =>
     [...String(block.text || '').matchAll(/\[Image #(\d+)\]/g)].map(match => `Image #${match[1]}`));
   let imageIndex = 0;
   return <div className="max-w-[85%] space-y-3">
     {blocks.map((block, index) => {
+      // A regular upload already has a preview above the message. Queue and CLI
+      // history can have just the content block, without a separate upload.
+      if (block?.fileName && attachments?.some(file => file.file_name === block.fileName && file.file_size === block.size)) return null;
       if (block?.type === 'image' || block?.type === 'image_url') {
         const label = labels[imageIndex] || `Image #${imageIndex + 1}`;
         imageIndex += 1;
         return <EmbeddedImage key={index} block={block} label={label} />;
       }
       if (block?.type === 'text' && block.text?.trim()) return <div key={index} className="conversation-text bg-[var(--msg-user-bg)] px-4 py-[10px] text-[15px] whitespace-pre-wrap break-words" style={{ borderRadius: 'var(--msg-user-radius)' }}>{block.text}</div>;
+      if (block?.type === 'attachment' && block.source?.type === 'media_ref') return <div key={index}
+        className="flex max-w-full items-center gap-2 rounded-lg border border-deepseek-border px-3 py-2 text-sm">
+        <span className="truncate">{block.fileName}</span>
+        <span className="shrink-0 text-deepseek-textSecondary">{block.source.media_type}</span>
+      </div>;
       if (block?.type === 'attachment' && block.source?.type === 'base64' && typeof block.source.data === 'string') return <a
         key={index} download={block.fileName} href={`data:application/octet-stream;base64,${block.source.data}`}
         className="inline-flex max-w-full items-center gap-2 rounded-lg border border-deepseek-border px-3 py-2 text-sm"
