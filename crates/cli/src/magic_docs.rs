@@ -4,6 +4,7 @@ use crate::{
 };
 use anyhow::{ensure, Result};
 use deepseek_code_core::{
+    permissions::PermissionMode,
     runtime::RuntimePaths,
     services::{generation::Generator, lifecycle::Lease, magic_docs as docs},
 };
@@ -32,14 +33,13 @@ pub async fn run(cli: &Cli, paths: &RuntimePaths, action: &MagicCommands) -> Res
         MagicCommands::Apply { id, yes } => {
             ensure!(*yes, "Inspect magic-docs previews then pass --yes to apply");
             let permissions = deepseek_code_core::runtime::default_permissions();
-            permissions.set_mode(if matches!(cli.permission_mode, PermissionModeArg::Auto) {
-                anyhow::bail!("Automatic permission classification is available in conversation tools; magic-docs apply requires an explicit non-auto mode")
-            } else if matches!(cli.permission_mode, PermissionModeArg::DontAsk) {
-                deepseek_code_core::permissions::PermissionMode::DontAsk
-            } else if matches!(cli.permission_mode, PermissionModeArg::Plan) {
-                deepseek_code_core::permissions::PermissionMode::PlanMode
-            } else {
-                deepseek_code_core::permissions::PermissionMode::AcceptEdits
+            permissions.set_mode(match cli.permission_mode {
+                PermissionModeArg::Ask => PermissionMode::AskPermissions,
+                PermissionModeArg::AcceptEdits => PermissionMode::AcceptEdits,
+                PermissionModeArg::Plan => PermissionMode::PlanMode,
+                PermissionModeArg::Bypass => PermissionMode::BypassPermissions,
+                PermissionModeArg::DontAsk => PermissionMode::DontAsk,
+                PermissionModeArg::Auto => anyhow::bail!("Automatic permission classification is available in conversation tools; magic-docs apply requires an explicit non-auto mode"),
             });
             docs::apply(&context, &root, id, &permissions)?;
             print(&serde_json::json!({"applied":id}))

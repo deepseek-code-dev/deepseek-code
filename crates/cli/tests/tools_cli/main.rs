@@ -8,6 +8,7 @@ mod batch;
 mod github_tool;
 mod im_login;
 mod initial_user_message;
+mod magic_docs;
 mod memory_compaction;
 mod memory_files;
 mod output_errors;
