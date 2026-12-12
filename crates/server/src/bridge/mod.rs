@@ -453,6 +453,7 @@ impl BridgeServer {
         &self,
         https: bool,
         mcp: Option<Arc<routes::mcp_endpoint::McpEndpoint>>,
+        enable_metrics: bool,
     ) -> axum::Router {
         if let Err(e) = self.mcp_server_manager.initialize().await {
             tracing::error!(module = "Bridge", "Failed to initialize MCP server manager: {}", e);
@@ -461,7 +462,7 @@ impl BridgeServer {
         if let Some(endpoint) = mcp {
             app = app.merge(routes::mcp_endpoint::routes(endpoint));
         }
-        app.layer(axum::extract::Extension(MetricsEndpoint { enabled: false }))
+        app.layer(axum::extract::Extension(MetricsEndpoint { enabled: enable_metrics }))
             .with_state(self.app_state())
     }
 

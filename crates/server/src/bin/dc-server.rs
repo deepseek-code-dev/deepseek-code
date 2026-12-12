@@ -314,6 +314,7 @@ async fn serve_accounts(
         root: data_dir,
         https: options.is_https(),
         key_login: args.key_login,
+        enable_metrics: options.enable_metrics || server_mode::metrics_enabled_from_env(),
         static_dir: options.static_dir.clone(),
         policy: server_mode::AccessPolicy {
             keys: vec![token],

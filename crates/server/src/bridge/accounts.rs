@@ -37,6 +37,8 @@ pub struct AccountsOptions {
     /// The login page offers signing in with the access key. API clients may
     /// still send the key as a bearer token when this is off.
     pub key_login: bool,
+    /// Process-wide metrics are only available to authenticated administrators.
+    pub enable_metrics: bool,
     pub static_dir: Option<PathBuf>,
     /// Access keys of the server owner and the origin rules for browsers.
     pub policy: AccessPolicy,
@@ -188,6 +190,7 @@ impl AccountsHost {
             build_tenant(
                 self.scope(identity),
                 self.options.https,
+                self.options.enable_metrics && identity.is_admin(),
                 self.options.permissions,
                 self.mcp.clone(),
             )
@@ -204,6 +207,7 @@ impl AccountsHost {
 async fn build_tenant(
     scope: deepseek_code_core::runtime::AccountScope,
     https: bool,
+    enable_metrics: bool,
     permissions: crate::launch_permissions::LaunchPermissions,
     mcp: Option<Arc<McpEndpoint>>,
 ) -> anyhow::Result<Tenant> {
@@ -237,7 +241,7 @@ async fn build_tenant(
                     .await;
             });
             let bridge = super::BridgeServer::new(dir, db).with_launch_permissions(permissions);
-            anyhow::Ok(bridge.tenant_router(https, mcp).await)
+            anyhow::Ok(bridge.tenant_router(https, mcp, enable_metrics).await)
         })
         .await??;
     Ok(Tenant {
@@ -263,6 +267,7 @@ async fn health(State(host): State<Host>) -> Response {
 
 fn is_api_path(path: &str) -> bool {
     path.starts_with("/api/")
+        || (path.starts_with("/.well-known/") && mcp_endpoint::is_public(path))
         || path == "/metrics"
         || path.starts_with("/data/")
         || path.starts_with("/custom/")
@@ -301,6 +306,8 @@ async fn dispatch(State(host): State<Host>, request: Request) -> Response {
         if mcp_endpoint::is_public(&path) {
             return dispatch_mcp(&host, &endpoint, request).await;
         }
+    } else if path.starts_with("/.well-known/") {
+        return StatusCode::NOT_FOUND.into_response();
     }
     let Some(identity) = host.identify(request.headers()) else {
         return failure(

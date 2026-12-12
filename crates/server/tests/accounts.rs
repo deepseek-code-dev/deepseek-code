@@ -23,11 +23,22 @@ fn server(root: &std::path::Path, key_login: bool) -> Router {
 }
 
 fn server_with(root: &std::path::Path, key_login: bool, mcp_server: bool) -> Router {
+    configured_server(root, key_login, mcp_server, None, false)
+}
+
+fn configured_server(
+    root: &std::path::Path,
+    key_login: bool,
+    mcp_server: bool,
+    static_dir: Option<std::path::PathBuf>,
+    enable_metrics: bool,
+) -> Router {
     AccountsHost::open(AccountsOptions {
         root: root.to_path_buf(),
         https: false,
         key_login,
-        static_dir: None,
+        enable_metrics,
+        static_dir,
         policy: AccessPolicy {
             keys: vec![KEY.into()],
             server_mode: true,
@@ -94,6 +105,76 @@ async fn titles(app: &Router, token: &str) -> Vec<String> {
         .iter()
         .map(|row| row["title"].as_str().unwrap_or_default().to_owned())
         .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn account_routes_metrics_opt_in_keeps_authentication() {
+    let root = tempfile::tempdir().unwrap();
+    let disabled = server(root.path(), true);
+    assert_eq!(
+        call(&disabled, "GET", "/metrics", Some(KEY), None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let app = configured_server(&root.path().join("enabled"), true, false, None, true);
+    assert_eq!(
+        call(&app, "GET", "/metrics", None, None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(&app, "GET", "/metrics", Some(KEY), None).await.0,
+        StatusCode::OK
+    );
+    let (admin, _) = register(&app, "alice").await;
+    let (member, _) = register(&app, "bob").await;
+    assert_eq!(
+        call(&app, "GET", "/metrics", Some(&admin), None).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&app, "GET", "/metrics", Some(&member), None).await.0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn account_routes_public_mcp_discovery_precedes_spa_fallback() {
+    for with_ui in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("public");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), "home").unwrap();
+        let disabled = configured_server(
+            &root.path().join("disabled"),
+            true,
+            false,
+            Some(dir.clone()),
+            false,
+        );
+        assert_eq!(
+            call(
+                &disabled,
+                "GET",
+                "/.well-known/openid-configuration",
+                None,
+                None
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        let app = configured_server(root.path(), true, true, with_ui.then_some(dir), false);
+        for (path, field) in [
+            ("oauth-authorization-server", "issuer"),
+            ("openid-configuration", "issuer"),
+            ("oauth-protected-resource", "resource"),
+            ("oauth-protected-resource/api/mcp/yolo/gemini", "resource"),
+        ] {
+            let (status, body) =
+                call(&app, "GET", &format!("/.well-known/{path}"), None, None).await;
+            assert_eq!(status, StatusCode::OK, "{path} {body}");
+            assert!(body[field].is_string(), "{path} {body}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
