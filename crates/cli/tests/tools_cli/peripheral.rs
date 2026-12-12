@@ -28,6 +28,28 @@ async fn output(path: &Path, args: &[&str]) -> Output {
         .unwrap()
         .unwrap()
 }
+#[cfg(unix)]
+#[tokio::test]
+async fn relative_init_env_uses_the_selected_directory_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    // Do not install anything. Capture the actual cwd of the child shell.
+    let stub = root.join("bash");
+    std::fs::write(&stub, "#!/bin/sh\npwd > child-cwd\n").unwrap();
+    std::fs::set_permissions(stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let out = cli(&root.join("data"))
+        .env("PATH", root)
+        .current_dir(root)
+        .args(["-C", "sub", "init-env", "node"])
+        .output().await.unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let cwd = std::fs::read_to_string(sub.join("child-cwd")).unwrap();
+    assert_eq!(Path::new(cwd.trim()), sub.canonicalize().unwrap());
+}
+
 async fn run(path: &Path, args: &[&str]) -> Value {
     let result = output(path, args).await;
     assert!(
