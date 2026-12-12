@@ -37,6 +37,24 @@ beforeEach(() => {
 });
 
 describe('Customize management', () => {
+  it('previews a selected Markdown skill in the editable create form before saving', async () => {
+    await openSkills();
+    fireEvent.click(screen.getByLabelText(en.customize.createNewSkills));
+    fireEvent.click(screen.getByText(en.customize.uploadSkill));
+    const md = '---\nname: sample\ndescription: Example skill\n---\nCheck the output.';
+    const file = new File([md], 'SKILL.md', {type: 'text/markdown'});
+    const input = screen.getByLabelText(en.customize.uploadSkillTitle, {selector: 'input'});
+    fireEvent.drop(screen.getByText(en.customize.dragDrop), {dataTransfer: {files: [new File(['bad'], 'invalid.md')]}});
+    expect(await screen.findByRole('alert')).toHaveTextContent(en.customize.mdRequirement);
+    fireEvent.change(input, {target: {files: [file]}});
+    expect(await screen.findByDisplayValue('Check the output.')).toBeInTheDocument();
+    expect(screen.getByLabelText(en.customize.name)).toHaveValue('sample');
+    expect(screen.getByDisplayValue('Example skill')).toBeInTheDocument();
+    expect(api.createSkill).not.toHaveBeenCalled();
+    vi.mocked(api.createSkill).mockResolvedValueOnce({...skill, name: 'sample', id: 'imported'});
+    await act(async () => fireEvent.click(screen.getByRole('button', {name: 'Create Skill'})));
+    expect(api.createSkill).toHaveBeenCalledWith({name: 'sample', description: 'Example skill', content: 'Check the output.'});
+  });
   // Both entries reuse one component instance, so a draft left on the other entry
   // must never be committed by this entry's save.
   it('keeps an unsaved prompt out of a later tool save', async () => {
