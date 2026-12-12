@@ -207,7 +207,9 @@ const IMIntegrationPanel: React.FC<IMIntegrationPanelProps> = ({ onClose }) => {
   }, []);
   const [copied, setCopied] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<{ key: string; platform?: PlatformKey; detail?: string } | null>(null);
-  const errorMessage = error && t(`imIntegration.errors.${error.key}`, error.platform ? { platform: platformName(error.platform) } : undefined);
+  const errorMessage = error && (error.key === 'send' && error.platform && error.platform !== 'telegram'
+    ? `${platformName(error.platform)} · ${t('imIntegration.fields.webhook')} · ${t('common.error')}`
+    : t(`imIntegration.errors.${error.key}`, error.platform ? { platform: platformName(error.platform) } : undefined));
   const [showAllLogs, setShowAllLogs] = useState<Record<string, boolean>>({});
   const pollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
@@ -446,11 +448,12 @@ const IMIntegrationPanel: React.FC<IMIntegrationPanelProps> = ({ onClose }) => {
 
   const handleSendMessage = async (platform: PlatformKey) => {
     const form = sendForms[platform];
-    if (!form.chatId.trim() || !form.message.trim()) return;
+    const recipient = platform === 'telegram' ? form.chatId.trim() : '';
+    if ((platform === 'telegram' && !recipient) || !form.message.trim()) return;
     setSending(prev => ({ ...prev, [platform]: true }));
     setError(null);
     try {
-      await imAPI.sendMessage(platform, form.chatId, form.message);
+      await imAPI.sendMessage(platform, recipient, form.message);
       setSendForms(prev => ({
         ...prev,
         [platform]: { chatId: prev[platform].chatId, message: '' },
@@ -793,15 +796,17 @@ const IMIntegrationPanel: React.FC<IMIntegrationPanelProps> = ({ onClose }) => {
 
         {connected && (
           <div className="space-y-2.5 pt-2 border-t border-deepseek-border/30">
-            <div className="text-[11px] font-medium text-deepseek-textSecondary mb-1">{t('imIntegration.sendMessage')}</div>
-            <input
+            <div className="text-[11px] font-medium text-deepseek-textSecondary mb-1">
+              {t('imIntegration.sendMessage')}{platformKey !== 'telegram' && ` → ${t('imIntegration.fields.webhook')}`}
+            </div>
+            {platformKey === 'telegram' && <input
               type="text"
               value={sendForms[platformKey].chatId}
               onChange={e => handleSendFormChange(platformKey, 'chatId', e.target.value)}
               placeholder={t('imIntegration.fields.chatId')}
               aria-label={t('imIntegration.fields.chatId')}
               className="field-control w-full text-[12px]"
-            />
+            />}
             <div className="flex gap-2">
               <input
                 type="text"
@@ -819,7 +824,7 @@ const IMIntegrationPanel: React.FC<IMIntegrationPanelProps> = ({ onClose }) => {
               />
               <button
                 onClick={() => handleSendMessage(platformKey)}
-                disabled={sending[platformKey] || !sendForms[platformKey].chatId.trim() || !sendForms[platformKey].message.trim()}
+                disabled={sending[platformKey] || (platformKey === 'telegram' && !sendForms[platformKey].chatId.trim()) || !sendForms[platformKey].message.trim()}
                 aria-label={t('imIntegration.sendMessage')}
                 className="btn btn-primary w-9 h-9"
               >

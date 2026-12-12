@@ -21,6 +21,7 @@ vi.mock('../utils/tauriAPI', () => ({
     getPendingPairingRequests: vi.fn().mockResolvedValue([]),
     getErrorLogs: vi.fn().mockResolvedValue([]),
     connectPlatform: vi.fn(),
+    sendMessage: vi.fn(),
   },
 }));
 
@@ -60,4 +61,28 @@ it('explains a failed connection, names the platform and preserves the server de
   expect(await screen.findByRole('alert')).toHaveTextContent(
     'Could not connect to Feishu. Check the credentials and try again. Details: invalid token: $&',
   );
+});
+
+it('does not ask for a chat ID for a webhook destination', async ({ onTestFinished }) => {
+  useUIStore.getState().setLanguage('en');
+  const original = vi.mocked(imAPI.getConnectionStatus).getMockImplementation()!;
+  onTestFinished(() => { vi.mocked(imAPI.getConnectionStatus).mockImplementation(original); });
+  vi.mocked(imAPI.getConnectionStatus).mockImplementation(async platform => ({
+    platform, status: 'connected', last_connected_at: null, error_message: null,
+  }));
+  render(<IMIntegrationPanel onClose={vi.fn()} />);
+  const feishu = within(screen.getByRole('group', {name: 'Feishu'}));
+  fireEvent.click(feishu.getByText('Feishu'));
+  const message = await feishu.findByLabelText('Write a message');
+  expect(feishu.queryByLabelText('Chat ID')).toBeNull();
+  fireEvent.change(message, {target: {value: 'hello'}});
+  vi.mocked(imAPI.sendMessage).mockRejectedValueOnce(new Error('webhook rejected'));
+  fireEvent.keyDown(message, {key: 'Enter'});
+  expect(imAPI.sendMessage).toHaveBeenCalledWith('feishu', '', 'hello');
+  const alert = await screen.findByRole('alert');
+  expect(alert).toHaveTextContent('webhook rejected');
+  expect(alert).not.toHaveTextContent(/chat ID/i);
+  const telegram = within(screen.getByRole('group', {name: 'Telegram'}));
+  fireEvent.click(telegram.getByText('Telegram'));
+  expect(telegram.getByLabelText('Chat ID')).toBeInTheDocument();
 });

@@ -2,6 +2,8 @@ pub mod adapters;
 pub mod message_router;
 pub mod session_manager;
 pub mod permission_manager;
+#[cfg(test)]
+mod manual_send_tests;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -255,18 +257,24 @@ impl ImIntegrationManager {
         let platform_enum = ImPlatform::from_str(platform)
             .ok_or_else(|| anyhow::anyhow!("Unknown platform: {}", platform))?;
 
+        // Webhook destinations are fixed by the URL. Never route a request
+        // naming a different recipient to the configured room instead.
+        if !matches!(platform_enum, ImPlatform::Telegram) && !chat_id.trim().is_empty() {
+            anyhow::bail!("The {platform} webhook selects its own destination; omit the chat ID");
+        }
         match platform_enum {
             ImPlatform::Telegram => {
+                anyhow::ensure!(!chat_id.trim().is_empty(), "Telegram needs a chat ID");
                 self.send_telegram_message(&conn.config, chat_id, message).await
             }
             ImPlatform::Feishu => {
-                self.send_feishu_message(&conn.config, chat_id, message).await
+                self.send_feishu_message(&conn.config, message).await
             }
             ImPlatform::WeChat => {
-                self.send_wechat_message(&conn.config, chat_id, message).await
+                self.send_wechat_message(&conn.config, message).await
             }
             ImPlatform::DingTalk => {
-                self.send_dingtalk_message(&conn.config, chat_id, message).await
+                self.send_dingtalk_message(&conn.config, message).await
             }
         }
     }
@@ -573,10 +581,21 @@ impl ImIntegrationManager {
         Ok(())
     }
 
+    async fn check_webhook_response(response: reqwest::Response, platform: ImPlatform) -> Result<()> {
+        let name = platform.as_str();
+        anyhow::ensure!(response.status().is_success(), "{name} webhook HTTP {}", response.status());
+        let body: serde_json::Value = response.json().await?;
+        let code = match platform {
+            ImPlatform::Feishu => body["code"].as_i64().or_else(|| body["StatusCode"].as_i64()),
+            _ => body["errcode"].as_i64(),
+        }.ok_or_else(|| anyhow::anyhow!("Missing status code in {name} webhook response"))?;
+        anyhow::ensure!(code == 0, "{name} webhook rejected message (code {code})");
+        Ok(())
+    }
+
     async fn send_feishu_message(
         &self,
         config: &ImPlatformConfig,
-        _chat_id: &str,
         message: &str,
     ) -> Result<()> {
         let url = if config.webhook_url.is_empty() {
@@ -596,19 +615,12 @@ impl ImIntegrationManager {
             .await
             .map_err(|e| anyhow::anyhow!("Feishu send failed: {}", e))?;
 
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Err(anyhow::anyhow!("Feishu API error: {} - {}", status, body));
-        }
-
-        Ok(())
+        Self::check_webhook_response(response, ImPlatform::Feishu).await
     }
 
     async fn send_wechat_message(
         &self,
         config: &ImPlatformConfig,
-        _chat_id: &str,
         message: &str,
     ) -> Result<()> {
         let url = if config.webhook_url.is_empty() {
@@ -628,19 +640,12 @@ impl ImIntegrationManager {
             .await
             .map_err(|e| anyhow::anyhow!("WeChat send failed: {}", e))?;
 
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Err(anyhow::anyhow!("WeChat API error: {} - {}", status, body));
-        }
-
-        Ok(())
+        Self::check_webhook_response(response, ImPlatform::WeChat).await
     }
 
     async fn send_dingtalk_message(
         &self,
         config: &ImPlatformConfig,
-        _chat_id: &str,
         message: &str,
     ) -> Result<()> {
         let url = if config.webhook_url.is_empty() {
@@ -660,12 +665,6 @@ impl ImIntegrationManager {
             .await
             .map_err(|e| anyhow::anyhow!("DingTalk send failed: {}", e))?;
 
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Err(anyhow::anyhow!("DingTalk API error: {} - {}", status, body));
-        }
-
-        Ok(())
+        Self::check_webhook_response(response, ImPlatform::DingTalk).await
     }
 }
