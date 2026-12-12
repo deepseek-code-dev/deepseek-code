@@ -1254,8 +1254,8 @@
     "clearCanvas": "Tela transparente"
   },
   "searchReminder": {
-    "title": "Pesquisa na Web não configurada",
-    "line": "Configure a pesquisa DeepSeek, OpenAI ou Anthropic para que o assistente possa pesquisar.",
+    "title": "Nenhum serviço de pesquisa separado configurado",
+    "line": "O chat ainda pode pesquisar por meio de um provedor compatível.",
     "configure": "Configurar",
     "dismiss": "Ignorar lembrete"
   },

@@ -1254,8 +1254,8 @@
     "clearCanvas": "清空画布"
   },
   "searchReminder": {
-    "title": "联网搜索未配置",
-    "line": "配置 DeepSeek、OpenAI 或 Anthropic 搜索后，助手才能联网查询。",
+    "title": "未单独配置搜索服务",
+    "line": "聊天时仍可通过支持搜索的模型供应商联网查询。",
     "configure": "去配置",
     "dismiss": "关闭提醒"
   },

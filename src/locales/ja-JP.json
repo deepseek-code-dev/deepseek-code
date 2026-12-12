@@ -1254,8 +1254,8 @@
     "clearCanvas": "クリアキャンバス"
   },
   "searchReminder": {
-    "title": "Web検索が設定されていません",
-    "line": "アシスタントが検索できるように、DeepSeek、OpenAI、または Anthropic 検索を設定します。",
+    "title": "専用の検索サービスは未設定です",
+    "line": "チャットでは対応プロバイダー経由で検索できます。",
     "configure": "設定する",
     "dismiss": "リマインダーを閉じる"
   },

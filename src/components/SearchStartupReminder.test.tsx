@@ -43,6 +43,8 @@ describe('SearchStartupReminder', () => {
 
     expect(await screen.findByText(en.searchReminder.title)).toBeTruthy();
     expect(screen.getByText(en.searchReminder.line)).toBeTruthy();
+    expect(screen.getByRole('status')).toHaveTextContent(/separate search/i);
+    expect(screen.getByRole('status')).toHaveTextContent(/chat.*provider/i);
     expect(screen.queryByText(/search-config/)).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: en.searchReminder.configure }));

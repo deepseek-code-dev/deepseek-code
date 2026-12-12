@@ -1254,8 +1254,8 @@
     "clearCanvas": "Tuvali temizle"
   },
   "searchReminder": {
-    "title": "Web araması yapılandırılmadı",
-    "line": "Asistanın arama yapabilmesi için DeepSeek, OpenAI veya Anthropic aramayı ayarlayın.",
+    "title": "Ayrı bir arama hizmeti yapılandırılmadı",
+    "line": "Sohbet, uyumlu bir sağlayıcı üzerinden arama yapabilir.",
     "configure": "Yapılandır",
     "dismiss": "Hatırlatıcıyı kapat"
   },

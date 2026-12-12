@@ -1254,8 +1254,8 @@
     "clearCanvas": "Lienzo transparente"
   },
   "searchReminder": {
-    "title": "Búsqueda web no configurada",
-    "line": "Configure la búsqueda DeepSeek, OpenAI o Anthropic para que el asistente pueda buscar cosas.",
+    "title": "No se configuró un servicio de búsqueda independiente",
+    "line": "El chat puede buscar mediante un proveedor compatible.",
     "configure": "Configurar",
     "dismiss": "Descartar recordatorio"
   },

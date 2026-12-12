@@ -1254,8 +1254,8 @@
     "clearCanvas": "Kanvas bening"
   },
   "searchReminder": {
-    "title": "Pencarian web tidak dikonfigurasi",
-    "line": "Siapkan penelusuran DeepSeek, OpenAI, atau Anthropic agar asisten dapat mencarinya.",
+    "title": "Layanan pencarian terpisah belum disiapkan",
+    "line": "Obrolan tetap dapat mencari melalui penyedia yang kompatibel.",
     "configure": "Konfigurasikan",
     "dismiss": "Tutup pengingat"
   },

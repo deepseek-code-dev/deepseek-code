@@ -1254,8 +1254,8 @@
     "clearCanvas": "清空畫布"
   },
   "searchReminder": {
-    "title": "連網搜尋未設定",
-    "line": "設定 DeepSeek、OpenAI 或 Anthropic 搜尋後，助理才能連網查詢。",
+    "title": "未單獨設定搜尋服務",
+    "line": "聊天時仍可透過支援搜尋的模型供應商查詢。",
     "configure": "前往設定",
     "dismiss": "關閉提醒"
   },

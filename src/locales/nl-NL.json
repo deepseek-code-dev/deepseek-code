@@ -1254,8 +1254,8 @@
     "clearCanvas": "Helder canvas"
   },
   "searchReminder": {
-    "title": "Zoeken op internet niet geconfigureerd",
-    "line": "Stel de zoekopdracht DeepSeek, OpenAI of Anthropic in, zodat de assistent de zaken kan opzoeken.",
+    "title": "Geen aparte zoekdienst ingesteld",
+    "line": "De chat kan nog steeds zoeken via een geschikte aanbieder.",
     "configure": "Configureer",
     "dismiss": "Herinnering negeren"
   },

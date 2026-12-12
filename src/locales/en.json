@@ -1254,8 +1254,8 @@
     "clearCanvas": "Clear canvas"
   },
   "searchReminder": {
-    "title": "Web search not configured",
-    "line": "Set up DeepSeek, OpenAI or Anthropic search so the assistant can look things up.",
+    "title": "No separate search service configured",
+    "line": "Chat can still search through a compatible provider.",
     "configure": "Configure",
     "dismiss": "Dismiss reminder"
   },

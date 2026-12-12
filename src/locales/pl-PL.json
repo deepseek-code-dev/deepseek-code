@@ -1254,8 +1254,8 @@
     "clearCanvas": "Jasne płótno"
   },
   "searchReminder": {
-    "title": "Wyszukiwarka internetowa nie jest skonfigurowana",
-    "line": "Skonfiguruj wyszukiwanie DeepSeek, OpenAI lub Anthropic, aby asystent mógł wszystko sprawdzić.",
+    "title": "Nie skonfigurowano osobnej usługi wyszukiwania",
+    "line": "Czat nadal może wyszukiwać przez zgodnego dostawcę.",
     "configure": "Skonfiguruj",
     "dismiss": "Odrzuć przypomnienie"
   },

@@ -1254,8 +1254,8 @@
     "clearCanvas": "Klare Leinwand"
   },
   "searchReminder": {
-    "title": "Websuche nicht konfiguriert",
-    "line": "Richten Sie die Suche DeepSeek, OpenAI oder Anthropic ein, damit der Assistent nachschlagen kann.",
+    "title": "Kein separater Suchdienst eingerichtet",
+    "line": "Der Chat kann weiterhin über einen kompatiblen Anbieter suchen.",
     "configure": "Konfigurieren",
     "dismiss": "Mahnung verwerfen"
   },

@@ -1254,8 +1254,8 @@
     "clearCanvas": "Xóa vải"
   },
   "searchReminder": {
-    "title": "Tìm kiếm trên web chưa được định cấu hình",
-    "line": "Thiết lập tìm kiếm DeepSeek, OpenAI hoặc Anthropic để trợ lý có thể tra cứu mọi thứ.",
+    "title": "Chưa thiết lập dịch vụ tìm kiếm riêng",
+    "line": "Cuộc trò chuyện vẫn có thể tìm kiếm qua nhà cung cấp tương thích.",
     "configure": "Cấu hình",
     "dismiss": "Loại bỏ lời nhắc"
   },

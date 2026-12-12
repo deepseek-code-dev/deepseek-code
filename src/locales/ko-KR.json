@@ -1254,8 +1254,8 @@
     "clearCanvas": "캔버스 지우기"
   },
   "searchReminder": {
-    "title": "웹 검색이 구성되지 않았습니다.",
-    "line": "어시스턴트가 검색할 수 있도록 DeepSeek, OpenAI 또는 Anthropic 검색을 설정하세요.",
+    "title": "별도 검색 서비스가 설정되지 않았습니다",
+    "line": "채팅에서는 호환되는 제공업체를 통해 검색할 수 있습니다.",
     "configure": "구성",
     "dismiss": "알림 닫기"
   },
