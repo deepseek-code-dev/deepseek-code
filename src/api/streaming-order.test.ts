@@ -29,13 +29,13 @@ describe.each([['desktop', sendDesktopMessage], ['modular', sendModularMessage]]
     expect(events).toEqual(['running', 'completed', 'done']);
     expect(JSON.parse(fetchMock.mock.calls[0][1].body).messages[0].content).toEqual(content);
   });
-  it('forwards a compaction notice once', async () => {
-    const notice = { type: 'compaction_notice', message: 'Automatic compaction failed. Continuing.' };
+  it.each(['compaction_notice', 'media_notice'])('forwards %s once', async type => {
+    const notice = { type, message: 'Continuing with the available input.' };
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(`data: ${JSON.stringify(notice)}\n\ndata: {"type":"message_stop"}\n\n`)));
     const system = vi.fn(), error = vi.fn();
     await sendMessage('test', 'hello', null, vi.fn(), vi.fn(), error, undefined, system);
-    await vi.waitFor(() => expect(system).toHaveBeenCalledWith('compaction_notice', notice.message, notice));
-    expect(system.mock.calls.filter(([type]) => type === 'compaction_notice')).toHaveLength(1);
+    await vi.waitFor(() => expect(system).toHaveBeenCalledWith(type, notice.message, notice));
+    expect(system.mock.calls.filter(([event]) => event === type)).toHaveLength(1);
     expect(error).not.toHaveBeenCalled();
   });
 

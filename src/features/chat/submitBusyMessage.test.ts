@@ -12,13 +12,31 @@ it.each(['%PDF-1.5', 'RIFF1234WAVE', '0000ftypisom', 'fLaC'])('snapshots %s byte
   const file = new File([signature], 'clip.png', { type: 'image/png' });
   const pending = { file, fileName: file.name, fileType: 'image', size: file.size, mimeType: file.type, status: 'done' } as PendingFile;
   expect(await attachmentBlock(pending)).toMatchObject({ type: 'attachment', source: { data: btoa(signature) } });
-  expect(await attachmentBlock({ ...pending, size: 17 * 1024 * 1024 })).toMatchObject({ type: 'text', text: expect.stringContaining('16 MiB') });
+  await expect(attachmentBlock({ ...pending, size: 17 * 1024 * 1024 })).rejects.toThrow('browser uploads are limited to 16 MiB');
 });
 
 function nativeFile(name: string, mimeType: string): PendingFile {
   return { id: name, fileId: `local:${name}`, fileName: name, mimeType, file: new File([], name),
     storedPath: `/selected/${name}`, size: 3, progress: 100, status: 'done' };
 }
+
+it('does not silently send a caption when the video signature is missing', async () => {
+  const pending = { ...nativeFile('bad.mp4', 'video/mp4'), fileId: 'upload', file: new File(['bad'], 'bad.mp4') };
+  await expect(attachmentBlock(pending)).rejects.toThrow('bad.mp4 not sent');
+});
+
+it('uses the captured local samples for immediate and queued delivery without reading a large original', async () => {
+  vi.mocked(readFile).mockClear();
+  const enqueue = vi.spyOn(useBusySendStore.getState(), 'enqueue').mockResolvedValue();
+  const file = nativeFile('clip.mp4', 'video/mp4');
+  file.size = 24 * 1024 * 1024;
+  file.mediaBlock = { type: 'attachment', fileName: file.fileName, size: file.size,
+    source: { type: 'media_ref', id: 'captured', media_type: file.mimeType } };
+  expect(await attachmentBlock(file)).toEqual(file.mediaBlock);
+  await submitBusyMessage('c', '', [file], 'queue');
+  expect(enqueue).toHaveBeenCalledWith('c', [file.mediaBlock], 'next_turn');
+  expect(readFile).not.toHaveBeenCalled();
+});
 
 it.each(['queue', 'steer'] as const)('sends selected native bytes, not placeholders, for %s', async behavior => {
   const enqueue = vi.spyOn(useBusySendStore.getState(), 'enqueue').mockResolvedValue();

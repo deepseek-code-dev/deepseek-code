@@ -21,10 +21,9 @@ fn io_error(e: impl ToString) -> (StatusCode, Json<Value>) {
     fail(StatusCode::INTERNAL_SERVER_ERROR, e)
 }
 fn model_json(m: &ModelConfig) -> Value {
-    let catalog = m
-        .catalog_input
-        .clone()
-        .or_else(|| crate::native_engine::provider_manager::catalog_input(&m.id));
+    let catalog = m.catalog_input.clone().or_else(|| {
+        crate::native_engine::provider_manager::catalog_input_for(&m.id, m.api.as_deref())
+    });
     json!({"id":m.id,"name":m.name,"enabled":m.enabled,"contextWindow":m.context_window,"maxTokens":m.max_tokens,"input":m.input,"inputTypes":catalog,"imageMode":m.image_mode,"pdfTextOnly":m.pdf_text_only,"api":m.api})
 }
 fn infer_transport_fields(p: &ProviderConfig) -> (&'static str, String) {

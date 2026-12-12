@@ -447,8 +447,14 @@ impl ToolLoopExecutor {
                         self.permission_manager.clone(),
                         crate::tools::path_scope::scope(
                             directories,
-                            crate::services::memory_files::prompt::REMOVED_WORKSPACE
-                                .scope(Default::default(), self.execute_scoped(main_turn)),
+                            crate::services::memory_files::prompt::REMOVED_WORKSPACE.scope(
+                                Default::default(),
+                                crate::media::scope(
+                                    self.event_tx.clone(),
+                                    // Keep the turn body out of the nested task-local scopes.
+                                    Box::pin(self.execute_scoped(main_turn)),
+                                ),
+                            ),
                         ),
                     ),
                 ),

@@ -346,6 +346,9 @@ pub(super) async fn start_authorized_chat(
                 crate::native_engine::tool_loop::EngineEvent::CompactionCompleted(report) => {
                     Some(serde_json::json!({"type":"compaction_notice","message":report.notice().join("\n")}))
                 }
+                crate::native_engine::tool_loop::EngineEvent::MediaNotice(message) => {
+                    Some(serde_json::json!({"type":"media_notice","message":message}))
+                }
                 crate::native_engine::tool_loop::EngineEvent::CompactionNotice(message) => {
                     Some(serde_json::json!({"type":"compaction_notice","message":message}))
                 }

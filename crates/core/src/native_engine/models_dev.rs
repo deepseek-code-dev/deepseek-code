@@ -9,6 +9,7 @@ mod parse;
 mod tests;
 
 pub use cache::load;
+pub(super) use cache::cached_input;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Catalog {

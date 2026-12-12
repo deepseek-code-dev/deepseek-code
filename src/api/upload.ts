@@ -14,6 +14,13 @@ export interface PdfUploadManifest {
   summary: string;
 }
 
+export interface MediaBlock {
+  type: 'attachment';
+  fileName: string;
+  size: number;
+  source: { type: 'media_ref'; id: string; media_type: string };
+}
+
 export interface UploadResult {
   fileId: string;
   fileName: string;
@@ -22,6 +29,7 @@ export interface UploadResult {
   size: number;
   storedPath?: string;
   pdfManifest?: PdfUploadManifest;
+  mediaBlock?: MediaBlock;
   dataUrl?: string;
   lineCount?: number;
 }

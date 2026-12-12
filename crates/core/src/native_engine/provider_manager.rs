@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow};
+use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -132,8 +132,24 @@ fn is_known_text_only_fallback(id: &str) -> bool {
 pub const INPUT_TYPES: [&str; 5] = ["text", "image", "pdf", "audio", "video"];
 
 pub fn catalog_input(id: &str) -> Option<Vec<String>> {
+    catalog_input_for(id, None)
+}
+
+pub fn catalog_input_for(id: &str, api: Option<&str>) -> Option<Vec<String>> {
     let id = one_million_context_base(id.trim()).unwrap_or(id.trim());
     let bare = super::opencode_catalog::normalize(id);
+    // Verified on Codex Responses, not a family heuristic. M0 wire-formats.md
+    // (2026-12-11), audio trials 02/10, 30/43 and WS 32/49; M1 page/frame trials.
+    const VERIFIED: &[(&str, &str, &[&str])] = &[(
+        "openai-codex-responses",
+        "gpt-6.3-astra",
+        &["text", "image", "audio"],
+    )];
+    for &(protocol, model, inputs) in VERIFIED {
+        if api == Some(protocol) && bare.eq_ignore_ascii_case(model) {
+            return Some(inputs.iter().map(|s| (*s).to_owned()).collect());
+        }
+    }
     super::opencode_catalog::model(id)
         .and_then(super::model_listing::parse_input)
         .or_else(|| {
@@ -141,6 +157,7 @@ pub fn catalog_input(id: &str) -> Option<Vec<String>> {
                 .or_else(|| super::provider_runtime::catalog_input(bare))
                 .map(<[_]>::to_vec)
         })
+        .or_else(|| super::models_dev::cached_input(id, bare))
         .or_else(|| (!default_supports_vision(id)).then(|| vec!["text".into()]))
 }
 
@@ -273,7 +290,7 @@ impl ModelConfig {
         self.input
             .clone()
             .or_else(|| self.catalog_input.clone())
-            .or_else(|| catalog_input(&self.id))
+            .or_else(|| catalog_input_for(&self.id, self.api.as_deref()))
     }
 
     pub fn accepts(&self, kind: &str) -> Option<bool> {
@@ -314,6 +331,23 @@ impl ResolvedProvider {
 }
 
 impl Provider {
+    /// The direct OpenAI client only speaks Chat Completions. A custom proxy
+    /// can explicitly request the Codex adapter without being a catalog vendor.
+    /// Bind only this selection; never change the provider, URL or key on disk,
+    /// or let a missing proxy URL/key fall through to a vendor default.
+    pub(super) fn bind_model(&self, model: ModelConfig) -> ResolvedProvider {
+        let mut provider = self.clone();
+        if provider.builtin_id.is_none()
+            && provider.api_format == ApiFormat::OpenAI
+            && model.api.as_deref() == Some("openai-codex-responses")
+            && !provider.base_url.trim().is_empty()
+            && !provider.api_key.trim().is_empty()
+        {
+            provider.builtin_id = Some("openai".into());
+        }
+        ResolvedProvider { provider, model }
+    }
+
     /// The child must use the selected transport even when its process was
     /// started with a different endpoint in the environment.
     pub fn child_transport_arguments(&self) -> Vec<String> {
@@ -511,9 +545,12 @@ impl ProviderManager {
             let pinned = (selector != (state.provider_id.as_str(), state.model.as_str())).then_some(selector);
             return self.binding.resolve_in(&state, pinned);
         }
-        let provider = self.providers.iter().find(|p| p.id == provider_id && p.enabled)?;
-        let model = resolve_model_selection(&provider.models,model_id)?;
-        Some(ResolvedProvider { provider: provider.clone(), model })
+        let provider = self
+            .providers
+            .iter()
+            .find(|p| p.id == provider_id && p.enabled)?;
+        let model = resolve_model_selection(&provider.models, model_id)?;
+        Some(provider.bind_model(model))
     }
 
     fn resolve_provider_internal(&self, model_id: &str) -> Option<ResolvedProvider> {
@@ -548,10 +585,8 @@ impl ProviderManager {
                 for model in &provider.models {
                     if model.id == *try_id && model.enabled {
                         if first_match.is_none() {
-                            first_match = Some(ResolvedProvider {
-                                provider: provider.clone(),
-                                model: model.clone().with_context_default(),
-                            });
+                            first_match =
+                                Some(provider.bind_model(model.clone().with_context_default()));
                         } else {
                             return None;
                         }
@@ -856,6 +891,62 @@ mod provider_selection_tests {
             assert_eq!(model.max_tokens, expected_max);
             assert_eq!(model.accepts("image"), Some(true));
         }
+    }
+
+    #[test]
+    fn custom_codex_transport_is_local_to_the_selected_model() {
+        let p: Provider = serde_json::from_value(serde_json::json!({
+            "id":"custom","name":"custom","base_url":"http://127.0.0.1:1/v1","api_key":"fixture",
+            "api_format":"openai","enabled":true,
+            "models":[{"id":"astra","name":"custom","enabled":true,"api":"openai-codex-responses","supports_web_search":false},
+                      {"id":"chat","name":"chat","enabled":true,"supports_web_search":false}]
+        })).unwrap();
+        let manager = ProviderManager::in_memory(vec![p.clone()], PathBuf::new());
+        let resolved = manager.resolve_selected("custom", "astra").unwrap();
+        assert!(super::super::provider_runtime::responses_api(&resolved));
+        assert_eq!(resolved.provider.base_url, p.base_url);
+        assert_eq!(resolved.provider.id, p.id);
+        assert_eq!(resolved.provider.api_key, p.api_key);
+        assert!(manager
+            .resolve_selected("custom", "chat")
+            .unwrap()
+            .provider
+            .builtin_id
+            .is_none());
+        assert!(manager.list_providers()[0].builtin_id.is_none());
+    }
+
+    #[test]
+    fn custom_provider_inputs_use_exact_id_and_protocol_unless_overridden() {
+        let provider: Provider = serde_json::from_value(serde_json::json!({
+            "id":"java-llm-proxy","name":"custom","base_url":"http://localhost","api_key":"",
+            "api_format":"openai","enabled":true,
+            "models":[{"id":"proxy/vendor/gpt-6.3-astra","name":"custom","enabled":true,
+                "api":"openai-codex-responses","supports_web_search":false}]
+        }))
+        .unwrap();
+        let mut model =
+            resolve_model_selection(&provider.models, "proxy/vendor/gpt-6.3-astra[1M]").unwrap();
+        assert_eq!(model.inputs().unwrap(), ["text", "image", "audio"]);
+        assert_eq!(
+            catalog_input_for("gpt-6.3-astra[1m]", model.api.as_deref()),
+            model.inputs()
+        );
+        assert_eq!(
+            catalog_input("route/proxy/kimi-k3.1-pro[1M]"),
+            catalog_input("kimi-k3.1-pro")
+        );
+        assert_ne!(
+            catalog_input_for("gpt-6.3-astra", Some("openai-completions")),
+            model.inputs()
+        );
+        assert_eq!(
+            catalog_input_for("gpt-6.3-astra-fake", model.api.as_deref()),
+            None
+        );
+        model.input = Some(vec!["text".into()]);
+        assert_eq!(model.accepts("audio"), Some(false));
+        assert_eq!(model.accepts("image"), Some(false));
     }
 
     #[test]

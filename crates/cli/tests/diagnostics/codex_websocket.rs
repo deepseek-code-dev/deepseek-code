@@ -65,6 +65,47 @@ async fn media_mention_and_read_keep_incremental_websocket() {
     );
 }
 
+#[tokio::test]
+async fn media_mention_custom_provider_defaults_and_user_notice() {
+    for (id, accepts) in [("gpt-6.3-astra", true), ("unlisted-audio-fixture", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let server = mock::Server::start(None, vec![mock::answer()]).await;
+        deepseek_code_core::data_layout::write_config_file(data.join("config/providers.json"),json!([{
+            "id":"fixture","name":"Fixture","base_url":server.base,"api_key":"fixture","api_format":"openai","enabled":true,
+            "models":[{"id":id,"name":"Fixture","api":"openai-codex-responses","enabled":true,"context_window":128000,"max_tokens":4096,"supports_web_search":false}]
+        }]).to_string()).unwrap();
+        fs::write(dir.path().join("voice.mp3"), b"ID3sample").unwrap();
+        let mut cmd = cli(&data);
+        cmd.arg("--path").arg(dir.path()).args([
+            "--print",
+            "--provider",
+            "fixture",
+            "--model",
+            id,
+            "Listen to @voice.mp3",
+        ]);
+        let out = tokio::time::timeout(Duration::from_secs(45), cmd.output())
+            .await
+            .unwrap()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        let log = server.log.lock().unwrap();
+        assert_eq!(log.sends.len(), 1);
+        let request = log.sends[0].body["input"].to_string();
+        assert_eq!(request.contains("data:audio/mpeg;base64,"), accepts);
+        assert_eq!(
+            stderr
+                .lines()
+                .filter(|s| s.contains("voice.mp3") && s.contains("enable Audio"))
+                .count(),
+            usize::from(!accepts),
+            "{stderr}"
+        );
+    }
+}
+
 fn cli(data: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_dcl"));
     command

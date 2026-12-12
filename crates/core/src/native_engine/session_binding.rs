@@ -112,10 +112,7 @@ impl BindingSnapshot {
             .providers
             .iter()
             .find(|p| p.id == provider && p.enabled)?;
-        Some(ResolvedProvider {
-            model: resolve_model_selection(&provider.models, model)?,
-            provider: provider.clone(),
-        })
+        Some(provider.bind_model(resolve_model_selection(&provider.models, model)?))
     }
 
     pub fn active(&self) -> Result<ResolvedProvider> {

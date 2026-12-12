@@ -829,6 +829,8 @@ Windows ConPTY 使用独立数据目录重跑第 1、2、3、5、8 条。当前�
 2. `cargo test --locked -p deepseek-code-core --lib -- media:: media_read media_compaction media_cost` 检查四种协议、按内容识别、页数/大小限制、历史切换和视频采样。`cargo test --locked -p deepseek-code-cli --test diagnostics media_mention` 用真实进程核对附件及 Read，第二个请求只能发送增量。
 3. 在隔离目录用含图表的 PDF、WAV、带声视频各做 `@文件` 和 Read，再恢复会话追问先前未回答的细节。确认 Codex 有页面图、时间戳、声音；用 `start_seconds`、`end_seconds`、`fps` 重读片段。换纯文本模型后检查原始字节不出现在请求中；移除 PATH 中的 ffmpeg 后重试，确认有安装提示、会话可继续。
 
+4. 自定义 provider 不设 `builtinId`、`input`，用 `openai-codex-responses` 的 `gpt-6.3-astra` 核对图表 PDF、MP3、普通和超过 16 MiB 的带声视频、PNG。检查 WebSocket 请求的 `input_image` 和 `input_audio`；改用未知模型后图像照发，音频不发，终端只提示一行如何启用。删除视频后恢复会话应保留采样；再 Read 新片段应提示原文件已删除或改变。`media::tests::defaults` 另测 2 小时视频、长音频定位和 PDF 超预算回退。
+
 ### K. 模型请求失败的诊断与重试
 
 Responses 的内容前断流：`cargo test --locked -p deepseek-code-core --lib responses_retry_only_undelivered` 用本地 HTTP 和 WebSocket 对 main、subagent 分别模拟仅 created、仅加密推理、正文开始、工具开始和耗尽预算。只有前两种应在普通预算内恢复；新请求不含前一次的推理或续传 ID。`cargo test --locked -p deepseek-code-cli --test diagnostics codex_websocket::print_retries` 检查 Codex 的真实 `--print` 结果：正文或工具开始后，外层也不再替换请求。普通 Responses 已完成的工具调用同样不重放；参数未收齐时的独立恢复用例 `uncommitted_tool_call_disconnect_recovers_automatically` 保持不变。另以同一故障脚本启动交互终端，确认回答只出现一次、仍能输入 `/exit`。

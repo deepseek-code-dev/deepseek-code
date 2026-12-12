@@ -42,8 +42,8 @@ pub fn definition() -> super::ToolDefinition {
             "type": "object",
             "properties": {
                 "file_path": {"description": "Path to a single file; relative paths resolve against the working directory.", "type": "string"},
-                "start_seconds": {"description": "Video segment start. Without a range, sample frames evenly across the video.", "type":"number", "minimum":0},
-                "end_seconds": {"description": "Video segment end (up to 60 seconds per segment).", "type":"number", "exclusiveMinimum":0},
+                "start_seconds": {"description": "Audio or video segment start. Without a range, sample frames evenly across the video.", "type":"number", "minimum":0},
+                "end_seconds": {"description": "Audio or video segment end (up to 60 seconds per segment).", "type":"number", "exclusiveMinimum":0},
                 "fps": {"description": "Video sample rate (up to 12 frames total).", "type":"number", "exclusiveMinimum":0, "maximum":5},
                 "offset": {"description": "First line to return, 1-based (0 is treated as 1); defaults to 1.", "type": "integer", "minimum": 0},
                 "limit": {"description": "Maximum lines to return; defaults to 2000 and must be greater than 0.", "type": "integer", "exclusiveMinimum": 0},
@@ -175,6 +175,7 @@ fn execute_single_sync(
 ) -> Result<Value> {
     match prepare_read_single(input, cwd, session)? {
         PreparedRead::Done(value) => Ok(value),
+        PreparedRead::Media(path, args) => crate::media::read_path_sync(&path, &args),
         PreparedRead::Pdf(prepared) => {
             let value = pdf(
                 &prepared.display_path,
@@ -315,6 +316,7 @@ fn extension_of(path: &Path) -> String {
 enum PreparedRead {
     Done(Value),
     Pdf(PreparedPdf),
+    Media(PathBuf, Value),
 }
 
 struct PreparedPdf {
@@ -356,15 +358,15 @@ fn prepare_read_single(input: Value, cwd: &str, session: Option<&SessionDb>) -> 
     }
     let extension = extension_of(&path);
     let detected = crate::media::sniff_file(&path);
-    if let Some(mime) = detected.filter(|m| m.starts_with("audio/") || m.starts_with("video/")) {
-        let size = std::fs::metadata(&path)?.len();
-        if size > crate::media::MAX_BYTES as u64 {
-            return Ok(PreparedRead::Done(json!({"content":format!(
-                "{} ({mime}, {size} bytes): exceeds the 16 MiB media limit. Use other tools to extract a smaller segment.",path.display()
-            )})));
-        }
+    if detected.is_some_and(|m| m.starts_with("audio/") || m.starts_with("video/")) {
+        return Ok(PreparedRead::Media(path, input));
     }
     if detected == Some("application/pdf") || (detected.is_none() && extension == "pdf") {
+        anyhow::ensure!(
+            std::fs::metadata(&path)?.len() <= crate::media::MAX_PDF_BYTES as u64,
+            "{}: PDF exceeds 128 MiB",
+            path.display()
+        );
         // Validate the optional argument before the expensive read.
         let pages = optional_pages(&input)?.map(str::to_owned);
         let (bytes, stamp) = match session {
@@ -398,6 +400,17 @@ async fn prepare_read_async(
     cwd: &str,
     session: Option<&SessionDb>,
 ) -> Result<PreparedRead> {
+    if let Some(file) = input["file_path"].as_str() {
+        let path = Path::new(cwd).join(file);
+        if let Err(error) = crate::media::validate_segment(&path, &input) {
+            crate::media::warn(
+                &path.to_string_lossy(),
+                "Segment not sent: original media is gone or changed.",
+            )
+            .await;
+            return Err(error);
+        }
+    }
     let session = session.cloned();
     let cwd = cwd.to_owned();
     // The path scope is captured before crossing to the blocking thread.
@@ -424,6 +437,7 @@ pub(crate) async fn execute_bound_async(
     let prepared = prepare_read_async(input, cwd, session).await?;
     match prepared {
         PreparedRead::Done(value) => Ok(value),
+        PreparedRead::Media(path, args) => crate::media::read_path(&path, &args).await,
         PreparedRead::Pdf(prepared) => {
             // OCR discovery runs only after an authorized PDF target exists.
             #[cfg(test)]
@@ -445,6 +459,7 @@ pub(crate) async fn execute_bound_async_with(
     let prepared = prepare_read_async(input, cwd, session).await?;
     match prepared {
         PreparedRead::Done(value) => Ok(value),
+        PreparedRead::Media(path, args) => crate::media::read_path(&path, &args).await,
         PreparedRead::Pdf(prepared) => finish_pdf(prepared, session, service, events).await,
     }
 }
@@ -462,6 +477,7 @@ pub(crate) async fn execute_bound_async_with_exchange(
     let prepared = prepare_read_async(input, cwd, session).await?;
     match prepared {
         PreparedRead::Done(value) => Ok(value),
+        PreparedRead::Media(path, args) => crate::media::read_path(&path, &args).await,
         PreparedRead::Pdf(prepared) => {
             let value = crate::ocr::pdf::read_pdf(crate::ocr::pdf::PdfReadRequest {
                 display_path: prepared.display_path,
@@ -494,10 +510,10 @@ async fn finish_pdf(
     service: Option<&crate::ocr::OcrService>,
     events: mpsc::Sender<EngineEvent>,
 ) -> Result<Value> {
-    let marker = crate::media::read_marker(
+    let make_marker = crate::media::pdf_marker(
         &prepared.display_path,
         &prepared.bytes,
-        &json!({"pages":prepared.pages}),
+        prepared.pages.as_deref(),
     );
     let mut value = crate::ocr::pdf::read_pdf(crate::ocr::pdf::PdfReadRequest {
         display_path: prepared.display_path,
@@ -517,6 +533,7 @@ async fn finish_pdf(
     })
     .await?;
     commit_read(session, prepared.stamp).await?;
+    let marker = make_marker(&value);
     if let Some(text) = value["content"].as_str() {
         value["content"] = json!(format!("{marker}\n{text}"));
     }
@@ -539,6 +556,7 @@ async fn commit_read(session: Option<&SessionDb>, stamp: Option<FileReadStamp>) 
 pub(crate) fn execute_bound(input: Value, cwd: &str, session: Option<&SessionDb>) -> Result<Value> {
     match prepare_read(input, cwd, session)? {
         PreparedRead::Done(value) => Ok(value),
+        PreparedRead::Media(path, args) => crate::media::read_path_sync(&path, &args),
         PreparedRead::Pdf(prepared) => {
             // Sync callers never launch OCR; render the text layer only.
             let value = pdf(
@@ -694,6 +712,7 @@ fn pdf(path: &Path, pages: Option<&str>, bytes: &[u8]) -> Result<Value> {
         bail!("The PDF has no pages");
     }
     let (first, last) = crate::ocr::pdf::selected_pages(pages, total)?;
+    let mut missing_text = false;
     let content = (first..=last)
         .map(|page| {
             let extracted = if structure.decrypted {
@@ -704,7 +723,8 @@ fn pdf(path: &Path, pages: Option<&str>, bytes: &[u8]) -> Result<Value> {
                     failed: true,
                 }
             };
-            if extracted.failed {
+            if extracted.failed || extracted.text.trim().is_empty() {
+                missing_text = true;
                 format!(
                     "--- Page {page} (text layer unreadable) ---\n[Page {page}: the PDF text layer could not be extracted]"
                 )
@@ -714,7 +734,11 @@ fn pdf(path: &Path, pages: Option<&str>, bytes: &[u8]) -> Result<Value> {
         })
         .collect::<Vec<_>>()
         .join("\n\n");
-    let marker = crate::media::read_marker(path, bytes, &json!({"pages":pages}));
+    let marker = crate::media::read_marker(
+        path,
+        bytes,
+        &json!({"pages":pages, "missing_text":missing_text}),
+    );
     Ok(json!({"content": format!("{marker}\n{content}"), "pages": total}))
 }
 
@@ -1099,6 +1123,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn media_read_scan_has_page_image_or_explains_ocr_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scan.pdf");
+        std::fs::write(&path, build_pdf(&[("", true)])).unwrap();
+        let account = crate::runtime::AccountScope {
+            data_dir: dir.path().join("account"),
+            confined: false,
+        };
+        crate::runtime::with_account_scope(account, async {
+            let args = json!({"file_path":"scan.pdf"});
+            let (tx, _rx) = mpsc::channel(16);
+            let read = execute_bound_async_with(args, dir.path().to_str().unwrap(), None, tx, None).await.unwrap();
+            let body = json!({"input":[{"type":"function_call_output","output":read["content"]}]});
+            let mut model: crate::native_engine::provider_manager::ModelConfig = serde_json::from_value(json!({"id":"unknown-scan","name":"fixture","enabled":true,"supports_web_search":false})).unwrap();
+            let projected = crate::media::expand(body.clone(), &model, "openai-codex-responses").await.to_string();
+            assert!(projected.contains("input_image") || projected.contains("Page 1 image not sent"));
+            model.pdf_text_only = true;
+            let text = crate::media::expand(body, &model, "openai-codex-responses").await.to_string();
+            assert!(!text.contains("input_image") && text.contains("no text layer") && text.contains("OCR"), "{text}");
+        }).await;
+    }
+
+    #[tokio::test]
     async fn media_read_respects_account_and_page_limit() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().to_str().unwrap();
@@ -1126,8 +1173,14 @@ mod tests {
                 let projected=crate::media::expand(body,&model,"openai-codex-responses").await.to_string();
                 assert!(!projected.contains("dc-media:"));
                 if file=="report.bin" {
-                    assert!(projected.contains("fourteenth page") && projected.contains("exceeds 20 pages"));
-                    assert!(!projected.contains("another page") && !projected.contains("base64"));
+                    assert!(projected.contains("fourteenth page") && !projected.contains("another page"));
+                    assert!(!projected.contains("input_file"));
+                    if projected.contains("input_image") {
+                        assert_eq!(projected.matches("input_image").count(), 1);
+                        assert!(projected.contains("Page 14:"));
+                    } else {
+                        assert!(projected.contains("Page 14 image not sent"));
+                    }
                 } else {
                     assert!(projected.contains("data:audio/wav;base64,"));
                 }

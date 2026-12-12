@@ -5,6 +5,7 @@ use super::{
     *,
 };
 use crate::native_engine::provider_manager::ModelConfig;
+use futures::FutureExt;
 
 impl Route {
     fn text(self, text: &str) -> Value {
@@ -16,7 +17,7 @@ impl Route {
     }
     pub(super) fn encode(self, part: Part) -> Value {
         let (mime, name, data) = match part {
-            Part::Text(text) => return self.text(&text),
+            Part::Text(text) | Part::Notice(text) => return self.text(&text),
             Part::Data { mime, name, bytes } => (mime, name, STANDARD.encode(bytes)),
         };
         let url = || format!("data:{mime};base64,{data}");
@@ -64,31 +65,45 @@ impl Request<'_> {
             }
             text = after;
             let Ok(id) = Uuid::parse_str(id) else {
+                turn::warn("Attachment", "Not sent: invalid media reference.").await;
                 result.push(self.route.text("[Invalid media reference.]"));
                 continue;
             };
             if self.count >= 16 || self.remaining < 1024 {
+                turn::warn(
+                    &format!("Attachment {}", self.count + 1),
+                    "Not sent: request budget reached.",
+                )
+                .await;
                 result.push(self.route.text(
                     "[Media omitted: request budget reached. Use Read with a smaller range.]",
                 ));
                 continue;
             }
             self.count += 1;
-            let parts = delivery::resolve(&self.dir, id, self.model, self.route)
-                .await
-                .unwrap_or_else(|_| {
-                    vec![Part::Text(
-                        "[Stored media unavailable. Use Read to attach it again.]".into(),
-                    )]
-                });
+            // Keep PDF OCR and decoder futures out of the transport's layout.
+            let (name, parts) =
+                delivery::resolve(&self.dir, id, self.model, self.route, self.remaining)
+                    .boxed()
+                    .await
+                    .unwrap_or_else(|_| {
+                        (
+                            format!("Attachment {}", self.count),
+                            vec![Part::Notice(
+                                "Not sent: stored media unavailable. Use Read to attach it again."
+                                    .into(),
+                            )],
+                        )
+                    });
             for part in parts {
-                let size = match &part {
-                    Part::Data { bytes, .. } => 4 * bytes.len().div_ceil(3) + 256,
-                    Part::Text(s) => s.len() + 64,
-                };
+                let size = part.cost();
                 if size > self.remaining {
+                    turn::warn(&name, "Not sent: 29 MiB request budget reached.").await;
                     result.push(self.route.text("[Media omitted: 29 MiB request budget. Select fewer pages or a shorter segment.]"));
                     break;
+                }
+                if let Part::Notice(message) = &part {
+                    turn::warn(&name, message).await;
                 }
                 self.remaining -= size;
                 result.push(self.route.encode(part));

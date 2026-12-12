@@ -1297,7 +1297,10 @@ async fn upload_local_ref_handler(
         "m4a" => "audio/mp4",
         _ => "application/octet-stream",
     };
-    let is_pdf = ext == "pdf";
+    let media = deepseek_code_core::media::sniff_file(&canonical)
+        .filter(|mime| !mime.starts_with("image/"));
+    let mime_type = media.unwrap_or(mime_type);
+    let is_pdf = mime_type == "application/pdf";
     let is_image = mime_type.starts_with("image/");
     let is_text = mime_type.starts_with("text/")
         || matches!(
@@ -1331,6 +1334,18 @@ async fn upload_local_ref_handler(
         "storedPath": stored_path,
     });
 
+    if media.is_some() {
+        let mut block = deepseek_code_core::media::from_path(&canonical)
+            .await
+            .map_err(|err| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error":format!("{file_name} not attached: {err}")})),
+                )
+            })?;
+        block["fileName"] = serde_json::json!(file_name);
+        body["mediaBlock"] = block;
+    }
     if is_pdf && file_size <= 100 * 1024 * 1024 {
         let path_for_read = canonical.clone();
         let name_for_manifest = file_name.clone();

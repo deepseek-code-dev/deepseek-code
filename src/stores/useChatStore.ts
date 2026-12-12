@@ -108,6 +108,7 @@ interface ChatState {
   researchMode: boolean;
   openedResearchMsgId: string | null;
   compactStatus: CompactStatus;
+  mediaNotices: Record<string, string[]>;
   /** Live local-OCR progress, keyed by conversation so a background run is
    *  never hidden by another conversation's frames or by switching views. */
   ocrProgressByConversation: Record<string, OcrProgressState>;
@@ -158,6 +159,7 @@ const initialState = {
   researchMode: false,
   openedResearchMsgId: null as string | null,
   compactStatus: { state: 'idle' as const },
+  mediaNotices: {} as Record<string, string[]>,
   ocrProgressByConversation: {} as Record<string, OcrProgressState>,
   compactInstruction: '',
   planMode: false,

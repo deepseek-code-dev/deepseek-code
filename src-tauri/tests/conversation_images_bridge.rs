@@ -578,6 +578,89 @@ async fn image_history_roundtrip() {
         .unwrap();
     assert_eq!(&queued["content"][1]["source"], source);
 
+    // Native picker: no base64 in the composer. Delete both paths before sending.
+    let clip = dir.path().join("large.mp4");
+    let generated = std::process::Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=96x72:r=10:d=2",
+            "-c:v",
+            "mpeg4",
+            "-threads",
+            "1",
+        ])
+        .arg(&clip)
+        .status();
+    if let Ok(status) = generated {
+        assert!(status.success());
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&clip)
+            .unwrap()
+            .set_len(24 * 1024 * 1024)
+            .unwrap();
+        let invalid = dir.path().join("broken.mp4");
+        std::fs::write(&invalid, b"0000ftypisom").unwrap();
+        let mut content = vec![json!({"type":"text","text":"Describe the video"})];
+        for path in [clip, invalid] {
+            let upload: Value = client
+                .post(format!("{base}/api/uploads/local-ref"))
+                .header("x-api-key", &key)
+                .json(&json!({"path":path}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(upload["mediaBlock"]["source"]["type"], "media_ref");
+            assert!(!upload.to_string().contains("base64"));
+            content.push(upload["mediaBlock"].clone());
+            std::fs::remove_file(path).unwrap();
+        }
+        let session = store
+            .create(dir.path(), "fixture-model", "fixture")
+            .unwrap();
+        let events = client
+            .post(format!("{base}/api/chat"))
+            .header("x-api-key", &key)
+            .json(
+                &json!({"conversation_id":session,"model":"fixture-model","provider_id":"fixture",
+                "messages":[{"role":"user","content":content}]}),
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            events.contains("seen") && events.contains("broken.mp4: Not sent"),
+            "{events}"
+        );
+        assert_eq!(events.matches("media_notice").count(), 1);
+        let request = tokio::time::timeout(Duration::from_secs(5), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            request["messages"]
+                .to_string()
+                .matches("data:image/jpeg;base64,")
+                .count(),
+            8
+        );
+    }
+
     // A malformed first row fails the shard format check on both detail endpoints.
     corrupt_content(&cli_id, "not-json");
     for suffix in ["", "/messages"] {

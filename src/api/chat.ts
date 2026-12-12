@@ -436,8 +436,8 @@ export async function sendMessageNative(
             } else if (event.type === 'tool_use_done') {
               onToolUse?.({ type: 'done', tool_use_id: event.tool_use_id || '', tool_name: event.tool_name || 'unknown', tool_input: event.tool_input || {}, content: event.output || event.content || '', duration_ms: event.duration_ms, is_error: event.is_error === true });
             } else if (event.type === 'tool_arg_delta') {
-            } else if (event.type === 'compaction_notice') {
-              onSystem?.('compaction_notice', event.message || '', event);
+            } else if (event.type === 'compaction_notice' || event.type === 'media_notice') {
+              onSystem?.(event.type, event.message || '', event);
             } else if (event.type === 'ocr_progress') {
               onSystem?.('ocr_progress', event.message || '', event);
             } else if (event.type === 'resource_alert') {
@@ -972,8 +972,8 @@ export async function sendMessage(
               continue;
             }
 
-            if (parsed.type === 'compaction_notice') {
-              onSystem?.('compaction_notice', parsed.message || '', parsed);
+            if (parsed.type === 'compaction_notice' || parsed.type === 'media_notice') {
+              onSystem?.(parsed.type, parsed.message || '', parsed);
             } else if (parsed.type === 'ocr_progress') {
               onSystem?.('ocr_progress', parsed.message || '', parsed);
             } else if (parsed.type === 'resource_alert') {

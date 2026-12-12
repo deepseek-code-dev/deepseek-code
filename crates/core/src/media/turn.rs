@@ -1,0 +1,85 @@
+//! A replay supplies the source stamps for subsequent authorized segment Reads.
+//! Never use a process-wide path index: two sessions may have attached different
+//! versions of the same path. Repeated projections only warn once per turn.
+use super::*;
+use crate::native_engine::tool_loop::EngineEvent;
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    future::Future,
+    time::SystemTime,
+};
+use tokio::sync::mpsc;
+
+struct Turn {
+    events: mpsc::Sender<EngineEvent>,
+    warned: RefCell<HashSet<String>>,
+    sources: RefCell<HashMap<PathBuf, (u64, SystemTime)>>,
+}
+
+tokio::task_local! { static TURN: Turn; }
+
+pub(crate) async fn scope<F: Future>(events: mpsc::Sender<EngineEvent>, future: F) -> F::Output {
+    TURN.scope(
+        Turn {
+            events,
+            warned: RefCell::default(),
+            sources: RefCell::default(),
+        },
+        future,
+    )
+    .await
+}
+
+pub(super) fn remember(snapshot: &Snapshot) {
+    if let Some(modified) = snapshot.modified {
+        let _ = TURN.try_with(|turn| {
+            turn.sources
+                .borrow_mut()
+                .insert(PathBuf::from(&snapshot.name), (snapshot.size, modified));
+        });
+    }
+}
+
+pub(crate) fn validate_segment(path: &Path, args: &Value) -> Result<()> {
+    if !["start_seconds", "end_seconds", "fps"]
+        .iter()
+        .any(|k| args[*k].is_number())
+    {
+        return Ok(());
+    }
+    let key = crate::runtime::canonical_path(path).unwrap_or_else(|| path.to_owned());
+    if let Ok(Some((original, (size, modified)))) = TURN.try_with(|turn| {
+        let sources = turn.sources.borrow();
+        sources
+            .get(path)
+            .map(|stamp| (path, *stamp))
+            .or_else(|| sources.get(&key).map(|stamp| (key.as_path(), *stamp)))
+    }) {
+        ensure!(
+            original == key
+                && fs::metadata(original).is_ok_and(|m| m.is_file()
+                    && m.len() == size
+                    && m.modified().ok() == Some(modified)),
+            "{}: original media is gone or changed; reattach it to read another segment",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+pub(crate) async fn warn(name: &str, reason: &str) {
+    let file = Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    let line = format!("{file}: {reason}").replace(char::is_control, " ");
+    if let Ok(Some(tx)) = TURN.try_with(|turn| {
+        turn.warned
+            .borrow_mut()
+            .insert(name.to_owned())
+            .then(|| turn.events.clone())
+    }) {
+        let _ = tx.send(EngineEvent::MediaNotice(line)).await;
+    }
+}

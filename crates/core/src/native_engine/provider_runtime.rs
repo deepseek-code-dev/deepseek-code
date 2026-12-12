@@ -44,10 +44,12 @@ static CATALOG_INPUT: LazyLock<HashMap<String, Vec<String>>> = LazyLock::new(|| 
                 // leave the fallback rules in charge.
                 continue;
             };
-            let list = inputs.entry(id.to_ascii_lowercase()).or_default();
-            for kind in input_types.iter().filter_map(Value::as_str) {
-                if !list.iter().any(|old| old == kind) {
-                    list.push(kind.to_owned());
+            for key in [id, super::opencode_catalog::normalize(id)] {
+                let list = inputs.entry(key.to_ascii_lowercase()).or_default();
+                for kind in input_types.iter().filter_map(Value::as_str) {
+                    if !list.iter().any(|old| old == kind) {
+                        list.push(kind.to_owned());
+                    }
                 }
             }
         }

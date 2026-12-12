@@ -497,7 +497,7 @@ async fn prompt_turn(
         }
         return session.turn(cli, prompt, input, origin).await;
     }
-    let Some(content) = images::content(&session.workspace, typed, prompt)? else {
+    let Some(content) = images::content(&session.workspace, typed, prompt).await? else {
         return session.turn(cli, prompt, input, origin).await;
     };
     session.sdk_content = Some(content);

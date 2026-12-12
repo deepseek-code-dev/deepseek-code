@@ -126,6 +126,17 @@ fn image_path_words(prompt: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+fn media_extension(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "pdf" | "mp3" | "wav" | "flac" | "ogg" | "m4a" | "mp4" | "mov" | "webm" | "avi"
+    )
+}
+
 /// Image paths written in the prompt: plain, quoted or after @.
 pub(crate) fn image_paths(workspace: &Path, prompt: &str) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = Vec::new();
@@ -138,7 +149,9 @@ pub(crate) fn image_paths(workspace: &Path, prompt: &str) -> Vec<PathBuf> {
         let mentioned = word.trim_start_matches('(').starts_with('@');
         let word = word
             .trim_start_matches(|ch| matches!(ch, '"' | '\'' | '@' | '('))
-            .trim_end_matches(|ch| matches!(ch, '"' | '\'' | ',' | ';' | ')' | '?' | '!'));
+            .trim_end_matches(|ch| {
+                matches!(ch, '"' | '\'' | ',' | ';' | ')' | '?' | '!' | '.' | ':')
+            });
         let candidate = Path::new(word);
         if !mentioned && image_media_type(candidate).is_none() {
             continue;
@@ -148,36 +161,56 @@ pub(crate) fn image_paths(workspace: &Path, prompt: &str) -> Vec<PathBuf> {
         } else {
             workspace.join(candidate)
         };
-        if path.is_file()
-            && !paths.contains(&path)
-            && (image_media_type(&path).is_some()
-                || deepseek_code_core::media::sniff_file(&path).is_some())
+        // Preserve explicit media mentions even when missing or unreadable:
+        // report the error rather than sending the caption on its own.
+        let named_media =
+            mentioned && (image_media_type(&path).is_some() || media_extension(&path));
+        if !paths.contains(&path)
+            && (named_media
+                || path.is_file()
+                    && (image_media_type(&path).is_some()
+                        || deepseek_code_core::media::sniff_file(&path).is_some()))
         {
             paths.push(path);
         }
     }
-    paths.truncate(MAX_IMAGES);
     paths
 }
 
 /// User content with the prompt text and its images, when it names any.
-pub fn content(workspace: &Path, typed: &str, prompt: &str) -> Result<Option<Value>> {
+pub async fn content(workspace: &Path, typed: &str, prompt: &str) -> Result<Option<Value>> {
     let paths = image_paths(workspace, typed);
     if paths.is_empty() {
         return Ok(None);
     }
-    Ok(Some(content_from_paths(workspace, prompt, &paths)?))
+    Ok(Some(content_from_paths(workspace, prompt, &paths).await?))
 }
 
-pub(crate) fn content_from_paths(workspace: &Path, prompt: &str, paths: &[PathBuf]) -> Result<Value> {
-    anyhow::ensure!(!paths.is_empty() && paths.len() <= MAX_IMAGES, "Invalid image attachment count");
+pub(crate) async fn content_from_paths(
+    workspace: &Path,
+    prompt: &str,
+    paths: &[PathBuf],
+) -> Result<Value> {
+    anyhow::ensure!(
+        !paths.is_empty() && paths.len() <= MAX_IMAGES,
+        "Attachments not sent: select at most {MAX_IMAGES} files"
+    );
     let text = crate::mentions::expand(workspace, prompt).unwrap_or_else(|| prompt.to_owned());
     let mut blocks = vec![json!({"type": "text", "text": text})];
     for path in paths {
-        if deepseek_code_core::media::sniff_file(path)
-            .is_some_and(|mime| !mime.starts_with("image/"))
-        {
-            blocks.push(deepseek_code_core::media::from_file(path)?);
+        let detected = deepseek_code_core::media::sniff_file(path);
+        anyhow::ensure!(
+            path.is_file(),
+            "{} not sent: file not found",
+            path.display()
+        );
+        anyhow::ensure!(
+            detected.is_some() || !media_extension(path),
+            "{} not sent: unreadable or unrecognized media",
+            path.display()
+        );
+        if detected.is_some_and(|mime| !mime.starts_with("image/")) {
+            blocks.push(deepseek_code_core::media::from_path(path).await?);
         } else {
             blocks.push(image_block_from_file(path)?);
         }
@@ -300,8 +333,8 @@ mod tests {
         assert_eq!(image_paths(dir.path(), &prompt), [dir.path().join("a.png"), dir.path().join("b.JPG")]);
     }
 
-    #[test]
-    fn image_paths_find_single_quoted_chinese_path_with_spaces_and_text() {
+    #[tokio::test]
+    async fn image_paths_find_single_quoted_chinese_path_with_spaces_and_text() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("中文 图片项目");
         std::fs::create_dir(&folder).unwrap();
@@ -310,7 +343,10 @@ mod tests {
         for quote in ['"', '\''] {
             let prompt = format!("INTEROP_SINGLE 请保留这张图片。 {quote}{}{quote} 然后描述图片", path.display());
             assert_eq!(image_paths(dir.path(), &prompt), [path.clone()]);
-            let blocks = content(dir.path(), &prompt, &prompt).unwrap().unwrap();
+            let blocks = content(dir.path(), &prompt, &prompt)
+                .await
+                .unwrap()
+                .unwrap();
             let blocks = blocks.as_array().unwrap();
             assert_eq!(blocks.len(), 2);
             assert_eq!(blocks[0], json!({"type": "text", "text": prompt}));
@@ -340,8 +376,8 @@ mod tests {
         assert_eq!(image_path_words("don't change ordinary text").collect::<Vec<_>>(), ["don't", "change", "ordinary", "text"]);
     }
 
-    #[test]
-    fn image_paths_ignore_urls_and_arbitrary_quoted_text() {
+    #[tokio::test]
+    async fn image_paths_ignore_urls_and_arbitrary_quoted_text() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.png"), b"x").unwrap();
         for prompt in [
@@ -354,7 +390,7 @@ mod tests {
         ] {
             assert!(image_paths(dir.path(), prompt).is_empty(), "{prompt}");
             assert!(
-                content(dir.path(), prompt, prompt).unwrap().is_none(),
+                content(dir.path(), prompt, prompt).await.unwrap().is_none(),
                 "{prompt}"
             );
         }
@@ -371,8 +407,22 @@ mod tests {
         }
     }
 
-    #[test]
-    fn pasted_images_are_named_by_placeholder() {
+    #[tokio::test]
+    async fn missing_or_invalid_mentioned_media_never_sends_only_the_caption() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("invalid.mp4"), b"not media").unwrap();
+        for name in ["missing.mp3", "invalid.mp4"] {
+            let text = format!("Inspect @{name}.");
+            let error = content(dir.path(), &text, &text)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(name) && error.contains("not sent"));
+        }
+    }
+
+    #[tokio::test]
+    async fn pasted_images_are_named_by_placeholder() {
         let dir = tempfile::tempdir().unwrap();
         let image = dir.path().join("my shot.png");
         std::fs::write(&image, b"x").unwrap();
@@ -381,8 +431,18 @@ mod tests {
         assert_eq!(pasted_path(&format!("'{}'", image.display())).as_deref(), Some(image.as_path()));
         assert_eq!(pasted_path("just some text"), None);
         let placeholder = attach(image.clone());
-        assert_eq!(attach(image.clone()), placeholder, "the same image keeps its number");
-        assert_eq!(image_paths(dir.path(), &format!("what is in {placeholder}?")), [image]);
-        assert!(content(dir.path(), "no images here", "no images here").unwrap().is_none());
+        assert_eq!(
+            attach(image.clone()),
+            placeholder,
+            "the same image keeps its number"
+        );
+        assert_eq!(
+            image_paths(dir.path(), &format!("what is in {placeholder}?")),
+            [image]
+        );
+        assert!(content(dir.path(), "no images here", "no images here")
+            .await
+            .unwrap()
+            .is_none());
     }
 }

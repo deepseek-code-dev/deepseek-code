@@ -7,6 +7,8 @@ use crate::{
     runtime::{with_account_scope, AccountScope},
 };
 
+mod defaults;
+
 fn model(types: &[&str]) -> ModelConfig {
     serde_json::from_value(json!({"id":"fixture","name":"fixture","enabled":true,"supports_web_search":false,"input":types,"catalog_input":["text","audio","pdf","video","image"]})).unwrap()
 }

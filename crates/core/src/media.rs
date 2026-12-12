@@ -13,13 +13,20 @@ use std::{
 use uuid::Uuid;
 
 mod delivery;
+mod pdf;
 mod sample;
+mod source;
+mod turn;
+pub use source::from_path;
+pub(crate) use source::{read_path, read_path_sync};
+pub(crate) use turn::{scope, validate_segment, warn};
 #[cfg(test)]
 mod tests;
 mod wire;
 pub(crate) use wire::expand;
 
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_PDF_BYTES: usize = 128 * 1024 * 1024;
 const PREFIX: &str = "[[dc-media:";
 
 pub fn detect(bytes: &[u8]) -> Option<&'static str> {
@@ -65,13 +72,21 @@ struct Snapshot {
     digest: String,
     name: String,
     mime: String,
-    size: usize,
+    size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    modified: Option<std::time::SystemTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    samples: Option<source::Samples>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failure: Option<String>,
     pages: Option<String>,
     start_seconds: Option<f64>,
     end_seconds: Option<f64>,
     fps: Option<f64>,
     // A Read result already contains OCR/text for exactly this range.
     read: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    missing_text: bool,
 }
 
 fn root() -> Result<PathBuf> {
@@ -92,35 +107,101 @@ fn save(dir: &Path, key: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn store(dir: &Path, name: &str, bytes: &[u8], args: Option<&Value>) -> Result<Value> {
-    ensure!(
-        bytes.len() <= MAX_BYTES,
-        "Media exceeds 16 MiB; use a smaller file or segment"
-    );
-    let mime = detect(bytes).context("Unrecognized media signature")?;
-    let input = args.unwrap_or(&Value::Null);
+impl Snapshot {
+    fn new(name: &str, mime: &str, size: u64, args: Option<&Value>) -> Self {
+        let input = args.unwrap_or(&Value::Null);
+        Self {
+            digest: String::new(),
+            name: name.into(),
+            mime: mime.into(),
+            size,
+            modified: None,
+            samples: None,
+            failure: None,
+            pages: input["pages"].as_str().map(String::from),
+            start_seconds: input["start_seconds"].as_f64(),
+            end_seconds: input["end_seconds"].as_f64(),
+            fps: input["fps"].as_f64(),
+            read: args.is_some(),
+            missing_text: input["missing_text"] == true,
+        }
+    }
+
+    fn save(&self, dir: &Path) -> Result<Value> {
+        let metadata = serde_json::to_vec(self)?;
+        let id = Uuid::from_slice(&Sha256::digest(&metadata)[..16])?;
+        save(dir, &format!("{id}.json"), &metadata)?;
+        Ok(
+            json!({"type":"attachment","fileName":self.name,"size":self.size,
+            "source":{"type":"media_ref","media_type":self.mime,"id":id}}),
+        )
+    }
+}
+
+fn blob(dir: &Path, bytes: &[u8]) -> Result<String> {
     let digest = format!("{:x}", Sha256::digest(bytes));
-    let snapshot = Snapshot {
-        digest,
-        name: name.into(),
-        mime: mime.into(),
-        size: bytes.len(),
-        pages: input["pages"].as_str().map(String::from),
-        start_seconds: input["start_seconds"].as_f64(),
-        end_seconds: input["end_seconds"].as_f64(),
-        fps: input["fps"].as_f64(),
-        read: args.is_some(),
-    };
+    save(dir, &digest, bytes)?;
+    Ok(digest)
+}
+
+async fn load_blob(dir: &Path, digest: &str, limit: usize) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    ensure!(
+        digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid media digest"
+    );
+    let mut bytes = Vec::new();
+    tokio::fs::File::open(dir.join(digest))
+        .await?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    ensure!(
+        bytes.len() <= limit && format!("{:x}", Sha256::digest(&bytes)) == digest,
+        "Stored media was modified"
+    );
+    Ok(bytes)
+}
+
+fn snapshot(dir: &Path, name: &str, bytes: &[u8], args: Option<&Value>) -> Result<Snapshot> {
+    if bytes.starts_with(b"%PDF-") {
+        ensure!(bytes.len() <= MAX_PDF_BYTES, "PDF exceeds 128 MiB");
+    } else {
+        ensure!(
+            bytes.len() <= MAX_BYTES,
+            "Inline media exceeds 16 MiB; select a local path instead"
+        );
+    }
+    let mime = detect(bytes).context("Unrecognized media signature")?;
+    let mut snapshot = Snapshot::new(name, mime, bytes.len() as u64, args);
     fs::create_dir_all(dir)?;
-    save(dir, &snapshot.digest, bytes)?;
-    // Admission, persistence and replay may normalize the same part more than
-    // once. The digest includes the original bytes, name and selected range.
-    let metadata = serde_json::to_vec(&snapshot)?;
-    let id = Uuid::from_slice(&Sha256::digest(&metadata)[..16])?;
-    save(dir, &format!("{id}.json"), &metadata)?;
-    Ok(
-        json!({"type":"attachment","fileName":name,"size":bytes.len(),"source":{"type":"media_ref","media_type":mime,"id":id}}),
-    )
+    snapshot.digest = blob(dir, bytes)?;
+    Ok(snapshot)
+}
+
+fn store(dir: &Path, name: &str, bytes: &[u8], args: Option<&Value>) -> Result<Value> {
+    snapshot(dir, name, bytes, args)?.save(dir)
+}
+
+/// Record OCR gaps without retaining a second copy while Read consumes the PDF.
+pub(crate) fn pdf_marker(
+    path: &Path,
+    bytes: &[u8],
+    pages: Option<&str>,
+) -> impl FnOnce(&Value) -> String + use<> {
+    let name = path.to_string_lossy().into_owned();
+    let prepared = root().and_then(|dir| {
+        let snap = snapshot(&dir, &name, bytes, Some(&json!({"pages":pages})))?;
+        Ok((dir, snap))
+    });
+    move |result| {
+        prepared
+            .and_then(|(dir, mut snap)| {
+                snap.missing_text = pdf::missing_text(result);
+                marker(&snap.save(&dir)?)
+            })
+            .unwrap_or_else(|err| format!("[{name}: {err}]"))
+    }
 }
 
 pub(crate) fn marker(block: &Value) -> Result<String> {
@@ -141,20 +222,6 @@ pub(crate) fn read_marker(path: &Path, bytes: &[u8], args: &Value) -> String {
         Ok(text) => text,
         Err(err) => format!("[{name}, {} bytes: {err}]", bytes.len()),
     }
-}
-
-pub fn from_file(path: &Path) -> Result<Value> {
-    let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    let name = path.to_string_lossy();
-    if bytes.len() > MAX_BYTES {
-        return Ok(
-            json!({"type":"text","text":format!("[{name}: media exceeds 16 MiB; select a smaller file or segment.]")}),
-        );
-    }
-    store(&root()?, &name, &bytes, None)
 }
 
 pub(crate) fn normalize(block: &Value) -> Result<Option<Value>> {
@@ -207,11 +274,6 @@ pub(crate) fn normalize(block: &Value) -> Result<Option<Value>> {
             size.as_u64() == Some(bytes.len() as u64),
             "Attachment size does not match its bytes"
         );
-    }
-    if bytes.len() > MAX_BYTES {
-        return Ok(Some(
-            json!({"type":"text","text":format!("[{name}: media exceeds 16 MiB; select a smaller file or segment.]")}),
-        ));
     }
     Ok(Some(store(&root()?, name, &bytes, None)?))
 }

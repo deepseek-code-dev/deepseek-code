@@ -11,6 +11,56 @@ const TTL: u64 = 24 * 60 * 60;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 const FILE: &str = "catalog-v1.json";
 
+/// Model selection must never initiate discovery. Index the last local snapshot
+/// once, invalidating on account change or atomic catalogue replacement.
+pub(crate) fn cached_input(id: &str, bare: &str) -> Option<Vec<String>> {
+    use std::{collections::HashMap, path::PathBuf, sync::Mutex};
+    struct Index {
+        path: PathBuf,
+        modified: SystemTime,
+        inputs: HashMap<String, Vec<String>>,
+    }
+    static INDEX: Mutex<Option<Index>> = Mutex::new(None);
+    let paths = RuntimePaths::new(crate::runtime::resolve_default_data_dir().ok()?).ok()?;
+    let path = paths.layout().cache_dir("models-dev").join(FILE);
+    let meta = fs::metadata(&path).ok()?;
+    if meta.len() > MAX_BYTES as u64 {
+        return None;
+    }
+    let modified = meta.modified().ok()?;
+    let mut index = INDEX.lock().ok()?;
+    if index
+        .as_ref()
+        .is_none_or(|i| i.path != path || i.modified != modified)
+    {
+        let mut inputs = HashMap::<String, Vec<String>>::new();
+        for provider in Snapshot::read(&path).ok()??.providers {
+            for model in provider.models {
+                let Some(types) = model.input else { continue };
+                let key = model.id.to_ascii_lowercase();
+                for alias in [&key[..], super::super::opencode_catalog::normalize(&key)] {
+                    let list = inputs.entry(alias.into()).or_default();
+                    for kind in &types {
+                        if !list.contains(kind) {
+                            list.push(kind.clone());
+                        }
+                    }
+                }
+            }
+        }
+        *index = Some(Index {
+            path,
+            modified,
+            inputs,
+        });
+    }
+    let inputs = &index.as_ref()?.inputs;
+    inputs
+        .get(&id.to_ascii_lowercase())
+        .or_else(|| inputs.get(&bare.to_ascii_lowercase()))
+        .cloned()
+}
+
 // Publish the validator and its compact data together, including when CLI and
 // Desktop refresh concurrently. A future incompatible schema can use a new file.
 #[derive(Deserialize, Serialize)]

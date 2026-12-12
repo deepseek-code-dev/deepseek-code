@@ -3673,6 +3673,9 @@ impl Session {
                         separate_thinking = true;
                         progress.response_started();
                     },
+                    EngineEvent::MediaNotice(message) => {
+                        if cli.output_format != OutputFormat::StreamJson { progress.notice(&message); }
+                    },
                     EngineEvent::CompactionNotice(message) => {
                         if cli.output_format != OutputFormat::StreamJson { progress.compaction_notice(&message); }
                     },
@@ -5137,6 +5140,7 @@ pub(crate) fn event_json_with(event: &EngineEvent, summaries: bool) -> Option<Va
             };
             json!({"type":"context_reset","session_id":session_id,"boundary_id":boundary_id,"reason":kind})
         }
+        EngineEvent::MediaNotice(message) => json!({"type":"notice","message":message}),
         EngineEvent::CompactionNotice(message) => {
             json!({"type":"compaction_notice","message":message})
         }

@@ -1,5 +1,5 @@
-//! Bounded, cancellable, shell-free decoders. Only immutable local snapshots
-//! reach these processes. Never infer a playlist demuxer from untrusted input.
+//! Bounded, cancellable, shell-free decoders for snapshots and authorized local
+//! files. Never infer a playlist demuxer from untrusted input.
 use super::*;
 use std::{process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command};
@@ -53,7 +53,7 @@ fn input(cmd: &mut Command, mime: &str, path: &Path) {
     .arg(path);
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub(super) struct Info {
     pub duration: f64,
     pub fps: f64,

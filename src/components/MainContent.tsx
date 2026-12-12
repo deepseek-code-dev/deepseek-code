@@ -444,6 +444,16 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
   const [projectToTrust, setProjectToTrust] = useState<Project | null>(null);
   const [projectAddToast, setProjectAddToast] = useState<string | null>(null);
   const [resourceAlertToast, setResourceAlertToast] = useState<ResourceAlertToast | null>(null);
+  const notices = useChatStore(state => activeId ? state.mediaNotices[activeId] : undefined);
+  useEffect(() => {
+    if (!activeId || !notices) return;
+    const timer = setTimeout(() => useChatStore.setState(state => {
+      const mediaNotices = { ...state.mediaNotices };
+      delete mediaNotices[activeId];
+      return { mediaNotices };
+    }), 8000);
+    return () => clearTimeout(timer);
+  }, [activeId, notices]);
   useEffect(() => {
     const duration = { notice: 8000, done: 4000, error: 3000, idle: 0, compacting: 0 }[compactStatus.state];
     if (!duration) return;
@@ -1146,13 +1156,12 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
     // Skill slug is already in the text (inserted when selected from menu)
     setSelectedSkill(null);
     const hasFiles = files.some(f => f.status === 'done');
-    const hasErrorFiles = files.some(f => f.status === 'error');
-    if (!effectiveText.trim() && !hasFiles) {
-      if (!loading && !effectiveText.trim() && !hasFiles && hasErrorFiles) {
-        alert(t('chat.uploadFailedFiles'));
-      }
+    const failed = files.filter(f => f.status === 'error');
+    if (failed.length) {
+      alert(failed.map(f => `${f.fileName} not sent: ${f.error || t('chat.uploadFailedFiles')}`).join('\n'));
       return;
     }
+    if (!effectiveText.trim() && !hasFiles) return;
     if (!loading && activeRequestCountRef.current >= 2) {
       alert(t('chat.maxConcurrent'));
       return;
@@ -1883,8 +1892,9 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
         </div>
         )
       )}
-      {(webSearchToast || resourceAlertToast || compactStatus.message || (activeOcrProgress && !activeOcrProgress.done)) && (
+      {(notices || webSearchToast || resourceAlertToast || compactStatus.message || (activeOcrProgress && !activeOcrProgress.done)) && (
         <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[300] flex flex-col items-center gap-2 max-w-[92vw]">
+          {notices?.map(line => <div key={line} role="status" className="max-w-[92vw] px-4 py-2 bg-deepseek-input border border-deepseek-border rounded-lg shadow-lg text-[13px] text-deepseek-text">{line}</div>)}
           {activeOcrProgress && !activeOcrProgress.done && (
             <OcrProgressBanner progress={activeOcrProgress} />
           )}

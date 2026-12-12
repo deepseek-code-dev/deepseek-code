@@ -442,6 +442,15 @@ pub fn select(
     if let Some(key) = key {
         p.api_key = key;
     }
+    // A direct CLI transport override must not be rebound to the saved Codex
+    // adapter. Worker launches with an explicit binding keep that protocol.
+    if (base_url.is_some() || cli.api_format.is_some()) && cli.bound_builtin.is_none() {
+        for model in &mut p.models {
+            if model.api.as_deref() == Some("openai-codex-responses") {
+                model.api = None;
+            }
+        }
+    }
     if let Some(url) = base_url {
         p.base_url = url;
         p.builtin_id = None;
@@ -1136,6 +1145,30 @@ mod set_model_tests {
 #[cfg(test)]
 mod search_tests {
     use super::*;
+
+    #[test]
+    fn direct_format_override_does_not_reactivate_a_saved_codex_protocol() {
+        use clap::Parser;
+        let root = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(root.path().join("data")).unwrap();
+        let mut manager = ConfigManager::new(paths.data_dir.clone());
+        manager
+            .update_config(|config| {
+                let mut p = provider_template("fixture-model");
+                p.id = "fixture".into();
+                p.api_key = Some("fixture-only".into());
+                p.models[0].api = Some("openai-codex-responses".into());
+                config.providers = vec![p];
+            })
+            .unwrap();
+        let direct = Cli::parse_from(["dcl", "--provider", "fixture", "--api-format", "openai"]);
+        let selected = select(&direct, &paths, None, None).unwrap();
+        assert!(selected.providers[0].models[0].api.is_none());
+        assert_eq!(
+            paths.providers().unwrap()[0].models[0].api.as_deref(),
+            Some("openai-codex-responses")
+        );
+    }
 
     #[test]
     fn saved_selection_survives_restart_and_explicit_provider_wins() {

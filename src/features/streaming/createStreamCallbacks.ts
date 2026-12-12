@@ -144,7 +144,13 @@ function pendingUserIndex(messages: any[]): number {
   return -1;
 }
 
-export function handleCompactionNotice(event: string, message: string, setStatus: StreamContext['setCompactStatus']) {
+function handleNotice(event: string, message: string, setStatus: StreamContext['setCompactStatus'], id: string) {
+  if (event === 'media_notice') {
+    if (message.trim()) useChatStore.setState(({ mediaNotices }) => ({
+      mediaNotices: { ...mediaNotices, [id]: Array.from(new Set([...(mediaNotices[id] || []), message])) },
+    }));
+    return true;
+  }
   if (event !== 'compaction_notice') return false;
   if (message.trim()) setStatus({ state: 'notice', message });
   return true;
@@ -182,7 +188,7 @@ export function createReconnectSystemCallback({
   setAskUserDialog, setToolPermissionDialog, setPermissionApproval, setActiveTasks,
 }: ReconnectContext) {
   return (event: string, message: string, data: any) => {
-    if (handleCompactionNotice(event, message, setCompactStatus)) return;
+    if (handleNotice(event, message, setCompactStatus, convId)) return;
     if (event === 'ocr_progress') {
       applyOcrProgress(convId, message, data);
       return;
@@ -396,7 +402,7 @@ export function createStreamCallbacks(ctx: StreamContext) {
 
   const onSystemEvents = (event: string, message: string, data: any) => {
     if (!isStreamSessionActive(conversationId, streamRequestId)) return;
-    if (handleCompactionNotice(event, message, setCompactStatus)) return;
+    if (handleNotice(event, message, setCompactStatus, conversationId)) return;
     if (event === 'ocr_progress') { applyOcrProgress(conversationId, message, data); return; }
     if (event === 'resource_alert') { reportResourceAlert(message, data); return; }
     if (event === 'queued_input' && data?.queueItem) {
@@ -694,7 +700,7 @@ export function createStreamCallbacks(ctx: StreamContext) {
   const onSystemEventsLight = (event: string, message: string, data: any) => {
     if (event === 'context_reset') { onSystemEvents(event, message, data); return; }
     if (!isStreamSessionActive(conversationId, streamRequestId)) return;
-    if (handleCompactionNotice(event, message, setCompactStatus)) return;
+    if (handleNotice(event, message, setCompactStatus, conversationId)) return;
     if (event === 'ocr_progress') { applyOcrProgress(conversationId, message, data); return; }
     if (event === 'resource_alert') { reportResourceAlert(message, data); return; }
     if (event === 'queued_input' && data?.queueItem) {

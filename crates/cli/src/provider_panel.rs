@@ -661,7 +661,10 @@ impl ModelConfirmState {
             .clone()
             .or_else(|| self.catalog_input.clone())
             .or_else(|| {
-                deepseek_code_core::native_engine::provider_manager::catalog_input(&self.model_id)
+                deepseek_code_core::native_engine::provider_manager::catalog_input_for(
+                    &self.model_id,
+                    Some(self.draft.effective_wire_protocol()),
+                )
             })
     }
 
@@ -1122,7 +1125,10 @@ fn saved_model_meta(model: &ModelConfig) -> String {
             .clone()
             .or_else(|| model.catalog_input.clone())
             .or_else(|| {
-                deepseek_code_core::native_engine::provider_manager::catalog_input(&model.id)
+                deepseek_code_core::native_engine::provider_manager::catalog_input_for(
+                    &model.id,
+                    model.api.as_deref(),
+                )
             }),
     ));
     parts.join(" \u{b7} ")
