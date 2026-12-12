@@ -11,7 +11,6 @@ path = "src/bin/dc-server.rs"
 [dependencies]
 deepseek-code-core = { path = "../core" }
 deepseek-code-im = { path = "../im" }
-deepseek-code-remote-host = { path = "../remote-host" }
 deepseek-code-users = { path = "../users" }
 tower = { version = "0.5", features = ["util"] }
 serde = { version = "1", features = ["derive"] }
