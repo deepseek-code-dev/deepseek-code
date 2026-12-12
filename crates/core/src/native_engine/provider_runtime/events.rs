@@ -232,10 +232,7 @@ impl State {
                 let response = &event["response"];
                 if event["type"] == "response.failed" || response["status"] == "failed" {
                     return Err(crate::performance::RequestFailure::remote_event(
-                        &response["error"],
-                        None,
-                        None,
-                        false,
+                        &event, None, None, false,
                     )
                     .into());
                 }

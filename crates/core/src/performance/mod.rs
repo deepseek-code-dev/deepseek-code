@@ -95,7 +95,12 @@ pub(crate) fn classify_raw(error: &anyhow::Error) -> ErrorClass {
     if let Some(api) = request_failure::find_in_chain::<ApiError>(error) {
         // A recognized permanent quota/billing error is not a temporary limit:
         // repeating the request cannot succeed and would multiply the load.
-        if is_permanent_quota_error(api.remote_code.as_deref()) {
+        if matches!(api.status, 408 | 429 | 500..=599) && api.remote_code.is_some() {
+            let class = classify_remote_code(api.remote_code.as_deref());
+            if !matches!(class, ErrorClass::RateLimit | ErrorClass::Transient) {
+                return class;
+            }
+        } else if is_permanent_quota_error(api.remote_code.as_deref()) {
             return ErrorClass::Permanent;
         }
         return match api.status {
@@ -337,8 +342,19 @@ pub(crate) fn classify_remote_code(code: Option<&str>) -> ErrorClass {
         Some("rate_limit_error" | "rate_limit_exceeded") => ErrorClass::RateLimit,
         Some("context_length_exceeded" | "request_too_large") => ErrorClass::ContextLimit,
         Some(
-            "overloaded_error" | "api_error" | "server_error" | "internal_error"
-            | "deadline_exceeded" | "unavailable" | "resource_exhausted",
+            "overloaded_error"
+            | "api_error"
+            | "server_error"
+            | "internal_error"
+            | "deadline_exceeded"
+            | "unavailable"
+            | "resource_exhausted"
+            | "websocket_error"
+            | "server_is_overloaded"
+            | "overloaded"
+            | "service_unavailable"
+            | "service_unavailable_error"
+            | "timeout",
         ) => ErrorClass::Transient,
         _ => ErrorClass::Permanent,
     }
@@ -358,8 +374,12 @@ pub fn remote_error_code(value: &serde_json::Value) -> Option<String> {
         &["type"][..],
     ]
     .iter()
-    .find_map(|path| lookup(value, path))
-    .and_then(known_error_identifier)
+    .find_map(|path| {
+        let id = known_error_identifier(lookup(value, path)?)?;
+        // A remote `type: timeout` describes the provider's result. Only
+        // its explicit timeout code previously signaled a retryable error.
+        (id != "timeout" || path.last() == Some(&"code")).then_some(id)
+    })
     .map(str::to_owned)
 }
 
@@ -442,7 +462,13 @@ fn lookup<'a>(value: &'a serde_json::Value, path: &[&str]) -> Option<&'a str> {
 
 /// Project error identifiers, shared by the major providers. A value that is not
 /// on this list is treated as free text and never reproduced.
-const KNOWN_ERROR_IDENTIFIERS: [&str; 29] = [
+const KNOWN_ERROR_IDENTIFIERS: [&str; 35] = [
+    "websocket_error",
+    "server_is_overloaded",
+    "overloaded",
+    "service_unavailable",
+    "service_unavailable_error",
+    "timeout",
     "invalid_request_error",
     "invalid_request",
     "authentication_error",

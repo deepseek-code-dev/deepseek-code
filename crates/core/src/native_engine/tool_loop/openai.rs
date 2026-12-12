@@ -282,7 +282,6 @@ impl ToolLoopExecutor {
                     return Ok((full_text, Some("interrupted".to_string())));
                 }
                 has_tool_calls = false;
-                let mut tool_started = false;
                 assistant_content = None;
                 assistant_reasoning = None;
                 assistant_provider_content = None;
@@ -469,23 +468,25 @@ impl ToolLoopExecutor {
                             //   emitted yet.
                             let effective_recovery_limit = recovery_limit
                                 .unwrap_or_else(|| crate::performance::AttemptBudget::configured().max());
-                            // Only completed Responses calls reach tool_calls. For Codex,
-                            // also honor the start marker across both transports: do not
-                            // issue a replacement outside its continuation protocol.
-                            let responses_committed = (has_tool_calls || tool_started)
-                                && self.provider.provider.builtin_id.is_some()
-                                && super::super::provider_runtime::resolved_transport(
-                                    &self.provider,
-                                )
-                                .is_ok_and(|(protocol, api)| {
-                                    api == "openai-responses"
-                                        && (has_tool_calls || protocol == "openai-codex-responses")
+                            // Only completed Responses calls reach tool_calls.
+                            let transport =
+                                self.provider.provider.builtin_id.as_ref().and_then(|_| {
+                                    super::super::provider_runtime::resolved_transport(
+                                        &self.provider,
+                                    )
+                                    .ok()
                                 });
+                            let codex = matches!(transport, Some(("openai-codex-responses", _)));
+                            let responses_committed = has_tool_calls
+                                && matches!(transport, Some((_, "openai-responses")));
                             let safe_uncommitted_stall = !responses_committed
                                 && assistant_content.is_none()
                                 && (request_trace.openai_recovery_content_observed()
                                     || request_trace.first_content_observed());
                             let recoverable = !recovery_used
+                                // Codex retries only inside the shared pre-delivery
+                                // budget. Don't replace a visible summary or tool.
+                                && !codex
                                 && !self.event_tx.is_closed()
                                 && failure.class() == crate::performance::ErrorClass::Transient
                                 && ((failure.is_stream_body_timeout()
@@ -594,7 +595,6 @@ impl ToolLoopExecutor {
                         };
 
                         request_trace.observe_openai(&event);
-                        tool_started |= event["response_content_started"] == true;
                         if let Some(content) = event.get("provider_content") {
                             // Opaque provider state belongs to the account and model that issued
                             // it; record both so a later turn can decide whether to replay it.

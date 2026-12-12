@@ -48,6 +48,69 @@ fn cli(data: &Path) -> Command {
 }
 
 #[tokio::test]
+async fn print_proxy_loss_retries_only_before_delivery() {
+    for kind in ["private", "summary", "text", "tool"] {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let mut failed = vec![
+            json!({"type":"codex.rate_limits"}),
+            json!({"type":"codex.response.metadata"}),
+            mock::tool(0)[0].clone(),
+            json!({"type":"response.in_progress"}),
+            json!({"type":"response.output_item.added","item":{"type":"reasoning","content":[],"encrypted_content":"opaque","summary":[]}}),
+        ];
+        match kind {
+            "summary"=>failed.push(json!({"type":"response.reasoning_summary_text.delta","delta":"summary"})),
+            "text"=>failed.push(json!({"type":"response.output_text.delta","delta":"text"})),
+            "tool"=>failed.push(json!({"type":"response.output_item.added","item":{"type":"function_call","name":"Read","arguments":""}})),
+            _=>(),
+        }
+        failed.push(json!({"type":"error","status":502,"error":{"type":"server_error","code":"websocket_error","message":"Upstream WebSocket closed"}}));
+        let server = mock::Server::start(None, vec![failed, mock::answer()]).await;
+        deepseek_code_core::data_layout::write_config_file(data.join("config/providers.json"),json!([{
+            "id":"fixture","name":"Fixture","base_url":server.base,"api_key":"fixture","api_format":"openai","builtin_id":"openai","enabled":true,
+            "models":[{"id":"gpt-5.4","name":"Fixture","api":"openai-codex-responses","enabled":true,"context_window":128000,"max_tokens":4096,"supports_web_search":false}]
+        }]).to_string()).unwrap();
+        let mut cmd = cli(&data);
+        cmd.env("DEEPSEEK_CODE_CODEX_TRANSPORT", "auto")
+            .arg("--path")
+            .arg(dir.path())
+            .args([
+                "--print",
+                "--provider",
+                "fixture",
+                "--model",
+                "gpt-5.4",
+                "hello",
+            ]);
+        let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+            .await
+            .unwrap()
+            .unwrap();
+        let log = server.log.lock().unwrap();
+        assert_eq!(
+            out.status.success(),
+            kind == "private",
+            "{kind}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout)
+                .matches("FINAL_ANSWER")
+                .count(),
+            usize::from(kind == "private")
+        );
+        if kind == "private" {
+            assert_eq!(log.sends.len(), 2);
+            assert_eq!(log.sends[1].socket, Some(2));
+            assert_eq!(log.sends[0].body, log.sends[1].body);
+        } else {
+            assert_eq!(log.sends.len(), 1, "{kind}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn print_retries_encrypted_reasoning_but_not_started_responses_tools_or_text() {
     for mode in ["http", "auto"] {
         for kind in ["reasoning", "tool", "completed_tool", "text"] {

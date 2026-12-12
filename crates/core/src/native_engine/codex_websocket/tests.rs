@@ -388,6 +388,142 @@ async fn prelude_close_spends_retry_but_content_never_replays() {
 }
 
 #[tokio::test]
+async fn proxy_loss_delivery_matrix() {
+    let wrapped = json!({"type":"error","status":502,"error":{"code":"websocket_error","type":"server_error","message":"Upstream WebSocket closed"}});
+    let cases = [
+        (
+            "empty",
+            Some(
+                json!({"type":"response.output_item.added","item":{"type":"reasoning","content":[],"summary":[],"encrypted_content":"private"}}),
+            ),
+            true,
+        ),
+        ("created", None, true),
+        ("encrypted", Some(tool(0)[1].clone()), true),
+        (
+            "summary",
+            Some(json!({"type":"response.reasoning_summary_text.delta","delta":"visible"})),
+            false,
+        ),
+        (
+            "text",
+            Some(json!({"type":"response.output_text.delta","delta":"visible"})),
+            false,
+        ),
+        (
+            "tool",
+            Some(
+                json!({"type":"response.output_item.added","item":{"type":"function_call","arguments":""}}),
+            ),
+            false,
+        ),
+    ];
+    for incremental in [false, true] {
+        for end in [&wrapped, &json!("close"), &json!("disconnect")] {
+            for (kind, event, retry) in &cases {
+                let label = format!("{kind} {end} incremental={incremental}");
+                let mut failed = vec![
+                    json!({"type":"codex.rate_limits"}),
+                    json!({"type":"codex.response.metadata","headers":{}}),
+                    tool(1)[0].clone(),
+                    json!({"type":"response.in_progress"}),
+                ];
+                failed.extend(event.clone());
+                failed.push(end.clone());
+                let mut script = vec![failed, answer()];
+                if incremental {
+                    script.insert(0, tool(0));
+                }
+                let server = Server::start(None, script).await;
+                let options = opts();
+                let p = provider(&server);
+                let mut request = body();
+                if incremental {
+                    run(&p, &options, body()).await;
+                    let input = request["input"].as_array_mut().unwrap();
+                    input.extend(tool(0)[3]["response"]["output"].as_array().unwrap().clone());
+                    input.push(
+                        json!({"type":"function_call_output","call_id":"call_0","output":"proof"}),
+                    );
+                }
+                let (stream, count) = start(&p, &options, request.clone(), 2).await.unwrap();
+                let result = stream.try_collect::<Vec<_>>().await;
+                assert_eq!(
+                    count.attempts(),
+                    Some(if *retry { 2 } else { 1 }),
+                    "{label}: {result:?}"
+                );
+                let log = server.log.lock().unwrap();
+                let offset = usize::from(incremental);
+                assert_eq!(
+                    log.sends.len(),
+                    offset + if *retry { 2 } else { 1 },
+                    "{label}"
+                );
+                assert_eq!(
+                    log.sends[offset].body["previous_response_id"].is_string(),
+                    incremental
+                );
+                if *retry {
+                    assert!(result.unwrap().concat().contains("FINAL_ANSWER"));
+                    let replacement = &log.sends[offset + 1];
+                    assert_eq!(replacement.socket, Some(2), "{label}");
+                    assert!(replacement.body.get("previous_response_id").is_none());
+                    assert_eq!(replacement.body["input"], request["input"]);
+                } else {
+                    let failure = result.unwrap_err().downcast::<RequestFailure>().unwrap();
+                    assert_eq!(failure.content_started(), Some(true), "{label}");
+                    if end.is_object() {
+                        assert_eq!(failure.status(), Some(502));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn proxy_loss_exhaustion_and_session_http_fallback() {
+    for end in [
+        json!({"type":"error","status":502,"error":{"code":"websocket_error"}}),
+        json!("close"),
+        json!("disconnect"),
+    ] {
+        let failed = vec![
+            json!({"type":"codex.response.metadata"}),
+            tool(0)[0].clone(),
+            tool(0)[1].clone(),
+            end.clone(),
+        ];
+        let server = Server::start(None, vec![failed.clone(), failed, answer(), answer()]).await;
+        let options = opts();
+        let p = provider(&server);
+        let (stream, count) = start(&p, &options, body(), 2).await.unwrap();
+        let failure = stream
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err()
+            .downcast::<RequestFailure>()
+            .unwrap();
+        assert_eq!(count.attempts(), Some(2), "{failure:?}");
+        assert_eq!(failure.content_started(), Some(false));
+        if end.is_object() {
+            assert_eq!(failure.status(), Some(502));
+            assert_eq!(failure.class(), crate::performance::ErrorClass::Transient);
+        }
+        run(&p, &options, body()).await;
+        let mut other = options.clone();
+        other.session_id = Some("separate".into());
+        run(&p, &other, body()).await;
+        let log = server.log.lock().unwrap();
+        assert_eq!(
+            log.sends.iter().map(|s| s.socket).collect::<Vec<_>>(),
+            [Some(1), Some(2), None, Some(3)]
+        );
+    }
+}
+
+#[tokio::test]
 async fn responses_retry_only_undelivered_output_within_budget() {
     for websocket in [false, true] {
         for purpose in ["main", "subagent"] {
