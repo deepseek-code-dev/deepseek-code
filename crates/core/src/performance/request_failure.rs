@@ -76,6 +76,8 @@ pub struct RequestFailure {
     /// The body read failed with a recoverable transport disconnect (e.g. TCP
     /// reset or unexpected EOF), typed from the reqwest/hyper/IO chain.
     stream_body_disconnect: bool,
+    /// An explicit Responses connection/continuation code, not a proxy loss.
+    continuation_reset: bool,
     /// A decoder saw the provider's terminal marker before the body stopped.
     /// Independent of `stream_body_timeout` and of any no-replay disposition.
     terminal_marker: Option<bool>,
@@ -107,6 +109,7 @@ impl RequestFailure {
             content_started: None,
             stream_body_timeout: false,
             stream_body_disconnect: false,
+            continuation_reset: false,
             terminal_marker: None,
             cause: sanitized_chain(error),
             server_request_id: api.and_then(|api| api.server_request_id.clone()),
@@ -144,6 +147,7 @@ impl RequestFailure {
             content_started: Some(content_started),
             stream_body_timeout: stream_body_timeout_in_chain(error),
             stream_body_disconnect: stream_body_disconnect_in_chain(error),
+            continuation_reset: false,
             terminal_marker: Some(false),
             cause: sanitized_chain(error),
             server_request_id: api.and_then(|api| api.server_request_id.clone()),
@@ -168,6 +172,7 @@ impl RequestFailure {
             content_started: Some(content_started),
             stream_body_timeout: true,
             stream_body_disconnect: false,
+            continuation_reset: false,
             terminal_marker: Some(false),
             cause: format!(
                 "provider stream stalled for {}s without new bytes",
@@ -189,6 +194,7 @@ impl RequestFailure {
             content_started: Some(false),
             stream_body_timeout: false,
             stream_body_disconnect: false,
+            continuation_reset: false,
             terminal_marker: None,
             cause: format!(
                 "stream closed before any content or completion marker after {attempts} attempts"
@@ -215,6 +221,7 @@ impl RequestFailure {
             content_started: Some(content_started),
             stream_body_timeout: false,
             stream_body_disconnect: false,
+            continuation_reset: false,
             terminal_marker: Some(false),
             cause: "provider stream closed without a completion marker".to_owned(),
             server_request_id: None,
@@ -244,10 +251,12 @@ impl RequestFailure {
             .find(|n| (400..600).contains(n))
             .or(status);
         let code = super::remote_error_code(payload);
+        let continuation_reset = super::continuation_reset(code.as_deref());
         let class = super::classify_remote_code(code.as_deref());
         // A known non-retryable code beats a gateway's generic 5xx. An
         // unrecognized identifier is not evidence of a permanent error.
         let class = match status {
+            _ if continuation_reset => ErrorClass::Transient,
             Some(401 | 403) => ErrorClass::Authentication,
             _ if code.is_some() => class,
             Some(429) => ErrorClass::RateLimit,
@@ -263,6 +272,7 @@ impl RequestFailure {
             content_started: Some(content_started),
             stream_body_timeout: false,
             stream_body_disconnect: false,
+            continuation_reset,
             terminal_marker: Some(false),
             cause: super::safe_remote_value(payload),
             server_request_id: super::remote_event_request_id(payload)
@@ -305,6 +315,7 @@ impl RequestFailure {
             content_started: None,
             stream_body_timeout: false,
             stream_body_disconnect: false,
+            continuation_reset: false,
             terminal_marker: None,
             cause: format!("model request attempt budget exhausted after {attempts} attempts"),
             server_request_id: None,
@@ -350,6 +361,10 @@ impl RequestFailure {
     /// (e.g. connection reset or unexpected EOF when a proxy/connection drops).
     pub fn is_stream_body_disconnect(&self) -> bool {
         self.stage == RequestStage::Stream && self.stream_body_disconnect
+    }
+
+    pub(crate) fn is_continuation_reset(&self) -> bool {
+        self.continuation_reset
     }
 
     /// Whether the decoder observed the provider's terminal marker before the
@@ -1002,6 +1017,17 @@ mod tests {
     #[test]
     fn proxy_loss_remote_status_and_code_priority() {
         use ErrorClass::*;
+        for code in ["websocket_connection_limit_reached", "previous_response_not_found"] {
+            for status in [400, 401, 403, 429, 502] {
+                let event = json!({"type":"error", "status":status,
+                    "error":{"code":code,"type":"invalid_request_error","message":"private echo"}});
+                let failure = RequestFailure::remote_event(&event, None, None, true);
+                assert_eq!(failure.class(), Transient, "{code} {status}");
+                assert_eq!(failure.status(), Some(status));
+                assert!(failure.diagnostic().contains(code));
+                assert!(!failure.diagnostic().contains("private echo"));
+            }
+        }
         for (code, status, expected) in [
             ("websocket_error", None, Transient),
             ("timeout", None, Transient),
@@ -1068,6 +1094,7 @@ mod tests {
             content_started: Some(true),
             stream_body_timeout: false,
             stream_body_disconnect: false,
+            continuation_reset: false,
             terminal_marker: None,
             cause: "body [stage=send; class=permanent] trailing".into(),
             server_request_id: None,

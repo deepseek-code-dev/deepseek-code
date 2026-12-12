@@ -22,6 +22,8 @@ use tokio_tungstenite::{
 
 pub(super) const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 const KEEP_ALIVE: Duration = Duration::from_secs(300);
+// Leave room for an in-flight response before the upstream's one-hour cutoff.
+const MAX_CONNECTION_AGE: Duration = Duration::from_secs(55 * 60);
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[derive(Clone)]
@@ -141,6 +143,7 @@ fn same_output(item: &Value, replay: &Value) -> bool {
 
 struct Connection {
     socket: Socket,
+    opened_at: tokio::time::Instant,
     previous: Option<Previous>,
 }
 
@@ -332,6 +335,7 @@ async fn connect(request: &Request, idle: Duration) -> Open {
     match timeout(idle.min(Duration::from_secs(10)), handshake).await {
         Ok(Ok((socket, _))) => Open::Connected(Box::new(Connection {
             socket,
+            opened_at: tokio::time::Instant::now(),
             previous: None,
         })),
         Ok(Err(Error::Http(response))) if matches!(response.status().as_u16(), 401 | 403 | 429) => {
@@ -347,7 +351,11 @@ async fn connect(request: &Request, idle: Duration) -> Open {
 }
 
 fn error(event: &Value) -> &Value {
-    event.get("error").unwrap_or(&event["response"]["error"])
+    event
+        .get("error")
+        .filter(|e| !e.is_null())
+        .or_else(|| event.pointer("/response/error"))
+        .unwrap_or(event)
 }
 
 fn rejected(url: &Url, event: &Value, status: u16) -> Response {
@@ -457,7 +465,13 @@ pub(super) async fn open(
         if old == key {
             let (tx, rx) = oneshot::channel();
             if checkout.send(tx).is_ok() {
-                reused = rx.await.ok();
+                if let Ok(connection) = rx.await {
+                    if connection.opened_at.elapsed() >= MAX_CONNECTION_AGE {
+                        reason = "connection_age";
+                    } else {
+                        reused = Some(connection);
+                    }
+                }
             }
         } else {
             reason = "connection_key_changed";
@@ -498,7 +512,7 @@ pub(super) async fn open(
         let mut prelude = Vec::new();
         let mut size = 0;
         let first = loop {
-            let event = match timeout(idle, read(&mut connection.socket)).await {
+            let mut event = match timeout(idle, read(&mut connection.socket)).await {
                 Ok(Ok(Frame::Heartbeat)) => continue,
                 Ok(Ok(Frame::Event(event))) => event,
                 Ok(Err(err)) if err.kind() == std::io::ErrorKind::InvalidData => {
@@ -512,14 +526,17 @@ pub(super) async fn open(
             };
             if matches!(event["type"].as_str(), Some("error" | "response.failed")) {
                 let code = error(&event)["code"].as_str();
-                if retry == 0
-                    && matches!(
-                        code,
-                        Some("previous_response_not_found" | "websocket_connection_limit_reached")
+                if crate::performance::continuation_reset(code) {
+                    if retry == 0 {
+                        reason = "continuation_reset";
+                        continue 'send;
+                    }
+                    // One free reset per attempt. Repeated expiry uses the
+                    // ordinary bounded retry policy, not the proxy-loss tally.
+                    return Err(crate::performance::RequestFailure::remote_event(
+                        &event, None, None, false,
                     )
-                {
-                    reason = "continuation_reset";
-                    continue 'send;
+                    .into());
                 }
                 // Socket losses belong to the stream budget, even when the
                 // proxy attached an HTTP status to its error frame.
@@ -533,7 +550,7 @@ pub(super) async fn open(
                 }
             }
             if !super::stream_retry::empty_prelude_value(&event)
-                && event["type"] != "codex.rate_limits"
+                && !super::provider_runtime::responses_metadata(&event)
             {
                 break Some(event);
             }
@@ -543,7 +560,10 @@ pub(super) async fn open(
                 size <= MAX_MESSAGE,
                 "Provider WebSocket prelude exceeds 64 MiB"
             );
-            prelude.push(frame);
+            // Keep private reasoning for successful item-only completions,
+            // but discard it with this prelude on a connection reset.
+            let item = (event["type"] == "response.output_item.done").then(|| event["item"].take());
+            prelude.push((frame, item));
         };
         return Ok(Some(into_response(
             connection,
@@ -569,15 +589,18 @@ fn into_response(
     id: String,
     key: Key,
     body: Value,
-    prelude: Vec<String>,
+    prelude: Vec<(String, Option<Value>)>,
     first: Option<Value>,
     idle: Duration,
 ) -> Result<Response> {
     let url = key.url.clone();
     let stream = async_stream::try_stream! {
-        for frame in prelude { yield frame; }
-        let mut next = first;
         let mut items = Vec::new();
+        for (frame, item) in prelude {
+            items.extend(item);
+            yield frame;
+        }
+        let mut next = first;
         while let Some(mut event) = next.take() {
             let frame = framed(&event);
             match event["type"].as_str() {

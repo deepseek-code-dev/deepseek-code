@@ -122,6 +122,95 @@ fn cli(data: &Path) -> Command {
 }
 
 #[tokio::test]
+async fn print_continues_after_incremental_connection_expiry_without_replaying_output() {
+    for code in [
+        "websocket_connection_limit_reached",
+        "previous_response_not_found",
+    ] {
+        for kind in ["private", "text", "tool", "completed tool"] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("data");
+            fs::write(dir.path().join("proof0.txt"), "initial proof").unwrap();
+            let mut failed = vec![
+                json!({"type":"codex.rate_limits"}),
+                json!({"type":"codex.response.metadata"}),
+                mock::tool(1)[0].clone(),
+                json!({"type":"response.in_progress"}),
+                json!({"type":"response.output_item.added","item":{"type":"reasoning","encrypted_content":"abandoned","summary":[]}}),
+            ];
+            match kind {
+                "text" => failed.push(json!({"type":"response.output_text.delta","delta":"PREFIX_ONCE"})),
+                "tool" => failed.push(json!({"type":"response.output_item.added","item":{"type":"function_call","name":"Read","arguments":""}})),
+                "completed tool" => failed.push(mock::tool(1)[2].clone()),
+                _ => (),
+            }
+            failed.push(json!({"type":"error","status":400,"error":{"type":"invalid_request_error","code":code}}));
+            let server =
+                mock::Server::start(None, vec![mock::tool(0), failed, mock::answer()]).await;
+            deepseek_code_core::data_layout::write_config_file(data.join("config/providers.json"),json!([{
+                "id":"fixture","name":"Fixture","base_url":server.base,"api_key":"fixture","api_format":"openai","builtin_id":"openai","enabled":true,
+                "models":[{"id":"gpt-5.4","name":"Fixture","api":"openai-codex-responses","enabled":true,"context_window":128000,"max_tokens":4096,"supports_web_search":false}]
+            }]).to_string()).unwrap();
+            let mut cmd = cli(&data);
+            cmd.env("DEEPSEEK_CODE_CODEX_TRANSPORT", "auto")
+                .arg("--path")
+                .arg(dir.path())
+                .args([
+                    "--print",
+                    "--record-requests",
+                    "--provider",
+                    "fixture",
+                    "--model",
+                    "gpt-5.4",
+                    "hello",
+                ]);
+            let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+                .await
+                .unwrap()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success(),
+                "{code} {kind}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(stdout.matches("FINAL_ANSWER").count(), 1);
+            assert_eq!(
+                stdout.matches("PREFIX_ONCE").count(),
+                usize::from(kind == "text")
+            );
+            let log = server.log.lock().unwrap();
+            assert_eq!(log.sends.len(), 3, "{code} {kind}");
+            assert_eq!(log.sends[1].body["previous_response_id"], "resp_0");
+            assert_eq!(log.sends[2].socket, Some(2));
+            let next = &log.sends[2].body;
+            assert!(next.get("previous_response_id").is_none());
+            let input = next["input"].as_array().unwrap();
+            assert_eq!(
+                input
+                    .iter()
+                    .filter(|item| item["type"] == "function_call_output"
+                        && item["call_id"] == "call_0")
+                    .count(),
+                1
+            );
+            assert!(!input.iter().any(|item| item["call_id"] == "call_1"));
+            assert!(!next.to_string().contains("abandoned"));
+            assert_eq!(next.to_string().contains("PREFIX_ONCE"), kind == "text");
+            let mut original = log.sends[0].body["input"].as_array().unwrap().clone();
+            original.extend(
+                mock::tool(0)[3]["response"]["output"]
+                    .as_array()
+                    .unwrap()
+                    .clone(),
+            );
+            original.extend(log.sends[1].body["input"].as_array().unwrap().clone());
+            assert_eq!(input == &original, kind == "private", "{code} {kind}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn print_proxy_loss_retries_only_before_delivery() {
     for kind in ["private", "summary", "text", "tool"] {
         let dir = tempfile::tempdir().unwrap();

@@ -390,7 +390,13 @@ async fn prelude_close_spends_retry_but_content_never_replays() {
 #[tokio::test]
 async fn proxy_loss_delivery_matrix() {
     let wrapped = json!({"type":"error","status":502,"error":{"code":"websocket_error","type":"server_error","message":"Upstream WebSocket closed"}});
+    let limit = json!({"type":"error","status":400,"error":{"code":"websocket_connection_limit_reached","type":"invalid_request_error"}});
+    let missing = json!({"type":"response.failed","status":400,"response":{"error":{"code":"previous_response_not_found","type":"invalid_request_error"}}});
     let cases = [
+        ("before metadata", None, true),
+        ("rate limits", None, true),
+        ("metadata", None, true),
+        ("only created", None, true),
         (
             "empty",
             Some(
@@ -400,6 +406,7 @@ async fn proxy_loss_delivery_matrix() {
         ),
         ("created", None, true),
         ("encrypted", Some(tool(0)[1].clone()), true),
+        ("completed tool", Some(tool(0)[2].clone()), false),
         (
             "summary",
             Some(json!({"type":"response.reasoning_summary_text.delta","delta":"visible"})),
@@ -419,8 +426,23 @@ async fn proxy_loss_delivery_matrix() {
         ),
     ];
     for incremental in [false, true] {
-        for end in [&wrapped, &json!("close"), &json!("disconnect")] {
+        for end in [
+            &limit,
+            &missing,
+            &wrapped,
+            &json!("close"),
+            &json!("disconnect"),
+        ] {
+            let reset = end == &limit || end == &missing;
             for (kind, event, retry) in &cases {
+                if !reset
+                    && matches!(
+                        *kind,
+                        "before metadata" | "rate limits" | "metadata" | "only created"
+                    )
+                {
+                    continue;
+                }
                 let label = format!("{kind} {end} incremental={incremental}");
                 let mut failed = vec![
                     json!({"type":"codex.rate_limits"}),
@@ -428,6 +450,13 @@ async fn proxy_loss_delivery_matrix() {
                     tool(1)[0].clone(),
                     json!({"type":"response.in_progress"}),
                 ];
+                failed.truncate(match *kind {
+                    "before metadata" => 0,
+                    "rate limits" => 1,
+                    "metadata" => 2,
+                    "only created" => 3,
+                    _ => 4,
+                });
                 failed.extend(event.clone());
                 failed.push(end.clone());
                 let mut script = vec![failed, answer()];
@@ -450,7 +479,7 @@ async fn proxy_loss_delivery_matrix() {
                 let result = stream.try_collect::<Vec<_>>().await;
                 assert_eq!(
                     count.attempts(),
-                    Some(if *retry { 2 } else { 1 }),
+                    Some(if *retry && !reset { 2 } else { 1 }),
                     "{label}: {result:?}"
                 );
                 let log = server.log.lock().unwrap();
@@ -474,12 +503,69 @@ async fn proxy_loss_delivery_matrix() {
                     let failure = result.unwrap_err().downcast::<RequestFailure>().unwrap();
                     assert_eq!(failure.content_started(), Some(true), "{label}");
                     if end.is_object() {
-                        assert_eq!(failure.status(), Some(502));
+                        assert_eq!(failure.status(), Some(if reset { 400 } else { 502 }));
+                        assert_eq!(failure.class(), crate::performance::ErrorClass::Transient);
                     }
                 }
             }
         }
     }
+}
+
+#[tokio::test]
+async fn connection_age_rotates_even_when_the_socket_stays_active() {
+    let server = Server::start(None, vec![vec![completed("resp", json!([]))]; 16]).await;
+    let p = provider(&server);
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = opts();
+    options.recording = Some(crate::native_engine::request_recording::RecordingContext {
+        root: dir.path().into(),
+        parent_session_id: None,
+    });
+    run(&p, &options, body()).await;
+    // Keep the 5 minute idle timeout from masking the absolute age limit.
+    for minutes in [4; 13].into_iter().chain([2, 1]) {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(minutes * 60)).await;
+        tokio::time::resume();
+        run(&p, &options, body()).await;
+    }
+    let log = server.log.lock().unwrap();
+    assert_eq!(log.sends[14].socket, Some(1));
+    assert_eq!(log.sends[14].body["previous_response_id"], "resp");
+    assert_eq!(log.sends[15].socket, Some(2));
+    assert_eq!(log.sends[15].body["input"], body()["input"]);
+    assert!(log.sends[15].body.get("previous_response_id").is_none());
+    let records = dir.path().join("diagnostics/request-records/session");
+    assert!(std::fs::read_dir(records).unwrap().flatten().any(|entry| {
+        entry.file_name().to_string_lossy().ends_with(".meta.json")
+            && std::fs::read_to_string(entry.path())
+                .unwrap()
+                .contains("connection_age")
+    }));
+}
+
+#[tokio::test]
+async fn planned_resets_do_not_contribute_to_http_fallback() {
+    let ended = vec![
+        json!({"type":"codex.response.metadata"}),
+        json!({"type":"error","status":400,"error":{"type":"invalid_request_error","code":"websocket_connection_limit_reached"}}),
+    ];
+    let server = Server::start(
+        None,
+        vec![ended.clone(), answer(), ended, answer(), answer()],
+    )
+    .await;
+    let p = provider(&server);
+    let options = opts();
+    for _ in 0..3 {
+        assert!(run(&p, &options, body()).await.contains("FINAL_ANSWER"));
+    }
+    let log = server.log.lock().unwrap();
+    assert_eq!(
+        log.sends.iter().map(|s| s.socket).collect::<Vec<_>>(),
+        [Some(1), Some(2), Some(2), Some(3), Some(3)]
+    );
 }
 
 #[tokio::test]
