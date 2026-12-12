@@ -301,8 +301,11 @@ npm run test:run -- src/__tests__/ProviderSettings.test.tsx src/utils/modelCapab
 cargo test --locked -p deepseek-code-core --lib provider_manager::
 cargo test --locked -p deepseek-code-core --lib ocr::
 cargo test --locked -p deepseek-code-ocr-worker
+cargo test --locked -p deepseek-code-desktop --test conversation_images_bridge
 cargo check --locked -p deepseek-code-desktop --all-targets
 ```
+
+`conversation_images_bridge` 用改名为 `.bin` 的 WAV 让编码后的 JSON 超过 2 MiB。普通发送应到达模拟模型，历史和忙时队列应只保存相同的 `media_ref`，不重复存储 base64。
 
 在真实 Desktop/WebView 中：
 

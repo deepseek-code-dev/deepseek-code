@@ -766,7 +766,7 @@ OpenCode Go 用四种协议提供模型，模型地址和协议都来自内置�
 
 自动回归：`cargo test --locked -p deepseek-code-cli opencode`、`cargo test --locked -p deepseek-code-cli presets_use_catalog_models`、`cargo test --locked -p deepseek-code-cli wizard_keeps_a_provider_saved_when_the_connection_test_fails`、`cargo test --locked -p deepseek-code-core model_listing`、`cargo test --locked -p deepseek-code-core request_identity`、`cargo test --locked -p deepseek-code-core provider_runtime`、`cargo test --locked -p deepseek-code-core --lib performance::tests::region_and_session`、`npm run test:run -- modelCapabilities`。单元测试覆盖 URL 纠正、预设字段、目录 baseUrl 推导、网页错误、只发 OpenCode 的会话头与会话外回退、非 OpenCode 不发送会话头，以及地区拒绝时只输出固定词表（不回显上游正文）；真实终端步骤仍要按第 2 到第 7 条执行。
 
-10. 模型缺省值：`src/data/opencodeModels.json` 保存全量目录（`https://opencode.ai/inference/v1/models` 110 个）与 Go 端点独有模型（36 个，合并 124 个）的上下文窗口、输出上限、价格、输入类型（text/image/video/audio/pdf）和能力标记。配置里 `context_window`、`max_tokens` 为 `null`，或模型未写 `supports_vision` 时，解析使用该表；显式配置优先。`supports_vision` 未配置时回退表内 `image` 输入，`/provider add` 新建的模型也按此预填。请求校验：目录收录该模型且 `inputTypes` 不含 `video`/`audio`/`pdf` 时，用户消息里的对应内容块（含 `input_audio`、`video`、`document`/`input_file`/`file`，以及 Gemini 式 `inlineData`/`file_data` 按 `media_type` 判断）在发送前被拒绝并提示 `Selected model does not accept <Kind> input`；目录没有该模型时不拦截，交给端点判断。图片保持原有行为，不因 `supports_vision` 被本地拒绝。自动用例：`cargo test --locked -p deepseek-code-core --lib opencode_catalog`、`cargo test --locked -p deepseek-code-core --lib provider_manager`、`cargo test --locked -p deepseek-code-core --lib token_counter`、`cargo test --locked -p deepseek-code-core --lib provider_input_tests`。刷新目录用 `OPENCODE_API_KEY=... node scripts/sync-opencode-models.mjs` 重新生成该文件，密钥不落盘；重新运行后先确认模型数和 Go 端点数量符合预期再提交。
+10. 模型缺省值：`src/data/opencodeModels.json` 保存全量目录（`https://opencode.ai/inference/v1/models` 110 个）与 Go 端点独有模型（36 个，合并 124 个）的上下文窗口、输出上限、价格、输入类型（text/image/video/audio/pdf）和能力标记。配置里 `context_window`、`max_tokens` 为 `null` 时使用该表。模型未写 `input` 时按目录确定输入类型；显式列表优先，未知不当成不支持。切换模型后，PDF 不可直送时保留文字和 OCR，音视频按协议和支持的类型采样或发送说明，不得中断整轮。自动用例：`cargo test --locked -p deepseek-code-core --lib opencode_catalog`、`cargo test --locked -p deepseek-code-core --lib provider_manager`、`cargo test --locked -p deepseek-code-core --lib token_counter`、`cargo test --locked -p deepseek-code-core --lib provider_input_tests`。刷新目录用 `OPENCODE_API_KEY=... node scripts/sync-opencode-models.mjs` 重新生成该文件，密钥不落盘；重新运行后先确认模型数和 Go 端点数量符合预期再提交。
 
 ### N. 模型列表刷新
 
@@ -2369,9 +2369,9 @@ cargo test --locked -p deepseek-code-cli --test sessions_misc sdk:: -- --test-th
 
 改动范围：`crates/core/src/native_engine/provider_manager.rs`、`crates/core/src/config/mod.rs`、`crates/core/src/native_engine/tool_loop.rs`、`crates/core/src/ocr/`、`crates/ocr-protocol/`、`crates/ocr-worker/`、`crates/cli/src/config.rs`、`src-tauri/src/bridge/routes/providers.rs`。
 
-1. 所有模型默认接受图片；只有已知纯文本家族（`deepseek`、`qwen3`、`gpt-3.5`、`gpt-4` 原始预览版等，且不带 `-vl`/`vision` 标记）在新建时为 `supports_vision:false`。未知模型保持 `true`，由服务端拒绝不支持的输入。
-2. 旧 `providers.json` / `config.json` 中未知模型遗留的 `false` 在加载时修正为 `true`；已知纯文本家族保持 `false`。`supports_vision:false` 本身不再改变请求：元数据为 `false` 的未知 fixture 仍发送原图。
-3. 图片处理模式存为 `imageMode`：`preserve` 发原图；`ocr_text` 只发本地 OCR 文字；未设置时仅“已知纯文本家族 + `supports_vision:false`”使用 OCR。OCR 只替换本次请求副本，保存的消息、工具输出和 `Read` 图片字节不变；缺失 OCR 包时返回明确失败说明，不偷偷改发原图。
+1. `input` 显式列表优先；未设置时使用目录。列表包含 `image` 表示支持图片，已知列表不含 `image` 表示不支持，没有列表且目录未声明则显示未知。
+2. 不把旧 `providers.json` / `config.json` 的 `supports_vision`、`supports_text` 迁移为显式选择。即使旧值为 `false`，未知模型在自动模式下仍发送原图。
+3. 图片处理模式 `image_mode` 独立于输入类型：`preserve` 发原图；`ocr_text` 只发本地 OCR 文字；未设置时仅已知不支持图片的模型使用 OCR。OCR 只替换本次请求副本，保存的消息、工具输出和 `Read` 图片字节不变；缺失 OCR 包时返回明确失败说明，不偷偷改发原图。
 4. `dcl` 不依赖 Desktop/Bridge：OCR worker 通过 stdin/stdout 调用，模型或 DLL 缺失时报告 `unavailable`，正常文字/图片会话继续。
 
 自动回归：
@@ -2381,7 +2381,7 @@ cargo test --locked -p deepseek-code-core --lib provider_manager::
 cargo test --locked -p deepseek-code-core --lib ocr::
 cargo test --locked -p deepseek-code-core --lib multimodal_tests
 cargo test --locked -p deepseek-code-core --lib parallel_tool_tests
-cargo test --locked -p deepseek-code-cli project_templates_default_to_known_vision_capabilities
+cargo test --locked -p deepseek-code-cli --bin dcl provider_templates_follow_known_vision_capabilities
 cargo test --locked -p deepseek-code-ocr-worker
 DC_OCR_TEST_WORKER=<dc-ocr-worker.exe> DC_OCR_TEST_MODEL_DIR=<models> \
 DC_OCR_TEST_ORT_DLL=<onnxruntime.dll> \
@@ -2392,8 +2392,8 @@ cargo check --locked -p deepseek-code-desktop --all-targets
 
 手工检查：
 
-1. 用一份写有 `supports_vision:false` 的旧 `providers.json` 启动 `dcl`，在 `/config` 中确认未知模型显示支持图片；`deepseek-*` 等仍显示纯文本。
-2. 选一个 `supports_vision:false` 的已知纯文本模型并在设置中保持“自动”，粘贴一张含 `Error E0425` 的截图；请求体只含 OCR 文字块，不含 base64 图片。切到 `preserve` 后恢复原图；切到视觉模型不启动 worker。
+1. 用一份写有 `supports_vision:false` 的旧 `providers.json` 启动 `dcl`，在 `/provider` 中确认目录未收录的模型显示未知，目录声明仅支持文字的模型显示纯文本。
+2. 选一个 `"input":["text"]` 的模型并将图片处理保持为“自动”，粘贴一张含 `Error E0425` 的截图；请求体只含 OCR 文字块，不含 base64 图片。切到 `preserve` 后恢复原图；切到视觉模型不启动 worker。
 3. 删除 `dc-ocr-worker.exe` 或模型目录后再试：回答说明本机 OCR 不可用，原图未被发送，`dcl` 不崩溃；恢复文件后同一会话可继续识别。
 
 ### I50a. 请求中的图片：只带最近的工具图片，看图的模型收到缩小的副本
