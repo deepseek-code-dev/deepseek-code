@@ -93,6 +93,9 @@ pub fn is_context_overflow(error: &anyhow::Error) -> bool {
 
 pub(crate) fn classify_raw(error: &anyhow::Error) -> ErrorClass {
     if let Some(api) = request_failure::find_in_chain::<ApiError>(error) {
+        if continuation_reset(api.remote_code.as_deref()) {
+            return ErrorClass::Transient;
+        }
         // A recognized permanent quota/billing error is not a temporary limit:
         // repeating the request cannot succeed and would multiply the load.
         if matches!(api.status, 408 | 429 | 500..=599) && api.remote_code.is_some() {
@@ -330,11 +333,20 @@ fn validated_request_id(raw: &str) -> Option<String> {
         .map(|id| id.to_string())
 }
 
+/// The connection or its server-side prefix expired, not the logical request.
+pub(crate) fn continuation_reset(code: Option<&str>) -> bool {
+    matches!(
+        code,
+        Some("previous_response_not_found" | "websocket_connection_limit_reached")
+    )
+}
+
 /// Classify a recognized provider error identifier. Unknown identifiers stay
 /// permanent: an unrecognized mid-stream error is not evidence of a transient
 /// transport fault, so it must not trigger blind repetition.
 pub(crate) fn classify_remote_code(code: Option<&str>) -> ErrorClass {
     match code {
+        code if continuation_reset(code) => ErrorClass::Transient,
         Some(
             "authentication_error" | "invalid_api_key" | "unauthenticated" | "permission_error"
             | "permission_denied",
@@ -462,7 +474,9 @@ fn lookup<'a>(value: &'a serde_json::Value, path: &[&str]) -> Option<&'a str> {
 
 /// Project error identifiers, shared by the major providers. A value that is not
 /// on this list is treated as free text and never reproduced.
-const KNOWN_ERROR_IDENTIFIERS: [&str; 35] = [
+const KNOWN_ERROR_IDENTIFIERS: [&str; 37] = [
+    "previous_response_not_found",
+    "websocket_connection_limit_reached",
     "websocket_error",
     "server_is_overloaded",
     "overloaded",

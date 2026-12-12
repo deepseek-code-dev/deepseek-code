@@ -272,6 +272,9 @@ impl ToolLoopExecutor {
             let mut staged: Vec<(bool, String)> = Vec::new();
             // Set when this attempt is the single authorized replacement.
             let mut replaces_request_id: Option<String> = None;
+            let mut connection_interrupted = false;
+            let can_continue = output_recoveries < MAX_OUTPUT_RECOVERIES
+                && self.max_tool_iterations.is_none_or(|limit| iteration + 1 < limit);
             let step_request_id: Option<String>;
             'attempt: loop {
                 // A pending replacement never opens for a consumer that has
@@ -562,10 +565,23 @@ impl ToolLoopExecutor {
                             }
                             let mut snapshot = request_trace.finish("error", Some(&diagnostic));
                             snapshot["failure"] = failure.as_json();
+                            step_request_id = snapshot["id"].as_str().map(str::to_owned);
                             let _ = self
                                 .event_tx
                                 .send(EngineEvent::RequestSnapshot(snapshot))
                                 .await;
+                            // Never replay an exposed step. Like a cut-off answer,
+                            // continue with the delivered text and no uncommitted calls.
+                            if failure.is_continuation_reset()
+                                && failure.content_started() == Some(true)
+                                && failure.terminal_marker_observed() != Some(true)
+                                && can_continue
+                                && !self.event_tx.is_closed()
+                            {
+                                self.acknowledge_model_inputs()?;
+                                connection_interrupted = true;
+                                break 'attempt;
+                            }
                             let _ = self.event_tx.send(EngineEvent::Error(diagnostic)).await;
                             let _ = self
                                 .event_tx
@@ -795,10 +811,7 @@ impl ToolLoopExecutor {
                 // trace; continue it below instead of ending the turn.
                 let continue_cut_off = response_status == "incomplete"
                     && stop_reason.as_deref() == Some("length")
-                    && output_recoveries < MAX_OUTPUT_RECOVERIES
-                    && self
-                        .max_tool_iterations
-                        .is_none_or(|limit| iteration + 1 < limit);
+                    && can_continue;
                 if response_status != "completed" && !continue_cut_off {
                     let _ = self.event_tx.send(EngineEvent::Error(response_error)).await;
                     return Ok((full_text, Some(response_status)));
@@ -806,12 +819,7 @@ impl ToolLoopExecutor {
                 self.acknowledge_model_inputs()?;
                 break 'attempt;
             }
-            if stop_reason.as_deref() == Some("length")
-                && output_recoveries < MAX_OUTPUT_RECOVERIES
-                && self
-                    .max_tool_iterations
-                    .is_none_or(|limit| iteration + 1 < limit)
-            {
+            if connection_interrupted || (stop_reason.as_deref() == Some("length") && can_continue) {
                 output_recoveries += 1;
                 // Cut-off tool arguments are dropped unrun; keep the visible text.
                 if assistant_content.as_ref().is_some_and(
@@ -826,18 +834,22 @@ impl ToolLoopExecutor {
                         provider_content: assistant_provider_content,
                     });
                 }
+                let resume = if connection_interrupted {
+                    "The connection expired mid-response. Continue from where you stopped without repeating delivered text. Tool calls in the interrupted response did not run.".to_owned()
+                } else {
+                    let _ = self.event_tx
+                        .send(output_limit_notice(self.max_tokens, output_recoveries))
+                        .await;
+                    output_limit_resume(self.max_tokens)
+                };
                 conversation_messages.push(OpenAIMessage {
                     role: "user".into(),
-                    content: OpenAIContent::Text(output_limit_resume(self.max_tokens)),
+                    content: OpenAIContent::Text(resume),
                     tool_calls: None,
                     tool_call_id: None,
                     reasoning_content: None,
                     provider_content: None,
                 });
-                let _ = self
-                    .event_tx
-                    .send(output_limit_notice(self.max_tokens, output_recoveries))
-                    .await;
                 stop_reason = None;
                 continue;
             }

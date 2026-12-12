@@ -1011,7 +1011,7 @@ pub(super) fn chat_decoder(
 /// Responses keeps encrypted reasoning private until the final output array.
 /// Losing it before completion discards only this attempt's decoder state.
 /// Do not relax the raw-stream guard for consumers that expose these events.
-fn responses_metadata(event: &Value) -> bool {
+pub(super) fn responses_metadata(event: &Value) -> bool {
     if !event["error"].is_null() || event["response_content_started"] == true {
         return false;
     }
