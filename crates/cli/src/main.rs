@@ -1762,6 +1762,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
             terminal::SCROLL_SPEED.store(speed, std::sync::atomic::Ordering::Relaxed);
         }
         'repl: loop {
+            terminal::scrollback::Scrollback::finish_panel(false)?;
             if crate::signals::terminating() {
                 observing_exit |=
                     leaving_observing_session(&session, observe_announced, observe_state);

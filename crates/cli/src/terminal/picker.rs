@@ -209,8 +209,17 @@ pub(crate) fn render_display_line((text, style): &DisplayLine, color: bool) -> S
     }
 }
 
+/// These idle commands use a relative picker rather than owning an alternate
+/// screen themselves. Subcommands such as `/tasks list` are ordinary output.
+pub(super) fn is_panel_command(command: &str) -> bool {
+    matches!(command, "/tasks" | "/mcp" | "/model" | "/hooks" | "/permissions" | "/rewind")
+}
+
 /// Restore the caller's terminal mode even when a picker fails or is cancelled.
-pub(crate) struct PickerMode(bool);
+pub(crate) struct PickerMode {
+    raw: bool,
+    alternate: bool,
+}
 
 impl PickerMode {
     pub(crate) fn enter() -> io::Result<Self> {
@@ -219,13 +228,29 @@ impl PickerMode {
         if restore {
             terminal::enable_raw_mode()?;
         }
-        Ok(Self(restore))
+        let mut mode = Self {
+            raw: restore,
+            alternate: false,
+        };
+        if super::scrollback::Scrollback::inline_panel() && !super::screen_mode::is_fullscreen() {
+            crossterm::execute!(
+                crate::terminal_output::stderr(),
+                terminal::EnterAlternateScreen,
+                crossterm::cursor::MoveTo(0, 0)
+            )?;
+            mode.alternate = true;
+        }
+        Ok(mode)
     }
 
-    fn restore(mut self) -> io::Result<()> {
-        if self.0 {
+    fn restore(&mut self) -> io::Result<()> {
+        if self.alternate {
+            crossterm::execute!(crate::terminal_output::stderr(), terminal::LeaveAlternateScreen)?;
+            self.alternate = false;
+        }
+        if self.raw {
             terminal::disable_raw_mode()?;
-            self.0 = false;
+            self.raw = false;
         }
         Ok(())
     }
@@ -233,14 +258,12 @@ impl PickerMode {
 
 impl Drop for PickerMode {
     fn drop(&mut self) {
-        if self.0 {
-            let _ = terminal::disable_raw_mode();
-        }
+        let _ = self.restore();
     }
 }
 
 fn with_raw<T>(run: impl FnOnce(&mut dyn FnMut() -> io::Result<Option<Event>>) -> io::Result<T>) -> io::Result<T> {
-    let mode = PickerMode::enter()?;
+    let mut mode = PickerMode::enter()?;
     let mut reader = super::paste_input::Reader::new()?;
     let result = run(&mut || reader.next(std::time::Duration::from_millis(100)));
     // A picker returns on key-down. Give the terminal time to deliver the
@@ -443,7 +466,9 @@ impl Picker<'_> {
                 _ => None,
             };
             if let Some(extra) = extra.filter(|extra| keys.contains(extra)) {
-                if !keep_frame_on_key {
+                // A picker-owned alternate screen disappears on return, so the
+                // next effort/tab selection must draw a fresh frame.
+                if !keep_frame_on_key || super::scrollback::Scrollback::inline_panel() {
                     screen.suspend()?;
                 }
                 return Ok(SearchPicked::Key(extra, shown.get(selected).copied()));

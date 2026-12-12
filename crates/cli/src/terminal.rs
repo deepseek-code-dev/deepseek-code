@@ -612,6 +612,7 @@ fn print_local(text: &str, wrap: bool) -> std::io::Result<()> {
     use std::io::Write;
     let text = deepseek_code_core::fs::display_paths(text);
     release_handoff();
+    scrollback::Scrollback::finish_panel(true)?;
     let mut history = scrollback::Scrollback::take();
     let mut out = crate::terminal_output::stderr_locked();
     // A console probe can fail when stderr is redirected; plain lines remain

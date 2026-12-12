@@ -1155,6 +1155,19 @@ impl Screen {
         out.flush()
     }
 
+    /// A panel borrows the viewport; it isn't a new turn. Keep its command out
+    /// of scrollback unless the handler actually prints a result.
+    fn open_panel(
+        &mut self,
+        text: &str,
+        history: &mut crate::terminal::scrollback::Scrollback,
+    ) -> io::Result<()> {
+        let bottom = self.transcript_end.or(self.top.map(usize::from)).unwrap_or(0);
+        self.finish("", "", history)?;
+        history.begin_panel(text, bottom as u16);
+        Ok(())
+    }
+
     /// Writes the submitted prompt into the transcript while keeping a single-row
     /// bottom input box in place for the live turn to take over without blinking.
     fn finish_handoff(
@@ -1301,6 +1314,18 @@ impl Screen {
         self.height = 0;
         Ok(Some(new_end as u16))
     }
+}
+
+fn opens_panel(text: &str) -> bool {
+    let command = crate::command_catalog::canonical(text.trim());
+    crate::terminal::picker::is_panel_command(command) || matches!(
+        command,
+        "/config" | "/cost" | "/usage" | "/status"
+            | "/skills" | "/plugins" | "/tools" | "tools" | ".tools" | "/provider"
+            | "/agents" | "/subagents" | "/mode" | "/alias" | "/skill-doctor"
+            | "/experience-doctor" | "/doctor skill" | "/doctor experience"
+            | "/" | "/help" | "help" | ".help" | ":h"
+    )
 }
 
 fn should_handoff_submit(text: &str) -> bool {
@@ -3591,7 +3616,12 @@ impl PromptEditor {
                             // Restore the main screen before clearing its composer.
                             // Otherwise dropping HistoryView restores a stale input frame.
                             history_view.close()?;
-                            if should_handoff_submit(&text) {
+                            if opens_panel(&text) {
+                                screen.open_panel(&text, &mut above)?;
+                                if history_pos < self.history.len() && !draft.is_empty() {
+                                    self.pending_draft = draft;
+                                }
+                            } else if should_handoff_submit(&text) {
                                 screen.finish_handoff(
                                     &text,
                                     &prompt,
@@ -3658,7 +3688,7 @@ impl PromptEditor {
                                 .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1))
                             {
                                 let tasks = "/tasks".to_owned();
-                                screen.finish(&tasks, &prompt, &mut above)?;
+                                screen.open_panel(&tasks, &mut above)?;
                                 return Ok(Some(super::PromptEvent::Line(tasks)));
                             }
                             left_press = Some(std::time::Instant::now());
@@ -3670,7 +3700,7 @@ impl PromptEditor {
                                 && history_pos == self.history.len() =>
                         {
                             let tasks = "/tasks".to_owned();
-                            screen.finish(&tasks, &prompt, &mut above)?;
+                            screen.open_panel(&tasks, &mut above)?;
                             return Ok(Some(super::PromptEvent::Line(tasks)));
                         }
                         KeyCode::Down => {

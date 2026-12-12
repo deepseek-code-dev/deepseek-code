@@ -753,7 +753,7 @@ pub async fn run(session: &Session) -> Result<()> {
         };
         let (servers, hidden) = visible_servers(all);
         if servers.is_empty() {
-            eprintln!("No MCP servers configured. Run /doctor if this is unexpected. Otherwise, run dcl mcp --help to learn how to add one{}.", if hidden > 0 { format!(", or /mcp list to see the {hidden} bundled presets") } else { String::new() });
+            command_eprintln!("No MCP servers configured. Run /doctor if this is unexpected. Otherwise, run dcl mcp --help to learn how to add one{}.", if hidden > 0 { format!(", or /mcp list to see the {hidden} bundled presets") } else { String::new() });
             return Ok(());
         }
         let stored = states::load(&session.paths.data_dir);
@@ -816,17 +816,17 @@ async fn server(session: &Session, server: &McpServerStatus) -> Result<()> {
                         })
                         .await?;
                     match result {
-                        McpResult::State { failure: Some(failure), .. } => eprintln!(
+                        McpResult::State { failure: Some(failure), .. } => command_eprintln!(
                             "{} is now {}; it failed to start: {failure}",
                             server.name, label
                         ),
                         McpResult::State { .. } => {
-                            eprintln!("{} is now {}.", server.name, label)
+                            command_eprintln!("{} is now {}.", server.name, label)
                         }
                         _ => anyhow::bail!("Session worker returned an unexpected MCP result"),
                     }
                 }
-                Some(crate::plugins_panel::McpStateChoice::Details) => eprintln!(
+                Some(crate::plugins_panel::McpStateChoice::Details) => command_eprintln!(
                     "{} \u{b7} {} \u{b7} {} tool{}",
                     server.name,
                     current.label(),
@@ -844,9 +844,9 @@ async fn server(session: &Session, server: &McpServerStatus) -> Result<()> {
                 })
                 .await
             {
-                Ok(McpResult::Message { .. }) => eprintln!("Reconnected to {}.", server.name),
+                Ok(McpResult::Message { .. }) => command_eprintln!("Reconnected to {}.", server.name),
                 Ok(_) => anyhow::bail!("Unexpected MCP reconnect reply"),
-                Err(error) => eprintln!("Failed to reconnect to {}: {error:#}", server.name),
+                Err(error) => command_eprintln!("Failed to reconnect to {}: {error:#}", server.name),
             }
         }
         "Disable" => {
@@ -857,7 +857,7 @@ async fn server(session: &Session, server: &McpServerStatus) -> Result<()> {
                 })
                 .await?;
             match result {
-                McpResult::State { .. } => eprintln!("Disabled {}.", server.name),
+                McpResult::State { .. } => command_eprintln!("Disabled {}.", server.name),
                 _ => anyhow::bail!("Session worker returned an unexpected MCP result"),
             }
         }
@@ -871,11 +871,11 @@ async fn server(session: &Session, server: &McpServerStatus) -> Result<()> {
                 })
                 .await
             {
-                Ok(McpResult::State { failure: Some(failure), .. }) => eprintln!(
+                Ok(McpResult::State { failure: Some(failure), .. }) => command_eprintln!(
                     "Enabled {}, but it failed to start: {failure}",
                     server.name
                 ),
-                Ok(McpResult::State { .. }) => eprintln!("Enabled {}.", server.name),
+                Ok(McpResult::State { .. }) => command_eprintln!("Enabled {}.", server.name),
                 Ok(_) => anyhow::bail!("Session worker returned an unexpected MCP result"),
                 Err(error) => return Err(error),
             }

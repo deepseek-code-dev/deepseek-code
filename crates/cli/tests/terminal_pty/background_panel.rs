@@ -1,6 +1,7 @@
 //! A real managed Bash task in the interactive CLI, observed during and after its turn.
 mod supervisor;
 mod phases;
+mod restore;
 
 use super::linux_terminal::{write_provider, Terminal, READY_TIMEOUT};
 use axum::{extract::State, response::IntoResponse, routing::post, Json, Router};
@@ -42,6 +43,13 @@ async fn model(
     } else {
         if main_request && messages.last().is_some_and(|m| m["role"] == "tool") {
             release.wait_for(|released| *released).await.unwrap();
+        }
+        if main_request && last_user.contains("long transcript") {
+            let mut text = (1..=60)
+                .map(|i| format!("row {i:02}\n\n"))
+                .collect::<String>();
+            text.push_str("PANEL_FIXTURE_READY");
+            return stream(json!({"content": text}), "stop");
         }
         let reply = if last_user.contains("<task-notification>") {
             "PANEL_STOP_HANDLED"

@@ -101,7 +101,15 @@ pub(crate) struct Scrollback {
     blocks: Vec<Block>,
     latest_prompt: String,
     welcome: Option<String>,
+    panel: Option<PanelHandoff>,
     expanded_groups: HashMap<Vec<usize>, usize>,
+}
+
+#[derive(Clone)]
+struct PanelHandoff {
+    command: String,
+    bottom: u16,
+    size: (u16, u16),
 }
 
 /// The last turn's lines, handed from the live view to the prompt after it.
@@ -208,6 +216,71 @@ impl Scrollback {
             None => limit,
         }
     }
+    pub(super) fn begin_panel(&mut self, command: &str, bottom: u16) {
+        self.panel = Some(PanelHandoff {
+            command: command.to_owned(),
+            bottom,
+            size: super::size(),
+        });
+    }
+
+    /// Relative pickers would otherwise grow downwards from the last transcript
+    /// row, scrolling even a cancelled visit into the terminal's native history.
+    pub(super) fn inline_panel() -> bool {
+        LAST.lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            .and_then(|history| history.panel.as_ref())
+            .is_some_and(|panel| {
+                super::picker::is_panel_command(crate::command_catalog::canonical(panel.command.trim()))
+            })
+    }
+
+    /// Finish before collecting background notifications. Only output from the
+    /// command itself should commit its echo. A session switch replaces LAST.
+    pub(crate) fn finish_panel(output: bool) -> std::io::Result<()> {
+        use std::io::Write;
+        let Some(history) = LAST
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take_if(|history| history.panel.is_some())
+        else {
+            return Ok(());
+        };
+        let mut history = Handoff(history);
+        let panel = history.panel.take().unwrap();
+        let (cols, rows) = super::size();
+        let width = cols.saturating_sub(1) as usize;
+        let bottom = if panel.size == (cols, rows) {
+            panel.bottom
+        } else {
+            history.reflow(cols.into());
+            let reserved = super::prompt_display::SINGLE_LINE_BOX_ROWS as u16 + 1;
+            history.repaint_bottom(rows.saturating_sub(reserved), cols)
+        };
+        let mut frame = history.repaint(bottom, rows, cols);
+        // The pinned prompt overlays row zero and isn't itself a scrollback
+        // line. Don't expose the underlying text until the next editor tick.
+        if !output && bottom > 0 && !history.has_welcome() && !history.latest_prompt.is_empty() {
+            let pinned = super::pinned_prompt::PinnedPrompt::summary(&history.latest_prompt, width);
+            frame.push_str(&format!("\x1b[H{pinned}\x1b[K\x1b[{};1H", bottom + 1));
+        }
+        let mut out = crate::terminal_output::stderr_locked();
+        write!(out, "\x1b[?2026h\x1b[?25l{frame}\x1b[?25h\x1b[?2026l")?;
+        if output {
+            super::prompt_display::write_recorded(
+                &mut out,
+                &mut history,
+                &panel.command,
+                width,
+                crossterm::terminal::is_raw_mode_enabled().unwrap_or(false),
+            )?;
+        } else {
+            super::hand_off(bottom);
+        }
+        out.flush()
+    }
+
     pub(super) fn handoff() -> Handoff { Handoff(Self::take()) }
     pub(crate) fn save(self) {
         *LAST.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(self);

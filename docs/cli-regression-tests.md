@@ -464,6 +464,16 @@ cargo test --locked -p deepseek-code-cli --bin dcl resume_tests
 
 ### F. /tasks
 
+#### 内联终端：关闭面板后原屏恢复（Windows Terminal / ConPTY 另验）
+
+1. 用隔离数据目录在内联模式启动 `dcl`，打开鼠标捕获，启动一个长时间运行的后台 shell。让本轮先结束，等 `done … · 1 shell still running` 和空闲状态栏稳定。分别用不足一屏和超过两屏的对话，记录整个可见窗口（包括空行、顶部提示、输入框两条边框及状态栏）。
+2. 输入 `/tasks`，依次测试列表 `Esc`、`Enter` 看 Shell details 后 `←` 返回再 `Esc`、详情直接 `Esc`。关闭后**先不要点击、拖选、滚动或按键**：逐行对照原屏，正文、完成行、输入框和状态栏必须同时可见，不得有白块、`❯ /tasks`、多余边框或空行。重复十次，检查可见窗口和原生回滚区。再用空输入 `↓` 和连续两次 `←` 打开；用 `Ctrl+S` 暂存草稿后打开，确认草稿可恢复。
+3. 在面板里缩窄、降低窗口再退出，检查正文重排、完成行、输入框、状态栏和点击位置；再放大复验。让任务在详情打开时自然完成，退出后只更新计数并正常处理一次通知。另在模型仍在响应时打开、关闭面板，确认活动行和后续输出继续显示。
+4. 用配置了本地测试服务器的 `/mcp`、`/config`、`/skills`、`/plugins`、`/tools`、`/provider`、`/agents` 各打开并取消，重复原屏对照。对照 `/tasks list` 等有持久输出的命令，保留一次输入回显和结果。Linux 自动回归：`cargo test --locked -p deepseek-code-cli --test terminal_pty background_panel:: -- --test-threads=1`；`restore::` 用连续的 vt100 屏幕比较全部行，不能替代 ConPTY 的实际绘制检查。
+5. 运行中显示未完成的 Todos，核对最后一项与 `✽ …` 活动行间只空一行；折叠或清空不增加间隔。缩小高度时先舍弃空行，不先丢任务。核对工具点击、翻页和底部光标，分别检查前台、重新连接和只读观察视图。没有活动行的空闲清单和已完成的回合记录间距不变。
+
+#### 后台任务行为
+
 后台报告回归：`cargo test --locked -p deepseek-code-core --lib runtime::background_replay::tests:: -- agent_report_is_delivered_once_as_the_notification_result completion_receipt_is_atomic_and_survives_reopen`。检查旧记录只合并到同一任务的生成通知，普通用户输入保持原样；通知缺失时保留一份用户角色报告。新任务在重新打开会话、投递及重复收集后也只保留一份报告。
 
 有两个后台命令时输入 `/tasks`：
