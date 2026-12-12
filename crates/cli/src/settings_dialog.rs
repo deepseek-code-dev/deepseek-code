@@ -179,6 +179,20 @@ fn set_sandbox_mode(paths: &RuntimePaths, session: &Session, value: &str) -> Res
     Ok(())
 }
 
+fn boolean_value(key: &str, enabled: bool) -> String {
+    boolean_choices(key)[usize::from(!enabled)].into()
+}
+
+fn boolean_choices(key: &str) -> &'static [&'static str] {
+    match key {
+        "superAgent.agents.tester.enabled" => &["true", "false"],
+        "editor" => &["vim", "normal"],
+        "focus" | "experience" | "knowledge" | "idle-compaction" | "fetch-playwright" => &["on", "off"],
+        key if key.starts_with("memory.") => &["on", "off"],
+        _ => &[],
+    }
+}
+
 /// The Config tab: each setting with its value; Enter changes it.
 async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut TerminalInput, selected: usize, notice: Option<&str>, frame: &mut Screen) -> Result<ConfigOutcome> {
     let display = crate::display_commands::load(session)?;
@@ -232,7 +246,7 @@ async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut Termina
         ("memory.team", team_label, on_off(memory.team_enabled)),
         ("memory.session", "Session memory", on_off(memory.session_enabled)),
         ("memory.profile", "Profile memory", on_off(memory.profile_enabled)),
-        ("experience", "Experience", if experience { "on" } else { "off" }.into()),
+        ("experience", "Experience", on_off(experience)),
         ("knowledge", "Project knowledge", on_off(knowledge)),
         ("theme", "Theme", display.theme.clone()),
         (
@@ -246,9 +260,9 @@ async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut Termina
             presentation.tool_display().into(),
         ),
         // As in the reference CLI; /vim toggles the same setting.
-        ("editor", "Editor mode", if crate::terminal::vim::enabled(&paths.data_dir) { "vim" } else { "normal" }.into()),
+        ("editor", "Editor mode", boolean_value("editor", crate::terminal::vim::enabled(&paths.data_dir))),
         ("color", "Prompt color", display.color.clone()),
-        ("focus", "Focus mode", display.focus.to_string()),
+        ("focus", "Focus mode", boolean_value("focus", display.focus)),
         ("output-style", "Output style", display.output_style.clone()),
         ("tui", "Terminal renderer", display.tui.clone()),
         ("search", "Web search", crate::interactive_config::search_status(&saved.deepseek_search)),
@@ -277,7 +291,7 @@ async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut Termina
         (
             "superAgent.agents.tester.enabled",
             "Enable Tester",
-            members.tester.enabled.to_string(),
+            boolean_value("superAgent.agents.tester.enabled", members.tester.enabled),
         ),
         (
             "superAgent.agents.tester.model",
@@ -321,18 +335,13 @@ async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut Termina
         "autocompact" => &["default", "off", "70%", "80%", "90%"],
         "compact-reminder" => &["default", "30%", "40%", "50%", "60%", "70%", "80%", "90%"],
         "compact-min" => &["default", "5%", "10%", "20%", "30%", "40%", "50%"],
-        key if key.starts_with("memory.") => &["on", "off"],
-        "experience" | "knowledge" | "idle-compaction" | "fetch-playwright" => &["on", "off"],
         "theme" => &["dark", "light", "dark-daltonized", "light-daltonized", "dark-ansi", "light-ansi"],
         "color-scheme" => &["default", "e-ink"],
         "tool-display" => &["default", "compact"],
-        "superAgent.agents.tester.enabled" => &["true", "false"],
         "color" => &["default", "red", "orange", "yellow", "green", "blue", "purple", "pink", "cyan"],
-        "focus" => &["on", "off"],
-        "editor" => &["normal", "vim"],
         "output-style" => &["default", "explanatory", "learning"],
         "tui" => &["default", "fullscreen"],
-        _ => &[],
+        _ => boolean_choices(key),
     };
     let result = if choices.is_empty() {
         // Model, provider, search and the proxy keep their own pickers or prompts.
@@ -443,6 +452,19 @@ async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut Termina
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boolean_rows_cycle_both_ways() {
+        for key in ["focus", "editor", "idle-compaction", "experience", "knowledge", "fetch-playwright",
+            "memory.global", "memory.project", "memory.team", "memory.session", "memory.profile", "superAgent.agents.tester.enabled"] {
+            let choices = boolean_choices(key);
+            for enabled in [true, false] {
+                let value = boolean_value(key, enabled);
+                let next = choices.iter().position(|v| *v == value).map_or(0, |i| (i + 1) % choices.len());
+                assert_eq!(choices[next], boolean_value(key, !enabled), "{key} from {value}");
+            }
+        }
+    }
 
     #[test]
     fn failed_config_actions_keep_their_message_for_the_redraw() {
