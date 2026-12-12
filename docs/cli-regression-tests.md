@@ -555,6 +555,7 @@ cargo test --locked -p deepseek-code-cli --bin dcl -- monitor_events_are_queued_
 - 用普通文件工具保存条目，核对磁盘索引自动新增链接；下次模型请求在尾部仅提醒新增行，原首条前缀逐字节不变，再发一轮不重复。仅编辑正文时不产生索引提醒。用 CRLF、多字节字符、200/201 行和 25 KiB 临界值检查截断和路径提示。
 - 对 summary/native、自动/手动、partial、plan clear context 和 overflow recovery，各在边界前改索引并发送一次，边界后独立改另一个。比较请求与从会话库恢复的重放：当前索引各一次，不重复边界前提醒；仅边界后的改动有新提醒。退出并用同一 data-dir 恢复，比较相同历史前缀的序列化字节。另核对 fork 复制、删除清理及 home/private 项目隔离。
 - 运行 core 的 `resident_indexes` 单测、`--test compaction -- compaction_history:: native_compaction::` 及 CLI 的 `--test tools_cli -- memory_files:: memory_compaction::`；分别记录实际覆盖的边界、协议、请求层和进程层。仅重放测试不能替代真实 provider 请求或 Desktop 验收。
+- `memory_compaction::compressed_chat_*` 用小窗口和固定提示、工具配置隔离索引压力。上一轮实际输入加末步回复仍低于轮前阈值，只有新提示或变更索引才超过硬预算。核对仅产生一个本地压缩边界，不请求模型摘要，当前索引和本轮输入各一次；重建后的完整请求（含工具和输出预留）必须能装进原窗口。能装下的请求不得仅因原始历史较长而压缩。
 
 ### H. 提示词与工具配置
 

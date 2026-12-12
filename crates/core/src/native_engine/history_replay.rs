@@ -1217,12 +1217,11 @@ impl ToolLoopExecutor {
 
     // CLI admission already applied the configured threshold. Only enforce the
     // hard budget here, using the same transport basis on both sides of a delta.
-    fn cli_output_budget<M: serde::Serialize>(
+    fn cli_input_tokens<M: serde::Serialize>(
         &self,
         shard: &crate::db::session_store::SessionDb,
         window: &[M],
-        context: u32,
-    ) -> Result<u32> {
+    ) -> Result<u64> {
         let previous = crate::services::context_usage::last_request_for(
             shard,
             shard.id(),
@@ -1233,14 +1232,17 @@ impl ToolLoopExecutor {
         // Opaque items can make a full estimate unavailable. Compare both
         // text subtotals instead of discarding the provider's measurement.
         let wire = self.window_usage(window)?.text_subtotal();
-        let estimated = previous
+        Ok(previous
             .filter(|last| last.status == "completed")
             .and_then(|last| {
                 let reported = last.reported_input_tokens.filter(|&n| n > 0)?;
                 let baseline = last.usage?.text_subtotal();
                 Some(reported.saturating_add(wire.saturating_sub(baseline)))
             })
-            .unwrap_or(wire);
+            .unwrap_or(wire))
+    }
+
+    fn cli_output_budget(&self, estimated: u64, context: u32) -> Result<u32> {
         let remaining = u64::from(context).saturating_sub(estimated);
         anyhow::ensure!(remaining >= u64::from(self.max_tokens.min(4096)),
             "Estimated input ({estimated}) plus output budget ({}) exceeds the configured context window ({context}); compact the conversation or lower max output tokens", self.max_tokens);
@@ -1266,12 +1268,32 @@ impl ToolLoopExecutor {
         // already took the stricter uncompressed-capacity path above.
         let mid_turn_managed = mid_turn_managed || !gate.may_start();
         let model = &self.provider.model;
+        let native = crate::services::compaction::native::supports(&self.provider);
+        let mut cli_overflow = None;
         if gate.first_iteration() && self.standalone_frontend && self.parent_message_id.is_some() {
             if let (Some(context), Some(ExecutorHistory::Session(shard))) =
                 (model.context_window, &self.executor_history)
             {
-                self.max_tokens = self.cli_output_budget(shard, window, context)?;
-                return Ok(false);
+                let input = self.cli_input_tokens(shard, window)?;
+                match self.cli_output_budget(input, context) {
+                    Ok(budget) => {
+                        self.max_tokens = budget;
+                        return Ok(false);
+                    }
+                    // A new prompt or resident index can overflow after CLI
+                    // admission. Try the durable local cut before asking for a
+                    // model summary, but never retry a fitting request based on
+                    // a second, uncalibrated estimate of its history.
+                    Err(error)
+                        if !native
+                            && !mid_turn_managed
+                            && durable_len.is_some()
+                            && self.in_flight_window.is_none() =>
+                    {
+                        cli_overflow = Some((context, error));
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
         let limit = model
@@ -1285,7 +1307,6 @@ impl ToolLoopExecutor {
                 .collect::<serde_json::Result<Vec<_>>>()
         };
         let mut rows = values(window)?;
-        let native = crate::services::compaction::native::supports(&self.provider);
         let threshold = crate::config::OrchestrationConfig::token_threshold();
         let capacity = model
             .context_window
@@ -1337,10 +1358,14 @@ impl ToolLoopExecutor {
             None
         };
         if autocompact_off || mid_turn_managed {
+            if let Some((_, error)) = cli_overflow {
+                return Err(error);
+            }
             if estimated <= capacity {
                 return Ok(trimmed);
             }
-        } else if estimated <= (limit * 70 / 100).min(capacity)
+        } else if cli_overflow.is_none()
+            && estimated <= (limit * 70 / 100).min(capacity)
             && (native || estimated <= threshold)
         {
             return Ok(trimmed);
@@ -1388,12 +1413,16 @@ impl ToolLoopExecutor {
         }
         let compressor = ContextCompressor::new(None).with_overrides(&self.projected_results);
         let estimated = TokenCounter::estimate(&rows);
-        let level = compressor.determine_compression_level(&ContextWindow {
-            model_id: self.provider.model.id.clone(),
-            total_tokens: estimated as u64,
-            reserved_for_completion: (self.max_tokens as u64) * 2,
-            context_window: limit as u64,
-        });
+        let level = if cli_overflow.is_some() {
+            CompressionLevel::Critical
+        } else {
+            compressor.determine_compression_level(&ContextWindow {
+                model_id: self.provider.model.id.clone(),
+                total_tokens: estimated as u64,
+                reserved_for_completion: (self.max_tokens as u64) * 2,
+                context_window: limit as u64,
+            })
+        };
         let tiered = !native && estimated > threshold;
         let skip = ((autocompact_off || mid_turn_managed)
             || (level == CompressionLevel::None && !tiered))
@@ -1415,7 +1444,10 @@ impl ToolLoopExecutor {
                     .unwrap_or(self.messages.len())
             });
             if let Some(mut at) = compressor.retained_input(&self.messages, end, &level) {
-                if TokenCounter::estimate(&rows[at..]) > capacity {
+                // A hard CLI overflow includes instructions, tools and the
+                // resident indexes restored at the boundary. A suffix-only
+                // estimate cannot authorize keeping an extra exchange there.
+                if cli_overflow.is_some() || TokenCounter::estimate(&rows[at..]) > capacity {
                     at = end;
                 }
                 let cut = shard.read(|r| {
@@ -1447,6 +1479,9 @@ impl ToolLoopExecutor {
                         },
                     )?;
                     let Some((text, state)) = summary else {
+                        if let Some((_, error)) = cli_overflow {
+                            return Err(error);
+                        }
                         self.check_uncompressed_request(gate.defer_local_summary(), window)
                             .await?;
                         return Ok(false);
@@ -1459,7 +1494,7 @@ impl ToolLoopExecutor {
                         &generated,
                     );
                     gate.committed();
-                    return self
+                    let restored = self
                         .restore_pressure_boundary(
                             &shard,
                             window,
@@ -1470,11 +1505,21 @@ impl ToolLoopExecutor {
                             &generated,
                             started,
                         )
-                        .await;
+                        .await?;
+                    if let Some((context, _)) = cli_overflow {
+                        // The old provider measurement belongs to the previous
+                        // boundary. Size the rebuilt request including tools.
+                        let input = self.window_usage(window)?.text_subtotal();
+                        self.max_tokens = self.cli_output_budget(input, context)?;
+                    }
+                    return Ok(restored);
                 }
             }
         }
 
+        if let Some((_, error)) = cli_overflow {
+            return Err(error);
+        }
         if let Some((durable_len, mut prefix)) = refreshed_prefix {
             prefix.extend(window.drain(durable_len..));
             *window = prefix;
