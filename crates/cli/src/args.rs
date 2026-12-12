@@ -152,7 +152,7 @@ pub struct Cli {
     /// Sandbox mode for this launch, overriding sandbox.mode in settings.
     #[arg(long, global = true, value_name = "MODE", value_parser = ["read-only", "workspace-write", "danger-full-access"])]
     pub sandbox: Option<String>,
-    /// Record exact model HTTP requests and responses in the data directory.
+    /// Record model HTTP requests and responses or logical WebSocket exchanges (not raw frames) in the data directory.
     #[arg(long, global = true)]
     pub record_requests: bool,
     /// Allow matching tools without confirmation for this launch; deny and Plan still apply.
@@ -438,7 +438,7 @@ pub enum Commands {
         #[command(subcommand)]
         action: DoctorCommands,
     },
-    /// List recorded HTTP requests for a session (plain text).
+    /// List recorded HTTP requests and logical WebSocket exchanges for a session (plain text).
     Requests { session_id: String },
     /// Sign in to an account on a dc-server and chat with it: server login URL | status | logout | chat [PROMPT].
     Server {
@@ -1304,6 +1304,15 @@ mod tests {
         ));
         for role in ["supervisor", "tester", "coder", "reviewer"] {
             assert!(super::Cli::try_parse_from(["dcl", "--role", role]).is_err());
+        }
+    }
+
+    #[test]
+    fn request_help_describes_both_recorded_transports() {
+        use clap::Parser;
+        for args in [vec!["dcl", "--help"], vec!["dcl", "requests", "--help"]] {
+            let help = super::Cli::try_parse_from(args).unwrap_err().to_string();
+            assert!(help.contains("HTTP") && help.contains("logical WebSocket"), "{help}");
         }
     }
 
