@@ -10,6 +10,7 @@ use crossterm::{
     style::{Attribute, ResetColor, SetAttribute, SetForegroundColor},
     terminal::{self, Clear, ClearType},
 };
+#[cfg(test)]
 use crate::terminal::todos::pinned_rows;
 use std::io::{self, Write};
 use unicode_segmentation::UnicodeSegmentation;
@@ -2576,7 +2577,7 @@ impl PromptEditor {
                 // Reserve the actual composer, footer and menu before sizing the
                 // list. Even in a short terminal the read-only status stays visible.
                 let budget = (rows as usize).saturating_sub(lines.len() + command_menu.len().max(1));
-                let todos = pinned_rows(&todo_list, width, budget);
+                let todos = crate::terminal::todos::above_activity(&todo_list, width, budget);
                 input_row += todos.len();
                 lines.splice(observation_row..observation_row, todos);
             }

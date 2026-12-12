@@ -51,6 +51,19 @@ pub(crate) fn pinned_rows(
     rows
 }
 
+/// The spacer is part of the removable frame, not a todo or a history row.
+pub(crate) fn above_activity(
+    todos: &[(String, String)],
+    width: usize,
+    budget: usize,
+) -> Vec<DisplayLine> {
+    let mut rows = pinned_rows(todos, width, budget);
+    if !rows.is_empty() && rows.len() < budget {
+        rows.push((String::new(), TextStyle::Plain));
+    }
+    rows
+}
+
 /// Keep the snapshot and its status adjacent in both live and replayed scrollback.
 pub(crate) fn turn_footer(
     todos: &[(String, String)],

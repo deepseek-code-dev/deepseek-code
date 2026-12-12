@@ -2697,7 +2697,7 @@ impl Frame {
             // for the input and at least one complete running call on short screens.
             let reserved = 1 + lines.len() + notices.len() + if running_start.is_some() { 2 } else { 0 };
             let room = (size.1 as usize).saturating_sub(reserved);
-            let todos = super::todos::pinned_rows(&state.todos, width, room);
+            let todos = super::todos::above_activity(&state.todos, width, room);
             lines.splice(1..1, todos.iter().map(|row| super::picker::render_display_line(row, color)));
         }
         let mut content_limit = budget;
