@@ -1,6 +1,6 @@
 ---
 name: opencode-model-value-fallback
-description: Storing OpenCode model limits for runtime fallback needs the full /inference/v1/models catalogue, and supports_vision must become Option<bool> so an unset value can inherit instead of defaulting to true.
+description: OpenCode limits need the full /inference/v1/models catalogue; leave input unset to inherit all declared input types.
 ---
 
 ## Symptom
@@ -13,9 +13,9 @@ A provider model configured with `context_window: null` fell back to a conservat
 
 ## Fix
 - Store the union of `/inference/v1/models` and the Go endpoint in `src/data/opencodeModels.json`, embedded with `include_str!` in `crates/core/src/native_engine/opencode_catalog.rs`; regeneration lives in `scripts/sync-opencode-models.mjs` (reads `OPENCODE_API_KEY`, never writes it). Re-running the script reproduces the committed file field for field.
-- Change `supports_vision` to `Option<bool>` in both config structs with `#[serde(default, skip_serializing_if = "Option::is_none")]`, and resolve it (plus `context_window` and `max_tokens`) in `ModelConfig::with_context_default`, which both the provider manager and the session binding call. Explicit configuration wins; the 32k output cap is preserved.
-- `[1m]` selections also pass through `with_context_default` so they keep the catalogue text/vision defaults while overriding the window.
-- `validate_model_input` now classifies non-text content parts (`input_audio`/`audio`, `video`, `document`/`input_file`/`file`, and Gemini `inlineData`/`file_data` by media type) and rejects a part only when `opencode_catalog::accepts(id, kind) == Some(false)`. A model absent from the catalogue returns `None`, so the endpoint still decides; images keep the old behaviour and are never rejected from stale metadata.
+- Keep `input` optional in both config structs. `ModelConfig::inputs()` prefers the explicit list, then discovered inputs, then catalogue defaults. Do not write inferred types back as an override or import old `supports_vision` values.
+- `[1m]` selections also pass through `with_context_default` for limits. The input catalogue lookup handles the context suffix separately.
+- `validate_model_input` checks text, not files. On every send `media/delivery.rs` chooses the representation of stored PDF, audio and video for the active model and protocol. Unsupported media must not abort the whole turn.
 
 ## Verification
-`cargo test -p deepseek-code-core --lib provider_manager` (6 passed, including fallback and explicit-override cases), `--lib opencode_catalog` (4 passed), `--lib token_counter` (1 passed), `--lib provider_input_tests` (2 passed: text and non-text kind enforcement), `cargo test -p deepseek-code-cli --bin dcl config::tests` (37 passed), `cargo check -p deepseek-code-cli --all-targets`, `cargo check -p deepseek-code-desktop --all-targets`, `npx tsc --noEmit`, and `npm run test:run` (742 passed). The regenerated JSON matched the committed file exactly and contains no credentials.
+`cargo test --locked -p deepseek-code-core --lib` includes `explicit_vision_setting_wins_over_the_stored_catalogue`, `loading_providers_does_not_turn_legacy_flags_into_overrides`, `media_is_handled_by_delivery_not_rejected_at_turn_start` and `persisted_reference_survives_resume_model_switch_and_compacted_history`. The original catalogue regeneration matched the committed JSON exactly.
