@@ -76,7 +76,7 @@ export default defineConfig(({ mode }) => {
           target: 'http://127.0.0.1:30085',
           configure(proxy) {
             proxy.on('proxyReq', (proxyReq) => {
-              const keyPath = path.join(desktopDataDir(), 'dev-bridge-key');
+              const keyPath = path.join(desktopDataDir(), 'state', 'dev-bridge-key');
               try { proxyReq.setHeader('Authorization', `Bearer ${fs.readFileSync(keyPath, 'utf8').trim()}`); }
               catch { /* Bridge will return 401 until the desktop backend is ready. */ }
             });
