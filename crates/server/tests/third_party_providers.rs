@@ -17,7 +17,7 @@ async fn catalog_route_filters_fixture_and_only_refresh_one_attempts_network() {
     let dir = tempfile::tempdir().unwrap();
     let paths = RuntimePaths::new(dir.path().to_owned()).unwrap();
     let server = BridgeServer::new(dir.path().to_owned(), paths.open_database().unwrap());
-    let app = server.tenant_router(false, None).await;
+    let app = server.tenant_router(false, None, false).await;
     let create = Request::post("/api/providers")
         .header("content-type", "application/json")
         .body(Body::from(
