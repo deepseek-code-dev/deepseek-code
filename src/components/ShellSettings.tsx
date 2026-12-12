@@ -67,7 +67,9 @@ export default function ShellSettings() {
         {(['toolDefault', 'terminalDefault'] as const).map(key => <label key={key} className="space-y-1.5 text-[13px] font-medium">
           <span>{t(`shellSettings.${key}`)}</span>
           <select className={control} value={settings[key]} onChange={event => edit({ [key]: event.target.value })}>
-            {key === 'terminalDefault' && <option value="auto">{t('shellSettings.auto')}</option>}
+            {key === 'terminalDefault'
+              ? <option value="auto">{t('shellSettings.auto')}</option>
+              : <option value="brush">brush</option>}
             {shells.map(shell => <option key={shell} value={shell}>{shell === 'wsl' ? 'WSL' : shell}</option>)}
           </select>
         </label>)}
