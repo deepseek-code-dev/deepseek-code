@@ -24,6 +24,15 @@ vi.mock('../utils/tauriAPI', () => ({
   },
 }));
 
+it.each(['Telegram', 'DingTalk'])('does not offer unsupported %s QR login', async name => {
+  useUIStore.getState().setLanguage('en');
+  render(<IMIntegrationPanel onClose={vi.fn()} />);
+  const group = within(screen.getByRole('group', { name }));
+  fireEvent.click(group.getByText(name));
+  expect(group.queryByText('Connect with a QR code')).toBeNull();
+  expect(group.getByText(/Manual setup/)).toBeInTheDocument();
+});
+
 it('shows the English setup fields, empty logs and bridge setup instructions', async () => {
   useUIStore.getState().setLanguage('en');
   render(<IMIntegrationPanel onClose={vi.fn()} />);

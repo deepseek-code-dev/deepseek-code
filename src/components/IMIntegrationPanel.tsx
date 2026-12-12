@@ -652,7 +652,7 @@ const IMIntegrationPanel: React.FC<IMIntegrationPanelProps> = ({ onClose }) => {
     return (
       <div className="space-y-3 animate-fade-in">
         <div className="flex bg-deepseek-hover rounded-lg p-0.5">
-          <button
+          {(platformKey === 'wechat' || platformKey === 'feishu') && <button
             onClick={() => setMode(platformKey, 'qr')}
             className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 rounded-md text-[11px] font-medium transition-all ${
               mode === 'qr'
@@ -662,7 +662,7 @@ const IMIntegrationPanel: React.FC<IMIntegrationPanelProps> = ({ onClose }) => {
           >
             <QrCode size={12} />
             {t('imIntegration.qrSetup')}
-          </button>
+          </button>}
           <button
             onClick={() => setMode(platformKey, 'manual')}
             className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 rounded-md text-[11px] font-medium transition-all ${
