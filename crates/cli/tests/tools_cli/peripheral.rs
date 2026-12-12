@@ -400,6 +400,10 @@ async fn plugins_diagnostics_and_topic_help_are_standalone() {
     run(dir.path(),&["plugin","enable","fixture"]).await;
     assert_eq!(run(dir.path(),&["stress-test","-c","2","-i","2"]).await["succeeded"],4);
     assert!(output(dir.path(),&["help","--topic","plugins"]).await.status.success());
+    let voice = output(dir.path(), &["help", "--topic", "voice"]).await;
+    assert!(voice.status.success());
+    let topic = String::from_utf8(voice.stdout).unwrap();
+    assert!(topic.contains("voice-config URL") && !topic.contains("--endpoint"), "{topic}");
     let help = output(dir.path(), &["help", "mcp"]).await;
     assert!(help.status.success(), "{}", String::from_utf8_lossy(&help.stderr));
     assert!(String::from_utf8_lossy(&help.stdout).contains("mcp"));
