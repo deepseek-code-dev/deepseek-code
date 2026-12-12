@@ -36,7 +36,20 @@ pub fn normalize_user_content(content: &Value) -> Result<Value> {
     );
     let mut result = Vec::new();
     for block in blocks {
-        if matches!(block["type"].as_str(), Some("attachment" | "audio" | "input_audio" | "video" | "input_video" | "document" | "input_file" | "file" | "pdf")) {
+        if matches!(
+            block["type"].as_str(),
+            Some(
+                "attachment"
+                    | "audio"
+                    | "input_audio"
+                    | "video"
+                    | "input_video"
+                    | "document"
+                    | "input_file"
+                    | "file"
+                    | "pdf"
+            )
+        ) {
             if let Some(normalized) = crate::media::normalize(block)? {
                 result.push(normalized);
                 continue;
@@ -323,7 +336,9 @@ mod tests {
         let bytes = include_bytes!("../tests/fixtures/queue-text.pdf");
         let block = json!({"type":"attachment","fileName":"queue-text.pdf","size":bytes.len(),
             "source":{"type":"base64","media_type":"application/pdf","data":base64::engine::general_purpose::STANDARD.encode(bytes)}});
-        assert!(attachment_text(&block).unwrap().contains("PDF_QUEUE_CODE_7391"));
+        assert!(attachment_text(&block)
+            .unwrap()
+            .contains("PDF_QUEUE_CODE_7391"));
         let stored = normalize_user_content(&json!([block])).unwrap();
         assert_eq!(stored[0]["source"]["type"], "media_ref");
         assert_eq!(normalize_user_content(&stored).unwrap(), stored);

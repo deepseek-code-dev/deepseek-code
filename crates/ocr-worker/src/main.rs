@@ -187,15 +187,29 @@ fn run() -> Result<()> {
     // Rendering alone does not require a model directory or ONNX Runtime.
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() == Some(std::ffi::OsStr::new("--render-page")) {
-        let path=PathBuf::from(args.next().context("missing PDF path")?);
-        let page=args.next().context("missing page")?.to_string_lossy().parse()?;
-        let dll=args.next().map(PathBuf::from);
-        let exe=std::env::current_exe()?;
-        let pdfium=pdf::Pdfium::load(dll.as_deref(),exe.parent()).map_err(|e|anyhow::anyhow!("{e:?}"))?;
-        let mut image=pdfium.render_page(&path,page,120,3_000_000).map_err(|e|anyhow::anyhow!("{e:?}"))?;
-        for pixel in image.pixels.chunks_exact_mut(3) {pixel.swap(0,2);}
+        let path = PathBuf::from(args.next().context("missing PDF path")?);
+        let page = args
+            .next()
+            .context("missing page")?
+            .to_string_lossy()
+            .parse()?;
+        let dll = args.next().map(PathBuf::from);
+        let exe = std::env::current_exe()?;
+        let pdfium = pdf::Pdfium::load(dll.as_deref(), exe.parent())
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let mut image = pdfium
+            .render_page(&path, page, 120, 3_000_000)
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        for pixel in image.pixels.chunks_exact_mut(3) {
+            pixel.swap(0, 2);
+        }
         use image::ImageEncoder;
-        image::codecs::png::PngEncoder::new(std::io::stdout().lock()).write_image(&image.pixels,image.width as u32,image.height as u32,image::ColorType::Rgb8.into())?;
+        image::codecs::png::PngEncoder::new(std::io::stdout().lock()).write_image(
+            &image.pixels,
+            image.width as u32,
+            image.height as u32,
+            image::ColorType::Rgb8.into(),
+        )?;
         return Ok(());
     }
     let Some(options) = parse_args()? else {

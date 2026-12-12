@@ -823,6 +823,12 @@ Windows ConPTY 使用独立数据目录重跑第 1、2、3、5、8 条。当前�
 - `cargo test --locked -p deepseek-code-cli --test diagnostics deepseek_harness_headers::`：两个 api_format 的真实 CLI 子进程，用 builtin_id=deepseek + 本地 base_url；普通轮次只带 x-deepseek-harness-session-id，逐字等于 SQLite 会话 ID；超限触发实际压缩后摘要同时带 x-deepseek-harness-compact: 1，恢复的普通请求不带 compact，摘要及边界已持久化。
 - 分段、合并、截断后的恢复及重试都走 Summarizer::attempt 的同一显式请求选项；回归 `compaction_truncation`、`compaction_overflow`。标题、权限分类、Hook、WebFetch 回答及会话辅助生成带其所属会话 ID，连接测试/模型列表不带。真实 DeepSeek 服务端及跨平台终端接受情况需单独验收，不能从 mock 推断。
 
+### 输入类型与媒体回放
+
+1. 在 `/provider` 的模型确认页用 Ctrl+O 展开高级设置，切到输入类型。检查未知目录用 `?`，已知但不支持的类型不勾选。用 1–5 多选、6 切换 PDF 纯文字、Ctrl+S 保存，重启后确认，再用 0 恢复自动。刷新目录不能覆盖显式选择。核对 app-server 的 `inputModalities`。
+2. `cargo test --locked -p deepseek-code-core --lib -- media:: media_read media_compaction media_cost` 检查四种协议、按内容识别、页数/大小限制、历史切换和视频采样。`cargo test --locked -p deepseek-code-cli --test diagnostics media_mention` 用真实进程核对附件及 Read，第二个请求只能发送增量。
+3. 在隔离目录用含图表的 PDF、WAV、带声视频各做 `@文件` 和 Read，再恢复会话追问先前未回答的细节。确认 Codex 有页面图、时间戳、声音；用 `start_seconds`、`end_seconds`、`fps` 重读片段。换纯文本模型后检查原始字节不出现在请求中；移除 PATH 中的 ffmpeg 后重试，确认有安装提示、会话可继续。
+
 ### K. 模型请求失败的诊断与重试
 
 Responses 的内容前断流：`cargo test --locked -p deepseek-code-core --lib responses_retry_only_undelivered` 用本地 HTTP 和 WebSocket 对 main、subagent 分别模拟仅 created、仅加密推理、正文开始、工具开始和耗尽预算。只有前两种应在普通预算内恢复；新请求不含前一次的推理或续传 ID。`cargo test --locked -p deepseek-code-cli --test diagnostics codex_websocket::print_retries` 检查 Codex 的真实 `--print` 结果：正文或工具开始后，外层也不再替换请求。普通 Responses 已完成的工具调用同样不重放；参数未收齐时的独立恢复用例 `uncommitted_tool_call_disconnect_recovers_automatically` 保持不变。另以同一故障脚本启动交互终端，确认回答只出现一次、仍能输入 `/exit`。

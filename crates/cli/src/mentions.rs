@@ -45,9 +45,14 @@ fn attachment(workspace: &Path, mention: &str) -> Option<String> {
         return None;
     }
     let bytes = std::fs::read(&path).ok()?;
-    if deepseek_code_core::media::detect(&bytes).is_some() { return None; }
+    if deepseek_code_core::media::detect(&bytes).is_some() {
+        return None;
+    }
     let text = String::from_utf8(bytes).ok()?;
-    Some(format!("<mentioned-file path=\"{mention}\">\n{}\n</mentioned-file>", text.trim_end()))
+    Some(format!(
+        "<mentioned-file path=\"{mention}\">\n{}\n</mentioned-file>",
+        text.trim_end()
+    ))
 }
 
 /// The prompt with mentioned files and directories attached, or `None` when

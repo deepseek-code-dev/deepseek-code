@@ -3,7 +3,7 @@ use crate::cost_tracker::{BudgetCheckResult, CostTracker};
 use crate::db::session_store::GlobalSetting;
 use crate::db::session_store::Stores;
 use crate::mcp::McpToolRegistry;
-use crate::native_engine::provider_manager::{InputKind, ProviderManager};
+use crate::native_engine::provider_manager::ProviderManager;
 use crate::native_engine::tool_loop::{EngineEvent, ToolLoopExecutor};
 use crate::permissions::{
     audit::{AuditAction, AuditEntry},
@@ -3173,55 +3173,6 @@ pub(super) fn skill_listing_line(
         line.push_str(&format!(" (context: {})", one_line(context)));
     }
     line
-}
-
-/// Non-text media carried by a content part. Images are deliberately not
-/// classified: their capability metadata may be stale, so the endpoint decides.
-fn part_input_kind(part: &Value) -> Option<InputKind> {
-    match part["type"].as_str().unwrap_or("") {
-        "input_audio" | "audio" => return Some(InputKind::Audio),
-        "video" => return Some(InputKind::Video),
-        _ => {}
-    }
-    if part.get("input_audio").is_some() {
-        return Some(InputKind::Audio);
-    }
-    if part.get("video").is_some() {
-        return Some(InputKind::Video);
-    }
-    if part.get("image").is_some() || part.get("image_url").is_some() {
-        return None;
-    }
-    let declared = part["type"].as_str().unwrap_or("");
-    let carries_file = matches!(declared, "document" | "input_file" | "file")
-        || ["document", "file", "inlineData", "inline_data", "fileData", "file_data"]
-            .iter()
-            .any(|key| part.get(*key).is_some());
-    if !carries_file {
-        return None;
-    }
-    match media_type(part)? {
-        mime if mime.eq_ignore_ascii_case("application/pdf") => Some(InputKind::Pdf),
-        mime if mime.starts_with("video/") => Some(InputKind::Video),
-        mime if mime.starts_with("audio/") => Some(InputKind::Audio),
-        _ => None,
-    }
-}
-
-/// Media type under any wire spelling a provider block may use.
-fn media_type(value: &Value) -> Option<&str> {
-    match value {
-        Value::Object(map) => {
-            for key in ["media_type", "mediaType", "mime_type", "mimeType"] {
-                if let Some(mime) = map.get(key).and_then(Value::as_str) {
-                    return Some(mime);
-                }
-            }
-            map.values().find_map(media_type)
-        }
-        Value::Array(items) => items.iter().find_map(media_type),
-        _ => None,
-    }
 }
 
 fn validate_model_input(

@@ -10,26 +10,59 @@ const CALLS: usize = 5;
 
 #[tokio::test]
 async fn media_mention_and_read_keep_incremental_websocket() {
-    let dir=tempfile::tempdir().unwrap();
-    let data=dir.path().join("data");
-    let server=mock::Server::start(None,vec![mock::tool(0),mock::answer()]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let server = mock::Server::start(None, vec![mock::tool(0), mock::answer()]).await;
     deepseek_code_core::data_layout::write_config_file(data.join("config/providers.json"),json!([{
         "id":"fixture","name":"Fixture","base_url":server.base,"api_key":"fixture","api_format":"openai","builtin_id":"openai","enabled":true,
         "models":[{"id":"gpt-5.4","name":"Fixture","api":"openai-codex-responses","enabled":true,"context_window":128000,"max_tokens":4096,"supports_web_search":false,"input":["text","audio"]}]
     }]).to_string()).unwrap();
-    for name in ["proof0.txt","sample.bin"] {fs::write(dir.path().join(name),b"RIFF1234WAVEabcd").unwrap();}
-    let mut cmd=cli(&data);
-    cmd.arg("--path").arg(dir.path()).args(["--print","--provider","fixture","--model","gpt-5.4","Compare @sample.bin against the proof file."]);
-    let out=tokio::time::timeout(Duration::from_secs(45),cmd.output()).await.unwrap().unwrap();
-    assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
-    let log=server.log.lock().unwrap();
-    assert_eq!(log.sends.len(),2);
-    let first=&log.sends[0].body;
-    let next=&log.sends[1].body;
-    let audio=json!({"type":"input_audio","audio_url":"data:audio/wav;base64,UklGRjEyMzRXQVZFYWJjZA=="});
-    assert!(first["input"].as_array().unwrap().iter().any(|r|r["content"].as_array().is_some_and(|a|a.contains(&audio))),"{}",first["input"]);
-    assert_eq!(next["previous_response_id"],"resp_0");
-    assert!(next["input"].as_array().unwrap().iter().any(|r|r["type"]=="function_call_output" && r["output"].as_array().is_some_and(|a|a.contains(&audio))),"{next}");
+    for name in ["proof0.txt", "sample.bin"] {
+        fs::write(dir.path().join(name), b"RIFF1234WAVEabcd").unwrap();
+    }
+    let mut cmd = cli(&data);
+    cmd.arg("--path").arg(dir.path()).args([
+        "--print",
+        "--provider",
+        "fixture",
+        "--model",
+        "gpt-5.4",
+        "Compare @sample.bin against the proof file.",
+    ]);
+    let out = tokio::time::timeout(Duration::from_secs(45), cmd.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log = server.log.lock().unwrap();
+    assert_eq!(log.sends.len(), 2);
+    let first = &log.sends[0].body;
+    let next = &log.sends[1].body;
+    let audio =
+        json!({"type":"input_audio","audio_url":"data:audio/wav;base64,UklGRjEyMzRXQVZFYWJjZA=="});
+    assert!(
+        first["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["content"].as_array().is_some_and(|a| a.contains(&audio))),
+        "{}",
+        first["input"]
+    );
+    assert_eq!(next["previous_response_id"], "resp_0");
+    assert!(
+        next["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["type"] == "function_call_output"
+                && r["output"].as_array().is_some_and(|a| a.contains(&audio))),
+        "{next}"
+    );
 }
 
 fn cli(data: &Path) -> Command {

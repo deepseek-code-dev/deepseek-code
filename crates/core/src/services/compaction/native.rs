@@ -273,20 +273,9 @@ pub(crate) async fn generate_messages_with_options(
     );
     let mut items = result["output"]
         .as_array()
-        .context("Native compaction output must be an array")?.clone();
-    // The endpoint echoes retained user messages. Persist their original
-    // references so a later model switch re-evaluates delivery.
-    for (source, sent) in original.as_array().into_iter().flatten().zip(body["input"].as_array().into_iter().flatten()) {
-        if source != sent {
-            for item in &mut items {
-                if item["role"] == "user" && item["content"] == sent["content"] {
-                    item["content"] = source["content"].clone();
-                } else if item["type"] == "function_call_output" && item["call_id"] == sent["call_id"] {
-                    item["output"] = source["output"].clone();
-                }
-            }
-        }
-    }
+        .context("Native compaction output must be an array")?
+        .clone();
+    restore_media(&original, &body["input"], &mut items);
     ensure!(
         items.iter().any(|v| v["type"] == "compaction"
             && v["encrypted_content"]
@@ -311,9 +300,48 @@ pub(crate) async fn generate_messages_with_options(
     })
 }
 
+// Retain references, not the wire bytes echoed by the compact endpoint.
+fn restore_media(original: &Value, projected: &Value, items: &mut [Value]) {
+    for (source, sent) in original
+        .as_array()
+        .into_iter()
+        .flatten()
+        .zip(projected.as_array().into_iter().flatten())
+    {
+        if source == sent {
+            continue;
+        }
+        for item in &mut *items {
+            if sent["role"] == "user"
+                && item["role"] == "user"
+                && item["content"] == sent["content"]
+            {
+                item["content"] = source["content"].clone();
+            } else if sent["type"] == "function_call_output"
+                && item["type"] == "function_call_output"
+                && item["call_id"] == sent["call_id"]
+            {
+                item["output"] = source["output"].clone();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_compaction_replaces_echoed_parts_with_durable_references() {
+        let original = json!([{"role":"user","content":[{"type":"input_text","text":"[[dc-media:ref]]"}]},{"type":"function_call_output","call_id":"c","output":"[[dc-media:ref]]"}]);
+        let media = json!([{"type":"input_audio","audio_url":"data:audio/wav;base64,AAEC"}]);
+        let sent = json!([{"role":"user","content":media},{"type":"function_call_output","call_id":"c","output":media}]);
+        let mut output = sent.as_array().unwrap().clone();
+        output.push(json!({"type":"compaction","encrypted_content":"opaque"}));
+        restore_media(&original, &sent, &mut output);
+        assert_eq!(output[..2], original.as_array().unwrap()[..]);
+        assert_eq!(output[2]["encrypted_content"], "opaque");
+    }
 
     #[test]
     fn native_compaction_commit_is_atomic_and_rejects_changed_history() {
