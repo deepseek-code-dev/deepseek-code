@@ -160,6 +160,9 @@ pub struct SuperAgentConfig {
     pub agents: AgentsConfig,
     pub approvals: ApprovalsConfig,
     pub review: ReviewConfig,
+    // Legacy input only. The scheduler does not implement these limits.
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
     pub scheduler: SchedulerConfig,
     pub delivery: DeliveryConfig,
     pub watcher: WatcherConfig,
@@ -450,6 +453,14 @@ mod tests {
             assert_eq!(warning.configured, id);
         }
         assert!(parse(&json!({"agents":{"tester":{"model":"  "}}})).is_err());
+    }
+
+    #[test]
+    fn effective_settings_omit_unenforced_scheduler_limits() {
+        let config = parse(&json!({"scheduler":{"maxConcurrentPairs":1, "maxSpawnedTasksPerTask":2}})).unwrap();
+        let shown = serde_json::to_value(config).unwrap();
+        assert!(shown.get("scheduler").is_none(), "{shown}");
+        assert_eq!(shown["review"]["maxTaskProposals"], ReviewConfig::default().max_task_proposals);
     }
 
     #[test]
