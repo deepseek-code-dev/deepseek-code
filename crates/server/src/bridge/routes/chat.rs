@@ -787,8 +787,14 @@ async fn chat_stream_handler(
     Ok(response)
 }
 
+// Match normalize_user_content's 32 MiB limit, with room for the JSON envelope.
+pub(super) const INPUT_BODY_BYTES: usize = 33 * 1024 * 1024;
+
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/api/chat", post(chat_handler))
+        .route(
+            "/api/chat",
+            post(chat_handler).layer(axum::extract::DefaultBodyLimit::max(INPUT_BODY_BYTES)),
+        )
         .route("/api/chat/stream", get(chat_stream_handler))
 }

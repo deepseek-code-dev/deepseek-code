@@ -15,6 +15,7 @@ fn image_history_roundtrips_through_real_bridge_and_both_save_paths() {
     if std::env::var_os(CHILD).is_none() {
         // A CLI worker's control channel belongs to its own session, not this
         // temporary Desktop fixture. Isolate the child without mutating host env.
+        let media_dir = tempfile::tempdir().unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -22,6 +23,7 @@ fn image_history_roundtrips_through_real_bridge_and_both_save_paths() {
                 "--nocapture",
             ])
             .env(CHILD, "1")
+            .env("DEEPSEEK_CODE_DATA_DIR", media_dir.path())
             .env_remove(deepseek_code_core::services::background_sessions::CONTROL_ENV)
             .env_remove(deepseek_code_core::services::background_sessions::WORKER_ENV)
             .status()
@@ -57,7 +59,7 @@ async fn image_history_roundtrip() {
                 ))
             }
         },
-    ));
+    )).layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let model_addr = listener.local_addr().unwrap();
     let model = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -65,7 +67,7 @@ async fn image_history_roundtrip() {
         "id":"fixture", "name":"Fixture", "provider_type":"openai", "api_key":"test",
         "base_url":format!("http://{model_addr}"), "enabled":true, "is_default":true, "settings":{},
         "supports_web_search":false, "models":[{"id":"fixture-model","name":"Fixture","enabled":true,
-        "max_tokens":1000,"context_window":64000,"supports_vision":true,"supports_tools":false,"supports_streaming":true}]
+        "max_tokens":1000,"context_window":64000,"input":["text","image","audio"],"supports_tools":false,"supports_streaming":true}]
     }]}).to_string()).unwrap();
     let paths = RuntimePaths::new(dir.path().into()).unwrap();
     let db = paths.open_database().unwrap();
@@ -357,7 +359,7 @@ async fn image_history_roundtrip() {
         assert_eq!(
             damage
                 .execute(
-                    "UPDATE message_user_content SET content_json=?1 WHERE message_id=?2",
+                    "UPDATE deepseek_code_message_user_content SET content_json=?1 WHERE message_id=?2",
                     [malformed, id]
                 )
                 .unwrap(),
@@ -393,12 +395,13 @@ async fn image_history_roundtrip() {
             .unwrap()["content"],
         mixed.to_string()
     );
-    // Setup failure still has a complete host-owned turn and a durable empty assistant.
+    // An unknown provider is rejected with HTTP 400 before streaming. Trigger an
+    // engine setup failure after model resolution to check the failed turn instead.
     let failed_conversation = store
         .create(dir.path(), "fixture-model", "fixture")
         .unwrap();
     let response = client.post(format!("{base}/api/chat")).header("x-api-key", &key)
-        .json(&json!({"conversation_id":failed_conversation,"model":"missing-model","provider_id":"missing-provider",
+        .json(&json!({"conversation_id":failed_conversation,"model":"fixture-model","provider_id":"fixture","max_tokens":0,
             "messages":[{"role":"user","content":"fail before model request"}]}))
         .send().await.unwrap().error_for_status().unwrap().text().await.unwrap();
     let events: Vec<Value> = response
@@ -414,7 +417,8 @@ async fn image_history_roundtrip() {
     assert_eq!(timing[0]["turn"]["status"], "running");
     assert_eq!(timing[1]["turn"]["status"], "failed");
     assert!(timing[1]["turn"]["elapsedMs"].as_u64().is_some());
-    assert!(events.iter().any(|event| event["type"] == "error"));
+    assert!(events.iter().any(|event| event["type"] == "error"
+        && event["error"] == "max_tokens must be positive"), "{response}");
     let failed: Value = client
         .get(format!("{base}/api/conversations/{failed_conversation}"))
         .header("x-api-key", &key)
@@ -502,6 +506,77 @@ async fn image_history_roundtrip() {
         .await
         .expect("cancelled turn did not settle durably");
     }
+
+    // A 1.6 MiB file crosses Axum's default 2 MiB JSON limit after base64.
+    // Both input routes must admit the bytes but return only snapshot references.
+    let media_session = store
+        .create(dir.path(), "fixture-model", "fixture")
+        .unwrap();
+    let mut audio = b"RIFF1234WAVE".to_vec();
+    audio.resize(1_700_000, 0);
+    let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &audio);
+    let content = json!([
+        {"type":"text","text":"Transcribe"},
+        {"type":"attachment","fileName":"sound.bin","size":audio.len(),
+         "source":{"type":"base64","media_type":"application/octet-stream","data":encoded}}
+    ]);
+    let chat = client
+        .post(format!("{base}/api/chat"))
+        .header("x-api-key", &key)
+        .json(
+            &json!({"conversation_id":media_session,"model":"fixture-model","provider_id":"fixture",
+            "messages":[{"role":"user","content":content}]}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(chat.contains("seen"), "{chat}");
+    let request = tokio::time::timeout(Duration::from_secs(5), received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(request["messages"].as_array().unwrap().iter().any(|m| {
+        m["content"].as_array().is_some_and(|parts| {
+            parts.iter().any(|p| {
+                p["type"] == "input_audio"
+                    && p["input_audio"]["format"] == "wav"
+                    && p["input_audio"]["data"] == encoded
+            })
+        })
+    }));
+    let media_url = format!("{base}/api/conversations/{media_session}");
+    let history: Value = client
+        .get(format!("{media_url}/messages"))
+        .header("x-api-key", &key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let source = &history["messages"][0]["content"][1]["source"];
+    assert_eq!(source["type"], "media_ref");
+    assert_eq!(source["media_type"], "audio/wav");
+    assert!(source["id"].is_string() && source.get("data").is_none());
+    deepseek_code_core::services::input_queue::set_paused(&db, &media_session, true).unwrap();
+    let queued: Value = client
+        .post(format!("{media_url}/queue"))
+        .header("x-api-key", &key)
+        .json(&json!({"requestId":"audio","mode":"next_turn","content":content}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(&queued["content"][1]["source"], source);
 
     // A malformed first row fails the shard format check on both detail endpoints.
     corrupt_content(&cli_id, "not-json");
