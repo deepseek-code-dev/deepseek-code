@@ -720,6 +720,8 @@ cargo test --locked -p deepseek-code-cli --bin dcl -- --ignored --exact terminal
 
 ### E. 基础流程
 
+调度器边界：Desktop/服务器的五字段日期规则见 `desktop-regression-tests.md` C；CLI 的 `tools::cron_jobs` 和 `tools::scheduled` 使用独立的 `cron::Schedule`，不能用 CLI 测试代替 `task::cron::tests`。
+
 1. 启动到输入框，发送消息，收到回答。
 2. 工具审批：`ask` 模式下出现菜单，允许和拒绝都生效；`Shift+Tab` 能切换模式。
 3. `Esc` 中断当前一轮，已有对话保留。
