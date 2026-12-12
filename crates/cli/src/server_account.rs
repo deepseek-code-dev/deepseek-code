@@ -428,17 +428,10 @@ impl Chat {
             .map(|s| s.to_owned())
             .unwrap_or_else(|| event["input"].to_string().chars().take(160).collect());
         let behavior = if std::io::stdin().is_terminal() {
-            let answer = read_prompt_line(&format!(
-                "Allow {tool}: {input}? [y]es, [a]lways this session, [N]o: "
-            ))
+            let answer = read_prompt_line(&permission_prompt(tool, &input, event))
             .await?
             .unwrap_or_default();
-            match answer.trim().to_lowercase().as_str() {
-                "y" | "yes" => "allow",
-                "a" | "always" if event["allow_session"] == true => "allow_session",
-                "a" | "always" => "allow",
-                _ => "deny",
-            }
+            permission_answer(&answer, event)
         } else {
             command_eprintln!(
                 "Denied {tool}: no terminal to ask. Change the permission mode on the server's web page to allow it."
@@ -462,6 +455,19 @@ impl Chat {
             return Err(failure(response).await);
         }
         Ok(())
+    }
+}
+
+fn permission_prompt(tool: &str, input: &str, event: &Value) -> String {
+    let remember = if event["allow_session"] == true { " [a]lways this session," } else { "" };
+    format!("Allow {tool}: {input}? [y]es,{remember} [N]o: ")
+}
+
+fn permission_answer(answer: &str, event: &Value) -> &'static str {
+    match answer.trim().to_lowercase().as_str() {
+        "y" | "yes" => "allow",
+        "a" | "always" if event["allow_session"] == true => "allow_session",
+        _ => "deny",
     }
 }
 
@@ -597,6 +603,17 @@ mod tests {
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         format!("http://{address}")
+    }
+
+    #[test]
+    fn server_chat_only_offers_supported_approval_choices() {
+        for event in [json!({}), json!({"allow_session":false}), json!({"allow_session":true})] {
+            let enabled = event["allow_session"] == true;
+            assert_eq!(permission_prompt("Read", "path", &event).contains("[a]lways"), enabled);
+            assert_eq!(permission_answer("a", &event), if enabled { "allow_session" } else { "deny" });
+            assert_eq!(permission_answer("yes", &event), "allow");
+            assert_eq!(permission_answer("", &event), "deny");
+        }
     }
 
     #[test]
