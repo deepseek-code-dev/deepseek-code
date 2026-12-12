@@ -1516,7 +1516,7 @@ async fn generate_request(
     options: super::request_options::RequestOptions,
 ) -> Result<(String, Option<u64>)> {
     ensure!(
-        provider.model.supports_text,
+        provider.model.accepts("text") != Some(false),
         "Selected model does not accept text"
     );
     // Compaction resolves the budget before calling; a zero/invalid configured

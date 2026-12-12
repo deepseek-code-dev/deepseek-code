@@ -1,7 +1,7 @@
 // Exact labels, never substrings: a brand or shortcut in a sentence does not exempt the sentence.
 export const invariantLabels = new Set([
   'Alipay', 'Anthropic', 'API', 'API URL', 'Clawparrot', 'DeepSeek', 'DeepSeek Code', 'DingTalk', 'Feishu',
-  'GitHub', 'IDE', 'JSON', 'Lark Bridge', 'Markdown', 'MCP', 'OK', 'Remotion Studio', 'Shell',
+  'GitHub', 'IDE', 'JSON', 'Lark Bridge', 'Markdown', 'MCP', 'OK', 'PDF', 'Remotion Studio', 'Shell',
   'Top K', 'Top P', 'TTFT', 'URL', 'Webhook URL', 'WeChat', 'brush', 'cron',
   'Magic Docs', '中文', 'English', '{count}K', '{count}M', '{value} MB', '{fps} fps', '{seconds} s',
 ]);
@@ -19,4 +19,5 @@ export const sharedSpellings: Record<string, readonly string[]> = {
   'pl-PL': ['Model', 'Status', 'Plan', 'Administrator', 'Audio', 'Port'],
   'pt-BR': ['Marketing', 'Status', 'Popular', 'Item', 'Total', 'Designer'],
   'tr-TR': ['Video'],
+  'vi-VN': ['Video'],
 };

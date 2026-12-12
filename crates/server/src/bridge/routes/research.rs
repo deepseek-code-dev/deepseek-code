@@ -49,17 +49,26 @@ async fn research_start_handler(State(state): State<AppState>, Json(req): Json<C
                             crate::native_engine::provider_manager::ApiFormat::OpenAI
                         }
                     },
-                    models: p.models.iter().map(|m| crate::native_engine::provider_manager::ModelConfig {
-                        id: m.id.clone(),
-                        name: m.name.clone(),
-                        enabled: m.enabled,
-                        max_tokens: m.max_tokens,
-                        supports_vision: m.supports_vision,
-                        image_mode: m.image_mode.clone(),
-                        context_window: m.context_window, supports_text: m.supports_text, api: m.api.clone(), effort: None, fast: false,
-                        supports_web_search: false,
-                        reasoning_replay: m.reasoning_replay,
-                    }).collect(),
+                    models: p
+                        .models
+                        .iter()
+                        .map(|m| crate::native_engine::provider_manager::ModelConfig {
+                            id: m.id.clone(),
+                            name: m.name.clone(),
+                            enabled: m.enabled,
+                            max_tokens: m.max_tokens,
+                            input: m.input.clone(),
+                            catalog_input: m.catalog_input.clone(),
+                            image_mode: m.image_mode.clone(),
+                            context_window: m.context_window,
+                            pdf_text_only: m.pdf_text_only,
+                            api: m.api.clone(),
+                            effort: None,
+                            fast: false,
+                            supports_web_search: false,
+                            reasoning_replay: m.reasoning_replay,
+                        })
+                        .collect(),
                     enabled: p.enabled,
                     web_search_strategy: p.web_search_strategy.clone(),
                 }

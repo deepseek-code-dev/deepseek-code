@@ -37,7 +37,7 @@ pub struct ThirdPartyModel {
     pub name: String,
     pub context: Option<u32>,
     pub max_output: Option<u32>,
-    pub input_image: bool,
+    pub input: Option<Vec<String>>,
     pub reasoning: bool,
     pub tool_call: bool,
 }

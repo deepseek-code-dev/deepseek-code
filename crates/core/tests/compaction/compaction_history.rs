@@ -1023,7 +1023,7 @@ async fn visual_fixture(
     answer: fn(&Value) -> Option<&'static str>,
 ) -> anyhow::Result<Fixture> {
     let mut f = Fixture::with_answer(128_000, tempfile::tempdir()?, answer).await;
-    f.provider.models[0].supports_vision = Some(true);
+    f.provider.models[0].input = Some(vec!["text".into(), "image".into()]);
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(filename);

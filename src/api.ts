@@ -1087,6 +1087,9 @@ export function warmEngine(conversationId: string): void {
 export interface ProviderModel {
   id: string; name: string; enabled?: boolean;
   contextWindow?: number; maxTokens?: number; inputTypes?: string[];
+  /** Explicit override. inputTypes holds the automatic catalog declaration. */
+  input?: string[] | null;
+  pdfTextOnly?: boolean;
   /** null/undefined follows the model capability; otherwise forces the view. */
   imageMode?: 'preserve' | 'ocr_text' | null;
   api?: string; reasoning?: boolean; thinkingLevelMap?: Record<string, string | null>;
@@ -1238,7 +1241,7 @@ export async function fetchProviderModels(id: string): Promise<ProviderModel[]> 
 export interface ThirdPartyProvider {
   id: string; name: string; base_url: string; key_env: string | null;
   protocol: 'openai-completions' | 'openai-responses' | 'anthropic-messages' | 'google-generative-ai';
-  models: { id: string; name: string; context: number | null; max_output: number | null; input_image: boolean }[];
+  models: { id: string; name: string; context: number | null; max_output: number | null; input: string[] | null }[];
 }
 export interface ThirdPartyCatalog {
   providers: ThirdPartyProvider[]; stale: boolean; fetched_at: number;

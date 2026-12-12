@@ -33,7 +33,7 @@ impl Entry {
                 name: Some(m.name.clone()),
                 context_window: m.context,
                 max_tokens: m.max_output,
-                supports_vision: Some(m.input_image),
+                input: m.input.clone(),
                 capabilities: Vec::new(),
             })
             .collect();

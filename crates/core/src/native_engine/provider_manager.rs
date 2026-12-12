@@ -6,8 +6,6 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 
-fn default_true() -> bool { true }
-
 /// Model families known to accept only text. Unknown IDs default to vision
 /// because the endpoint, not local metadata, is the authority on input types.
 ///
@@ -131,18 +129,19 @@ fn is_known_text_only_fallback(id: &str) -> bool {
     EXACT.contains(&id) || PREFIXES.iter().any(|prefix| id.starts_with(prefix))
 }
 
-/// Repair model metadata written before vision input became the default.
-///
-/// A stored `false` is trusted only for a family above. Any other model is
-/// normalized to `true` so an old text-only default no longer contradicts the
-/// request path, which sends images regardless of this flag.
-pub fn normalize_model_vision(model: &mut ModelConfig) {
-    if model.supports_vision == Some(false) && default_supports_vision(&model.id) {
-        model.supports_vision = Some(true);
-    }
-    if model.supports_vision == Some(true) {
-        model.supports_text = true;
-    }
+pub const INPUT_TYPES: [&str; 5] = ["text", "image", "pdf", "audio", "video"];
+
+pub fn catalog_input(id: &str) -> Option<Vec<String>> {
+    let id = one_million_context_base(id.trim()).unwrap_or(id.trim());
+    let bare = super::opencode_catalog::normalize(id);
+    super::opencode_catalog::model(id)
+        .and_then(super::model_listing::parse_input)
+        .or_else(|| {
+            super::provider_runtime::catalog_input(id)
+                .or_else(|| super::provider_runtime::catalog_input(bare))
+                .map(<[_]>::to_vec)
+        })
+        .or_else(|| (!default_supports_vision(id)).then(|| vec!["text".into()]))
 }
 
 /// Only the documented trailing context selector is special; arbitrary custom
@@ -197,7 +196,10 @@ pub struct ModelConfig {
     pub enabled: bool,
     pub max_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supports_vision: Option<bool>,
+    pub input: Option<Vec<String>>,
+    /// Cached provider declaration, not a user override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_input: Option<Vec<String>>,
     /// `preserve` (default) sends the image; `ocr_text` sends local OCR text.
     /// Unknown or absent values follow the known model capability.
     #[serde(default)]
@@ -205,8 +207,8 @@ pub struct ModelConfig {
     pub supports_web_search: bool,
     #[serde(default)]
     pub context_window: Option<u32>,
-    #[serde(default = "default_true")]
-    pub supports_text: bool,
+    #[serde(default)]
+    pub pdf_text_only: bool,
     #[serde(default)]
     pub api: Option<String>,
     #[serde(skip)]
@@ -217,8 +219,7 @@ pub struct ModelConfig {
     pub reasoning_replay: Option<crate::config::ReasoningReplay>,
 }
 
-/// Non-text input kinds that a request can carry. Images keep their own
-/// `supports_vision` handling in the request validator.
+/// Non-image media handled by the attachment delivery policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputKind {
     Video,
@@ -265,17 +266,22 @@ impl ModelConfig {
             self.max_tokens = super::opencode_catalog::max_tokens(&self.id)
                 .map(|tokens| tokens.min(Self::MAX_STORED_OUTPUT));
         }
-        if self.supports_vision.is_none() {
-            self.supports_vision = super::opencode_catalog::supports_vision(&self.id);
-        }
         self
     }
 
-    /// `Some(false)` only when the stored catalogue declares the model and
-    /// omits this input kind. An unknown model leaves the decision to the
-    /// endpoint instead of rejecting a request it may accept.
+    pub fn inputs(&self) -> Option<Vec<String>> {
+        self.input
+            .clone()
+            .or_else(|| self.catalog_input.clone())
+            .or_else(|| catalog_input(&self.id))
+    }
+
+    pub fn accepts(&self, kind: &str) -> Option<bool> {
+        self.inputs().map(|list| list.iter().any(|v| v == kind))
+    }
+
     pub fn accepts_input(&self, kind: InputKind) -> Option<bool> {
-        super::opencode_catalog::accepts(&self.id, kind.key())
+        self.accepts(kind.key())
     }
 }
 
@@ -416,12 +422,7 @@ impl ProviderManager {
     pub fn load(&mut self) {
         if self.config_path.exists() {
             if let Ok(content) = std::fs::read_to_string(&self.config_path) {
-                if let Ok(mut providers) = serde_json::from_str::<Vec<Provider>>(&content) {
-                    for provider in &mut providers {
-                        for model in &mut provider.models {
-                            normalize_model_vision(model);
-                        }
-                    }
+                if let Ok(providers) = serde_json::from_str::<Vec<Provider>>(&content) {
                     self.providers = providers;
                     self.invalidate_cache();
                     tracing::info!(module = "ProviderManager", "Loaded {} providers from {}", self.providers.len(), self.config_path.display());
@@ -853,7 +854,7 @@ mod provider_selection_tests {
             let model = manager.resolve_selected("p", "kimi-k3.1-pro").unwrap().model;
             assert_eq!(model.context_window, configured.or(Some(1_048_576)));
             assert_eq!(model.max_tokens, expected_max);
-            assert_eq!(model.supports_vision, Some(true));
+            assert_eq!(model.accepts("image"), Some(true));
         }
     }
 
@@ -863,7 +864,7 @@ mod provider_selection_tests {
             "id":"p","name":"p","base_url":"http://localhost","api_key":"",
             "api_format":"openai","enabled":true,
             "models":[{"id":"kimi-k3.1-pro","name":"Kimi","enabled":true,
-                "supports_vision":false,"supports_web_search":false}]
+                "input":["text","audio"],"catalog_input":["text","image"],"supports_web_search":false}]
         }))
         .unwrap();
         let manager = ProviderManager::in_memory(
@@ -871,7 +872,8 @@ mod provider_selection_tests {
             std::env::temp_dir().join(format!("explicit-vision-{}.json", uuid::Uuid::new_v4())),
         );
         let model = manager.resolve_selected("p", "kimi-k3.1-pro").unwrap().model;
-        assert_eq!(model.supports_vision, Some(false));
+        assert_eq!(model.accepts("image"), Some(false));
+        assert_eq!(model.accepts("audio"), Some(true));
     }
 
     #[test]
@@ -1019,7 +1021,7 @@ mod provider_selection_tests {
     }
 
     #[test]
-    fn legacy_false_vision_is_repaired_only_for_unknown_models() {
+    fn legacy_vision_is_ignored() {
         let model = |id: &str, vision: bool| {
             serde_json::from_value::<ModelConfig>(serde_json::json!({
                 "id": id, "name": id, "enabled": true,
@@ -1027,22 +1029,13 @@ mod provider_selection_tests {
             }))
             .unwrap()
         };
-        let mut unknown = model("images-test", false);
-        normalize_model_vision(&mut unknown);
-        assert_eq!(unknown.supports_vision, Some(true));
-
-        let mut text_only = model("deepseek-v4-pro", false);
-        normalize_model_vision(&mut text_only);
-        assert_eq!(text_only.supports_vision, Some(false));
-
-        let mut explicit = model("claude-opus-4-8", false);
-        normalize_model_vision(&mut explicit);
-        assert_eq!(explicit.supports_vision, Some(true));
-        assert!(explicit.supports_text);
+        assert_eq!(model("images-test", false).inputs(), None);
+        assert_eq!(model("deepseek-v4-pro", true).accepts("image"), Some(false));
+        assert_eq!(model("claude-opus-4-8", false).accepts("image"), Some(true));
     }
 
     #[test]
-    fn loading_providers_repairs_stale_vision_flags() {
+    fn loading_providers_does_not_turn_legacy_flags_into_overrides() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("providers.json");
         std::fs::write(
@@ -1056,7 +1049,7 @@ mod provider_selection_tests {
         .unwrap();
         let manager = ProviderManager::new(path);
         let models = &manager.providers[0].models;
-        assert_eq!(models[0].supports_vision, Some(true));
-        assert_eq!(models[1].supports_vision, Some(false));
+        assert_eq!(models[0].inputs(), None);
+        assert_eq!(models[1].accepts("image"), Some(false));
     }
 }

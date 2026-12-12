@@ -526,7 +526,7 @@ pub fn model_catalog(
             provider
                 .models
                 .iter()
-                .filter(|model| model.enabled && model.supports_text)
+                .filter(|model| model.enabled && model.accepts("text") != Some(false))
                 .map(move |model| {
                     let name = if model.name.is_empty() {
                         &model.id

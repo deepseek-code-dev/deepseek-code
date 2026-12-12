@@ -1333,13 +1333,10 @@ fn model_entries(
         .filter(|provider| provider.enabled)
         .flat_map(|provider| {
             let efforts = efforts.clone();
-            provider.models.iter().filter(|model| model.enabled && model.supports_text).map(move |model| {
+            provider.models.iter().filter(|model| model.enabled && model.accepts("text") != Some(false)).map(move |model| {
                 let id = format!("{}::{}", provider.id, model.id);
                 let name = if model.name.is_empty() { &model.id } else { &model.name };
-                let mut modalities = vec!["text"];
-                if model.supports_vision.or_else(|| deepseek_code_core::native_engine::opencode_catalog::supports_vision(&model.id)) == Some(true) {
-                    modalities.push("image");
-                }
+                let modalities = model.inputs();
                 json!({
                     "id": id, "model": id, "upgrade": null, "upgradeInfo": null, "availabilityNux": null,
                     "displayName": format!("{name} ({})", provider.name), "description": "", "modelSpecialty": null,
@@ -1367,6 +1364,8 @@ fn model_entries(
         entry["id"] = json!(default);
         entry["model"] = json!(default);
         entry["displayName"] = json!(default);
+        entry["inputModalities"] =
+            json!(deepseek_code_core::native_engine::provider_manager::catalog_input(default));
         entry["defaultReasoningEffort"] = json!(default_effort.unwrap_or("default"));
         entry["isDefault"] = json!(true);
         entries.insert(0, entry);
@@ -2311,7 +2310,7 @@ mod tests {
 
     #[test]
     fn models_list_enabled_text_models_and_the_default() {
-        let model = |id: &str, vision: bool| json!({"id":id,"name":"","enabled":true,"supports_text":true,"supports_vision":vision,"supports_tools":true,"supports_streaming":true,"supports_web_search":false});
+        let model = |id: &str, vision: bool| json!({"id":id,"name":"","enabled":true,"input":if vision { vec!["text","image","pdf","audio","video"] } else { vec!["text"] },"supports_web_search":false});
         let providers = vec![provider(json!([model("flash", false), model("vl", true)]))];
         let entries = model_entries(&providers, Some("ds::vl"), None);
         assert_eq!(entries.len(), 2);
@@ -2319,7 +2318,10 @@ mod tests {
             (entries[0]["id"].as_str(), entries[0]["isDefault"].as_bool()),
             (Some("ds::flash"), Some(false))
         );
-        assert_eq!(entries[1]["inputModalities"], json!(["text", "image"]));
+        assert_eq!(
+            entries[1]["inputModalities"],
+            json!(["text", "image", "pdf", "audio", "video"])
+        );
         assert_eq!(entries[1]["isDefault"], true);
         assert_eq!(entries[0]["defaultReasoningEffort"], "default");
         let alias = model_entries(&providers, Some("sonnet"), Some("high"));

@@ -122,7 +122,9 @@ impl AutoConfig {
             }
         };
         ensure!(
-            selected.provider.enabled && selected.model.enabled && selected.model.supports_text,
+            selected.provider.enabled
+                && selected.model.enabled
+                && selected.model.accepts("text") != Some(false),
             "Auto classifier requires an enabled text model"
         );
         // Native direct adapters, plus the two Responses routes the classifier

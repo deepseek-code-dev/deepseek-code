@@ -82,7 +82,9 @@ pub(super) fn providers(bytes: &[u8]) -> Result<Vec<ThirdPartyProvider>> {
                     name: m.name,
                     context: m.limit.as_ref().and_then(|l| l.context),
                     max_output: m.limit.and_then(|l| l.output),
-                    input_image: m.modalities.input.iter().any(|kind| kind == "image"),
+                    input: super::super::model_listing::parse_input(
+                        &serde_json::json!({"input":m.modalities.input}),
+                    ),
                     reasoning: m.reasoning,
                     tool_call: m.tool_call,
                 })

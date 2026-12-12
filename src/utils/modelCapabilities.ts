@@ -50,9 +50,7 @@ export function inferModelCapabilities(model: Pick<ProviderModel, 'id' | 'name'>
   return {
     contextWindow,
     maxTokens: contextWindow && known?.maxTokens ? Math.min(known.maxTokens, contextWindow) : known?.maxTokens,
-    // Catalog entries know their own inputs; unknown models accept images and
-    // let the endpoint report an unsupported input.
-    inputTypes: known?.inputTypes ?? ['text', 'image'],
+    inputTypes: known?.inputTypes,
   };
 }
 
@@ -78,6 +76,7 @@ export function mergeDiscoveredModel(fetched: ProviderModel, previous?: Provider
     enabled: previous?.enabled ?? fetched.enabled,
     contextWindow: fetched.contextWindow ?? inferred.contextWindow ?? previous?.contextWindow,
     maxTokens: fetched.maxTokens ?? inferred.maxTokens ?? previous?.maxTokens,
-    inputTypes: fetched.inputTypes ?? inferred.inputTypes,
+    input: previous?.input,
+    inputTypes: fetched.inputTypes ?? inferred.inputTypes ?? previous?.inputTypes,
   });
 }

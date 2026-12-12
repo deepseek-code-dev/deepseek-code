@@ -2470,32 +2470,17 @@ async fn workflow_execute(
         base_url: provider_config.base_url.clone(),
         api_key: provider_config.api_key.clone().unwrap_or_default(),
         api_format,
-        models: provider_config.models.iter().map(|m| crate::native_engine::provider_manager::ModelConfig {
-            id: m.id.clone(),
-            name: m.name.clone(),
-            enabled: m.enabled,
-            max_tokens: m.max_tokens,
-            supports_vision: m.supports_vision,
-            image_mode: m.image_mode.clone(),
-                        context_window: m.context_window, supports_text: m.supports_text, api: m.api.clone(), effort: None, fast: false,
-            supports_web_search: false,
-            reasoning_replay: m.reasoning_replay,
-        }).collect(),
+        models: deepseek_code_core::runtime::provider_from_config(provider_config).models,
         enabled: provider_config.enabled,
         web_search_strategy: provider_config.web_search_strategy.clone(),
     };
 
-    let model = crate::native_engine::provider_manager::ModelConfig {
-        id: model_config.id.clone(),
-        name: model_config.name.clone(),
-        enabled: model_config.enabled,
-        max_tokens: model_config.max_tokens,
-        supports_vision: model_config.supports_vision,
-        image_mode: model_config.image_mode.clone(),
-        context_window: model_config.context_window, supports_text: model_config.supports_text, api: model_config.api.clone(), effort: None, fast: false,
-        supports_web_search: false,
-        reasoning_replay: model_config.reasoning_replay,
-    };
+    let model = provider
+        .models
+        .iter()
+        .find(|m| m.id == model_config.id)
+        .cloned()
+        .ok_or(StatusCode::BAD_REQUEST)?;
 
     let resolved_provider = crate::native_engine::provider_manager::ResolvedProvider {
         provider,
@@ -2563,32 +2548,17 @@ async fn workflow_execute_stream(
         base_url: provider_config.base_url.clone(),
         api_key: provider_config.api_key.clone().unwrap_or_default(),
         api_format,
-        models: provider_config.models.iter().map(|m| crate::native_engine::provider_manager::ModelConfig {
-            id: m.id.clone(),
-            name: m.name.clone(),
-            enabled: m.enabled,
-            max_tokens: m.max_tokens,
-            supports_vision: m.supports_vision,
-            image_mode: m.image_mode.clone(),
-                        context_window: m.context_window, supports_text: m.supports_text, api: m.api.clone(), effort: None, fast: false,
-            supports_web_search: false,
-            reasoning_replay: m.reasoning_replay,
-        }).collect(),
+        models: deepseek_code_core::runtime::provider_from_config(provider_config).models,
         enabled: provider_config.enabled,
         web_search_strategy: provider_config.web_search_strategy.clone(),
     };
 
-    let model = crate::native_engine::provider_manager::ModelConfig {
-        id: model_config.id.clone(),
-        name: model_config.name.clone(),
-        enabled: model_config.enabled,
-        max_tokens: model_config.max_tokens,
-        supports_vision: model_config.supports_vision,
-        image_mode: model_config.image_mode.clone(),
-        context_window: model_config.context_window, supports_text: model_config.supports_text, api: model_config.api.clone(), effort: None, fast: false,
-        supports_web_search: false,
-        reasoning_replay: model_config.reasoning_replay,
-    };
+    let model = provider
+        .models
+        .iter()
+        .find(|m| m.id == model_config.id)
+        .cloned()
+        .ok_or(StatusCode::BAD_REQUEST)?;
 
     let resolved_provider = crate::native_engine::provider_manager::ResolvedProvider {
         provider,

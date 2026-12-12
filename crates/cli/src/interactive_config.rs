@@ -362,6 +362,7 @@ async fn choose_models(
     protocol: &str,
     url: &str,
     api_key: Option<&str>,
+    declarations: &mut std::collections::HashMap<String, Vec<String>>,
 ) -> Result<Vec<String>> {
     let mut listing_failed = false;
     let listed = match api_key.filter(|key| !key.is_empty()) {
@@ -372,11 +373,21 @@ async fn choose_models(
             );
             match tokio::time::timeout(
                 std::time::Duration::from_secs(20),
-                deepseek_code_core::native_engine::model_listing::list_models(protocol, url, key),
+                deepseek_code_core::native_engine::model_listing::list_models_detailed(
+                    protocol, url, key,
+                ),
             )
             .await
             {
-                Ok(Ok(models)) => models,
+                Ok(Ok(models)) => models
+                    .into_iter()
+                    .map(|m| {
+                        if let Some(types) = m.input {
+                            declarations.insert(m.id.clone(), types);
+                        }
+                        m.id
+                    })
+                    .collect(),
                 Ok(Err(error)) => {
                     command_eprintln!(
                         "  Could not list models: {}",
@@ -556,7 +567,15 @@ pub async fn wizard(
         (None, Some(name)) => std::env::var(name).ok(),
         (None, None) => None,
     };
-    let models = choose_models(input, list_protocol, &url, key_for_listing.as_deref()).await?;
+    let mut declarations = std::collections::HashMap::new();
+    let models = choose_models(
+        input,
+        list_protocol,
+        &url,
+        key_for_listing.as_deref(),
+        &mut declarations,
+    )
+    .await?;
     let mut provider = previous.unwrap_or_else(|| config::provider_template(&models[0]));
     provider.id = id.clone();
     provider.name = id.clone();
@@ -577,7 +596,15 @@ pub async fn wizard(
     provider.models = models
         .iter()
         .map(|id| {
-            let mut model = config::provider_template(id).models.remove(0);
+            let mut model = provider
+                .models
+                .iter()
+                .find(|m| m.id == *id)
+                .cloned()
+                .unwrap_or_else(|| config::provider_template(id).models.remove(0));
+            if let Some(types) = declarations.remove(id) {
+                model.catalog_input = Some(types);
+            }
             model.id = id.clone();
             model.name = id.clone();
             model.api = Some(protocol.clone());
@@ -959,7 +986,7 @@ async fn refresh_provider(
     let listed = tokio::select! {
         result = tokio::time::timeout(
             std::time::Duration::from_secs(20),
-            deepseek_code_core::native_engine::model_listing::list_models(protocol, &base_url, &key),
+            deepseek_code_core::native_engine::model_listing::list_models_detailed(protocol, &base_url, &key),
         ) => match result {
             Ok(result) => result,
             Err(_) => bail!("The model list query timed out after 20 seconds; nothing was changed"),
@@ -985,9 +1012,9 @@ async fn refresh_provider(
         .models
         .iter()
         .find_map(|model| model.api.clone().filter(|api| !api.is_empty()));
-    let (models, sync) = deepseek_code_core::native_engine::model_listing::apply_upstream(
+    let (mut models, sync) = deepseek_code_core::native_engine::model_listing::apply_upstream(
         &provider.models,
-        &listed,
+        &listed.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
         |model_id| {
             let mut model = config::provider_template(model_id).models.remove(0);
             model.id = model_id.to_owned();
@@ -997,6 +1024,15 @@ async fn refresh_provider(
         },
     );
 
+    for model in &mut models {
+        if let Some(input) = listed
+            .iter()
+            .find(|m| m.id == model.id)
+            .and_then(|m| m.input.clone())
+        {
+            model.catalog_input = Some(input);
+        }
+    }
     let enabled: std::collections::HashSet<&str> = models
         .iter()
         .filter(|model| model.enabled)
@@ -1362,14 +1398,8 @@ fn preset_provider(
                     config.max_tokens = model["maxTokens"]
                         .as_u64()
                         .map(|value| (value as u32).min(32_000));
-                    config.supports_vision = model["inputTypes"]
-                        .as_array()
-                        .map(|items| {
-                            items
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .any(|item| item.eq_ignore_ascii_case("image"))
-                        });
+                    config.catalog_input =
+                        deepseek_code_core::native_engine::model_listing::parse_input(model);
                     config
                 })
                 .collect();

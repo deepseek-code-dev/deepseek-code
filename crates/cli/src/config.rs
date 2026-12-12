@@ -246,12 +246,13 @@ pub(crate) fn provider_template(model: &str) -> ProviderConfig {
             name: model,
             enabled: true,
             max_tokens: Some(max_tokens),
-            supports_vision: None,
+            input: None,
+            catalog_input: None,
             image_mode: None,
             supports_tools: true,
             supports_streaming: true,
             context_window,
-            supports_text: true,
+            pdf_text_only: false,
             api: None,
             cost_per_1k_input: None,
             cost_per_1k_output: None,
@@ -954,7 +955,7 @@ mod budget_tests {
         assert_eq!(default_context_window("deepseek-flash"), Some(1_048_576));
         assert_eq!(default_context_window("gpt-4o"), Some(258_000));
         assert_eq!(default_context_window("kimi-k3.1-pro"), Some(1_048_576));
-        assert_eq!(provider_template("kimi-k3.1-pro").models[0].supports_vision, None);
+        assert_eq!(provider_template("kimi-k3.1-pro").models[0].input, None);
     }
 
     #[test]

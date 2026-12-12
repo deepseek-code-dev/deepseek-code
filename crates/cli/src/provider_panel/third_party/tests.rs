@@ -14,7 +14,7 @@ fn provider(i: usize) -> ThirdPartyProvider {
             name: "Chat".into(),
             context: Some(128000),
             max_output: Some(8192),
-            input_image: true,
+            input: Some(vec!["text".into(), "image".into()]),
             reasoning: false,
             tool_call: true,
         }],
@@ -184,6 +184,6 @@ fn catalog_form_maps_wire_id_key_and_reviewable_model_limits() {
         assert_eq!(c.model_id, "chat");
         assert_eq!(c.parsed_context().unwrap(), Some(128000));
         assert_eq!(c.parsed_max_output().unwrap(), Some(8192));
-        assert_eq!(c.sees_images, Some(true));
+        assert_eq!(c.catalog_input.as_ref().unwrap(), &["text", "image"]);
     }
 }

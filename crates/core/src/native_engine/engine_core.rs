@@ -3230,26 +3230,16 @@ fn validate_model_input(
 ) -> Result<()> {
     for message in messages.iter().filter(|m| m["role"] == "user") {
         let content = &message["content"];
-        if content.as_str().is_some_and(|s| !s.is_empty()) && !model.supports_text {
+        if content.as_str().is_some_and(|s| !s.is_empty()) && model.accepts("text") == Some(false) {
             anyhow::bail!("Selected model does not accept Text input");
         }
         if let Some(parts) = content.as_array() {
             for part in parts {
                 match part["type"].as_str().unwrap_or("") {
-                    "text" | "input_text" if !model.supports_text => {
+                    "text" | "input_text" if model.accepts("text") == Some(false) => {
                         anyhow::bail!("Selected model does not accept Text input")
                     }
                     _ => {}
-                }
-                // Only a catalogue entry that omits the kind rejects locally;
-                // unknown models stay with the endpoint.
-                if let Some(kind) = part_input_kind(part) {
-                    if model.accepts_input(kind) == Some(false) {
-                        anyhow::bail!(
-                            "Selected model does not accept {} input",
-                            kind.label()
-                        );
-                    }
                 }
             }
         }
@@ -3308,7 +3298,7 @@ mod provider_input_tests {
         for kind in ["image", "image_url", "input_image"] {
             assert!(validate_model_input(&model,&[serde_json::json!({"role":"user","content":[{"type":kind,"image_url":{"url":"data:image/png;base64,AA=="}}]})]).is_ok());
         }
-        model.supports_text = false;
+        model.input = Some(vec!["image".into()]);
         assert!(validate_model_input(
             &model,
             &[serde_json::json!({"role":"user","content":"hello"})]
@@ -3317,20 +3307,20 @@ mod provider_input_tests {
     }
 
     #[test]
-    fn declared_non_text_input_kinds_are_enforced() {
+    fn media_is_handled_by_delivery_not_rejected_at_turn_start() {
         let model: crate::native_engine::provider_manager::ModelConfig = serde_json::from_value(
             serde_json::json!({"id":"kimi-k3.1-pro","name":"Kimi","enabled":true,"supports_web_search":false}),
         )
         .unwrap();
         let audio = serde_json::json!({"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}}]});
-        assert!(validate_model_input(&model, &[audio.clone()]).is_err());
+        assert!(validate_model_input(&model, &[audio.clone()]).is_ok());
         let video = serde_json::json!({"role":"user","content":[{"type":"video","source":{"media_type":"video/mp4","data":"AA=="}}]});
         assert!(validate_model_input(&model, &[video]).is_ok());
         let document = serde_json::json!({"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"AA=="}}]});
-        assert!(validate_model_input(&model, &[document]).is_err());
+        assert!(validate_model_input(&model, &[document]).is_ok());
         // Gemini-style inline blocks are classified by their media type.
         let inline_pdf = serde_json::json!({"role":"user","content":[{"inlineData":{"mimeType":"application/pdf","data":"AA=="}}]});
-        assert!(validate_model_input(&model, &[inline_pdf]).is_err());
+        assert!(validate_model_input(&model, &[inline_pdf]).is_ok());
         let inline_video = serde_json::json!({"role":"user","content":[{"inline_data":{"mime_type":"video/webm","data":"AA=="}}]});
         assert!(validate_model_input(&model, &[inline_video]).is_ok());
         // Extracted text attachments are not gated by a media kind.

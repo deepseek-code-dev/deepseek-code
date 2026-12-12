@@ -59,8 +59,25 @@ describe('provider web search settings', () => {
     await user.click(screen.getByLabelText('图片'));
     await user.click(screen.getAllByRole('button', { name: '保存' })[0]);
     await waitFor(() => expect(updateProvider).toHaveBeenCalledWith('gateway', expect.objectContaining({
-      models: [expect.objectContaining({ id: 'gpt-4o', contextWindow: 64000, inputTypes: ['text'] })],
+      models: [expect.objectContaining({ id: 'gpt-4o', contextWindow: 64000, input: ['text'] })],
     })));
+  });
+
+  it('keeps explicit media types through discovery and can return to automatic', async () => {
+    const user = userEvent.setup();
+    const model = { id: 'private', name: 'Test' };
+    vi.mocked(getProviders).mockResolvedValue([{ ...provider, models: [model] }]);
+    vi.mocked(fetchProviderModels).mockResolvedValue([{ ...model, inputTypes: ['text'] }]);
+    render(<ProviderSettings />);
+    expect(await screen.findByLabelText('视频')).toBePartiallyChecked();
+    for (const label of ['PDF', '音频', '视频', 'PDF 仅发送文本']) await user.click(screen.getByLabelText(label));
+    await user.click(screen.getByRole('button', { name: '获取模型列表' }));
+    await user.click(screen.getAllByRole('button', { name: '保存' })[0]);
+    expect(updateProvider).toHaveBeenCalledWith('gateway', expect.objectContaining({
+      models: [expect.objectContaining({ input: ['text', 'pdf', 'audio', 'video'], pdfTextOnly: true })],
+    }));
+    await user.click(screen.getByLabelText('自动（模型目录）'));
+    expect(screen.getByLabelText('视频')).not.toBeChecked();
   });
 
   it('keeps a known text-only model out of images and saves an explicit OCR mode', async () => {

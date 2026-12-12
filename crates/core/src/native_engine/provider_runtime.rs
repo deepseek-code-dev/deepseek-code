@@ -30,13 +30,10 @@ pub fn catalog_entry(id: &str) -> Option<&'static Value> {
         .find(|entry| entry["id"] == id)
 }
 
-/// Image support for every exact model ID in the embedded catalog.
-///
-/// Conflicting entries resolve to image support: a false negative sends an
-/// image to an endpoint that reports a visible error, while a false positive
-/// would silently replace a capable model's images with OCR text.
-static CATALOG_VISION: LazyLock<HashMap<String, bool>> = LazyLock::new(|| {
-    let mut vision = HashMap::new();
+/// Union declarations for aliases shared by several providers. A provider's
+/// own list, when present, takes precedence over this fallback.
+static CATALOG_INPUT: LazyLock<HashMap<String, Vec<String>>> = LazyLock::new(|| {
+    let mut inputs = HashMap::<String, Vec<String>>::new();
     for entry in CATALOG["providers"].as_array().into_iter().flatten() {
         for model in entry["models"].as_array().into_iter().flatten() {
             let Some(id) = model["id"].as_str() else {
@@ -47,22 +44,25 @@ static CATALOG_VISION: LazyLock<HashMap<String, bool>> = LazyLock::new(|| {
                 // leave the fallback rules in charge.
                 continue;
             };
-            let accepts_images = input_types.iter().any(|kind| kind == "image");
-            vision
-                .entry(id.to_ascii_lowercase())
-                .and_modify(|known| *known |= accepts_images)
-                .or_insert(accepts_images);
+            let list = inputs.entry(id.to_ascii_lowercase()).or_default();
+            for kind in input_types.iter().filter_map(Value::as_str) {
+                if !list.iter().any(|old| old == kind) {
+                    list.push(kind.to_owned());
+                }
+            }
         }
     }
-    vision
+    inputs
 });
 
-/// `Some(true)` when the catalog lists the exact model ID with image input,
-/// `Some(false)` when every listed entry is text-only, `None` when unknown.
-pub fn catalog_supports_vision(model_id: &str) -> Option<bool> {
-    CATALOG_VISION
+pub fn catalog_input(model_id: &str) -> Option<&'static [String]> {
+    CATALOG_INPUT
         .get(&model_id.to_ascii_lowercase())
-        .copied()
+        .map(Vec::as_slice)
+}
+
+pub fn catalog_supports_vision(model_id: &str) -> Option<bool> {
+    catalog_input(model_id).map(|types| types.iter().any(|t| t == "image"))
 }
 
 pub type ProviderStream = Pin<Box<dyn Stream<Item = Result<String>> + Send>>;

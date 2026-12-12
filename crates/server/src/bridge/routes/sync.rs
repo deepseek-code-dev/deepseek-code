@@ -24,31 +24,16 @@ struct SyncProviderPayload {
 
 use deepseek_code_core::db::{message_repo::MessageRow, session_store::SyncHeader};
 
-/// One synced model, preserving the input capabilities and the explicit image
-/// policy. Older clients send neither `inputTypes` nor `supportsVision`; those
-/// keep the known-family default, so an unknown model still accepts images
-/// while a known text-only model (for example `deepseek-v4-pro`) does not.
+/// Keep a device's explicit choice separate from discovered capabilities.
 fn sync_model(m: &serde_json::Value) -> crate::config::ModelConfig {
     let id = m
         .get("id")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let input_types = m
-        .get("inputTypes")
-        .and_then(|value| value.as_array())
-        .filter(|types| !types.is_empty());
-    let supports = |kind: &str, name: &str, fallback: bool| {
-        input_types
-            .map(|types| types.iter().any(|value| value == kind))
-            .unwrap_or_else(|| {
-                m.get(name)
-                    .and_then(|value| value.as_bool())
-                    .unwrap_or(fallback)
-            })
+    let list = |key: &str| {
+        crate::native_engine::model_listing::parse_input(&serde_json::json!({"input":m[key]}))
     };
-    let vision_default =
-        deepseek_code_core::native_engine::provider_manager::default_supports_vision(&id);
     crate::config::ModelConfig {
         id,
         name: m
@@ -66,9 +51,10 @@ fn sync_model(m: &serde_json::Value) -> crate::config::ModelConfig {
             .get("maxTokens")
             .and_then(|v| v.as_u64())
             .map(|v| v as u32),
-        supports_vision: Some(supports("image", "supportsVision", vision_default)),
-        supports_text: supports("text", "supportsText", true),
-        api: None,
+        input: list("input"),
+        catalog_input: list("inputTypes"),
+        pdf_text_only: m["pdfTextOnly"].as_bool().unwrap_or(false),
+        api: m["api"].as_str().map(String::from),
         supports_tools: true,
         supports_streaming: true,
         context_window: None,
@@ -128,10 +114,28 @@ async fn sync_push(
                     } else {
                         "openai".to_string()
                     };
-                    let models: Vec<crate::config::ModelConfig> =
+                    let mut models: Vec<crate::config::ModelConfig> =
                         sync_p.models.iter().map(sync_model).collect();
 
                     let existing = config.providers.iter().position(|p| p.id == sync_p.id);
+                    if let Some(idx) = existing {
+                        for model in &mut models {
+                            if let Some(old) = config.providers[idx]
+                                .models
+                                .iter()
+                                .find(|m| m.id == model.id)
+                            {
+                                model.input = old.input.clone().or(model.input.take());
+                                model.catalog_input = model
+                                    .catalog_input
+                                    .take()
+                                    .or_else(|| old.catalog_input.clone());
+                                model.image_mode =
+                                    old.image_mode.clone().or(model.image_mode.take());
+                                model.pdf_text_only |= old.pdf_text_only;
+                            }
+                        }
+                    }
                     let merged = crate::config::ProviderConfig {
                         id: sync_p.id.clone(),
                         name: sync_p.name.clone(),
@@ -232,17 +236,12 @@ async fn sync_pull(
                     "baseUrl": p.base_url,
                     "format": p.provider_type,
                     "models": p.models.iter().map(|m| {
-                        let mut input_types = Vec::new();
-                        if m.supports_text { input_types.push("text"); }
-                        let sees_images = m.supports_vision
-                            .or_else(|| crate::native_engine::opencode_catalog::supports_vision(&m.id))
-                            .unwrap_or_else(|| deepseek_code_core::native_engine::provider_manager::default_supports_vision(&m.id));
-                        if sees_images { input_types.push("image"); }
                         serde_json::json!({
                             "id": m.id,
                             "name": m.name,
                             "enabled": m.enabled,
-                            "inputTypes": input_types,
+                            "input": m.input, "inputTypes": m.catalog_input,
+                            "pdfTextOnly": m.pdf_text_only, "api": m.api,
                             "imageMode": m.image_mode,
                         })
                     }).collect::<Vec<_>>(),
@@ -325,26 +324,24 @@ mod tests {
             "inputTypes": ["text"],
             "imageMode": "ocr_text",
         }));
-        assert_eq!(model.supports_vision, Some(false));
-        assert!(model.supports_text);
+        assert_eq!(model.catalog_input.unwrap(), ["text"]);
         assert_eq!(model.image_mode.as_deref(), Some("ocr_text"));
 
         let legacy = sync_model(&serde_json::json!({"id": "unknown"}));
-        assert_eq!(legacy.supports_vision, Some(true));
-        assert!(legacy.supports_text);
+        assert!(legacy.input.is_none());
 
         let explicit = sync_model(&serde_json::json!({
             "id": "unknown",
             "supportsVision": false,
         }));
-        assert_eq!(explicit.supports_vision, Some(false));
+        assert!(explicit.input.is_none());
 
         // A legacy client sends neither field; the known-family rule keeps a
         // text-only model text-only and a catalog vision model on images.
         let legacy_text_only = sync_model(&serde_json::json!({"id": "deepseek-v4-pro"}));
-        assert_eq!(legacy_text_only.supports_vision, Some(false));
+        assert!(legacy_text_only.input.is_none());
         let legacy_catalog_vision = sync_model(&serde_json::json!({"id": "kimi-k2.5"}));
-        assert_eq!(legacy_catalog_vision.supports_vision, Some(true));
+        assert!(legacy_catalog_vision.input.is_none());
 
         let invalid = sync_model(&serde_json::json!({
             "id": "unknown",

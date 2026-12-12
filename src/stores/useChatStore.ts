@@ -6,7 +6,7 @@ export interface ModelInfo {
   name: string;
   provider?: string;
   max_tokens?: number;
-  supports_vision?: boolean;
+  input?: string[];
   supports_tools?: boolean;
   input_price?: number;
   output_price?: number;

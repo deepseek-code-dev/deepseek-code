@@ -631,7 +631,7 @@ enum ConfirmField {
     Model,
     ContextBudget,
     MaxOutput,
-    SeesImages,
+    Input,
 }
 
 struct ModelConfirmState {
@@ -641,7 +641,11 @@ struct ModelConfirmState {
     extra_models: Vec<ListedModel>,
     context_input: String,
     max_output_input: String,
-    sees_images: Option<bool>,
+    catalog_input: Option<Vec<String>>,
+    input: Option<Vec<String>>,
+    input_edited: bool,
+    pdf_text_only: Option<bool>,
+    editing: bool,
     capabilities: Vec<String>,
     advanced_open: bool,
     field: ConfirmField,
@@ -652,6 +656,37 @@ struct ModelConfirmState {
 }
 
 impl ModelConfirmState {
+    fn effective_input(&self) -> Option<Vec<String>> {
+        self.input
+            .clone()
+            .or_else(|| self.catalog_input.clone())
+            .or_else(|| {
+                deepseek_code_core::native_engine::provider_manager::catalog_input(&self.model_id)
+            })
+    }
+
+    fn toggle(&mut self, key: char) {
+        if key == '6' {
+            self.pdf_text_only = Some(!self.pdf_text_only.unwrap_or(false));
+        } else if key == '0' {
+            self.input = None;
+            self.input_edited = true;
+        } else if ('1'..='5').contains(&key) {
+            let kind = deepseek_code_core::native_engine::provider_manager::INPUT_TYPES
+                [key as usize - '1' as usize];
+            let mut types = self
+                .effective_input()
+                .unwrap_or_else(|| vec!["text".into()]);
+            if types.iter().any(|v| v == kind) {
+                types.retain(|v| v != kind);
+            } else {
+                types.push(kind.into());
+            }
+            self.input = Some(types);
+            self.input_edited = true;
+        }
+    }
+
     fn from_selected(
         draft: ConnectionDraft,
         chosen: Vec<ListedModel>,
@@ -664,7 +699,7 @@ impl ModelConfirmState {
             name: None,
             context_window: None,
             max_tokens: None,
-            supports_vision: None,
+            input: None,
             capabilities: Vec::new(),
         });
         let extra_models: Vec<ListedModel> = iter.collect();
@@ -682,7 +717,11 @@ impl ModelConfirmState {
             extra_models,
             context_input,
             max_output_input,
-            sees_images: primary.supports_vision,
+            catalog_input: primary.input,
+            input: None,
+            input_edited: false,
+            pdf_text_only: None,
+            editing: false,
             capabilities: primary.capabilities,
             advanced_open: false,
             field: ConfirmField::Model,
@@ -704,7 +743,11 @@ impl ModelConfirmState {
             extra_models: Vec::new(),
             context_input: String::new(),
             max_output_input: String::new(),
-            sees_images: None,
+            catalog_input: None,
+            input: None,
+            input_edited: false,
+            pdf_text_only: None,
+            editing: false,
             capabilities: Vec::new(),
             advanced_open: false,
             field: ConfirmField::Model,
@@ -721,8 +764,8 @@ impl ModelConfirmState {
         self.field = match self.field {
             ConfirmField::Model => ConfirmField::ContextBudget,
             ConfirmField::ContextBudget => ConfirmField::MaxOutput,
-            ConfirmField::MaxOutput => ConfirmField::SeesImages,
-            ConfirmField::SeesImages => ConfirmField::Model,
+            ConfirmField::MaxOutput => ConfirmField::Input,
+            ConfirmField::Input => ConfirmField::Model,
         };
     }
 
@@ -731,10 +774,10 @@ impl ModelConfirmState {
             return;
         }
         self.field = match self.field {
-            ConfirmField::Model => ConfirmField::SeesImages,
+            ConfirmField::Model => ConfirmField::Input,
             ConfirmField::ContextBudget => ConfirmField::Model,
             ConfirmField::MaxOutput => ConfirmField::ContextBudget,
-            ConfirmField::SeesImages => ConfirmField::MaxOutput,
+            ConfirmField::Input => ConfirmField::MaxOutput,
         };
     }
 
@@ -1025,19 +1068,44 @@ fn format_k(tokens: u32) -> String {
     format!("{:.1}K", tokens as f64 / 1000.0)
 }
 
+fn input_label(key: &str) -> &'static str {
+    use std::sync::LazyLock;
+    static EN: LazyLock<serde_json::Value> = LazyLock::new(|| {
+        serde_json::from_str(include_str!("../../../src/locales/en.json")).unwrap()
+    });
+    static ZH: LazyLock<serde_json::Value> = LazyLock::new(|| {
+        serde_json::from_str(include_str!("../../../src/locales/zh.json")).unwrap()
+    });
+    let labels = if deepseek_code_core::config::ui_language::is_chinese() {
+        &ZH
+    } else {
+        &EN
+    };
+    labels["providerSettings"][key].as_str().unwrap_or("?")
+}
+
+fn input_meta(input: Option<Vec<String>>) -> String {
+    let text = input
+        .map(|types| {
+            types
+                .iter()
+                .map(|t| input_label(t))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_else(|| input_label("unknownInput").into());
+    format!("{}: {text}", input_label("inputTypes"))
+}
+
 fn listed_model_meta(model: &ListedModel) -> String {
-    match (model.context_window, model.supports_vision) {
-        (Some(ctx), Some(vision)) => format!(
-            "context budget {} \u{b7} sees images {}",
-            format_k(ctx),
-            if vision { "yes" } else { "no" }
-        ),
-        (Some(ctx), None) => format!("context budget {}", format_k(ctx)),
-        (None, Some(vision)) => {
-            format!("sees images {}", if vision { "yes" } else { "no" })
-        }
-        (None, None) => "capabilities not declared".into(),
-    }
+    let prefix = model
+        .context_window
+        .map(|ctx| format!("context budget {} · ", format_k(ctx)))
+        .unwrap_or_default();
+    prefix
+        + &input_meta(model.input.clone().or_else(|| {
+            deepseek_code_core::native_engine::provider_manager::catalog_input(&model.id)
+        }))
 }
 
 fn saved_model_meta(model: &ModelConfig) -> String {
@@ -1048,9 +1116,14 @@ fn saved_model_meta(model: &ModelConfig) -> String {
     if let Some(max) = model.max_tokens {
         parts.push(format!("max output {}", format_k(max)));
     }
-    parts.push(format!(
-        "sees images {}",
-        if model.supports_vision.unwrap_or(true) { "yes" } else { "no" }
+    parts.push(input_meta(
+        model
+            .input
+            .clone()
+            .or_else(|| model.catalog_input.clone())
+            .or_else(|| {
+                deepseek_code_core::native_engine::provider_manager::catalog_input(&model.id)
+            }),
     ));
     parts.join(" \u{b7} ")
 }
@@ -1757,7 +1830,7 @@ fn render_provider_models(
     lines.push((String::new(), TextStyle::Plain));
     lines.push((
         clipped(
-            "  [ ^e Edit context budget ] \u{b7} [ enter use ] \u{b7} [ ^a fetch models ] \u{b7} [ ^n Manual add ] \u{b7} [ ^d Delete ] \u{b7} [ esc back ] \u{b7} type to filter",
+            "  [ ^e Edit context budget ] · [ ^o Inputs ] · [ enter use ] · [ ^a fetch models ] · [ ^n Manual add ] · [ ^d Delete ] · [ esc back ] · type to filter",
             width,
         ),
         TextStyle::Muted,
@@ -1922,13 +1995,9 @@ fn render_model_confirm(confirm: &ModelConfirmState, width: usize) -> (Vec<Displ
         ),
         TextStyle::Muted,
     ));
-    let images_str = match confirm.sees_images {
-        Some(true) => "yes",
-        Some(false) => "no",
-        None => "default",
-    };
+    let input = confirm.effective_input();
     lines.push((
-        clipped(&format!("  sees images \u{b7} {images_str}"), width),
+        clipped(&format!("  {}", input_meta(input.clone())), width),
         TextStyle::Muted,
     ));
     let caps_str = if confirm.capabilities.is_empty() {
@@ -1952,9 +2021,13 @@ fn render_model_confirm(confirm: &ModelConfirmState, width: usize) -> (Vec<Displ
                 confirm.max_output_input.clone(),
             ),
             (
-                ConfirmField::SeesImages,
-                "images",
-                format!("\u{2039} {images_str} \u{203a}"),
+                ConfirmField::Input,
+                input_label("inputTypes"),
+                format!(
+                    "0 [{}] {}",
+                    if confirm.input.is_none() { "x" } else { " " },
+                    input_label("autoInput")
+                ),
             ),
         ];
         for (field, label, val) in fields {
@@ -1982,6 +2055,42 @@ fn render_model_confirm(confirm: &ModelConfirmState, width: usize) -> (Vec<Displ
         }
     }
 
+    if confirm.advanced_open {
+        let mark = |selected| if selected { "x" } else { " " };
+        let style = if confirm.field == ConfirmField::Input {
+            TextStyle::Selected
+        } else {
+            TextStyle::Muted
+        };
+        let options = deepseek_code_core::native_engine::provider_manager::INPUT_TYPES
+            .iter()
+            .enumerate()
+            .map(|(i, kind)| {
+                format!(
+                    "{} [{}] {}",
+                    i + 1,
+                    input
+                        .as_ref()
+                        .map_or("?", |v| mark(v.iter().any(|t| t == kind))),
+                    input_label(kind)
+                )
+            })
+            .collect::<Vec<_>>();
+        for chunk in options.chunks(3) {
+            lines.push((clipped(&format!("  {}", chunk.join("  ")), width), style));
+        }
+        lines.push((
+            clipped(
+                &format!(
+                    "  6 [{}] {}",
+                    mark(confirm.pdf_text_only.unwrap_or(false)),
+                    input_label("pdfTextOnly")
+                ),
+                width,
+            ),
+            style,
+        ));
+    }
     if let Some(error) = &confirm.error {
         lines.push((String::new(), TextStyle::Plain));
         lines.push((clipped(&format!("  {error}"), width), TextStyle::Accent));
@@ -2036,7 +2145,7 @@ fn build_model_config(
     wire_protocol: &str,
     context_window: Option<u32>,
     max_tokens: Option<u32>,
-    supports_vision: Option<bool>,
+    catalog_input: Option<Vec<String>>,
 ) -> ModelConfig {
     let mut model = config::provider_template(id).models.remove(0);
     model.id = id.to_owned();
@@ -2052,9 +2161,7 @@ fn build_model_config(
     if let Some(max) = max_tokens {
         model.max_tokens = Some(max);
     }
-    if let Some(vision) = supports_vision {
-        model.supports_vision = Some(vision);
-    }
+    model.catalog_input = catalog_input;
     model
 }
 
@@ -2142,13 +2249,41 @@ fn save_provider_and_models(
             && !primary_id.contains(char::is_whitespace),
         "Enter a valid model ID (no spaces or ::)"
     );
+    ensure!(
+        !confirm.input.as_ref().is_some_and(Vec::is_empty),
+        "{}",
+        input_label("inputTypeRequired")
+    );
+    let context_window = confirm.parsed_context()?;
+    let max_tokens = confirm.parsed_max_output()?;
+    let mut manager = ConfigManager::new(paths.data_dir.clone());
+    manager.reload()?;
+    let id = confirm.draft.resolved_id();
+    if confirm.editing {
+        let mut provider = manager
+            .get_provider(&id)
+            .cloned()
+            .context("Provider no longer exists")?;
+        let existing = provider
+            .models
+            .iter_mut()
+            .find(|m| m.id == primary_id)
+            .context("Model no longer exists")?;
+        existing.input = confirm.input.clone();
+        existing.pdf_text_only = confirm.pdf_text_only.unwrap_or(false);
+        existing.context_window = context_window;
+        existing.max_tokens = max_tokens;
+        manager.update_config(|c| {
+            if let Some(slot) = c.providers.iter_mut().find(|p| p.id == id) {
+                *slot = provider;
+            }
+        })?;
+        return Ok((id, primary_id.to_owned()));
+    }
     let name = confirm.draft.name.trim();
     ensure!(!name.is_empty(), "Enter a provider name");
     let url = confirm.draft.normalized_url()?;
     let (stored_key, key_env) = confirm.draft.resolved_credential()?;
-    let context_window = confirm.parsed_context()?;
-    let max_tokens = confirm.parsed_max_output()?;
-
     let wire_protocol = confirm.draft.effective_wire_protocol();
     let mut new_models = vec![build_model_config(
         primary_id,
@@ -2156,8 +2291,10 @@ fn save_provider_and_models(
         wire_protocol,
         context_window,
         max_tokens,
-        confirm.sees_images,
+        confirm.catalog_input.clone(),
     )];
+    new_models[0].input = confirm.input.clone();
+    new_models[0].pdf_text_only = confirm.pdf_text_only.unwrap_or(false);
     for extra in &confirm.extra_models {
         if extra.id != primary_id {
             new_models.push(build_model_config(
@@ -2166,14 +2303,11 @@ fn save_provider_and_models(
                 wire_protocol,
                 extra.context_window,
                 extra.max_tokens,
-                extra.supports_vision,
+                extra.input.clone(),
             ));
         }
     }
 
-    let mut manager = ConfigManager::new(paths.data_dir.clone());
-    manager.reload()?;
-    let id = confirm.draft.resolved_id();
     let mut provider = manager
         .get_provider(&id)
         .cloned()
@@ -2192,8 +2326,18 @@ fn save_provider_and_models(
     if let Some(env_name) = key_env {
         provider.settings.insert("apiKeyEnv".into(), json!(env_name));
     }
-    for model in new_models {
+    for mut model in new_models {
         if let Some(existing) = provider.models.iter_mut().find(|m| m.id == model.id) {
+            if model.id != primary_id || !confirm.input_edited {
+                model.input = existing.input.clone();
+            }
+            if model.id != primary_id || confirm.pdf_text_only.is_none() {
+                model.pdf_text_only = existing.pdf_text_only;
+            }
+            model.image_mode = existing.image_mode.clone();
+            if model.catalog_input.is_none() {
+                model.catalog_input = existing.catalog_input.clone();
+            }
             *existing = model;
         } else {
             provider.models.push(model);
@@ -2360,7 +2504,7 @@ fn handle_paste(state: &mut PanelState, text: &str) {
             fetched.cursor = 0;
         }
         View::ModelConfirm(confirm) => match confirm.field {
-            ConfirmField::Model if confirm.extra_models.is_empty() => {
+            ConfirmField::Model if !confirm.editing && confirm.extra_models.is_empty() => {
                 confirm.model_id.push_str(text)
             }
             ConfirmField::ContextBudget => {
@@ -2820,7 +2964,7 @@ async fn handle_provider_models_key(
         return Ok(Action::Continue);
     }
 
-    if control && code != KeyCode::Char('e') {
+    if control && !matches!(code, KeyCode::Char('e' | 'o')) {
         match code {
             KeyCode::Char('a') => {
                 let draft = ConnectionDraft::from_provider(&provider);
@@ -2903,6 +3047,26 @@ async fn handle_provider_models_key(
     view.selected = selected;
 
     match code {
+        KeyCode::Char('o') if control => {
+            if let Some(m) = models.get(selected) {
+                let mut confirm = ModelConfirmState::manual(
+                    ConnectionDraft::from_provider(&provider),
+                    None,
+                    true,
+                    None,
+                );
+                confirm.model_id = m.id.clone();
+                confirm.input = m.input.clone();
+                confirm.catalog_input = m.catalog_input.clone();
+                confirm.pdf_text_only = Some(m.pdf_text_only);
+                confirm.context_input = m.context_window.map(|n| n.to_string()).unwrap_or_default();
+                confirm.max_output_input = m.max_tokens.map(|n| n.to_string()).unwrap_or_default();
+                confirm.advanced_open = true;
+                confirm.editing = true;
+                confirm.field = ConfirmField::Input;
+                state.view = View::ModelConfirm(confirm);
+            }
+        }
         KeyCode::Char('e') if control => {
             view.edit = models.get(selected).map(|model| ContextEdit {
                 model_id: model.id.clone(),
@@ -3235,22 +3399,11 @@ async fn handle_model_confirm_key(
                 confirm.prev_field();
             }
         }
-        KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') => {
-            if let View::ModelConfirm(confirm) = &mut state.view {
-                if confirm.advanced_open && confirm.field == ConfirmField::SeesImages {
-                    confirm.sees_images = match confirm.sees_images {
-                        Some(true) => Some(false),
-                        Some(false) => Some(true),
-                        None => Some(true),
-                    };
-                }
-            }
-        }
         KeyCode::Backspace => {
             if let View::ModelConfirm(confirm) = &mut state.view {
                 confirm.error = None;
                 match confirm.field {
-                    ConfirmField::Model if confirm.extra_models.is_empty() => {
+                    ConfirmField::Model if !confirm.editing && confirm.extra_models.is_empty() => {
                         confirm.model_id.pop();
                     }
                     ConfirmField::ContextBudget => {
@@ -3267,7 +3420,8 @@ async fn handle_model_confirm_key(
             if let View::ModelConfirm(confirm) = &mut state.view {
                 confirm.error = None;
                 match confirm.field {
-                    ConfirmField::Model if confirm.extra_models.is_empty() => {
+                    ConfirmField::Input => confirm.toggle(ch),
+                    ConfirmField::Model if !confirm.editing && confirm.extra_models.is_empty() => {
                         confirm.model_id.push(ch);
                     }
                     ConfirmField::ContextBudget if ch.is_ascii_digit() => {
@@ -3515,7 +3669,7 @@ mod tests {
                 name: None,
                 context_window: Some(1_000_000),
                 max_tokens: Some(131_072),
-                supports_vision: None,
+                input: None,
                 capabilities: Vec::new(),
             }],
             None,
@@ -3829,7 +3983,7 @@ mod tests {
                     name: None,
                     context_window: None,
                     max_tokens: None,
-                    supports_vision: None,
+                    input: None,
                     capabilities: Vec::new(),
                 },
                 ListedModel {
@@ -3837,7 +3991,7 @@ mod tests {
                     name: None,
                     context_window: Some(1_000_000),
                     max_tokens: Some(384_000),
-                    supports_vision: Some(false),
+                    input: Some(vec!["text".into()]),
                     capabilities: Vec::new(),
                 },
                 ListedModel {
@@ -3845,7 +3999,7 @@ mod tests {
                     name: None,
                     context_window: Some(1_000_000),
                     max_tokens: Some(384_000),
-                    supports_vision: Some(true),
+                    input: Some(vec!["text".into(), "image".into()]),
                     capabilities: Vec::new(),
                 },
             ],
@@ -3861,8 +4015,8 @@ mod tests {
         let text: String = lines.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>().join("\n");
         assert!(text.contains("[x] 1 \u{b7} filter: deepseek"));
         assert!(text.contains("[x] deepseek-v4-pro"));
-        assert!(text.contains("context budget 1000.0K \u{b7} sees images no"));
-        assert!(text.contains("context budget 1000.0K \u{b7} sees images yes"));
+        assert!(text.contains(&input_meta(Some(vec!["text".into()]))));
+        assert!(text.contains(&input_meta(Some(vec!["text".into(), "image".into()]))));
         assert!(!text.contains("beam-free"));
     }
 
@@ -3882,7 +4036,7 @@ mod tests {
                 name: None,
                 context_window: Some(1_000_000),
                 max_tokens: Some(384_000),
-                supports_vision: Some(false),
+                input: Some(vec!["text".into()]),
                 capabilities: Vec::new(),
             }],
             None,
@@ -3892,7 +4046,7 @@ mod tests {
         let text: String = lines.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>().join("\n");
         assert!(text.contains("> Model     deepseek-v4-pro"));
         assert!(text.contains("context budget 1000.0K \u{b7} max output 384.0K"));
-        assert!(text.contains("sees images \u{b7} no"));
+        assert!(text.contains(&input_meta(Some(vec!["text".into()]))));
         assert!(text.contains("capabilities not declared"));
         assert!(text.contains("[ enter connect and use ]"));
         assert!(text.contains("[ ^s save only ]"));
@@ -3907,7 +4061,24 @@ mod tests {
         assert_eq!(provider.models[0].api.as_deref(), Some("openai-responses"));
         assert_eq!(provider.models[0].context_window, Some(1_000_000));
         assert_eq!(provider.models[0].max_tokens, Some(384_000));
-        assert_eq!(provider.models[0].supports_vision, Some(false));
+        assert_eq!(
+            provider.models[0].catalog_input.as_ref().unwrap(),
+            &["text"]
+        );
+        let mut confirm = confirm;
+        for key in ['3', '4', '5', '6'] {
+            confirm.toggle(key);
+        }
+        save_provider_and_models(&paths, &confirm).unwrap();
+        let saved = paths.read_config().unwrap();
+        let saved = &saved.providers[0].models[0];
+        assert_eq!(
+            saved.input.as_ref().unwrap(),
+            &["text", "pdf", "audio", "video"]
+        );
+        assert!(saved.pdf_text_only);
+        confirm.toggle('0');
+        assert!(confirm.input.is_none());
     }
 
     #[test]
@@ -3923,7 +4094,7 @@ mod tests {
                         name: None,
                         context_window: None,
                         max_tokens: None,
-                        supports_vision: None,
+                        input: None,
                         capabilities: Vec::new(),
                     },
                     ListedModel {
@@ -3931,7 +4102,7 @@ mod tests {
                         name: None,
                         context_window: Some(1_000_000),
                         max_tokens: Some(384_000),
-                        supports_vision: Some(false),
+                        input: Some(vec!["text".into()]),
                         capabilities: Vec::new(),
                     },
                     ListedModel {
@@ -3939,7 +4110,7 @@ mod tests {
                         name: None,
                         context_window: Some(1_000_000),
                         max_tokens: Some(384_000),
-                        supports_vision: Some(true),
+                        input: Some(vec!["text".into(), "image".into()]),
                         capabilities: Vec::new(),
                     },
                 ],
@@ -3969,7 +4140,7 @@ mod tests {
                 assert_eq!(confirm.model_id, "deepseek-v4-pro");
                 assert_eq!(confirm.context_input, "1000000");
                 assert_eq!(confirm.max_output_input, "384000");
-                assert_eq!(confirm.sees_images, Some(false));
+                assert_eq!(confirm.catalog_input.as_ref().unwrap(), &["text"]);
             }
             _ => panic!("expected ModelConfirm view"),
         }

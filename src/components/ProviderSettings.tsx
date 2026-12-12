@@ -102,7 +102,7 @@ export default function ProviderSettings() {
     const entry = catalog.providers.find(p => p.id === id)!;
     setCatalogOpen(false); setSearch('');
     setBuiltinId(id);
-    setDraft({ ...emptyProvider(), id: entry.id, name: entry.name, baseUrl: entry.baseUrl, category: 'builtin', builtinId: id, format: 'harness', models: entry.models.map(m => ({ ...m, inputTypes: m.inputTypes ?? ['text', 'image'], maxTokens: Math.min(m.maxTokens, m.contextWindow) })) as ProviderModel[] });
+    setDraft({ ...emptyProvider(), id: entry.id, name: entry.name, baseUrl: entry.baseUrl, category: 'builtin', builtinId: id, format: 'harness', models: entry.models.map(m => ({ ...m, maxTokens: Math.min(m.maxTokens, m.contextWindow) })) as ProviderModel[] });
     setPage(0);
   };
   const resetCatalog = () => { setCatalogOpen(false); setCatalogKeyHint(null); };
@@ -111,7 +111,7 @@ export default function ProviderSettings() {
     setDraft({ ...emptyProvider(), id: p.id.replace(/[^A-Za-z0-9_\s-]/g, '').toLowerCase().replace(/[\s-]+/g, '-').replace(/^-|-$/g, '') || 'custom-provider',
       name: p.name, baseUrl: p.base_url, format: formatForApi(p.protocol), api: p.protocol, protocol: p.protocol,
       models: p.models.map(m => ({ id: m.id, name: m.name, enabled: true, api: p.protocol,
-        contextWindow: m.context ?? undefined, maxTokens: m.max_output ?? undefined, inputTypes: m.input_image ? ['text', 'image'] : ['text'] })),
+        contextWindow: m.context ?? undefined, maxTokens: m.max_output ?? undefined, inputTypes: m.input ?? undefined })),
     });
     setCatalogKeyHint(p.key_env); setCatalogOpen(false); setCategory('custom'); setShowKey(false);
     setPage(0); setSearch(''); setError(''); setNotice('');
@@ -123,7 +123,7 @@ export default function ProviderSettings() {
     try {
       const ids = draft.models.map(m => m.id.trim());
       if (ids.some(id => !id) || new Set(ids).size !== ids.length) throw new Error(t('providerSettings.modelIdInvalid'));
-      if (draft.models.some(m => !(m.inputTypes || ['text', 'image']).length)) throw new Error(t('providerSettings.inputTypeRequired'));
+      if (draft.models.some(m => m.input?.length === 0)) throw new Error(t('providerSettings.inputTypeRequired'));
       const data = { ...draft, id: draft.id.trim(), name: draft.name.trim(), baseUrl: draft.baseUrl.trim(), models: draft.models.map(m => ({ ...m, id: m.id.trim(), name: m.name.trim() || m.id.trim() })) };
       const saved = adding ? await createProvider(data) : await updateProvider(selectedId!, data);
       setProviders(prev => adding ? [...prev, saved] : prev.map(p => p.id === selectedId ? saved : p));
@@ -225,13 +225,27 @@ export default function ProviderSettings() {
             <p id="web-search-help" className="mt-2 text-[12px] leading-[18px] text-deepseek-textSecondary">{t('providerSettings.searchHelp')}</p>
           </div>
           <div className="border-t border-deepseek-border pt-4 space-y-3">
-            <div className="flex items-center gap-2"><h4 className="flex-1 text-[14px] font-semibold">{t('providerSettings.models')}</h4><button type="button" disabled={busy || (adding && draft.category !== 'builtin')} onClick={fetchModels} className={buttonClass}><RefreshCw size={12} className="inline mr-1" />{t('providerSettings.fetchModels')}</button><button type="button" onClick={() => { edit({ models: [...draft.models, { id: `model-${Date.now()}`, name: t('providerSettings.newModel'), enabled: true, inputTypes: ['text', 'image'], api: draft.category === 'builtin' ? draft.models[0]?.api : (draft.protocol || 'openai-responses') }] }); setSearch(''); setPage(Math.floor(draft.models.length / pageSize)); }} className={buttonClass}>{t('providerSettings.addModel')}</button></div>
+            <div className="flex items-center gap-2"><h4 className="flex-1 text-[14px] font-semibold">{t('providerSettings.models')}</h4><button type="button" disabled={busy || (adding && draft.category !== 'builtin')} onClick={fetchModels} className={buttonClass}><RefreshCw size={12} className="inline mr-1" />{t('providerSettings.fetchModels')}</button><button type="button" onClick={() => { edit({ models: [...draft.models, { id: `model-${Date.now()}`, name: t('providerSettings.newModel'), enabled: true, api: draft.category === 'builtin' ? draft.models[0]?.api : (draft.protocol || 'openai-responses') }] }); setSearch(''); setPage(Math.floor(draft.models.length / pageSize)); }} className={buttonClass}>{t('providerSettings.addModel')}</button></div>
             {searchBox}
             <p className="text-[12px] leading-[18px] text-deepseek-textSecondary">{t('providerSettings.modelsHelp')}</p>
             {visibleModels.slice(page * pageSize, (page + 1) * pageSize).map(({ m, index }) => <div key={index} className="border border-deepseek-border rounded-lg p-3 space-y-3">
               <div className="flex gap-2 items-center"><input type="checkbox" aria-label={t('providerSettings.enableModel', { name: m.name })} checked={m.enabled !== false} onChange={e => updateModel(index, { enabled: e.target.checked })} /><input required aria-label={t('providerSettings.modelId')} className={inputClass} value={m.id} onChange={e => updateModel(index, { id: e.target.value })} /><input required aria-label={t('providerSettings.modelName')} className={inputClass} value={m.name} onChange={e => updateModel(index, { name: e.target.value })} /><button type="button" className="btn-icon btn-icon-danger p-2" aria-label={t('providerSettings.deleteModel', { name: m.name })} onClick={() => { edit({ models: draft.models.filter((_, i) => i !== index) }); setPage(0); }}><Trash2 size={14} /></button></div>
               <div className="grid grid-cols-2 gap-2"><TokenField label={t('providerSettings.contextWindow')} placeholder="256K / 1M" value={m.contextWindow} onChange={value => updateModel(index, { contextWindow: value })} /><TokenField label={t('providerSettings.maxOutput')} placeholder="32K" value={m.maxTokens} onChange={value => updateModel(index, { maxTokens: value })} /></div>
-              <div className="text-[12px] font-medium text-deepseek-textSecondary">{t('providerSettings.inputTypes')}<div className="flex gap-4 mt-1 text-deepseek-text">{['text', 'image'].map(type => <label key={type} className="flex gap-1.5 items-center"><input type="checkbox" checked={(m.inputTypes || ['text', 'image']).includes(type)} onChange={e => { const input = m.inputTypes || ['text', 'image']; updateModel(index, { inputTypes: e.target.checked ? [...input, type] : input.filter(t => t !== type) }); }} />{type === 'text' ? t('providerSettings.text') : t('providerSettings.image')}</label>)}</div></div>
+              <fieldset className="text-[12px] font-medium text-deepseek-textSecondary col-span-full">
+                <legend>{t('providerSettings.inputTypes')} {!m.input && !m.inputTypes && `· ${t('providerSettings.unknownInput')}`}</legend>
+                <div className="flex flex-wrap gap-4 mt-1 text-deepseek-text">
+                  <label><input type="checkbox" checked={!m.input} onChange={e => updateModel(index, { input: e.target.checked ? null : m.inputTypes ?? ['text'] })} /> {t('providerSettings.autoInput')}</label>
+                  {(['text', 'image', 'pdf', 'audio', 'video'] as const).map(type => {
+                    const input = m.input ?? m.inputTypes;
+                    return <label key={type} className="flex gap-1.5 items-center"><input type="checkbox" checked={!!input?.includes(type)}
+                      ref={el => { if (el) el.indeterminate = !input; }} onChange={e => {
+                        const current = input ?? ['text'];
+                        updateModel(index, { input: e.target.checked ? [...new Set([...current, type])] : current.filter(v => v !== type) });
+                      }} />{t(`providerSettings.${type}`)}</label>;
+                  })}
+                  <label><input type="checkbox" checked={!!m.pdfTextOnly} onChange={e => updateModel(index, { pdfTextOnly: e.target.checked })} /> {t('providerSettings.pdfTextOnly')}</label>
+                </div>
+              </fieldset>
               <label className="block text-[12px] font-medium text-deepseek-textSecondary">{t('providerSettings.imageMode')}<select aria-label={`${t('providerSettings.imageMode')} ${m.name}`} className={`${inputClass} mt-1`} value={m.imageMode || 'auto'} onChange={e => updateModel(index, { imageMode: e.target.value === 'auto' ? null : e.target.value as ProviderModel['imageMode'] })}>
                 <option value="auto">{t('providerSettings.imageAuto')}</option>
                 <option value="preserve">{t('providerSettings.imagePreserve')}</option>

@@ -8,8 +8,8 @@ import { useUIStore } from '../stores/useUIStore';
 vi.mock('../api', () => ({ createProvider: vi.fn(), getProviders: vi.fn(), getThirdPartyProviders: vi.fn() }));
 const provider: ThirdPartyProvider = {
   id: 'Test.Gateway', name: 'Example Gateway', protocol: 'openai-responses', base_url: 'https://gateway.example/v1', key_env: 'EXAMPLE_KEY',
-  models: [{ id: 'm', name: 'Model', context: 128000, max_output: 4096, input_image: true },
-    { id: 't', name: 'Text only', context: null, max_output: null, input_image: false }],
+  models: [{ id: 'm', name: 'Model', context: 128000, max_output: 4096, input: ['text', 'image', 'video'] },
+    { id: 't', name: 'Text only', context: null, max_output: null, input: ['text'] }],
 };
 const catalog: ThirdPartyCatalog = { providers: [provider], fetched_at: 86400, stale: false };
 beforeEach(() => {
@@ -106,7 +106,7 @@ it.each([
   await user.click(within(key.closest('form')!).getByRole('button', { name: 'Add provider' }));
   expect(createProvider).toHaveBeenCalledWith(expect.objectContaining({
     id: 'testgateway', category: 'custom', apiKey: 'fixture', format, protocol,
-    models: [expect.objectContaining({ id: 'm', contextWindow: 128000, maxTokens: 4096, inputTypes: ['text', 'image'], api: protocol }),
+    models: [expect.objectContaining({ id: 'm', contextWindow: 128000, maxTokens: 4096, inputTypes: ['text', 'image', 'video'], api: protocol }),
       expect.objectContaining({ id: 't', inputTypes: ['text'], api: protocol })],
   }));
   expect(await screen.findByText('Saved to the local configuration file')).toBeVisible();

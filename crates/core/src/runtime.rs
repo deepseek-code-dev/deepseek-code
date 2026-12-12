@@ -225,11 +225,8 @@ impl RuntimePaths {
         if !path.exists() {
             return Ok(AppConfig::default());
         }
-        let mut config: AppConfig = serde_json::from_str(&std::fs::read_to_string(&path)?)
+        let config: AppConfig = serde_json::from_str(&std::fs::read_to_string(&path)?)
             .with_context(|| format!("Invalid config: {}", path.display()))?;
-        // Match `ConfigManager`: stored flags written before images were the
-        // default must not hide the image policy for a known multimodal model.
-        crate::config::normalize_model_capabilities(&mut config);
         Ok(config)
     }
 
@@ -246,13 +243,8 @@ impl RuntimePaths {
         if !path.exists() {
             return Ok(Vec::new());
         }
-        let mut providers: Vec<Provider> = serde_json::from_str(&std::fs::read_to_string(&path)?)
+        let providers: Vec<Provider> = serde_json::from_str(&std::fs::read_to_string(&path)?)
             .with_context(|| format!("Invalid providers: {}", path.display()))?;
-        for provider in &mut providers {
-            for model in &mut provider.models {
-                crate::native_engine::provider_manager::normalize_model_vision(model);
-            }
-        }
         Ok(providers)
     }
 
@@ -285,24 +277,21 @@ pub fn provider_from_config(p: &ProviderConfig) -> Provider {
         models: p
             .models
             .iter()
-            .map(|m| {
-                let mut model = ModelConfig {
-                    id: m.id.clone(),
-                    name: m.name.clone(),
-                    enabled: m.enabled,
-                    max_tokens: m.max_tokens,
-                    context_window: m.context_window,
-                    supports_text: m.supports_text,
-                    supports_vision: m.supports_vision,
-                    image_mode: m.image_mode.clone(),
-                    api: m.api.clone(),
-                    effort: None,
-                    fast: false,
-                    supports_web_search: false,
-                    reasoning_replay: m.reasoning_replay,
-                };
-                crate::native_engine::provider_manager::normalize_model_vision(&mut model);
-                model
+            .map(|m| ModelConfig {
+                id: m.id.clone(),
+                name: m.name.clone(),
+                enabled: m.enabled,
+                max_tokens: m.max_tokens,
+                context_window: m.context_window,
+                input: m.input.clone(),
+                catalog_input: m.catalog_input.clone(),
+                pdf_text_only: m.pdf_text_only,
+                image_mode: m.image_mode.clone(),
+                api: m.api.clone(),
+                effort: None,
+                fast: false,
+                supports_web_search: false,
+                reasoning_replay: m.reasoning_replay,
             })
             .collect(),
     }
@@ -1366,7 +1355,7 @@ mod data_dir_tests {
     }
 
     #[test]
-    fn providers_file_repairs_stale_vision_flags_and_config_is_normalized() {
+    fn providers_and_config_ignore_legacy_vision_flags() {
         let root = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::new(root.path().join("data")).unwrap();
         std::fs::create_dir_all(paths.layout().config_root()).unwrap();
@@ -1380,8 +1369,8 @@ mod data_dir_tests {
         )
         .unwrap();
         let providers = paths.providers().unwrap();
-        assert_eq!(providers[0].models[0].supports_vision, Some(true));
-        assert_eq!(providers[0].models[1].supports_vision, Some(false));
+        assert_eq!(providers[0].models[0].inputs(), None);
+        assert_eq!(providers[0].models[1].accepts("image"), Some(false));
 
         std::fs::remove_file(paths.layout().config_file("providers.json")).unwrap();
         std::fs::write(
@@ -1394,7 +1383,7 @@ mod data_dir_tests {
         )
         .unwrap();
         let config = paths.read_config().unwrap();
-        assert_eq!(config.providers[0].models[0].supports_vision, Some(true));
+        assert_eq!(config.providers[0].models[0].input, None);
     }
 }
 

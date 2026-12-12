@@ -80,9 +80,21 @@ fn retains_all_text_models_sorted_by_id_and_optional_limits() {
     let models = &minimax.models;
     assert_eq!(models.len(), 2);
     assert_eq!(models[0].id, "MiniMax-M2.1");
-    assert!(!models[0].input_image);
+    assert_eq!(models[0].input.as_ref().unwrap(), &["text"]);
     assert_eq!(models[1].name, "MiniMax-M3.1-Flash");
-    assert!(models[1].input_image && models[1].reasoning && models[1].tool_call);
+    assert_eq!(
+        models[1].input.as_ref().unwrap(),
+        &["text", "image", "video"]
+    );
+    assert!(models[1].reasoning && models[1].tool_call);
+    let mut fixture: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+    fixture["google"]["api"] = serde_json::json!("https://example.invalid");
+    let all = parse::providers(&serde_json::to_vec(&fixture).unwrap()).unwrap();
+    let google = all.iter().find(|p| p.id == "google").unwrap();
+    assert_eq!(
+        google.models[0].input.as_ref().unwrap(),
+        &["text", "image", "video", "audio", "pdf"]
+    );
     assert_eq!(
         (models[1].context, models[1].max_output),
         (Some(1000000), Some(524288))
