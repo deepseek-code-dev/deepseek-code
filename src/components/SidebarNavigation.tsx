@@ -4,6 +4,8 @@ import { ChevronDown, Folder, Search, Wrench, Puzzle, SquarePen, Terminal, Cpu, 
 import { useNavigate } from 'react-router-dom';
 import { useI18n } from '../hooks/useI18n';
 import { useGeneralSettingsStore } from '../stores/useGeneralSettingsStore';
+import Modal from './ui/Modal';
+import { ComputerUsePermissionCard } from './ComputerUsePermissionCard';
 
 const isMacPlatform = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
 export const SEARCH_SHORTCUT_LABEL = isMacPlatform ? '⌘K' : 'Ctrl K';
@@ -16,6 +18,7 @@ export default function SidebarNavigation({ collapsed, onNewChat, onSearch, onPa
   const { t } = useI18n();
   const showCodingView = useGeneralSettingsStore(state => state.showCodingView);
   const [expanded, setExpanded] = useState<string | null>(null);
+  const [showComputerUse, setShowComputerUse] = useState(false);
   const [position, setPosition] = useState({ left: 48, top: 96 });
   const menuRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -51,7 +54,7 @@ export default function SidebarNavigation({ collapsed, onNewChat, onSearch, onPa
     { label: t('sidebar.knowledge'), icon: BookOpen, action: () => onPanel('knowledge') },
     { label: t('sidebar.appStudio'), icon: LayoutGrid, action: () => onPanel('appstudio') },
     { label: t('sidebar.swarmCollaboration'), icon: Users, action: onSwarm },
-    { label: t('sidebar.computerUse'), icon: Monitor, action: () => onPanel('computerUse') },
+    { label: t('sidebar.computerUse'), icon: Monitor, action: () => setShowComputerUse(true) },
     { label: t('sidebar.browser'), icon: Globe, action: () => onPanel('browser') },
   ];
   const extensions = [
@@ -89,6 +92,9 @@ export default function SidebarNavigation({ collapsed, onNewChat, onSearch, onPa
       {!collapsed && <><span className="flex-1">{t('sidebar.search')}</span><kbd className="kbd">{SEARCH_SHORTCUT_LABEL}</kbd></>}
     </button>
     {toolbar && createPortal(groups, toolbar)}
+    {showComputerUse && <Modal isOpen title={t('sidebar.computerUse')} onClose={() => setShowComputerUse(false)}>
+      <ComputerUsePermissionCard />
+    </Modal>}
     {collapsed && <button type="button" aria-label={t('sidebar.projects')} title={t('sidebar.projects')} onClick={() => navigate('/projects')} className={rowClass}><Folder size={16} /></button>}
   </nav>;
 }
