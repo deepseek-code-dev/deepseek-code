@@ -101,10 +101,23 @@ impl EventSource for UnixInternalEventSource {
                         loop {
                             match self.tty_fd.read(&mut self.tty_buffer) {
                                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-                                Ok(read_count) => self.parser.advance(
-                                    &self.tty_buffer[..read_count],
-                                    read_count == TTY_BUFFER_SIZE,
-                                ),
+                                Ok(read_count) => {
+                                    // Mio is edge-triggered. A full read can leave
+                                    // more input in the tty (including a CPR) with
+                                    // no new edge when we return the first event.
+                                    // Rearm rather than blocking on a second read.
+                                    if read_count == TTY_BUFFER_SIZE {
+                                        self.poll.registry().reregister(
+                                            &mut SourceFd(&self.tty_fd.raw_fd()),
+                                            TTY_TOKEN,
+                                            Interest::READABLE,
+                                        )?;
+                                    }
+                                    self.parser.advance(
+                                        &self.tty_buffer[..read_count],
+                                        read_count == TTY_BUFFER_SIZE,
+                                    );
+                                }
                                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                                 Err(e) => return Err(e),

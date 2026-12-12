@@ -202,15 +202,22 @@ impl LiveTurn {
         let (ready, initialized) = mpsc::sync_channel(1);
         let mode = mode.to_owned();
         let worker = thread::spawn(move || {
-            let result = terminal::enable_raw_mode()
-                // Capture tool disclosure clicks and drag selection.
-                .and_then(|_| execute!(crate::terminal_output::stderr(), EnableBracketedPaste, EnableMouseCapture));
-            if result.is_err() {
-                let _ = terminal::disable_raw_mode();
+            if terminal::enable_raw_mode().is_err() {
                 let _ = ready.send(false);
                 return;
             }
             let _guard = RawGuard;
+            // Arm cleanup before either enable can partially succeed.
+            if execute!(
+                crate::terminal_output::stderr(),
+                EnableBracketedPaste,
+                EnableMouseCapture
+            )
+            .is_err()
+            {
+                let _ = ready.send(false);
+                return;
+            }
             let _ = ready.send(true);
             let mut state = State::new(mode);
             state.bindings = bindings;
@@ -386,7 +393,7 @@ struct RawGuard;
 impl Drop for RawGuard {
     fn drop(&mut self) {
         let _ = execute!(crate::terminal_output::stderr(), DisableBracketedPaste, DisableMouseCapture);
-        let _ = terminal::disable_raw_mode();
+        super::screen_mode::restore_input(false);
     }
 }
 #[derive(Default, Clone)]

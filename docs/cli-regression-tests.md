@@ -195,7 +195,12 @@ Windows 另跑 `cargo test --locked -p deepseek-code-cli --test worker_sessions 
 2. 按 `PageUp` 或向上滚轮进入历史视图，样式与主屏一致，能一直翻到会话第一轮；未停在底部时最后一行居中显示 `Jump to bottom (Ctrl+End) ↓`，`Ctrl+End` 回到底部。
 3. 让模拟回复逐行延迟，提交新提示后在回复期间按 `PageUp`：新的消息到达时提示变为 `1 new message (Ctrl+End) ↓` 或 `N new messages`；该轮结束时视图停在原位置、提示仍在，而不是跳回底部；`Ctrl+End` 后看到新回复的末行和页脚。
 
-自动检查：`cargo test --locked -p deepseek-code-cli --bin dcl -- replay_tail replay_rows message_count transcript_pager`。终端回复光标位置超时的回退由 `unreadable_cursor_row_falls_back_to_the_guess` 覆盖，真实的慢终端未在 PTY 中复现。2026-12-07 的 Linux PTY 记录在开发目录 `runs/resume-tail/`；macOS 与 Windows ConPTY 未运行。
+自动检查：`cargo test --locked -p deepseek-code-cli --bin dcl -- replay_tail replay_rows message_count transcript_pager cursor_tests`。2026-12-07 的 Linux PTY 记录在开发目录 `runs/resume-tail/`；macOS 与 Windows ConPTY 未运行。
+
+### 慢终端、Page Up 和退出后的输入队列
+
+- Linux：`cargo test --locked -p deepseek-code-cli --test terminal_pty -- cursor_timeout:: terminal_hangup::`。在 inline 模式完成一轮后，改变窗口大小触发光标查询，分别在 3 秒后回复和完全不回复。不得报 stdout 错误或退出；迟到的 `CSI 2;1R` 不能进入草稿或代替下一次查询的回答。另测连续移动鼠标、Page Up 和滚轮报告，Ctrl+End 返回后提交新问题，必须收到新答复；已知行号时不发查询。退出时与 Enter 一起发送鼠标报告，后继 shell 读取 0 字节。真实输出失败和断开仍由 `terminal_output::`、`terminal_hangup::` 覆盖。
+- 手工补测 SSH、macOS、Windows Terminal / ConPTY（Windows 使用控制台 API，不等 ANSI 光标回复）：长回复结束后立刻 Page Up、移动鼠标并滚轮滚动，回到底部，调整窗口大小并继续提问。切换历史、面板和运行视图时连续输入不得丢字。分别正常退出、触发可控 I/O 错误、发送可捕获终止信号、用测试版本触发 panic 展开。确认先关闭鼠标和括号粘贴，清空待处理输入后恢复控制台模式，shell 不出现鼠标报告、位置回复或多余按键，输入、回显、粘贴正常。强杀或终端已断开时不保证能写出复位序列。
 
 ### `/effort` 跨启动记忆
 

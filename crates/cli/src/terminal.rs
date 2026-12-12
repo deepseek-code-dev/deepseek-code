@@ -95,7 +95,25 @@ fn cursor_position_when(raw: bool) -> std::io::Result<(u16, u16)> {
             "the cursor position needs the terminal in raw mode",
         ));
     }
-    crossterm::cursor::position().map_err(crate::terminal_output::stdout_error)
+    #[cfg(unix)]
+    {
+        crossterm::cursor::query_position_raw().map_err(cursor_error)
+    }
+    // GetConsoleScreenBufferInfo only reads the console. It never writes stdout.
+    #[cfg(windows)]
+    crossterm::cursor::position()
+}
+
+#[cfg(unix)]
+fn cursor_error(error: crossterm::cursor::PositionError) -> std::io::Error {
+    use crossterm::cursor::PositionError;
+    match error {
+        PositionError::Write(error) => crate::terminal_output::stdout_error(error),
+        PositionError::Read(error) => {
+            crate::signals::check_terminal_hangup();
+            error
+        }
+    }
 }
 
 /// Terminal columns and rows. A pty without a winsize (`script` creates one by
@@ -656,6 +674,30 @@ fn writeln_recorded(
 
 #[cfg(test)]
 mod cursor_tests {
+    #[cfg(unix)]
+    #[test]
+    fn only_the_write_side_of_a_cursor_probe_notifies_stdout() {
+        use crossterm::cursor::PositionError::{Read, Write};
+        use std::io::{Error, ErrorKind};
+        // The listener is thread-local. Do not install it on a test pool thread.
+        std::thread::spawn(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            crate::terminal_output::observe_stdout_on_this_thread(move |e| tx.send(e).unwrap());
+            let timeout = super::cursor_error(Read(ErrorKind::TimedOut.into()));
+            assert_eq!(timeout.kind(), ErrorKind::TimedOut);
+            for code in [libc::ENOSPC, libc::EPIPE, libc::EIO] {
+                let read = super::cursor_error(Read(Error::from_raw_os_error(code)));
+                assert_eq!(read.raw_os_error(), Some(code));
+                assert!(rx.try_recv().is_err());
+                let write = super::cursor_error(Write(Error::from_raw_os_error(code)));
+                assert_eq!(write.raw_os_error(), Some(code));
+                rx.try_recv().expect("failed write must reach stdout listener");
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
     /// An unreadable cursor row yields the caller's guess instead of an error
     /// that would end the prompt (and the session) after a late terminal reply.
     #[test]

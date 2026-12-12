@@ -174,6 +174,10 @@ fn repaint_main_viewport_to(
     out.write_all(frame.as_bytes())?;
     out.write_all(b"\x1b[?25h\x1b[?2026l")?;
     out.flush()?;
+    // repaint() leaves the cursor at the transcript end, even if a resize
+    // invalidated the old frame while history was open.
+    screen.top = Some(bottom);
+    screen.transcript_end = Some(bottom.into());
     screen.invalidated = true;
     Ok(true)
 }
@@ -289,7 +293,9 @@ impl Default for PromptEditor {
         }
     }
 }
-struct RawMode;
+struct RawMode {
+    exiting: bool,
+}
 impl Drop for RawMode {
     fn drop(&mut self) {
         let _ = execute!(
@@ -298,7 +304,7 @@ impl Drop for RawMode {
             DisableMouseCapture,
             ResetColor
         );
-        let _ = terminal::disable_raw_mode();
+        crate::terminal::screen_mode::restore_input(self.exiting);
     }
 }
 /// Moves the cursor between the rows of a multi-line prompt; false at the edges.
@@ -2023,7 +2029,22 @@ impl PromptEditor {
         yielded: &std::sync::atomic::AtomicBool,
     ) -> io::Result<Option<super::PromptEvent>> {
         terminal::enable_raw_mode()?;
-        let _raw = RawMode;
+        let mut raw = RawMode { exiting: false };
+        let result = self.readline_raw(prompt, yielded);
+        raw.exiting = match &result {
+            Ok(None) => true,
+            Ok(Some(super::PromptEvent::Line(line))) => !should_handoff_submit(line),
+            Err(err) => !matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted),
+            _ => false,
+        };
+        result
+    }
+
+    fn readline_raw(
+        &mut self,
+        prompt: &str,
+        yielded: &std::sync::atomic::AtomicBool,
+    ) -> io::Result<Option<super::PromptEvent>> {
         // Capture both tool disclosure clicks and drag selection.
         execute!(crate::terminal_output::stderr(), EnableBracketedPaste, EnableMouseCapture)?;
         let mut input_reader = crate::terminal::paste_input::Reader::new()?;
@@ -2884,6 +2905,7 @@ impl PromptEditor {
                         )?;
                         out.flush()?;
                         screen = Screen::pinned();
+                        screen.top = Some(bottom);
                     } else {
                         // In inline mode, let the terminal reflow lines above the
                         // composer instead of repainting from row 1 (which duplicates
@@ -3064,8 +3086,9 @@ impl PromptEditor {
                         }
                         continue;
                     }
-                    let cursor_y = crate::terminal::cursor_row_or(rows.saturating_sub(1));
-                    let origin = cursor_y.saturating_sub(screen.cursor_row as u16);
+                    // The last pinned draw already placed the frame. A mouse
+                    // event must not block the input stream on another DSR.
+                    let origin = screen.top.unwrap_or_else(|| rows.saturating_sub(screen.height as u16));
                     let transcript_bottom = screen.transcript_end.unwrap_or(origin as usize) as u16;
                     let mut snapshot = above.screen(transcript_bottom, rows);
                     for (index, (text, _)) in screen.previous.iter().enumerate() {
