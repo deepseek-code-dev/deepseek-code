@@ -880,6 +880,7 @@ pub(super) async fn stream_body(
     let account_state = provider.binding_snapshot();
     let (entry, _) = metadata(provider)?;
     let (protocol, api) = resolved_transport(provider)?;
+    let body=crate::media::expand(body,&provider.model,protocol).await;
     let key = credential(provider, entry["id"].as_str().unwrap_or_default());
     let (url, region) = resolve_endpoint(provider, protocol, api, &key)?;
     let transport_headers = catalog_headers(entry, protocol, api, &key, initiator, vision)?;

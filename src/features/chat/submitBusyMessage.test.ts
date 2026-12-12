@@ -1,5 +1,5 @@
 import { beforeEach, expect, it, vi } from 'vitest';
-import { submitBusyMessage } from './submitBusyMessage';
+import { attachmentBlock, submitBusyMessage } from './submitBusyMessage';
 import { useBusySendStore } from '../../stores/useBusySendStore';
 import type { PendingFile } from '../../components/FileUploadPreview';
 import { readFile } from '@tauri-apps/plugin-fs';
@@ -7,6 +7,13 @@ import { readFile } from '@tauri-apps/plugin-fs';
 vi.mock('@tauri-apps/plugin-fs', () => ({ readFile: vi.fn() }));
 
 beforeEach(() => vi.restoreAllMocks());
+
+it.each(['%PDF-1.5', 'RIFF1234WAVE', '0000ftypisom', 'fLaC'])('snapshots %s bytes even with a misleading image name', async signature => {
+  const file = new File([signature], 'clip.png', { type: 'image/png' });
+  const pending = { file, fileName: file.name, fileType: 'image', size: file.size, mimeType: file.type, status: 'done' } as PendingFile;
+  expect(await attachmentBlock(pending)).toMatchObject({ type: 'attachment', source: { data: btoa(signature) } });
+  expect(await attachmentBlock({ ...pending, size: 17 * 1024 * 1024 })).toMatchObject({ type: 'text', text: expect.stringContaining('16 MiB') });
+});
 
 function nativeFile(name: string, mimeType: string): PendingFile {
   return { id: name, fileId: `local:${name}`, fileName: name, mimeType, file: new File([], name),

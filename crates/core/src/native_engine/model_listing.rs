@@ -803,6 +803,7 @@ mod tests {
 
     #[test]
     fn imports_modalities_without_collapsing_to_vision() {
+        use serde_json::json;
         for entry in [
             json!({"architecture":{"input_modalities":["text","image","application/pdf","audio/wav","video/mp4"]}}),
             json!({"supportedInputModalities":["TEXT","IMAGE","DOCUMENT","AUDIO","VIDEO","audio"]}),

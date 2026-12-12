@@ -135,15 +135,16 @@ pub(crate) fn image_paths(workspace: &Path, prompt: &str) -> Vec<PathBuf> {
         }
     }
     for word in image_path_words(prompt) {
+        let mentioned = word.trim_start_matches('(').starts_with('@');
         let word = word
             .trim_start_matches(|ch| matches!(ch, '"' | '\'' | '@' | '('))
             .trim_end_matches(|ch| matches!(ch, '"' | '\'' | ',' | ';' | ')' | '?' | '!'));
         let candidate = Path::new(word);
-        if image_media_type(candidate).is_none() {
+        if !mentioned && image_media_type(candidate).is_none() {
             continue;
         }
         let path = if candidate.is_absolute() { candidate.to_path_buf() } else { workspace.join(candidate) };
-        if path.is_file() && !paths.contains(&path) {
+        if path.is_file() && !paths.contains(&path) && (image_media_type(&path).is_some() || deepseek_code_core::media::sniff_file(&path).is_some()) {
             paths.push(path);
         }
     }
@@ -165,7 +166,11 @@ pub(crate) fn content_from_paths(workspace: &Path, prompt: &str, paths: &[PathBu
     let text = crate::mentions::expand(workspace, prompt).unwrap_or_else(|| prompt.to_owned());
     let mut blocks = vec![json!({"type": "text", "text": text})];
     for path in paths {
-        blocks.push(image_block_from_file(&path)?);
+        if deepseek_code_core::media::sniff_file(path).is_some_and(|mime| !mime.starts_with("image/")) {
+            blocks.push(deepseek_code_core::media::from_file(path)?);
+        } else {
+            blocks.push(image_block_from_file(path)?);
+        }
     }
     Ok(Value::Array(blocks))
 }

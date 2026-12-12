@@ -42,6 +42,9 @@ pub fn definition() -> super::ToolDefinition {
             "type": "object",
             "properties": {
                 "file_path": {"description": "Path to a single file; relative paths resolve against the working directory.", "type": "string"},
+                "start_seconds": {"description": "Video segment start. Without a range, sample frames evenly across the video.", "type":"number", "minimum":0},
+                "end_seconds": {"description": "Video segment end (up to 60 seconds per segment).", "type":"number", "exclusiveMinimum":0},
+                "fps": {"description": "Video sample rate (up to 12 frames total).", "type":"number", "exclusiveMinimum":0, "maximum":5},
                 "offset": {"description": "First line to return, 1-based (0 is treated as 1); defaults to 1.", "type": "integer", "minimum": 0},
                 "limit": {"description": "Maximum lines to return; defaults to 2000 and must be greater than 0.", "type": "integer", "exclusiveMinimum": 0},
                 "pages": {"description": "PDF page range such as \"2\" or \"3-7\", at most 20 pages, required when the PDF has more than 10 pages. Scanned pages are recognized locally with layout analysis (auto seal/table/formula when installed) and marked (OCR from <image_path>).", "type": "string"},
@@ -352,7 +355,8 @@ fn prepare_read_single(input: Value, cwd: &str, session: Option<&SessionDb>) -> 
         return Ok(PreparedRead::Done(problem));
     }
     let extension = extension_of(&path);
-    if extension == "pdf" {
+    let detected=crate::media::sniff_file(&path);
+    if detected==Some("application/pdf") || (detected.is_none() && extension=="pdf") {
         // Validate the optional argument before the expensive read.
         let pages = optional_pages(&input)?.map(str::to_owned);
         let (bytes, stamp) = match session {
@@ -477,7 +481,8 @@ async fn finish_pdf(
     service: Option<&crate::ocr::OcrService>,
     events: mpsc::Sender<EngineEvent>,
 ) -> Result<Value> {
-    let value = crate::ocr::pdf::read_pdf(crate::ocr::pdf::PdfReadRequest {
+    let marker = crate::media::read_marker(&prepared.display_path, &prepared.bytes, &json!({"pages":prepared.pages}));
+    let mut value = crate::ocr::pdf::read_pdf(crate::ocr::pdf::PdfReadRequest {
         display_path: prepared.display_path,
         bytes: prepared.bytes,
         pages: prepared.pages.as_deref(),
@@ -495,6 +500,9 @@ async fn finish_pdf(
     })
     .await?;
     commit_read(session, prepared.stamp).await?;
+    if let Some(text)=value["content"].as_str() {
+        value["content"]=json!(format!("{marker}\n{text}"));
+    }
     Ok(value)
 }
 
@@ -530,7 +538,10 @@ pub(crate) fn execute_bound(input: Value, cwd: &str, session: Option<&SessionDb>
 }
 
 fn render_ordinary(path: &Path, extension: &str, input: &Value, bytes: Vec<u8>) -> Result<Value> {
-    if image_media_type(extension).is_some() {
+    if crate::media::detect(&bytes).is_some() {
+        return Ok(json!({"content":crate::media::read_marker(path, &bytes, input)}));
+    }
+    if image_media_type(extension).is_some() || crate::runtime::image_media_type_from_bytes(&bytes).is_some() {
         return image(path, extension, &bytes);
     }
     let pages = optional_pages(input)?;

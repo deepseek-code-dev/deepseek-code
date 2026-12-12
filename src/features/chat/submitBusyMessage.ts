@@ -2,8 +2,7 @@ import type { PendingFile } from '../../components/FileUploadPreview';
 import { useBusySendStore } from '../../stores/useBusySendStore';
 import { readImageDataUrl, type UserContent } from '../../utils/userContent';
 
-// The native picker registers a zero-copy reference. Only busy sends need
-// an independent snapshot for replay after the original has gone away.
+// The native picker registers a zero-copy reference. Snapshot it for replay.
 async function attachmentFile(file: PendingFile): Promise<File> {
   if (!file.fileId?.startsWith('local:')) return file.file;
   let bytes: Uint8Array<ArrayBuffer>;
@@ -18,6 +17,26 @@ async function attachmentFile(file: PendingFile): Promise<File> {
   return new File([bytes], file.fileName, { type: file.mimeType });
 }
 
+export async function attachmentBlock(file: PendingFile, includeText = false) {
+  if (file.status !== 'done') throw new Error('Wait for attachments to finish uploading.');
+  if (file.source === 'github') throw new Error('Repository attachments cannot be queued. Send a text instruction referencing the repository.');
+  if (file.size > 16 * 1024 * 1024) {
+    return { type: 'text', text: `[${file.fileName}: exceeds 16 MiB. Select a smaller file or segment.]` };
+  }
+  const original = await attachmentFile(file);
+  const { url, data, mediaType } = await readImageDataUrl(original, `Cannot read attachment: ${file.fileName}`);
+  // The core checks the signature again and determines the actual stream type.
+  const head = atob(data.slice(0, 16));
+  const media = /^(%PDF-|ID3|fLaC|OggS|\x1a\x45\xdf\xa3|\xff[\xe0-\xff])/.test(head)
+    || head.slice(4, 8) === 'ftyp' || (head.startsWith('RIFF') && ['WAVE', 'AVI '].includes(head.slice(8, 12)));
+  if (!media && (file.fileType === 'image' || mediaType.startsWith('image/'))) {
+    return { type: 'image_url', image_url: { url }, fileName: file.fileName, size: original.size };
+  }
+  if (!includeText && !media) return null;
+  return { type: 'attachment', fileName: file.fileName, size: original.size,
+    source: { type: 'base64', media_type: file.mimeType || 'application/octet-stream', data } };
+}
+
 export async function submitBusyMessage(
   conversationId: string,
   text: string,
@@ -27,22 +46,8 @@ export async function submitBusyMessage(
   const blocks: Record<string, any>[] = [];
   if (text) blocks.push({ type: 'text', text });
   for (const file of files) {
-    if (file.status !== 'done') throw new Error('Wait for attachments to finish uploading.');
-    const original = await attachmentFile(file);
-    if (file.fileType === 'image' || file.mimeType.startsWith('image/')) {
-      const { url } = await readImageDataUrl(original, `Cannot read image: ${file.fileName}`);
-      blocks.push({ type: 'image_url', image_url: { url }, fileName: file.fileName, size: original.size });
-    } else {
-      if (file.source === 'github') throw new Error('Repository attachments cannot be queued. Send a text instruction referencing the repository.');
-      const data = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result).split(',')[1]);
-        reader.onerror = () => reject(new Error(`Cannot read attachment: ${file.fileName}`));
-        reader.readAsDataURL(original);
-      });
-      blocks.push({ type: 'attachment', fileName: file.fileName, size: original.size,
-        source: { type: 'base64', media_type: file.mimeType || 'application/octet-stream', data } });
-    }
+    const block = await attachmentBlock(file, true);
+    if (block) blocks.push(block);
   }
   const content: UserContent = files.length ? blocks : text;
   await useBusySendStore.getState().enqueue(conversationId, content, behavior === 'steer' ? 'steer' : 'next_turn');

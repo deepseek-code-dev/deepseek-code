@@ -378,6 +378,7 @@ impl OpenAIClient {
                 }
             }
         }
+        let body=crate::media::expand(body,&provider.model,"openai-completions").await;
         let harness_headers = self.request_options.headers(provider)?;
         let identity = super::request_identity::RequestIdentity::from_options(
             None,
@@ -628,6 +629,7 @@ impl OpenAIClient {
         );
         let url = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
 
+        let body=crate::media::expand(body,&provider.model,"openai-completions").await;
         if let Some(capture) = context_capture {
             capture
                 .record_transport(

@@ -1,4 +1,4 @@
-import { contentBlocks, hasUnavailableImages, readImageDataUrl, replaceUserText, type UserContent } from '../utils/userContent';
+import { contentBlocks, hasUnavailableImages, replaceUserText, type UserContent } from '../utils/userContent';
 import { appendPdfManifestsToMessage } from '../utils/pdfManifest';
 import { useComposerDrop } from '../features/chat/useComposerDrop';
 import PlanApprovalController from '../features/chat/PlanApprovalController';
@@ -92,7 +92,7 @@ import SkillTag from '../features/chat/SkillTag';
 import { useScrollToBottom } from '../features/chat/useScrollToBottom';
 import TurnNavigator from '../features/message-list/TurnNavigator';
 import { useDraftPersistence } from '../features/chat/useDraftPersistence';
-import { submitBusyMessage } from '../features/chat/submitBusyMessage';
+import { attachmentBlock, submitBusyMessage } from '../features/chat/submitBusyMessage';
 
 import { SkillInputOverlay } from '../features/input-bar/SkillInputOverlay';
 import SessionUsageBar from '../features/usage/SessionUsageBar';
@@ -1214,6 +1214,17 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
     }
 
     const userMessageText = effectiveText;
+    const mediaBlocks: Record<string, any>[] = [];
+    try {
+      for (const file of files) {
+        if (file.status !== 'done' || file.source === 'github') continue;
+        const block = await attachmentBlock(file);
+        if (block) mediaBlocks.push(block);
+      }
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : String(error));
+      return;
+    }
     setInputText("");
 
     // 收集已上传的附件
@@ -1269,23 +1280,12 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
     }
 
     // Optimistic UI: Add user message immediately
-    const imageFiles = files.filter(f => f.status === 'done' && f.fileType === 'image' && (f.dataUrl || f.previewUrl));
-    const hasImages = imageFiles.length > 0;
-
     let tempUserMsg: any;
-    if (hasImages) {
-      // Multi-content block message with images
-      const contentBlocks: any[] = await Promise.all(imageFiles.map(async f => {
-        if (f.dataUrl) {
-          return { type: 'image_url' as const, image_url: { url: f.dataUrl } };
-        }
-        const { url: dataUrl } = await readImageDataUrl(f.file, t('chat.imageReadFailed', { name: f.fileName }));
-        return { type: 'image_url' as const, image_url: { url: dataUrl } };
-      }));
+    if (mediaBlocks.length) {
       if (userMessageText.trim()) {
-        contentBlocks.push({ type: 'text', text: userMessageText });
+        mediaBlocks.push({ type: 'text', text: userMessageText });
       }
-      tempUserMsg = { role: 'user', content: contentBlocks, created_at: new Date().toISOString() };
+      tempUserMsg = { role: 'user', content: mediaBlocks, created_at: new Date().toISOString() };
     } else {
       tempUserMsg = { role: 'user', content: userMessageText, created_at: new Date().toISOString() };
     }
@@ -1788,19 +1788,19 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
   const { composerRef, isDragging, handleDragOver, handleDragLeave, handleDrop } = useComposerDrop(handleFilesSelected, activeId);
 
   const handlePaste = (e: React.ClipboardEvent) => {
-    // 1. 优先检查图片
+    // Prefer actual clipboard files over text representations of their paths.
     const items = e.clipboardData?.items;
     if (items) {
-      const imageFiles: File[] = [];
+      const pasted: File[] = [];
       for (let i = 0; i < items.length; i++) {
-        if (items[i].type.startsWith('image/')) {
+        if (items[i].kind === 'file' || items[i].type.startsWith('image/')) {
           const file = items[i].getAsFile();
-          if (file) imageFiles.push(file);
+          if (file) pasted.push(file);
         }
       }
-      if (imageFiles.length > 0) {
+      if (pasted.length > 0) {
         e.preventDefault();
-        handleFilesSelected(imageFiles);
+        handleFilesSelected(pasted);
         return;
       }
     }

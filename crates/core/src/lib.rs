@@ -81,6 +81,7 @@ pub mod app_studio;
 #[cfg(feature = "desktop")]
 pub mod knowledge;
 pub mod runtime;
+pub mod media;
 pub mod services;
 
 pub mod super_agent;

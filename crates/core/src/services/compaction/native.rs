@@ -191,6 +191,9 @@ pub(crate) async fn generate_messages_with_options(
         .find(|v| v["compaction"] == true)
         .cloned();
     let body = provider_runtime::compaction_request(provider, messages, instructions, session)?;
+    let original = body["input"].clone();
+    let (protocol, _) = provider_runtime::resolved_transport(provider)?;
+    let body = crate::media::expand(body, &provider.model, protocol).await;
     let (url, headers) = provider_runtime::compact_endpoint(provider)?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(600))
@@ -268,9 +271,22 @@ pub(crate) async fn generate_messages_with_options(
         result["object"] == "response.compaction",
         "Gateway did not return a native response.compaction result"
     );
-    let items = result["output"]
+    let mut items = result["output"]
         .as_array()
-        .context("Native compaction output must be an array")?;
+        .context("Native compaction output must be an array")?.clone();
+    // The endpoint echoes retained user messages. Persist their original
+    // references so a later model switch re-evaluates delivery.
+    for (source, sent) in original.as_array().into_iter().flatten().zip(body["input"].as_array().into_iter().flatten()) {
+        if source != sent {
+            for item in &mut items {
+                if item["role"] == "user" && item["content"] == sent["content"] {
+                    item["content"] = source["content"].clone();
+                } else if item["type"] == "function_call_output" && item["call_id"] == sent["call_id"] {
+                    item["output"] = source["output"].clone();
+                }
+            }
+        }
+    }
     ensure!(
         items.iter().any(|v| v["type"] == "compaction"
             && v["encrypted_content"]

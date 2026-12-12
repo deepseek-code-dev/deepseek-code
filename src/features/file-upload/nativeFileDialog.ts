@@ -10,7 +10,7 @@ const NATIVE_FILE_FILTERS = [
       'rb', 'php', 'swift', 'kt', 'scala', 'html', 'css', 'scss', 'less', 'sql',
       'sh', 'bash', 'vue', 'svelte', 'lua', 'r', 'm', 'pl', 'ex', 'exs',
       'docx', 'xlsx', 'pptx', 'odt', 'rtf', 'epub',
-      'mp4', 'webm', 'mov', 'avi', 'mp3', 'wav', 'ogg', 'm4a',
+      'mp4', 'webm', 'mov', 'avi', 'mp3', 'wav', 'ogg', 'm4a', 'flac',
     ],
   },
   { name: 'PDF Documents', extensions: ['pdf'] },
