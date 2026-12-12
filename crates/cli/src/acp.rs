@@ -711,7 +711,8 @@ mod tests {
     }
 
     fn model(id: &str, enabled: bool, text: bool) -> Value {
-        json!({"id": id, "name": format!("{id} name"), "enabled": enabled, "supports_text": text,
+        json!({"id": id, "name": format!("{id} name"), "enabled": enabled,
+               "input": if text { ["text"] } else { ["image"] },
                "supports_tools": true, "supports_streaming": true, "supports_web_search": false})
     }
 
