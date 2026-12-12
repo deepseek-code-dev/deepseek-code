@@ -4,6 +4,19 @@ use super::{
 };
 use crate::ocr::pdf;
 
+/// Keep raw Read diagnostics for the host. Only the send path knows which
+/// pages actually fit, and this may change on replay with a different model.
+pub(crate) fn defer_missing_ocr(content: &str, fields: &mut serde_json::Map<String, Value>) {
+    if !content.starts_with(PREFIX)
+        || fields.get("ocr_unavailable").and_then(Value::as_str) != Some(pdf::MISSING_PACKAGE)
+    {
+        return;
+    }
+    fields.remove("partial");
+    fields.remove("failed_ocr_pages");
+    fields.remove("ocr_unavailable");
+}
+
 pub(super) fn missing_text(value: &Value) -> bool {
     value["partial"] == true
         || value["deferred_ocr_pages"].is_array()
@@ -79,6 +92,7 @@ impl Snapshot {
             }
         }
         let mut need_ocr = mode == Delivery::Text;
+        let mut missing_pages = self.missing_ocr_pages.clone();
         let mut text = String::new();
         if mode == Delivery::Pages {
             let path = dir.join(&self.digest);
@@ -97,6 +111,7 @@ impl Snapshot {
                         let cost = label.cost() + image.cost();
                         if cost + text.len() + 256 <= remaining {
                             remaining -= cost;
+                            missing_pages.retain(|&p| p as usize != page);
                             parts.extend([label, image]);
                             continue;
                         }
@@ -138,7 +153,12 @@ impl Snapshot {
                 .into();
             missing = missing_text(&value);
         }
-        if need_ocr && missing {
+        if !missing_pages.is_empty() {
+            parts.push(Part::Notice(format!(
+                "PDF partial: true. Pages {missing_pages:?} have no text layer or image; local OCR failed: {}.",
+                pdf::MISSING_PACKAGE
+            )));
+        } else if need_ocr && missing && self.missing_ocr_pages.is_empty() {
             parts.push(Part::Notice(
                 "Some page text not sent: no text layer and OCR unavailable, empty or deferred."
                     .into(),

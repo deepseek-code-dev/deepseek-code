@@ -494,6 +494,7 @@ fn render_with_spans(
             return output.into();
         }
         fields.remove("content");
+        crate::media::defer_missing_ocr(&content, &mut fields);
         if let Some(lines) = fields.remove("lines") {
             if fields.get("truncated") == Some(&Value::Bool(true)) {
                 parts.push(format!(

@@ -240,6 +240,7 @@ async fn large_path_samples_survive_resume_and_reject_changed_or_deleted_segment
                 .to_string();
             assert_eq!(original.matches("input_image").count(), 8);
             assert!(!original.contains("input_audio"));
+            assert!(original.contains("duration 2.00s") && original.contains("0.00–2.00s"));
             let range =
                 crate::tools::read::execute_bound_async(args.clone(), cwd, None, tx.clone())
                     .await
@@ -279,6 +280,10 @@ async fn large_path_samples_survive_resume_and_reject_changed_or_deleted_segment
                 .to_string();
             assert_eq!(restored.matches("input_image").count(), 10);
             assert_eq!(restored.matches("input_audio").count(), 2);
+            assert!(
+                restored.contains("0.50–1.50s")
+                    && restored.contains("omit start_seconds, end_seconds and fps")
+            );
             assert!(
                 restored.contains("0.750s")
                     && restored.contains("1.250s")
@@ -333,6 +338,11 @@ async fn large_recording_read_seeks_and_saves_only_the_requested_wav() {
         let body = json!({"input":[{"type":"function_call_output","output":read["content"]}]});
         let result = expand(body, &model(&["audio"]), "openai-codex-responses").await;
         let parts = &result["input"][0]["output"];
+        let summary = parts[0]["text"].as_str().unwrap();
+        assert!(
+            summary.contains("duration 600.00s") && summary.contains("start_seconds"),
+            "{summary}"
+        );
         assert!(parts[1]["text"]
             .as_str()
             .unwrap()

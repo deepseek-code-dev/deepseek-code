@@ -153,7 +153,8 @@ impl Snapshot {
         let audio = match mode {
             Delivery::Sample { frames, audio } => {
                 parts.push(Part::Text(format!(
-                    "Source {:.2} fps, has audio: {}. Range {start:.2}–{end:.2}s. Use Read with start_seconds, end_seconds and fps for another segment.", info.fps, info.audio
+                    "Source {:.2} fps, has audio: {}. Sample range {start:.2}–{end:.2}s.",
+                    info.fps, info.audio
                 )));
                 if frames {
                     for (time, digest) in &samples.frames {
@@ -229,20 +230,23 @@ impl Snapshot {
             .map(|i| format!("{:.2}s", i.duration))
             .unwrap_or_else(|| "unknown".into());
         let mut parts = vec![Part::Text(format!(
-            "{}; duration {duration}.",
+            "{}; total duration {duration}.",
             self.description()
         ))];
         let mut mode = decide(input, route, mime, self.explicit());
         if mode == Delivery::Original {
+            let original = match original {
+                None if mime.starts_with("video/") => self.native_video().await,
+                other => other,
+            };
             if let Some(bytes) = original {
+                if let Part::Text(summary) = &mut parts[0] {
+                    summary.push_str(" Entire original file follows.");
+                }
                 parts.push(Part::data(mime, &self.name, bytes));
                 return Ok(parts);
             }
             if mime.starts_with("video/") {
-                if let Some(bytes) = self.native_video().await {
-                    parts.push(Part::data(mime, &self.name, bytes));
-                    return Ok(parts);
-                }
                 parts.push(Part::Notice(
                     "Original video not sent: too large, missing or changed; using saved samples."
                         .into(),
@@ -268,6 +272,9 @@ impl Snapshot {
                 .await?;
             &generated
         };
+        if let Part::Text(summary) = &mut parts[0] {
+            summary.push_str(" For another segment, use Read with start_seconds and end_seconds (up to 60s); omit start_seconds, end_seconds and fps for a whole-file overview.");
+        }
         parts.extend(
             self.sampled_parts(dir, samples, mode, input.audio_note(route))
                 .await?,
@@ -282,7 +289,7 @@ pub(super) async fn resolve(
     model: &ModelConfig,
     route: Route,
     budget: usize,
-) -> Result<(String, Vec<Part>)> {
+) -> Result<(String, Vec<Part>, Vec<u32>)> {
     let meta = tokio::fs::read(dir.join(format!("{id}.json"))).await?;
     ensure!(
         Sha256::digest(&meta)[..16] == id.as_bytes()[..],
@@ -296,7 +303,7 @@ pub(super) async fn resolve(
     )
     .await;
     let parts = match result {
-        Ok(Ok(parts)) => parts,
+        Ok(Ok(parts)) => return Ok((snapshot.name, parts, snapshot.missing_ocr_pages)),
         Ok(Err(e)) => vec![
             Part::Text(snapshot.description()),
             Part::Notice(format!("Not sent: {e}")),
@@ -306,5 +313,5 @@ pub(super) async fn resolve(
             Part::Notice("Not sent: decoding exceeded 30 seconds; select a smaller range.".into()),
         ],
     };
-    Ok((snapshot.name, parts))
+    Ok((snapshot.name, parts, Vec::new()))
 }

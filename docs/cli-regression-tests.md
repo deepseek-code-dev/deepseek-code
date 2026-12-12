@@ -2523,6 +2523,8 @@ npx tsc --noEmit
 
 ### I55. 扫描 PDF 混合 OCR（步骤 2 / M3）
 
+`cargo test --locked -p deepseek-code-core --lib -- tools::read::tests media::tests`：无 OCR 包时，同一混合 PDF 的 Read 结果向支持图片、原始 PDF、纯文本的模型重放；已交付的页不报 OCR 缺失，纯文本路径保留未交付页提示。检查 Read 说明建议先省略时间和帧率；视频全片、指定片段和音频片段结果提供总时长、实际采样范围与后续读取方式。
+
 改动范围：`crates/ocr-protocol/src/lib.rs`、`crates/ocr-worker/src/{main,pdf}.rs`、`crates/ocr-worker/tests/fixtures/pdfium_shim.rs`、`crates/ocr-worker/Cargo.toml`、`crates/core/src/ocr/{mod,pdf}.rs`、`crates/core/src/tools/read.rs`、`crates/core/src/db/session_store/state.rs`、`crates/core/src/native_engine/tool_loop.rs`、`scripts/prepare-ocr-package.mjs`、`Cargo.lock`。
 
 1. 协议兼容与 capability 标记：旧图片请求不出现 `pdf_path`/`page`/`dpi` 键；旧版错误 JSON 可解码（`capability: None`）；仅 `PdfRuntime` 初始库获取失败（含缓存复发与不支持的 32 位/未钉扎目标）附加 `capability: "pdfium"`；宿主仅对 `ocr_pdf_page` + 完整响应 + `unavailable` + `capability == "pdfium"` 复用 worker，普通图片/未标记 `unavailable`/EOF/超时/错 ID 仍销毁 worker。

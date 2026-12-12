@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 mod delivery;
 mod pdf;
+pub(crate) use pdf::defer_missing_ocr;
 mod sample;
 mod source;
 mod turn;
@@ -87,6 +88,8 @@ struct Snapshot {
     read: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     missing_text: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    missing_ocr_pages: Vec<u32>,
 }
 
 fn root() -> Result<PathBuf> {
@@ -124,6 +127,7 @@ impl Snapshot {
             fps: input["fps"].as_f64(),
             read: args.is_some(),
             missing_text: input["missing_text"] == true,
+            missing_ocr_pages: Vec::new(),
         }
     }
 
@@ -198,6 +202,10 @@ pub(crate) fn pdf_marker(
         prepared
             .and_then(|(dir, mut snap)| {
                 snap.missing_text = pdf::missing_text(result);
+                if result["ocr_unavailable"] == crate::ocr::pdf::MISSING_PACKAGE {
+                    snap.missing_ocr_pages =
+                        serde_json::from_value(result["failed_ocr_pages"].clone())?;
+                }
                 marker(&snap.save(&dir)?)
             })
             .unwrap_or_else(|err| format!("[{name}: {err}]"))

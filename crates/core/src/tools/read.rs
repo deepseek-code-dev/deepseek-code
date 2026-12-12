@@ -37,7 +37,7 @@ pub fn definition() -> super::ToolDefinition {
     super::ToolDefinition {
         summary: Some("Read one or more workspace files and return text with 1-based line numbers".into()),
         name: "Read".into(),
-        description: "Read one or more files and return text with 1-based line numbers. For one file, pass file_path (with optional offset, limit, pages, allow_large, raw). To read multiple text files in one call, pass files as an array of {file_path, offset?, limit?, allow_large?, raw?} entries (up to 20 files, do not combine with top-level file_path), e.g. {\"files\":[{\"file_path\":\"src/a.ts\"},{\"file_path\":\"src/b.ts\",\"offset\":1,\"limit\":120}]}. Text reads 2000 lines from line 1 by default; offset and limit select another range, and rendered output over 256 KiB is refused unless allow_large is true. Prefer Read over shell cat/sed/head/tail, batch related files in one Read call or in parallel in one turn, and read whole files or 200-400-line blocks at once instead of slicing 60-100-line chunks. PNG, JPEG, GIF and WebP images up to 5 MiB return as image content when read individually via file_path; PDFs return page text for the pages range, with scanned pages recognized locally by OCR (marked (OCR from <image_path>); layout analysis is enabled by default and automatically recognizes detected seals, tables, and formulas when those optional models are installed; a batch limit defers extra scanned pages, so continue with the next pages range); .ipynb files return cells with outputs. Long base64 runs in text are replaced with a short placeholder; pass raw=true to read them unchanged. A missing path or directory is an error, and an empty file returns only a warning.".into(),
+        description: "Read one or more files and return text with 1-based line numbers. For one file, pass file_path (with optional offset, limit, pages, allow_large, raw). Read also opens audio and video. Omit start_seconds, end_seconds and fps for metadata and samples of the whole file; use them only for a closer look. To read multiple text files in one call, pass files as an array of {file_path, offset?, limit?, allow_large?, raw?} entries (up to 20 files, do not combine with top-level file_path), e.g. {\"files\":[{\"file_path\":\"src/a.ts\"},{\"file_path\":\"src/b.ts\",\"offset\":1,\"limit\":120}]}. Text reads 2000 lines from line 1 by default; offset and limit select another range, and rendered output over 256 KiB is refused unless allow_large is true. Prefer Read over shell cat/sed/head/tail, batch related files in one Read call or in parallel in one turn, and read whole files or 200-400-line blocks at once instead of slicing 60-100-line chunks. PNG, JPEG, GIF and WebP images up to 5 MiB return as image content when read individually via file_path; PDFs return page text for the pages range, with scanned pages recognized locally by OCR (marked (OCR from <image_path>); layout analysis is enabled by default and automatically recognizes detected seals, tables, and formulas when those optional models are installed; a batch limit defers extra scanned pages, so continue with the next pages range); .ipynb files return cells with outputs. Long base64 runs in text are replaced with a short placeholder; pass raw=true to read them unchanged. A missing path or directory is an error, and an empty file returns only a warning.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -980,6 +980,45 @@ mod tests {
         assert!(optional_pages(&json!({"pages":3})).is_err());
     }
 
+    #[test]
+    fn read_schema_recommends_whole_file_media_before_segments() {
+        let description = definition().description;
+        assert!(description.contains("audio and video"));
+        assert!(description.contains("Omit start_seconds, end_seconds and fps"));
+        assert!(description.contains("metadata and samples of the whole file"));
+        assert!(description.contains("closer look"));
+    }
+
+    #[tokio::test]
+    async fn scanned_read_reports_missing_ocr_only_without_page_delivery() {
+        use crate::runtime::{with_account_scope, AccountScope};
+        let dir = tempfile::tempdir().unwrap();
+        let scope = AccountScope {
+            data_dir: dir.path().join("data"),
+            confined: false,
+        };
+        with_account_scope(scope, async {
+            let path = dir.path().join("mixed.pdf");
+            std::fs::write(&path, build_pdf(&[("Keep the real text layer on this page", false), ("", true)])).unwrap();
+            let (sender, _) = mpsc::channel(8);
+            let read = execute_bound_async_with(json!({"file_path":"mixed.pdf"}), dir.path().to_str().unwrap(), None, sender, None).await.unwrap();
+            let output = crate::native_engine::tool_loop::model_tool_output("Read", &read.to_string());
+            let body = json!({"input":[{"type":"function_call_output","output":output}]});
+            for input in [vec!["text"], vec!["text", "pdf"], vec!["text", "image"]] {
+                let model = serde_json::from_value(json!({"id":"fixture","name":"fixture","enabled":true,"supports_web_search":false,"input":input})).unwrap();
+                let result = crate::media::expand(body.clone(), &model, "openai-responses").await.to_string();
+                assert!(result.contains("Keep the real text layer"));
+                let delivered = result.contains("input_image") || result.contains("input_file");
+                if input.contains(&"pdf") || (input.contains(&"image") && cfg!(unix) && std::process::Command::new("pdftoppm").arg("-v").output().is_ok()) {
+                    assert!(delivered);
+                }
+                assert_eq!(result.contains("OCR package is not installed"), !delivered, "{input:?}");
+                assert_eq!(result.contains("partial"), !delivered, "{input:?}");
+                assert_eq!(result.contains("OCR failed"), !delivered, "{input:?}");
+            }
+        }).await;
+    }
+
     /// Builds a small valid PDF with one content stream per page and an image
     /// XObject on pages marked `true`.
     fn build_pdf(pages: &[(&str, bool)]) -> Vec<u8> {
@@ -1139,6 +1178,9 @@ mod tests {
             let mut model: crate::native_engine::provider_manager::ModelConfig = serde_json::from_value(json!({"id":"unknown-scan","name":"fixture","enabled":true,"supports_web_search":false})).unwrap();
             let projected = crate::media::expand(body.clone(), &model, "openai-codex-responses").await.to_string();
             assert!(projected.contains("input_image") || projected.contains("Page 1 image not sent"));
+            if projected.contains("input_image") {
+                assert!(!projected.contains("OCR failed") && !projected.contains("not installed"));
+            }
             model.pdf_text_only = true;
             let text = crate::media::expand(body, &model, "openai-codex-responses").await.to_string();
             assert!(!text.contains("input_image") && text.contains("no text layer") && text.contains("OCR"), "{text}");

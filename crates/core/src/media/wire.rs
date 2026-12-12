@@ -56,13 +56,26 @@ struct Request<'a> {
 impl Request<'_> {
     async fn parts(&mut self, mut text: &str) -> Vec<Value> {
         let mut result = vec![];
+        // A PDF Read appends page text to its marker. Suppress only the
+        // generated missing-package blocks accounted for by that delivery.
+        let mut resolved_pages = Vec::new();
+        let append = |result: &mut Vec<Value>, text: &str, pages: &mut Vec<u32>| {
+            let mut tail = std::borrow::Cow::Borrowed(text);
+            for page in pages.drain(..) {
+                use crate::ocr::pdf::{failed_block, MISSING_PACKAGE};
+                tail = tail
+                    .replace(&failed_block(page, MISSING_PACKAGE), "")
+                    .into();
+            }
+            if !tail.is_empty() {
+                result.push(self.route.text(&tail));
+            }
+        };
         while let Some((before, rest)) = text.split_once(PREFIX) {
             let Some((id, after)) = rest.split_once("]]") else {
                 break;
             };
-            if !before.is_empty() {
-                result.push(self.route.text(before));
-            }
+            append(&mut result, before, &mut resolved_pages);
             text = after;
             let Ok(id) = Uuid::parse_str(id) else {
                 turn::warn("Attachment", "Not sent: invalid media reference.").await;
@@ -82,7 +95,7 @@ impl Request<'_> {
             }
             self.count += 1;
             // Keep PDF OCR and decoder futures out of the transport's layout.
-            let (name, parts) =
+            let (name, parts, pages) =
                 delivery::resolve(&self.dir, id, self.model, self.route, self.remaining)
                     .boxed()
                     .await
@@ -93,13 +106,16 @@ impl Request<'_> {
                                 "Not sent: stored media unavailable. Use Read to attach it again."
                                     .into(),
                             )],
+                            Vec::new(),
                         )
                     });
+            resolved_pages = pages;
             for part in parts {
                 let size = part.cost();
                 if size > self.remaining {
                     turn::warn(&name, "Not sent: 29 MiB request budget reached.").await;
                     result.push(self.route.text("[Media omitted: 29 MiB request budget. Select fewer pages or a shorter segment.]"));
+                    resolved_pages.clear();
                     break;
                 }
                 if let Part::Notice(message) = &part {
@@ -109,9 +125,7 @@ impl Request<'_> {
                 result.push(self.route.encode(part));
             }
         }
-        if !text.is_empty() {
-            result.push(self.route.text(text));
-        }
+        append(&mut result, text, &mut resolved_pages);
         result
     }
 
