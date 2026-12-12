@@ -727,7 +727,9 @@ pub(crate) fn tool_preview_in_workspace(name: &str, input: &Value, workspace: Op
             .as_str()
             .map(single_line)
             .filter(|keep| !keep.is_empty())
-    } else if name == "cua_js" {
+    } else if name == "Browser" && input["sensitive"] == true {
+        Some("[redacted]".into())
+    } else if matches!(name.as_str(), "cua_js" | "Browser") {
         input["code"]
             .as_str()
             .map(single_line)

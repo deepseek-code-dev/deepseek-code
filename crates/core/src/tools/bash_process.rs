@@ -646,7 +646,7 @@ fn configure_detached(command: &mut Command, stdout: &Path, stderr: &Path) -> Re
 }
 
 #[cfg(windows)]
-fn detached_flags(breakaway: bool) -> u32 {
+pub(super) fn detached_flags(breakaway: bool) -> u32 {
     // Use CREATE_NO_WINDOW instead of DETACHED_PROCESS so console children
     // (e.g. `dsb server start`, `node.exe`) inherit a hidden console rather
     // than popping up a visible black console window.
