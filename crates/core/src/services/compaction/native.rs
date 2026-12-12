@@ -321,7 +321,9 @@ fn restore_media(original: &Value, projected: &Value, items: &mut [Value]) {
                 && item["type"] == "function_call_output"
                 && item["call_id"] == sent["call_id"]
             {
-                item["output"] = source["output"].clone();
+                // Restore the complete original call result, including its
+                // call ID and references, not a provider's projected copy.
+                item.clone_from(source);
             }
         }
     }

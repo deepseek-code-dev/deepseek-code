@@ -134,6 +134,103 @@ async fn persisted_reference_survives_resume_model_switch_and_compacted_history(
 }
 
 #[tokio::test]
+async fn chat_keeps_tool_groups_adjacent_and_moves_media_only_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let scope = AccountScope {
+        data_dir: dir.path().into(),
+        confined: false,
+    };
+    with_account_scope(scope, async {
+        let wav = b"RIFF1234WAVEabcd";
+        let block = store(&root().unwrap(), "test.bin", wav, Some(&json!({}))).unwrap();
+        let token = marker(&block).unwrap();
+        let chat = json!({"messages":[
+            {"role":"assistant","content":token},
+            {"role":"tool","tool_call_id":"a","content":token},
+            {"role":"tool","tool_call_id":"b","content":"plain"},
+            {"role":"assistant","content":"done"}
+        ]});
+        let body = expand(chat.clone(), &model(&["audio"]), "openai-completions").await;
+        let rows = body["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0], chat["messages"][0]);
+        assert_eq!(rows[1]["tool_call_id"], "a");
+        assert_eq!(rows[2], chat["messages"][2]);
+        assert_eq!(rows[3]["role"], "user");
+        assert_eq!(
+            rows[3]["content"][1],
+            json!({
+                "type":"input_audio", "input_audio":{"data":STANDARD.encode(wav),"format":"wav"}
+            })
+        );
+        assert_eq!(rows[4], chat["messages"][3]);
+        assert_eq!(body.to_string().matches(&STANDARD.encode(wav)).count(), 1);
+        let fallback = expand(chat, &model(&["text"]), "openai-completions").await;
+        assert_eq!(fallback["messages"].as_array().unwrap().len(), 4);
+        assert!(fallback["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("test.bin"));
+        assert!(!fallback.to_string().contains(&STANDARD.encode(wav)));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn non_native_audio_is_wav_or_a_recoverable_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audio.flac");
+    let output = tokio::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=duration=0.5",
+            "-c:a",
+            "flac",
+        ])
+        .arg(&path)
+        .output()
+        .await;
+    let bytes = match output {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Ok(output) if output.status.success() => Some(fs::read(path).unwrap()),
+        result => panic!("Cannot create FLAC: {result:?}"),
+    };
+    let scope = AccountScope {
+        data_dir: dir.path().into(),
+        confined: false,
+    };
+    with_account_scope(scope, async {
+        for sample in bytes.iter().map(Vec::as_slice).chain([b"fLaC".as_slice()]) {
+            let block = store(&root().unwrap(), "audio.bin", sample, None).unwrap();
+            let request = json!({"input":[{"role":"user","content":marker(&block).unwrap()}]});
+            let body = expand(request, &model(&["audio"]), "openai-codex-responses").await;
+            let parts = &body["input"][0]["content"];
+            if sample.len() == 4 {
+                let text = parts.to_string();
+                assert!(text.contains("Install ffmpeg") && text.contains("audio.bin"));
+                assert!(!text.contains("base64"));
+            } else {
+                let url = parts[2]["audio_url"].as_str().unwrap();
+                let wav = STANDARD
+                    .decode(url.strip_prefix("data:audio/wav;base64,").unwrap())
+                    .unwrap();
+                assert_eq!(detect(&wav), Some("audio/wav"));
+                assert_eq!(
+                    u32::from_le_bytes(wav[4..8].try_into().unwrap()) as usize,
+                    wav.len() - 8
+                );
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn video_delivery_uses_capabilities_and_preserves_the_requested_segment() {
     use tokio::process::Command;
     let dir = tempfile::tempdir().unwrap();

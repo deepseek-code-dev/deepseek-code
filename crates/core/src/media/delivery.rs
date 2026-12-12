@@ -243,41 +243,71 @@ impl Snapshot {
             "{}; duration {duration}.",
             self.description()
         ))];
-        const INSTALL:&str="Cannot decode this file. Install ffmpeg (including ffprobe) on PATH or inspect it with other tools.";
+        const INSTALL: &str = "Cannot decode this file. Install ffmpeg (including ffprobe) on PATH or inspect it with other tools.";
         match mode {
-            Delivery::Original=>parts.push(Part::data(mime,&self.name,bytes)),
-            Delivery::Note=>parts.push(Part::Text(if info.is_none(){INSTALL}else{"Media not supported by the current model or route. Use other tools to inspect the file."}.into())),
-            Delivery::Audio=>{
-                match sample::audio(path,&self.mime,0.,300.).await {
-                    Ok(wav)=>{parts.push(Part::Text("Converted to WAV (first 300 seconds maximum).".into()));parts.push(Part::data("audio/wav","audio.wav",wav));}
-                    Err(_)=>parts.push(Part::Text(INSTALL.into())),
-                }
+            Delivery::Original => parts.push(Part::data(mime, &self.name, bytes)),
+            Delivery::Note => {
+                let note = if info.is_none() {
+                    INSTALL
+                } else {
+                    "Media not supported by the current model or route. Use other tools to inspect the file."
+                };
+                parts.push(Part::Text(note.into()));
             }
-            Delivery::Sample{frames,audio}=>{
-                let info=info.context(INSTALL)?;
-                let (start,end,count)=self.segment(info.duration)?;
-                parts.push(Part::Text(format!("Source {:.2} fps, has audio: {}. Range {start:.2}–{end:.2}s. Use Read with start_seconds, end_seconds and fps for another segment.",info.fps,info.audio)));
-                let mut sampled=0;
+            Delivery::Audio => match sample::audio(path, &self.mime, 0., 300.).await {
+                Ok(wav) => {
+                    parts.push(Part::Text(
+                        "Converted to WAV (first 300 seconds maximum).".into(),
+                    ));
+                    parts.push(Part::data("audio/wav", "audio.wav", wav));
+                }
+                Err(_) => parts.push(Part::Text(INSTALL.into())),
+            },
+            Delivery::Sample { frames, audio } => {
+                let Some(info) = info else {
+                    parts.push(Part::Text(INSTALL.into()));
+                    return Ok(parts);
+                };
+                let (start, end, count) = self.segment(info.duration)?;
+                parts.push(Part::Text(format!(
+                    "Source {:.2} fps, has audio: {}. Range {start:.2}–{end:.2}s. \
+                     Use Read with start_seconds, end_seconds and fps for another segment.",
+                    info.fps, info.audio
+                )));
+                let mut sampled = 0;
                 if frames {
                     for n in 0..count {
-                        let t=start+(n as f64+0.5)*(end-start)/count as f64;
-                        if let Ok(jpeg)=sample::frame(path,&self.mime,t).await {
-                            sampled+=1;
+                        let t = start + (n as f64 + 0.5) * (end - start) / count as f64;
+                        if let Ok(jpeg) = sample::frame(path, &self.mime, t).await {
+                            sampled += 1;
                             parts.push(Part::Text(format!("Frame at {t:.3}s:")));
-                            parts.push(Part::data("image/jpeg","frame.jpg",jpeg));
-                        } else if n==0 {parts.push(Part::Text(INSTALL.into()));break;}
+                            parts.push(Part::data("image/jpeg", "frame.jpg", jpeg));
+                        } else if n == 0 {
+                            parts.push(Part::Text(INSTALL.into()));
+                            break;
+                        }
                     }
-                } else {parts.push(Part::Text("Model does not receive images; video frames omitted.".into()));}
-                parts.push(Part::Text(format!("Sampled {sampled} of {count} evenly spaced frames.")));
+                } else {
+                    parts.push(Part::Text(
+                        "Model does not receive images; video frames omitted.".into(),
+                    ));
+                }
+                parts.push(Part::Text(format!(
+                    "Sampled {sampled} of {count} evenly spaced frames."
+                )));
                 if audio && info.audio {
-                    let len=(end-start).min(60.);
-                    match sample::audio(path,&self.mime,start,len).await {
-                        Ok(wav)=>{parts.push(Part::Text(format!("Audio {start:.2}–{:.2}s:",start+len)));parts.push(Part::data("audio/wav","segment.wav",wav));}
-                        Err(_)=>parts.push(Part::Text(INSTALL.into())),
+                    let len = (end - start).min(60.);
+                    match sample::audio(path, &self.mime, start, len).await {
+                        Ok(wav) => {
+                            parts
+                                .push(Part::Text(format!("Audio {start:.2}–{:.2}s:", start + len)));
+                            parts.push(Part::data("audio/wav", "segment.wav", wav));
+                        }
+                        Err(_) => parts.push(Part::Text(INSTALL.into())),
                     }
                 }
             }
-            _=>unreachable!(),
+            Delivery::Text | Delivery::Pages => unreachable!("PDF handled above"),
         }
         Ok(parts)
     }
