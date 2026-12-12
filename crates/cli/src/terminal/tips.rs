@@ -52,7 +52,7 @@ const TIPS: &[Tip] = &[
     Tip { id: "remote", text: "/remote-control continues this session from another device", cooldown: 25, relevant: always },
     Tip { id: "team-sync", text: "dcl team-sync shares team memories through a self-hosted server", cooldown: 25, relevant: always },
     Tip { id: "status", text: "/status shows the session, model, permission mode and servers in use", cooldown: 15, relevant: always },
-    Tip { id: "windows-shell", text: "On Windows the Bash tool runs PowerShell; ask for PowerShell syntax when it matters", cooldown: 15, relevant: windows },
+    Tip { id: "windows-shell", text: "The Bash tool defaults to built-in brush on Windows. Check shell.toolDefault for your configured shell", cooldown: 15, relevant: windows },
     Tip { id: "tmux-mouse", text: "In tmux, run `tmux set -g mouse on` to use drag selection and right-click copy", cooldown: 8, relevant: tmux },
 ];
 
@@ -131,6 +131,12 @@ mod tests {
         assert!(tip("queue").contains("Tab") && tip("queue").contains("Enter"));
         assert!(tip("max-tokens").contains("reply"));
         assert!(!tip("plan").contains("read-only"));
+    }
+
+    #[test]
+    fn windows_shell_tip_respects_the_configured_shell() {
+        let tip = TIPS.iter().find(|tip| tip.id == "windows-shell").unwrap();
+        assert!(tip.text.contains("brush") && tip.text.contains("shell.toolDefault"));
     }
 
     #[test]
