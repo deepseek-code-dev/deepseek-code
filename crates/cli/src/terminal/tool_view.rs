@@ -1180,14 +1180,14 @@ pub fn expanded_block(
     }
 }
 
-/// What the second approval choice grants for the rest of the session.
+/// Scope of an approval beyond the current call.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Remember {
     /// Switch the session to accept-edits mode.
     AcceptEdits,
     BashSession,
     EditsSession,
-    /// Add a session allow rule such as `Bash(npm test)`.
+    /// Allow in this session and save a project-local rule for future sessions.
     Rule(String),
     /// Switch the session to auto mode.
     Auto,
@@ -1245,12 +1245,11 @@ impl Approval {
             return text;
         }
         let mut hints = vec!["1/y yes".to_owned()];
-        if self.remember.is_some() {
-            if self.remember == Some(Remember::AcceptEdits) {
-                hints.push("2 switch to accept-edits, 3 allow edits for this session".into());
-            } else {
-                hints.push("2 yes for this session".into());
-            }
+        match &self.remember {
+            Some(Remember::AcceptEdits) => hints.push("2 switch to accept-edits, 3 allow edits for this session".into()),
+            Some(Remember::Rule(_)) => hints.push("2 save project rule for this and future sessions".into()),
+            Some(Remember::BashSession | Remember::EditsSession) => hints.push("2 yes for this session".into()),
+            Some(Remember::Auto) | None => {}
         }
         if self.auto {
             hints.push(format!("{} switch to auto mode", self.options.len() - 1));
@@ -1305,16 +1304,9 @@ fn fetch_host(input: &Value) -> Option<String> {
     deepseek_code_core::permissions::web_fetch::host(input["url"].as_str()?).filter(|host| deepseek_code_core::permissions::patterns::validate(&format!("WebFetch(domain:{host})")).is_ok())
 }
 
-/// `Yes, and don’t ask again for: npm run *`, as in the reference CLI.
+/// Name the scope in the option itself: live menus don't show the text hints.
 fn remember_option(rule: &str) -> String {
-    if let Some(host) = rule.strip_prefix("WebFetch(domain:").or_else(|| rule.strip_prefix("SandboxNetwork(domain:")).and_then(|rest| rest.strip_suffix(')')) {
-        return format!("Yes, and don\u{2019}t ask again for {host}");
-    }
-    let subject = rule
-        .strip_prefix("Bash(")
-        .and_then(|rest| rest.strip_suffix(')'))
-        .unwrap_or(rule);
-    format!("Yes, and don\u{2019}t ask again for: {subject}")
+    format!("Always allow in this project: {rule}")
 }
 
 /// The approval prompt for one tool call. File edits preview the diff they
@@ -1747,7 +1739,7 @@ mod tests {
         let approval = approval("WebFetch", &json!({"url":"https://Example.com/a?b=1","prompt":"p"}), None, false);
         assert_eq!(approval.question, "Do you want to allow DeepSeek Code to fetch this content?");
         assert!(text(&approval.lines).iter().any(|line| line.contains("wants to fetch content from example.com")));
-        assert_eq!(approval.options, ["Yes", "Yes, and don\u{2019}t ask again for example.com", "No"]);
+        assert_eq!(approval.options, ["Yes", "Always allow in this project: WebFetch(domain:example.com)", "No"]);
         assert!(matches!(&approval.remember, Some(Remember::Rule(rule)) if rule == "WebFetch(domain:example.com)"));
     }
 
@@ -1756,7 +1748,7 @@ mod tests {
         let approval = approval("SandboxNetwork", &json!({"host":"pypi.org","url":"https://pypi.org/"}), None, false);
         assert_eq!(approval.question, "Do you want to allow this connection?");
         assert_eq!(text(&approval.lines), ["Network request outside of sandbox", "  Host: pypi.org"]);
-        assert_eq!(approval.options, ["Yes", "Yes, and don\u{2019}t ask again for pypi.org", "No"]);
+        assert_eq!(approval.options, ["Yes", "Always allow in this project: SandboxNetwork(domain:pypi.org)", "No"]);
         assert!(matches!(&approval.remember, Some(Remember::Rule(rule)) if rule == "SandboxNetwork(domain:pypi.org)"));
     }
 
