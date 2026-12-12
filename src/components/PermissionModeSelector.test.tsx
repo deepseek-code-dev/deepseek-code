@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
 import PermissionModeSelector from './PermissionModeSelector';
 import { useChatStore } from '../stores/useChatStore';
@@ -51,4 +51,40 @@ it('shows the mode the execution host reports, also outside Desktop', async () =
   vi.mocked(getHostPermissionMode).mockResolvedValue({ mode: 'plan_mode', bypass_available: false });
   render(<PermissionModeSelector />);
   expect(await screen.findByRole('button', { name: 'Plan mode' })).toBeInTheDocument();
+});
+
+const cycle = () => fireEvent.keyDown(window, { key: 'P', ctrlKey: true, shiftKey: true });
+
+it('cycles all six live modes in menu order, confirming bypass before the host request', async () => {
+  vi.mocked(updateHostPermissionMode).mockImplementation(async mode => ({ mode, bypass_available: true }));
+  await act(async () => { render(<PermissionModeSelector />); });
+  for (const mode of ['accept_edits', 'auto', 'plan_mode', 'dont_ask']) {
+    await act(async () => { cycle(); });
+    expect(updateHostPermissionMode).toHaveBeenLastCalledWith(mode);
+    expect(useChatStore.getState().permissionMode).toBe(mode);
+  }
+  cycle();
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  expect(useChatStore.getState().permissionMode).toBe('dont_ask');
+  localStorage.setItem('permission_bypass_confirmed', 'true');
+  cycle();
+  expect(updateHostPermissionMode).toHaveBeenCalledTimes(4);
+  fireEvent.click(screen.getByRole('button', { name: 'Turn on' }));
+  await waitFor(() => expect(useChatStore.getState().permissionMode).toBe('bypass_permissions'));
+  await act(async () => { cycle(); });
+  expect(updateHostPermissionMode).toHaveBeenLastCalledWith('ask_permissions');
+  expect(updateHostPermissionMode).toHaveBeenCalledTimes(6);
+});
+
+it('ignores repeated shortcuts while pending and keeps the accepted mode on rejection', async () => {
+  let reject!: (error: Error) => void;
+  vi.mocked(updateHostPermissionMode).mockImplementation(() => new Promise((_, fail) => { reject = fail; }));
+  await act(async () => { render(<PermissionModeSelector />); });
+  cycle();
+  cycle();
+  expect(updateHostPermissionMode).toHaveBeenCalledTimes(1);
+  expect(localStorage.getItem('permission_mode')).toBe('ask_permissions');
+  reject(new Error('Mode rejected'));
+  expect(await screen.findByRole('alert')).toHaveTextContent('Mode rejected');
+  expect(useChatStore.getState().permissionMode).toBe('ask_permissions');
 });

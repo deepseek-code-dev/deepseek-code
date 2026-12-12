@@ -5,7 +5,8 @@ import App from '../App';
 import MainContent from './MainContent';
 import ModelSelector from './ModelSelector';
 import VoiceInput from './VoiceInput';
-import { getConversation, getProject, getStreamStatus } from '../api';
+import { getConversation, getHostPermissionMode, getProject, getStreamStatus, updateHostPermissionMode } from '../api';
+import { useWorkspaceModeStore } from '../stores/useWorkspaceModeStore';
 import { useProjectStore } from '../stores/useProjectStore';
 import { useUIStore } from '../stores/useUIStore';
 import en from '../locales/en.json';
@@ -22,6 +23,20 @@ beforeEach(() => {
 });
 
 describe('home and composer controls with the English interface', () => {
+  it('does not switch the code composer locally when Ctrl+Shift+P requests auto', async () => {
+    useWorkspaceModeStore.getState().setMode('code');
+    vi.mocked(getHostPermissionMode).mockResolvedValueOnce({ mode: 'accept_edits', bypass_available: true });
+    try {
+      render(<MemoryRouter><MainContent onNewChat={vi.fn()} /></MemoryRouter>);
+      await screen.findByRole('button', { name: en.permissionMode.accept_edits });
+      fireEvent.keyDown(window, { key: 'P', ctrlKey: true, shiftKey: true });
+      expect(updateHostPermissionMode).toHaveBeenCalledWith('auto');
+      expect(localStorage.getItem('permission_mode')).toBe('accept_edits');
+    } finally {
+      useWorkspaceModeStore.getState().setMode('chat');
+    }
+  });
+
   it('names the title bar Help button in English', async () => {
     window.location.hash = '#/';
     render(<App />);

@@ -58,6 +58,7 @@ export default function PermissionModeSelector({ className = '', value, onChange
   const [showBypassWarning, setShowBypassWarning] = useState(false);
   const [modeError, setModeError] = useState('');
   const [changingMode, setChangingMode] = useState(false);
+  const hostUpdated = useRef(false);
   const [bashAllowed, setBashAllowed] = useState<boolean | null>(null);
   useEffect(() => {
     if (!isOpen || !conversationId) return;
@@ -77,7 +78,7 @@ export default function PermissionModeSelector({ className = '', value, onChange
     if (value !== undefined) return;
     let cancelled = false;
     getHostPermissionMode().then(({ mode }) => {
-      if (!cancelled) setPermissionMode(mode);
+      if (!cancelled && !hostUpdated.current) setPermissionMode(mode);
     }).catch(error => { if (!cancelled) setModeError(errorText(error)); });
     return () => { cancelled = true; };
   }, [value, setPermissionMode]);
@@ -87,11 +88,12 @@ export default function PermissionModeSelector({ className = '', value, onChange
     setChangingMode(true);
     setModeError('');
     try {
-      await updateHostPermissionMode(mode);
-      setPermissionMode(mode);
+      const accepted = await updateHostPermissionMode(mode);
+      hostUpdated.current = true;
+      setPermissionMode(accepted.mode);
       setIsOpen(false);
       setShowBypassWarning(false);
-      if (mode === 'bypass_permissions') localStorage.setItem('permission_bypass_confirmed', 'true');
+      if (accepted.mode === 'bypass_permissions') localStorage.setItem('permission_bypass_confirmed', 'true');
     } catch (error) {
       setModeError(errorText(error));
       setShowBypassWarning(false);
@@ -149,10 +151,10 @@ export default function PermissionModeSelector({ className = '', value, onChange
     };
   }, [isOpen]);
 
-  const handleModeChange = (mode: PermissionMode) => {
+  const handleModeChange = (mode: PermissionMode, shortcut = false) => {
     if (mode === 'bypass_permissions') {
       const hasConfirmed = localStorage.getItem('permission_bypass_confirmed');
-      if (!hasConfirmed) {
+      if (shortcut || !hasConfirmed) {
         setShowBypassWarning(true);
         setIsOpen(false);
         return;
@@ -160,6 +162,20 @@ export default function PermissionModeSelector({ className = '', value, onChange
     }
     void applyMode(mode);
   };
+
+  useEffect(() => {
+    // The controlled settings picker edits a preference, not the live host.
+    if (value !== undefined || onChange) return;
+    const cycle = (event: KeyboardEvent) => {
+      if (!event.ctrlKey || !event.shiftKey || event.key.toLowerCase() !== 'p' || event.defaultPrevented) return;
+      event.preventDefault();
+      if (event.repeat || changingMode || showBypassWarning) return;
+      const next = (MODE_OPTIONS.indexOf(currentMode) + 1) % MODE_OPTIONS.length;
+      handleModeChange(MODE_OPTIONS[next].value, true);
+    };
+    window.addEventListener('keydown', cycle);
+    return () => window.removeEventListener('keydown', cycle);
+  }, [value, onChange, currentMode, changingMode, showBypassWarning]);
 
   const confirmBypass = () => {
     void applyMode('bypass_permissions');

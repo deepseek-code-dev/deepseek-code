@@ -152,7 +152,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
     crossModeWarning, setCrossModeWarning,
     providersCache, setProvidersCache,
     webSearchToast, setWebSearchToast,
-    permissionMode, setPermissionMode,
+    setPermissionMode,
     reasoningMode, setReasoningMode,
   } = useChatStore();
   const {
@@ -210,22 +210,6 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
   useEffect(() => {
     getProviders().then(setProvidersCache).catch(() => {});
   }, []);
-
-  // Ctrl+Shift+P: cycle permission mode
-  useEffect(() => {
-    const modes = ['ask_permissions', 'accept_edits', 'plan_mode', 'bypass_permissions'] as const;
-    const handler = (e: KeyboardEvent) => {
-      if (e.ctrlKey && e.shiftKey && e.key === 'P') {
-        e.preventDefault();
-        const idx = modes.indexOf(permissionMode as any);
-        const next = modes[(idx + 1) % modes.length];
-        setPermissionMode(next);
-        localStorage.setItem('permission_mode', next);
-      }
-    };
-    window.addEventListener('keydown', handler);
-    return () => window.removeEventListener('keydown', handler);
-  }, [permissionMode, setPermissionMode]);
 
   // Notify parent about artifacts
   useEffect(() => {
