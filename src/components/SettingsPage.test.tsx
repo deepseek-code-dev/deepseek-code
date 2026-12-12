@@ -50,6 +50,22 @@ beforeEach(() => {
   useGeneralSettingsStore.setState({ ...normalizeGeneralSettings({}), saveError: '' });
 });
 
+it('persists an occupation-only change without waiting for a different field to blur', async () => {
+  localStorage.setItem('user_profile', JSON.stringify({ work_function: '数据科学', full_name: 'Test' }));
+  const view = await renderSettings();
+  fireEvent.click(screen.getByText('Account'));
+  const select = view.container.querySelector('option[value="产品管理"]')!.closest('select')!;
+  expect(select).toHaveValue('数据科学');
+  vi.useFakeTimers();
+  try {
+    fireEvent.change(select, { target: { value: '产品管理' } });
+    await act(() => vi.advanceTimersByTimeAsync(150));
+    expect(JSON.parse(localStorage.getItem('user_profile')!)).toMatchObject({ work_function: '产品管理', full_name: 'Test' });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 afterEach(() => {
   delete (window as any).__TAURI_INTERNALS__;
   vi.restoreAllMocks();

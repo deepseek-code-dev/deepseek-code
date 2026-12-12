@@ -116,7 +116,7 @@ const SettingsPage = ({ onCreateWithDeepSeek }: { onCreateWithDeepSeek?: () => v
     }).catch(() => { });
   }, []);
 
-  const handleSave = async (silent = false) => {
+  const handleSave = async (silent = false, occupation = workFunction) => {
     if (!silent) {
       setSaving(true);
       setSaveMsg('');
@@ -125,7 +125,7 @@ const SettingsPage = ({ onCreateWithDeepSeek }: { onCreateWithDeepSeek?: () => v
       const profileData = {
         full_name: fullName,
         display_name: displayName,
-        work_function: workFunction,
+        work_function: occupation,
         personal_preferences: personalPreferences,
         theme,
         chat_font: chatFont,
@@ -673,7 +673,10 @@ const SettingsPage = ({ onCreateWithDeepSeek }: { onCreateWithDeepSeek?: () => v
               <div className="relative">
                 <select
                   value={workFunction}
-                  onChange={e => { setWorkFunction(e.target.value); setTimeout(() => handleSave(true), 100); }}
+                  onChange={e => {
+                    setWorkFunction(e.target.value);
+                    void handleSave(true, e.target.value);
+                  }}
                   className="field-control appearance-none cursor-pointer"
                 >
                   <option value="">{t('settings.occupationPlaceholder')}</option>
