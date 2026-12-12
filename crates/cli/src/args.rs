@@ -1061,6 +1061,9 @@ pub enum ConfigCommands {
     /// Set model, base_url, api_format, api_key, max_tokens, tools.<name>.enabled|on_demand, or permissions.auto for the CLI provider;
     /// search.api_key, search.base_url, search.model and search.provider configure web search (provider: deepseek, openai, anthropic);
     /// fetch.proxy (alias web_fetch.proxy) sets or clears the WebFetch HTTP proxy;
+    /// shell.toolDefault, shell.terminalDefault, shell.bashPath, shell.wsl.distribution, shell.wsl.bashPath and python.path select interpreters;
+    /// experience.enabled, knowledge.enabled, memory.<scope>_enabled and summarize_long_command_output take true or false;
+    /// superAgent.agents.<role>.model selects a coder, reviewer or tester model; superAgent.agents.tester.enabled toggles the tester;
     /// assistant_name sets the assistant's name (an empty value restores the default).
     Set { key: String, value: String },
     /// Review or revoke saved plaintext HTTP origin approvals for this user.
@@ -1335,6 +1338,16 @@ mod tests {
             super::PermissionModeArg::Plan
         ));
     }
+    #[test]
+    fn config_help_includes_peripheral_keys() {
+        use clap::Parser;
+        let help = super::Cli::try_parse_from(["dcl", "config", "set", "--help"]).unwrap_err().to_string();
+        for key in ["shell.toolDefault", "python.path", "knowledge.enabled", "experience.enabled",
+                    "memory.", "superAgent.agents.", "summarize_long_command_output"] {
+            assert!(help.contains(key), "{key}: {help}");
+        }
+    }
+
     #[test]
     fn permission_mode_tracks_explicit_ask_without_confusing_default() {
         let default = super::Cli::try_parse_with_mode_source(["dcl"]).unwrap();
