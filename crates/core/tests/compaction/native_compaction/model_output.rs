@@ -177,9 +177,12 @@ fn assigned_reviewer(f: &Fixture) -> ToolRuntime {
     let router = f.store.create(f.dir.path(), "fixture", "fixture").unwrap();
     let data_dir = f.store.db.data_dir().to_owned();
     let tasks = TaskStore::new(f.store.db.clone(), data_dir.clone());
-    let spec: TaskSpec = serde_json::from_value(
-        json!({"title":"Review", "workspace":f.dir.path(), "goal":"Inspect session evidence"}),
-    )
+    let spec: TaskSpec = serde_json::from_value(json!({
+        "title": "Review",
+        "workspace": f.dir.path(),
+        "targets": [f.dir.path()],
+        "goal": "Inspect session evidence"
+    }))
     .unwrap();
     let task = tasks.create_task(&router, spec, "create").unwrap();
     tasks
