@@ -55,6 +55,16 @@ it('shows the mode the execution host reports, also outside Desktop', async () =
 
 const cycle = () => fireEvent.keyDown(window, { key: 'P', ctrlKey: true, shiftKey: true });
 
+it('shows the localized bypass exceptions without promising to run every tool', async () => {
+  const { container } = render(<PermissionModeSelector />);
+  fireEvent.click(screen.getByRole('button', { name: 'Ask permissions' }));
+  fireEvent.click(screen.getByRole('button', { name: /Bypass permissions/ }));
+  expect(screen.queryByText(/all tool calls/i)).not.toBeInTheDocument();
+  expect(screen.getByText(/deny.*HTTP.*Browser.*ask/)).toBeInTheDocument();
+  // The split-pane divider can intercept clicks inside the composer's stacking context.
+  expect(container).not.toContainElement(screen.getByRole('button', { name: 'Cancel' }));
+});
+
 it('cycles all six live modes in menu order, confirming bypass before the host request', async () => {
   vi.mocked(updateHostPermissionMode).mockImplementation(async mode => ({ mode, bypass_available: true }));
   await act(async () => { render(<PermissionModeSelector />); });

@@ -270,7 +270,7 @@ export default function PermissionModeSelector({ className = '', value, onChange
         )}
       </div>
 
-      {showBypassWarning && (
+      {showBypassWarning && createPortal(
         <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50" onClick={() => setShowBypassWarning(false)}>
           <div
             className="bg-deepseek-input rounded-2xl shadow-xl w-[420px] p-6 animate-fade-in border border-deepseek-border"
@@ -280,21 +280,13 @@ export default function PermissionModeSelector({ className = '', value, onChange
               <div className="w-10 h-10 rounded-full bg-orange-500/20 flex items-center justify-center flex-shrink-0">
                 <ShieldOff size={20} className="text-orange-500" />
               </div>
-              <div>
-                <h3 className="text-[16px] font-semibold text-deepseek-text">
-                  {t('permissionMode.bypassTitle')}
-                </h3>
-                <p className="text-[13px] text-deepseek-textSecondary mt-0.5">
-                  Enable Bypass Permissions mode?
-                </p>
-              </div>
+              <h3 className="text-[16px] font-semibold text-deepseek-text">
+                {t('permissionMode.bypassTitle')}
+              </h3>
             </div>
             <div className="bg-orange-500/10 border border-orange-500/20 rounded-lg p-3 mb-5">
               <p className="text-[13px] text-orange-400 leading-relaxed">
                 {t('permissionMode.bypassBody')}
-              </p>
-              <p className="text-[12px] text-orange-400/70 mt-2">
-                In this mode, all tool calls (including file writes, command execution, etc.) will be executed automatically without your confirmation.
               </p>
             </div>
             <div className="flex justify-end gap-3">
@@ -313,7 +305,8 @@ export default function PermissionModeSelector({ className = '', value, onChange
               </button>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
     </>
   );
