@@ -794,14 +794,17 @@ async fn run_inner(
                 envelope["uuid"] = json!(message_uuid);
                 crate::session::emit_json(&envelope)?;
             }
-            let mut image_content = message
+            let mut rich_content = message
                 .content
                 .as_array()
-                .filter(|blocks| blocks.iter().any(|b| b["type"] == "image_url"))
+                .filter(|blocks| blocks.iter().any(|b| b["type"] != "text"))
                 .map(|_| message.content.clone());
-            let command = if image_content.is_none() && message.source != UserSource::SessionStartHook {
-                crate::headless_commands::parse(session, &message.text)?
-            } else { None };
+            let command =
+                if rich_content.is_none() && message.source != UserSource::SessionStartHook {
+                    crate::headless_commands::parse(session, &message.text)?
+                } else {
+                    None
+                };
             if let Some(command) = command {
                 let requires_host = session.sdk_hooks.as_ref().is_some_and(|hooks| hooks.has_callbacks())
                     || !session.sdk_mcp.names().is_empty();
@@ -849,9 +852,8 @@ async fn run_inner(
                 }
             }
             let mut terminal = None;
-            let alias =
-                crate::alias_submission::sdk(session, cli, &mut message, &mut image_content);
-            session.sdk_content = image_content;
+            let alias = crate::alias_submission::sdk(session, cli, &mut message, &mut rich_content);
+            session.sdk_content = rich_content;
             let text = match session.sdk_overrides.initial_prompt.take() {
                 Some(initial) if !initial.trim().is_empty() => {
                     if message.text.trim().is_empty() {

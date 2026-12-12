@@ -1414,6 +1414,32 @@ async fn project_alias_sdk_replaces_only_the_call_block_with_an_agent_initial_pr
 }
 
 #[tokio::test]
+async fn stream_json_keeps_non_image_media_and_its_caption_on_replay() {
+    let server = Server::start(false, Mode::Text).await;
+    let root = tempfile::tempdir().unwrap();
+    let mut client = Client::start(root.path(), &server, &[]);
+    client
+        .send(json!({"type":"user","message":{"role":"user","content":[
+            {"type":"input_audio","input_audio":{"format":"wav","data":"UklGRjEyMzRXQVZFYWJjZA=="}},
+            {"type":"text","text":"Describe this recording"}
+        ]}}))
+        .await;
+    assert_eq!(client.result().await["is_error"], false);
+    client.send(user("What kind of file was that?")).await;
+    assert_eq!(client.result().await["is_error"], false);
+    assert!(client.finish().await.0.success());
+    let requests = server.fixture.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests.iter() {
+        // No audio capability was declared. Preserve the fallback, not bytes.
+        let body = request["messages"].to_string();
+        assert!(body.contains("Describe this recording"));
+        assert!(body.contains("audio/wav, 16 bytes"));
+        assert!(!body.contains("UklGRjEyMzRXQVZFYWJjZA=="));
+    }
+}
+
+#[tokio::test]
 async fn embedded_images_reach_both_providers_and_survive_history_and_fork() {
     const PNG:&str="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aY9sAAAAASUVORK5CYII=";
     for anthropic in [false, true] {
