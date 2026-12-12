@@ -224,7 +224,7 @@ Desktop 与 CLI 共用 `crates/core` 的监控服务。Bridge 在 `src-tauri/src
 - `utils/networkError.ts`、`utils/chatErrors.ts`、`MainContent` 的发送失败处理：E12、D1
 - `lib.rs` 的运行时（`build_runtime`）、Desktop 和 dcd-server 入口：E10、D1、D2
 - `crates/core` 的摘要实现（`native_engine/generation.rs`、`services/compaction*`）：D3，以及 `cli-regression-tests.md` 的 L 节
-- 语音输入（`VoiceInput`、`peripheral.rs` 的 `voice_transcribe`）：Desktop 中配置音频转写后端，录音 5 秒后停止并转写，文本正确；录音以二进制传给后端（无 JSON 数字数组）。浏览器的 HTTP 页面点击麦克风弹出“需要 HTTPS”。
+- 语音输入（`VoiceInput`、`peripheral.rs` 的 `voice_transcribe`）：Desktop 中配置音频转写后端，录音 5 秒后停止并转写，文本正确；录音以二进制传给后端（无 JSON 数字数组）。浏览器的 HTTP 和 HTTPS 页面点击麦克风都提示需要桌面应用，不请求录音权限；网页的服务设置仍能保存转写配置。
 - `features/trajectory/`（工具调用分组）：D6
 - `ToolPermissionPrompt`、`ToolCallDisplay`、`ToolDiffView`、`AssistantMessage` 的 Python 分支：D1，以及下方“Python 工具审批与展示”
 - `crates/core` 的技能发现、模型技能列表和 `Skill` 工具：D4，以及 `cli-regression-tests.md` 的 N 节

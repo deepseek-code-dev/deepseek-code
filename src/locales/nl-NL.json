@@ -2139,6 +2139,7 @@
       "checkHelp": "Leest alleen versie-informatie; er wordt niets gedownload of geïnstalleerd."
     },
     "voice": {
+      "desktopRecording": "Opnemen vereist de desktop-app. Hier kunt u de transcriptie-instellingen opslaan.",
       "title": "Stemtranscriptie",
       "description": "Nadat u een transcriptie API heeft geconfigureerd, gebruikt u de microfoonknop in het berichtvenster. Laat de referentie leeg om de opgeslagen referentie te behouden.",
       "endpoint": "Eindpunt van transcriptie",

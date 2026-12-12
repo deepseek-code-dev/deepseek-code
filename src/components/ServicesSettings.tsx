@@ -111,14 +111,14 @@ export default function ServicesSettings() {
       <ToolRow label={t('services.diagnostics.title')} description={t('services.diagnostics.summary')}><PeripheralDiagnostics /></ToolRow>
     </SettingsSection>
 
-    <SettingsSection title={t('services.voice.title')} description={desktop ? t('services.voice.description') : undefined}>
+    <SettingsSection title={t('services.voice.title')} description={desktop ? t('services.voice.description') : t('services.voice.desktopRecording')}>
       <div className={card}>
         {field(t('services.voice.endpoint'), voiceUrl, setVoiceUrl)}{field(t('services.voice.model'), voiceModel, setVoiceModel)}
         {credential(t('services.voice.credential'), voiceKey, setVoiceKey, voiceCredential)}
         <button disabled={busy || !voiceUrl || !voiceModel} className="btn btn-primary" onClick={() => run(async () => {
           await configure('voice_config', {endpoint: voiceUrl, model: voiceModel, credential: voiceCredential, language: snapshot?.voice?.language || null}, voiceKey);
           setVoiceKey('');
-        }, t('services.voice.saved'))}>{t('services.voice.save')}</button>
+        }, desktop ? t('services.voice.saved') : t('codeWorkspace.saved'))}>{t('services.voice.save')}</button>
       </div>
     </SettingsSection>
 

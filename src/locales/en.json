@@ -2139,6 +2139,7 @@
       "checkHelp": "Only reads version information; nothing is downloaded or installed."
     },
     "voice": {
+      "desktopRecording": "Recording requires the Desktop app. You can save transcription settings here.",
       "title": "Voice transcription",
       "description": "After you configure a transcription API, use the microphone button in the message box. Leave the credential empty to keep the saved one.",
       "endpoint": "Transcription endpoint",

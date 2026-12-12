@@ -53,6 +53,7 @@ describe('shared service controls', () => {
     render(<ServicesSettings />);await screen.findByText('Save memory');
     expect(!!screen.queryByText(/Leave the credential empty to keep the saved one/)).toBe(desktop);
     expect(!!screen.queryByLabelText('Voice credential')).toBe(desktop);
+    expect(!!screen.queryByText(/recording.*Desktop/i)).toBe(!desktop);
     expect(!!screen.queryByText(/server reads this credential from its VOICE_API_KEY/)).toBe(!desktop);
   });
   it('on the web, names the server environment variable instead of storing a credential', async () => {

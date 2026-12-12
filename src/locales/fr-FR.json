@@ -2139,6 +2139,7 @@
       "checkHelp": "Lit uniquement les informations de version ; rien n'est téléchargé ou installé."
     },
     "voice": {
+      "desktopRecording": "L’enregistrement nécessite l’application de bureau. Vous pouvez sauvegarder les paramètres de transcription ici.",
       "title": "Transcription vocale",
       "description": "Après avoir configuré une transcription API, utilisez le bouton du microphone dans la boîte de message. Laissez l’identifiant vide pour conserver celui enregistré.",
       "endpoint": "Point de terminaison de transcription",

@@ -2139,6 +2139,7 @@
       "checkHelp": "Legge solo le informazioni sulla versione; nulla viene scaricato o installato."
     },
     "voice": {
+      "desktopRecording": "La registrazione richiede l’app desktop. Qui puoi salvare le impostazioni di trascrizione.",
       "title": "Trascrizione vocale",
       "description": "Dopo aver configurato una trascrizione API, utilizza il pulsante del microfono nella finestra del messaggio. Lascia la credenziale vuota per mantenere quella salvata.",
       "endpoint": "Endpoint della trascrizione",

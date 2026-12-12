@@ -2139,6 +2139,7 @@
       "checkHelp": "Liest nur Versionsinformationen; Es wird nichts heruntergeladen oder installiert."
     },
     "voice": {
+      "desktopRecording": "Aufnahmen erfordern die Desktop-App. Hier können Sie die Transkriptionseinstellungen speichern.",
       "title": "Sprachtranskription",
       "description": "Nachdem Sie eine Transkription API konfiguriert haben, verwenden Sie die Mikrofonschaltfläche im Meldungsfeld. Lassen Sie die Anmeldeinformationen leer, um die gespeicherten zu behalten.",
       "endpoint": "Transkriptionsendpunkt",

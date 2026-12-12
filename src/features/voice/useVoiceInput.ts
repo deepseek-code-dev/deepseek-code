@@ -1,6 +1,5 @@
 import { useState, useCallback } from 'react';
 import { useChatStore } from '../../stores/useChatStore';
-import { requireSecureContext } from '../../platform/secureContext';
 export function useVoiceInput(adjustTextareaHeight: () => void) {
   const setInputText = useChatStore(s => s.setInputText);
   const [showVoicePanel, setShowVoicePanel] = useState(false);
@@ -9,7 +8,7 @@ export function useVoiceInput(adjustTextareaHeight: () => void) {
     adjustTextareaHeight();
   }, [setInputText, adjustTextareaHeight]);
   const openVoicePanel = useCallback(() => {
-    if (requireSecureContext('microphone')) setShowVoicePanel(true);
+    setShowVoicePanel(true);
   }, []);
   const closeVoicePanel = useCallback(() => setShowVoicePanel(false), []);
   return { isListening: false, speechSupported: true, showVoicePanel, toggleVoiceInput: openVoicePanel,

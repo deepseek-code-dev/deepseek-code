@@ -2139,6 +2139,7 @@
       "checkHelp": "Czyta tylko informacje o wersji; nic nie jest pobierane ani instalowane."
     },
     "voice": {
+      "desktopRecording": "Nagrywanie wymaga aplikacji komputerowej. Tutaj możesz zapisać ustawienia transkrypcji.",
       "title": "Transkrypcja głosu",
       "description": "Po skonfigurowaniu transkrypcji API użyj przycisku mikrofonu w oknie komunikatu. Pozostaw dane uwierzytelniające puste, aby zachować zapisane.",
       "endpoint": "Punkt końcowy transkrypcji",

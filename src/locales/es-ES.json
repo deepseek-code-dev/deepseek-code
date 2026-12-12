@@ -2139,6 +2139,7 @@
       "checkHelp": "Sólo lee información de la versión; No se descarga ni instala nada."
     },
     "voice": {
+      "desktopRecording": "Para grabar se necesita la aplicación de escritorio. Aquí puede guardar los ajustes de transcripción.",
       "title": "Transcripción de voz",
       "description": "Después de configurar una transcripción API, use el botón del micrófono en el cuadro de mensaje. Deje la credencial vacía para conservar la guardada.",
       "endpoint": "Punto final de transcripción",

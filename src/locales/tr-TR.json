@@ -2139,6 +2139,7 @@
       "checkHelp": "Yalnızca sürüm bilgilerini okur; hiçbir şey indirilmedi veya kurulmadı."
     },
     "voice": {
+      "desktopRecording": "Kayıt için masaüstü uygulaması gerekir. Ses dökümü ayarlarını burada kaydedebilirsiniz.",
       "title": "Ses transkripsiyon",
       "description": "API transkripsiyonunu yapılandırdıktan sonra mesaj kutusundaki mikrofon düğmesini kullanın. Kayıtlı olanı korumak için kimlik bilgilerini boş bırakın.",
       "endpoint": "Transkripsiyon uç noktası",

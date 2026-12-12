@@ -2139,6 +2139,7 @@
       "checkHelp": "Hanya membaca informasi versi; tidak ada yang diunduh atau diinstal."
     },
     "voice": {
+      "desktopRecording": "Perekaman memerlukan aplikasi desktop. Anda dapat menyimpan pengaturan transkripsi di sini.",
       "title": "Transkripsi suara",
       "description": "Setelah Anda mengonfigurasi transkripsi API, gunakan tombol mikrofon di kotak pesan. Biarkan kredensial kosong untuk menyimpan kredensial yang disimpan.",
       "endpoint": "Titik akhir transkripsi",

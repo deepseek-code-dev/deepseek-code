@@ -2139,6 +2139,7 @@
       "checkHelp": "Chỉ đọc thông tin phiên bản; không có gì được tải xuống hoặc cài đặt."
     },
     "voice": {
+      "desktopRecording": "Cần ứng dụng máy tính để ghi âm. Bạn có thể lưu cài đặt phiên âm tại đây.",
       "title": "Phiên âm giọng nói",
       "description": "Sau khi bạn định cấu hình phiên âm API, hãy sử dụng nút micrô trong hộp thông báo. Để trống thông tin xác thực để giữ thông tin đã lưu.",
       "endpoint": "Điểm cuối phiên mã",

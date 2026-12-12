@@ -2139,6 +2139,7 @@
       "checkHelp": "Lê apenas informações de versão; nada é baixado ou instalado."
     },
     "voice": {
+      "desktopRecording": "A gravação exige o aplicativo para computador. Você pode salvar as configurações de transcrição aqui.",
       "title": "Transcrição de voz",
       "description": "Depois de configurar uma transcrição API, use o botão do microfone na caixa de mensagem. Deixe a credencial vazia para manter a salva.",
       "endpoint": "Ponto final da transcrição",
