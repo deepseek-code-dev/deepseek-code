@@ -374,7 +374,12 @@ pub fn remote_error_code(value: &serde_json::Value) -> Option<String> {
         &["type"][..],
     ]
     .iter()
-    .find_map(|path| lookup(value, path).and_then(known_error_identifier))
+    .find_map(|path| {
+        let id = known_error_identifier(lookup(value, path)?)?;
+        // A remote `type: timeout` describes the provider's result. Only
+        // its explicit timeout code previously signaled a retryable error.
+        (id != "timeout" || path.last() == Some(&"code")).then_some(id)
+    })
     .map(str::to_owned)
 }
 

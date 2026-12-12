@@ -1004,6 +1004,7 @@ mod tests {
         use ErrorClass::*;
         for (code, status, expected) in [
             ("websocket_error", None, Transient),
+            ("timeout", None, Transient),
             ("unknown", Some(502), Transient),
             ("unknown", Some(408), Transient),
             ("unknown", Some(429), RateLimit),
@@ -1017,6 +1018,22 @@ mod tests {
             let value = serde_json::json!({"code":code});
             let failure = RequestFailure::remote_event(&value, None, status, false);
             assert_eq!(failure.class(), expected, "{code} {status:?}");
+        }
+        for (value, expected) in [
+            (serde_json::json!({"error":{"type":"timeout"}}), Permanent),
+            (
+                serde_json::json!({"status":502,"response":{"error":{"type":"timeout"}}}),
+                Transient,
+            ),
+            (
+                serde_json::json!({"status":502,"error":{"code":"unknown","type":"invalid_request_error"}}),
+                Permanent,
+            ),
+        ] {
+            assert_eq!(
+                RequestFailure::remote_event(&value, None, None, false).class(),
+                expected
+            );
         }
     }
 
