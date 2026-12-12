@@ -2970,6 +2970,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wizard_deepseek_messages_survives_reload_without_a_catalog_id() {
+        use deepseek_code_core::native_engine::provider_manager::ApiFormat;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path().to_path_buf()).unwrap();
+        wizard(&paths, &mut answers(&[
+            "manual", "3", "1", "https://api.deepseek.com", "UNSET_MANUAL_MESSAGES_KEY", "deepseek-chat",
+        ]), None).await.unwrap();
+        let provider = paths.providers().unwrap().remove(0);
+        assert_eq!(provider.base_url, "https://api.deepseek.com/anthropic");
+        assert!(provider.builtin_id.is_none());
+        assert_eq!(provider.models[0].api.as_deref(), Some("anthropic-messages"));
+        assert!(matches!(provider.api_format, ApiFormat::Anthropic));
+        wizard(&paths, &mut answers(&[
+            "2", "1", "https://api.deepseek.com", "UNSET_MANUAL_MESSAGES_KEY", "deepseek-chat",
+        ]), Some("manual")).await.unwrap();
+        assert!(matches!(paths.providers().unwrap()[0].api_format, ApiFormat::OpenAI));
+    }
+
+    #[tokio::test]
     async fn wizard_saves_responses_transport_and_edit_clears_it() {
         let dir = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::new(dir.path().to_path_buf()).unwrap();

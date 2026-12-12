@@ -262,7 +262,8 @@ pub fn provider_from_config(p: &ProviderConfig) -> Provider {
         name: p.name.clone(),
         base_url: p.base_url.clone(),
         api_key: p.api_key.clone().unwrap_or_default(),
-        api_format: if p.provider_type == "anthropic" && !p.base_url.contains("deepseek") {
+        // A direct provider's saved API selects its transport, not the host name.
+        api_format: if p.provider_type == "anthropic" {
             ApiFormat::Anthropic
         } else {
             ApiFormat::OpenAI
