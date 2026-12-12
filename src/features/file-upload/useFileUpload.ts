@@ -70,10 +70,11 @@ export function useFileUpload(opts: UseFileUploadOpts) {
         reader.readAsText(file);
       }
 
-      if (!activeId) return;
+      // /upload issues an independent file ID. The first send binds it to
+      // the new conversation after the user has chosen a model and project.
       uploadFile(file, (percent) => {
         setPendingFiles(prev => prev.map(f => f.id === id ? { ...f, progress: percent } : f));
-      }, activeId).then((result) => {
+      }, activeId ?? undefined).then((result) => {
         setPendingFiles(prev => prev.map(f => f.id === id ? {
           ...f,
           fileId: result.fileId,
