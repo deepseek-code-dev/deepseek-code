@@ -4,32 +4,15 @@ use std::{fmt::Write as _, io::Write as _, path::Path};
 
 const PREVIEW: usize = 4000;
 
-fn fields(text: &mut String, method: &str, data: &Value) {
+fn fields(text: &mut String, data: &Value) {
     if let Some(obj) = data.as_object() {
         for (key, value) in obj {
-            if value.is_null() || matches!(key.as_str(), "environmentIdentity" | "awaited") {
+            if matches!(key.as_str(), "steps" | "vm")
+                || (key != "result" && value.is_null())
+                || (matches!(key.as_str(), "logs" | "artifacts")
+                    && value.as_array().is_some_and(Vec::is_empty))
+            {
                 continue;
-            }
-            if method == "commands" && key == "results" {
-                if let Some(steps) = value.as_array() {
-                    for step in steps {
-                        let _ = writeln!(
-                            text,
-                            "[{}] {} {}",
-                            step["index"],
-                            step["command"].as_str().unwrap_or("?"),
-                            if step["ok"] == true { "OK" } else { "FAILED" }
-                        );
-                        if let Some(msg) = step["msg"].as_str() {
-                            let _ = writeln!(text, "{msg}");
-                        }
-                        fields(text, step["command"].as_str().unwrap_or(""), &step["data"]);
-                        if !step["error"].is_null() {
-                            let _ = writeln!(text, "error: {}", step["error"]);
-                        }
-                    }
-                    continue;
-                }
             }
             if let Some(s) = value.as_str() {
                 let _ = writeln!(text, "{key}: {s}");
@@ -42,19 +25,18 @@ fn fields(text: &mut String, method: &str, data: &Value) {
     }
 }
 
-pub(super) fn render(root: &Path, id: i64, method: &str, v: &Value) -> Result<String> {
+pub(super) fn render(root: &Path, id: i64, v: &Value) -> Result<String> {
     let ok = v["ok"]
         .as_bool()
-        .context("Invalid dsb response: missing ok; do not replay")?
-        && !(method == "commands" && v["data"]["notExecuted"].as_u64().is_some_and(|n| n > 0));
+        .context("Invalid dsb response: missing ok; do not replay")?;
     let mut text = format!(
-        "{method} {} task_id={id}\n",
+        "run_script {} task_id={id}\n",
         if ok { "OK" } else { "FAILED" }
     );
     if let Some(msg) = v["msg"].as_str().filter(|s| !s.is_empty()) {
         let _ = writeln!(text, "{msg}");
     }
-    fields(&mut text, method, &v["data"]);
+    fields(&mut text, &v["data"]);
     if !v["error"].is_null() {
         let _ = writeln!(text, "error: {}", v["error"]);
     }

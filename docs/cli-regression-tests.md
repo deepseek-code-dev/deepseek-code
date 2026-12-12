@@ -599,7 +599,7 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 验证首个真实请求恢复工具、当前开关及代理限制仍生效，错误/非助手/其他会话/压缩边界前记录不授予加载资格。
 这些 core 结果不能代替终端 `/tools` 同会话联动或 Desktop 原生界面验收。
 
-**Browser（dsb）**：运行 `crates/core/src/tools/browser/tests.rs` 中的本地 mock 用例，核对单条命令、会话 ID 复用、批次遇错即停与继续、超时不重发及长输出落盘。`browser_branch_and_denied_call_share_normal_dispatch` 验证 QuickJS 分支和拒绝后没有 POST；`sdk::toolscript_approval::sdk_resident_browser_reaches_toolscript_worker` 验证常驻工具在真实 CLI 的脚本 worker 里也可调用。默认 SDK fixture 必须用不可达的 `DSB_BASE_URL`，不能依赖本机是否恰好运行 dsb。真机验收只在已有服务上单独运行 `tools::browser::tests::live_owned_blank_page -- --ignored --exact --nocapture`：新建无头任务，导航到 `about:blank`、读取页面状态，普通 `close` 释放本任务，不启停服务、不关闭其他任务。参见 [设计和验收记录](browser-tool.md)。
+**Browser（dsb）**：运行 `tools::browser::tests::`，核对 `run_script` 的代码、参数、自动启动范围、绑定复用、后端重启、失败不重放及长输出落盘。`browser_branch_and_denied_call_share_normal_dispatch` 验证 QuickJS 分支和拒绝后没有 POST；`sdk::responses_offline_browser_loads_with_binding_hint` 检查后端离线时仍能发现并加载 Browser；`sdk::responses_browser_exposes_binding_and_sends_code` 核对真实 CLI 请求里的未绑定和已绑定提示；Unix 另跑 `sdk::toolscript_approval::sdk_resident_browser_reaches_toolscript_worker`。`browser_shows_script_but_not_args_or_sensitive_code` 核对 CLI 折叠和展开。默认 SDK fixture 使用不可达的 `DSB_BASE_URL`。按 [验收步骤](browser-tool.md) 在独立端口单独运行 `tools::browser::tests::live_owned_blank_page -- --ignored --exact --nocapture`，验证本地冷启动和可见页面复用。
 
 ### H2. web-fetch 子代理
 

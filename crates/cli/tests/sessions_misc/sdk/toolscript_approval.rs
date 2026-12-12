@@ -260,23 +260,26 @@ async fn sdk_resident_browser_reaches_toolscript_worker() {
         .route("/playwright/health", axum::routing::get(|| async {
             Json(json!({"ok":true,"data":{"name":"playwright-server"}}))
         }))
+        .route("/playwright/tasks", axum::routing::get(|| async {
+            Json(json!({"ok":true,"data":{"tasks":[{"id":73}]}}))
+        }))
         .route("/playwright/command", post(move |Json(body): Json<Value>| {
             requests.lock().unwrap().push(body.clone());
             async move {
-                let data = if body["method"] == "get_url" {
-                    json!({"url":"about:blank"})
+                let data = if body["params"]["code"] == "return await page.url()" {
+                    json!({"result":"about:blank"})
                 } else {
-                    json!({"title":"ready"})
+                    json!({"result":"ready"})
                 };
                 Json(json!({"ok":true,"data":data}))
             }
         }));
     let mock = tokio::spawn(async move { axum::serve(dsb, app).await.unwrap() });
     let server = ScriptServer::start(root.path(), r#"
-        const page = await tools.call('Browser',{method:'get_url',task_id:73});
+        const page = await tools.call('Browser',{code:'return await page.url()',task_id:73});
         if (!page.includes('about:blank')) return {ready:false};
-        const title = await tools.call('Browser',{method:'get_title'});
-        return {ready:title.includes('title: ready')};
+        const title = await tools.call('Browser',{code:'return await page.title()'});
+        return {ready:title.includes('result: ready')};
     "#, false).await;
     let mut client = Client::launch_with_browser(root.path(), None,
         &["--provider", "fixture", "--model", "fixture-model", "--permission-mode", "bypass"],
@@ -290,7 +293,8 @@ async fn sdk_resident_browser_reaches_toolscript_worker() {
     assert!(request_tool_names(&requests[0], false).contains(&"Browser".to_owned()));
     let commands = commands.lock().unwrap();
     assert_eq!(commands.len(), 2);
-    assert_eq!((&commands[0]["method"], &commands[1]["method"]), (&json!("get_url"), &json!("get_title")));
+    assert!(commands.iter().all(|c| c["method"] == "run_script"));
+    assert_eq!(commands[1]["params"]["code"], "return await page.title()");
     assert!(commands.iter().all(|c| c["id"] == "73"));
     mock.abort();
 }

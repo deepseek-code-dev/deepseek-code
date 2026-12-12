@@ -352,17 +352,21 @@ async fn browser_branch_and_denied_call_share_normal_dispatch() {
     assert!(!h.executor.customization().unwrap().loading("Browser").enabled);
     h.executor = h.executor.with_browser(Some(backend));
     assert!(h.executor.customization().unwrap().loading("Browser").enabled);
+    let browser = |h: &Harness| h.executor.tool_definitions().unwrap().into_iter()
+        .find(|t| t.name == "Browser").unwrap().description;
+    assert!(browser(&h).contains("Task binding: unbound"));
     let script = r#"
-        const url = await tools.call('Browser', {method:'get_url', task_id:72});
+        const url = await tools.call('Browser', {code:'return await page.url()', task_id:72});
         if (!url.includes('about:blank')) return {blank:false};
-        const title = await tools.call('Browser', {method:'get_title'});
-        return {blank:true, fixture:title.includes('title: Fixture')};
+        const title = await tools.call('Browser', {code:'return await page.title()'});
+        return {blank:true, fixture:title.includes('result: Fixture')};
     "#;
     let result = run(&mut h, script, Value::Null, "branch").await.unwrap();
     assert_eq!(result.value, json!({"blank":true,"fixture":true}));
     assert_eq!(result.calls_succeeded, 2);
+    assert!(browser(&h).contains("Task binding: bound (task_id=72)"));
     h.manager.set_session_rules("toolscript-fixture", [("Browser".into(), crate::permissions::rules::PermissionAction::Deny)].into());
-    let denied = run(&mut h, "try {await tools.call('Browser',{method:'close'});return 'ran'} catch(e){return e.code}", Value::Null, "denied").await.unwrap();
+    let denied = run(&mut h, "try {await tools.call('Browser',{code:'await browserUse.close({})'});return 'ran'} catch(e){return e.code}", Value::Null, "denied").await.unwrap();
     assert_eq!(denied.value, "permission_denied");
     assert_eq!(calls.lock().unwrap().len(), 2);
 }

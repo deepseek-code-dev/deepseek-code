@@ -105,12 +105,13 @@ pub(super) fn is_shell_header(line: &Line) -> bool {
         && line.0.iter().any(|span| {
             matches!(
                 span.text.as_str(),
-                "Bash" | "PowerShell" | "Python" | "SSH" | "cua_js"
+                "Bash" | "PowerShell" | "Python" | "SSH" | "cua_js" | "Browser"
             ) || span.text.starts_with("Bash(")
                 || span.text.starts_with("PowerShell(")
                 || span.text.starts_with("Python(")
                 || span.text.starts_with("SSH(")
                 || span.text.starts_with("cua_js(")
+                || span.text.starts_with("Browser(")
         })
 }
 
@@ -2339,6 +2340,18 @@ mod result_regressions {
             ]
         });
         assert_eq!(label("Read", &four, None), "Read(a.rs, b.rs, +2 more)");
+    }
+
+    #[test]
+    fn browser_shows_script_but_not_args_or_sensitive_code() {
+        let mut input = serde_json::json!({"code":"await page.goto(browserUse.args.url);\nreturn await page.title()", "args":{"url":"private-value"}});
+        assert_eq!(label("Browser", &input, None), "Browser(await page.goto(browserUse.args.url); return await page.title())");
+        let expanded = |input: &Value| change_view::plain(&compact::expanded("Browser", input, "result: ready", false, None));
+        assert!(expanded(&input).contains(";\nreturn await page.title()"));
+        assert!(!expanded(&input).contains("private-value"));
+        input["sensitive"] = Value::Bool(true);
+        assert_eq!(label("Browser", &input, None), "Browser([redacted])");
+        assert!(!expanded(&input).contains("page.goto"));
     }
 
     #[test]

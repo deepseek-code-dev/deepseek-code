@@ -3239,6 +3239,77 @@ async fn sdk_cli_resumes_a_searched_tool_in_the_responses_protocol() {
 }
 
 #[tokio::test]
+async fn responses_offline_browser_loads_with_binding_hint() {
+    let root = tempfile::tempdir().unwrap();
+    let server = ResponsesServer::scripted(|step| match step {
+        1 => responses_tool_call("load", "ToolLoad", json!({"names":["Browser"]})),
+        _ => responses_text("done"),
+    })
+    .await;
+    write_responses_provider(root.path(), &server.url);
+    let mut client = Client::start_configured(
+        root.path(),
+        &["--provider", "responses-fixture", "--model", "fixture-model"],
+    );
+    client.send(user("Prepare to read the page title")).await;
+    let result = client.result().await;
+    assert_eq!(result["is_error"], false, "{result}");
+    assert!(client.finish().await.0.success());
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(!responses_tool_names(&requests[0]).iter().any(|n| n == "Browser"));
+    assert!(requests[0].to_string().contains("Browser"));
+    assert!(responses_tool_names(&requests[1]).iter().any(|n| n == "Browser"));
+    assert!(requests[1]["tools"].to_string().contains("Task binding: unbound"));
+}
+
+#[tokio::test]
+async fn responses_browser_exposes_binding_and_sends_code() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let app = Router::new()
+        .route("/playwright/health", axum::routing::get(|| async {
+            Json(json!({"ok":true,"data":{"name":"playwright-server"}}))
+        }))
+        .route("/playwright/tasks", axum::routing::get(|| async {
+            Json(json!({"ok":true,"data":{"tasks":[]}}))
+        }))
+        .route("/playwright/command", post(move |Json(body): Json<Value>| {
+            seen.lock().unwrap().push(body);
+            async { Json(json!({"ok":true,"data":{"result":"page-readback"}})) }
+        }));
+    let mock = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let server = ResponsesServer::scripted(|step| match step {
+        1 => responses_tool_call("browser", "Browser", json!({"code":"return await page.title()"})),
+        _ => responses_text("done"),
+    }).await;
+    write_responses_provider(root.path(), &server.url);
+    let mut client = Client::launch_with_browser(root.path(), None, &[
+        "--provider", "responses-fixture", "--model", "fixture-model", "--allowed-tools", "Browser",
+    ], None, false, &endpoint);
+    client.send(user("Read the browser title")).await;
+    let result = client.result().await;
+    assert_eq!(result["is_error"], false, "{result}");
+    assert!(client.finish().await.0.success());
+    mock.abort();
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0]["tools"].to_string().contains("Task binding: unbound"));
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["method"], "start");
+    assert_eq!(calls[0]["id"], calls[1]["id"]);
+    assert_eq!(calls[1]["method"], "run_script");
+    assert_eq!(calls[1]["params"]["code"], "return await page.title()");
+    let id = calls[1]["id"].as_str().unwrap();
+    assert!(requests[1]["tools"].to_string().contains(&format!("Task binding: bound (task_id={id})")));
+    assert!(requests[1]["input"].to_string().contains("page-readback"));
+}
+
+#[tokio::test]
 async fn responses_toolscript_can_call_resident_apply_patch_without_loading_it() {
     let root = tempfile::tempdir().unwrap();
     let server = ResponsesServer::scripted(|step| match step {
