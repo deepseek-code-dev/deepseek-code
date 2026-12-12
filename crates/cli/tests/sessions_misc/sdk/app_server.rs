@@ -200,6 +200,33 @@ fn note<'a>(notes: &'a [Value], method: &str) -> &'a Value {
 }
 
 #[tokio::test]
+async fn app_server_rejects_the_entire_turn_for_bad_images() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start(false, Mode::Text).await;
+    write_provider(root.path(), &server.url);
+    let cwd = project(root.path());
+    let mut app = AppServer::start(root.path());
+    app.initialize().await;
+    let thread = app.start_thread(&cwd, json!({})).await;
+    let bad = root.path().join("not-an-image.bmp");
+    std::fs::write(&bad, "not pixels").unwrap();
+    for image in [
+        json!({"type":"localImage","path":root.path().join("missing.png")}),
+        json!({"type":"localImage","path":bad}),
+        json!({"type":"image","url":"https://example.invalid/file.jpg"}),
+        json!({"type":"image","url":"data:image/png;base64,broken"}),
+    ] {
+        let error = app.error("turn/start", json!({"threadId":thread,"input":[
+            {"type":"text","text":"must not submit"}, image
+        ]})).await;
+        assert_eq!(error["code"], -32600, "{image}: {error}");
+        assert!(error["message"].as_str().unwrap().to_lowercase().contains("image"), "{error}");
+    }
+    assert_eq!(agent_text(&app.turn(&thread, "accepted").await), "reply-1");
+    app.close().await;
+}
+
+#[tokio::test]
 async fn app_server_threads_stream_list_and_resume_after_restart() {
     let root = tempfile::tempdir().unwrap();
     let server = Server::start(false, Mode::Text).await;

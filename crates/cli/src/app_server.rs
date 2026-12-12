@@ -908,7 +908,7 @@ impl Server {
     async fn accept_turn(&self, params: &Value) -> Result<(Value, NewTurn), (i64, String)> {
         let id = thread_id(params)?;
         let input = params["input"].clone();
-        let content = sdk_content(&input);
+        let content = sdk_content(&input)?;
         if content_text(&content).trim().is_empty() && !content.is_array() {
             return Err(invalid("input must not be empty"));
         }
@@ -1154,7 +1154,7 @@ impl Server {
         let thread = self
             .loaded(&id)
             .ok_or_else(|| invalid("no active turn to steer"))?;
-        let content = sdk_content(&params["input"]);
+        let content = sdk_content(&params["input"])?;
         let state = thread.state.lock().unwrap();
         let active = state
             .active
@@ -1415,7 +1415,8 @@ fn turn_json(
 
 /// SDK user content for Codex `UserInput` items: a plain string for text,
 /// or text and `image_url` blocks when images are attached.
-fn sdk_content(input: &Value) -> Value {
+fn sdk_content(input: &Value) -> RpcResult {
+    use deepseek_code_core::runtime::{image_block_from_file, normalize_user_content};
     let mut blocks = Vec::new();
     for item in input.as_array().into_iter().flatten() {
         match item["type"].as_str().unwrap_or("") {
@@ -1424,18 +1425,14 @@ fn sdk_content(input: &Value) -> Value {
                     .as_str()
                     .map(|text| json!({"type": "text", "text": text})),
             ),
-            "image" => blocks.extend(
-                item["url"]
-                    .as_str()
-                    .map(|url| json!({"type": "image_url", "image_url": {"url": url}})),
-            ),
+            "image" => {
+                let url = item["url"].as_str().ok_or_else(|| invalid("Missing image URL"))?;
+                blocks.push(json!({"type": "image_url", "image_url": {"url": url}}));
+            }
             "localImage" => {
-                if let Some(url) = item["path"]
-                    .as_str()
-                    .and_then(|path| image_data_url(Path::new(path)))
-                {
-                    blocks.push(json!({"type": "image_url", "image_url": {"url": url}}));
-                }
+                let path = item["path"].as_str().ok_or_else(|| invalid("Missing image path"))?;
+                blocks.push(image_block_from_file(Path::new(path))
+                    .map_err(|e| invalid(format!("Cannot attach image {path}: {e}")))?);
             }
             "mention" => blocks.extend(
                 item["path"]
@@ -1450,27 +1447,12 @@ fn sdk_content(input: &Value) -> Value {
             _ => {}
         }
     }
-    if blocks.iter().any(|block| block["type"] == "image_url") {
-        Value::Array(blocks)
+    if blocks.iter().any(|block| block["type"] != "text") {
+        normalize_user_content(&Value::Array(blocks))
+            .map_err(|e| invalid(format!("Invalid image input: {e}")))
     } else {
-        json!(content_text(&Value::Array(blocks)))
+        Ok(json!(content_text(&Value::Array(blocks))))
     }
-}
-
-fn image_data_url(path: &Path) -> Option<String> {
-    use base64::Engine as _;
-    let mime = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        _ => return None,
-    };
-    let bytes = std::fs::read(path).ok()?;
-    Some(format!(
-        "data:{mime};base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(bytes)
-    ))
 }
 
 /// Codex `UserInput` items for stored user content.
@@ -2226,18 +2208,24 @@ mod tests {
 
     #[test]
     fn user_input_becomes_sdk_content() {
+        use base64::Engine as _;
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aY9sAAAAASUVORK5CYII=";
+        let url = format!("data:image/png;base64,{png}");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.png");
+        std::fs::write(&path, base64::engine::general_purpose::STANDARD.decode(png).unwrap()).unwrap();
         assert_eq!(
-            sdk_content(&json!([{"type":"text","text":"hi","text_elements":[]}])),
+            sdk_content(&json!([{"type":"text","text":"hi","text_elements":[]}])).unwrap(),
             json!("hi")
         );
+        for image in [json!({"type":"image","url":url}), json!({"type":"localImage","path":path})] {
+            assert_eq!(
+                sdk_content(&json!([{"type":"text","text":"see"}, image])).unwrap(),
+                json!([{"type":"text","text":"see"},{"type":"image_url","image_url":{"url":url}}])
+            );
+        }
         assert_eq!(
-            sdk_content(
-                &json!([{"type":"text","text":"see"},{"type":"image","url":"data:image/png;base64,AA"}])
-            ),
-            json!([{"type":"text","text":"see"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA"}}])
-        );
-        assert_eq!(
-            sdk_content(&json!([{"type":"mention","name":"a","path":"/w/a.rs"}])),
+            sdk_content(&json!([{"type":"mention","name":"a","path":"/w/a.rs"}])).unwrap(),
             json!("@/w/a.rs")
         );
     }
