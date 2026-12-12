@@ -349,6 +349,7 @@ impl TaskSpec {
             !self.goal.trim().is_empty() && self.goal.chars().count() <= 4_000,
             "Task goal must contain 1-4000 characters"
         );
+        ensure!(!self.targets.is_empty(), "A task needs at least one target");
         ensure!(
             self.targets.len() <= 64,
             "A task may have at most 64 targets"
@@ -1277,6 +1278,21 @@ mod tests {
         mixed["tested_versions"][2]["content_hash"] = json!("a".repeat(64));
         assert!(validate(mixed).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn task_requires_an_executable_target_in_the_schema_and_store() {
+        use crate::super_agent::{crp, Role};
+        let mut task = spec();
+        task.targets.clear();
+        assert!(task.validate().is_err());
+        let mut value = serde_json::to_value(task).unwrap();
+        value.as_object_mut().unwrap().remove("targets");
+        assert!(serde_json::from_value::<TaskSpec>(value).unwrap().validate().is_err());
+        let create = crp::definitions(Role::Router, None).into_iter().find(|d| d.name == "CrpCreate").unwrap();
+        let schema = &create.input_schema["properties"]["spec"];
+        assert!(schema["required"].as_array().unwrap().contains(&json!("targets")));
+        assert_eq!(schema["properties"]["targets"]["minItems"], 1);
     }
 
     #[test]

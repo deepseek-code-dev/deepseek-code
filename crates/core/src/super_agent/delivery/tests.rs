@@ -2233,7 +2233,7 @@ fn a_legacy_single_repository_receipt_binds_only_through_the_plan() {
         let spec = TaskSpec {
             title: "Legacy delivery".into(),
             workspace: temp.path().to_path_buf(),
-            targets: vec![],
+            targets: vec![temp.path().to_string_lossy().into_owned()],
             goal: "Keep the legacy receipt readable".into(),
             requirements: vec![],
             acceptance_criteria: vec![],
@@ -2301,7 +2301,7 @@ fn a_legacy_single_repository_receipt_binds_only_through_the_plan() {
     let spec = TaskSpec {
         title: "Legacy multi".into(),
         workspace: temp.path().to_path_buf(),
-        targets: vec![],
+        targets: vec![temp.path().to_string_lossy().into_owned()],
         goal: "A legacy receipt cannot identify a repository".into(),
         requirements: vec![],
         acceptance_criteria: vec![],
@@ -2349,7 +2349,7 @@ fn a_legacy_single_repository_receipt_binds_only_through_the_plan() {
     let spec = TaskSpec {
         title: "Legacy recovery".into(),
         workspace: temp.path().to_path_buf(),
-        targets: vec![],
+        targets: vec![temp.path().to_string_lossy().into_owned()],
         goal: "Bind the existing delivery job".into(),
         requirements: vec![],
         acceptance_criteria: vec![],
