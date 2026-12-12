@@ -90,6 +90,8 @@ pub(super) fn share_snapshot_parts(messages: &mut [serde_json::Value]) -> serde_
     parts
 }
 
+mod export;
+
 #[derive(Deserialize, Default)]
 struct ConversationQuery {
     /// Set by clients that expand `snapshotParts` (see `share_snapshot_parts`).
@@ -454,6 +456,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/conversations/{id}", post(conversation_update))
         .route("/api/conversations/{id}", delete(conversation_delete))
         .route("/api/conversations/{id}/messages", get(conversation_messages))
+        .route("/api/conversations/{id}/export", get(export::download))
         .route("/api/conversations/{id}/messages/{mid}", delete(conversation_message_delete))
         .route("/api/conversations/{id}/messages-tail/{count}", delete(conversation_messages_tail_delete))
         .route("/api/conversations/{id}/branch", post(conversation_branch_handler))

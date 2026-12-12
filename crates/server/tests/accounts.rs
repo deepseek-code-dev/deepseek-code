@@ -97,6 +97,56 @@ async fn titles(app: &Router, token: &str) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn conversation_export_requires_owner_and_returns_markdown() {
+    let root = tempfile::tempdir().unwrap();
+    let app = server(root.path(), true);
+    let (owner, _) = register(&app, "owner").await;
+    let (other, _) = register(&app, "other").await;
+    let (status, chat) = call(
+        &app,
+        "POST",
+        "/api/conversations",
+        Some(&owner),
+        Some(json!({"title":"A test"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{chat}");
+    let path = format!("/api/conversations/{}", chat["id"].as_str().unwrap());
+    let export = format!("{path}/export");
+    assert_eq!(
+        call(&app, "GET", &export, None, None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(&export)
+                .header(header::AUTHORIZATION, format!("Bearer {owner}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/markdown; charset=utf-8"
+    );
+    assert!(response.headers()[header::CONTENT_DISPOSITION]
+        .to_str()
+        .unwrap()
+        .ends_with(".md\""));
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes(),
+        "# A test\n"
+    );
+    assert_eq!(
+        call(&app, "GET", &export, Some(&other), None).await.0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn accounts_have_separate_sessions_and_settings() {
     let root = tempfile::tempdir().unwrap();
     let app = server(root.path(), true);
@@ -450,7 +500,10 @@ async fn approve(
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(consent.contains("Starting workspace"), "{consent}");
-    assert!(consent.contains(&format!("<strong>{username}</strong>")), "{consent}");
+    assert!(
+        consent.contains(&format!("<strong>{username}</strong>")),
+        "{consent}"
+    );
 
     let mut fields = vec![
         ("decision", "allow"),
