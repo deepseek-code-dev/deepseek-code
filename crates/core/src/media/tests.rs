@@ -21,10 +21,16 @@ fn data(mime: &str) -> Part {
 
 #[test]
 fn codex_and_responses_exact_json() {
-    assert_eq!(
-        Route::Codex.encode(data("audio/mpeg")),
-        json!({"type":"input_audio","audio_url":"data:audio/mpeg;base64,AAEC"})
-    );
+    for route in [Route::Responses, Route::Codex] {
+        assert_eq!(
+            route.encode(data("audio/mpeg")),
+            json!({"type":"input_audio","audio_url":"data:audio/mpeg;base64,AAEC"})
+        );
+        assert_eq!(
+            route.encode(data("audio/wav")),
+            json!({"type":"input_audio","audio_url":"data:audio/wav;base64,AAEC"})
+        );
+    }
     assert_eq!(
         Route::Codex.encode(data("image/png")),
         json!({"type":"input_image","image_url":"data:image/png;base64,AAEC"})
@@ -32,10 +38,6 @@ fn codex_and_responses_exact_json() {
     assert_eq!(
         Route::Responses.encode(data("application/pdf")),
         json!({"type":"input_file","filename":"x.pdf","file_data":"data:application/pdf;base64,AAEC"})
-    );
-    assert_eq!(
-        Route::Responses.encode(data("audio/wav")),
-        json!({"type":"input_audio","input_audio":{"format":"wav","data":"AAEC"}})
     );
 }
 

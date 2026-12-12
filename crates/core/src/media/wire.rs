@@ -39,10 +39,7 @@ impl Route {
             Self::Codex | Self::Responses if mime.starts_with("image/") => {
                 json!({"type":"input_image","image_url":url()})
             }
-            Self::Codex => json!({"type":"input_audio","audio_url":url()}),
-            Self::Responses => {
-                json!({"type":"input_audio","input_audio":{"data":data,"format":format}})
-            }
+            Self::Codex | Self::Responses => json!({"type":"input_audio","audio_url":url()}),
             Self::Other => self.text("[Unsupported media omitted.]"),
         }
     }
