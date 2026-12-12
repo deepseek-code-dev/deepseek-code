@@ -82,7 +82,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/rename", "Rename this session: /rename TITLE"),
     ("/sessions", "List saved sessions; resume with --resume ID"),
     ("/tools", "Built-in tools, skills, MCP servers and plugins: opens the Tools panel in a terminal"),
-    ("/skills", "Installed skills: Installed, Errors and Stats; state NAME [off|user|name-only|user-only]"),
+    ("/skills", "Installed skills: Installed, Errors and Stats; state NAME [off|user|name-only|user-only|always]"),
     ("/plugins", "Installed plugins: Installed, Errors and Stats"),
     ("/skill-doctor", "Skill usage and context costs (Stats tab of /skills; alias: /doctor skill)"),
     ("/experience-doctor", "Project experience index costs, reads and skipped files (alias: /doctor experience)"),

@@ -1162,7 +1162,7 @@ pub enum SkillsCommands {
         preview: bool,
     },
     List,
-    /// Show or set a skill's state: off, user, name-only or user-only.
+    /// Show or set a skill's state: off, user, name-only, user-only or always.
     State { skill: Option<String>, state: Option<String> },
     Search {
         query: String,
@@ -1360,6 +1360,16 @@ mod tests {
         );
     }
     use super::*;
+    #[test]
+    fn skill_help_lists_all_five_states() {
+        use clap::Parser;
+        let help = super::Cli::try_parse_from(["dcl", "skills", "state", "--help"]).unwrap_err().to_string();
+        let (_, slash) = deepseek_code_core::cli_commands::COMMANDS.iter().find(|(cmd, _)| *cmd == "/skills").unwrap();
+        for state in ["off", "user", "name-only", "user-only", "always"] {
+            assert!(help.split("Usage:").next().unwrap().contains(state) && slash.contains(state), "{help} {slash}");
+        }
+    }
+
     #[test]
     fn original_permission_flags_are_explicit_and_unambiguous() {
         let mut cli = Cli::try_parse_from(["dcl", "--dangerously-skip-permissions"]).unwrap();
