@@ -2659,3 +2659,8 @@ cargo test --locked --no-fail-fast -p deepseek-code-core --test compaction -- na
 cargo test --locked -p deepseek-code-cli --bin dcl -- idle_compaction::
 cargo check --locked -p deepseek-code-cli --all-targets
 ```
+
+### I62. Linux 长回合 `--print` 内存
+
+`cargo build --locked --release -p deepseek-code-cli --bin dcl` 后执行
+`python3 -I scripts/test-print-memory.py target/release/dcl`。使用隔离数据目录和本地 Responses 模拟服务，开启请求记录，连续 300 次请求，返回大段 Read 结果和加密推理，确认自动压缩成功、记录落盘、输出完成。每 10 次请求从 `/proc` 记录 RSS 和请求大小，第 300 次相对第 50 次增长须小于 64 MiB。另运行 `cargo test --locked -p deepseek-code-core --lib pending_snapshots` 验证不同工具定义、空提示词与逐请求推理数据可完整恢复。

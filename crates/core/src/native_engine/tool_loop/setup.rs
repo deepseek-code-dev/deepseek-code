@@ -99,7 +99,7 @@ impl ToolLoopExecutor {
             pending_inputs: Vec::new(),
             replay_tools: Vec::new(),
             replay_request_links: Default::default(),
-            replay_snapshots: Vec::new(),
+            replay_snapshots: Default::default(),
             tool_order: 0,
             standalone_frontend: false,
             turn_context: Vec::new(),

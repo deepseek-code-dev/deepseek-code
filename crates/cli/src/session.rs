@@ -3465,7 +3465,9 @@ impl Session {
         let mut error = None;
         let mut completed = false;
         let mut stop = None::<String>;
-        let mut snapshots = Vec::<Value>::new();
+        let mut snapshots = message_repo::PendingSnapshots::default();
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let mut request_count = 0usize;
         best_effort_live_write(
             "request",
             crate::session_commands::save_live_requests(self, &[]),
@@ -3700,7 +3702,7 @@ impl Session {
                             placement: SegmentPlacement::Before(&boundary_id), text: Some(&text), thinking: Some(&thinking_text),
                             tools: &tools, origins: Some(&live_transcript.origins), request_links: Some(&live_transcript.request_links),
                             inputs: Some(&queued_inputs_by_tool),
-                            snapshots: Some(&json!(snapshots)), ..Default::default()
+                            snapshots: Some(&Value::Array(snapshots.for_storage())), ..Default::default()
                         })?;
                         assistant_id = turn.resume_reset_segment(reserved)?;
                         text.clear(); thinking_text.clear(); tools.clear(); snapshots.clear();
@@ -3728,7 +3730,7 @@ impl Session {
                             durations: Some(&tool_durations),
                             inputs: Some(&queued_inputs_by_tool),
                             notes: Some(&approval_notes),
-                            snapshots: Some(&json!(snapshots)),
+                            snapshots: Some(&Value::Array(snapshots.for_storage())),
                             ..Default::default()
                         })?;
                         assistant_id = turn.resume_reset_segment(reserved)?;
@@ -4092,6 +4094,16 @@ impl Session {
                             || snapshot.get("source").is_none();
                         if is_main {
                             if snapshot["status"] == "running" {
+                                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                                {
+                                    request_count += 1;
+                                    // Repeated compaction and serialization leave large free
+                                    // ranges between live allocations. Reclaim them in batches.
+                                    if request_count.is_multiple_of(8) {
+                                        // SAFETY: thread-safe glibc call, no user pointers.
+                                        unsafe { libc::malloc_trim(0) };
+                                    }
+                                }
                                 progress.sending();
                                 // The worker journal is replayed on attach. Publish only
                                 // the boundary, never the request body or credentials.
@@ -4114,8 +4126,8 @@ impl Session {
                                 progress.update_context_usage(used);
                             }
                         }
-                        if let Some(old) = snapshots.iter_mut().find(|s| s["id"] == snapshot["id"]) { *old = snapshot; } else { snapshots.push(snapshot); }
-                        best_effort_live_write("request", crate::session_commands::save_live_requests(self, &snapshots));
+                        snapshots.observe(snapshot);
+                        best_effort_live_write("request", crate::session_commands::save_live_requests(self, snapshots.rows()));
                     },
                     EngineEvent::RequestAttempt(event) => {
                         if let Err(error) = crate::request_attempts::record(&self.paths.data_dir, &self.id, &event) {
@@ -4187,7 +4199,7 @@ impl Session {
                             placement: SegmentPlacement::Before(&boundary_id), text: Some(&text), thinking: Some(&thinking_text),
                             tools: &tools, origins: Some(&live_transcript.origins), request_links: Some(&live_transcript.request_links),
                             inputs: Some(&queued_inputs_by_tool),
-                            snapshots: Some(&json!(snapshots)), ..Default::default()
+                            snapshots: Some(&Value::Array(snapshots.for_storage())), ..Default::default()
                         })?;
                         assistant_id = turn.resume_reset_segment(reserved)?;
                         text.clear();
@@ -4218,7 +4230,7 @@ impl Session {
                             durations: Some(&tool_durations),
                             inputs: Some(&queued_inputs_by_tool),
                             notes: Some(&approval_notes),
-                            snapshots: Some(&json!(snapshots)),
+                            snapshots: Some(&Value::Array(snapshots.for_storage())),
                             ..Default::default()
                         })?;
                         assistant_id = turn.resume_reset_segment(reserved)?;
@@ -4236,12 +4248,7 @@ impl Session {
                     }
                     EngineEvent::RequestSnapshot(snapshot) => {
                         goal_requests.observe(&snapshot);
-                        if let Some(old) = snapshots.iter_mut().find(|s| s["id"] == snapshot["id"])
-                        {
-                            *old = snapshot;
-                        } else {
-                            snapshots.push(snapshot);
-                        }
+                        snapshots.observe(snapshot);
                     }
                     EngineEvent::QueuedInput(delivered) => {
                         // Durable deliveries already have their own transcript row.
@@ -4285,7 +4292,7 @@ impl Session {
                             placement: SegmentPlacement::Before(&boundary), text: Some(&text), thinking: Some(&thinking_text),
                             tools: &tools, origins: Some(&live_transcript.origins), request_links: Some(&live_transcript.request_links),
                             inputs: Some(&queued_inputs_by_tool),
-                            snapshots: Some(&json!(snapshots)), ..Default::default()
+                            snapshots: Some(&Value::Array(snapshots.for_storage())), ..Default::default()
                         })?;
                 assistant_id = turn.new_segment()?;
                 text.clear();
@@ -4330,7 +4337,7 @@ impl Session {
             tools: &tools, origins: Some(&live_transcript.origins),
             request_links: Some(&live_transcript.request_links),
             durations: Some(&tool_durations), inputs: Some(&queued_inputs_by_tool),
-            notes: Some(&approval_notes), snapshots: Some(&json!(snapshots)),
+            notes: Some(&approval_notes), snapshots: Some(&Value::Array(snapshots.for_storage())),
             ..Default::default()
         })?;
         best_effort_live_write(
@@ -4358,12 +4365,12 @@ impl Session {
                     error.is_some() || !completed,
                 )
             };
-        completion.requests = snapshots.clone();
+        completion.requests = snapshots.for_storage();
         completion.status = Some(terminal_status);
         // An abandoned attempt is kept for diagnostics and usage, but the
         // replacement owns this step's outcome: only a non-abandoned failure
         // can describe how the turn ended.
-        completion.failure = snapshots
+        completion.failure = completion.requests
             .iter()
             .rev()
             .filter(|snapshot| snapshot["abandonedForRecovery"] != true)

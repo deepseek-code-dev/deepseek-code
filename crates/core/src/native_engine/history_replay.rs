@@ -156,18 +156,7 @@ impl ToolLoopExecutor {
         if self.executor_history.is_none() || self.parent_message_id.is_none() {
             return;
         }
-        let id = snapshot["id"].as_str().filter(|id| !id.is_empty());
-        if let Some(id) = id {
-            if let Some(existing) = self
-                .replay_snapshots
-                .iter_mut()
-                .find(|entry| entry["id"].as_str() == Some(id))
-            {
-                *existing = snapshot.clone();
-                return;
-            }
-        }
-        self.replay_snapshots.push(snapshot.clone());
+        self.replay_snapshots.observe(snapshot.clone());
     }
 
     pub(super) fn flush_replay_segment(
@@ -179,28 +168,26 @@ impl ToolLoopExecutor {
             return Ok(());
         };
         let text = text.filter(|value| !value.is_empty());
-        if self.replay_tools.is_empty() && self.replay_snapshots.is_empty() && text.is_none() {
+        if self.replay_tools.is_empty() && self.replay_snapshots.rows().is_empty() && text.is_none() {
             return Ok(());
         }
-        let merged_snapshots = if self.replay_snapshots.is_empty() {
+        let merged_snapshots = if self.replay_snapshots.rows().is_empty() {
             None
         } else {
-            let mut merged = shard
-                .read(|r| r.requests(segment))?
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            for snapshot in &self.replay_snapshots {
+            let Value::Array(mut merged) = shard.read(|r| r.requests_for_merge(segment))? else {
+                anyhow::bail!("Invalid request trajectory");
+            };
+            for snapshot in self.replay_snapshots.for_storage() {
                 if let Some(id) = snapshot["id"].as_str().filter(|id| !id.is_empty()) {
                     if let Some(existing) = merged
                         .iter_mut()
                         .find(|entry| entry["id"].as_str() == Some(id))
                     {
-                        *existing = snapshot.clone();
+                        *existing = snapshot;
                         continue;
                     }
                 }
-                merged.push(snapshot.clone());
+                merged.push(snapshot);
             }
             Some(Value::Array(merged))
         };
@@ -914,15 +901,12 @@ impl ToolLoopExecutor {
         &self,
         cut: impl std::slice::SliceIndex<[Value], Output = [Value]>,
     ) -> Result<CompactionHistory> {
-        let latest = self
-            .replay_snapshots
-            .iter()
-            .rev()
-            .find(|s| s["status"] == "completed");
+        let latest = self.replay_snapshots.latest_completed();
         Ok(CompactionHistory {
             rows: self.messages[cut].to_vec(),
             protected_input: None,
             request: latest
+                .as_ref()
                 .map(|s| self.snapshot_request(s))
                 .transpose()?
                 .flatten(),

@@ -290,6 +290,15 @@ fn forward_exit(code: i32) -> Result<()> {
 }
 
 fn main() -> std::process::ExitCode {
+    // Large request buffers migrate between Tokio threads. On many-core hosts
+    // glibc otherwise strands a separate high-water heap on each worker.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none()
+        && std::env::var_os("GLIBC_TUNABLES").is_none()
+    {
+        // SAFETY: positive process-local arena limit, before starting workers.
+        unsafe { libc::mallopt(libc::M_ARENA_MAX, 2) };
+    }
     cli_main(Cli::parse_with_mode_source)
 }
 

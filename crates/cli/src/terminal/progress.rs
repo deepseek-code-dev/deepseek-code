@@ -37,8 +37,16 @@ pub struct TurnProgress {
     /// the call's command/path label.
     inputs: HashMap<String, Value>,
     numbers: HashMap<String, usize>,
-    finished_tools: HashMap<String, (String, Value, String, bool)>,
+    finished_tools: HashMap<String, (String, Value, [u8; 32], bool)>,
     agents: HashMap<String, Instant>,
+}
+
+// Mirrored completion events need an equality key, not another transcript.
+pub(super) fn output_digest(output: &str) -> [u8; 32] {
+    ring::digest::digest(&ring::digest::SHA256, output.as_bytes())
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 digest")
 }
 
 impl TurnProgress {
@@ -182,17 +190,18 @@ impl TurnProgress {
         };
         // The pipeline can mirror ToolUseDone with PipelineToolResult. Each
         // unique tool call gets one completion line and retains its timing.
+        let digest = output_digest(output);
         if self.finished_tools.get(id).is_some_and(|previous| {
             previous.0 == name
                 && previous.1 == effective_input
-                && previous.2 == output
+                && previous.2 == digest
                 && previous.3 == failed
         }) {
             return;
         }
         self.finished_tools.insert(
             id.into(),
-            (name.into(), effective_input.clone(), output.into(), failed),
+            (name.into(), effective_input.clone(), digest, failed),
         );
         let start = self.tools.remove(id);
         let elapsed = body_duration.or_else(|| start.map(|start| start.elapsed()));
@@ -1361,11 +1370,13 @@ mod tests {
         progress.tool_finished("one", "Read", &old, "old", false);
         progress.tool_finished("one", "Other", &revised, "changed", true);
         assert_eq!(progress.finished_tools.len(), 1);
-        assert_eq!(progress.finished_tools["one"], ("Other".into(), revised.clone(), "changed".into(), true));
+        assert_eq!(progress.finished_tools["one"], ("Other".into(), revised.clone(), output_digest("changed"), true));
         assert!(progress.tools.is_empty());
         progress.set_activity("Another task");
         progress.tool_finished("one", "Other", &revised, "changed", true);
         assert_eq!(progress.activity, "Another task");
+        progress.tool_finished("one", "Other", &revised, "replaced", true);
+        assert_eq!(progress.finished_tools["one"].2, output_digest("replaced"));
     }
 
     #[test]

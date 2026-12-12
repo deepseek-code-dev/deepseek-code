@@ -6064,7 +6064,7 @@ pub struct TurnDisplay {
     fallback: super::progress::TurnProgress,
     tools: std::collections::HashMap<String, (Instant, String)>,
     tool_titles: std::collections::HashMap<String, String>,
-    finished: std::collections::HashMap<String, (String, Value, String, bool)>,
+    finished: std::collections::HashMap<String, (String, Value, [u8; 32], bool)>,
     /// The input seen when each call started, kept for the whole turn so a
     /// legacy/mirrored completion without input never erases the richer start.
     started_inputs: std::collections::HashMap<String, Value>,
@@ -6431,17 +6431,18 @@ impl TurnDisplay {
         } else {
             input.clone()
         };
+        let digest = super::progress::output_digest(output);
         if self.finished.get(id).is_some_and(|previous| {
             previous.0 == name
                 && previous.1 == effective_input
-                && previous.2 == output
+                && previous.2 == digest
                 && previous.3 == failed
         }) {
             return;
         }
         self.finished.insert(
             id.to_owned(),
-            (name.into(), effective_input.clone(), output.into(), failed),
+            (name.into(), effective_input.clone(), digest, failed),
         );
         let next = self.numbers.values().copied().max().unwrap_or(0) + 1;
         self.numbers.entry(id.to_owned()).or_insert(next);

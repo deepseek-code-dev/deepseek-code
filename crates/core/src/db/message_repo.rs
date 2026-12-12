@@ -2,6 +2,9 @@ use anyhow::Result;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
+mod pending;
+pub use pending::PendingSnapshots;
+
 /// Request snapshots belong to the assistant message and follow its deletion lifecycle.
 ///
 /// Each request in a message's trajectory is stored as its own row in
@@ -248,6 +251,15 @@ pub(crate) fn hydrate_trajectory_row(
 }
 
 pub fn get_request_snapshots(conn: &Connection, message_id: &str) -> Result<serde_json::Value> {
+    request_snapshots(conn, message_id, true)
+}
+
+/// In-place segment updates can reuse blob references within the same store.
+pub(super) fn request_snapshots(
+    conn: &Connection,
+    message_id: &str,
+    expand_blobs: bool,
+) -> Result<serde_json::Value> {
     let mut stmt = conn.prepare(
         "SELECT t.extra_json, t.system_prompt_ref, t.tools_ref, t.system_messages_ref,
                 t.provider_reasoning_json, t.has_response_blocks, t.response_blocks_json,
@@ -273,7 +285,7 @@ pub fn get_request_snapshots(conn: &Connection, message_id: &str) -> Result<serd
     for row in rows {
         let (extra, sp, tl, sm, pr, has_rb, rb, mrb) = row?;
         snapshots.push(hydrate_trajectory_row(
-            conn, &extra, sp, tl, sm, pr, has_rb, rb, mrb, true,
+            conn, &extra, sp, tl, sm, pr, has_rb, rb, mrb, expand_blobs,
         )?);
     }
     Ok(serde_json::Value::Array(snapshots))
@@ -1225,6 +1237,37 @@ mod trajectory_tests {
                 "usage": {"input_tokens": index},
             }))
             .collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn pending_snapshots_bound_repeated_headers_and_round_trip_changed_tools() {
+        let conn = fixture();
+        let mut pending = PendingSnapshots::default();
+        let mut expected = Vec::new();
+        for index in 0..300 {
+            let name = if index < 250 { "Read" } else { "Bash" };
+            let mut row = json!({
+                "id": format!("request-{index}"), "status": "running",
+                "systemPrompt": null, "systemMessages": ["constant"],
+                "tools": [{"name": name, "description": "x".repeat(53000)}],
+                "usage": {"input_tokens": index}, "providerReasoning": [index],
+            });
+            pending.observe(row.clone());
+            row["status"] = json!("completed");
+            pending.observe(row.clone());
+            expected.push(row);
+        }
+        assert_eq!(pending.latest_completed().as_ref(), expected.last());
+        let stored = serde_json::Value::Array(pending.for_storage());
+        assert!(stored.to_string().len() < 512 * 1024);
+        save_request_snapshots(&conn, "assistant", &stored).unwrap();
+        let merged = request_snapshots(&conn, "assistant", false).unwrap();
+        assert!(merged.to_string().len() < 512 * 1024);
+        save_request_snapshots(&conn, "assistant", &merged).unwrap();
+        assert_eq!(get_request_snapshots(&conn, "assistant").unwrap(), serde_json::Value::Array(expected));
+        pending.clear();
+        assert!(pending.rows().is_empty());
+        assert!(pending.latest_completed().is_none());
     }
 
     #[test]

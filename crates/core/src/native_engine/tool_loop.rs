@@ -311,7 +311,7 @@ pub struct ToolLoopExecutor {
     pending_inputs: Vec<String>,
     replay_tools: Vec<crate::db::message_repo::ReplayToolRow>,
     replay_request_links: crate::services::tool_history::ToolRequestLinks,
-    replay_snapshots: Vec<Value>,
+    replay_snapshots: crate::db::message_repo::PendingSnapshots,
     tool_order: i64,
     standalone_frontend: bool,
     /// Hook context and skill content recorded for earlier user messages.

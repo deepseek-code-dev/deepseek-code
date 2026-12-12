@@ -137,8 +137,7 @@ pub async fn step_effort(session: &Session, up: bool) -> Result<String> {
 pub fn save_live_requests(session: &Session, snapshots: &[Value]) -> Result<()> {
     let requests = snapshots
         .iter()
-        .cloned()
-        .map(serde_json::from_value)
+        .map(serde::Deserialize::deserialize)
         .collect::<serde_json::Result<Vec<settings::LiveRequest>>>()?;
     session
         .selected_session()?
