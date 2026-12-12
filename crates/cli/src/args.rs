@@ -29,7 +29,8 @@ impl Continuation {
     version,
     args_override_self = true,
     disable_help_subcommand = true,
-    about = "DeepSeek Code — standalone CLI using the Desktop engine"
+    about = "DeepSeek Code — standalone CLI using the Desktop engine",
+    after_help = "Manage project aliases with /alias inside an interactive session. There is no dcl alias subcommand."
 )]
 pub struct Cli {
     /// Run initialization hooks before starting the session.
@@ -409,7 +410,7 @@ pub enum PermissionModeArg {
     Bypass,
     #[value(alias = "dontAsk", alias = "dont_ask")]
     DontAsk,
-    /// Rust extension: requires an explicitly configured automatic classifier.
+    /// Automatic permission checks with an optional classifier.
     Auto,
 }
 
@@ -1277,6 +1278,14 @@ pub enum PluginCommands {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn alias_help_explains_the_interactive_command_and_optional_classifier() {
+        use clap::Parser;
+        let help = super::Cli::try_parse_from(["dcl", "alias", "--help"]).unwrap_err().to_string();
+        assert!(help.contains("/alias") && help.contains("optional classifier"), "{help}");
+        assert_eq!(super::Cli::try_parse_from(["dcl", "alias"]).unwrap().prompt.as_deref(), Some("alias"));
+    }
+
     #[test]
     fn role_is_optional_validated_and_defaults_to_no_override() {
         use clap::Parser;
