@@ -156,6 +156,10 @@ impl Default for WatcherConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SuperAgentConfig {
+    // Read and validate old files, but never publish an override: the router
+    // runs with its session binding, not a second model selection.
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
     pub router: AgentSelection,
     pub agents: AgentsConfig,
     pub approvals: ApprovalsConfig,
@@ -327,8 +331,9 @@ impl ModelFallback {
     }
 }
 
-/// Reads the Router's configured model, tolerating the documented `default`
-/// placeholder, and returns why the fallback was used when it is not a model.
+/// Compatibility helper for interpreting an old router entry. This is not
+/// the model selection used by the running router.
+#[doc(hidden)]
 pub fn router_model(
     config: &SuperAgentConfig,
     provider: &Provider,
@@ -563,6 +568,14 @@ mod tests {
         );
         assert_eq!(resolved.id, "router-model");
         assert!(warning.is_some());
+    }
+
+    #[test]
+    fn effective_settings_do_not_advertise_an_unused_router_override() {
+        let config = parse(&json!({"router":{"model":"unused"}, "agents":{"coder":{"model":"used"}}})).unwrap();
+        let shown = serde_json::to_value(config).unwrap();
+        assert!(shown.get("router").is_none(), "{shown}");
+        assert_eq!(shown["agents"]["coder"]["model"], "used");
     }
 
     #[test]
