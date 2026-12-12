@@ -166,6 +166,20 @@ async fn prompt(acp: &mut Acp, session: &str, text: &str) -> Value {
 }
 
 #[tokio::test]
+async fn acp_truncated_output_returns_max_tokens_instead_of_rpc_error() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start(false, Mode::Truncated).await;
+    write_provider(root.path(), &server.url);
+    let cwd = project(root.path());
+    let mut acp = Acp::start(root.path());
+    acp.initialize().await;
+    let created = acp.call("session/new", json!({"cwd":cwd,"mcpServers":[]})).await;
+    let session = created["sessionId"].as_str().unwrap();
+    assert_eq!(prompt(&mut acp, session, "truncate").await["stopReason"], "max_tokens");
+    acp.close().await;
+}
+
+#[tokio::test]
 async fn acp_sessions_list_load_and_continue_after_restart() {
     let root = tempfile::tempdir().unwrap();
     let server = Server::start(false, Mode::Text).await;

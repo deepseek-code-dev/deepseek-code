@@ -381,15 +381,17 @@ async fn turn(
                         if cancel_asked.is_some() {
                             return Ok(Stop::Cancelled);
                         }
+                        // RequestTrace reports length/max_tokens as incomplete
+                        // once output recovery is exhausted. A broken stream is
+                        // stream_error instead and must remain an RPC failure.
+                        if matches!(frame["stop_reason"].as_str(), Some("max_tokens" | "length" | "incomplete")) {
+                            return Ok(Stop::MaxTokens);
+                        }
                         if frame["is_error"].as_bool().unwrap_or(false) {
                             let message = frame["error"].as_str().unwrap_or("The turn failed");
                             return Err(TurnError::Failed(anyhow::anyhow!("{message}")));
                         }
-                        return Ok(if frame["stop_reason"] == "max_tokens" {
-                            Stop::MaxTokens
-                        } else {
-                            Stop::EndTurn
-                        });
+                        return Ok(Stop::EndTurn);
                     }
                     _ => {}
                 }
