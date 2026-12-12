@@ -720,6 +720,8 @@ cargo test --locked -p deepseek-code-cli --bin dcl -- --ignored --exact terminal
 
 ### E. 基础流程
 
+交互状态行：`cargo test --locked -p deepseek-code-cli --bin dcl activity_phase`，Linux 另跑 `--test terminal_pty activity_phases`。分别在进程内、worker 和重新附加时检查同一行末尾：发请求和重试 `sending`，推理 `thinking`，前台工具 `executing`（并行时等最后一个结束），正文、等待用户授权或回答时不显示阶段。窄窗口不增加行，重试通知照常显示。
+
 调度器边界：Desktop/服务器的五字段日期规则见 `desktop-regression-tests.md` C；CLI 的 `tools::cron_jobs` 和 `tools::scheduled` 使用独立的 `cron::Schedule`，不能用 CLI 测试代替 `task::cron::tests`。
 
 1. 启动到输入框，发送消息，收到回答。

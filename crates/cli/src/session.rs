@@ -3670,7 +3670,7 @@ impl Session {
                     EngineEvent::MessageStart { .. } => {
                         progress.flush_background_notices();
                         separate_thinking = true;
-                        progress.set_activity("Composing");
+                        progress.response_started();
                     },
                     EngineEvent::CompactionNotice(message) => {
                         if cli.output_format != OutputFormat::StreamJson { progress.compaction_notice(&message); }
@@ -4087,6 +4087,14 @@ impl Session {
                         let is_main = snapshot["source"] == "native_engine"
                             || snapshot.get("source").is_none();
                         if is_main {
+                            if snapshot["status"] == "running" {
+                                progress.sending();
+                                // The worker journal is replayed on attach. Publish only
+                                // the boundary, never the request body or credentials.
+                                deepseek_code_core::services::session_worker::emit_event(
+                                    &json!({"type":"request_sending"}),
+                                )?;
+                            }
                             if let Some(used) =
                                 deepseek_code_core::request_usage::RequestTokens::from_snapshot(
                                     &snapshot,
@@ -4110,7 +4118,7 @@ impl Session {
                             progress.notice(&format!("Could not save request attempt log: {error}"));
                         }
                         if cli.output_format == OutputFormat::StreamJson { emit_json(&event)?; }
-                        if let Some(message) = event["message"].as_str() { progress.notice(message); }
+                        progress.request_attempt(&event);
                     },
                     EngineEvent::BudgetWarning { message, .. } => { progress.notice(&message); },
                     _ => {},

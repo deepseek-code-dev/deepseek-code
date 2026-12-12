@@ -1547,7 +1547,8 @@ fn render(display: &mut TurnDisplay, event: &Value) -> Result<()> {
                 display.set_activity(&crate::terminal::progress::running_activity(text("message")));
             }
         }
-        "request_attempt" => { if let Some(message) = event["message"].as_str() { display.notice(message); } },
+        "request_sending" => display.sending(),
+        "request_attempt" => display.request_attempt(event),
         "text" => render_text(display, text("delta"))?,
         "queued_input" => display.queued_delivered(text("text")),
         "thinking" => {
@@ -1565,7 +1566,7 @@ fn render(display: &mut TurnDisplay, event: &Value) -> Result<()> {
         }
         "message_start" => {
             display.flush_background_notices();
-            display.set_activity("Composing");
+            display.response_started();
         }
         "tool_start" => display.tool_started_named(text("id"), text("name"), &event["input"], event["display_title"].as_str()),
         "tool_result" => display.tool_finished_with_duration(

@@ -89,6 +89,7 @@ enum Update {
     StatusBar(super::status_bar::StatusBarData),
     ContextUsage(u64),
     Activity(String),
+    Phase(Phase),
     HookActivity(Option<String>),
     Usage(Value),
     Question(String, oneshot::Sender<String>),
@@ -566,6 +567,34 @@ impl Choice {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Idle,
+    Sending,
+    Thinking,
+    Executing,
+    Cancelled,
+}
+
+impl Phase {
+    fn detail(self) -> Option<&'static str> {
+        match self {
+            Self::Sending => Some("sending"),
+            Self::Thinking => Some("thinking"),
+            Self::Executing => Some("executing"),
+            Self::Idle | Self::Cancelled => None,
+        }
+    }
+
+    fn attempt(event: &Value) -> Option<Self> {
+        match event["outcome"].as_str()? {
+            "retry_wait" | "post_content_retry" => Some(Self::Sending),
+            "response_received" | "failed" | "stream_failed" => Some(Self::Idle),
+            _ => None,
+        }
+    }
+}
+
 struct State {
     goal_proposal: Option<(String, String)>,
     mode: String,
@@ -580,6 +609,7 @@ struct State {
     menu_selected: usize,
     menu_hidden: bool,
     activity: String,
+    phase: Phase,
     hook_activity: Option<String>,
     draft: Draft,
     saved_draft: Option<Draft>,
@@ -748,6 +778,7 @@ impl State {
             menu_selected: 0,
             menu_hidden: false,
             activity: "Waiting for response".into(),
+            phase: Phase::Idle,
             hook_activity: None,
             draft: Draft::default(),
             saved_draft: None,
@@ -845,6 +876,25 @@ impl State {
         true
     }
     /// The activity line: `✢ Brewing… (4m 13s · ↓ 13.7k tokens · thinking)`.
+    fn set_phase(&mut self, phase: Phase) {
+        if self.phase == Phase::Cancelled {
+            return;
+        }
+        self.phase = if !self.running.is_empty() && phase != Phase::Cancelled {
+            Phase::Executing
+        } else {
+            phase
+        };
+    }
+
+    fn end_call(&mut self, id: &str) {
+        let count = self.running.len();
+        self.running.retain(|call| call.id != id);
+        if self.running.len() != count && self.running.is_empty() {
+            self.set_phase(Phase::Sending);
+        }
+    }
+
     fn status_line(&self) -> String {
         let label = if self.answer.is_some() {
             "Waiting for your answer".to_owned()
@@ -867,8 +917,10 @@ impl State {
         if tokens > 0 {
             details.push(format!("\u{2193} {} tokens", short_count(tokens)));
         }
-        if self.activity.contains("thinking") {
-            details.push("thinking".into());
+        if self.answer.is_none() {
+            if let Some(detail) = self.phase.detail() {
+                details.push(detail.into());
+            }
         }
         format!("{} {label}\u{2026} ({})", spinner_glyph(self.frame), details.join(" \u{b7} "))
     }
@@ -1677,7 +1729,8 @@ fn stream_text(state: &mut State, screen: &mut Frame, text: &str) {
     if state.block_start && state.partial.is_empty() && !text.is_empty() { screen.separate_block(); }
     state.generated_characters = state.generated_characters.saturating_add(text.chars().count());
     state.estimate_pending = true;
-    if state.activity.contains("thinking") || state.activity == "Waiting for response" {
+    if matches!(state.phase, Phase::Thinking | Phase::Sending) {
+        state.set_phase(Phase::Idle);
         state.activity = "Composing".into();
         state.activity_started = Instant::now();
     }
@@ -2246,6 +2299,7 @@ impl Frame {
             self.tool_blocks.insert(id.clone(), block);
         }
         state.running.push(Running { id, header, started: Instant::now(), shell });
+        state.set_phase(Phase::Executing);
     }
 
     fn finish_call(
@@ -2258,7 +2312,7 @@ impl Frame {
         full: Option<Vec<change_view::Line>>,
     ) -> io::Result<()> {
         self.completed_calls.insert(id.to_owned());
-        state.running.retain(|call| call.id != id);
+        state.end_call(id);
         flush_notices(state, self)?;
         finish_text(state, self);
         if !short.is_empty() {
@@ -3053,7 +3107,7 @@ fn run(
                 Ok(Update::BackgroundFinished(id, name, failed, short, full, task)) => {
                     state.shell_commands.remove(&id);
                     screen.completed_calls.insert(id.clone());
-                    state.running.retain(|call| call.id != id);
+                    state.end_call(&id);
                     flush_notices(state, screen)?;
                     finish_text(state, screen);
                     let block = screen.finish_tool_block(&id, short, full);
@@ -3107,6 +3161,10 @@ fn run(
                     state.hook_activity = activity;
                     dirty = true;
                 }
+                Ok(Update::Phase(phase)) => {
+                    state.set_phase(phase);
+                    dirty = true;
+                }
                 Ok(Update::Activity(activity)) => {
                     if state.activity != activity {
                         state.activity_started = Instant::now();
@@ -3127,6 +3185,7 @@ fn run(
                     dirty = true;
                 }
                 Ok(Update::Thinking(text)) => {
+                    state.set_phase(Phase::Thinking);
                     let now = Instant::now();
                     if state.thinking_span.is_none() {
                         finish_group(state, screen);
@@ -3653,6 +3712,7 @@ fn run(
                         } else {
                             input_reader.esc_cancel_cause()
                         });
+                        state.set_phase(Phase::Cancelled);
                         state.activity = "Cancelling".into();
                     } else if state.answer.is_none() && edit_draft(state, screen, key)? {
                         // The prompt's editing shortcuts, during the turn too.
@@ -4483,6 +4543,40 @@ mod tests {
         );
         assert_eq!(results[2].0, "late");
         assert!(!results[2].1 && results[2].3.contains("saved while draining"));
+    }
+
+    #[test]
+    fn activity_phase_handles_parallel_calls_dialogs_retries_and_cancellation() {
+        let mut frame = Frame::default();
+        let mut state = State::new("ask".into());
+        state.activity = "not a thinking event".into();
+        assert!(!state.status_line().contains("thinking"));
+        state.set_phase(Phase::Sending);
+        assert!(state.status_line().ends_with("· sending)"));
+        state.set_phase(Phase::attempt(&serde_json::json!({"outcome":"response_received"})).unwrap());
+        assert_eq!(state.phase, Phase::Idle);
+        state.set_phase(Phase::attempt(&serde_json::json!({"outcome":"retry_wait"})).unwrap());
+        assert!(state.status_line().ends_with("· sending)"));
+        state.set_phase(Phase::Thinking);
+        assert!(state.status_line().ends_with("· thinking)"));
+        stream_text(&mut state, &mut frame, "answer");
+        assert_eq!(state.phase, Phase::Idle);
+        assert_eq!(state.activity, "Composing");
+        for id in ["one", "two"] {
+            frame.start_call(&mut state, id.into(), change_view::running_tool_call(id, None), false);
+            assert!(state.status_line().ends_with("· executing)"));
+        }
+        state.end_call("two");
+        assert!(state.status_line().ends_with("· executing)"));
+        state.answer = Some(oneshot::channel().0);
+        assert!(!state.status_line().contains("executing"));
+        state.answer = None;
+        assert!(state.status_line().ends_with("· executing)"));
+        state.end_call("one");
+        assert!(state.status_line().ends_with("· sending)"));
+        state.set_phase(Phase::Cancelled);
+        state.set_phase(Phase::Sending);
+        assert!(!state.status_line().contains("sending"));
     }
 
     #[test]
@@ -6203,6 +6297,26 @@ impl TurnDisplay {
         let message = (!self.hooks.is_empty()).then(|| self.hooks.values().map(|message| super::progress::single_line(message)).collect::<Vec<_>>().join(" · "));
         if let Some(live) = &self.live { let _ = live.updates.send(Update::HookActivity(message)); }
         else { self.fallback.hook_activity(message); }
+    }
+    fn phase(&self, phase: Phase) {
+        if let Some(live) = &self.live {
+            let _ = live.updates.send(Update::Phase(phase));
+        }
+    }
+    pub fn sending(&self) {
+        self.phase(Phase::Sending);
+    }
+    pub fn response_started(&mut self) {
+        self.phase(Phase::Idle);
+        self.set_activity("Composing");
+    }
+    pub fn request_attempt(&mut self, event: &Value) {
+        if let Some(phase) = Phase::attempt(event) {
+            self.phase(phase);
+        }
+        if let Some(message) = event["message"].as_str() {
+            self.notice(message);
+        }
     }
     pub fn record_thinking(&self, text: &str) {
         if let Some(live) = &self.live {

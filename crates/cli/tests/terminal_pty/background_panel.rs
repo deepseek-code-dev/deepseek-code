@@ -1,5 +1,6 @@
 //! A real managed Bash task in the interactive CLI, observed during and after its turn.
 mod supervisor;
+mod phases;
 
 use super::linux_terminal::{write_provider, Terminal, READY_TIMEOUT};
 use axum::{extract::State, response::IntoResponse, routing::post, Json, Router};
