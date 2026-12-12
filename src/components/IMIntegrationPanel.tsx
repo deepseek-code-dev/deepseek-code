@@ -194,7 +194,6 @@ const IMIntegrationPanel: React.FC<IMIntegrationPanelProps> = ({ onClose }) => {
   const [qrAuthUrl, setQrAuthUrl] = useState<string | null>(null);
   const [qrAuthLoading, setQrAuthLoading] = useState(false);
   const [qrAuthStatus, setQrAuthStatus] = useState<string>('idle'); // idle | scanning | completed | failed
-  const [feishuConnected, setFeishuConnected] = useState(false);
 
   useEffect(() => {
     detectBridgePort().then(port => setBridgePort(port));
@@ -422,7 +421,8 @@ const IMIntegrationPanel: React.FC<IMIntegrationPanelProps> = ({ onClose }) => {
         webhook_url: form.webhook_url || '',
         token: form.token || '',
       };
-      await imAPI.connectPlatform(platform, config);
+      const result = await imAPI.connectPlatform(platform, config);
+      if (result.status !== 'connected') throw new Error(result.status);
       await loadConnections();
       await loadConnectionStatuses();
     } catch (e: unknown) {
@@ -1173,21 +1173,13 @@ const IMIntegrationPanel: React.FC<IMIntegrationPanelProps> = ({ onClose }) => {
                                 <button
                                   className="btn btn-primary gap-1.5 text-[12px]"
                                   onClick={() => {
-                                    imAPI.connectPlatform('feishu', {
-                                      webhook_url: '',
-                                      token: '',
-                                      extra: {
-                                        app_id: bridgeCredentials.app_id,
-                                        app_secret: bridgeCredentials.app_secret,
-                                      },
-                                    }).then(() => {
-                                      setFeishuConnected(true);
-                                      loadConnectionStatuses();
-                                    }).catch((e: unknown) => setError({ key: 'connect', platform: 'feishu', detail: e?.toString() }));
+                                    setExpandedPlatform('feishu');
+                                    setTab('feishu', 'config');
+                                    setMode('feishu', 'manual');
                                   }}
                                 >
                                   <Send size={14} />
-                                  {t('imIntegration.bridge.connectCredentials')}
+                                  {platformName('feishu')} · {t('imIntegration.fields.webhook')}
                                 </button>
                               </div>
                             ) : qrAuthStatus === 'scanning' ? (

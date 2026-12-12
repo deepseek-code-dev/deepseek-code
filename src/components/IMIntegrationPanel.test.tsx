@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
 import { useUIStore } from '../stores/useUIStore';
-import { imAPI } from '../utils/tauriAPI';
+import { bridgeAPI, imAPI } from '../utils/tauriAPI';
 import IMIntegrationPanel from './IMIntegrationPanel';
 
 vi.mock('../api', () => ({ detectBridgePort: vi.fn().mockResolvedValue(30085) }));
@@ -85,4 +85,21 @@ it('does not ask for a chat ID for a webhook destination', async ({ onTestFinish
   const telegram = within(screen.getByRole('group', {name: 'Telegram'}));
   fireEvent.click(telegram.getByText('Telegram'));
   expect(telegram.getByLabelText('Chat ID')).toBeInTheDocument();
+});
+
+it('opens webhook setup instead of submitting unsupported credentials and reports a resolved Feishu error', async () => {
+  useUIStore.getState().setLanguage('en');
+  vi.mocked(bridgeAPI.getCredentials).mockResolvedValueOnce({ app_id: 'fixture', app_secret: 'fixture', tenant: 'local' });
+  vi.mocked(imAPI.connectPlatform).mockClear().mockResolvedValueOnce({
+    id: '1', platform: 'feishu', config: { token: '', webhook_url: '' }, status: 'error', created_at: '', updated_at: '',
+  });
+  render(<IMIntegrationPanel onClose={vi.fn()} />);
+  const bridge = within(screen.getByRole('group', {name: 'Lark Bridge'}));
+  fireEvent.click(bridge.getByText('Lark Bridge'));
+  fireEvent.click(await bridge.findByRole('button', { name: /Feishu.*Webhook URL/ }));
+  expect(imAPI.connectPlatform).not.toHaveBeenCalled();
+  const feishu = within(screen.getByRole('group', { name: 'Feishu' }));
+  fireEvent.change(feishu.getByLabelText('Webhook URL'), { target: { value: 'https://example.invalid/hook' } });
+  fireEvent.click(feishu.getByRole('button', { name: 'Connect' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('Could not connect to Feishu');
 });

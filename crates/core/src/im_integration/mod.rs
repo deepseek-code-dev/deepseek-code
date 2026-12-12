@@ -188,6 +188,9 @@ impl ImIntegrationManager {
         let platform_enum = ImPlatform::from_str(platform)
             .ok_or_else(|| anyhow::anyhow!("Unknown platform: {}", platform))?;
 
+        if matches!(platform_enum, ImPlatform::Feishu) && config.webhook_url.trim().is_empty() {
+            anyhow::bail!("Feishu manual setup requires a webhook URL. App credentials are for Lark Bridge.");
+        }
         let now = chrono::Utc::now().to_rfc3339();
         let config_json = serde_json::to_string(&config)?;
 

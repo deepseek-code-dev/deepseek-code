@@ -4,6 +4,33 @@ use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[tokio::test]
+async fn failed_feishu_credentials_do_not_replace_a_working_webhook() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = crate::runtime::RuntimePaths::new(dir.path().to_owned()).unwrap();
+    let manager = ImIntegrationManager::new(paths.open_database().unwrap());
+    let mut config = ImPlatformConfig {
+        webhook_url: "https://example.invalid/hook".into(),
+        token: String::new(),
+        extra: None,
+    };
+    manager
+        .connect_platform("feishu", config.clone())
+        .await
+        .unwrap();
+    config.webhook_url.clear();
+    config.extra = Some(HashMap::from([("app_id".into(), "fixture".into())]));
+    assert!(manager.connect_platform("feishu", config).await.is_err());
+    assert_eq!(
+        manager.get_connection("feishu").await.unwrap().status,
+        "connected"
+    );
+    let restored = ImIntegrationManager::new(paths.open_database().unwrap());
+    restored.initialize().await.unwrap();
+    let saved = restored.get_connection("feishu").await.unwrap();
+    assert_eq!(saved.config.webhook_url, "https://example.invalid/hook");
+}
+
+#[tokio::test]
 async fn webhook_sends_reject_chat_ids_before_posting_and_check_service_codes() {
     let dir = tempfile::tempdir().unwrap();
     let paths = crate::runtime::RuntimePaths::new(dir.path().to_owned()).unwrap();
