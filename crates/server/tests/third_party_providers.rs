@@ -34,7 +34,7 @@ async fn catalog_route_filters_fixture_and_only_refresh_one_attempts_network() {
         json!({"id":id,"name":id,"base_url":url,
         "protocol":"openai-responses","key_env":"EXAMPLE_API_KEY","doc":null,
         "models":[{"id":"model","name":"Model","context":32000,"max_output":1024,
-            "input_image":true,"reasoning":false,"tool_call":true}]})
+            "input":["text","image","pdf","audio","video"],"reasoning":false,"tool_call":true}]})
     };
     let keep = entry("new", "https://new.example/v1");
     let now = SystemTime::now()
