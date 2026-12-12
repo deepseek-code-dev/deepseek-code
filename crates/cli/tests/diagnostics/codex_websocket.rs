@@ -23,6 +23,73 @@ fn cli(data: &Path) -> Command {
     command
 }
 
+#[tokio::test]
+async fn print_retries_encrypted_reasoning_but_not_started_responses_tools_or_text() {
+    for mode in ["http", "auto"] {
+        for kind in ["reasoning", "tool", "completed_tool", "text"] {
+            let root = tempfile::tempdir().unwrap();
+            let data = root.path().join("data");
+            let mut first = mock::tool(0)[..2].to_vec();
+            match kind {
+                "completed_tool" => first.push(mock::tool(0)[2].clone()),
+                "tool" => first.push(json!({"type":"response.output_item.added","item":{"type":"function_call","name":"Read","arguments":""}})),
+                "text" => first.push(json!({"type":"response.output_text.delta","delta":"VISIBLE_ONCE"})),
+                _ => {}
+            }
+            first.push(json!("disconnect"));
+            let server = mock::Server::start(None, vec![first, mock::answer()]).await;
+            deepseek_code_core::data_layout::write_config_file(data.join("config/providers.json"), json!([{
+                "id":"fixture","name":"Fixture","base_url":server.base,"api_key":"fixture","api_format":"openai","builtin_id":"openai","enabled":true,
+                "models":[{"id":"gpt-5.4","name":"Fixture","api":"openai-codex-responses","enabled":true,"context_window":128000,"max_tokens":4096,"supports_web_search":false,"supports_vision":false}]
+            }]).to_string()).unwrap();
+            let mut cmd = cli(&data);
+            cmd.env("DEEPSEEK_CODE_CODEX_TRANSPORT", mode)
+                .arg("--path")
+                .arg(root.path())
+                .args([
+                    "--print",
+                    "--output-format",
+                    "stream-json",
+                    "--provider",
+                    "fixture",
+                    "--model",
+                    "gpt-5.4",
+                    "hello",
+                ]);
+            let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+                .await
+                .unwrap()
+                .unwrap();
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            let results: Vec<_> = stdout
+                .lines()
+                .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+                .filter(|v| v["type"] == "result")
+                .collect();
+            let success = kind == "reasoning";
+            let log = server.log.lock().unwrap();
+            assert_eq!(
+                log.sends.len(),
+                if success { 2 } else { 1 },
+                "{mode} {kind}: {results:?}"
+            );
+            assert!(log
+                .sends
+                .iter()
+                .all(|s| s.socket.is_some() == (mode == "auto")));
+            assert_eq!(out.status.success(), success, "{mode} {kind}: {results:?}");
+            assert_eq!(results.len(), 1);
+            if success {
+                assert_eq!(results[0]["result"], "FINAL_ANSWER");
+                assert_eq!(log.sends[0].body, log.sends[1].body);
+            } else {
+                assert_eq!(results[0]["stop_reason"], "stream_error");
+                assert!(!stdout.contains("FINAL_ANSWER"));
+            }
+        }
+    }
+}
+
 async fn exercise(root: &Path, mode: &str) -> Value {
     let mut script = (0..CALLS).map(mock::tool).collect::<Vec<_>>();
     script.push(mock::answer());

@@ -128,6 +128,7 @@ impl Server {
                             .expect("unexpected WS request");
                         for event in step {
                             match event.as_str() {
+                                Some("disconnect") => break 'requests,
                                 Some("close") => {
                                     let _ = socket.close(None).await;
                                     break 'requests;
@@ -192,10 +193,13 @@ async fn http(mut tcp: TcpStream, log: Arc<Mutex<Log>>, steps: Script) -> std::i
         bytes: length,
     });
     let step = steps.lock().unwrap().pop_front().expect("unexpected POST");
+    let disconnect = step.last().is_some_and(|event| event == "disconnect");
     let sse = step
         .iter()
+        .take_while(|event| !event.is_string())
         .map(|e| format!("data: {e}\n\n"))
         .collect::<String>();
-    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",sse.len());
+    let length = sse.len() + usize::from(disconnect);
+    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{sse}");
     tokio::time::timeout(Duration::from_secs(10), tcp.write_all(response.as_bytes())).await?
 }

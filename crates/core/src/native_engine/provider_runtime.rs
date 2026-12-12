@@ -1005,6 +1005,27 @@ pub(super) fn chat_decoder(
     provider_decoder("openai-completions".to_owned(), response, idle)
 }
 
+/// Responses keeps encrypted reasoning private until the final output array.
+/// Losing it before completion discards only this attempt's decoder state.
+/// Do not relax the raw-stream guard for consumers that expose these events.
+fn responses_metadata(event: &Value) -> bool {
+    if !event["error"].is_null() || event["response_content_started"] == true {
+        return false;
+    }
+    match event["type"].as_str() {
+        Some("codex.rate_limits") => true,
+        Some("response.output_item.added" | "response.output_item.done") => {
+            let item = &event["item"];
+            item["type"] == "reasoning"
+                && ["summary", "content"].iter().all(|key| {
+                    item[*key].is_null() || item[*key].as_array().is_some_and(Vec::is_empty)
+                })
+                && (item["encrypted_content"].is_null() || item["encrypted_content"].is_string())
+        }
+        _ => false,
+    }
+}
+
 /// Decode one built-in provider response stream. Parser state is rebuilt for
 /// every attempt, and a body read error or clean EOF before any non-prelude
 /// data is left retryable by `stream_retry::attempts_with_budget`. Raw provider
@@ -1095,7 +1116,11 @@ fn provider_decoder(
                     }
                 }
                 // Raw eligibility is decided before normalization can drop data.
-                if !super::stream_retry::empty_prelude_value(&value) { barrier = true; }
+                if !super::stream_retry::empty_prelude_value(&value)
+                    && !(api == "openai-responses" && responses_metadata(&value))
+                {
+                    barrier = true;
+                }
                 for chunk in state.convert(&api, value)? {
                     barrier |= !super::stream_retry::empty_prelude_value(&chunk);
                     yield format!("data: {}\n\n", chunk);

@@ -282,6 +282,7 @@ impl ToolLoopExecutor {
                     return Ok((full_text, Some("interrupted".to_string())));
                 }
                 has_tool_calls = false;
+                let mut tool_started = false;
                 assistant_content = None;
                 assistant_reasoning = None;
                 assistant_provider_content = None;
@@ -468,7 +469,20 @@ impl ToolLoopExecutor {
                             //   emitted yet.
                             let effective_recovery_limit = recovery_limit
                                 .unwrap_or_else(|| crate::performance::AttemptBudget::configured().max());
-                            let safe_uncommitted_stall = assistant_content.is_none()
+                            // Only completed Responses calls reach tool_calls. For Codex,
+                            // also honor the start marker across both transports: do not
+                            // issue a replacement outside its continuation protocol.
+                            let responses_committed = (has_tool_calls || tool_started)
+                                && self.provider.provider.builtin_id.is_some()
+                                && super::super::provider_runtime::resolved_transport(
+                                    &self.provider,
+                                )
+                                .is_ok_and(|(protocol, api)| {
+                                    api == "openai-responses"
+                                        && (has_tool_calls || protocol == "openai-codex-responses")
+                                });
+                            let safe_uncommitted_stall = !responses_committed
+                                && assistant_content.is_none()
                                 && (request_trace.openai_recovery_content_observed()
                                     || request_trace.first_content_observed());
                             let recoverable = !recovery_used
@@ -580,6 +594,7 @@ impl ToolLoopExecutor {
                         };
 
                         request_trace.observe_openai(&event);
+                        tool_started |= event["response_content_started"] == true;
                         if let Some(content) = event.get("provider_content") {
                             // Opaque provider state belongs to the account and model that issued
                             // it; record both so a later turn can decide whether to replay it.

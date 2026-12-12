@@ -807,6 +807,8 @@ Windows ConPTY 使用独立数据目录重跑第 1、2、3、5、8 条。当前�
 
 ### K. 模型请求失败的诊断与重试
 
+Responses 的内容前断流：`cargo test --locked -p deepseek-code-core --lib responses_retry_only_undelivered` 用本地 HTTP 和 WebSocket 对 main、subagent 分别模拟仅 created、仅加密推理、正文开始、工具开始和耗尽预算。只有前两种应在普通预算内恢复；新请求不含前一次的推理或续传 ID。`cargo test --locked -p deepseek-code-cli --test diagnostics codex_websocket::print_retries` 检查 Codex 的真实 `--print` 结果：正文或工具开始后，外层也不再替换请求。普通 Responses 已完成的工具调用同样不重放；参数未收齐时的独立恢复用例 `uncommitted_tool_call_disconnect_recovers_automatically` 保持不变。另以同一故障脚本启动交互终端，确认回答只出现一次、仍能输入 `/exit`。
+
 全部使用本机可控的 HTTP/TCP 故障服务，不使用真实密钥或计费接口。自动化分三层：
 
 - `cargo test --locked -p deepseek-code-core --test engine_failure request_failure::`：故障注入、分类、预算、取消与脱敏。

@@ -388,6 +388,73 @@ async fn prelude_close_spends_retry_but_content_never_replays() {
 }
 
 #[tokio::test]
+async fn responses_retry_only_undelivered_output_within_budget() {
+    for websocket in [false, true] {
+        for purpose in ["main", "subagent"] {
+            for (kind, end, expected, success) in [
+                ("created", "close", 2, true),
+                ("reasoning", "close", 2, true),
+                ("reasoning", "disconnect", 2, true),
+                ("text", "disconnect", 1, false),
+                ("tool", "disconnect", 1, false),
+                ("exhausted", "close", 2, false),
+            ] {
+                let mut first = vec![tool(0)[0].clone()];
+                if kind != "created" {
+                    first.push(tool(0)[1].clone());
+                }
+                match kind {
+                    "text" => first.push(json!({"type":"response.output_text.delta","delta":"partial"})),
+                    "tool" => first.push(json!({"type":"response.output_item.added","item":{"type":"function_call","arguments":""}})),
+                    _ => {}
+                }
+                first.push(json!(end));
+                let second = if kind == "exhausted" {
+                    first.clone()
+                } else {
+                    answer()
+                };
+                let server = Server::start(None, vec![first, second]).await;
+                let mut p = provider(&server);
+                if !websocket {
+                    p.model.api = Some("openai-responses".into());
+                }
+                let (mut stream, count) = start(&p, &opts().with_purpose(purpose), body(), 2)
+                    .await
+                    .unwrap();
+                let mut output = String::new();
+                let error = loop {
+                    match stream.try_next().await {
+                        Ok(Some(chunk)) => output.push_str(&chunk),
+                        Ok(None) => break None,
+                        Err(error) => break Some(error),
+                    }
+                };
+                let label = format!("{websocket} {purpose} {kind} {end}");
+                assert_eq!(count.attempts(), Some(expected), "{label}: {error:?}");
+                assert_eq!(error.is_none(), success, "{label}: {error:?}");
+                assert_eq!(output.contains("FINAL_ANSWER"), success, "{label}");
+                assert_eq!(output.contains("partial"), kind == "text");
+                assert_eq!(output.contains("response_content_started"), kind == "tool");
+                assert!(!output.contains("opaque_0"));
+                if let Some(error) = error {
+                    let failure = error.downcast_ref::<RequestFailure>().unwrap();
+                    assert_eq!(failure.attempts(), Some(expected));
+                    assert_eq!(failure.content_started(), Some(kind != "exhausted"));
+                }
+                let log = server.log.lock().unwrap();
+                assert_eq!(log.sends.len(), expected as usize);
+                for send in &log.sends {
+                    assert_eq!(send.socket.is_some(), websocket);
+                    assert_eq!(send.body["input"], body()["input"]);
+                    assert!(send.body.get("previous_response_id").is_none());
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn concurrent_children_and_same_session_checkouts_never_share() {
     for same in [false, true] {
         let server = Server::start(None, vec![answer(), answer()]).await;
