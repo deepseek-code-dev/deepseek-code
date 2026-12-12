@@ -703,7 +703,7 @@ impl SessionWrite<'_> {
     }
     pub fn snapshots(&self, message: &str, requests: &Value) -> Result<()> {
         let previous = messages::request_snapshots(self.0, message, false)?;
-        if previous != *requests {
+        if !messages::same_request_snapshots(self.0, &previous, requests)? {
             if let Some(old) = previous.as_array() {
                 let retained: std::collections::HashSet<&str> = requests
                     .as_array()

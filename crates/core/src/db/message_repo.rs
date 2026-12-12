@@ -428,15 +428,51 @@ fn content_hash(body: &str) -> String {
         .collect()
 }
 
+/// A pending batch can mix inline headers and references, even within a row.
+/// Compare in the incoming representation without expanding the whole history.
+pub(super) fn same_request_snapshots(
+    conn: &Connection,
+    previous: &serde_json::Value,
+    incoming: &serde_json::Value,
+) -> Result<bool> {
+    let (Some(old), Some(new)) = (previous.as_array(), incoming.as_array()) else {
+        return Ok(false);
+    };
+    if old.len() != new.len() {
+        return Ok(false);
+    }
+    for (stored, request) in old.iter().zip(new) {
+        if stored != request {
+            let mut row = stored.clone();
+            load_selected_blobs(conn, &mut row, |field| request.get(field).is_some())?;
+            if row != *request {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Restores inline fields from their references. A reference whose body is gone
 /// is kept as is, so callers can tell the content is missing instead of seeing
 /// invented data.
 pub fn load_trajectory_blobs(conn: &Connection, snapshot: &mut serde_json::Value) -> Result<()> {
+    load_selected_blobs(conn, snapshot, |_| true)
+}
+
+fn load_selected_blobs(
+    conn: &Connection,
+    snapshot: &mut serde_json::Value,
+    include: impl Fn(&str) -> bool,
+) -> Result<()> {
     use rusqlite::OptionalExtension;
     let Some(object) = snapshot.as_object_mut() else {
         return Ok(());
     };
     for field in TRAJECTORY_BLOB_FIELDS {
+        if !include(field) {
+            continue;
+        }
         let ref_key = trajectory_blob_ref(field);
         let Some(hash) = object
             .get(&ref_key)
@@ -1263,6 +1299,10 @@ mod trajectory_tests {
         save_request_snapshots(&conn, "assistant", &stored).unwrap();
         let merged = request_snapshots(&conn, "assistant", false).unwrap();
         assert!(merged.to_string().len() < 512 * 1024);
+        assert!(same_request_snapshots(&conn, &merged, &stored).unwrap());
+        let mut changed = stored.clone();
+        changed[250]["tools"][0]["name"] = json!("Read");
+        assert!(!same_request_snapshots(&conn, &merged, &changed).unwrap());
         save_request_snapshots(&conn, "assistant", &merged).unwrap();
         assert_eq!(get_request_snapshots(&conn, "assistant").unwrap(), serde_json::Value::Array(expected));
         pending.clear();
