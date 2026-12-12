@@ -104,17 +104,21 @@ impl std::error::Error for NoReplay {
 /// carrying a server-specified `Retry-After` delay.
 #[derive(Debug)]
 pub(super) struct RetryableStreamError {
-    pub detail: String,
+    failure: RequestFailure,
     pub retry_after: Option<Duration>,
 }
 
 impl std::fmt::Display for RetryableStreamError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "Provider stream error: {}", self.detail)
+        self.failure.fmt(formatter)
     }
 }
 
-impl std::error::Error for RetryableStreamError {}
+impl std::error::Error for RetryableStreamError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.failure)
+    }
+}
 
 fn parse_retry_after_ms(headers: &Value) -> Option<Duration> {
     let parse_num = |value: &Value| -> Option<f64> {
@@ -133,33 +137,26 @@ fn parse_retry_after_ms(headers: &Value) -> Option<Duration> {
 }
 
 /// Classifies a raw SSE error payload as retryable before content starts.
-pub(super) fn transient_stream_error(payload: &Value) -> Option<RetryableStreamError> {
+pub(super) fn transient_stream_error(event: &Value) -> Option<RetryableStreamError> {
+    use crate::performance::ErrorClass;
+    let failure = RequestFailure::remote_event(event, None, None, false);
+    if !matches!(
+        failure.class(),
+        ErrorClass::Transient | ErrorClass::RateLimit
+    ) {
+        return None;
+    }
+    let payload = event
+        .get("error")
+        .or_else(|| event.pointer("/response/error"))
+        .unwrap_or(event);
     let retry_after = payload
         .get("headers")
         .and_then(parse_retry_after_ms)
+        .or_else(|| parse_retry_after_ms(&event["headers"]))
         .or_else(|| parse_retry_after_ms(payload));
-    let code = payload["code"].as_str().unwrap_or_default().to_ascii_lowercase();
-    let kind = payload["type"].as_str().unwrap_or_default().to_ascii_lowercase();
-    let transient = retry_after.is_some()
-        || matches!(
-            code.as_str(),
-            "server_is_overloaded"
-                | "overloaded"
-                | "rate_limit_exceeded"
-                | "service_unavailable"
-                | "server_error"
-                | "internal_error"
-                | "timeout"
-        )
-        || matches!(
-            kind.as_str(),
-            "service_unavailable_error"
-                | "overloaded_error"
-                | "rate_limit_error"
-                | "server_error"
-        );
-    transient.then(|| RetryableStreamError {
-        detail: payload.to_string(),
+    Some(RetryableStreamError {
+        failure,
         retry_after,
     })
 }

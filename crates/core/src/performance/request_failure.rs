@@ -232,17 +232,41 @@ impl RequestFailure {
         status: Option<u16>,
         content_started: bool,
     ) -> Self {
+        let payload = value
+            .get("error")
+            .filter(|e| !e.is_null())
+            .or_else(|| value.pointer("/response/error"))
+            .unwrap_or(value);
+        let status = [value, payload]
+            .into_iter()
+            .flat_map(|v| [&v["status"], &v["status_code"]])
+            .filter_map(|s| u16::try_from(s.as_u64()?).ok())
+            .find(|n| (400..600).contains(n))
+            .or(status);
+        let code = super::remote_error_code(payload);
+        let class = super::classify_remote_code(code.as_deref());
+        // A known non-retryable code beats a gateway's generic 5xx. An
+        // unrecognized identifier is not evidence of a permanent error.
+        let class = match status {
+            Some(401 | 403) => ErrorClass::Authentication,
+            _ if code.is_some() => class,
+            Some(429) => ErrorClass::RateLimit,
+            Some(408 | 500..=599) => ErrorClass::Transient,
+            Some(413) => ErrorClass::ContextLimit,
+            _ => class,
+        };
         Self {
             stage: RequestStage::Stream,
-            class: super::classify_remote_code(super::remote_error_code(value).as_deref()),
+            class,
             status,
             attempts,
             content_started: Some(content_started),
             stream_body_timeout: false,
             stream_body_disconnect: false,
             terminal_marker: Some(false),
-            cause: super::safe_remote_value(value),
-            server_request_id: super::remote_event_request_id(value),
+            cause: super::safe_remote_value(payload),
+            server_request_id: super::remote_event_request_id(payload)
+                .or_else(|| super::remote_event_request_id(value)),
             target_url: None,
             proxy_url: None,
         }
@@ -974,6 +998,27 @@ impl AttemptBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_loss_remote_status_and_code_priority() {
+        use ErrorClass::*;
+        for (code, status, expected) in [
+            ("websocket_error", None, Transient),
+            ("unknown", Some(502), Transient),
+            ("unknown", Some(408), Transient),
+            ("unknown", Some(429), RateLimit),
+            ("unknown", Some(400), Permanent),
+            ("invalid_request_error", Some(502), Permanent),
+            ("insufficient_quota", Some(429), Permanent),
+            ("invalid_api_key", Some(503), Authentication),
+            ("websocket_error", Some(403), Authentication),
+            ("context_length_exceeded", Some(502), ContextLimit),
+        ] {
+            let value = serde_json::json!({"code":code});
+            let failure = RequestFailure::remote_event(&value, None, status, false);
+            assert_eq!(failure.class(), expected, "{code} {status:?}");
+        }
+    }
 
     #[test]
     fn nested_causes_are_sanitized_and_url_queries_are_dropped() {

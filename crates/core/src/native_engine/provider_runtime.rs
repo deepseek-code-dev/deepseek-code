@@ -1013,7 +1013,7 @@ fn responses_metadata(event: &Value) -> bool {
         return false;
     }
     match event["type"].as_str() {
-        Some("codex.rate_limits") => true,
+        Some("codex.rate_limits" | "codex.response.metadata") => true,
         Some("response.output_item.added" | "response.output_item.done") => {
             let item = &event["item"];
             item["type"] == "reasoning"
@@ -1094,26 +1094,17 @@ fn provider_decoder(
                     continue;
                 }
                 let value: Value = serde_json::from_str(&data).context("Invalid provider SSE JSON")?;
-                if websocket && barrier && matches!(value["type"].as_str(), Some("error" | "response.failed")) {
-                    let failure = super::codex_websocket::stream_failure(&value);
+                if chat_error(&value).is_some() || (api == "openai-responses"
+                    && (value["type"] == "response.failed" || value["response"]["status"] == "failed")) {
+                    // The error itself isn't content. Only the decoder knows
+                    // whether a preceding event closed the replay window.
+                    if !barrier {
+                        if let Some(retryable) = super::stream_retry::transient_stream_error(&value) {
+                            Err(anyhow::Error::new(retryable))?;
+                        }
+                    }
+                    let failure = crate::performance::RequestFailure::remote_event(&value, None, None, barrier);
                     Err(anyhow::Error::new(failure))?;
-                }
-                if !barrier && (!value["error"].is_null() || value["type"] == "error") {
-                    let payload = if !value["error"].is_null() {
-                        &value["error"]
-                    } else {
-                        &value
-                    };
-                    if let Some(retryable) = super::stream_retry::transient_stream_error(payload) {
-                        Err(anyhow::Error::new(retryable))?;
-                    }
-                }
-                if api == "openai-completions" {
-                    if let Some(error) = chat_error(&value) {
-                        // Remote text is reduced here, before any diagnostic exists.
-                        let failure = crate::performance::RequestFailure::remote_event(error, None, None, barrier);
-                        Err(anyhow::Error::new(failure))?;
-                    }
                 }
                 // Raw eligibility is decided before normalization can drop data.
                 if !super::stream_retry::empty_prelude_value(&value)

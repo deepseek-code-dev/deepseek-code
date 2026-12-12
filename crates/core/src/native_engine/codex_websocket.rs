@@ -183,6 +183,9 @@ type Checkout = oneshot::Sender<oneshot::Sender<Connection>>;
 #[derive(Default)]
 struct Session {
     http: HashSet<Url>,
+    // One new socket is worth trying. A second loss on this endpoint makes
+    // subsequent attempts use HTTP, without granting a fresh retry budget.
+    lost: HashSet<Url>,
     idle: Option<(Key, Checkout)>,
 }
 
@@ -225,6 +228,14 @@ impl Drop for Turn {
 }
 
 impl Pool {
+    fn lost(&self, id: &str, url: &Url) {
+        if let Some(session) = self.sessions.lock().unwrap().get_mut(id) {
+            if !session.lost.insert(url.clone()) {
+                session.http.insert(url.clone());
+            }
+        }
+    }
+
     pub(super) fn end(&self, id: &str) {
         self.sessions.lock().unwrap().remove(id);
     }
@@ -337,22 +348,6 @@ async fn connect(request: &Request, idle: Duration) -> Open {
 
 fn error(event: &Value) -> &Value {
     event.get("error").unwrap_or(&event["response"]["error"])
-}
-
-fn status(event: &Value) -> Option<u16> {
-    [
-        event.get("status"),
-        error(event).get("status"),
-        event.get("status_code"),
-    ]
-    .into_iter()
-    .flatten()
-    .find_map(|v| v.as_u64().and_then(|n| u16::try_from(n).ok()))
-    .filter(|s| (400..600).contains(s))
-}
-
-pub(super) fn stream_failure(event: &Value) -> crate::performance::RequestFailure {
-    crate::performance::RequestFailure::remote_event(error(event), None, status(event), true)
 }
 
 fn rejected(url: &Url, event: &Value, status: u16) -> Response {
@@ -510,7 +505,10 @@ pub(super) async fn open(
                     return Err(err.into())
                 }
                 Ok(Ok(Frame::Closed)) | Ok(Err(_)) if prelude.is_empty() => break 'send,
-                _ => break None, // Once an event arrived, normal stream retry rules apply.
+                _ => {
+                    pool.lost(id, &key.url);
+                    break None; // Once an event arrived, normal stream retry rules apply.
+                }
             };
             if matches!(event["type"].as_str(), Some("error" | "response.failed")) {
                 let code = error(&event)["code"].as_str();
@@ -523,8 +521,15 @@ pub(super) async fn open(
                     reason = "continuation_reset";
                     continue 'send;
                 }
-                if let Some(status) = status(&event) {
-                    return Ok(Some(rejected(&key.url, &event, status)));
+                // Socket losses belong to the stream budget, even when the
+                // proxy attached an HTTP status to its error frame.
+                if code != Some("websocket_error") {
+                    if let Some(status) =
+                        crate::performance::RequestFailure::remote_event(&event, None, None, false)
+                            .status()
+                    {
+                        return Ok(Some(rejected(&key.url, &event, status)));
+                    }
                 }
             }
             if !super::stream_retry::empty_prelude_value(&event)
@@ -594,6 +599,9 @@ fn into_response(
                     break;
                 }
                 Some("error" | "response.failed" | "response.incomplete") => {
+                    if error(&event)["code"] == "websocket_error" {
+                        pool.lost(&id, &key.url);
+                    }
                     yield frame;
                     break;
                 }
@@ -602,7 +610,12 @@ fn into_response(
             }
             yield frame;
             loop {
-                match timeout(idle, read(&mut connection.socket)).await.map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?? {
+                let frame = timeout(idle, read(&mut connection.socket)).await
+                    .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
+                if matches!(&frame, Ok(Frame::Closed) | Err(_)) {
+                    pool.lost(&id, &key.url);
+                }
+                match frame? {
                     Frame::Heartbeat => yield ": ping\n\n".to_owned(),
                     Frame::Event(event) => { next = Some(event); break; }
                     Frame::Closed => break,
