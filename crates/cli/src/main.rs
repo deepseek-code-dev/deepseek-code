@@ -1574,6 +1574,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
     let mut screen_mode = terminal::screen_mode::ScreenMode::default();
     // Set by /restart; the replacement starts after this session is closed.
     let mut restart_launch = None;
+    let mut parked_notice = None;
     let mut observing_exit = false;
     let resume_queue = single && !sdk_stream && normal_frontend && cli.resume.is_some()
         && !cli.fork_session && cli.command.is_none() && prompt.trim().is_empty();
@@ -2795,7 +2796,8 @@ async fn run(cli: &mut Cli) -> Result<()> {
             }
             match background_commands::handle(cli, command, argument, input_origin(scheduled, argument.trim()), &paths, &mut session, &mut input).await {
                 Ok(background_commands::Outcome::Handled) => continue,
-                Ok(background_commands::Outcome::Exit) => {
+                Ok(background_commands::Outcome::Exit(notice)) => {
+                    parked_notice = Some(notice);
                     observing_exit |= leaving_observing_session(&session, observe_announced, observe_state);
                     break;
                 },
@@ -3083,10 +3085,15 @@ async fn run(cli: &mut Cli) -> Result<()> {
         session.close_owned().await
     };
     // Restore the shell before printing the one message that must survive cleanup.
+    if parked_notice.is_some() {
+        terminal::release_handoff();
+    }
     drop(input);
     drop(screen_mode);
     drop(_exit_cleanup);
-    if resume_hint {
+    if let Some(notice) = parked_notice {
+        eprintln!("{notice}");
+    } else if resume_hint {
         eprintln!(
             "\nResume this session with:\ndcl --resume {}",
             session.id

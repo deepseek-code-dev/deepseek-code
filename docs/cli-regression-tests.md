@@ -154,6 +154,8 @@ Windows 另跑 `cargo test --locked -p deepseek-code-cli --test worker_sessions 
 
 ## 真实终端的测试方法
 
+在 60、80、160 列分别输入 `/fork` 和 `/background`。前者保留原会话，后者退出到 shell；检查圆点标题、浅色续接命令，80 列下完整 UUID 不折行。非默认目录含空格或单引号时，复制命令应能打开对应目录；只有临时密钥和当前绕过权限模式才有相应提醒。带提示词时只显示运行状态和 `/tasks show ID`，没有待答问题时不提示回答。
+
 真实终端指在伪终端里启动 `dcl`，发送按键，再检查屏幕内容。Linux 上使用开发目录的工具：
 
 - `runs/ux/drive.py`：按 JSON 步骤驱动 `dcl`，用开发目录 `.venv` 里的 Python 运行，才能得到真实光标位置（鼠标点击依赖它）。

@@ -11,11 +11,11 @@ use deepseek_code_core::{
     services::ServiceContext,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     NotHandled,
     Handled,
-    Exit,
+    Exit(String),
 }
 
 pub async fn handle(
@@ -72,14 +72,24 @@ pub async fn handle(
                 let executable = deepseek_code_core::executable::installed()?;
                 deepseek_code_core::services::session_parking::park(&context, &session.id, &target, &executable).await
                     .with_context(||format!("Session {target} remains saved; idle worker preparation failed"))?;
-                command_eprintln!("Session {target}: idle worker waiting for input. No model request or task was started. Worker exits after 5 idle minutes; the saved session remains resumable.");
-                command_eprintln!("Resume: dcl --data-dir \"{}\" --resume {target}", paths.data_dir.display());
-                command_eprintln!("Saved provider: {}; model: {}. Temporary provider credentials must be supplied again when resuming. Bypass permissions require explicit opt-in on resume.", session.binding_state().provider_id, session.binding_state().model);
+                // The CLI exports its resolved directory to children, so the
+                // environment no longer tells us the installation default.
+                let default = dirs::home_dir().map(|home| home.join(deepseek_code_core::runtime::DATA_DIR_NAME));
+                let custom = (default.as_ref() != Some(&paths.data_dir)).then_some(paths.data_dir.as_path());
+                let temporary_key = session.owns_startup_transport()
+                    && (cli.api_key_env.is_some() || session.binding_state().provider_id == "cli-runtime");
+                let bypass = (session.permission_mode() == "bypass").then_some(if session.full_access {
+                    "--yolo"
+                } else if cli.dangerously_skip_permissions {
+                    "--dangerously-skip-permissions"
+                } else {
+                    "--permission-mode bypass"
+                });
+                let notice = styled_notice(saved_notice(command == "/fork", &target, custom, temporary_key, bypass));
                 if command == "/background" {
-                    command_eprintln!("Current session moved to the background; returning this terminal to the shell.");
-                    return Ok(Outcome::Exit);
+                    return Ok(Outcome::Exit(notice));
                 }
-                command_eprintln!("Copied session is ready; current session {} retained. /tasks sessions shows live worker state; /tasks stop-session {target} stops its idle worker.", session.id);
+                command_eprintln!("{notice}");
                 return Ok(Outcome::Handled);
             }
             let _parent = session
@@ -111,7 +121,8 @@ pub async fn handle(
                 prompt,
                 &environment,
             )?;
-            command_eprintln!("Background task {} starting; child session {}. Use /tasks show {} or /tasks cancel {}. Permission questions remain pending; use /tasks pending ID and /tasks answer ID REQUEST ANSWER.", job.id, child_id, job.id, job.id);
+            let pending = background_sessions::pending_question(&paths.data_dir, &job.id, &session.id)?.is_some();
+            command_eprintln!("{}", styled_notice(running_notice(&job.id, pending)));
         }
         "/tasks" | "/workflows" => {
             if command == "/workflows" {
@@ -340,6 +351,62 @@ pub async fn handle(
         _ => return Ok(Outcome::NotHandled),
     }
     Ok(Outcome::Handled)
+}
+
+fn styled_notice(mut notice: String) -> String {
+    use std::io::IsTerminal;
+    if !std::io::stderr().is_terminal() {
+        return notice;
+    }
+    // Keep the entire command on a single row on small terminals too.
+    let width = usize::from(crate::terminal::size().0.saturating_sub(1));
+    if notice.lines().nth(1).is_some_and(|line| line.len() > width) && width < 66 {
+        notice = notice
+            .replacen("\n  Open the copy: ", "\n  Copy: ", 1)
+            .replacen("\n  Follow it: ", "\n  See: ", 1);
+    }
+    if std::env::var_os("NO_COLOR").is_none() {
+        let muted = crate::terminal::style::muted_ansi();
+        notice = notice.replace('\n', &format!("\n\x1b[{muted}m"));
+        notice.push_str("\x1b[0m");
+    }
+    notice
+}
+
+fn saved_notice(
+    fork: bool,
+    target: &str,
+    custom_dir: Option<&std::path::Path>,
+    temporary_key: bool,
+    bypass: Option<&str>,
+) -> String {
+    let label = if fork {
+        "● Session copied. You are still in the original.\n  Open the copy:"
+    } else {
+        "● Session saved. You can come back any time.\n  Reopen:"
+    };
+    // Keep the ID before a potentially long path, even at 80 columns.
+    let mut text = format!("{label} dcl --resume {target}");
+    if let Some(dir) = custom_dir {
+        let quote = if cfg!(windows) { "''" } else { "'\\''" };
+        let path = dir.to_string_lossy().replace('\'', quote);
+        text.push_str(&format!(" --data-dir '{path}'"));
+    }
+    if temporary_key {
+        text.push_str("\n  Pass the API key again when you reopen it.");
+    }
+    if let Some(flag) = bypass {
+        text.push_str(&format!("\n  Add {flag} again to keep bypass permissions."));
+    }
+    text
+}
+
+fn running_notice(id: &str, pending: bool) -> String {
+    let mut text = format!("● Running in the background\n  Follow it: /tasks show {id}");
+    if pending {
+        text.push_str(&format!("\n  Pending question: /tasks pending {id}"));
+    }
+    text
 }
 
 fn print_parked(report: &deepseek_code_core::services::session_parking::ParkedStatus) {
@@ -1229,6 +1296,19 @@ pub(crate) async fn side_question(session: &Session, question: &str) -> Result<S
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn background_notices_only_show_the_next_step_and_applicable_hints() {
+        let id = "12345678-1234-1234-1234-123456789abc";
+        let fork = saved_notice(true, id, None, false, None);
+        assert_eq!(fork, format!("● Session copied. You are still in the original.\n  Open the copy: dcl --resume {id}"));
+        assert!(fork.lines().all(|line| line.len() < 80));
+        let saved = saved_notice(false, id, Some("a b's".as_ref()), true, Some("--yolo"));
+        let path = if cfg!(windows) { "'a b''s'" } else { "'a b'\\''s'" };
+        assert_eq!(saved, format!("● Session saved. You can come back any time.\n  Reopen: dcl --resume {id} --data-dir {path}\n  Pass the API key again when you reopen it.\n  Add --yolo again to keep bypass permissions."));
+        assert_eq!(running_notice("job", false), "● Running in the background\n  Follow it: /tasks show job");
+        assert!(running_notice("job", true).ends_with("Pending question: /tasks pending job"));
+    }
 
     #[test]
     fn workflow_filters_do_not_treat_stale_or_cancelled_records_as_running() {
