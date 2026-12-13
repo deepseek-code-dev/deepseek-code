@@ -15,6 +15,8 @@ struct Wire {
 
 impl Wire {
     fn start(root: &Path, protocol: &'static str) -> Self {
+        // codexHome echoes --data-dir literally; use the same root as project().
+        let root = root.canonicalize().unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_dcl"))
             .arg("--data-dir")
             .arg(root.join("data"))
