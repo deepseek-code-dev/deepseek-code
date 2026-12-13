@@ -342,7 +342,7 @@ pub fn list(root: &Path, parent: &crate::db::session_store::SessionDb) -> Result
 /// state is stripped first so the supervisor does not inherit a model snapshot
 /// or job it does not own; explicitly forwarded values are then applied.
 fn supervisor_command(executable: &Path, dir: &Path, environment: &[(String, String)]) -> Command {
-    let mut command = Command::new(executable);
+    let mut command = Command::new(crate::executable::private_for(executable));
     background_sessions::strip_internal_env(&mut command);
     command
         .env(WORKER_ENV, dir)
@@ -407,7 +407,7 @@ pub fn start(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    match crate::foreground::launch(|| command.spawn()) {
+    match crate::foreground::launch(|| command.spawn().map_err(crate::executable::start_error)) {
         Ok(mut child) => {
             std::thread::spawn(move || {
                 let _ = child.wait();

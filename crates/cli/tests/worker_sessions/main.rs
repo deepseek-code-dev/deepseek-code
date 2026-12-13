@@ -17,3 +17,6 @@ mod worktree_startup;
 
 #[path = "../../../core/tests/support/executable.rs"]
 mod test_executable;
+#[cfg(target_os = "linux")]
+#[path = "../support/replaced_executable.rs"]
+mod replaced_executable;

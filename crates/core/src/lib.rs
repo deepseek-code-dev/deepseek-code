@@ -25,6 +25,7 @@ pub mod terminal;
 pub use deepseek_code_computer_use as computer_use;
 pub use deepseek_code_computer_control as computer_control;
 pub mod foreground;
+pub mod executable;
 #[cfg(feature = "desktop")]
 pub mod process;
 #[cfg(feature = "desktop")]

@@ -171,10 +171,14 @@ impl Runner {
             args.extend(["--json-schema".into(), opts["schema"].to_string()]);
         }
         let mut command = agent_command(&self.exe, &args, &self.cwd, prompt);
-        let output = deepseek_code_core::foreground::launch(|| command.spawn())?
-            .wait_with_output()
-            .await
-            .with_context(|| format!("Cannot start agent {label}"))?;
+        let output = deepseek_code_core::foreground::launch(|| {
+            command
+                .spawn()
+                .map_err(deepseek_code_core::executable::start_error)
+        })?
+        .wait_with_output()
+        .await
+        .with_context(|| format!("Cannot start agent {label}"))?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let result: Value = serde_json::from_str(stdout.trim()).with_context(|| {
             // Show whatever the child printed: stderr, else the start of stdout.
@@ -213,7 +217,7 @@ pub async fn run(run: Run<'_>) -> Result<Value> {
     let (meta, body) = split_meta(run.script)?;
     std::fs::create_dir_all(run.run_dir.join("agents"))?;
     let runner = Arc::new(Runner {
-        exe: std::env::current_exe()?,
+        exe: deepseek_code_core::executable::private()?,
         agent_args: run.agent_args,
         cwd: run.cwd.to_path_buf(),
         run_dir: run.run_dir.to_path_buf(),

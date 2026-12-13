@@ -473,7 +473,7 @@ fn finish_retirement(
 
 fn start_retirement(worker: &session_worker::Worker, generation: u64) -> Result<()> {
     use std::process::{Command, Stdio};
-    let mut command = Command::new(std::env::current_exe()?);
+    let mut command = Command::new(deepseek_code_core::executable::private()?);
     command
         .env_clear()
         .env(RETIRE_ENV, session_worker::directory(worker))
@@ -494,7 +494,9 @@ fn start_retirement(worker: &session_worker::Worker, generation: u64) -> Result<
         }
         command.creation_flags(0x08000000 | 0x00000200);
     }
-    let mut child = command.spawn()?;
+    let mut child = command
+        .spawn()
+        .map_err(deepseek_code_core::executable::start_error)?;
     std::thread::spawn(move || {
         let _ = child.wait();
     });

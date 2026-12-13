@@ -666,6 +666,16 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 
 真实模型冒烟：`DCL_APP_ARGS="--data-dir <临时目录>" python3 -u scripts/app_server_smoke.py target/debug/dcl <目录> "用Write工具创建 hello.txt，内容为 hi；然后用Bash工具执行 cat hello.txt，最后简短回复" "上一轮你创建了哪个文件？一句话回答"`，确认 fileChange 审批、命令条目、流式回复、第二轮记得上一轮，以及重启后 `thread/turns/list` 的条目；加 `APP_APPROVAL=never APP_INTERRUPT=8` 并让模型执行 `sleep 30`，确认几秒内该轮为 `interrupted`、命令条目为 failed。
 
+### H10. 运行中替换或移除 dcl
+
+Linux：`cargo test --locked --no-fail-fast -p deepseek-code-cli --test sessions_misc --test worker_sessions replaced_executable -- --test-threads=2`。使用临时目录中的真实 `dcl` 副本和本地模型，不替换安装目录或 Cargo 的二进制。
+
+1. `thread/start` 或 ACP `session/new` 后将另一份副本 rename 到原路径，首轮必须成功。检查 app-server 新建的 `dcl -p` 使用新文件的 inode。移除且不补回时，新线程和 ACP 的错误要提示 dcl 可能已更新或移除，需要恢复安装并重启宿主；其他已热身的线程仍能继续。ACP 还覆盖文件不可执行和进程提前退出。
+2. Bash 等待审批时替换文件，执行 `turn/steer` 并批准。核对模型收到引导，`thread/resume` 包含上一轮回答；改变 `effort` 强制换进程，历史中的原提问、引导、回答与新提问各一次。
+3. PTY 首次出现输入框后再替换文件，分别发普通提问和 `/background`。检查 supervisor 和实际执行进程均使用原 inode，回答与任务状态正确，持久化的可执行路径为安装路径，不带 ` (deleted)`，也不是 `/proc` 链接。
+
+macOS 和 Windows 另用隔离安装目录按上述步骤验收：macOS 覆盖原路径，Windows 先将旧 `dcl.exe` 移到旁边再放入新副本。新进程应来自启动时记住的安装路径，不能使用备份路径。移走且不补回时检查重启提示。Linux 专用测试在这些平台上不会运行。
+
 ### P. 外部代理（Codex / Claude Code / dcl）
 
 `tools/external_agents.rs` 的会话、线程身份与最终回答契约。自动化使用本机真实 Codex（0.163.0）与本地 Responses mock、隔离的 `CODEX_HOME` 和假密钥：

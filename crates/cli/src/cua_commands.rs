@@ -272,7 +272,7 @@ async fn install_macos_helper() -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
 
-    let current_exe = std::env::current_exe().context("cannot determine current dcl binary path")?;
+    let current_exe = deepseek_code_core::executable::installed()?;
     let tmp_bin = macos_dir.join(format!("{EXEC_NAME}.tmp"));
     std::fs::copy(&current_exe, &tmp_bin).with_context(|| {
         format!(

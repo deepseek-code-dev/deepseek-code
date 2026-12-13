@@ -69,7 +69,7 @@ pub async fn handle(
                     copy_settings(session, &child).with_context(||format!("Copied session {child}, but settings could not be copied"))?;
                     child
                 } else {session.id.clone()};
-                let executable = std::env::current_exe()?;
+                let executable = deepseek_code_core::executable::installed()?;
                 deepseek_code_core::services::session_parking::park(&context, &session.id, &target, &executable).await
                     .with_context(||format!("Session {target} remains saved; idle worker preparation failed"))?;
                 command_eprintln!("Session {target}: idle worker waiting for input. No model request or task was started. Worker exits after 5 idle minutes; the saved session remains resumable.");
@@ -94,7 +94,7 @@ pub async fn handle(
             let workspace = session
                 .store
                 .workspace(&child_id, &paths.data_dir.join("data/workspaces"))?;
-            let executable = std::env::current_exe()?;
+            let executable = deepseek_code_core::executable::installed()?;
             let provider = session.launch_provider().await?;
             let arguments = arguments(cli, paths, session, &child_id, prompt, origin, &provider)?;
             let environment = worker_environment(session.auto_route, &provider)?;

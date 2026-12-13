@@ -724,7 +724,7 @@ fn supervisor_command(
     environment: &[(String, String)],
     token: Option<&str>,
 ) -> Command {
-    let mut command = Command::new(supervisor);
+    let mut command = Command::new(crate::executable::private_for(supervisor));
     strip_internal_env(&mut command);
     command
         .envs(environment.iter().map(|(key, value)| (key, value)))
@@ -1044,7 +1044,14 @@ fn spawn_at(
         .create(true)
         .append(true)
         .open(dir.join("supervisor.stderr.log"))
-        .and_then(|log| crate::foreground::launch(|| command.stderr(Stdio::from(log)).spawn()));
+        .and_then(|log| {
+            crate::foreground::launch(|| {
+                command
+                    .stderr(Stdio::from(log))
+                    .spawn()
+                    .map_err(crate::executable::start_error)
+            })
+        });
     match spawned {
         Ok(mut child) => {
             if let Some(claim) = claim.as_mut() {
@@ -1195,7 +1202,7 @@ fn supervise(dir: &Path, job: &mut Job) -> Result<Option<std::process::Child>> {
         job.status = "cancelled".into();
         return Ok(None);
     }
-    let mut command = Command::new(&launch.executable);
+    let mut command = Command::new(crate::executable::private_for(&launch.executable));
     let completion = job.foreground.then(|| {
         let token = uuid::Uuid::new_v4();
         command.env(FOREGROUND_COMPLETION_ENV, token.to_string());
@@ -1220,7 +1227,10 @@ fn supervise(dir: &Path, job: &mut Job) -> Result<Option<std::process::Child>> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = command.spawn().context("Starting background CLI task")?;
+    let mut child = command
+        .spawn()
+        .map_err(crate::executable::start_error)
+        .context("Starting background CLI task")?;
     job.child_pid = Some(child.id());
     job.status = "running".into();
     let mut cancel_started: Option<std::time::Instant> = None;

@@ -299,6 +299,9 @@ fn main() -> std::process::ExitCode {
         // SAFETY: positive process-local arena limit, before starting workers.
         unsafe { libc::mallopt(libc::M_ARENA_MAX, 2) };
     }
+    // Remember the installation name before an update can move the image.
+    // A lookup failure must not prevent commands that don't need a child.
+    let _ = deepseek_code_core::executable::installed();
     cli_main(Cli::parse_with_mode_source)
 }
 
@@ -309,7 +312,7 @@ pub(crate) fn worker_executable() -> std::io::Result<std::path::PathBuf> {
     if let Some(path) = std::env::var_os("DCL_TEST_SELF_EXE") {
         return Ok(path.into());
     }
-    std::env::current_exe()
+    deepseek_code_core::executable::installed()
 }
 
 fn cli_main(parse_cli: fn() -> Result<Cli, clap::Error>) -> std::process::ExitCode {

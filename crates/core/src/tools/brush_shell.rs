@@ -147,7 +147,7 @@ fn dispatch_applet(args: &[OsString], at_startup: bool) -> i32 {
     // The public applet CLI and Brush launchers without arg0 support arrive
     // with the host's name. Exec::arg0 sets it on Windows as well as Unix.
     let run = || -> std::io::Result<i32> {
-        let cmd = subprocess::Exec::cmd(std::env::current_exe()?)
+        let cmd = subprocess::Exec::cmd(crate::executable::installed()?)
             .arg0(name)
             .arg(APPLET_SUBCOMMAND)
             .args(args.iter().cloned());
@@ -156,11 +156,14 @@ fn dispatch_applet(args: &[OsString], at_startup: bool) -> i32 {
             // Keep the standalone applet PID and signal semantics. Never
             // replace a host that has already started its runtime.
             use subprocess::ExecExt;
-            return cmd.exec_replace().map(|never| match never {});
+            return cmd
+                .exec_replace()
+                .map(|never| match never {})
+                .map_err(crate::executable::start_error);
         }
         #[cfg(not(unix))]
         let _ = at_startup;
-        let status = cmd.join()?;
+        let status = cmd.join().map_err(crate::executable::start_error)?;
         Ok(match (status.code(), status.signal()) {
             (Some(code), _) => code as i32,
             (_, Some(signal)) => 128 + signal,
@@ -481,7 +484,9 @@ impl<SE: brush_core::ShellExtensions> Builtin<SE> for BundledCoreutil {
         self,
         context: ExecutionContext<'_, SE>,
     ) -> std::result::Result<ExecutionResult, Self::Error> {
-        let exe = std::env::current_exe()?;
+        // `dcl applet` is a public CLI, not worker IPC. Using /proc/self/exe
+        // here would also change Linux's process name from dcl to exe.
+        let exe = crate::executable::installed()?;
         let mut launch_args = Vec::with_capacity(self.args.len() + 2);
         launch_args.push(APPLET_SUBCOMMAND.to_owned());
         launch_args.push(context.command_name.clone());
@@ -495,7 +500,11 @@ impl<SE: brush_core::ShellExtensions> Builtin<SE> for BundledCoreutil {
             ProgramEnvironment::Command,
         );
 
-        let mut child = context.shell.process_launcher().spawn(request)?;
+        let mut child = context
+            .shell
+            .process_launcher()
+            .spawn(request)
+            .map_err(crate::executable::start_error)?;
         match child.wait().await? {
             ProcessWaitResult::Completed(res) => Ok(res),
             ProcessWaitResult::Stopped => Ok(ExecutionResult::new(148)),
@@ -612,7 +621,7 @@ pub fn ensure_non_brush_tool_shims(data_dir: &Path) -> Option<PathBuf> {
     if !internal_role_enabled() {
         return None;
     }
-    let exe = std::env::current_exe().ok()?;
+    let exe = crate::executable::installed().ok()?;
     let exe_str = exe.to_string_lossy().into_owned();
     let dir = data_dir.join("state").join("tool-shims");
     let marker = dir.join(".exe-path");

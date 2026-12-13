@@ -16,7 +16,7 @@ const MAX_SCRIPT_BYTES: usize = 512 * 1024;
 /// explicit environment applied by the caller then re-adds the snapshot this
 /// delegation deliberately forwards.
 fn workflow_child_command(workspace: &Path) -> Result<tokio::process::Command> {
-    let mut command = tokio::process::Command::new(std::env::current_exe()?);
+    let mut command = tokio::process::Command::new(crate::executable::private()?);
     crate::services::background_sessions::strip_internal_env(&mut command);
     command.current_dir(workspace);
     Ok(command)

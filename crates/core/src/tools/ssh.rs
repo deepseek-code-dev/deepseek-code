@@ -239,15 +239,6 @@ fn profile_from_input(input: &Value, cwd: &str) -> Result<Profile> {
     })
 }
 
-/// The program `ssh` starts to read the password: this executable.
-fn askpass_program() -> Result<PathBuf> {
-    // Still valid after an update has replaced the installed file.
-    #[cfg(target_os = "linux")]
-    return Ok(format!("/proc/{}/exe", std::process::id()).into());
-    #[cfg(not(target_os = "linux"))]
-    std::env::current_exe().context("Locating the executable that answers the SSH password prompt")
-}
-
 fn ssh_command(ssh: &Path, profile: &Profile, command: &str) -> Result<Command> {
     let mut cmd = Command::new(ssh);
     cmd.args(["-T", "-o", "ConnectTimeout=10"]);
@@ -263,7 +254,7 @@ fn ssh_command(ssh: &Path, profile: &Profile, command: &str) -> Result<Command> 
             "PreferredAuthentications=password,keyboard-interactive",
         ]);
         cmd.args(["-o", "NumberOfPasswordPrompts=1"]);
-        cmd.env("SSH_ASKPASS", askpass_program()?)
+        cmd.env("SSH_ASKPASS", crate::executable::askpass()?)
             .env("SSH_ASKPASS_REQUIRE", "force")
             .env(ASKPASS_ENV, password);
         // Clients before 8.4 ignore SSH_ASKPASS_REQUIRE but need a display.

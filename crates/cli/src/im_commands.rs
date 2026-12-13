@@ -776,7 +776,7 @@ async fn restart_daemon(
             .append(true)
             .open(&log_path)?;
         let err_file = log_file.try_clone()?;
-        let exe = std::env::current_exe().context("Failed to locate current dcl executable")?;
+        let exe = deepseek_code_core::executable::installed()?;
         let mut cmd = std::process::Command::new(exe);
         cmd.arg("--data-dir").arg(&paths.data_dir);
         cmd.args(["im", "run"]);
@@ -789,7 +789,9 @@ async fn restart_daemon(
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::from(log_file))
             .stderr(std::process::Stdio::from(err_file));
-        let child = cmd.spawn().context("Failed to spawn new `dcl im run` daemon")?;
+        let child = cmd
+            .spawn()
+            .context(deepseek_code_core::executable::START_ERROR)?;
         let new_pid = child.id();
         if is_chinese() {
             println!(
@@ -1034,7 +1036,7 @@ fn relaunch_im_run(
     workspace: Option<&Path>,
     model_override: Option<&str>,
 ) -> Result<()> {
-    let exe = std::env::current_exe().context("Failed to locate current dcl executable")?;
+    let exe = deepseek_code_core::executable::installed()?;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--data-dir").arg(&paths.data_dir);
     cmd.args(["im", "run"]);
@@ -1047,12 +1049,12 @@ fn relaunch_im_run(
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        let err = cmd.exec();
-        bail!("Failed to exec new `dcl im run`: {err}");
+        Err(deepseek_code_core::executable::start_error(cmd.exec()).into())
     }
     #[cfg(not(unix))]
     {
-        cmd.spawn().context("Failed to spawn new `dcl im run`")?;
+        cmd.spawn()
+            .context(deepseek_code_core::executable::START_ERROR)?;
         Ok(())
     }
 }

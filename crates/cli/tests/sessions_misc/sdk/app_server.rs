@@ -16,7 +16,11 @@ struct AppServer {
 
 impl AppServer {
     fn start(root: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_dcl"))
+        Self::start_from(root, Path::new(env!("CARGO_BIN_EXE_dcl")))
+    }
+
+    fn start_from(root: &Path, exe: &Path) -> Self {
+        let mut child = Command::new(exe)
             .args([
                 "--data-dir",
                 root.join("data").to_str().unwrap(),
@@ -197,6 +201,101 @@ fn note<'a>(notes: &'a [Value], method: &str) -> &'a Value {
         .iter()
         .find(|note| note["method"] == method)
         .unwrap_or_else(|| panic!("no {method} in {notes:?}"))
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn replaced_executable_before_first_turn_and_removal_without_replacement() {
+    use crate::replaced_executable::{inode, install};
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start(false, Mode::Text).await;
+    write_provider(root.path(), &server.url);
+    let cwd = project(root.path());
+    let exe = install(root.path());
+    let mut app = AppServer::start_from(root.path(), &exe);
+    app.initialize().await;
+    let thread = app.start_thread(&cwd, json!({})).await;
+    install(root.path());
+    let notes = app.turn(&thread, "after update").await;
+    let done = &note(&notes, "turn/completed")["params"]["turn"];
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(agent_text(&notes), "reply-1");
+    let child = children(&app)[0];
+    assert_eq!(inode(format!("/proc/{child}/exe")), inode(&exe));
+
+    std::fs::remove_file(&exe).unwrap();
+    let other = app.start_thread(&cwd, json!({})).await;
+    let notes = app.turn(&other, "cannot start").await;
+    let failed = &note(&notes, "turn/completed")["params"]["turn"];
+    assert_eq!(failed["status"], "failed", "{failed}");
+    let error = failed["error"]["message"].as_str().unwrap().to_lowercase();
+    assert!(
+        error.contains("dcl was updated or removed") && error.contains("restart the host"),
+        "{error}"
+    );
+    // The other session's launch failure must not evict the live child.
+    assert_eq!(
+        agent_text(&app.turn(&thread, "still connected").await),
+        "reply-2"
+    );
+    assert_eq!(children(&app), [child]);
+    app.close().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn replaced_executable_during_approval_preserves_steer_and_resume() {
+    use crate::replaced_executable::install;
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start(false, Mode::ShellApproval).await;
+    write_provider(root.path(), &server.url);
+    let cwd = project(root.path());
+    let mut app = AppServer::start_from(root.path(), &install(root.path()));
+    app.initialize().await;
+    let thread = app
+        .start_thread(&cwd, json!({"approvalPolicy":"untrusted"}))
+        .await;
+    let turn = app.start_turn(&thread, "before update").await;
+    let approval = app.message().await;
+    assert_eq!(approval["method"], "item/commandExecution/requestApproval");
+    let first = children(&app);
+    install(root.path());
+    let steer = app
+        .call(
+            "turn/steer",
+            json!({"threadId":thread,"expectedTurnId":turn,
+                "input":[{"type":"text","text":"A1-steered"}]}),
+        )
+        .await;
+    assert_eq!(steer["turnId"], turn);
+    app.send(json!({"id":approval["id"],"result":{"decision":"accept"}}))
+        .await;
+    let done = app.until("turn/completed").await;
+    assert_eq!(done["params"]["turn"]["status"], "completed", "{done}");
+    assert_eq!(agent_text(&app.take_notes()), "reply-2");
+    assert!(server.fixture.requests.lock().unwrap()[1]["messages"]
+        .to_string()
+        .contains("A1-steered"));
+
+    let resumed = app.call("thread/resume", json!({"threadId":thread})).await;
+    assert_eq!(resumed["thread"]["id"], thread);
+    assert!(resumed["thread"]["turns"].to_string().contains("reply-2"));
+    // An effort change forces --resume in a fresh process, not just a warm turn.
+    app.call(
+        "turn/start",
+        json!({"threadId":thread,"effort":"high",
+            "input":[{"type":"text","text":"after update"}]}),
+    )
+    .await;
+    let done = app.until("turn/completed").await;
+    assert_eq!(done["params"]["turn"]["status"], "completed", "{done}");
+    assert_ne!(children(&app), first);
+    assert_eq!(agent_text(&app.take_notes()), "reply-3");
+    let history = server.fixture.requests.lock().unwrap()[2]["messages"].to_string();
+    for marker in ["before update", "A1-steered", "reply-2", "after update"] {
+        assert_eq!(history.matches(marker).count(), 1, "{marker}");
+    }
+    app.close().await;
 }
 
 #[tokio::test]

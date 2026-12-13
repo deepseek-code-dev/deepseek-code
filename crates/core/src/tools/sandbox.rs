@@ -867,7 +867,8 @@ fn bridge(_args: &[String]) -> Result<i32> {
 fn bridge_executable() -> Result<PathBuf> {
     match std::env::var_os("DCL_SANDBOX_BRIDGE") {
         Some(path) => Ok(PathBuf::from(path)),
-        None => std::env::current_exe().context("Locating the executable for the sandbox bridge"),
+        // bwrap performs this exec; /proc/self/exe would re-enter bwrap.
+        None => Ok(crate::executable::installed()?),
     }
 }
 

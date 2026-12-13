@@ -389,11 +389,11 @@ pub(super) async fn start_bound_job(
 
     let executable = match std::env::var_os(WORKER_EXE_ENV)
         .map(PathBuf::from)
-        .or_else(|| std::env::current_exe().ok())
+        .map_or_else(crate::executable::private, Ok)
     {
-        Some(executable) => executable,
-        None => {
-            let message = "Cannot locate the host executable for the ToolScript owner".to_owned();
+        Ok(executable) => executable,
+        Err(error) => {
+            let message = error.to_string();
             return Err(
                 record_start_failure(root, &spec.session, &id, &directory, &message, true).await,
             );
@@ -420,7 +420,9 @@ pub(super) async fn start_bound_job(
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000 | 0x00000200);
     }
-    let mut child = match crate::foreground::launch(|| command.spawn()) {
+    let mut child = match crate::foreground::launch(|| {
+        command.spawn().map_err(crate::executable::start_error)
+    }) {
         Ok(child) => child,
         Err(error) => {
             let message = format!("Starting the ToolScript owner: {error}");

@@ -790,7 +790,7 @@ pub(crate) fn record_child_invocation(
 /// The matching standalone CLI for this host. Desktop may not be beside an
 /// installed `dcl`, so the caller can also pass an explicit executable.
 pub(crate) async fn standalone_child_executable() -> Result<PathBuf> {
-    let current = std::env::current_exe()?;
+    let current = crate::executable::installed()?;
     if matches!(
         current.file_stem().and_then(|name| name.to_str()),
         Some("dcl" | "deepseek-code-cli")

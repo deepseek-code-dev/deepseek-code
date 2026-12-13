@@ -321,7 +321,7 @@ pub async fn prepare_invocation(
             instructions.to_string_lossy().into_owned(),
         ],
     );
-    let executable = std::env::current_exe()?;
+    let executable = deepseek_code_core::executable::installed()?;
     let environment =
         crate::background_commands::worker_environment(session.auto_route, &provider)?;
     let job = background_sessions::spawn(

@@ -174,10 +174,7 @@ fn gate_command() -> Result<(PathBuf, Vec<OsString>)> {
     }
     #[cfg(not(test))]
     {
-        Ok((
-            std::env::current_exe().context("Locating the host executable for the PTY gate")?,
-            Vec::new(),
-        ))
+        Ok((crate::executable::private()?, Vec::new()))
     }
 }
 

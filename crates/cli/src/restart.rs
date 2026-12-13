@@ -121,8 +121,7 @@ pub fn resume(cli: &Cli, session: &Session) -> Result<Launch> {
 }
 
 fn command(launch: Launch) -> Result<std::process::Command> {
-    let executable =
-        std::env::current_exe().context("Cannot find the dcl executable to restart")?;
+    let executable = deepseek_code_core::executable::installed()?;
     let mut command = std::process::Command::new(executable);
     command.args(launch.arguments);
     if !launch.inherit_api_base_url {
@@ -154,7 +153,7 @@ pub fn relaunch(launch: Launch) -> Result<()> {
                 std::process::ExitCode::SUCCESS
             }
             Err(error) => {
-                eprintln!("Cannot restart dcl: {error}");
+                eprintln!("{}", deepseek_code_core::executable::start_error(error));
                 std::process::ExitCode::FAILURE
             }
         };

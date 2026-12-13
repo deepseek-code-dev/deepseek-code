@@ -2254,8 +2254,12 @@ pub(crate) async fn tool_bash_async(
             brush_shell::internal_role_enabled(),
             "This binary does not support brush subprocess roles; pass shell: \"git-bash\" or \"pwsh\""
         );
-        let exe = std::env::current_exe()
-            .map_err(|e| anyhow!("Cannot locate current executable for brush subprocess: {e}"))?;
+        // A sandbox wrapper doing the exec would interpret /proc/self as itself.
+        let exe = if input["__sandbox"].is_object() && input["dangerouslyDisableSandbox"] != true {
+            crate::executable::installed()?
+        } else {
+            crate::executable::private()?
+        };
         (
             exe.to_string_lossy().into_owned(),
             Some(brush_shell::BRUSH_SUBCOMMAND),

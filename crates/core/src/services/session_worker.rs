@@ -29,7 +29,7 @@ const MAX_FRAME: usize = 16 * 1024 * 1024;
 /// this process owns a new session, and a parent's job directory or model
 /// snapshot would make it reject the launch.
 fn supervisor_command(executable: &Path, dir: &Path) -> Command {
-    let mut command = Command::new(executable);
+    let mut command = Command::new(crate::executable::private_for(executable));
     jobs::strip_internal_env(&mut command);
     command.env(SUPERVISOR_ENV, dir);
     command
@@ -39,7 +39,7 @@ fn supervisor_command(executable: &Path, dir: &Path) -> Command {
 /// directory through `HOST_ENV`; worker state inherited from a parent worker
 /// must not follow it, since each job supplies its own explicitly.
 fn engine_command(executable: &Path, dir: &Path, workspace: &Path) -> Command {
-    let mut command = Command::new(executable);
+    let mut command = Command::new(crate::executable::private_for(executable));
     jobs::strip_internal_env(&mut command);
     command
         .env(HOST_ENV, dir)
@@ -842,7 +842,9 @@ pub async fn ensure_worker(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = match crate::foreground::launch(|| command.spawn()) {
+    let mut child = match crate::foreground::launch(|| {
+        command.spawn().map_err(crate::executable::start_error)
+    }) {
         Ok(child) => child,
         Err(error) => {
             let mut failed = worker.clone();
@@ -1540,7 +1542,7 @@ fn supervise(dir: &Path, worker: &mut Worker) -> Result<()> {
             let _ = self.0.wait();
         }
     }
-    let child = command.spawn()?;
+    let child = command.spawn().context(crate::executable::START_ERROR)?;
     #[cfg(windows)]
     let job = {
         use std::os::windows::io::AsRawHandle;

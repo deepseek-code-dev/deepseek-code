@@ -8,6 +8,7 @@
 //! the caller answers tool approvals and may steer or cancel the turn through
 //! [`Control`].
 use anyhow::{Context, Result};
+use deepseek_code_core::executable::{self, START_ERROR};
 use serde_json::{json, Value};
 use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 use tokio::{
@@ -111,7 +112,9 @@ struct Process {
 
 impl Process {
     fn spawn(launch: Launch, resume: bool) -> Result<Self> {
-        let exe = std::env::current_exe().context("locate dcl executable")?;
+        // This is the public stream-json SDK, not the private worker IPC.
+        // New children can pick up an update without replacing warm sessions.
+        let exe = executable::installed()?;
         let mut command = Command::new(exe);
         command
             .arg("--data-dir")
@@ -146,7 +149,7 @@ impl Process {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
-        let mut child = command.spawn().context("spawn dcl")?;
+        let mut child = command.spawn().context(START_ERROR)?;
         let stdin = child.stdin.take().context("child stdin")?;
         let lines = BufReader::new(child.stdout.take().context("child stdout")?).lines();
         Ok(Self {
@@ -280,6 +283,7 @@ async fn turn(
     let Process { stdin, lines, .. } = process;
     write_frame(stdin, &user_frame(content))
         .await
+        .context(START_ERROR)
         .map_err(broken)?;
 
     // Approvals are answered while the turn keeps streaming and stays cancellable.
@@ -318,6 +322,9 @@ async fn turn(
             }
             line = lines.next_line() => {
                 let Some(line) = line.map_err(broken)? else {
+                    if !started {
+                        return Err(broken(anyhow::anyhow!("{START_ERROR}: dcl exited before starting the turn")));
+                    }
                     return Err(broken(anyhow::anyhow!("dcl exited before finishing the turn")));
                 };
                 let Ok(frame) = serde_json::from_str::<Value>(&line) else { continue };

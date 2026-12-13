@@ -265,7 +265,7 @@ pub(super) fn start(
         std::fs::write(directory.join("owner.pid"), std::process::id().to_string())?;
         std::fs::write(directory.join("heartbeat"), b"running")?;
         let job = Job::new()?;
-        let command = gate_command(&spec, &job.name, &std::env::current_exe()?);
+        let command = gate_command(&spec, &job.name, &crate::executable::private()?);
         let pair = native_pty_system().openpty(PtySize {
             rows: spec.rows,
             cols: spec.cols,
@@ -290,7 +290,11 @@ pub(super) fn start(
             .spawn(move || capture(reader, output, reader_owner))?;
         // Every fallible step after spawn must terminate the job before closing
         // the console. Resources below handle both startup and thread failure.
-        let child = crate::foreground::launch(|| pair.slave.spawn_command(command));
+        let child = crate::foreground::launch(|| {
+            pair.slave
+                .spawn_command(command)
+                .context(crate::executable::START_ERROR)
+        });
         drop(pair.slave);
         let mut owned = Owned {
             control: control.clone(),
