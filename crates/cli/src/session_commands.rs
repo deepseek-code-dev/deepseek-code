@@ -220,14 +220,9 @@ pub(crate) async fn status_bar(session: &Session) -> crate::terminal::status_bar
             .filter(|window| *window > 0)
             .map(u64::from)
     };
-    let context_usage = if missing_workspace {
-        None
-    } else {
-        let used = status_bar_context_used(session);
-        context_window.zip(used).and_then(|(window, used)| {
-            crate::terminal::status_bar::format_context_usage(used, window)
-        })
-    };
+    let autocompact_tokens = context_window.and_then(|window| {
+        load(&session.store.db, &session.id).ok()?.autocompact_tokens(window)
+    });
     let cost = if missing_workspace {
         None
     } else {
@@ -254,7 +249,7 @@ pub(crate) async fn status_bar(session: &Session) -> crate::terminal::status_bar
         .ok()
         .flatten()
         .unwrap_or_default();
-    crate::terminal::status_bar::StatusBarData {
+    let mut bar = crate::terminal::status_bar::StatusBarData {
         active_mode: deepseek_code_core::modes::active_mode_id_for_workspace(
             &session.paths.data_dir,
             Some(&session.workspace),
@@ -266,13 +261,19 @@ pub(crate) async fn status_bar(session: &Session) -> crate::terminal::status_bar
         git_branch,
         project_name,
         thread_name,
-        context_usage,
+        context_usage: None,
+        context_note: None,
+        autocompact_tokens,
         context_window,
         cost,
         missing_workspace,
         use_theme_colors: settings.effective_use_theme_colors(),
         items: settings.effective_items(),
+    };
+    if let Some(used) = context_window.and_then(|_| status_bar_context_used(session)) {
+        bar.update_context_usage(used);
     }
+    bar
 }
 
 /// While a request is live it may not yet be in the durable history.
@@ -1042,34 +1043,6 @@ pub fn active_history(session: &Session) -> Result<(usize, usize)> {
     )
 }
 
-/// The footer note the reference CLI shows once a fifth of the context budget
-/// is left: "N% until auto-compact", or "Context low" without autocompact.
-pub fn context_note(left_percent: u64, autocompact: bool) -> Option<String> {
-    if left_percent > 20 {
-        return None;
-    }
-    Some(if autocompact {
-        format!("{left_percent}% until auto-compact")
-    } else {
-        format!("Context low ({left_percent}% remaining) \u{b7} Run /compact to compact & continue")
-    })
-}
-
-/// The context note for this session, if its history nears the budget.
-pub async fn context_status(session: &Session) -> Option<String> {
-    let window = session
-        .context_window()
-        .await
-        .filter(|window| *window > 0)? as u64;
-    let threshold = load(&session.store.db, &session.id)
-        .ok()?
-        .autocompact_tokens(window);
-    let budget = threshold.unwrap_or(window);
-    let (_, used) = active_history(session).ok()?;
-    let left = budget.saturating_sub(used as u64) * 100 / budget.max(1);
-    context_note(left, threshold.is_some())
-}
-
 /// Summarize the prefix before the admitted input, then retry that same row.
 pub async fn reactive_compact(
     session: &Session,
@@ -1360,12 +1333,7 @@ mod tests {
     }
 
     #[test]
-    fn context_notes_match_the_reference_wording() {
-        assert_eq!(context_note(21, true), None);
-        assert_eq!(
-            context_note(12, true).as_deref(),
-            Some("12% until auto-compact")
-        );
+    fn context_overflow_distinguishes_request_limits_from_other_failures() {
         for overflow in ["Input plus output budget exceeds the configured context window; compact the conversation", "Model API error 400: prompt is too long: 210000 tokens > 200000 maximum", "This model's maximum context length is 65536 tokens"] {
             assert!(deepseek_code_core::performance::is_context_overflow(&anyhow::anyhow!(overflow.to_owned())), "{overflow}");
         }
@@ -1375,10 +1343,6 @@ mod tests {
         assert!(!deepseek_code_core::performance::is_context_overflow(&anyhow::anyhow!(
             "Engine execution failed: Automatic compaction failed. Resume and run /compact. Cause: context_length_exceeded"
         )));
-        assert_eq!(
-            context_note(5, false).as_deref(),
-            Some("Context low (5% remaining) \u{b7} Run /compact to compact & continue")
-        );
     }
 
     #[tokio::test]

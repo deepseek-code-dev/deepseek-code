@@ -179,7 +179,6 @@ enum Message {
     Draft(String),
     Keybindings(crate::keybindings::Keybindings),
     Workspace(std::path::PathBuf),
-    ContextNote(Option<String>),
     Background(usize, usize),
     BackgroundCounter(Box<dyn Fn() -> (usize, usize) + Send>),
     Subagents(deepseek_code_core::services::ServiceContext, String),
@@ -301,10 +300,6 @@ impl TerminalInput {
                     }
                     Message::Workspace(workspace) => {
                         editor.set_workspace(workspace);
-                        continue;
-                    }
-                    Message::ContextNote(note) => {
-                        editor.set_context_note(note);
                         continue;
                     }
                     Message::Background(shells, monitors) => {
@@ -458,11 +453,6 @@ impl TerminalInput {
     /// Turns vim-style prompt editing on or off.
     pub fn set_vim(&self, on: bool) {
         let _ = self.requests.send(Message::Vim(on));
-    }
-
-    /// Shown in the footer while the context budget is low.
-    pub fn set_context_note(&self, note: Option<String>) {
-        let _ = self.requests.send(Message::ContextNote(note));
     }
 
     /// Background shells and monitors still running, for

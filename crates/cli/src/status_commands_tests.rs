@@ -216,7 +216,7 @@ async fn auxiliary_search_cannot_replace_live_parent_context() {
 
 #[tokio::test]
 async fn pre_turn_context_uses_cached_input_and_only_new_history() {
-    use crate::session_commands::{active_history, context_status, status_bar};
+    use crate::session_commands::{active_history, status_bar};
     let (_root, session) = fixture("fixture", Some(258_000)).await;
     session
         .store
@@ -233,7 +233,7 @@ async fn pre_turn_context_uses_cached_input_and_only_new_history() {
         status_bar(&session).await.context_usage.as_deref(),
         Some("(133.6k/258k)")
     );
-    assert_eq!(context_status(&session).await, None);
+    assert_eq!(status_bar(&session).await.context_note, None);
 
     session
         .store
@@ -241,7 +241,7 @@ async fn pre_turn_context_uses_cached_input_and_only_new_history() {
         .unwrap();
     assert_eq!(active_history(&session).unwrap(), (3, 208_594));
     assert_eq!(
-        context_status(&session).await.as_deref(),
+        status_bar(&session).await.context_note.as_ref().map(|note| note.text.as_str()),
         Some("0% until auto-compact")
     );
     assert_eq!(
@@ -274,6 +274,7 @@ async fn a_committed_compaction_replaces_pre_compaction_usage_and_counts_once() 
         })
         .unwrap()
         .unwrap();
+    assert!(crate::session_commands::status_bar(&session).await.context_note.is_some());
     let prepared =
         deepseek_code_core::services::compaction::prepare(&session.store.db, &session.id).unwrap();
     deepseek_code_core::services::compaction::commit(
@@ -288,6 +289,7 @@ async fn a_committed_compaction_replaces_pre_compaction_usage_and_counts_once() 
     )
     .unwrap()
     .expect("a boundary");
+    assert!(crate::session_commands::status_bar(&session).await.context_note.is_none());
     let boundary_id = boundary.id.clone();
     let estimate = deepseek_code_core::services::context_usage::estimated_after_compaction(
         &session.store,

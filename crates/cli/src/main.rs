@@ -1970,7 +1970,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
             let ghost = suggestions_enabled.then(|| prompt_suggestion::Ghost::load(&session)).flatten();
             let mut shown_suggestion = ghost.as_ref().map(|ghost| ghost.saved.clone());
             reader.set_suggestion(ghost);
-            let (loaded_skills, context_note, bar) = tokio::join!(
+            let (loaded_skills, bar) = tokio::join!(
                 async {
                     if skills_fresh {
                         Ok(None)
@@ -1981,13 +1981,6 @@ async fn run(cli: &mut Cli) -> Result<()> {
                         )
                         .await
                         .map(Some)
-                    }
-                },
-                async {
-                    if read_only_missing {
-                        None
-                    } else {
-                        session_commands::context_status(&session).await
                     }
                 },
                 session_commands::status_bar(&session),
@@ -2020,7 +2013,6 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 .unwrap()
                 .set_provider_ids(interactive_config::provider_ids(&paths));
             input.as_ref().unwrap().set_workspace(&session.workspace);
-            input.as_ref().unwrap().set_context_note(context_note);
             let counts = session.background_counts();
             let (shells, monitors) = counts.current();
             input.as_ref().unwrap().set_background(shells, monitors);

@@ -223,8 +223,6 @@ pub struct PromptEditor {
     /// Project root for `@` file completion, and its files once listed.
     workspace: Option<std::path::PathBuf>,
     files: Option<Vec<String>>,
-    /// "12% until auto-compact" once the context budget runs low.
-    context_note: Option<String>,
     /// Background shells still running, shown as "1 shell · ↓ to manage".
     shells: usize,
     /// Background monitors still running, shown next to the shells.
@@ -272,7 +270,6 @@ impl Default for PromptEditor {
             suggestion: None,
             workspace: None,
             files: None,
-            context_note: None,
             shells: 0,
             monitors: 0,
             background_counter: None,
@@ -1624,16 +1621,37 @@ pub(crate) fn history_position_label(index: usize, total: usize) -> Option<Strin
     (total > 0 && index < total).then(|| format!("History {}/{total}", index + 1))
 }
 
-pub(crate) fn top_border_with_label(width: usize, label: Option<&str>) -> String {
-    let Some(label) = label.filter(|s| !s.is_empty()) else {
-        return "\u{2500}".repeat(width);
-    };
-    let tag = format!("\u{2500}\u{2500} {label} ");
-    let tag_width = tag.width();
-    if tag_width >= width {
-        return clipped(&tag, width);
+pub(crate) fn top_border_with_label(
+    width: usize,
+    history: Option<&str>,
+    note: Option<&crate::terminal::status_bar::ContextNote>,
+    color: bool,
+) -> String {
+    // Lay out whole labels in display cells, before adding any style escapes.
+    let right = note.map_or(0, |note| note.text.width() + 4);
+    if right + 2 > width {
+        return "─".repeat(width);
     }
-    format!("{tag}{}", "\u{2500}".repeat(width - tag_width))
+    let mut line = match history {
+        Some(label) if !label.is_empty() && label.width() + 6 + right <= width => {
+            format!("── {label} ")
+        }
+        _ => String::new(),
+    };
+    line.push_str(&"─".repeat(width - line.width() - right));
+    if let Some(note) = note {
+        if color {
+            let tint = if note.warning {
+                crossterm::style::Color::Yellow
+            } else {
+                crate::terminal::style::muted()
+            };
+            line.push_str(&format!(" {}{}{} ──", SetForegroundColor(tint), note.text, SetForegroundColor(crate::terminal::style::border())));
+        } else {
+            line.push_str(&format!(" {} ──", note.text));
+        }
+    }
+    line
 }
 
 /// The idle prompt's footer: the permission status, the effort label, and the
@@ -1875,9 +1893,6 @@ impl PromptEditor {
     }
     pub fn set_vim(&mut self, on: bool) {
         self.vim = on;
-    }
-    pub fn set_context_note(&mut self, note: Option<String>) {
-        self.context_note = note;
     }
     pub fn set_background(&mut self, shells: usize, monitors: usize) {
         self.shells = shells;
@@ -2358,9 +2373,6 @@ impl PromptEditor {
                 {
                     parts.push("ctrl+o transcript".into());
                 }
-                if let Some(note) = &self.context_note {
-                    parts.push(note.clone());
-                }
                 if !agents.is_empty() && self.shells == 0 && self.monitors == 0 {
                     parts.insert(1, "\u{2193} to manage".into());
                 }
@@ -2419,7 +2431,7 @@ impl PromptEditor {
                 && !text.starts_with("# ")
                 && copy_feedback.is_none();
             let footer_lines: Vec<DisplayLine> = if use_status_bar {
-                if let Some(data) = status_bar_data {
+                if let Some(data) = &status_bar_data {
                     let style = if data.use_theme_colors {
                         match crate::terminal::style::mode_indicator(&self.permission_mode) {
                             Some((_, color)) => TextStyle::Colored(color),
@@ -2591,7 +2603,12 @@ impl PromptEditor {
             lines.push((String::new(), TextStyle::Plain));
             let menu_height = lines.len() - panel_height;
             lines.push((
-                top_border_with_label(width, history_hint.as_deref()),
+                top_border_with_label(
+                    width,
+                    history_hint.as_deref(),
+                    status_bar_data.as_ref().and_then(|bar| bar.context_note.as_ref()),
+                    std::env::var_os("NO_COLOR").is_none(),
+                ),
                 TextStyle::Border,
             ));
             match &ghost {
@@ -4217,10 +4234,31 @@ mod tests {
         assert_eq!(history_position_label(0, 100).as_deref(), Some("History 1/100"));
         assert_eq!(history_position_label(83, 100).as_deref(), Some("History 84/100"));
         assert_eq!(history_position_label(99, 100).as_deref(), Some("History 100/100"));
-        assert_eq!(top_border_with_label(10, None), "\u{2500}".repeat(10));
-        let border = top_border_with_label(30, history_position_label(83, 100).as_deref());
+        assert_eq!(top_border_with_label(10, None, None, false), "─".repeat(10));
+        let border = top_border_with_label(30, history_position_label(83, 100).as_deref(), None, false);
         assert!(border.starts_with("\u{2500}\u{2500} History 84/100 "), "{border:?}");
         assert_eq!(border.width(), 30);
+    }
+
+    #[test]
+    fn context_note_takes_priority_on_the_composer_border() {
+        let mut note = crate::terminal::status_bar::ContextNote {
+            text: "12% until auto-compact".into(),
+            warning: false,
+        };
+        for width in [0, 12, 27, 40, 60, 80, 160] {
+            for history in ["History 12/100", "历史记录 12/100"] {
+                let line = top_border_with_label(width, Some(history), Some(&note), false);
+                assert_eq!(line.width(), width);
+                assert_eq!(line.ends_with(" 12% until auto-compact ──"), width >= 28);
+                assert_eq!(line.contains(history), width >= 60);
+            }
+        }
+        let muted = top_border_with_label(80, None, Some(&note), true);
+        assert!(muted.contains(&SetForegroundColor(crate::terminal::style::muted()).to_string()));
+        note.warning = true;
+        let warning = top_border_with_label(80, None, Some(&note), true);
+        assert!(warning.contains(&SetForegroundColor(crossterm::style::Color::Yellow).to_string()));
     }
 
     #[test]

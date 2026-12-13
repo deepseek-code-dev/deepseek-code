@@ -2603,6 +2603,8 @@ impl Frame {
         let top_rule = crate::terminal::input::editor::top_border_with_label(
             width,
             history_extra.as_deref(),
+            state.status_bar.as_ref().and_then(|bar| bar.context_note.as_ref()),
+            color,
         );
         let mut lines = vec![
             String::new(),
@@ -2658,7 +2660,7 @@ impl Frame {
             }
         }
         let styled_status = lines[1].clone();
-        let styled_rule = lines[3].clone();
+        let styled_rule = lines[closing_rule].clone();
         let styled_footer = lines[footer_row].clone();
         // A blank row above the input box, as at the idle prompt, so the
         // finished turn hands over without moving the box.
