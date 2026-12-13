@@ -1,6 +1,7 @@
 //! Pure Rust Linux Computer Use backend using AT-SPI2 (via `zbus`) and X11 (via `x11rb`).
 
 mod ax_target;
+mod index_click;
 
 use crate::contract::{
     encode_bgra_to_png, render_ax_tree, validate_png_dimensions, ActionOutcome, AppSnapshot,
@@ -203,6 +204,7 @@ async fn connect_atspi_bus() -> CuaResult<zbus::Connection> {
 }
 
 async fn walk_atspi_app(
+    conn: &zbus::Connection,
     win: &X11WindowInfo,
     max_nodes: usize,
     max_depth: usize,
@@ -212,9 +214,8 @@ async fn walk_atspi_app(
         .await
         .map_err(|e| CuaError::Platform(e.to_string()))??;
     let win_bounds = win.bounds;
-    let conn = connect_atspi_bus().await?;
     let root = zbus::Proxy::new(
-        &conn,
+        conn,
         "org.a11y.atspi.Registry",
         "/org/a11y/atspi/accessible/root",
         "org.a11y.atspi.Accessible",
@@ -222,7 +223,7 @@ async fn walk_atspi_app(
     .await
     .map_err(|e| CuaError::Platform(format!("AT-SPI2 root proxy failed: {e}")))?;
 
-    let (bus_name, root_path) = ax_target::resolve_root(&conn, &root, pid).await?;
+    let (bus_name, root_path) = ax_target::resolve_root(conn, &root, pid).await?;
 
     let mut nodes = Vec::new();
     let mut truncated = false;
@@ -237,8 +238,13 @@ async fn walk_atspi_app(
             truncated = true;
             continue;
         }
-        let Ok(acc) =
-            zbus::Proxy::new(&conn, bus.as_str(), path.as_str(), "org.a11y.atspi.Accessible").await
+        let Ok(acc) = zbus::Proxy::new(
+            conn,
+            bus.as_str(),
+            path.as_str(),
+            "org.a11y.atspi.Accessible",
+        )
+        .await
         else {
             continue;
         };
@@ -272,8 +278,13 @@ async fn walk_atspi_app(
             }
         }
 
-        let frame = if let Ok(comp) =
-            zbus::Proxy::new(&conn, bus.as_str(), path.as_str(), "org.a11y.atspi.Component").await
+        let frame = if let Ok(comp) = zbus::Proxy::new(
+            conn,
+            bus.as_str(),
+            path.as_str(),
+            "org.a11y.atspi.Component",
+        )
+        .await
         {
             if let Ok((x, y, w, h)) = comp.call::<_, _, (i32, i32, i32, i32)>("GetExtents", &(0u32,)).await {
                 Rect {
@@ -374,7 +385,10 @@ impl PlatformBackend for LinuxBackend {
 
         let mut notes = Vec::new();
         let (elements, tree_truncated, rendered_tree) = if req.include_ax {
-            let walk = walk_atspi_app(&win, req.effective_max_nodes(), req.max_tree_depth);
+            let walk = async {
+                let conn = connect_atspi_bus().await?;
+                walk_atspi_app(&conn, &win, req.effective_max_nodes(), req.max_tree_depth).await
+            };
             match tokio::time::timeout(std::time::Duration::from_secs(5), walk)
                 .await
                 .unwrap_or_else(|_| Err(CuaError::Platform("AT-SPI2 observation timed out".into())))
@@ -438,22 +452,7 @@ impl PlatformBackend for LinuxBackend {
         window_bounds: Option<Rect>,
     ) -> CuaResult<ActionOutcome> {
         if let Some(ident) = target {
-            if let Some((bus, path)) = ident.runtime_id.split_once(':') {
-                if let Ok(conn) = connect_atspi_bus().await {
-                    if let Ok(act) =
-                        zbus::Proxy::new(&conn, bus, path, "org.a11y.atspi.Action").await
-                    {
-                        if act.call::<_, _, bool>("DoAction", &(0i32,)).await.is_ok() {
-                            return Ok(ActionOutcome {
-                                delivered: true,
-                                summary: format!("invoked AT-SPI2 action 0 on element_index {}", ident.index),
-                                note: None,
-                                snapshot: None,
-                            });
-                        }
-                    }
-                }
-            }
+            return index_click::dispatch(req, ident).await;
         }
 
         let bounds = match window_bounds {
@@ -465,14 +464,12 @@ impl PlatformBackend for LinuxBackend {
                     .map_err(|e| CuaError::Platform(e.to_string()))??
             }
         };
-        let (rx, ry) = if let Some(ident) = target {
-            ident.bounds.center()
-        } else {
-            (
-                req.x.ok_or_else(|| CuaError::InvalidArgument("x required".into()))?,
-                req.y.ok_or_else(|| CuaError::InvalidArgument("y required".into()))?,
-            )
-        };
+        let rx = req
+            .x
+            .ok_or_else(|| CuaError::InvalidArgument("x required".into()))?;
+        let ry = req
+            .y
+            .ok_or_else(|| CuaError::InvalidArgument("y required".into()))?;
         let abs_x = (bounds.x + rx) as i16;
         let abs_y = (bounds.y + ry) as i16;
         let detail = match req.button {

@@ -1055,6 +1055,8 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::
 
 - Linux AX：在私有 X11 显示和会话总线上启动两个 AT-SPI 应用，使用相同的辅助功能应用名、不同的 WM_CLASS 和按钮。`get_app_state`（关闭截图）与 `cua_js` 中的 `app.getAXState()`、`app.findElements()` 应只返回目标窗口所有者的控件。对照数字 PID、同进程多个窗口、无 AT-SPI 根、无法核实的窗口所有者和无响应的应用，不应改选同名应用。隔离 HOME 较长时，在私有目录使用短 `DEEPSEEK_CODE_CUA_SOCKET` 路径，避免 Unix socket 长度超限先于后端查询报错。
 
+- Linux 索引点击：在禁用 XTEST 的私有 X11 显示中，放置一个非原点的合成窗口，以及另一个进程的同名诱饵控件。从 `cua_js` 的 `getAXState()` 返回的树读取索引，分别点击输入框和按钮。用应用自身的焦点状态和回调计数确认：输入框获焦但不提交，按钮恰好触发一次，诱饵不变。改名、禁用控件或传入无效索引后应拒绝，不得退回坐标点击；后台输入框不应抢走前台窗口焦点。`delivered` 不是业务成功的证据。
+
 - Unix Helper 协议（仅临时 Unix socket、假服务和 `MockBackend`，不需要桌面）：`cargo test --locked -p deepseek-code-computer-use --lib -- ipc:: unix_socket_ipc`。核对旧客户端无握手分派、新客户端到新服务与两代无版本服务、版本差异和未知能力、缺 `element_query` 的 AX 文本回退、截图和错误类型。检查假服务收到的帧：同连接先 `ping`，畸形帧、未知协议、超时或错误身份不发输入、不回退本地；丢失点击回执只发一次。另核对无 socket 时仍允许本地模式。
 - `cargo test --locked -p deepseek-code-cli --bin dcl -- cua_commands`：可在该测试进程设置 `DEEPSEEK_CODE_CUA_FORCE_LOCAL=1`，确认 `status` 仍只向指定测试 socket 发 `ping` 和 `diagnostics`。核对原 JSON 字段和 `compatibility/capabilities/reason`；区分缺失、拒连和不兼容，拒绝本地或异路径诊断，PID 改变只重探一次，锁屏不改变协议判定。以上过滤器都要核对实际运行数，不能以编译成功代替测试。
 - 只升级 CLI 的真机验收需另行批准，在可回滚测试机核对替换前后 Helper 的 PID、App 二进制摘要、签名要求、两项权限和 `via_helper`，确认没有安装、重签、重启或弹窗。临时 socket 只验证协议和请求序列，不能证明真实授权继承；单改 `--data-dir` 不隔离 App 或 LaunchAgent。
