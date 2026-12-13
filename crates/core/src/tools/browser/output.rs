@@ -30,8 +30,9 @@ pub(super) fn render(root: &Path, id: i64, v: &Value) -> Result<String> {
         .as_bool()
         .context("Invalid dsb response: missing ok; do not replay")?;
     let mut text = format!(
-        "run_script {} task_id={id}\n",
-        if ok { "OK" } else { "FAILED" }
+        "run_script {}\n{}\n",
+        if ok { "OK" } else { "FAILED" },
+        super::bound(id)
     );
     if let Some(msg) = v["msg"].as_str().filter(|s| !s.is_empty()) {
         let _ = writeln!(text, "{msg}");

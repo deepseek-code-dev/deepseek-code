@@ -5,6 +5,7 @@ use tokio::process::Command;
 
 #[path = "../../../core/tests/support/codex_server.rs"]
 mod mock;
+mod stable_prefix;
 
 const CALLS: usize = 5;
 

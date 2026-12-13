@@ -2,6 +2,57 @@
 use super::*;
 
 impl ToolLoopExecutor {
+    /// Binding is live session state, not part of the cached tool schema. A
+    /// direct call reports it in the result; a resumed or compacted window,
+    /// ToolLoad or a binding made by another controller may need a reminder.
+    pub(super) fn browser_binding_reminder(
+        &mut self,
+        tools: &[crate::tools::ToolDefinition],
+    ) -> Option<String> {
+        use crate::tools::browser::{binding_hint, UNBOUND};
+        if !tools.iter().any(|tool| tool.name == "Browser") {
+            self.browser_binding = None;
+            return None;
+        }
+        let root = crate::data_layout::data_root_of(self.search_config_path.as_deref()?)?;
+        let hint = binding_hint(root, self.conv_id.as_deref()?, self.browser.as_ref());
+        let previous = self
+            .browser_binding
+            .replace((self.context_boundary(), hint.clone()));
+        if let Some((boundary, last)) = previous {
+            if last == hint && (boundary == self.context_boundary_id || hint == UNBOUND) {
+                return None;
+            }
+            // auto_history is the current tool batch before any mid-turn cut.
+            // Never rely on those results once the boundary has changed.
+            if boundary == self.context_boundary_id && self.batch_reports_binding(&hint) {
+                return None;
+            }
+        } else if hint == UNBOUND && self.exposed_tools.is_none() {
+            // The static definition already explains first use.
+            return None;
+        }
+        Some(format!(
+            "<system-reminder>\nBrowser: {hint}\n</system-reminder>"
+        ))
+    }
+
+    fn batch_reports_binding(&self, hint: &str) -> bool {
+        self.auto_history
+            .iter()
+            .rev()
+            .take_while(|row| row["role"] != "assistant")
+            .any(|row| {
+                let reports = |text: &Value| text.as_str().is_some_and(|s| s.contains(hint));
+                (row["role"] == "tool" && reports(&row["content"]))
+                    || row["content"].as_array().is_some_and(|blocks| {
+                        blocks.iter().any(|block| {
+                            block["type"] == "tool_result" && reports(&block["content"])
+                        })
+                    })
+            })
+    }
+
     pub(in crate::native_engine) fn attach_turn_entry(
         &mut self,
         blocks: Vec<String>,

@@ -838,6 +838,25 @@ impl ToolLoopExecutor {
         *window = self
             .render_canonical_history(&self.messages, encode)?
             .wire_rows;
+        // A binding reminder after the cut belongs to the new window, not
+        // the now-compacted tool batch. Replay it after the continuation cue.
+        let anchor = self
+            .messages
+            .iter()
+            .rev()
+            .find(|row| row["origin"] != "compaction_git")
+            .and_then(|row| {
+                use crate::services::turn_context::{AFTER_BOUNDARY, AFTER_MESSAGE};
+                let id = row["id"].as_str()?;
+                if row["provider_content"]["compaction"] == true {
+                    Some(format!("{AFTER_BOUNDARY}{id}"))
+                } else if row["role"] == "user" {
+                    Some(format!("{AFTER_MESSAGE}{id}"))
+                } else {
+                    None
+                }
+            });
+        self.anchor_reminders(anchor, window.len());
         window.extend(additions);
 
         self.publish_compaction_completion(

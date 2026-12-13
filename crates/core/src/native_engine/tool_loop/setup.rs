@@ -87,6 +87,7 @@ impl ToolLoopExecutor {
             permission_manager: None,
             file_memory: None,
             browser: None,
+            browser_binding: None,
             edit_tool_profile: crate::services::customization::EditToolProfile::Legacy,
             prompt_profile: PromptProfile::Desktop,
             context_reminders: Vec::new(),

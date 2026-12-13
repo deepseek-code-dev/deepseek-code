@@ -225,6 +225,10 @@ impl ToolLoopExecutor {
                 system_prompt,
                 ..
             } = self.prepare_request()?;
+            if let Some(reminder) = self.browser_binding_reminder(&tools) {
+                self.push_anthropic_reminder(&mut conversation_messages, reminder.clone());
+                append_anthropic_user_reminder(&mut request_messages, reminder);
+            }
             self.exposed_tools = Some(tools.iter().map(|tool| tool.name.clone()).collect());
             self.streaming_tool_args.clear();
             let mut request_trace = RequestTrace::new(json!({

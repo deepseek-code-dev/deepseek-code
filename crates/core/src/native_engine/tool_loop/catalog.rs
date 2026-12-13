@@ -940,16 +940,6 @@ impl ToolLoopExecutor {
                 .cloned(),
         );
         let mut tools = customization.described(tools);
-        if let (Some(tool), Some(session), Some(root)) = (
-            tools.iter_mut().find(|tool| tool.name == "Browser" && allowed("Browser")),
-            self.conv_id.as_deref(),
-            self.search_config_path.as_deref().and_then(crate::data_layout::data_root_of),
-        ) {
-            tool.description.push('\n');
-            tool.description.push_str(&crate::tools::browser::binding_hint(
-                root, session, self.browser.as_ref(),
-            ));
-        }
         tools.extend(
             customization
                 .custom_tools

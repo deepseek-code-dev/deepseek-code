@@ -72,6 +72,7 @@ async fn first_script_starts_once_then_reuses_the_saved_task() -> Result<()> {
     let calls = calls.lock().unwrap();
     assert_eq!(calls.len(), 5);
     let id = calls[0]["id"].as_str().unwrap();
+    assert!(result.contains(&binding_hint(root, "A", Some(&b))));
     assert!(binding_hint(root, "A", Some(&b)).contains(&format!("bound (task_id={id})")));
     assert_eq!(calls[0]["method"], "start");
     assert_eq!(calls[0]["params"]["headless"], false);
@@ -106,6 +107,7 @@ async fn ownership_stale_binding_and_failed_start() -> Result<()> {
     b.host_task = Some(13);
     let err = b.execute(root, "F", &input).await.unwrap_err();
     assert!(err.to_string().contains("script not sent"));
+    assert!(err.to_string().contains("Task binding: bound (task_id=13)"));
     let calls = calls.lock().unwrap();
     assert_eq!(calls.len(), 3);
     assert_eq!(calls[0]["id"], "123");

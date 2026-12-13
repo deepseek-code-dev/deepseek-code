@@ -565,6 +565,7 @@ impl ToolLoopExecutor {
         self.restore_persisted_loaded_tools()?;
         self.restore_loaded_tools();
         self.exposed_tools = None;
+        self.browser_binding = None;
         self.prepare_model_input()
     }
 

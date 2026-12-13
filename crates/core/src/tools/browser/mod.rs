@@ -17,7 +17,7 @@ pub(crate) fn definition() -> ToolDefinition {
         name: "Browser".into(),
         summary: Some("Run dsb JavaScript directly (like dsb -e); automatically start the local backend and reuse or open a visible page".into()),
         description: r#"Run JavaScript on the dsb server, like dsb -e. Pass code directly, not a file or method/steps. Use page, context, expect and browserUse. Example: await page.goto(browserUse.args.url); return {title: await page.title(), url: await page.evaluate(() => location.href)};
-The tool waits for the local backend and ensures a visible page if the task is missing. No Bash health check, log read, start or binding probe needed. Omit task_id to reuse the session binding. Use one controller at a time. Set ensure_page:false for manual browserUse.start({}), attach, close or help. Verify business results. Never replay uncertain actions or shut down the shared service."#.into(),
+The tool waits for the local backend and ensures a visible page if the task is missing. No Bash health check, log read, start or binding probe needed. Omit task_id to reuse the session binding. If unbound, send page code directly; the first call allocates and binds a task. Use one controller at a time. Set ensure_page:false for manual browserUse.start({}), attach, close or help. Verify business results. Never replay uncertain actions or shut down the shared service."#.into(),
         input_schema: json!({"type":"object","additionalProperties":false,"required":["code"],"properties":{
             "code":{"type":"string","minLength":1,"description":"Async JavaScript body, up to 1 MiB. Return the data you need."},
             "args":{"type":"object","description":"Values accessible via browserUse.args."},
@@ -30,14 +30,20 @@ The tool waits for the local backend and ensures a visible page if the task is m
     }
 }
 
+pub(crate) const UNBOUND: &str = "Task binding: unbound. Send page code directly; the first call allocates and binds a new task.";
+
+fn bound(id: i64) -> String {
+    format!("Task binding: bound (task_id={id}); omit task_id to reuse it. Binding alone does not guarantee an open page.")
+}
+
 pub(crate) fn binding_hint(root: &Path, session: &str, backend: Option<&Backend>) -> String {
     let current = backend
         .cloned()
         .map_or_else(Backend::discover, Ok)
         .and_then(|b| Ok(binding::saved(root, session, &b, None)?.or(b.host_task)));
     match current {
-        Ok(Some(id)) => format!("Task binding: bound (task_id={id}); reuse it. Binding alone does not guarantee an open page."),
-        Ok(None) => "Task binding: unbound. Send page code directly; the first call allocates and binds a new task.".into(),
+        Ok(Some(id)) => bound(id),
+        Ok(None) => UNBOUND.into(),
         Err(e) => format!("Task binding unavailable: {e}"),
     }
 }
@@ -49,6 +55,19 @@ impl Backend {
         session: &str,
         input: &Value,
     ) -> Result<String> {
+        // Startup or transport can fail after an ID was reserved. Report the
+        // saved binding even then, without retrying an uncertain action.
+        self.run(root, session, input).await.map_err(|error| {
+            let hint = binding_hint(root, session, Some(self));
+            if error.to_string().contains(&hint) {
+                error
+            } else {
+                anyhow::anyhow!("{hint}\n{error:#}")
+            }
+        })
+    }
+
+    async fn run(&self, root: &Path, session: &str, input: &Value) -> Result<String> {
         let obj = input.as_object().context("Expected Browser input object")?;
         ensure!(
             obj.keys().all(|key| matches!(

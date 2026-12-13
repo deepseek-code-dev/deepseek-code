@@ -3286,7 +3286,8 @@ async fn responses_offline_browser_loads_with_binding_hint() {
     assert!(!responses_tool_names(&requests[0]).iter().any(|n| n == "Browser"));
     assert!(requests[0].to_string().contains("Browser"));
     assert!(responses_tool_names(&requests[1]).iter().any(|n| n == "Browser"));
-    assert!(requests[1]["tools"].to_string().contains("Task binding: unbound"));
+    assert!(!requests[1]["tools"].to_string().contains("Task binding:"));
+    assert!(requests[1]["input"].to_string().contains("Task binding: unbound"));
 }
 
 #[tokio::test]
@@ -3323,7 +3324,8 @@ async fn responses_browser_exposes_binding_and_sends_code() {
     mock.abort();
     let requests = server.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
-    assert!(requests[0]["tools"].to_string().contains("Task binding: unbound"));
+    assert!(!requests[0]["tools"].to_string().contains("Task binding:"));
+    assert_eq!(requests[0]["tools"], requests[1]["tools"]);
     let calls = calls.lock().unwrap();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0]["method"], "start");
@@ -3331,7 +3333,10 @@ async fn responses_browser_exposes_binding_and_sends_code() {
     assert_eq!(calls[1]["method"], "run_script");
     assert_eq!(calls[1]["params"]["code"], "return await page.title()");
     let id = calls[1]["id"].as_str().unwrap();
-    assert!(requests[1]["tools"].to_string().contains(&format!("Task binding: bound (task_id={id})")));
+    assert!(requests[1]["input"].as_array().unwrap().iter().any(|item| {
+        item["type"] == "function_call_output"
+            && item["output"].to_string().contains(&format!("Task binding: bound (task_id={id})"))
+    }));
     assert!(requests[1]["input"].to_string().contains("page-readback"));
 }
 

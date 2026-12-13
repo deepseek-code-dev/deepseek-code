@@ -119,11 +119,44 @@ pub(crate) struct SessionRequestOptions {
     response_schema: Option<Value>,
     standalone_frontend: bool,
     workspace_path: Option<String>,
+    // Resolved at admission, before a later compaction can replace the first prompt.
     reasoning_mode: Option<ReasoningMode>,
+    // Only the automatic catalog choice, never a user override or a task ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    browser_resident: Option<bool>,
     effort: Option<String>,
     max_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_origin: Option<crate::prompt::SessionOrigin>,
+}
+
+impl SessionRequestOptions {
+    fn for_turn(request: &ChatRequest, previous: Option<&Self>) -> Self {
+        // Never classify a wakeup, summary or a display-only history in place
+        // of the original prompt. The host's explicit mode always wins. Keep
+        // permission policy out of this snapshot: the live host supplies it.
+        let reasoning_mode = request.reasoning_mode.clone().or_else(|| {
+            previous
+                .filter(|saved| saved.effort == request.effort)
+                .and_then(|saved| saved.reasoning_mode.clone())
+        });
+        Self {
+            reasoning_mode: reasoning_mode.or_else(|| {
+                let first = request.messages.iter().find(|m| m["role"] == "user")?;
+                Some(analyze_complexity(
+                    first["content"].as_str().unwrap_or_default(),
+                ))
+            }),
+            browser_resident: previous.and_then(|saved| saved.browser_resident),
+            response_schema: request.response_schema.clone(),
+            system_prompt: request.system_prompt.clone(),
+            standalone_frontend: request.standalone_frontend,
+            workspace_path: request.workspace_path.clone(),
+            effort: request.effort.clone(),
+            max_tokens: request.max_tokens,
+            session_origin: request.session_origin.clone(),
+        }
+    }
 }
 
 enum TurnPurpose {
@@ -1299,6 +1332,9 @@ impl QueryEngine {
     ) -> Result<std::ops::ControlFlow<mpsc::Receiver<EngineEvent>, PreparedTurn>> {
         let replay = matches!(purpose, TurnPurpose::Summary);
         let hook_wake = matches!(purpose, TurnPurpose::HookWake);
+        use crate::db::session_store::settings::MODEL_REQUEST_OPTIONS;
+        let previous = selected.read(|r| r.setting(MODEL_REQUEST_OPTIONS))?;
+        let mut options = SessionRequestOptions::for_turn(&request, previous.as_ref());
         let applied_compaction = if replay {
             request.context_boundary.clone()
         } else {
@@ -1428,13 +1464,23 @@ impl QueryEngine {
         );
         let customization = crate::services::customization::load(&plugin_context.paths.data_dir)?
             .with_mode(&mode);
-        // Without a saved request header, summary replay reconstructs the
-        // normal tool catalog. The health probe does not start a browser task.
+        // Probe only to choose the session default. A backend coming online
+        // later must not reorder the catalog; ToolLoad and explicit settings
+        // still work, and execution always verifies the current endpoint.
         let browser = if customization.loading("Browser").on_demand
             && !customization.tool_loading.contains_key("Browser")
             && !customization.is_disabled("Browser")
         {
-            crate::tools::browser::Backend::probe().await
+            use crate::tools::browser::Backend;
+            match options.browser_resident {
+                Some(true) => Backend::discover().ok(),
+                Some(false) => None,
+                None => {
+                    let backend = Backend::probe().await;
+                    options.browser_resident = Some(backend.is_some());
+                    backend
+                }
+            }
         } else {
             None
         };
@@ -2094,16 +2140,10 @@ impl QueryEngine {
             }
         }
 
-        let reasoning_mode = request.reasoning_mode.clone().unwrap_or_else(|| {
-            let first_user_msg = request
-                .messages
-                .iter()
-                .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
-                .and_then(|m| m.get("content"))
-                .and_then(|c| c.as_str())
-                .unwrap_or("");
-            analyze_complexity(first_user_msg)
-        });
+        let reasoning_mode = options
+            .reasoning_mode
+            .clone()
+            .unwrap_or(ReasoningMode::Quick);
 
         tracing::info!(
             module = "EngineCore",
@@ -2220,7 +2260,7 @@ impl QueryEngine {
         } else {
             None
         };
-        let history = crate::db::session_store::ExecutorHistory::Session(selected);
+        let history = crate::db::session_store::ExecutorHistory::Session(selected.clone());
         // The monitor samples disk pressure for the turn's actual workspace, so
         // a conversation on another mount is measured instead of the data dir.
         if !replay {
@@ -2322,6 +2362,9 @@ impl QueryEngine {
         (context_reminders.knowledge, executor.knowledge_hints) =
             knowledge.finish(|| executor.tool_definitions())?;
         executor = executor.with_session_reminders(context_reminders);
+        if !replay && previous.as_ref() != Some(&options) {
+            selected.write(|w| w.set_setting(MODEL_REQUEST_OPTIONS, &options))?;
+        }
         Ok(std::ops::ControlFlow::Continue(PreparedTurn {
             executor,
             history,
@@ -2365,17 +2408,6 @@ impl QueryEngine {
             .recompact_foreign_native_boundary(&selected, &mut request)
             .await?;
         let conv_id = request.conversation_id.clone();
-        let options = SessionRequestOptions {
-            response_schema: request.response_schema.clone(),
-            system_prompt: request.system_prompt.clone(),
-            standalone_frontend: request.standalone_frontend,
-            workspace_path: request.workspace_path.clone(),
-            reasoning_mode: request.reasoning_mode.clone(),
-            effort: request.effort.clone(),
-            max_tokens: request.max_tokens,
-            session_origin: request.session_origin.clone(),
-        };
-        let option_store = selected.clone();
         let PreparedTurn {
             mut executor,
             history,
@@ -2384,7 +2416,7 @@ impl QueryEngine {
             sender: event_tx,
         } = match self
             .prepare_turn(
-                selected,
+                selected.clone(),
                 request,
                 if hook_wake {
                     TurnPurpose::HookWake
@@ -2401,18 +2433,10 @@ impl QueryEngine {
         if let Some(notice) = recompaction_notice {
             let _ = event_tx.send(EngineEvent::CompactionNotice(notice)).await;
         }
-        use crate::db::session_store::settings::MODEL_REQUEST_OPTIONS;
-        if option_store
-            .read(|r| r.setting(MODEL_REQUEST_OPTIONS))?
-            .as_ref()
-            != Some(&options)
-        {
-            option_store.write(|w| w.set_setting(MODEL_REQUEST_OPTIONS, &options))?;
-        }
         let event_tx_for_turn = event_tx.clone();
         if executor.super_agent_role.is_router() {
             self.permission_manager
-                .own_router_policy(&option_store, &lease)?;
+                .own_router_policy(&selected, &lease)?;
         }
         let execution_lease = Some(lease);
         // Ownership stays with the executor for its entire task lifetime,
@@ -3200,6 +3224,37 @@ fn validate_model_input(
 
 #[cfg(test)]
 mod skill_listing_tests {
+    #[test]
+    fn turn_options_reuse_resolved_reasoning_but_honor_host_changes() {
+        use super::{ChatRequest, ReasoningMode, SessionRequestOptions};
+        use serde_json::json;
+
+        let mut request: ChatRequest = serde_json::from_value(json!({
+            "conversation_id":"fixture", "model":"fixture", "effort":"xhigh",
+            "messages":[{"role":"user","content":"Which format?"}]
+        }))
+        .unwrap();
+        let first = SessionRequestOptions::for_turn(&request, None);
+        assert_eq!(first.reasoning_mode, Some(ReasoningMode::Deep));
+        for messages in [
+            json!([]),
+            json!([{"role":"user","content":"<task-notification>done"}]),
+            json!([{"role":"user","origin":"compaction","content":[{"type":"text","text":"summary"}]}]),
+        ] {
+            request.messages = serde_json::from_value(messages).unwrap();
+            let next = SessionRequestOptions::for_turn(&request, Some(&first));
+            assert_eq!(next.reasoning_mode, first.reasoning_mode);
+        }
+        request.reasoning_mode = Some(ReasoningMode::Standard);
+        let explicit = SessionRequestOptions::for_turn(&request, Some(&first));
+        assert_eq!(explicit.reasoning_mode, request.reasoning_mode);
+        request.reasoning_mode = None;
+        request.effort = Some("off".into());
+        let changed = SessionRequestOptions::for_turn(&request, Some(&first));
+        assert_eq!(changed.effort, request.effort);
+        assert_eq!(changed.reasoning_mode, Some(ReasoningMode::Quick));
+    }
+
     #[test]
     fn skills_are_listed_as_text_lines_with_context() {
         assert_eq!(

@@ -1,0 +1,375 @@
+//! A real managed shell wakes another turn, not just another tool iteration.
+use super::{cli, mock};
+use axum::{
+    routing::{get, post},
+    Json, Router,
+};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+fn call(index: usize, name: &str, args: Value) -> Vec<Value> {
+    let mut events = mock::tool(index);
+    events[2]["item"]["name"] = json!(name);
+    events[2]["item"]["arguments"] = json!(args.to_string());
+    events[3]["response"]["output"][1] = events[2]["item"].clone();
+    events
+}
+
+fn browser(index: usize) -> Vec<Value> {
+    call(
+        index,
+        "Browser",
+        json!({"code":"return await page.title()"}),
+    )
+}
+
+type Calls = Arc<Mutex<Vec<Value>>>;
+
+async fn dsb() -> (String, Calls) {
+    let calls = Calls::default();
+    let tasks = calls.clone();
+    let seen = calls.clone();
+    let app = Router::new()
+        .route(
+            "/playwright/health",
+            get(|| async { Json(json!({"ok":true,"data":{"name":"playwright-server"}})) }),
+        )
+        .route(
+            "/playwright/tasks",
+            get(move || async move {
+                let active = tasks
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|c| c["method"] == "start")
+                    .map(|c| json!({"id":c["id"]}))
+                    .collect::<Vec<_>>();
+                Json(json!({"ok":true,"data":{"tasks":active}}))
+            }),
+        )
+        .route(
+            "/playwright/command",
+            post(move |Json(body): Json<Value>| async move {
+                seen.lock().unwrap().push(body);
+                Json(json!({"ok":true,"data":{"result":"fixture-title"}}))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, calls)
+}
+
+struct Session {
+    root: tempfile::TempDir,
+    id: String,
+    endpoint: String,
+    calls: Calls,
+    server: mock::Server,
+}
+
+impl Session {
+    async fn new(script: Vec<Vec<Value>>) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let server = mock::Server::start(None, script).await;
+        let (endpoint, calls) = dsb().await;
+        deepseek_code_core::data_layout::write_config_file(root.path().join("data/config/providers.json"), json!([{
+            "id":"fixture","name":"Fixture","base_url":server.base,"api_key":"fixture","api_format":"openai","builtin_id":"openai","enabled":true,
+            "models":[{"id":"gpt-5.4","name":"Fixture","api":"openai-codex-responses","enabled":true,"context_window":128000,"max_tokens":4096,"supports_web_search":false}]
+        }]).to_string()).unwrap();
+        Self {
+            root,
+            id: uuid::Uuid::new_v4().to_string(),
+            endpoint,
+            calls,
+            server,
+        }
+    }
+
+    async fn run(&self, mode: &str, resume: bool, prompt: &str) -> usize {
+        let mut cmd = cli(&self.root.path().join("data"));
+        cmd.env("DSB_BASE_URL", &self.endpoint)
+            .env_remove("DSB_TASK_ID")
+            .env("DEEPSEEK_CODE_CODEX_TRANSPORT", mode)
+            .arg("--path")
+            .arg(self.root.path())
+            .args([
+                "--provider",
+                "fixture",
+                "--model",
+                "gpt-5.4",
+                "--effort",
+                "xhigh",
+                "--yolo",
+                "--record-requests",
+                if resume { "--resume" } else { "--session-id" },
+                &self.id,
+            ]);
+        if prompt == "/compact" {
+            cmd.args(["query", "-p", prompt]);
+        } else {
+            cmd.args(["--print", "--output-format", "stream-json", prompt]);
+        }
+        let out = tokio::time::timeout(Duration::from_secs(45), cmd.output())
+            .await
+            .unwrap()
+            .unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            out.status.success(),
+            "{}\n{stdout}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|frame| frame["type"] == "result" && frame["is_error"] == false)
+            .count()
+    }
+
+    fn binding(&self, scripts: usize) -> String {
+        let calls = self.calls.lock().unwrap();
+        assert_eq!(calls.len(), scripts + 1, "{calls:?}");
+        assert_eq!(calls[0]["method"], "start");
+        assert!(calls[1..]
+            .iter()
+            .all(|c| c["method"] == "run_script" && c["id"] == calls[0]["id"]));
+        format!(
+            "Task binding: bound (task_id={})",
+            calls[0]["id"].as_str().unwrap()
+        )
+    }
+}
+
+fn background_job() -> Vec<Value> {
+    call(
+        2,
+        "Bash",
+        json!({"command":"sleep 1; echo finished", "run_in_background":true,
+        "description":"prefix fixture", "shell":if cfg!(windows) {"bash"} else {"sh"}}),
+    )
+}
+
+fn compact() -> Vec<Value> {
+    vec![json!({"object":"response.compaction","output":[
+        {"type":"compaction","id":"compact-test","encrypted_content":"fixture-context"}
+    ]})]
+}
+
+async fn exercise(mode: &str) {
+    let steps = vec![
+        browser(0),
+        browser(1),
+        background_job(),
+        mock::answer(),
+        mock::answer(),
+    ];
+    let session = Session::new(steps.clone()).await;
+    assert_eq!(
+        session
+            .run(mode, false, "Which format should I use for the page title?")
+            .await,
+        2
+    );
+    let binding = session.binding(2);
+    let dir = session
+        .root
+        .path()
+        .join("data/diagnostics/request-records")
+        .join(&session.id);
+    let mut records = fs::read_dir(dir)
+        .unwrap()
+        .map(|p| p.unwrap().path())
+        .filter(|p| p.to_string_lossy().ends_with(".request.json"))
+        .collect::<Vec<_>>();
+    records.sort();
+    let full: Vec<Value> = records
+        .iter()
+        .map(|p| serde_json::from_slice(&fs::read(p).unwrap()).unwrap())
+        .collect();
+    let log = session.server.log.lock().unwrap();
+    assert_eq!(log.sends.len(), steps.len());
+    assert_eq!(full.len(), steps.len());
+    assert!(full[0]["input"]
+        .to_string()
+        .contains("There is no confirmation step"));
+    assert!(full[4]["input"].to_string().contains("<task-notification>"));
+    let mut prefix = vec![];
+    for (i, (request, send)) in full.iter().zip(&log.sends).enumerate() {
+        let incremental = mode == "auto" && i != 0;
+        assert_eq!(send.socket, (mode == "auto").then_some(1));
+        assert_eq!(request["reasoning"]["effort"], "xhigh");
+        for field in ["instructions", "tools", "prompt_cache_key"] {
+            let initial = serde_json::to_vec(&full[0][field]).unwrap();
+            assert!(
+                serde_json::to_vec(&request[field]).unwrap() == initial,
+                "request {i}: {field} changed"
+            );
+            assert!(
+                serde_json::to_vec(&send.body[field]).unwrap() == initial,
+                "wire {i}: {field} changed"
+            );
+        }
+        let input = request["input"].as_array().unwrap();
+        let suffix = input
+            .strip_prefix(prefix.as_slice())
+            .unwrap_or_else(|| panic!("request {i}: input changed"));
+        assert!(!suffix.is_empty());
+        if incremental {
+            assert_eq!(
+                send.body["previous_response_id"],
+                steps[i - 1].last().unwrap()["response"]["id"]
+            );
+            assert_eq!(send.body["input"], json!(suffix));
+        } else {
+            assert!(send.body.get("previous_response_id").is_none());
+            assert_eq!(send.body["input"], request["input"]);
+        }
+        if matches!(i, 1 | 2) {
+            assert!(suffix.iter().any(|v| v["type"] == "function_call_output"
+                && v["output"].to_string().contains(&binding)));
+        }
+        prefix = input.clone();
+        prefix.extend(
+            steps[i].last().unwrap()["response"]["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .cloned(),
+        );
+    }
+}
+
+#[tokio::test]
+async fn browser_and_notification_websocket() {
+    exercise("auto").await;
+}
+
+#[tokio::test]
+async fn browser_and_notification_http() {
+    exercise("http").await;
+}
+
+#[tokio::test]
+async fn notification_after_mid_turn_compaction_keeps_the_new_prefix() {
+    let mut first = browser(0);
+    first[3]["response"]["usage"]["input_tokens"] = json!(125000);
+    first[3]["response"]["usage"]["total_tokens"] = json!(125007);
+    let session = Session::new(vec![
+        first,
+        compact(),
+        browser(1),
+        background_job(),
+        mock::answer(),
+        mock::answer(),
+    ])
+    .await;
+    assert_eq!(
+        session
+            .run("auto", false, "Which format should I use?")
+            .await,
+        2
+    );
+    let binding = session.binding(2);
+    let log = session.server.log.lock().unwrap();
+    assert_eq!(log.sends.len(), 6);
+    let after = &log.sends[2].body;
+    assert!(after["input"].to_string().contains("fixture-context"));
+    assert!(after["input"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .to_string()
+        .contains(&binding));
+    assert!(after["input"]
+        .to_string()
+        .contains("There is no confirmation step"));
+    let wake = &log.sends[5].body;
+    assert!(wake["input"].to_string().contains("<task-notification>"));
+    assert_eq!(wake["previous_response_id"], "resp_final");
+    assert!(wake["tools"] == after["tools"]);
+    assert!(wake["instructions"] == after["instructions"]);
+}
+
+#[tokio::test]
+async fn offline_default_stays_loadable_when_the_backend_comes_online() {
+    let mut session = Session::new(vec![
+        mock::answer(),
+        call(0, "ToolLoad", json!({"names":["Browser"]})),
+        browser(1),
+        mock::answer(),
+    ])
+    .await;
+    let online = std::mem::replace(&mut session.endpoint, "http://127.0.0.1:1".into());
+    session.run("http", false, "Start offline").await;
+    session.endpoint = online;
+    session
+        .run("http", true, "Load Browser and check the title")
+        .await;
+    session.binding(1);
+    let log = session.server.log.lock().unwrap();
+    assert_eq!(log.sends.len(), 4);
+    assert!(log.sends[0].body["tools"] == log.sends[1].body["tools"]);
+    assert!(!log.sends[1].body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["name"] == "Browser"));
+    assert!(log.sends[2].body["input"]
+        .to_string()
+        .contains("Task binding: unbound"));
+}
+
+#[tokio::test]
+async fn binding_and_deep_rule_survive_restart_and_native_compaction() {
+    let session = Session::new(vec![
+        browser(0),
+        mock::answer(),
+        browser(1),
+        mock::answer(),
+        compact(),
+        browser(2),
+        mock::answer(),
+    ])
+    .await;
+    session
+        .run("http", false, "Which format should I use?")
+        .await;
+    session.run("http", true, "Read the title again.").await;
+    session.run("http", true, "/compact").await;
+    session.run("http", true, "Check again.").await;
+    let binding = session.binding(3);
+    let log = session.server.log.lock().unwrap();
+    assert_eq!(log.sends.len(), 7);
+    let initial = &log.sends[0].body;
+    assert!(initial["input"]
+        .to_string()
+        .contains("There is no confirmation step"));
+    let compacted = &log.sends[5].body;
+    assert!(compacted["input"].to_string().contains("fixture-context"));
+    assert!(
+        compacted["input"]
+            .to_string()
+            .contains("There is no confirmation step"),
+        "Deep rule lost after compaction"
+    );
+    for i in [2, 5] {
+        let request = &log.sends[i].body;
+        assert!(request["tools"] == initial["tools"]);
+        assert!(
+            request["input"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()
+                .to_string()
+                .contains(&binding),
+            "missing binding on restart {i}"
+        );
+    }
+}

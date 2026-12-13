@@ -617,6 +617,8 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 
 **Browser（dsb）**：运行 `tools::browser::tests::`，核对 `run_script` 的代码、参数、自动启动范围、绑定复用、后端重启、失败不重放及长输出落盘。`browser_branch_and_denied_call_share_normal_dispatch` 验证 QuickJS 分支和拒绝后没有 POST；`sdk::responses_offline_browser_loads_with_binding_hint` 检查后端离线时仍能发现并加载 Browser；`sdk::responses_browser_exposes_binding_and_sends_code` 核对真实 CLI 请求里的未绑定和已绑定提示；Unix 另跑 `sdk::toolscript_approval::sdk_resident_browser_reaches_toolscript_worker`。`browser_shows_script_but_not_args_or_sensitive_code` 核对 CLI 折叠和展开。默认 SDK fixture 使用不可达的 `DSB_BASE_URL`。按 [验收步骤](browser-tool.md) 在独立端口单独运行 `tools::browser::tests::live_owned_blank_page -- --ignored --exact --nocapture`，验证本地冷启动和可见页面复用。
 
+`cargo test --locked -p deepseek-code-cli --test diagnostics stable_prefix::`：用真实 dcl、模拟 dsb 和 Responses 服务检查首次绑定及后台任务唤醒。WebSocket 后续请求只发新增输入和 `previous_response_id`；HTTP 发送完整历史，已有前缀不变。比较 `instructions`、工具定义、Deep 规则和已有输入；另查恢复及原生压缩后绑定提示在末尾，只有一次 `start`。
+
 ### H2. web-fetch 子代理
 
 1. `cargo test --locked -p deepseek-code-core --lib -- services::agents customization web_fetch` 和 `cargo test --locked -p deepseek-code-core --test agent_memory delegation::web_fetch_agent`：主会话默认请求直接带 `WebFetch`，也可选择委派；`explore`、`plan`、`guide`、`web-fetch` 的首个请求直接带有它；`web-fetch` 只有这一个工具，未传 `run_in_background` 时在同一轮返回答案，传 `true` 时仍在后台运行。

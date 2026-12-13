@@ -354,7 +354,10 @@ async fn browser_branch_and_denied_call_share_normal_dispatch() {
     assert!(h.executor.customization().unwrap().loading("Browser").enabled);
     let browser = |h: &Harness| h.executor.tool_definitions().unwrap().into_iter()
         .find(|t| t.name == "Browser").unwrap().description;
-    assert!(browser(&h).contains("Task binding: unbound"));
+    let initial = browser(&h);
+    assert!(!initial.contains("Task binding:"));
+    let tools = h.executor.tool_definitions().unwrap();
+    assert!(h.executor.browser_binding_reminder(&tools).is_none());
     let script = r#"
         const url = await tools.call('Browser', {code:'return await page.url()', task_id:72});
         if (!url.includes('about:blank')) return {blank:false};
@@ -364,7 +367,11 @@ async fn browser_branch_and_denied_call_share_normal_dispatch() {
     let result = run(&mut h, script, Value::Null, "branch").await.unwrap();
     assert_eq!(result.value, json!({"blank":true,"fixture":true}));
     assert_eq!(result.calls_succeeded, 2);
-    assert!(browser(&h).contains("Task binding: bound (task_id=72)"));
+    assert_eq!(browser(&h), initial);
+    // The nested tool output is not in the parent's model history.
+    let reminder = h.executor.browser_binding_reminder(&tools).unwrap();
+    assert!(reminder.contains("Task binding: bound (task_id=72)"));
+    assert!(h.executor.browser_binding_reminder(&tools).is_none());
     h.manager.set_session_rules("toolscript-fixture", [("Browser".into(), crate::permissions::rules::PermissionAction::Deny)].into());
     let denied = run(&mut h, "try {await tools.call('Browser',{code:'await browserUse.close({})'});return 'ran'} catch(e){return e.code}", Value::Null, "denied").await.unwrap();
     assert_eq!(denied.value, "permission_denied");

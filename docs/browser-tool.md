@@ -20,10 +20,12 @@ as active control, including inside ToolScript. Never stop the shared service.
 
 ## Lifecycle and ownership
 
-1. Catalog discovery is a bounded read-only health probe. Browser is loadable
-   by default and may become resident when healthy. User loading settings,
-   agent restrictions and permissions still apply. The exposed description
-   reports the session binding, not a promise that a page is live.
+1. A bounded read-only health probe selects the session default: resident
+   when healthy, otherwise loadable. User loading settings, agent restrictions
+   and permissions still apply. The definition never contains a task ID.
+   Browser results report the binding; on resume, after compaction or when
+   another controller binds the task, a reminder follows the current input.
+   A binding does not guarantee a live page.
 2. Validate the effective input and endpoint/ID before startup. Use
    `DSB_BASE_URL`, otherwise `DSB_HOST`/`DSB_PORT`, `~/.dsb/config.json` or
    `localhost:10049`. Send `DSB_SERVER_TOKEN` only on command POSTs.

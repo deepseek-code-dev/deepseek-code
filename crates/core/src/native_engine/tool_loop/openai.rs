@@ -257,6 +257,10 @@ impl ToolLoopExecutor {
                 system_prompt,
                 ..
             } = prepared;
+            if let Some(reminder) = self.browser_binding_reminder(&tools) {
+                self.push_openai_reminder(&mut conversation_messages, reminder.clone());
+                request_messages.push(rendering::openai_user_text(reminder));
+            }
             self.exposed_tools = Some(tools.iter().map(|tool| tool.name.clone()).collect());
             // One attempt of this model step. A stalled attempt that is replaced
             // must leave nothing behind, so the parser state belongs to the

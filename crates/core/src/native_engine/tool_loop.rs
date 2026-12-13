@@ -295,6 +295,8 @@ pub struct ToolLoopExecutor {
     permission_manager: Option<Arc<PermissionManager>>,
     file_memory: Option<crate::services::memory_files::FileMemory>,
     browser: Option<crate::tools::browser::Backend>,
+    /// Last Browser hint seen in this turn and the boundary it belongs to.
+    browser_binding: Option<(Option<String>, String)>,
     edit_tool_profile: crate::services::customization::EditToolProfile,
     prompt_profile: PromptProfile,
     /// `<system-reminder>` blocks placed before the first user message's text

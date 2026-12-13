@@ -171,8 +171,10 @@ async fn read_head(tcp: &mut TcpStream) -> std::io::Result<(String, BufReader<&m
 
 async fn http(mut tcp: TcpStream, log: Arc<Mutex<Log>>, steps: Script) -> std::io::Result<()> {
     let (head, mut reader) = read_head(&mut tcp).await?;
+    let compact = head.starts_with("POST /v1/responses/compact ");
     assert!(
-        head.starts_with("POST /v1/responses ")
+        compact
+            || head.starts_with("POST /v1/responses ")
             || head.starts_with("POST http://127.0.0.1:1/v1/responses ")
     );
     let length = head
@@ -193,6 +195,13 @@ async fn http(mut tcp: TcpStream, log: Arc<Mutex<Log>>, steps: Script) -> std::i
         bytes: length,
     });
     let step = steps.lock().unwrap().pop_front().expect("unexpected POST");
+    if compact {
+        assert_eq!(step.len(), 1);
+        assert_eq!(step[0]["object"], "response.compaction");
+        let body = step[0].to_string();
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        return tcp.write_all(response.as_bytes()).await;
+    }
     let disconnect = step.last().is_some_and(|event| event == "disconnect");
     let sse = step
         .iter()
