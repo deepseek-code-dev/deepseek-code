@@ -435,7 +435,7 @@ impl ToolLoopExecutor {
         self.anthropic_client.request_options = options;
         let main_turn = self.delegation_depth == 0 && parent_session.is_none();
         if main_turn {
-            self.prepare_session_prefix();
+            self.prepare_session_prefix()?;
         }
         self.restore_request_context().await?;
         let identity =

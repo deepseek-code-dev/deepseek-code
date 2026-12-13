@@ -4199,6 +4199,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concise_output_style_uses_the_session_preference_not_the_system_prompt() -> Result<()> {
+        use crate::display_commands::{self, load, style_prompt};
+
+        let dir = tempfile::tempdir()?;
+        let paths = RuntimePaths::new(dir.path().to_path_buf())?;
+        let mut session = config_test_session(&paths).await;
+        handle("/config output-style concise", &paths, &mut session, &mut answers(&[])).await?;
+        assert_eq!(load(&session)?.output_style, "concise");
+        assert!(style_prompt(&session)?.is_empty());
+        for style in ["learning", "concise", "default"] {
+            assert!(display_commands::handle("/output-style", style, &paths, &mut session).await?);
+            assert_eq!(load(&session)?.output_style, style);
+            assert_eq!(style_prompt(&session)?.is_empty(), style != "learning");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn search_config_interactive_and_quick_forms_save_masked_values() {
         let dir = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::new(dir.path().to_path_buf()).unwrap();

@@ -764,7 +764,7 @@ impl QueryEngine {
         };
         // Retained-token estimates use the same main request as a resumed turn.
         // Compaction itself renders only the canonical history.
-        turn.executor.prepare_session_prefix();
+        turn.executor.prepare_session_prefix()?;
         turn.executor.restore_request_context().await?;
         Ok(turn)
     }

@@ -8,6 +8,8 @@ use std::path::Path;
 
 pub use deepseek_code_core::db::session_store::settings::Display as Settings;
 
+pub const BUILTIN_OUTPUT_STYLES: [&str; 4] = ["default", "explanatory", "learning", "concise"];
+
 pub fn load(session: &Session) -> Result<Settings> {
     let mut settings = session.selected_session()?.repository().preference(DISPLAY)?.unwrap_or_default();
     if let Some(global) = deepseek_code_core::services::statusline_setup::load(&session.paths.data_dir)? { settings.statusline = global.command; }
@@ -23,7 +25,8 @@ fn save(session: &Session, settings: &Settings) -> Result<()> {
 pub fn style_prompt(session: &Session) -> Result<String> {
     let style = load(session)?.output_style;
     Ok(match style.as_str() {
-        "default" => String::new(),
+        // The engine puts concise in the fixed user context, not the system prompt.
+        "default" | "concise" => String::new(),
         "explanatory" => "\nOutput style: explain relevant implementation decisions and useful codebase insights alongside completing the requested work.\n".into(),
         "learning" => "\nOutput style: guide the user through the reasoning and use focused questions or small exercises when helpful to learning; still complete work they explicitly delegate.\n".into(),
         custom => {
@@ -177,8 +180,9 @@ pub async fn handle(
                 "/output-style" => {
                     if argument.is_empty() {
                         command_eprintln!(
-                            "Output style: {}\n  default\n  explanatory\n  learning",
-                            settings.output_style
+                            "Output style: {}\n  {}",
+                            settings.output_style,
+                            BUILTIN_OUTPUT_STYLES.join("\n  ")
                         );
                         if let Ok(entries) =
                             std::fs::read_dir(session.workspace.join(".claude/output-styles"))
@@ -202,7 +206,7 @@ pub async fn handle(
                                 .all(|c| c.is_alphanumeric() || c == '-' || c == '_'),
                         "Invalid output style name"
                     );
-                    if !["default", "explanatory", "learning"].contains(&argument) {
+                    if !BUILTIN_OUTPUT_STYLES.contains(&argument) {
                         ensure!(
                             session
                                 .workspace

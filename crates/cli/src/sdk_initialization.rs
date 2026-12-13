@@ -215,11 +215,9 @@ async fn metadata(session: &Session) -> Result<Value> {
             json!({"name":agent.id,"description":agent.description})
         })
         .collect::<Vec<_>>();
-    let mut styles = std::collections::BTreeSet::from([
-        "default".to_owned(),
-        "explanatory".to_owned(),
-        "learning".to_owned(),
-    ]);
+    let mut styles = std::collections::BTreeSet::from(
+        crate::display_commands::BUILTIN_OUTPUT_STYLES.map(str::to_owned),
+    );
     let directory = session.workspace.join(".claude/output-styles");
     if directory.exists() {
         for entry in std::fs::read_dir(&directory)? {

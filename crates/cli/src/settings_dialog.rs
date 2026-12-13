@@ -348,7 +348,7 @@ async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut Termina
         "color-scheme" => &["default", "e-ink"],
         "tool-display" => &["default", "compact"],
         "color" => &["default", "red", "orange", "yellow", "green", "blue", "purple", "pink", "cyan"],
-        "output-style" => &["default", "explanatory", "learning"],
+        "output-style" => &crate::display_commands::BUILTIN_OUTPUT_STYLES,
         "tui" => &["default", "fullscreen"],
         _ => boolean_choices(key),
     };

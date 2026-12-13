@@ -220,6 +220,56 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn concise_output_style_only_ends_the_fixed_user_until_reset() -> anyhow::Result<()> {
+    use deepseek_code_core::db::session_store::settings::{Display, DISPLAY};
+
+    let text = "Skip the fluff. Get straight to the point.";
+    let block = format!("<system-reminder>\n{text}\n</system-reminder>");
+    for api in ["openai", "anthropic", "openai-responses"] {
+        let mut f = Fixture::new(128_000).await;
+        if api == "openai-responses" {
+            f.provider.builtin_id = Some("openai".into());
+            f.provider.models[0].api = Some(api.into());
+        } else {
+            f.provider.api_format = serde_json::from_value(json!(api))?;
+        }
+        let repo = f.store.db.open_session(&f.id)?.repository();
+        let concise = Display { output_style: "concise".into(), ..Default::default() };
+        repo.set_preference(DISPLAY, Some(&concise))?;
+        for task in ["first task", "next task"] {
+            f.append("user", task);
+            f.main_turn(None).await;
+        }
+        f.compact().await?;
+        f.append("user", "after compact");
+        f.main_turn(None).await;
+        repo.set_preference(DISPLAY, Some(&Display::default()))?;
+        f.append("user", "after reset");
+        f.send_normal(None).await;
+        {
+            let calls = f.requests.lock().unwrap();
+            assert_eq!(calls.len(), 5);
+            for i in [0, 1, 3] {
+                let body = &calls[i];
+                assert_eq!(body.to_string().matches(text).count(), 1, "{api} request {i}");
+                let rows = &body[if api == "openai-responses" { "input" } else { "messages" }];
+                let fixed = &rows[usize::from(api == "openai")];
+                assert_eq!(fixed["role"], "user");
+                if api == "openai" {
+                    assert!(fixed["content"].as_str().unwrap().ends_with(&block));
+                } else {
+                    assert_eq!(fixed["content"].as_array().unwrap().last().unwrap()["text"], block);
+                }
+            }
+            assert!(!calls[2].to_string().contains(text), "summary");
+            assert!(!calls[4].to_string().contains(text), "default");
+        }
+        f.finish().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn summary_uses_the_same_locally_compressed_history_as_the_next_turn() {
     let f = Fixture::new(50_000).await;
     let marker = "ORIGINAL_KEEP_MARKER";

@@ -2379,10 +2379,10 @@ async fn sdk_initialize_applies_runtime_overrides_and_reports_real_resources() {
         assert!(!metadata["models"].to_string().contains("fixture-disabled"));
         assert!(!metadata.to_string().contains("fixture-only"));
         assert_eq!(metadata["output_style"], "learning");
-        assert!(metadata["available_output_styles"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("fixture-style")));
+        assert_eq!(
+            metadata["available_output_styles"],
+            json!(["concise", "default", "explanatory", "fixture-style", "learning"])
+        );
         client
             .send(initialize_request(
                 "repeat",

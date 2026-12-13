@@ -4,12 +4,14 @@ use super::*;
 impl ToolLoopExecutor {
     /// Split before restoring archived ToolLoad results. Memory receipts, Git
     /// and invoked skills belong to a particular window, not the session.
-    pub(in crate::native_engine) fn prepare_session_prefix(&mut self) {
+    pub(in crate::native_engine) fn prepare_session_prefix(&mut self) -> Result<()> {
+        use crate::db::session_store::{settings::DISPLAY, SessionAccess};
+
         if !self.session_prefix.is_empty() {
-            return;
+            return Ok(());
         }
         let parts = &mut self.session_reminders;
-        let blocks = if self.session_system_rules.is_empty() {
+        let mut blocks = if self.session_system_rules.is_empty() {
             // Standalone executors can supply preclassified context directly.
             std::mem::take(&mut self.context_reminders)
         } else {
@@ -27,8 +29,14 @@ impl ToolLoopExecutor {
             self.context_reminders = crate::prompt::first_message_reminders(parts.clone());
             crate::prompt::first_message_reminders(fixed)
         };
+        if let Some(history) = &self.executor_history {
+            let display = history.select_session(history.id())?.preference(DISPLAY)?;
+            if display.is_some_and(|d| d.output_style == "concise") {
+                blocks.push("<system-reminder>\nSkip the fluff. Get straight to the point.\n</system-reminder>".into());
+            }
+        }
         if blocks.is_empty() {
-            return;
+            return Ok(());
         }
         let content = if self.provider.provider.api_format == ApiFormat::Anthropic
             || super::super::provider_runtime::responses_api(&self.provider)
@@ -41,6 +49,7 @@ impl ToolLoopExecutor {
             json!({"role":"user", "content":content}),
             json!({"role":"assistant", "content":"Hi! How can I help you?"}),
         ];
+        Ok(())
     }
 
     /// Only the disposable send copy gets the example. In particular, never
