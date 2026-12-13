@@ -45,9 +45,8 @@ async fn require(sys: &impl System, app: &str, requirement: &str) -> Result<()> 
     Ok(())
 }
 
-// Returns the previous DR only for a certificate-backed signature. Security's
-// requirement evaluator checks the embedded leaf certificate, not its display name.
-async fn verify(sys: &impl System, app: &Path, key: Option<&str>) -> Result<Option<String>> {
+// Read-only verification does not require the signing key or query the keychain.
+pub(super) async fn verify_bundle(sys: &impl System, app: &Path) -> Result<String> {
     let info: Value = plist::from_file(app.join("Contents/Info.plist"))?;
     ensure!(
         info["CFBundleIdentifier"] == LABEL
@@ -64,6 +63,14 @@ async fn verify(sys: &impl System, app: &Path, key: Option<&str>) -> Result<Opti
         .lines()
         .filter_map(|l| l.strip_prefix("Identifier="));
     ensure!(identifiers.eq([LABEL]), "unexpected code identifier");
+    Ok(display)
+}
+
+// Returns the previous DR only for a certificate-backed signature. Security's
+// requirement evaluator checks the embedded leaf certificate, not its display name.
+async fn verify(sys: &impl System, app: &Path, key: Option<&str>) -> Result<Option<String>> {
+    let display = verify_bundle(sys, app).await?;
+    let path = text(app)?;
     if display.lines().any(|l| l == "Signature=adhoc") {
         ensure!(
             !display.lines().any(|l| l.starts_with("Authority=")),

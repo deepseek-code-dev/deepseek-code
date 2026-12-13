@@ -1,10 +1,15 @@
 //! Exercise the installer, filesystem and real Unix IPC without linking its native command adapter.
 #![cfg(target_os = "macos")]
 
+#[path = "cua_helper_install/ensure.rs"]
+mod ensure;
 #[path = "../src/cua_commands/macos/mod.rs"]
 mod macos;
+#[path = "../src/cua_commands/status.rs"]
+mod status;
 
 use anyhow::{bail, Result};
+use deepseek_code_core::computer_use::ipc;
 use macos::{Output, Paths, System};
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
@@ -151,6 +156,20 @@ fn reply(code: i32, text: impl Into<String>) -> Result<Output> {
 }
 
 impl System for Fixture {
+    async fn probe_with_peer(&self, socket: &Path) -> (ipc::HelperProbe, Option<u32>) {
+        let (probe, peer) = ipc::probe_helper_with_peer_pid(socket).await;
+        let pid = self.sys.pid.get();
+        let spoof = matches!(
+            (self.sys.fault.get(), pid),
+            ("spoof old", 1) | ("spoof activation", 2)
+        );
+        // Only the in-process mock job stands in for launchd's numbered generations.
+        if peer == Some(std::process::id()) && !spoof {
+            return (probe, Some(pid));
+        }
+        (probe, peer)
+    }
+
     fn alive(&self, pid: u32) -> Result<bool> {
         Ok(self.sys.pid.get() == pid || self.sys.old_alive.get())
     }
@@ -311,6 +330,32 @@ impl System for Fixture {
             other => panic!("forbidden command: {other}"),
         }
     }
+}
+
+#[tokio::test]
+async fn managed_peer_rejects_spoofed_old_target_before_signing_or_stop() {
+    let f = Fixture::new();
+    f.baseline(None).await;
+    f.sys.fault.set("spoof old");
+    let install = f.install(None).await;
+    let stop = f.paths.stop(&f).await;
+    assert!(install.is_err() && stop.is_err(), "{install:?}, {stop:?}");
+    assert_eq!(f.sys.count("sign"), 0);
+    assert_eq!(f.sys.count("bootout"), 0);
+    assert_eq!(f.sys.count("bootstrap"), 0);
+    assert_eq!(fs::read(f.binary()).unwrap(), b"A");
+}
+
+#[tokio::test]
+async fn managed_peer_rejects_spoofed_activation_and_restores_old_helper() {
+    let f = Fixture::new();
+    f.baseline(None).await;
+    f.sys.fault.set("spoof activation");
+    assert!(f.install(None).await.is_err());
+    assert_eq!(fs::read(f.binary()).unwrap(), b"A");
+    assert_eq!(f.sys.count("bootstrap"), 2);
+    assert_eq!(f.sys.pid.get(), 3);
+    assert!(!f.paths.journal.exists());
 }
 
 #[tokio::test]

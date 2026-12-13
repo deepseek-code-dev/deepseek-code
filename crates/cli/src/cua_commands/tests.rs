@@ -5,6 +5,19 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::time::timeout;
 
+#[cfg(target_os = "macos")]
+#[test]
+fn ensure_is_a_standalone_command_without_install_or_confirmation_flags() {
+    use crate::args::Cli;
+    use clap::Parser;
+
+    let cmd = ["dcl", "cua", "helper", "ensure"];
+    Cli::try_parse_from(cmd).expect("ensure must parse without an install or setup step");
+    for flag in ["--signing-identity", "--no-wait", "--yes", "--force"] {
+        assert!(Cli::try_parse_from(cmd.into_iter().chain([flag])).is_err());
+    }
+}
+
 #[test]
 fn install_accepts_a_signing_identity_only_on_explicit_install() {
     use crate::args::Cli;

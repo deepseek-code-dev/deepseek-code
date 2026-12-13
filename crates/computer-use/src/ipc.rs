@@ -17,6 +17,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
 mod probe;
+#[cfg(target_os = "macos")]
+pub use probe::probe_helper_with_peer_pid;
 pub use probe::{ping_helper, probe_helper, HelperInfo, HelperProbe, ProbeError};
 use probe::{Connection, PROTOCOL_VERSION};
 
@@ -99,6 +101,39 @@ pub async fn try_dispatch_via_helper(
         Err(err) => return Some(Err(err.into())),
     };
     Some(dispatch(&mut connection, tool, args).await)
+}
+
+/// Request only a missing macOS permission on the same connection that proved
+/// the managed Helper's identity. Never fall back locally or replay the request.
+#[cfg(target_os = "macos")]
+pub async fn request_helper_permission(
+    path: &Path,
+    pid: u32,
+    kind: &str,
+) -> Result<(), ProbeError> {
+    let field = match kind {
+        "accessibility" => "accessibility_trusted",
+        "screen_recording" => "screen_recording_granted",
+        _ => return Err(ProbeError::Malformed("permission kind")),
+    };
+    let mut connection = Connection::open(path).await?;
+    let peer = connection.stream.get_ref().peer_cred()?;
+    if peer.pid().map(|p| p as u32) != Some(pid) {
+        return Err(ProbeError::IdentityMismatch);
+    }
+    let diag = connection.negotiate(true).await?.diagnostics.unwrap();
+    if diag["helper_pid"] != pid {
+        return Err(ProbeError::PidChanged);
+    }
+    if diag["screen_locked"] == false && diag[field] == false {
+        let request = IpcRequest {
+            method: "dispatch".into(),
+            tool: Some("request_permission".into()),
+            args: json!({"kind":kind}),
+        };
+        send_request(&mut connection.stream, request).await?;
+    }
+    Ok(())
 }
 
 async fn dispatch(

@@ -207,6 +207,25 @@ fn socket_identity(path: &Path) -> Option<(u64, u64)> {
 /// Probe this exact socket, never the caller's local backend. Only a read-only
 /// management probe can be repeated, once, if the helper changed mid-probe.
 pub async fn probe_helper(path: &Path) -> HelperProbe {
+    probe_inner(path, |_| {}).await
+}
+
+/// Return the kernel peer PID of the connection that supplied the final probe.
+/// A missing PID cannot establish ownership of an answering macOS Helper.
+#[cfg(target_os = "macos")]
+pub async fn probe_helper_with_peer_pid(path: &Path) -> (HelperProbe, Option<u32>) {
+    let mut pid = None;
+    let probe = probe_inner(path, |stream| {
+        pid = stream
+            .peer_cred()
+            .ok()
+            .and_then(|cred| cred.pid()?.try_into().ok());
+    })
+    .await;
+    (probe, pid)
+}
+
+async fn probe_inner(path: &Path, inspect: impl FnOnce(&UnixStream)) -> HelperProbe {
     let mut retry = true;
     loop {
         let socket = socket_identity(path);
@@ -238,6 +257,7 @@ pub async fn probe_helper(path: &Path) -> HelperProbe {
         if replaced {
             result = Err(ProbeError::IdentityMismatch);
         }
+        inspect(connection.stream.get_ref());
         return HelperProbe {
             ping: Some(connection.ping),
             result,

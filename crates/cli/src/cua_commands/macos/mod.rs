@@ -1,9 +1,13 @@
-//! Local development installs only. Status and normal dispatch never enter this module.
+//! Aqua Helper management. Status and normal dispatch never enter this module.
 mod agent;
+mod ensure;
 mod signing;
 mod transaction;
 
+pub(super) use ensure::Report;
+
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use deepseek_code_core::computer_use::ipc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs::{self, File};
@@ -25,6 +29,10 @@ pub(super) struct Output {
 pub(super) trait System {
     async fn run(&self, tool: &str, args: &[&str]) -> Result<Output>;
     fn alive(&self, pid: u32) -> Result<bool>;
+
+    async fn probe_with_peer(&self, socket: &Path) -> (ipc::HelperProbe, Option<u32>) {
+        ipc::probe_helper_with_peer_pid(socket).await
+    }
 }
 
 async fn command(sys: &impl System, tool: &str, args: &[&str]) -> Result<Output> {
@@ -95,8 +103,7 @@ impl Paths {
     }
 
     // Keep the lock file: unlinking it allows a second process to lock a new inode.
-    async fn lock(&self, sys: &impl System) -> Result<File> {
-        fs::create_dir_all(self.plist.parent().unwrap())?;
+    async fn management_lock(&self) -> Result<File> {
         let file = File::options()
             .read(true)
             .write(true)
@@ -118,6 +125,12 @@ impl Paths {
         })
         .await
         .context("another Helper management operation is still running")??;
+        Ok(file)
+    }
+
+    async fn lock(&self, sys: &impl System) -> Result<File> {
+        fs::create_dir_all(self.plist.parent().unwrap())?;
+        let file = self.management_lock().await?;
         if transaction::id(&self.journal)?.is_some() {
             self.recover(sys).await?;
             bail!("Recovered an interrupted Helper installation; check status before retrying");

@@ -1599,6 +1599,9 @@ pub enum CuaHelperCommands {
     },
     /// Check whether the Computer Use Helper App daemon is running and reachable.
     Status,
+    /// Check the installed Aqua Helper and recover its service if needed. Print one JSON report.
+    #[cfg(target_os = "macos")]
+    Ensure,
     /// Stop and unload the Computer Use Helper App LaunchAgent (macOS).
     Stop,
 }

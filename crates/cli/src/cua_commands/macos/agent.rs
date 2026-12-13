@@ -1,8 +1,7 @@
 use super::*;
-use deepseek_code_core::computer_use::ipc;
 use transaction::{id, Id};
 
-const LAUNCHCTL: &str = "/bin/launchctl";
+pub(super) const LAUNCHCTL: &str = "/bin/launchctl";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Service {
@@ -19,7 +18,7 @@ pub(super) struct Target {
 }
 
 impl Paths {
-    fn label(&self) -> String {
+    pub(super) fn label(&self) -> String {
         format!("{}/{LABEL}", self.domain)
     }
 
@@ -74,9 +73,7 @@ impl Paths {
         Ok(node)
     }
 
-    // Never infer ownership from the label alone. Verify both the on-disk job
-    // and the loaded job, then match its live PID to the socket's own report.
-    pub(super) async fn inspect(&self, sys: &impl System) -> Result<Target> {
+    pub(super) fn installed_files(&self) -> Result<(Option<Id>, Option<Id>)> {
         let app = id(&self.app)?;
         let plist = id(&self.plist)?;
         ensure!(
@@ -84,6 +81,7 @@ impl Paths {
             "incomplete Helper installation; inspect App and plist before replacing either"
         );
         if app.is_some() {
+            ensure!(self.plist.is_file(), "expected a regular LaunchAgent plist");
             self.validate_agent(&self.plist)?;
             for part in [
                 "Contents",
@@ -96,14 +94,36 @@ impl Paths {
                     "incomplete Helper bundle"
                 );
             }
+            ensure!(
+                self.app.join("Contents/Info.plist").is_file() && self.executable().is_file(),
+                "expected regular Helper executable and Info.plist files"
+            );
         }
+        Ok((app, plist))
+    }
+
+    // Both frames are self-reported. Bind their PID to the original connection
+    // before comparing it to launchd; reconnecting could verify a different peer.
+    pub(super) async fn managed_probe(&self, sys: &impl System) -> ipc::HelperProbe {
+        let (mut probe, peer) = sys.probe_with_peer(&self.socket).await;
+        if let Some(ping) = &probe.ping {
+            if !peer.is_some_and(|pid| ping["pid"] == pid) {
+                probe.result = Err(ipc::ProbeError::IdentityMismatch);
+            }
+        }
+        probe
+    }
+
+    // Verify both the on-disk job and the loaded job, then match the live PID.
+    pub(super) async fn inspect(&self, sys: &impl System) -> Result<Target> {
+        let (app, plist) = self.installed_files()?;
         let service = self.service(sys).await?;
         ensure!(
             !service.loaded || app.is_some(),
             "unmanaged LaunchAgent already loaded"
         );
         let socket = self.socket_id()?;
-        let probe = ipc::probe_helper(&self.socket).await;
+        let probe = self.managed_probe(sys).await;
         if let Some(pid) = service.pid {
             probe.result.context("cannot confirm the running Helper")?;
             ensure!(
@@ -208,7 +228,7 @@ impl Paths {
                 let service = self.service(sys).await?;
                 if let Some(pid) = service.pid {
                     if sys.alive(pid)? {
-                        let probe = ipc::probe_helper(&self.socket).await;
+                        let probe = self.managed_probe(sys).await;
                         match probe.result {
                             Ok(info) => {
                                 ensure!(
