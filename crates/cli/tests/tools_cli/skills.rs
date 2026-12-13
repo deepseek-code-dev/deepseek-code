@@ -21,7 +21,7 @@ async fn respond(
 }
 
 async fn model_skill_respond(
-    State(requests): State<Arc<Mutex<Vec<Value>>>>,
+    State((requests, batch)): State<(Arc<Mutex<Vec<Value>>>, bool)>,
     Json(body): Json<Value>,
 ) -> impl axum::response::IntoResponse {
     let count = {
@@ -30,7 +30,13 @@ async fn model_skill_respond(
         requests.len()
     };
     let delta = if count == 1 {
-        json!({"tool_calls":[{"index":0,"id":"skill-1","type":"function","function":{"name":"Skill","arguments":json!({"skill":"model-check","args":"specific-target"}).to_string()}}]})
+        let fork = json!({"skill":"model-check","args":"specific-target"});
+        let input = if batch {
+            json!({"skills":["first", "missing", fork, {"skill":"last", "args":"only-last"}]})
+        } else {
+            fork
+        };
+        json!({"tool_calls":[{"index":0,"id":"skill-1","type":"function","function":{"name":"Skill","arguments":input.to_string()}}]})
     } else {
         json!({"content":if count==2 {"Child skill answer"} else {"Final parent answer"}})
     };
@@ -44,10 +50,25 @@ async fn model_skill_respond(
 
 #[tokio::test]
 async fn model_skill_tool_runs_a_real_isolated_child_and_returns_its_result() {
+    run_model_skill(false).await;
+}
+
+#[tokio::test]
+async fn skill_batch_keeps_order_isolation_and_compaction_records_in_one_call() {
+    run_model_skill(true).await;
+}
+
+async fn run_model_skill(batch: bool) {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
     let directory = workspace.join(".claude/skills/model-check");
     std::fs::create_dir_all(&directory).unwrap();
+    if batch {
+        let commands = workspace.join(".claude/commands");
+        std::fs::create_dir_all(&commands).unwrap();
+        std::fs::write(commands.join("first.md"), "FIRST_INLINE_BODY").unwrap();
+        std::fs::write(commands.join("last.md"), "LAST_INLINE_BODY $ARGUMENTS").unwrap();
+    }
     let (shell, script) = if cfg!(windows) {
         ("powershell","Add-Content -LiteralPath 'model-expansions.txt' -Value 'once' -Encoding UTF8; [Console]::Write('模型上下文😀')")
     } else {
@@ -68,7 +89,7 @@ async fn model_skill_tool_runs_a_real_isolated_child_and_returns_its_result() {
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let router = Router::new()
         .route("/v1/chat/completions", post(model_skill_respond))
-        .with_state(requests.clone());
+        .with_state((requests.clone(), batch));
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_dcl"));
     command
@@ -121,11 +142,16 @@ async fn model_skill_tool_runs_a_real_isolated_child_and_returns_its_result() {
     );
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
-    assert!(requests[0]["tools"]
+    let skill = requests[0]["tools"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|tool| tool["function"]["name"] == "Skill"));
+        .find(|tool| tool["function"]["name"] == "Skill")
+        .unwrap();
+    assert_eq!(
+        skill["function"]["parameters"]["properties"]["skills"]["type"],
+        "array"
+    );
     let child = requests[1].to_string();
     assert!(!child.contains("ORIGINAL_PARENT_CONTEXT"));
     assert!(child.contains("specific-target"));
@@ -142,15 +168,40 @@ async fn model_skill_tool_runs_a_real_isolated_child_and_returns_its_result() {
     assert!(child_tools
         .iter()
         .any(|tool| tool["function"]["name"] == "Bash"));
-    assert!(requests[2]["messages"]
+    let results: Vec<_> = requests[2]["messages"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|message| message["role"] == "tool"
-            && message["content"]
-                .as_str()
-                .unwrap_or("")
-                .contains("Child skill answer")));
+        .filter(|message| message["role"] == "tool")
+        .collect();
+    assert_eq!(results.len(), 1);
+    let content = results[0]["content"].as_str().unwrap();
+    assert!(content.contains("Child skill answer"));
+    if batch {
+        use deepseek_code_core::services::turn_context;
+        assert!(!child.contains("FIRST_INLINE_BODY"));
+        assert!(!child.contains("only-last"));
+        let output: Value = serde_json::from_str(content).unwrap();
+        assert_eq!(output["is_error"], false);
+        let items = output["results"].as_array().unwrap();
+        assert_eq!(items.len(), 4);
+        assert!(items[0]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("FIRST_INLINE_BODY"));
+        assert_eq!(items[1], json!({"skill":"missing","error":"Unknown skill"}));
+        assert_eq!(items[2]["skill"], "model-check");
+        assert_eq!(items[2]["result"], "Child skill answer");
+        assert!(items[3]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("LAST_INLINE_BODY only-last"));
+        let saved = turn_context::load(&paths.data_dir, &parent).unwrap();
+        let reminder = turn_context::invoked_skills_reminder(&saved, &[]).unwrap();
+        assert!(reminder.contains("FIRST_INLINE_BODY"));
+        assert!(reminder.contains("LAST_INLINE_BODY only-last"));
+        assert!(!reminder.contains("Child skill answer"));
+    }
     server.abort();
 }
 

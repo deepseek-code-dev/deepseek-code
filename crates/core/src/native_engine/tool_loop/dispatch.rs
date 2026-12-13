@@ -778,28 +778,15 @@ impl ToolLoopExecutor {
 
         if tool_name == "Skill" {
             let result = Box::pin(self.execute_skill_tool(tool_input)).await;
-            // A skill the model ran inline is recorded for after a compaction; its
-            // content is already in this tool result. Slash commands record theirs
-            // in prepare_user_skill.
-            if let Ok(value) = &result {
-                if value["execution"] == "inline" && !self.manual_skill_active {
-                    if let Some(skill) = skill_tool::invoked(value) {
-                        if let Err(error) = self.attach_turn_entry(Vec::new(), Some(skill)) {
-                            tracing::warn!(
-                                module = "ToolLoop",
-                                "Invoked skill was not recorded: {error:#}"
-                            );
-                        }
-                    }
-                }
-            }
             return CallStep::Finished((
                 tool_input.clone(),
                 match &result {
                     Ok(value) => value.to_string(),
                     Err(error) => format!("Skill failed: {error:#}"),
                 },
-                result.is_err(),
+                result
+                    .as_ref()
+                    .map_or(true, |value| value["is_error"] == true),
             ));
         }
 

@@ -124,7 +124,7 @@ pub const LOADABLE_TOOLS_LEAD_IN: &str =
 /// the only place the invocation rule lives, so it names the exact argument,
 /// covers questions about skills themselves, and forbids reading a skill's
 /// files or the CLI instead.
-pub const SKILLS_LEAD_IN: &str = "Available skills: invoke the Skill tool with {\"skill\":\"<name>\"} and optional args; its instructions come back immediately in this turn. Use it when the user asks what a skill does, where skills live, or how to create or load one. Do not open a skill's SKILL.md or INSTRUCTIONS.md with Read or Bash instead: fork isolation and approved shell context must run through the tool.";
+pub const SKILLS_LEAD_IN: &str = "Available skills: invoke the Skill tool with {\"skill\":\"<name>\"} and optional args, or load several at once with {\"skills\":[\"a\",{\"skill\":\"b\",\"args\":\"target\"}]}. Instructions come back in this turn. Use it when the user asks what a skill does, where skills live, or how to create or load one. Do not open a skill's SKILL.md or INSTRUCTIONS.md with Read or Bash instead: fork isolation and approved shell context must run through the tool.";
 
 /// The only behavioral instruction for project experience entries. It lives
 /// here, never in the system prompt or a project's AGENTS.md.
@@ -2855,6 +2855,7 @@ mod tests {
         // code.md keeps the slash-command rule and must name the same tool.
         assert!(system.contains("invoke it via Skill"));
         assert!(SKILLS_LEAD_IN.contains("{\"skill\":\"<name>\"}"));
+        assert!(SKILLS_LEAD_IN.contains("{\"skills\":["));
         assert!(SKILLS_LEAD_IN.contains("Skill tool"));
         assert!(!SKILLS_LEAD_IN.contains("ToolLoad"));
         assert!(skills_reminder(&["- demo: Demo".to_owned()])

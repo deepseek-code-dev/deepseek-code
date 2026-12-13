@@ -18,6 +18,34 @@ pub fn estimate_tokens(text: &str) -> u64 {
     text.len().div_ceil(4) as u64
 }
 
+/// Count each invocation, charging only its own result rather than the whole batch.
+fn skill_events(input: Option<&str>, output: Option<&str>) -> Vec<(String, u64)> {
+    use serde_json::Value;
+    let Some(input) = input.and_then(|s| serde_json::from_str::<Value>(s).ok()) else {
+        return Vec::new();
+    };
+    let output = output.unwrap_or_default();
+    if let Some(name) = input["skill"].as_str() {
+        return vec![(name.to_owned(), estimate_tokens(output))];
+    }
+    let Some(calls) = input["skills"].as_array() else {
+        return Vec::new();
+    };
+    let mut stream = serde_json::Deserializer::from_str(output).into_iter::<Value>();
+    let batch = stream.next().and_then(Result::ok).unwrap_or_default();
+    calls
+        .iter()
+        .enumerate()
+        .filter_map(|(i, call)| {
+            let name = call.as_str().or_else(|| call["skill"].as_str())?;
+            let tokens = batch["results"]
+                .get(i)
+                .map_or(0, |item| estimate_tokens(&item.to_string()));
+            Some((name.trim_start_matches('/').to_owned(), tokens))
+        })
+        .collect()
+}
+
 /// Per skill name, from all Skill tool calls in the database.
 pub fn skill_usage(db: &DbManager, now: DateTime<Utc>) -> Result<BTreeMap<String, Usage>> {
     db.with_conn(|c| skill_snapshot(c, now, &|| false))?
@@ -46,25 +74,20 @@ pub(crate) fn skill_snapshot(
         let (input, output, created_at) = row?;
         // Rows from other writers or older versions may hold malformed data;
         // one bad row must not hide the rest of the history.
-        let Some(name) = input
-            .as_deref()
-            .and_then(|input| serde_json::from_str::<serde_json::Value>(input).ok())
-            .and_then(|input| input.get("skill")?.as_str().map(str::to_owned))
-        else {
-            continue;
-        };
         let Ok(created_at) =
             DateTime::parse_from_rfc3339(&created_at).map(|time| time.with_timezone(&Utc))
         else {
             continue;
         };
-        let entry = usage.entry(name).or_default();
-        entry.uses += 1;
-        if entry.last_used.is_none_or(|last| created_at > last) {
-            entry.last_used = Some(created_at);
-        }
-        if created_at >= since {
-            entry.tokens_7d += estimate_tokens(output.as_deref().unwrap_or(""));
+        for (name, tokens) in skill_events(input.as_deref(), output.as_deref()) {
+            let entry = usage.entry(name).or_default();
+            entry.uses += 1;
+            if entry.last_used.is_none_or(|last| created_at > last) {
+                entry.last_used = Some(created_at);
+            }
+            if created_at >= since {
+                entry.tokens_7d += tokens;
+            }
         }
     }
     Ok(usage)
@@ -185,15 +208,13 @@ pub(crate) fn panel_snapshot_raw(
         };
         let stamp = (created_at.timestamp(), created_at.timestamp_subsec_nanos());
         if tool_name == "Skill" {
-            let Some(name) = input
-                .as_deref()
-                .and_then(|input| serde_json::from_str::<serde_json::Value>(input).ok())
-                .and_then(|input| input.get("skill")?.as_str().map(str::to_owned))
-            else {
-                continue;
-            };
-            let tokens = estimate_tokens(output.as_deref().unwrap_or(""));
-            shard.skills.entry(name).or_default().push((stamp.0, stamp.1, tokens));
+            for (name, tokens) in skill_events(input.as_deref(), output.as_deref()) {
+                shard
+                    .skills
+                    .entry(name)
+                    .or_default()
+                    .push((stamp.0, stamp.1, tokens));
+            }
         } else if let Some((server, _tool)) = tool_name
             .strip_prefix("mcp__")
             .and_then(|rest| rest.split_once("__"))
@@ -369,6 +390,34 @@ mod tests {
         assert_eq!(demo.tokens_7d, 20 + 10);
         assert_eq!(usage["other"].uses, 1);
         assert_eq!(usage["other"].tokens_7d, 0);
+    }
+
+    #[test]
+    fn batch_usage_counts_each_skill_and_only_its_own_output_in_both_scans() {
+        let (_temp, db) = fixture();
+        let now = Utc.with_ymd_and_hms(2026, 11, 11, 12, 0, 0).unwrap();
+        let a = serde_json::json!({"skill":"a", "instructions":"a short body"});
+        let b = serde_json::json!({"skill":"b", "instructions":"b".repeat(80)});
+        let output = serde_json::json!({"execution":"batch", "results":[a, b]});
+        record(
+            &db,
+            "batch",
+            "Skill",
+            Some(r#"{"skills":["a",{"skill":"b","args":"target"}]}"#),
+            Some(&output.to_string()),
+            now,
+        );
+        let usage = skill_usage(&db, now).unwrap();
+        let (panel, _) = db
+            .with_conn(|conn| panel_snapshot(conn, now, &|| false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(usage, panel);
+        for (name, result) in [("a", a), ("b", b)] {
+            assert_eq!(usage[name].uses, 1);
+            assert_eq!(usage[name].last_used, Some(now));
+            assert_eq!(usage[name].tokens_7d, estimate_tokens(&result.to_string()));
+        }
     }
 
     #[test]

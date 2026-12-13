@@ -176,12 +176,32 @@ pub struct ToolDefinition {
     pub summary: Option<String>,
 }
 
+pub(crate) const MAX_SKILLS_PER_CALL: usize = 20;
+
 pub fn get_tool_definitions() -> Vec<ToolDefinition> {
     let bash_tool = shell_tool_description::bash_tool();
     let mut defs = vec![
         image_generation::definition(),
         ToolDefinition {
-        summary: Some("Invoke a skill by name; its instructions come back in this turn".into()), name: "Skill".into(), description: "Invoke a skill by name. The available skills are listed in a system reminder in the conversation, one line each with an optional description and execution context. Pass the exact name from that list without a leading slash; plugin-provided skills use the plugin:skill form. args is optional and is passed to the skill's template. A skill marked context: fork runs in an isolated child conversation and returns its result. Call this tool rather than opening a skill's file yourself; the tool supplies shell context and fork isolation.".into(), input_schema:serde_json::json!({"type":"object","properties":{"skill":{"description":"Exact skill name from the reminder, without a leading slash; plugin skills use plugin:skill.","type":"string"},"args":{"description":"Optional arguments passed to the skill's template.","type":"string"}},"required":["skill"],"additionalProperties":false}) },
+            summary: Some("Invoke one or more skills by name in this turn".into()),
+            name: "Skill".into(),
+            description: "Invoke a skill by name, or pass several in skills, e.g. {\"skills\":[\"a\",{\"skill\":\"b\",\"args\":\"target\"}]}. Use exact names from the available skills reminder, without a leading slash (plugin:skill for plugins). Put arguments on each entry, not at the top level, when batching. Results and errors are returned in order; do not repeat identical calls. A skill marked context: fork runs in an isolated child conversation and returns its result. Call this tool rather than opening a skill's file yourself; the tool supplies shell context and fork isolation.".into(),
+            input_schema: serde_json::json!({
+                "type":"object", "additionalProperties":false,
+                "properties":{
+                    "skill":{"type":"string", "minLength":1, "description":"Exact skill name from the reminder."},
+                    "args":{"type":"string", "description":"Optional arguments passed to the skill's template."},
+                    "skills":{
+                        "type":"array", "minItems":1, "maxItems":MAX_SKILLS_PER_CALL, "uniqueItems":true,
+                        "items":{"anyOf":[
+                            {"type":"string", "minLength":1},
+                            {"type":"object", "properties":{"skill":{"type":"string", "minLength":1}, "args":{"type":"string"}}, "required":["skill"], "additionalProperties":false}
+                        ]}
+                    }
+                },
+                "if":{"required":["skills"]}, "then":{"maxProperties":1}, "else":{"required":["skill"]}
+            }),
+        },
         notebook::definition(),
         lsp::definition(),
         // `worktree` stays dispatchable for older transcripts; the model sees Enter/ExitWorktree.

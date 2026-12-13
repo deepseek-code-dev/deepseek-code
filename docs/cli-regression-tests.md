@@ -1009,6 +1009,7 @@ cargo test --locked -p deepseek-code-core --lib performance::tests::typed_tls_ca
 6. `--data-dir` 与 `DEEPSEEK_CODE_DATA_DIR`：两者选中的非默认数据目录都生效，模型列表和工具使用同一位置，不回退到 `~/.deepseek-code` 或 `~/.claude`。
 7. 内置工作流不得被意外覆盖：在 `<数据目录>/skills/bundled` 放与内置同名的技能，确认仍执行内置定义；直接放在 `<数据目录>/skills/<同名>` 的用户技能按既有规则覆盖内置。插件命名空间技能的行为不变。
 8. 名称兼容：把 frontmatter `name` 写成 `My Skill` 或含 `(`、`&`、`'` 的名称，确认斜杠命令分别为 `/my-skill`、保留标点的旧名称，模型列表和 `Skill` 工具使用同一个名称，不存在大小写不同的第二个别名。再放两个同名的数据目录技能，确认两者都按 `skill_<hash>` 列出，重复运行结果相同。
+9. 批量 `Skill`：`{"skills":["first","missing",{"skill":"model-check","args":"target"},"last"]}` 按序返回各项结果，未知或禁止模型调用的技能不影响其他项，全部失败则工具报错。一次允许 1–20 项，不与顶层 `skill`、`args` 混用；格式错误和重复调用在执行前拒绝。`cargo test --locked -p deepseek-code-core --lib -- skill_tool:: skill_usage::` 覆盖参数、审批中断和逐项统计。`cargo test --locked -p deepseek-code-cli --test tools_cli skills::` 核对真实进程的一次调用、隔离子会话、shell 只执行一次和压缩后的内联技能记录。终端展开调用应按序显示技能名及各自结果，标题不显示参数。
 
 ### N0. 项目 alias
 

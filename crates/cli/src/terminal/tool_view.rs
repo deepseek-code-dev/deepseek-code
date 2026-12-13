@@ -201,6 +201,7 @@ pub(super) fn batch_label(
         "Grep" | "Glob" => ("searches", "; "),
         "WebSearch" => ("queries", ", "),
         "WebFetch" => ("urls", ", "),
+        "Skill" => ("skills", ", "),
         _ => return None,
     };
     let items: Vec<_> = input[key]
@@ -212,6 +213,10 @@ pub(super) fn batch_label(
                 super::progress::single_line(entry.as_str()?)
             )),
             "WebFetch" => entry.as_str().map(super::progress::single_line),
+            "Skill" => entry
+                .as_str()
+                .or_else(|| entry["skill"].as_str())
+                .map(printable),
             _ => Some(search_argument(entry, workspace, expanded)),
         })
         .filter(|item| !item.is_empty())
@@ -238,6 +243,9 @@ pub fn label(name: &str, input: &Value, workspace: Option<&std::path::Path>) -> 
         return format!("McpInstall({}, {}, {})", field(id), field(server), field(transport));
     }
     if name == "Skill" {
+        if let Some(label) = batch_label(name, input, workspace, false) {
+            return label;
+        }
         if let Some(skill) = input["skill"].as_str().or_else(|| input["name"].as_str()) {
             return format!("Skill({})", printable(skill));
         }
@@ -714,6 +722,26 @@ fn raw_result_text(output: &str) -> String {
     }
     if let Some(agents) = fields.get("agents").and_then(Value::as_array) {
         return agents.iter().map(|agent| format!("- {} · {} · {}", agent["name"].as_str().unwrap_or("Agent").lines().next().unwrap_or("Agent"), agent["kind"].as_str().unwrap_or("agent"), agent["status"].as_str().unwrap_or("unknown"))).collect::<Vec<_>>().join("\n");
+    }
+    if fields.get("execution").and_then(Value::as_str) == Some("batch") {
+        if let Some(results) = fields.get("results").and_then(Value::as_array) {
+            return results
+                .iter()
+                .map(|item| {
+                    let skill = item["skill"].as_str().unwrap_or("?");
+                    let text = if let Some(error) = item["error"].as_str() {
+                        format!("Error: {error}")
+                    } else {
+                        item["instructions"]
+                            .as_str()
+                            .or_else(|| item["result"].as_str())
+                            .map_or_else(|| item.to_string(), |text| text.trim_end().to_owned())
+                    };
+                    format!("Skill({skill})\n{text}")
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+        }
     }
     if let Some(instructions) = fields.get("instructions").and_then(Value::as_str) {
         return instructions.trim_end().into();
@@ -2291,6 +2319,21 @@ mod result_regressions {
         assert_eq!(
             result_text(r#"{"content":"No entries found","entries":[]}"#),
             "No entries found"
+        );
+    }
+
+    #[test]
+    fn batch_skill_labels_and_results_keep_order_without_showing_args_in_the_label() {
+        let input = serde_json::json!({"skills":["a", {"skill":"b", "args":"target"}, "c"]});
+        assert_eq!(label("Skill", &input, None), "Skill(a, b, c)");
+        let output = serde_json::json!({"execution":"batch", "results":[
+            {"skill":"a", "instructions":"Body"},
+            {"skill":"b", "error":"Unknown skill"},
+            {"skill":"c", "result":"Child answer"}
+        ]});
+        assert_eq!(
+            result_text(&output.to_string()),
+            "Skill(a)\nBody\n\nSkill(b)\nError: Unknown skill\n\nSkill(c)\nChild answer"
         );
     }
 
