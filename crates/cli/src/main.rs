@@ -7,10 +7,6 @@ mod linux_terminal;
 #[macro_use]
 mod terminal_output;
 mod request_attempts;
-#[path = "../../acp/src/lib.rs"]
-mod acp;
-#[path = "../../app-server/src/lib.rs"]
-mod app_server;
 mod signals;
 mod session_export;
 // Local command output shares the terminal's display-only history.
@@ -896,9 +892,25 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 .then(|| cli.permission_mode.to_possible_value())
                 .flatten()
                 .map(|value| value.get_name().to_owned());
+            let engine = headless::DclEngine(paths.clone());
+            let (input, output) = (tokio::io::stdin(), tokio::io::stdout());
             return match command {
-                Commands::Acp => acp::run(paths.clone(), mode).await,
-                _ => app_server::run(paths.clone(), mode).await,
+                Commands::Acp => {
+                    let options = deepseek_code_acp::Options {
+                        permission_mode: mode,
+                        model: std::env::var("DCL_ACP_MODEL").ok().filter(|m| !m.is_empty()),
+                    };
+                    deepseek_code_acp::serve(engine, options, input, output).await
+                }
+                _ => {
+                    let options = deepseek_code_app_server::Options {
+                        home: paths.data_dir.clone(),
+                        permission_mode: mode,
+                        local_image: deepseek_code_core::runtime::image_block_from_file,
+                        normalize_images: deepseek_code_core::runtime::normalize_user_content,
+                    };
+                    deepseek_code_app_server::serve(engine, options, input, output).await
+                }
             };
         }
         Some(Commands::InitEnv { target, dry_run }) => {

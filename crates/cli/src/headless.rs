@@ -8,7 +8,20 @@
 //! the caller answers tool approvals and may steer or cancel the turn through
 //! [`Control`].
 use anyhow::{Context, Result};
-use deepseek_code_core::executable::{self, START_ERROR};
+use deepseek_code_core::{
+    db::{
+        conversation_repo::ConversationRow,
+        project_repo::ProjectRow,
+        session_store::{ProjectEdit, Projects},
+    },
+    executable::{self, START_ERROR},
+    native_engine::provider_manager::{catalog_input, Provider},
+    runtime::RuntimePaths,
+};
+use deepseek_code_headless::{
+    Control, Controls, Conversation, Engine, Events, Model, Models, Project, Stop, TurnEvent,
+    TurnRequest, Verdict,
+};
 use serde_json::{json, Value};
 use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 use tokio::{
@@ -27,66 +40,155 @@ const START_GRACE: Duration = Duration::from_secs(60);
 /// their MCP servers running.
 const IDLE: Duration = Duration::from_secs(10 * 60);
 
-pub struct TurnRequest {
-    pub data_dir: PathBuf,
-    pub cwd: PathBuf,
-    pub session_id: String,
-    /// Resume the saved conversation instead of creating it.
-    pub resume: bool,
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    pub permission_mode: Option<String>,
-    /// A sandbox mode passed as `--sandbox`; none leaves the child's settings.
-    pub sandbox: Option<String>,
-    /// SDK user message content: a string or text/`image_url` blocks.
-    pub content: Value,
+pub struct DclEngine(pub RuntimePaths);
+
+impl Engine for DclEngine {
+    type Session = Worker;
+
+    async fn turn(
+        &self,
+        session: &Worker,
+        request: TurnRequest,
+        events: Events,
+        control: Controls,
+    ) -> Result<Stop> {
+        session
+            .run(self.0.data_dir.clone(), request, events, control)
+            .await
+    }
+
+    fn saved(&self, id: &str) -> bool {
+        self.0
+            .open_stores()
+            .and_then(|stores| stores.global().conversation(id))
+            .is_ok_and(|row| row.is_some())
+    }
+
+    fn history(&self, id: &str) -> Result<Option<(Conversation, Vec<Value>)>> {
+        let (row, messages) = self.0.open_stores()?.conversation_detail(id)?;
+        Ok(row.map(|row| (conversation(row), messages)))
+    }
+
+    fn sessions(&self) -> Result<Vec<Conversation>> {
+        Ok(self
+            .0
+            .list_published_sessions()?
+            .into_iter()
+            .map(conversation)
+            .collect())
+    }
+
+    fn models(&self) -> Models {
+        let default_effort = crate::config::default_effort(&self.0)
+            .ok()
+            .flatten()
+            .and_then(|effort| serde_json::to_value(effort).ok())
+            .and_then(|v| v.as_str().map(str::to_owned));
+        let entries = model_catalog(&self.0.providers().unwrap_or_default());
+        let default = configured_default(&self.0);
+        let default_input = default
+            .as_deref()
+            .filter(|id| !entries.iter().any(|m| m.id == *id))
+            .and_then(catalog_input);
+        Models {
+            entries,
+            default,
+            default_effort,
+            default_input,
+        }
+    }
+
+    fn projects(&self) -> Result<Vec<Project>> {
+        Ok(self
+            .0
+            .open_stores()?
+            .projects()?
+            .into_iter()
+            .filter(|p| !p.is_archived)
+            .map(project)
+            .collect())
+    }
+
+    fn create_project(&self, name: String, root: PathBuf) -> Result<Project> {
+        let stores = self.0.open_stores()?;
+        let matches = |path: &str| {
+            PathBuf::from(path)
+                .canonicalize()
+                .unwrap_or_else(|_| PathBuf::from(path))
+                == root
+        };
+        // Creating the same root again returns the existing project.
+        let existing = stores.projects()?.into_iter().find(|project| {
+            !project.is_archived && project.folders.iter().any(|folder| matches(&folder.path))
+        });
+        let row = match existing {
+            Some(row) => row,
+            None => stores.create_project(
+                &uuid::Uuid::new_v4().to_string(),
+                &ProjectEdit {
+                    name: Some(name),
+                    folders: Some(vec![root.display().to_string()]),
+                    ..Default::default()
+                },
+            )?,
+        };
+        // Choosing this folder is the user's trust decision, not a grant for other roots.
+        let folders: Vec<String> = row
+            .folders
+            .iter()
+            .filter(|folder| !folder.trusted && matches(&folder.path))
+            .map(|folder| folder.path.clone())
+            .collect();
+        Ok(project(if folders.is_empty() {
+            row
+        } else {
+            stores.trust_project(&row.id, &folders)?
+        }))
+    }
+
+    fn fork(&self, id: &str) -> Result<String> {
+        self.0.open_stores()?.branch_conversation(id, None, None)
+    }
+
+    fn rename(&self, id: &str, name: &str) -> Result<()> {
+        self.0.open_stores()?.rename_session(id, name)
+    }
+
+    fn archive(&self, id: &str, archived: bool) -> Result<()> {
+        self.0
+            .open_stores()?
+            .open_session(id)?
+            .set_archived(archived)
+    }
 }
 
-pub enum TurnEvent {
-    Text(String),
-    Thinking(String),
-    ToolStart {
-        id: String,
-        name: String,
-        input: Value,
-    },
-    ToolResult {
-        id: String,
-        failed: bool,
-        output: String,
-    },
-    /// A tool waits for approval. The reply closes when the turn ends
-    /// without an answer.
-    Permission {
-        id: String,
-        name: String,
-        input: Value,
-        reply: oneshot::Sender<Verdict>,
-    },
+fn conversation(row: ConversationRow) -> Conversation {
+    Conversation {
+        id: row.id,
+        title: row.title,
+        workspace_path: row.workspace_path,
+        model: row
+            .model
+            .filter(|model| !model.is_empty())
+            .map(|model| qualified(row.provider.as_deref(), model)),
+        archived: row.archived,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
 }
 
-/// A client's answer to a tool approval.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Verdict {
-    Deny,
-    /// Allow this call only.
-    Once,
-    /// Allow this call, and calls like it for the rest of the session.
-    Session,
-}
-
-pub enum Control {
-    /// Interrupt the turn so it is recorded as cancelled.
-    Cancel,
-    /// Add a user message to the running turn.
-    Steer(Value),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Stop {
-    EndTurn,
-    MaxTokens,
-    Cancelled,
+fn project(row: ProjectRow) -> Project {
+    Project {
+        id: row.id,
+        name: row.name,
+        folders: row
+            .folders
+            .into_iter()
+            .map(|folder| PathBuf::from(folder.path))
+            .collect(),
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
 }
 
 /// The settings a child is started with; a turn with other settings gets a
@@ -191,13 +293,14 @@ impl Worker {
     /// channel does not cancel the turn.
     pub async fn run(
         &self,
+        data_dir: PathBuf,
         request: TurnRequest,
         events: mpsc::UnboundedSender<TurnEvent>,
         control: mpsc::UnboundedReceiver<Control>,
     ) -> Result<Stop> {
         let mut slot = self.0.lock().await;
         let launch = Launch {
-            data_dir: request.data_dir,
+            data_dir,
             cwd: request.cwd,
             session_id: request.session_id,
             model: request.model,
@@ -489,21 +592,6 @@ async fn write_frame(stdin: &mut ChildStdin, frame: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Whether the conversation is already saved, so the next turn resumes it
-/// instead of creating it.
-pub async fn saved(paths: &deepseek_code_core::runtime::RuntimePaths, id: &str) -> bool {
-    let paths = paths.clone();
-    let id = id.to_owned();
-    tokio::task::spawn_blocking(move || {
-        paths
-            .open_stores()
-            .and_then(|stores| stores.global().conversation(&id))
-            .is_ok_and(|row| row.is_some())
-    })
-    .await
-    .unwrap_or(false)
-}
-
 /// The model `dcl -p` uses without `-m`, in `provider::model` form when it
 /// comes from a configured provider.
 pub fn configured_default(paths: &deepseek_code_core::runtime::RuntimePaths) -> Option<String> {
@@ -525,9 +613,7 @@ pub fn qualified(provider: Option<&str>, model: String) -> String {
 }
 
 /// Every enabled text model of every enabled provider: `provider::model` id and display name.
-pub fn model_catalog(
-    providers: &[deepseek_code_core::native_engine::provider_manager::Provider],
-) -> Vec<(String, String)> {
+fn model_catalog(providers: &[Provider]) -> Vec<Model> {
     providers
         .iter()
         .filter(|provider| provider.enabled)
@@ -542,44 +628,14 @@ pub fn model_catalog(
                     } else {
                         &model.name
                     };
-                    (
-                        format!("{}::{}", provider.id, model.id),
-                        format!("{name} ({})", provider.name),
-                    )
+                    Model {
+                        id: format!("{}::{}", provider.id, model.id),
+                        name: format!("{name} ({})", provider.name),
+                        input: model.inputs(),
+                    }
                 })
         })
         .collect()
-}
-
-/// Plain text of stored content: a string or the text blocks of an array.
-pub fn content_text(content: &Value) -> String {
-    match content {
-        Value::String(text) => text.clone(),
-        Value::Array(blocks) => blocks
-            .iter()
-            .filter(|block| block["type"] == "text")
-            .filter_map(|block| block["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n"),
-        _ => String::new(),
-    }
-}
-
-/// Shell results arrive as a JSON document; show their stdout/stderr like a terminal.
-pub fn tool_output(output: &str) -> String {
-    match shell_result(output) {
-        Some((text, _)) => text,
-        None => output.to_owned(),
-    }
-}
-
-/// Terminal text and exit code of a shell result document.
-pub fn shell_result(output: &str) -> Option<(String, Option<i64>)> {
-    let value = serde_json::from_str::<Value>(output).ok()?;
-    value.get("exit_code")?;
-    let stdout = value["stdout"].as_str().unwrap_or("");
-    let stderr = value["stderr"].as_str().unwrap_or("");
-    Some((format!("{stdout}{stderr}"), value["exit_code"].as_i64()))
 }
 
 #[cfg(test)]
@@ -587,15 +643,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shell_results_show_terminal_output() {
-        let shell = r#"{"exit_code":2,"stdout":"hi\n","stderr":"oops\n"}"#;
-        assert_eq!(tool_output(shell), "hi\noops\n");
-        assert_eq!(
-            shell_result(shell),
-            Some(("hi\noops\n".to_owned(), Some(2)))
-        );
-        assert_eq!(tool_output("plain"), "plain");
-        assert_eq!(shell_result(r#"{"other":1}"#), None);
+    fn catalog_lists_enabled_text_models_of_enabled_providers() {
+        let provider = |id: &str, enabled: bool| {
+            serde_json::from_value(json!({
+                "id": id, "name": id.to_uppercase(), "base_url":"http://127.0.0.1:1", "api_key":"",
+                "api_format":"openai", "enabled":enabled, "models":[
+                    {"id":"flash","name":"flash name","enabled":true,"input":["text","image"],"supports_web_search":false},
+                    {"id":"off","name":"off","enabled":false,"input":["text"],"supports_web_search":false},
+                    {"id":"image","name":"image","enabled":true,"input":["image"],"supports_web_search":false}
+                ]
+            })).unwrap()
+        };
+        let catalog = model_catalog(&[provider("ds", true), provider("gone", false)]);
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(catalog[0].id, "ds::flash");
+        assert_eq!(catalog[0].name, "flash name (DS)");
+        assert_eq!(catalog[0].input, Some(vec!["text".into(), "image".into()]));
     }
 
     #[test]
@@ -606,18 +669,6 @@ mod tests {
             "deepseek-flash"
         );
         assert_eq!(qualified(None, "sonnet".into()), "sonnet");
-    }
-
-    #[test]
-    fn stored_content_text_joins_text_blocks() {
-        assert_eq!(content_text(&json!("plain")), "plain");
-        assert_eq!(
-            content_text(
-                &json!([{"type":"text","text":"a"},{"type":"image_url"},{"type":"text","text":"b"}])
-            ),
-            "a\n\nb"
-        );
-        assert_eq!(content_text(&json!(null)), "");
     }
 
     #[test]

@@ -1,10 +1,7 @@
-//! `dcl acp`: an Agent Client Protocol (ACP) server over stdio.
+//! An Agent Client Protocol (ACP) server over a pair of asynchronous streams.
 //!
-//! ACP clients (Zed, ds-harness-remote, ...) speak JSON-RPC 2.0 on stdin/stdout.
-//! Every prompt runs one headless `dcl` turn in SDK stream-json mode, so the real
-//! engine, tools, permissions, and persisted session are shared with `dcl` and
-//! Desktop. The first turn of an ACP session creates the conversation with
-//! `--session-id`; later turns resume it with `--resume`.
+//! ACP clients (Zed, ds-harness-remote, ...) speak JSON-RPC 2.0. Each
+//! prompt runs one turn on the supplied [`Engine`].
 //!
 //! Supported: `initialize`, `authenticate`, `session/new`, `session/load`,
 //! `session/list`, `session/prompt`, `session/cancel`, `session/set_model`.
@@ -12,33 +9,37 @@
 //! `agent_thought_chunk`, `tool_call`, `tool_call_update`); `session/load`
 //! replays the saved conversation with the same updates plus
 //! `user_message_chunk`. Tool approvals go through `session/request_permission`
-//! (single-use allow/reject). Cancelling interrupts the running turn so it is
-//! recorded as cancelled, and stops the process only if it does not finish.
-use crate::headless::{
-    self, configured_default, content_text, model_catalog, qualified, tool_output, Control, Stop,
-    TurnEvent, Verdict,
-};
+//! (allow once, allow for session or reject). Cancelling interrupts the running turn.
 use anyhow::Result;
-use deepseek_code_core::runtime::RuntimePaths;
+pub use deepseek_code_headless as headless;
+use headless::{
+    blocking, content_text, tool_output, Control, Engine, Model, Stop, TurnEvent, Verdict,
+};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
         Arc,
     },
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader},
     sync::{mpsc, oneshot, Mutex},
 };
 
-const PROTOCOL_VERSION: i64 = 1;
+pub const PROTOCOL_VERSION: i64 = 1;
 /// Sessions per `session/list` page.
 const LIST_PAGE: usize = 100;
 
-struct Session {
+#[derive(Default)]
+pub struct Options {
+    pub permission_mode: Option<String>,
+    pub model: Option<String>,
+}
+
+struct Session<S> {
     cwd: PathBuf,
     /// Model chosen with `session/set_model` (or `DCL_ACP_MODEL`), passed as `-m`.
     model: Mutex<Option<String>>,
@@ -47,45 +48,51 @@ struct Session {
     default_model: Option<String>,
     /// Controls the running turn, if any.
     control: Mutex<Option<mpsc::UnboundedSender<Control>>>,
-    /// The session's `dcl` child, kept between turns.
-    worker: headless::Worker,
+    worker: S,
 }
 
-struct Server {
-    paths: RuntimePaths,
-    /// `--permission-mode` given to `dcl acp`, forwarded to every turn.
-    permission_mode: Option<String>,
+struct Server<E: Engine> {
+    engine: Arc<E>,
+    options: Options,
     out: mpsc::UnboundedSender<Value>,
-    sessions: Mutex<HashMap<String, Arc<Session>>>,
+    sessions: Mutex<HashMap<String, Arc<Session<E::Session>>>>,
     /// Responses to requests this agent sent to the client (permission prompts).
     pending: Mutex<HashMap<i64, oneshot::Sender<Value>>>,
     next_id: AtomicI64,
+    disconnected: AtomicBool,
 }
 
 type RpcResult = Result<Value, (i64, String)>;
 
-pub async fn run(paths: RuntimePaths, permission_mode: Option<String>) -> Result<()> {
-    let (out, mut rx) = mpsc::unbounded_channel::<Value>();
-    let writer = tokio::spawn(async move {
-        let mut stdout = tokio::io::stdout();
-        while let Some(value) = rx.recv().await {
-            let mut line = value.to_string();
-            line.push('\n');
-            if stdout.write_all(line.as_bytes()).await.is_err() || stdout.flush().await.is_err() {
-                break;
-            }
-        }
-    });
+/// Serve one connection until EOF. The streams may be borrowed or pinned.
+pub async fn serve<E: Engine>(
+    engine: E,
+    options: Options,
+    input: impl AsyncRead,
+    output: impl AsyncWrite,
+) -> Result<()> {
+    let (out, rx) = mpsc::unbounded_channel();
     let server = Arc::new(Server {
-        paths,
-        permission_mode,
+        engine: Arc::new(engine),
+        options,
         out,
         sessions: Mutex::default(),
         pending: Mutex::default(),
         next_id: AtomicI64::new(1),
+        disconnected: AtomicBool::new(false),
     });
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    while let Some(line) = lines.next_line().await? {
+    tokio::join!(read(server, input), headless::write_lines(output, rx)).0
+}
+
+async fn read<E: Engine>(server: Arc<Server<E>>, input: impl AsyncRead) -> Result<()> {
+    tokio::pin!(input);
+    let mut lines = BufReader::new(input).lines();
+    let result = loop {
+        let line = match lines.next_line().await {
+            Ok(Some(line)) => line,
+            Ok(None) => break Ok(()),
+            Err(error) => break Err(error.into()),
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -101,16 +108,15 @@ pub async fn run(paths: RuntimePaths, permission_mode: Option<String>) -> Result
                 let _ = tx.send(message);
             }
         }
-    }
-    // Client closed stdin: stop every running turn and flush output.
+    };
+    // Stop every running turn and flush output before returning to the host.
+    server.disconnected.store(true, Ordering::Release);
     for session in server.sessions.lock().await.values() {
         if let Some(control) = session.control.lock().await.take() {
             let _ = control.send(Control::Cancel);
         }
     }
-    drop(server);
-    let _ = writer.await;
-    Ok(())
+    result
 }
 
 fn error_response(id: Value, code: i64, message: &str) -> Value {
@@ -125,7 +131,7 @@ fn internal(error: impl std::fmt::Display) -> (i64, String) {
     (-32603, error.to_string())
 }
 
-impl Server {
+impl<E: Engine> Server<E> {
     fn send(&self, value: Value) {
         let _ = self.out.send(value);
     }
@@ -179,29 +185,14 @@ impl Server {
 
     /// Enabled models plus the one a new session would use, read fresh so a
     /// provider configured while the server runs shows up in the next session.
-    async fn models(&self) -> (Vec<(String, String)>, Option<String>) {
-        let paths = self.paths.clone();
-        tokio::task::spawn_blocking(move || {
-            let catalog = paths
-                .providers()
-                .map(|providers| model_catalog(&providers))
-                .unwrap_or_default();
-            (catalog, configured_default(&paths))
-        })
-        .await
-        .unwrap_or_default()
-    }
-
     async fn register(&self, id: String, cwd: PathBuf, default_model: Option<String>) -> RpcResult {
-        let (catalog, configured) = self.models().await;
+        let models = blocking(&self.engine, |engine| Ok(engine.models()))
+            .await
+            .unwrap_or_default();
         let session = Arc::new(Session {
             cwd,
-            model: Mutex::new(
-                std::env::var("DCL_ACP_MODEL")
-                    .ok()
-                    .filter(|m| !m.is_empty()),
-            ),
-            default_model: default_model.or(configured),
+            model: Mutex::new(self.options.model.clone()),
+            default_model: default_model.or(models.default),
             control: Mutex::new(None),
             worker: Default::default(),
         });
@@ -213,7 +204,7 @@ impl Server {
             .or_else(|| session.default_model.clone());
         self.sessions.lock().await.insert(id.clone(), session);
         let mut result = json!({"sessionId": id});
-        if let Some(models) = models_state(&catalog, current.as_deref()) {
+        if let Some(models) = models_state(&models.entries, current.as_deref()) {
             result["models"] = models;
         }
         Ok(result)
@@ -237,23 +228,16 @@ impl Server {
                 return Err((-32000, "A prompt is running in this session".to_owned()));
             }
         }
-        let paths = self.paths.clone();
         let lookup = id.clone();
-        let (row, messages) =
-            tokio::task::spawn_blocking(move || paths.open_stores()?.conversation_detail(&lookup))
-                .await
-                .map_err(internal)?
-                .map_err(|error| internal(format!("{error:#}")))?;
-        let row = row.ok_or_else(|| invalid("Unknown sessionId"))?;
+        let (row, messages) = blocking(&self.engine, move |engine| engine.history(&lookup))
+            .await
+            .map_err(|error| internal(format!("{error:#}")))?
+            .ok_or_else(|| invalid("Unknown sessionId"))?;
         // The saved conversation must be replayed before the response.
         for update in history_updates(&messages) {
             self.notify(&id, update);
         }
-        let saved = row
-            .model
-            .filter(|model| !model.is_empty())
-            .map(|model| qualified(row.provider.as_deref(), model));
-        let mut result = self.register(id, cwd, saved).await?;
+        let mut result = self.register(id, cwd, row.model).await?;
         result
             .as_object_mut()
             .map(|fields| fields.remove("sessionId"));
@@ -277,10 +261,8 @@ impl Server {
                 .map_err(|_| invalid("Invalid cursor"))?,
             None => 0,
         };
-        let paths = self.paths.clone();
-        let rows = tokio::task::spawn_blocking(move || paths.list_published_sessions())
+        let rows = blocking(&self.engine, Engine::sessions)
             .await
-            .map_err(internal)?
             .map_err(|error| internal(format!("{error:#}")))?;
         let entries = rows
             .into_iter()
@@ -302,7 +284,10 @@ impl Server {
         Ok(session_page(entries, cwd.as_deref(), offset))
     }
 
-    async fn session(&self, params: &Value) -> Result<(String, Arc<Session>), (i64, String)> {
+    async fn session(
+        &self,
+        params: &Value,
+    ) -> Result<(String, Arc<Session<E::Session>>), (i64, String)> {
         let id = params["sessionId"].as_str().unwrap_or("").to_owned();
         let session = self.sessions.lock().await.get(&id).cloned();
         session
@@ -343,6 +328,10 @@ impl Server {
                     "A prompt is already running for this session".to_owned(),
                 ));
             }
+            // EOF can precede registration when the last line was buffered.
+            if self.disconnected.load(Ordering::Acquire) {
+                let _ = control_tx.send(Control::Cancel);
+            }
             *slot = Some(control_tx);
         }
         let outcome = self.run_turn(&id, &session, text, control_rx).await;
@@ -358,23 +347,24 @@ impl Server {
     async fn run_turn(
         self: &Arc<Self>,
         id: &str,
-        session: &Arc<Session>,
+        session: &Session<E::Session>,
         text: String,
         control: mpsc::UnboundedReceiver<Control>,
     ) -> Result<Stop> {
         let request = headless::TurnRequest {
-            data_dir: self.paths.data_dir.clone(),
             cwd: session.cwd.clone(),
             session_id: id.to_owned(),
-            resume: headless::saved(&self.paths, id).await,
+            resume: headless::saved(&self.engine, id).await,
             model: session.model.lock().await.clone(),
             effort: None,
-            permission_mode: self.permission_mode.clone(),
+            permission_mode: self.options.permission_mode.clone(),
             sandbox: None,
             content: json!(text),
         };
         let (events_tx, mut events) = mpsc::unbounded_channel();
-        let turn = session.worker.run(request, events_tx, control);
+        let turn = self
+            .engine
+            .turn(&session.worker, request, events_tx, control);
         tokio::pin!(turn);
         let mut announced: HashSet<String> = HashSet::new();
         let outcome = loop {
@@ -493,15 +483,15 @@ fn canonical(path: &Path) -> PathBuf {
 
 /// The ACP `models` state; the current model is listed even when it is not
 /// a catalog entry (an alias or a temporary provider).
-fn models_state(catalog: &[(String, String)], current: Option<&str>) -> Option<Value> {
+fn models_state(catalog: &[Model], current: Option<&str>) -> Option<Value> {
     let current = current
         .map(str::to_owned)
-        .or_else(|| catalog.first().map(|(id, _)| id.clone()))?;
+        .or_else(|| catalog.first().map(|model| model.id.clone()))?;
     let mut available: Vec<Value> = catalog
         .iter()
-        .map(|(id, name)| json!({"modelId": id, "name": name}))
+        .map(|model| json!({"modelId": model.id, "name": model.name}))
         .collect();
-    if !catalog.iter().any(|(id, _)| *id == current) {
+    if !catalog.iter().any(|model| model.id == current) {
         available.insert(0, json!({"modelId": current, "name": current}));
     }
     Some(json!({"currentModelId": current, "availableModels": available}))
@@ -672,6 +662,51 @@ fn tool_result(call: &str, failed: bool, output: &str) -> Value {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn eof_interrupts_a_buffered_prompt_and_flushes_the_response() {
+        use tokio::io::{duplex, split, AsyncWriteExt};
+        struct Fake;
+        impl Engine for Fake {
+            type Session = ();
+
+            async fn turn(
+                &self,
+                _: &(),
+                request: headless::TurnRequest,
+                _: headless::Events,
+                mut control: headless::Controls,
+            ) -> Result<Stop> {
+                assert!(!request.resume);
+                assert!(matches!(control.try_recv(), Ok(Control::Cancel)));
+                Ok(Stop::Cancelled)
+            }
+        }
+
+        let (peer, client) = duplex(4096);
+        let (read, write) = split(peer);
+        let server = tokio::spawn(serve(Fake, Options::default(), read, write));
+        let (read, mut write) = split(client);
+        let mut lines = BufReader::new(read).lines();
+        let new = json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":std::env::current_dir().unwrap()}});
+        write
+            .write_all(format!("{new}\n").as_bytes())
+            .await
+            .unwrap();
+        let result: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        let prompt = json!({"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{
+            "sessionId":result["result"]["sessionId"],"prompt":[{"type":"text","text":"go"}]
+        }});
+        write
+            .write_all(format!("{prompt}\n").as_bytes())
+            .await
+            .unwrap();
+        write.shutdown().await.unwrap();
+        server.await.unwrap().unwrap();
+        let done: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(done["result"]["stopReason"], "cancelled");
+    }
+
     #[test]
     fn prompt_text_joins_text_and_context() {
         let blocks = json!([
@@ -698,47 +733,13 @@ mod tests {
         assert_eq!(tool_title("Task", &json!({})), "Task");
     }
 
-    fn provider(
-        id: &str,
-        enabled: bool,
-        models: Value,
-    ) -> deepseek_code_core::native_engine::provider_manager::Provider {
-        serde_json::from_value(json!({
-            "id": id, "name": id.to_uppercase(), "base_url": "http://127.0.0.1:1", "api_key": "",
-            "api_format": "openai", "enabled": enabled, "models": models
-        }))
-        .unwrap()
-    }
-
-    fn model(id: &str, enabled: bool, text: bool) -> Value {
-        json!({"id": id, "name": format!("{id} name"), "enabled": enabled,
-               "input": if text { ["text"] } else { ["image"] },
-               "supports_tools": true, "supports_streaming": true, "supports_web_search": false})
-    }
-
-    #[test]
-    fn catalog_lists_enabled_text_models_of_enabled_providers() {
-        let providers = vec![
-            provider(
-                "ds",
-                true,
-                json!([
-                    model("flash", true, true),
-                    model("off", false, true),
-                    model("image", true, false)
-                ]),
-            ),
-            provider("gone", false, json!([model("pro", true, true)])),
-        ];
-        assert_eq!(
-            model_catalog(&providers),
-            vec![("ds::flash".to_owned(), "flash name (DS)".to_owned())]
-        );
-    }
-
     #[test]
     fn models_state_keeps_the_current_model_listed() {
-        let catalog = vec![("ds::flash".to_owned(), "Flash".to_owned())];
+        let catalog = vec![Model {
+            id: "ds::flash".to_owned(),
+            name: "Flash".to_owned(),
+            input: None,
+        }];
         let state = models_state(&catalog, Some("ds::flash")).unwrap();
         assert_eq!(state["currentModelId"], "ds::flash");
         assert_eq!(state["availableModels"].as_array().unwrap().len(), 1);

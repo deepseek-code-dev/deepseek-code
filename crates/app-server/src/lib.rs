@@ -1,12 +1,11 @@
-//! `dcl app-server`: the Codex app-server protocol over stdio.
+//! The Codex app-server protocol over a pair of asynchronous streams.
 //!
 //! Clients written for `codex app-server` (for example ds-harness-remote's
 //! CodeX backend) can drive dcl by pointing their codex command at `dcl`.
 //! Messages are JSON-RPC lines without the `jsonrpc` field, as in Codex.
 //!
-//! A thread is a dcl session. Every turn runs one headless `dcl -p` child
-//! (see [`crate::headless`]), so sessions are shared with `dcl --resume` and
-//! Desktop. Turn output becomes Codex items: text is an `agentMessage`,
+//! A thread is one session of the supplied [`Engine`]. Turn output becomes
+//! Codex items: text is an `agentMessage`,
 //! thinking a `reasoning` item, Bash a `commandExecution`, file edits a
 //! `fileChange`, MCP tools an `mcpToolCall` and other tools a
 //! `dynamicToolCall`. Tool approvals are sent as
@@ -18,33 +17,30 @@
 //! `thread/name/set`, `thread/archive`, `thread/unarchive`,
 //! `thread/unsubscribe`, `thread/settings/update`, `turn/start`,
 //! `turn/steer` and `turn/interrupt`.
-use crate::headless::{
-    self, configured_default, content_text, qualified, shell_result, Control, Stop, TurnEvent,
-    Verdict,
-};
 use anyhow::Result;
-use deepseek_code_core::{
-    db::{conversation_repo::ConversationRow, session_store::Projects},
-    runtime::RuntimePaths,
+pub use deepseek_code_app_server_protocol as protocol;
+pub use deepseek_code_headless as headless;
+use headless::{
+    content_text, shell_result, Control, Conversation, Engine, Models, Stop, TurnEvent, Verdict,
+};
+use protocol::{
+    method, Notification, Request, Response, INTERNAL_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND,
+    PARSE_ERROR, VERSION,
 };
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
         Arc, Mutex,
     },
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader},
     sync::{mpsc, oneshot},
 };
 
-/// Codex's JSON-RPC error codes.
-const INVALID_REQUEST: i64 = -32600;
-const METHOD_NOT_FOUND: i64 = -32601;
-const INTERNAL_ERROR: i64 = -32603;
 /// Reasoning efforts a turn may pick, by Codex name; `none` turns thinking off.
 const EFFORTS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
 /// The most text a saved reasoning or tool output item replays. A long turn
@@ -54,7 +50,29 @@ const HISTORY_TEXT_LIMIT: usize = 8 * 1024;
 
 type RpcResult = Result<Value, (i64, String)>;
 
-struct Thread {
+/// Host settings and attachment policy. Embedded hosts do not implicitly
+/// grant clients read access to local files.
+pub struct Options {
+    pub home: PathBuf,
+    pub permission_mode: Option<String>,
+    /// Turn a permitted file into an SDK `image_url` block.
+    pub local_image: fn(&Path) -> Result<Value>,
+    /// Validate the complete array of text and image blocks before dispatch.
+    pub normalize_images: fn(&Value) -> Result<Value>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            home: PathBuf::new(),
+            permission_mode: None,
+            local_image: |_| anyhow::bail!("Local images are not enabled"),
+            normalize_images: |content| Ok(content.clone()),
+        }
+    }
+}
+
+struct Thread<S> {
     id: String,
     cwd: PathBuf,
     created_at: i64,
@@ -62,8 +80,7 @@ struct Thread {
     /// resumed thread, otherwise dcl's configured default.
     default_model: Option<String>,
     state: Mutex<ThreadState>,
-    /// The thread's `dcl` child, kept between turns.
-    worker: headless::Worker,
+    worker: S,
 }
 
 struct ThreadState {
@@ -91,20 +108,20 @@ struct Active {
     control: mpsc::UnboundedSender<Control>,
 }
 
-struct Server {
-    paths: RuntimePaths,
-    /// `--permission-mode` given to `dcl app-server`; overrides the client's approval policy.
-    permission_mode: Option<String>,
+struct Server<E: Engine> {
+    engine: Arc<E>,
+    options: Options,
     out: mpsc::UnboundedSender<Value>,
-    threads: Mutex<HashMap<String, Arc<Thread>>>,
+    threads: Mutex<HashMap<String, Arc<Thread<E::Session>>>>,
     /// Responses to requests this server sent to the client (approvals).
     pending: Mutex<HashMap<i64, oneshot::Sender<Value>>>,
     next_id: AtomicI64,
+    disconnected: AtomicBool,
 }
 
 /// A turn accepted by `turn/start`, started once its response is sent.
-struct NewTurn {
-    thread: Arc<Thread>,
+struct NewTurn<S> {
+    thread: Arc<Thread<S>>,
     turn_id: String,
     started_at: i64,
     content: Value,
@@ -112,54 +129,67 @@ struct NewTurn {
     control: mpsc::UnboundedReceiver<Control>,
 }
 
-pub async fn run(paths: RuntimePaths, permission_mode: Option<String>) -> Result<()> {
-    let (out, mut rx) = mpsc::unbounded_channel::<Value>();
-    let writer = tokio::spawn(async move {
-        let mut stdout = tokio::io::stdout();
-        while let Some(value) = rx.recv().await {
-            let line = format!("{value}\n");
-            if stdout.write_all(line.as_bytes()).await.is_err() || stdout.flush().await.is_err() {
-                break;
-            }
-        }
-    });
+/// Serve one connection until EOF. The streams may be borrowed or pinned.
+pub async fn serve<E: Engine>(
+    engine: E,
+    options: Options,
+    input: impl AsyncRead,
+    output: impl AsyncWrite,
+) -> Result<()> {
+    let (out, rx) = mpsc::unbounded_channel();
     let server = Arc::new(Server {
-        paths,
-        permission_mode,
+        engine: Arc::new(engine),
+        options,
         out,
         threads: Mutex::default(),
         pending: Mutex::default(),
         next_id: AtomicI64::new(1),
+        disconnected: AtomicBool::new(false),
     });
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    while let Some(line) = lines.next_line().await? {
+    tokio::join!(read(server, input), headless::write_lines(output, rx)).0
+}
+
+async fn read<E: Engine>(server: Arc<Server<E>>, input: impl AsyncRead) -> Result<()> {
+    tokio::pin!(input);
+    let mut lines = BufReader::new(input).lines();
+    let result = loop {
+        let line = match lines.next_line().await {
+            Ok(Some(line)) => line,
+            Ok(None) => break Ok(()),
+            Err(error) => break Err(error.into()),
+        };
         if line.trim().is_empty() {
             continue;
         }
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
-            server.send(json!({"id":null,"error":{"code":-32700,"message":"Parse error"}}));
+            server.send(json!(Response::<Value>::new(
+                Value::Null,
+                Err((PARSE_ERROR, "Parse error".into()))
+            )));
             continue;
         };
         if message["method"].is_string() {
-            let server = server.clone();
-            tokio::spawn(async move { server.dispatch(message).await });
+            // Notifications such as `initialized` have no id and get no response.
+            if let Ok(request) = serde_json::from_value::<Request>(message) {
+                let server = server.clone();
+                tokio::spawn(async move { server.dispatch(request).await });
+            }
         } else if let Some(id) = message["id"].as_i64() {
             let waiter = server.pending.lock().unwrap().remove(&id);
             if let Some(waiter) = waiter {
                 let _ = waiter.send(message);
             }
         }
-    }
-    // The client closed stdin: interrupt running turns; the writer ends after
+    };
+    // The client disconnected: interrupt running turns; the writer ends after
     // they have reported their completion.
+    server.disconnected.store(true, Ordering::Release);
     for thread in server.threads.lock().unwrap().values() {
         if let Some(active) = &thread.state.lock().unwrap().active {
             let _ = active.control.send(Control::Cancel);
         }
     }
-    drop(server);
-    let _ = writer.await;
-    Ok(())
+    result
 }
 
 fn invalid(message: impl Into<String>) -> (i64, String) {
@@ -171,7 +201,10 @@ fn internal(error: impl std::fmt::Display) -> (i64, String) {
 }
 
 fn notification(method: &str, params: Value) -> Value {
-    json!({"method": method, "params": params})
+    json!(Notification {
+        method: method.to_owned(),
+        params: Some(params)
+    })
 }
 
 fn now_ms() -> i64 {
@@ -200,7 +233,7 @@ fn thread_id(params: &Value) -> Result<String, (i64, String)> {
         .ok_or_else(|| invalid("threadId is required"))
 }
 
-impl Server {
+impl<E: Engine> Server<E> {
     fn send(&self, value: Value) {
         let _ = self.out.send(value);
     }
@@ -209,18 +242,10 @@ impl Server {
         self.send(notification(method, params));
     }
 
-    async fn dispatch(self: Arc<Self>, message: Value) {
-        let method = message["method"].as_str().unwrap_or("").to_owned();
-        let params = message["params"].clone();
-        // Notifications (`initialized`) carry no id and get no response.
-        let Some(id) = message.get("id").cloned() else {
-            return;
-        };
-        let respond = |result: RpcResult| match result {
-            Ok(value) => json!({"id": id, "result": value}),
-            Err((code, message)) => json!({"id": id, "error": {"code": code, "message": message}}),
-        };
-        if method == "turn/start" {
+    async fn dispatch(self: Arc<Self>, request: Request) {
+        let Request { id, method, params } = request;
+        let respond = |result: RpcResult| json!(Response::new(id, result));
+        if method == method::TURN_START {
             match self.accept_turn(&params).await {
                 Ok((response, turn)) => {
                     self.send(respond(Ok(response)));
@@ -231,26 +256,26 @@ impl Server {
             return;
         }
         let result = match method.as_str() {
-            "initialize" => Ok(self.initialize()),
-            "account/read" => {
+            method::INITIALIZE => Ok(self.initialize()),
+            method::ACCOUNT_READ => {
                 Ok(json!({"account": null, "userId": null, "requiresOpenaiAuth": false}))
             }
-            "model/list" => Ok(self.model_list().await),
-            "project/list" => self.project_list().await,
-            "project/create" => self.project_create(&params).await,
-            "thread/start" => self.thread_start(&params).await,
-            "thread/resume" => self.thread_resume(&params).await,
-            "thread/fork" => self.thread_fork(&params).await,
-            "thread/list" => self.thread_list(&params).await,
-            "thread/read" => self.thread_read(&params).await,
-            "thread/turns/list" => self.thread_turns_list(&params).await,
-            "thread/name/set" => self.thread_name_set(&params).await,
-            "thread/archive" => self.thread_archive(&params, true).await,
-            "thread/unarchive" => self.thread_archive(&params, false).await,
-            "thread/unsubscribe" => Ok(json!({"status": "unsubscribed"})),
-            "thread/settings/update" => self.thread_settings_update(&params).await,
-            "turn/steer" => self.turn_steer(&params),
-            "turn/interrupt" => self.turn_interrupt(&params),
+            method::MODEL_LIST => Ok(self.model_list().await),
+            method::PROJECT_LIST => self.project_list().await,
+            method::PROJECT_CREATE => self.project_create(&params).await,
+            method::THREAD_START => self.thread_start(&params).await,
+            method::THREAD_RESUME => self.thread_resume(&params).await,
+            method::THREAD_FORK => self.thread_fork(&params).await,
+            method::THREAD_LIST => self.thread_list(&params).await,
+            method::THREAD_READ => self.thread_read(&params).await,
+            method::THREAD_TURNS_LIST => self.thread_turns_list(&params).await,
+            method::THREAD_NAME_SET => self.thread_name_set(&params).await,
+            method::THREAD_ARCHIVE => self.thread_archive(&params, true).await,
+            method::THREAD_UNARCHIVE => self.thread_archive(&params, false).await,
+            method::THREAD_UNSUBSCRIBE => Ok(json!({"status": "unsubscribed"})),
+            method::THREAD_SETTINGS_UPDATE => self.thread_settings_update(&params).await,
+            method::TURN_STEER => self.turn_steer(&params),
+            method::TURN_INTERRUPT => self.turn_interrupt(&params),
             other => Err((METHOD_NOT_FOUND, format!("method not found: {other}"))),
         };
         self.send(respond(result));
@@ -258,8 +283,8 @@ impl Server {
 
     fn initialize(&self) -> Value {
         json!({
-            "userAgent": format!("deepseek-code/{}", env!("CARGO_PKG_VERSION")),
-            "codexHome": self.paths.data_dir,
+            "userAgent": format!("deepseek-code/{VERSION}"),
+            "codexHome": self.options.home,
             "platformFamily": if cfg!(windows) { "windows" } else { "unix" },
             "platformOs": std::env::consts::OS,
         })
@@ -267,49 +292,33 @@ impl Server {
 
     async fn blocking<T: Send + 'static>(
         &self,
-        work: impl FnOnce(RuntimePaths) -> Result<T> + Send + 'static,
+        work: impl FnOnce(&E) -> Result<T> + Send + 'static,
     ) -> Result<T, (i64, String)> {
-        let paths = self.paths.clone();
-        tokio::task::spawn_blocking(move || work(paths))
+        headless::blocking(&self.engine, work)
             .await
-            .map_err(internal)?
             .map_err(|error| internal(format!("{error:#}")))
     }
 
     async fn model_list(&self) -> Value {
-        let (providers, default, effort) = self
-            .blocking(|paths| {
-                let effort = crate::config::default_effort(&paths).ok().flatten();
-                Ok((
-                    paths.providers().unwrap_or_default(),
-                    configured_default(&paths),
-                    effort,
-                ))
-            })
+        let models = self
+            .blocking(|engine| Ok(engine.models()))
             .await
             .unwrap_or_default();
-        let effort = effort
-            .and_then(|effort| serde_json::to_value(effort).ok())
-            .and_then(|v| v.as_str().map(codex_effort));
-        json!({"data": model_entries(&providers, default.as_deref(), effort.as_deref()), "nextCursor": null})
+        json!({"data": model_entries(&models), "nextCursor": null})
     }
 
     /// dcl projects with folders, plus one per session directory outside them,
     /// so every saved thread lies under a listed root.
     async fn project_list(&self) -> RpcResult {
         let (projects, sessions) = self
-            .blocking(|paths| {
-                let projects = paths.open_stores()?.projects()?;
-                Ok((projects, paths.list_published_sessions()?))
-            })
+            .blocking(|engine| Ok((engine.projects()?, engine.sessions()?)))
             .await?;
         let mut data: Vec<Value> = Vec::new();
         let mut roots: Vec<PathBuf> = Vec::new();
-        for project in projects.into_iter().filter(|project| !project.is_archived) {
+        for project in projects {
             let folders: Vec<PathBuf> = project
                 .folders
-                .iter()
-                .map(|folder| PathBuf::from(&folder.path))
+                .into_iter()
                 .filter(|p| p.is_absolute())
                 .collect();
             if folders.is_empty() {
@@ -370,58 +379,18 @@ impl Server {
             .ok_or_else(|| invalid("roots must name one existing absolute directory"))?;
         let root = canonical(&root);
         let project = self
-            .blocking(move |paths| {
-                let stores = paths.open_stores()?;
-                // Creating the same root again returns the existing project.
-                let existing = stores.projects()?.into_iter().find(|project| {
-                    !project.is_archived
-                        && project
-                            .folders
-                            .iter()
-                            .any(|folder| canonical(Path::new(&folder.path)) == root)
-                });
-                let project = match existing {
-                    Some(project) => project,
-                    None => stores.create_project(
-                        &uuid::Uuid::new_v4().to_string(),
-                        &deepseek_code_core::db::session_store::ProjectEdit {
-                            name: Some(name),
-                            folders: Some(vec![root.display().to_string()]),
-                            ..Default::default()
-                        },
-                    )?,
-                };
-                // Choosing the folder is the user's trust decision, as when dcl
-                // opens a new workspace; an untrusted project would otherwise
-                // keep sessions from starting there.
-                let folders: Vec<String> = project
-                    .folders
-                    .iter()
-                    .filter(|folder| !folder.trusted && canonical(Path::new(&folder.path)) == root)
-                    .map(|folder| folder.path.clone())
-                    .collect();
-                if folders.is_empty() {
-                    Ok(project)
-                } else {
-                    stores.trust_project(&project.id, &folders)
-                }
-            })
+            .blocking(move |engine| engine.create_project(name, root))
             .await?;
-        let folders: Vec<PathBuf> = project
-            .folders
-            .iter()
-            .map(|folder| PathBuf::from(&folder.path))
-            .collect();
         Ok(
-            json!({"project": project_json(&project.id, &project.name, &folders, secs(&project.created_at), secs(&project.updated_at), 0)}),
+            json!({"project": project_json(&project.id, &project.name, &project.folders, secs(&project.created_at), secs(&project.updated_at), 0)}),
         )
     }
 
-    fn loaded(&self, id: &str) -> Option<Arc<Thread>> {
+    fn loaded(&self, id: &str) -> Option<Arc<Thread<E::Session>>> {
         self.threads.lock().unwrap().get(id).cloned()
     }
 
-    fn register(&self, thread: Thread) -> Arc<Thread> {
+    fn register(&self, thread: Thread<E::Session>) -> Arc<Thread<E::Session>> {
         let thread = Arc::new(thread);
         self.threads
             .lock()
@@ -432,7 +401,7 @@ impl Server {
 
     /// Default approval settings for a new thread.
     fn default_permissions(&self) -> (Value, &'static str) {
-        if self.permission_mode.as_deref() == Some("bypass") {
+        if self.options.permission_mode.as_deref() == Some("bypass") {
             (json!("never"), "danger-full-access")
         } else {
             (json!("on-request"), "workspace-write")
@@ -464,9 +433,7 @@ impl Server {
         if !cwd.is_absolute() || !cwd.is_dir() {
             return Err(invalid("cwd must be an existing absolute directory"));
         }
-        let default_model = self
-            .blocking(|paths| Ok(configured_default(&paths)))
-            .await?;
+        let default_model = self.blocking(|engine| Ok(engine.models().default)).await?;
         let state = self.new_state(&cwd, params, None);
         let thread = self.register(Thread {
             id: uuid::Uuid::new_v4().to_string(),
@@ -477,20 +444,17 @@ impl Server {
             worker: Default::default(),
         });
         let response = self.thread_response(&thread, Vec::new(), None);
-        self.notify("thread/started", json!({"thread": response["thread"]}));
+        self.notify(
+            method::THREAD_STARTED,
+            json!({"thread": response["thread"]}),
+        );
         Ok(response)
     }
 
     /// The saved session with its messages, if it exists.
-    async fn saved(
-        &self,
-        id: &str,
-    ) -> Result<Option<(ConversationRow, Vec<Value>)>, (i64, String)> {
+    async fn saved(&self, id: &str) -> Result<Option<(Conversation, Vec<Value>)>, (i64, String)> {
         let id = id.to_owned();
-        let (row, messages) = self
-            .blocking(move |paths| paths.open_stores()?.conversation_detail(&id))
-            .await?;
-        Ok(row.map(|row| (row, messages)))
+        self.blocking(move |engine| engine.history(&id)).await
     }
 
     /// A loaded thread, or the saved session loaded with `params` applied.
@@ -498,7 +462,7 @@ impl Server {
         &self,
         id: &str,
         params: &Value,
-    ) -> Result<(Arc<Thread>, Option<Vec<Value>>), (i64, String)> {
+    ) -> Result<(Arc<Thread<E::Session>>, Option<Vec<Value>>), (i64, String)> {
         if let Some(thread) = self.loaded(id) {
             let mut state = thread.state.lock().unwrap();
             apply_settings(&mut state, params, &thread.cwd);
@@ -515,16 +479,8 @@ impl Server {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .ok_or_else(|| invalid("the thread has no working directory"))?;
-        let saved_model = row
-            .model
-            .clone()
-            .filter(|m| !m.is_empty())
-            .map(|m| qualified(row.provider.as_deref(), m));
-        let state = self.new_state(
-            &cwd,
-            params,
-            row.title.clone().filter(|t| !t.trim().is_empty()),
-        );
+        let saved_model = row.model;
+        let state = self.new_state(&cwd, params, row.title.filter(|t| !t.trim().is_empty()));
         // Another request may have loaded it meanwhile; keep that one.
         let mut threads = self.threads.lock().unwrap();
         let thread = threads
@@ -573,25 +529,15 @@ impl Server {
             .await?
             .ok_or_else(|| invalid(format!("no rollout found for thread id {source}")))?;
         let from = source.clone();
-        let id = self
-            .blocking(move |paths| paths.open_stores()?.branch_conversation(&from, None, None))
-            .await?;
+        let id = self.blocking(move |engine| engine.fork(&from)).await?;
         let cwd = params["cwd"]
             .as_str()
             .or(row.workspace_path.as_deref())
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .ok_or_else(|| invalid("the thread has no working directory"))?;
-        let saved_model = row
-            .model
-            .clone()
-            .filter(|m| !m.is_empty())
-            .map(|m| qualified(row.provider.as_deref(), m));
-        let state = self.new_state(
-            &cwd,
-            params,
-            row.title.clone().filter(|t| !t.trim().is_empty()),
-        );
+        let saved_model = row.model;
+        let state = self.new_state(&cwd, params, row.title.filter(|t| !t.trim().is_empty()));
         let thread = self.register(Thread {
             id: id.clone(),
             cwd,
@@ -609,7 +555,10 @@ impl Server {
                 .unwrap_or_default()
         };
         let response = self.thread_response(&thread, turns, Some(&source));
-        self.notify("thread/started", json!({"thread": response["thread"]}));
+        self.notify(
+            method::THREAD_STARTED,
+            json!({"thread": response["thread"]}),
+        );
         Ok(response)
     }
 
@@ -622,9 +571,7 @@ impl Server {
     }
 
     async fn thread_list(&self, params: &Value) -> RpcResult {
-        let rows = self
-            .blocking(|paths| paths.list_published_sessions())
-            .await?;
+        let rows = self.blocking(Engine::sessions).await?;
         let archived = params["archived"].as_bool().unwrap_or(false);
         let cwds: Option<Vec<PathBuf>> = match &params["cwd"] {
             Value::String(cwd) => Some(vec![canonical(Path::new(cwd))]),
@@ -640,7 +587,7 @@ impl Server {
             .as_str()
             .map(str::to_lowercase)
             .filter(|s| !s.is_empty());
-        let mut rows: Vec<ConversationRow> = rows
+        let mut rows: Vec<Conversation> = rows
             .into_iter()
             .filter(|row| row.archived == archived)
             .filter(|row| {
@@ -666,7 +613,7 @@ impl Server {
             })
             .collect();
         let by_created = params["sortKey"] == "created_at";
-        let key = |row: &ConversationRow| {
+        let key = |row: &Conversation| {
             secs(if by_created {
                 &row.created_at
             } else {
@@ -691,12 +638,8 @@ impl Server {
         )
     }
 
-    fn row_thread(&self, row: &ConversationRow, turns: Vec<Value>) -> Value {
-        let model = row
-            .model
-            .clone()
-            .filter(|m| !m.is_empty())
-            .map(|m| qualified(row.provider.as_deref(), m));
+    fn row_thread(&self, row: &Conversation, turns: Vec<Value>) -> Value {
+        let model = row.model.clone();
         let name = row.title.as_deref().filter(|t| !t.trim().is_empty());
         let loaded = self.loaded(&row.id);
         let (model, effort, name) = match &loaded {
@@ -767,7 +710,7 @@ impl Server {
     }
 
     /// Saved turns; a running turn is reported with its live id and status.
-    fn turns(&self, thread: &Thread, messages: &[Value]) -> Vec<Value> {
+    fn turns(&self, thread: &Thread<E::Session>, messages: &[Value]) -> Vec<Value> {
         let mut turns = history_turns(messages);
         let state = thread.state.lock().unwrap();
         if let Some(active) = &state.active {
@@ -795,7 +738,7 @@ impl Server {
             .filter(|n| !n.is_empty())
             .ok_or_else(|| invalid("name is required"))?
             .to_owned();
-        let saved = headless::saved(&self.paths, &id).await;
+        let saved = headless::saved(&self.engine, &id).await;
         let loaded = self.loaded(&id);
         if !saved && loaded.is_none() {
             return Err(invalid(format!("thread not found: {id}")));
@@ -807,11 +750,11 @@ impl Server {
         }
         if saved {
             let (rename, title) = (id.clone(), name.clone());
-            self.blocking(move |paths| paths.open_stores()?.rename_session(&rename, &title))
+            self.blocking(move |engine| engine.rename(&rename, &title))
                 .await?;
         }
         self.notify(
-            "thread/name/updated",
+            method::THREAD_NAME_UPDATED,
             json!({"threadId": id, "threadName": name}),
         );
         Ok(json!({}))
@@ -820,18 +763,13 @@ impl Server {
     async fn thread_archive(&self, params: &Value, archived: bool) -> RpcResult {
         let id = thread_id(params)?;
         let target = id.clone();
-        self.blocking(move |paths| {
-            paths
-                .open_stores()?
-                .open_session(&target)?
-                .set_archived(archived)
-        })
-        .await?;
+        self.blocking(move |engine| engine.archive(&target, archived))
+            .await?;
         self.notify(
             if archived {
-                "thread/archived"
+                method::THREAD_ARCHIVED
             } else {
-                "thread/unarchived"
+                method::THREAD_UNARCHIVED
             },
             json!({"threadId": id}),
         );
@@ -858,13 +796,18 @@ impl Server {
             })
         };
         self.notify(
-            "thread/settings/updated",
+            method::THREAD_SETTINGS_UPDATED,
             json!({"threadId": id, "threadSettings": settings}),
         );
         Ok(json!({}))
     }
 
-    fn thread_value(&self, thread: &Thread, turns: Vec<Value>, forked_from: Option<&str>) -> Value {
+    fn thread_value(
+        &self,
+        thread: &Thread<E::Session>,
+        turns: Vec<Value>,
+        forked_from: Option<&str>,
+    ) -> Value {
         let state = thread.state.lock().unwrap();
         let model = state.model.clone().or_else(|| thread.default_model.clone());
         thread_json(&ThreadView {
@@ -884,7 +827,7 @@ impl Server {
     /// The fields shared by the start, resume and fork responses.
     fn thread_response(
         &self,
-        thread: &Thread,
+        thread: &Thread<E::Session>,
         turns: Vec<Value>,
         forked_from: Option<&str>,
     ) -> Value {
@@ -905,10 +848,13 @@ impl Server {
         })
     }
 
-    async fn accept_turn(&self, params: &Value) -> Result<(Value, NewTurn), (i64, String)> {
+    async fn accept_turn(
+        &self,
+        params: &Value,
+    ) -> Result<(Value, NewTurn<E::Session>), (i64, String)> {
         let id = thread_id(params)?;
         let input = params["input"].clone();
-        let content = sdk_content(&input)?;
+        let content = sdk_content(&self.options, &input)?;
         if content_text(&content).trim().is_empty() && !content.is_array() {
             return Err(invalid("input must not be empty"));
         }
@@ -920,6 +866,10 @@ impl Server {
             let mut state = thread.state.lock().unwrap();
             if state.active.is_some() {
                 return Err(invalid("thread already has an active turn"));
+            }
+            // EOF can precede registration when the last line was buffered.
+            if self.disconnected.load(Ordering::Acquire) {
+                let _ = control_tx.send(Control::Cancel);
             }
             state.active = Some(Active {
                 turn_id: turn_id.clone(),
@@ -949,7 +899,7 @@ impl Server {
         ))
     }
 
-    async fn run_turn(self: &Arc<Self>, turn: NewTurn) {
+    async fn run_turn(self: &Arc<Self>, turn: NewTurn<E::Session>) {
         let NewTurn {
             thread,
             turn_id,
@@ -960,11 +910,11 @@ impl Server {
         } = turn;
         let tid = thread.id.clone();
         self.notify(
-            "turn/started",
+            method::TURN_STARTED,
             json!({"threadId": tid, "turn": turn_json(&turn_id, Vec::new(), "notLoaded", "inProgress", None, Some(started_at), None)}),
         );
         self.notify(
-            "thread/status/changed",
+            method::THREAD_STATUS_CHANGED,
             json!({"threadId": tid, "status": {"type": "active", "activeFlags": []}}),
         );
         let user = json!({"type": "userMessage", "id": format!("{turn_id}-user"), "clientId": null, "content": input});
@@ -975,6 +925,7 @@ impl Server {
         let (model, effort, mode, sandbox) = {
             let state = thread.state.lock().unwrap();
             let mode = self
+                .options
                 .permission_mode
                 .clone()
                 .unwrap_or_else(|| permission_mode(&state.approval, &state.sandbox).to_owned());
@@ -982,10 +933,9 @@ impl Server {
             (state.model.clone(), state.effort.clone(), mode, sandbox)
         };
         let request = headless::TurnRequest {
-            data_dir: self.paths.data_dir.clone(),
             cwd: thread.cwd.clone(),
             session_id: tid.clone(),
-            resume: headless::saved(&self.paths, &tid).await,
+            resume: headless::saved(&self.engine, &tid).await,
             model,
             effort,
             permission_mode: Some(mode),
@@ -994,7 +944,9 @@ impl Server {
         };
         let declined = Arc::new(Mutex::new(HashSet::new()));
         let (events_tx, mut events) = mpsc::unbounded_channel();
-        let run = thread.worker.run(request, events_tx, control);
+        let run = self
+            .engine
+            .turn(&thread.worker, request, events_tx, control);
         tokio::pin!(run);
         let outcome = loop {
             tokio::select! {
@@ -1025,9 +977,7 @@ impl Server {
         };
         if let Some(name) = pending_name {
             let id = tid.clone();
-            let _ = self
-                .blocking(move |paths| paths.open_stores()?.rename_session(&id, &name))
-                .await;
+            let _ = self.blocking(move |engine| engine.rename(&id, &name)).await;
         }
         let completed_at = now_secs();
         let error = error.map(|message| json!({"message": message, "codexErrorInfo": null, "additionalDetails": null, "misalignment": null}));
@@ -1042,15 +992,18 @@ impl Server {
         );
         done["durationMs"] = json!((completed_at - started_at) * 1000);
         self.notify(
-            "thread/status/changed",
+            method::THREAD_STATUS_CHANGED,
             json!({"threadId": tid, "status": {"type": "idle"}}),
         );
-        self.notify("turn/completed", json!({"threadId": tid, "turn": done}));
+        self.notify(
+            method::TURN_COMPLETED,
+            json!({"threadId": tid, "turn": done}),
+        );
     }
 
     fn forward(
         self: &Arc<Self>,
-        thread: &Arc<Thread>,
+        thread: &Arc<Thread<E::Session>>,
         projector: &mut Projector,
         event: TurnEvent,
         declined: &Arc<Mutex<HashSet<String>>>,
@@ -1082,7 +1035,7 @@ impl Server {
                         // The turn ended before the client answered.
                         _ = reply.closed() => {
                             server.pending.lock().unwrap().remove(&request_id);
-                            server.notify("serverRequest/resolved", json!({"threadId": thread.id, "requestId": request_id}));
+                            server.notify(method::REQUEST_RESOLVED, json!({"threadId": thread.id, "requestId": request_id}));
                             return;
                         }
                     };
@@ -1113,7 +1066,7 @@ impl Server {
     /// failure counts as a decline.
     async fn ask(
         &self,
-        thread: &Thread,
+        thread: &Thread<E::Session>,
         request_id: i64,
         method: &'static str,
         params: Value,
@@ -1121,20 +1074,20 @@ impl Server {
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(request_id, tx);
         self.set_waiting(thread, 1);
-        self.send(json!({"id": request_id, "method": method, "params": params}));
+        self.send(json!(Request::new(request_id, method, params)));
         let decision = rx
             .await
             .ok()
             .and_then(|response| response["result"]["decision"].as_str().map(str::to_owned));
         self.set_waiting(thread, -1);
         self.notify(
-            "serverRequest/resolved",
+            method::REQUEST_RESOLVED,
             json!({"threadId": thread.id, "requestId": request_id}),
         );
         decision.unwrap_or_else(|| "decline".to_owned())
     }
 
-    fn set_waiting(&self, thread: &Thread, change: isize) {
+    fn set_waiting(&self, thread: &Thread<E::Session>, change: isize) {
         let status = {
             let mut state = thread.state.lock().unwrap();
             if state.active.is_none() {
@@ -1144,7 +1097,7 @@ impl Server {
             status_value(&state)
         };
         self.notify(
-            "thread/status/changed",
+            method::THREAD_STATUS_CHANGED,
             json!({"threadId": thread.id, "status": status}),
         );
     }
@@ -1154,7 +1107,7 @@ impl Server {
         let thread = self
             .loaded(&id)
             .ok_or_else(|| invalid("no active turn to steer"))?;
-        let content = sdk_content(&params["input"])?;
+        let content = sdk_content(&self.options, &params["input"])?;
         let state = thread.state.lock().unwrap();
         let active = state
             .active
@@ -1319,35 +1272,29 @@ fn project_json(
 }
 
 /// Codex `Model` entries for every enabled text model of every enabled provider.
-fn model_entries(
-    providers: &[deepseek_code_core::native_engine::provider_manager::Provider],
-    default: Option<&str>,
-    default_effort: Option<&str>,
-) -> Vec<Value> {
+fn model_entries(models: &Models) -> Vec<Value> {
+    let default = models.default.as_deref();
+    let effort = models.default_effort.as_deref().map(codex_effort);
+    let default_effort = effort.as_deref();
     let efforts: Vec<Value> = EFFORTS
         .iter()
         .map(|effort| json!({"reasoningEffort": effort, "description": ""}))
         .collect();
-    let mut entries: Vec<Value> = providers
+    let mut entries: Vec<Value> = models
+        .entries
         .iter()
-        .filter(|provider| provider.enabled)
-        .flat_map(|provider| {
-            let efforts = efforts.clone();
-            provider.models.iter().filter(|model| model.enabled && model.accepts("text") != Some(false)).map(move |model| {
-                let id = format!("{}::{}", provider.id, model.id);
-                let name = if model.name.is_empty() { &model.id } else { &model.name };
-                let modalities = model.inputs();
-                json!({
-                    "id": id, "model": id, "upgrade": null, "upgradeInfo": null, "availabilityNux": null,
-                    "displayName": format!("{name} ({})", provider.name), "description": "", "modelSpecialty": null,
-                    "hidden": false, "supportedReasoningEfforts": efforts,
-                    // Not a listed effort when dcl has no saved default, so a
-                    // client leaves the effort to dcl.
-                    "defaultReasoningEffort": default_effort.unwrap_or("default"),
-                    "inputModalities": modalities, "supportsPersonality": false, "multiAgentVersion": null,
-                    "additionalSpeedTiers": [], "serviceTiers": [], "defaultServiceTier": null,
-                    "availableAccessPrograms": null, "isDefault": Some(id.as_str()) == default,
-                })
+        .map(|model| {
+            let id = &model.id;
+            json!({
+                "id": id, "model": id, "upgrade": null, "upgradeInfo": null, "availabilityNux": null,
+                "displayName": model.name, "description": "", "modelSpecialty": null,
+                "hidden": false, "supportedReasoningEfforts": efforts,
+                // Not a listed effort when dcl has no saved default, so a
+                // client leaves the effort to dcl.
+                "defaultReasoningEffort": default_effort.unwrap_or("default"),
+                "inputModalities": model.input, "supportsPersonality": false, "multiAgentVersion": null,
+                "additionalSpeedTiers": [], "serviceTiers": [], "defaultServiceTier": null,
+                "availableAccessPrograms": null, "isDefault": Some(id.as_str()) == default,
             })
         })
         .collect();
@@ -1364,8 +1311,7 @@ fn model_entries(
         entry["id"] = json!(default);
         entry["model"] = json!(default);
         entry["displayName"] = json!(default);
-        entry["inputModalities"] =
-            json!(deepseek_code_core::native_engine::provider_manager::catalog_input(default));
+        entry["inputModalities"] = json!(models.default_input);
         entry["defaultReasoningEffort"] = json!(default_effort.unwrap_or("default"));
         entry["isDefault"] = json!(true);
         entries.insert(0, entry);
@@ -1393,7 +1339,7 @@ fn thread_json(view: &ThreadView) -> Value {
         "projectId": null, "historyMode": "legacy", "modelProvider": "deepseek-code", "model": view.model,
         "reasoningEffort": view.effort.map(codex_effort), "createdAt": view.created_at, "updatedAt": view.updated_at,
         "recencyAt": null, "status": view.status, "path": null, "cwd": view.cwd,
-        "cliVersion": env!("CARGO_PKG_VERSION"), "originator": null, "source": "appServer", "threadSource": null,
+        "cliVersion": VERSION, "originator": null, "source": "appServer", "threadSource": null,
         "agentNickname": null, "agentRole": null, "gitInfo": null, "name": view.name, "turns": view.turns,
     })
 }
@@ -1407,16 +1353,22 @@ fn turn_json(
     started: Option<i64>,
     completed: Option<i64>,
 ) -> Value {
-    json!({
-        "id": id, "rootTurnId": null, "items": items, "itemsView": view, "status": status, "error": error,
-        "startedAt": started, "completedAt": completed, "durationMs": null,
+    json!(protocol::Turn {
+        id: id.to_owned(),
+        root_turn_id: None,
+        items,
+        items_view: view.to_owned(),
+        status: status.to_owned(),
+        error,
+        started_at: started,
+        completed_at: completed,
+        duration_ms: None,
     })
 }
 
 /// SDK user content for Codex `UserInput` items: a plain string for text,
 /// or text and `image_url` blocks when images are attached.
-fn sdk_content(input: &Value) -> RpcResult {
-    use deepseek_code_core::runtime::{image_block_from_file, normalize_user_content};
+fn sdk_content(options: &Options, input: &Value) -> RpcResult {
     let mut blocks = Vec::new();
     for item in input.as_array().into_iter().flatten() {
         match item["type"].as_str().unwrap_or("") {
@@ -1426,13 +1378,19 @@ fn sdk_content(input: &Value) -> RpcResult {
                     .map(|text| json!({"type": "text", "text": text})),
             ),
             "image" => {
-                let url = item["url"].as_str().ok_or_else(|| invalid("Missing image URL"))?;
+                let url = item["url"]
+                    .as_str()
+                    .ok_or_else(|| invalid("Missing image URL"))?;
                 blocks.push(json!({"type": "image_url", "image_url": {"url": url}}));
             }
             "localImage" => {
-                let path = item["path"].as_str().ok_or_else(|| invalid("Missing image path"))?;
-                blocks.push(image_block_from_file(Path::new(path))
-                    .map_err(|e| invalid(format!("Cannot attach image {path}: {e}")))?);
+                let path = item["path"]
+                    .as_str()
+                    .ok_or_else(|| invalid("Missing image path"))?;
+                blocks.push(
+                    (options.local_image)(Path::new(path))
+                        .map_err(|e| invalid(format!("Cannot attach image {path}: {e}")))?,
+                );
             }
             "mention" => blocks.extend(
                 item["path"]
@@ -1448,7 +1406,7 @@ fn sdk_content(input: &Value) -> RpcResult {
         }
     }
     if blocks.iter().any(|block| block["type"] != "text") {
-        normalize_user_content(&Value::Array(blocks))
+        (options.normalize_images)(&Value::Array(blocks))
             .map_err(|e| invalid(format!("Invalid image input: {e}")))
     } else {
         Ok(json!(content_text(&Value::Array(blocks))))
@@ -1806,14 +1764,14 @@ impl Projector {
 
     fn started(&self, item: Value) -> Value {
         notification(
-            "item/started",
+            method::ITEM_STARTED,
             json!({"item": item, "threadId": self.thread, "turnId": self.turn, "startedAtMs": now_ms()}),
         )
     }
 
     fn completed(&self, item: Value) -> Value {
         notification(
-            "item/completed",
+            method::ITEM_COMPLETED,
             json!({"item": item, "threadId": self.thread, "turnId": self.turn, "completedAtMs": now_ms()}),
         )
     }
@@ -1866,11 +1824,11 @@ impl Projector {
         let id = open.id.clone();
         notes.push(match kind {
             TextKind::Agent => notification(
-                "item/agentMessage/delta",
+                method::AGENT_MESSAGE_DELTA,
                 json!({"threadId": self.thread, "turnId": self.turn, "itemId": id, "delta": delta}),
             ),
             TextKind::Reasoning => notification(
-                "item/reasoning/textDelta",
+                method::REASONING_DELTA,
                 json!({"threadId": self.thread, "turnId": self.turn, "itemId": id, "delta": delta, "contentIndex": 0}),
             ),
         });
@@ -1920,7 +1878,7 @@ impl Projector {
         let mut params = json!({"threadId": self.thread, "turnId": self.turn, "itemId": id, "startedAtMs": now_ms()});
         if is_file_tool(name) {
             params["reason"] = json!(format!("{name} wants to change files"));
-            return ("item/fileChange/requestApproval", params);
+            return (method::FILE_APPROVAL, params);
         }
         let command = match input["command"].as_str() {
             Some(command) if name == "Bash" => command.to_owned(),
@@ -1935,7 +1893,7 @@ impl Projector {
         if name != "Bash" {
             params["reason"] = json!(format!("{name} needs approval"));
         }
-        ("item/commandExecution/requestApproval", params)
+        (method::COMMAND_APPROVAL, params)
     }
 
     /// Completes everything still open when the turn ends; unfinished tools failed.
@@ -1958,6 +1916,50 @@ impl Projector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn eof_interrupts_a_resumed_turn_even_if_dispatch_is_still_queued() {
+        struct Saved;
+        impl Engine for Saved {
+            type Session = ();
+
+            fn history(&self, id: &str) -> Result<Option<(Conversation, Vec<Value>)>> {
+                assert_eq!(id, "saved");
+                let row = Conversation {
+                    id: id.into(),
+                    workspace_path: Some(std::env::current_dir()?.display().to_string()),
+                    ..Default::default()
+                };
+                Ok(Some((row, Vec::new())))
+            }
+
+            async fn turn(
+                &self,
+                _: &(),
+                request: headless::TurnRequest,
+                _: headless::Events,
+                mut control: headless::Controls,
+            ) -> Result<Stop> {
+                assert!(request.resume);
+                assert!(matches!(control.try_recv(), Ok(Control::Cancel)));
+                Ok(Stop::Cancelled)
+            }
+        }
+
+        let input = br#"{"id":1,"method":"turn/start","params":{"threadId":"saved","input":[{"type":"text","text":"go"}]}}"#;
+        let mut output = Vec::new();
+        serve(Saved, Options::default(), &input[..], &mut output)
+            .await
+            .unwrap();
+        let last = std::str::from_utf8(&output)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap();
+        let done: Value = serde_json::from_str(last).unwrap();
+        assert_eq!(done["method"], method::TURN_COMPLETED);
+        assert_eq!(done["params"]["turn"]["status"], "interrupted");
+    }
 
     fn methods(notes: &[Value]) -> Vec<&str> {
         notes
@@ -2208,17 +2210,25 @@ mod tests {
 
     #[test]
     fn user_input_becomes_sdk_content() {
-        use base64::Engine as _;
-        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aY9sAAAAASUVORK5CYII=";
-        let url = format!("data:image/png;base64,{png}");
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sample.png");
-        std::fs::write(&path, base64::engine::general_purpose::STANDARD.decode(png).unwrap()).unwrap();
+        let path = "sample.png";
+        const URL: &str = "data:image/png;base64,AA";
+        let options = Options {
+            local_image: |path| {
+                assert_eq!(path, Path::new("sample.png"));
+                Ok(json!({"type":"image_url","image_url":{"url":URL}}))
+            },
+            ..Default::default()
+        };
+        let sdk_content = |input: &Value| super::sdk_content(&options, input);
+        let url = URL;
         assert_eq!(
             sdk_content(&json!([{"type":"text","text":"hi","text_elements":[]}])).unwrap(),
             json!("hi")
         );
-        for image in [json!({"type":"image","url":url}), json!({"type":"localImage","path":path})] {
+        for image in [
+            json!({"type":"image","url":url}),
+            json!({"type":"localImage","path":path}),
+        ] {
             assert_eq!(
                 sdk_content(&json!([{"type":"text","text":"see"}, image])).unwrap(),
                 json!([{"type":"text","text":"see"},{"type":"image_url","image_url":{"url":url}}])
@@ -2292,15 +2302,22 @@ mod tests {
         assert_eq!(codex_effort("off"), "none");
     }
 
-    fn provider(models: Value) -> deepseek_code_core::native_engine::provider_manager::Provider {
-        serde_json::from_value(json!({"id":"ds","name":"DS","base_url":"http://127.0.0.1:1","api_key":"","api_format":"openai","enabled":true,"models":models})).unwrap()
-    }
-
     #[test]
     fn models_list_enabled_text_models_and_the_default() {
-        let model = |id: &str, vision: bool| json!({"id":id,"name":"","enabled":true,"input":if vision { vec!["text","image","pdf","audio","video"] } else { vec!["text"] },"supports_web_search":false});
-        let providers = vec![provider(json!([model("flash", false), model("vl", true)]))];
-        let entries = model_entries(&providers, Some("ds::vl"), None);
+        let model = |id: &str, input: &[&str]| headless::Model {
+            id: format!("ds::{id}"),
+            name: id.to_owned(),
+            input: Some(input.iter().map(|s| s.to_string()).collect()),
+        };
+        let mut models = Models {
+            entries: vec![
+                model("flash", &["text"]),
+                model("vl", &["text", "image", "pdf", "audio", "video"]),
+            ],
+            default: Some("ds::vl".into()),
+            ..Default::default()
+        };
+        let entries = model_entries(&models);
         assert_eq!(entries.len(), 2);
         assert_eq!(
             (entries[0]["id"].as_str(), entries[0]["isDefault"].as_bool()),
@@ -2312,7 +2329,9 @@ mod tests {
         );
         assert_eq!(entries[1]["isDefault"], true);
         assert_eq!(entries[0]["defaultReasoningEffort"], "default");
-        let alias = model_entries(&providers, Some("sonnet"), Some("high"));
+        models.default = Some("sonnet".into());
+        models.default_effort = Some("high".into());
+        let alias = model_entries(&models);
         assert_eq!(
             (alias[0]["id"].as_str(), alias[0]["isDefault"].as_bool()),
             (Some("sonnet"), Some(true))

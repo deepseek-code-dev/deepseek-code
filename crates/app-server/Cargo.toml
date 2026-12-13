@@ -1,0 +1,19 @@
+[package]
+name = "deepseek-code-app-server"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+description = "Embeddable Codex-compatible app-server"
+
+[dependencies]
+deepseek-code-app-server-protocol = { path = "../app-server-protocol" }
+deepseek-code-headless = { path = "../headless" }
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "sync", "rt", "macros"] }
+uuid = { version = "1", features = ["v4"] }
+
+[[example]]
+name = "embed_app_server"
+test = true
