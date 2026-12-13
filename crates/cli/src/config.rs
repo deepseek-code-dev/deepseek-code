@@ -108,6 +108,12 @@ pub fn save_default_model(paths: &RuntimePaths, provider: &str, model: &str) -> 
     save_preferences(paths, &prefs)
 }
 
+pub(crate) fn clear_default_model(paths: &RuntimePaths) -> Result<()> {
+    let mut prefs = preferences(paths)?;
+    prefs["model"] = Value::Null;
+    save_preferences(paths, &prefs)
+}
+
 pub(crate) fn default_effort(paths: &RuntimePaths) -> Result<Option<deepseek_code_core::db::session_store::settings::Effort>> {
     Ok(serde_json::from_value(preferences(paths)?["effort"].clone())?)
 }

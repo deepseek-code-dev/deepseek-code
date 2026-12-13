@@ -788,6 +788,8 @@ OpenCode Go 用四种协议提供模型，模型地址和协议都来自内置�
 
 ### N. 模型列表刷新
 
+`/provider` → 已连接的提供商 → `Ctrl+A`：让本地 `/v1/models` 返回两个已启用模型、一个已停用模型和一个新模型，另存一个接口未返回的手工模型。检查只有两个已启用模型打勾，筛选后用空格取消一个并勾选新模型，回车核对待删除项。`Esc` 返回应保留勾选，退出不写盘；`Ctrl+S` 保存后重新拉取应反映增删，保留项的自定义预算和输入类型、手工模型、未勾选的停用模型均不变。再取消全部勾选，回车应仅确认删除，不自动添加光标行；确认后重启，默认选择不能指向已删除模型。自动检查：`cargo test --locked -p deepseek-code-cli --bin dcl provider_panel`。
+
 `/provider` 模型预算：用隔离配置手动添加未指定窗口的 `gpt-6.3-astra`，确认显示 `context budget 258.0K`。筛选并选中该行，按 `Ctrl+E`，输入 `0` 应拒绝保存，`Esc` 应保留原值、筛选和选中行。再次编辑，输入正整数并回车，确认当前会话和重启后都使用新值，其他模型和 `max output` 不变。清空后保存应移除显式窗口。
 
 默认模型：在隔离数据目录中配置启用的本地 mock 提供商，执行 `dcl --data-dir <临时目录> config set model '提供商ID::模型ID'`，核对输出和 `cli.json`，确认 `config.json` 字节不变；再用同一目录执行 `--print`，不传 `--model`，检查该端点收到不带提供商前缀的模型 ID。缺失或停用的提供商、模型必须报错且两个文件均不变。另查 `[1m]`、裸名、`cli::` 和四个 CLI 提供商设置。自动检查：`cargo test --locked -p deepseek-code-cli --bin dcl config::set_model_tests` 和 `cargo test --locked -p deepseek-code-cli --test tools_cli standalone::config_set_model_routes_print_to_the_saved_provider`。

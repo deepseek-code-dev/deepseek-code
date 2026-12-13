@@ -626,6 +626,24 @@ struct FetchedModelsState {
     error: Option<String>,
 }
 
+impl FetchedModelsState {
+    // Only models offered by this endpoint can be unchecked here. Filtering
+    // changes the visible rows, not the scope of the selection.
+    fn saved_ids(&self, providers: &[ProviderConfig]) -> Vec<String> {
+        let Some(provider) = providers
+            .iter()
+            .find(|p| Some(&p.id) == self.draft.existing_id.as_ref())
+        else {
+            return Vec::new();
+        };
+        self.models
+            .iter()
+            .filter(|row| provider.models.iter().any(|m| m.enabled && m.id == row.id))
+            .map(|row| row.id.clone())
+            .collect()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConfirmField {
     Model,
@@ -651,6 +669,8 @@ struct ModelConfirmState {
     field: ConfirmField,
     /// Previous fetched list so `Esc` can return to it.
     fetched: Option<FetchedModelsState>,
+    /// None for manual entry, even when Esc would return to the checklist.
+    selection_removals: Option<Vec<String>>,
     from_existing_provider: bool,
     error: Option<String>,
 }
@@ -729,6 +749,7 @@ impl ModelConfirmState {
             advanced_open: false,
             field: ConfirmField::Model,
             fetched,
+            selection_removals: None,
             from_existing_provider,
             error: None,
         }
@@ -755,6 +776,7 @@ impl ModelConfirmState {
             advanced_open: false,
             field: ConfirmField::Model,
             fetched,
+            selection_removals: None,
             from_existing_provider,
             error,
         }
@@ -803,7 +825,11 @@ impl ModelConfirmState {
 
 enum DeleteTarget {
     Provider { id: String, name: String },
-    Model { provider_id: String, model_id: String },
+    Models {
+        provider_id: String,
+        model_ids: Vec<String>,
+        fetched: Option<Box<FetchedModelsState>>,
+    },
 }
 
 enum View {
@@ -838,6 +864,20 @@ struct PanelState {
 }
 
 impl PanelState {
+    fn show_fetched_models(&mut self, draft: ConnectionDraft, models: Vec<ListedModel>) {
+        let mut fetched = FetchedModelsState {
+            from_existing_provider: draft.existing_id.is_some(),
+            draft,
+            models,
+            selected_ids: Vec::new(),
+            filter: String::new(),
+            cursor: 0,
+            error: None,
+        };
+        fetched.selected_ids = fetched.saved_ids(&self.providers);
+        self.view = View::FetchedModels(fetched);
+    }
+
     fn load(paths: &RuntimePaths, session: &Session) -> Result<Self> {
         let providers = load_enabled_providers(paths)?;
         let binding = session.binding_state();
@@ -1867,10 +1907,12 @@ fn render_fetched_models(
     height: usize,
 ) -> (Vec<DisplayLine>, usize, usize) {
     let mut lines = header_lines(Tab::Provider, width);
-    lines.push((
-        clipped(&format!("  add a model to {}", fetched.draft.name), width),
-        TextStyle::Muted,
-    ));
+    let title = if fetched.from_existing_provider {
+        format!("  manage models of {}", fetched.draft.name)
+    } else {
+        format!("  add a model to {}", fetched.draft.name)
+    };
+    lines.push((clipped(&title, width), TextStyle::Muted));
     lines.push((String::new(), TextStyle::Plain));
     let filter_row = lines.len();
     let status = format!("  [x] {} \u{b7} filter: {}", fetched.selected_ids.len(), fetched.filter);
@@ -1930,13 +1972,12 @@ fn render_fetched_models(
         lines.push((clipped(&format!("  {error}"), width), TextStyle::Accent));
     }
     lines.push((String::new(), TextStyle::Plain));
-    lines.push((
-        clipped(
-            "  [ enter continue ] \u{b7} [ space select ] \u{b7} [ ^n Manual add ] \u{b7} [ esc back ] \u{b7} \u{2191}\u{2193} pick \u{b7} Space select \u{b7} Enter confirm (current first) \u{b7} Esc back \u{b7} type to filter",
-            width,
-        ),
-        TextStyle::Muted,
-    ));
+    let hint = if fetched.from_existing_provider {
+        "  [ space add/remove ] · [ enter review ] · [ esc cancel ] · [ ^n Manual add ] · type to filter"
+    } else {
+        "  [ enter continue ] \u{b7} [ space select ] \u{b7} [ ^n Manual add ] \u{b7} [ esc back ] \u{b7} \u{2191}\u{2193} pick \u{b7} Space select \u{b7} Enter confirm (current first) \u{b7} Esc back \u{b7} type to filter"
+    };
+    lines.push((clipped(hint, width), TextStyle::Muted));
     (lines, filter_row, cursor_col)
 }
 
@@ -1946,6 +1987,13 @@ fn render_model_confirm(confirm: &ModelConfirmState, width: usize) -> (Vec<Displ
         clipped(&format!("  add a model to {}", confirm.draft.name), width),
         TextStyle::Muted,
     ));
+    if let Some(ids) = confirm
+        .selection_removals
+        .as_ref()
+        .filter(|v| !v.is_empty())
+    {
+        lines.push((clipped(&removal_summary(ids), width), TextStyle::Accent));
+    }
     lines.push((String::new(), TextStyle::Plain));
 
     let label_col = 10;
@@ -2113,15 +2161,23 @@ fn render_model_confirm(confirm: &ModelConfirmState, width: usize) -> (Vec<Displ
     (lines, cursor_row, cursor_col)
 }
 
+fn removal_summary(ids: &[String]) -> String {
+    format!("  Remove ({}): {}", ids.len(), ids.join(", "))
+}
+
 fn render_confirm_delete(target: &DeleteTarget, width: usize) -> (Vec<DisplayLine>, usize, usize) {
     let mut lines = header_lines(Tab::Provider, width);
     lines.push((String::new(), TextStyle::Plain));
     let prompt = match target {
         DeleteTarget::Provider { name, .. } => format!("  Delete provider '{name}'?"),
-        DeleteTarget::Model {
+        DeleteTarget::Models {
             provider_id,
-            model_id,
-        } => format!("  Remove model '{model_id}' from '{provider_id}'?"),
+            model_ids,
+            ..
+        } if model_ids.len() == 1 => {
+            format!("  Remove model '{}' from '{provider_id}'?", model_ids[0])
+        }
+        DeleteTarget::Models { model_ids, .. } => removal_summary(model_ids),
     };
     lines.push((clipped(&prompt, width), TextStyle::Accent));
     lines.push((String::new(), TextStyle::Plain));
@@ -2244,6 +2300,59 @@ fn save_connection_edit(paths: &RuntimePaths, draft: &ConnectionDraft) -> Result
     Ok(target_id)
 }
 
+fn save_model_changes(
+    paths: &RuntimePaths,
+    provider_id: &str,
+    removed_ids: &[String],
+    additions: Vec<ModelConfig>,
+) -> Result<()> {
+    let mut manager = ConfigManager::new(paths.data_dir.clone());
+    manager.reload()?;
+    let provider = manager
+        .get_provider_mut(provider_id)
+        .filter(|p| p.enabled)
+        .context("Provider no longer exists or is disabled")?;
+    provider
+        .models
+        .retain(|m| !m.enabled || !removed_ids.contains(&m.id));
+    for model in additions {
+        ensure!(
+            !removed_ids.contains(&model.id),
+            "Cannot add and remove the same model"
+        );
+        if let Some(saved) = provider.models.iter_mut().find(|m| m.id == model.id) {
+            saved.enabled = true;
+        } else {
+            provider.models.push(model);
+        }
+    }
+
+    // A stale qualified default prevents the next CLI session from starting.
+    let next = provider.models.iter().find(|m| m.enabled);
+    let removed_default = config::default_model(paths)
+        .filter(|(id, model)| id == provider_id && removed_ids.contains(model));
+    if removed_default.is_some() {
+        if let Some(model) = next {
+            config::save_default_model(paths, provider_id, &model.id)?;
+        } else {
+            config::clear_default_model(paths)?;
+        }
+    }
+    let empty = next.is_none();
+    if empty {
+        provider.is_default = false;
+    }
+    let result = manager.update_config(|c| {
+        if empty && c.default_provider_id.as_deref() == Some(provider_id) {
+            c.default_provider_id = None;
+        }
+    });
+    if let (Err(_), Some((_, model))) = (&result, removed_default) {
+        config::save_default_model(paths, provider_id, &model)?;
+    }
+    result
+}
+
 fn save_provider_and_models(
     paths: &RuntimePaths,
     confirm: &ModelConfirmState,
@@ -2262,10 +2371,10 @@ fn save_provider_and_models(
     );
     let context_window = confirm.parsed_context()?;
     let max_tokens = confirm.parsed_max_output()?;
-    let mut manager = ConfigManager::new(paths.data_dir.clone());
-    manager.reload()?;
     let id = confirm.draft.resolved_id();
     if confirm.editing {
+        let mut manager = ConfigManager::new(paths.data_dir.clone());
+        manager.reload()?;
         let mut provider = manager
             .get_provider(&id)
             .cloned()
@@ -2286,10 +2395,6 @@ fn save_provider_and_models(
         })?;
         return Ok((id, primary_id.to_owned()));
     }
-    let name = confirm.draft.name.trim();
-    ensure!(!name.is_empty(), "Enter a provider name");
-    let url = confirm.draft.normalized_url()?;
-    let (stored_key, key_env) = confirm.draft.resolved_credential()?;
     let wire_protocol = confirm.draft.effective_wire_protocol();
     let mut new_models = vec![build_model_config(
         primary_id,
@@ -2314,6 +2419,17 @@ fn save_provider_and_models(
         }
     }
 
+    if let Some(removed_ids) = &confirm.selection_removals {
+        save_model_changes(paths, &id, removed_ids, new_models)?;
+        return Ok((id, primary_id.to_owned()));
+    }
+
+    let name = confirm.draft.name.trim();
+    ensure!(!name.is_empty(), "Enter a provider name");
+    let url = confirm.draft.normalized_url()?;
+    let (stored_key, key_env) = confirm.draft.resolved_credential()?;
+    let mut manager = ConfigManager::new(paths.data_dir.clone());
+    manager.reload()?;
     let mut provider = manager
         .get_provider(&id)
         .cloned()
@@ -2853,17 +2969,7 @@ async fn handle_connection_form_key(
                 &format!("Fetching models from {}…", draft.address),
             );
             match fetch_models_for_draft(&draft).await {
-                Ok(models) => {
-                    state.view = View::FetchedModels(FetchedModelsState {
-                        draft,
-                        models,
-                        selected_ids: Vec::new(),
-                        filter: String::new(),
-                        cursor: 0,
-                        from_existing_provider: false,
-                        error: None,
-                    });
-                }
+                Ok(models) => state.show_fetched_models(draft, models),
                 // The address or key is wrong: stay on the form until it works.
                 Err(error) if blocks_new_provider(&error) => {
                     if let View::ConnectionForm(form) = &mut state.view {
@@ -2976,21 +3082,11 @@ async fn handle_provider_models_key(
                 let draft = ConnectionDraft::from_provider(&provider);
                 let _ = render_status_screen(
                     screen,
-                    &format!("add a model to {}", provider.name),
+                    &format!("manage models of {}", provider.name),
                     &format!("Fetching models from {}…", draft.address),
                 );
                 match fetch_models_for_draft(&draft).await {
-                    Ok(models) => {
-                        state.view = View::FetchedModels(FetchedModelsState {
-                            draft,
-                            models,
-                            selected_ids: Vec::new(),
-                            filter: String::new(),
-                            cursor: 0,
-                            from_existing_provider: true,
-                            error: None,
-                        });
-                    }
+                    Ok(models) => state.show_fetched_models(draft, models),
                     Err(error) => {
                         state.view = View::ModelConfirm(ModelConfirmState::manual(
                             draft,
@@ -3022,9 +3118,10 @@ async fn handle_provider_models_key(
                         })
                         .collect();
                     if let Some(model) = models.get(view.selected.min(models.len().saturating_sub(1))) {
-                        state.view = View::ConfirmDelete(DeleteTarget::Model {
+                        state.view = View::ConfirmDelete(DeleteTarget::Models {
                             provider_id: provider.id.clone(),
-                            model_id: model.id.clone(),
+                            model_ids: vec![model.id.clone()],
+                            fetched: None,
                         });
                     }
                 }
@@ -3189,44 +3286,53 @@ fn handle_fetched_models_key(
             }
         }
         KeyCode::Enter => {
-            let current_model = shown.get(cursor).map(|&idx| fetched.models[idx].clone());
-            let mut chosen: Vec<ListedModel> = Vec::new();
-            if fetched.selected_ids.is_empty() {
-                if let Some(model) = current_model {
-                    chosen.push(model);
-                }
-            } else {
-                // Current highlighted model comes first when it is also selected.
-                if let Some(current) = current_model
-                    .as_ref()
-                    .filter(|m| fetched.selected_ids.iter().any(|id| id == &m.id))
-                {
+            let saved = fetched.saved_ids(&state.providers);
+            let mut chosen: Vec<_> = fetched
+                .selected_ids
+                .iter()
+                .filter(|id| !saved.contains(id))
+                .filter_map(|id| fetched.models.iter().find(|m| m.id == *id).cloned())
+                .collect();
+            let removed_ids: Vec<_> = saved
+                .into_iter()
+                .filter(|id| !fetched.selected_ids.contains(id))
+                .collect();
+            if let Some(&idx) = shown.get(cursor) {
+                let current = &fetched.models[idx];
+                if !fetched.from_existing_provider && chosen.is_empty() {
                     chosen.push(current.clone());
-                }
-                for id in &fetched.selected_ids {
-                    if chosen.iter().any(|m| &m.id == id) {
-                        continue;
-                    }
-                    if let Some(model) = fetched.models.iter().find(|m| &m.id == id) {
-                        chosen.push(model.clone());
-                    }
+                } else if let Some(pos) = chosen.iter().position(|m| m.id == current.id) {
+                    chosen[..=pos].rotate_right(1);
                 }
             }
-            if chosen.is_empty() {
-                fetched.error = Some("No model selected".into());
+            if chosen.is_empty() && removed_ids.is_empty() {
+                fetched.error = Some(if fetched.from_existing_provider {
+                    "No changes. Press Space to add or remove a model.".into()
+                } else {
+                    "No model selected".into()
+                });
                 return Ok(Action::Continue);
             }
             let View::FetchedModels(fetched) = std::mem::replace(&mut state.view, View::Overview) else {
                 unreachable!()
             };
-            let draft = fetched.draft.clone();
-            let from_existing = fetched.from_existing_provider;
-            state.view = View::ModelConfirm(ModelConfirmState::from_selected(
-                draft,
-                chosen,
-                Some(fetched),
-                from_existing,
-            ));
+            if chosen.is_empty() {
+                state.view = View::ConfirmDelete(DeleteTarget::Models {
+                    provider_id: fetched.draft.resolved_id(),
+                    model_ids: removed_ids,
+                    fetched: Some(Box::new(fetched)),
+                });
+            } else {
+                let from_existing = fetched.from_existing_provider;
+                let mut confirm = ModelConfirmState::from_selected(
+                    fetched.draft.clone(),
+                    chosen,
+                    Some(fetched),
+                    from_existing,
+                );
+                confirm.selection_removals = from_existing.then_some(removed_ids);
+                state.view = View::ModelConfirm(confirm);
+            }
         }
         KeyCode::Backspace => {
             fetched.filter.pop();
@@ -3261,8 +3367,8 @@ async fn handle_model_confirm_key(
                 return Ok(Action::Continue);
             }
             KeyCode::Char('f') => {
-                let (draft, from_existing) = match &state.view {
-                    View::ModelConfirm(c) => (c.draft.clone(), c.from_existing_provider),
+                let draft = match &state.view {
+                    View::ModelConfirm(c) => c.draft.clone(),
                     _ => return Ok(Action::Continue),
                 };
                 let _ = render_status_screen(
@@ -3271,17 +3377,7 @@ async fn handle_model_confirm_key(
                     &format!("Fetching models from {}…", draft.address),
                 );
                 match fetch_models_for_draft(&draft).await {
-                    Ok(models) => {
-                        state.view = View::FetchedModels(FetchedModelsState {
-                            draft,
-                            models,
-                            selected_ids: Vec::new(),
-                            filter: String::new(),
-                            cursor: 0,
-                            from_existing_provider: from_existing,
-                            error: None,
-                        });
-                    }
+                    Ok(models) => state.show_fetched_models(draft, models),
                     Err(error) => {
                         if let View::ModelConfirm(confirm) = &mut state.view {
                             confirm.error = Some(format!("Could not fetch models: {error:#}"));
@@ -3454,14 +3550,22 @@ async fn handle_confirm_delete_key(
     match code {
         KeyCode::Esc => {
             let prev = std::mem::replace(&mut state.view, View::Overview);
-            if let View::ConfirmDelete(DeleteTarget::Model { provider_id, .. }) = prev {
-                state.view = View::ProviderModels(ProviderModelsState {
-                    provider_id,
-                    edit: None,
-                    filter: String::new(),
-                    selected: 0,
-                    error: None,
-                });
+            if let View::ConfirmDelete(DeleteTarget::Models {
+                provider_id,
+                fetched,
+                ..
+            }) = prev
+            {
+                state.view = match fetched {
+                    Some(fetched) => View::FetchedModels(*fetched),
+                    None => View::ProviderModels(ProviderModelsState {
+                        provider_id,
+                        edit: None,
+                        filter: String::new(),
+                        selected: 0,
+                        error: None,
+                    }),
+                };
             }
         }
         KeyCode::Enter => {
@@ -3480,24 +3584,26 @@ async fn handle_confirm_delete_key(
                         state.reload(paths, session)?;
                         state.notice = Some(format!("Deleted {name}"));
                     }
-                    DeleteTarget::Model {
+                    DeleteTarget::Models {
                         provider_id,
-                        model_id,
+                        model_ids,
+                        fetched,
                     } => {
-                        let mut manager = ConfigManager::new(paths.data_dir.clone());
-                        manager.reload()?;
-                        manager.update_config(|c| {
-                            if let Some(p) = c.providers.iter_mut().find(|p| p.id == provider_id) {
-                                p.models.retain(|m| m.id != model_id);
-                            }
-                        })?;
-                        state.reload(paths, session)?;
+                        let result = save_model_changes(paths, &provider_id, &model_ids, vec![]);
+                        let error = result.err().map(|e| format!("{e:#}"));
+                        if error.is_none() {
+                            state.reload(paths, session)?;
+                        } else if let Some(mut fetched) = fetched {
+                            fetched.error = error;
+                            state.view = View::FetchedModels(*fetched);
+                            return Ok(Action::Continue);
+                        }
                         state.view = View::ProviderModels(ProviderModelsState {
                             provider_id,
                             edit: None,
                             filter: String::new(),
                             selected: 0,
-                            error: None,
+                            error,
                         });
                     }
                 }
@@ -3977,6 +4083,139 @@ mod tests {
             reloaded.effective_wire_protocol(),
             "openai-codex-responses"
         );
+    }
+
+    async fn open_fetched(
+        paths: &RuntimePaths,
+        provider: ProviderConfig,
+        ids: &[&str],
+    ) -> (PanelState, Session) {
+        use clap::Parser;
+        let draft = ConnectionDraft::from_provider(&provider);
+        ConfigManager::new(paths.data_dir.clone())
+            .add_provider(provider)
+            .unwrap();
+        let selection = interactive_config::select(paths, "target", "deepseek-v4-pro").unwrap();
+        let cli = crate::args::Cli::parse_from(["dcl", "--print"]);
+        let session = Session::open(&cli, paths, selection, None).await.unwrap();
+        let mut state = PanelState::load(paths, &session).unwrap();
+        let models = ids
+            .iter()
+            .map(|id| ListedModel {
+                id: id.to_string(),
+                name: None,
+                context_window: Some(123_000),
+                max_tokens: Some(4096),
+                input: Some(vec!["text".into()]),
+                capabilities: vec![],
+            })
+            .collect();
+        state.show_fetched_models(draft, models);
+        (state, session)
+    }
+
+    #[tokio::test]
+    async fn fetched_models_preselect_and_save_only_checked_changes_across_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path().join("data")).unwrap();
+        let mut provider =
+            sample_provider("target", "Target", Protocol::OpenAI, "http://127.0.0.1:1");
+        provider.models[0].context_window = Some(987_000);
+        provider.models[0].input = Some(vec!["text".into(), "pdf".into()]);
+        for id in ["old", "manual", "disabled"] {
+            let mut model = provider.models[0].clone();
+            model.id = id.into();
+            model.enabled = id != "disabled";
+            provider.models.push(model);
+        }
+        let (mut state, _) = open_fetched(
+            &paths,
+            provider.clone(),
+            &["deepseek-v4-pro", "disabled", "new", "old"],
+        )
+        .await;
+        let (lines, _, _) = render(&state, 100, 24);
+        for text in [
+            "[x] 2",
+            "[x] deepseek-v4-pro",
+            "[x] old",
+            "[ ] disabled",
+            "[ ] new",
+        ] {
+            assert!(lines.iter().any(|(line, _)| line.contains(text)), "{text}");
+        }
+        handle_fetched_models_key(&mut state, KeyCode::Enter, false).unwrap();
+        assert!(matches!(state.view, View::FetchedModels(_)));
+        handle_paste(&mut state, "old");
+        handle_fetched_models_key(&mut state, KeyCode::Char(' '), false).unwrap();
+        for _ in 0..3 {
+            handle_fetched_models_key(&mut state, KeyCode::Backspace, false).unwrap();
+        }
+        handle_paste(&mut state, "new");
+        handle_fetched_models_key(&mut state, KeyCode::Char(' '), false).unwrap();
+        handle_fetched_models_key(&mut state, KeyCode::Enter, false).unwrap();
+        let View::ModelConfirm(confirm) = &state.view else {
+            panic!("expected changes for review");
+        };
+        assert_eq!(confirm.model_id, "new");
+        assert!(confirm.extra_models.is_empty());
+        assert!(render_model_confirm(confirm, 100)
+            .0
+            .iter()
+            .any(|(line, _)| line.contains("Remove (1): old")));
+        assert_eq!(
+            json!(paths.read_config().unwrap().providers[0]),
+            json!(provider)
+        );
+        config::save_default_model(&paths, "target", "old").unwrap();
+        save_provider_and_models(&paths, confirm).unwrap();
+        let saved = paths.read_config().unwrap();
+        let models = &saved.providers[0].models;
+        provider.models.remove(1);
+        assert_eq!(json!(&models[..3]), json!(provider.models));
+        assert_eq!(models.len(), 4);
+        assert_eq!(models[3].id, "new");
+        assert_eq!(models[3].context_window, Some(123_000));
+        assert_eq!(config::default_model(&paths).unwrap().1, "deepseek-v4-pro");
+    }
+
+    #[tokio::test]
+    async fn fetched_models_uncheck_all_cancel_retry_and_remove_without_adding_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path().join("data")).unwrap();
+        let provider = sample_provider("target", "Target", Protocol::OpenAI, "http://127.0.0.1:1");
+        let (mut state, mut session) =
+            open_fetched(&paths, provider, &["deepseek-v4-pro", "new"]).await;
+        config::save_default_model(&paths, "target", "deepseek-v4-pro").unwrap();
+        let before = json!(paths.read_config().unwrap());
+        handle_fetched_models_key(&mut state, KeyCode::Char(' '), false).unwrap();
+        handle_fetched_models_key(&mut state, KeyCode::Down, false).unwrap();
+        handle_fetched_models_key(&mut state, KeyCode::Enter, false).unwrap();
+        assert!(matches!(state.view, View::ConfirmDelete(_)));
+        handle_confirm_delete_key(&paths, &mut session, &mut state, KeyCode::Esc)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&state.view, View::FetchedModels(f) if f.selected_ids.is_empty() && f.cursor == 1)
+        );
+        assert_eq!(json!(paths.read_config().unwrap()), before);
+
+        handle_fetched_models_key(&mut state, KeyCode::Enter, false).unwrap();
+        config::FAIL_PREFERENCE_COMMIT.with(|flag| flag.set(true));
+        handle_confirm_delete_key(&paths, &mut session, &mut state, KeyCode::Enter)
+            .await
+            .unwrap();
+        assert!(matches!(&state.view, View::FetchedModels(f) if f.error.is_some()));
+        assert_eq!(json!(paths.read_config().unwrap()), before);
+        assert_eq!(config::default_model(&paths).unwrap().1, "deepseek-v4-pro");
+
+        handle_fetched_models_key(&mut state, KeyCode::Enter, false).unwrap();
+        handle_confirm_delete_key(&paths, &mut session, &mut state, KeyCode::Enter)
+            .await
+            .unwrap();
+        assert!(matches!(state.view, View::ProviderModels(_)));
+        assert!(paths.read_config().unwrap().providers[0].models.is_empty());
+        assert!(config::default_model(&paths).is_none());
     }
 
     #[test]
