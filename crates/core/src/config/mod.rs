@@ -6,6 +6,7 @@ pub mod api_endpoints;
 pub mod assistant_name;
 pub mod command_output;
 mod deepseek_search;
+pub mod responses_transport;
 pub mod ui_language;
 pub mod web_fetch;
 pub use deepseek_search::DeepSeekSearchConfig;

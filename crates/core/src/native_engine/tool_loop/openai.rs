@@ -491,9 +491,9 @@ impl ToolLoopExecutor {
                                 && (request_trace.openai_recovery_content_observed()
                                     || request_trace.first_content_observed());
                             let recoverable = !recovery_used
-                                // Codex retries only inside the shared pre-delivery
-                                // budget. Don't replace a visible summary or tool.
-                                && !codex
+                                // Socket streams and Codex retry only inside the shared
+                                // pre-delivery budget. Never replay a summary or tool.
+                                && !codex && !http_attempts.websocket()
                                 && !self.event_tx.is_closed()
                                 && failure.class() == crate::performance::ErrorClass::Transient
                                 && ((failure.is_stream_body_timeout()

@@ -25,6 +25,7 @@ pub struct Send {
 #[derive(Default)]
 pub struct Log {
     pub gets: Vec<axum::http::HeaderMap>,
+    pub fallback_ids: Vec<Option<String>>,
     pub sends: Vec<Send>,
     pub pongs: usize,
     pub closed: usize,
@@ -76,21 +77,28 @@ type Script = Arc<Mutex<VecDeque<Vec<Value>>>>;
 impl Server {
     pub async fn start(reject: Option<u16>, steps: Vec<Vec<Value>>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        // Ports can be recycled before the process-wide capability hint expires.
+        // Each fixture is a new endpoint, even on a previously refused port.
+        let path = format!("/{}/v1", uuid::Uuid::new_v4());
+        let base = format!("http://{}{path}", listener.local_addr().unwrap());
+        let route = format!("{path}/responses");
         let log = Arc::new(Mutex::new(Log::default()));
         let state = log.clone();
         let steps: Script = Arc::new(Mutex::new(steps.into()));
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let task = tokio::spawn(async move {
             while let Ok((mut tcp, _)) = listener.accept().await {
                 let log = state.clone();
                 let steps = steps.clone();
+                let barrier = barrier.clone();
+                let route = route.clone();
                 tokio::spawn(async move {
                     let mut first = [0];
                     if tcp.peek(&mut first).await.unwrap_or(0) == 0 {
                         return;
                     }
                     if first[0] == b'P' {
-                        http(tcp, log, steps).await.unwrap();
+                        http(tcp, log, steps, &route).await.unwrap();
                         return;
                     }
                     if let Some(status) = reject {
@@ -106,7 +114,7 @@ impl Server {
                     let mut socket = tokio_tungstenite::accept_hdr_async(
                         tcp,
                         |req: &Request, response: Response| {
-                            assert_eq!(req.uri().path(), "/v1/responses");
+                            assert_eq!(req.uri().path(), route);
                             let mut log = log.lock().unwrap();
                             log.gets.push(req.headers().clone());
                             index = log.gets.len();
@@ -128,6 +136,15 @@ impl Server {
                             .expect("unexpected WS request");
                         for event in step {
                             match event.as_str() {
+                                Some("barrier") => {
+                                    barrier.wait().await;
+                                }
+                                Some("malformed") => {
+                                    socket.send(Message::Text("not JSON".into())).await.unwrap();
+                                }
+                                Some("binary") => {
+                                    socket.send(Message::Binary(vec![0])).await.unwrap();
+                                }
                                 Some("disconnect") => break 'requests,
                                 Some("close") => {
                                     let _ = socket.close(None).await;
@@ -169,12 +186,17 @@ async fn read_head(tcp: &mut TcpStream) -> std::io::Result<(String, BufReader<&m
     }
 }
 
-async fn http(mut tcp: TcpStream, log: Arc<Mutex<Log>>, steps: Script) -> std::io::Result<()> {
+async fn http(
+    mut tcp: TcpStream,
+    log: Arc<Mutex<Log>>,
+    steps: Script,
+    route: &str,
+) -> std::io::Result<()> {
     let (head, mut reader) = read_head(&mut tcp).await?;
-    let compact = head.starts_with("POST /v1/responses/compact ");
+    let compact = head.starts_with(&format!("POST {route}/compact "));
     assert!(
         compact
-            || head.starts_with("POST /v1/responses ")
+            || head.starts_with(&format!("POST {route} "))
             || head.starts_with("POST http://127.0.0.1:1/v1/responses ")
     );
     let length = head
@@ -189,6 +211,12 @@ async fn http(mut tcp: TcpStream, log: Arc<Mutex<Log>>, steps: Script) -> std::i
     let mut bytes = vec![0; length];
     reader.read_exact(&mut bytes).await?;
     let body: Value = serde_json::from_slice(&bytes).unwrap();
+    log.lock().unwrap().fallback_ids.push(
+        head.lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(key, _)| key.eq_ignore_ascii_case("x-llm-proxy-fallback-id"))
+            .map(|(_, value)| value.trim().to_owned()),
+    );
     log.lock().unwrap().sends.push(Send {
         socket: None,
         body,

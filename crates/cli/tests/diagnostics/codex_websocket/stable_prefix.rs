@@ -94,7 +94,7 @@ impl Session {
         let mut cmd = cli(&self.root.path().join("data"));
         cmd.env("DSB_BASE_URL", &self.endpoint)
             .env_remove("DSB_TASK_ID")
-            .env("DEEPSEEK_CODE_CODEX_TRANSPORT", mode)
+            .env("DEEPSEEK_CODE_RESPONSES_TRANSPORT", mode)
             .arg("--path")
             .arg(self.root.path())
             .args([

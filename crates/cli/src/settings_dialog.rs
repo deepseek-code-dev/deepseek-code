@@ -139,6 +139,9 @@ enum ConfigOutcome {
 fn setting_description(key: &str) -> &'static str {
     match key {
         "knowledge" => "Repository overview and area cards in .agents/knowledge/",
+        "responses-transport" => {
+            "auto tries WebSocket first · http forces HTTP for all Responses models"
+        }
         "language" => "auto follows system locale \u{b7} en English \u{b7} zh 中文",
         "color-scheme" => {
             "default uses theme colors \u{b7} e-ink uses the terminal foreground for pale text"
@@ -220,6 +223,11 @@ async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut Termina
     let settings: Vec<(&str, &str, String)> = vec![
         ("model", "Model", session.binding_state().model.clone()),
         ("provider", "Provider", session.binding_state().provider_id.clone()),
+        (
+            "responses-transport",
+            "Responses transport",
+            deepseek_code_core::config::responses_transport::load(&paths.data_dir)?.into(),
+        ),
         ("language", "Language", language),
         (assistant_name::KEY, "Assistant name", assistant_name::load(&paths.data_dir)?),
         ("permissions", "Permission mode", session.permission_mode().to_owned()),
@@ -329,6 +337,7 @@ async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut Termina
     let (key, label, value) = &settings[index];
     let choices: &[&str] = match *key {
         "language" => &ui_language::CHOICES,
+        "responses-transport" => deepseek_code_core::config::responses_transport::CHOICES,
         "permissions" => &["ask", "accept-edits", "plan", "auto", "dont-ask"],
         "sandbox" => &["read-only", "workspace-write", "danger-full-access"],
         "effort" => &crate::session_commands::EFFORTS,
@@ -392,6 +401,10 @@ async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut Termina
                     )
                 }
                 "language" => crate::interactive_config::set_language(paths, choices[choice]).map(|_| ()),
+                "responses-transport" => deepseek_code_core::config::responses_transport::set(
+                    &paths.data_dir,
+                    choices[choice],
+                ),
                 "color-scheme" | "tool-display" => {
                     crate::terminal::presentation::set(paths, key, choices[choice])
                 }

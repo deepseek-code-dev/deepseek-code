@@ -566,7 +566,7 @@ pub(super) async fn send_with_transport(
     provider: &ResolvedProvider,
     api: &str,
     streaming: bool,
-    codex: Option<Value>,
+    responses: Option<Value>,
 ) -> Result<reqwest::Response> {
     provider.ensure_current()?;
     let (client, request) = request.build_split();
@@ -629,10 +629,16 @@ pub(super) async fn send_with_transport(
         }
     }
     let dispatch = async {
-        if let Some(body) = codex.filter(|_| streaming) {
+        if let Some(body) = responses.filter(|_| streaming) {
             if let Some(response) = super::codex_websocket::open(
-                &request, body, options, provider, recording.as_mut(),
-            ).await? {
+                &mut request,
+                body,
+                options,
+                provider,
+                recording.as_mut(),
+            )
+            .await?
+            {
                 return Ok(response);
             }
             provider.ensure_current()?;

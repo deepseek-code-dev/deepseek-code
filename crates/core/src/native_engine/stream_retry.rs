@@ -184,6 +184,12 @@ where
                 // known, so a stream ending without a completion marker can
                 // report it.
                 attempts.set_status(response.status().as_u16());
+                attempts.set_websocket(
+                    response
+                        .extensions()
+                        .get::<super::codex_websocket::Framed>()
+                        .is_some(),
+                );
                 Ok(response)
             }
         },

@@ -74,7 +74,7 @@ def run(binary, root, server):
     cmd = [binary, '--print', '--output-format', 'stream-json', '--yolo', '--record-requests',
            '--data-dir', data, '--coordination-dir', root / 'coord', '--path', work,
            '--provider', 'fixture', '--model', model['id'], 'Read the samples']
-    env = dict(HOME=str(root), PATH=os.environ['PATH'], DEEPSEEK_CODE_CODEX_TRANSPORT='http')
+    env = dict(HOME=str(root), PATH=os.environ['PATH'], DEEPSEEK_CODE_RESPONSES_TRANSPORT='http')
     server.count = server.compactions = server.with_output = 0
     server.samples = {}
     with subprocess.Popen(cmd, env=env, cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as child:

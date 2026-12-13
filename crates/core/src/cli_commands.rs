@@ -46,7 +46,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "/branch",
         "Branch this conversation and switch to it: [TITLE]",
     ),
-    ("/config", "Show settings and commands to change them"),
+    ("/config", "Show settings or set responses-transport auto|http for all Responses models"),
     ("/search-config", "Configure web search provider, API key, base URL and model"),
     ("/copy", "Copy the latest assistant response: [N]"),
     ("/favorite", "Save the latest assistant response as Markdown with an AI-generated title"),

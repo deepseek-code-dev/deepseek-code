@@ -153,7 +153,7 @@ async fn print_continues_after_incremental_connection_expiry_without_replaying_o
                 "models":[{"id":"gpt-5.4","name":"Fixture","api":"openai-codex-responses","enabled":true,"context_window":128000,"max_tokens":4096,"supports_web_search":false}]
             }]).to_string()).unwrap();
             let mut cmd = cli(&data);
-            cmd.env("DEEPSEEK_CODE_CODEX_TRANSPORT", "auto")
+            cmd.env("DEEPSEEK_CODE_RESPONSES_TRANSPORT", "auto")
                 .arg("--path")
                 .arg(dir.path())
                 .args([
@@ -236,7 +236,7 @@ async fn print_proxy_loss_retries_only_before_delivery() {
             "models":[{"id":"gpt-5.4","name":"Fixture","api":"openai-codex-responses","enabled":true,"context_window":128000,"max_tokens":4096,"supports_web_search":false}]
         }]).to_string()).unwrap();
         let mut cmd = cli(&data);
-        cmd.env("DEEPSEEK_CODE_CODEX_TRANSPORT", "auto")
+        cmd.env("DEEPSEEK_CODE_RESPONSES_TRANSPORT", "auto")
             .arg("--path")
             .arg(dir.path())
             .args([
@@ -276,7 +276,11 @@ async fn print_proxy_loss_retries_only_before_delivery() {
 
 #[tokio::test]
 async fn print_retries_encrypted_reasoning_but_not_started_responses_tools_or_text() {
-    for mode in ["http", "auto"] {
+    for (api, mode) in [
+        ("openai-codex-responses", "http"),
+        ("openai-codex-responses", "auto"),
+        ("openai-responses", "auto"),
+    ] {
         for kind in ["reasoning", "tool", "completed_tool", "text"] {
             let root = tempfile::tempdir().unwrap();
             let data = root.path().join("data");
@@ -291,10 +295,10 @@ async fn print_retries_encrypted_reasoning_but_not_started_responses_tools_or_te
             let server = mock::Server::start(None, vec![first, mock::answer()]).await;
             deepseek_code_core::data_layout::write_config_file(data.join("config/providers.json"), json!([{
                 "id":"fixture","name":"Fixture","base_url":server.base,"api_key":"fixture","api_format":"openai","builtin_id":"openai","enabled":true,
-                "models":[{"id":"gpt-5.4","name":"Fixture","api":"openai-codex-responses","enabled":true,"context_window":128000,"max_tokens":4096,"supports_web_search":false,"supports_vision":false}]
+                "models":[{"id":"gpt-5.4","name":"Fixture","api":api,"enabled":true,"context_window":128000,"max_tokens":4096,"supports_web_search":false,"supports_vision":false}]
             }]).to_string()).unwrap();
             let mut cmd = cli(&data);
-            cmd.env("DEEPSEEK_CODE_CODEX_TRANSPORT", mode)
+            cmd.env("DEEPSEEK_CODE_RESPONSES_TRANSPORT", mode)
                 .arg("--path")
                 .arg(root.path())
                 .args([
@@ -348,7 +352,12 @@ async fn exercise(root: &Path, mode: &str) -> Value {
     let data = root.join(mode);
     let id = uuid::Uuid::new_v4().to_string();
     let proxy = mode == "proxy";
-    let websocket = mode == "auto";
+    let websocket = matches!(mode, "auto" | "ordinary");
+    let api = if mode == "ordinary" {
+        "openai-responses"
+    } else {
+        "openai-codex-responses"
+    };
     let base = if proxy {
         "http://127.0.0.1:1/v1"
     } else {
@@ -356,16 +365,22 @@ async fn exercise(root: &Path, mode: &str) -> Value {
     };
     deepseek_code_core::data_layout::write_config_file(data.join("config/providers.json"),json!([{
         "id":"fixture","name":"Fixture","base_url":base,"api_key":"fixture-key-not-for-records","api_format":"openai","builtin_id":"openai","enabled":true,
-        "models":[{"id":"gpt-5.4","name":"Fixture","api":"openai-codex-responses","enabled":true,"context_window":128000,"max_tokens":4096,"supports_web_search":false,"supports_vision":false}]
+        "models":[{"id":"gpt-5.4","name":"Fixture","api":api,"enabled":true,"context_window":128000,"max_tokens":4096,"supports_web_search":false,"supports_vision":false}]
     }]).to_string()).unwrap();
     let mut cmd = cli(&data);
     if proxy {
         cmd.env_remove("NO_PROXY")
             .env_remove("no_proxy")
             .env_remove("http_proxy")
-            .env("HTTP_PROXY", server.base.trim_end_matches("/v1"));
+            .env(
+                "HTTP_PROXY",
+                reqwest::Url::parse(&server.base)
+                    .unwrap()
+                    .origin()
+                    .ascii_serialization(),
+            );
     } else if mode == "http" {
-        cmd.env("DEEPSEEK_CODE_CODEX_TRANSPORT", "http");
+        cmd.env("DEEPSEEK_CODE_RESPONSES_TRANSPORT", "http");
     }
     cmd.arg("--path").arg(root).args([
         "--print",
@@ -486,7 +501,9 @@ async fn exercise(root: &Path, mode: &str) -> Value {
             send.body["previous_response_id"].is_string()
         );
         assert_eq!(send.socket, websocket.then_some(1));
-        assert!(full["input"].as_array().unwrap().len() >= 2 + i * 3);
+        // Only Codex projects the instructions into a leading developer item.
+        let initial = if mode == "ordinary" { 1 } else { 2 };
+        assert!(full["input"].as_array().unwrap().len() >= initial + i * 3);
         assert_eq!(full["stream"], true);
         assert!(full.get("previous_response_id").is_none());
         println!(
@@ -540,6 +557,7 @@ async fn dcl_tool_loop_incremental_recording_and_http_equivalence() {
         .unwrap();
     }
     let ws = exercise(root.path(), "auto").await;
+    assert_eq!(ws, exercise(root.path(), "ordinary").await);
     assert_eq!(ws, exercise(root.path(), "http").await);
     assert_eq!(ws, exercise(root.path(), "proxy").await);
 }

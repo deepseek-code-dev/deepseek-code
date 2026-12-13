@@ -9,18 +9,27 @@ use reqwest::{header, Request, Response, ResponseBuilderExt, Url};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{net::TcpStream, sync::oneshot, time::timeout};
+use tokio::{
+    net::TcpStream,
+    sync::oneshot,
+    time::{timeout, timeout_at, Instant},
+};
 use tokio_tungstenite::{
     connect_async_with_config,
     tungstenite::{client::IntoClientRequest, protocol::WebSocketConfig, Error, Message},
     MaybeTlsStream, WebSocketStream,
 };
 
+mod capability;
+use capability::{Endpoint, Probe};
+
 pub(super) const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+// Allow the proxy's five-second first-event deadline to send its decline.
+const FIRST_EVENT: Duration = Duration::from_millis(5250);
 const KEEP_ALIVE: Duration = Duration::from_secs(300);
 // Leave room for an in-flight response before the upstream's one-hour cutoff.
 const MAX_CONNECTION_AGE: Duration = Duration::from_secs(55 * 60);
@@ -185,10 +194,9 @@ type Checkout = oneshot::Sender<oneshot::Sender<Connection>>;
 
 #[derive(Default)]
 struct Session {
-    http: HashSet<Url>,
-    // One new socket is worth trying. A second loss on this endpoint makes
-    // subsequent attempts use HTTP, without granting a fresh retry budget.
-    lost: HashSet<Url>,
+    // Two losses after acceptance cool down this session only. They are not
+    // evidence that another session cannot use the same endpoint.
+    loss: Option<(Endpoint, Instant, bool)>,
     idle: Option<(Key, Checkout)>,
 }
 
@@ -202,7 +210,7 @@ pub(super) struct Pool {
 
 impl std::fmt::Debug for Pool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("CodexPool")
+        f.write_str("ResponsesPool")
     }
 }
 
@@ -231,11 +239,13 @@ impl Drop for Turn {
 }
 
 impl Pool {
-    fn lost(&self, id: &str, url: &Url) {
+    fn lost(&self, id: &str, key: &Key) {
+        let endpoint = capability::endpoint(&key.url, &key.model);
         if let Some(session) = self.sessions.lock().unwrap().get_mut(id) {
-            if !session.lost.insert(url.clone()) {
-                session.http.insert(url.clone());
-            }
+            let repeat = session
+                .loss
+                .is_some_and(|(previous, until, _)| previous == endpoint && until > Instant::now());
+            session.loss = Some((endpoint, Instant::now() + capability::TTL, repeat));
         }
     }
 
@@ -249,9 +259,6 @@ impl Pool {
         let Some(session) = sessions.get_mut(&id) else {
             return;
         };
-        if session.http.contains(&key.url) {
-            return;
-        }
         session.idle = Some((key, tx));
         let expires = tokio::time::Instant::now() + KEEP_ALIVE;
         tokio::spawn(async move {
@@ -280,32 +287,29 @@ impl Pool {
     }
 }
 
-fn force_http(options: &RequestOptions) -> bool {
-    match std::env::var("DEEPSEEK_CODE_CODEX_TRANSPORT")
-        .unwrap_or_default()
-        .trim()
-    {
-        "http" => true,
-        "auto" => false,
-        _ => options
-            .settings_root
-            .as_ref()
-            .map(|root| {
-                crate::data_layout::DataLayout::from_root(root).config_file("settings.json")
-            })
-            .and_then(|path| std::fs::read(path).ok())
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .is_some_and(|settings| settings["codexTransport"] == "http"),
-    }
-}
-
 enum Open {
     Connected(Box<Connection>),
     Rejected(Response),
     Fallback,
 }
 
-async fn connect(request: &Request, idle: Duration) -> Open {
+// A 404 for the upgrade route permits POST, a 404 for the model does not.
+// Tungstenite returns any bytes already received alongside the HTTP headers.
+fn model_rejection(body: &[u8]) -> bool {
+    let Ok(event) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let detail = error(&event);
+    detail["param"] == "model"
+        || detail["code"]
+            .as_str()
+            .is_some_and(|code| code.contains("model"))
+        || detail["type"]
+            .as_str()
+            .is_some_and(|kind| kind.starts_with("model_"))
+}
+
+async fn connect(request: &Request, deadline: Instant) -> Open {
     let mut url = request.url().clone();
     let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
     if url.set_scheme(scheme).is_err() {
@@ -332,13 +336,16 @@ async fn connect(request: &Request, idle: Duration) -> Open {
         ..Default::default()
     };
     let handshake = connect_async_with_config(upgrade, Some(config), true);
-    match timeout(idle.min(Duration::from_secs(10)), handshake).await {
+    match timeout_at(deadline, handshake).await {
         Ok(Ok((socket, _))) => Open::Connected(Box::new(Connection {
             socket,
             opened_at: tokio::time::Instant::now(),
             previous: None,
         })),
-        Ok(Err(Error::Http(response))) if matches!(response.status().as_u16(), 401 | 403 | 429) => {
+        Ok(Err(Error::Http(response)))
+            if matches!(response.status().as_u16(), 401 | 402 | 403 | 429)
+                || response.body().as_deref().is_some_and(model_rejection) =>
+        {
             let (parts, body) = response.into_parts();
             let mut builder = axum::http::Response::builder()
                 .status(parts.status)
@@ -406,9 +413,13 @@ async fn read(socket: &mut Socket) -> std::io::Result<Frame> {
             let _ = socket.flush().await;
             Ok(Frame::Closed)
         }
-        data => serde_json::from_slice(&data.into_data())
+        Message::Text(data) => serde_json::from_str(&data)
             .map(Frame::Event)
             .map_err(|err| Error::new(std::io::ErrorKind::InvalidData, err)),
+        _ => Err(Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Expected Responses text frame",
+        )),
     }
 }
 
@@ -416,11 +427,69 @@ fn framed(event: &Value) -> String {
     format!("data: {event}\n\n")
 }
 
+// Evidence of a turn, not a filter on forwarded events. In particular, an
+// unfamiliar response.* telemetry event must not disable the probe deadline.
+fn starts_turn(kind: &str) -> bool {
+    let Some(event) = kind.strip_prefix("response.") else {
+        return kind == "error";
+    };
+    match event.split_once('.') {
+        None => matches!(
+            event,
+            "created"
+                | "queued"
+                | "in_progress"
+                | "completed"
+                | "incomplete"
+                | "done"
+                | "failed"
+                | "cancelled"
+        ),
+        Some((family, phase)) => matches!(
+            (family, phase),
+            (
+                "output_item" | "content_part" | "reasoning_summary_part",
+                "added" | "done"
+            ) | ("output_text", "annotation.added")
+                | ("reasoning", "delta")
+                | (
+                    "output_text"
+                        | "refusal"
+                        | "reasoning_summary_text"
+                        | "reasoning_text"
+                        | "function_call_arguments"
+                        | "custom_tool_call_input"
+                        | "audio"
+                        | "audio_transcript"
+                        | "code_interpreter_call_code"
+                        | "mcp_call_arguments",
+                    "delta" | "done"
+                )
+                | (
+                    "web_search_call" | "file_search_call",
+                    "in_progress" | "searching" | "completed"
+                )
+                | (
+                    "code_interpreter_call",
+                    "in_progress" | "interpreting" | "completed"
+                )
+                | (
+                    "image_generation_call",
+                    "in_progress" | "generating" | "partial_image" | "completed"
+                )
+                | (
+                    "mcp_call" | "mcp_list_tools",
+                    "in_progress" | "completed" | "failed"
+                )
+        ),
+    }
+}
+
 /// Wait through replay-safe metadata so a wrapped status can still become a
 /// checked HTTP error. After the first content event the body exclusively owns
 /// the connection; dropping that body cannot leave a reader consuming tokens.
 pub(super) async fn open(
-    request: &Request,
+    request: &mut Request,
     body: Value,
     options: &RequestOptions,
     provider: &ResolvedProvider,
@@ -435,29 +504,38 @@ pub(super) async fn open(
         || options.compact
         || options.suggestion_guard.is_some()
         || !matches!(options.purpose.as_str(), "main" | "subagent")
-        || force_http(options)
     {
         return Ok(None);
     }
     let Ok(uri) = request.url().as_str().parse() else {
         return Ok(None);
     };
-    if hyper_util::client::proxy::matcher::Matcher::from_system()
-        .intercept(&uri)
-        .is_some()
-    {
-        return Ok(None);
-    }
     let pool = options.codex_pool.clone();
     let key = Key::new(request, provider);
+    let endpoint = capability::endpoint(&key.url, &key.model);
     let idle = super::model_http::configured_idle()?;
     let parked = {
         let mut sessions = pool.sessions.lock().unwrap();
         let session = sessions.entry(id.into()).or_default();
-        if session.http.contains(&key.url) {
+        let parked = session.idle.take();
+        if session.loss.is_some_and(|(previous, until, repeat)| {
+            repeat && previous == endpoint && until > Instant::now()
+        }) {
             return Ok(None);
         }
-        session.idle.take()
+        parked
+    };
+    // A system forward proxy must not be bypassed by the direct socket dialer.
+    if crate::config::responses_transport::force_http(options.settings_root.as_deref())
+        || hyper_util::client::proxy::matcher::Matcher::from_system()
+            .intercept(&uri)
+            .is_some()
+    {
+        return Ok(None);
+    }
+    let deadline = Instant::now() + idle.min(FIRST_EVENT);
+    let Ok(Some(mut probe)) = timeout_at(deadline, Probe::begin(endpoint)).await else {
+        return Ok(None);
     };
     let mut reason = "new_connection";
     let mut reused = None;
@@ -465,7 +543,7 @@ pub(super) async fn open(
         if old == key {
             let (tx, rx) = oneshot::channel();
             if checkout.send(tx).is_ok() {
-                if let Ok(connection) = rx.await {
+                if let Ok(Ok(connection)) = timeout_at(deadline, rx).await {
                     if connection.opened_at.elapsed() >= MAX_CONNECTION_AGE {
                         reason = "connection_age";
                     } else {
@@ -481,7 +559,7 @@ pub(super) async fn open(
         crate::foreground::check()?;
         let mut connection = match reused.take() {
             Some(connection) => connection,
-            None => match connect(request, idle).await {
+            None => match connect(request, deadline).await {
                 Open::Connected(connection) => *connection,
                 Open::Rejected(response) => {
                     if let Some(record) = recording.as_deref_mut() {
@@ -499,7 +577,7 @@ pub(super) async fn open(
         provider.ensure_current()?;
         crate::foreground::check()?;
         if !matches!(
-            timeout(idle, connection.socket.send(Message::Text(text))).await,
+            timeout_at(deadline, connection.socket.send(Message::Text(text))).await,
             Ok(Ok(()))
         ) {
             break;
@@ -511,19 +589,50 @@ pub(super) async fn open(
         drop(previous);
         let mut prelude = Vec::new();
         let mut size = 0;
+        let mut accepted = false;
         let first = loop {
-            let mut event = match timeout(idle, read(&mut connection.socket)).await {
+            if !accepted && Instant::now() >= deadline {
+                break 'send;
+            }
+            let until = if accepted {
+                Instant::now() + idle
+            } else {
+                deadline
+            };
+            let mut event = match timeout_at(until, read(&mut connection.socket)).await {
                 Ok(Ok(Frame::Heartbeat)) => continue,
                 Ok(Ok(Frame::Event(event))) => event,
+                _ if !accepted => break 'send,
                 Ok(Err(err)) if err.kind() == std::io::ErrorKind::InvalidData => {
                     return Err(err.into())
                 }
-                Ok(Ok(Frame::Closed)) | Ok(Err(_)) if prelude.is_empty() => break 'send,
                 _ => {
-                    pool.lost(id, &key.url);
+                    pool.lost(id, &key);
                     break None; // Once an event arrived, normal stream retry rules apply.
                 }
             };
+            if event["type"].is_null() && !event["error"].is_null() {
+                event["type"] = json!("error");
+            }
+            if !accepted {
+                let kind = event["type"].as_str().unwrap_or_default();
+                if kind == "error" && event["error"]["code"] == "websocket_not_supported" {
+                    if let Some(id) = event["error"]["fallback_id"]
+                        .as_str()
+                        .filter(|id| id.len() <= 256)
+                        .and_then(|id| header::HeaderValue::from_str(id).ok())
+                    {
+                        request.headers_mut().insert("x-llm-proxy-fallback-id", id);
+                    }
+                    break 'send;
+                }
+                // A 101, pings, Codex rate limits, metadata and timing do not
+                // establish support or extend the absolute first-event timer.
+                if starts_turn(kind) || !event["error"].is_null() {
+                    accepted = true;
+                    probe.finish(true);
+                }
+            }
             if matches!(event["type"].as_str(), Some("error" | "response.failed")) {
                 let code = error(&event)["code"].as_str();
                 if crate::performance::continuation_reset(code) {
@@ -549,13 +658,17 @@ pub(super) async fn open(
                     }
                 }
             }
-            if !super::stream_retry::empty_prelude_value(&event)
+            if accepted
+                && !super::stream_retry::empty_prelude_value(&event)
                 && !super::provider_runtime::responses_metadata(&event)
             {
                 break Some(event);
             }
             let frame = framed(&event);
             size += frame.len();
+            if !accepted && size > MAX_MESSAGE {
+                break 'send;
+            }
             anyhow::ensure!(
                 size <= MAX_MESSAGE,
                 "Provider WebSocket prelude exceeds 64 MiB"
@@ -576,10 +689,7 @@ pub(super) async fn open(
             idle,
         )?));
     }
-    if let Some(session) = pool.sessions.lock().unwrap().get_mut(id) {
-        session.http.insert(key.url);
-        session.idle = None;
-    }
+    probe.finish(false);
     Ok(None)
 }
 
@@ -623,7 +733,7 @@ fn into_response(
                 }
                 Some("error" | "response.failed" | "response.incomplete") => {
                     if error(&event)["code"] == "websocket_error" {
-                        pool.lost(&id, &key.url);
+                        pool.lost(&id, &key);
                     }
                     yield frame;
                     break;
@@ -636,7 +746,7 @@ fn into_response(
                 let frame = timeout(idle, read(&mut connection.socket)).await
                     .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
                 if matches!(&frame, Ok(Frame::Closed) | Err(_)) {
-                    pool.lost(&id, &key.url);
+                    pool.lost(&id, &key);
                 }
                 match frame? {
                     Frame::Heartbeat => yield ": ping\n\n".to_owned(),

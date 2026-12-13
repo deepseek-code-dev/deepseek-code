@@ -4715,6 +4715,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn responses_transport_defaults_to_auto_and_preserves_other_settings() {
+        use deepseek_code_core::config::responses_transport;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path().to_path_buf()).unwrap();
+        let mut session = config_test_session(&paths).await;
+        let mut input = answers(&[]);
+        assistant_name::set(&paths.data_dir, "Fixture").unwrap();
+        assert_eq!(responses_transport::load(&paths.data_dir).unwrap(), "auto");
+        for mode in ["http", "invalid", "auto"] {
+            let command = format!("/config responses-transport {mode}");
+            let result = handle(&command, &paths, &mut session, &mut input).await;
+            assert_eq!(result.is_err(), mode == "invalid");
+            let expected = if mode == "auto" { "auto" } else { "http" };
+            assert_eq!(
+                responses_transport::load(&paths.data_dir).unwrap(),
+                expected
+            );
+            assert_eq!(assistant_name::load(&paths.data_dir).unwrap(), "Fixture");
+        }
+        session.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn config_fetch_playwright_toggles_and_persists_setting() {
         let dir = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::new(dir.path().to_path_buf()).unwrap();
@@ -4792,6 +4815,10 @@ async fn settings_menu(
             );
             command_eprintln!("Settings | {}\nProvider: {} | Model: {}\nSearch: {} | WebFetch proxy: {} | Shell: {}\nPermissions: {} | Theme: {} | Color: {} | Focus: {} | Renderer: {}\nprovider | model | language | permissions | theme | color | color-scheme | tool-display | focus | output-style | statusline | tui | effort | autocompact | compact-reminder | search | fetch-proxy | shell\nChoose a setting, or enter done to return.", paths.data_dir.display(), session.binding_state().provider_id, session.binding_state().model, search_status(&saved.deepseek_search), fetch_proxy_status(&saved.web_fetch), shell_status(&paths.data_dir), session.permission_mode(), display.theme, display.color, display.focus, display.tui);
             command_eprintln!("Assistant name: {}\n{} [NAME|clear]", assistant_name::load(&paths.data_dir)?, assistant_name::KEY);
+            command_eprintln!(
+                "Responses transport: {} · responses-transport [auto|http]",
+                deepseek_code_core::config::responses_transport::load(&paths.data_dir)?
+            );
             command_eprintln!("Memory prompt switches: {}\nmemory [global|project|team|session|profile [on|off]]", memory_status(paths, &session.id, None)?);
             ask(input, "Setting").await?
         };
@@ -4832,6 +4859,7 @@ async fn settings_menu(
                 "autocompact",
                 "compact-reminder",
                 "compact-min",
+                "responses-transport",
                 "search",
                 "fetch-proxy",
                 "fetch-playwright",
@@ -4843,8 +4871,18 @@ async fn settings_menu(
             "Unknown setting"
         );
         let value = if value.trim().is_empty()
-            && !matches!(setting, "provider" | "model" | "search" | "fetch-proxy" | "fetch-playwright" | "shell" | "memory" | assistant_name::KEY)
-        {
+            && !matches!(
+                setting,
+                "provider"
+                    | "model"
+                    | "responses-transport"
+                    | "search"
+                    | "fetch-proxy"
+                    | "fetch-playwright"
+                    | "shell"
+                    | "memory"
+                    | assistant_name::KEY
+            ) {
             ask(
                 input,
                 &format!("{setting} value (blank uses command default)"),
@@ -4861,6 +4899,15 @@ async fn settings_menu(
                 input,
             ))
             .await?;
+        } else if setting == "responses-transport" {
+            use deepseek_code_core::config::responses_transport;
+            if !value.is_empty() {
+                responses_transport::set(&paths.data_dir, &value)?;
+            }
+            command_eprintln!(
+                "Responses transport: {} (auto|http)",
+                responses_transport::load(&paths.data_dir)?
+            );
         } else if setting == "language" {
             let saved_value = set_language(paths, &value)?;
             command_eprintln!("Language: {saved_value}");

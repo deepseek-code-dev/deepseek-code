@@ -332,14 +332,17 @@ impl ResolvedProvider {
 
 impl Provider {
     /// The direct OpenAI client only speaks Chat Completions. A custom proxy
-    /// can explicitly request the Codex adapter without being a catalog vendor.
+    /// can explicitly request a Responses adapter without being a catalog vendor.
     /// Bind only this selection; never change the provider, URL or key on disk,
     /// or let a missing proxy URL/key fall through to a vendor default.
     pub(super) fn bind_model(&self, model: ModelConfig) -> ResolvedProvider {
         let mut provider = self.clone();
         if provider.builtin_id.is_none()
             && provider.api_format == ApiFormat::OpenAI
-            && model.api.as_deref() == Some("openai-codex-responses")
+            && matches!(
+                model.api.as_deref(),
+                Some("openai-responses" | "openai-codex-responses")
+            )
             && !provider.base_url.trim().is_empty()
             && !provider.api_key.trim().is_empty()
         {
@@ -894,19 +897,22 @@ mod provider_selection_tests {
     }
 
     #[test]
-    fn custom_codex_transport_is_local_to_the_selected_model() {
+    fn custom_responses_transport_is_local_to_the_selected_model() {
         let p: Provider = serde_json::from_value(serde_json::json!({
             "id":"custom","name":"custom","base_url":"http://127.0.0.1:1/v1","api_key":"fixture",
             "api_format":"openai","enabled":true,
             "models":[{"id":"astra","name":"custom","enabled":true,"api":"openai-codex-responses","supports_web_search":false},
+                      {"id":"ordinary","name":"custom","enabled":true,"api":"openai-responses","supports_web_search":false},
                       {"id":"chat","name":"chat","enabled":true,"supports_web_search":false}]
         })).unwrap();
         let manager = ProviderManager::in_memory(vec![p.clone()], PathBuf::new());
-        let resolved = manager.resolve_selected("custom", "astra").unwrap();
-        assert!(super::super::provider_runtime::responses_api(&resolved));
-        assert_eq!(resolved.provider.base_url, p.base_url);
-        assert_eq!(resolved.provider.id, p.id);
-        assert_eq!(resolved.provider.api_key, p.api_key);
+        for model in ["astra", "ordinary"] {
+            let resolved = manager.resolve_selected("custom", model).unwrap();
+            assert!(super::super::provider_runtime::responses_api(&resolved));
+            assert_eq!(resolved.provider.base_url, p.base_url);
+            assert_eq!(resolved.provider.id, p.id);
+            assert_eq!(resolved.provider.api_key, p.api_key);
+        }
         assert!(manager
             .resolve_selected("custom", "chat")
             .unwrap()

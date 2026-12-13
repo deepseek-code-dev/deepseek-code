@@ -1360,7 +1360,12 @@ impl Transport {
             Self::BuiltinChat => {
                 project.model_command("opencode-go", "deepseek-v4.1-flash", session)
             }
-            Self::BuiltinResponses => project.model_command("openai", "fixture-model", session),
+            Self::BuiltinResponses => {
+                // Each scripted TCP accept represents one HTTP/SSE attempt.
+                let mut cmd = project.model_command("openai", "fixture-model", session);
+                cmd.env("DEEPSEEK_CODE_RESPONSES_TRANSPORT", "http");
+                cmd
+            }
             _ => project.model_command("fixture", "fixture-model", session),
         }
     }

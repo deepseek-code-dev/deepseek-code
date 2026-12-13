@@ -978,9 +978,9 @@ pub(super) async fn stream_body(
                         .await;
                 }
                 let options = options.observed(capture.as_ref());
-                let codex = (protocol == "openai-codex-responses").then_some(body);
+                let responses = matches!(protocol, "openai-responses" | "openai-codex-responses").then_some(body);
                 let response = super::request_recording::send_with_transport(
-                    request, &options, &provider, &api, true, codex,
+                    request, &options, &provider, &api, true, responses,
                 )
                 .await?;
                 checked_response(response).await

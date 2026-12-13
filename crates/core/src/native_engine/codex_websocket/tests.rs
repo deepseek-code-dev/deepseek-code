@@ -80,7 +80,7 @@ async fn tool_loop_exact_delta_and_http_parity() {
     let temp = tempfile::tempdir().unwrap();
     crate::data_layout::write_config_file(
         temp.path().join("config/settings.json"),
-        r#"{"codexTransport":"http"}"#,
+        r#"{"responsesTransport":"http"}"#,
     )
     .unwrap();
     let http = RequestOptions::from_root(temp.path(), Some("session"), "main");
@@ -168,35 +168,38 @@ async fn properties_model_and_credentials_force_full() {
 }
 
 #[tokio::test]
-async fn auxiliary_and_non_codex_requests_only_post() {
-    let server = Server::start(None, vec![answer(); 7]).await;
-    let mut p = provider(&server);
+async fn auxiliary_and_buffered_requests_only_post() {
+    let server = Server::start(None, vec![answer(); 6]).await;
+    let p = provider(&server);
     for kind in ["title", "suggestion", "compaction", "classifier", "search"] {
         run(&p, &opts().with_purpose(kind), body()).await;
     }
     let mut buffered = body();
     buffered["stream"] = json!(false);
     run(&p, &opts(), buffered).await;
-    p.model.api = Some("openai-responses".into());
-    run(&p, &opts(), body()).await;
     let log = server.log.lock().unwrap();
     assert!(log.gets.is_empty());
-    assert_eq!(log.sends.len(), 7);
+    assert_eq!(log.sends.len(), 6);
 }
 
 #[tokio::test]
 async fn upgrade_refusal_or_immediate_close_falls_back_once_per_endpoint() {
-    let options = opts();
     for status in [Some(404), Some(405), Some(426), Some(502), Some(0), None] {
         let mut steps = vec![answer(), answer()];
         if status.is_none() {
             steps.insert(0, vec![json!("close")]);
         }
         let server = Server::start(status, steps).await;
-        let p = provider(&server);
-        for _ in 0..2 {
-            assert!(run(&p, &options, body()).await.contains("FINAL_ANSWER"));
-        }
+        let mut p = provider(&server);
+        p.model.api = Some("openai-responses".into());
+        let before = std::time::Instant::now();
+        let a = opts();
+        let b = RequestOptions::for_session(Some("other"));
+        let (one, two) = tokio::join!(run(&p, &a, body()), run(&p, &b, body()));
+        assert!(one.contains("FINAL_ANSWER") && two.contains("FINAL_ANSWER"));
+        let elapsed = before.elapsed();
+        eprintln!("refusal {status:?} + two POSTs: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(1));
         let log = server.log.lock().unwrap();
         assert_eq!(log.gets.len(), 1, "{status:?}");
         assert_eq!(
@@ -210,6 +213,40 @@ async fn upgrade_refusal_or_immediate_close_falls_back_once_per_endpoint() {
 }
 
 #[tokio::test]
+async fn protocol_errors_before_turn_fall_back_but_model_errors_do_not() {
+    assert!(model_rejection(br#"{"error":{"code":"model_not_found"}}"#));
+    assert!(model_rejection(br#"{"error":{"param":"model"}}"#));
+    assert!(!model_rejection(br#"{"error":{"code":"not_found"}}"#));
+    for frame in ["malformed", "binary"] {
+        let server = Server::start(None, vec![vec![json!(frame)], answer()]).await;
+        assert!(run(&provider(&server), &opts(), body())
+            .await
+            .contains("FINAL_ANSWER"));
+        let log = server.log.lock().unwrap();
+        assert_eq!(log.gets.len(), 1);
+        assert_eq!(log.sends.len(), 2);
+        assert_eq!(log.sends[1].socket, None);
+        assert_eq!(log.sends[1].body, body());
+    }
+    let server = Server::start(
+        None,
+        vec![vec![
+            json!({"status":404,"error":{"code":"model_not_found"}}),
+        ]],
+    )
+    .await;
+    let err = start(&provider(&server), &opts(), body(), 1)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        err.downcast_ref::<RequestFailure>().unwrap().status(),
+        Some(404)
+    );
+    assert_eq!(server.log.lock().unwrap().sends.len(), 1);
+}
+
+#[tokio::test]
 async fn refused_tcp_connect_uses_http_in_same_attempt() {
     let server = Server::start(None, vec![]).await;
     let p = provider(&server);
@@ -220,18 +257,19 @@ async fn refused_tcp_connect_uses_http_in_same_attempt() {
         err.downcast_ref::<RequestFailure>().unwrap().attempts(),
         Some(1)
     );
-    assert_eq!(
-        options.codex_pool.sessions.lock().unwrap()["session"]
-            .http
-            .len(),
-        1
-    );
+    let url = format!("{}/responses", p.provider.base_url)
+        .parse()
+        .unwrap();
+    assert!(Probe::begin(capability::endpoint(&url, &p.model.id))
+        .await
+        .is_none());
 }
 
 #[tokio::test]
 async fn handshake_and_wrapped_status_keep_retry_after_without_post() {
     for (handshake, code) in [
         (true, 401),
+        (true, 402),
         (true, 403),
         (true, 429),
         (false, 429),
@@ -246,11 +284,11 @@ async fn handshake_and_wrapped_status_keep_retry_after_without_post() {
         .await;
         let p = provider(&server);
         let options = opts();
-        let req = Request::new(
+        let mut req = Request::new(
             reqwest::Method::POST,
             format!("{}/responses", server.base).parse().unwrap(),
         );
-        let response = open(&req, body(), &options, &p, None)
+        let response = open(&mut req, body(), &options, &p, None)
             .await
             .unwrap()
             .unwrap();
@@ -389,6 +427,12 @@ async fn prelude_close_spends_retry_but_content_never_replays() {
 
 #[tokio::test]
 async fn proxy_loss_delivery_matrix() {
+    for api in ["openai-codex-responses", "openai-responses"] {
+        loss_matrix(api).await;
+    }
+}
+
+async fn loss_matrix(api: &str) {
     let wrapped = json!({"type":"error","status":502,"error":{"code":"websocket_error","type":"server_error","message":"Upstream WebSocket closed"}});
     let limit = json!({"type":"error","status":400,"error":{"code":"websocket_connection_limit_reached","type":"invalid_request_error"}});
     let missing = json!({"type":"response.failed","status":400,"response":{"error":{"code":"previous_response_not_found","type":"invalid_request_error"}}});
@@ -443,7 +487,7 @@ async fn proxy_loss_delivery_matrix() {
                 {
                     continue;
                 }
-                let label = format!("{kind} {end} incremental={incremental}");
+                let label = format!("{api} {kind} {end} incremental={incremental}");
                 let mut failed = vec![
                     json!({"type":"codex.rate_limits"}),
                     json!({"type":"codex.response.metadata","headers":{}}),
@@ -465,7 +509,8 @@ async fn proxy_loss_delivery_matrix() {
                 }
                 let server = Server::start(None, script).await;
                 let options = opts();
-                let p = provider(&server);
+                let mut p = provider(&server);
+                p.model.api = Some(api.into());
                 let mut request = body();
                 if incremental {
                     run(&p, &options, body()).await;
@@ -484,6 +529,7 @@ async fn proxy_loss_delivery_matrix() {
                 );
                 let log = server.log.lock().unwrap();
                 let offset = usize::from(incremental);
+                assert_eq!(log.sends[offset].socket, Some(1), "{label}");
                 assert_eq!(
                     log.sends.len(),
                     offset + if *retry { 2 } else { 1 },
@@ -611,7 +657,11 @@ async fn proxy_loss_exhaustion_and_session_http_fallback() {
 
 #[tokio::test]
 async fn responses_retry_only_undelivered_output_within_budget() {
-    for websocket in [false, true] {
+    for (api, websocket) in [
+        ("openai-responses", false),
+        ("openai-responses", true),
+        ("openai-codex-responses", true),
+    ] {
         for purpose in ["main", "subagent"] {
             for (kind, end, expected, success) in [
                 ("created", "close", 2, true),
@@ -638,12 +688,10 @@ async fn responses_retry_only_undelivered_output_within_budget() {
                 };
                 let server = Server::start(None, vec![first, second]).await;
                 let mut p = provider(&server);
-                if !websocket {
-                    p.model.api = Some("openai-responses".into());
-                }
-                let (mut stream, count) = start(&p, &opts().with_purpose(purpose), body(), 2)
-                    .await
-                    .unwrap();
+                p.model.api = Some(api.into());
+                let options = RequestOptions::for_session(websocket.then_some("session"))
+                    .with_purpose(purpose);
+                let (mut stream, count) = start(&p, &options, body(), 2).await.unwrap();
                 let mut output = String::new();
                 let error = loop {
                     match stream.try_next().await {
@@ -652,7 +700,8 @@ async fn responses_retry_only_undelivered_output_within_budget() {
                         Err(error) => break Some(error),
                     }
                 };
-                let label = format!("{websocket} {purpose} {kind} {end}");
+                let label = format!("{api} {websocket} {purpose} {kind} {end}");
+                assert_eq!(count.websocket(), websocket, "{label}");
                 assert_eq!(count.attempts(), Some(expected), "{label}: {error:?}");
                 assert_eq!(error.is_none(), success, "{label}: {error:?}");
                 assert_eq!(output.contains("FINAL_ANSWER"), success, "{label}");
@@ -678,28 +727,163 @@ async fn responses_retry_only_undelivered_output_within_budget() {
 
 #[tokio::test]
 async fn concurrent_children_and_same_session_checkouts_never_share() {
-    for same in [false, true] {
-        let server = Server::start(None, vec![answer(), answer()]).await;
+    for (same, api) in [
+        (false, "openai-responses"),
+        (false, "openai-codex-responses"),
+        (true, "openai-responses"),
+    ] {
+        let parallel = |id| {
+            vec![
+                json!({"type":"response.created"}),
+                json!("barrier"),
+                completed(id, json!([])),
+            ]
+        };
+        let server = Server::start(
+            None,
+            vec![parallel("left"), parallel("right"), answer(), answer()],
+        )
+        .await;
         let a = opts().with_purpose("subagent");
         let mut b = a.clone();
         if !same {
             b.session_id = Some("second-child".into());
         }
-        let p = provider(&server);
-        let (first, second) = tokio::join!(start(&p, &a, body(), 1), start(&p, &b, body(), 1));
-        for open in [first, second] {
-            assert!(open
-                .unwrap()
-                .0
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap()
-                .concat()
-                .contains("FINAL_ANSWER"));
+        let mut p = provider(&server);
+        p.model.api = Some(api.into());
+        timeout(Duration::from_secs(3), async {
+            tokio::join!(run(&p, &a, body()), run(&p, &b, body()));
+        })
+        .await
+        .expect("both children must stream concurrently");
+        if !same {
+            let followup = |session: &RequestOptions| {
+                let mut request = body();
+                request["input"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"role":"user","content":session.session_id}));
+                request
+            };
+            tokio::join!(run(&p, &a, followup(&a)), run(&p, &b, followup(&b)));
         }
         let log = server.log.lock().unwrap();
         assert_eq!(log.gets.len(), 2);
         assert_ne!(log.sends[0].socket, log.sends[1].socket);
+        for send in &log.sends[2..] {
+            let index = send.socket.unwrap() - 1;
+            let session = log.gets[index]["x-dcl-session-id"].to_str().unwrap();
+            assert_eq!(
+                send.body["input"],
+                json!([{"role":"user","content":session}])
+            );
+            assert_eq!(
+                send.body["previous_response_id"],
+                if send.socket == log.sends[0].socket {
+                    "left"
+                } else {
+                    "right"
+                }
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn silence_is_bounded_even_with_telemetry() {
+    let server = Server::start(
+        None,
+        vec![
+            vec![
+                json!("ping"),
+                json!({"type":"codex.response.metadata"}),
+                json!({"type":"response.unknown.done"}),
+                json!({"type":"heartbeat"}),
+            ],
+            answer(),
+            answer(),
+        ],
+    )
+    .await;
+    let mut p = provider(&server);
+    p.model.api = Some("openai-responses".into());
+    let start = std::time::Instant::now();
+    run(&p, &opts(), body()).await;
+    let elapsed = start.elapsed();
+    let next = std::time::Instant::now();
+    run(&p, &opts(), body()).await;
+    eprintln!(
+        "silent + POST: {elapsed:?}; cached POST: {:?}",
+        next.elapsed()
+    );
+    assert!((FIRST_EVENT..Duration::from_secs(6)).contains(&elapsed));
+    assert!(next.elapsed() < Duration::from_secs(1));
+    assert_eq!(server.log.lock().unwrap().gets.len(), 1);
+}
+
+#[tokio::test]
+async fn decline_after_success_reposts_full_once_and_expires_per_model() {
+    for api in ["openai-responses", "openai-codex-responses"] {
+        let decline = json!({"type":"error","status":400,"error":{"code":"websocket_not_supported","fallback_id":"once"}});
+        let server = Server::start(
+            None,
+            vec![
+                tool(0),
+                vec![decline.clone()],
+                answer(),
+                answer(),
+                answer(),
+                answer(),
+                vec![json!({"type":"response.created"}), decline],
+            ],
+        )
+        .await;
+        let mut p = provider(&server);
+        p.model.api = Some(api.into());
+        let mut options = opts();
+        let dir = tempfile::tempdir().unwrap();
+        options.recording = Some(crate::native_engine::request_recording::RecordingContext {
+            root: dir.path().into(),
+            parent_session_id: None,
+        });
+        run(&p, &options, body()).await;
+        let mut next = body();
+        let input = next["input"].as_array_mut().unwrap();
+        input.extend(tool(0)[3]["response"]["output"].as_array().unwrap().clone());
+        input.push(json!({"type":"function_call_output","call_id":"call_0","output":"proof"}));
+        run(&p, &options, next.clone()).await;
+        run(&p, &opts(), body()).await;
+        let mut other = p.clone();
+        other.model.id = "another".into();
+        let mut other_body = body();
+        other_body["model"] = json!("another");
+        run(&other, &opts(), other_body).await;
+        tokio::time::pause();
+        tokio::time::advance(capability::TTL + Duration::from_millis(1)).await;
+        tokio::time::resume();
+        run(&p, &options, next.clone()).await;
+        // A decline after the proxy has released a Responses event is invalid.
+        assert!(start(&p, &options, body(), 1).await.is_err());
+        let log = server.log.lock().unwrap();
+        assert_eq!(
+            log.sends.iter().map(|s| s.socket).collect::<Vec<_>>(),
+            [Some(1), Some(1), None, None, Some(2), Some(3), Some(3)]
+        );
+        assert_eq!(log.sends[1].body["previous_response_id"], "resp_0");
+        assert_eq!(log.sends[2].body, next);
+        assert_eq!(log.fallback_ids, [Some("once".into()), None]);
+        assert_eq!(log.sends[5].body["input"], next["input"]);
+        assert!(log.sends[5].body.get("previous_response_id").is_none());
+        let records = std::fs::read_dir(dir.path().join("diagnostics/request-records/session"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".meta.json"))
+            .map(|e| serde_json::from_slice::<Value>(&std::fs::read(e.path()).unwrap()).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 4);
+        assert!(records.iter().any(|m| m["transport"] == "http"
+            && m["sends"][0]["incremental"] == true
+            && m["sends"][1]["transport"] == "http"));
     }
 }
 

@@ -711,9 +711,19 @@ pub fn rate_limits() -> Vec<RateLimitState> {
 pub struct AttemptCounter {
     attempts: std::sync::Arc<std::sync::atomic::AtomicU32>,
     status: std::sync::Arc<std::sync::atomic::AtomicU16>,
+    websocket: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AttemptCounter {
+    pub(crate) fn set_websocket(&self, websocket: bool) {
+        self.websocket
+            .store(websocket, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn websocket(&self) -> bool {
+        self.websocket.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn set_attempts(&self, attempts: u32) {
         self.attempts
             .store(attempts, std::sync::atomic::Ordering::Release);
