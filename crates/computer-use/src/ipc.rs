@@ -13,8 +13,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+
+mod probe;
+pub use probe::{ping_helper, probe_helper, HelperInfo, HelperProbe, ProbeError};
+use probe::{Connection, PROTOCOL_VERSION};
 
 pub const SOCKET_ENV: &str = "DEEPSEEK_CODE_CUA_SOCKET";
 pub const FORCE_LOCAL_ENV: &str = "DEEPSEEK_CODE_CUA_FORCE_LOCAL";
@@ -79,38 +83,78 @@ pub fn is_force_local() -> bool {
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
 }
 
-/// Sends a single IPC request to `socket_path` if the helper is reachable.
-/// Returns `Ok(None)` when the socket does not exist or refuses connection
-/// (allowing transparent fallback to the local backend).
+/// Only an absent/refused socket or explicit local mode allows local dispatch.
+/// Once connected, even a failed handshake belongs to the helper path.
 pub async fn try_dispatch_via_helper(
     socket_path: &Path,
     tool: &str,
     args: &Value,
 ) -> Option<CuaResult<ToolDispatchResult>> {
-    if is_force_local() || !socket_path.exists() {
+    if is_force_local() {
         return None;
     }
-    let stream = match UnixStream::connect(socket_path).await {
-        Ok(s) => s,
-        Err(_) => return None,
+    let mut connection = match Connection::open(socket_path).await {
+        Ok(connection) => connection,
+        Err(err) if err.is_absent() => return None,
+        Err(err) => return Some(Err(err.into())),
     };
-    Some(send_request(stream, IpcRequest {
+    Some(dispatch(&mut connection, tool, args).await)
+}
+
+async fn dispatch(
+    connection: &mut Connection,
+    tool: &str,
+    args: &Value,
+) -> CuaResult<ToolDispatchResult> {
+    let diagnostics = matches!(tool, "diagnostics" | "check_permissions");
+    let info = connection.negotiate(diagnostics).await?;
+    if diagnostics {
+        return Ok(ToolDispatchResult {
+            value: info.diagnostics.expect("requested diagnostics"),
+            screenshot: None,
+        });
+    }
+
+    let mut args = args.clone();
+    if tool == "get_app_state" && !info.element_query && args["element_query"].is_string() {
+        // findElements can still search a complete rendered AX tree.
+        args.as_object_mut().unwrap().remove("element_query");
+        args["disable_diffing"] = json!(true);
+    }
+    let request = IpcRequest {
         method: "dispatch".to_string(),
         tool: Some(tool.to_string()),
-        args: args.clone(),
-    }).await)
+        args,
+    };
+    // Never reconnect after writing a request, including when its reply was lost.
+    let read_only = matches!(
+        tool,
+        "list_apps" | "list_windows" | "get_app_state" | "wait_for_settled_state"
+    );
+    send_request(&mut connection.stream, request)
+        .await
+        .map_err(|err| {
+            if !read_only && matches!(err, ProbeError::Disconnected(_) | ProbeError::Malformed(_)) {
+                CuaError::UncertainDelivery(format!("{err}; observe state before retrying"))
+            } else {
+                err.into()
+            }
+        })
 }
 
 /// Sends a `reset` request to the helper if reachable.
 pub async fn try_reset_via_helper(socket_path: &Path) -> bool {
-    if is_force_local() || !socket_path.exists() {
+    if is_force_local() {
         return false;
     }
-    let Ok(stream) = UnixStream::connect(socket_path).await else {
+    let Ok(mut connection) = Connection::open(socket_path).await else {
         return false;
     };
+    if connection.negotiate(false).await.is_err() {
+        return false;
+    }
     send_request(
-        stream,
+        &mut connection.stream,
         IpcRequest {
             method: "reset".to_string(),
             tool: None,
@@ -121,67 +165,54 @@ pub async fn try_reset_via_helper(socket_path: &Path) -> bool {
     .is_ok()
 }
 
-/// Pings the helper socket and returns its PID & platform if alive.
-pub async fn ping_helper(socket_path: &Path) -> Option<Value> {
-    if !socket_path.exists() {
-        return None;
-    }
-    let stream = UnixStream::connect(socket_path).await.ok()?;
-    let res = send_request(
-        stream,
-        IpcRequest {
-            method: "ping".to_string(),
-            tool: None,
-            args: json!({}),
-        },
-    )
-    .await
-    .ok()?;
-    Some(res.value)
-}
+async fn send_request(
+    stream: &mut BufReader<UnixStream>,
+    req: IpcRequest,
+) -> Result<ToolDispatchResult, ProbeError> {
+    let mut payload = serde_json::to_vec(&req).map_err(|_| ProbeError::Malformed("request"))?;
+    payload.push(b'\n');
+    stream.get_mut().write_all(&payload).await?;
 
-async fn send_request(mut stream: UnixStream, req: IpcRequest) -> CuaResult<ToolDispatchResult> {
-    let mut payload = serde_json::to_string(&req)
-        .map_err(|e| CuaError::Platform(format!("failed to serialize IPC request: {e}")))?;
-    payload.push('\n');
-    stream
-        .write_all(payload.as_bytes())
-        .await
-        .map_err(|e| CuaError::Platform(format!("failed to write to CUA helper socket: {e}")))?;
-    stream
-        .flush()
-        .await
-        .map_err(|e| CuaError::Platform(format!("failed to flush CUA helper socket: {e}")))?;
-
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let n = reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| CuaError::Platform(format!("failed to read from CUA helper socket: {e}")))?;
+    // Bound probe frames independently of desktop screenshots and AX snapshots.
+    let probing = req.method == "ping" || req.tool.as_deref() == Some("diagnostics");
+    let limit = if probing { 64 * 1024 } else { u64::MAX };
+    let mut line = Vec::new();
+    let n = (&mut *stream)
+        .take(limit)
+        .read_until(b'\n', &mut line)
+        .await?;
     if n == 0 {
-        return Err(CuaError::Platform(
-            "CUA helper closed connection unexpectedly".into(),
+        return Err(ProbeError::Disconnected(
+            std::io::ErrorKind::UnexpectedEof.into(),
+        ));
+    }
+    if line.last() != Some(&b'\n') || !stream.buffer().is_empty() {
+        return Err(ProbeError::Malformed(
+            "expected one complete JSONL response",
         ));
     }
 
-    let mut resp: IpcResponse = serde_json::from_str(line.trim())
-        .map_err(|e| CuaError::Platform(format!("invalid IPC response from CUA helper: {e}")))?;
+    let resp: IpcResponse = serde_json::from_slice(&line)
+        .map_err(|_| ProbeError::Malformed("invalid JSON response"))?;
     if !resp.ok {
         let msg = resp
             .error
             .unwrap_or_else(|| "CUA helper returned an unspecified error".into());
-        return Err(error_from_kind(resp.error_kind.as_deref(), msg));
+        let error = error_from_kind(resp.error_kind.as_deref(), msg);
+        return Err(ProbeError::Remote(error));
     }
-
-    if matches!(req.tool.as_deref(), Some("diagnostics" | "check_permissions")) {
-        note_legacy_helper(&mut resp.value);
+    if resp.value.is_null()
+        || resp.error.is_some()
+        || resp.error_kind.is_some()
+        || (probing && resp.screenshot.is_some())
+    {
+        return Err(ProbeError::Malformed("inconsistent response envelope"));
     }
     let screenshot = match resp.screenshot {
         Some(shot) => {
             let png_bytes = base64::engine::general_purpose::STANDARD
                 .decode(shot.base64.trim())
-                .map_err(|e| CuaError::Platform(format!("invalid helper screenshot base64: {e}")))?;
+                .map_err(|_| ProbeError::Malformed("invalid helper screenshot base64"))?;
             Some(ScreenshotPayload {
                 png_bytes,
                 width: shot.width,
@@ -201,10 +232,11 @@ async fn send_request(mut stream: UnixStream, req: IpcRequest) -> CuaResult<Tool
 // On macOS the helper is a separately installed copy of dcl. It can remain
 // running across CLI upgrades, even when both report the same package version.
 fn note_legacy_helper(report: &mut Value) {
-    if report["supports_element_query"] != true {
-        if let Some(hints) = report["hints"].as_array_mut() {
-            hints.push(json!("Older Computer Use helper: enabled/actions may be missing and screenshots may invalidate indexes. Use getAXStateAndScreenshot() and refresh AX before acting. Update the helper to match the CLI."));
-        }
+    if report.get("hints").is_none() {
+        report["hints"] = json!([]);
+    }
+    if let Some(hints) = report["hints"].as_array_mut() {
+        hints.push(json!("Computer Use helper lacks element_query: enabled/actions may be missing and screenshots may invalidate indexes. Use getAXStateAndScreenshot() and refresh AX before acting."));
     }
 }
 
@@ -350,6 +382,9 @@ async fn handle_request(
                 "pid": std::process::id(),
                 "platform": session.platform_name(),
                 "socket": socket_display,
+                "protocol_version": PROTOCOL_VERSION,
+                "helper_version": env!("CARGO_PKG_VERSION"),
+                "capabilities": ["element_query"],
             }),
             screenshot: None,
             error: None,
@@ -417,6 +452,9 @@ async fn handle_request(
         },
     }
 }
+
+#[cfg(test)]
+mod socket_tests;
 
 #[cfg(test)]
 mod tests {

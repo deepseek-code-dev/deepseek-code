@@ -84,6 +84,18 @@ dcl cua call list_apps
 dcl cua call get_app_state --args '{"app":"Notepad","include_screenshot":false}'
 ```
 
+### macOS Helper：只升级 CLI 时如何复用旧服务
+
+CLI、QuickJS、MCP 和 Desktop 的普通会话共用 `CuaSession::dispatch_tool`。在 Unix 上，客户端连接 `DEEPSEEK_CODE_CUA_SOCKET` 指定的 socket，默认是数据目录下的 `state/cua-helper.sock`。`DEEPSEEK_CODE_CUA_FORCE_LOCAL=1`、严格本地会话、首次连接时 socket 不存在或拒绝连接，仍使用本地后端。**连上以后探测失败不会改走本地**。升级 CLI 不需要为了版本号不同而重装、重签或重启已兼容的 Helper。
+
+每次连接先发 `ping`，在同一连接上完成必要的诊断和工具分派，不跨连接缓存。旧客户端仍能直接发送 JSONL `dispatch` 和 `reset`。新 Helper 保留 `ping.value` 的 `alive/pid/platform/socket`，追加 `protocol_version: 1`、构建版本 `helper_version` 和字符串数组 `capabilities`。协议号只在破坏兼容时递增；构建版本仅用于排查。客户端忽略未知能力和附加字段。
+
+- 只有无版本的旧 `ping` 才走 `legacy`：读取同一 Helper 的 `diagnostics`，把 `supports_element_query=true` 映射为 `element_query`。协议 1 以能力列表为准。
+- 缺少 `element_query` 仍可使用完整 AX 文本。`findElements` 从 `rendered_tree` 匹配，不推断 `enabled/actions`；诊断会提示在操作前刷新 AX，旧版可用 `getAXStateAndScreenshot()` 一起观察。缺少这项可选能力并不要求重装。
+- 未知协议、畸形响应、身份不符或超时会阻止分派。探测的连接、ping 和必要诊断共用 2 秒时限，单帧最多 64 KiB，不限制正常截图大小。输入发出后丢失或损坏回执会报告 `UncertainDelivery`，绝不自动重发；先重新观察状态。
+
+`dcl cua helper status` 只读探测指定 socket，不通过普通会话查询本地权限。它校验 `via_helper=true`、`helper_pid == ping.pid`、`helper_socket == ping.socket == 指定路径`；PID 变化或路径换绑时最多重做一次只读探测。命令仍输出单份 JSON，探测失败也正常退出。`running` 表示收到了有效的存活响应，并不等于兼容或已获授权；`ping`、`diagnostics` 保留原含义，无法确认来源的诊断不返回为有效报告。`compatibility` 为 `current`、`legacy`、`incompatible` 或 `unknown`；成功时 `capabilities` 列出识别到的能力，失败看 `reason` 和 `error`。`diagnostics.ready` 只反映后端的权限与锁屏等状态。
+
 ### 在 Codex `node_repl` 中调用 DeepSeek Code 的 Computer Use
 
 仓库内置零依赖 ESM 客户端 [integrations/codex-node-repl/cua_client.mjs](../integrations/codex-node-repl/cua_client.mjs)，可在 Codex 的 `node_repl` 中直接拉起 `dcl cua mcp` 并将返回的 PNG 字节送入 `nodeRepl.emitImage`：

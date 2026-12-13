@@ -446,6 +446,26 @@ mod tests {
         }
         let ping = ipc::ping_helper(&sock).await.expect("helper pingable");
         assert_eq!(ping["alive"], true);
+        assert_eq!(ping["pid"], std::process::id());
+        assert_eq!(ping["platform"], "mock");
+        assert_eq!(ping["socket"], json!(sock));
+        assert_eq!(ping["protocol_version"], 1);
+        assert_eq!(ping["helper_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(ping["capabilities"], json!(["element_query"]));
+
+        // An old client dispatches directly without any handshake.
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let mut stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        stream
+            .write_all(b"{\"method\":\"dispatch\",\"tool\":\"diagnostics\",\"args\":{}}\n")
+            .await
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).await.unwrap();
+        let old: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(old["ok"], true);
+        assert_eq!(old["value"]["via_helper"], true);
+        assert_eq!(old["value"]["supports_element_query"], true);
 
         let diag = ipc::try_dispatch_via_helper(&sock, "diagnostics", &json!({}))
             .await

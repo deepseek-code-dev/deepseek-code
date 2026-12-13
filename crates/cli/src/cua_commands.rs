@@ -10,15 +10,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub async fn run(action: &CuaCommands) -> Result<()> {
-    let session = deepseek_code_core::computer_use::new_session();
+    use deepseek_code_core::computer_use::new_session;
     match action {
         CuaCommands::Mcp => {
-            deepseek_code_core::computer_use::mcp::run_stdio_server(&session)
+            deepseek_code_core::computer_use::mcp::run_stdio_server(&new_session())
                 .await
                 .context("CUA stdio MCP server failed")?;
             Ok(())
         }
-        CuaCommands::Setup { no_wait } => run_setup(&session, *no_wait).await,
+        CuaCommands::Setup { no_wait } => run_setup(&new_session(), *no_wait).await,
         CuaCommands::Helper { action } => run_helper(action).await,
         CuaCommands::Call { tool, args } => {
             let parsed: Value = match args.as_deref() {
@@ -27,7 +27,7 @@ pub async fn run(action: &CuaCommands) -> Result<()> {
                 }
                 _ => json!({}),
             };
-            let result = session
+            let result = new_session()
                 .dispatch_tool(tool, &parsed)
                 .await
                 .map_err(|e| anyhow!("{e}"))?;
@@ -185,38 +185,49 @@ async fn run_helper(action: &CuaHelperCommands) -> Result<()> {
             Ok(())
         }
         CuaHelperCommands::Status => {
-            let sock_path = ipc::default_socket_path();
-            if let Some(ping) = ipc::ping_helper(&sock_path).await {
-                let session = deepseek_code_core::computer_use::new_session();
-                let diag = session
-                    .dispatch_tool("diagnostics", &json!({}))
-                    .await
-                    .ok()
-                    .map(|r| r.value);
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "running": true,
-                        "socket": sock_path.display().to_string(),
-                        "ping": ping,
-                        "diagnostics": diag,
-                    }))?
-                );
-            } else {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "running": false,
-                        "socket": sock_path.display().to_string(),
-                        "hint": "Run `dcl cua helper install` on macOS to install and start DeepSeek Computer Use.app",
-                    }))?
-                );
-            }
+            let report = helper_status(&ipc::default_socket_path()).await;
+            println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
         CuaHelperCommands::Install => install_macos_helper().await,
         CuaHelperCommands::Stop => stop_macos_helper().await,
     }
+}
+
+#[cfg(unix)]
+async fn helper_status(path: &std::path::Path) -> Value {
+    use deepseek_code_core::computer_use::ipc::{probe_helper, ProbeError};
+
+    let probe = probe_helper(path).await;
+    let mut out = json!({"running": probe.ping.is_some(), "socket": path.display().to_string()});
+    if let Some(ping) = probe.ping {
+        out["ping"] = ping;
+        out["diagnostics"] = Value::Null;
+    }
+    match probe.result {
+        Ok(info) => {
+            out["compatibility"] = json!(if info.legacy { "legacy" } else { "current" });
+            out["capabilities"] = if info.element_query {
+                json!(["element_query"])
+            } else {
+                json!([])
+            };
+            out["diagnostics"] = json!(info.diagnostics);
+        }
+        Err(err) => {
+            out["compatibility"] = if matches!(err, ProbeError::UnsupportedProtocol(_)) {
+                json!("incompatible")
+            } else {
+                json!("unknown")
+            };
+            out["reason"] = json!(err.reason());
+            out["error"] = json!(err.to_string());
+            if err.is_absent() {
+                out["hint"] = json!("Run `dcl cua helper install` on macOS to install and start DeepSeek Computer Use.app");
+            }
+        }
+    }
+    out
 }
 
 #[cfg(not(unix))]
@@ -447,3 +458,6 @@ async fn install_macos_helper() -> Result<()> {
 async fn stop_macos_helper() -> Result<()> {
     Err(anyhow!("`dcl cua helper stop` is macOS-only"))
 }
+
+#[cfg(all(test, unix))]
+mod tests;

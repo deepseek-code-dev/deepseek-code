@@ -1053,6 +1053,9 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::
 
 ### N3. 原生 Rust Computer Use（`cua_js` / `dcl cua mcp`）与 `computer_control`
 
+- Unix Helper 协议（仅临时 Unix socket、假服务和 `MockBackend`，不需要桌面）：`cargo test --locked -p deepseek-code-computer-use --lib -- ipc:: unix_socket_ipc`。核对旧客户端无握手分派、新客户端到新服务与两代无版本服务、版本差异和未知能力、缺 `element_query` 的 AX 文本回退、截图和错误类型。检查假服务收到的帧：同连接先 `ping`，畸形帧、未知协议、超时或错误身份不发输入、不回退本地；丢失点击回执只发一次。另核对无 socket 时仍允许本地模式。
+- `cargo test --locked -p deepseek-code-cli --bin dcl -- cua_commands`：可在该测试进程设置 `DEEPSEEK_CODE_CUA_FORCE_LOCAL=1`，确认 `status` 仍只向指定测试 socket 发 `ping` 和 `diagnostics`。核对原 JSON 字段和 `compatibility/capabilities/reason`；区分缺失、拒连和不兼容，拒绝本地或异路径诊断，PID 改变只重探一次，锁屏不改变协议判定。以上过滤器都要核对实际运行数，不能以编译成功代替测试。
+- 只升级 CLI 的真机验收需另行批准，在可回滚测试机核对替换前后 Helper 的 PID、App 二进制摘要、签名要求、两项权限和 `via_helper`，确认没有安装、重签、重启或弹窗。临时 socket 只验证协议和请求序列，不能证明真实授权继承；单改 `--data-dir` 不隔离 App 或 LaunchAgent。
 - `cargo test --locked -p deepseek-code-core --lib -- tools::cua_repl cua_js_model_output computer_use_screenshot`：模拟同窗截图后继续点击、跨窗拒绝复用索引、禁用控件拒绝点击和写入、查询不泄露密码值、截图路径与图片同时提供。重置后报告新 JS 环境，未定义变量提示重新绑定而不是重新加载工具。
 - `cargo test --locked -p deepseek-code-toolscript --lib comma_separated_bindings`：`var r1 = null, r2 = null;` 后两者在下次调用中均可用，函数、数组内部的逗号不导致错误提升。`cargo test --locked -p deepseek-code-computer-control --lib failed_capture`：模拟已发送点击后截图失败，提示先观察，显式截图失败仍报错。
 - macOS 真机：仅在有权限的测试桌面，核对禁用控件的 AX 树与 `findElements` 均提示禁用；在可丢弃的窗口中查看 `delivered` 后另读 AX 验证状态。Worker 空闲退出后恢复原会话，直接调用 `cua_js`，验证提示新运行环境，不重放旧输入。
