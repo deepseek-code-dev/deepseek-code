@@ -337,6 +337,27 @@ pub struct ComputerUseManager {
     screen_info: ScreenInfo,
 }
 
+// A failed observation cannot undo input. Report it separately so callers
+// don't repeat a click merely because the screen could not be captured.
+fn capture_result(
+    action: &ComputerActionType,
+    capture: Result<String>,
+) -> (bool, Option<String>, Option<String>) {
+    match capture {
+        Ok(image) => (true, None, Some(image)),
+        Err(error) if *action == ComputerActionType::Screenshot => {
+            (false, Some(error.to_string()), None)
+        }
+        Err(error) => (
+            true,
+            Some(format!(
+                "Post-action screenshot failed: {error}. Verify the UI before retrying input."
+            )),
+            None,
+        ),
+    }
+}
+
 impl ComputerUseManager {
     pub fn new(config: ComputerUseConfig) -> Self {
         let screen_info = get_real_screen_info().unwrap_or_else(|_| ScreenInfo {
@@ -382,43 +403,16 @@ impl ComputerUseManager {
 
         let start_time = std::time::Instant::now();
 
-        let result = self.execute_action_impl(action.clone()).await;
-        let duration = start_time.elapsed();
-
-        let (success, error) = match result {
-            Ok(_) => (true, None),
-            Err(e) => (false, Some(e.to_string())),
-        };
-
-        #[cfg(windows)]
-        let screenshot = if self
-            .config
-            .require_screenshot_after
-            .contains(&action.action_type)
-            || success
-        {
-            Some(
-                self.take_screenshot()
-                    .await
-                    .unwrap_or_else(|_| "".to_string()),
-            )
-        } else {
-            None
-        };
-
-        #[cfg(not(windows))]
-        let (success, error, screenshot) = if success
-            && self
+        let capture = cfg!(windows)
+            || action.action_type == ComputerActionType::Screenshot
+            || self
                 .config
                 .require_screenshot_after
-                .contains(&action.action_type)
-        {
-            match self.take_screenshot().await {
-                Ok(image) => (true, None, Some(image)),
-                Err(error) => (false, Some(error.to_string()), None),
-            }
-        } else {
-            (success, error, None)
+                .contains(&action.action_type);
+        let (success, error, screenshot) = match self.execute_action_impl(action.clone()).await {
+            Err(e) => (false, Some(e.to_string()), None),
+            Ok(()) if capture => capture_result(&action.action_type, self.take_screenshot().await),
+            Ok(()) => (true, None, None),
         };
 
         let action_result = ComputerActionResult {
@@ -426,7 +420,7 @@ impl ComputerUseManager {
             action,
             screenshot,
             error,
-            duration_ms: duration.as_millis() as u64,
+            duration_ms: start_time.elapsed().as_millis() as u64,
         };
 
         self.action_history.lock().unwrap_or_else(|e| e.into_inner()).push(action_result.clone());
@@ -460,9 +454,6 @@ impl ComputerUseManager {
     async fn execute_action_impl(&self, action: ComputerAction) -> Result<()> {
         #[cfg(not(windows))]
         {
-            if action.action_type == ComputerActionType::Screenshot {
-                take_screenshot_powershell()?;
-            }
             if matches!(
                 action.action_type,
                 ComputerActionType::MouseClick
@@ -1014,6 +1005,22 @@ mod platform_tests {
         assert_eq!(parse_key("ctrl").unwrap(), Key::Control);
         assert_eq!(map_mouse_button(&MouseButton::Left).unwrap(), Button::Left);
         assert!(parse_key("unsupported-key").is_err());
+    }
+
+    #[test]
+    fn failed_capture_does_not_turn_a_dispatched_click_into_a_failed_click() {
+        let (success, warning, image) = capture_result(
+            &ComputerActionType::MouseClick,
+            Err(anyhow!("display unavailable")),
+        );
+        assert!(success && image.is_none());
+        assert!(warning.unwrap().contains("Verify the UI before retrying"));
+        let (success, error, image) = capture_result(
+            &ComputerActionType::Screenshot,
+            Err(anyhow!("display unavailable")),
+        );
+        assert!(!success && image.is_none());
+        assert_eq!(error.as_deref(), Some("display unavailable"));
     }
 
     #[cfg(windows)]

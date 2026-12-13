@@ -3,6 +3,8 @@
 crates/design-converter/assets/** -text whitespace=cr-at-eol,-blank-at-eof
 crates/core/src/skills/bundled/resources/** -text whitespace=cr-at-eol,-blank-at-eof,-blank-at-eol
 crates/core/tests/fixtures/*.pdf binary
+# The legacy controller source is stored with CRLF in the repository.
+crates/computer-control/src/lib.rs -text whitespace=cr-at-eol
 # Android preparation runs in Linux/WSL even when checked out on Windows.
 scripts/fetch-android-proot.sh text eol=lf
 src-tauri/gen/android/gradlew text eol=lf

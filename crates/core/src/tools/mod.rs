@@ -195,7 +195,7 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             summary: Some("Load deferred tools by their exact names so the next request carries them".into()),
             name: TOOL_LOAD_NAME.into(),
-            description: "Load deferred tools by their exact, case-sensitive names. Use the names listed in the conversation's system reminder and pass them as an array, for example {\"names\":[\"LSP\",\"WebFetch\"]}. Call the loaded tools starting with the next model request. Tool loading does not grant permission to run a tool.".into(),
+            description: "Load deferred tools by their exact, case-sensitive names. The reminder is a snapshot: call tools already available directly, even after compaction. Pass missing names as an array, for example {\"names\":[\"LSP\",\"WebFetch\"]}. Call the loaded tools starting with the next model request. Tool loading does not grant permission to run a tool.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -1778,15 +1778,33 @@ async fn tool_computer_control_async(input: serde_json::Value) -> Result<serde_j
 
     let manager = ComputerUseManager::new(ComputerUseConfig::default());
     let result = manager.execute_action(action).await?;
-    let screenshot = match result.screenshot.as_deref().filter(|data| !data.is_empty()) {
-        Some(data) => {
+    let mut warning = None;
+    let error = if result.success {
+        warning = result.error;
+        None
+    } else {
+        result.error
+    };
+    let screenshot = result
+        .screenshot
+        .as_deref()
+        .filter(|data| !data.is_empty())
+        .map(|data| {
             let directory = crate::data_layout::DataLayout::from_root(
                 &crate::runtime::resolve_default_data_dir()?,
             )
             .screenshots();
-            Some(screenshot_file::save(&directory, data)?)
+            screenshot_file::save(&directory, data)
+        })
+        .transpose();
+    let screenshot = match screenshot {
+        Err(e) if result.success && action_type_str != "Screenshot" => {
+            warning = Some(format!(
+                "Cannot save screenshot: {e}. Verify the UI before retrying input."
+            ));
+            None
         }
-        None => None,
+        other => other?,
     };
     if action_type_str == "Screenshot" && result.success && screenshot.is_none() {
         return Err(anyhow!("Screenshot capture returned no image"));
@@ -1797,7 +1815,8 @@ async fn tool_computer_control_async(input: serde_json::Value) -> Result<serde_j
         "action": action_type_str,
         "screenshot_path": screenshot.as_ref().map(|(path, _)| path),
         "mime_type": screenshot.as_ref().map(|(_, mime)| mime),
-        "error": result.error,
+        "error": error,
+        "warning": warning,
         "duration_ms": result.duration_ms,
     }))
 }

@@ -453,16 +453,19 @@ mod tests {
             .expect("diagnostics ok");
         assert_eq!(diag.value["via_helper"], true);
         assert_eq!(diag.value["ready"], true);
+        assert_eq!(diag.value["supports_element_query"], true);
+        assert_eq!(diag.value["hints"], json!([]));
 
         let state = ipc::try_dispatch_via_helper(
             &sock,
             "get_app_state",
-            &json!({ "app": "Notepad", "include_ax": true, "include_screenshot": true }),
+            &json!({ "app": "Notepad", "include_ax": true, "include_screenshot": true, "element_query":"" }),
         )
         .await
         .expect("helper reachable")
         .expect("get_app_state ok");
         assert_eq!(state.value["app"], "Notepad");
+        assert_eq!(state.value["matches"][0]["enabled"], true);
         assert!(state.screenshot.is_some(), "screenshot bytes preserved over IPC");
 
         assert!(ipc::try_reset_via_helper(&sock).await);

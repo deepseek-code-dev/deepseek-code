@@ -329,6 +329,9 @@ impl ToolLoopExecutor {
         self.pending_inputs = pending;
         if boundary.is_some() {
             self.session_reminders.git = None;
+            if boundary != self.context_boundary_id {
+                self.restore_persisted_loaded_tools()?;
+            }
         }
         let indexes_changed = self.session_reminders.resident_indexes != index;
         self.session_reminders.resident_indexes = index;
@@ -985,10 +988,17 @@ impl ToolLoopExecutor {
         if let Some(first) = rows.iter().position(|row| row["role"] == "user") {
             additions[first] = Default::default();
         }
-        let rendered = self.render_with_additions(rows, &additions, encode)?;
+        let rendered = self.render_with_additions(rows, &additions, encode, true)?;
         prepared.system_prompt = None;
         let wire = self.build_history_wire(&rendered.wire_rows, prepared, None)?;
         Ok((rendered.normalized, wire))
+    }
+
+    // Prepare the disposable transcript before it forks into a whole request
+    // and recovery fragments. Both must carry exactly the same visual evidence.
+    pub(super) fn prepare_compaction_rows(&self, rows: &mut [Value]) {
+        crate::native_engine::image_context::prepare_compaction(rows, &self.provider.model);
+        crate::services::compaction::credentials::redact_rows(rows);
     }
 
     /// The native endpoint and its fallback serialize the same frozen rows.
@@ -1004,6 +1014,7 @@ impl ToolLoopExecutor {
     ) -> Result<crate::services::compaction::GeneratedSummary> {
         use crate::services::compaction::{checkpoint::Checkpoint, native, STATE_INSTRUCTIONS};
         let system = format!("{system}\n\n{STATE_INSTRUCTIONS}");
+        let focus = crate::services::compaction::credentials::redact(focus);
         let mut prepared = self.prepare_summary_request(shard, history.request.take())?;
         // Only in-flight host windows are already rendered. Drop their tracked
         // reminder row before consolidation can change its position.
@@ -1041,6 +1052,7 @@ impl ToolLoopExecutor {
                 self.render_history(&mut rows)?;
             }
             multimodal::normalize_rows(&mut rows)?;
+            self.prepare_compaction_rows(&mut rows);
             let compact_instructions = format!("{focus}\n\n{STATE_INSTRUCTIONS}");
             // A previous request may have fitted older results only in memory.
             // Do not expand those logs past the budget when rebuilding a cut.
@@ -1081,7 +1093,7 @@ impl ToolLoopExecutor {
                 self.provider.clone(),
                 &system,
                 rows,
-                focus,
+                &focus,
                 has_main_turn,
                 wire,
                 opaque,

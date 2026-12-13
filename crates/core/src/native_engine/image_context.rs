@@ -172,15 +172,61 @@ pub(crate) fn prepare_openai(
             let OpenAIContentPart::Image { image_url } = part else {
                 continue;
             };
-            let Some((media_type, data)) = image_url
-                .url
-                .strip_prefix("data:")
-                .and_then(|rest| rest.split_once(";base64,"))
-            else {
-                continue;
-            };
-            if let Some(scaled) = scaled_base64(media_type, data) {
-                image_url.url = format!("data:{};base64,{}", scaled.0, scaled.1);
+            scale_url(&mut image_url.url);
+        }
+    }
+}
+
+fn scale_url(url: &mut String) {
+    if let Some((media_type, data)) = url
+        .strip_prefix("data:")
+        .and_then(|s| s.split_once(";base64,"))
+    {
+        if let Some(scaled) = scaled_base64(media_type, data) {
+            *url = format!("data:{};base64,{}", scaled.0, scaled.1);
+        }
+    }
+}
+
+/// Normalized history uses image_url for user images and OpenAI tool images,
+/// but Anthropic tool results still contain nested image blocks.
+pub(super) fn prepare_compaction(
+    rows: &mut [Value],
+    model: &crate::native_engine::provider_manager::ModelConfig,
+) {
+    let scale = !crate::ocr::policy::image_mode(model).is_ocr();
+    let mut kept = 0;
+    for row in rows.iter_mut().rev().filter(|row| row["role"] == "user") {
+        let Some(parts) = row["content"].as_array_mut() else {
+            continue;
+        };
+        let from_tool = parts
+            .first()
+            .and_then(|p| p["text"].as_str())
+            .is_some_and(|text| text.starts_with(OPENAI_TOOL_IMAGES));
+        for part in parts.iter_mut().rev() {
+            if part["type"] == "image_url" {
+                if from_tool && kept >= KEPT_TOOL_IMAGES {
+                    *part = omitted(None, None);
+                    continue;
+                }
+                kept += usize::from(from_tool);
+                if scale {
+                    if let Value::String(url) = &mut part["image_url"]["url"] {
+                        scale_url(url);
+                    }
+                }
+            } else if part["type"] == "tool_result" {
+                for block in part["content"].as_array_mut().into_iter().flatten().rev() {
+                    if block["type"] == "image" {
+                        if kept >= KEPT_TOOL_IMAGES {
+                            *block = omitted(None, None);
+                        } else if scale {
+                            scale_block(block);
+                        }
+                        kept += 1;
+                    }
+                }
             }
         }
     }

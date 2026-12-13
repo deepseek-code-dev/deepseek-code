@@ -92,15 +92,19 @@ impl ExecutorHistory {
         self.read(|c, id| mcp_output::restore_history(messages, c, id))
     }
 
-    pub(crate) fn loaded_tool_results(&self) -> Result<Vec<String>> {
+    /// The flag distinguishes loads hidden by the cut from those still in the live window.
+    pub(crate) fn loaded_tool_results(&self) -> Result<Vec<(String, bool)>> {
         self.read(|c, id| {
             let mut query = c.prepare_cached(
-                "SELECT coalesce(t.model_output,t.output) FROM deepseek_code_tool_calls t JOIN deepseek_code_messages m ON m.id=t.message_id
+                "WITH cut AS (SELECT sort_order,rowid AS seq FROM deepseek_code_messages
+                     WHERE conversation_id=?1 AND is_compact_boundary=1 ORDER BY sort_order DESC,rowid DESC LIMIT 1)
+                 SELECT coalesce(t.model_output,t.output), coalesce((m.sort_order,m.rowid)<(SELECT sort_order,seq FROM cut),0)
+                 FROM deepseek_code_tool_calls t JOIN deepseek_code_messages m ON m.id=t.message_id
                  WHERE m.conversation_id=?1 AND m.role='assistant'
                    AND t.name='ToolLoad' AND t.is_error=0 AND t.output IS NOT NULL
                  ORDER BY m.sort_order ASC, t.sort_order ASC",
             )?;
-            let rows = query.query_map([id], |r| r.get(0))?;
+            let rows = query.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }

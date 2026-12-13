@@ -384,6 +384,7 @@ fn hoist_top_level_bindings(source: &str) -> String {
     let mut out = String::with_capacity(source.len() + 64);
     let mut copied = 0;
     let mut depth = 0usize;
+    let mut in_declaration = false;
     // The last significant byte outside strings and comments, to tell a
     // regular expression from a division.
     let mut previous: Option<u8> = None;
@@ -446,6 +447,7 @@ fn hoist_top_level_bindings(source: &str) -> String {
             }
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b';' if depth == 0 => in_declaration = false,
             _ if ident(byte) => {
                 let begin = index;
                 while index < bytes.len() && ident(bytes[index]) {
@@ -453,9 +455,19 @@ fn hoist_top_level_bindings(source: &str) -> String {
                 }
                 let word = &source[begin..index];
                 let after_dot = begin > 0 && bytes[begin - 1] == b'.';
-                if depth == 0 && !after_dot && matches!(word, "var" | "let" | "const") {
+                // Only a top-level comma in a declaration starts a new binding.
+                // Commas in calls, arrays and parenthesized expressions stay local.
+                let continuation = in_declaration && previous == Some(b',');
+                if depth == 0
+                    && !after_dot
+                    && (continuation || matches!(word, "var" | "let" | "const"))
+                {
                     let rest = &source[index..];
-                    let name_start = index + (rest.len() - rest.trim_start().len());
+                    let name_start = if continuation {
+                        begin
+                    } else {
+                        index + (rest.len() - rest.trim_start().len())
+                    };
                     let mut name_end = name_start;
                     while name_end < bytes.len() && ident(bytes[name_end]) {
                         name_end += 1;
@@ -465,7 +477,9 @@ fn hoist_top_level_bindings(source: &str) -> String {
                         && !bytes[name_start].is_ascii_digit()
                         && after.starts_with('=')
                         && !after.starts_with("==")
+                        && !after.starts_with("=>")
                     {
+                        in_declaration = true;
                         out.push_str(&source[copied..begin]);
                         out.push_str("globalThis.");
                         out.push_str(&source[name_start..name_end]);
@@ -475,6 +489,7 @@ fn hoist_top_level_bindings(source: &str) -> String {
                         previous_word.clear();
                         continue;
                     }
+                    in_declaration = false;
                 }
                 previous = Some(b'a');
                 previous_word = word.to_owned();
@@ -694,6 +709,25 @@ mod tests {
         ) -> Result<Value, ToolCallError> {
             Ok(json!({ "echo_tool": request.name, "echo_args": request.args }))
         }
+    }
+
+    #[tokio::test]
+    async fn comma_separated_bindings_persist_without_hoisting_nested_assignments() {
+        let session =
+            ReplSession::new(Arc::new(EchoHandler), ToolScriptLimits::default(), None).unwrap();
+        session.eval(
+            "var r1 = null, r2 = null; let a = [1, 2], /* next */ b = Math.max(...a); const f = (x, y) => x+y, c = f(b, 1);",
+            None, Cancellation::new(),
+        ).await.unwrap();
+        let second = session
+            .eval("return [r1, r2, b, c];", None, Cancellation::new())
+            .await
+            .unwrap();
+        assert_eq!(second.value, json!([null, null, 2, 3]));
+        assert_eq!(
+            hoist_top_level_bindings("var a = 1; a++, other = 2;"),
+            "globalThis.a = 1; a++, other = 2;\n"
+        );
     }
 
     #[tokio::test]

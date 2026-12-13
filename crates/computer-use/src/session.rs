@@ -22,7 +22,7 @@ struct CachedSnapshot {
     window_id: String,
     window_bounds: Rect,
     has_ax: bool,
-    elements: HashMap<usize, ElementIdentity>,
+    elements: HashMap<usize, (ElementIdentity, bool)>,
     last_rendered_tree: Option<String>,
 }
 
@@ -164,7 +164,7 @@ impl CuaSession {
             let elements = snapshot
                 .elements
                 .iter()
-                .map(|node| (node.index, node.identity()))
+                .map(|node| (node.index, (node.identity(), node.enabled)))
                 .collect();
             cache.insert(
                 key,
@@ -206,6 +206,7 @@ impl CuaSession {
         &self,
         app: &str,
         element_index: usize,
+        window_id: Option<&str>,
     ) -> CuaResult<(ElementIdentity, String, Rect)> {
         let cache = self.cache.lock().await;
         let key = Self::cache_key(app);
@@ -216,14 +217,24 @@ impl CuaSession {
         })?;
         if !entry.has_ax {
             return Err(CuaError::StaleElement(format!(
-                "element indexes for '{app}' were invalidated by a screenshot-only observation; call get_app_state with include_ax=true"
+                "only a screenshot is cached for '{app}' window {}; call getAXState() or get_app_state with include_ax=true", entry.window_id
             )));
         }
-        let identity = entry.elements.get(&element_index).cloned().ok_or_else(|| {
+        if let Some(id) = window_id.filter(|id| *id != entry.window_id) {
+            return Err(CuaError::StaleElement(format!(
+                "indexes for '{app}' belong to window {}, not {id}; refresh the target window's AX tree", entry.window_id
+            )));
+        }
+        let (identity, enabled) = entry.elements.get(&element_index).cloned().ok_or_else(|| {
             CuaError::StaleElement(format!(
                 "element_index {element_index} not found in latest snapshot for '{app}'"
             ))
         })?;
+        if !enabled {
+            return Err(CuaError::InvalidArgument(format!(
+                "element_index {element_index} is disabled; refresh the AX tree if the UI changed"
+            )));
+        }
         Ok((identity, entry.window_id.clone(), entry.window_bounds))
     }
 
@@ -247,7 +258,9 @@ impl CuaSession {
         }
 
         let (target, cached_win_id, cached_bounds) = if let Some(idx) = req.element_index {
-            let (id, wid, bounds) = self.resolve_cached_element(&req.app, idx).await?;
+            let (id, wid, bounds) = self
+                .resolve_cached_element(&req.app, idx, req.window_id.as_deref())
+                .await?;
             (Some(id), Some(wid), Some(bounds))
         } else {
             let cached = self.cached_window(&req.app).await;
@@ -277,7 +290,7 @@ impl CuaSession {
             return Err(CuaError::InvalidArgument("action is required".into()));
         }
         let (target, wid, _) = self
-            .resolve_cached_element(&req.app, req.element_index)
+            .resolve_cached_element(&req.app, req.element_index, req.window_id.as_deref())
             .await?;
         if req.window_id.is_none() {
             req.window_id = Some(wid);
@@ -293,7 +306,9 @@ impl CuaSession {
             ));
         }
         let (target, cached_win_id, cached_bounds) = if let Some(idx) = req.element_index {
-            let (id, wid, bounds) = self.resolve_cached_element(&req.app, idx).await?;
+            let (id, wid, bounds) = self
+                .resolve_cached_element(&req.app, idx, req.window_id.as_deref())
+                .await?;
             (Some(id), Some(wid), Some(bounds))
         } else {
             let cached = self.cached_window(&req.app).await;
@@ -354,7 +369,7 @@ impl CuaSession {
     pub async fn set_value(&self, mut req: SetValueRequest) -> CuaResult<ActionOutcome> {
         Self::check_safety(&req.app)?;
         let (target, wid, _) = self
-            .resolve_cached_element(&req.app, req.element_index)
+            .resolve_cached_element(&req.app, req.element_index, req.window_id.as_deref())
             .await?;
         if req.window_id.is_none() {
             req.window_id = Some(wid);
@@ -509,12 +524,30 @@ impl CuaSession {
                     .or_else(|| args.get("disableDiffing"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let mut snap = self.get_app_state_with_options(req, disable_diffing).await?;
+                let query = args.get("element_query").and_then(Value::as_str);
+                let mut snap = self
+                    .get_app_state_with_options(req, disable_diffing || query.is_some())
+                    .await?;
                 let screenshot = snap.screenshot.take();
-                Ok(ToolDispatchResult {
-                    value: snapshot_to_json(&snap, screenshot.as_ref()),
-                    screenshot,
-                })
+                let mut value = snapshot_to_json(&snap, screenshot.as_ref());
+                if let Some(query) = query {
+                    // Match only the already limited, password-safe display text.
+                    let query = query.trim().to_lowercase();
+                    value["matches"] = snap
+                        .elements
+                        .iter()
+                        .zip(snap.rendered_tree.lines())
+                        .filter(|(_, line)| line.to_lowercase().contains(&query))
+                        .map(|(node, line)| {
+                            json!({
+                                "index": node.index, "role": node.role, "line": line.trim(),
+                                "enabled": node.enabled, "editable": node.editable,
+                                "frame": node.frame, "actions": node.actions,
+                            })
+                        })
+                        .collect();
+                }
+                Ok(ToolDispatchResult { value, screenshot })
             }
             "click" => {
                 let button = match args.get("button").and_then(Value::as_str) {

@@ -728,7 +728,7 @@ fn tool_load_content(output: &str) -> Option<String> {
 }
 
 /// `cua_js` / `cua_js_reset` model-visible text: plain text without wrapper JSON
-/// or null/metadata fields (`fresh_vm`, `mime_type`, `screenshot_path`, `tool_calls`).
+/// or null/metadata fields (`fresh_vm`, `mime_type`, `tool_calls`).
 fn cua_js_model_content(output: &str) -> Option<String> {
     let (prefix, json) = output
         .strip_prefix("Error: ")
@@ -738,7 +738,7 @@ fn cua_js_model_content(output: &str) -> Option<String> {
         return None;
     };
     let suffix = &json[stream.byte_offset()..];
-    let formatted = crate::tools::cua_repl::format_cua_result_text(&value, false)?;
+    let formatted = crate::tools::cua_repl::format_cua_result_text(&value, true)?;
     let body = if formatted.is_empty() {
         "(ok)".to_owned()
     } else {
@@ -762,7 +762,7 @@ fn computer_control_model_content(output: &str) -> Option<String> {
     };
     let suffix = &json[stream.byte_offset()..];
     let formatted =
-        crate::tools::cua_repl::format_computer_control_result_text(&value, false)?;
+        crate::tools::cua_repl::format_computer_control_result_text(&value, true)?;
     let body = if formatted.is_empty() {
         "(ok)".to_owned()
     } else {
@@ -2929,7 +2929,7 @@ mod tests {
         let rendered = render("cua_js", &raw, None);
         assert_eq!(
             rendered,
-            "{\"apiKeys\":[\"listApps\",\"createDesktop\"]}\nline two"
+            "[New JS runtime: no variables from earlier calls.]\n{\"apiKeys\":[\"listApps\",\"createDesktop\"]}\nline two"
         );
         assert!(!rendered.contains("fresh_vm"));
         assert!(!rendered.contains("mime_type"));
@@ -2966,10 +2966,9 @@ mod tests {
             "error": "ReferenceError: x is not defined"
         })
         .to_string();
-        assert_eq!(
-            render("cua_js", &format!("Error: {err}"), None),
-            "Error: ReferenceError: x is not defined"
-        );
+        let rendered = render("cua_js", &format!("Error: {err}"), None);
+        assert!(rendered.starts_with("Error: ReferenceError: x is not defined\n"));
+        assert!(rendered.contains("ToolLoad does not restore JS variables"));
 
         let reset = serde_json::json!({
             "success": true,

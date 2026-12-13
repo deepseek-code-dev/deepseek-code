@@ -1050,6 +1050,9 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::
 
 ### N3. 原生 Rust Computer Use（`cua_js` / `dcl cua mcp`）与 `computer_control`
 
+- `cargo test --locked -p deepseek-code-core --lib -- tools::cua_repl cua_js_model_output computer_use_screenshot`：模拟同窗截图后继续点击、跨窗拒绝复用索引、禁用控件拒绝点击和写入、查询不泄露密码值、截图路径与图片同时提供。重置后报告新 JS 环境，未定义变量提示重新绑定而不是重新加载工具。
+- `cargo test --locked -p deepseek-code-toolscript --lib comma_separated_bindings`：`var r1 = null, r2 = null;` 后两者在下次调用中均可用，函数、数组内部的逗号不导致错误提升。`cargo test --locked -p deepseek-code-computer-control --lib failed_capture`：模拟已发送点击后截图失败，提示先观察，显式截图失败仍报错。
+- macOS 真机：仅在有权限的测试桌面，核对禁用控件的 AX 树与 `findElements` 均提示禁用；在可丢弃的窗口中查看 `delivered` 后另读 AX 验证状态。Worker 空闲退出后恢复原会话，直接调用 `cua_js`，验证提示新运行环境，不重放旧输入。
 - `cargo test --locked -p deepseek-code-computer-use`：验证密码管理器拒绝列表、PNG 尺寸门槛、选择性观测（`include_ax` / `include_screenshot`）及索引作废、`set_value` 写后校验、MCP JSON-RPC 协议与当前平台 `list_apps`。
 - `cargo test --locked -p deepseek-code-computer-control`：验证旧版全局控制 crate 的键鼠映射回归。
 - `cargo test --locked -p deepseek-code-toolscript`：验证 QuickJS 单次执行与 `ReplSession` 跨调用变量保留、`reset`、超时中断后 VM 重建。
@@ -2421,6 +2424,8 @@ cargo check --locked -p deepseek-code-desktop --all-targets
 3. 删除 `dc-ocr-worker.exe` 或模型目录后再试：回答说明本机 OCR 不可用，原图未被发送，`dcl` 不崩溃；恢复文件后同一会话可继续识别。
 
 ### I50a. 请求中的图片：只带最近的工具图片，看图的模型收到缩小的副本
+
+压缩回归：`cargo test --locked -p deepseek-code-core --test compaction -- compacted_tool_images compacted_credentials a_compacted_session_calls`。本地模拟网关检查 Chat 与 Anthropic 压缩请求和普通请求均保留用户图片及最近三张工具图；用虚构凭据检查压缩输入、生成的文本摘要和下一轮请求。Responses 压缩后首轮可直调先前成功加载的工具，待加载目录不再列出它，仍保留未加载项。`cargo test --locked -p deepseek-code-core --lib -- nested_tool_images quoted_credentials` 另查分段恢复不把图片编码当文本、工具参数脱敏后仍是合法 JSON。
 
 改动范围：`crates/core/src/native_engine/image_context.rs`，以及 `tool_loop/anthropic.rs`、`tool_loop/openai.rs` 中调用它的地方。
 

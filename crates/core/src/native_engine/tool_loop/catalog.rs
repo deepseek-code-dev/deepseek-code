@@ -372,11 +372,33 @@ impl ToolLoopExecutor {
         let results = history.loaded_tool_results().map_err(|error| {
             crate::db::write_boundary_context("restore loaded tools", history.id(), started, error)
         })?;
-        let mut loaded = LoadedTools::default();
-        for output in results {
-            Self::absorb_loaded(&output, &mut loaded);
+        let mut archived = LoadedTools::default();
+        for (output, before_cut) in results {
+            Self::absorb_loaded(&output, &mut self.loaded_tools);
+            if before_cut {
+                Self::absorb_loaded(&output, &mut archived);
+            }
         }
-        self.loaded_tools.extend(loaded.order);
+        // Only a new boundary can change the frozen prefix. Loads in the live
+        // window still have their own ToolLoad result and must not rewrite it.
+        if !archived.is_empty() {
+            if let Some(list) = &mut self.session_reminders.loadable_tools {
+                let filtered = list
+                    .lines()
+                    .filter(|line| {
+                        !line
+                            .strip_prefix("- ")
+                            .and_then(|s| s.split_once(':'))
+                            .is_some_and(|(name, _)| archived.contains(name))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.session_reminders.loadable_tools =
+                    filtered.contains("\n- ").then_some(filtered);
+                self.context_reminders =
+                    crate::prompt::first_message_reminders(self.session_reminders.clone());
+            }
+        }
         Ok(())
     }
 

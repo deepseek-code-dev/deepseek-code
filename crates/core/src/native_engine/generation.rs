@@ -651,6 +651,7 @@ impl<'a, 'b> Summarizer<'a, 'b> {
             .as_deref()
             .and_then(|cache| cache.get(&self.request_key(text, output)))
             .filter(|text| is_summary_text(text))
+            .map(|text| crate::services::compaction::credentials::redact(&text))
     }
 
     fn session(&self) -> Option<String> {
@@ -758,6 +759,7 @@ impl<'a, 'b> Summarizer<'a, 'b> {
             }
         };
         ensure!(is_summary_text(&summary), "Compaction returned a JSON value instead of a continuation summary; original history retained");
+        let summary = crate::services::compaction::credentials::redact(&summary);
         if let Some(capture) = capture {
             self.full_input = capture.input(measured);
         }

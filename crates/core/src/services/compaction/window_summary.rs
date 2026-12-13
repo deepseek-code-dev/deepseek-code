@@ -219,6 +219,7 @@ pub(crate) fn summarize(
     label: &str,
 ) -> Result<Option<(String, Summary)>> {
     let mut summary = Summary::default();
+    let secrets = super::credentials::user_secrets(rows);
     let mut terminal_notices = BTreeSet::new();
     for (index, row) in rows.iter().enumerate() {
         if row["role"] == "tool" {
@@ -282,6 +283,7 @@ pub(crate) fn summarize(
             summary.previous.push(content.to_owned());
         } else if !content.is_empty() && row["origin"] != "compaction_git" {
             let role = row["role"].as_str().unwrap_or("message");
+            let content = super::credentials::masked(content, &secrets);
             let end = content.floor_char_boundary(240.min(content.len()));
             summary.context.push(format!("{role}: {}", &content[..end]));
         }
@@ -292,6 +294,22 @@ pub(crate) fn summarize(
         summary.launches.remove(id);
         summary.tasks.remove(id);
         summary.notices.remove(id);
+    }
+    // Also sanitize the typed state reused by subsequent local compactions.
+    for text in summary
+        .context
+        .iter_mut()
+        .chain(&mut summary.previous)
+        .chain(&mut summary.completed)
+        .chain(&mut summary.verified)
+        .chain(&mut summary.remaining)
+        .chain(&mut summary.todos)
+        .chain(&mut summary.failures)
+        .chain(summary.launches.values_mut())
+        .chain(summary.notices.values_mut())
+        .chain(summary.tasks.values_mut())
+    {
+        *text = super::credentials::masked(text, &secrets);
     }
     Ok(summary
         .render(SUMMARY_BYTES - label.len() - 2)

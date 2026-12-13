@@ -65,6 +65,7 @@ const CUA_PRELUDE_JS: &str = r#"
           max_tree_nodes: opts.maxTreeNodes || opts.max_tree_nodes,
           max_tree_depth: opts.maxTreeDepth || opts.max_tree_depth,
           text_limit: opts.textLimit || opts.text_limit,
+          element_query: opts.elementQuery,
         }));
       },
       async getAXState(opts = {}) {
@@ -77,9 +78,11 @@ const CUA_PRELUDE_JS: &str = r#"
         return await this.getState({ ...opts, includeAX: true, includeScreenshot: true });
       },
       async findElements(query, opts = {}) {
-        const snap = await this.getAXState({ ...opts, disableDiffing: true });
-        const tree = typeof snap.rendered_tree === 'string' ? snap.rendered_tree : '';
         const q = String(query || '').trim().toLowerCase();
+        const snap = await this.getAXState({ ...opts, disableDiffing: true, elementQuery: q });
+        if (Array.isArray(snap.matches)) return snap.matches;
+        // Older desktop helpers only return the rendered tree.
+        const tree = typeof snap.rendered_tree === 'string' ? snap.rendered_tree : '';
         const matches = [];
         for (const rawLine of tree.split('\n')) {
           const line = rawLine.trim();
@@ -425,9 +428,9 @@ pub fn definitions() -> Vec<ToolDefinition> {
             name: CUA_JS_NAME.to_string(),
             description: "Run stateful JavaScript inside an embedded QuickJS REPL bound to native cross-platform Computer Use (`cua.*`).\n\
 Plain JavaScript (ES2020+, top-level await, JSON/Math/RegExp/data processing) also runs directly inside this isolated sandbox (no filesystem, network, or process access).\n\
-Use `cua.diagnostics()` (check OS permissions & screen lock), `cua.listApps()` (returns `{ apps: [...] }`), `cua.listWindows(app)` (returns `{ windows: [...] }`), `cua.sleep(ms)` (or `setTimeout`), `var app = await cua.getApp(name, { windowId? })`, `await app.listWindows()`, `await app.getAXState(opts?)` (fast, no screenshot; returns `rendered_tree`; options `disableDiffing: true` for the full tree instead of a diff against the last snapshot, `textLimit: <chars>|'max'` to keep long element text such as a terminal's contents, `maxTreeNodes`, `maxTreeDepth`), `await app.findElements(query)`, `await app.getScreenshot()` (attaches image automatically without clearing AX indexes; returned snapshot has `window_id`, `window_bounds`, `screenshot_size`, `notes`), `await app.click(elementIndex)`, `await app.setValue(elementIndex, text)`, `await app.typeText(text)`, `await app.pressKey(key)`, `await app.scroll(dir)`, `await app.drag(...)`, and `await app.waitForSettledState()`.\n\
+Use `cua.diagnostics()` (check OS permissions & screen lock), `cua.listApps()` (returns `{ apps: [...] }`), `cua.listWindows(app)` (returns `{ windows: [...] }`), `cua.sleep(ms)` (or `setTimeout`), `var app = await cua.getApp(name, { windowId? })`, `await app.listWindows()`, `await app.getAXState(opts?)` (fast, no screenshot; returns `rendered_tree`; options `disableDiffing: true` for the full tree instead of a diff against the last snapshot, `textLimit: <chars>|'max'` to keep long element text such as a terminal's contents, `maxTreeNodes`, `maxTreeDepth`), `await app.findElements(query)` (check enabled and actions), `await app.getScreenshot()` (preserves indexes for the same window; returns `window_id`, `window_bounds`, `screenshot_size`, `notes`), `await app.click(elementIndex)`, `await app.setValue(elementIndex, text)`, `await app.typeText(text)`, `await app.pressKey(key)`, `await app.scroll(dir)`, `await app.drag(...)`, and `await app.waitForSettledState()`.\n\
 On Windows, you can isolate GUI work off-screen without disturbing the user's primary desktop via `await cua.createDesktop()`, `await cua.launchInDesktop('mspaint.exe')`, and `await cua.closeDesktop()`.\n\
-Top-level `var` bindings and Accessibility `element_index` snapshots persist across calls until `cua_js_reset`. Use `nodeRepl.write(value)` for concise output. Screenshots captured during execution are automatically attached as image content.".to_string(),
+Top-level `var` bindings live in this worker only. After restart, reset or timeout, rebind app variables with `cua.getApp` and refresh AX indexes. For stale targets list windows again. `delivered` means input was sent, not that the UI changed: observe before retrying, and stop on disabled controls. Use `nodeRepl.write(value)` for concise output. The latest screenshot is attached with its saved path.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -481,6 +484,9 @@ pub fn format_cua_result_text(value: &Value, include_screenshot_path: bool) -> O
         if let Some(err) = obj.get("error").and_then(Value::as_str) {
             let trimmed = err.trim();
             if !trimmed.is_empty() {
+                if trimmed.ends_with(" is not defined") {
+                    return Some(format!("Error: {trimmed}\nCheck the variable name. After worker restart, reset or timeout, rebind with cua.getApp() and refresh getAXState(); ToolLoad does not restore JS variables."));
+                }
                 return Some(if trimmed.starts_with("Error:") {
                     trimmed.to_owned()
                 } else {
@@ -552,6 +558,12 @@ pub fn format_cua_result_text(value: &Value, include_screenshot_path: bool) -> O
         }
     }
 
+    if obj.get("fresh_vm").and_then(Value::as_bool) == Some(true) {
+        sections.insert(
+            0,
+            "[New JS runtime: no variables from earlier calls.]".into(),
+        );
+    }
     Some(sections.join("\n"))
 }
 
@@ -583,6 +595,9 @@ pub fn format_computer_control_result_text(
     }
 
     let act = action?;
+    if let Some(warning) = obj.get("warning").and_then(Value::as_str) {
+        return Some(format!("{act} dispatched; UI change unverified. {warning}"));
+    }
     let mut lines: Vec<String> = Vec::new();
     let duration = obj
         .get("duration_ms")
@@ -660,15 +675,15 @@ mod tests {
                     depth: 0,
                     role: "button".into(),
                     name: "OK".into(),
-                    value: None,
+                    value: Some("sensitive fixture".into()),
                     automation_id: "ok-btn".into(),
                     runtime_id: "1.0".into(),
                     frame: Rect { x: 10, y: 10, width: 80, height: 30 },
                     actions: vec!["Invoke".into()],
                     focused: false,
-                    enabled: true,
+                    enabled: req.app != "Disabled",
                     editable: false,
-                    is_password: false,
+                    is_password: true,
                 }],
                 rendered_tree: String::new(),
                 screenshot: None,
@@ -716,6 +731,9 @@ mod tests {
         assert_eq!(r1["success"], true, "{r1}");
         assert_eq!(r1["value"], "DemoApp");
         assert_eq!(r1["output"], json!(["1"]));
+        assert!(format_cua_result_text(&r1, true)
+            .unwrap()
+            .contains("New JS runtime"));
 
         // Second call reuses `app` binding and cached element_index 0.
         let r2 = rt
@@ -724,11 +742,21 @@ mod tests {
             .unwrap();
         assert_eq!(r2["success"], true, "{r2}");
         assert_eq!(r2["value"], true);
+        assert!(!format_cua_result_text(&r2, true)
+            .unwrap()
+            .contains("New JS runtime"));
 
         // Reset clears both JS bindings and AX snapshot cache.
         rt.reset().await.unwrap();
         let r3 = rt.eval("return typeof app;", None).await.unwrap();
         assert_eq!(r3["value"], "undefined");
+        assert!(format_cua_result_text(&r3, true)
+            .unwrap()
+            .contains("New JS runtime"));
+        let missing = rt.eval("await app.getAXState();", None).await.unwrap();
+        assert!(format_cua_result_text(&missing, true)
+            .unwrap()
+            .contains("rebind"));
     }
 
     #[tokio::test]
@@ -809,6 +837,10 @@ mod tests {
         assert_eq!(found["success"], true, "{found}");
         assert_eq!(found["value"][0]["index"], 0);
         assert_eq!(found["value"][0]["role"], "button");
+        assert_eq!(found["value"][0]["enabled"], true);
+        assert_eq!(found["value"][0]["actions"], json!(["Invoke"]));
+        assert_eq!(found["value"][0]["frame"]["width"], 80);
+        assert!(!found.to_string().contains("sensitive fixture"));
 
         // Second findElements call must still return full matches despite AX diffing,
         // getScreenshot() must not invalidate cached AX indexes, and sleep/setTimeout must work.
@@ -825,10 +857,48 @@ mod tests {
             .unwrap();
         assert_eq!(again["success"], true, "{again}");
         assert_eq!(again["value"][0]["index"], 0);
+        let stale = rt
+            .eval("await app.click(0, {windowId:'other'});", None)
+            .await
+            .unwrap();
+        assert_eq!(stale["is_error"], true);
+        assert!(stale["error"].as_str().unwrap().contains("not other"));
+    }
+
+    #[tokio::test]
+    async fn disabled_controls_are_visible_but_not_actionable() {
+        let rt = CuaReplRuntime::new(Arc::new(CuaSession::new(Arc::new(StubBackend)))).unwrap();
+        let found = rt
+            .eval(
+                "var app = await cua.getApp('Disabled'); return await app.findElements('ok');",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(found["value"][0]["enabled"], false, "{found}");
+        assert!(found["value"][0]["line"]
+            .as_str()
+            .unwrap()
+            .contains(" disabled"));
+        for code in [
+            "await app.click(0);",
+            "await app.setValue(0,'x');",
+            "await app.performSecondaryAction(0,'Invoke');",
+        ] {
+            let result = rt.eval(code, None).await.unwrap();
+            assert_eq!(result["is_error"], true, "{result}");
+            assert!(result["error"].as_str().unwrap().contains("is disabled"));
+        }
     }
 
     #[test]
     fn format_computer_control_result_text_strips_json_envelope() {
+        let dispatched =
+            json!({"action":"MouseClick","success":true,"warning":"Screenshot failed"});
+        assert_eq!(
+            format_computer_control_result_text(&dispatched, true).unwrap(),
+            "MouseClick dispatched; UI change unverified. Screenshot failed"
+        );
         let ok = json!({
             "action": "Screenshot",
             "duration_ms": 175,

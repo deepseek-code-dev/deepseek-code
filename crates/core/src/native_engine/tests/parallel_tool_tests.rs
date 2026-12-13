@@ -401,7 +401,7 @@ fn computer_use_screenshot_attaches_image_without_requiring_read() {
         "duration_ms": 0
     });
     // The model sees the plain-text summary; the image rides alongside it.
-    let expected_text = "Screenshot completed\n[screenshot attached]";
+    let expected_text = format!("Screenshot completed\nscreenshot: {}", screenshot.display());
     let (text, content) = take_read_image("computer_use", &mut value).unwrap().unwrap();
     assert_eq!(text, expected_text);
     assert_eq!(content.openai_text(), expected_text);
@@ -412,6 +412,11 @@ fn computer_use_screenshot_attaches_image_without_requiring_read() {
     assert_eq!(parts[0]["text"], "Image content from tool result call-shot:");
     let url = parts[1]["image_url"]["url"].as_str().unwrap();
     assert!(url.starts_with("data:image/jpeg;base64,"));
+
+    let (text, content) = take_read_image("cua_js", &mut value).unwrap().unwrap();
+    assert_eq!(text, format!("[screenshot: {}]", screenshot.display()));
+    assert_eq!(content.openai_text(), text);
+    assert!(content.has_images());
 
     let mut executor = executor(temp.path());
     let (output, failed) = executor.finish_builtin(

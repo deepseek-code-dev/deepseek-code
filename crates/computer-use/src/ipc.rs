@@ -165,7 +165,7 @@ async fn send_request(mut stream: UnixStream, req: IpcRequest) -> CuaResult<Tool
         ));
     }
 
-    let resp: IpcResponse = serde_json::from_str(line.trim())
+    let mut resp: IpcResponse = serde_json::from_str(line.trim())
         .map_err(|e| CuaError::Platform(format!("invalid IPC response from CUA helper: {e}")))?;
     if !resp.ok {
         let msg = resp
@@ -174,6 +174,9 @@ async fn send_request(mut stream: UnixStream, req: IpcRequest) -> CuaResult<Tool
         return Err(error_from_kind(resp.error_kind.as_deref(), msg));
     }
 
+    if matches!(req.tool.as_deref(), Some("diagnostics" | "check_permissions")) {
+        note_legacy_helper(&mut resp.value);
+    }
     let screenshot = match resp.screenshot {
         Some(shot) => {
             let png_bytes = base64::engine::general_purpose::STANDARD
@@ -193,6 +196,16 @@ async fn send_request(mut stream: UnixStream, req: IpcRequest) -> CuaResult<Tool
         value: resp.value,
         screenshot,
     })
+}
+
+// On macOS the helper is a separately installed copy of dcl. It can remain
+// running across CLI upgrades, even when both report the same package version.
+fn note_legacy_helper(report: &mut Value) {
+    if report["supports_element_query"] != true {
+        if let Some(hints) = report["hints"].as_array_mut() {
+            hints.push(json!("Older Computer Use helper: enabled/actions may be missing and screenshots may invalidate indexes. Use getAXStateAndScreenshot() and refresh AX before acting. Update the helper to match the CLI."));
+        }
+    }
 }
 
 fn error_kind(err: &CuaError) -> &'static str {
@@ -367,6 +380,7 @@ async fn handle_request(
                     if matches!(tool, "diagnostics" | "check_permissions") {
                         if let Some(obj) = res.value.as_object_mut() {
                             obj.insert("via_helper".into(), json!(true));
+                            obj.insert("supports_element_query".into(), json!(true));
                             obj.insert("helper_pid".into(), json!(std::process::id()));
                             obj.insert("helper_socket".into(), json!(socket_display));
                         }
@@ -407,6 +421,14 @@ async fn handle_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_helper_reports_limitations_without_changing_readiness() {
+        let mut diag = json!({"ready":true,"hints":[]});
+        note_legacy_helper(&mut diag);
+        assert_eq!(diag["ready"], true);
+        assert!(diag["hints"][0].as_str().unwrap().contains("getAXStateAndScreenshot"));
+    }
 
     #[test]
     fn helper_errors_keep_their_variant_and_one_prefix() {

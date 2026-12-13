@@ -469,7 +469,7 @@ async fn local_summary_carries_pending_handles_and_confirmed_terminal_evidence(
     use deepseek_code_core::tools::tasks::{execute_for_session, execute_for_session_async};
 
     let mut f = Fixture::new(128_000).await;
-    f.append("user", "Check the outstanding jobs");
+    f.append("user", "Check the outstanding jobs. token是fixture_987abc");
     let message = f.store.append(&f.id, "assistant", "")?;
     let mut order = 0;
     let mut record = |id, name, output: Value, failed| -> anyhow::Result<()> {
@@ -526,7 +526,7 @@ async fn local_summary_carries_pending_handles_and_confirmed_terminal_evidence(
     record(
         "github",
         "GitHub",
-        json!({"exit_code":4,"is_error":true,"stderr":"authentication required"}),
+        json!({"exit_code":4,"is_error":true,"stderr":"authentication required for fixture_987abc"}),
         true,
     )?;
 
@@ -546,6 +546,8 @@ async fn local_summary_carries_pending_handles_and_confirmed_terminal_evidence(
     assert!(!remaining.contains(ordinary["id"].as_str().unwrap()) && !remaining.contains(id));
     assert!(failed.contains(&error) && wire.contains(&error));
     assert!(failed.contains("GitHub (exit code 4)") && failed.contains("authentication required"));
+    assert!(!text.contains("fixture_987abc") && !wire.contains("fixture_987abc"));
+    assert!(failed.contains("authentication required for [REDACTED]"));
     f.finish().await;
     Ok(())
 }

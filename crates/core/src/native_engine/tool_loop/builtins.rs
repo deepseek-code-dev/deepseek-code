@@ -76,11 +76,11 @@ fn take_computer_use_screenshot(
     use base64::Engine;
     let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
     let text = if tool_name == "cua_js" {
-        crate::tools::cua_repl::format_cua_result_text(value, false)
+        crate::tools::cua_repl::format_cua_result_text(value, true)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "[screenshot attached]".to_owned())
     } else {
-        crate::tools::cua_repl::format_computer_control_result_text(value, false)
+        crate::tools::cua_repl::format_computer_control_result_text(value, true)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "[screenshot attached]".to_owned())
     };

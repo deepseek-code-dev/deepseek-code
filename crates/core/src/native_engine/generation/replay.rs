@@ -59,13 +59,7 @@ pub(in crate::native_engine) async fn summarize_replay(
         if index > 0 {
             text.push(',');
         }
-        let mut images = Vec::new();
-        for part in row["content"].as_array_mut().into_iter().flatten() {
-            if part["type"] == "image_url" {
-                let reference = json!({"attached_image": images.len() + 1});
-                images.push(std::mem::replace(part, reference));
-            }
-        }
+        let images = take_fragment_images(&mut row["content"]);
         text.push_str(&serde_json::to_string(&row)?);
         if !images.is_empty() {
             media.push(MediaRow {
@@ -92,6 +86,27 @@ pub(in crate::native_engine) async fn summarize_replay(
         window,
     )
     .await
+}
+
+// Keep nested Anthropic tool images out of the JSON text just like OpenAI images.
+fn take_fragment_images(content: &mut Value) -> Vec<Value> {
+    let mut images = Vec::new();
+    let mut take = |part: &mut Value| {
+        let reference = json!({"attached_image": images.len() + 1});
+        images.push(std::mem::replace(part, reference));
+    };
+    for part in content.as_array_mut().into_iter().flatten() {
+        if part["type"] == "image_url" {
+            take(part);
+        } else if part["type"] == "tool_result" {
+            for block in part["content"].as_array_mut().into_iter().flatten() {
+                if block["type"] == "image" {
+                    take(block);
+                }
+            }
+        }
+    }
+    images
 }
 
 /// Feed the normalized content to the same request serializers as a normal
@@ -157,6 +172,12 @@ fn user_parts(wire: &WireRequest) -> impl Iterator<Item = &Value> {
                 .into_iter()
                 .flatten()
         })
+        .flat_map(
+            |part| match (part["type"].as_str(), part["content"].as_array()) {
+                (Some("tool_result"), Some(blocks)) => blocks.as_slice(),
+                _ => std::slice::from_ref(part),
+            },
+        )
 }
 
 impl Replay<'_> {
@@ -256,6 +277,18 @@ fn normalize_fragment_row(row: &mut Value) {
 mod tests {
     use super::normalize_fragment_row;
     use serde_json::json;
+
+    #[test]
+    fn nested_tool_images_recover_as_media_not_base64_text() {
+        let mut content = json!([{"type":"tool_result","content":[
+            {"type":"text","text":"screen"},{"type":"image","source":{"data":"fixture"}}
+        ]}]);
+        let images = super::take_fragment_images(&mut content);
+        assert_eq!(images[0]["source"]["data"], "fixture");
+        assert_eq!(content[0]["content"][0]["text"], "screen");
+        assert_eq!(content[0]["content"][1]["attached_image"], 1);
+        assert!(!content.to_string().contains("fixture"));
+    }
 
     #[test]
     fn strips_opaque_encrypted_reasoning_and_keeps_readable_fields() {
