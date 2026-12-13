@@ -8,6 +8,8 @@
 - `crates/computer-control/`: legacy global-coordinate + full-screen screenshot desktop control crate (`computer_control` on-demand tool).
 - `crates/design-converter/`: standalone embedded reference design-converter assets crate.
 - `crates/toolscript/`: embedded QuickJS (`rquickjs`) bounded scripting and persistent REPL (`ReplSession`) engine.
+- `crates/app-server-protocol/`: client-side serde wire types and constants; keep it independent of Tokio, core and the CLI.
+- `crates/app-server/`, `crates/acp/`: embeddable JSONL servers over async streams. Both use the `Engine` trait in `crates/headless/`; the CLI supplies the child-process implementation.
 - `crates/cli/`: standalone `dcl` executable; it must work without Desktop or the port 30085 Bridge.
 - `src-tauri/`: Desktop adapters and Bridge routes.
 - `scripts/`: build orchestration; `docs/`: architecture and migration references.
@@ -18,6 +20,7 @@
 
 - Bash 与输出预览: `crates/core/src/tools/bash_process.rs`, `crates/core/src/tools/bash_spill.rs`, `crates/core/src/native_engine/model_tool_output.rs`
 - CLI 启动与会话: `crates/cli/src/main.rs`, `crates/cli/src/session.rs`, `crates/cli/src/worker_frontend.rs`
+- ACP 与 app-server: `crates/acp/src/lib.rs`, `crates/app-server/src/lib.rs`, `crates/app-server-protocol/src/lib.rs`；共享接口 `crates/headless/src/lib.rs`，`dcl -p` 适配器 `crates/cli/src/headless.rs`
 - Desktop 前端与 Bridge: `src/api/customization.ts`, `crates/server/src/bridge/routes/customization.rs`, `src-tauri/src/lib.rs`
 - GitHub 工具: `crates/core/src/tools/github.rs`, `crates/core/src/tools/github`
 - MCP: `crates/core/src/mcp`, `crates/cli/src/mcp_menu.rs`

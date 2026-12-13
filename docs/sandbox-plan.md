@@ -63,7 +63,7 @@ dcl 已有沙箱，按 Claude Code 的设计实现，默认关闭。用户文档
 - `workspace-write`：现有行为，加上第 2 项的受保护文件夹。
 - `danger-full-access`：不包裹子进程。
 - 显示：`/status`、`/config` 和启动信息显示当前沙箱模式；`/config` 里可切换（复用现有设置面板，不新增独立命令）。切换后从下一次工具调用生效。
-- app-server：Codex 协议的 `thread/start`、`turn/start` 带 `sandbox`/`sandboxPolicy` 字段。当前 [app_server.rs](../crates/cli/src/app_server.rs) 忽略它们；本期把 `sandbox` 映射到子进程的 `--sandbox`，这样 ds-harness-remote 选择的模式能生效（[headless.rs](../crates/cli/src/headless.rs) 的 `Launch` 需要加字段，模式变化时换子进程）。
+- app-server：Codex 协议的 `thread/start`、`turn/start` 带 `sandbox`/`sandboxPolicy` 字段。[app-server](../crates/app-server/src/lib.rs) 解析这些字段，[headless.rs](../crates/cli/src/headless.rs) 的 `Launch` 将模式传给子进程的 `--sandbox`，模式变化时换子进程。
 
 ### 4. Linux 额外加固
 
