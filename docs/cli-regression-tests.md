@@ -1067,6 +1067,8 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::
 
 ### N4. 内置 `brush` 中的 MCP 工具命令（`<server>__<tool>`）
 
+- Linux 进程替换：`cargo test --locked -p deepseek-code-core --lib process_substitution` 检查 `while read ...; done < <(...)` 保留父 shell 的变量、嵌套大行、部分行 EOF 的失败码，以及取消时生产者和循环都停止。用 `CLAUDE_SESSION_WORKER_TEST_EXE=/absolute/path/to/release/dcl cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::brush_exec` 复验实际候选：本地 mock 不传 `shell`，默认 Bash 应在 4000 ms 内返回 `before`、`after 2` 和退出码 0，而非后台任务 ID。
+
 - `cargo test --locked -p deepseek-code-core --lib brush_shell` 和 `cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::brush_exec`：嵌入式 shell 不得替换宿主进程。Unix 下前台和后台的 `exec` 分别返回目标的 stderr 与退出码，后台任务进入终态；同一 PID 的 worker 随后能执行下一条 Bash。`exec` 前的操作只发生一次，后续脚本不执行，纯重定向不退出 shell；同时覆盖参数、空环境和超时。
 
 - `cargo test --locked -p deepseek-code-core --lib brush_mcp`：验证 `mcp__` 前缀剥离、按 JSON Schema 类型的 `--key value`/`--flag`/`--no-flag`/重复数组转换、单位置参数绑定、`--json`/`--stdin` 与 flag 覆盖、必填与未知参数报错、图片附件上限（最近 2 张）及文本/错误/图片输出格式化。

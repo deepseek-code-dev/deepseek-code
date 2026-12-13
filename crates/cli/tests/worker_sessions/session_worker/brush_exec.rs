@@ -111,6 +111,47 @@ async fn foreground_and_background_exec_keep_the_same_worker() {
         std::fs::read_to_string(workspace.join("after")).unwrap(),
         "next\n"
     );
+    #[cfg(target_os = "linux")]
+    check_default_brush_read_loop(&host, &endpoint, &paths, &session).await;
     worker::shutdown(&paths.data_dir, &session).await.unwrap();
     server.abort();
+}
+
+#[cfg(target_os = "linux")]
+async fn check_default_brush_read_loop(
+    host: &worker::Worker,
+    endpoint: &str,
+    paths: &RuntimePaths,
+    session: &str,
+) {
+    // Use the reported script on Debian, without requiring dpkg on other Linux hosts.
+    let compare = if std::process::Command::new("dpkg")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        r#"dpkg --compare-versions "$v" gt "$best""#
+    } else {
+        r#"[ "$v" -gt "$best" ]"#
+    };
+    let command = format!(
+        r#"set -euo pipefail; best=0; echo before; while read -r v path hash; do if {compare}; then best=$v; file=$path; sha=$hash; fi; done < <(printf '1 a x\n2 b y\n'); echo "after $best""#
+    );
+    let prompt = json!([{"name":"Bash","input":{"command":command,"timeout":4000}}]).to_string();
+    let id = submit(host, endpoint, &prompt, "fixture", 256).await;
+    assert_eq!(completed(&paths.data_dir, &id).await.status, "completed");
+    let (_, _, events) = jobs::events_since(&paths.data_dir, &id, session, 0).unwrap();
+    let output = events
+        .iter()
+        .find(|e| e["type"] == "tool_result" && e["name"] == "Bash")
+        .unwrap();
+    let result: Value = serde_json::from_str(output["output"].as_str().unwrap()).unwrap();
+    assert_eq!(result["shell"], "brush", "{result}");
+    assert_eq!(result["stdout"], "before\nafter 2\n");
+    assert_eq!(result["exit_code"], 0);
+    assert_eq!(result["timed_out"], false);
+    assert!(
+        result.get("pipeline_sigpipe").is_none(),
+        "expected embedded brush"
+    );
 }

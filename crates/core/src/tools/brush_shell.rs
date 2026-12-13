@@ -27,6 +27,8 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
 mod linux_job;
 mod managed_exec;
+#[cfg(target_os = "linux")]
+mod pipe_read;
 #[cfg(test)]
 mod worker_env_tests;
 
@@ -434,7 +436,18 @@ impl TaskSpawner for CarryTaskSpawner {
         F: std::future::Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        DefaultTaskSpawner.spawn(super::path_scope::carry_future(future))
+        let future = super::path_scope::carry_future(future);
+        #[cfg(target_os = "linux")]
+        let future = {
+            use futures::FutureExt as _;
+            // A substitution's builtin writer may fill the OS pipe. Keep the
+            // interpreter free to issue the next read. The Tokio task owns the
+            // remote handle so shutting down the runtime still cancels the job.
+            let (run, handle) = future.remote_handle();
+            tokio::task::spawn_blocking(move || tokio::runtime::Handle::current().block_on(run));
+            handle
+        };
+        DefaultTaskSpawner.spawn(future)
     }
 
     fn spawn_blocking<F>(
@@ -1215,6 +1228,10 @@ async fn build_brush_shell(
     let existing = brush_builtins::default_builtins::<BrushExtensions>(
         brush_builtins::BuiltinSet::BashMode,
     );
+    #[cfg(target_os = "linux")]
+    {
+        builder = builder.builtin("read", Registration::of::<pipe_read::PipeRead>());
+    }
     if !standalone {
         builder = builder.builtin(
             "exec",
@@ -1585,6 +1602,71 @@ mod tests {
 
         assert_eq!(out.exit_code, 7);
         assert!(out.stderr.contains("err_msg"), "stderr={}", out.stderr);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn read_loop_consumes_process_substitution_in_parent_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        // Bound the synchronous pipe read itself, independent of the Tokio timer.
+        let out = execute(
+            r#"set -euo pipefail; best=0; echo before
+while read -r -t 2 v path hash; do
+    if [ "$v" -gt "$best" ]; then best=$v; file=$path; sha=$hash; fi
+done < <(printf '1 a x\n2 b y\n')
+echo "after $best ${file:-missing} ${sha:-missing}""#,
+            dir.path(),
+            Duration::from_secs(10),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        assert_eq!(out.stdout, "before\nafter 2 b y\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stop_while_reading_process_substitution_ends_both_sides() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bg = spawn_background_thread(
+            "while read -r -t 4 value; do :; done < <(/bin/sh -c 'echo ready > started; sleep 3; echo ran > producer'); echo ran > consumer".into(),
+            dir.path().into(),
+            None,
+            None,
+            (dir.path().join("out"), dir.path().join("err")),
+            None,
+        )
+        .unwrap();
+        let started = tokio::time::timeout(Duration::from_secs(2), async {
+            while !dir.path().join("started").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        bg.terminate();
+        let stopped = tokio::time::timeout(Duration::from_secs(2), &mut bg.rx).await;
+        started.expect("producer did not start");
+        assert!(stopped.expect("brush did not stop").unwrap().is_err());
+        assert!(!dir.path().join("consumer").exists());
+        assert!(!dir.path().join("producer").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn nested_process_substitution_streams_and_preserves_partial_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = execute(
+            r#"read -r -t 4 row < <(read -r -t 3 inner < <(printf '%090000d\n' 1) && echo "${#inner}"); echo "$row"
+read -r -t 2 last < <(printf partial; exit 9); rc=$?; echo "$last:$rc"; exit "$rc""#,
+            dir.path(),
+            Duration::from_secs(10),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.stdout, "90000\npartial:1\n", "{}", out.stderr);
+        assert_eq!(out.exit_code, 1);
     }
 
     // The shell lives in the host process: a real execve would replace the
