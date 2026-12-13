@@ -555,9 +555,21 @@ async fn check_git_boundary(protocol: Protocol, repo: bool) {
         else { assert_eq!(calls[i].1["x-dcl-request-kind"], "compaction"); }
     }
     let mut frozen = [None, None, None];
+    let key = if native { "input" } else { "messages" };
+    let prefix_len = if native { 2 } else { 3 };
+    let prefix = &calls[0].2[key].as_array().unwrap()[..prefix_len];
+    assert_eq!(prefix[prefix_len - 1]["role"], "assistant");
+    assert!(prefix[prefix_len - 1].to_string().contains("Hi! How can I help you?"));
+    for i in [1, 5] {
+        assert!(!calls[i].2.to_string().contains("Hi! How can I help you?"));
+        assert!(!calls[i].2.to_string().contains("# Working environment"));
+    }
     for (i, state) in [(0, 0), (2, 1), (3, 1), (4, 1), (6, 2), (7, 2)] {
         let body = &calls[i].2;
         let messages = body[if native { "input" } else { "messages" }].as_array().unwrap();
+        assert_eq!(&messages[..prefix_len], prefix, "request {i}");
+        assert_eq!(body["instructions"], calls[0].2["instructions"]);
+        assert_eq!(body.to_string().matches("Hi! How can I help you?").count(), 1);
         let wire = body.to_string();
         if i != 0 {
             assert!(wire.contains(if native { "opaque-mid-turn-summary" } else { "MID_TURN_SUMMARY" }), "missing boundary in request {i}");
@@ -617,6 +629,7 @@ fn assert_summary_only(body: &Value) {
         "# Shell and tool batching",
         "# Working environment",
         "The current date and time is",
+        "Hi! How can I help you?",
         "You are deepseek code",
     ] {
         assert!(!wire.contains(marker), "main prompt in compaction: {marker}");
@@ -836,10 +849,12 @@ async fn anthropic_mid_turn_tool_loop_triggers_auto_compact_and_continues() {
         assert_main_request_rules(body, &body["system"], true);
     }
     let resumed_messages = calls[2].2["messages"].as_array().unwrap();
-    // Valid Anthropic alternation: single user message containing the summary + continuation cue.
-    assert_eq!(resumed_messages.len(), 1);
+    // The summary and continuation cue stay together after the fixed example.
+    assert_eq!(resumed_messages.len(), 3);
     assert_eq!(resumed_messages[0]["role"], "user");
-    let resumed_text = resumed_messages[0].to_string();
+    assert_eq!(resumed_messages[1]["role"], "assistant");
+    assert_eq!(resumed_messages[2]["role"], "user");
+    let resumed_text = resumed_messages[2].to_string();
     assert!(resumed_text.contains("MID_TURN_SUMMARY"));
     assert!(resumed_text.contains("Continue executing the current task immediately"));
     assert!(!resumed_text.contains("BULKY_EVIDENCE_MARKER_0123456789"));
@@ -888,6 +903,9 @@ async fn native_responses_mid_turn_auto_compact_uses_responses_compact_and_conti
         }
     }
     let resumed_input = calls[2].2["input"].as_array().unwrap();
+    assert_eq!(&resumed_input[..2], &calls[0].2["input"].as_array().unwrap()[..2]);
+    assert_eq!(resumed_input[1], json!({"role":"assistant","type":"message","content":[{"type":"output_text","text":"Hi! How can I help you?"}]}));
+    assert_eq!(calls[2].2["instructions"], calls[0].2["instructions"]);
     assert!(resumed_input
         .iter()
         .any(|item| item["type"] == "compaction" && item["encrypted_content"] == "opaque-mid-turn-summary"));

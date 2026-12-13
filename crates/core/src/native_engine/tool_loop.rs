@@ -300,8 +300,9 @@ pub struct ToolLoopExecutor {
     browser_binding: Option<(Option<String>, String)>,
     edit_tool_profile: crate::services::customization::EditToolProfile,
     prompt_profile: PromptProfile,
-    /// `<system-reminder>` blocks placed before the first user message's text
-    /// in every request; never saved to the transcript.
+    /// Model-only example, never part of a transcript, cursor or compaction cut.
+    session_prefix: Vec<Value>,
+    /// Window-specific blocks attached to the first real user or boundary.
     context_reminders: Vec<String>,
     session_system_rules: String,
     session_reminders: crate::prompt::SessionReminders,

@@ -882,6 +882,15 @@ async fn compaction_omits_the_main_prompt_and_first_user_reminders_on_every_prot
             let main: Value = serde_json::from_slice(&bodies[0])?;
             assert!(main.to_string().contains("Custom session instructions"));
             assert!(main.to_string().contains("# Working environment"));
+            let rows = main[key].as_array().unwrap();
+            let at = rows.iter().position(|r| r["role"] == "user").unwrap();
+            assert!(rows[at].to_string().contains("# Working environment"));
+            assert!(!rows[at].to_string().contains("APPROVED_RELEASE_PLAN"));
+            assert_eq!(rows[at + 1]["role"], if key == "contents" { "model" } else { "assistant" });
+            assert!(rows[at + 1].to_string().contains("Hi! How can I help you?"));
+            assert_eq!(rows[at + 2]["role"], "user");
+            assert!(rows[at + 2].to_string().contains("APPROVED_RELEASE_PLAN"));
+            assert!(!compact.contains("Hi! How can I help you?"));
             assert!(
                 !compact.contains("Custom session instructions"),
                 "{model} {protocol:?}"

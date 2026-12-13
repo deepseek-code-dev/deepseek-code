@@ -306,6 +306,7 @@ impl TransportContext {
 #[derive(Clone, Default)]
 pub struct ContextCapture {
     pub(super) native_window: Option<Arc<Value>>,
+    pub(super) session_prefix_len: usize,
     pub(super) suggestion: Option<super::suggestion::SuggestionCapture>,
     pub(super) latest: Arc<Mutex<Option<TransportContext>>>,
     pub(super) event: Option<(
@@ -339,7 +340,7 @@ impl ContextCapture {
         model: &str,
     ) {
         if let Some(capture) = &self.suggestion {
-            capture.record(protocol, body, builtin_vision, url, model);
+            capture.record(protocol, body, builtin_vision, url, model, self.session_prefix_len);
         }
         self.record(protocol, body, window, requested).await;
     }

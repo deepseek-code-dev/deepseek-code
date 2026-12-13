@@ -167,10 +167,15 @@ async fn check_unchanged_rows(format: &str, model: &str) -> anyhow::Result<()> {
         assert!(!summary.contains("Custom session instructions"));
         let compact_rows = summary_body["messages"].as_array().unwrap();
         let first_user = rows.iter().position(|row| row["role"] == "user").unwrap();
+        assert!(rows[first_user].to_string().contains("# Working environment"));
+        assert_eq!(rows[first_user + 1]["role"], "assistant");
+        assert!(rows[first_user + 1].to_string().contains("Hi! How can I help you?"));
+        assert!(!summary.contains("Hi! How can I help you?"));
         assert_eq!(compact_rows[0]["role"], "user");
+        assert!(compact_rows[0].to_string().contains("Record the status light"));
         assert_eq!(
             &compact_rows[1..compact_rows.len() - 1],
-            &rows[first_user + 1..],
+            &rows[first_user + 3..],
             "{format}"
         );
         assert_eq!(summary_body["tools"], main_body["tools"]);

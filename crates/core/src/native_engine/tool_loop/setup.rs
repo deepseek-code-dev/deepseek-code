@@ -90,6 +90,7 @@ impl ToolLoopExecutor {
             browser_binding: None,
             edit_tool_profile: crate::services::customization::EditToolProfile::Legacy,
             prompt_profile: PromptProfile::Desktop,
+            session_prefix: Vec::new(),
             context_reminders: Vec::new(),
             session_system_rules: String::new(),
             session_reminders: Default::default(),

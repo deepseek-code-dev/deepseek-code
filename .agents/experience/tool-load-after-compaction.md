@@ -17,10 +17,10 @@ If the tool is already in the request and `ToolLoad` reports it as available, ch
 
 Restore from successful assistant `ToolLoad` calls in the same conversation, including calls before the boundary. Recheck current tool availability and permissions; do not infer a load from a summary or from user text.
 
-Filter the archived loads from the new window's reminder only. Keep the on-disk snapshot and the live window prefix stable. Rebind app handles after a worker restart rather than loading the same tools again.
+Keep the startup catalog and on-disk snapshot stable. Report archived loads separately in the new window; only current tool definitions and permissions authorize use. Rebind app handles after a worker restart rather than loading the same tools again.
 
 ## Verification
 
 Run `cargo test --locked -p deepseek-code-core --test compaction a_compacted_session_calls`. The first post-compaction Responses request offers `ListDir` without another `ToolLoad`; the executor lists a fixture file, and the next request carries that filename in `function_call_output`. The fixture opens a persisted assistant segment, as the CLI does, so it checks delivery of the result as well as tool execution.
 
-Check both request inputs: `ContextSearch` is still listed as deferred, while `ListDir` is not. For a suspected restart, compare worker exit and startup timestamps with the compaction boundary rather than assuming compaction reset the runtime.
+Check both request inputs: the startup catalog still lists `ContextSearch` and `ListDir`, but only `ListDir` is reported as previously loaded and offered directly. For a suspected restart, compare worker exit and startup timestamps with the compaction boundary rather than assuming compaction reset the runtime.

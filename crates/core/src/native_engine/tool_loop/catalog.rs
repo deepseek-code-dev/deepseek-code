@@ -379,10 +379,15 @@ impl ToolLoopExecutor {
                 Self::absorb_loaded(&output, &mut archived);
             }
         }
-        // Only a new boundary can change the frozen prefix. Loads in the live
-        // window still have their own ToolLoad result and must not rewrite it.
+        // The session catalog describes startup, not a grant. After a cut the
+        // actual definitions still decide what the model can call directly.
         if !archived.is_empty() {
-            if let Some(list) = &mut self.session_reminders.loadable_tools {
+            if !self.session_prefix.is_empty() {
+                self.session_reminders.loadable_tools = Some(format!(
+                    "<system-reminder>\nPreviously loaded before compaction: {}. Use tools present in the current request directly, without another ToolLoad. The startup catalog does not grant access.\n</system-reminder>",
+                    archived.order.join(", ")
+                ));
+            } else if let Some(list) = &mut self.session_reminders.loadable_tools {
                 let filtered = list
                     .lines()
                     .filter(|line| {
@@ -395,9 +400,9 @@ impl ToolLoopExecutor {
                     .join("\n");
                 self.session_reminders.loadable_tools =
                     filtered.contains("\n- ").then_some(filtered);
-                self.context_reminders =
-                    crate::prompt::first_message_reminders(self.session_reminders.clone());
             }
+            self.context_reminders =
+                crate::prompt::first_message_reminders(self.session_reminders.clone());
         }
         Ok(())
     }

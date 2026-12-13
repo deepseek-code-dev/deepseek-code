@@ -2,6 +2,59 @@
 use super::*;
 
 impl ToolLoopExecutor {
+    /// Split before restoring archived ToolLoad results. Memory receipts, Git
+    /// and invoked skills belong to a particular window, not the session.
+    pub(in crate::native_engine) fn prepare_session_prefix(&mut self) {
+        if !self.session_prefix.is_empty() {
+            return;
+        }
+        let parts = &mut self.session_reminders;
+        let blocks = if self.session_system_rules.is_empty() {
+            // Standalone executors can supply preclassified context directly.
+            std::mem::take(&mut self.context_reminders)
+        } else {
+            let fixed = crate::prompt::SessionReminders {
+                experience: parts.experience.take(),
+                knowledge: parts.knowledge.take(),
+                loadable_tools: parts.loadable_tools.take(),
+                available_skills: parts.available_skills.take(),
+                inline_skills: parts.inline_skills.take(),
+                environment: parts.environment.take(),
+                date: parts.date.take(),
+                session_origin: parts.session_origin.take(),
+                ..Default::default()
+            };
+            self.context_reminders = crate::prompt::first_message_reminders(parts.clone());
+            crate::prompt::first_message_reminders(fixed)
+        };
+        if blocks.is_empty() {
+            return;
+        }
+        let content = if self.provider.provider.api_format == ApiFormat::Anthropic
+            || super::super::provider_runtime::responses_api(&self.provider)
+        {
+            Value::Array(blocks.into_iter().map(|text| json!({"type":"text", "text":text})).collect())
+        } else {
+            Value::String(blocks.join("\n\n"))
+        };
+        self.session_prefix = vec![
+            json!({"role":"user", "content":content}),
+            json!({"role":"assistant", "content":"Hi! How can I help you?"}),
+        ];
+    }
+
+    /// Only the disposable send copy gets the example. In particular, never
+    /// count its rows in durable_len, tool pairing or reminder anchors.
+    pub(super) fn prepend_session_prefix<M: serde::de::DeserializeOwned>(
+        &self,
+        messages: &mut Vec<M>,
+    ) -> Result<()> {
+        let prefix = self.session_prefix.iter().map(serde::Deserialize::deserialize)
+            .collect::<serde_json::Result<Vec<M>>>()?;
+        messages.splice(..0, prefix);
+        Ok(())
+    }
+
     /// Binding is live session state, not part of the cached tool schema. A
     /// direct call reports it in the result; a resumed or compacted window,
     /// ToolLoad or a binding made by another controller may need a reminder.
@@ -204,9 +257,6 @@ impl ToolLoopExecutor {
         out
     }
 
-    /// Text blocks to place before and after each message's own content: the
-    /// context reminders open the first user message, and recorded turn
-    /// context follows the message it was recorded for.
     fn context_usage_reminder(&self) -> Option<String> {
         if self.requested_compaction.is_some() || !self.compaction_gate.may_start() {
             return None;
@@ -236,54 +286,38 @@ impl ToolLoopExecutor {
     }
 
     pub(super) fn message_additions(&self, messages: &[Value]) -> Vec<MessageAdditions> {
-        let usage_reminder = self.context_usage_reminder();
-        let target = (!self.context_reminders.is_empty())
-            .then(|| {
-                messages
-                    .iter()
-                    .position(|msg| msg.get("role").and_then(Value::as_str) == Some("user"))
-            })
-            .flatten();
-        let usage_target = usage_reminder
-            .is_some()
-            .then(|| {
-                messages
-                    .iter()
-                    .rposition(|msg| msg.get("role").and_then(Value::as_str) == Some("user"))
-            })
-            .flatten();
-        let additions: Vec<_> =
-            crate::services::turn_context::resolve(&self.turn_context, messages)
-                .into_iter()
-                .enumerate()
-                .map(|(index, mut after)| {
-                    (
-                        {
-                            let mut before = if Some(index) == target {
-                                self.context_reminders.clone()
-                            } else {
-                                Vec::new()
-                            };
-                            if let Some(id) = messages[index]["id"].as_str() {
-                                let key = format!("before-message:{id}");
-                                for entry in self.turn_context.iter().filter(|e| e.key == key) {
-                                    before.extend(entry.blocks.iter().cloned());
-                                }
-                            }
-                            before
-                        },
-                        {
-                            if Some(index) == usage_target {
-                                if let Some(reminder) = &usage_reminder {
-                                    after.push(reminder.clone());
-                                }
-                            }
-                            after
-                        },
-                    )
-                })
-                .collect();
+        let mut additions = self.turn_additions(messages);
+        if let Some(first) = messages.iter().position(|m| m["role"] == "user") {
+            additions[first].0.splice(..0, self.context_reminders.iter().cloned());
+        }
+        if let Some(reminder) = self.context_usage_reminder() {
+            if let Some(last) = messages.iter().rposition(|m| m["role"] == "user") {
+                additions[last].1.push(reminder);
+            }
+        }
         additions
+    }
+
+    pub(super) fn turn_additions(&self, messages: &[Value]) -> Vec<MessageAdditions> {
+        crate::services::turn_context::resolve(&self.turn_context, messages)
+            .into_iter()
+            .zip(messages)
+            .map(|(after, message)| {
+                let mut before = Vec::new();
+                if let Some(id) = message["id"].as_str() {
+                    let key = format!("before-message:{id}");
+                    before.extend(crate::services::turn_context::anchored_blocks(&self.turn_context, &key).cloned());
+                }
+                (before, after)
+            })
+            .collect()
+    }
+
+    pub(super) fn task_additions(&self, messages: &[Value]) -> Vec<MessageAdditions> {
+        crate::services::turn_context::task_blocks(&self.turn_context, messages)
+            .into_iter()
+            .map(|blocks| (Vec::new(), blocks))
+            .collect()
     }
 
     pub(super) fn render_canonical_history<M>(
@@ -293,22 +327,27 @@ impl ToolLoopExecutor {
     ) -> Result<RenderedHistory<M>> {
         // Saved turn context is keyed by the original content and its occurrence.
         let additions = self.message_additions(canonical);
-        self.render_with_additions(canonical.to_vec(), &additions, encode, false)
+        self.render_with_additions(canonical.to_vec(), additions, encode, false)
     }
 
     pub(super) fn render_with_additions<M>(
         &self,
         mut normalized: Vec<Value>,
-        additions: &[MessageAdditions],
+        mut additions: Vec<MessageAdditions>,
         encode: WireRowEncoder<M>,
         for_compaction: bool,
     ) -> Result<RenderedHistory<M>> {
         self.render_history(&mut normalized)?;
         multimodal::normalize_rows(&mut normalized)?;
         if for_compaction {
-            self.prepare_compaction_rows(&mut normalized);
+            // A previous boundary's memory receipt is replaced at the new cut.
+            // Keep the first real task's following hooks and skills.
+            if let Some(first) = normalized.iter().position(|m| m["role"] == "user") {
+                additions[first].0.clear();
+            }
+            self.prepare_compaction_rows(&mut normalized, &mut additions);
         }
-        let wire_rows = encode(self, &normalized, additions)?;
+        let wire_rows = encode(self, &normalized, &additions)?;
         Ok(RenderedHistory {
             normalized,
             wire_rows,

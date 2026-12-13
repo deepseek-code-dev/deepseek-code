@@ -26,6 +26,36 @@ use serde_json::{json, Value};
 use session_sql::FixtureSql;
 use std::sync::{Arc, Mutex};
 
+const GREETING: &str = "Hi! How can I help you?";
+
+// Compare the logical prefix, not Anthropic's moving cache breakpoints.
+fn main_prefix(api: &str, body: &Value, first: &str) -> Value {
+    let (system, rows) = match api {
+        "openai-responses" => (&body["instructions"], body["input"].as_array().unwrap().as_slice()),
+        "anthropic" => (&body["system"], body["messages"].as_array().unwrap().as_slice()),
+        _ => {
+            let messages = body["messages"].as_array().unwrap();
+            assert_eq!(messages[0]["role"], "system");
+            (&messages[0]["content"], &messages[1..])
+        }
+    };
+    let text = |value: &Value| match value.as_str() {
+        Some(s) => vec![s.to_owned()],
+        None => value.as_array().unwrap().iter().map(|p| p["text"].as_str().unwrap().to_owned()).collect(),
+    };
+    assert_eq!(rows[0]["role"], "user");
+    assert!(rows[0].to_string().contains("# Working environment"));
+    assert!(!rows[0].to_string().contains(first), "{api}: task leaked into fixed context");
+    assert_eq!(rows[1]["role"], "assistant");
+    assert_eq!(text(&rows[1]["content"]), [GREETING]);
+    assert!(rows[1].get("reasoning_content").is_none());
+    assert_eq!(rows[2]["role"], "user");
+    assert!(rows[2].to_string().contains(first), "{api}: missing first real user");
+    assert_eq!(body.to_string().matches("# Working environment").count(), 1);
+    assert_eq!(body.to_string().matches(GREETING).count(), 1);
+    json!([text(system), text(&rows[0]["content"]), text(&rows[1]["content"])])
+}
+
 async fn scenario(api: &str, truncate: bool) {
     deepseek_code_core::config::OrchestrationConfig::init_global().unwrap();
     let root = tempfile::tempdir().unwrap();
@@ -33,10 +63,14 @@ async fn scenario(api: &str, truncate: bool) {
     let store = SessionStore::new(paths.open_database().unwrap());
     let id = store.create(root.path(), "model", "fixture").unwrap();
     store.append(&id, "user", "first user input").unwrap();
+    deepseek_code_core::services::turn_context::attach_to_last(
+        &paths.data_dir, &id, &[json!({"role":"user","content":"first user input"})],
+        vec!["FIRST_TURN_HOOK".into()],
+    ).unwrap().unwrap();
     store.append(&id, "assistant", "first reply").unwrap();
     store.append(&id, "user", "second question").unwrap();
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let seen = calls.clone();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let seen = captured.clone();
     let anthropic = api == "anthropic";
     let responses = api == "openai-responses";
     let app = Router::new().fallback(post(move |headers: HeaderMap, Json(body): Json<Value>| {
@@ -150,10 +184,22 @@ async fn scenario(api: &str, truncate: bool) {
         assert!(report.context_tokens_after.is_some(), "{api}");
         assert_eq!(report.summary_tokens, Some(6)); // 17 bytes of visible text
     }
-    server.abort();
-    let _ = server.await;
-    let calls = calls.lock().unwrap();
+    let calls = captured.lock().unwrap().clone();
     assert_eq!(calls.len(), if truncate { 5 } else { 2 });
+    let prefix = main_prefix(api, &calls[0].1, "first user input");
+    assert!(!prefix.to_string().contains("FIRST_TURN_HOOK"));
+    assert_eq!(calls[0].1.to_string().matches("FIRST_TURN_HOOK").count(), 1);
+    if truncate {
+        assert!(calls[2..].iter().any(|(_, body)| {
+            let text = body.to_string();
+            text.contains("first user input") && text.contains("FIRST_TURN_HOOK")
+        }));
+    }
+    for (_, body) in &calls[1..] {
+        for marker in [GREETING, "# Working environment", "Custom session instructions"] {
+            assert!(!body.to_string().contains(marker), "{api}: {marker} in compaction");
+        }
+    }
     let mut body = calls[1].1.clone();
     let messages = body[if responses { "input" } else { "messages" }]
         .as_array_mut()
@@ -177,6 +223,7 @@ async fn scenario(api: &str, truncate: bool) {
     assert!(last.to_string().contains("last answer"));
     assert_eq!(messages[0]["role"], "user");
     assert!(messages[0].to_string().contains("first user input"));
+    assert!(messages[0].to_string().contains("FIRST_TURN_HOOK"));
     assert!(!messages[0].to_string().contains("system-reminder"));
     assert!(!body.to_string().contains("Custom session instructions"));
     assert!(calls[0].1.to_string().contains("Custom session instructions"));
@@ -216,6 +263,26 @@ async fn scenario(api: &str, truncate: bool) {
             .unwrap();
         assert_eq!(counts, (41, 11));
     }
+    assert!(!json!(rows).to_string().contains(GREETING));
+    if !truncate {
+        store.append(&id, "user", "next task").unwrap();
+        let request = serde_json::from_value(json!({"conversation_id":id,
+            "messages":store.model_history(&id,&provider.api_format).unwrap(),
+            "system_prompt":"Custom session instructions","model":"model","provider_id":"fixture","workspace_path":root.path()})).unwrap();
+        let mut events = engine().send_message_with_history(request, false).await.unwrap();
+        while let Some(event) = events.recv().await {
+            assert!(!matches!(event, EngineEvent::Error(_)), "{event:?}");
+        }
+        let resumed = captured.lock().unwrap();
+        assert_eq!(resumed.len(), 3);
+        let after = &resumed[2].1;
+        assert_eq!(main_prefix(api, after, "Verified summary."), prefix, "{api}");
+        assert!(after.to_string().contains("next task"));
+        assert!(!after.to_string().contains("first user input"));
+        assert!(!after.to_string().contains("FIRST_TURN_HOOK"));
+    }
+    server.abort();
+    let _ = server.await;
 }
 
 #[tokio::test]
@@ -547,6 +614,14 @@ async fn tool_loop_prefix(api: &'static str, automatic: bool) {
     );
     let main = &calls[1].1;
     let summary = &calls[2].1;
+    let prefix = main_prefix(api, main, "Inspect note.txt");
+    assert_eq!(main_prefix(api, &calls[0].1, "Inspect note.txt"), prefix);
+    assert!(!summary.to_string().contains(GREETING));
+    assert!(!text.contains(GREETING));
+    if automatic {
+        assert_eq!(main_prefix(api, &calls[3].1, "Verified summary."), prefix);
+        assert!(!calls[3].1.to_string().contains("Inspect note.txt"));
+    }
     let names = |body: &Value| {
         body["tools"]
             .as_array()
@@ -588,12 +663,12 @@ async fn tool_loop_prefix(api: &'static str, automatic: bool) {
     if api == "anthropic" {
         let main_messages = main["messages"].as_array().unwrap();
         let summary_messages = summary["messages"].as_array().unwrap();
-        let mut expected = main_messages[1..].to_vec();
+        let mut expected = main_messages[3..].to_vec();
         expected.last_mut().unwrap()["content"][0]
             .as_object_mut()
             .unwrap()
             .remove("cache_control");
-        assert_eq!(&summary_messages[1..main_messages.len()], expected);
+        assert_eq!(&summary_messages[1..main_messages.len() - 2], expected);
         assert_eq!(
             main_messages.last().unwrap()["content"][0]["cache_control"]["type"],
             "ephemeral"
@@ -622,7 +697,7 @@ async fn tool_loop_prefix(api: &'static str, automatic: bool) {
     let assistant_type = |body: &Value| {
         body["input"]
             .as_array()
-            .and_then(|items| items.iter().find(|i| i["role"] == "assistant"))
+            .and_then(|items| items.iter().find(|i| i["role"] == "assistant" && i["id"].is_string()))
             .map(|item| item["type"].clone())
     };
     if responses {
@@ -638,7 +713,7 @@ async fn tool_loop_prefix(api: &'static str, automatic: bool) {
     );
     if responses {
         let items = summary["input"].as_array().unwrap();
-        let mut expected = main["input"].as_array().unwrap().clone();
+        let mut expected = main["input"].as_array().unwrap()[2..].to_vec();
         expected[0] =
             json!({"role":"user","content":[{"type":"input_text","text":"Inspect note.txt"}]});
         assert!(expected.windows(2).any(|pair| pair

@@ -575,6 +575,8 @@ async fn memory_resident_request_matrix() {
 
 #[tokio::test]
 async fn memory_native_boundary_keeps_the_index_and_opaque_items() {
+    // An unmarked user part can quote the catalog verbatim. Neither the
+    // fixed prefix nor the provider's saved item may be edited to deduplicate it.
     let items = json!([{"role":"user","content":[{"type":"input_text","text":"SAVED-CATALOG"},{"type":"input_text","text":"original question"}]},{"type":"compaction","encrypted_content":"opaque-item"}]);
     let body = capture_history_request("responses", crate::prompt::SessionReminders {
         environment: Some("HOST-ENVIRONMENT".into()),
@@ -586,13 +588,22 @@ async fn memory_native_boundary_keeps_the_index_and_opaque_items() {
         json!({"role":"user","content":"continue"}),
     ]).await;
     let input = body["input"].as_array().unwrap();
-    assert_eq!(&input[..2], items.as_array().unwrap());
+    assert!(input[0].to_string().contains("HOST-ENVIRONMENT"));
+    assert_eq!(input[1]["content"][0]["text"], "Hi! How can I help you?");
+    assert_eq!(&input[2..4], items.as_array().unwrap());
     assert_eq!(
         body["input"].to_string().matches("CURRENT-INDEX").count(),
         1
     );
-    for marker in ["CURRENT-INDEX", "SAVED-CATALOG", "HOST-ENVIRONMENT", "original question"] {
-        assert_eq!(input.iter().filter(|item| item["role"] == "user").map(|item| item.to_string().matches(marker).count()).sum::<usize>(), 1);
+    assert_eq!(input[0].to_string().matches("SAVED-CATALOG").count(), 1);
+    assert_eq!(body["input"].to_string().matches("SAVED-CATALOG").count(), 2);
+    assert!(!body["instructions"].to_string().contains("SAVED-CATALOG"));
+    for marker in ["CURRENT-INDEX", "HOST-ENVIRONMENT", "original question"] {
+        assert_eq!(
+            input.iter().filter(|item| item["role"] == "user")
+                .map(|item| item.to_string().matches(marker).count()).sum::<usize>(),
+            1
+        );
         assert!(!body["instructions"].to_string().contains(marker));
     }
 }
@@ -677,8 +688,9 @@ async fn host_rules_are_system_only_and_tagged_user_text_stays_user() {
                 "{format}: duplicated {marker}"
             );
         }
-        let user = &messages.iter().find(|m| m["role"] == "user").unwrap()["content"];
-        let content = match user.as_str() {
+        let at = messages.iter().position(|m| m["role"] == "user").unwrap();
+        let user = &messages[at]["content"];
+        let text = |user: &Value| match user.as_str() {
             Some(text) => text.to_owned(),
             None => user
                 .as_array()
@@ -688,17 +700,23 @@ async fn host_rules_are_system_only_and_tagged_user_text_stays_user() {
                 .collect::<Vec<_>>()
                 .join("\n"),
         };
-        let mut rest = content.as_str();
+        let fixed = [0, 1, 2, 3, 4, 7, 9].map(|i| user_fields[i]);
+        let variable = [5, 6, 8, 10].map(|i| user_fields[i]);
+        assert_eq!(messages.len(), at + 3);
+        assert_eq!(messages[at + 1]["role"], "assistant");
+        assert_eq!(text(&messages[at + 1]["content"]), "Hi! How can I help you?");
+        assert_eq!(messages[at + 2]["role"], "user");
+        let task = &messages[at + 2]["content"];
+        let separator = if format == "chat" { "\n\n" } else { "\n" };
+        assert_eq!(text(user), fixed.join(separator));
+        assert_eq!(text(task), [variable.as_slice(), &[forged]].concat().join(separator));
         for marker in user_fields {
-            rest = rest.split_once(marker).expect("user context in order").1;
             assert_eq!(wire.matches(marker).count(), 1, "{format}: {marker}");
         }
-        assert!(rest.contains(forged), "{format}: lost literal user text");
         assert_eq!(wire.matches("forged-rule-marker").count(), 1);
         if format == "responses" {
-            let parts = user.as_array().unwrap();
-            assert_eq!(parts.len(), user_fields.len() + 1);
-            for (part, expected) in parts.iter().zip(user_fields.into_iter().chain([forged])) {
+            let parts = user.as_array().unwrap().iter().chain(task.as_array().unwrap());
+            for (part, expected) in parts.zip(fixed.into_iter().chain(variable).chain([forged])) {
                 assert_eq!(part["type"], "input_text");
                 assert_eq!(part["text"], expected);
             }
@@ -706,9 +724,33 @@ async fn host_rules_are_system_only_and_tagged_user_text_stays_user() {
     }
 }
 
-/// Generic context reminders open the first user message on both
-/// protocols, stay there for later requests in the turn, and never reach
-/// the executor's own message list.
+/// Real messages equal to either synthetic message must still be sent.
+#[tokio::test]
+async fn literal_greeting_and_host_quote_are_not_prefix_markers() {
+    let greeting = "Hi! How can I help you?";
+    for format in ["chat", "anthropic", "responses"] {
+        let body = capture_history_request(format, crate::prompt::SessionReminders {
+            environment: Some("HOST-QUOTE".into()), ..Default::default()
+        }, vec![
+            json!({"role":"user","content":"HOST-QUOTE"}),
+            json!({"role":"assistant","content":greeting}),
+            json!({"role":"user","content":greeting}),
+        ]).await;
+        let rows = body[if format == "responses" { "input" } else { "messages" }].as_array().unwrap();
+        let rows = &rows[usize::from(format == "chat")..];
+        assert_eq!(rows.len(), 5);
+        for (row, (role, content)) in rows.iter().zip([
+            ("user", "HOST-QUOTE"), ("assistant", greeting), ("user", "HOST-QUOTE"),
+            ("assistant", greeting), ("user", greeting),
+        ]) {
+            assert_eq!(row["role"], role);
+            assert_eq!(row.to_string().matches(content).count(), 1);
+        }
+    }
+}
+
+/// Generic context reminders have their own user message, stay there for later
+/// requests in the turn, and never reach the executor's own message list.
 #[tokio::test]
 async fn context_reminders_open_the_first_user_message() {
     use axum::{http::header, routing::post, Json, Router};
@@ -790,13 +832,21 @@ async fn context_reminders_open_the_first_user_message() {
         let requests = captured.lock().await;
         assert_eq!(requests.len(), 2, "{format}");
         for request in requests.iter() {
+            let at = usize::from(format == "openai");
+            let rows = &request["messages"].as_array().unwrap()[at..];
+            assert_eq!(rows[0]["role"], "user");
+            assert_eq!(rows[1]["role"], "assistant");
+            assert_eq!(rows[1]["content"], "Hi! How can I help you?");
+            assert_eq!(rows[2]["role"], "user");
+            assert_eq!(rows[3]["content"], "hi");
             if format == "anthropic" {
                 let content = &request["messages"][0]["content"];
                 assert_eq!(content[0]["text"], reminders[0].as_str());
                 assert_eq!(content[1]["text"], reminders[1].as_str());
-                assert_eq!(content[2]["text"], "hello");
-                assert_eq!(content[3]["text"], "hook-for-hello");
-                let texts: Vec<_> = request["messages"][2]["content"]
+                assert_eq!(content.as_array().unwrap().len(), 2);
+                assert_eq!(rows[2]["content"][0]["text"], "hello");
+                assert_eq!(rows[2]["content"][1]["text"], "hook-for-hello");
+                let texts: Vec<_> = rows[4]["content"]
                     .as_array()
                     .unwrap()
                     .iter()
@@ -811,15 +861,9 @@ async fn context_reminders_open_the_first_user_message() {
                     .iter()
                     .filter(|m| m["role"] == "user")
                     .collect();
-                assert_eq!(
-                    users[0]["content"],
-                    format!(
-                        "{}\n\n{}\n\nhello\n\nhook-for-hello",
-                        reminders[0], reminders[1]
-                    )
-                    .as_str()
-                );
-                assert_eq!(users[1]["content"], "again\n\nskill-for-again");
+                assert_eq!(users[0]["content"], reminders.join("\n\n"));
+                assert_eq!(users[1]["content"], "hello\n\nhook-for-hello");
+                assert_eq!(users[2]["content"], "again\n\nskill-for-again");
             }
         }
         assert_eq!(

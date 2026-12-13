@@ -261,6 +261,7 @@ impl ToolLoopExecutor {
                 self.push_openai_reminder(&mut conversation_messages, reminder.clone());
                 request_messages.push(rendering::openai_user_text(reminder));
             }
+            self.prepend_session_prefix(&mut request_messages)?;
             self.exposed_tools = Some(tools.iter().map(|tool| tool.name.clone()).collect());
             // One attempt of this model step. A stalled attempt that is replaced
             // must leave nothing behind, so the parser state belongs to the
@@ -340,6 +341,7 @@ impl ToolLoopExecutor {
                     .cloned()
                     .map(Arc::new);
                 context_capture.suggestion = self.suggestion.clone();
+                context_capture.session_prefix_len = self.session_prefix.len();
 
                 // The replacement is one authorized POST through a client without
                 // redirects or internal retries; the first leg keeps the ordinary

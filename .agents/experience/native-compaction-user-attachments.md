@@ -7,6 +7,6 @@ description: Restore missing user-role host blocks beside a Responses compaction
 
 **Cause:** Responses sends the returned native items verbatim instead of sending the boundary row's display text. A compact-time Session index and a first-turn Session path reminder are different attachments.
 
-**Fix:** Compare the classified user blocks with visible user content in the native items and emit missing blocks in a separate user message. Keep the initial Session location out of that message and preserve the compact-time Session index placement.
+**Fix:** Render fixed host context and the example reply on the main send copy before the native window. Never deduplicate this prefix against unmarked provider items: a user can quote the catalog. Keep the initial Session location out of the dynamic boundary reminders and preserve compact-time Session index placement. Resolve task hooks before normalization and include them on the disposable compaction rows so native and recovery requests see the same task.
 
-**Verification:** `memory_native_boundary_keeps_the_index_and_opaque_items` captures a request with a provider-preserved catalog and a missing environment block, checks the exact native items, and counts each marker in user content and outside system instructions.
+**Verification:** `memory_native_boundary_keeps_the_index_and_opaque_items` checks the exact native items, one fixed catalog, its verbatim user quote, and one current index. `pressure_fallback_summarizes_only_the_cut_and_preserves_explicit_input` checks the first task hook in both the native cut and its text fallback.

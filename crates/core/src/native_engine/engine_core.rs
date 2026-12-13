@@ -696,11 +696,8 @@ impl QueryEngine {
             Self::saved_request_template(&shard, &provider, model_selector)?;
         request.messages = history;
         request.context_boundary = boundary;
-        let mut turn = self.prepare_replay(&shard, request).await?;
+        let turn = self.prepare_replay(&shard, request).await?;
         let durable = turn.executor.compaction_history(..)?;
-        if !native {
-            turn.executor.apply_reasoning_prompt();
-        }
         turn.executor
             .generate_compaction_snapshot(
                 &shard,
@@ -765,6 +762,9 @@ impl QueryEngine {
         else {
             anyhow::bail!("Cannot prepare a summary request");
         };
+        // Retained-token estimates use the same main request as a resumed turn.
+        // Compaction itself renders only the canonical history.
+        turn.executor.prepare_session_prefix();
         turn.executor.restore_request_context().await?;
         Ok(turn)
     }
@@ -2002,8 +2002,7 @@ impl QueryEngine {
             Ok(())
         })
         .await??;
-        // The first user message opens with the stable session context; skills
-        // whose message a compaction removed follow, as in the reference CLI.
+        // Keep the host sources classified until the main request is rendered.
         let (user_instructions, project_instructions) =
             crate::project_instructions::reminder_parts(&instructions);
         let memory_session = selected.clone();

@@ -311,6 +311,9 @@ async fn codex_pressure_after_native_boundary_uses_reported_input_and_delivers_n
             assert!(!calls[2].to_string().contains("# Working environment"));
             assert!(!calls[2].to_string().contains("You are deepseek code"));
             assert_eq!(calls[3]["input"][0]["role"], "developer");
+            assert_eq!(calls[3]["input"][1]["role"], "user");
+            assert_eq!(calls[3]["input"][2]["role"], "assistant");
+            assert_eq!(calls[3]["input"][2]["content"][0]["text"], "Hi! How can I help you?");
             assert_eq!(
                 calls[3]
                     .to_string()
@@ -332,6 +335,7 @@ fn assert_pressure_fragments<'a>(
     assert!(native.get("stream").is_none());
     assert!(!native.to_string().contains("You are deepseek code"));
     assert!(!native.to_string().contains("# Working environment"));
+    assert!(!native.to_string().contains("Hi! How can I help you?"));
 
     let input = calls[0]["input"].as_array().unwrap();
     let typed = input.len() > 1;
@@ -353,6 +357,7 @@ fn assert_pressure_fragments<'a>(
         let text = summary_prompt(post);
         assert!(!text.contains("You are deepseek code"));
         assert!(!text.contains("# Working environment"));
+        assert!(!text.contains("Hi! How can I help you?"));
         if fragmented {
             assert!(text.starts_with("Summarize this consecutive fragment"));
             cut.push_str(text.split_once("\n\nConversation fragment:\n").unwrap().1);
@@ -408,6 +413,12 @@ async fn pressure_fallback_summarizes_only_the_cut_and_preserves_explicit_input(
         // Still require two fragments without the main prompt in the fallback.
         let prefix = format!("ARCHIVED_EVIDENCE {}", "a".repeat(265_000));
         if !in_flight {
+            deepseek_code_core::services::turn_context::attach_to_last(
+                &dir.path().join("data"),
+                &id,
+                &store.model_history(&id, &ApiFormat::OpenAI).unwrap(),
+                vec!["FIRST_NATIVE_TASK_HOOK".into()],
+            ).unwrap().unwrap();
             store.append(&id, "assistant", &prefix).unwrap();
             store
                 .append_prompt(&id, "KEEP_CURRENT_INPUT", "typed")
@@ -449,8 +460,11 @@ async fn pressure_fallback_summarizes_only_the_cut_and_preserves_explicit_input(
         let boundaries = compaction::count(&store.db, &id).unwrap().proven();
         assert_eq!(boundaries, u64::from(!in_flight));
         let calls = seen.lock().unwrap();
-        let after_fragments =
-            assert_pressure_fragments(&calls, &[&prefix], &["KEEP_CURRENT_INPUT"]);
+        let mut included = vec![prefix.as_str()];
+        if !in_flight {
+            included.extend(["Finish 中文 tests", "FIRST_NATIVE_TASK_HOOK"]);
+        }
+        let after_fragments = assert_pressure_fragments(&calls, &included, &["KEEP_CURRENT_INPUT"]);
         let [merge, final_summary, after_summary @ ..] = after_fragments else {
             panic!("expected merge and final summary");
         };
@@ -768,12 +782,15 @@ async fn protected_exchange_must_fit_with_the_host_boundary_and_request_overhead
     assert!(summary_prompt(merge).starts_with("Merge these summaries"));
     assert!(summary_prompt(final_summary).starts_with("Write one continuation summary"));
     let rows = main["input"].as_array().unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 4);
     assert!(rows[0]["content"][0]["text"]
         .as_str()
         .unwrap()
         .contains("# Experience"));
-    assert_eq!(rows[1]["content"][0]["text"], "HOST_SNAPSHOT_SUMMARY");
+    assert_eq!(rows[1]["content"][0]["text"], "Hi! How can I help you?");
+    assert!(rows[2].to_string().contains("<global_memory>"));
+    assert_eq!(rows[3]["role"], "user");
+    assert_eq!(rows[3]["content"][0]["text"], "HOST_SNAPSHOT_SUMMARY");
     assert!(main["text"]["format"]["schema"].is_object());
     assert_eq!(compaction::count(&store.db, &id).unwrap().proven(), 0);
     server.abort();
@@ -848,7 +865,7 @@ async fn running_responses_turn_uses_native_compaction_before_local_truncation()
     assert_eq!(requests[0]["prompt_cache_key"].as_str().unwrap().len(), 32);
     assert_eq!(requests[0]["prompt_cache_key"], requests[1]["prompt_cache_key"]);
     assert_eq!(
-        &requests[1]["input"].as_array().unwrap()[..3],
+        &requests[1]["input"].as_array().unwrap()[2..5],
         window().as_array().unwrap()
     );
     let committed = store
@@ -876,7 +893,7 @@ async fn running_responses_turn_uses_native_compaction_before_local_truncation()
     retained["input"]
         .as_array_mut()
         .unwrap()
-        .drain(..window().as_array().unwrap().len());
+        .drain(2..2 + window().as_array().unwrap().len());
     let rest = deepseek_code_core::native_engine::request_context::ContextUsage::from_body(
         "openai-responses",
         &retained,
@@ -1085,27 +1102,29 @@ async fn native_window_survives_reload_fork_and_actual_next_request_without_rewr
         let actual = &requests[step + 1];
         assert_eq!(first["prompt_cache_key"] == actual["prompt_cache_key"], session == &id);
         let input = actual["input"].as_array().unwrap();
-        assert_eq!(input.len(), 5);
-        assert_eq!(&input[..3], window().as_array().unwrap());
-        assert_eq!(input[3]["role"], "user");
-        // One reminder with the resident indexes and the frozen profile precedes
-        // the date on replay.
-        let parts = input[3]["content"].as_array().unwrap();
-        assert_eq!(parts.len(), 7);
+        assert_eq!(input.len(), 7);
+        assert_eq!(input[0]["role"], "user");
+        assert_eq!(input[1], json!({"role":"assistant","type":"message","content":[{"type":"output_text","text":"Hi! How can I help you?"}]}));
+        assert_eq!(&input[2..5], window().as_array().unwrap());
+        assert_eq!(input[5]["role"], "user");
+        let parts = input[0]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 6);
         for (part, heading) in parts.iter().zip(headings).take(5) {
             assert_eq!(part["type"], "input_text");
             assert!(part["text"].as_str().unwrap().strip_prefix("<system-reminder>\n").unwrap().starts_with(heading));
         }
-        assert_eq!(parts[5]["type"], "input_text");
-        let memory = parts[5]["text"].as_str().unwrap();
+        assert_eq!(&parts[5], if session == &id { &parent_date } else { &fork_date });
+        let receipts = input[5]["content"].as_array().unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0]["type"], "input_text");
+        let memory = receipts[0]["text"].as_str().unwrap();
         assert!(memory.starts_with("<system-reminder>\n<global_memory>\n"));
         let sections = ["<global_memory>", "<project_memory>", "<profile_memory>"]
             .map(|scope| memory.find(scope).unwrap());
         assert!(sections.is_sorted(), "{memory}");
         assert_eq!(memory.matches("<system-reminder>").count(), 1);
-        assert_eq!(&parts[6], if session == &id { &parent_date } else { &fork_date });
         assert_eq!(
-            input[4],
+            input[6],
             json!({"role":"user","content":[{"type":"input_text","text":"Continue"}]})
         );
     }
@@ -1118,7 +1137,7 @@ async fn native_window_survives_reload_fork_and_actual_next_request_without_rewr
     let input = requests[3]["input"].as_array().unwrap();
     assert_eq!(input.len(), 5);
     assert_eq!(&input[..3], window().as_array().unwrap());
-    assert_eq!(input[3], requests[1]["input"][4]);
+    assert_eq!(input[3], requests[1]["input"][6]);
     assert_eq!(
         input[4],
         json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]})
@@ -1344,7 +1363,10 @@ async fn a_compacted_session_calls_its_previously_loaded_tool_without_reloading(
     for request in requests.iter() {
         let input = request["input"].to_string();
         assert!(input.contains("- ContextSearch:"));
-        assert!(!input.contains("- ListDir:"), "a restored tool is not deferred");
+        assert!(request["input"][0].to_string().contains("- ListDir:"));
+        assert_eq!(input.matches("Previously loaded before compaction: ListDir.").count(), 1);
+        assert!(names(request).contains(&"ListDir".to_owned()), "a restored tool is not deferred");
+        assert!(!names(request).contains(&"ContextSearch".to_owned()));
     }
     assert!(requests[1]["input"].as_array().unwrap().iter().any(|row|
         row["type"] == "function_call_output" && row["output"].to_string().contains("item.txt")

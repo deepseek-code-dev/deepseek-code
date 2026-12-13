@@ -388,7 +388,6 @@ impl ToolLoopExecutor {
             self.require_pending_peer_message = false;
         }
 
-        self.restore_request_context().await?;
         let mut directories = self.allowed_directories.clone();
         if let (Some(manager), Some(conv)) = (&self.permission_manager, self.conv_id.as_deref()) {
             directories.extend(manager.session_directories(conv));
@@ -435,6 +434,10 @@ impl ToolLoopExecutor {
         self.openai_client.request_options = options.clone();
         self.anthropic_client.request_options = options;
         let main_turn = self.delegation_depth == 0 && parent_session.is_none();
+        if main_turn {
+            self.prepare_session_prefix();
+        }
+        self.restore_request_context().await?;
         let identity =
             super::super::request_identity::TurnIdentity::new(self.conv_id.clone(), parent_session)
                 .with_cache_scope(self.prompt_cache_scope.clone());

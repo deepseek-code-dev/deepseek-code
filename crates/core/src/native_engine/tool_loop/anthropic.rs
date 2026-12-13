@@ -229,6 +229,7 @@ impl ToolLoopExecutor {
                 self.push_anthropic_reminder(&mut conversation_messages, reminder.clone());
                 append_anthropic_user_reminder(&mut request_messages, reminder);
             }
+            self.prepend_session_prefix(&mut request_messages)?;
             self.exposed_tools = Some(tools.iter().map(|tool| tool.name.clone()).collect());
             self.streaming_tool_args.clear();
             let mut request_trace = RequestTrace::new(json!({
@@ -258,6 +259,7 @@ impl ToolLoopExecutor {
             let http_attempts: crate::performance::AttemptCounter;
             let mut context_capture = request_trace.capture_context(self.event_tx.clone());
             context_capture.suggestion = self.suggestion.clone();
+            context_capture.session_prefix_len = self.session_prefix.len();
 
             let stream = self
                 .anthropic_client

@@ -171,6 +171,16 @@ fn is_recall_block(block: &str) -> bool {
 /// A later entry for the same message adds to the earlier ones. Stored recall
 /// blocks are skipped; every other block keeps its place.
 pub fn resolve(entries: &[Entry], messages: &[Value]) -> Vec<Vec<String>> {
+    resolve_blocks(entries, messages, true)
+}
+
+/// Native items can survive a cut verbatim. Carry the task's hooks and skills,
+/// but not memory receipts that the next window will supply separately.
+pub(crate) fn task_blocks(entries: &[Entry], messages: &[Value]) -> Vec<Vec<String>> {
+    resolve_blocks(entries, messages, false)
+}
+
+fn resolve_blocks(entries: &[Entry], messages: &[Value], receipts: bool) -> Vec<Vec<String>> {
     locate(messages)
         .into_iter()
         .zip(messages)
@@ -179,7 +189,7 @@ pub fn resolve(entries: &[Entry], messages: &[Value]) -> Vec<Vec<String>> {
                 .iter()
                 .filter(|entry| {
                     if let Some(id) = entry.key.strip_prefix("message:") {
-                        return message["id"].as_str() == Some(id);
+                        return receipts && message["id"].as_str() == Some(id);
                     }
                     entry.key == key && entry.occurrence == occurrence
                 })

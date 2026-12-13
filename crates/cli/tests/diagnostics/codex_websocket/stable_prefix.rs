@@ -347,6 +347,28 @@ async fn binding_and_deep_rule_survive_restart_and_native_compaction() {
     let log = session.server.log.lock().unwrap();
     assert_eq!(log.sends.len(), 7);
     let initial = &log.sends[0].body;
+    let input = initial["input"].as_array().unwrap();
+    let task = "Which format should I use?";
+    let greeting = "Hi! How can I help you?";
+    assert_eq!(input[0]["role"], "developer");
+    assert_eq!(input[1]["role"], "user");
+    assert!(input[1].to_string().contains("# Working environment"));
+    assert!(!input[1].to_string().contains(task));
+    assert_eq!(input[2]["role"], "assistant");
+    assert_eq!(input[2]["content"][0]["text"], greeting);
+    assert_eq!(input[3]["role"], "user");
+    assert!(input[3].to_string().contains(task));
+    for i in [0, 1, 2, 3, 5, 6] {
+        let rows = &log.sends[i].body["input"];
+        assert!(rows.as_array().unwrap().starts_with(&input[..3]), "prefix changed at {i}");
+        assert_eq!(rows.to_string().matches(greeting).count(), 1);
+        assert_eq!(rows.to_string().contains(task), i < 4);
+    }
+    let compact = log.sends[4].body.to_string();
+    assert!(compact.contains(task));
+    for marker in [greeting, "# Working environment", "There is no confirmation step"] {
+        assert!(!compact.contains(marker));
+    }
     assert!(initial["input"]
         .to_string()
         .contains("There is no confirmation step"));

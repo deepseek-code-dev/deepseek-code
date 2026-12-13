@@ -371,11 +371,12 @@ impl ToolLoopExecutor {
         window: &[M],
         prepared: PreparedRequest,
         response_schema: Option<&Value>,
+        prefix: &[Value],
     ) -> Result<super::super::followup::WireRequest> {
-        let raw = window
-            .iter()
-            .map(serde_json::to_value)
-            .collect::<serde_json::Result<Vec<_>>>()?;
+        let mut raw = prefix.to_vec();
+        for row in window {
+            raw.push(serde_json::to_value(row)?);
+        }
         let mut wire = match self.provider.provider.api_format {
             ApiFormat::Anthropic => {
                 let messages: Vec<AnthropicMessage> = raw
@@ -429,8 +430,12 @@ impl ToolLoopExecutor {
         &self,
         rows: &[M],
     ) -> Result<super::super::request_context::ContextUsage> {
-        let wire =
-            self.build_history_wire(rows, self.prepare_request()?, self.response_schema.as_ref())?;
+        let wire = self.build_history_wire(
+            rows,
+            self.prepare_request()?,
+            self.response_schema.as_ref(),
+            &self.session_prefix,
+        )?;
         let native = self
             .messages
             .iter()
@@ -505,7 +510,9 @@ impl ToolLoopExecutor {
                 .unwrap_or(0);
             return reported.saturating_add(delta);
         }
-        estimated_messages.saturating_add(self.last_request_overhead_tokens)
+        estimated_messages
+            .saturating_add(self.last_request_overhead_tokens)
+            .saturating_add(TokenCounter::estimate(&self.session_prefix) as u64)
     }
 
     fn ensure_request_fits(&self, rows: &[Value], cause: &str) -> Result<()> {
@@ -513,6 +520,7 @@ impl ToolLoopExecutor {
             rows,
             self.prepare_request()?,
             self.response_schema.as_ref(),
+            &self.session_prefix,
         )?;
         let model = &self.provider.model;
         let usage = super::super::request_context::ContextUsage::from_body(
@@ -668,10 +676,9 @@ impl ToolLoopExecutor {
         }
         if let Some(threshold) = threshold.filter(|_| microcompact_changed) {
             let post_micro_rows = values(window)?;
-            let post_micro = (TokenCounter::estimate(&post_micro_rows) as u64)
-                .saturating_add(self.last_request_overhead_tokens);
             self.last_reported_input_tokens = None;
             self.last_request_message_tokens = None;
+            let post_micro = self.estimated_input_tokens(TokenCounter::estimate(&post_micro_rows) as u64);
             if post_micro < threshold {
                 let _ = self
                     .event_tx
@@ -902,6 +909,7 @@ impl ToolLoopExecutor {
         .await;
         let post_compact_rows = values(window)?;
         let post_compact = (TokenCounter::estimate(&post_compact_rows) as u64)
+            .saturating_add(TokenCounter::estimate(&self.session_prefix) as u64)
             .saturating_add(self.last_request_overhead_tokens);
         // A requested cut runs just before the next automatic threshold check.
         // Give the continuation a chance to run before another full summary.
@@ -967,20 +975,26 @@ impl ToolLoopExecutor {
         })
     }
 
-    // Both fields belong to one successful main request. An empty tool list
-    // or an explicitly absent system prompt is a valid captured header.
+    // Compaction owns its instructions even for legacy snapshots with an
+    // absent, explicitly null or stale main prompt.
     fn snapshot_request(&self, snapshot: &Value) -> Result<Option<PreparedRequest>> {
+        Self::summary_snapshot(
+            snapshot,
+            snapshot["providerId"] == self.provider.provider.id
+                && snapshot["model"] == self.provider.model.id,
+        )
+    }
+
+    fn summary_snapshot(snapshot: &Value, same_model: bool) -> Result<Option<PreparedRequest>> {
         if snapshot["tools"].is_null() {
             return Ok(None);
         }
         let tools: Vec<_> = serde::Deserialize::deserialize(&snapshot["tools"])
             .context("Invalid tools in main request snapshot")?;
         Ok(Some(PreparedRequest {
-            system_prompt: snapshot_system_prompt(snapshot, || self.request_system_prompt(&tools))?,
+            system_prompt: None,
             tools,
-            anthropic_cache_breakpoints: if snapshot["providerId"] == self.provider.provider.id
-                && snapshot["model"] == self.provider.model.id
-            {
+            anthropic_cache_breakpoints: if same_model {
                 snapshot
                     .get("anthropicCacheBreakpoints")
                     .and_then(|value| serde::Deserialize::deserialize(value).ok())
@@ -1006,29 +1020,55 @@ impl ToolLoopExecutor {
                 return Ok(request);
             }
         }
-        self.prepare_request()
+        Ok(PreparedRequest {
+            system_prompt: None,
+            tools: self.tool_definitions()?,
+            anthropic_cache_breakpoints: None,
+        })
     }
 
     fn text_summary_input<M: serde::Serialize>(
         &self,
         rows: Vec<Value>,
         encode: WireRowEncoder<M>,
-        mut prepared: PreparedRequest,
+        prepared: PreparedRequest,
     ) -> Result<(Vec<Value>, super::super::followup::WireRequest)> {
-        // Omit only host additions, never parse or trim the user's own text or attachments.
-        let mut additions = self.message_additions(&rows);
-        if let Some(first) = rows.iter().position(|row| row["role"] == "user") {
-            additions[first] = Default::default();
-        }
-        let rendered = self.render_with_additions(rows, &additions, encode, true)?;
-        prepared.system_prompt = None;
-        let wire = self.build_history_wire(&rendered.wire_rows, prepared, None)?;
+        let additions = self.turn_additions(&rows);
+        let rendered = self.render_with_additions(rows, additions, encode, true)?;
+        let wire = self.build_history_wire(&rendered.wire_rows, prepared, None, &[])?;
         Ok((rendered.normalized, wire))
     }
 
     // Prepare the disposable transcript before it forks into a whole request
     // and recovery fragments. Both must carry exactly the same visual evidence.
-    pub(super) fn prepare_compaction_rows(&self, rows: &mut [Value]) {
+    pub(super) fn prepare_compaction_rows(
+        &self,
+        rows: &mut [Value],
+        additions: &mut [MessageAdditions],
+    ) {
+        // Materialize task context on the disposable rows, not just the whole
+        // request: recovery fragments and /compact serialize these rows too.
+        for (row, (_, after)) in rows.iter_mut().zip(additions) {
+            if after.is_empty() || row["provider_content"]["compaction"] == true {
+                continue;
+            }
+            let content = &mut row["content"];
+            if let Value::String(text) = content {
+                if self.provider.provider.api_format == ApiFormat::OpenAI
+                    && !super::super::provider_runtime::responses_api(&self.provider)
+                {
+                    for block in after.drain(..) {
+                        text.push_str("\n\n");
+                        text.push_str(&block);
+                    }
+                    continue;
+                }
+                *content = json!([{"type":"text","text":text}]);
+            }
+            if let Value::Array(parts) = content {
+                parts.extend(after.drain(..).map(|text| json!({"type":"text","text":text})));
+            }
+        }
         crate::native_engine::image_context::prepare_compaction(rows, &self.provider.model);
         crate::services::compaction::credentials::redact_rows(rows);
     }
@@ -1047,7 +1087,7 @@ impl ToolLoopExecutor {
         use crate::services::compaction::{checkpoint::Checkpoint, native, STATE_INSTRUCTIONS};
         let system = format!("{system}\n\n{STATE_INSTRUCTIONS}");
         let focus = crate::services::compaction::credentials::redact(focus);
-        let mut prepared = self.prepare_summary_request(shard, history.request.take())?;
+        let prepared = self.prepare_summary_request(shard, history.request.take())?;
         // Only in-flight host windows are already rendered. Drop their tracked
         // reminder row before consolidation can change its position.
         if let Some(at) = self
@@ -1080,11 +1120,15 @@ impl ToolLoopExecutor {
             (rows, wire, None)
         } else {
             let mut rows = canonical;
-            if self.in_flight_window.is_none() {
+            let mut additions = if self.in_flight_window.is_none() {
+                let additions = self.task_additions(&rows);
                 self.render_history(&mut rows)?;
-            }
+                additions
+            } else {
+                Vec::new()
+            };
             multimodal::normalize_rows(&mut rows)?;
-            self.prepare_compaction_rows(&mut rows);
+            self.prepare_compaction_rows(&mut rows, &mut additions);
             let compact_instructions = format!("{focus}\n\n{STATE_INSTRUCTIONS}");
             // A previous request may have fitted older results only in memory.
             // Do not expand those logs past the budget when rebuilding a cut.
@@ -1109,8 +1153,7 @@ impl ToolLoopExecutor {
             if let Ok(generated) = result {
                 return Ok(generated);
             }
-            prepared.system_prompt = None;
-            let wire = self.build_history_wire(&rows, prepared, None)?;
+            let wire = self.build_history_wire(&rows, prepared, None, &[])?;
             (rows, wire, Some(result))
         };
         let summary = async {
@@ -1342,10 +1385,14 @@ impl ToolLoopExecutor {
                 }
             }
         }
+        // Local cuts operate on real rows only. Reserve the example once;
+        // provider-reported input and complete wire estimates already include it.
+        let prefix_tokens = TokenCounter::estimate(&self.session_prefix);
         let limit = model
             .context_window
             .map(|n| (n as f64 * 0.90) as usize)
-            .unwrap_or_else(|| TokenCounter::get_safe_limit(&model.id, 0.90));
+            .unwrap_or_else(|| TokenCounter::get_safe_limit(&model.id, 0.90))
+            .saturating_sub(prefix_tokens);
         let values = |messages: &[M]| {
             messages
                 .iter()
@@ -1353,7 +1400,8 @@ impl ToolLoopExecutor {
                 .collect::<serde_json::Result<Vec<_>>>()
         };
         let mut rows = values(window)?;
-        let threshold = crate::config::OrchestrationConfig::token_threshold();
+        let threshold =
+            crate::config::OrchestrationConfig::token_threshold().saturating_sub(prefix_tokens);
         let capacity = model
             .context_window
             .map(|n| n as usize)
@@ -1375,6 +1423,7 @@ impl ToolLoopExecutor {
         {
             return Ok(false);
         }
+        let capacity = capacity.saturating_sub(prefix_tokens);
         let mut trimmed = false;
         let host_cut = if let Some(live) = &self.in_flight_window {
             // Protect the newest complete exchange. If only the preceding
@@ -1719,35 +1768,16 @@ impl ToolLoopExecutor {
             }
             _ => self.session_reminders.resident_indexes.clone(),
         };
-        // Repack the classified host prefix, not the first user's own text.
-        // Remove it at its original rendering site before summarizing; a user's
-        // later quotation of the same material is not a host attachment.
-        if let Some(first) = rows.iter_mut().find(|m| m["role"] == "user") {
-            if !self.context_reminders.is_empty() && first["provider_content"].is_null() {
-                match &mut first["content"] {
-                    Value::String(text) => {
-                        let prefix = self.context_reminders.join("\n\n") + "\n\n";
-                        if text.starts_with(&prefix) {
-                            text.drain(..prefix.len());
-                        }
-                    }
-                    Value::Array(parts)
-                        if parts.len() >= self.context_reminders.len()
-                            && parts.iter().zip(&self.context_reminders).all(|(p, block)| {
-                                p["type"] == "text" && p["text"].as_str() == Some(block)
-                            }) =>
-                    {
-                        parts.drain(..self.context_reminders.len());
-                    }
-                    _ => {}
-                }
-            }
+        // Re-render the durable span without host indexes. Never search the
+        // resulting text for a prefix: the user may have quoted it verbatim.
+        if durable_len.is_some() && matches!(self.executor_history, Some(ExecutorHistory::Session(_))) {
+            let additions = self.task_additions(&self.messages);
+            let history = self.render_with_additions(self.messages.clone(), additions, encode, false)?;
+            rows.splice(..persisted_len, values(&history.wire_rows)?);
         }
         let mut parts = self.session_reminders.clone();
         parts.resident_indexes = prefix_index;
         let mut suffix = rows.split_off(cut);
-        self.remove_compaction_indexes(&mut rows);
-        self.remove_compaction_indexes(&mut suffix);
         if protected.is_some() && TokenCounter::estimate(&suffix) > capacity {
             self.fit_tool_results(&mut suffix, capacity);
             if durable_len.is_none() && TokenCounter::estimate(&suffix) > capacity {
@@ -1832,17 +1862,6 @@ impl ToolLoopExecutor {
     }
 }
 
-fn snapshot_system_prompt(
-    snapshot: &Value,
-    rebuild: impl FnOnce() -> Option<String>,
-) -> Result<Option<String>> {
-    match snapshot.get("systemPrompt") {
-        Some(value) => serde::Deserialize::deserialize(value)
-            .context("Invalid system prompt in main request snapshot"),
-        None => Ok(rebuild()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1863,23 +1882,24 @@ mod tests {
     }
 
     #[test]
-    fn summary_header_restores_the_main_prompt_including_an_explicitly_absent_prompt() {
+    fn summary_header_ignores_the_main_prompt_including_an_explicitly_absent_prompt() {
         for prompt in [json!("Saved headless instructions\n"), Value::Null] {
             let snapshot = json!({"tools": [], "systemPrompt": prompt});
-            let restored =
-                snapshot_system_prompt(&snapshot, || panic!("saved prompt must win")).unwrap();
-            assert_eq!(restored.as_deref(), prompt.as_str());
+            let restored = ToolLoopExecutor::summary_snapshot(&snapshot, true).unwrap().unwrap();
+            assert!(restored.system_prompt.is_none());
+            assert!(restored.tools.is_empty());
         }
     }
 
     #[test]
-    fn missing_system_prompt_rebuilds_only_the_missing_header() {
+    fn missing_system_prompt_does_not_invalidate_the_tool_snapshot() {
         for snapshot in [
             json!({"tools":[]}),
             json!({"tools":[],"systemPromptRef":"missing-blob"}),
         ] {
-            let restored = snapshot_system_prompt(&snapshot, || Some("rebuilt".into())).unwrap();
-            assert_eq!(restored.as_deref(), Some("rebuilt"));
+            let restored = ToolLoopExecutor::summary_snapshot(&snapshot, false).unwrap().unwrap();
+            assert!(restored.system_prompt.is_none());
+            assert!(restored.tools.is_empty());
         }
     }
 }

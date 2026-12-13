@@ -62,11 +62,37 @@ impl SuggestionCapture {
         builtin_vision: Option<bool>,
         url: &str,
         model: &str,
+        session_prefix_len: usize,
     ) {
+        let mut body = body.clone();
+        if session_prefix_len != 0 {
+            let key = match protocol {
+                "openai-responses" => "input",
+                "google-generative-ai" => "contents",
+                _ => "messages",
+            };
+            // Only strip the known host span. An incremental request without
+            // the complete example cannot serve as a suggestion template.
+            let Some(rows) = body[key].as_array_mut() else {
+                *self.0.lock().unwrap() = CaptureState::default();
+                return;
+            };
+            let start = rows.iter()
+                .take_while(|m| matches!(m["role"].as_str(), Some("system" | "developer")))
+                .count();
+            let span = start..start + session_prefix_len;
+            if !matches!(rows.get(span.clone()), Some([user, reply])
+                if user["role"] == "user" && matches!(reply["role"].as_str(), Some("assistant" | "model")))
+            {
+                *self.0.lock().unwrap() = CaptureState::default();
+                return;
+            }
+            rows.drain(span);
+        }
         *self.0.lock().unwrap() = CaptureState {
             body: Some(WireRequest {
                 api: protocol.to_owned(),
-                body: body.clone(),
+                body,
                 builtin_vision,
             }),
             automatic_cache: automatic_cache(url, model),
@@ -364,6 +390,7 @@ mod tests {
                 None,
                 &provider.provider.base_url,
                 &provider.model.id,
+                0,
             );
             capture.finish(
                 &json!({"status":"completed","cacheReadTokens":cached}),
@@ -494,10 +521,13 @@ mod tests {
             let capture = SuggestionCapture::default();
             capture.record(
                 "openai-completions",
-                &json!({"messages":[{"role":"user","content":"fix it"}]}),
+                &json!({"messages":[{"role":"user","content":"host"},
+                    {"role":"assistant","content":"Hi! How can I help you?"},
+                    {"role":"user","content":"fix it"}]}),
                 None,
                 "https://api.groq.com/openai/v1/chat/completions",
                 model,
+                2,
             );
             capture.finish(
                 &json!({"status":"completed","cacheReadTokens":0,"responseBlocks":[

@@ -197,59 +197,6 @@ impl ToolLoopExecutor {
         }
         Ok(changed || binding_changed)
     }
-
-    pub(super) fn remove_compaction_indexes(&self, messages: &mut Vec<Value>) {
-        let indexes: Vec<_> = self
-            .context_reminders
-            .iter()
-            .chain(self.turn_context.iter().flat_map(|entry| &entry.blocks))
-            .filter(|s| is_index(s))
-            // A compacted window carries the reminder without the Session path.
-            .flat_map(|s| [Some(s.clone()), without_session_location(s)])
-            .flatten()
-            .collect();
-        if indexes.is_empty() {
-            return;
-        }
-        messages.retain_mut(|m| {
-            if m["role"] != "user" || !m["provider_content"].is_null() {
-                return true;
-            }
-            match &mut m["content"] {
-                Value::Array(parts) => {
-                    parts.retain(|p| {
-                        !indexes
-                            .iter()
-                            .any(|s| p["text"].as_str() == Some(s.as_str()))
-                    });
-                    !parts.is_empty()
-                }
-                Value::String(text) => {
-                    for index in &indexes {
-                        if text == index {
-                            return false;
-                        }
-                        // Chat Completions joins the prefix, user text and turn
-                        // attachments with blank lines.
-                        if let Some(at) = text.find(index.as_str()) {
-                            let end = at + index.len();
-                            if (at == 0 || text[..at].ends_with("\n\n"))
-                                && (end == text.len() || text[end..].starts_with("\n\n"))
-                            {
-                                if end < text.len() {
-                                    text.replace_range(at..end + 2, "");
-                                } else {
-                                    text.truncate(at.saturating_sub(2));
-                                }
-                            }
-                        }
-                    }
-                    true
-                }
-                _ => true,
-            }
-        });
-    }
 }
 
 #[cfg(test)]
