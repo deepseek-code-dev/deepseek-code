@@ -2439,6 +2439,8 @@ cargo check --locked -p deepseek-code-desktop --all-targets
 
 ### I50a. 请求中的图片：只带最近的工具图片，看图的模型收到缩小的副本
 
+Read 无效图片：`python3 -I scripts/test-read-image.py <dcl二进制> <新的测试目录>`。仅连接环回 mock。Responses、Chat、Anthropic 各在同一次响应中要求 Read 截断 PNG、有效 PNG 和文本；工具续请求及新进程恢复该合成会话后的请求都必须保留三个配对结果，只发送有效图的原字节。坏图返回 `Invalid image`，不触发 400 重试。此项不覆盖旧版本已经保存了坏图的会话。解码、大小限制及多文件 Read 的局部错误另见 `cargo test --locked -p deepseek-code-core --lib tools::read::`。
+
 压缩回归：`cargo test --locked -p deepseek-code-core --test compaction -- compacted_tool_images compacted_credentials a_compacted_session_calls`。本地模拟网关检查 Chat 与 Anthropic 压缩请求和普通请求均保留用户图片及最近三张工具图；用虚构凭据检查压缩输入、生成的文本摘要和下一轮请求。Responses 压缩后首轮可直调先前成功加载的工具，待加载目录不再列出它，仍保留未加载项。`cargo test --locked -p deepseek-code-core --lib -- nested_tool_images quoted_credentials` 另查分段恢复不把图片编码当文本、工具参数脱敏后仍是合法 JSON。
 
 改动范围：`crates/core/src/native_engine/image_context.rs`，以及 `tool_loop/anthropic.rs`、`tool_loop/openai.rs` 中调用它的地方。

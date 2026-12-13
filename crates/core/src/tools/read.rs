@@ -1,6 +1,7 @@
 //! Read, aligned with the reference CLI: text with line numbers, images as
 //! model image content, PDFs by page range and notebooks as cells.
 use anyhow::{anyhow, bail, Result};
+use deepseek_code_ocr_protocol::MAX_IMAGE_BYTES;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -10,7 +11,7 @@ use tokio::sync::mpsc;
 
 /// Text over this size needs offset/limit or allow_large.
 const MAX_TEXT_BYTES: usize = 256 * 1024;
-const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+mod image_validation;
 
 /// Maximum files in one multi-file Read call.
 const MAX_MULTI_FILES: usize = 20;
@@ -395,6 +396,11 @@ fn prepare_read_single(input: Value, cwd: &str, session: Option<&SessionDb>) -> 
             stamp,
         }));
     }
+    if detected.is_some_and(|mime| mime.starts_with("image/"))
+        || (detected.is_none() && image_media_type(&extension).is_some())
+    {
+        check_image_size(std::fs::metadata(&path)?.len())?;
+    }
     let render = |bytes: Vec<u8>| render_ordinary(&path, &extension, &input, bytes);
     let value = match session {
         Some(session) => session.render_tracked_file(&path, render)?,
@@ -674,19 +680,22 @@ fn image_media_type(extension: &str) -> Option<&'static str> {
     }
 }
 
+fn check_image_size(size: u64) -> Result<()> {
+    anyhow::ensure!(
+        size <= MAX_IMAGE_BYTES as u64,
+        "Image exceeds the 5 MiB limit"
+    );
+    Ok(())
+}
+
 /// The tool loop turns `image` into model image content when the model accepts
 /// it. The declared type comes from the bytes; a mislabelled extension is
 /// noted, and a non-image under an image extension is reported instead of
 /// poisoning the stored history.
 fn image(path: &Path, extension: &str, bytes: &[u8]) -> Result<Value> {
-    anyhow::ensure!(
-        bytes.len() <= MAX_IMAGE_BYTES,
-        "Image is {} MB; the limit is {} MB",
-        bytes.len() / 1024 / 1024,
-        MAX_IMAGE_BYTES / 1024 / 1024
-    );
+    check_image_size(bytes.len() as u64)?;
+    let display_path = super::format_path(path, super::uses_brush_shell());
     let Some(media_type) = crate::runtime::image_media_type_from_bytes(bytes) else {
-        let display_path = super::format_path(path, super::uses_brush_shell());
         return Ok(json!({
             "content": format!(
                 "{display_path} is named .{extension} but its bytes are not a supported PNG, JPEG, GIF, or WebP image; inspect it with Bash `file`."
@@ -694,12 +703,14 @@ fn image(path: &Path, extension: &str, bytes: &[u8]) -> Result<Value> {
             "is_error": true,
         }));
     };
+    image_validation::validate(bytes, media_type).map_err(|e| {
+        anyhow!("Invalid image {display_path} ({media_type}): {e}; no image attached.")
+    })?;
     let note = if image_media_type(extension) == Some(media_type) {
         String::new()
     } else {
         format!("; the .{extension} extension does not match its bytes")
     };
-    let display_path = super::format_path(path, super::uses_brush_shell());
     use base64::Engine;
     Ok(json!({
         "content": format!("Image file {display_path} ({media_type}, {} bytes{note})", bytes.len()),
@@ -850,6 +861,14 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::oneshot;
 
+    pub(super) fn pixel(format: image::ImageFormat) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(1, 1)
+            .write_to(&mut out, format)
+            .unwrap();
+        out.into_inner()
+    }
+
     #[test]
     fn reads_ranges_notebooks_images_and_reports_limits() {
         let dir = tempfile::tempdir().unwrap();
@@ -893,13 +912,20 @@ mod tests {
         ));
 
         std::fs::write(dir.path().join("p.png"), b"\x89PNG\r\n\x1a\n").unwrap();
-        let image = execute(json!({"file_path":"p.png"}), cwd).unwrap();
-        assert_eq!(image["image"]["media_type"], "image/png");
-        assert_eq!(image["image"]["data"], "iVBORw0KGgo=");
+        assert!(execute(json!({"file_path":"p.png"}), cwd)
+            .unwrap_err()
+            .to_string()
+            .contains("Invalid image"));
 
         // The bytes, not the extension, decide the declared type.
         std::fs::write(dir.path().join("webp.png"), b"RIFF\x00\x00\x00\x00WEBP").unwrap();
-        let image = execute(json!({"file_path":"webp.png"}), cwd).unwrap();
+        assert!(execute(json!({"file_path":"webp.png"}), cwd).is_err());
+        std::fs::write(
+            dir.path().join("mislabeled.png"),
+            pixel(image::ImageFormat::WebP),
+        )
+        .unwrap();
+        let image = execute(json!({"file_path":"mislabeled.png"}), cwd).unwrap();
         assert_eq!(image["image"]["media_type"], "image/webp");
         assert!(image["content"]
             .as_str()
@@ -913,6 +939,19 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("not a supported"));
+
+        let mixed = execute(
+            json!({"files":[{"file_path":"p.png"},{"file_path":"a.txt"}]}),
+            cwd,
+        )
+        .unwrap();
+        assert_eq!(mixed["is_error"], false);
+        assert!(mixed["files"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("Invalid image"));
+        assert!(mixed["content"].as_str().unwrap().contains("one"));
+        assert!(mixed.get("image").is_none());
 
         assert!(execute(json!({"file_path":"a.txt","pages":"1"}), cwd).is_err());
     }
@@ -1517,7 +1556,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let cwd = directory.path().to_str().unwrap();
         std::fs::write(directory.path().join("a.txt"), "one\ntwo\n").unwrap();
-        std::fs::write(directory.path().join("p.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(
+            directory.path().join("p.png"),
+            pixel(image::ImageFormat::Png),
+        )
+        .unwrap();
         std::fs::write(
             directory.path().join("n.ipynb"),
             r#"{"cells":[{"id":"c1","cell_type":"code","source":["print(1)\n"],"outputs":[]}]}"#,
@@ -1565,7 +1608,7 @@ mod tests {
         crate::tools::screenshot_file::test_hooks::reset_verifications();
         let (path, _) = crate::tools::screenshot_file::save(
             screenshots.path(),
-            &base64::engine::general_purpose::STANDARD.encode(b"\xff\xd8\xffimage"),
+            &base64::engine::general_purpose::STANDARD.encode(pixel(image::ImageFormat::Jpeg)),
         )
         .unwrap();
         let canonical = Path::new(&path).canonicalize().unwrap();
