@@ -7,7 +7,9 @@ mod linux_terminal;
 #[macro_use]
 mod terminal_output;
 mod request_attempts;
+#[path = "../../acp/src/lib.rs"]
 mod acp;
+#[path = "../../app-server/src/lib.rs"]
 mod app_server;
 mod signals;
 mod session_export;
