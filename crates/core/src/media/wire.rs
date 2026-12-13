@@ -179,7 +179,8 @@ impl Request<'_> {
                 };
                 self.content(&mut row[field]).await;
                 if let Some(blocks) = row[field].as_array_mut() {
-                    for block in blocks {
+                    let mut previews = Vec::new();
+                    for block in blocks.iter_mut() {
                         if block["type"] == "tool_result" {
                             self.content(&mut block["content"]).await;
                         }
@@ -188,11 +189,21 @@ impl Request<'_> {
                             .and_then(Value::as_str)
                             .filter(|s| s.contains(PREFIX))
                         {
-                            let (notes, media): (Vec<_>, Vec<_>) = self
-                                .parts(s)
-                                .await
-                                .into_iter()
-                                .partition(|p| p["text"].is_string());
+                            let parts = self.parts(s).await;
+                            // Gemini functionResponse.parts only accepts media.
+                            // Keep video labels adjacent in ordinary user parts
+                            // after the complete group of function responses.
+                            if parts
+                                .iter()
+                                .any(|p| p["inlineData"]["mimeType"] == "image/jpeg")
+                            {
+                                block["functionResponse"]["response"]["result"] =
+                                    json!("Video samples follow.");
+                                previews.extend(parts);
+                                continue;
+                            }
+                            let (notes, media): (Vec<_>, Vec<_>) =
+                                parts.into_iter().partition(|p| p["text"].is_string());
                             block["functionResponse"]["response"]["result"] = json!(notes
                                 .iter()
                                 .filter_map(|p| p["text"].as_str())
@@ -206,6 +217,7 @@ impl Request<'_> {
                             self.content(result).await;
                         }
                     }
+                    blocks.extend(previews);
                 }
             }
             messages.push(row);

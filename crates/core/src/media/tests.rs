@@ -8,6 +8,7 @@ use crate::{
 };
 
 mod defaults;
+mod video;
 
 fn model(types: &[&str]) -> ModelConfig {
     serde_json::from_value(json!({"id":"fixture","name":"fixture","enabled":true,"supports_web_search":false,"input":types,"catalog_input":["text","audio","pdf","video","image"]})).unwrap()
@@ -270,8 +271,8 @@ async fn video_delivery_uses_capabilities_and_preserves_the_requested_segment() 
     with_account_scope(AccountScope {data_dir: dir.path().into(), confined:false}, async {
         let block=store(&root().unwrap(), "fixture.dat", &bytes,None).unwrap();
         let token=marker(&block).unwrap();
-        let native=expand(json!({"contents":[{"role":"user","parts":[{"text":token}]}]}), &model(&["video"]),"google-generative-ai").await;
-        assert_eq!(native["contents"][0]["parts"][1],json!({"inlineData":{"mimeType":"video/mp4","data":STANDARD.encode(&bytes)}}));
+        let native=expand(json!({"contents":[{"role":"user","parts":[{"text":token}]}]}), &model(&["video","image"]),"google-generative-ai").await;
+        assert!(!native.to_string().contains(&STANDARD.encode(&bytes)));
         let args = json!({"start_seconds":0.5,"end_seconds":1.5,"fps":2});
         let selected=store(&root().unwrap(), "fixture.dat", &bytes,Some(&args)).unwrap();
         let body=json!({"input":[{"type":"function_call_output","output":marker(&selected).unwrap()}]});
@@ -281,7 +282,7 @@ async fn video_delivery_uses_capabilities_and_preserves_the_requested_segment() 
             assert!(text.contains("Install ffmpeg") && text.contains("fixture.dat"));
             return;
         }
-        assert!(text.contains("0.750s") && text.contains("1.250s") && text.contains("has audio: true"));
+        assert!(text.contains("0.800s") && text.contains("1.300s") && text.contains("has audio: true"));
         assert_eq!(text.matches("data:image/jpeg;base64,").count(),2);
         assert_eq!(text.matches("data:audio/wav;base64,").count(),1);
         let audio=expand(body.clone(),&model(&["audio"]),"openai-codex-responses").await.to_string();

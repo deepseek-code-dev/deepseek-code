@@ -848,6 +848,7 @@ Windows ConPTY 使用独立数据目录重跑第 1、2、3、5、8 条。当前�
 3. 在隔离目录用含图表的 PDF、WAV、带声视频各做 `@文件` 和 Read，再恢复会话追问先前未回答的细节。确认 Codex 有页面图、时间戳、声音；用 `start_seconds`、`end_seconds`、`fps` 重读片段。换纯文本模型后检查原始字节不出现在请求中；移除 PATH 中的 ffmpeg 后重试，确认有安装提示、会话可继续。
 
 4. 自定义 provider 不设 `builtinId`、`input`，用 `openai-codex-responses` 的 `gpt-6.3-astra` 核对图表 PDF、MP3、普通和超过 16 MiB 的带声视频、PNG。检查 WebSocket 请求的 `input_image` 和 `input_audio`；改用未知模型后图像照发，音频不发，终端只提示一行如何启用。删除视频后恢复会话应保留采样；再 Read 新片段应提示原文件已删除或改变。`media::tests::defaults` 另测 2 小时视频、长音频定位和 PDF 超预算回退。
+5. 视频细看：`cargo test --locked -p deepseek-code-core --lib -- media::tests::video media::scan::tests`。用 418 秒、1080p、20 fps 的打字、滚动、鼠标移动录屏，随机插入仅出现 1 帧或 2 帧的 480×270 黑窗；另测白屏、无事件、剪辑和变帧率。对照源 PTS 和实际预览像素，记录误报/漏报、耗时、进度和中止后子进程退出。只用自然语言追问 `@` 视频的闪窗和 12 px 小字；在请求中检查 `scan`、`resolution`、帧时间紧邻图片、无原视频。验证 `output`、预算和续读起点；用本机转写 mock 核对仅所选声音被发送、绝对时间和缓存，未配置时不发。
 
 ### K. 模型请求失败的诊断与重试
 

@@ -54,7 +54,6 @@ pub(super) struct Inputs {
     pub image: Option<bool>,
     pub pdf: Option<bool>,
     pub audio: Option<bool>,
-    pub video: Option<bool>,
     pub pdf_text_only: bool,
 }
 
@@ -66,18 +65,7 @@ impl Inputs {
             image: Some(!crate::ocr::policy::image_mode(model).is_ocr()),
             pdf: accepts("pdf"),
             audio: accepts("audio"),
-            video: accepts("video"),
             pdf_text_only: model.pdf_text_only,
-        }
-    }
-
-    fn audio_note(self, route: Route) -> &'static str {
-        if matches!(route, Route::Anthropic | Route::Other) {
-            "Audio not sent: this API does not accept audio."
-        } else if self.audio != Some(true) {
-            "Audio not sent: enable Audio in Model settings → Input types (/provider, Ctrl+O)."
-        } else {
-            "Audio not sent: cannot decode this range. Install ffmpeg and ffprobe or check the file."
         }
     }
 }
@@ -104,8 +92,6 @@ pub(super) fn decide(input: Inputs, route: Route, mime: &str, segment: bool) -> 
         } else {
             Delivery::Audio
         }
-    } else if route == Route::Gemini && input.video == Some(true) && !segment {
-        Delivery::Original
     } else if frames || audio {
         Delivery::Sample { frames, audio }
     } else {
@@ -121,7 +107,7 @@ impl Snapshot {
     pub(super) fn segment(&self, duration: f64) -> Result<(f64, f64, usize)> {
         let start = self.start_seconds.unwrap_or(0.0);
         let mut end = self.end_seconds.unwrap_or(duration).min(duration);
-        if self.explicit() {
+        if self.explicit() && !self.scan {
             end = end.min(start + 60.0);
         }
         ensure!(
@@ -133,7 +119,7 @@ impl Snapshot {
                 fps > 0. && fps <= 5.,
                 "Use fps greater than 0 and at most 5"
             );
-            (((end - start) * fps).ceil() as usize).clamp(1, 12)
+            ((((end - start) * fps - 1e-9).ceil()) as usize).clamp(1, 12)
         } else {
             8
         };
@@ -145,53 +131,89 @@ impl Snapshot {
         dir: &Path,
         samples: &Samples,
         mode: Delivery,
-        audio_note: &str,
+        budget: usize,
     ) -> Result<Vec<Part>> {
         let info = &samples.info;
         let (start, end, count) = self.segment(info.duration)?;
         let mut parts = vec![];
-        let audio = match mode {
-            Delivery::Sample { frames, audio } => {
-                parts.push(Part::Text(format!(
-                    "Source {:.2} fps, has audio: {}. Sample range {start:.2}–{end:.2}s.",
-                    info.fps, info.audio
-                )));
-                if frames {
-                    for (time, digest) in &samples.frames {
-                        let jpeg = load_blob(dir, digest, 512 * 1024).await?;
-                        parts.push(Part::Text(format!("Frame at {time:.3}s:")));
-                        parts.push(Part::data("image/jpeg", "frame.jpg", jpeg));
-                    }
-                    let n = samples.frames.len();
-                    parts.push(Part::Text(format!(
-                        "Sampled {n} of {count} evenly spaced frames."
-                    )));
-                    if n < count {
-                        parts.push(Part::Notice(format!(
-                            "{} frames not sent: decoder could not extract them.",
-                            count - n
-                        )));
-                    }
+        let mut sound = vec![];
+        if info.audio && self.output != Output::Frames && !self.scan {
+            let until = end.min(start + if info.video { 60. } else { 300. });
+            if let Some(digest) = &samples.audio {
+                if matches!(mode, Delivery::Audio | Delivery::Sample { audio: true, .. }) {
+                    let wav = load_blob(dir, digest, 10 * 1024 * 1024).await?;
+                    sound.push(Part::Text(format!("Audio {start:.2}–{until:.2}s:")));
+                    sound.push(Part::data("audio/wav", "segment.wav", wav));
                 } else {
-                    parts.push(Part::Notice(
-                        "Video frames not sent: image input disabled.".into(),
-                    ));
+                    sound.push(transcript::fallback(dir, digest, start, until).await);
                 }
-                audio
-            }
-            Delivery::Audio => true,
-            _ => unreachable!("not sampled delivery"),
-        };
-        if info.audio {
-            if let Some(digest) = samples.audio.as_ref().filter(|_| audio) {
-                let len = (end - start).min(if info.video { 60. } else { 300. });
-                let wav = load_blob(dir, digest, 10 * 1024 * 1024).await?;
-                parts.push(Part::Text(format!("Audio {start:.2}–{:.2}s:", start + len)));
-                parts.push(Part::data("audio/wav", "segment.wav", wav));
             } else {
-                parts.push(Part::Notice(audio_note.into()));
+                sound.push(Part::Notice(DECODE_ERROR.into()));
+            }
+        } else if !info.audio && self.output == Output::Audio {
+            sound.push(Part::Notice("No audio stream in this video.".into()));
+        }
+        let mut next = end;
+        if info.video && self.output != Output::Audio {
+            parts.push(Part::Text(format!(
+                "Source {:.2} fps, has audio: {}. Sample range {start:.2}–{end:.2}s.",
+                info.fps, info.audio
+            )));
+            if let Some(report) = &samples.scan {
+                parts.push(Part::Text(report.summary()));
+            }
+            if matches!(mode, Delivery::Sample { frames: true, .. }) {
+                // Keep the label and its image indivisible. Reserve room for
+                // sound, diagnostics and continuation before adding images.
+                let mut remaining = budget.saturating_sub(
+                    1024 + parts.iter().chain(&sound).map(Part::cost).sum::<usize>(),
+                );
+                let mut stop = samples.budget_stop;
+                for (i, (time, digest)) in samples.frames.iter().enumerate() {
+                    let label = Part::Text(format!("Frame at {time:.3}s:"));
+                    let image = Part::data(
+                        "image/jpeg",
+                        "frame.jpg",
+                        load_blob(dir, digest, sample::MAX_FRAME).await?,
+                    );
+                    let cost = label.cost() + image.cost();
+                    if cost > remaining {
+                        stop = Some(i);
+                        break;
+                    }
+                    remaining -= cost;
+                    parts.extend([label, image]);
+                }
+                if let Some(n) = stop {
+                    parts.push(Part::Notice(format!("Media budget reached after {n} frame(s); use a shorter range or standard resolution.")));
+                }
+                if let Some(error) = &samples.frame_error {
+                    parts.push(Part::Notice(format!("Some frames unavailable: {error}")));
+                }
+                if !self.scan {
+                    next = self.boundary(start, end, stop.unwrap_or(count));
+                    if !self.original && !samples.frames.is_empty() {
+                        parts.push(Part::Text(
+                            "These are preview frames. For exact text, first call Read on this video with resolution=\"original\" and output=\"frames\". For a brief event use Read with scan=true. No shell or Python needed.".into(),
+                        ));
+                    }
+                }
+            } else if !samples.frames.is_empty() {
+                // Only the first notice for a file is shown in the client.
+                if matches!(sound.first(), Some(Part::Notice(_))) {
+                    parts.append(&mut sound);
+                }
+                parts.push(Part::Notice(
+                    "Video frames not sent: image input disabled.".into(),
+                ));
             }
         }
+        let requested_end = self.end_seconds.unwrap_or(info.duration).min(info.duration);
+        if !self.scan && next > start && next + 1e-6 < requested_end {
+            let rate = self.fps.map(|v| format!(", fps={v}")).unwrap_or_default();
+            parts.push(Part::Text(format!("Continue with Read start_seconds={next:.6}, end_seconds={requested_end:.6}{rate} and the same output and resolution.")));
+        }
+        parts.extend(sound);
         Ok(parts)
     }
 
@@ -233,34 +255,16 @@ impl Snapshot {
             "{}; total duration {duration}.",
             self.description()
         ))];
-        let mut mode = decide(input, route, mime, self.explicit());
-        if mode == Delivery::Original {
-            let original = match original {
-                None if mime.starts_with("video/") => self.native_video().await,
-                other => other,
-            };
-            if let Some(bytes) = original {
-                if let Part::Text(summary) = &mut parts[0] {
-                    summary.push_str(" Entire original file follows.");
-                }
-                parts.push(Part::data(mime, &self.name, bytes));
-                return Ok(parts);
+        let mode = decide(input, route, mime, self.explicit() || original.is_none());
+        if let (Delivery::Original, Some(bytes)) = (&mode, original) {
+            if let Part::Text(summary) = &mut parts[0] {
+                summary.push_str(" Entire original file follows.");
             }
-            if mime.starts_with("video/") {
-                parts.push(Part::Notice(
-                    "Original video not sent: too large, missing or changed; using saved samples."
-                        .into(),
-                ));
-            }
-            mode = decide(input, route, mime, true);
+            parts.push(Part::data(mime, &self.name, bytes));
+            return Ok(parts);
         }
-        if mode == Delivery::Note {
-            let reason = if mime.starts_with("audio/") {
-                input.audio_note(route)
-            } else {
-                "Video not sent: image and audio input unavailable."
-            };
-            parts.push(Part::Notice(reason.into()));
+        if mode == Delivery::Note && mime.starts_with("audio/") && turn::voice()?.is_none() {
+            parts.push(Part::Notice(transcript::SETUP.into()));
             return Ok(parts);
         }
         let generated;
@@ -273,12 +277,10 @@ impl Snapshot {
             &generated
         };
         if let Part::Text(summary) = &mut parts[0] {
-            summary.push_str(" For another segment, use Read with start_seconds and end_seconds (up to 60s); omit start_seconds, end_seconds and fps for a whole-file overview.");
+            summary.push_str(" Read a range with start_seconds and end_seconds; omit start_seconds, end_seconds and fps for an overview.");
         }
-        parts.extend(
-            self.sampled_parts(dir, samples, mode, input.audio_note(route))
-                .await?,
-        );
+        let remaining = budget.saturating_sub(parts[0].cost());
+        parts.extend(self.sampled_parts(dir, samples, mode, remaining).await?);
         Ok(parts)
     }
 }

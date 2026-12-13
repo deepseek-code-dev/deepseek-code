@@ -37,14 +37,22 @@ pub fn definition() -> super::ToolDefinition {
     super::ToolDefinition {
         summary: Some("Read one or more workspace files and return text with 1-based line numbers".into()),
         name: "Read".into(),
-        description: "Read one or more files and return text with 1-based line numbers. For one file, pass file_path (with optional offset, limit, pages, allow_large, raw). Read also opens audio and video. Omit start_seconds, end_seconds and fps for metadata and samples of the whole file; use them only for a closer look. To read multiple text files in one call, pass files as an array of {file_path, offset?, limit?, allow_large?, raw?} entries (up to 20 files, do not combine with top-level file_path), e.g. {\"files\":[{\"file_path\":\"src/a.ts\"},{\"file_path\":\"src/b.ts\",\"offset\":1,\"limit\":120}]}. Text reads 2000 lines from line 1 by default; offset and limit select another range, and rendered output over 256 KiB is refused unless allow_large is true. Prefer Read over shell cat/sed/head/tail, batch related files in one Read call or in parallel in one turn, and read whole files or 200-400-line blocks at once instead of slicing 60-100-line chunks. PNG, JPEG, GIF and WebP images up to 5 MiB return as image content when read individually via file_path; PDFs return page text for the pages range, with scanned pages recognized locally by OCR (marked (OCR from <image_path>); layout analysis is enabled by default and automatically recognizes detected seals, tables, and formulas when those optional models are installed; a batch limit defers extra scanned pages, so continue with the next pages range); .ipynb files return cells with outputs. Long base64 runs in text are replaced with a short placeholder; pass raw=true to read them unchanged. A missing path or directory is an error, and an empty file returns only a warning.".into(),
+        description: concat!(
+            "Read one or more files and return text with 1-based line numbers. For one file, pass file_path. ",
+            "For an audio and video overview, omit start_seconds, end_seconds and fps; set them for a closer look at a range. ",
+            "For exact video text use Read with resolution=original, not shell or Python. For a brief flash or vanishing window use scan=true to check every frame locally. ",
+            "To read multiple text files in one call, pass files as an array of {file_path, offset?, limit?, allow_large?, raw?} entries (up to 20 files, do not combine with top-level file_path), e.g. {\"files\":[{\"file_path\":\"src/a.ts\"},{\"file_path\":\"src/b.ts\",\"offset\":1,\"limit\":120}]}. Text reads 2000 lines from line 1 by default; offset and limit select another range, and rendered output over 256 KiB is refused unless allow_large is true. Prefer Read over shell cat/sed/head/tail, batch related files in one Read call or in parallel in one turn, and read whole files or 200-400-line blocks at once instead of slicing 60-100-line chunks. PNG, JPEG, GIF and WebP images up to 5 MiB return as image content when read individually via file_path; PDFs return page text for the pages range, with scanned pages recognized locally by OCR (marked (OCR from <image_path>); layout analysis is enabled by default and automatically recognizes detected seals, tables, and formulas when those optional models are installed; a batch limit defers extra scanned pages, so continue with the next pages range); .ipynb files return cells with outputs. Long base64 runs in text are replaced with a short placeholder; pass raw=true to read them unchanged. A missing path or directory is an error, and an empty file returns only a warning."
+        ).into(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "file_path": {"description": "Path to a single file; relative paths resolve against the working directory.", "type": "string"},
-                "start_seconds": {"description": "Audio or video segment start. Without a range, sample frames evenly across the video.", "type":"number", "minimum":0},
-                "end_seconds": {"description": "Audio or video segment end (up to 60 seconds per segment).", "type":"number", "exclusiveMinimum":0},
-                "fps": {"description": "Video sample rate (up to 12 frames total).", "type":"number", "exclusiveMinimum":0, "maximum":5},
+                "start_seconds": {"type":"number", "minimum":0},
+                "end_seconds": {"description":"Up to 60s except scans.","type":"number", "exclusiveMinimum":0},
+                "fps": {"description":"Up to 12 frames per page.","type":"number", "exclusiveMinimum":0, "maximum":5},
+                "resolution": {"type":"string","enum":["standard","original"]},
+                "output": {"type":"string","enum":["both","frames","audio"],"default":"both"},
+                "scan": {"type":"boolean","description":"Timed changes and before/during/after frames; no audio."},
                 "offset": {"description": "First line to return, 1-based (0 is treated as 1); defaults to 1.", "type": "integer", "minimum": 0},
                 "limit": {"description": "Maximum lines to return; defaults to 2000 and must be greater than 0.", "type": "integer", "exclusiveMinimum": 0},
                 "pages": {"description": "PDF page range such as \"2\" or \"3-7\", at most 20 pages, required when the PDF has more than 10 pages. Scanned pages are recognized locally with layout analysis (auto seal/table/formula when installed) and marked (OCR from <image_path>).", "type": "string"},
@@ -984,9 +992,16 @@ mod tests {
     fn read_schema_recommends_whole_file_media_before_segments() {
         let description = definition().description;
         assert!(description.contains("audio and video"));
-        assert!(description.contains("Omit start_seconds, end_seconds and fps"));
-        assert!(description.contains("metadata and samples of the whole file"));
-        assert!(description.contains("closer look"));
+        let mut text = description.as_str();
+        for hint in [
+            "overview",
+            "omit start_seconds, end_seconds and fps",
+            "closer look",
+            "resolution=original",
+            "scan=true",
+        ] {
+            text = text.split_once(hint).unwrap().1;
+        }
     }
 
     #[tokio::test]

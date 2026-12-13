@@ -2,6 +2,7 @@
 //! Never use a process-wide path index: two sessions may have attached different
 //! versions of the same path. Repeated projections only warn once per turn.
 use super::*;
+use crate::db::session_store::{GlobalPreferences, GlobalSetting, Stores};
 use crate::native_engine::tool_loop::EngineEvent;
 use std::{
     cell::RefCell,
@@ -13,22 +14,39 @@ use tokio::sync::mpsc;
 
 struct Turn {
     events: mpsc::Sender<EngineEvent>,
+    stores: Option<std::sync::Arc<Stores>>,
     warned: RefCell<HashSet<String>>,
     sources: RefCell<HashMap<PathBuf, (u64, SystemTime)>>,
 }
 
 tokio::task_local! { static TURN: Turn; }
 
-pub(crate) async fn scope<F: Future>(events: mpsc::Sender<EngineEvent>, future: F) -> F::Output {
+pub(crate) async fn scope<F: Future>(
+    events: mpsc::Sender<EngineEvent>,
+    stores: Option<std::sync::Arc<Stores>>,
+    future: F,
+) -> F::Output {
     TURN.scope(
         Turn {
             events,
+            stores,
             warned: RefCell::default(),
             sources: RefCell::default(),
         },
         future,
     )
     .await
+}
+
+pub(super) fn voice() -> Result<Option<crate::services::voice::VoiceConfig>> {
+    let Ok(Some(stores)) = TURN.try_with(|turn| turn.stores.clone()) else {
+        return Ok(None);
+    };
+    stores.global_preference(GlobalSetting::MachinePreference("voice"))
+}
+
+pub(super) fn progress(message: String) {
+    let _ = TURN.try_with(|turn| turn.events.try_send(EngineEvent::MediaNotice(message)));
 }
 
 pub(super) fn remember(snapshot: &Snapshot) {
@@ -42,9 +60,16 @@ pub(super) fn remember(snapshot: &Snapshot) {
 }
 
 pub(crate) fn validate_segment(path: &Path, args: &Value) -> Result<()> {
-    if !["start_seconds", "end_seconds", "fps"]
-        .iter()
-        .any(|k| args[*k].is_number())
+    if ![
+        "start_seconds",
+        "end_seconds",
+        "fps",
+        "resolution",
+        "output",
+        "scan",
+    ]
+    .iter()
+    .any(|k| !args[*k].is_null())
     {
         return Ok(());
     }

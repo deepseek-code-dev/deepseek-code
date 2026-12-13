@@ -2,7 +2,12 @@
 //! files. Never infer a playlist demuxer from untrusted input.
 use super::*;
 use std::{process::Stdio, time::Duration};
-use tokio::{io::AsyncReadExt, process::Command};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    process::Command,
+};
+
+pub(super) const MAX_FRAME: usize = 5 * 1024 * 1024;
 
 pub(super) async fn run(mut command: Command, limit: usize) -> Result<Vec<u8>> {
     tokio::time::timeout(Duration::from_secs(10), async move {
@@ -104,25 +109,125 @@ fn seek(path: &Path, mime: &str, start: f64) -> Command {
     cmd
 }
 
-pub(super) async fn frame(path: &Path, mime: &str, time: f64) -> Result<Vec<u8>> {
-    let mut cmd = seek(path, mime, time);
+pub(super) fn video(path: &Path, mime: &str, start: f64, filter: &str) -> Command {
+    let mut cmd = Command::new("ffmpeg");
     cmd.args([
-        "-frames:v",
+        "-nostdin",
+        "-hide_banner",
+        "-nostats",
+        "-xerror",
+        "-threads",
+        "4",
+        "-filter_threads",
         "1",
+        "-max_pixels",
+        "40000000",
+        "-ss",
+        &format!("{start:.6}"),
+    ]);
+    input(&mut cmd, mime, path);
+    // The filter's PTS is relative to the input seek. Use integer microseconds,
+    // not showinfo's rounded pts_time or an assumed constant frame rate.
+    cmd.args([
+        "-v",
+        "info",
+        "-map",
+        "0:V:0",
         "-an",
         "-vf",
-        "scale=w='min(960,iw)':h='min(720,ih)':force_original_aspect_ratio=decrease",
+        &format!("{filter},settb=AVTB,showinfo=checksum=0"),
+        "-fps_mode",
+        "passthrough",
         "-threads",
         "1",
-        "-c:v",
-        "mjpeg",
-        "-q:v",
-        "3",
-        "-f",
-        "image2pipe",
-        "pipe:1",
     ]);
-    run(cmd, 512 * 1024).await
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped());
+    cmd
+}
+
+pub(super) async fn timestamps(
+    stderr: tokio::process::ChildStderr,
+    start: f64,
+    mut emit: impl FnMut(f64) -> Result<()>,
+) -> Result<()> {
+    let mut reader = BufReader::new(stderr);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if (&mut reader)
+            .take(8192)
+            .read_until(b'\n', &mut line)
+            .await?
+            == 0
+        {
+            break;
+        }
+        if !line.starts_with(b"[Parsed_showinfo_") {
+            continue;
+        }
+        let line = String::from_utf8_lossy(&line);
+        if let Some((_, rest)) = line.split_once(" pts:") {
+            let pts = rest
+                .split_whitespace()
+                .next()
+                .context("Missing frame timestamp")?
+                .parse::<i64>()?;
+            emit(start + pts as f64 / 1_000_000.)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn frame(
+    path: &Path,
+    mime: &str,
+    time: f64,
+    original: bool,
+) -> Result<(f64, Vec<u8>)> {
+    let filter = if original {
+        "null"
+    } else {
+        "scale=w='min(960,iw)':h='min(720,ih)':force_original_aspect_ratio=decrease"
+    };
+    let limit = if original { MAX_FRAME } else { 512 * 1024 };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut child = video(path, mime, time, filter)
+            .args([
+                "-frames:v",
+                "1",
+                "-c:v",
+                "mjpeg",
+                "-q:v",
+                if original { "2" } else { "3" },
+                "-f",
+                "image2pipe",
+                "pipe:1",
+            ])
+            .spawn()?;
+        let mut first = None;
+        let mut jpeg = Vec::new();
+        let mut out = child.stdout.take().unwrap().take(limit as u64 + 1);
+        let timing = timestamps(child.stderr.take().unwrap(), time, |t| {
+            first.get_or_insert(t);
+            Ok(())
+        });
+        tokio::try_join!(timing, async {
+            out.read_to_end(&mut jpeg).await?;
+            ensure!(jpeg.len() <= limit, "Frame exceeds {limit} bytes");
+            Ok(())
+        })?;
+        ensure!(
+            child.wait().await?.success() && !jpeg.is_empty(),
+            "{0}",
+            source::DECODE_ERROR
+        );
+        Ok((first.context("Missing frame timestamp")?, jpeg))
+    })
+    .await
+    .context("Frame decoder exceeded 10 seconds")?
 }
 
 pub(super) async fn audio(path: &Path, mime: &str, start: f64, length: f64) -> Result<Vec<u8>> {

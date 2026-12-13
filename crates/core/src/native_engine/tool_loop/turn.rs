@@ -451,6 +451,7 @@ impl ToolLoopExecutor {
                                 Default::default(),
                                 crate::media::scope(
                                     self.event_tx.clone(),
+                                    self.goal_db.clone(),
                                     // Keep the turn body out of the nested task-local scopes.
                                     Box::pin(self.execute_scoped(main_turn)),
                                 ),

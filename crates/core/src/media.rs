@@ -16,7 +16,9 @@ mod delivery;
 mod pdf;
 pub(crate) use pdf::defer_missing_ocr;
 mod sample;
+mod scan;
 mod source;
+mod transcript;
 mod turn;
 pub use source::from_path;
 pub(crate) use source::{read_path, read_path_sync};
@@ -84,12 +86,27 @@ struct Snapshot {
     start_seconds: Option<f64>,
     end_seconds: Option<f64>,
     fps: Option<f64>,
+    #[serde(default)]
+    output: Output,
+    #[serde(default)]
+    original: bool,
+    #[serde(default)]
+    scan: bool,
     // A Read result already contains OCR/text for exactly this range.
     read: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     missing_text: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     missing_ocr_pages: Vec<u32>,
+}
+
+#[derive(Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Output {
+    #[default]
+    Both,
+    Frames,
+    Audio,
 }
 
 fn root() -> Result<PathBuf> {
@@ -125,6 +142,9 @@ impl Snapshot {
             start_seconds: input["start_seconds"].as_f64(),
             end_seconds: input["end_seconds"].as_f64(),
             fps: input["fps"].as_f64(),
+            output: serde_json::from_value(input["output"].clone()).unwrap_or_default(),
+            original: input["resolution"] == "original",
+            scan: input["scan"] == true,
             read: args.is_some(),
             missing_text: input["missing_text"] == true,
             missing_ocr_pages: Vec::new(),

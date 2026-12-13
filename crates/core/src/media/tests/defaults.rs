@@ -5,23 +5,22 @@ use tokio::{process::Command, sync::mpsc};
 
 #[test]
 fn route_by_input_matrix() {
-    // Route, can send images, accepts original PDF, accepts audio, native video.
+    // Native video capability must never authorize uploading a video.
     let routes = [
-        (Route::Codex, true, false, true, false),
-        (Route::Responses, true, true, true, false),
-        (Route::Chat, true, true, true, false),
-        (Route::Anthropic, true, true, false, false),
-        (Route::Gemini, true, true, true, true),
-        (Route::Other, false, false, false, false),
+        (Route::Codex, true, false, true),
+        (Route::Responses, true, true, true),
+        (Route::Chat, true, true, true),
+        (Route::Anthropic, true, true, false),
+        (Route::Gemini, true, true, true),
+        (Route::Other, false, false, false),
     ];
     let states = [None, Some(false), Some(true)];
-    for (route, images, documents, sound, native) in routes {
-        for n in 0..81 {
+    for (route, images, documents, sound) in routes {
+        for n in 0..27 {
             let input = Inputs {
                 image: states[n % 3],
                 pdf: states[n / 3 % 3],
                 audio: states[n / 9 % 3],
-                video: states[n / 27],
                 pdf_text_only: false,
             };
             let frames = images && input.image != Some(false);
@@ -43,15 +42,7 @@ fn route_by_input_matrix() {
                 ("audio/mpeg", false, if audio { Original } else { Note }),
                 ("audio/wav", true, if audio { Audio } else { Note }),
                 ("audio/flac", false, if audio { Audio } else { Note }),
-                (
-                    "video/mp4",
-                    false,
-                    if native && input.video == Some(true) {
-                        Original
-                    } else {
-                        video()
-                    },
-                ),
+                ("video/mp4", false, video()),
                 ("video/mp4", true, video()),
             ] {
                 assert_eq!(
@@ -121,7 +112,7 @@ async fn undeclared_audio_warns_user_once_and_never_sends_bytes() {
     let (tx, mut rx) = mpsc::channel(8);
     with_account_scope(
         account(dir.path()),
-        scope(tx, async {
+        scope(tx, None, async {
             let block = store(&root().unwrap(), "voice.mp3", b"ID3fixture", None).unwrap();
             for _ in 0..2 {
                 let result = expand(request(&block), &unknown(), "openai-codex-responses")
@@ -234,7 +225,7 @@ async fn large_path_samples_survive_resume_and_reject_changed_or_deleted_segment
     let config = model(&["text", "image", "audio"]);
     let saved = with_account_scope(
         account(dir.path()),
-        scope(tx.clone(), async {
+        scope(tx.clone(), None, async {
             let original = expand(request(&block), &unknown(), "openai-codex-responses")
                 .await
                 .to_string();
@@ -273,7 +264,7 @@ async fn large_path_samples_survive_resume_and_reject_changed_or_deleted_segment
     fs::remove_file(&path).unwrap();
     with_account_scope(
         account(dir.path()),
-        scope(tx.clone(), async {
+        scope(tx.clone(), None, async {
             let body: Value = serde_json::from_str(&saved).unwrap();
             let restored = expand(body.clone(), &config, "openai-codex-responses")
                 .await
@@ -285,8 +276,8 @@ async fn large_path_samples_survive_resume_and_reject_changed_or_deleted_segment
                     && restored.contains("omit start_seconds, end_seconds and fps")
             );
             assert!(
-                restored.contains("0.750s")
-                    && restored.contains("1.250s")
+                restored.contains("0.800s")
+                    && restored.contains("1.300s")
                     && restored.contains("opaque")
             );
             let error = crate::tools::read::execute_bound_async(args, cwd, None, tx)
