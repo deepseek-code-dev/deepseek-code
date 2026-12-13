@@ -45,10 +45,11 @@ pub(crate) fn plaintext_parts<'a>(
         .filter(|text| !text.trim().is_empty())
 }
 
-pub(crate) fn plaintext_only(item: &Value) -> Option<Value> {
+pub(crate) fn plaintext_only(item: &Value, summary_only: bool) -> Option<Value> {
     let mut portable = serde_json::json!({"type":"reasoning"});
     for (field, kind) in [("summary", "summary_text"), ("content", "reasoning_text")] {
-        if !item[field].is_array() {
+        // Codex rejects nonempty reasoning.content. Never relabel raw text as a summary.
+        if (summary_only && field == "content") || !item[field].is_array() {
             continue;
         }
         let parts: Vec<_> = plaintext_parts(item, field)
@@ -106,7 +107,7 @@ mod tests {
             "summary": [{"type": "summary_text", "text": "plan", "annotations":[{"url":"private"}]}],
             "encrypted_content": "opaque"
         });
-        let portable = plaintext_only(&item).unwrap();
+        let portable = plaintext_only(&item, false).unwrap();
         assert_eq!(
             portable,
             json!({"type":"reasoning","summary":[{"type":"summary_text","text":"plan"}]})
@@ -119,10 +120,8 @@ mod tests {
 
     #[test]
     fn encrypted_only_reasoning_has_no_portable_form() {
-        assert!(plaintext_only(&json!({
-            "type": "reasoning",
-            "encrypted_content": "opaque"
-        }))
-        .is_none());
+        let item = json!({"type":"reasoning", "encrypted_content":"opaque"});
+        assert!(plaintext_only(&item, false).is_none());
+        assert!(plaintext_only(&item, true).is_none());
     }
 }

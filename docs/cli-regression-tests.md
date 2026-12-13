@@ -2307,6 +2307,7 @@ cargo check --locked -p deepseek-code-desktop --all-targets
 2. 跨用户轮次重建历史（`replay_rows` / `SessionStore::model_history`）以及会话 fork 后，工具调用步、最终回复步和 0 工具调用回合均按各自步骤恢复 `provider_content`，`apply_persisted_boundary` 保留当前会话库已验证的原生输出，并继续支持旧版 `reasoning_only: true` 记录及剥离伪造状态；同源（`provider` 与 `model` 一致）请求原样回放该 item（密文或明文）。切换模型/提供商时按目标 `reasoning_replay` 处理：`plaintext` / `both` 发送剥掉 `encrypted_content` 和 `id` 的明文部分，`encrypted` / `none` 省略，异源且只有密文时始终省略；不产生空 `output_text` assistant 包装。异源保留 ID 会让 Codex 类上游以 `Item with id ... not found` 返回 404。
 3. 引擎在 `flush_replay_segment`（例如轮内中途 steer / 排队消息、peer 消息或自动压缩触发 `reload_session_history`）前，统一将当轮已完成请求快照（合并宿主已写入快照，不覆盖）同步刷新进 `session.db`，使 CLI/Desktop/Subagent/SDK 均不丢失当轮已完成步的 `encrypted_content` 与前缀缓存。
 4. 目标能力 `reasoning_replay` 未配置时按模型名推断：OpenAI 家族（`gpt-4.1` / `gpt-4o` / `gpt-5` / `gpt-6` / `o1` / `o3` / `o4` / `codex` / `chatgpt`）为 `both`，其余（`deepseek`、`kimi`、`qwen`、`glm`、`llama`、`mistral` 及未知模型）为 `plaintext`；provider 配置中的显式值优先，`none` 可完全关闭回放。
+5. DeepSeek Responses 返回同时带 `summary` 和 `content` 的推理项时，保存并重载会话后两者都应保留。切换到 `gpt-6.3-astra` 或 Codex，普通请求和原生压缩请求的异源推理只能带非空 `summary`，不能带 `content`、`id` 或 `encrypted_content`；仅有原始推理文本时省略整项，避免 `input[N].content` 返回 `array_above_max_length`。普通消息、工具配对、同源回放和其他模型的明文回放不变。
 
 自动回归：
 
@@ -2317,6 +2318,7 @@ cargo test --locked -p deepseek-code-core --lib native_engine::provider_runtime:
 cargo test --locked -p deepseek-code-core --lib runtime::model_history_step_replay_tests
 cargo test --locked -p deepseek-code-core --test compaction responses_cross_turn_reasoning::
 cargo test --locked -p deepseek-code-core --test session_db -- session_db_delivery::round2_partial_and_full_forks_preserve_snapshot_shapes
+cargo test --locked -p deepseek-code-cli --test diagnostics codex_websocket::switching_to_astra_and_back_preserves_websocket_reasoning_at_its_source
 cargo check --locked -p deepseek-code-cli --all-targets
 cargo check --locked -p deepseek-code-desktop --all-targets
 ```

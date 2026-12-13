@@ -10,6 +10,83 @@ mod stable_prefix;
 const CALLS: usize = 5;
 
 #[tokio::test]
+async fn switching_to_astra_and_back_preserves_websocket_reasoning_at_its_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    fs::write(dir.path().join("proof0.txt"), "switch proof").unwrap();
+    let session = uuid::Uuid::new_v4().to_string();
+    let source = "opencode-go/deepseek-v4.1-flash";
+    let target = "gpt-6.3-astra";
+    let summary = json!([{"type":"summary_text","text":"check proof"}]);
+    let original = json!({"type":"reasoning","id":"rs_source","summary":summary,
+        "content":[{"type":"reasoning_text","text":"check proof"}]});
+    let mut tool = mock::tool(0);
+    tool[1]["item"] = original.clone();
+    tool[3]["response"]["output"][0] = original.clone();
+    let mut steps = vec![tool, mock::answer(), mock::answer(), mock::answer()];
+    for (step, model) in steps.iter_mut().zip([source, source, target, source]) {
+        step.last_mut().unwrap()["response"]["model"] = json!(model);
+    }
+    let server = mock::Server::start(None, steps).await;
+    let models = [source, target].map(|id| {
+        json!({"id":id,"name":id,"api":"openai-codex-responses","enabled":true,
+            "context_window":128000,"max_tokens":4096,"supports_web_search":false})
+    });
+    deepseek_code_core::data_layout::write_config_file(
+        data.join("config/providers.json"),
+        json!([{"id":"fixture","name":"Fixture","base_url":server.base,"api_key":"fixture",
+            "api_format":"openai","builtin_id":"openai","enabled":true,"models":models}])
+        .to_string(),
+    )
+    .unwrap();
+    for (flag, model) in [
+        ("--session-id", source),
+        ("--resume", target),
+        ("--resume", source),
+    ] {
+        let mut cmd = cli(&data);
+        cmd.arg("--path").arg(dir.path()).args([
+            "--provider",
+            "fixture",
+            "--model",
+            model,
+            flag,
+            &session,
+            "--print",
+            "Check proof",
+        ]);
+        let out = tokio::time::timeout(Duration::from_secs(45), cmd.output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let log = server.log.lock().unwrap();
+    assert_eq!(log.sends.len(), 4);
+    assert!(log.sends.iter().all(|send| send.socket.is_some()));
+    for (index, model, expected) in [
+        (2, target, json!({"type":"reasoning","summary":summary})),
+        (3, source, original),
+    ] {
+        let body = &log.sends[index].body;
+        assert_eq!(body["model"], model);
+        let input = body["input"].as_array().unwrap();
+        let pos = input.iter().position(|v| v["type"] == "reasoning").unwrap();
+        assert_eq!(input[pos], expected);
+        assert_eq!(input[pos + 1]["type"], "function_call");
+        assert_eq!(input[pos + 2]["type"], "function_call_output");
+        assert_eq!(input[pos + 1]["call_id"], input[pos + 2]["call_id"]);
+        assert!(input[pos + 2]["output"]
+            .to_string()
+            .contains("switch proof"));
+    }
+}
+
+#[tokio::test]
 async fn media_mention_and_read_keep_incremental_websocket() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
