@@ -258,6 +258,12 @@ pub(super) async fn execute_builtin_tool(
             crate::tools::execute_tool_async(name, input, cwd).await?
         };
         if builtin_result_failed(name, &result) {
+            // Only successful Bash calls contribute a cwd to the batch.
+            if name == "Bash" {
+                if let Some(object) = result.as_object_mut() {
+                    object.remove("__cwd_commit");
+                }
+            }
             return Err(anyhow!(serde_json::to_string_pretty(&result)?));
         }
         if let Some(file) = file {

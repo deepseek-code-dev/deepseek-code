@@ -10,7 +10,12 @@ async fn builtin_errors_are_failures_in_serial_and_parallel_paths() {
     let cwd = temp.path().to_string_lossy().into_owned();
     let shell = if cfg!(windows) { "powershell" } else { "bash" };
     for (name, input, failure) in [
-        ("Bash", json!({"command":"exit 7","shell":shell}), true),
+        (
+            "Bash",
+            json!({"command":"echo __cwd_commit; exit 7","shell":shell,
+                "__cwd_state":temp.path().join("cwd-state"),"__cwd_defer_persist":true}),
+            true,
+        ),
         ("Bash", json!({"command":"echo ok","shell":shell}), false),
         (
             "Edit",
@@ -32,6 +37,13 @@ async fn builtin_errors_are_failures_in_serial_and_parallel_paths() {
         )
         .await;
         assert_eq!(result.is_err(), failure, "{name}: {result:?}");
+        if name == "Bash" && failure {
+            let error: Value = serde_json::from_str(&result.unwrap_err().to_string()).unwrap();
+            assert!(error.get("__cwd_commit").is_none(), "{error}");
+            assert_eq!(error["stdout"].as_str().unwrap().trim(), "__cwd_commit");
+            assert_eq!(error["exit_code"], 7);
+            assert_eq!(error["success"], false);
+        }
         let mut executor = ToolLoopExecutor::new(
             provider.clone(),
             vec![],
