@@ -208,7 +208,7 @@ impl ToolLoopExecutor {
     /// context reminders open the first user message, and recorded turn
     /// context follows the message it was recorded for.
     fn context_usage_reminder(&self) -> Option<String> {
-        if self.compaction_queued {
+        if self.requested_compaction.is_some() || !self.compaction_gate.may_start() {
             return None;
         }
         let (used, window) = self.context_usage?;
@@ -232,7 +232,7 @@ impl ToolLoopExecutor {
             return None;
         }
         let percent = used.saturating_mul(100) / window;
-        Some(format!("<system-reminder>\nEstimated context-window usage is now {percent}% ({used}/{window} tokens), reaching the {threshold}% compaction threshold.\n\nCall `CompactContext` once now. Set `keep` to a concise description of what compaction must preserve: the user's current goal and constraints, completed and pending work, key decisions, relevant file paths, verification results and unresolved failures, and the next steps.\n\nThis only queues compaction before the next user message; it does not compact the conversation immediately. After the call, continue the current task normally. If compaction is already queued or the tool refuses the request, do not retry in a loop.\n</system-reminder>"))
+        Some(format!("<system-reminder>\nEstimated context-window usage is now {percent}% ({used}/{window} tokens), reaching the {threshold}% compaction threshold.\n\nCall `CompactContext` once now. Set `keep` to a concise description of what compaction must preserve: the user's current goal and constraints, completed and pending work, key decisions, relevant file paths, verification results and unresolved failures, and the next steps.\n\nCompaction runs immediately after this tool batch. Continue the current task from the summary without waiting for user input. If the call fails or is refused, do not retry in a loop.\n</system-reminder>"))
     }
 
     pub(super) fn message_additions(&self, messages: &[Value]) -> Vec<MessageAdditions> {

@@ -1218,12 +1218,17 @@ fn tool_load_has_no_agent_listing_when_agent_cannot_load() {
     );
 }
 
-/// A session-backed executor, as the CLI runs it: CompactContext also needs the
-/// database and conversation it would write the request to.
+/// CompactContext needs an active assistant segment in a session-backed executor.
 fn context_executor(root: &std::path::Path) -> ToolLoopExecutor {
     let db = Arc::new(crate::db::session_store::Stores::open(root).unwrap());
-    db.create("tool-loading-fixture", Default::default()).unwrap();
-    executor(root).with_goal_state(db)
+    let shard = db
+        .create("tool-loading-fixture", Default::default())
+        .unwrap();
+    executor(root)
+        .with_goal_state(db)
+        .with_executor_history(ExecutorHistory::Session(shard))
+        .unwrap()
+        .with_parent_message_id("assistant".into())
 }
 
 #[test]
@@ -1295,11 +1300,15 @@ async fn compact_context_runs_without_tool_load() {
         )
         .await;
     assert!(!failed, "{output}");
-    assert!(output.starts_with("Compaction queued."), "{output}");
+    assert!(output.contains("before the next model request"), "{output}");
+    assert_eq!(
+        executor.requested_compaction.as_deref(),
+        Some("Preserve open work")
+    );
 }
 
 fn expected_context_usage_reminder(used: u64, threshold: u8) -> String {
-    format!("<system-reminder>\nEstimated context-window usage is now {used}% ({used}/100 tokens), reaching the {threshold}% compaction threshold.\n\nCall `CompactContext` once now. Set `keep` to a concise description of what compaction must preserve: the user's current goal and constraints, completed and pending work, key decisions, relevant file paths, verification results and unresolved failures, and the next steps.\n\nThis only queues compaction before the next user message; it does not compact the conversation immediately. After the call, continue the current task normally. If compaction is already queued or the tool refuses the request, do not retry in a loop.\n</system-reminder>")
+    format!("<system-reminder>\nEstimated context-window usage is now {used}% ({used}/100 tokens), reaching the {threshold}% compaction threshold.\n\nCall `CompactContext` once now. Set `keep` to a concise description of what compaction must preserve: the user's current goal and constraints, completed and pending work, key decisions, relevant file paths, verification results and unresolved failures, and the next steps.\n\nCompaction runs immediately after this tool batch. Continue the current task from the summary without waiting for user input. If the call fails or is refused, do not retry in a loop.\n</system-reminder>")
 }
 
 #[test]
@@ -1407,7 +1416,7 @@ async fn compact_context_stops_repeating_reminder_and_respects_configured_min_pe
         .await;
     assert!(failed, "{output}");
     assert!(output.contains("at least 30% is required"), "{output}");
-    assert!(!executor.compaction_queued);
+    assert!(executor.requested_compaction.is_none());
 
     executor.context_usage = Some((60, 100));
     let messages = [json!({"role":"user","content":"continue"})];
@@ -1420,7 +1429,7 @@ async fn compact_context_stops_repeating_reminder_and_respects_configured_min_pe
         )
         .await;
     assert!(!failed, "{output}");
-    assert!(executor.compaction_queued);
+    assert!(executor.requested_compaction.is_some());
     assert!(executor.message_additions(&messages)[0].1.is_empty());
 }
 
@@ -1446,7 +1455,7 @@ async fn compact_context_reports_the_validation_cause() {
         )
         .await;
     assert!(failed, "{output}");
-    assert!(output.contains("queue compaction failed"), "{output}");
+    assert!(!output.contains("queue compaction failed"), "{output}");
     assert!(
         output.contains(
             "Compaction not needed: the context is 5% of the window (at least 10% is required)."

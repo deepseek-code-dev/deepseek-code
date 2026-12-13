@@ -160,7 +160,7 @@ impl ToolLoopExecutor {
             let mut active_durable_len = durable_len;
             let mut mid_turn_managed = false;
             if iteration > 0 {
-                match Box::pin(self.maybe_mid_turn_auto_compact(
+                match Box::pin(self.maybe_compact_mid_turn(
                     gate,
                     &full_text,
                     &mut request_messages,
@@ -902,6 +902,17 @@ impl ToolLoopExecutor {
                     self.push_anthropic_reminder(&mut conversation_messages, reminder);
                 }
                 after_tool_results = true;
+                if self.requested_compaction.is_some()
+                    && Box::pin(self.compact_after_tools(
+                        gate,
+                        &mut full_text,
+                        &mut conversation_messages,
+                        Self::render_anthropic_rows,
+                    ))
+                    .await?
+                {
+                    return Ok((full_text, Some("interrupted".into())));
+                }
                 if self.pending_plan_reset.is_some() {
                     self.retain_in_flight_additions(&conversation_messages)?;
                 }

@@ -485,20 +485,26 @@ impl ToolLoopExecutor {
                 let (used, window) = self.context_usage.context(
                     "CompactContext is only available in an interactive terminal session",
                 )?;
-                crate::services::compaction_requests::request(
-                    &self
-                        .session_search_storage()
-                        .context("Compaction history unavailable")?,
-                    self.conv_id.as_deref().unwrap(),
-                    keep,
-                    used,
-                    window,
-                )
+                let Some(ExecutorHistory::Session(shard)) = &self.executor_history else {
+                    anyhow::bail!("Compaction history unavailable");
+                };
+                anyhow::ensure!(
+                    self.parent_message_id.is_some() && self.in_flight_window.is_none(),
+                    "CompactContext requires an active session transcript"
+                );
+                let minimum = shard
+                    .read(|r| r.setting(crate::db::session_store::settings::PREFERENCES))?
+                    .unwrap_or_default()
+                    .compact_min_percent();
+                crate::services::compaction_requests::validate(keep, used, window, minimum)?;
+                anyhow::ensure!(
+                    self.compaction_gate.may_start(),
+                    "Compaction is in cooldown"
+                );
+                self.requested_compaction = Some(keep.to_owned());
+                Ok("Compacting after this tool batch, before the next model request. Continue the current task without repeating the call.".into())
             })();
             let failed = result.is_err();
-            if !failed {
-                self.compaction_queued = true;
-            }
             return CallStep::Finished((
                 tool_input.clone(),
                 result.unwrap_or_else(|error| format!("{error:#}")),

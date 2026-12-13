@@ -560,10 +560,36 @@ impl ToolLoopExecutor {
         Ok(())
     }
 
-    /// Check the session's `/autocompact` threshold between tool iterations.
+    /// Run after all sibling results have been recorded, before admitting any
+    /// new input or checking the iteration limit. Return true on cancellation.
+    pub(super) async fn compact_after_tools<
+        M: serde::Serialize + serde::de::DeserializeOwned + Clone,
+    >(
+        &mut self,
+        gate: &AutoCompactionGate,
+        text: &mut String,
+        window: &mut Vec<M>,
+        encode: WireRowEncoder<M>,
+    ) -> Result<bool> {
+        if self.pending_plan_reset.is_some() {
+            // The user's approved context reset supersedes this batch's request.
+            self.requested_compaction = None;
+            return Ok(false);
+        }
+        let outcome = self
+            .maybe_compact_mid_turn(gate, text, window, window.len(), encode)
+            .await?;
+        self.requested_compaction = None;
+        if matches!(outcome, MidTurnCompact::Compacted) {
+            text.clear();
+        }
+        Ok(matches!(outcome, MidTurnCompact::Cancelled))
+    }
+
+    /// Honor CompactContext or check `/autocompact` between tool iterations.
     /// Compact the active segment before prefix-only replay runs out of room.
     /// Only a failed generation may advance the microcompact cursor.
-    pub(super) async fn maybe_mid_turn_auto_compact<
+    pub(super) async fn maybe_compact_mid_turn<
         M: serde::Serialize + serde::de::DeserializeOwned + Clone,
     >(
         &mut self,
@@ -589,36 +615,39 @@ impl ToolLoopExecutor {
             self.flush_replay_segment(&shard, Some(current_text))?;
             return Ok(MidTurnCompact::Managed);
         }
-        let prefs = shard
-            .read(|r| r.setting(crate::db::session_store::settings::PREFERENCES))?
-            .unwrap_or_default();
-        let Some(context_window) = self
-            .provider
-            .model
-            .context_window
-            .filter(|value| *value > 0)
-            .map(u64::from)
-        else {
-            return Ok(MidTurnCompact::Unmanaged);
-        };
-        let Some(threshold) = prefs.autocompact_tokens(context_window) else {
-            return Ok(MidTurnCompact::Unmanaged);
-        };
-        // A high configured threshold can leave less than the output reserve.
-        // Only the mid-turn path can roll over a single, still-active segment.
-        let capacity = context_window.saturating_sub(u64::from(self.max_tokens));
-        let threshold = threshold.min(capacity + 1);
         let values = |messages: &[M]| {
             messages
                 .iter()
                 .map(serde_json::to_value)
                 .collect::<serde_json::Result<Vec<_>>>()
         };
-        let rows = values(window)?;
-        let estimated = self.estimated_input_tokens(TokenCounter::estimate(&rows) as u64);
-        if estimated < threshold {
-            return Ok(MidTurnCompact::Managed);
-        }
+        let (threshold, notice) = if self.requested_compaction.is_some() {
+            // The tool already checked the independent compact-min setting.
+            (
+                None,
+                "Compacting the conversation as the model requested…".into(),
+            )
+        } else {
+            let prefs = shard
+                .read(|r| r.setting(crate::db::session_store::settings::PREFERENCES))?
+                .unwrap_or_default();
+            let context_window = u64::from(self.provider.model.context_window.unwrap_or_default());
+            let Some(threshold) = prefs.autocompact_tokens(context_window) else {
+                return Ok(MidTurnCompact::Unmanaged);
+            };
+            // A high configured threshold can leave less than the output reserve.
+            let capacity = context_window.saturating_sub(u64::from(self.max_tokens));
+            let threshold = threshold.min(capacity + 1);
+            let rows = values(window)?;
+            let estimated = self.estimated_input_tokens(TokenCounter::estimate(&rows) as u64);
+            if estimated < threshold {
+                return Ok(MidTurnCompact::Managed);
+            }
+            let notice = format!(
+                "Auto-compacting conversation (estimated {estimated} tokens, threshold {threshold})…"
+            );
+            (Some(threshold), notice)
+        };
 
         // Flush the active segment's tool calls and text before reloading so
         // both microcompact and full summarization see the latest progress.
@@ -637,7 +666,7 @@ impl ToolLoopExecutor {
         if !self.pending_inputs.is_empty() {
             return Ok(MidTurnCompact::Synced);
         }
-        if microcompact_changed {
+        if let Some(threshold) = threshold.filter(|_| microcompact_changed) {
             let post_micro_rows = values(window)?;
             let post_micro = (TokenCounter::estimate(&post_micro_rows) as u64)
                 .saturating_add(self.last_request_overhead_tokens);
@@ -663,9 +692,6 @@ impl ToolLoopExecutor {
         }
 
         let started = std::time::Instant::now();
-        let notice = format!(
-            "Auto-compacting conversation (estimated {estimated} tokens, threshold {threshold})…"
-        );
         let _compaction_activity = crate::services::compaction::CompactionActivityGuard::start(
             shard.scoped_stores().data_dir(),
             &conv_id,
@@ -680,12 +706,16 @@ impl ToolLoopExecutor {
             shard.read(|r| r.mid_turn_compaction_fence())?;
         let mut warnings = Vec::new();
         let mut focus = MID_TURN_CONTINUATION_FOCUS.to_owned();
+        if let Some(keep) = &self.requested_compaction {
+            focus.push_str("\n\nCompactContext instructions:\n");
+            focus.push_str(keep);
+        }
         if let Some(hooks) = &self.hooks {
             match hooks
                 .run(
                     crate::services::tool_hooks::HookEvent::PreCompact,
                     &conv_id,
-                    json!({"trigger": "auto", "custom_instructions": Value::Null}),
+                    json!({"trigger": "auto", "custom_instructions": self.requested_compaction}),
                 )
                 .await
             {
@@ -873,7 +903,9 @@ impl ToolLoopExecutor {
         let post_compact_rows = values(window)?;
         let post_compact = (TokenCounter::estimate(&post_compact_rows) as u64)
             .saturating_add(self.last_request_overhead_tokens);
-        if post_compact >= threshold * 90 / 100 {
+        // A requested cut runs just before the next automatic threshold check.
+        // Give the continuation a chance to run before another full summary.
+        if threshold.is_none_or(|threshold| post_compact >= threshold * 90 / 100) {
             gate.defer_threshold();
         }
         Ok(MidTurnCompact::Compacted)
@@ -1161,7 +1193,6 @@ impl ToolLoopExecutor {
         if let (Some(after), Some((_, window))) = (after, self.context_usage) {
             self.context_usage = Some((after, window));
         }
-        self.compaction_queued = false;
         report.measure(generated, after);
         report.duration_ms = started.elapsed().as_millis() as u64;
         report.save_notice(&shard.repository());

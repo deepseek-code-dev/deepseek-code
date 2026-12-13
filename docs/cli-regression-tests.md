@@ -606,7 +606,7 @@ cargo test --locked -p deepseek-code-cli --bin dcl -- monitor_events_are_queued_
 
 21. 显示：SDK `system/init` 和模型工具列表使用 `ToolLoad`。CLI 普通模式、进度行、紧凑分组以及恢复后的滚动记录显示 `ToolLoad(Read, Grep)`。长列表截断且保留右括号。64 列的紧凑模式保留 `ToolLoad(…)`，展开和折叠两种状态均可验证。回退活动行显示带名称的调用标签。浏览器工作明细和轨迹使用相同名称格式。
 
-22. `CompactContext` 常驻与提醒：有本地终端用量快照和会话存储时，首次请求直接携带工具，不需要 `ToolLoad`；无快照、子代理及既有不可用宿主保持不携带。默认提醒阈值为 60%，59% 不提醒，60% 和 65% 提醒；`/config compact-reminder default|30..95[%]` 与 Config 面板的 `Compact reminder` 行修改同一会话设置，自定义 70% 时 60% 不提醒、70% 提醒。工具双关时不提醒，既有 30% 排队校验不变。运行 core 的 `native_engine::tool_loop::tool_loading_policy_tests`、`services::customization::tests`，CLI 的 `config_sets_and_resets_the_compact_reminder_threshold`、设置持久化/非法值测试及 `--test worker_sessions session_worker::compact_context_is_offered_in_a_worker_terminal_session`。真实终端另用本地 mock 准备约 60% 历史，打开 `/config` 面板修改阈值，核对默认与自定义提醒、首次请求工具 schema，以及模型直接调用后返回 `Compaction queued.`。
+22. `CompactContext` 常驻与提醒：有本地终端用量快照和会话存储时，首次请求直接携带工具，不需要 `ToolLoad`；无快照、子代理及既有不可用宿主保持不携带。默认提醒阈值为 60%（窗口至少 1M 时为 40%）；`/config compact-reminder default|30..95[%]` 与 Config 面板的 `Compact reminder` 行修改同一会话设置，自定义 70% 时 60% 不提醒、70% 提醒。工具双关时不提醒。运行 core 的 `native_engine::tool_loop::tool_loading_policy_tests`、`services::customization::tests`，CLI 的 `config_sets_and_resets_the_compact_reminder_threshold`、设置持久化/非法值测试及 `--test worker_sessions session_worker::compact_context_is_offered_in_a_worker_terminal_session`。真实终端另用本地 mock 准备约 60% 历史，打开 `/config` 面板修改阈值，核对默认与自定义提醒、首次请求工具 schema 和同回合压缩（见“模型请求压缩”）。
 
 自动回归：`cargo test --locked -p deepseek-code-core --lib -- tool_loading_tests tool_loading_policy_tests tool_loading_restore_tests code_prompt_tests prompt:: services::customization`，以及 `cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::`。
 provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions、Responses：
@@ -1776,15 +1776,15 @@ ToolScript 保持按需加载。Router 可以加载它来组合允许的工具�
 
 ### 模型请求压缩（CompactContext）
 
-模型在任务完成后可以请求在下一条用户消息前压缩；当前回合继续用完整历史，请求不会立即执行。历史不足窗口 30% 或刚压缩过时拒绝。
+模型调用 `CompactContext` 后，当前批次的工具结果全部保存就立即压缩，在同一回合从摘要继续，不等待下一条用户消息。最低用量默认 10%，独立于 `/autocompact`。新版调用不写入下一轮队列，旧版已保存的请求仍可取用。
 
-1. `cargo test --locked -p deepseek-code-core --lib compaction_requests`：低于 30% 拒绝且不留请求；达到 30% 保存并只取用一次；刚压缩后只有一条用户消息时拒绝、两条后允许；后一次请求覆盖前一次。
-2. `cargo test --locked -p deepseek-code-core --lib tool_loading`：没有上下文用量快照时工具不在内置目录；`Some((50,100))` 时在目录中且默认按需加载；`delegation_depth = 1` 的子代理不提供；`tool_load_loads_compact_context_by_exact_name` 验证 `{"names":["CompactContext"]}` 在下一请求加入工具定义。
+1. `cargo test --locked -p deepseek-code-core --test compaction mid_turn_auto_compact::compact_context_`：关闭自动压缩，核对 OpenAI Chat、Anthropic、原生 Responses 的主请求 → 带 `keep` 的压缩请求 → 摘要续答顺序。同批 `Read` 的结果进入摘要输入。成功只提交一次且不重复提醒；生成失败保留已有历史，取消不续答，两者都不提交边界、不留待处理请求。
+2. `cargo test --locked -p deepseek-code-core --lib -- tool_loading compaction_requests`：没有上下文用量快照及子代理不提供工具；交互终端直接提供，`ToolLoad` 返回 `already_available`。低于默认或自定义最低用量时返回具体原因。兼测旧队列覆盖与一次性消费。
 3. `cargo test --locked -p deepseek-code-core --lib tool_load_reports_unknown_and_unavailable_names_without_loading_a_partial_list`：大小写错误、关键词、带 `select:` 前缀和逗号拼接的名称均被拒绝。返回具体的未知和不可用名称，混合请求不产生部分加载。
-4. `cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::compact_context_is_offered_in_a_worker_terminal_session`：真实会话 Worker（`worker_frontend` 提交、`persistent_worker` 以 `&mut None` 运行回合）中，ToolLoad 后下一请求包含 `CompactContext`。只看 `input.is_some()` 会把真实终端判为无主会话，去掉 Worker 目录判定时该用例失败。
+4. `cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::compact_context_is_offered_in_a_worker_terminal_session`：真实会话 Worker（`worker_frontend` 提交、`persistent_worker` 以 `&mut None` 运行回合）首次请求包含 `CompactContext`，0% 用量时直接调用返回最低用量提示。只看 `input.is_some()` 会把真实终端判为无主会话，去掉 Worker 目录判定时该用例失败。
 5. `cargo test --locked -p deepseek-code-cli --test tools_cli standalone::a_queued_request_compacts_before_the_next_prompt_with_the_keep_text`：真实 CLI + 本地 mock，排队的请求在下一提示前发送摘要请求并带上 `keep` 文本，之后的历史从新边界开始且请求行已被删除。
 6. `cargo test --locked -p deepseek-code-cli --test tools_cli standalone::manual_compact_clears_a_queued_request`：手动 `/compact` 成功后清除排队请求。
-7. 真实终端：在历史超过窗口 30% 的会话里，让模型完成任务并请求压缩；下一条提示时确认显示 `Compacting the conversation as the model requested…`，且摘要保留 `keep` 中列出的待办、决定和路径。工具默认按需加载，先经 ToolLoad 加载 `CompactContext`；SDK、`--print` 和子代理中不应出现该工具。回合实际在会话 Worker 里执行（`input` 为 `None`），有主判定必须同时接受 Worker 控制目录；远端/SDK 宿主不得据此启用。
+7. 真实终端：历史超过最低用量后，让模型直接调用 `CompactContext`，不再输入消息。确认当前回合显示压缩完成，后续主请求使用摘要并正常回复。再发一条消息，不能重复压缩。SDK、普通 `--print` 和子代理中不应出现该工具。
 
 ### 压缩后检索当前会话（ContextSearch）
 

@@ -91,6 +91,9 @@ pub(super) fn responses_sse(output: Value, delta_text: Option<&str>, input_token
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Failure {
     None,
+    Requested,
+    RequestedFailure,
+    RequestedCancel,
     GitBoundary,
     PlainBoundary,
     RetryTwice,
@@ -124,6 +127,11 @@ async fn run_with_failure(
     std::fs::write(&big_file, &marker_line).unwrap();
 
     let boundary_test = matches!(failure, Failure::GitBoundary | Failure::PlainBoundary);
+    let requested = matches!(
+        failure,
+        Failure::Requested | Failure::RequestedFailure | Failure::RequestedCancel
+    );
+    let cancel = matches!(failure, Failure::Cancel | Failure::RequestedCancel);
     if boundary_test {
         if failure == Failure::GitBoundary {
             assert!(std::process::Command::new("git").args(["init", "-q"])
@@ -184,7 +192,7 @@ async fn run_with_failure(
 
                 if path.ends_with("/responses/compact") {
                     let status = match failure {
-                        Failure::None | Failure::GitBoundary | Failure::PlainBoundary => None,
+                        Failure::None | Failure::Requested | Failure::GitBoundary | Failure::PlainBoundary => None,
                         Failure::SoftLimit if main_step.load(Ordering::SeqCst) >= 9 => None,
                         Failure::BadRequest => Some(StatusCode::BAD_REQUEST),
                         Failure::Unauthorized => Some(StatusCode::UNAUTHORIZED),
@@ -214,8 +222,11 @@ async fn run_with_failure(
                     if failure == Failure::RetryTwice && attempt == 1 {
                         assert!(now.duration_since(previous.unwrap()) >= std::time::Duration::from_secs(1));
                     }
-                    if failure == Failure::Cancel || (failure == Failure::RetryTwice && attempt < 2) {
-                        let wait = if failure == Failure::Cancel { "60" } else if attempt == 0 { "1" } else { "0" };
+                    if failure == Failure::RequestedFailure {
+                        return (StatusCode::UNAUTHORIZED, "summary refused").into_response();
+                    }
+                    if cancel || (failure == Failure::RetryTwice && attempt < 2) {
+                        let wait = if cancel { "60" } else if attempt == 0 { "1" } else { "0" };
                         return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", wait)], "summary failure").into_response();
                     }
                     if matches!(failure, Failure::SoftLimit | Failure::HardLimit | Failure::HardDuringCooldown) {
@@ -268,6 +279,26 @@ async fn run_with_failure(
                 }
 
                 let step = main_step.fetch_add(1, Ordering::SeqCst);
+                if requested && step == 0 {
+                    let args = json!({"keep": KEEP});
+                    let stream = match protocol {
+                        Protocol::OpenAIChat => openai_sse(
+                            json!({"tool_calls":[
+                                {"index":0,"id":"compact","type":"function","function":{"name":"CompactContext","arguments":args.to_string()}},
+                                {"index":1,"id":"read","type":"function","function":{"name":"Read","arguments":json!({"file_path":file_path}).to_string()}}
+                            ]}),
+                            "tool_calls",
+                            10_000,
+                        ),
+                        Protocol::Anthropic => anthropic_tool_sse("compact", "CompactContext", &args, 10_000),
+                        Protocol::OpenAIResponses => responses_sse(
+                            json!([{"type":"function_call","id":"fc-compact","call_id":"compact","name":"CompactContext","arguments":args.to_string()}]),
+                            None,
+                            10_000,
+                        ),
+                    };
+                    return ([("content-type", "text/event-stream")], stream).into_response();
+                }
                 let workspace = std::path::Path::new(&file_path).parent().unwrap();
                 // Change Git state only after recording the request, before the next iteration.
                 if boundary_test && matches!(step, 0 | 1) {
@@ -408,6 +439,9 @@ async fn run_with_failure(
         Arc::new(FileCache::new()),
     );
 
+    if requested {
+        engine.set_context_usage(Some((30_000, 48_000)));
+    }
     let format = match protocol {
         Protocol::Anthropic => ApiFormat::Anthropic,
         _ => ApiFormat::OpenAI,
@@ -431,7 +465,7 @@ async fn run_with_failure(
     let mut events = Vec::new();
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         while let Some(event) = rx.recv().await {
-            if failure == Failure::Cancel && matches!(&event, EngineEvent::RequestAttempt(v) if v["outcome"] == "retry_wait" && v["waitMs"] == 60000) {
+            if cancel && matches!(&event, EngineEvent::RequestAttempt(v) if v["outcome"] == "retry_wait" && v["waitMs"] == 60000) {
                 events.push(event);
                 break;
             }
@@ -589,6 +623,79 @@ fn assert_summary_only(body: &Value) {
     }
     assert!(wire.contains("Inspect evidence.txt and summarize findings"));
     assert!(wire.contains("BULKY_EVIDENCE_MARKER"));
+}
+
+const KEEP: &str = "Preserve the verification step for evidence.txt";
+
+#[tokio::test]
+async fn compact_context_runs_before_the_next_model_step_even_with_autocompact_off() {
+    for protocol in [
+        Protocol::OpenAIChat,
+        Protocol::Anthropic,
+        Protocol::OpenAIResponses,
+    ] {
+        let prefs = Preferences {
+            autocompact_off: true,
+            ..Default::default()
+        };
+        let (_dir, store, id, calls, events) =
+            run_with_failure(protocol, prefs, true, Failure::Requested).await;
+        assert_eq!(calls.len(), 3, "expected main, compaction, continuation");
+        assert!(calls[0]
+            .2
+            .to_string()
+            .contains("Call `CompactContext` once now"));
+        let compact = &calls[1].2;
+        let resumed = calls[2].2.to_string();
+        if protocol == Protocol::OpenAIResponses {
+            assert!(calls[1].0.ends_with("/responses/compact"));
+            assert!(compact["instructions"].to_string().contains(KEEP));
+            assert!(resumed.contains("opaque-mid-turn-summary"));
+        } else {
+            assert_eq!(calls[1].1["x-dcl-request-kind"], "compaction");
+            let focus = compact["messages"].as_array().unwrap().last().unwrap();
+            assert!(focus.to_string().contains(KEEP), "{focus}");
+            assert!(resumed.contains("MID_TURN_SUMMARY"));
+        }
+        if protocol == Protocol::OpenAIChat {
+            assert_summary_only(compact);
+            assert!(!resumed.contains("BULKY_EVIDENCE_MARKER_0123456789"));
+        }
+        assert!(resumed.contains("Continue executing the current task immediately"));
+        assert!(!resumed.contains("Call `CompactContext` once now"));
+        assert!(events.iter().any(|e| matches!(e, EngineEvent::CompactionNotice(text) if text.contains("as the model requested"))));
+        assert!(events.iter().any(|e| matches!(e, EngineEvent::MessageStop { full_text, .. } if full_text.contains("FINAL_ANSWER"))));
+        let shard = store.db.open_session(&id).unwrap();
+        assert_eq!(shard.read(|r| r.compaction_count()).unwrap(), 1);
+        let owner = shard.delivery_owner().unwrap();
+        assert!(owner.claim_compaction().unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn compact_context_failure_or_cancel_leaves_no_boundary_or_deferred_request() {
+    for failure in [Failure::RequestedFailure, Failure::RequestedCancel] {
+        let prefs = Preferences {
+            autocompact_off: true,
+            ..Default::default()
+        };
+        let (_dir, store, id, calls, events) =
+            run_with_failure(Protocol::OpenAIChat, prefs, true, failure).await;
+        assert_eq!(calls[1].1["x-dcl-request-kind"], "compaction");
+        if failure == Failure::RequestedCancel {
+            assert_eq!(calls.len(), 2);
+        } else {
+            assert_eq!(calls.len(), 3);
+            let resumed = calls[2].2.to_string();
+            assert!(resumed.contains("BULKY_EVIDENCE_MARKER_0123456789"));
+            assert!(!resumed.contains("Call `CompactContext` once now"));
+            assert!(events.iter().any(|e| matches!(e, EngineEvent::CompactionNotice(text) if text.contains("Continuing with the existing context"))));
+        }
+        let shard = store.db.open_session(&id).unwrap();
+        assert_eq!(shard.read(|r| r.compaction_count()).unwrap(), 0);
+        let owner = shard.delivery_owner().unwrap();
+        assert!(owner.claim_compaction().unwrap().is_none());
+    }
 }
 
 #[tokio::test]

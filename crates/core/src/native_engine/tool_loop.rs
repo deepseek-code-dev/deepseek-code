@@ -222,7 +222,8 @@ pub struct ToolLoopExecutor {
     /// by an interactive host before the turn. `None` keeps CompactContext
     /// unavailable, as in SDK, Desktop and child sessions.
     context_usage: Option<(u64, u64)>,
-    compaction_queued: bool,
+    /// Keep instructions for the current batch only, never the next user turn.
+    requested_compaction: Option<String>,
     auto_history: Vec<Value>,
     projected_results: model_output::AppliedOverrides,
     messages: Vec<Value>,
