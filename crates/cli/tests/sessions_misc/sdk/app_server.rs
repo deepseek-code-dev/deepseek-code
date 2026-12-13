@@ -299,6 +299,55 @@ async fn replaced_executable_during_approval_preserves_steer_and_resume() {
 }
 
 #[tokio::test]
+async fn app_server_loads_local_images_and_persists_thread_edits() {
+    use base64::Engine as _;
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start(false, Mode::Text).await;
+    super::acp::write_provider_with_vision(root.path(), &server.url, true);
+    let cwd = project(root.path());
+    let mut app = AppServer::start(root.path());
+    app.initialize().await;
+    let thread = app.start_thread(&cwd, json!({})).await;
+    let png = super::protocol_golden::PNG;
+    let path = root.path().join("sample.png");
+    let pixels = base64::engine::general_purpose::STANDARD.decode(png).unwrap();
+    std::fs::write(&path, pixels).unwrap();
+    app.call(
+        "turn/start",
+        json!({"threadId":thread,"input":[
+            {"type":"text","text":"see"},{"type":"localImage","path":path}
+        ]}),
+    )
+    .await;
+    let done = app.until("turn/completed").await;
+    assert_eq!(done["params"]["turn"]["status"], "completed", "{done}");
+    assert!(server.fixture.requests.lock().unwrap()[0]["messages"]
+        .to_string()
+        .contains(png));
+    app.call(
+        "thread/name/set",
+        json!({"threadId":thread,"name":"renamed"}),
+    )
+    .await;
+    app.close().await;
+
+    let mut app = AppServer::start(root.path());
+    app.initialize().await;
+    let saved = app.call("thread/read", json!({"threadId":thread})).await;
+    assert_eq!(saved["thread"]["name"], "renamed");
+    let fork = app.call("thread/fork", json!({"threadId":thread})).await;
+    assert_eq!(fork["thread"]["forkedFromId"], thread);
+    assert_ne!(fork["thread"]["id"], thread);
+    let target = json!({"threadId":fork["thread"]["id"]});
+    app.call("thread/archive", target.clone()).await;
+    let archived = app.call("thread/list", json!({"archived":true})).await;
+    assert_eq!(archived["data"][0]["id"], target["threadId"]);
+    let restored = app.call("thread/unarchive", target.clone()).await;
+    assert_eq!(restored["thread"]["id"], target["threadId"]);
+    app.close().await;
+}
+
+#[tokio::test]
 async fn app_server_rejects_the_entire_turn_for_bad_images() {
     let root = tempfile::tempdir().unwrap();
     let server = Server::start(false, Mode::Text).await;

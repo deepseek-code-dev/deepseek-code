@@ -5,6 +5,10 @@ use super::*;
 
 /// A configured provider, so a turn without `-m` uses the saved default.
 pub(super) fn write_provider(root: &Path, url: &str) {
+    write_provider_with_vision(root, url, false);
+}
+
+pub(super) fn write_provider_with_vision(root: &Path, url: &str, vision: bool) {
     let paths = deepseek_code_core::runtime::RuntimePaths::new(root.join("data")).unwrap();
     std::fs::create_dir_all(&paths.data_dir).unwrap();
     let mut config = deepseek_code_core::config::AppConfig::default();
@@ -13,7 +17,7 @@ pub(super) fn write_provider(root: &Path, url: &str) {
             "id":"fixture-provider","name":"Fixture","provider_type":"openai",
             "api_key":"fixture-only","base_url":format!("{url}/v1"),"enabled":true,"is_default":true,
             "settings":{},"supports_web_search":false,
-            "models":[{"id":"fixture","name":"Fixture model","enabled":true,"supports_vision":false,"supports_tools":true,"supports_text":true,"supports_streaming":true}]
+            "models":[{"id":"fixture","name":"Fixture model","enabled":true,"supports_vision":vision,"supports_tools":true,"supports_text":true,"supports_streaming":true}]
         }))
         .unwrap(),
     );

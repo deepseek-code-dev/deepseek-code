@@ -20,6 +20,8 @@ mod approval_cancellation;
 mod acp;
 #[path = "sdk/app_server.rs"]
 mod app_server;
+#[path = "sdk/protocol_golden.rs"]
+mod protocol_golden;
 #[path = "../support/tool_loading.rs"]
 mod tool_loading;
 #[path = "sdk/steering.rs"]
