@@ -4200,18 +4200,38 @@ mod tests {
 
     #[tokio::test]
     async fn concise_output_style_uses_the_session_preference_not_the_system_prompt() -> Result<()> {
-        use crate::display_commands::{self, load, style_prompt};
+        use crate::display_commands::{self, load, style_prompt, Settings, BUILTIN_OUTPUT_STYLES};
+        use deepseek_code_core::db::session_store::settings::DISPLAY;
 
         let dir = tempfile::tempdir()?;
         let paths = RuntimePaths::new(dir.path().to_path_buf())?;
         let mut session = config_test_session(&paths).await;
+        let repo = session.selected_session()?.repository();
+        assert_eq!(BUILTIN_OUTPUT_STYLES[0], "concise");
+        assert!(repo.preference(DISPLAY)?.is_none());
+        assert_eq!(load(&session)?.output_style, "concise");
+        assert!(style_prompt(&session)?.is_empty());
+        let partial: Settings = serde_json::from_str(r#"{"theme":"light"}"#)?;
+        assert_eq!(partial.output_style, "concise");
+        assert_eq!(partial.color, "default");
+        assert_eq!(partial.tui, "default");
+        let old = Settings { output_style: "default".into(), ..partial };
+        repo.set_preference(DISPLAY, Some(&old))?;
+        assert_eq!(load(&session)?.output_style, "standard");
+        assert!(style_prompt(&session)?.is_empty());
+        assert_eq!(repo.preference(DISPLAY)?, Some(old));
+
         handle("/config output-style concise", &paths, &mut session, &mut answers(&[])).await?;
         assert_eq!(load(&session)?.output_style, "concise");
         assert!(style_prompt(&session)?.is_empty());
-        for style in ["learning", "concise", "default"] {
+        handle("/config output-style default", &paths, &mut session, &mut answers(&[])).await?;
+        assert_eq!(repo.preference(DISPLAY)?.unwrap().output_style, "standard");
+        for style in ["learning", "concise", "standard", "explanatory", "default"] {
             assert!(display_commands::handle("/output-style", style, &paths, &mut session).await?);
-            assert_eq!(load(&session)?.output_style, style);
-            assert_eq!(style_prompt(&session)?.is_empty(), style != "learning");
+            let expected = if style == "default" { "standard" } else { style };
+            assert_eq!(load(&session)?.output_style, expected);
+            assert_eq!(repo.preference(DISPLAY)?.unwrap().output_style, expected);
+            assert_eq!(style_prompt(&session)?.is_empty(), matches!(expected, "concise" | "standard"));
         }
         Ok(())
     }

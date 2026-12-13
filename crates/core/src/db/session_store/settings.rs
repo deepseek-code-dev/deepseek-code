@@ -238,7 +238,7 @@ impl Default for Display {
             theme: "dark".into(),
             color: "default".into(),
             focus: false,
-            output_style: "default".into(),
+            output_style: "concise".into(),
             statusline: None,
             tui: "default".into(),
             diff_panel: false,

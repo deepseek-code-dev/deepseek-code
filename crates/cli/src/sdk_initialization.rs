@@ -224,7 +224,7 @@ async fn metadata(session: &Session) -> Result<Value> {
             let path = entry?.path();
             if path.is_file() && path.extension().is_some_and(|ext| ext == "md") {
                 if let Some(name) = path.file_stem().and_then(|name| name.to_str()) {
-                    if !name.is_empty()
+                    if name != "default" && !name.is_empty()
                         && name
                             .chars()
                             .all(|c| c.is_alphanumeric() || c == '-' || c == '_')

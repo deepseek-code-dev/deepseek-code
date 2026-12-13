@@ -2307,6 +2307,9 @@ async fn sdk_initialize_applies_runtime_overrides_and_reports_real_resources() {
             .unwrap();
         let style = root.path().join(".claude/output-styles");
         std::fs::create_dir_all(&style).unwrap();
+        for name in ["default.md", "standard.md", "concise.md"] {
+            std::fs::write(style.join(name), "Reserved style name").unwrap();
+        }
         std::fs::write(
             style.join("fixture-style.md"),
             "Describe precise test results",
@@ -2381,7 +2384,7 @@ async fn sdk_initialize_applies_runtime_overrides_and_reports_real_resources() {
         assert_eq!(metadata["output_style"], "learning");
         assert_eq!(
             metadata["available_output_styles"],
-            json!(["concise", "default", "explanatory", "fixture-style", "learning"])
+            json!(["concise", "explanatory", "fixture-style", "learning", "standard"])
         );
         client
             .send(initialize_request(

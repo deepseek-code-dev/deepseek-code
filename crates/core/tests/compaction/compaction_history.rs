@@ -220,7 +220,7 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn concise_output_style_only_ends_the_fixed_user_until_reset() -> anyhow::Result<()> {
+async fn concise_output_style_defaults_to_fixed_user_until_standard() -> anyhow::Result<()> {
     use deepseek_code_core::db::session_store::settings::{Display, DISPLAY};
 
     let text = "Skip the fluff. Get straight to the point.";
@@ -234,8 +234,7 @@ async fn concise_output_style_only_ends_the_fixed_user_until_reset() -> anyhow::
             f.provider.api_format = serde_json::from_value(json!(api))?;
         }
         let repo = f.store.db.open_session(&f.id)?.repository();
-        let concise = Display { output_style: "concise".into(), ..Default::default() };
-        repo.set_preference(DISPLAY, Some(&concise))?;
+        assert!(repo.preference(DISPLAY)?.is_none());
         for task in ["first task", "next task"] {
             f.append("user", task);
             f.main_turn(None).await;
@@ -243,8 +242,12 @@ async fn concise_output_style_only_ends_the_fixed_user_until_reset() -> anyhow::
         f.compact().await?;
         f.append("user", "after compact");
         f.main_turn(None).await;
-        repo.set_preference(DISPLAY, Some(&Display::default()))?;
-        f.append("user", "after reset");
+        let standard = Display {
+            output_style: "standard".into(),
+            ..Default::default()
+        };
+        repo.set_preference(DISPLAY, Some(&standard))?;
+        f.append("user", "after standard");
         f.send_normal(None).await;
         {
             let calls = f.requests.lock().unwrap();
@@ -262,7 +265,7 @@ async fn concise_output_style_only_ends_the_fixed_user_until_reset() -> anyhow::
                 }
             }
             assert!(!calls[2].to_string().contains(text), "summary");
-            assert!(!calls[4].to_string().contains(text), "default");
+            assert!(!calls[4].to_string().contains(text), "standard");
         }
         f.finish().await;
     }

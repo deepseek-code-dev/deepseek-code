@@ -31,7 +31,7 @@ impl ToolLoopExecutor {
         };
         if let Some(history) = &self.executor_history {
             let display = history.select_session(history.id())?.preference(DISPLAY)?;
-            if display.is_some_and(|d| d.output_style == "concise") {
+            if display.unwrap_or_default().output_style == "concise" {
                 blocks.push("<system-reminder>\nSkip the fluff. Get straight to the point.\n</system-reminder>".into());
             }
         }
