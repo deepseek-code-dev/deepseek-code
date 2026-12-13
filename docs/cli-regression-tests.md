@@ -1498,6 +1498,7 @@ cargo test --locked -p deepseek-code-cli --test terminal_pty taskget_background:
 - 使用独立数据目录验证 `config set shell.*`、`config show`、`!` 和模型工具；环境变量优先于文件，显式工具 Shell 优先于默认值，无效配置不能静默回退。
 - Windows Git Bash、CMD、PowerShell 验证非零退出、语法错误、中文与空格路径、跨调用工作目录。真实 WSL 验证命令超时和后台取消后 Linux 子进程不再运行。
 - 管道退出码：`false | head -1` 在 bash 和 Git Bash 下必须报失败；`printf 'a\nb\n' | head -1` 报成功且输出为 `a`。`pipeline_sigpipe` 只在 bash 系 shell 的 141 上出现，PowerShell 和 CMD 不认这个数字。
+- 前台 Bash：在隔离 HOME、工作区和数据目录中生成超过 1 MiB 的带编号、以 NUL 分隔的可打印字符串。用真实 `dcl --print` 对接环回 Anthropic mock，执行 `strings fixture.bin | rg F3MARK | head -10`。同时核对续请求的 `tool_result` 和 `session.db` 的 `deepseek_code_tool_calls`：应保留十行、退出码 141 和读端提前关闭提示，无 `Error:`，`is_error` 为假。分别覆盖进程内 brush、沙箱子进程和外部 Bash。对照 `exit 7`、显式 `exit 141`、末级 141、上游另有失败、超时及取消；不要把托管超时转后台的 `running` 当作已完成。单测过滤器：`bash_pipeline_partial`、`pipeline_cut_short`。
 - 进程树：普通调用结束后其子进程不得残留（超时、取消、正常退出三种情况各验一次）。`detach: true` 返回 `pid` 与日志文件；`isolated` 为 `false` 时提示必须说明进程可能随调用结束，不能声称一定存活。与 `run_in_background` 或 `timeout` 同用时明确报错。
 - `cargo test --locked -p deepseek-code-core --lib wsl -- --include-ignored --test-threads=1` 使用明确选择的 `dcl-linux-test` 发行版，不依赖系统默认发行版。
 

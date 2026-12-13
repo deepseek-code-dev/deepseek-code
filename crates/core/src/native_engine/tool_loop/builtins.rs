@@ -257,11 +257,7 @@ pub(super) async fn execute_builtin_tool(
         } else {
             crate::tools::execute_tool_async(name, input, cwd).await?
         };
-        if result["is_error"] == true
-            || result["isError"] == true
-            || result["success"] == false
-            || result["exit_code"].as_i64().is_some_and(|code| code != 0)
-        {
+        if builtin_result_failed(name, &result) {
             return Err(anyhow!(serde_json::to_string_pretty(&result)?));
         }
         if let Some(file) = file {
@@ -282,6 +278,41 @@ pub(super) async fn execute_builtin_tool(
         .await;
     }
     search_one(input, provider, event_tx, search_config_path, options).await
+}
+
+fn builtin_result_failed(name: &str, result: &Value) -> bool {
+    let pipeline_partial = name == "Bash"
+        && result["success"] == true
+        && result["error"].is_null()
+        && result["pipeline_sigpipe"] == true
+        && result["exit_code"] == 141;
+    result["is_error"] == true
+        || result["isError"] == true
+        || result["success"] == false
+        || (name == "Bash" && (result["timed_out"] == true || result["cancelled"] == true))
+        || (result["exit_code"].as_i64().is_some_and(|code| code != 0) && !pipeline_partial)
+}
+
+#[cfg(test)]
+#[test]
+fn bash_pipeline_partial_never_overrides_an_explicit_failure() {
+    let partial = json!({"exit_code":141,"pipeline_sigpipe":true,"success":true});
+    assert!(!builtin_result_failed("Bash", &partial));
+    assert!(builtin_result_failed("Python", &partial));
+    for (key, value) in [
+        ("is_error", json!(true)),
+        ("isError", json!(true)),
+        ("error", json!("command failed")),
+        ("timed_out", json!(true)),
+        ("cancelled", json!(true)),
+        ("success", json!(false)),
+        ("pipeline_sigpipe", json!(false)),
+        ("exit_code", json!(7)),
+    ] {
+        let mut failed = partial.clone();
+        failed[key] = value;
+        assert!(builtin_result_failed("Bash", &failed), "{failed}");
+    }
 }
 
 async fn search_one(

@@ -25,11 +25,55 @@ pub(crate) trait ShellObserver: Send + Sync {
 pub(crate) type ShellObservation = std::sync::Arc<dyn ShellObserver>;
 tokio::task_local! {pub(crate) static OBSERVATION: ShellObservation;}
 
-/// bash reports a stage killed by SIGPIPE as 128 + 13. With `-o pipefail` that
-/// only reaches us when a reader such as `head` closed the pipe early, and it is
-/// the same number for Git Bash on Windows; other shells do not use it.
+/// An upstream 128 + SIGPIPE and a successful reader, with no other failure.
+pub(super) fn pipeline_cut_short(stages: &[u8]) -> bool {
+    stages.last() == Some(&0)
+        && stages.contains(&141)
+        && stages.iter().all(|s| matches!(s, 0 | 141))
+}
+
+/// The aggregate shell code is only a candidate; a foreground call checks
+/// the stage statuses before reporting a nonzero exit as a partial success.
 fn cut_short_by_reader(shell: &str, code: Option<i32>) -> bool {
     code == Some(128 + 13) && matches!(shell, "bash" | "brush" | "zsh" | "sh" | "wsl")
+}
+
+/// A child shell only returns its aggregate exit status. Keep the final
+/// pipeline's stages out of stdout/stderr, including on managed promotion.
+pub(super) struct PipelineStatus {
+    directory: tempfile::TempDir,
+    file: std::fs::File,
+}
+
+impl PipelineStatus {
+    pub(super) fn new() -> std::io::Result<Self> {
+        let directory = tempfile::tempdir()?;
+        let file = std::fs::File::create_new(directory.path().join("stages"))?;
+        Ok(Self { directory, file })
+    }
+
+    pub(super) fn capture(&self, shell: &str) -> String {
+        let path = self.directory.path().join("stages");
+        let path = path.to_string_lossy().replace('\'', "'\\''");
+        let stages = if shell == "zsh" {
+            "pipestatus"
+        } else {
+            "PIPESTATUS"
+        };
+        format!("__dcl_status=$? __dcl_stages=\"${{{stages}[*]}}\"\nif [ \"$__dcl_status\" = 141 ]; then printf '%s\\n' \"$__dcl_stages\" 2>/dev/null > '{path}' || :; fi")
+    }
+
+    pub(super) fn cut_short(&self) -> bool {
+        use std::io::Read;
+        let mut text = String::new();
+        (&self.file).take(4096).read_to_string(&mut text).is_ok()
+            && text.len() < 4096
+            && text
+                .split_whitespace()
+                .map(str::parse)
+                .collect::<Result<Vec<u8>, _>>()
+                .is_ok_and(|stages| pipeline_cut_short(&stages))
+    }
 }
 
 struct Captured {
@@ -775,6 +819,15 @@ mod tests {
         assert!(!cut_short_by_reader("cmd", Some(141)));
         assert!(!cut_short_by_reader("bash", Some(1)));
         assert!(!cut_short_by_reader("bash", None));
+    }
+
+    #[test]
+    fn pipeline_cut_short_requires_a_successful_reader_and_no_other_failure() {
+        assert!(pipeline_cut_short(&[141, 0]));
+        assert!(pipeline_cut_short(&[141, 141, 0]));
+        for stages in [&[][..], &[141], &[0, 141], &[7, 141, 0], &[0, 0]] {
+            assert!(!pipeline_cut_short(stages), "{stages:?}");
+        }
     }
 
     /// A detached start must hand back a running process whose output is in the

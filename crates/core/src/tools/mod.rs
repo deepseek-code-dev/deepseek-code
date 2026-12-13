@@ -2191,7 +2191,7 @@ pub(crate) async fn tool_bash_async(
                 return Ok(annotate(promoted));
             }
         };
-        let success = !out.timed_out && (out.exit_code == 0 || out.exit_code == 141);
+        let success = !out.timed_out && (out.exit_code == 0 || out.pipeline_sigpipe);
         let stderr = if out.timed_out && is_unfiltered_recursive_grep(command) {
             format!(
                 "{} Hint: recursive grep scans ignored build artifacts (target/, node_modules/); use the built-in Grep tool or rg instead.",
@@ -2211,6 +2211,9 @@ pub(crate) async fn tool_bash_async(
             "stderr_truncated": out.stderr_truncated,
             "duration_ms": out.duration_ms,
         }));
+        if out.pipeline_sigpipe {
+            result["pipeline_sigpipe"] = serde_json::json!(true);
+        }
         let force_report_cwd = input["__report_cwd"].as_bool().unwrap_or(false);
         if !out.timed_out {
         if let Some(state) = &cwd_state {
@@ -2510,6 +2513,14 @@ pub(crate) async fn tool_bash_async(
     } else {
         command
     };
+    let pipeline_status = (!background
+        && !detach
+        && pty_size.is_none()
+        && matches!(shell_type, "bash" | "brush" | "zsh")
+        && needs_pipefail(&raw_command))
+    .then(|| bash_process::PipelineStatus::new().ok())
+    .flatten();
+    let status_line = pipeline_status.as_ref().map(|s| s.capture(shell_type));
     struct CwdCaptureFile(PathBuf);
     impl Drop for CwdCaptureFile {
         fn drop(&mut self) {
@@ -2546,11 +2557,15 @@ pub(crate) async fn tool_bash_async(
         Some(capture) if cmd_shell => cmd_cwd_footer(&command, &capture.0.to_string_lossy()),
         // Git Bash on Windows prints C:/... with -W; elsewhere -P is the path.
         Some(capture) => format!(
-            "{command}\n__dcl_status=$?\n{} > '{}' 2>/dev/null\nexit $__dcl_status",
+            "{command}\n{}\n{} > '{}' 2>/dev/null\nexit $__dcl_status",
+            status_line.as_deref().unwrap_or("__dcl_status=$?"),
             if cfg!(windows) { "{ pwd -W 2>/dev/null || pwd -P; }" } else { "pwd -P" },
             capture.0.to_string_lossy().replace('\'', "'\"'\"'")
         ),
-        None => command,
+        None => match status_line {
+            Some(line) => format!("{command}\n{line}\nexit $__dcl_status"),
+            None => command,
+        },
     };
     // Keep the batch file alive until the foreground command finishes.
     let mut cmd_script = None;
@@ -2709,6 +2724,13 @@ pub(crate) async fn tool_bash_async(
         )
         .await?;
         let mut result = annotate(result);
+        if result["exit_code"] == 141 {
+            let partial = pipeline_status
+                .as_ref()
+                .is_some_and(|status| status.cut_short());
+            result["pipeline_sigpipe"] = serde_json::json!(partial);
+            result["success"] = serde_json::json!(partial);
+        }
         if let Some(policy) = sandbox_policy.filter(|_| input["dangerouslyDisableSandbox"] != true)
         {
             if let (Some(note), Some(object)) = (

@@ -473,6 +473,7 @@ pub struct BrushOutput {
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
     pub exit_code: i32,
+    pub pipeline_sigpipe: bool,
     pub timed_out: bool,
     pub working_dir: PathBuf,
     pub duration_ms: u64,
@@ -1527,6 +1528,8 @@ async fn execute_inner(
         }
     };
 
+    let pipeline_sigpipe =
+        exit_code == 141 && super::bash_process::pipeline_cut_short(shell.last_pipeline_statuses());
     // Drop the shell to close write ends of pipes so reader tasks finish cleanly.
     drop(shell);
 
@@ -1552,6 +1555,7 @@ async fn execute_inner(
         stdout_truncated,
         stderr_truncated,
         exit_code,
+        pipeline_sigpipe,
         timed_out,
         working_dir,
         duration_ms: started.elapsed().as_millis() as u64,
