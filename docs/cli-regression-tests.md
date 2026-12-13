@@ -1581,6 +1581,8 @@ cargo test --locked -p deepseek-code-cli --test terminal_pty taskget_background:
 
 ### 第十轮：SDK interrupt 统一收尾
 
+- `sdk::interrupt_usage::interrupt_waiting_for_responses_websocket_preserves_completed_requests`：本地 WebSocket 收到工具后的下一次主请求，不回任何帧，SDK 此时中断。查询临时会话分片：回合为 `cancelled`，活动请求为 `interrupted` 且有结束时间，未知用量仍为 NULL；同轮已完成请求和前轮请求保留原结果。
+- Linux `sdk::interrupt_usage::interrupt_after_task_stop_preserves_both_outcomes`：本地 Responses 驱动 CLI 创建三级后台进程，在 `TaskStop` 后用 `TaskGet` 确认 `cancelled`，在中断下一次请求和退出 CLI **之前**核实三级进程均已停止。中断后 SQLite 中前三次请求仍为 `completed`，第四次为 `interrupted` 且有结束时间。允许沙箱包装进程；内嵌 brush 的进程树隔离由 core 测试单独覆盖。
 - `cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::interrupt_usage::`：本地真实 HTTP/CLI，OpenAI/Anthropic × 已知/未知四组合。流保持打开，已知用量更新 11/1 → 11/2 → 重复/null 后 interrupt；结果保留 11/2，OpenAI total=13，未知保持空对象；受控 120ms 等待纳入真实耗时，终态计时、result、request_turn_end 各一次，SQLite 状态/消息关联有效，下一轮仅统计 7/1。
 - `cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::recovery_interrupt::`：同一轮先报告 11/2 和一次工具拒绝再超限，在 PreCompact/PostCompact SDK 回调挂起时 interrupt；两协议提交前不保存摘要、提交后恰好一份摘要/边界/计数，不发送重试主请求，保留统计并允许下一轮。
 - SDK 全套覆盖审批、Hook、MCP 等待取消及迟到回复；同时保留 `usage_accounting`、`recovery_result_contract`、`request_usage_tests`、ContextReset、初始 Hook/hook wake 回归。
@@ -2380,6 +2382,8 @@ cargo test --locked -p deepseek-code-cli --bin dcl -- repl:: prompt_history set_
 ```
 
 ### I49. 后台任务完成唤醒与前台 `sleep` 轮询守卫
+
+- Linux 受管 brush：并行启动两棵未脱离进程组的三层进程树，只对其中一棵调用 `TaskStop`。`TaskGet` 报 `cancelled` 后放行夹具，目标树各层均不得写入，另一棵须正常完成；另查组首领先退出、管道后的内建命令和启动前取消。核心用例：`task_stop_only_stops_the_selected_embedded_brush_tree`。
 
 改动范围：`crates/core/src/tools/managed_work.rs`、`crates/core/src/tools/sleep_guard.rs`、`crates/core/src/tools/mod.rs`、`crates/core/src/tools/background_shell.rs`、`crates/core/src/tools/shell_tool_description.rs`、`crates/core/src/tools/shell_notifications.rs`、`crates/core/src/services/background_sessions.rs`、`crates/cli/src/background_commands.rs`、`crates/cli/src/main.rs`、`crates/cli/src/sdk.rs`、`crates/cli/tests/worker_sessions/background_wakeup.rs`。
 

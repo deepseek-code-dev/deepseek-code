@@ -859,10 +859,26 @@ pub(crate) fn start_brush(
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         };
-        let super::brush_shell::BackgroundBrush { job, rx } = bg;
+        let super::brush_shell::BackgroundBrush { job, mut rx } = bg;
         let result = tokio::select! {
-            result = rx => result,
+            result = &mut rx => result,
             _ = supervise => {
+                #[cfg(target_os = "linux")]
+                {
+                    let stopped = job.as_ref().map(|job| job.stop()).transpose();
+                    // Unblock a builtin reading the task FIFO. The worker's
+                    // acknowledgement comes after its private runtime exits.
+                    drop(keepalive.take());
+                    if let Err(error) = stopped {
+                        completion.finish("failed", json!({"is_error":true,"error":error.to_string()}));
+                        return;
+                    }
+                    if rx.await.is_err() {
+                        completion.finish("failed", json!({"is_error":true,"error":"brush did not acknowledge cancellation"}));
+                        return;
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
                 if let Some(job) = &job {
                     job.terminate();
                 }
@@ -4116,6 +4132,135 @@ setInterval(() => {}, 10000);
         // output instead of an error.
         assert_eq!(tail_or_empty(&root.path().join("missing.log")), "");
         assert_eq!(tail_or_empty(root.path()), "");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn task_stop_only_stops_the_selected_embedded_brush_tree() {
+        crate::config::OrchestrationConfig::init_global().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let session = uuid::Uuid::new_v4().to_string();
+        // No setsid, background operator or daemon. Each parent waits for its
+        // child, exactly like a foreground launcher. Even on failure both trees
+        // exit on their own; no test cleanup needs to signal a numeric PID.
+        std::fs::write(
+            root.path().join("tree.py"),
+            r#"
+import os, pathlib, subprocess, sys, time
+name, level = sys.argv[1], int(sys.argv[2])
+pathlib.Path(f'{name}-{level}.pid').write_text(str(os.getpid()))
+if level < 2:
+    subprocess.run([sys.executable, __file__, name, str(level + 1)], check=True)
+else:
+    print(f'{name} ready pgid={os.getpgrp()}', flush=True)
+    deadline = time.monotonic() + 12
+    while not pathlib.Path('release').exists():
+        if time.monotonic() > deadline: sys.exit(1)
+        time.sleep(0.01)
+pathlib.Path(f'{name}-{level}.ran').touch()
+"#,
+        )
+        .unwrap();
+        let cwd = root.path();
+        let start_tree = |name: &'static str| {
+            scope(Some((cwd.into(), session.clone())), async move {
+                start_brush(
+                    cwd.into(),
+                    None,
+                    None,
+                    "brush",
+                    name,
+                    &format!("python3 tree.py {name} 0"),
+                    Interaction::None,
+                )
+                .unwrap()
+            })
+        };
+        let (target, other) = tokio::join!(start_tree("target"), start_tree("other"));
+        let target = target["task_id"].as_str().unwrap();
+        let other = other["task_id"].as_str().unwrap();
+        for id in [target, other] {
+            wait_until(root.path(), &session, id, "tree ready", |v| {
+                mentions(v, "stdout", "ready pgid=")
+            })
+            .await;
+        }
+        let pids: Vec<_> = (0..3)
+            .map(|i| read_pid(&cwd.join(format!("target-{i}.pid"))).unwrap())
+            .collect();
+        super::super::tasks::execute_for_session(
+            "TaskStop",
+            json!({"task_id":target}),
+            cwd,
+            &session,
+        )
+        .unwrap();
+        let stopped = wait_until(cwd, &session, target, "TaskStop", |v| {
+            v["status"] == "cancelled"
+        })
+        .await;
+        assert_eq!(snapshot(root.path(), &session, other)["status"], "running");
+        std::fs::write(root.path().join("release"), b"go").unwrap();
+        let survivor = wait_until(cwd, &session, other, "other tree exit", |v| {
+            v["status"] != "running"
+        })
+        .await;
+        assert_eq!(survivor["status"], "completed", "{survivor}");
+        for (level, pid) in pids.into_iter().enumerate() {
+            wait_process_finished(pid, "target process", &stopped).await;
+            assert!(
+                !cwd.join(format!("target-{level}.ran")).exists(),
+                "target level {level} executed after cancellation: {stopped}"
+            );
+            assert!(cwd.join(format!("other-{level}.ran")).exists());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn task_stop_handles_reaped_brush_leader_and_pipeline_continuation() {
+        crate::config::OrchestrationConfig::init_global().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path();
+        let session = uuid::Uuid::new_v4().to_string();
+        // The first sh exits and is reaped before the pipeline starts. Its
+        // surviving child holds no log pipe, so EOF is not evidence it died.
+        let script = r#"
+/bin/sh -c '/bin/sleep 12 </dev/null >/dev/null 2>&1 & echo $! > orphan.pid'
+/bin/sh -c 'echo $$ > left.pid; exec /bin/sleep 12' | /bin/sh -c 'echo $$ > right.pid; exec /bin/cat'
+printf resumed > after-pipeline
+"#;
+        let task = scope(Some((cwd.into(), session.clone())), async {
+            start_brush(
+                cwd.into(),
+                None,
+                None,
+                "brush",
+                "pipeline",
+                script,
+                Interaction::None,
+            )
+            .unwrap()
+        })
+        .await;
+        let id = task["task_id"].as_str().unwrap();
+        let paths = ["orphan.pid", "left.pid", "right.pid"].map(|p| cwd.join(p));
+        wait_until(cwd, &session, id, "pipeline ready", |_| {
+            paths.iter().all(|p| read_pid(p).is_some())
+        })
+        .await;
+        let pids = paths.map(|p| read_pid(&p).unwrap());
+        assert!(pids.iter().all(|&pid| !finished_process(pid)));
+        super::super::tasks::execute_for_session("TaskStop", json!({"task_id": id}), cwd, &session)
+            .unwrap();
+        let stopped = wait_until(cwd, &session, id, "pipeline stopped", |v| {
+            v["status"] == "cancelled"
+        })
+        .await;
+        for pid in pids {
+            wait_process_finished(pid, "brush group member", &stopped).await;
+        }
+        assert!(!cwd.join("after-pipeline").exists());
     }
 
     #[tokio::test]

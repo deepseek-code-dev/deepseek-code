@@ -35,6 +35,17 @@ impl PendingSnapshots {
         &self.rows
     }
 
+    /// A cancelled executor can be aborted before it emits its final trace.
+    /// Keep the last reported measurements; the host only observed the end.
+    pub fn interrupt_running(&mut self, ended_at_ms: i64) {
+        for row in &mut self.rows {
+            if row["status"] == "running" {
+                row["status"] = Value::from("interrupted");
+                row["endedAt"] = Value::from(ended_at_ms);
+            }
+        }
+    }
+
     pub fn clear(&mut self) {
         self.rows.clear();
         self.headers.clear();
@@ -78,5 +89,32 @@ impl PendingSnapshots {
                 object.insert(field.to_string(), header.clone());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn interrupt_running_preserves_terminal_requests_and_reported_fields() {
+        let mut pending = PendingSnapshots::default();
+        let complete = json!({"id":"a", "status":"completed", "endedAt":3, "totalTokens":18});
+        let failure = json!({"id":"b", "status":"error", "endedAt":4, "error":"provider"});
+        let active = json!({"id":"c", "status":"running", "inputTokens":7});
+        for row in [&complete, &failure, &active] {
+            pending.observe(row.clone());
+        }
+        pending.interrupt_running(8);
+        pending.interrupt_running(9);
+        assert_eq!(
+            pending.for_storage(),
+            vec![
+                complete,
+                failure,
+                json!({"id":"c", "status":"interrupted", "endedAt":8, "inputTokens":7})
+            ]
+        );
     }
 }

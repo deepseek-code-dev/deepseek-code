@@ -2744,6 +2744,12 @@ impl Session {
             .await
     }
 
+    fn sdk_interrupted(&self) -> bool {
+        self.sdk_interrupt
+            .as_ref()
+            .is_some_and(|interrupt| *interrupt.borrow())
+    }
+
     pub(crate) async fn sdk_cancelled(&self) {
         if let Some(mut interrupt) = self.sdk_interrupt.clone() {
             loop {
@@ -2931,11 +2937,7 @@ impl Session {
                 result => result,
             }
         }.await;
-        if self
-            .sdk_interrupt
-            .as_ref()
-            .is_some_and(|interrupt| *interrupt.borrow())
-        {
+        if self.sdk_interrupted() {
             result = Err(anyhow::anyhow!("Interrupted by SDK host"));
         }
         let status = match &result {
@@ -4278,6 +4280,39 @@ impl Session {
                 );
             }
         }
+        // The SDK stops the executor before polling this turn again. A closed
+        // event stream can win the select against the already-set interrupt.
+        let transport_cancelled = self.sdk_interrupted()
+            || turn_result.as_ref().err().is_some_and(is_turn_cancel_error);
+        if let Err(failure) = &turn_result {
+            // Finalization includes the diagnostic in the CLI/SDK result. Keep
+            // terminal loss recognizable as a cancellation across that boundary.
+            error = Some(
+                if failure
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(crate::terminal_output::is_disconnected)
+                {
+                    format!("Interrupted by terminal loss: {failure}")
+                } else {
+                    failure.to_string()
+                },
+            );
+        }
+        if !completed && error.is_none() {
+            error = Some("Incomplete response".into());
+        }
+        let terminal_status =
+            if transport_cancelled || error.as_deref().is_some_and(is_turn_cancellation) {
+                deepseek_code_core::db::turn_repo::TurnStatus::Cancelled
+            } else {
+                deepseek_code_core::db::turn_repo::terminal_status(
+                    stop.as_deref(),
+                    error.is_some() || !completed,
+                )
+            };
+        if terminal_status == deepseek_code_core::db::turn_repo::TurnStatus::Cancelled {
+            snapshots.interrupt_running(chrono::Utc::now().timestamp_millis());
+        }
         // Cancellation may happen after the atomic boundary commit but before its event.
         let latest_boundary =
             deepseek_code_core::services::plan_approval::latest_boundary(&self.store.db, &self.id)?;
@@ -4312,20 +4347,6 @@ impl Session {
                 progress.notice(&format!("Could not save code checkpoint: {error:#}"));
             }
         }
-        let transport_cancelled = turn_result.as_ref().err().is_some_and(is_turn_cancel_error);
-        if let Err(failure) = &turn_result {
-            // Finalization includes the diagnostic in the CLI/SDK result. Keep
-            // terminal loss recognizable as a cancellation across that boundary.
-            error = Some(if failure.downcast_ref::<io::Error>().is_some_and(crate::terminal_output::is_disconnected)
-            {
-                format!("Interrupted by terminal loss: {failure}")
-            } else {
-                failure.to_string()
-            });
-        }
-        if !completed && error.is_none() {
-            error = Some("Incomplete response".into());
-        }
         transcript.save_segment(&assistant_id, SegmentUpdate {
             text: Some(&text),
             thinking: (!thinking_text.is_empty()).then_some(thinking_text.as_str()),
@@ -4351,15 +4372,6 @@ impl Session {
                 unreported,
             )?;
         }
-        let terminal_status =
-            if transport_cancelled || error.as_deref().is_some_and(is_turn_cancellation) {
-                deepseek_code_core::db::turn_repo::TurnStatus::Cancelled
-            } else {
-                deepseek_code_core::db::turn_repo::terminal_status(
-                    stop.as_deref(),
-                    error.is_some() || !completed,
-                )
-            };
         completion.requests = snapshots.for_storage();
         completion.status = Some(terminal_status);
         // An abandoned attempt is kept for diagnostics and usage, but the

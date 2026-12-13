@@ -1,7 +1,6 @@
 //! In-process POSIX/Bash shell execution powered by `brush-core`,
-//! `brush-builtins`, and `brush-coreutils-builtins`, with a dedicated
-//! Windows Job Object per execution so cancellation cleans up the entire
-//! descendant process tree.
+//! `brush-builtins`, and `brush-coreutils-builtins`. Cancellation uses a Windows
+//! Job Object or private Linux process groups to stop managed descendants.
 use anyhow::{anyhow, Result};
 use brush_builtins::ShellBuilderExt as _;
 use brush_core::builtins::{
@@ -25,6 +24,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+mod linux_job;
 mod managed_exec;
 #[cfg(test)]
 mod worker_env_tests;
@@ -271,7 +272,9 @@ fn run_exec_role(args: &[OsString]) -> i32 {
 pub(crate) struct BrushJob {
     #[cfg(windows)]
     handle: isize,
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    linux: linux_job::Job,
+    #[cfg(not(any(windows, target_os = "linux")))]
     pids: std::sync::Mutex<Vec<i32>>,
 }
 
@@ -344,7 +347,7 @@ impl Drop for BrushJob {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 impl BrushJob {
     pub(crate) fn new() -> Option<Arc<Self>> {
         Some(Arc::new(Self {
@@ -398,7 +401,12 @@ fn is_persistent_daemon_client(program: &Path) -> bool {
 impl ProcessLauncher for JobProcessLauncher {
     fn spawn(&self, request: LaunchRequest) -> std::result::Result<ChildProcess, std::io::Error> {
         let keep_daemon_alive = is_persistent_daemon_client(&request.program);
+        #[cfg(target_os = "linux")]
+        if let Self::Embedded(Some(job)) = self {
+            return job.linux.spawn(request, keep_daemon_alive);
+        }
         let child = DefaultProcessLauncher.spawn(request)?;
+        #[cfg(not(target_os = "linux"))]
         if !keep_daemon_alive {
             if let (Self::Embedded(Some(job)), Some(pid)) = (self, child.pid()) {
                 job.assign_pid(pid);
@@ -1284,6 +1292,23 @@ pub(crate) fn spawn_background_thread(
         .name("dcl-brush-bg".into())
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
+            let run = execute_inner(
+                &command,
+                &cwd,
+                timeout,
+                env_script.as_deref(),
+                Some(logs),
+                stdin_file,
+                job_for_thread.clone(),
+                writers,
+            );
+            #[cfg(target_os = "linux")]
+            let run = async {
+                match &job_for_thread {
+                    Some(job) => job.run_until_stopped(run).await,
+                    None => run.await,
+                }
+            };
             let outcome = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -1292,22 +1317,7 @@ pub(crate) fn spawn_background_thread(
                     allowed_roots,
                     super::path_scope::with_permissions(
                         permissions,
-                        super::brush_mcp::scope(
-                            mcp_ctx,
-                            super::brush_todo::scope(
-                                todo_ctx,
-                                execute_inner(
-                                    &command,
-                                    &cwd,
-                                    timeout,
-                                    env_script.as_deref(),
-                                    Some(logs),
-                                    stdin_file,
-                                    job_for_thread,
-                                    writers,
-                                ),
-                            ),
-                        ),
+                        super::brush_mcp::scope(mcp_ctx, super::brush_todo::scope(todo_ctx, run)),
                     ),
                 )),
                 Err(err) => Err(anyhow!("Failed to start brush background runtime: {err}")),
@@ -1608,6 +1618,40 @@ mod tests {
 
         let out = run("(exec echo sub); echo parent").await;
         assert!(out.stdout.contains("sub\nparent"), "stdout={}", out.stdout);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn early_brush_stop_skips_builtin_redirection_and_rejects_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = BrushJob::new().unwrap();
+        let launcher = JobProcessLauncher::Embedded(Some(job.clone()));
+        let mut shell = build_brush_shell(dir.path().into(), launcher, true)
+            .await
+            .unwrap();
+        job.stop().unwrap();
+        let result = job
+            .run_until_stopped(async {
+                shell
+                    .run_dash_c_command("printf ran > early".to_owned())
+                    .await?;
+                Ok(())
+            })
+            .await;
+        assert!(result.is_err());
+        assert!(!dir.path().join("early").exists());
+
+        let params = shell.default_exec_params();
+        let ctx = ExecutionContext::new(&mut shell, "true".into(), params);
+        let request = compose_launch_request(
+            &ctx,
+            Path::new("/bin/true"),
+            "true",
+            &[] as &[String],
+            ProgramEnvironment::Empty,
+        );
+        assert!(matches!(ctx.shell.process_launcher().spawn(request),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted));
     }
 
     #[tokio::test]
