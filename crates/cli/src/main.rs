@@ -708,7 +708,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
         return im_commands::run(&paths, &resolved).await;
     }
     if let Some(Commands::Cua { action }) = &cli.command {
-        return cua_commands::run(action).await;
+        return cua_commands::run(action, &paths.data_dir).await;
     }
     if let Some(Commands::Tool { name, args }) = &cli.command {
         if let Some(path) = &cli.path {

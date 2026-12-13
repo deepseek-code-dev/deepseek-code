@@ -9,7 +9,10 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-pub async fn run(action: &CuaCommands) -> Result<()> {
+#[cfg(target_os = "macos")]
+mod macos;
+
+pub async fn run(action: &CuaCommands, data_dir: &std::path::Path) -> Result<()> {
     use deepseek_code_core::computer_use::new_session;
     match action {
         CuaCommands::Mcp => {
@@ -19,7 +22,7 @@ pub async fn run(action: &CuaCommands) -> Result<()> {
             Ok(())
         }
         CuaCommands::Setup { no_wait } => run_setup(&new_session(), *no_wait).await,
-        CuaCommands::Helper { action } => run_helper(action).await,
+        CuaCommands::Helper { action } => run_helper(action, data_dir).await,
         CuaCommands::Call { tool, args } => {
             let parsed: Value = match args.as_deref() {
                 Some(raw) if !raw.trim().is_empty() => {
@@ -169,7 +172,7 @@ async fn run_setup(
 }
 
 #[cfg(unix)]
-async fn run_helper(action: &CuaHelperCommands) -> Result<()> {
+async fn run_helper(action: &CuaHelperCommands, data_dir: &std::path::Path) -> Result<()> {
     use deepseek_code_core::computer_use::ipc;
 
     match action {
@@ -189,8 +192,39 @@ async fn run_helper(action: &CuaHelperCommands) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
-        CuaHelperCommands::Install => install_macos_helper().await,
-        CuaHelperCommands::Stop => stop_macos_helper().await,
+        #[cfg(target_os = "macos")]
+        CuaHelperCommands::Install { signing_identity } => {
+            let paths = macos_helper_paths(data_dir)?;
+            let exe = deepseek_code_core::executable::installed()?;
+            let cancelled = async {
+                if !crate::signals::received_signal() {
+                    crate::signals::interrupted().await;
+                }
+            };
+            let pid = paths
+                .install(&MacSystem, &exe, signing_identity.as_deref(), cancelled)
+                .await?;
+            println!("Installed & verified {} (pid={pid})", paths.app.display());
+            println!(
+                "Run `dcl cua helper status` to check permissions; use `dcl cua setup` if needed."
+            );
+            Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        CuaHelperCommands::Stop => {
+            macos_helper_paths(data_dir)?.stop(&MacSystem).await?;
+            println!("Stopped ai.deepseek.code.computer-use helper.");
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        CuaHelperCommands::Install { .. } => {
+            let _ = data_dir;
+            Err(anyhow!(
+                "`dcl cua helper install` is macOS-only; use `dcl cua helper serve` on Linux"
+            ))
+        }
+        #[cfg(not(target_os = "macos"))]
+        CuaHelperCommands::Stop => Err(anyhow!("`dcl cua helper stop` is macOS-only")),
     }
 }
 
@@ -231,232 +265,60 @@ async fn helper_status(path: &std::path::Path) -> Value {
 }
 
 #[cfg(not(unix))]
-async fn run_helper(_action: &CuaHelperCommands) -> Result<()> {
+async fn run_helper(_action: &CuaHelperCommands, _data_dir: &std::path::Path) -> Result<()> {
     Err(anyhow!(
         "dcl cua helper Unix socket daemon is only supported on Unix/macOS"
     ))
 }
 
 #[cfg(target_os = "macos")]
-fn macos_helper_paths() -> Result<(PathBuf, PathBuf, PathBuf)> {
-    let home = std::env::var("HOME").context("HOME environment variable is not set")?;
-    let home = PathBuf::from(home);
-    let app_dir = home.join("Applications").join("DeepSeek Computer Use.app");
-    let plist_path = home
-        .join("Library")
-        .join("LaunchAgents")
-        .join("ai.deepseek.code.computer-use.plist");
-    let socket_path = deepseek_code_core::computer_use::ipc::default_socket_path();
-    Ok((app_dir, plist_path, socket_path))
+fn macos_helper_paths(data_dir: &std::path::Path) -> Result<macos::Paths> {
+    use deepseek_code_core::computer_use::ipc;
+    let home = dirs::home_dir().context("Cannot resolve the current user's home directory")?;
+    let socket = data_dir.join("state/cua-helper.sock");
+    if ipc::is_force_local() || ipc::default_socket_path() != socket {
+        return Err(anyhow!(
+            "Refusing to manage a forced-local session or a different socket; check DEEPSEEK_CODE_CUA_SOCKET and match DEEPSEEK_CODE_DATA_DIR to --data-dir"
+        ));
+    }
+    Ok(macos::Paths::new(&home, socket, unsafe { libc::getuid() }))
 }
 
 #[cfg(target_os = "macos")]
-fn current_uid() -> Result<String> {
-    let out = std::process::Command::new("/usr/bin/id")
-        .arg("-u")
-        .output()
-        .context("failed to run /usr/bin/id -u")?;
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
+struct MacSystem;
 
 #[cfg(target_os = "macos")]
-async fn install_macos_helper() -> Result<()> {
-    const BUNDLE_ID: &str = "ai.deepseek.code.computer-use";
-    const EXEC_NAME: &str = "dcl-cua-helper";
-
-    let (app_dir, plist_path, socket_path) = macos_helper_paths()?;
-    let contents = app_dir.join("Contents");
-    let macos_dir = contents.join("MacOS");
-    let helper_bin = macos_dir.join(EXEC_NAME);
-    let info_plist = contents.join("Info.plist");
-
-    // Stop existing LaunchAgent before replacing the binary.
-    let uid = current_uid()?;
-    let domain_target = format!("gui/{uid}/{BUNDLE_ID}");
-    let _ = std::process::Command::new("/bin/launchctl")
-        .args(["bootout", &domain_target])
-        .status();
-
-    std::fs::create_dir_all(&macos_dir)
-        .with_context(|| format!("failed to create {}", macos_dir.display()))?;
-    if let Some(parent) = plist_path.parent() {
-        std::fs::create_dir_all(parent)?;
+impl macos::System for MacSystem {
+    async fn run(&self, tool: &str, args: &[&str]) -> Result<macos::Output> {
+        let out = tokio::process::Command::new(tool)
+            .args(args)
+            .env("LC_ALL", "C")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        Ok(macos::Output {
+            code: out.status.code().unwrap_or(-1),
+            text: format!(
+                "{}\n{}",
+                String::from_utf8(out.stdout)?,
+                String::from_utf8(out.stderr)?
+            ),
+        })
     }
 
-    let current_exe = deepseek_code_core::executable::installed()?;
-    let tmp_bin = macos_dir.join(format!("{EXEC_NAME}.tmp"));
-    std::fs::copy(&current_exe, &tmp_bin).with_context(|| {
-        format!(
-            "failed to copy {} to {}",
-            current_exe.display(),
-            tmp_bin.display()
-        )
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp_bin, std::fs::Permissions::from_mode(0o755))?;
-    }
-    std::fs::rename(&tmp_bin, &helper_bin)?;
-
-    let plist_xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleDevelopmentRegion</key>
-  <string>en</string>
-  <key>CFBundleExecutable</key>
-  <string>{EXEC_NAME}</string>
-  <key>CFBundleIdentifier</key>
-  <string>{BUNDLE_ID}</string>
-  <key>CFBundleInfoDictionaryVersion</key>
-  <string>6.0</string>
-  <key>CFBundleName</key>
-  <string>DeepSeek Computer Use</string>
-  <key>CFBundleDisplayName</key>
-  <string>DeepSeek Computer Use</string>
-  <key>CFBundlePackageType</key>
-  <string>APPL</string>
-  <key>CFBundleShortVersionString</key>
-  <string>3.1.0</string>
-  <key>CFBundleVersion</key>
-  <string>1</string>
-  <key>LSUIElement</key>
-  <true/>
-  <key>NSAccessibilityUsageDescription</key>
-  <string>DeepSeek Computer Use requires Accessibility permission to observe and operate desktop applications.</string>
-  <key>NSScreenCaptureUsageDescription</key>
-  <string>DeepSeek Computer Use requires Screen Recording permission to capture application windows.</string>
-</dict>
-</plist>
-"#
-    );
-    std::fs::write(&info_plist, plist_xml)?;
-
-    let sign_status = std::process::Command::new("/usr/bin/codesign")
-        .args(["--force", "--deep", "--sign", "-", "--identifier", BUNDLE_ID])
-        .arg(&app_dir)
-        .status()
-        .context("failed to run /usr/bin/codesign")?;
-    if !sign_status.success() {
-        return Err(anyhow!(
-            "codesign failed for {} (status {sign_status})",
-            app_dir.display()
-        ));
-    }
-
-    let log_dir = socket_path
-        .parent()
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    std::fs::create_dir_all(&log_dir)?;
-    let log_file = log_dir.join("cua-helper.log");
-
-    let launch_agent_xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>{BUNDLE_ID}</string>
-  <key>LimitLoadToSessionType</key>
-  <string>Aqua</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>{}</string>
-    <string>cua</string>
-    <string>helper</string>
-    <string>serve</string>
-    <string>--socket</string>
-    <string>{}</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>StandardOutPath</key>
-  <string>{}</string>
-  <key>StandardErrorPath</key>
-  <string>{}</string>
-</dict>
-</plist>
-"#,
-        helper_bin.display(),
-        socket_path.display(),
-        log_file.display(),
-        log_file.display()
-    );
-    std::fs::write(&plist_path, launch_agent_xml)?;
-
-    let gui_domain = format!("gui/{uid}");
-    let boot = std::process::Command::new("/bin/launchctl")
-        .args(["bootstrap", &gui_domain])
-        .arg(&plist_path)
-        .output()
-        .context("failed to run launchctl bootstrap")?;
-    if !boot.status.success() {
-        let stderr = String::from_utf8_lossy(&boot.stderr);
-        return Err(anyhow!(
-            "launchctl bootstrap failed ({}): {}",
-            boot.status,
-            stderr.trim()
-        ));
-    }
-
-    // Wait up to 5 seconds for the Aqua helper socket to become reachable.
-    let mut ping = None;
-    for _ in 0..50 {
-        if let Some(p) = deepseek_code_core::computer_use::ipc::ping_helper(&socket_path).await {
-            ping = Some(p);
-            break;
+    fn alive(&self, pid: u32) -> Result<bool> {
+        // Signal zero only checks existence. Never send a signal to a reused PID.
+        if unsafe { libc::kill(pid.try_into()?, 0) } == 0 {
+            return Ok(true);
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            Ok(false)
+        } else {
+            Err(err.into())
+        }
     }
-
-    println!("✓ Installed & signed {}", app_dir.display());
-    println!("✓ Loaded Aqua LaunchAgent {}", plist_path.display());
-    if let Some(p) = ping {
-        println!(
-            "✓ Helper running (pid={}) on {}",
-            p["pid"].as_u64().unwrap_or(0),
-            socket_path.display()
-        );
-    } else {
-        println!(
-            "! LaunchAgent loaded, but socket {} did not answer within 5s. Check {}",
-            socket_path.display(),
-            log_file.display()
-        );
-    }
-    println!("\nNext step: run `dcl cua setup` to grant Accessibility & Screen Recording to `DeepSeek Computer Use`.");
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-async fn stop_macos_helper() -> Result<()> {
-    const BUNDLE_ID: &str = "ai.deepseek.code.computer-use";
-    let (_, _, socket_path) = macos_helper_paths()?;
-    let uid = current_uid()?;
-    let domain_target = format!("gui/{uid}/{BUNDLE_ID}");
-    let _ = std::process::Command::new("/bin/launchctl")
-        .args(["bootout", &domain_target])
-        .status();
-    if socket_path.exists() {
-        let _ = std::fs::remove_file(&socket_path);
-    }
-    println!("Stopped {BUNDLE_ID} helper.");
-    Ok(())
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-async fn install_macos_helper() -> Result<()> {
-    Err(anyhow!("`dcl cua helper install` is macOS-only; use `dcl cua helper serve` on Linux"))
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-async fn stop_macos_helper() -> Result<()> {
-    Err(anyhow!("`dcl cua helper stop` is macOS-only"))
 }
 
 #[cfg(all(test, unix))]

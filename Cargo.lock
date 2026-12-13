@@ -2278,6 +2278,7 @@ dependencies = [
  "dirs 5.0.1",
  "futures",
  "libc",
+ "plist",
  "png 0.18.1",
  "portable-pty",
  "pulldown-cmark",

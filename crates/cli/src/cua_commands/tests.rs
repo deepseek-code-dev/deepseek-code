@@ -5,6 +5,21 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::time::timeout;
 
+#[test]
+fn install_accepts_a_signing_identity_only_on_explicit_install() {
+    use crate::args::Cli;
+    use clap::Parser;
+
+    let base = ["dcl", "cua", "helper"];
+    let identity = ["--signing-identity", "Local Developer"];
+    let parse = |action| Cli::try_parse_from(base.into_iter().chain([action]).chain(identity));
+    parse("install").expect("explicit installs must accept a fixed signing identity");
+    assert!(Cli::try_parse_from(["dcl", "cua", "helper", "install"]).is_ok());
+    for action in ["status", "stop", "serve"] {
+        assert!(parse(action).is_err());
+    }
+}
+
 fn legacy(path: &Path) -> Value {
     json!({"alive":true,"pid":12,"platform":"mock","socket":path})
 }

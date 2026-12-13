@@ -1586,7 +1586,11 @@ pub enum CuaCommands {
 #[derive(Debug, Clone, Subcommand)]
 pub enum CuaHelperCommands {
     /// Install & sign `~/Applications/DeepSeek Computer Use.app` and start its Aqua LaunchAgent (macOS).
-    Install,
+    Install {
+        /// Exact local code-signing identity name or certificate SHA-1. Required for stable upgrades.
+        #[arg(long, value_name = "IDENTITY")]
+        signing_identity: Option<String>,
+    },
     /// Run the Unix domain socket Computer Use helper daemon in the foreground.
     Serve {
         /// Optional Unix socket path override (defaults to `$DEEPSEEK_CODE_DATA_DIR/state/cua-helper.sock`).

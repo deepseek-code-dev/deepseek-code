@@ -48,6 +48,9 @@ vte = "0.15"
 libc = "0.2.186"
 signal-hook = "0.3"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+plist = "1"
+
 [target.'cfg(not(target_os = "android"))'.dependencies]
 # The workflow script engine; the crate ships no Android bindings. `futures`
 # only: the runner uses plain `Async`/`Func` APIs and no `#[rquickjs::…]`
