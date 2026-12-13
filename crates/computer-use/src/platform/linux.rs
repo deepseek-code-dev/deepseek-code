@@ -1,5 +1,7 @@
 //! Pure Rust Linux Computer Use backend using AT-SPI2 (via `zbus`) and X11 (via `x11rb`).
 
+mod ax_target;
+
 use crate::contract::{
     encode_bgra_to_png, render_ax_tree, validate_png_dimensions, ActionOutcome, AppSnapshot,
     AppSummary, ClickRequest, CuaError, CuaResult, DragRequest, ElementIdentity, ElementNode,
@@ -127,22 +129,32 @@ fn list_x11_windows() -> CuaResult<Vec<X11WindowInfo>> {
 }
 
 fn resolve_x11_window(app: &str) -> CuaResult<X11WindowInfo> {
-    let windows = list_x11_windows()?;
+    select_x11_window(list_x11_windows()?, app)
+}
+
+fn select_x11_window(windows: Vec<X11WindowInfo>, app: &str) -> CuaResult<X11WindowInfo> {
     let q = app.trim().to_ascii_lowercase();
-    if let Ok(pid) = q.parse::<u32>() {
-        if let Some(w) = windows.iter().find(|w| w.pid == pid) {
-            return Ok(w.clone());
+    let pid = q.parse::<u32>().ok();
+    let mut matches = windows.iter().filter(|w| match pid {
+        Some(pid) => pid != 0 && w.pid == pid,
+        None => {
+            w.wm_class.to_ascii_lowercase().contains(&q)
+                || w.title.to_ascii_lowercase().contains(&q)
         }
+    });
+    let win = matches
+        .next()
+        .ok_or_else(|| CuaError::NotFound(format!("no X11 window matching '{app}'")))?;
+    if matches.next().is_some()
+        || windows
+            .iter()
+            .any(|w| w.pid == win.pid && w.window != win.window)
+    {
+        return Err(CuaError::InvalidArgument(
+            "ambiguous X11 window target".into(),
+        ));
     }
-    for w in &windows {
-        if w.wm_class.to_ascii_lowercase().contains(&q) || w.title.to_ascii_lowercase().contains(&q)
-        {
-            return Ok(w.clone());
-        }
-    }
-    Err(CuaError::NotFound(format!(
-        "no X11 window matching '{app}'"
-    )))
+    Ok(win.clone())
 }
 
 fn capture_x11_window_png(win: Window, bounds: Rect) -> CuaResult<ScreenshotPayload> {
@@ -191,11 +203,15 @@ async fn connect_atspi_bus() -> CuaResult<zbus::Connection> {
 }
 
 async fn walk_atspi_app(
-    app_name: &str,
-    win_bounds: Rect,
+    win: &X11WindowInfo,
     max_nodes: usize,
     max_depth: usize,
 ) -> CuaResult<(Vec<ElementNode>, bool)> {
+    let (window, pid) = (win.window, win.pid);
+    tokio::task::spawn_blocking(move || ax_target::verify_window_owner(window, pid))
+        .await
+        .map_err(|e| CuaError::Platform(e.to_string()))??;
+    let win_bounds = win.bounds;
     let conn = connect_atspi_bus().await?;
     let root = zbus::Proxy::new(
         &conn,
@@ -206,29 +222,7 @@ async fn walk_atspi_app(
     .await
     .map_err(|e| CuaError::Platform(format!("AT-SPI2 root proxy failed: {e}")))?;
 
-    let child_count: i32 = root.get_property("ChildCount").await.unwrap_or(0);
-    let target_lower = app_name.to_ascii_lowercase();
-    let mut matched: Option<(String, OwnedObjectPath)> = None;
-
-    for idx in 0..child_count {
-        let Ok((bus, path)): Result<(String, OwnedObjectPath), _> =
-            root.call("GetChildAtIndex", &(idx,)).await
-        else {
-            continue;
-        };
-        let Ok(p) = zbus::Proxy::new(&conn, bus.as_str(), path.as_str(), "org.a11y.atspi.Accessible").await else {
-            continue;
-        };
-        let name: String = p.get_property("Name").await.unwrap_or_default();
-        if name.to_ascii_lowercase().contains(&target_lower) {
-            matched = Some((bus, path));
-            break;
-        }
-    }
-
-    let Some((bus_name, root_path)) = matched else {
-        return Ok((Vec::new(), false));
-    };
+    let (bus_name, root_path) = ax_target::resolve_root(&conn, &root, pid).await?;
 
     let mut nodes = Vec::new();
     let mut truncated = false;
@@ -248,10 +242,35 @@ async fn walk_atspi_app(
         else {
             continue;
         };
-        let name: String = acc.get_property("Name").await.unwrap_or_default();
-        let role: String = acc.call("GetRoleName", &()).await.unwrap_or_else(|_| "element".into());
+        let name: String = acc
+            .get_property("Name")
+            .await
+            .map_err(|_| CuaError::Platform("cannot read AT-SPI2 name".into()))?;
+        let role: String = acc
+            .call("GetRoleName", &())
+            .await
+            .map_err(|_| CuaError::Platform("cannot read AT-SPI2 role".into()))?;
         let is_password = role.eq_ignore_ascii_case("password text");
-        let count: i32 = acc.get_property("ChildCount").await.unwrap_or(0);
+        let count: i32 = acc
+            .get_property("ChildCount")
+            .await
+            .map_err(|_| CuaError::Platform("cannot read AT-SPI2 child count".into()))?;
+        if depth == 0 {
+            if crate::contract::is_denied_password_manager(&name) {
+                return Err(CuaError::SafetyDenied(
+                    "protected AT-SPI2 application".into(),
+                ));
+            }
+            match count {
+                0 => return Ok((Vec::new(), false)),
+                1 => (),
+                _ => {
+                    return Err(CuaError::InvalidArgument(
+                        "ambiguous AT-SPI2 application windows".into(),
+                    ))
+                }
+            }
+        }
 
         let frame = if let Ok(comp) =
             zbus::Proxy::new(&conn, bus.as_str(), path.as_str(), "org.a11y.atspi.Component").await
@@ -291,7 +310,9 @@ async fn walk_atspi_app(
             let mut children = Vec::new();
             for i in 0..count.min(256) {
                 if let Ok((cbus, cpath)) = acc.call::<_, _, (String, OwnedObjectPath)>("GetChildAtIndex", &(i,)).await {
-                    children.push((cbus, cpath));
+                    if cbus == bus {
+                        children.push((cbus, cpath));
+                    }
                 }
             }
             for (cbus, cpath) in children.into_iter().rev() {
@@ -353,7 +374,12 @@ impl PlatformBackend for LinuxBackend {
 
         let mut notes = Vec::new();
         let (elements, tree_truncated, rendered_tree) = if req.include_ax {
-            match walk_atspi_app(&req.app, win.bounds, req.effective_max_nodes(), req.max_tree_depth).await {
+            let walk = walk_atspi_app(&win, req.effective_max_nodes(), req.max_tree_depth);
+            match tokio::time::timeout(std::time::Duration::from_secs(5), walk)
+                .await
+                .unwrap_or_else(|_| Err(CuaError::Platform("AT-SPI2 observation timed out".into())))
+            {
+                Err(e @ CuaError::SafetyDenied(_)) => return Err(e),
                 Ok((els, trunc)) => {
                     let rendered = render_ax_tree(&els, req.text_limit, trunc);
                     (els, trunc, rendered)
