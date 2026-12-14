@@ -1098,17 +1098,23 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::
    ```
    覆盖发现恰好一次、模型和用户都可调用、物化字节和完整性检查、Python 脚本在 `-S`（无 site-packages）下创建并通过验证。单元测试不能代替第 2、3 条的真实进程调用。
 
+### O1. 内置 `/duet`（不外发）
+
+1. `cargo test --locked -p deepseek-code-core --lib -- skills:: skill_tool:: skill_usage:: tools::cua_repl --test-threads=1`、`cargo test --locked -p deepseek-code-cli --bin dcl slash_list` 和 `cargo test --locked -p deepseek-code-cli --test tools_cli -- skills:: --test-threads=1`。在隔离数据目录用候选 `skills list` 确认唯一 `duet`，默认 `user`；`skills help duet`、安装的 `references/` 和 `scripts/` 应与源码一致。只接本地模拟模型，分别检查 `/duet` 空参数、带引号/多行/字面 shell 片段的正文和 `Skill` 调用。核对资源根目录与原文，不运行正文，不连接实际桌面。
+2. `node --test crates/core/tests/duet/turn.test.mjs`：同文跨轮、重复 AX 节点、分段和流式完成、回执丢失后只读恢复、拒绝混用来源与重发。Linux 用系统 Python 3（GI Atspi 2.0、python-xlib）运行 `python3 -I -B -O crates/core/tests/duet/test_linux_input.py`，只用模拟节点检查接口、草稿、附件、忙状态、同组按钮与回读。不能把这些测试视为模型实际执行了导航和提交。
+3. 另在无 XTEST 的私有显示和私有总线用合成窗口：从前台 XID 和 AX 核对唯一控件，标准 EditableText 只允许 setter。Text/Action 路径以 stdin 传合成多行数据，检查 XRes 真实进程、定向 Ctrl+V、第二次请求无正文、重复检查前后焦点/草稿变化、异进程请求、超时、取消和竞争 owner。只记匹配与次数，原有及后续 owner 不变，不提交。真实 Electron、账号和收发必须另行授权。
+
 ### O2. 内置 task-template
 
 1. `cargo test --locked -p deepseek-code-core --lib skills::bundled::tests::task_template_` 应运行三项测试。用共享解析器检查 YAML frontmatter，验证发现、渲染和只读内置清单，共用的 `SKILL.md` 不落盘，同名用户技能仍优先。清单和展开正文只在决定把实质性工作交给 `Agent`、队友或后台代理时推荐此技能，并明确略过普通后台 shell 命令。
-2. 内置技能默认关闭。全新数据目录的第一个请求中，`Available skills` 只应包含默认启用的 `skill-creator`（装了 CodeGraph 时再加 `codegraph`），不应包含 `task-template`。先执行 `dcl skills state task-template user`，再用本地模拟接口启动 `dcl`：`Available skills` 应列出一个 `task-template`，描述包含 `Agent`、队友和后台代理。模拟接口发起 `Skill` 调用后，第二个请求的工具结果应包含传入的任务参数和四段说明（问题、具体改动、验证方式、报告），并要求按 `requirement → evidence → unverified` 记录。
+2. `task-template` 默认关闭。全新数据目录的第一个请求中，`Available skills` 应包含默认启用的 `skill-creator`、`duet` 等（见 O3），不应包含 `task-template`。先执行 `dcl skills state task-template user`，再用本地模拟接口启动 `dcl`：`Available skills` 应列出一个 `task-template`，描述包含 `Agent`、队友和后台代理。模拟接口发起 `Skill` 调用后，第二个请求的工具结果应包含传入的任务参数和四段说明（问题、具体改动、验证方式、报告），并要求按 `requirement → evidence → unverified` 记录。
 3. 在同一数据目录执行上面的启用命令后，在真实终端输入 `/task-template <任务>`，确认本地模拟接口收到展开的任务参数及同一套四段说明。
 4. `cargo test --locked -p deepseek-code-cli --test tools_cli skills::` 覆盖全新数据目录的 `dcl skills list` 和 `dcl skills help task-template`。即使默认关闭，`list` 仍列出该条目并把 `state` 标为 `off`，`help` 仍可读取内容；启用后 `state` 变为 `user`。Desktop 自定义技能清单走同一个 `SkillsManager`。
 5. `cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::sdk_agent_fields_reach_the_child_request -- --exact` 覆盖 SDK `initialize.agents[].skills`。OpenAI 和 Anthropic 两个本地模拟协议均接受 `task-template` 并把说明预载到子代理请求中。
 
 ### O3. 内置技能默认状态与安装速度
 
-1. 全新数据目录中只有 `skill-creator` 默认启用；`codegraph` 仅当 `PATH` 上能找到可执行的 `codegraph`（Windows 也接受 `codegraph.cmd` / `codegraph.exe`）时默认启用；其余内置技能在 `dcl skills list` 中以 `state: "off"` 出现，但不在模型的 `Available skills` 中，模型调用被拒绝。用户可通过 `dcl skills state <NAME> user|off`、`/plugins` 面板或 Desktop 面板启用。
+1. 全新数据目录中 `skill-creator`、`duet` 等按 `skills::states::bundled_default_state` 默认启用；`codegraph` 仅当 `PATH` 上能找到可执行的 `codegraph`（Windows 也接受 `codegraph.cmd` / `codegraph.exe`）时默认启用；其余内置技能在 `dcl skills list` 中以 `state: "off"` 出现，但不在模型的 `Available skills` 中，模型调用被拒绝。用户可通过 `dcl skills state <NAME> user|off`、`/plugins` 面板或 Desktop 面板启用。
 2. 用户的显式选择写入 `<数据目录>/skill-states.json`，升级或重新安装 `<数据目录>/skills/bundled` 后保持不变；删除整个 bundled 目录后会重新安装；版本记录匹配时跳过单个文件的修复。
 3. 安装器在同级隐藏目录准备整棵技能树及安装记录，刷盘后原子发布。Linux/Android 在发布前用一次 syncfs，发布后 fsync 父目录。版本或整树摘要匹配时跳过安装。运行 `cargo test --locked -p deepseek-code-core --lib skills::bundled_install` 检查首次安装、升级、整树替换、保留独立用户目录和二进制资源，以及改名前后中断再启动时只出现完整版本。真实磁盘上的耗时另外测量。
 4. 同一组测试在记录暂存目录名后、创建空目录后分别中断，重试应清除暂存目录。在 Linux 上还检查被替换的根目录和嵌套目录的模式与命名访问 ACL、默认 ACL。需要核查刷盘顺序时，对空数据目录的 `dcl skills list` 跟踪 `openat,close,syncfs`，确认首个暂存文件创建前打开的目录描述符一直保留到 `syncfs`。

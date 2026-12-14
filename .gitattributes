@@ -2,6 +2,8 @@
 # Preserve original line endings and intentional trailing blank lines on checkout.
 crates/design-converter/assets/** -text whitespace=cr-at-eol,-blank-at-eof
 crates/core/src/skills/bundled/resources/** -text whitespace=cr-at-eol,-blank-at-eof,-blank-at-eol
+# The generated bundled skill manifest is checked in with CRLF.
+crates/core/src/skills/bundled_manifest.rs whitespace=cr-at-eol
 crates/core/tests/fixtures/*.pdf binary
 # The legacy controller source is stored with CRLF in the repository.
 crates/computer-control/src/lib.rs -text whitespace=cr-at-eol

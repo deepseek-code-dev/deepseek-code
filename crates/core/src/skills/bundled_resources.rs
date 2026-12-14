@@ -400,6 +400,37 @@ mod tests {
     }
 
     #[test]
+    fn duet_is_directly_invocable_with_literal_arguments_and_installed_resources() {
+        let (temp, bundled) = installed();
+        let workspace = tempfile::tempdir().unwrap();
+        let (commands, invalid) =
+            crate::skills::discovery::discover_runtime_from(temp.path(), workspace.path());
+        assert!(invalid.is_empty());
+        let duet = &commands["duet"];
+        assert!(duet.user_invocable && duet.model_invocable());
+        let directory = bundled.join("duet").canonicalize().unwrap();
+        assert_eq!(
+            duet.path.canonicalize().unwrap(),
+            directory.join("SKILL.md")
+        );
+
+        let resources = Resources::default();
+        for args in ["", "“一”\n\n  'two' !`literal` $ARGUMENTS 🙂"] {
+            let prompt = resources
+                .prepare("duet", args, workspace.path(), &directory)
+                .unwrap();
+            assert!(prompt.ends_with(&format!("## User Request\n\n{args}")));
+            for path in [
+                "references/linux.md",
+                "references/turn.js",
+                "scripts/linux_input.py",
+            ] {
+                assert_eq!(read(&directory.join(path)).unwrap(), embedded("duet", path));
+            }
+        }
+    }
+
+    #[test]
     fn served_resources_stay_inside_the_installed_directory_and_keep_arguments_literal() {
         let (_temp, bundled) = installed();
         let directory = bundled.join("dataviz").canonicalize().unwrap();

@@ -122,6 +122,7 @@ pub fn bundled_default_state(name: &str) -> SkillState {
         "skill-creator"
         | "computer-use"
         | "dc-docs"
+        | "duet"
         | "llm-proxy-data-troubleshooting"
         | "paddle-ocr-docs"
         | "project-docs" => SkillState::User,
@@ -421,6 +422,7 @@ mod tests {
         for name in [
             "skill-creator",
             "dc-docs",
+            "duet",
             "llm-proxy-data-troubleshooting",
             "project-docs",
         ] {
