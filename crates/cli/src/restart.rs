@@ -12,6 +12,13 @@ pub struct Launch {
     pub resume_terminal: bool,
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn is_worker_restart(cli: &Cli, remote_handoff: bool) -> bool {
+    // Both the released and current /restart transfer the binding generation.
+    // Remote-control uses the same argv, but identifies its own relay child.
+    cli.binding_generation.is_some() && cli.resume.is_some() && !cli.fork_session && !remote_handoff
+}
+
 impl Launch {
     pub fn with_auto_continue(mut self, enabled: bool) -> Self {
         if enabled {
@@ -282,6 +289,13 @@ mod tests {
 
         let kept = inspect(resume(&cli, &session).unwrap());
         assert!(!kept.restart_continue);
+        #[cfg(target_os = "macos")]
+        {
+            // The released CLI already sends this pair; plain --resume doesn't.
+            assert!(is_worker_restart(&kept, false));
+            assert!(!is_worker_restart(&kept, true));
+            assert!(!is_worker_restart(&parse(["dcl", "--resume", &session.id]), false));
+        }
         let continued = inspect(resume(&cli, &session).unwrap().with_auto_continue(true));
         assert_eq!(continued.resume.as_deref(), Some(session.id.as_str()));
         assert!(continued.restart_continue);

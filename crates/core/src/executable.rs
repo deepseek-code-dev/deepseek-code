@@ -16,6 +16,26 @@ pub fn start_error(error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{START_ERROR}: {error}"))
 }
 
+/// Mach-O UUID of the image the kernel loaded, even after unlink. This needs
+/// no new IPC capability from the pre-update engine.
+#[cfg(target_os = "macos")]
+pub(crate) fn loaded_build(pid: u32) -> io::Result<[u8; 16]> {
+    let pid = i32::try_from(pid)
+        .ok()
+        .filter(|pid| *pid > 0)
+        .ok_or_else(|| io::Error::other("Missing process ID"))?;
+    let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v0>::uninit();
+    // libproc takes the address of a buffer of the selected flavor.
+    if unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V0, usage.as_mut_ptr().cast()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let uuid = unsafe { usage.assume_init() }.ri_uuid;
+    if uuid == [0; 16] {
+        return Err(io::Error::other("Process has no Mach-O build UUID"));
+    }
+    Ok(uuid)
+}
+
 /// Capture the OS launch path before the CLI starts serving requests. On
 /// macOS and Windows use that name even if the updater moves the old image
 /// aside. Never search PATH or guess a backup filename on a failed exec.
@@ -88,6 +108,22 @@ mod tests {
         let explicit = Path::new("other-host/dcl");
         assert_eq!(private_for(explicit), explicit);
         assert_eq!(private_for(&installed().unwrap()), private().unwrap());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn loaded_build_is_the_process_image_not_the_install_name() {
+        let mut child = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let child_image = loaded_build(child.id());
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        let own_image = loaded_build(std::process::id()).unwrap();
+        assert_ne!(child_image.unwrap(), own_image);
+        assert_eq!(loaded_build(std::process::id()).unwrap(), own_image);
+        assert!(loaded_build(0).is_err());
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]

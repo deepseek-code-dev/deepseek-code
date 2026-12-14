@@ -566,6 +566,15 @@ impl SessionDb {
         Ok(locks)
     }
 
+    /// Check for submitters that selected a worker but have not attached yet.
+    /// The caller holds the worker startup lock, so later selections cannot pass.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn check_worker_handoff(&self) -> Result<()> {
+        let _locks = layout::without_lifecycle_wait(|| self.stores.key_lock(&self.key, true, false))
+            .context("Session has an active participant")?;
+        self.check_directory()
+    }
+
     pub fn incarnation(&self) -> &str {
         &self.incarnation
     }

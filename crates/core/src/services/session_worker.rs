@@ -3,6 +3,10 @@
 pub(crate) mod mcp_operations;
 pub use mcp_operations::{McpClient, McpReceipts};
 mod recovery;
+#[cfg(target_os = "macos")]
+mod restart;
+#[cfg(target_os = "macos")]
+pub use restart::refresh_after_restart;
 #[cfg(target_os = "linux")]
 pub use crate::mcp::process::init_worker_mcp;
 use super::background_sessions::{self as jobs, Job, SessionClaim};
@@ -797,13 +801,24 @@ pub async fn ensure_worker(
             }
         }
     }
+    start_worker(root, executable, session, workspace, selected.as_ref()).await
+}
+
+/// Caller owns the session startup lock until readiness has been confirmed.
+async fn start_worker(
+    root: &Path,
+    executable: &Path,
+    session: &str,
+    workspace: &Path,
+    selected: Option<&crate::db::session_store::SessionDb>,
+) -> Result<Worker> {
     crate::foreground::check()?;
     let id = uuid::Uuid::new_v4().to_string();
     fs::create_dir_all(root.join("tasks/background"))?;
     let mut claim = SessionClaim::acquire(root, session, &id)?;
     let dir = worker_path(root, session)?.join(&id);
     fs::create_dir_all(&dir)?;
-    if let Some(owner) = &selected {
+    if let Some(owner) = selected {
         jobs::save(&dir.join("session-owner.json"), &owner.address())?;
     }
     let endpoint = worker_endpoint(&id)?;
@@ -2071,6 +2086,43 @@ mod active_marker_tests {
     }
     fn active(worker: &Worker) -> String {
         serde_json::from_slice(&fs::read(directory(worker).join("active.json")).unwrap()).unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn restart_does_not_take_execution_from_a_concurrent_submit() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let worker = prepare(root.path());
+        let owner = crate::db::session_store::Stores::open(root.path())?
+            .create(&worker.session_id, Default::default())?;
+        // The released frontend keeps this guard from before selecting the
+        // worker until it receives the prepared job. No IPC may exist yet.
+        let admission = owner.hold_incarnation()?;
+        assert!(restart::reserve_idle(&worker, &owner).is_err());
+        drop(admission);
+        drop(restart::reserve_idle(&worker, &owner)?);
+        let id = uuid::Uuid::new_v4().to_string();
+        record_unattached_submit(&worker, &id)?;
+        let (client, server) = tokio::io::duplex(4096);
+        let mut server: LocalStream = Box::new(server);
+        let (submitted, granted) = tokio::join!(
+            begin_foreground_job(&worker, &id, "prompt", &mut server),
+            async {
+                let (stream, _) = read_reply(Box::new(client)).await?;
+                // Prepared, but there is no active.json or execution lease yet.
+                assert!(restart::reserve_idle(&worker, &owner).is_err());
+                let stream = acknowledge_attachment(stream, &id).await?;
+                // Published and still waiting for the frontend's start grant.
+                assert_eq!(active(&worker), id);
+                assert!(restart::reserve_idle(&worker, &owner).is_err());
+                grant_turn_start(stream, &id).await
+            }
+        );
+        submitted?;
+        granted?;
+        check_turn_start(&worker, &id)?;
+        let _execution = owner.acquire_execution()?;
+        Ok(())
     }
 
     #[tokio::test]

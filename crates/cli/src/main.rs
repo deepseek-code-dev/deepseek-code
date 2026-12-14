@@ -1579,6 +1579,19 @@ async fn run(cli: &mut Cli) -> Result<()> {
     let resume_queue = single && !sdk_stream && normal_frontend && cli.resume.is_some()
         && !cli.fork_session && cli.command.is_none() && prompt.trim().is_empty();
     let result = async {
+        #[cfg(target_os = "macos")]
+        if !single && !sdk_stream && normal_frontend && !session.is_missing_workspace()
+            && restart::is_worker_restart(cli, std::env::var_os(remote_host::HANDOFF_ENV).is_some())
+        {
+            // Session::open has recovered even a launch-only provider snapshot
+            // from the old worker. Refresh before hooks, queued input or --continue.
+            if let Err(error) = deepseek_code_core::services::session_worker::refresh_after_restart(
+                &session.selected_session()?, &session.binding_state(),
+            ).await {
+                command_eprintln!("Worker upgrade not confirmed: {error:#}. Use /tasks to inspect work and retry /restart when idle. No automatic continuation was submitted.");
+                cli.restart_continue = false;
+            }
+        }
         session.admit_launch_prompt(&mut prompt, single)?;
         if resume_queue {
             if let Some(owner) = worker_frontend::occupancy(&session)? {
