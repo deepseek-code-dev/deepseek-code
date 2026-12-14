@@ -1,0 +1,22 @@
+[package]
+name = "deepseek-code-tts"
+version.workspace = true
+edition.workspace = true
+description = "Local Qwen3 speech synthesis with an on-demand ModelScope cache"
+
+[dependencies]
+anyhow = "1"
+hex = "0.4"
+hound = "3.5"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+ring = "0.17"
+talechime-qwen3-tts = "0.4.1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "sync"] }
+tokio-util = "0.7"
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+talechime-qwen3-tts = { version = "0.4.1", features = ["metal"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

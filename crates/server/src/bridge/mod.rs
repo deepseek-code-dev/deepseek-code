@@ -459,6 +459,10 @@ impl BridgeServer {
             tracing::error!(module = "Bridge", "Failed to initialize MCP server manager: {}", e);
         }
         let mut app = routes::build_all_routes(self.knowledge_base().await).merge(routes::github::routes(https));
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        {
+            app = app.merge(routes::tts::routes(&self.data_dir));
+        }
         if let Some(endpoint) = mcp {
             app = app.merge(routes::mcp_endpoint::routes(endpoint));
         }
@@ -551,6 +555,10 @@ impl BridgeServer {
         let mut app = routes::build_all_routes(self.knowledge_base().await)
             .merge(server_mode_routes(policy.clone(), options.is_https()))
             .merge(routes::github::routes(options.is_https()));
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        {
+            app = app.merge(routes::tts::routes(&self.data_dir));
+        }
         if options.enable_mcp_server {
             let endpoint = Arc::new(routes::mcp_endpoint::McpEndpoint::new(
                 self.data_dir.as_ref(),

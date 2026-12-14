@@ -51,6 +51,8 @@ pub mod peripheral;
 mod knowledge;
 pub mod github;
 pub mod mcp_endpoint;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub(super) mod tts;
 
 mod subagents;
 

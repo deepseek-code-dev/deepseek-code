@@ -52,6 +52,9 @@ ed25519-dalek = { version = "2", features = ["std"] }
 serde_yaml = "0.9"
 scraper = "0.24"
 
+[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
+deepseek-code-tts = { path = "../tts" }
+
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }
