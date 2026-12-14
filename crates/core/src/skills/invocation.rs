@@ -5,14 +5,19 @@ use serde_json::{json, Value};
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::io::AsyncReadExt;
 
+pub(super) const MAX_EXPANDED_BYTES: usize = 1024 * 1024;
+
 #[derive(Debug)]
 pub enum Segment {
     Text(String),
     Shell(String),
 }
 
-pub fn parse(text: &str) -> Result<Vec<Segment>> {
-    ensure!(text.len() <= 1024 * 1024, "Expanded skill exceeds 1 MiB");
+pub(super) fn parse(text: &str) -> Result<Vec<Segment>> {
+    ensure!(
+        text.len() <= MAX_EXPANDED_BYTES,
+        "Expanded skill exceeds 1 MiB"
+    );
     let pattern = regex::Regex::new(r"(?s)```!\s*(.*?)```|!`([^`]+)`")?;
     let mut segments = Vec::new();
     let mut offset = 0;

@@ -1011,6 +1011,8 @@ cargo test --locked -p deepseek-code-core --lib performance::tests::typed_tls_ca
 8. 名称兼容：把 frontmatter `name` 写成 `My Skill` 或含 `(`、`&`、`'` 的名称，确认斜杠命令分别为 `/my-skill`、保留标点的旧名称，模型列表和 `Skill` 工具使用同一个名称，不存在大小写不同的第二个别名。再放两个同名的数据目录技能，确认两者都按 `skill_<hash>` 列出，重复运行结果相同。
 9. 批量 `Skill`：`{"skills":["first","missing",{"skill":"model-check","args":"target"},"last"]}` 按序返回各项结果，未知或禁止模型调用的技能不影响其他项，全部失败则工具报错。一次允许 1–20 项，不与顶层 `skill`、`args` 混用；格式错误和重复调用在执行前拒绝。`cargo test --locked -p deepseek-code-core --lib -- skill_tool:: skill_usage::` 覆盖参数、审批中断和逐项统计。`cargo test --locked -p deepseek-code-cli --test tools_cli skills::` 核对真实进程的一次调用、隔离子会话、shell 只执行一次和压缩后的内联技能记录。终端展开调用应按序显示技能名及各自结果，标题不显示参数。
 
+10. 个人技能参数边界：`cargo test --locked -p deepseek-code-core --lib -- skills::discovery::render::tests personal_arguments_are_text_in_non_executing_render skills::invocation::tests`。再分别在新的私有数据目录中用斜杠和 `Skill` 调用，检查回环模型收到的**展开说明**（不是原请求）：默认追加和 `$ARGUMENTS` 保留多行、引号、占位符和模板样式的正文；只有 `$0` / `$ARGUMENTS[n]` 等位置参数解析引号。数据目录名不得提供 shell 片段；作者的静态命令获准只运行一次，拒绝时不运行。
+
 ### N0. 项目 alias
 
 ```bash

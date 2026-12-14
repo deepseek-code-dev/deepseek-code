@@ -291,10 +291,10 @@ impl ToolLoopExecutor {
         // user-invocable controls slash commands, not model-only skills.
         let mut selected = skill.clone();
         selected.user_invocable = true;
-        let template =
-            selected.render_template(arguments, self.conv_id.as_deref().unwrap_or("unknown"))?;
+        let segments =
+            selected.render_plan(arguments, self.conv_id.as_deref().unwrap_or("unknown"))?;
         let mut expanded = String::new();
-        for segment in invocation::parse(&template)? {
+        for segment in segments {
             match segment {
                 Segment::Text(text) => expanded.push_str(&text),
                 Segment::Shell(command) => {
