@@ -1131,6 +1131,12 @@ impl ToolLoopExecutor {
         let system = format!("{system}\n\n{STATE_INSTRUCTIONS}");
         let focus = crate::services::compaction::credentials::redact(focus);
         let prepared = self.prepare_summary_request(shard, history.request.take())?;
+        // Capture before attachments become text and host blocks are appended.
+        let typed = if native_transport {
+            native::typed_inputs(&history.rows, history.protected_input)
+        } else {
+            Default::default()
+        };
         // Only in-flight host windows are already rendered. Drop their tracked
         // reminder row before consolidation can change its position.
         if let Some(at) = self
@@ -1184,6 +1190,7 @@ impl ToolLoopExecutor {
             }
             let result = native::generate(
                 &rows,
+                typed,
                 shard.id(),
                 &self.provider,
                 &compact_instructions,

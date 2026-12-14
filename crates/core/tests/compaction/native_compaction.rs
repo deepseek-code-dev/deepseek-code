@@ -1,5 +1,7 @@
 #[path = "../support/session_sql.rs"]
 mod session_sql;
+#[path = "native_compaction/pruning.rs"]
+mod pruning;
 use session_sql::FixtureSql;
 use axum::{
     http::{HeaderMap, StatusCode},
@@ -81,7 +83,9 @@ async fn fixture_with_steer(mode: u8, steer: Option<String>) -> Fixture {
     .unwrap();
     let store = SessionStore::new(paths.open_database().unwrap());
     let id = store.create(dir.path(), "gpt-6-astra", "gateway").unwrap();
-    store.append(&id, "user", "Finish 中文 tests").unwrap();
+    if mode < 13 {
+        store.append(&id, "user", "Finish 中文 tests").unwrap();
+    }
     store
         .append(&id, "assistant", "Tests remain pending")
         .unwrap();
@@ -101,12 +105,12 @@ async fn fixture_with_steer(mode: u8, steer: Option<String>) -> Fixture {
                 assert!(body.get(excluded).is_none());
             }
             assert_eq!(body["prompt_cache_options"], json!({"mode":"implicit"}));
-            if mode == 12 {
+            if mode >= 12 {
                 let mut output: Vec<_> = body["input"].as_array().unwrap().iter()
                     .filter(|item| item["role"] == "user").cloned().collect();
                 output.push(json!({"type":"compaction","encrypted_content":"opaque-B2"}));
                 seen.lock().unwrap().push(body);
-                return Json(json!({"object":"response.compaction","output":output})).into_response();
+                return Json(json!({"object":"response.compaction","output":output,"usage":{"input_tokens":150,"output_tokens":77}})).into_response();
             }
             seen.lock().unwrap().push(body);
             arrived.notify_one();
@@ -129,7 +133,13 @@ async fn fixture_with_steer(mode: u8, steer: Option<String>) -> Fixture {
     let queue_session = id.clone();
     let durable_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let read_fixture = dir.path().join("host-evidence.txt");
+    let pruning_arrived = arrived.clone();
+    let pruning_released = released.clone();
     let app = app.route("/tools/codex/v1/responses", post(move |headers: HeaderMap, Json(body): Json<Value>| {
+        let pruning = headers.get("x-dcl-request-kind").is_some_and(|k| k == "compaction-user-pruning");
+        let pruning_arrived = pruning_arrived.clone();
+        let pruning_released = pruning_released.clone();
+        let attempt = captured.lock().unwrap().len();
         let over_budget = if mode == 8 && headers["x-dcl-request-kind"] == "turn" {
             let usage = ContextUsage::from_body("openai-responses", &body, Some(PRESSURE_WINDOW), PRESSURE_OUTPUT);
             let reserve = usage.sent_output_reserve.unwrap_or(u64::from(PRESSURE_OUTPUT));
@@ -192,7 +202,21 @@ async fn fixture_with_steer(mode: u8, steer: Option<String>) -> Fixture {
             }
             let call = |id: &str, name: &str, arguments: Value| json!({"type":"function_call","id":format!("fc-{id}"),"call_id":id,"name":name,"arguments":arguments.to_string()});
             let read = next_read.is_some();
-            let reply = if host_summary { "HOST_SNAPSHOT_SUMMARY" } else { "done" };
+            let reply = if pruning {
+                match mode {
+                    13 if attempt == 1 => r#"{"remove":[{"index":1,"covered_by":3},{"index":2,"covered_by":4}]}"#,
+                    13 => r#"{"remove":[{"index":1,"covered_by":7}]}"#,
+                    15 => return (StatusCode::BAD_GATEWAY, "unavailable").into_response(),
+                    16 => {
+                        pruning_arrived.notify_one();
+                        pruning_released.notified().await;
+                        r#"{"remove":[]}"#
+                    }
+                    17 => r#"{"remove":[{"index":1,"covered_by":9}]}"#,
+                    19 => r#"{"remove":[{"index":1,"covered_by":2}]}"#,
+                    _ => "not a plan",
+                }
+            } else if host_summary { "HOST_SNAPSHOT_SUMMARY" } else { "done" };
             let output = if let Some(index) = next_read {
                 json!([call(&format!("host-read-{index}"), "Read", json!({"file_path":read_fixture, "offset":index + 1, "limit":1, "allow_large":true}))])
             } else if list {
@@ -222,7 +246,7 @@ async fn fixture_with_steer(mode: u8, steer: Option<String>) -> Fixture {
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let codex = matches!(mode, 10 | 11);
+    let codex = matches!(mode, 10 | 11 | 18);
     let provider: Provider = serde_json::from_value(json!({"id":"gateway","name":"gateway","builtin_id":"openai","api_format":"openai","base_url":format!("http://{}/tools/codex/v1",listener.local_addr().unwrap()),"api_key":"gateway-key","enabled":true,"models":[{"id":"gpt-6-astra","name":"model","api":if codex {"openai-codex-responses"} else {"openai-responses"},"enabled":true,"supports_web_search":false,"max_tokens":if mode == 8 || codex {21_376} else {8192},"context_window":if matches!(mode,3|7) {16000} else if mode == 8 || codex {PRESSURE_WINDOW} else {256000}}]})).unwrap();
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
@@ -1648,6 +1672,8 @@ async fn task_notices_follow_delivery_and_completed_replies_across_native_cuts(
     compact().await?;
     assert_eq!(visible(&reopen()?), [&stopped, &latest].map(Clone::clone));
     let requests = f.seen.lock().unwrap();
+    assert_eq!(requests.len(), 6);
+    let requests: Vec<_> = requests.iter().step_by(2).collect();
     assert_eq!(requests.len(), 3);
     for (n, body) in requests.iter().enumerate() {
         let cut = body["input"].to_string();

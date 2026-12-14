@@ -12,6 +12,9 @@ use std::{
     time::Duration,
 };
 
+mod pruning;
+pub(crate) use pruning::{typed_inputs, PRUNING_PURPOSE};
+
 fn unsupported_compact_endpoints() -> &'static Mutex<HashSet<String>> {
     static ENDPOINTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     ENDPOINTS.get_or_init(|| Mutex::new(HashSet::new()))
@@ -134,6 +137,7 @@ pub(crate) async fn with_summary_fallback<T>(
 
 pub(crate) async fn generate(
     history: &[Value],
+    typed: pruning::TypedInputs,
     id: &str,
     provider: &ResolvedProvider,
     instructions: &str,
@@ -150,6 +154,7 @@ pub(crate) async fn generate(
         provider,
         options.compaction("native"),
         messages,
+        pruning::input_spans(history, typed),
         instructions,
         Some(id),
         root,
@@ -169,6 +174,7 @@ pub(crate) async fn generate_messages(
         crate::native_engine::request_options::RequestOptions::for_session(session)
             .compaction("native"),
         messages,
+        Vec::new(),
         instructions,
         session,
         None,
@@ -180,6 +186,7 @@ pub(crate) async fn generate_messages_with_options(
     provider: &ResolvedProvider,
     options: crate::native_engine::request_options::RequestOptions,
     messages: Vec<OpenAIMessage>,
+    spans: pruning::InputSpans,
     instructions: &str,
     session: Option<&str>,
     root: Option<&std::path::Path>,
@@ -283,16 +290,20 @@ pub(crate) async fn generate_messages_with_options(
                 .is_some_and(|s| !s.is_empty())),
         "Native compaction output has no encrypted compaction item"
     );
-    let mut native = json!({"api":"openai-responses","compaction":true,"items":items,"usage":result["usage"],
+    if let Some(metrics) = metrics {
+        metrics.finish("compact", "completed")?;
+    }
+    let mut native = json!({"api":"openai-responses","compaction":true,"usage":result["usage"],
             "provider":provider.provider.id,"base_url":provider.provider.base_url.trim_end_matches('/'),"model":provider.model.id});
+    native["items"] = Value::Array(items);
+    if let Some(spans) = pruning::prune(provider, options, &original, &mut native, spans).await {
+        native[pruning::SPANS] = json!(spans);
+    }
     crate::native_engine::tool_loop::seal_native_window(
         &mut native,
         root,
         session.unwrap_or_default(),
     );
-    if let Some(metrics) = metrics {
-        metrics.finish("compact", "completed")?;
-    }
     Ok(GeneratedSummary {
         text: "Native Responses compaction completed. The encrypted context is saved and will be restored for this provider/model. Earlier messages remain in session history.".into(),
         input: capture.input(result["usage"]["input_tokens"].as_u64()),

@@ -272,9 +272,15 @@ pub(crate) fn seal_native_window(window: &mut Value, root: Option<&Path>, sessio
     if window["compaction"] != true || window["model_projected"] == true {
         return;
     }
-    let original = window["items"].clone();
+    // Apply the usual result/Monitor projections to the pruned copy, but keep
+    // the gateway items and their reported usage together, unchanged.
+    let original = match window.as_object_mut().and_then(|o| o.remove("model_items")) {
+        Some(projected) => std::mem::replace(&mut window["items"], projected),
+        None => window["items"].clone(),
+    };
     prepare_native_window(window, root, session);
     if window["items"] != original {
+        window["model_projected"] = Value::Bool(true);
         window["model_items"] = window["items"].take();
         window["items"] = original;
     }

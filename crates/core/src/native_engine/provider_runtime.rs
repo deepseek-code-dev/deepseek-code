@@ -457,7 +457,7 @@ async fn stream_with_options_client_budget(
     } else {
         "user"
     };
-    let wire = request_body(
+    let mut wire = request_body(
         provider,
         messages,
         system,
@@ -466,6 +466,16 @@ async fn stream_with_options_client_budget(
         response_schema,
         options.session_id.as_deref(),
     )?;
+    // A best-effort pruning pass must neither retry nor use the turn's cache slot.
+    let (client, budget) = if options.purpose == crate::services::compaction::native::PRUNING_PURPOSE {
+        wire.body.as_object_mut().unwrap().remove("prompt_cache_key");
+        (
+            super::model_http::single_post_client()?,
+            crate::performance::AttemptBudget::single_attempt(),
+        )
+    } else {
+        (client, budget)
+    };
     stream_body(
         provider,
         wire.body,
