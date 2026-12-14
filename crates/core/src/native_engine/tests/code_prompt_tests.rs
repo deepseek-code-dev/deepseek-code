@@ -573,6 +573,57 @@ async fn memory_resident_request_matrix() {
     }
 }
 
+#[test]
+fn compaction_git_keeps_identical_user_occurrences_and_their_attachments() {
+    use crate::services::{compaction::git_row, git_snapshot, turn_context};
+
+    let text = git_snapshot::reminder("# gitStatus\nold snapshot");
+    let quote = json!({"role":"user","content":text});
+    let sealed = json!({"role":"user","content":"summary","provider_content":{
+        "compaction":true,"items":[quote, {"type":"compaction","encrypted_content":"opaque"}]
+    }});
+    let notice = "<task-notification># gitStatus</task-notification>";
+    let original = vec![
+        sealed.clone(),
+        git_row(text.clone()),
+        quote.clone(),
+        json!({"role":"user","origin":"typed","content":text}),
+        json!({"role":"user","origin":"typed","content":notice}),
+        json!({"role":"user","origin":"task_notification","content":notice}),
+    ];
+    let (tx, _rx) = mpsc::channel(1);
+    let mut executor = ToolLoopExecutor::new(
+        provider("http://127.0.0.1:1", "openai"),
+        original.clone(),
+        None,
+        128,
+        tx,
+        String::new(),
+        ReasoningMode::Standard,
+    );
+    for (end, block) in [(3, "hook"), (4, "skill")] {
+        executor
+            .turn_context
+            .push(turn_context::for_last(&original[..end], vec![block.into()]).unwrap());
+    }
+    let mut rows = executor.messages.clone();
+    let mut additions = executor.task_additions(&rows);
+    executor.prepare_compaction_rows(&mut rows, &mut additions);
+    assert_eq!(executor.messages, original);
+    assert_eq!(rows.len(), original.len() - 1);
+    assert_eq!(additions.len(), rows.len());
+    assert_eq!(rows[0], sealed);
+    assert_eq!(rows[1]["content"], format!("{text}\n\nhook"));
+    assert_eq!(rows[2]["content"], format!("{text}\n\nskill"));
+    assert_eq!(rows[3..], original[4..]);
+
+    // Already-rendered live windows have no separate attachment slots.
+    let mut live = original.clone();
+    executor.prepare_compaction_rows(&mut live, &mut Vec::new());
+    assert_eq!(live[0], sealed);
+    assert_eq!(live[1..], original[2..]);
+}
+
 #[tokio::test]
 async fn memory_native_boundary_keeps_the_index_and_opaque_items() {
     // An unmarked user part can quote the catalog verbatim. Neither the

@@ -1043,9 +1043,24 @@ impl ToolLoopExecutor {
     // and recovery fragments. Both must carry exactly the same visual evidence.
     pub(super) fn prepare_compaction_rows(
         &self,
-        rows: &mut [Value],
-        additions: &mut [MessageAdditions],
+        rows: &mut Vec<Value>,
+        additions: &mut Vec<MessageAdditions>,
     ) {
+        // The startup Git block is main-only. Drop the boundary's synthetic row
+        // after resolving occurrence-based hooks: users may quote it verbatim.
+        for at in (0..rows.len()).rev() {
+            let row = &rows[at];
+            if row["origin"] == "compaction_git"
+                && row["role"] == "user"
+                && row.get("id").is_none()
+                && row.get("provider_content").is_none()
+            {
+                rows.remove(at);
+                if !additions.is_empty() {
+                    additions.remove(at);
+                }
+            }
+        }
         // Materialize task context on the disposable rows, not just the whole
         // request: recovery fragments and /compact serialize these rows too.
         for (row, (_, after)) in rows.iter_mut().zip(additions) {
@@ -1663,8 +1678,9 @@ impl ToolLoopExecutor {
                     );
                 }
                 // This host-only boundary is frozen in the live window, not the shard.
-                if let Some(startup) = self.session_reminders.git.take() {
-                    self.context_reminders.retain(|block| block != &startup);
+                if self.session_reminders.git.take().is_some() {
+                    self.context_reminders =
+                        crate::prompt::first_message_reminders(self.session_reminders.clone());
                 }
                 let mut live = vec![json!({
                     "role":"user", "content":generated.text, "provider_content":generated.native,

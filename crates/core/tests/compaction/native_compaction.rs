@@ -412,6 +412,15 @@ async fn pressure_fallback_summarizes_only_the_cut_and_preserves_explicit_input(
         } = fixture(8).await;
         // Still require two fragments without the main prompt in the fallback.
         let prefix = format!("ARCHIVED_EVIDENCE {}", "a".repeat(265_000));
+        if repeats_compaction {
+            assert!(std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(dir.path())
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
         if !in_flight {
             deepseek_code_core::services::turn_context::attach_to_last(
                 &dir.path().join("data"),
@@ -464,7 +473,8 @@ async fn pressure_fallback_summarizes_only_the_cut_and_preserves_explicit_input(
         if !in_flight {
             included.extend(["Finish 中文 tests", "FIRST_NATIVE_TASK_HOOK"]);
         }
-        let after_fragments = assert_pressure_fragments(&calls, &included, &["KEEP_CURRENT_INPUT"]);
+        let after_fragments =
+            assert_pressure_fragments(&calls, &included, &["KEEP_CURRENT_INPUT", "# gitStatus"]);
         let [merge, final_summary, after_summary @ ..] = after_fragments else {
             panic!("expected merge and final summary");
         };
@@ -481,7 +491,7 @@ async fn pressure_fallback_summarizes_only_the_cut_and_preserves_explicit_input(
                 assert_pressure_fragments(
                     rest,
                     &["HOST_SNAPSHOT_SUMMARY", steer, "HOST_READ_ZERO"],
-                    &["Tests remain pending", "HOST_READ_ONE"],
+                    &["Tests remain pending", "HOST_READ_ONE", "# gitStatus"],
                 )
             } else {
                 rest
@@ -497,6 +507,10 @@ async fn pressure_fallback_summarizes_only_the_cut_and_preserves_explicit_input(
                 let input = post["input"].as_array().unwrap();
                 let text = post["input"].to_string();
                 assert!(text.contains("HOST_SNAPSHOT_SUMMARY"), "main {step}");
+                if repeats_compaction {
+                    assert_eq!(text.matches("# gitStatus").count(), 1, "main {step}");
+                    assert!(text.contains("at the time of compaction"));
+                }
                 assert!(
                     !text.contains("Tests remain pending"),
                     "main {step} replayed the shard seed"

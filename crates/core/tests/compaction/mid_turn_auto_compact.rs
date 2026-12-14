@@ -142,6 +142,11 @@ async fn run_with_failure(
     }
     let paths = RuntimePaths::new(dir.path().join("data")).unwrap();
     let store = SessionStore::new(paths.open_database().unwrap());
+    let index = paths.data_dir.join("data/memory/global/MEMORY.md");
+    if boundary_test {
+        std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+        std::fs::write(&index, INDEX_STATES[0]).unwrap();
+    }
     if failure == Failure::None {
         std::fs::write(paths.data_dir.join("AGENTS.md"), "compact-global-rule").unwrap();
         std::fs::write(dir.path().join("AGENTS.md"), "compact-project-rule").unwrap();
@@ -178,6 +183,7 @@ async fn run_with_failure(
             let recorded = recorded_clone.clone();
             let main_step = main_step_clone.clone();
             let file_path = file_path.clone();
+            let index = index.clone();
             let summary_attempts = summary_attempts.clone();
             let last_attempt = last_attempt.clone();
             async move {
@@ -188,6 +194,12 @@ async fn run_with_failure(
                     == Some("compaction")
                     || path.ends_with("/responses/compact");
                 let is_stream = body["stream"] == true;
+                // The compact endpoint echoes every user item, including earlier windows.
+                let mut users = Vec::new();
+                if path.ends_with("/responses/compact") {
+                    users.extend(body["input"].as_array().unwrap().iter()
+                        .filter(|row| row["role"] == "user").cloned());
+                }
                 recorded.lock().unwrap().push((path.clone(), headers, body));
 
                 if path.ends_with("/responses/compact") {
@@ -201,14 +213,12 @@ async fn run_with_failure(
                     if let Some(status) = status {
                         return (status, [("retry-after", "0")], "native failure").into_response();
                     }
+                    users.push(json!({"type":"compaction","id":"cmp-1","encrypted_content":"opaque-mid-turn-summary"}));
                     return (
                         StatusCode::OK,
                         Json(json!({
                             "object": "response.compaction",
-                            "output": [
-                                {"role":"user","content":[{"type":"input_text","text":"Inspect evidence.txt and summarize findings"}]},
-                                {"type":"compaction","id":"cmp-1","encrypted_content":"opaque-mid-turn-summary"}
-                            ],
+                            "output": users,
                             "usage": {"input_tokens": 31000, "output_tokens": 120}
                         })),
                     )
@@ -305,6 +315,9 @@ async fn run_with_failure(
                     std::fs::rename(workspace.join(GIT_STATES[step]), workspace.join(GIT_STATES[step + 1])).unwrap();
                 }
                 let second_turn = boundary_test && step == 3;
+                if boundary_test && matches!(step, 0 | 3) {
+                    std::fs::write(&index, INDEX_STATES[1 + step / 3]).unwrap();
+                }
                 let short_read = boundary_test && matches!(step, 1 | 4);
                 let read_args = if short_read {
                     json!({"file_path": workspace.join(format!("missing-{step}.txt"))})
@@ -342,10 +355,11 @@ async fn run_with_failure(
                         }
                     }
                     Protocol::Anthropic => {
-                        if step == 0 {
+                        if step == 0 || short_read || second_turn {
+                            let call = format!("toolu_read_{}", step + 1);
                             (
                                 [("content-type", "text/event-stream")],
-                                anthropic_tool_sse("toolu_read_1", "Read", &read_args, 10_000),
+                                anthropic_tool_sse(&call, "Read", &read_args, 10_000),
                             )
                                 .into_response()
                         } else {
@@ -541,6 +555,7 @@ async fn run_with_failure(
 }
 
 const GIT_STATES: [&str; 3] = ["git-initial.fixture", "git-at-boundary.fixture", "git-after-boundary.fixture"];
+const INDEX_STATES: [&str; 3] = ["INDEX_BEFORE_CUT", "INDEX_FIRST_CUT", "INDEX_SECOND_CUT"];
 
 async fn check_git_boundary(protocol: Protocol, repo: bool) {
     let prefs = Preferences { autocompact_percent: Some(50.try_into().unwrap()), ..Default::default() };
@@ -556,13 +571,36 @@ async fn check_git_boundary(protocol: Protocol, repo: bool) {
     }
     let mut frozen = [None, None, None];
     let key = if native { "input" } else { "messages" };
-    let prefix_len = if native { 2 } else { 3 };
+    let prefix_len = 2 + usize::from(protocol == Protocol::OpenAIChat);
     let prefix = &calls[0].2[key].as_array().unwrap()[..prefix_len];
+    assert_eq!(prefix[prefix_len - 2]["role"], "user");
+    assert!(!prefix[prefix_len - 2]
+        .to_string()
+        .contains("<global_memory>"));
     assert_eq!(prefix[prefix_len - 1]["role"], "assistant");
     assert!(prefix[prefix_len - 1].to_string().contains("Hi! How can I help you?"));
     for i in [1, 5] {
         assert!(!calls[i].2.to_string().contains("Hi! How can I help you?"));
         assert!(!calls[i].2.to_string().contains("# Working environment"));
+        assert!(
+            !calls[i].2.to_string().contains("# gitStatus"),
+            "stale Git in compact request {i}"
+        );
+        if native {
+            let users: Vec<_> = calls[i].2[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["role"] == "user")
+                .collect();
+            assert_eq!(users.len(), if i == 1 { 1 } else { 2 });
+            let replay = calls[i + 1].2[key].as_array().unwrap();
+            let opaque = replay
+                .iter()
+                .position(|row| row["type"] == "compaction")
+                .unwrap();
+            assert!(replay[opaque - users.len()..opaque].iter().eq(users));
+        }
     }
     for (i, state) in [(0, 0), (2, 1), (3, 1), (4, 1), (6, 2), (7, 2)] {
         let body = &calls[i].2;
@@ -571,6 +609,16 @@ async fn check_git_boundary(protocol: Protocol, repo: bool) {
         assert_eq!(body["instructions"], calls[0].2["instructions"]);
         assert_eq!(body.to_string().matches("Hi! How can I help you?").count(), 1);
         let wire = body.to_string();
+        for (j, marker) in INDEX_STATES.iter().enumerate() {
+            assert_eq!(
+                wire.matches(marker).count(),
+                usize::from(j == state),
+                "request {i}: {marker}"
+            );
+        }
+        assert!(messages[prefix_len..]
+            .iter()
+            .any(|row| row["role"] == "user" && row.to_string().contains(INDEX_STATES[state])));
         if i != 0 {
             assert!(wire.contains(if native { "opaque-mid-turn-summary" } else { "MID_TURN_SUMMARY" }), "missing boundary in request {i}");
         }
@@ -592,6 +640,11 @@ async fn check_git_boundary(protocol: Protocol, repo: bool) {
 
 #[tokio::test]
 async fn git_boundary_text_replay() { check_git_boundary(Protocol::OpenAIChat, true).await; }
+
+#[tokio::test]
+async fn git_boundary_anthropic_replay() {
+    check_git_boundary(Protocol::Anthropic, true).await;
+}
 
 #[tokio::test]
 async fn git_boundary_native_replay() { check_git_boundary(Protocol::OpenAIResponses, true).await; }
