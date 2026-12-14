@@ -95,6 +95,7 @@ enum Failure {
     RequestedFailure,
     RequestedCancel,
     ReminderAccepted,
+    ReminderAfterSteer,
     ReminderIgnored,
     GitBoundary,
     PlainBoundary,
@@ -131,7 +132,7 @@ async fn run_with_failure(
     let boundary_test = matches!(failure, Failure::GitBoundary | Failure::PlainBoundary);
     let reminder = matches!(
         failure,
-        Failure::ReminderAccepted | Failure::ReminderIgnored
+        Failure::ReminderAccepted | Failure::ReminderAfterSteer | Failure::ReminderIgnored
     );
     let requested = matches!(
         failure,
@@ -181,6 +182,7 @@ async fn run_with_failure(
     let main_step = Arc::new(AtomicUsize::new(0));
     let main_step_clone = main_step.clone();
     let file_path = big_file.to_string_lossy().into_owned();
+    let steer = (failure == Failure::ReminderAfterSteer).then(|| (store.db.clone(), id.clone()));
 
     let summary_attempts = Arc::new(AtomicUsize::new(0));
     let last_attempt = Arc::new(Mutex::new(None::<std::time::Instant>));
@@ -190,6 +192,7 @@ async fn run_with_failure(
             let main_step = main_step_clone.clone();
             let file_path = file_path.clone();
             let index = index.clone();
+            let steer = steer.clone();
             let summary_attempts = summary_attempts.clone();
             let last_attempt = last_attempt.clone();
             async move {
@@ -211,7 +214,7 @@ async fn run_with_failure(
                 if path.ends_with("/responses/compact") {
                     let status = match failure {
                         Failure::None | Failure::Requested | Failure::GitBoundary | Failure::PlainBoundary
-                        | Failure::ReminderAccepted | Failure::ReminderIgnored => None,
+                        | Failure::ReminderAccepted | Failure::ReminderAfterSteer | Failure::ReminderIgnored => None,
                         Failure::SoftLimit if main_step.load(Ordering::SeqCst) >= 9 => None,
                         Failure::BadRequest => Some(StatusCode::BAD_REQUEST),
                         Failure::Unauthorized => Some(StatusCode::UNAUTHORIZED),
@@ -297,9 +300,16 @@ async fn run_with_failure(
 
                 let step = main_step.fetch_add(1, Ordering::SeqCst);
                 if reminder && step < 3 {
+                    if let (0, Some((db, session))) = (step, steer) {
+                        use deepseek_code_core::services::input_queue::{enqueue, QueueMode, QueueOrigin};
+                        enqueue(
+                            &db, &session, "mid-turn-steer", json!(STEER),
+                            QueueMode::Steer, QueueOrigin::User,
+                        ).unwrap();
+                    }
                     // The first small tool result takes the request past 60% (28,800).
                     let call = format!("reminder-{step}");
-                    let (name, args, tokens) = if step == 2 && failure == Failure::ReminderAccepted {
+                    let (name, args, tokens) = if step == 2 && failure != Failure::ReminderIgnored {
                         ("CompactContext", json!({"keep":KEEP}), 34_000)
                     } else {
                         ("Read", json!({"file_path":format!("missing-{step}.txt")}), [28_799, 32_000, 39_000][step])
@@ -722,6 +732,7 @@ fn assert_summary_only(body: &Value) {
 }
 
 const KEEP: &str = "Preserve the verification step for evidence.txt";
+const STEER: &str = "Check the evidence a second time before reporting";
 
 #[tokio::test]
 async fn compact_context_repeats_at_the_live_tail_until_requested_or_automatic_cut() {
@@ -731,8 +742,12 @@ async fn compact_context_repeats_at_the_live_tail_until_requested_or_automatic_c
         Protocol::Anthropic,
         Protocol::OpenAIResponses,
     ] {
-        for failure in [Failure::ReminderAccepted, Failure::ReminderIgnored] {
-            let requested = failure == Failure::ReminderAccepted;
+        for failure in [
+            Failure::ReminderAccepted,
+            Failure::ReminderAfterSteer,
+            Failure::ReminderIgnored,
+        ] {
+            let requested = failure != Failure::ReminderIgnored;
             let prefs = Preferences {
                 autocompact_off: requested,
                 ..Default::default()
@@ -746,6 +761,9 @@ async fn compact_context_repeats_at_the_live_tail_until_requested_or_automatic_c
             assert!(!calls[0].2.to_string().contains(HINT));
             for step in 1..=2 {
                 let rows = calls[step].2[key].as_array().unwrap();
+                if failure == Failure::ReminderAfterSteer {
+                    assert_eq!(calls[step].2[key].to_string().matches(STEER).count(), 1);
+                }
                 let last = rows.last().unwrap();
                 assert_eq!(last["role"], "user", "step {step}");
                 let tail = last["content"].to_string();
@@ -776,15 +794,20 @@ async fn compact_context_repeats_at_the_live_tail_until_requested_or_automatic_c
                     "{protocol:?} {failure:?}: rewrote the prefix at step {step}"
                 );
             }
+            assert!(
+                !calls[3].2.to_string().contains(HINT),
+                "{protocol:?} {failure:?}: repeated reminder instead of compacting"
+            );
             assert_eq!(calls.len(), 5, "expected three steps, cut, continuation");
             assert_eq!(calls[3].2.to_string().contains(KEEP), requested);
-            assert!(!calls[3].2.to_string().contains(HINT));
             assert!(!calls[4].2.to_string().contains(HINT));
-            assert!(
+            assert_eq!(
                 events
                     .iter()
-                    .any(|e| matches!(e, EngineEvent::CompactionCompleted(_))),
-                "{protocol:?} {failure:?}: missing compaction completion"
+                    .filter(|e| matches!(e, EngineEvent::CompactionCompleted(_)))
+                    .count(),
+                1,
+                "{protocol:?} {failure:?}: expected one compaction"
             );
         }
     }

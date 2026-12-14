@@ -241,6 +241,11 @@ impl ToolLoopExecutor {
             .unwrap_or_else(|e| e.into_inner())
             .poll_turn(false, 8)?;
         for input in &inputs {
+            // Live appends skip the history reload that normally collects typed
+            // inputs for acknowledgement after the next successful model call.
+            if let (Some("typed"), Some(id)) = (input.prompt_origin.as_deref(), &input.message_id) {
+                self.pending_inputs.push(id.clone());
+            }
             let _ = self
                 .event_tx
                 .send(EngineEvent::QueuedInput(input.clone()))
