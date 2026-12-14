@@ -52,6 +52,7 @@ Options:
       --json                 Print results in ripgrep JSON Lines format
       --files                Print each file that would be searched
   -m, --max-count <NUM>      Limit matches per file
+  -M, --max-columns <NUM>    Omit lines longer than NUM bytes (0 disables the limit)
   -A, --after-context <NUM>  Show NUM lines after each match
   -B, --before-context <NUM> Show NUM lines before each match
   -C, --context <NUM>        Show NUM lines before and after each match
@@ -107,6 +108,7 @@ struct RgOptions {
     files_only: bool,
     type_list: bool,
     max_count: Option<u64>,
+    max_columns: Option<u64>,
     before_context: usize,
     after_context: usize,
     globs: Vec<(String, bool)>, // (glob, case_insensitive)
@@ -142,6 +144,7 @@ impl Default for RgOptions {
             files_only: false,
             type_list: false,
             max_count: None,
+            max_columns: None,
             before_context: 0,
             after_context: 0,
             globs: Vec::new(),
@@ -177,10 +180,12 @@ fn expand_short_clusters(args: &[String]) -> Vec<String> {
         let mut ok = true;
         while idx < chars.len() {
             let c = chars[idx];
-            if matches!(c, 'e' | 'g' | 't' | 'T' | 'A' | 'B' | 'C' | 'm' | 'd') {
+            if matches!(c, 'e' | 'g' | 't' | 'T' | 'A' | 'B' | 'C' | 'm' | 'M' | 'd') {
                 expanded.push(format!("-{c}"));
                 let rest: String = chars[idx + 1..].iter().collect();
-                if !rest.is_empty() {
+                if c == 'M' && rest.starts_with('=') {
+                    expanded.push(rest[1..].to_owned());
+                } else if !rest.is_empty() {
                     expanded.push(rest);
                 }
                 idx = chars.len();
@@ -321,6 +326,9 @@ fn parse_args(raw_args: &[String]) -> Result<RgOptions> {
             opts.type_list = true;
         } else if arg == "-m" || arg == "--max-count" || arg.starts_with("--max-count=") {
             opts.max_count = Some(parse_usize(&args, &mut i, "--max-count")? as u64);
+        } else if arg == "-M" || arg == "--max-columns" || arg.starts_with("--max-columns=") {
+            let limit = parse_usize(&args, &mut i, "--max-columns")?;
+            opts.max_columns = (limit != 0).then_some(limit as u64);
         } else if arg == "-A" || arg == "--after-context" || arg.starts_with("--after-context=") {
             opts.after_context = parse_usize(&args, &mut i, "-A")?;
         } else if arg == "-B" || arg == "--before-context" || arg.starts_with("--before-context=") {
@@ -641,6 +649,7 @@ fn run_inner(
                     .column(opts.column)
                     .per_match(opts.vimgrep)
                     .only_matching(opts.only_matching)
+                    .max_columns(opts.max_columns)
                     .build_no_color(&mut stdout_buf);
                 let mut sink = if show_path {
                     printer.sink_with_path(&matcher, display_path)
@@ -780,6 +789,57 @@ mod tests {
         assert_eq!((code, out.as_str()), (1, ""));
         let (out, _, code) = run(&args(&["--files", "-g", "*.py"]), cwd, false, || Ok(Vec::new()));
         assert_eq!((code, out.trim()), (0, "b.py"));
+    }
+
+    #[test]
+    fn rg_max_columns_limits_matching_and_context_lines_by_byte_length() {
+        for flags in [
+            &["-M", "3"][..],
+            &["-M3"],
+            &["-M=3"],
+            &["-nM3"],
+            &["--max-columns", "3"],
+            &["--max-columns=3"],
+        ] {
+            let mut argv = args(flags);
+            argv.extend(args(&["-C1", "x"]));
+            let (out, err, code) = run(&argv, ".", true, || {
+                Ok("before\nxx\nx中\nxxabc\nafter\n".as_bytes().to_vec())
+            });
+            assert_eq!((code, err.as_str()), (0, ""), "{flags:?}");
+            assert_eq!(
+                out,
+                "1-[Omitted long context line]\n2:xx\n3:[Omitted long matching line]\n\
+                 4:[Omitted long matching line]\n5-[Omitted long context line]\n",
+                "{flags:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rg_max_columns_zero_disables_limit_and_count_is_unaffected() {
+        for (flags, expected) in [
+            (["-N", "-M0", "x"], "long x\n"),
+            (["-c", "-M1", "x"], "1\n"),
+        ] {
+            let (out, err, code) = run(&args(&flags), ".", true, || Ok(b"long x\n".to_vec()));
+            assert_eq!((code, err.as_str(), out.as_str()), (0, "", expected));
+        }
+    }
+
+    #[test]
+    fn rg_max_columns_rejects_invalid_or_missing_values() {
+        for flags in [
+            &["x", "-M"][..],
+            &["--max-columns=", "x"],
+            &["--max-columns", "abc", "x"],
+            &["-M-1", "x"],
+            &["-M18446744073709551616", "x"],
+        ] {
+            let (out, err, code) = run(&args(flags), ".", true, || panic!("unexpected stdin read"));
+            assert_eq!((code, out.as_str()), (2, ""), "{flags:?}");
+            assert!(err.contains("--max-columns"), "{err}");
+        }
     }
 
     #[test]

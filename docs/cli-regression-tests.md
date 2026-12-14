@@ -179,6 +179,8 @@ Windows 另跑 `cargo test --locked -p deepseek-code-cli --test worker_sessions 
 
 前台 Bash 另跑 `cargo test --locked -p deepseek-code-core --lib bash_spill_tests`：输出 60,000 行后用 Read 从第 59,990 行读取，并逐字节比较整个 stdout 和非 UTF-8 stderr。每个流单独保存，默认上限 64 MiB；用小上限核对超限的流只保存前缀、恰好达到上限仍报完整。未裁剪的短输出不建文件。
 
+`cargo test --locked -p deepseek-code-core --lib -- rg_max_columns multi_file_read tools::search::batch_tests`：内置 `rg -M3` 和 `--max-columns 3` 按字节省略长匹配行和上下文行，`0` 取消限制，非法值退出码为 2。Read、Grep、Glob 批次仅在部分子项失败时，在工具结果和模型预览中标记 `partial_success: true`；无匹配不算失败。
+
 ### 收藏回复与 Agent 任务中心
 
 用隔离数据目录和本地模拟提供商启动真实终端。还没有回复时输入 `/favorite`，确认不创建文件；让模型返回含代码块的 Markdown，再让标题请求返回与会话标题不同的短语。输入 `/favorite`，对照 `saved to …` 提示逐字核对 `knowledge/favorites/<标题>.md` 的路径和回复正文。再次返回同一标题时，检查两个文件都在且第一个没有被覆盖；重启后收藏仍在原处。
@@ -612,6 +614,8 @@ cargo test --locked -p deepseek-code-cli --bin dcl -- monitor_events_are_queued_
 22. `CompactContext` 常驻与提醒：有本地终端用量快照和会话存储时，首次请求直接携带工具，不需要 `ToolLoad`；无快照、子代理及既有不可用宿主保持不携带。默认提醒阈值为 60%（窗口至少 1M 时为 40%）；`/config compact-reminder default|30..95[%]` 与 Config 面板的 `Compact reminder` 行修改同一会话设置，自定义 70% 时 60% 不提醒、70% 提醒。工具双关时不提醒。运行 core 的 `native_engine::tool_loop::tool_loading_policy_tests`、`services::customization::tests`，CLI 的 `config_sets_and_resets_the_compact_reminder_threshold`、设置持久化/非法值测试及 `--test worker_sessions session_worker::compact_context_is_offered_in_a_worker_terminal_session`。真实终端另用本地 mock 准备约 60% 历史，打开 `/config` 面板修改阈值，核对默认与自定义提醒、首次请求工具 schema 和同回合压缩（见“模型请求压缩”）。
 
 自动回归：`cargo test --locked -p deepseek-code-core --lib -- tool_loading_tests tool_loading_policy_tests tool_loading_restore_tests code_prompt_tests prompt:: services::customization`，以及 `cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::`。
+另跑 `cargo test --locked -p deepseek-code-core --lib -- codegraph file_state::`：只读分析不重读 CodeGraph 已完整展示且未变化的范围，缺口用 `offset`/`limit`，编辑已有文件前仍要求 Read。核对组装后的系统提示保留批量参数、上限和后台执行方式各一份；Windows 盘符提示只适用于 brush，不再附安装脚本。工具清单和输入 schema 不随文案调整而改变。
+
 provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions、Responses：
 首请求不带按需工具，ToolLoad 成功后下一 HTTP 请求包含真实 schema 并执行 ListDir；
 在途时双关和重新启用更新后续请求、拒绝失效调用。损坏配置阻止下一 HTTP 请求。另在成功加载 `ListDir` 后，第二次 HTTP 响应期间分别切换双关、仅常驻和损坏配置，核对当次执行以及下一请求是否发送、是否携带该定义。
@@ -1486,6 +1490,7 @@ cargo check --locked -p deepseek-code-desktop --all-targets
 - 用同一后台命令的快照和页验证：`seq -f 'row-%04.0f-diagnostic' 0 599` 的 600 行在快照的 `output`、`result`、`stdout` 中有多份，合并可见区间后没有省略项。重复内容跨多个片段时按源坐标去重；字节按原始宽度，整行数只计完全不可见的行。
 - 用 `printf '%012000d' 0; kill -TERM "$$"` 验证 TaskGet 保留信号 15；直接用 `exit 143` 验证正常非零退出。前台失败状态只出现一次。完全可见的流、头尾、已显示的标记行及小于 10 秒的耗时不添加说明。
 - `Omitted output:` 最多附五条带行号的隐藏标记行。生成双流、转义文本和无效 UTF-8，测试 9,999/10,000 毫秒边界、跨截断的源行、已有 spill 路径、无省略时逐字节保持原消息，以及 16,000 字节预算。
+- `bash_git_diff`：在 `git status` 后输出多文件长补丁。模型预览优先保留各文件和 hunk 头，文件头放不下时注明省略数量；关闭摘要后仍使用普通预览。通过 `Saved tool result` 读取完整输出，核对原始字节与省略统计。
 - 回放跨捕获缺口或 stdout/stderr 的真实 libtest 输出、相互矛盾的 pytest/Jest footer。摘要只引用来源可核对的原文，不计算任何测试计数或推断结果。固定种子生成双流、伪 footer、随机内容、无效 UTF-8 和随机截断边界；逐一校验行号、引文、原始字节数、行数和 16,000 字节消息预算。
 - 本地 OpenAI 和 Anthropic mock 覆盖普通调用、后台 TaskGet、恢复/分叉、手动压缩与关闭设置。核对原始事件、SQLite 记录、分页文本和游标；摘要仅出现在模型副本。
 

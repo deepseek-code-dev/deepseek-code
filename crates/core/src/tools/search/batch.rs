@@ -100,6 +100,7 @@ pub(crate) fn execute(
     let mut sections = Vec::new();
     let mut paths = Vec::new();
     let mut truncated = false;
+    let mut succeeded = 0;
     for (i, (input, result)) in entries.iter().zip(groups).enumerate() {
         let key = if input.get("patterns").is_some() {
             "patterns"
@@ -111,6 +112,7 @@ pub(crate) fn execute(
         let mut files = Value::Null;
         let body = match result {
             Ok(mut value) => {
+                succeeded += 1;
                 truncated |= value["truncated"] == true;
                 files = value["files"].take();
                 value["content"].as_str().unwrap_or_default().to_owned()
@@ -119,6 +121,11 @@ pub(crate) fn execute(
         };
         paths.push(files);
         sections.push(format!("{header}\n{body}"));
+    }
+    let partial_success = succeeded > 0 && succeeded < entries.len();
+    if partial_success {
+        // Search previews expose only content. Include the status in the shared budget.
+        sections[0].insert_str(0, "partial_success: true\n");
     }
     let mut content = sections.join("\n\n");
     if content.len() > MODEL_TOOL_OUTPUT_BYTES {
@@ -165,5 +172,9 @@ pub(crate) fn execute(
         })
         .flatten()
         .collect();
-    Ok(json!({"content":content, "files":files, "truncated":truncated}))
+    let mut result = json!({"content":content, "files":files, "truncated":truncated});
+    if partial_success {
+        result["partial_success"] = json!(true);
+    }
+    Ok(result)
 }

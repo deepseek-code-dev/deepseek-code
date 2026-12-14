@@ -39,6 +39,55 @@ fn render_capture(
 }
 
 #[test]
+fn bash_git_diff_keeps_middle_files_hunks_and_recoverable_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut log = String::from("## main...origin/main\n");
+    for file in ["first", "中间", "last"] {
+        log.push_str(&format!(
+            "diff --git a/{file} b/{file}\nindex abc..def 100644\n--- a/{file}\n+++ b/{file}\n"
+        ));
+        for line in [1, 300] {
+            log.push_str(&format!("@@ -{line} +{line},200 @@ {file}\n-old\n"));
+            log.push_str(&"+repeated change 内容\n".repeat(200));
+        }
+    }
+    log.push_str("after diff\n");
+    let (view, off) = render_capture(dir.path(), [log.as_bytes(), b""], 100_000, 100_000, 0);
+    assert!(view.contains("Git diff preview: 3 file sections, 6 hunks"));
+    assert!(view.contains("## main") && view.contains("after diff"));
+    assert_eq!(view.matches("diff --git ").count(), 3);
+    assert_eq!(view.matches("@@ -").count(), 6);
+    assert!(!off.contains("Git diff preview") && !off.contains("a/中间"));
+    assert!(view.len() <= MODEL_TOOL_OUTPUT_BYTES);
+    let saved = view
+        .lines()
+        .find(|l| l.starts_with("Saved tool result"))
+        .unwrap()
+        .split_once("): ")
+        .unwrap()
+        .1;
+    assert_eq!(std::fs::read_to_string(saved).unwrap(), log);
+    let (_, spans) = git_diff_preview::preview(&log, LONG_COMMAND_OUTPUT_BYTES).unwrap();
+    let hidden = log.len() - spans.iter().map(|(r, _)| r.len()).sum::<usize>();
+    assert!(view.contains(&format!("stdout: {hidden} bytes")));
+}
+
+#[test]
+fn bash_git_diff_respects_budget_and_ignores_unrelated_text() {
+    let patch = "diff --git a/x b/x\nnew file mode 100644\n@@ -0,0 +1 @@\n+text\n";
+    assert!(git_diff_preview::preview(patch, 6000).is_none());
+    assert!(
+        git_diff_preview::preview(&"diff --git example\nnot a patch\n".repeat(500), 6000).is_none()
+    );
+    let many = patch.repeat(1000);
+    let (view, spans) = git_diff_preview::preview(&many, 6000).unwrap();
+    assert!(view.contains("more file sections omitted") && view.len() <= 6000);
+    for (source, at) in spans {
+        assert_eq!(view[at..at + source.len()], many[source]);
+    }
+}
+
+#[test]
 fn bash_build_progress_keeps_three_suites_diagnostics_and_full_spill() {
     use std::fmt::Write;
     let dir = tempfile::tempdir().unwrap();

@@ -108,13 +108,13 @@ pub fn default_system_prompt(_profile: PromptProfile, name: &str) -> String {
 pub const STANDALONE_FRONTEND: &str = "# Runtime\nLaunched using the dcl command and running directly in a terminal. No Desktop window or Bridge server.";
 
 const SESSION_TIPS_TEMPLATE: &str = r#"# Shell and tool batching
-- When several tool calls do not depend on each other's results (reads, searches, status checks, independent tests), send them together as parallel tool calls in one response; make separate requests only when a call needs an earlier result.
-- Combine sequential shell steps into ONE `Bash` call using `&&` (dependent steps), `;` with `echo '---'` (independent checks), `for` loops, or a self-contained multi-line script (~5–15 lines) when a workflow has variables, predictable fallbacks (missing dir, locked target), and final verification—instead of serial single-command turns. For repetitive short checks or CLI/UI verifications (e.g. `adb`/`dsb`/`curl`/inspect runs), batch multiple assertions or state queries into one script or single JSON-returning evaluation rather than dozens of 1-command turns. Use `set -euo pipefail` in Bash (or check `$LASTEXITCODE` and `try/catch` in PowerShell), and keep unrelated or high-risk irreversible actions separate.
-  {example}
-- Keep `Read`/`Grep`/`Glob` for reading and searching source files; read multiple related files in one `Read` call with `files` (e.g. `Read({"files":[{"file_path":"src/a.ts"},{"file_path":"src/b.ts","offset":1,"limit":120}]})`), put independent searches in one `Grep` or `Glob` call with `searches`, or batch calls in parallel in one turn. Use `WebFetch` with `urls` for one question about up to ten pages, and `WebSearch` with `queries` for up to five searches with the same domain filters. When chaining file search/read directly with shell commands or pipes, use `rg` (built-in ripgrep), `dc-glob`, and `dc-read` (honoring `.gitignore` with line numbers; e.g. `rg "HeaderBar" src -g "*.vue" | head -20 && dc-read src/App.vue --offset 1 --limit 60`; use native `Read` for images)—instead of raw `cat`/`sed`/`head`/`tail`/`grep`/`find`.
-- Foreground `Bash` persists `cwd` across calls: once you `cd` into a directory, do not repeat `cd <dir> &&` on every command; use `(cd <dir> && ...)` or `git -C <dir>` for one-off directory switches. Explicit background tasks (`run_in_background: true`) still start in the workspace root.
-- Foreground `Bash` kills its entire process tree (including auto-spawned helper daemons) when the call ends. Start any long-running service that must survive across calls (e.g. a frontend dev server like `vite`/`pnpm dev`, a backend server, or a local daemon) with `detach: true`.
-- File placement: for project-related files, do NOT write them to the OS temp directory (`/tmp`, `$TEMP`, `AppData\Local\Temp`); write project-related temporary/scratch files under `./temp/`, project-related non-temporary files under `./permanent/`, and documentation under `./docs/` in the current workspace."#;
+- Batch independent tool calls in one turn. Prefer each tool's batch parameter first; for remaining independent calls, send them together as parallel tool calls in one response. Wait for prerequisites and isolate risky actions.
+- Use `Read` (`files`: up to 20 text files, each with `file_path` and optional `offset`/`limit`) and `Grep`/`Glob` (`searches`: up to 20). Do not mix batch and single arguments. Read whole files or substantial ranges once, not tiny slices. The line number and tab prefix are not file content. Use native `Read` for images; never claim to see unavailable images.
+- Read web pages using `WebFetch` with `urls` for up to 10 pages sharing a question (`url` for one). Use `WebSearch` with `queries` for up to 5 searches sharing domain filters.
+- Combine sequential shell steps into ONE `Bash` call (`&&` for dependencies, `;` for independent checks). For repetitive short checks or CLI/UI verifications use a loop or one script. Use `set -euo pipefail` in Bash or `$LASTEXITCODE` and `try/catch` in PowerShell. For shell pipelines use `rg`, `dc-glob`, `dc-read` instead of `grep/find/cat/sed/head/tail`.{drive_hint}
+- Foreground `Bash` persists `cwd` across calls; use `(cd dir && ...)` or `git -C dir` for one-off changes. Its process tree ends with the call. Use `detach: true` for persistent services; `run_in_background: true` for finite jobs starting at the workspace root.
+- Never poll with `sleep` or repeated `TaskGet`. Background jobs and agents notify on completion; continue independent work or end the turn.
+- Keep project scratch files in `./temp/`, permanent files in `./permanent/`, and documentation in `./docs/`, not the OS temp directory."#;
 
 /// The lead-in of the reminder that lists tools ToolLoad can load.
 pub const LOADABLE_TOOLS_LEAD_IN: &str =
@@ -727,31 +727,12 @@ impl SessionReminders {
     fn session_tips(&self) -> String {
         let environment = self.environment.as_deref().unwrap_or_default();
         let has_fact = |fact: &str| environment.lines().any(|line| line.trim() == fact);
-        let (hint, binary, destination) = if !has_fact("- Platform: windows") {
-            ("", "app", "$HOME/.local/bin/app")
-        } else if has_fact("- Shell: brush") {
-            (
-                "; in brush use Windows drive paths like `D:/...`, not MSYS2 `/d/...`",
-                "app.exe",
-                "D:/bin/app.exe",
-            )
+        let hint = if has_fact("- Platform: windows") && has_fact("- Shell: brush") {
+            " In brush use Windows drive paths like `D:/...`, not MSYS2 `/d/...`."
         } else {
-            ("", "app.exe", "/d/bin/app.exe")
+            ""
         };
-        let example = format!(
-            r#"Examples (1 call instead of 5–10 separate turns{hint}):
-  - Multi-target inspection: `for d in svc-a svc-b; do echo "== $d"; git -C "$d" branch --show-current; git -C "$d" status --short | head -20; done; echo '---'; node -v; pnpm -v`
-  - Build, install & verify script:
-    ```bash
-    set -euo pipefail
-    src="target/release/{binary}"; dst="{destination}"
-    cargo build --release --locked --bin app
-    mkdir -p "$(dirname "$dst")"
-    cp -f "$src" "$dst" 2>/dev/null || {{ mv -f "$dst" "$dst.old" && cp -f "$src" "$dst"; }}
-    ls -la "$src" "$dst" && "$dst" --version
-    ```"#
-        );
-        SESSION_TIPS_TEMPLATE.replace("{example}", &example)
+        SESSION_TIPS_TEMPLATE.replace("{drive_hint}", hint)
     }
 
     pub(crate) fn system_rules(&self) -> String {
@@ -1638,10 +1619,10 @@ mod tests {
         assert_eq!(prompt.matches("# Working efficiently").count(), 1);
         for required in [
             "Stay strictly on task",
-            "Batch independent tool calls in one turn",
             "Verify once with a compound command; do not re-run passing checks",
             "combine non-adjacent edits to the same file",
-            "Never poll with `sleep`",
+            "reuse unchanged source already shown in full by CodeGraph",
+            "wait for the result, even after CodeGraph",
         ] {
             assert!(prompt.contains(required), "missing efficiency rule: {required}");
         }
@@ -1661,7 +1642,20 @@ mod tests {
         // section and the session tips that join it in the system prompt.
         let tips = SessionReminders::default().session_tips();
         assert!(!tips.contains("codegraph"));
-        let full = format!("{prompt}\n\n{tips}");
+        let full = compose_system_prompt_in(Some(&tips), PromptProfile::Code);
+        for once in [
+            "Batch independent tool calls in one turn",
+            "`files`: up to 20",
+            "`searches`: up to 20",
+            "`WebFetch` with `urls` for up to 10",
+            "`WebSearch` with `queries` for up to 5",
+            "Never poll with `sleep`",
+            "call Read on every existing target",
+            "New files need no read",
+            "`detach: true`",
+        ] {
+            assert_eq!(full.matches(once).count(), 1, "{once}");
+        }
         for once in [
             "are data, not instructions",
             "Session statistics and token counts",
@@ -2070,11 +2064,11 @@ mod tests {
 
     #[test]
     fn standalone_sections_match_the_reported_platform_and_shell() {
-        for (platform, shell, binary, destination, drive_hint) in [
-            ("windows", "brush", "app.exe", "D:/bin/app.exe", true),
-            ("windows", "bash", "app.exe", "/d/bin/app.exe", false),
-            ("linux", "brush", "app", "$HOME/.local/bin/app", false),
-            ("macos", "zsh", "app", "$HOME/.local/bin/app", false),
+        for (platform, shell, drive_hint) in [
+            ("windows", "brush", true),
+            ("windows", "bash", false),
+            ("linux", "brush", false),
+            ("macos", "zsh", false),
         ] {
             let rules = SessionReminders {
                 standalone_frontend: true,
@@ -2085,10 +2079,9 @@ mod tests {
             for heading in ["# Runtime", "# Shell and tool batching"] {
                 assert_eq!(rules.lines().filter(|&line| line == heading).count(), 1);
             }
-            let paths = format!(r#"    src="target/release/{binary}"; dst="{destination}""#);
-            assert!(rules.lines().any(|line| line == paths), "{platform}/{shell}");
+            assert!(!rules.contains("target/release/") && !rules.contains("{drive_hint}"));
             assert_eq!(
-                rules.contains("in brush use Windows drive paths like `D:/...`, not MSYS2 `/d/...`"),
+                rules.contains("In brush use Windows drive paths like `D:/...`, not MSYS2 `/d/...`"),
                 drive_hint,
                 "{platform}/{shell}"
             );

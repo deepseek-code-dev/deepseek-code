@@ -169,11 +169,15 @@ fn execute_multi(
         }
     }
 
-    Ok(json!({
+    let mut result = json!({
         "content": sections.join("\n\n"),
         "files": results,
         "is_error": succeeded == 0,
-    }))
+    });
+    if succeeded > 0 && succeeded < entries.len() {
+        result["partial_success"] = json!(true);
+    }
+    Ok(result)
 }
 
 fn execute_single_sync(
@@ -1873,6 +1877,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(res["is_error"], false);
+        assert_eq!(res["partial_success"], true);
+        let view = crate::native_engine::tool_loop::model_tool_output("Read", &res.to_string());
+        assert!(view.contains("\"partial_success\":true"));
         let content = res["content"].as_str().unwrap();
         assert!(content.contains("=== a.txt ==="));
         assert!(content.contains("     2\tbeta"));
@@ -1899,6 +1906,22 @@ mod tests {
         .is_err());
         // Reject empty files array.
         assert!(execute(json!({"files": []}), cwd).is_err());
+    }
+
+    #[test]
+    fn multi_file_read_omits_partial_success_for_uniform_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let input = json!({"files":[{"file_path":"a"},{"file_path":"b"}]});
+        let failed = execute(input.clone(), cwd).unwrap();
+        assert_eq!(failed["is_error"], true);
+        assert!(failed.get("partial_success").is_none());
+        for name in ["a", "b"] {
+            std::fs::write(dir.path().join(name), name).unwrap();
+        }
+        let passed = execute(input, cwd).unwrap();
+        assert_eq!(passed["is_error"], false);
+        assert!(passed.get("partial_success").is_none());
     }
 
     #[test]

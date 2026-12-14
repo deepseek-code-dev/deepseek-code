@@ -179,7 +179,7 @@ impl CodegraphViews {
             .map(|(a, b)| format!("{a}-{b}"))
             .collect::<Vec<_>>()
             .join(", ");
-        Some(format!("CodeGraph already returned lines {ranges} of this file in this session; next time Read only the lines outside those ranges (offset/limit)."))
+        Some(format!("CodeGraph already returned lines {ranges} of this file. For analysis, Read only gaps (offset/limit); re-read unchanged lines only before editing."))
     }
 }
 

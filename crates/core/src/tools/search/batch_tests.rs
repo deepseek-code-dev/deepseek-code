@@ -72,6 +72,7 @@ fn grep_groups_keep_order_pagination_and_regex_errors() {
     )
     .unwrap();
     let text = model_tool_output("Grep", &result.to_string());
+    let text = text.strip_prefix("partial_success: true\n").unwrap();
     let error = grep(json!({"pattern":"["}), dir.path().to_str().unwrap()).unwrap_err();
     assert!(text.starts_with(&format!("[1] pattern=\".\" path=\"a.rs\"\na.rs:2:two\n(Showing 1 of 3 entries from offset 1; pass offset=2 to continue.)\n\n[2] pattern=\"[\" path=\".\"\nError: {error}")),"{text}");
     assert!(text.ends_with("[3] pattern=\"ONE\" path=\".\"\na.rs:1"));
@@ -94,6 +95,7 @@ fn glob_groups_walk_separate_roots_and_cap_each() {
     )
     .unwrap();
     let text = model_tool_output("Glob", &result.to_string());
+    let text = text.strip_prefix("partial_success: true\n").unwrap();
     let sections: Vec<_> = text.split("\n\n").collect();
     assert_eq!(sections.len(), 3);
     assert!(sections[0].starts_with("[1] pattern=\"*.rs\" path=\"a\"\n"));
@@ -105,6 +107,31 @@ fn glob_groups_walk_separate_roots_and_cap_each() {
         assert!(section.contains("100 most recently modified of 101"));
     }
     assert_eq!(result["files"].as_array().unwrap().len(), 200);
+}
+
+#[test]
+fn only_mixed_searches_report_partial_success_even_without_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let valid = json!({"pattern":"x"});
+    let invalid = json!({"pattern":"x", "path":"missing"});
+    for name in ["Grep", "Glob"] {
+        for (items, errors) in [
+            ([&valid, &valid], 0),
+            ([&invalid, &valid], 1),
+            ([&invalid, &invalid], 2),
+        ] {
+            let result = execute(name, json!({"searches":items}), cwd, None).unwrap();
+            assert!(result.get("is_error").is_none());
+            assert_eq!(
+                result.get("partial_success"),
+                (errors == 1).then_some(&Value::Bool(true))
+            );
+            let view = model_tool_output(name, &result.to_string());
+            assert_eq!(view.matches("Error: ").count(), errors);
+            assert_eq!(view.contains("partial_success"), errors == 1);
+        }
+    }
 }
 
 #[test]

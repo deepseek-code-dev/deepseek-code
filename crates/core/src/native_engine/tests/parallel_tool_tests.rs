@@ -81,7 +81,7 @@ async fn codegraph_read_hints_follow_visible_mcp_ranges_and_edits() -> Result<()
     let view = "**Source Code**\n**`sample.rs`** — old\n```rust\n1\tone\n2\ttwo\n... (gap) ...\n5\tfive\n6\tsix\n```";
     let content = McpOutput::from_transport(&json!({"content":[{"type":"text","text":view}]}))?;
     executor.finish_mcp_output("explore", name, &json!({}), view, false, Some(content))?;
-    let hint = "CodeGraph already returned lines 1-2, 5-6 of this file in this session; next time Read only the lines outside those ranges (offset/limit).";
+    let hint = "CodeGraph already returned lines 1-2, 5-6 of this file. For analysis, Read only gaps (offset/limit); re-read unchanged lines only before editing.";
     for (bounds, expect_hint) in [
         (json!({}), true),
         (json!({"offset":0,"limit":3}), true),

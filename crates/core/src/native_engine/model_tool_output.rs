@@ -11,6 +11,8 @@ const DIGEST_BUDGET: usize = 2048;
 
 #[path = "command_output_summary.rs"]
 mod command_output_summary;
+#[path = "git_diff_preview.rs"]
+mod git_diff_preview;
 
 /// Only actual overrides bypass a later light cut, including when a
 /// provider reuses a call ID. Keep fingerprints instead of copying image blocks.
@@ -386,7 +388,7 @@ fn visit_history_outputs(
 }
 
 pub(super) fn render(name: &str, output: &str, body_budget: Option<usize>) -> String {
-    render_with_spans(name, output, body_budget, false, &mut [None, None])
+    render_with_spans(name, output, body_budget, false, None, &mut [None, None])
 }
 
 struct BodySpan {
@@ -399,6 +401,7 @@ fn render_with_spans(
     output: &str,
     body_budget: Option<usize>,
     build: bool,
+    mut diff: Option<(String, command_output_summary::SourceSpans)>,
     spans: &mut [Option<BodySpan>; 2],
 ) -> String {
     // ToolLoad's structured result (loaded names, schemas) is kept for the
@@ -673,7 +676,9 @@ fn render_with_spans(
             if let Some(Value::String(text)) = fields.remove(key) {
                 if !text.is_empty() {
                     let budget = body_budget.map_or(text.len(), |budget| budget / streams);
-                    let (text, ranges) = if build {
+                    let (text, ranges) = if let Some(preview) = diff.take().filter(|_| index == 0) {
+                        preview
+                    } else if build {
                         command_output_summary::build_body(&text, budget)
                     } else {
                         let (view, ranges) = preview_with_ranges(&text, budget);
@@ -1437,7 +1442,7 @@ fn command_preview_with_room(
     };
     let cleaned = render(name, raw, None);
     let saved_note = saved_bash_note(root, metadata);
-    let retain = |build: bool| {
+    let retain = |build: bool, diff| {
         let limit = MODEL_TOOL_OUTPUT_BYTES - reserved;
         let mut spans = [None, None];
         let draft = if shell_like {
@@ -1446,6 +1451,7 @@ fn command_preview_with_room(
                 raw,
                 root.map(|_| LONG_COMMAND_OUTPUT_BYTES),
                 build,
+                diff,
                 &mut spans,
             )
         } else {
@@ -1462,19 +1468,19 @@ fn command_preview_with_room(
         (view, retained, spans)
     };
     if !enabled {
-        return retain(false).0;
+        return retain(false, None).0;
     }
     let task = matches!(name, "TaskGet" | "TaskOutput");
     let json = raw.strip_prefix("Error: ").unwrap_or(raw);
     let mut input = serde_json::Deserializer::from_str(json).into_iter::<Value>();
     let Some(Ok(value @ Value::Object(_))) = input.next() else {
-        return retain(false).0;
+        return retain(false, None).0;
     };
     if task && value["metadata"]["interaction"] == "pty" {
-        return retain(false).0;
+        return retain(false, None).0;
     }
     if !shell_like && value.get("model_output_summary").is_some() {
-        return retain(false).0;
+        return retain(false, None).0;
     }
     let json_end = raw.len() - json.len() + input.byte_offset();
     // TaskGet renders managed-shell result strings as stdout, which can itself
@@ -1618,7 +1624,7 @@ fn command_preview_with_room(
         })
     });
     if !crate::performance::command_output::qualifies(bytes) {
-        return retain(false).0;
+        return retain(false, None).0;
     }
 
     use crate::performance::command_lines::build_progress::{kind, records};
@@ -1627,12 +1633,18 @@ fn command_preview_with_room(
         && streams
             .iter()
             .any(|(_, s)| records(s.text).any(|r| kind(r).is_some()));
-    let (mut base, retained, mut spans) = retain(build);
+    let diff = if name == "Bash" && root.is_some() && value["stdout_truncated"] != true {
+        let budget = LONG_COMMAND_OUTPUT_BYTES / if stderr.is_empty() { 1 } else { 2 };
+        git_diff_preview::preview(stdout, budget)
+    } else {
+        None
+    };
+    let (mut base, retained, mut spans) = retain(build, diff);
     let json_result = !shell_like && base == raw && base.len() <= MODEL_TOOL_OUTPUT_BYTES;
     let outer = retained.unwrap_or_else(|| {
         if shell_like {
             // Without a spill, the retained result is the full cleaned output.
-            render_with_spans(name, raw, None, false, &mut spans);
+            render_with_spans(name, raw, None, false, None, &mut spans);
         }
         PreviewRanges::whole(cleaned.len())
     });
