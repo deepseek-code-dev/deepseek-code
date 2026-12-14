@@ -10,6 +10,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 pub const READ_COMMAND: &str = "dc-todo-read";
 pub const WRITE_COMMAND: &str = "dc-todo-write";
@@ -18,15 +19,46 @@ pub(crate) const COMMANDS: [&str; 2] = [READ_COMMAND, WRITE_COMMAND];
 /// Environment carrying the session into a `dcl brush` subprocess.
 pub const ROOT_ENV: &str = "DEEPSEEK_CODE_BRUSH_TODO_ROOT";
 pub const SESSION_ENV: &str = "DEEPSEEK_CODE_BRUSH_TODO_SESSION";
+pub(super) const RECEIPT_ENV: &str = "DEEPSEEK_CODE_BRUSH_TODO_RECEIPT";
 
 pub(crate) const READ_USAGE: &str = "Usage: dc-todo-read [--json]\n\nPrint the session todo list: `[ ]` pending, `[>]` in progress, `[x]` completed.\n--json prints {\"todos\":[...]} as TodoRead returns it.";
 pub(crate) const WRITE_USAGE: &str = "Usage: dc-todo-write [--pending <text>] [--in-progress <text>] [--completed <text>] ...\n       dc-todo-write --json '<todos>' | --stdin | --clear\n\nReplace the whole session todo list, like TodoWrite. Items keep the order of\ntheir flags; at most one should be in progress. Completing every item clears\nthe list. --json and --stdin take {\"todos\":[...]} or a bare array of\n{\"content\",\"status\",\"activeForm\"?} objects. Prints the saved list.";
 
 /// The session whose todo list the builtins use.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) struct BrushTodoContext {
     pub root: PathBuf,
     pub session: String,
+    // Shared with this call's brush thread, not with other calls in the session.
+    last_write: Arc<Mutex<Option<Value>>>,
+    receipt: Option<PathBuf>,
+}
+
+impl BrushTodoContext {
+    pub(crate) fn new(root: PathBuf, session: String) -> Self {
+        Self {
+            root,
+            session,
+            last_write: Default::default(),
+            receipt: None,
+        }
+    }
+
+    // A sandboxed child cannot share last_write. Keep the original file handle
+    // so the parent reads only this invocation's writes, not a later session state.
+    pub(super) fn child_receipt(&self) -> Option<tempfile::NamedTempFile> {
+        tempfile::Builder::new()
+            .prefix(".brush-todos-")
+            .tempfile_in(self.root.join("state/shell-cwd"))
+            .ok()
+    }
+}
+
+/// Only a committed write produces a snapshot. An empty array clears the UI.
+pub(super) fn take_snapshot() -> Option<Value> {
+    TODO_CONTEXT
+        .try_with(|ctx| ctx.as_ref()?.last_write.lock().ok()?.take())
+        .ok()?
 }
 
 tokio::task_local! {
@@ -55,10 +87,9 @@ pub(crate) fn task_context() -> Option<BrushTodoContext> {
 fn from_env() -> Option<BrushTodoContext> {
     let root = std::env::var_os(ROOT_ENV).filter(|value| !value.is_empty())?;
     let session = std::env::var(SESSION_ENV).ok().filter(|value| !value.is_empty())?;
-    Some(BrushTodoContext {
-        root: PathBuf::from(root),
-        session,
-    })
+    let mut ctx = BrushTodoContext::new(PathBuf::from(root), session);
+    ctx.receipt = std::env::var_os(RECEIPT_ENV).map(PathBuf::from);
+    Some(ctx)
 }
 
 /// Runs one of the builtins; `stdin` is read only for `--stdin`.
@@ -106,12 +137,25 @@ fn write(
     stdin: impl FnOnce() -> Result<String>,
 ) -> Result<String> {
     let todos = parse_write_args(args, stdin)?;
+    let mut last_write = ctx.last_write.lock().unwrap_or_else(|e| e.into_inner());
     let value = super::tasks::execute_for_session(
         "TodoWrite",
         json!({ "todos": todos }),
         &ctx.root,
         &ctx.session,
     )?;
+    if let Some(path) = &ctx.receipt {
+        // Do not recreate the file if the parent stopped waiting for this child.
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+        {
+            let _ = serde_json::to_writer(std::io::BufWriter::new(file), &value["todos"]);
+        }
+    } else {
+        *last_write = Some(value["todos"].clone());
+    }
     Ok(render(&value))
 }
 
@@ -206,10 +250,8 @@ mod tests {
 
     fn context() -> (tempfile::TempDir, BrushTodoContext) {
         let root = tempfile::tempdir().unwrap();
-        let ctx = BrushTodoContext {
-            root: root.path().to_path_buf(),
-            session: uuid::Uuid::new_v4().to_string(),
-        };
+        let ctx =
+            BrushTodoContext::new(root.path().to_path_buf(), uuid::Uuid::new_v4().to_string());
         (root, ctx)
     }
 
@@ -219,6 +261,44 @@ mod tests {
 
     fn no_stdin() -> Result<String> {
         panic!("stdin must not be read")
+    }
+
+    #[tokio::test]
+    async fn foreground_bash_records_only_the_last_committed_todo_write() {
+        let (root, ctx) = context();
+        let cwd = root.path().to_str().unwrap();
+        scope(Some(ctx), async {
+            let bash = |command: &str| {
+                super::super::tool_bash_async(json!({"command":command, "shell":"brush"}), cwd)
+            };
+            let result = bash("dc-todo-write --pending first; dc-todo-write --in-progress next > /dev/null; false")
+                .await.unwrap();
+            assert_eq!(result["success"], false);
+            assert_eq!(result["todo_snapshot"], json!([{"content":"next", "status":"in_progress"}]));
+            let result = bash("dc-todo-write --bogus; dc-todo-read").await.unwrap();
+            assert!(result.get("todo_snapshot").is_none());
+            let result = bash("true && dc-todo-write --completed next").await.unwrap();
+            assert_eq!(result["todo_snapshot"], json!([]));
+        })
+        .await;
+    }
+
+    #[test]
+    fn child_receipt_records_only_its_own_committed_writes() {
+        let (_root, mut child) = context();
+        std::fs::create_dir_all(child.root.join("state/shell-cwd")).unwrap();
+        let receipt = child.child_receipt().unwrap();
+        child.receipt = Some(receipt.path().into());
+        assert!(write(&child, &args(&["--unknown"]), no_stdin).is_err());
+        assert_eq!(receipt.as_file().metadata().unwrap().len(), 0);
+        write(&child, &args(&["--pending", "first"]), no_stdin).unwrap();
+        write(&child, &args(&["--completed", "first"]), no_stdin).unwrap();
+        let other = BrushTodoContext::new(child.root.clone(), child.session.clone());
+        write(&other, &args(&["--pending", "later"]), no_stdin).unwrap();
+        assert_eq!(
+            serde_json::from_reader::<_, Value>(receipt).unwrap(),
+            json!([])
+        );
     }
 
     #[tokio::test]

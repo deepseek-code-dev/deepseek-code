@@ -1697,7 +1697,9 @@ fn observations_write_scrollback(messages: &[super::ObservationMessage]) -> bool
 fn observations_refresh_todos(messages: &[super::ObservationMessage]) -> bool {
     messages.iter().any(|message| {
         matches!(message, super::ObservationMessage::Updates(updates) if updates.iter().any(|update| {
-            matches!(update, crate::observe::Update::Tool(tool) if tool.name == "TodoWrite" && !tool.is_error)
+            matches!(update, crate::observe::Update::Tool(tool) if
+                (tool.name == "TodoWrite" && !tool.is_error)
+                    || (tool.name == "Bash" && crate::terminal::todos::from_bash(&tool.output).is_some()))
         }))
     })
 }
@@ -4524,25 +4526,32 @@ mod tests {
     fn observed_todos_refresh_on_writes_not_on_failed_calls_or_activity_labels() {
         use super::super::ObservationMessage;
         use crate::observe::{ToolUpdate, Update};
-        let tool = |name: &str, is_error| {
+        let tool = |name: &str, is_error, output: &str| {
             Update::Tool(ToolUpdate {
                 id: "observed".into(),
                 segment: "segment".into(),
                 number: 1,
                 name: name.into(),
                 input: None,
-                output: String::new(),
+                output: output.into(),
                 is_error,
                 elapsed: None,
             })
         };
         assert!(!observations_refresh_todos(&[
             ObservationMessage::Status(Some("Running TodoWrite".into())),
-            ObservationMessage::Updates(vec![tool("TodoWrite", true), tool("TodoRead", false)]),
+            ObservationMessage::Updates(vec![
+                tool("TodoWrite", true, ""),
+                tool("TodoRead", false, ""),
+                tool("Bash", false, "No todos."),
+            ]),
         ]));
-        assert!(observations_refresh_todos(&[ObservationMessage::Updates(vec![
-            tool("Read", false), tool("TodoWrite", false),
-        ])]));
+        assert!(observations_refresh_todos(&[ObservationMessage::Updates(
+            vec![tool("Read", false, ""), tool("TodoWrite", false, "")]
+        )]));
+        assert!(observations_refresh_todos(&[ObservationMessage::Updates(
+            vec![tool("Bash", true, r#"Error: {"todo_snapshot":[]}"#)]
+        )]));
     }
 
     #[test]

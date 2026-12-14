@@ -1261,6 +1261,7 @@ async fn build_brush_shell(
         super::brush_mcp::BRUSH_MCP_TOKEN_ENV,
         super::brush_todo::ROOT_ENV,
         super::brush_todo::SESSION_ENV,
+        super::brush_todo::RECEIPT_ENV,
         "DEEPSEEK_CODE_WORKER_TOKEN",
         "DEEPSEEK_CODE_WORKER_URL",
         "DEEPSEEK_CODE_BRIDGE_TOKEN",
@@ -2059,10 +2060,7 @@ mobile-mcp__mobile_take_screenshot
         let dir = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
         let session = uuid::Uuid::new_v4().to_string();
-        let ctx = BrushTodoContext {
-            root: root.path().to_path_buf(),
-            session: session.clone(),
-        };
+        let ctx = BrushTodoContext::new(root.path().to_path_buf(), session.clone());
 
         // 1. Chained write + read inside brush shares the same store as TodoRead/TodoWrite.
         let chained = brush_todo::scope(

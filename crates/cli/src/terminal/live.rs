@@ -6465,12 +6465,10 @@ impl TurnDisplay {
                 }
             }
         }
-        if let (Some(live), false, true) = (&self.live, failed, name == "TodoWrite") {
-            if let Some(todos) = super::todos::from_write(&effective_input, output) {
+        if let Some(live) = &self.live {
+            if let Some(todos) = super::todos::from_tool(name, &effective_input, output, failed) {
                 let _ = live.updates.send(Update::Todos(todos));
             }
-        }
-        if let Some(live) = &self.live {
             let previous = self.tools.remove(id);
             let elapsed = body_duration.or_else(|| previous.map(|(start, _)| start.elapsed()));
             if super::presentation::current().compact || name == "SendMessage" {

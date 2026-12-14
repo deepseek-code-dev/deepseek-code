@@ -272,6 +272,8 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions prompt_submit_st
 
 **普通可写回合的 Todos**：运行中先用 `TodoWrite` 写入一项进行中和一项待办，再把两项都标为完成。不按键时，计数标题和 `[~]` / `[ ]` / `[x]` 编号行须紧挨活动进度行上方；`Ctrl+T` 可临时收起运行中的预览。只要有一项未完成，清单就保留已完成项。最后一项完成后，无需再写 `[]`：活动行和本回合结束页脚上方均不再显示清单，`TodoRead` 返回空数组。`--resume` 后清单仍为空，历史 `Update Todos` 调用保留原记录。恢复旧版保存的全完成清单也应得到相同结果：旧页脚不显示清单，`TodoRead` 返回空数组，不需要重新写入。
 
+**前台 Brush 更新 Todos**（进程内和沙箱子进程）：原生 `TodoWrite` 建立清单后，用 Bash 执行 `dc-todo-write --completed A --in-progress B`，活动行与本轮页脚应保留两项。下一轮执行 `true && dc-todo-write --completed A --completed B`，确认活动行与本轮页脚均不再显示清单。`--resume` 后第一轮仍显示当时的两项，第二轮不再显示。另验写入后执行 `false` 仍反映已提交的写入，而只打印 `No todos.` 或写入参数无效不能清空未完成项。
+
 ### A4. 斜杠补全菜单输入不闪烁、不残留
 
 修改 `crates/cli/src/terminal/editor.rs` 的 `CommandOverlay` 或空闲输入事件循环后执行：

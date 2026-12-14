@@ -3,14 +3,46 @@ use super::change_view;
 use super::input::editor::{clipped, DisplayLine, TextStyle};
 use serde_json::Value;
 
+pub(crate) fn from_tool(
+    name: &str,
+    input: &Value,
+    output: &str,
+    failed: bool,
+) -> Option<Vec<(String, String)>> {
+    match name {
+        "TodoWrite" if !failed => from_write(input, output),
+        // A later command can fail after dc-todo-write committed successfully.
+        "Bash" => from_bash(output),
+        _ => None,
+    }
+}
+
+pub(super) fn from_bash(output: &str) -> Option<Vec<(String, String)>> {
+    if !output.contains("\"todo_snapshot\"") {
+        return None;
+    }
+    // Parse only the result object: hooks may append context after it.
+    let body = output.strip_prefix("Error: ").unwrap_or(output);
+    let result = serde_json::Deserializer::from_str(body)
+        .into_iter::<Value>()
+        .next()?
+        .ok()?;
+    items(result["todo_snapshot"].as_array()?)
+}
+
 /// A successful write replaces the whole list. An explicit [] clears it;
 /// missing arguments on a mirrored tool event are not an empty list.
 pub(crate) fn from_write(input: &Value, output: &str) -> Option<Vec<(String, String)>> {
     let result = serde_json::from_str::<Value>(output).ok();
-    result
+    let todos = result
         .as_ref()
         .and_then(|v| v["todos"].as_array())
-        .or_else(|| input["todos"].as_array())?
+        .or_else(|| input["todos"].as_array())?;
+    items(todos)
+}
+
+fn items(todos: &[Value]) -> Option<Vec<(String, String)>> {
+    todos
         .iter()
         .map(|item| {
             Some((
@@ -101,6 +133,23 @@ mod tests {
         );
         assert_eq!(from_write(&input, r#"{"todos":[]}"#), Some(vec![]));
         assert_eq!(from_write(&json!({}), "ok"), None);
+    }
+
+    #[test]
+    fn bash_todo_receipts_replace_or_clear_even_if_a_later_command_failed() {
+        let input = json!({"command":"dc-todo-write --clear", "todos":[]});
+        let fake = json!({"stdout":r#"{"todo_snapshot":[]}"#}).to_string();
+        assert_eq!(from_tool("Bash", &input, &fake, false), None);
+        assert_eq!(from_tool("Bash", &input, "No todos.", true), None);
+        assert_eq!(from_tool("TodoWrite", &input, "Error", true), None);
+        assert_eq!(from_bash(r#"{"todo_snapshot":[{}]}"#), None);
+        let output = r#"{"todo_snapshot":[{"content":"test","status":"in_progress"}]}"#;
+        assert_eq!(
+            from_tool("Bash", &input, output, false),
+            Some(vec![("test".into(), "in_progress".into())])
+        );
+        let error = "Error: {\"todo_snapshot\":[],\"exit_code\":1}\nhook context";
+        assert_eq!(from_tool("Bash", &input, error, true), Some(vec![]));
     }
 
     #[test]

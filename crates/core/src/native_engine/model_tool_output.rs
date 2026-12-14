@@ -610,6 +610,10 @@ fn render_with_spans(
         // The host's timing is not news to the model; long runs still get a
         // duration in the output summary.
         fields.remove("duration_ms");
+        // The checklist is for live and replayed terminal footers, not model metadata.
+        if name == "Bash" {
+            fields.remove("todo_snapshot");
+        }
         for (key, label) in [
             ("timed_out", "Command timed out"),
             ("is_error", "Tool reported an error"),
@@ -2577,6 +2581,12 @@ mod tests {
         // Case and the .exe suffix do not make powershell a fallback.
         let raw = json!({"stdout":"ok","exit_code":0,"success":true,"shell":"PowerShell","shell_path":"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.EXE"}).to_string();
         assert_eq!(render("Bash", &raw, None), "ok");
+    }
+
+    #[test]
+    fn bash_todo_snapshot_is_not_repeated_in_model_output() {
+        let raw = json!({"stdout":"No todos.","exit_code":0,"todo_snapshot":[]}).to_string();
+        assert_eq!(render("Bash", &raw, None), "No todos.");
     }
 
     #[test]

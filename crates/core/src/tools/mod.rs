@@ -2211,6 +2211,9 @@ pub(crate) async fn tool_bash_async(
             "stderr_truncated": out.stderr_truncated,
             "duration_ms": out.duration_ms,
         }));
+        if let Some(todos) = brush_todo::take_snapshot() {
+            result["todo_snapshot"] = todos;
+        }
         let force_report_cwd = input["__report_cwd"].as_bool().unwrap_or(false);
         if !out.timed_out {
         if let Some(state) = &cwd_state {
@@ -2377,10 +2380,18 @@ pub(crate) async fn tool_bash_async(
     };
     // A `dcl brush` child cannot see this task's session, so it is passed on
     // for `dc-todo-read`/`dc-todo-write`.
+    let mut todo_receipt = None;
     if brush_needs_subprocess && !detach {
         if let Some(todo) = brush_todo::task_context() {
             cmd.env(brush_todo::ROOT_ENV, &todo.root);
             cmd.env(brush_todo::SESSION_ENV, &todo.session);
+            cmd.env_remove(brush_todo::RECEIPT_ENV);
+            if !background {
+                todo_receipt = todo.child_receipt();
+                if let Some(file) = &todo_receipt {
+                    cmd.env(brush_todo::RECEIPT_ENV, file.path());
+                }
+            }
         }
     }
     if resolved.wsl.is_none() {
@@ -2709,6 +2720,12 @@ pub(crate) async fn tool_bash_async(
         )
         .await?;
         let mut result = annotate(result);
+        if let Some(file) = todo_receipt.filter(|_| result.get("task_id").is_none()) {
+            let reader = std::io::BufReader::new(file);
+            if let Ok(todos @ serde_json::Value::Array(_)) = serde_json::from_reader(reader) {
+                result["todo_snapshot"] = todos;
+            }
+        }
         if let Some(policy) = sandbox_policy.filter(|_| input["dangerouslyDisableSandbox"] != true)
         {
             if let (Some(note), Some(object)) = (

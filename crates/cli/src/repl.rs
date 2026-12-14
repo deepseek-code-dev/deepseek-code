@@ -675,14 +675,10 @@ fn compact_conversation(
                 }
                 continue;
             }
-            if tool.name == "TodoWrite" && !tool.is_error {
-                if let Some(items) = tool
-                    .output
-                    .as_deref()
-                    .and_then(|output| crate::terminal::todos::from_write(&input, output))
-                {
-                    todos = items;
-                }
+            if let Some(items) = tool.output.as_deref().and_then(|output| {
+                crate::terminal::todos::from_tool(&tool.name, &input, output, tool.is_error)
+            }) {
+                todos = items;
             }
             let output = tool.output.as_deref().unwrap_or("No result recorded");
             let display_output = tool_view::display_receipt(&tool.name, output, Some(owner));
@@ -1647,6 +1643,63 @@ mod tests {
         assert_eq!(format_duration(60_000), "1m 0s");
         assert_eq!(format_duration(83_000), "1m 23s");
         assert_eq!(format_duration(3_723_000), "1h 2m 3s");
+    }
+
+    #[test]
+    fn replay_keeps_each_turn_own_bash_todo_snapshot_in_both_layouts() {
+        use deepseek_code_core::db::message_repo::ToolCallRow;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path().join("data")).unwrap();
+        let store = SessionStore::new(paths.open_database().unwrap());
+        let id = store.create(dir.path(), "model", "provider").unwrap();
+        let owner = store.db.open_session(&id).unwrap();
+        let directory = paths.data_dir.join("state/turn-completions");
+        std::fs::create_dir_all(&directory).unwrap();
+        for (label, snapshot) in [
+            ("First", r#"[{"content":"Verify","status":"in_progress"}]"#),
+            ("Second", "[]"),
+        ] {
+            let message = owner
+                .write(|history| {
+                    history.append("user", label)?;
+                    let message = history.append("assistant", "Answer")?;
+                    history.tool(
+                        &ToolCallRow {
+                            id: label.into(),
+                            message_id: message.clone(),
+                            name: "Bash".into(),
+                            input: None,
+                            output: Some(format!(
+                                r#"{{"stdout":"ok","todo_snapshot":{snapshot}}}"#
+                            )),
+                            is_error: false,
+                            sort_order: 0,
+                        },
+                        None,
+                    )?;
+                    Ok(message)
+                })
+                .unwrap();
+            std::fs::write(
+                directory.join(hex_message_id(&message)),
+                format!("{label} footer"),
+            )
+            .unwrap();
+        }
+        let source =
+            TranscriptSource::from_owner(owner, paths.data_dir, dir.path().into(), "model".into());
+        for compact in [false, true] {
+            let _layout = crate::terminal::presentation::scoped(false, compact);
+            let lines = read_conversation(&source, false, None, false, None, None).unwrap();
+            let text = crate::terminal::change_view::plain(&lines);
+            let (first, second) = text.split_once("First footer").unwrap();
+            assert!(first.contains("[~]  #1  Verify"), "{text}");
+            assert!(
+                second.contains("Second footer") && !second.contains("Todos ("),
+                "{text}"
+            );
+        }
     }
 
     #[test]

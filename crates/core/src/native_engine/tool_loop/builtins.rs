@@ -637,9 +637,11 @@ impl ToolLoopExecutor {
                 .as_deref()
                 .and_then(crate::data_layout::data_root_of)
                 .zip(self.conv_id.as_deref())
-                .map(|(root, session)| crate::tools::brush_todo::BrushTodoContext {
-                    root: root.to_path_buf(),
-                    session: session.to_owned(),
+                .map(|(root, session)| {
+                    crate::tools::brush_todo::BrushTodoContext::new(
+                        root.to_path_buf(),
+                        session.to_owned(),
+                    )
                 })
         } else {
             None
