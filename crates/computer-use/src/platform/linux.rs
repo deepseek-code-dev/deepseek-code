@@ -1,6 +1,7 @@
 //! Pure Rust Linux Computer Use backend using AT-SPI2 (via `zbus`) and X11 (via `x11rb`).
 
 mod ax_target;
+mod frame_scope;
 mod index_click;
 
 use crate::contract::{
@@ -227,7 +228,8 @@ async fn walk_atspi_app(
 
     let mut nodes = Vec::new();
     let mut truncated = false;
-    let mut stack: Vec<(String, OwnedObjectPath, usize)> = vec![(bus_name, root_path, 0)];
+    let mut scoped_frame = None;
+    let mut stack = vec![(bus_name.clone(), root_path.clone(), 0usize)];
 
     while let Some((bus, path, depth)) = stack.pop() {
         if nodes.len() >= max_nodes {
@@ -270,11 +272,7 @@ async fn walk_atspi_app(
             match count {
                 0 => return Ok((Vec::new(), false)),
                 1 => (),
-                _ => {
-                    return Err(CuaError::InvalidArgument(
-                        "ambiguous AT-SPI2 application windows".into(),
-                    ))
-                }
+                _ => scoped_frame = Some(frame_scope::resolve(conn, &bus, &path, win).await?),
             }
         }
 
@@ -318,6 +316,12 @@ async fn walk_atspi_app(
         });
 
         if depth < max_depth {
+            if depth == 0 {
+                if let Some(frame) = &scoped_frame {
+                    stack.push((bus, frame.clone(), depth + 1));
+                    continue;
+                }
+            }
             let mut children = Vec::new();
             for i in 0..count.min(256) {
                 if let Ok((cbus, cpath)) = acc.call::<_, _, (String, OwnedObjectPath)>("GetChildAtIndex", &(i,)).await {
@@ -332,6 +336,12 @@ async fn walk_atspi_app(
         }
     }
 
+    if let Some(frame) = scoped_frame {
+        // A switch during traversal invalidates the entire result, including cached indexes.
+        if frame_scope::resolve(conn, &bus_name, &root_path, win).await? != frame {
+            return Err(CuaError::StaleElement("AT-SPI2 window changed".into()));
+        }
+    }
     Ok((nodes, truncated))
 }
 

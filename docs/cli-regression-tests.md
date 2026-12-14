@@ -1053,6 +1053,8 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::
 
 ### N3. 原生 Rust Computer Use（`cua_js` / `dcl cua mcp`）与 `computer_control`
 
+- Linux 切窗：在无 XTEST 的隔离显示中，让同进程的按钮回调切换窗口，保留旧 AT-SPI frame。以原生 AT-SPI 状态、XID、标题、屏幕坐标和完整边界核实当前窗口。用同一 `cua_js` 句柄刷新后只应看到当前窗口的控件；旧快照在刷新前不能点击新窗口，当前按钮仅触发一次，另一进程的同名应用不变。标题不符、可见 frame 边界重合或有多个候选 X11 窗口时必须拒绝，不返回部分树。
+
 - Linux AX：在私有 X11 显示和会话总线上启动两个 AT-SPI 应用，使用相同的辅助功能应用名、不同的 WM_CLASS 和按钮。`get_app_state`（关闭截图）与 `cua_js` 中的 `app.getAXState()`、`app.findElements()` 应只返回目标窗口所有者的控件。对照数字 PID、同进程多个窗口、无 AT-SPI 根、无法核实的窗口所有者和无响应的应用，不应改选同名应用。隔离 HOME 较长时，在私有目录使用短 `DEEPSEEK_CODE_CUA_SOCKET` 路径，避免 Unix socket 长度超限先于后端查询报错。
 
 - Linux 索引点击：在禁用 XTEST 的私有 X11 显示中，放置一个非原点的合成窗口，以及另一个进程的同名诱饵控件。从 `cua_js` 的 `getAXState()` 返回的树读取索引，分别点击输入框和按钮。用应用自身的焦点状态和回调计数确认：输入框获焦但不提交，按钮恰好触发一次，诱饵不变。改名、禁用控件或传入无效索引后应拒绝，不得退回坐标点击；后台输入框不应抢走前台窗口焦点。`delivered` 不是业务成功的证据。

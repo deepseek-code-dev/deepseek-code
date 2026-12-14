@@ -22,7 +22,7 @@ fn address(id: &str) -> CuaResult<(&str, &str)> {
 }
 
 // Do not let a toolkit bring a background window forward to focus its editor.
-fn owns_keyboard_focus(window: Window) -> Option<bool> {
+pub(super) fn owns_keyboard_focus(window: Window) -> Option<bool> {
     let (conn, _) = x11rb::connect(None).ok()?;
     let mut focus = conn.get_input_focus().ok()?.reply().ok()?.focus;
     for _ in 0..32 {
