@@ -543,3 +543,113 @@ async fn eligible_suggestions_respect_anthropic_and_responses_attempt_budgets() 
         }
     }
 }
+
+#[path = "../../../../core/tests/support/codex_server.rs"]
+mod responses_mock;
+
+#[tokio::test]
+async fn http_suggestion_keeps_full_input_after_two_websocket_deltas() {
+    use responses_mock::{answer, tool, Server};
+
+    let root = tempfile::tempdir().unwrap();
+    let text = "run the checks";
+    let suggestion = vec![
+        json!({"type":"response.output_text.delta","delta":text}),
+        responses_mock::completed(
+            "suggestion",
+            json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}]),
+        ),
+    ];
+    let server = Server::start(None, vec![tool(0), tool(1), answer(), suggestion]).await;
+    let model = "deepseek-v4.1-flash";
+    write_responses_model(root.path(), &server.base, model);
+    for i in 0..2 {
+        std::fs::write(
+            root.path().join(format!("proof{i}.txt")),
+            format!("proof {i}"),
+        )
+        .unwrap();
+    }
+    let profile = root.path().join("data/memory/profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join("MEMORY.md"), "SUGGESTION_MEMORY_FIXTURE").unwrap();
+    let mut client = Client::start_configured(
+        root.path(),
+        &["--provider", "responses-fixture", "--model", model],
+    );
+    initialize(&mut client, true).await;
+    let task = "Check both proof files";
+    client.send(user(task)).await;
+    assert_eq!(client.result().await["result"], "FINAL_ANSWER");
+    assert_eq!(client.frame("prompt_suggestion").await["suggestion"], text);
+    assert!(client.finish().await.0.success());
+
+    let log = server.log.lock().unwrap();
+    let [first, second, last, suggestion] = log.sends.as_slice() else {
+        panic!(
+            "expected three main requests and one suggestion, got {}",
+            log.sends.len()
+        );
+    };
+    assert_eq!(first.socket, Some(1));
+    assert!(first.body.get("previous_response_id").is_none());
+    let mut full = first.body["input"].as_array().unwrap().clone();
+    let fixed = full.iter().position(|v| v["role"] == "user").unwrap();
+    assert!(!full[fixed]
+        .to_string()
+        .contains("SUGGESTION_MEMORY_FIXTURE"));
+    assert_eq!(full[fixed + 1]["role"], "assistant");
+    let dynamic = &full[fixed + 2..];
+    assert!(dynamic
+        .iter()
+        .any(|v| v.to_string().contains("SUGGESTION_MEMORY_FIXTURE")));
+    assert!(dynamic.iter().any(|v| v.to_string().contains(task)));
+    for (i, next) in [second, last].into_iter().enumerate() {
+        assert_eq!(next.socket, first.socket);
+        assert_eq!(next.body["previous_response_id"], format!("resp_{i}"));
+        assert!(
+            next.bytes < first.bytes,
+            "small Read result resent the full context"
+        );
+        let delta = next.body["input"].as_array().unwrap();
+        assert_eq!(delta[0]["type"], "function_call_output");
+        assert_eq!(delta[0]["call_id"], format!("call_{i}"));
+        assert!(delta[0]["output"]
+            .to_string()
+            .contains(&format!("proof {i}")));
+        full.extend(
+            tool(i).last().unwrap()["response"]["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .cloned(),
+        );
+        full.extend_from_slice(delta);
+    }
+
+    assert_eq!(
+        suggestion.socket, None,
+        "suggestion must be a separate HTTP POST"
+    );
+    assert!(suggestion.body.get("previous_response_id").is_none());
+    let mut http = suggestion.body.clone();
+    let input = http["input"].as_array_mut().unwrap();
+    assert_eq!(input.len(), full.len() + 2);
+    let instruction = input.pop().unwrap();
+    assert_eq!(instruction["role"], "user");
+    assert!(instruction["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("2–12"));
+    assert_eq!(
+        input.pop().unwrap(),
+        json!({"role":"assistant","content":[{"type":"output_text","text":"FINAL_ANSWER"}]})
+    );
+    let mut logical = last.body.clone();
+    let fields = logical.as_object_mut().unwrap();
+    fields.remove("type"); // response.create is the WS envelope, not an HTTP field.
+    fields.remove("previous_response_id");
+    logical["stream"] = json!(true);
+    logical["input"] = Value::Array(full);
+    assert_eq!(http, logical);
+}

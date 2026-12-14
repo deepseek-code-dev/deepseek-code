@@ -64,37 +64,27 @@ impl SuggestionCapture {
         model: &str,
         session_prefix_len: usize,
     ) {
-        let mut body = body.clone();
-        if session_prefix_len != 0 {
-            let key = match protocol {
-                "openai-responses" => "input",
-                "google-generative-ai" => "contents",
-                _ => "messages",
-            };
-            // Only strip the known host span. An incremental request without
-            // the complete example cannot serve as a suggestion template.
-            let Some(rows) = body[key].as_array_mut() else {
-                *self.0.lock().unwrap() = CaptureState::default();
-                return;
-            };
-            let start = rows.iter()
-                .take_while(|m| matches!(m["role"].as_str(), Some("system" | "developer")))
-                .count();
-            let span = start..start + session_prefix_len;
-            if !matches!(rows.get(span.clone()), Some([user, reply])
-                if user["role"] == "user" && matches!(reply["role"].as_str(), Some("assistant" | "model")))
-            {
-                *self.0.lock().unwrap() = CaptureState::default();
-                return;
-            }
-            rows.drain(span);
+        let request = WireRequest {
+            api: protocol.to_owned(),
+            body: body.clone(),
+            builtin_vision,
+        };
+        // The suggestion is an independent request. Validate the logical input
+        // before retaining it, but keep the fixed prefix exactly as sent.
+        let complete = session_prefix_len == 0
+            || body[request.messages_key()].as_array().is_some_and(|rows| {
+                let start = rows.iter()
+                    .take_while(|m| matches!(m["role"].as_str(), Some("system" | "developer")))
+                    .count();
+                matches!(rows[start..].get(..session_prefix_len), Some([user, reply])
+                    if user["role"] == "user" && matches!(reply["role"].as_str(), Some("assistant" | "model")))
+            });
+        if !complete || body.get("previous_response_id").is_some() {
+            *self.0.lock().unwrap() = CaptureState::default();
+            return;
         }
         *self.0.lock().unwrap() = CaptureState {
-            body: Some(WireRequest {
-                api: protocol.to_owned(),
-                body,
-                builtin_vision,
-            }),
+            body: Some(request),
             automatic_cache: automatic_cache(url, model),
             completed: None,
         };
@@ -279,6 +269,36 @@ fn automatic_cache(url: &str, model: &str) -> bool {
 mod tests {
     use super::*;
     use crate::native_engine::provider_manager::Provider;
+
+    #[test]
+    fn incomplete_wire_input_invalidates_the_previous_template() {
+        let capture = SuggestionCapture::default();
+        let record = |body: &Value, prefix| {
+            capture.record(
+                "openai-responses",
+                body,
+                None,
+                "http://localhost",
+                "mock",
+                prefix,
+            );
+        };
+        let full = json!({"input":[{"role":"developer"},{"role":"user"},{"role":"assistant"},{"role":"user"}]});
+        for (body, prefix) in [
+            (json!({"input":[{"type":"function_call_output"}]}), 2),
+            (json!({"input":[{"role":"developer"},{"role":"user"}]}), 2),
+            (
+                json!({"previous_response_id":"r1","input":full["input"]}),
+                2,
+            ),
+            (json!({"previous_response_id":"r1","input":[]}), 0),
+        ] {
+            record(&full, 2);
+            assert!(capture.0.lock().unwrap().body.is_some());
+            record(&body, prefix);
+            assert!(capture.0.lock().unwrap().body.is_none());
+        }
+    }
 
     #[test]
     fn wire_effort_reads_every_protocol_field_and_timeout_is_45s() {
@@ -519,11 +539,12 @@ mod tests {
             let guard = Arc::new(origin.complete(&assistant).unwrap().unwrap());
 
             let capture = SuggestionCapture::default();
+            let main = json!({"messages":[{"role":"user","content":"host"},
+                {"role":"assistant","content":"Hi! How can I help you?"},
+                {"role":"user","content":"fix it"}]});
             capture.record(
                 "openai-completions",
-                &json!({"messages":[{"role":"user","content":"host"},
-                    {"role":"assistant","content":"Hi! How can I help you?"},
-                    {"role":"user","content":"fix it"}]}),
+                &main,
                 None,
                 "https://api.groq.com/openai/v1/chat/completions",
                 model,
@@ -552,14 +573,16 @@ mod tests {
                 // the unchanged request it answered.
                 let bodies = bodies.lock().unwrap();
                 let messages = bodies[0]["messages"].as_array().unwrap();
-                assert_eq!(messages.len(), 3, "{messages:?}");
-                assert_eq!(messages[0], json!({"role":"user","content":"fix it"}));
+                let [prefix @ .., reply, instruction] = messages.as_slice() else {
+                    panic!("missing suggestion suffix");
+                };
+                assert_eq!(prefix, main["messages"].as_array().unwrap());
                 assert_eq!(
-                    messages[1],
+                    *reply,
                     json!({"role":"assistant","content":"Fixed. Run the checks?"})
                 );
-                assert_eq!(messages[2]["role"], "user");
-                assert!(messages[2].to_string().contains("likely to type"));
+                assert_eq!(instruction["role"], "user");
+                assert!(instruction.to_string().contains("likely to type"));
             }
             server.abort();
         }
