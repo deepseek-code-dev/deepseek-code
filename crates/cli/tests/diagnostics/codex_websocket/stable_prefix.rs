@@ -160,6 +160,17 @@ fn compact() -> Vec<Value> {
     ]})]
 }
 
+fn assert_deep_policy(input: &Value) {
+    assert_eq!(input[0]["role"], "developer");
+    assert_eq!(input.to_string().matches("# Execution Policy").count(), 1);
+    let developer = input[0].to_string();
+    let (_, policy) = developer.split_once("# Execution Policy").unwrap();
+    assert!(policy.contains("You are in deep reasoning mode."));
+    assert!(policy.contains("Work autonomously"));
+    assert!(policy.contains("Do not ask for confirmation"));
+    assert!(!developer.contains("MUST ask for user confirmation"));
+}
+
 async fn exercise(mode: &str) {
     let steps = vec![
         browser(0),
@@ -194,12 +205,10 @@ async fn exercise(mode: &str) {
     let log = session.server.log.lock().unwrap();
     assert_eq!(log.sends.len(), steps.len());
     assert_eq!(full.len(), steps.len());
-    assert!(full[0]["input"]
-        .to_string()
-        .contains("There is no confirmation step"));
     assert!(full[4]["input"].to_string().contains("<task-notification>"));
     let mut prefix = vec![];
     for (i, (request, send)) in full.iter().zip(&log.sends).enumerate() {
+        assert_deep_policy(&request["input"]);
         let incremental = mode == "auto" && i != 0;
         assert_eq!(send.socket, (mode == "auto").then_some(1));
         assert_eq!(request["reasoning"]["effort"], "xhigh");
@@ -286,9 +295,7 @@ async fn notification_after_mid_turn_compaction_keeps_the_new_prefix() {
         .unwrap()
         .to_string()
         .contains(&binding));
-    assert!(after["input"]
-        .to_string()
-        .contains("There is no confirmation step"));
+    assert_deep_policy(&after["input"]);
     let wake = &log.sends[5].body;
     assert!(wake["input"].to_string().contains("<task-notification>"));
     assert_eq!(wake["previous_response_id"], "resp_final");
@@ -360,26 +367,23 @@ async fn binding_and_deep_rule_survive_restart_and_native_compaction() {
     assert!(input[3].to_string().contains(task));
     for i in [0, 1, 2, 3, 5, 6] {
         let rows = &log.sends[i].body["input"];
+        assert_deep_policy(rows);
         assert!(rows.as_array().unwrap().starts_with(&input[..3]), "prefix changed at {i}");
         assert_eq!(rows.to_string().matches(greeting).count(), 1);
         assert_eq!(rows.to_string().contains(task), i < 4);
     }
     let compact = log.sends[4].body.to_string();
     assert!(compact.contains(task));
-    for marker in [greeting, "# Working environment", "There is no confirmation step"] {
+    for marker in [
+        greeting,
+        "# Working environment",
+        "# Execution Policy",
+        "You are in deep reasoning mode.",
+    ] {
         assert!(!compact.contains(marker));
     }
-    assert!(initial["input"]
-        .to_string()
-        .contains("There is no confirmation step"));
     let compacted = &log.sends[5].body;
     assert!(compacted["input"].to_string().contains("fixture-context"));
-    assert!(
-        compacted["input"]
-            .to_string()
-            .contains("There is no confirmation step"),
-        "Deep rule lost after compaction"
-    );
     for i in [2, 5] {
         let request = &log.sends[i].body;
         assert!(request["tools"] == initial["tools"]);

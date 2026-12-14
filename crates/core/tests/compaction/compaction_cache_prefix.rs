@@ -53,6 +53,8 @@ fn main_prefix(api: &str, body: &Value, first: &str) -> Value {
     assert!(rows[2].to_string().contains(first), "{api}: missing first real user");
     assert_eq!(body.to_string().matches("# Working environment").count(), 1);
     assert_eq!(body.to_string().matches(GREETING).count(), 1);
+    assert_eq!(body.to_string().matches("# Execution Policy").count(), 1);
+    assert!(system.to_string().contains("# Execution Policy"));
     json!([text(system), text(&rows[0]["content"]), text(&rows[1]["content"])])
 }
 
@@ -196,7 +198,12 @@ async fn scenario(api: &str, truncate: bool) {
         }));
     }
     for (_, body) in &calls[1..] {
-        for marker in [GREETING, "# Working environment", "Custom session instructions"] {
+        for marker in [
+            GREETING,
+            "# Working environment",
+            "Custom session instructions",
+            "# Execution Policy",
+        ] {
             assert!(!body.to_string().contains(marker), "{api}: {marker} in compaction");
         }
     }
@@ -617,6 +624,7 @@ async fn tool_loop_prefix(api: &'static str, automatic: bool) {
     let prefix = main_prefix(api, main, "Inspect note.txt");
     assert_eq!(main_prefix(api, &calls[0].1, "Inspect note.txt"), prefix);
     assert!(!summary.to_string().contains(GREETING));
+    assert!(!summary.to_string().contains("# Execution Policy"));
     assert!(!text.contains(GREETING));
     if automatic {
         assert_eq!(main_prefix(api, &calls[3].1, "Verified summary."), prefix);

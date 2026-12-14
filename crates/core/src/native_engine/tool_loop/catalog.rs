@@ -612,13 +612,6 @@ impl ToolLoopExecutor {
         if let Some(slot) = self.file_editing_slot {
             slot.render(&mut prompt, tools);
         }
-        if let Some(rule) = self.deep_confirmation_rule {
-            if !prompt.is_empty() {
-                prompt.push_str("\n\n");
-            }
-            prompt.push_str("You are in deep reasoning mode. ");
-            prompt.push_str(rule);
-        }
         if !self.session_system_rules.is_empty() {
             if !prompt.is_empty() {
                 prompt.push_str("\n\n");
@@ -629,6 +622,12 @@ impl ToolLoopExecutor {
             prompt.push_str(
                 "\n\n# Interactive user\n- Interactive user: no (do not call AskUserQuestion)",
             );
+        }
+        if !self.execution_policy.is_empty() {
+            if !prompt.is_empty() {
+                prompt.push_str("\n\n");
+            }
+            prompt.push_str(&self.execution_policy);
         }
         (!prompt.trim().is_empty()).then_some(prompt)
     }

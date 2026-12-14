@@ -605,18 +605,46 @@ impl ToolLoopExecutor {
     pub(in crate::native_engine) fn apply_reasoning_prompt(&mut self) {
         use crate::permissions::PermissionMode::*;
 
-        self.deep_confirmation_rule = (self.reasoning_mode == ReasoningMode::Deep).then(|| {
-            let mode = self.permission_manager.as_ref().map(|m| m.get_mode()).unwrap_or_default();
-            let ask = match mode {
-                AskPermissions | AcceptEdits | PlanMode => self.permission_host_available,
-                Auto | BypassPermissions | DontAsk => false,
-            };
-            if ask {
-                "For any destructive operations, you MUST ask for user confirmation before proceeding."
-            } else {
-                "There is no confirmation step in this mode: do not run destructive operations the task does not require; when one is required, state it in your final report."
+        let mode = self
+            .permission_manager
+            .as_ref()
+            .map(|m| m.get_mode())
+            .unwrap_or_default();
+        let mut policy = String::from(
+            "# Execution Policy\n\
+             - Handle the app's own confirmation dialogs directly for expected, authorized actions. \
+             A dialog neither requires asking the user again nor grants more authority. Never bypass permissions or denials.",
+        );
+        let confirm = self.permission_host_available
+            && matches!(mode, AskPermissions | AcceptEdits | PlanMode);
+        if matches!(mode, Auto | BypassPermissions) {
+            policy.push_str(
+                "\n- Work autonomously within the task. Investigate, use reasonable defaults and finish what you can instead of handing it back to the user.",
+            );
+            if self.permission_host_available {
+                policy.push_str(
+                    "\n- Ask only when essential information is unobtainable, the user must participate personally, an irreversible action lacks authorization, or the next step exceeds scope.",
+                );
             }
-        });
+        } else if confirm {
+            policy.push_str("\n- Keep all existing confirmation requirements.");
+        }
+        if !self.permission_host_available {
+            policy.push_str(
+                "\n- Do not ask for confirmation or assume authorization. If blocked, stop that step without asking questions, continue independent work, and report results and blockers.",
+            );
+        }
+        if self.reasoning_mode == ReasoningMode::Deep {
+            policy.push_str("\n- You are in deep reasoning mode. ");
+            policy.push_str(if confirm {
+                "For any destructive operations, you MUST ask for user confirmation before proceeding."
+            } else if mode == DontAsk && self.permission_host_available {
+                "Avoid unnecessary destructive operations; report required ones without requesting confirmation."
+            } else {
+                "Avoid unnecessary destructive operations; report required ones in your final response."
+            });
+        }
+        self.execution_policy = policy;
     }
 
     pub(super) async fn execute_scoped(&mut self, main_turn: bool) -> Result<(String, Option<String>)> {

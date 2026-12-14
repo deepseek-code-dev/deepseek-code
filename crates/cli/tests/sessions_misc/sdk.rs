@@ -1238,17 +1238,21 @@ async fn sdk_unanswered_question_returns_a_tool_result_and_finishes() {
 #[tokio::test]
 async fn deep_confirmation_rule_reaches_print_and_sdk_hosts() {
     // A question about a format triggers Deep reasoning without asking for a tool call.
-    let prompt = "Which output format should I use?";
-    for (sdk, can_answer, yolo) in [
-        (false, false, false),
-        (false, false, true),
-        (true, false, false),
-        (true, true, false),
+    let deep = "Which output format should I use?";
+    let quick = "Say hello.";
+    for (sdk, can_answer, mode, prompt) in [
+        (false, false, "ask", deep),
+        (false, false, "--yolo", deep),
+        (false, false, "--yolo", quick),
+        (false, false, "auto", quick),
+        (true, false, "ask", deep),
+        (true, true, "ask", deep),
+        (true, true, "auto", deep),
     ] {
         let server = Server::start(false, Mode::Text).await;
         let root = tempfile::tempdir().unwrap();
         if sdk {
-            let mut client = Client::start(root.path(), &server, &["--permission-mode", "ask"]);
+            let mut client = Client::start(root.path(), &server, &["--permission-mode", mode]);
             client
                 .send(initialize_request("init", json!({"canUseTool":can_answer})))
                 .await;
@@ -1273,10 +1277,10 @@ async fn deep_confirmation_rule_reaches_print_and_sdk_hosts() {
                 ])
                 .env("DCL_FIXTURE_KEY", "fixture-only")
                 .stdin(Stdio::null());
-            if yolo {
+            if mode == "--yolo" {
                 cmd.arg("--yolo");
             } else {
-                cmd.args(["--permission-mode", "ask"]);
+                cmd.args(["--permission-mode", mode]);
             }
             let child = cmd.args(["--print", prompt]).kill_on_drop(true).output();
             let output = tokio::time::timeout(Duration::from_secs(20), child)
@@ -1291,19 +1295,31 @@ async fn deep_confirmation_rule_reaches_print_and_sdk_hosts() {
         }
         let requests = server.fixture.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
-        let messages = requests[0]["messages"].to_string();
+        let messages = &requests[0]["messages"];
+        assert_eq!(messages[0]["role"], "system");
         assert_eq!(
-            messages.matches("You are in deep reasoning mode.").count(),
+            messages.to_string().matches("# Execution Policy").count(),
             1
         );
+        let system = messages[0]["content"].as_str().unwrap();
+        let (before, policy) = system.split_once("# Execution Policy\n").unwrap();
+        assert!(!policy.contains("\n# "));
+        assert_eq!(before.contains("Interactive user: no"), !can_answer);
         assert_eq!(
-            messages.contains("MUST ask for user confirmation"),
-            can_answer
+            system.matches("You are in deep reasoning mode.").count(),
+            usize::from(prompt == deep)
         );
         assert_eq!(
-            messages.contains("There is no confirmation step in this mode"),
-            !can_answer
+            system.contains("MUST ask for user confirmation"),
+            can_answer && mode == "ask"
         );
+        assert_eq!(
+            policy.contains("Work autonomously"),
+            mode != "ask",
+            "{mode}"
+        );
+        assert_eq!(policy.contains("Ask only"), can_answer && mode == "auto");
+        assert_eq!(policy.contains("Do not ask for confirmation"), !can_answer);
     }
 }
 

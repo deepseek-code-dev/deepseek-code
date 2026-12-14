@@ -245,7 +245,6 @@ fn deep_confirmation_rule_matches_each_permission_mode_and_host() {
 
     let temp = tempfile::tempdir().unwrap();
     let mut executor = executor(temp.path());
-    executor.reasoning_mode = ReasoningMode::Deep;
     for (mode, asks_with_host) in [
         (AskPermissions, true),
         (AcceptEdits, true),
@@ -257,26 +256,98 @@ fn deep_confirmation_rule_matches_each_permission_mode_and_host() {
         executor.permission_manager.as_ref().unwrap().set_mode(mode);
         for host in [true, false] {
             executor.permission_host_available = host;
-            executor.apply_reasoning_prompt();
-            let prompt = executor.prepare_request().unwrap().system_prompt.unwrap();
-            let expected = if host && asks_with_host {
-                "You are in deep reasoning mode. For any destructive operations, you MUST ask for user confirmation before proceeding."
-            } else {
-                "You are in deep reasoning mode. There is no confirmation step in this mode: do not run destructive operations the task does not require; when one is required, state it in your final report."
-            };
-            assert_eq!(
-                prompt.lines().next(),
-                Some(expected),
-                "{mode:?} host={host}"
-            );
-            assert_eq!(prompt.matches("You are in deep reasoning mode.").count(), 1);
+            for reasoning in [
+                ReasoningMode::Quick,
+                ReasoningMode::Standard,
+                ReasoningMode::Deep,
+            ] {
+                let deep = reasoning == ReasoningMode::Deep;
+                let autonomous = matches!(mode, Auto | BypassPermissions);
+                let ask = deep && host && asks_with_host;
+                executor.reasoning_mode = reasoning;
+                executor.apply_reasoning_prompt();
+                let prompt = executor.prepare_request().unwrap().system_prompt.unwrap();
+                let (_, policy) = prompt.split_once("# Execution Policy\n").unwrap();
+                assert_eq!(prompt.matches("# Execution Policy").count(), 1);
+                assert!(policy.contains("confirmation dialogs"));
+                assert!(policy.contains("Never bypass permissions or denials"));
+                for (marker, expected) in [
+                    ("You are in deep reasoning mode.", deep),
+                    ("MUST ask for user confirmation", ask),
+                    ("existing confirmation requirements", host && asks_with_host),
+                    (
+                        "without requesting confirmation",
+                        deep && mode == DontAsk && host,
+                    ),
+                    ("Avoid unnecessary destructive operations", deep && !ask),
+                    ("Work autonomously", autonomous),
+                    ("reasonable defaults", autonomous),
+                    ("Ask only", host && autonomous),
+                    ("do not call AskUserQuestion", !host),
+                    ("Do not ask for confirmation or assume authorization", !host),
+                    ("continue independent work", !host),
+                ] {
+                    assert_eq!(
+                        prompt.matches(marker).count(),
+                        usize::from(expected),
+                        "{mode:?} host={host} deep={deep}: {marker}"
+                    );
+                }
+            }
         }
     }
 }
 
 #[test]
+fn execution_policy_follows_customization_session_rules_and_host_notice_once() {
+    use crate::services::customization::{PromptMode, SystemPrompt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut executor = executor(temp.path())
+        .with_permission_host(false)
+        .with_session_reminders(crate::prompt::SessionReminders {
+            user_instructions: Some("global-rule".into()),
+            project_instructions: Some("project-rule".into()),
+            ..Default::default()
+        });
+    executor.reasoning_mode = ReasoningMode::Deep;
+    for mode in [PromptMode::Default, PromptMode::Append, PromptMode::Replace] {
+        let (base, slot) = crate::prompt::compose_request_template(
+            Some("turn-rule"),
+            &SystemPrompt {
+                mode,
+                text: "user-edit".into(),
+            },
+            &Default::default(),
+            "builtin-name",
+        );
+        executor.system_prompt = Some(base.clone());
+        executor.file_editing_slot = slot;
+        executor.apply_reasoning_prompt();
+        let prompt = executor.prepare_request().unwrap().system_prompt.unwrap();
+        assert_eq!(prompt.contains("builtin-name"), mode != PromptMode::Replace);
+        assert_eq!(prompt.contains("user-edit"), mode != PromptMode::Default);
+        let (before, policy) = prompt.split_once("# Execution Policy\n").unwrap();
+        assert!(before.ends_with(&format!(
+            "<additional_instructions>\nturn-rule\n</additional_instructions>\n\n{}\n\n# Interactive user\n- Interactive user: no (do not call AskUserQuestion)\n\n",
+            executor.session_system_rules
+        )));
+        assert!(before.contains("global-rule\n\nproject-rule"));
+        assert!(policy.contains("You are in deep reasoning mode."));
+        assert!(!policy.contains("\n# "));
+        assert_eq!(prompt.matches("# Execution Policy").count(), 1);
+        assert_eq!(
+            executor.prepare_request().unwrap().system_prompt.unwrap(),
+            prompt
+        );
+        assert_eq!(executor.system_prompt.as_deref(), Some(base.as_str()));
+        assert!(executor.messages.is_empty());
+    }
+}
+
+#[test]
 fn deep_confirmation_rule_changes_only_the_next_turn_tail() {
-    use crate::permissions::PermissionMode::{AskPermissions, DontAsk};
+    use crate::permissions::PermissionMode::{AskPermissions, Auto, DontAsk};
 
     let temp = tempfile::tempdir().unwrap();
     let mut executor = executor(temp.path());
@@ -300,7 +371,8 @@ fn deep_confirmation_rule_changes_only_the_next_turn_tail() {
     assert_eq!(old_prefix, base);
     assert_eq!(new_prefix, base);
     assert!(old_tail.contains("MUST ask for user confirmation"));
-    assert!(new_tail.contains("There is no confirmation step"));
+    assert!(new_tail.contains("Avoid unnecessary destructive operations"));
+    assert!(!new_tail.contains("Work autonomously"));
     assert!(!new_tail.contains(&old_tail));
     executor.apply_reasoning_prompt();
     assert_eq!(
@@ -308,13 +380,15 @@ fn deep_confirmation_rule_changes_only_the_next_turn_tail() {
         unattended
     );
 
+    manager.set_mode(Auto);
     for mode in [ReasoningMode::Quick, ReasoningMode::Standard] {
         executor.reasoning_mode = mode;
         executor.apply_reasoning_prompt();
-        assert_eq!(
-            executor.prepare_request().unwrap().system_prompt.unwrap(),
-            base
-        );
+        let prompt = executor.prepare_request().unwrap().system_prompt.unwrap();
+        let (prefix, tail) = crate::prompt::split_tail(&prompt).unwrap();
+        assert_eq!(prefix, base);
+        assert!(tail.contains("Work autonomously"));
+        assert!(!tail.contains("deep reasoning mode"));
     }
 }
 

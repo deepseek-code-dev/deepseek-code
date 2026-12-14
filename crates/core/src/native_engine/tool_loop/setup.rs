@@ -55,7 +55,7 @@ impl ToolLoopExecutor {
             shell_cwd_batch: Arc::new(std::sync::Mutex::new(None)),
             system_prompt,
             file_editing_slot: None,
-            deep_confirmation_rule: None,
+            execution_policy: String::new(),
             max_tokens,
             max_tool_iterations: crate::config::OrchestrationConfig::max_tool_iterations(),
             response_schema: None,
