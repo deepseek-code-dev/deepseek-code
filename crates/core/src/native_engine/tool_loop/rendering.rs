@@ -266,7 +266,10 @@ impl ToolLoopExecutor {
         out
     }
 
-    fn context_usage_reminder(&self) -> Option<String> {
+    pub(super) fn context_usage_reminder(
+        &self,
+        tools: &[crate::tools::ToolDefinition],
+    ) -> Option<String> {
         if self.requested_compaction.is_some() || !self.compaction_gate.may_start() {
             return None;
         }
@@ -274,10 +277,7 @@ impl ToolLoopExecutor {
         if window == 0 || !self.compaction_requests_available() {
             return None;
         }
-        let customization = self.customization().ok()?;
-        if !customization.exposes("CompactContext", &self.loaded_tools)
-            || !self.tool_is_allowed("CompactContext")
-        {
+        if !tools.iter().any(|tool| tool.name == "CompactContext") {
             return None;
         }
         let history = self.session_search_storage()?;
@@ -298,11 +298,6 @@ impl ToolLoopExecutor {
         let mut additions = self.turn_additions(messages);
         if let Some(first) = messages.iter().position(|m| m["role"] == "user") {
             additions[first].0.splice(..0, self.context_reminders.iter().cloned());
-        }
-        if let Some(reminder) = self.context_usage_reminder() {
-            if let Some(last) = messages.iter().rposition(|m| m["role"] == "user") {
-                additions[last].1.push(reminder);
-            }
         }
         additions
     }

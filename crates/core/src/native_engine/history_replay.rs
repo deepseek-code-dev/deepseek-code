@@ -1287,8 +1287,8 @@ impl ToolLoopExecutor {
         after: Option<u64>,
         started: std::time::Instant,
     ) {
-        if let (Some(after), Some((_, window))) = (after, self.context_usage) {
-            self.context_usage = Some((after, window));
+        if let Some(after) = after {
+            self.update_context_usage(after);
         }
         report.measure(generated, after);
         report.duration_ms = started.elapsed().as_millis() as u64;
@@ -1468,12 +1468,18 @@ impl ToolLoopExecutor {
             _ => false,
         };
         let mut estimated = TokenCounter::estimate(&rows);
+        // The first request uses the host's history snapshot. For continuations
+        // use the auto-compact estimate even when /autocompact is off.
+        let input_tokens = self.estimated_input_tokens(estimated as u64);
+        if !gate.first_iteration() {
+            self.update_context_usage(input_tokens);
+        }
         // Don't overturn the mid-turn decision using a second, uncalibrated
         // estimate of the same prefix. Pending inputs still need the cut below.
         if mid_turn_managed
             && self.pending_inputs.is_empty()
             && self.last_reported_input_tokens.is_some()
-            && self.estimated_input_tokens(estimated as u64) <= capacity as u64
+            && input_tokens <= capacity as u64
         {
             return Ok(false);
         }

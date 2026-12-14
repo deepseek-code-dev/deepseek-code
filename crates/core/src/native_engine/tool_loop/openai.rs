@@ -261,6 +261,12 @@ impl ToolLoopExecutor {
                 self.push_openai_reminder(&mut conversation_messages, reminder.clone());
                 request_messages.push(rendering::openai_user_text(reminder));
             }
+            // Keep the sent prefix in this loop, but never replay stale usage after a cut.
+            if let Some(reminder) = self.context_usage_reminder(&tools) {
+                let message = rendering::openai_user_text(reminder);
+                conversation_messages.push(message.clone());
+                request_messages.push(message);
+            }
             self.prepend_session_prefix(&mut request_messages)?;
             self.exposed_tools = Some(tools.iter().map(|tool| tool.name.clone()).collect());
             // One attempt of this model step. A stalled attempt that is replaced

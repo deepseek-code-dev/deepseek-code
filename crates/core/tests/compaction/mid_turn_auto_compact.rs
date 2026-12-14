@@ -24,7 +24,7 @@ use std::sync::{
 };
 use tokio::sync::Notify;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Protocol {
     OpenAIChat,
     Anthropic,
@@ -94,6 +94,8 @@ enum Failure {
     Requested,
     RequestedFailure,
     RequestedCancel,
+    ReminderAccepted,
+    ReminderIgnored,
     GitBoundary,
     PlainBoundary,
     RetryTwice,
@@ -127,6 +129,10 @@ async fn run_with_failure(
     std::fs::write(&big_file, &marker_line).unwrap();
 
     let boundary_test = matches!(failure, Failure::GitBoundary | Failure::PlainBoundary);
+    let reminder = matches!(
+        failure,
+        Failure::ReminderAccepted | Failure::ReminderIgnored
+    );
     let requested = matches!(
         failure,
         Failure::Requested | Failure::RequestedFailure | Failure::RequestedCancel
@@ -204,7 +210,8 @@ async fn run_with_failure(
 
                 if path.ends_with("/responses/compact") {
                     let status = match failure {
-                        Failure::None | Failure::Requested | Failure::GitBoundary | Failure::PlainBoundary => None,
+                        Failure::None | Failure::Requested | Failure::GitBoundary | Failure::PlainBoundary
+                        | Failure::ReminderAccepted | Failure::ReminderIgnored => None,
                         Failure::SoftLimit if main_step.load(Ordering::SeqCst) >= 9 => None,
                         Failure::BadRequest => Some(StatusCode::BAD_REQUEST),
                         Failure::Unauthorized => Some(StatusCode::UNAUTHORIZED),
@@ -289,6 +296,27 @@ async fn run_with_failure(
                 }
 
                 let step = main_step.fetch_add(1, Ordering::SeqCst);
+                if reminder && step < 3 {
+                    // The first small tool result takes the request past 60% (28,800).
+                    let call = format!("reminder-{step}");
+                    let (name, args, tokens) = if step == 2 && failure == Failure::ReminderAccepted {
+                        ("CompactContext", json!({"keep":KEEP}), 34_000)
+                    } else {
+                        ("Read", json!({"file_path":format!("missing-{step}.txt")}), [28_799, 32_000, 39_000][step])
+                    };
+                    let stream = match protocol {
+                        Protocol::OpenAIChat => openai_sse(
+                            json!({"tool_calls":[{"index":0,"id":call,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}),
+                            "tool_calls", tokens,
+                        ),
+                        Protocol::Anthropic => anthropic_tool_sse(&call, name, &args, tokens),
+                        Protocol::OpenAIResponses => responses_sse(
+                            json!([{"type":"function_call","id":format!("fc-{step}"),"call_id":call,"name":name,"arguments":args.to_string()}]),
+                            None, tokens,
+                        ),
+                    };
+                    return ([("content-type", "text/event-stream")], stream).into_response();
+                }
                 if requested && step == 0 {
                     let args = json!({"keep": KEEP});
                     let stream = match protocol {
@@ -455,6 +483,8 @@ async fn run_with_failure(
 
     if requested {
         engine.set_context_usage(Some((30_000, 48_000)));
+    } else if reminder {
+        engine.set_context_usage(Some((0, 48_000)));
     }
     let format = match protocol {
         Protocol::Anthropic => ApiFormat::Anthropic,
@@ -692,6 +722,73 @@ fn assert_summary_only(body: &Value) {
 }
 
 const KEEP: &str = "Preserve the verification step for evidence.txt";
+
+#[tokio::test]
+async fn compact_context_repeats_at_the_live_tail_until_requested_or_automatic_cut() {
+    const HINT: &str = "Estimated context-window usage is now";
+    for protocol in [
+        Protocol::OpenAIChat,
+        Protocol::Anthropic,
+        Protocol::OpenAIResponses,
+    ] {
+        for failure in [Failure::ReminderAccepted, Failure::ReminderIgnored] {
+            let requested = failure == Failure::ReminderAccepted;
+            let prefs = Preferences {
+                autocompact_off: requested,
+                ..Default::default()
+            };
+            let (_, _, _, calls, events) = run_with_failure(protocol, prefs, true, failure).await;
+            let key = if protocol == Protocol::OpenAIResponses {
+                "input"
+            } else {
+                "messages"
+            };
+            assert!(!calls[0].2.to_string().contains(HINT));
+            for step in 1..=2 {
+                let rows = calls[step].2[key].as_array().unwrap();
+                let last = rows.last().unwrap();
+                assert_eq!(last["role"], "user", "step {step}");
+                let tail = last["content"].to_string();
+                assert_eq!(tail.matches(HINT).count(), 1, "step {step}");
+                assert!(tail.contains("reaching the 60% compaction threshold"));
+                let (usage, _) = tail.split_once("/48000 tokens").unwrap();
+                let used: u64 = usage.rsplit_once('(').unwrap().1.parse().unwrap();
+                let range = if step == 1 {
+                    28_800..32_000
+                } else {
+                    32_000..38_400
+                };
+                assert!(range.contains(&used), "step {step}: {used}");
+                let mut previous = calls[step - 1].2[key].as_array().unwrap().clone();
+                if protocol == Protocol::Anthropic {
+                    // The ephemeral breakpoint moves to the newest user block.
+                    let blocks = previous.last_mut().unwrap()["content"]
+                        .as_array_mut()
+                        .unwrap();
+                    let block = blocks.last_mut().unwrap().as_object_mut().unwrap();
+                    assert_eq!(
+                        block.remove("cache_control"),
+                        Some(json!({"type":"ephemeral"}))
+                    );
+                }
+                assert!(
+                    rows.starts_with(&previous),
+                    "{protocol:?} {failure:?}: rewrote the prefix at step {step}"
+                );
+            }
+            assert_eq!(calls.len(), 5, "expected three steps, cut, continuation");
+            assert_eq!(calls[3].2.to_string().contains(KEEP), requested);
+            assert!(!calls[3].2.to_string().contains(HINT));
+            assert!(!calls[4].2.to_string().contains(HINT));
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, EngineEvent::CompactionCompleted(_))),
+                "{protocol:?} {failure:?}: missing compaction completion"
+            );
+        }
+    }
+}
 
 #[tokio::test]
 async fn compact_context_runs_before_the_next_model_step_even_with_autocompact_off() {

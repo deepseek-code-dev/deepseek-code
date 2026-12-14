@@ -153,13 +153,26 @@ impl ToolLoopExecutor {
         Ok(())
     }
 
+    pub(super) fn update_context_usage(&mut self, tokens: u64) {
+        if let Some((_, window)) = self.context_usage {
+            let window = self
+                .provider
+                .model
+                .context_window
+                .map(u64::from)
+                .unwrap_or(window);
+            self.context_usage = Some((tokens, window));
+        }
+    }
+
     pub(super) fn record_request_usage<M: serde::Serialize>(
         &mut self,
         snapshot: &mut Value,
         sent_messages: &[M],
     ) {
-        let reported =
-            crate::request_usage::RequestTokens::from_snapshot(snapshot).input_including_cache();
+        let reported = crate::request_usage::RequestTokens::from_snapshot(snapshot)
+            .input_including_cache()
+            .filter(|&tokens| tokens > 0);
         let window_tokens = sent_messages
             .iter()
             .map(serde_json::to_value)
@@ -194,14 +207,13 @@ impl ToolLoopExecutor {
                         .unwrap_or(0),
                 );
             self.last_request_overhead_tokens = overhead;
-            if let Some(tokens) = reported.filter(|&tokens| tokens > 0) {
-                self.last_reported_input_tokens = Some(tokens);
-                self.last_request_message_tokens =
-                    window_tokens.or_else(|| cu["history"]["estimated_tokens"].as_u64());
-            }
-        } else if let Some(tokens) = reported.filter(|&tokens| tokens > 0) {
+        }
+        if let Some(tokens) = reported {
+            // CompactContext can be called in this response, before the next preflight.
+            self.update_context_usage(tokens);
             self.last_reported_input_tokens = Some(tokens);
-            self.last_request_message_tokens = window_tokens;
+            self.last_request_message_tokens = window_tokens
+                .or_else(|| snapshot["contextUsage"]["history"]["estimated_tokens"].as_u64());
         }
     }
 

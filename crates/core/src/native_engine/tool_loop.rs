@@ -218,9 +218,8 @@ pub struct ToolLoopExecutor {
     approval_origin: Option<crate::native_engine::permission_response::ToolScriptOrigin>,
     toolscript_hosts: Vec<toolscript_approval::HostTask>,
     local_goal_frontend: bool,
-    /// The active history's estimated tokens and the model window, snapshotted
-    /// by an interactive host before the turn. `None` keeps CompactContext
-    /// unavailable, as in SDK, Desktop and child sessions.
+    /// Input tokens and window, seeded by the interactive host and refreshed
+    /// during the tool loop. `None` keeps CompactContext unavailable.
     context_usage: Option<(u64, u64)>,
     /// Keep instructions for the current batch only, never the next user turn.
     requested_compaction: Option<String>,

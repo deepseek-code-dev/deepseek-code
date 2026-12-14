@@ -1811,6 +1811,7 @@ ToolScript 保持按需加载。Router 可以加载它来组合允许的工具�
 5. `cargo test --locked -p deepseek-code-cli --test tools_cli standalone::a_queued_request_compacts_before_the_next_prompt_with_the_keep_text`：真实 CLI + 本地 mock，排队的请求在下一提示前发送摘要请求并带上 `keep` 文本，之后的历史从新边界开始且请求行已被删除。
 6. `cargo test --locked -p deepseek-code-cli --test tools_cli standalone::manual_compact_clears_a_queued_request`：手动 `/compact` 成功后清除排队请求。
 7. 真实终端：历史超过最低用量后，让模型直接调用 `CompactContext`，不再输入消息。确认当前回合显示压缩完成，后续主请求使用摘要并正常回复。再发一条消息，不能重复压缩。SDK、普通 `--print` 和子代理中不应出现该工具。
+8. `mid_turn_auto_compact::compact_context_repeats_at_the_live_tail_until_requested_or_automatic_cut`：三个协议均从 0% 开始，由 28,799/48,000 的服务端输入加工具结果跨过 60%。接下来两次请求的末尾 `user` 各追加一次新用量提醒，已发前缀不变。关闭自动压缩时模型调用 `CompactContext` 能通过最低用量校验；开启时忽略提醒直到 80% 由引擎压缩。两条路径都只压缩一次，摘要请求和续答不带旧提醒。
 
 ### 压缩后检索当前会话（ContextSearch）
 
