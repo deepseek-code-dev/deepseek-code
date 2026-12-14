@@ -1053,6 +1053,8 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::
 
 ### N3. 原生 Rust Computer Use（`cua_js` / `dcl cua mcp`）与 `computer_control`
 
+- Linux `app.setValue`：在无 XTEST 的私有显示和总线上从 AX 树取索引，用 GTK entry 核实中文与特殊字符只写一次、`Text.GetText` 回读一致且未提交。另用报告可编辑但只提供 `Text`/`Action` 的控件，必须明确返回不支持 `EditableText`，不尝试其他输入途径。改名、禁用、只读、密码、窗口或所有者变化都不能误写。清空后回读失败必须报错；已写入但丢失回执时不能重发。比较结果只记布尔和次数，核对错误不含写入或读出的文字。
+
 - Linux 切窗：在无 XTEST 的隔离显示中，让同进程的按钮回调切换窗口，保留旧 AT-SPI frame。以原生 AT-SPI 状态、XID、标题、屏幕坐标和完整边界核实当前窗口。用同一 `cua_js` 句柄刷新后只应看到当前窗口的控件；旧快照在刷新前不能点击新窗口，当前按钮仅触发一次，另一进程的同名应用不变。标题不符、可见 frame 边界重合或有多个候选 X11 窗口时必须拒绝，不返回部分树。
 
 - Linux AX：在私有 X11 显示和会话总线上启动两个 AT-SPI 应用，使用相同的辅助功能应用名、不同的 WM_CLASS 和按钮。`get_app_state`（关闭截图）与 `cua_js` 中的 `app.getAXState()`、`app.findElements()` 应只返回目标窗口所有者的控件。对照数字 PID、同进程多个窗口、无 AT-SPI 根、无法核实的窗口所有者和无响应的应用，不应改选同名应用。隔离 HOME 较长时，在私有目录使用短 `DEEPSEEK_CODE_CUA_SOCKET` 路径，避免 Unix socket 长度超限先于后端查询报错。

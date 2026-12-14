@@ -382,6 +382,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, CuaError::VerificationFailed(_)));
+        assert!(!err.to_string().contains("new"));
+        assert!(!err.to_string().contains("stuck"));
     }
 
     #[tokio::test]

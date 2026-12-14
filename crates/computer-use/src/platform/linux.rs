@@ -3,6 +3,8 @@
 mod ax_target;
 mod frame_scope;
 mod index_click;
+mod index_value;
+mod indexed_element;
 
 use crate::contract::{
     encode_bgra_to_png, render_ax_tree, validate_png_dimensions, ActionOutcome, AppSnapshot,
@@ -656,49 +658,15 @@ impl PlatformBackend for LinuxBackend {
         req: &SetValueRequest,
         target: &ElementIdentity,
     ) -> CuaResult<ActionOutcome> {
-        let (bus, path) = target.runtime_id.split_once(':').ok_or_else(|| {
-            CuaError::StaleElement("missing AT-SPI2 runtime_id for set_value".into())
-        })?;
-        let conn = connect_atspi_bus().await?;
-        let editable = zbus::Proxy::new(&conn, bus, path, "org.a11y.atspi.EditableText")
-            .await
-            .map_err(|e| CuaError::Platform(format!("AT-SPI2 EditableText proxy failed: {e}")))?;
-        let ok: bool = editable
-            .call("SetTextContents", &(req.value.as_str(),))
-            .await
-            .map_err(|e| CuaError::Platform(format!("AT-SPI2 SetTextContents failed: {e}")))?;
-        if !ok {
-            return Err(CuaError::Platform("AT-SPI2 SetTextContents returned false".into()));
-        }
-        Ok(ActionOutcome {
-            delivered: true,
-            summary: format!("set value on element_index {} via AT-SPI2 EditableText", target.index),
-            note: None,
-            snapshot: None,
-        })
+        index_value::write(req, target).await
     }
 
     async fn read_element_value(
         &self,
-        _app: &str,
-        _window_id: Option<&str>,
+        app: &str,
+        window_id: Option<&str>,
         target: &ElementIdentity,
     ) -> CuaResult<Option<String>> {
-        if target.is_password {
-            return Ok(None);
-        }
-        let Some((bus, path)) = target.runtime_id.split_once(':') else {
-            return Ok(None);
-        };
-        let conn = connect_atspi_bus().await?;
-        let text = zbus::Proxy::new(&conn, bus, path, "org.a11y.atspi.Text")
-            .await
-            .map_err(|e| CuaError::Platform(e.to_string()))?;
-        let count: i32 = text.get_property("CharacterCount").await.unwrap_or(0);
-        let content: String = text
-            .call("GetText", &(0i32, count))
-            .await
-            .map_err(|e| CuaError::Platform(e.to_string()))?;
-        Ok(Some(content))
+        index_value::read(app, window_id, target).await
     }
 }

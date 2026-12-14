@@ -375,14 +375,17 @@ impl CuaSession {
             req.window_id = Some(wid);
         }
 
-        let outcome = self.backend.set_value(&req, &target).await?;
+        let result = self.backend.set_value(&req, &target).await;
+        if matches!(result, Err(CuaError::UncertainDelivery(_))) {
+            self.invalidate_app(&req.app).await;
+        }
+        let outcome = result?;
         if target.is_password {
             return Ok(outcome);
         }
 
         // Verify written value by polling up to 600ms without rewriting.
         let deadline = Instant::now() + SET_VALUE_VERIFY_TIMEOUT;
-        let mut last_seen: Option<String> = None;
         loop {
             match self
                 .backend
@@ -393,21 +396,19 @@ impl CuaSession {
                     if actual == req.value {
                         return Ok(outcome);
                     }
-                    last_seen = Some(actual);
                 }
                 Ok(None) => return Ok(outcome),
                 Err(_) if Instant::now() < deadline => {}
-                Err(err) => {
-                    return Err(CuaError::VerificationFailed(format!(
-                        "set_value write accepted, but verification read-back failed ({err}); observe again before retrying"
-                    )));
+                Err(_) => {
+                    return Err(CuaError::VerificationFailed(
+                        "set_value write accepted, but verification read-back failed; observe again before retrying".into()
+                    ));
                 }
             }
             if Instant::now() >= deadline {
-                return Err(CuaError::VerificationFailed(format!(
-                    "set_value verification mismatch: expected {:?}, observed {:?}; observe again before retrying",
-                    req.value, last_seen
-                )));
+                return Err(CuaError::VerificationFailed(
+                    "set_value verification mismatch; observe again before retrying".into(),
+                ));
             }
             tokio::time::sleep(SET_VALUE_VERIFY_POLL).await;
         }
