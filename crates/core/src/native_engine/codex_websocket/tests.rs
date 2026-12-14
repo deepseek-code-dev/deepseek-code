@@ -9,6 +9,121 @@ use futures::TryStreamExt;
 mod mock;
 use mock::{answer, completed, tool, Server};
 
+#[test]
+fn extension_must_match_the_offer() {
+    let mut headers = header::HeaderMap::new();
+    assert_eq!(negotiated(&headers, true).unwrap(), None);
+    for invalid in [
+        "permessage-deflate, other",
+        "permessage-deflate; client_no_context_takeover; client_no_context_takeover",
+        "permessage-deflate; client_max_window_bits=8",
+        "permessage-deflate; unknown",
+    ] {
+        headers.insert(header::SEC_WEBSOCKET_EXTENSIONS, invalid.parse().unwrap());
+        assert!(negotiated(&headers, true).is_err());
+    }
+    headers.insert(
+        header::SEC_WEBSOCKET_EXTENSIONS,
+        DEFLATE_OFFER.parse().unwrap(),
+    );
+    assert!(negotiated(&headers, false).is_err());
+    let codec = negotiated(&headers, true).unwrap().unwrap();
+    assert!(codec.compress_no_context_takeover && !codec.decompress_no_context_takeover);
+    headers.append(
+        header::SEC_WEBSOCKET_EXTENSIONS,
+        DEFLATE_OFFER.parse().unwrap(),
+    );
+    assert!(negotiated(&headers, true).is_err());
+}
+
+#[tokio::test]
+async fn compression_defaults_on_and_switching_off_replaces_idle_socket() {
+    let server = Server::start(None, vec![answer(), answer()]).await;
+    let root = tempfile::tempdir().unwrap();
+    let options = RequestOptions::from_root(root.path(), Some("session"), "main");
+    let p = provider(&server);
+    assert!(run(&p, &options, body()).await.contains("FINAL_ANSWER"));
+    crate::data_layout::write_config_file(
+        root.path().join("config/settings.json"),
+        r#"{"responsesWebSocketCompression":false}"#,
+    )
+    .unwrap();
+    assert!(run(&p, &options, body()).await.contains("FINAL_ANSWER"));
+    let log = server.log.lock().unwrap();
+    assert_eq!(log.gets.len(), 2);
+    assert_eq!(log.gets[0][header::SEC_WEBSOCKET_EXTENSIONS], DEFLATE_OFFER);
+    assert!(!log.gets[1].contains_key(header::SEC_WEBSOCKET_EXTENSIONS));
+    assert_eq!(log.sends[1].socket, Some(2));
+}
+
+#[tokio::test]
+async fn compressed_create_and_reply_with_ping() {
+    use tokio_tungstenite::tungstenite::handshake::server::{
+        Request as Get, Response as Switching,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/responses", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_hdr_async(tcp, |req: &Get, mut res: Switching| {
+            assert_eq!(
+                req.headers()[header::SEC_WEBSOCKET_EXTENSIONS],
+                DEFLATE_OFFER
+            );
+            res.headers_mut().insert(
+                header::SEC_WEBSOCKET_EXTENSIONS,
+                "permessage-deflate; client_no_context_takeover; server_no_context_takeover"
+                    .parse()
+                    .unwrap(),
+            );
+            Ok(res)
+        })
+        .await
+        .unwrap();
+        let mut first = [0; 1];
+        ws.get_mut().peek(&mut first).await.unwrap();
+        assert_eq!(first[0], 0xc1);
+        let config = WebSocketConfig::default().deflate(Some(DeflateConfig {
+            compress_no_context_takeover: true,
+            decompress_no_context_takeover: true,
+            ..Default::default()
+        }));
+        let mut peer =
+            WebSocketStream::from_raw_socket(ws.get_mut(), Role::Server, Some(config)).await;
+        let text = peer.next().await.unwrap().unwrap().into_text().unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["tools"][0]["description"], "abc".repeat(4096));
+        assert_eq!(value["previous_response_id"], "resp_1");
+        peer.send(Message::Ping(vec![42].into())).await.unwrap();
+        assert_eq!(
+            peer.next().await.unwrap().unwrap(),
+            Message::Pong(vec![42].into())
+        );
+        peer.send(Message::Text(r#"{"type":"response.completed"}"#.into()))
+            .await
+            .unwrap();
+    });
+    let request = reqwest::Client::new().post(url).build().unwrap();
+    let Open::Connected(mut connection) = upgrade(&request, true).await.unwrap() else {
+        panic!()
+    };
+    let value = json!({"type":"response.create","previous_response_id":"resp_1",
+        "tools":[{"description":"abc".repeat(4096)}]});
+    connection
+        .socket
+        .send(Message::Text(value.to_string().into()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        read(&mut connection.socket).await.unwrap(),
+        Frame::Heartbeat
+    ));
+    assert!(
+        matches!(read(&mut connection.socket).await.unwrap(), Frame::Event(v) if v["type"] == "response.completed")
+    );
+    server.await.unwrap();
+}
+
 fn provider(server: &Server) -> ResolvedProvider {
     ResolvedProvider {
         provider: serde_json::from_value(

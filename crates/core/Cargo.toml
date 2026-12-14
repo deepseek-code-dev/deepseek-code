@@ -61,6 +61,9 @@ ring = "0.17"
 cron = "0.12"
 diffy = "0.4"
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+# Only Responses sockets need the RFC 7692 codec. The HTTP client owns the upgrade.
+responses-ws = { package = "ferrum-anvil-tokio-tungstenite", version = "=0.30.0", default-features = false }
+responses-codec = { package = "ferrum-anvil-tungstenite", version = "=0.30.0", features = ["deflate"] }
 serde_yaml = "0.9"
 unsafe-libyaml = "0.2"
 scraper = "0.24"

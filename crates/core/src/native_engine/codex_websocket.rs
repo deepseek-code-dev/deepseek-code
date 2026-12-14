@@ -6,6 +6,12 @@ use super::{
 use anyhow::Result;
 use futures::{SinkExt, StreamExt};
 use reqwest::{header, Request, Response, ResponseBuilderExt, Url};
+use responses_codec::{
+    handshake::{client::generate_key, derive_accept_key},
+    protocol::{DeflateConfig, Role, WebSocketConfig},
+    Message,
+};
+use responses_ws::WebSocketStream;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -14,14 +20,8 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    net::TcpStream,
     sync::oneshot,
     time::{timeout, timeout_at, Instant},
-};
-use tokio_tungstenite::{
-    connect_async_with_config,
-    tungstenite::{client::IntoClientRequest, protocol::WebSocketConfig, Error, Message},
-    MaybeTlsStream, WebSocketStream,
 };
 
 mod capability;
@@ -33,7 +33,8 @@ const FIRST_EVENT: Duration = Duration::from_millis(5250);
 const KEEP_ALIVE: Duration = Duration::from_secs(300);
 // Leave room for an in-flight response before the upstream's one-hour cutoff.
 const MAX_CONNECTION_AGE: Duration = Duration::from_secs(55 * 60);
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type Socket = WebSocketStream<reqwest::Upgraded>;
+const DEFLATE_OFFER: &str = "permessage-deflate; client_no_context_takeover";
 
 #[derive(Clone)]
 pub(super) struct Framed;
@@ -163,10 +164,11 @@ struct Key {
     model: String,
     credential: [u8; 32],
     generation: Option<u64>,
+    compression: bool,
 }
 
 impl Key {
-    fn new(request: &Request, provider: &ResolvedProvider) -> Self {
+    fn new(request: &Request, provider: &ResolvedProvider, compression: bool) -> Self {
         let mut hash = Sha256::new();
         for name in [
             "authorization",
@@ -186,6 +188,7 @@ impl Key {
             model: provider.model.id.clone(),
             credential: hash.finalize().into(),
             generation: provider.binding_snapshot().map(|state| state.generation),
+            compression,
         }
     }
 }
@@ -294,7 +297,6 @@ enum Open {
 }
 
 // A 404 for the upgrade route permits POST, a 404 for the model does not.
-// Tungstenite returns any bytes already received alongside the HTTP headers.
 fn model_rejection(body: &[u8]) -> bool {
     let Ok(event) = serde_json::from_slice::<Value>(body) else {
         return false;
@@ -309,50 +311,127 @@ fn model_rejection(body: &[u8]) -> bool {
             .is_some_and(|kind| kind.starts_with("model_"))
 }
 
-async fn connect(request: &Request, deadline: Instant) -> Open {
-    let mut url = request.url().clone();
-    let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
-    if url.set_scheme(scheme).is_err() {
-        return Open::Fallback;
-    }
-    let Ok(mut upgrade) = url.as_str().into_client_request() else {
-        return Open::Fallback;
+fn negotiated(headers: &header::HeaderMap, offered: bool) -> Result<Option<DeflateConfig>> {
+    let mut answers = headers.get_all(header::SEC_WEBSOCKET_EXTENSIONS).iter();
+    let Some(answer) = answers.next() else {
+        return Ok(None);
     };
-    for (name, value) in request.headers() {
-        if !matches!(
-            name.as_str(),
-            "host" | "content-length" | "content-type" | "accept-encoding" | "openai-beta"
-        ) {
-            upgrade.headers_mut().insert(name, value.clone());
-        }
-    }
-    upgrade.headers_mut().insert(
-        "openai-beta",
-        header::HeaderValue::from_static("responses_websockets=2026-02-06"),
+    anyhow::ensure!(offered && answers.next().is_none(), "unexpected extension");
+    let mut parts = answer.to_str()?.split(';').map(str::trim);
+    anyhow::ensure!(
+        parts.next() == Some("permessage-deflate"),
+        "unknown extension"
     );
-    let config = WebSocketConfig {
-        max_message_size: Some(MAX_MESSAGE),
-        max_frame_size: Some(MAX_MESSAGE),
-        ..Default::default()
-    };
-    let handshake = connect_async_with_config(upgrade, Some(config), true);
-    match timeout_at(deadline, handshake).await {
-        Ok(Ok((socket, _))) => Open::Connected(Box::new(Connection {
-            socket,
-            opened_at: tokio::time::Instant::now(),
-            previous: None,
-        })),
-        Ok(Err(Error::Http(response)))
-            if matches!(response.status().as_u16(), 401 | 402 | 403 | 429)
-                || response.body().as_deref().is_some_and(model_rejection) =>
-        {
-            let (parts, body) = response.into_parts();
-            let mut builder = axum::http::Response::builder()
-                .status(parts.status)
-                .url(request.url().clone());
-            *builder.headers_mut().unwrap() = parts.headers;
-            Open::Rejected(builder.body(body.unwrap_or_default()).unwrap().into())
+    let (mut client, mut server) = (false, false);
+    for parameter in parts {
+        match parameter {
+            "client_no_context_takeover" if !client => client = true,
+            "server_no_context_takeover" if !server => server = true,
+            _ => anyhow::bail!("unsupported or duplicate compression parameter"),
         }
+    }
+    Ok(Some(DeflateConfig {
+        // Never reuse a dictionary across requests, even if the peer allows it.
+        compress_no_context_takeover: true,
+        decompress_no_context_takeover: server,
+        level: 1,
+        ..Default::default()
+    }))
+}
+
+async fn upgrade(request: &Request, compression: bool) -> Result<Open> {
+    // Choose the frame codec only after the 101. Hyper preserves any frames
+    // already received together with the handshake when transferring the IO.
+    let client = reqwest::Client::builder()
+        .http1_only()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .build()?;
+    let key = generate_key();
+    let mut get = client
+        .get(request.url().clone())
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .header(header::SEC_WEBSOCKET_KEY, &key)
+        .header("openai-beta", "responses_websockets=2026-02-06");
+    if compression {
+        get = get.header(header::SEC_WEBSOCKET_EXTENSIONS, DEFLATE_OFFER);
+    }
+    for (name, value) in request.headers() {
+        if !name.as_str().starts_with("sec-websocket-")
+            && !matches!(
+                name.as_str(),
+                "host"
+                    | "content-length"
+                    | "content-type"
+                    | "accept-encoding"
+                    | "openai-beta"
+                    | "connection"
+                    | "upgrade"
+                    | "transfer-encoding"
+            )
+        {
+            get = get.header(name, value);
+        }
+    }
+    let mut response = get.send().await?;
+    if matches!(response.status().as_u16(), 401 | 402 | 403 | 429) {
+        return Ok(Open::Rejected(response));
+    }
+    if response.status() != 101 {
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if body.len() + chunk.len() > 64 * 1024 {
+                return Ok(Open::Fallback);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        if !model_rejection(&body) {
+            return Ok(Open::Fallback);
+        }
+        let mut builder = axum::http::Response::builder()
+            .status(response.status())
+            .url(request.url().clone());
+        *builder.headers_mut().unwrap() = response.headers().clone();
+        return Ok(Open::Rejected(builder.body(body)?.into()));
+    }
+    let headers = response.headers();
+    let upgrade_connection = headers.get_all(header::CONNECTION).iter().any(|v| {
+        v.to_str().is_ok_and(|s| {
+            s.split(',')
+                .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+        })
+    });
+    anyhow::ensure!(
+        upgrade_connection
+            && headers
+                .get(header::UPGRADE)
+                .is_some_and(|h| h.as_bytes().eq_ignore_ascii_case(b"websocket"))
+            && headers.get_all(header::SEC_WEBSOCKET_ACCEPT).iter().count() == 1
+            && headers[header::SEC_WEBSOCKET_ACCEPT] == derive_accept_key(key.as_bytes())
+            && !headers.contains_key(header::SEC_WEBSOCKET_PROTOCOL),
+        "invalid Responses WebSocket upgrade"
+    );
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_MESSAGE))
+        .max_frame_size(Some(MAX_MESSAGE))
+        .deflate(negotiated(headers, compression)?);
+    let socket =
+        Socket::from_raw_socket(response.upgrade().await?, Role::Client, Some(config)).await;
+    Ok(Open::Connected(Box::new(Connection {
+        socket,
+        opened_at: Instant::now(),
+        previous: None,
+    })))
+}
+
+async fn connect(request: &Request, deadline: Instant, compression: bool) -> Open {
+    match timeout_at(deadline, upgrade(request, compression)).await {
+        Ok(Ok(open)) => open,
         _ => Open::Fallback,
     }
 }
@@ -511,7 +590,8 @@ pub(super) async fn open(
         return Ok(None);
     };
     let pool = options.codex_pool.clone();
-    let key = Key::new(request, provider);
+    let transport = crate::config::responses_transport::resolve(options.settings_root.as_deref());
+    let key = Key::new(request, provider, transport.compression);
     let endpoint = capability::endpoint(&key.url, &key.model);
     let idle = super::model_http::configured_idle()?;
     let parked = {
@@ -526,7 +606,7 @@ pub(super) async fn open(
         parked
     };
     // A system forward proxy must not be bypassed by the direct socket dialer.
-    if crate::config::responses_transport::force_http(options.settings_root.as_deref())
+    if transport.force_http
         || hyper_util::client::proxy::matcher::Matcher::from_system()
             .intercept(&uri)
             .is_some()
@@ -559,7 +639,7 @@ pub(super) async fn open(
         crate::foreground::check()?;
         let mut connection = match reused.take() {
             Some(connection) => connection,
-            None => match connect(request, deadline).await {
+            None => match connect(request, deadline, key.compression).await {
                 Open::Connected(connection) => *connection,
                 Open::Rejected(response) => {
                     if let Some(record) = recording.as_deref_mut() {
@@ -577,7 +657,7 @@ pub(super) async fn open(
         provider.ensure_current()?;
         crate::foreground::check()?;
         if !matches!(
-            timeout_at(deadline, connection.socket.send(Message::Text(text))).await,
+            timeout_at(deadline, connection.socket.send(Message::Text(text.into()))).await,
             Ok(Ok(()))
         ) {
             break;

@@ -1064,7 +1064,7 @@ dependencies = [
  "libc",
  "nix 0.31.4",
  "normalize-path",
- "rand 0.10.1",
+ "rand 0.10.5",
  "rpds",
  "strum",
  "strum_macros",
@@ -1811,6 +1811,12 @@ name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
+
+[[package]]
+name = "const-oid"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
 name = "const-random"
@@ -2565,6 +2571,8 @@ dependencies = [
  "diffy",
  "dirs 5.0.1",
  "dunce",
+ "ferrum-anvil-tokio-tungstenite",
+ "ferrum-anvil-tungstenite",
  "findutils",
  "flate2",
  "futures",
@@ -2927,7 +2935,7 @@ version = "0.7.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7c1832837b905bbfb5101e07cc24c8deddf52f93225eee6ead5f4d63d53ddcb"
 dependencies = [
- "const-oid",
+ "const-oid 0.9.6",
  "zeroize",
 ]
 
@@ -3026,6 +3034,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
  "block-buffer 0.12.1",
+ "const-oid 0.10.3",
  "crypto-common 0.2.2",
 ]
 
@@ -3535,6 +3544,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrum-anvil-tokio-tungstenite"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be83af2fd7cc1130ad01d691fbaf6a9dadeaad0b089ecd07369a13b6aa1f2202"
+dependencies = [
+ "ferrum-anvil-tungstenite",
+ "futures-util",
+ "log",
+ "tokio",
+]
+
+[[package]]
+name = "ferrum-anvil-tungstenite"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b4a713195f59cd7f3bbaba5c1c2fa1fb6bd29320966108bcf277b023b66e9ca"
+dependencies = [
+ "bytes",
+ "data-encoding",
+ "flate2",
+ "http 1.4.1",
+ "httparse",
+ "log",
+ "rand 0.10.5",
+ "sha1 0.11.0",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "fiat-crypto"
 version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3623,6 +3661,7 @@ checksum = "843fba2746e448b37e26a819579957415c8cef339bf08564fe8b7ddbd959573c"
 dependencies = [
  "crc32fast",
  "miniz_oxide",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -5877,7 +5916,7 @@ dependencies = [
  "log",
  "md-5 0.10.6",
  "nom 8.0.0",
- "rand 0.10.1",
+ "rand 0.10.5",
  "rangemap",
  "sha2 0.10.9",
  "stringprep",
@@ -7941,9 +7980,9 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.10.1"
+version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2e8e8bcc7961af1fdac401278c6a831614941f6164ee3bf4ce61b7edb162207"
+checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
  "chacha20 0.10.0",
  "getrandom 0.4.2",
@@ -11574,7 +11613,7 @@ checksum = "71146f15c55f02214362b2357630e0b8078e249657b234b52f25469dbbead79b"
 dependencies = [
  "clap",
  "fluent",
- "rand 0.10.1",
+ "rand 0.10.5",
  "tempfile",
  "thiserror 2.0.18",
  "uucore",
@@ -11868,7 +11907,7 @@ dependencies = [
  "clap",
  "fluent",
  "libc",
- "rand 0.10.1",
+ "rand 0.10.5",
  "uucore",
 ]
 
@@ -11881,7 +11920,7 @@ dependencies = [
  "clap",
  "fluent",
  "itoa",
- "rand 0.10.1",
+ "rand 0.10.5",
  "rand_chacha 0.10.0",
  "rustc-hash",
  "sha3",
@@ -11913,7 +11952,7 @@ dependencies = [
  "itertools 0.15.0",
  "libc",
  "memchr",
- "rand 0.10.1",
+ "rand 0.10.5",
  "rayon",
  "rustix 1.1.4",
  "self_cell",
@@ -12266,7 +12305,7 @@ checksum = "d258b83ceec21034727ecee8c382cfa6c3e133699b0742c64571814fb420c9f7"
 dependencies = [
  "getrandom 0.4.2",
  "js-sys",
- "rand 0.10.1",
+ "rand 0.10.5",
  "serde_core",
  "wasm-bindgen",
 ]
@@ -13994,6 +14033,12 @@ dependencies = [
  "memchr",
  "typed-path",
 ]
+
+[[package]]
+name = "zlib-rs"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
 
 [[package]]
 name = "zmij"

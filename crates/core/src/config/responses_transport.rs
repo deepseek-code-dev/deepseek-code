@@ -23,13 +23,25 @@ pub fn set(root: &Path, value: &str) -> Result<()> {
     save_document(root, &settings)
 }
 
-pub(crate) fn force_http(root: Option<&Path>) -> bool {
-    match std::env::var("DEEPSEEK_CODE_RESPONSES_TRANSPORT")
+pub(crate) struct Transport {
+    pub force_http: bool,
+    pub compression: bool,
+}
+
+pub(crate) fn resolve(root: Option<&Path>) -> Transport {
+    let settings = root
+        .and_then(|path| document(path).ok())
+        .unwrap_or_default();
+    let force_http = match std::env::var("DEEPSEEK_CODE_RESPONSES_TRANSPORT")
         .unwrap_or_default()
         .trim()
     {
         "http" => true,
         "auto" => false,
-        _ => root.is_some_and(|path| matches!(load(path), Ok("http"))),
+        _ => settings[KEY] == "http",
+    };
+    Transport {
+        force_http,
+        compression: settings["responsesWebSocketCompression"] != false,
     }
 }
