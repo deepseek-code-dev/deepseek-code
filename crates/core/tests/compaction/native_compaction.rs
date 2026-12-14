@@ -101,6 +101,13 @@ async fn fixture_with_steer(mode: u8, steer: Option<String>) -> Fixture {
                 assert!(body.get(excluded).is_none());
             }
             assert_eq!(body["prompt_cache_options"], json!({"mode":"implicit"}));
+            if mode == 12 {
+                let mut output: Vec<_> = body["input"].as_array().unwrap().iter()
+                    .filter(|item| item["role"] == "user").cloned().collect();
+                output.push(json!({"type":"compaction","encrypted_content":"opaque-B2"}));
+                seen.lock().unwrap().push(body);
+                return Json(json!({"object":"response.compaction","output":output})).into_response();
+            }
             seen.lock().unwrap().push(body);
             arrived.notify_one();
             if mode == 2 { std::future::pending::<()>().await; }
@@ -1540,6 +1547,141 @@ async fn base64_model_boundary_native_compaction_projects_stored_protocol_result
 mod model_output;
 
 #[tokio::test]
+async fn task_notices_follow_delivery_and_completed_replies_across_native_cuts(
+) -> anyhow::Result<()> {
+    use deepseek_code_core::db::turn_repo::TurnStatus;
+    let f = fixture(12).await;
+    let store = &f.store;
+    let id = &f.id;
+    let notice = |task: &str, status: &str, detail: &str| {
+        format!(
+            "<task-notification>\n<task-id>{task}</task-id>\n<output-file>logs/{task}</output-file>\n<status>{status}</status>\n<summary>same title {detail}</summary>\n</task-notification>"
+        )
+    };
+    let success = notice("task-a", "completed", "completed (exit code 0)");
+    let failed = notice("task-b", "failed", "failed (exit code 7)");
+    let stopped = notice("task-c", "cancelled", "was stopped");
+    let progress = notice("task-d", "running", "starting");
+    let latest = notice("task-d", "running", "building");
+    let mut original = Vec::new();
+    for text in [&success, &failed, &stopped, &progress] {
+        let message = store.append_prompt(id, text, "task_notification")?;
+        original.push((message, text));
+    }
+    for _ in 0..2 {
+        store.append_prompt(id, &success, "typed")?;
+    }
+    let answer = |ids: &[&String], text: &str, status| {
+        store.db.open_session(id)?.write(|w| {
+            let turn = w.start_turn()?;
+            let segment = w.segment(&turn)?;
+            w.message_content(&segment, text)?;
+            w.snapshots(&segment, &json!([{"id":segment,"status":"completed","source":"native_engine","finishReason":"stop",
+                "taskNotificationReplies":ids,"responseBlocks":[{"type":"text","text":text}]}]))?;
+            w.finish_turn(&turn, status, 10)
+        })
+    };
+    answer(
+        &[&original[0].0],
+        "task-a interrupted",
+        TurnStatus::Cancelled,
+    )?;
+    answer(&[], "Unrelated reply", TurnStatus::Completed)?;
+    let compact = || {
+        compaction::compact(
+            &f.engine,
+            &store.db,
+            id,
+            "gateway",
+            "gpt-6-astra",
+            "Keep evidence",
+        )
+    };
+    compact().await?;
+    let reopen = || -> anyhow::Result<_> {
+        let reopened =
+            SessionStore::new(RuntimePaths::new(f.dir.path().join("data"))?.open_database()?);
+        reopened
+            .db
+            .open_session(id)?
+            .read(|r| Ok(r.model_history(&ApiFormat::OpenAI)?.0))
+    };
+    let replay = reopen()?;
+    assert_eq!(
+        replay
+            .iter()
+            .filter(|r| r["origin"] == "task_notification")
+            .count(),
+        4
+    );
+    let returned = &replay[0]["provider_content"]["items"];
+    assert_eq!(
+        returned.as_array().unwrap().last().unwrap()["encrypted_content"],
+        "opaque-B2"
+    );
+    assert_eq!(returned.to_string().matches("<task-id>task-a").count(), 2);
+    store.append_prompt(id, &latest, "task_notification")?;
+    answer(
+        &[&original[0].0],
+        "task-a verified successful; task-b still failed",
+        TurnStatus::Completed,
+    )?;
+    compact().await?;
+    let second = reopen()?;
+    let visible = |rows: &[Value]| {
+        rows.iter()
+            .filter(|row| row["origin"] == "task_notification")
+            .map(|row| row["content"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        visible(&second),
+        [&failed, &stopped, &latest].map(Clone::clone)
+    );
+    let recovery = notice("task-b", "completed", "completed (exit code 0)");
+    let recovered = store.append_prompt(id, &recovery, "task_notification")?;
+    answer(
+        &[&recovered],
+        "task-b recovery verified",
+        TurnStatus::Completed,
+    )?;
+    compact().await?;
+    assert_eq!(visible(&reopen()?), [&stopped, &latest].map(Clone::clone));
+    let requests = f.seen.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    for (n, body) in requests.iter().enumerate() {
+        let cut = body["input"].to_string();
+        assert_eq!(
+            cut.matches("<task-id>task-a").count(),
+            if n == 0 { 3 } else { 2 }
+        );
+        assert_eq!(cut.contains("failed (exit code 7)"), n < 2);
+        assert!(cut.contains("logs/task-c") && cut.contains("was stopped"));
+        assert_eq!(cut.contains("same title starting"), n == 0);
+        assert_eq!(cut.contains("same title building"), n > 0);
+        if n > 0 {
+            let items = returned.as_array().unwrap();
+            assert_eq!(&body["input"].as_array().unwrap()[..items.len()], items);
+        }
+    }
+    assert!(requests[1]["input"]
+        .to_string()
+        .contains("task-a verified successful"));
+    assert!(requests[2]["input"]
+        .to_string()
+        .contains("task-b recovery verified"));
+    for (message, raw) in original {
+        let text = store
+            .db
+            .open_session(id)?
+            .read(|r| r.user_content(&message))?;
+        assert_eq!(text, json!(raw));
+    }
+    f.server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn compaction_consolidates_only_archived_rows_and_search_recovers_the_original(
 ) -> anyhow::Result<()> {
     use deepseek_code_core::db::message_repo::{insert_tool_call, UNFINISHED_TOOL_RESULT};
@@ -1564,6 +1706,8 @@ async fn compaction_consolidates_only_archived_rows_and_search_recovers_the_orig
     let diagnostic = "build --release\nexit code 9\nerror: missing target";
     let failed_notice = format!("<task-notification>\n<task-id>retry</task-id>\n<status>failed</status>\n<result>{diagnostic}</result>\n</task-notification>");
     store.append_prompt(id, &failed_notice, "task_notification")?;
+    let unresolved = "<task-notification>\n<task-id>job</task-id>\n<output-file>build.log</output-file>\n<status>failed</status>\n<summary>exit code 23</summary>\n</task-notification>";
+    store.append_prompt(id, unresolved, "task_notification")?;
     store.append_prompt(id, &notice("retry", "retry complete"), "task_notification")?;
     let old = format!("ARCHIVED_NEEDLE\n{}\nfin🙂", "word ".repeat(260));
     let failed = format!(
@@ -1620,6 +1764,7 @@ async fn compaction_consolidates_only_archived_rows_and_search_recovers_the_orig
     tool(&current, "current", Some(&old), false, 0)?;
     for text in ["active first", "active latest"] {
         store.append_prompt(id, &notice("live", text), "task_notification")?;
+        store.append_prompt(id, &format!("<task-notification><task-id>building</task-id><status>running</status><summary>pending {text}</summary></task-notification>"), "task_notification")?;
     }
     let before = || -> anyhow::Result<_> {
         Ok(serde_json::to_vec(
@@ -1652,6 +1797,10 @@ async fn compaction_consolidates_only_archived_rows_and_search_recovers_the_orig
             assert!(native["instructions"].as_str().unwrap().contains(state));
         }
         let rendered = json!(rows).to_string();
+        assert_eq!(rendered.matches("exit code 23").count(), 1);
+        assert!(!rows
+            .iter()
+            .any(|r| r["role"] == "user" && r.to_string().contains("exit code 23")));
         for text in ["earliest notice", "middle notice"] {
             assert!(!rendered.contains(text), "{text}");
         }
@@ -1661,6 +1810,8 @@ async fn compaction_consolidates_only_archived_rows_and_search_recovers_the_orig
             "latest notice",
             "active first",
             "active latest",
+            "pending active first",
+            "pending active latest",
             "Remaining: verify the fixture.",
             "Continue the unfinished work.",
         ] {

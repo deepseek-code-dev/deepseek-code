@@ -204,12 +204,13 @@ fn committing_compaction_ends_the_previous_failure_streak() {
     }
 }
 
-/// Evidence from the successful provider POST covering the cut. Segmented or
-/// cached generations without a single such POST leave this empty.
-#[derive(Default, Clone, Copy)]
+/// Frozen input to a cut. Segmented or cached generations without a single
+/// successful POST leave the token measurements empty.
+#[derive(Default, Clone)]
 pub struct CompactionInput {
     pub measured: Option<u64>,
     pub estimated: Option<u64>,
+    pub(crate) notices: Vec<microcompact::TaskNotice>,
 }
 
 #[derive(Default)]

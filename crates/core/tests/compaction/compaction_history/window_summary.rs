@@ -98,6 +98,9 @@ async fn durable_pressure_summary_retains_failure_and_unfinished_evidence() -> a
         let mut f = Fixture::new(128_000).await;
         f.provider.api_format = serde_json::from_value(json!(api))?;
         append_evidence(&f)?;
+        let cancelled = "<task-notification>\n<task-id>build-3</task-id>\n<output-file>cancel.log</output-file>\n<status>cancelled</status>\n<summary>stopped by owner</summary>\n</task-notification>";
+        f.store
+            .append_prompt(&f.id, cancelled, "task_notification")?;
         apply_pressure(&mut f).await?;
         let text = boundary(&f)?;
         let (_, sections) = text.split_once("### Completed\n").unwrap();
@@ -124,6 +127,7 @@ async fn durable_pressure_summary_retains_failure_and_unfinished_evidence() -> a
             assert!(failed.contains(evidence), "{api}: {evidence}\n{text}");
         }
         assert!(!failed.contains("notes.md"));
+        assert!(failed.contains(cancelled));
         assert_eq!(
             f.requests.lock().unwrap().len(),
             1,
@@ -155,6 +159,12 @@ async fn durable_pressure_summary_retains_failure_and_unfinished_evidence() -> a
         assert_ne!(next, text);
         assert_eq!(next.matches("### Not done").count(), 1);
         assert!(next.contains("error: missing local crate") && next.contains(NOTICE));
+        assert_eq!(next.matches(cancelled).count(), 1);
+        for request in f.requests.lock().unwrap().iter() {
+            let wire = request["messages"].to_string();
+            assert_eq!(wire.matches("cancel.log").count(), 1);
+            assert_eq!(wire.matches("Wait for the signed package").count(), 1);
+        }
         assert!(!next.contains("Rerun linker Ω"));
         let remaining = next
             .split_once("### Remaining\n")

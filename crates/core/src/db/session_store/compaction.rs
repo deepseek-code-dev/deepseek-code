@@ -58,6 +58,48 @@ impl SessionRead<'_> {
             .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))?)
     }
 
+    /// A next-turn delivery owns a unique turn. A steer or an earlier Read
+    /// of the same file is not evidence for this wakeup.
+    pub(crate) fn notification_log_read(
+        &self,
+        delivery: &str,
+        segment: &str,
+        call: &str,
+        path: &str,
+    ) -> Result<bool> {
+        Ok(self.0.prepare_cached(
+            "SELECT 1 FROM deepseek_code_delivery_generations d
+             JOIN deepseek_code_message_turns mt ON mt.turn_id=d.turn_id
+             JOIN deepseek_code_tool_calls c ON c.message_id=mt.message_id
+             WHERE d.delivery_id=?1 AND mt.message_id=?2 AND c.provider_call_id=?3
+             AND c.name='Read' AND c.is_error=0 AND c.output IS NOT NULL
+             AND json_extract(c.input,'$.file_path')=?4
+             AND NOT EXISTS (SELECT 1 FROM deepseek_code_tool_call_origins WHERE tool_call_id=c.id)
+             AND NOT EXISTS (SELECT 1 FROM deepseek_code_tool_queued_inputs WHERE tool_call_id=c.id)",
+        )?.exists(params![delivery, segment, call, path])?)
+    }
+
+    pub(crate) fn answered_notifications(&self) -> Result<HashSet<String>> {
+        let mut query = self.0.prepare_cached(
+            "SELECT j.value FROM deepseek_code_message_trajectory_requests r
+             JOIN deepseek_code_messages m ON m.id=r.message_id
+             JOIN deepseek_code_message_turns mt ON mt.message_id=m.id
+             JOIN deepseek_code_execution_turns t ON t.id=mt.turn_id
+             JOIN json_each(CASE WHEN json_valid(r.extra_json) THEN r.extra_json END,'$.taskNotificationReplies') j
+             WHERE t.status='completed' AND m.role='assistant' AND trim(m.content)<>''
+             AND json_valid(r.extra_json) AND json_extract(r.extra_json,'$.source')='native_engine'
+             AND json_extract(r.extra_json,'$.status')='completed'
+             AND json_extract(r.extra_json,'$.finishReason') IN ('stop','end_turn') AND j.type='text'
+             AND NOT EXISTS (SELECT 1 FROM deepseek_code_message_trajectory_requests later
+                WHERE later.message_id=m.id AND later.seq>r.seq)
+             AND NOT EXISTS (SELECT 1 FROM deepseek_code_message_turns other
+                JOIN deepseek_code_messages tail ON tail.id=other.message_id
+                WHERE other.turn_id=t.id AND (tail.sort_order,tail.rowid)>(m.sort_order,m.rowid))",
+        )?;
+        let ids = query.query_map([], |r| r.get(0))?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub(crate) fn compaction_turn_start(&self, id: &str, origin: Option<&str>) -> Result<bool> {
         // A next-turn delivery starts its own exchange even for a notification.
         if self
@@ -334,7 +376,7 @@ impl SessionRead<'_> {
             && !prefix.is_empty()
             && prefix[1..]
                 .iter()
-                .all(|row| row["origin"] == "compaction_git")
+                .all(|row| row["origin"] == "compaction_git" || row["_delivery_id"].is_string())
             && (prefix[0]["provider_content"]["compaction"] == true
                 || prefix[0]["origin"] == "compaction")
         {
@@ -440,17 +482,17 @@ impl SessionDb {
     pub(crate) fn commit_local_window(
         &self,
         cut: &CompactionWindow,
-        text: &str,
+        summary: &compaction::GeneratedSummary,
         state: &compaction::window_summary::Summary,
     ) -> Result<String> {
-        self.commit_window(cut, &text.into(), Some(serde_json::to_string(state)?))
+        self.commit_window(cut, summary, Some(state))
     }
 
     fn commit_window(
         &self,
         cut: &CompactionWindow,
         summary: &compaction::GeneratedSummary,
-        local_state: Option<String>,
+        local_state: Option<&compaction::window_summary::Summary>,
     ) -> Result<String> {
         let git = self.compaction_git();
         let _guard = self.hold_incarnation()?;
@@ -461,11 +503,15 @@ impl SessionDb {
                 "Session changed during compaction"
             );
             let id = w.commit_summary(summary, &memory, git.as_deref(), cut.before.as_deref())?;
-            if let Some(state) = &local_state {
+            if let Some(state) = local_state {
                 ensure!(w.0.execute(
                     "UPDATE deepseek_code_message_metadata SET value=json_set(value,'$.localSummaryV1',json(?2)) WHERE message_id=?1",
-                    params![id, state],
+                    params![id, serde_json::to_string(state)?],
                 )? == 1, "Missing metadata for local summary");
+                if let Some(text) = &state.model_text {
+                    w.0.execute("UPDATE deepseek_code_messages SET model_content=?2 WHERE id=?1",
+                        params![id, format!("{}{}", compaction::SUMMARY_PREFIX, text.trim())])?;
+                }
             }
             Ok(id)
         })
@@ -832,6 +878,12 @@ impl SessionWrite<'_> {
             boundary::Storage::Shard(memory),
         )?;
         self.2.set(true);
+        if !summary.input.notices.is_empty() {
+            ensure!(self.0.execute(
+                "UPDATE deepseek_code_message_metadata SET value=json_set(value,'$.taskNoticesV1',json(?2)) WHERE message_id=?1",
+                params![message, serde_json::to_string(&summary.input.notices)?],
+            )? == 1, "Missing metadata for task notifications");
+        }
         if let Some(native) = &summary.native {
             self.0.execute(
                 "INSERT INTO deepseek_code_native_boundaries VALUES(?1,?2)",

@@ -47,6 +47,7 @@ impl CompactionWire {
         crate::services::compaction::CompactionInput {
             measured,
             estimated: *self.estimate.lock().unwrap_or_else(|e| e.into_inner()),
+            ..Default::default()
         }
     }
 }

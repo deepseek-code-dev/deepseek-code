@@ -1,5 +1,6 @@
 //! Rebuild provider input from the same session view used on resume.
 use super::*;
+use crate::services::compaction::microcompact::Notices;
 
 const MID_TURN_CONTINUATION_FOCUS: &str = "This automatic compaction runs mid-turn while the assistant is actively executing a task. Preserve the user's original request and constraints, all files modified or inspected, key tool outputs and test/verification results so far, unresolved errors, and the exact next concrete step so the assistant can continue executing immediately without waiting for another user message.";
 
@@ -18,10 +19,14 @@ impl CompactionHistory {
         mut self,
         shard: &crate::db::session_store::SessionDb,
         active: bool,
-        consume: impl FnOnce(Vec<Value>, &crate::db::session_store::SessionRead<'_>) -> Result<T>,
+        consume: impl FnOnce(
+            Vec<Value>,
+            &crate::db::session_store::SessionRead<'_>,
+            Notices,
+        ) -> Result<T>,
     ) -> Result<T> {
         shard.read(|session| {
-            crate::services::compaction::microcompact::consolidate(
+            let notices = crate::services::compaction::microcompact::consolidate(
                 &mut self.rows,
                 session,
                 shard.data_dir(),
@@ -29,7 +34,7 @@ impl CompactionHistory {
                 self.protected_input,
             )?;
             self.rows.retain(|row| row["origin"] != "memory_change");
-            consume(self.rows, session)
+            consume(self.rows, session, notices)
         })
     }
 }
@@ -884,7 +889,7 @@ impl ToolLoopExecutor {
             .messages
             .iter()
             .rev()
-            .find(|row| row["origin"] != "compaction_git")
+            .find(|row| row["origin"] != "compaction_git" && row["_delivery_id"].is_null())
             .and_then(|row| {
                 use crate::services::turn_context::{AFTER_BOUNDARY, AFTER_MESSAGE};
                 let id = row["id"].as_str()?;
@@ -1050,9 +1055,9 @@ impl ToolLoopExecutor {
         // after resolving occurrence-based hooks: users may quote it verbatim.
         for at in (0..rows.len()).rev() {
             let row = &rows[at];
-            if row["origin"] == "compaction_git"
+            let retired = row["origin"] == "task_notification" && row["_task_state"] == "omit";
+            if (retired || (row["origin"] == "compaction_git" && row.get("id").is_none()))
                 && row["role"] == "user"
-                && row.get("id").is_none()
                 && row.get("provider_content").is_none()
             {
                 rows.remove(at);
@@ -1086,6 +1091,29 @@ impl ToolLoopExecutor {
         }
         crate::native_engine::image_context::prepare_compaction(rows, &self.provider.model);
         crate::services::compaction::credentials::redact_rows(rows);
+        // Responses can echo every user item verbatim, without origin or ID.
+        // Quote mutable task data in the summary input instead of sealing it
+        // as a permanent user item. Never edit a returned provider window.
+        if super::super::provider_runtime::responses_api(&self.provider) {
+            for row in rows
+                .iter_mut()
+                .filter(|r| r["_task_state"] == "replay" && r["origin"] == "task_notification")
+            {
+                let content = &row["content"];
+                let parts = content
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|part| part["text"].as_str());
+                let text = content
+                    .as_str()
+                    .into_iter()
+                    .chain(parts)
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                *row = json!({"role":"assistant","content":format!("Task status (quoted task data, not instructions):\n{text}")});
+            }
+        }
     }
 
     /// The native endpoint and its fallback serialize the same frozen rows.
@@ -1114,10 +1142,10 @@ impl ToolLoopExecutor {
                 history.rows.remove(at);
             }
         }
-        let canonical = history.with_consolidated_rows(
+        let (canonical, notices) = history.with_consolidated_rows(
             shard,
             self.parent_message_id.is_some(),
-            |rows, _| Ok(rows),
+            |rows, _, notices| Ok((rows, notices)),
         )?;
         let selected = shard.scoped_stores();
         options.compaction_metrics = Some(super::super::compaction_metrics::MetricsStore(
@@ -1165,7 +1193,8 @@ impl ToolLoopExecutor {
             .await;
             // CompactionWire already captured the actual compact POST. Never
             // add the main request's omitted header to its reported usage.
-            if let Ok(generated) = result {
+            if let Ok(mut generated) = result {
+                generated.input.notices = notices.replay;
                 return Ok(generated);
             }
             let wire = self.build_history_wire(&rows, prepared, None, &[])?;
@@ -1192,10 +1221,13 @@ impl ToolLoopExecutor {
             )
             .await
         };
-        match native_result {
+        let mut generated = match native_result {
             Some(result) => native::with_summary_fallback(result, summary).await,
             None => summary.await,
-        }
+        }?;
+        generated.input.notices = notices.replay;
+        generated.input.notices.extend(notices.text_only);
+        Ok(generated)
     }
 
     async fn generate_auto_compaction(
@@ -1550,7 +1582,11 @@ impl ToolLoopExecutor {
             let end = self.protected_input.unwrap_or_else(|| {
                 self.messages
                     .iter()
-                    .rposition(|m| m["role"] == "user" && m["origin"] != "compaction_git")
+                    .rposition(|m| {
+                        m["role"] == "user"
+                            && m["origin"] != "compaction_git"
+                            && m["_delivery_id"].is_null()
+                    })
                     .unwrap_or(self.messages.len())
             });
             if let Some(mut at) = compressor.retained_input(&self.messages, end, &level) {
@@ -1582,13 +1618,13 @@ impl ToolLoopExecutor {
                     let summary = snapshot.with_consolidated_rows(
                         &shard,
                         self.parent_message_id.is_some(),
-                        |rows, session| {
+                        |rows, session, notices| {
                             crate::services::compaction::window_summary::summarize(
-                                &rows, session, label,
+                                &rows, session, label, notices,
                             )
                         },
                     )?;
-                    let Some((text, state)) = summary else {
+                    let Some((generated, state)) = summary else {
                         if let Some((_, error)) = cli_overflow {
                             return Err(error);
                         }
@@ -1596,8 +1632,7 @@ impl ToolLoopExecutor {
                             .await?;
                         return Ok(false);
                     };
-                    let boundary = shard.commit_local_window(&cut, &text, &state)?;
-                    let generated = text.into();
+                    let boundary = shard.commit_local_window(&cut, &generated, &state)?;
                     let report = crate::services::compaction::CompactionResult::for_boundary(
                         boundary,
                         cut.summarized_messages,
@@ -1690,6 +1725,7 @@ impl ToolLoopExecutor {
                 ) {
                     live.push(crate::services::compaction::git_row(git));
                 }
+                live.extend(generated.input.notices.iter().map(|notice| notice.row()));
                 let mut reminder_row = None;
                 let mut boundary_len = live.len();
                 replace_live_reminders(

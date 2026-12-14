@@ -155,7 +155,7 @@ impl ToolLoopExecutor {
 
     pub(super) fn record_request_usage<M: serde::Serialize>(
         &mut self,
-        snapshot: &Value,
+        snapshot: &mut Value,
         sent_messages: &[M],
     ) {
         let reported =
@@ -165,7 +165,24 @@ impl ToolLoopExecutor {
             .map(serde_json::to_value)
             .collect::<serde_json::Result<Vec<_>>>()
             .ok()
-            .map(|rows| TokenCounter::estimate(&rows) as u64);
+            .map(|rows| {
+                crate::services::compaction::microcompact::record_notification_replies(
+                    snapshot,
+                    &self.messages,
+                    &rows,
+                    |delivery, call, path| {
+                        let (Some(ExecutorHistory::Session(shard)), Some(segment)) =
+                            (&self.executor_history, self.parent_message_id.as_deref())
+                        else {
+                            return false;
+                        };
+                        shard
+                            .read(|r| r.notification_log_read(delivery, segment, call, path))
+                            .unwrap_or(false)
+                    },
+                );
+                TokenCounter::estimate(&rows) as u64
+            });
         if let Some(cu) = snapshot.get("contextUsage").filter(|v| v.is_object()) {
             let overhead = cu["instructions"]["estimated_tokens"]
                 .as_u64()

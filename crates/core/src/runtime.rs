@@ -722,6 +722,28 @@ pub(crate) fn replay_rows(
         .filter(|(m, _)| m.is_compact_boundary)
         .map(|(m, _)| m.id.clone());
     let mut reports = Vec::new();
+    use rusqlite::OptionalExtension;
+    let append_boundary_context = |history: &mut Vec<Value>, message: &str| -> Result<()> {
+        if let Some(git) = crate::services::git_snapshot::read_boundary(conn, message)? {
+            history.push(crate::services::compaction::git_row(git));
+        }
+        if conn
+            .prepare_cached(
+                "SELECT 1 FROM sqlite_schema WHERE name='deepseek_code_message_metadata'",
+            )?
+            .exists([])?
+        {
+            let raw: Option<String> = conn.prepare_cached(
+                "SELECT json_extract(value,'$.taskNoticesV1') FROM deepseek_code_message_metadata WHERE message_id=?1 AND json_extract(value,'$.promptOrigin')='compaction'",
+            )?.query_row([message], |r| r.get(0)).optional()?.flatten();
+            if let Some(raw) = raw {
+                let notices: Vec<crate::services::compaction::microcompact::TaskNotice> =
+                    serde_json::from_str(&raw)?;
+                history.extend(notices.iter().map(|notice| notice.row()));
+            }
+        }
+        Ok(())
+    };
     for (message, collapsed) in messages.iter().skip(start) {
         if let Some(mut native) = native(&message.id)? {
             crate::native_engine::tool_loop::prepare_native_window(
@@ -744,9 +766,7 @@ pub(crate) fn replay_rows(
                 row["origin"] = json!("compaction");
             }
             history.push(row);
-            if let Some(git) = crate::services::git_snapshot::read_boundary(conn, &message.id)? {
-                history.push(crate::services::compaction::git_row(git));
-            }
+            append_boundary_context(&mut history, &message.id)?;
             continue;
         }
         if message.role == "system" && !message.is_compact_boundary {
@@ -909,7 +929,6 @@ pub(crate) fn replay_rows(
         if message.role == "assistant" && ended_on_tool_step {
             continue;
         }
-        use rusqlite::OptionalExtension;
         let structured: Option<String> = conn
             .query_row(
                 "SELECT content_json FROM deepseek_code_message_user_content WHERE message_id=?1",
@@ -958,7 +977,7 @@ pub(crate) fn replay_rows(
                 }
             }
         }
-        if collapsed {
+        if collapsed && !message.is_compact_boundary {
             item["_collapsed_monitor"] = Value::Bool(true);
         }
         if include_provenance && message.role == "user" {
@@ -970,9 +989,7 @@ pub(crate) fn replay_rows(
         let summary = message.is_compact_boundary || item["origin"] == "summary";
         history.push(item);
         if summary {
-            if let Some(git) = crate::services::git_snapshot::read_boundary(conn, &message.id)? {
-                history.push(crate::services::compaction::git_row(git));
-            }
+            append_boundary_context(&mut history, &message.id)?;
         }
     }
     background_replay::merge(&mut history, reports);

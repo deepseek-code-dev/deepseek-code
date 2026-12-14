@@ -230,15 +230,42 @@ pub fn through(current: usize, len: usize, estimated_tokens: usize, window: Opti
     }
 }
 
+/// Carried beside the provider window, never re-enqueued as a new delivery.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct TaskNotice {
+    pub id: String,
+    pub text: String,
+}
+
+impl TaskNotice {
+    pub(crate) fn row(&self) -> Value {
+        // This is not another prompt, turn start or attachment anchor.
+        json!({"role":"user","origin":"task_notification","_delivery_id":self.id,"content":self.text})
+    }
+}
+
+fn delivery_id(row: &Value) -> Option<&str> {
+    row["id"].as_str().or_else(|| row["_delivery_id"].as_str())
+}
+
+#[derive(Default)]
+pub(crate) struct Notices {
+    pub replay: Vec<TaskNotice>,
+    // Extra diagnostics remain verbatim user data in the native window. A
+    // text summary has no such window and may omit them from its answer.
+    pub text_only: Vec<TaskNotice>,
+    pub terminal: std::collections::HashSet<String>,
+}
+
 /// Consolidate only the selected snapshot. Turn starts are durable prompt rows;
 /// a delivered steer, peer, notification or Anthropic result is not a new turn.
 pub(crate) fn consolidate(
-    rows: &mut Vec<Value>,
+    rows: &mut [Value],
     session: &crate::db::session_store::SessionRead<'_>,
     root: &Path,
     active: bool,
     protected_input: Option<usize>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Notices> {
     use std::collections::HashMap;
 
     let mut starts = Vec::new();
@@ -301,13 +328,45 @@ pub(crate) fn consolidate(
         index: usize,
         receipt: Option<i64>,
         message: Option<i64>,
+        status: Option<TaskState>,
+        answered: bool,
+    }
+    impl Occurrence {
+        fn precedes(&self, other: &Self) -> bool {
+            // Tool attachments have no message row. Never compare a receipt
+            // sequence with a transcript sequence or guess from tool order.
+            match self.receipt.zip(other.receipt) {
+                Some((a, b)) => a < b,
+                None => self.message.zip(other.message).is_some_and(|(a, b)| a < b),
+            }
+        }
     }
     let mut by_task = HashMap::<String, Vec<Occurrence>>::new();
+    let mut answered = None;
+    let mut result = Notices::default();
     for (index, row) in rows.iter().enumerate() {
-        let (Some((task, _)), Some(id)) = (notification(row), row["id"].as_str()) else {
+        let (Some((task, body)), Some(id)) = (notification(row), delivery_id(row)) else {
             continue;
         };
         let (receipt, message) = session.notification_sequences(id)?;
+        if receipt.is_none() && message.is_none() {
+            continue;
+        }
+        let status = task_status(body);
+        if status.is_none()
+            && matches!(
+                notice_status(body),
+                Some("failed" | "cancelled" | "stopped")
+            )
+        {
+            result.text_only.push(TaskNotice {
+                id: id.to_owned(),
+                text: notice_text(row).unwrap().to_owned(),
+            });
+        }
+        if status == Some(TaskState::Completed) && answered.is_none() {
+            answered = Some(session.answered_notifications()?);
+        }
         by_task
             .entry(task.to_owned())
             .or_default()
@@ -315,35 +374,44 @@ pub(crate) fn consolidate(
                 index,
                 receipt,
                 message,
+                status,
+                answered: index < active_start
+                    && status == Some(TaskState::Completed)
+                    && answered.as_ref().is_some_and(|ids| ids.contains(id)),
             });
     }
-    let mut drop_rows = vec![false; rows.len()];
-    for notices in by_task.values() {
-        let last_receipt = notices.iter().filter_map(|n| n.receipt).max();
-        let last_message = notices.iter().filter_map(|n| n.message).max();
-        let last_direct = notices
-            .iter()
-            .filter(|n| n.receipt.is_none())
-            .filter_map(|n| n.message)
-            .max();
+    let mut carry = Vec::new();
+    for (task, notices) in &by_task {
         for notice in notices {
-            // Direct transcript appends and delivery receipts have independent
-            // sequences. A message-level delivery belongs to both. Tool-attached
-            // deliveries have no transcript row of their own.
-            let newer_delivery = notice.receipt.is_some_and(|r| Some(r) < last_receipt);
-            let compare_message = if notice.receipt.is_some() {
-                last_direct
-            } else {
-                last_message
-            };
-            let newer_message = notice.message.is_some_and(|m| Some(m) < compare_message);
             let i = notice.index;
-            if i >= active_start || !(newer_delivery || newer_message) {
+            if let Some(status) = notice.status {
+                if status != TaskState::Pending {
+                    result.terminal.insert(task.clone());
+                }
+                // Failure is not an acknowledgement. Only a *later*, answered
+                // success of this very task retires its failure/cancellation.
+                let superseded = i < active_start
+                    && notices.iter().any(|next| {
+                        notice.precedes(next)
+                            && match status {
+                                TaskState::Pending => next.status.is_some(),
+                                TaskState::Failed => next.answered,
+                                TaskState::Completed => false,
+                            }
+                    });
+                if notice.answered || superseded {
+                    rows[i]["_task_state"] = "omit".into();
+                } else {
+                    carry.push(i);
+                }
+                continue;
+            }
+            if i >= active_start || !notices.iter().any(|next| notice.precedes(next)) {
                 continue;
             }
             let (_, body) = notification(&rows[i]).unwrap();
-            if pure_status_update(body) {
-                drop_rows[i] = true;
+            if notice_status(body).is_none() && pure_status_update(body) {
+                rows[i]["_task_state"] = "omit".into();
             } else {
                 // Keep the evidence envelope at its original tool attachment.
                 rows[i]["content"] = format!(
@@ -352,18 +420,37 @@ pub(crate) fn consolidate(
             }
         }
     }
-    let mut drop_rows = drop_rows.into_iter();
-    rows.retain(|_| !drop_rows.next().unwrap());
-    Ok(())
+    if carry.is_empty() && result.text_only.is_empty() {
+        return Ok(result);
+    }
+    let secrets = super::credentials::user_secrets(rows);
+    for notice in &mut result.text_only {
+        notice.text = super::credentials::masked(&notice.text, &secrets);
+    }
+    // Keep the surviving rows in their original order. Defer removal until
+    // after occurrence-based hooks have been resolved against the full cut.
+    carry.sort_unstable();
+    for i in carry {
+        let row = &mut rows[i];
+        result.replay.push(TaskNotice {
+            id: delivery_id(row).unwrap().to_owned(),
+            text: super::credentials::masked(notice_text(row).unwrap(), &secrets),
+        });
+        row["_task_state"] = "replay".into();
+    }
+    Ok(result)
 }
 
-pub(super) fn notification(row: &Value) -> Option<(&str, &str)> {
-    if row["role"] != "user" || row["origin"] != "task_notification" {
+fn notice_text(row: &Value) -> Option<&str> {
+    if row["role"] != "user"
+        || row["origin"] != "task_notification"
+        || !row["provider_content"].is_null()
+    {
         return None;
     }
     let content = &row["content"];
-    let text = match content.as_str() {
-        Some(text) => text,
+    match content.as_str() {
+        Some(text) => Some(text),
         None => {
             let [part] = content.as_array()?.as_slice() else {
                 return None;
@@ -371,10 +458,13 @@ pub(super) fn notification(row: &Value) -> Option<(&str, &str)> {
             if !matches!(part["type"].as_str(), Some("text" | "input_text")) {
                 return None;
             }
-            part["text"].as_str()?
+            part["text"].as_str()
         }
-    };
-    let body = text
+    }
+}
+
+pub(super) fn notification(row: &Value) -> Option<(&str, &str)> {
+    let body = notice_text(row)?
         .trim()
         .strip_prefix("<task-notification>")?
         .strip_suffix("</task-notification>")?;
@@ -382,8 +472,267 @@ pub(super) fn notification(row: &Value) -> Option<(&str, &str)> {
         .trim_start()
         .strip_prefix("<task-id>")?
         .split_once("</task-id>")?;
-    (!id.is_empty() && !id.contains(['<', '>', '\n']) && !payload.contains("</task-notification>"))
-        .then_some((id, body))
+    (!id.is_empty()
+        && !id.contains(['<', '>', '\n'])
+        && !payload.contains("</task-notification>")
+        && !payload.contains("<task-id>"))
+    .then_some((id, body))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TaskState {
+    Pending,
+    Completed,
+    Failed,
+}
+
+// Only the host's simple state envelopes are replaceable. Monitor events,
+// agent reports, multiple statuses and extra diagnostics are independent data.
+fn task_status(body: &str) -> Option<TaskState> {
+    let mut rest = body.split_once("</task-id>")?.1.trim();
+    if let Some(path) = rest.strip_prefix("<output-file>") {
+        let (path, tail) = path.split_once("</output-file>")?;
+        if path.contains(['<', '>', '\n']) {
+            return None;
+        }
+        rest = tail.trim_start();
+    }
+    let (status, tail) = rest.strip_prefix("<status>")?.split_once("</status>")?;
+    if !tail.trim().is_empty() {
+        let summary = tail
+            .trim()
+            .strip_prefix("<summary>")?
+            .strip_suffix("</summary>")?;
+        if summary.contains(['<', '>', '\n']) {
+            return None;
+        }
+        if status == "completed" {
+            let summary = summary.strip_suffix(" (exit code 0)").unwrap_or(summary);
+            if !simple_summary(summary)
+                && !(summary.starts_with("Background command \"")
+                    && summary.ends_with("\" completed"))
+            {
+                return None;
+            }
+        } else if pending_notice(status) && !simple_summary(summary) {
+            return None;
+        }
+    }
+    match status {
+        "completed" => Some(TaskState::Completed),
+        "failed" | "cancelled" | "stopped" => Some(TaskState::Failed),
+        s if pending_notice(s) => Some(TaskState::Pending),
+        _ => None,
+    }
+}
+
+const STATEMENT_END: [char; 5] = ['\n', ';', '；', '。', '.'];
+
+fn word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
+}
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c| !word_char(c))
+}
+
+// A bare "completed" is just the status from the envelope.
+fn confirms_completion(text: &str, task: &str, history: &[Value]) -> bool {
+    text.split(STATEMENT_END).any(|line| {
+        let mentions = |id: &str| words(line).any(|word| word == id);
+        if !mentions(task)
+            || history
+                .iter()
+                .filter_map(notification)
+                .any(|(other, _)| other != task && mentions(other))
+        {
+            return false;
+        }
+        let line = line.to_ascii_lowercase();
+        !words(&line).any(|w| matches!(w, "pending" | "queued" | "failed" | "failure"))
+            && (reviewed(&line) || succeeded(&line))
+    })
+}
+
+fn reviewed(text: &str) -> bool {
+    words(text).any(|w| matches!(w, "verified" | "reviewed" | "processed" | "handled"))
+        || ["已处理", "已核实", "已验证"]
+            .iter()
+            .any(|s| text.contains(s))
+}
+
+fn succeeded(text: &str) -> bool {
+    words(text).any(|w| {
+        matches!(
+            w,
+            "succeeded" | "successful" | "successfully" | "success" | "passed"
+        )
+    }) || text.contains("成功")
+        || text.contains("通过")
+}
+
+// Without an explicit ID, admit only a dedicated wakeup → Read → result.
+// A line from the actual log must appear in the reply, separately from
+// the model's own verification and verdict.
+fn confirms_log_review(
+    reply: &str,
+    row: &Value,
+    body: &str,
+    sent: &[Value],
+    read_ok: &impl Fn(&str, &str, &str) -> bool,
+) -> bool {
+    let [prior @ .., input, call, result] = sent else {
+        return false;
+    };
+    let Some(delivery) = row["id"].as_str() else {
+        return false;
+    };
+    let Some((path, _)) = body
+        .split_once("<output-file>")
+        .and_then(|(_, s)| s.split_once("</output-file>"))
+    else {
+        return false;
+    };
+    if prior.last().is_some_and(|r| r["role"] != "assistant")
+        || input["content"]
+            .as_array()
+            .is_some_and(|parts| parts.len() != 1)
+        || matching_user_blocks(std::slice::from_ref(input), notice_text(row).unwrap()) != 1
+        || call["role"] != "assistant"
+        || words(reply).any(|w| uuid::Uuid::try_parse(w).is_ok())
+    {
+        return false;
+    }
+    let (id, output) = if result["role"] == "tool" {
+        let Some([tool]) = call["tool_calls"].as_array().map(Vec::as_slice) else {
+            return false;
+        };
+        if tool["function"]["name"] != "Read" || tool["id"] != result["tool_call_id"] {
+            return false;
+        }
+        (&result["tool_call_id"], &result["content"])
+    } else {
+        let Some([part]) = result["content"].as_array().map(Vec::as_slice) else {
+            return false;
+        };
+        let Some([tool]) = call["content"].as_array().map(Vec::as_slice) else {
+            return false;
+        };
+        if result["role"] != "user"
+            || part["type"] != "tool_result"
+            || part["is_error"] == true
+            || tool["type"] != "tool_use"
+            || tool["name"] != "Read"
+            || tool["id"] != part["tool_use_id"]
+        {
+            return false;
+        }
+        (&part["tool_use_id"], &part["content"])
+    };
+    let (Some(id), Some(output)) = (id.as_str(), output.as_str()) else {
+        return false;
+    };
+    output.lines().any(|line| {
+        let Some((number, log)) = line.split_once('\t') else {
+            return false;
+        };
+        let log = log.trim();
+        if number.trim().parse::<usize>().is_err() || log.len() < 4 {
+            return false;
+        }
+        let Some((before, after)) = reply.split_once(log) else {
+            return false;
+        };
+        if before.ends_with(word_char) || after.starts_with(word_char) {
+            return false;
+        }
+        let left = before.rsplit(STATEMENT_END).next().unwrap_or_default();
+        let right = after.split(STATEMENT_END).next().unwrap_or_default();
+        let verdict = format!("{left} {right}").to_ascii_lowercase();
+        reviewed(&verdict) && succeeded(&verdict)
+    }) && read_ok(delivery, id, path)
+}
+
+fn matching_user_blocks(rows: &[Value], text: &str) -> usize {
+    rows.iter()
+        .filter(|row| row["role"] == "user" && row["provider_content"].is_null())
+        .map(|row| {
+            let content = &row["content"];
+            usize::from(content == text)
+                + content
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|p| {
+                        matches!(p["type"].as_str(), Some("text" | "input_text"))
+                            && p["text"] == text
+                    })
+                    .count()
+        })
+        .sum()
+}
+
+/// A claim, a tool step, or the next assistant row is not evidence of handling.
+/// Bind an explicit final reply to the *delivery* in this main request. The
+/// turn can still be interrupted; consolidation checks its durable outcome.
+pub(crate) fn record_notification_replies(
+    snapshot: &mut Value,
+    history: &[Value],
+    sent: &[Value],
+    read_ok: impl Fn(&str, &str, &str) -> bool,
+) {
+    if snapshot["status"] != "completed"
+        || !matches!(snapshot["finishReason"].as_str(), Some("stop" | "end_turn"))
+        || !history
+            .iter()
+            .any(|row| row["origin"] == "task_notification")
+    {
+        return;
+    }
+    let Some(blocks) = snapshot["responseBlocks"].as_array() else {
+        return;
+    };
+    if blocks
+        .iter()
+        .any(|b| b["type"] == "tool_use" || b["type"] == "tool_call")
+    {
+        return;
+    }
+    let reply = blocks
+        .iter()
+        .filter(|b| b["type"] == "text")
+        .filter_map(|b| b["text"].as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let lower = reply.to_ascii_lowercase();
+    if reply.contains("<task-notification>")
+        || reply.contains(['?', '？', '没', '未', '不'])
+        || lower.contains("n't")
+        || lower.contains("n’t")
+        || words(&lower).any(|w| matches!(w, "not" | "never" | "unprocessed"))
+    {
+        return;
+    }
+    let mut replies = Vec::new();
+    for row in history {
+        let (Some((task, body)), Some(id)) = (notification(row), delivery_id(row)) else {
+            continue;
+        };
+        if task_status(body) != Some(TaskState::Completed)
+            || !(confirms_completion(&reply, task, history)
+                || confirms_log_review(&reply, row, body, sent, &read_ok))
+        {
+            continue;
+        }
+        let text = notice_text(row).unwrap();
+        // If a copy is missing, the surviving text might be only a user quote.
+        if matching_user_blocks(sent, text) == matching_user_blocks(history, text) {
+            replies.push(id);
+        }
+    }
+    if !replies.is_empty() {
+        snapshot["taskNotificationReplies"] = json!(replies);
+    }
 }
 
 pub(super) fn pending_notice(status: &str) -> bool {
@@ -431,9 +780,12 @@ fn pure_status_update(body: &str) -> bool {
     else {
         return false;
     };
+    fields.next().is_none() && simple_summary(summary)
+}
+
+fn simple_summary(summary: &str) -> bool {
     let lower = summary.to_ascii_lowercase();
-    fields.next().is_none()
-        && !summary.contains(['<', '>', ':'])
+    !summary.contains(['<', '>', ':'])
         && !["remaining", "not done", "error", "failed", "exit code"]
             .iter()
             .any(|word| lower.contains(word))
@@ -529,6 +881,167 @@ mod tests {
     }
 
     #[test]
+    fn task_reply_requires_a_sent_completion_and_an_explicit_final_answer() {
+        let text = "<task-notification>\n<task-id>job-1</task-id>\n<status>completed</status>\n</task-notification>";
+        let row =
+            json!({"role":"user","origin":"task_notification","id":"notice-1","content":text});
+        let quote = json!({"role":"user","origin":"typed","id":"user","content":text});
+        let sent = json!({"role":"user","content":[{"type":"text","text":text}]});
+        let reply = |reason, answer, history: &[Value], wire: &[Value]| {
+            let mut snapshot = json!({"status":"completed","finishReason":reason,
+                "responseBlocks":[{"type":"text","text":answer}]});
+            record_notification_replies(&mut snapshot, history, wire, |_, _, _| false);
+            snapshot["taskNotificationReplies"].take()
+        };
+        let success = "Verified job-1 completed";
+        let history = std::slice::from_ref(&row);
+        let wire = std::slice::from_ref(&sent);
+        assert_eq!(reply("stop", success, history, wire), json!(["notice-1"]));
+        assert_eq!(
+            reply("end_turn", "任务 job-1 已成功", history, wire),
+            json!(["notice-1"])
+        );
+        for unrelated in [
+            "job-1",
+            "job-1 not yet processed",
+            "job-1 是什么？",
+            "job-1 尚未处理",
+            "job-1 queued; job-10 succeeded",
+        ] {
+            assert!(
+                reply("stop", unrelated, history, wire).is_null(),
+                "{unrelated}"
+            );
+        }
+        assert!(reply("stop", success, &[row.clone(), quote.clone()], wire).is_null());
+        let mut other = row.clone();
+        other["id"] = "notice-2".into();
+        other["content"] = text.replace("job-1", "job-2").into();
+        let both = [row.clone(), other];
+        assert!(reply("stop", "job-1 completed; job-2 pending", &both, &both).is_null());
+        assert!(reply("stop", "Compared job-1 with completed job-2", &both, &both).is_null());
+        assert_eq!(
+            reply(
+                "stop",
+                "Verified job-1 completed; job-2 pending",
+                &both,
+                &both
+            ),
+            json!(["notice-1"])
+        );
+        assert_eq!(
+            reply(
+                "stop",
+                success,
+                &[row.clone(), quote.clone()],
+                &[sent.clone(), sent.clone()]
+            ),
+            json!(["notice-1"])
+        );
+        assert!(reply("tool_calls", success, history, wire).is_null());
+        assert!(reply("end_turn", "Verified job-10", history, wire).is_null());
+        assert!(reply("stop", text, history, wire).is_null());
+        assert!(reply("stop", success, &[quote], wire).is_null());
+        assert!(reply("stop", success, history, &[]).is_null());
+        assert!(reply(
+            "stop",
+            success,
+            history,
+            &[json!({"role":"tool","content":text})]
+        )
+        .is_null());
+    }
+
+    #[test]
+    fn a_terminal_status_is_not_a_review() {
+        let row = json!({"role":"user", "origin":"task_notification", "id":"notice-1",
+            "content":"<task-notification><task-id>job-1</task-id><status>completed</status></task-notification>"});
+        let rows = std::slice::from_ref(&row);
+        for answer in [
+            "Task job-1 completed, but I haven’t reviewed its results yet.",
+            "job-1 succeeded. I haven't checked the output.",
+            "任务 job-1 已完成，但还没检查结果。",
+            "任务 job-1 已成功。我还没看结果。",
+            "Task job-1 completed.",
+            "任务 job-1 已完成。",
+            "Task job-1 completed. An unrelated test passed.",
+        ] {
+            let mut snapshot = json!({"status":"completed","finishReason":"stop",
+                "responseBlocks":[{"type":"text","text":answer}]});
+            record_notification_replies(&mut snapshot, rows, rows, |_, _, _| false);
+            assert!(snapshot["taskNotificationReplies"].is_null(), "{answer}");
+        }
+    }
+
+    #[test]
+    fn a_dedicated_log_review_can_confirm_without_repeating_the_task_id() {
+        let notice = json!({"role":"user", "origin":"task_notification", "id":"notice-1",
+            "content":"<task-notification><task-id>job-1</task-id><output-file>/work/build.log</output-file><status>completed</status></task-notification>"});
+        let call = json!({"role":"assistant", "tool_calls":[{"id":"read-1","function":{
+            "name":"Read", "arguments":"{\"file_path\":\"/work/build.log\"}"}}]});
+        let result =
+            json!({"role":"tool", "tool_call_id":"read-1", "content":"     1\tBUILD_ARTIFACT"});
+        let answer = "I verified the log: BUILD_ARTIFACT was produced and the checks passed.";
+        let review = |reply: &str, rows: &[Value]| {
+            let mut snapshot = json!({"status":"completed","finishReason":"stop",
+                "responseBlocks":[{"type":"text","text":reply}]});
+            record_notification_replies(&mut snapshot, rows, rows, |delivery, call, path| {
+                delivery == "notice-1" && call == "read-1" && path == "/work/build.log"
+            });
+            snapshot["taskNotificationReplies"].take()
+        };
+        let sent = [notice.clone(), call.clone(), result.clone()];
+        assert_eq!(review(answer, &sent), json!(["notice-1"]));
+        let anthropic = [
+            notice.clone(),
+            json!({"role":"assistant","content":[{"type":"tool_use","name":"Read","id":"read-1"}]}),
+            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"read-1","content":"1\tBUILD_ARTIFACT","is_error":false}]}),
+        ];
+        assert_eq!(
+            review("已核实 BUILD_ARTIFACT，构建通过。", &anthropic),
+            json!(["notice-1"])
+        );
+        let mut failed = anthropic.clone();
+        failed[2]["content"][0]["is_error"] = true.into();
+        assert!(review(answer, &failed).is_null());
+        for unrelated in [
+            "Passed.",
+            "I checked the log.",
+            "Other checks passed.",
+            "I verified another log: OTHER_ARTIFACT passed.",
+            "BUILD_ARTIFACT was printed.",
+            "I verified BUILD_ARTIFACT. Another build passed.",
+            "I verified NEW_BUILD_ARTIFACT passed.",
+            "I verified BUILD_ARTIFACT for 85e0b461-a24a-4c77-9b4f-5bc0d4913123 succeeded.",
+            "BUILD_ARTIFACT passed, but I haven't reviewed the log yet.",
+        ] {
+            assert!(review(unrelated, &sent).is_null(), "{unrelated}");
+        }
+        assert!(review(answer, &sent[..2]).is_null());
+        let mut wrong = sent.clone();
+        wrong[0]["content"] = notice["content"]
+            .as_str()
+            .unwrap()
+            .replace("build.log", "other.log")
+            .into();
+        assert!(review(answer, &wrong).is_null());
+        let mut wrong = sent.clone();
+        wrong[1]["tool_calls"][0]["id"] = "read-2".into();
+        assert!(review(answer, &wrong).is_null());
+        let mut wrong = sent.clone();
+        wrong[2]["tool_call_id"] = "read-2".into();
+        assert!(review(answer, &wrong).is_null());
+        let mut other = notice.clone();
+        other["id"] = "notice-2".into();
+        other["content"] = notice["content"]
+            .as_str()
+            .unwrap()
+            .replace("job-1", "job-2")
+            .into();
+        assert!(review(answer, &[other, notice, call, result]).is_null());
+    }
+
+    #[test]
     fn notification_requires_a_single_provenanced_envelope() {
         let text = "<task-notification>\n<task-id>a&amp;b</task-id>\n<result>done</result>\n</task-notification>";
         let mut row = json!({"role":"user","origin":"task_notification","content":text});
@@ -544,5 +1057,28 @@ mod tests {
         assert_eq!(notification(&row).map(|(id, _)| id), None);
         row["content"] = text.trim_end_matches("</task-notification>").into();
         assert_eq!(notification(&row).map(|(id, _)| id), None);
+        row["content"] = text.into();
+        row["provider_content"] = json!({"compaction":true,"items":[]});
+        assert!(notification(&row).is_none());
+        row.as_object_mut().unwrap().remove("provider_content");
+        row["content"] = "<task-notification><task-id>one</task-id><task-id>two</task-id><status>completed</status></task-notification>".into();
+        assert!(notification(&row).is_none());
+    }
+
+    #[test]
+    fn ambiguous_completion_or_extra_task_data_is_not_replaceable() {
+        for fields in [
+            "<status>completed</status><summary>Remaining: investigate</summary>",
+            "<status>completed</status><summary>completed (exit code 7)</summary>",
+            "<status>completed</status><result>independent report</result>",
+            "<kind>output</kind><status>running</status>",
+            "<status>running</status><summary>progress</summary><event>warning</event>",
+            "<status>completed</status><status>failed</status>",
+        ] {
+            assert!(
+                task_status(&format!("<task-id>job</task-id>{fields}")).is_none(),
+                "{fields}"
+            );
+        }
     }
 }

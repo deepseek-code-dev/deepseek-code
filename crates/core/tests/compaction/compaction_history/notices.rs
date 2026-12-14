@@ -167,9 +167,14 @@ async fn parallel_tool_receipts_choose_the_latest_delivery() -> anyhow::Result<(
             "<task-notification>\n<task-id>one</task-id>\n<summary>{state}</summary>\n</task-notification>"
         ))?;
     }
+    for state in ["RUN_EARLY", "RUN_LATEST"] {
+        shard.enqueue_cli_input(QueueOrigin::TaskNotification, &format!(
+            "<task-notification>\n<task-id>two</task-id>\n<status>running</status>\n<summary>{state}</summary>\n</task-notification>"
+        ))?;
+    }
     {
         let mut owner = shard.delivery_owner()?;
-        for target in ["read-b", "read-a"] {
+        for target in ["read-b", "read-a", "read-b", "read-a"] {
             assert!(owner.next_queue(QueueMode::Steer, Some(target))?.is_some());
         }
     }
@@ -177,10 +182,16 @@ async fn parallel_tool_receipts_choose_the_latest_delivery() -> anyhow::Result<(
     f.append("assistant", "Reviewed.");
     let history = serde_json::to_string(&f.store.model_history(&f.id, &f.provider.api_format)?)?;
     assert!(history.find("LATEST_STATE").unwrap() < history.find("OBSOLETE_STATE").unwrap());
+    assert!(history.find("RUN_LATEST").unwrap() < history.find("RUN_EARLY").unwrap());
     f.compact().await?;
     let wire = f.requests.lock().unwrap()[0]["messages"].to_string();
     assert_eq!(wire.matches("LATEST_STATE").count(), 1);
     assert!(!wire.contains("OBSOLETE_STATE"));
+    let replay = serde_json::to_string(&f.store.model_history(&f.id, &f.provider.api_format)?)?;
+    for view in [wire, replay] {
+        assert_eq!(view.matches("RUN_LATEST").count(), 1);
+        assert!(!view.contains("RUN_EARLY"));
+    }
     f.finish().await;
     Ok(())
 }
@@ -190,6 +201,47 @@ fn later_turns(f: &Fixture) {
         f.append("user", &format!("Continue {i}"));
         f.append("assistant", "Reviewed.");
     }
+}
+
+#[tokio::test]
+async fn unhandled_completion_and_failed_notice_outlive_text_summary() -> anyhow::Result<()> {
+    let f = Fixture::new(128_000).await;
+    f.append("user", "Watch both jobs");
+    let notice = |task: &str, state: &str| {
+        format!(
+        "<task-notification>\n<task-id>{task}</task-id>\n<output-file>log/{task}</output-file>\n<status>{state}</status>\n<summary>same job</summary>\n</task-notification>"
+    )
+    };
+    let done = notice("first", "completed");
+    let failed = notice("second", "failed");
+    let diagnostic = "<task-notification>\n<task-id>third</task-id>\n<status>failed</status>\n<result>compile\nexit code 9\nmissing module</result>\n</task-notification>";
+    for row in [done.as_str(), &failed, diagnostic] {
+        f.store.append_prompt(&f.id, row, "task_notification")?;
+    }
+    f.append("assistant", "Other work.");
+    f.compact().await?;
+    f.store.append_prompt(&f.id, "Continue", "typed")?;
+    f.send_normal(None).await;
+    let requests = f.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    for body in requests {
+        for notice in [done.as_str(), &failed, diagnostic] {
+            assert_eq!(
+                body["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| {
+                        r["role"] == "user"
+                            && r["content"].as_str().is_some_and(|s| s.contains(notice))
+                    })
+                    .count(),
+                1
+            );
+        }
+    }
+    f.finish().await;
+    Ok(())
 }
 
 #[tokio::test]
