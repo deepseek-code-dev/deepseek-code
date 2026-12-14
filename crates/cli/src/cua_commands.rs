@@ -137,10 +137,10 @@ async fn run_helper(action: &CuaHelperCommands, data_dir: &std::path::Path) -> R
                 .map(PathBuf::from)
                 .unwrap_or_else(ipc::default_socket_path);
             let session = Arc::new(deepseek_code_core::computer_use::new_local_session());
-            ipc::serve_unix_socket(&sock_path, session)
-                .await
-                .map_err(|e| anyhow!("{e}"))?;
-            Ok(())
+            tokio::select! {
+                result = ipc::serve_unix_socket(&sock_path, session) => result.map_err(|e| anyhow!("{e}")),
+                _ = crate::signals::termination() => Ok(()),
+            }
         }
         CuaHelperCommands::Status => {
             let report = helper_status(&ipc::default_socket_path()).await;

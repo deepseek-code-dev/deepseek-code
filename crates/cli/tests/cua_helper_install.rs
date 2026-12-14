@@ -35,6 +35,9 @@ struct Mock {
     fault: Cell<&'static str>,
     fail_restore: Cell<bool>,
     old_alive: Cell<bool>,
+    exits_at: Cell<Option<tokio::time::Instant>>,
+    denied_pid: Cell<u32>,
+    denials_left: Cell<u32>,
     restore_idle: Cell<bool>,
     entered: tokio::sync::Notify,
     resume: tokio::sync::Notify,
@@ -159,6 +162,9 @@ impl System for Fixture {
     async fn probe_with_peer(&self, socket: &Path) -> (ipc::HelperProbe, Option<u32>) {
         let (probe, peer) = ipc::probe_helper_with_peer_pid(socket).await;
         let pid = self.sys.pid.get();
+        if pid != 0 && pid == self.sys.denied_pid.get() && probe.result.is_ok() {
+            self.sys.record("startup IPC");
+        }
         let spoof = matches!(
             (self.sys.fault.get(), pid),
             ("spoof old", 1) | ("spoof activation", 2)
@@ -171,6 +177,25 @@ impl System for Fixture {
     }
 
     fn alive(&self, pid: u32) -> Result<bool> {
+        if let Some(exit) = self.sys.exits_at.get() {
+            assert_eq!(pid, 1);
+            assert_eq!(fs::read(self.binary())?, b"A");
+            assert!(self.paths.socket.exists());
+            if tokio::time::Instant::now() < exit {
+                return Ok(true);
+            }
+            self.sys.exits_at.set(None);
+            tokio::time::resume();
+        }
+        if pid == self.sys.denied_pid.get() && self.sys.pid.get() == pid {
+            let left = self.sys.denials_left.get();
+            if left > 0 {
+                self.sys.denials_left.set(left - 1);
+                self.sys.record("EPERM");
+                return Err(std::io::Error::from_raw_os_error(libc::EPERM).into());
+            }
+            self.sys.record("startup PID");
+        }
         Ok(self.sys.pid.get() == pid || self.sys.old_alive.get())
     }
 
@@ -292,6 +317,12 @@ impl System for Fixture {
                             return reply(1, "denied");
                         }
                         sys.unload();
+                        if fault == "slow legacy exit" {
+                            tokio::time::pause();
+                            sys.exits_at.set(Some(
+                                tokio::time::Instant::now() + std::time::Duration::from_secs(6),
+                            ));
+                        }
                         if fault == "stuck" {
                             sys.old_alive.set(true);
                             tokio::time::pause();
@@ -330,6 +361,85 @@ impl System for Fixture {
             other => panic!("forbidden command: {other}"),
         }
     }
+}
+
+#[tokio::test]
+async fn handoff_waits_for_legacy_exit_beyond_five_seconds() {
+    let f = Fixture::new();
+    f.baseline(Some(KEY)).await;
+    f.sys.fault.set("slow legacy exit");
+    assert_eq!(f.install(Some(KEY)).await.unwrap(), 2);
+    assert_eq!(fs::read(f.binary()).unwrap(), b"B");
+    assert_eq!(f.sys.count("bootout"), 1);
+    assert_eq!(f.sys.count("bootstrap"), 1);
+    assert!(!f.paths.journal.exists());
+}
+
+#[tokio::test]
+async fn handoff_reobserves_starting_pid_and_verifies_ipc_in_activation_and_rollback() {
+    for restore in [false, true] {
+        let f = Fixture::new();
+        f.baseline(Some(KEY)).await;
+        let pid = if restore { 3 } else { 2 };
+        f.sys.denied_pid.set(pid);
+        f.sys.denials_left.set(1);
+        if restore {
+            f.sys.fault.set("wrong pid");
+            let err = f.install(Some(KEY)).await.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("previous installation state restored"),
+                "{err:#}"
+            );
+        } else {
+            assert_eq!(f.install(Some(KEY)).await.unwrap(), pid);
+        }
+        let calls = f.sys.calls.borrow();
+        let observed: Vec<_> = calls
+            .iter()
+            .map(String::as_str)
+            .filter(|s| matches!(*s, "EPERM" | "startup PID" | "startup IPC"))
+            .collect();
+        assert_eq!(
+            observed,
+            ["EPERM", "startup PID", "startup IPC", "startup PID"]
+        );
+        assert_eq!(f.sys.pid.get(), pid);
+        assert_eq!(
+            fs::read(f.binary()).unwrap(),
+            if restore { b"A" } else { b"B" }
+        );
+        assert_eq!(f.sys.count("bootout"), 1 + usize::from(restore));
+        assert_eq!(f.sys.count("bootstrap"), 1 + usize::from(restore));
+        assert!(!f.paths.journal.exists());
+    }
+}
+
+#[tokio::test]
+async fn handoff_persistent_eperm_keeps_restoration_journal_until_verified_reentry() {
+    let f = Fixture::new();
+    f.baseline(None).await;
+    f.sys.fault.set("wrong pid");
+    f.sys.denied_pid.set(3);
+    f.sys.denials_left.set(u32::MAX);
+    let err = f.install(None).await.unwrap_err();
+    assert!(format!("{err:#}").contains("Helper recovery incomplete"));
+    assert!(f.paths.journal.exists());
+    assert_eq!(fs::read(f.binary()).unwrap(), b"A");
+    assert!(f.sys.count("EPERM") > 1);
+    assert_eq!(f.sys.count("startup IPC"), 0);
+    f.sys.denials_left.set(0);
+    assert!(f
+        .install(None)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("Recovered"));
+    assert_eq!(f.sys.count("startup IPC"), 1);
+    assert_eq!(f.sys.count("sign"), 1);
+    assert_eq!(f.sys.count("bootout"), 2);
+    assert_eq!(f.sys.count("bootstrap"), 2);
+    assert!(!f.paths.journal.exists());
 }
 
 #[tokio::test]

@@ -2,6 +2,9 @@ use super::*;
 use transaction::{id, Id};
 
 pub(super) const LAUNCHCTL: &str = "/bin/launchctl";
+// launchd gives the retiring job five seconds before killing it. Allow another
+// five for the PID and socket to disappear, including on rollback of older builds.
+const EXIT_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Service {
@@ -169,7 +172,7 @@ impl Paths {
         pid: Option<u32>,
         socket: Option<Id>,
     ) -> Result<()> {
-        timeout(WAIT, async {
+        timeout(EXIT_WAIT, async {
             loop {
                 if !self.service(sys).await?.loaded
                     && !pid.map(|p| sys.alive(p)).transpose()?.unwrap_or(false)
@@ -223,28 +226,46 @@ impl Paths {
     }
 
     pub(super) async fn wait_ready(&self, sys: &impl System, running: bool) -> Result<Service> {
+        let mut denied = None;
         timeout(WAIT, async {
             loop {
                 let service = self.service(sys).await?;
+                denied = None;
                 if let Some(pid) = service.pid {
-                    if sys.alive(pid)? {
-                        let probe = self.managed_probe(sys).await;
-                        match probe.result {
-                            Ok(info) => {
-                                ensure!(
-                                    probe.ping.as_ref().is_some_and(|p| p["pid"] == pid)
-                                        && info.diagnostics.is_some(),
-                                    "Helper IPC and LaunchAgent PID disagree"
-                                );
-                                ensure!(
-                                    self.service(sys).await? == service && sys.alive(pid)?,
-                                    "Helper changed during activation"
-                                );
-                                // Missing permissions and a locked screen do not invalidate an installation.
-                                return Ok(service);
+                    match sys.alive(pid) {
+                        // launchd can publish a PID before kill(pid, 0) is permitted.
+                        // Re-read the job; this observation proves neither life nor death.
+                        Err(err)
+                            if err
+                                .downcast_ref::<std::io::Error>()
+                                .and_then(|e| e.raw_os_error())
+                                == Some(libc::EPERM) =>
+                        {
+                            denied = Some(
+                                err.context(format!("cannot verify starting Helper PID {pid}")),
+                            );
+                        }
+                        Err(err) => return Err(err),
+                        Ok(false) => (),
+                        Ok(true) => {
+                            let probe = self.managed_probe(sys).await;
+                            match probe.result {
+                                Ok(info) => {
+                                    ensure!(
+                                        probe.ping.as_ref().is_some_and(|p| p["pid"] == pid)
+                                            && info.diagnostics.is_some(),
+                                        "Helper IPC and LaunchAgent PID disagree"
+                                    );
+                                    ensure!(
+                                        self.service(sys).await? == service && sys.alive(pid)?,
+                                        "Helper changed during activation"
+                                    );
+                                    // Missing permissions and a locked screen do not invalidate an installation.
+                                    return Ok(service);
+                                }
+                                Err(err) if err.is_absent() => (),
+                                Err(err) => return Err(err.into()),
                             }
-                            Err(err) if err.is_absent() => (),
-                            Err(err) => return Err(err.into()),
                         }
                     }
                 } else if service.loaded && !running {
@@ -254,6 +275,7 @@ impl Paths {
             }
         })
         .await
+        .map_err(|elapsed| denied.unwrap_or_else(|| elapsed.into()))
         .context("timed out waiting for launchd PID and Helper diagnostics")?
     }
 }
