@@ -113,7 +113,7 @@ const SESSION_TIPS_TEMPLATE: &str = r#"# Shell and tool batching
 - Read web pages using `WebFetch` with `urls` for up to 10 pages sharing a question (`url` for one). Use `WebSearch` with `queries` for up to 5 searches sharing domain filters.
 - Combine sequential shell steps into ONE `Bash` call (`&&` for dependencies, `;` for independent checks). For repetitive short checks or CLI/UI verifications use a loop or one script. Use `set -euo pipefail` in Bash or `$LASTEXITCODE` and `try/catch` in PowerShell. For shell pipelines use `rg`, `dc-glob`, `dc-read` instead of `grep/find/cat/sed/head/tail`.{drive_hint}
 - Foreground `Bash` persists `cwd` across calls; use `(cd dir && ...)` or `git -C dir` for one-off changes. Its process tree ends with the call. Use `detach: true` for persistent services; `run_in_background: true` for finite jobs starting at the workspace root.
-- Never poll with `sleep` or repeated `TaskGet`. Background jobs and agents notify on completion; continue independent work or end the turn.
+- Never poll with `sleep` or `TaskGet`. Background Bash commands and agents automatically notify and wake you on completion. Never call `TaskGet` to wait or check whether they have finished, even once. Continue independent work or end your turn immediately if nothing remains. After notification, read the provided output file if available. Use non-blocking `TaskGet` only when intermediate output is genuinely needed or you suspect a stalled task.
 - Keep project scratch files in `./temp/`, permanent files in `./permanent/`, and documentation in `./docs/`, not the OS temp directory."#;
 
 /// The lead-in of the reminder that lists tools ToolLoad can load.
