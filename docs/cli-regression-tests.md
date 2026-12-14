@@ -1102,7 +1102,9 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::
 
 1. `cargo test --locked -p deepseek-code-core --lib -- skills:: skill_tool:: skill_usage:: tools::cua_repl --test-threads=1`、`cargo test --locked -p deepseek-code-cli --bin dcl slash_list` 和 `cargo test --locked -p deepseek-code-cli --test tools_cli -- skills:: --test-threads=1`。在隔离数据目录用候选 `skills list` 确认唯一 `duet`，默认 `user`；`skills help duet`、安装的 `references/` 和 `scripts/` 应与源码一致。只接本地模拟模型，分别检查 `/duet` 空参数、带引号/多行/字面 shell 片段的正文和 `Skill` 调用。核对资源根目录与原文，不运行正文，不连接实际桌面。
 2. `node --test crates/core/tests/duet/turn.test.mjs`：同文跨轮、重复 AX 节点、分段和流式完成、回执丢失后只读恢复、拒绝混用来源与重发。Linux 用系统 Python 3（GI Atspi 2.0、python-xlib）运行 `python3 -I -B -O crates/core/tests/duet/test_linux_input.py`，只用模拟节点检查接口、草稿、附件、忙状态、同组按钮与回读。不能把这些测试视为模型实际执行了导航和提交。
-3. 另在无 XTEST 的私有显示和私有总线用合成窗口：从前台 XID 和 AX 核对唯一控件，标准 EditableText 只允许 setter。Text/Action 路径以 stdin 传合成多行数据，检查 XRes 真实进程、定向 Ctrl+V、第二次请求无正文、重复检查前后焦点/草稿变化、异进程请求、超时、取消和竞争 owner。只记匹配与次数，原有及后续 owner 不变，不提交。真实 Electron、账号和收发必须另行授权。
+3. 另在无 XTEST 的私有显示和私有总线用合成窗口：从前台 XID 和 AX 核对唯一标题与编辑器，标准 EditableText 只允许 setter。Text/Action 路径以 stdin 传合成多行数据，检查 XRes 真实进程、定向 Ctrl+V、第二次请求无正文、重复检查前后焦点/草稿变化、异进程请求、超时、取消和竞争 owner。只记匹配与次数，原有及后续 owner 不变，不提交。真实 Electron、账号和收发必须另行授权。
+4. 用候选实际加载的脚本和 CUA 操作私有合成窗口。已聚焦空框只有 `Send feedback` 和其他末端控件，`check` 返回接口和指纹。填入后延迟替换末端控件为 `Send`，用原指纹只读 `verify`；只接受同一编辑器、同一局部组、可见启用且主动作有效的唯一精确按钮。标题变为消息正文、编辑器或组替换、失焦、异组、重复、禁用或缺失时拒绝。仅测试回调可激活一次，激活后撤去 Send；检查无多余聚焦、无重复写入、无重复激活，模拟回复按原回合关联。
+5. 不含该随附技能的 F8 也应能直接使用：把 `duet/` 整个复制到全新隔离数据目录的 `skills/duet/`，本地 mock 验证 `source: user`、直接斜杠、多行正文与相对资源。F8 个人技能先解析参数中的 shell 模板；用无害的合成标记验证内联和围栏两种展开均因 `shell: none` 在执行前停止，不应有标记文件或模型请求。这不是 F8 支持的 shell。为传这种原文或不配对的引号，先单独调用 `/duet`，再用普通消息给正文。
 
 ### O2. 内置 task-template
 

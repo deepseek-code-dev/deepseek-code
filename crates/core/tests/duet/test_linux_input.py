@@ -21,6 +21,7 @@ def node(role, name='', *children):
     n.get_child_count.side_effect = n.children.__len__
     n.get_child_at_index.side_effect = n.children.__getitem__
     n.get_role_name.return_value = role
+    n.get_attributes.return_value = {}
     n.get_name.return_value = name
     n.get_action_name.return_value = 'press'
     n.get_interfaces.return_value = {'Text', 'Action'}
@@ -64,11 +65,90 @@ class InputTests(unittest.TestCase):
         self.entry.get_character_count.return_value = -1
         self.refuse()
 
+    def fill(self, text='body'):
+        self.entry.get_character_count.return_value = len(text)
+        self.entry.get_text.return_value = text
+
+    def test_empty_feedback_only_then_new_or_replaced_send(self):
+        self.group.children.remove(self.send)
+        stamp, kind = helper.composer(self.frame, '')
+        self.assertEqual(kind, 'paste')
+        other = node('push button', 'Voice')
+        self.group.children.append(other)
+        other.get_action_name.return_value = 'other'
+        helper.composer(self.frame, '', pin=stamp)
+        self.fill()
+        self.refuse('body')  # Feedback and an unrelated control never count.
+        self.group.children[-1] = self.send
+        helper.composer(self.frame, 'body', pin=stamp)
+        self.group.children[-1] = node('push button', 'Send')
+        helper.composer(self.frame, 'body', pin=stamp)
+        self.group.children.pop()
+        self.refuse('body')
+
+    def test_disabled_empty_send_is_not_permission_to_submit(self):
+        self.send.flags.remove(S.ENABLED)
+        stamp, _ = helper.composer(self.frame, '')
+        self.fill()
+        self.refuse('body')
+        self.group.children[-1] = node('tool bar', '', node('push button', 'Send'))
+        helper.composer(self.frame, 'body', pin=stamp)
+
     def test_never_accept_feedback_or_unrelated_button(self):
         self.group.children.remove(self.send)
-        self.refuse()
         self.frame.children.append(self.send)
         self.refuse()
+        self.fill()
+        self.refuse('body')
+        self.frame.children = [self.title, node('panel', '', self.group, self.send)]
+        self.refuse('body')
+        self.frame.children = [self.title, self.group]
+        self.group.children.append(node('panel', '', self.send))
+        self.refuse('body')
+
+    def test_visible_unique_heading_not_link_history_or_message(self):
+        for other in [node('static', 'Claude Duet'), node('label', 'Claude Duet'),
+                      node('link', '', self.title), node('log', '', self.title),
+                      node('article', '', self.title), node('button', 'Claude Duet')]:
+            self.frame.children[0] = other
+            self.refuse()
+        header = node('landmark', '', node('static', 'Claude Duet'))
+        header.get_attributes.return_value = {'xml-roles': 'banner'}
+        self.frame.children[0] = header
+        helper.composer(self.frame, '')
+        self.frame.children.append(self.title)
+        self.refuse()
+        self.frame.children.remove(header)
+        self.title.flags.remove(S.SHOWING)
+        self.refuse()
+
+    def test_filled_requires_one_live_primary_and_focused_editor(self):
+        self.fill()
+        for flag in [S.VISIBLE, S.SHOWING, S.ENABLED, S.SENSITIVE]:
+            self.send.flags.remove(flag)
+            self.refuse('body')
+            self.send.flags.add(flag)
+        for flag in [S.STALE, S.BUSY, S.DEFUNCT]:
+            self.send.flags.add(flag)
+            self.refuse('body')
+            self.send.flags.remove(flag)
+        self.group.children.append(node('button', 'Send'))
+        self.refuse('body')
+        self.group.children.pop()
+        self.send.get_action_name.return_value = 'click'
+        self.refuse('body')
+        self.send.get_action_name.return_value = 'press'
+        self.entry.flags.remove(S.FOCUSED)
+        self.refuse('body')
+
+    def test_pin_rejects_changed_window_frame_editor_or_group(self):
+        stamp, _ = helper.composer(self.frame, '', (1, 2))
+        self.fill()
+        self.assertRaises(helper.Refusal, helper.composer, self.frame, 'body', (1, 3), stamp)
+        for target in [self.frame, self.entry, self.group]:
+            with patch.object(target, 'path', 'new'):
+                self.assertRaisesRegex(helper.Refusal, 'composer changed', helper.composer,
+                                       self.frame, 'body', (1, 2), stamp)
 
     def test_refuse_duplicate_busy_attachment_and_foreign_nodes(self):
         for extra in [node('entry', 'Message Claude Duet'), node('push button', 'Send'),
@@ -96,14 +176,45 @@ class InputTests(unittest.TestCase):
                 self.assertRaises((helper.Refusal, UnicodeError), helper.run, 'paste', 1, 2, data)
             connect.assert_not_called()
 
-    def test_unconfirmed_write_is_not_replayed(self):
+    def run_helper(self, action):
         with patch.dict('os.environ', DISPLAY=':0', XDG_SESSION_TYPE='x11'), \
                 patch.object(helper.display, 'Display') as connect, \
                 patch.object(helper, 'frame_for', return_value=self.frame), \
-                patch.object(helper, 'foreground'), patch.object(helper, 'paste') as paste:
+                patch.object(helper, 'foreground'), patch.object(helper, 'paste') as paste, \
+                patch.object(helper.time, 'sleep') as pause:
+            kind, pin = helper.run('check', 1, 2, b'').split()
+            self.assertEqual(kind, 'paste')
             self.assertRaises(helper.Refusal, helper.run, 'paste', 1, 2, b'body')
+            paste.assert_not_called()
+            action(paste, pause, pin)
+            self.assertTrue(connect.return_value.close.called)
+
+    def test_unconfirmed_write_is_not_replayed(self):
+        def timeout(paste, pause, pin):
+            with patch.object(helper.time, 'monotonic', side_effect=[0, 1, 3]):
+                self.assertRaises(helper.Pending, helper.run, 'paste', 1, 2, b'body', pin)
+            pause.assert_called_once()
             paste.assert_called_once()
-            connect.return_value.close.assert_called_once()
+        self.run_helper(timeout)
+
+    def test_late_text_and_send_only_retry_observation(self):
+        self.group.children.pop()
+
+        def settle(paste, pause, pin):
+            def advance(_):
+                if pause.call_count == 1:
+                    self.fill()
+                else:
+                    self.group.children.append(self.send)
+            pause.side_effect = advance
+            self.assertEqual(helper.run('paste', 1, 2, b'body', pin), 'matched; not submitted')
+            self.assertEqual(pause.call_count, 2)
+            self.entry.path = 'replacement'
+            self.assertRaisesRegex(helper.Refusal, 'composer changed', helper.run,
+                                   'verify', 1, 2, b'body', pin)
+            self.assertEqual(pause.call_count, 2)
+            paste.assert_called_once()
+        self.run_helper(settle)
 
 
 if __name__ == '__main__':

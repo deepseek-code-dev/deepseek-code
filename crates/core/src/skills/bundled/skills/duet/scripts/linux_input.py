@@ -1,5 +1,6 @@
 """One bounded, directed paste into an already focused Duet entry. Never submit."""
 
+import hashlib
 import os
 import re
 import select
@@ -21,6 +22,10 @@ S = Atspi.StateType
 
 class Refusal(Exception):
     pass
+
+
+class Pending(Refusal):
+    """Only a still-empty entry or a not-yet-ready Send may settle."""
 
 
 def require(ok, reason):
@@ -100,47 +105,85 @@ def walk(frame):
         stack.extend((child, parents + (node,)) for child in reversed(list(children(node))))
 
 
-def composer(frame, expected):
+def title_node(node, role, ancestry, headers):
+    # Do not promote a transcript string, sidebar link or a heading's AX mirror.
+    if role not in ("heading", "label", "static"):
+        return False
+    if ancestry & {"link", "heading", "navigation", "list", "list item", "log",
+                   "article", "paragraph", "push button", "button", "entry"}:
+        return False
+    header = role == "heading" or "title bar" in ancestry or headers
+    return header and node.get_name() == "Claude Duet" and {S.VISIBLE, S.SHOWING} <= states(node)
+
+
+def composer(frame, expected, window=(), pin=None):
     entries, buttons, titles = [], [], []
+    roles, headers = {}, set()
     for node, parents in walk(frame):
         role = node.get_role_name()
-        if role not in ("entry", "text", "heading", "label", "static", "push button", "button"):
-            continue
-        name = node.get_name()
-        if name == "Message Claude Duet" and role in ("entry", "text"):
+        roles[node.path] = role
+        if role in ("landmark", "section", "panel"):
+            attrs = node.get_attributes()
+            if attrs.get("tag") == "header" or attrs.get("xml-roles") == "banner":
+                headers.add(node.path)
+        if role in ("entry", "text") and node.get_name() == "Message Claude Duet":
             entries.append((node, parents))
-        elif name == "Claude Duet" and not any(p.get_role_name() == "link" for p in parents):
-            titles.append(node)
+        elif role in ("heading", "label", "static"):
+            if title_node(node, role, {roles[p.path] for p in parents},
+                          any(p.path in headers for p in parents)):
+                titles.append(parents)
         elif role in ("push button", "button"):
+            name = node.get_name()
             require(not re.match(r"^(stop|cancel generation|remove|uploading)\b", name, re.I),
                     "busy or attachment")
             if name == "Send":
                 buttons.append((node, parents))
     entry, parents = unique(entries)
-    send, lineage = unique(buttons)
-    require(any({S.SHOWING, S.VISIBLE} <= states(t) for t in titles), "missing title")
-    common = [p for p, q in zip(parents, lineage) if p.path == q.path]
-    require(common and common[-1].get_role_name() not in
-            ("frame", "window", "document web", "application", "landmark"), "unrelated Send")
-    require(not any(states(p) & {S.BUSY, S.DEFUNCT, S.STALE} for p in parents + lineage),
-            "busy or stale")
+    title_parents = unique(titles)
+    # Anchor at the editor, never search upwards for a panel containing a Send.
+    require(parents and parents[-1].get_role_name() in
+            ("panel", "section", "grouping", "form", "filler", "tool bar"), "no local composer")
+    group = parents[-1]
+    require(all(p.path != group.path for p in title_parents), "unscoped composer")
+    bad = {S.BUSY, S.DEFUNCT, S.STALE}
+    require(not any(states(p) & bad for p in parents), "busy or stale")
     flags = states(entry)
     require({S.VISIBLE, S.SHOWING, S.ENABLED, S.SENSITIVE, S.EDITABLE, S.FOCUSED} <= flags
-            and not flags & {S.BUSY, S.READ_ONLY, S.DEFUNCT, S.STALE}, "unsafe entry")
-    require(send.get_action_name(0) in ("press", "click", "activate")
-            and {S.SHOWING, S.VISIBLE} <= states(send),
-            "unexpected Send")
-    if expected:
-        require({S.ENABLED, S.SENSITIVE} <= states(send), "Send unavailable")
+            and not flags & (bad | {S.READ_ONLY}), "unsafe entry")
     interfaces = set(entry.get_interfaces())
     require("Text" in interfaces, "no Text")
     kind = "setter" if "EditableText" in interfaces else "paste"
-    require(kind == "setter" or ("Action" in interfaces and send.get_action_name(0) == "press"),
-            "unsupported entry")
+    require(kind == "setter" or "Action" in interfaces, "unsupported entry")
+    # Preserve identity across separate check/paste/verify processes without
+    # printing native identifiers. The replaceable end control is NOT identity.
+    identity = (window, frame.app.bus_name, frame.path, group.path, entry.path, kind)
+    stamp = hashlib.sha256(repr(identity).encode()).hexdigest()
+    require(pin is None or pin == stamp, "composer changed")
+
+    ready = False
+    if buttons:
+        send, lineage = unique(buttons)
+        local = lineage[len(parents):]
+        require(len(lineage) >= len(parents) and lineage[len(parents) - 1].path == group.path
+                and (not local or (len(local) == 1 and local[0].get_role_name() == "tool bar")),
+                "unrelated Send")
+        require(not any(states(p) & bad for p in local), "stale control group")
+        flags = states(send)
+        actions = ("press",) if kind == "paste" else ("press", "click", "activate")
+        require(not flags & bad and {S.VISIBLE, S.SHOWING} <= flags
+                and send.get_action_name(0) in actions, "unexpected Send")
+        ready = {S.ENABLED, S.SENSITIVE} <= flags
     count = entry.get_character_count()
-    require((count > 0 if expected else count == 0) and entry.get_text(0, -1) == expected,
-            "draft or readback mismatch")
-    return (frame.app.bus_name, frame.path, entry.path, send.path, kind)
+    if not expected:
+        require(count == 0 and entry.get_text(0, -1) == "", "draft present")
+    else:
+        text = entry.get_text(0, -1)
+        if count == 0 and text == "":
+            raise Pending("entry still empty")
+        require(count > 0 and text == expected, "readback mismatch")
+        if not ready:
+            raise Pending("Send missing or disabled")
+    return stamp, kind
 
 
 @contextmanager
@@ -211,11 +254,12 @@ def paste(d, win, pid, data, recheck):
         d.sync()
 
 
-def run(mode, pid, xid, data):
+def run(mode, pid, xid, data, pin=None):
     require(mode in ("check", "paste", "verify") and pid > 0 and xid > 1, "invalid invocation")
     body = data.decode("utf-8")
     if mode != "check":
         require(body.strip() and "\0" not in body and len(data) <= 65536, "invalid body")
+        require(pin and re.fullmatch(r"[0-9a-f]{64}", pin), "missing check identity")
     require(re.fullmatch(r":\d+(?:\.\d+)?", os.getenv("DISPLAY", "")) and
             os.getenv("XDG_SESSION_TYPE", "x11") == "x11", "local X11 required")
     d = display.Display()
@@ -224,22 +268,29 @@ def run(mode, pid, xid, data):
         win = d.create_resource_object("window", xid)
 
         def inspect(expected):
-            result = composer(frame_for(d, win, pid), expected)
-            foreground(d, win, pid)
-            return result
+            frame = frame_for(d, win, pid)
+            try:
+                return composer(frame, expected, (pid, xid), pin)
+            finally:
+                foreground(d, win, pid)
 
-        identity = inspect(body if mode == "verify" else "")
         if mode == "check":
-            return identity[-1]
+            stamp, kind = inspect("")
+            return f"{kind} {stamp}"
         if mode == "paste":
-            require(identity[-1] == "paste", "EditableText present")
-
             def recheck():
-                require(inspect("") == identity, "composer changed")
+                require(inspect("")[-1] == "paste", "EditableText present")
 
             paste(d, win, pid, data, recheck)
-            require(inspect(body) == identity, "composer changed")
-        return "matched; not submitted"
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                inspect(body)
+                return "matched; not submitted"
+            except Pending:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)  # Read-only: never repeat delivery.
     finally:
         d.close()
 
@@ -247,10 +298,11 @@ def run(mode, pid, xid, data):
 if __name__ == "__main__":
     try:
         signal.alarm(60)
-        mode, pid, xid = sys.argv[1:]
+        mode, pid, xid, *pins = sys.argv[1:]
+        require(len(pins) == (0 if mode == "check" else 1), "invalid arguments")
         data = b"" if mode == "check" else sys.stdin.buffer.read(65537)
         signal.alarm(15)
-        print(run(mode, int(pid), int(xid, 0), data))
+        print(run(mode, int(pid), int(xid, 0), data, pins[0] if pins else None))
     except Refusal as exc:
         sys.exit(f"Stopped; not submitted: {exc}")
     except Exception:
