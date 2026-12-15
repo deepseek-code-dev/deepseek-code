@@ -50,9 +50,10 @@ impl TalkerDecoder {
         &self,
         mut hidden: Tensor,
         states: &mut [(usize, &mut [AnyKVCache])],
+        project: impl Fn(&Projection, &Tensor) -> Result<Tensor> + Copy + Sync,
     ) -> Result<(Tensor, Tensor)> {
         for (layer_idx, layer) in self.layers.iter().enumerate() {
-            hidden = layer.step::<1>(&hidden, |q, k, v| {
+            hidden = layer.step(&hidden, project, |q, k, v| {
                 // Each passage may have started at a different time. Do not pad
                 // the histories or allow attention across passage boundaries.
                 let outputs = states
@@ -73,6 +74,7 @@ impl TalkerDecoder {
             })?;
         }
         let hidden = ops::rms_norm(&hidden, &self.norm, EPS)?;
+        // Even during prefill, the codec head sees only the last position.
         let logits = self.head.forward(&hidden)?;
         Ok((hidden, logits))
     }
@@ -132,10 +134,14 @@ impl Predictor {
         Ok(predictor)
     }
 
+    pub(super) fn supports_batched_prefill(&self) -> bool {
+        self.prefill_mask.is_some()
+    }
+
     fn prefill(&self, input: &Tensor, mask: &Tensor, cache: &mut [AnyKVCache]) -> Result<Tensor> {
         let mut hidden = input.clone();
         for (layer, kv) in self.layers.iter().zip(cache) {
-            hidden = layer.step::<2>(&hidden, |q, k, v| {
+            hidden = layer.step(&hidden, Projection::prefill, |q, k, v| {
                 let (q, k) = self.rope.apply(q, k, 0)?;
                 let (k, v) = kv.update(&k, v)?;
                 prefill_attention(&q, &k, &v, mask)
@@ -158,7 +164,7 @@ impl Predictor {
         for (group, head) in self.heads.iter().enumerate() {
             if group > 0 {
                 for (layer, kv) in self.layers.iter().zip(&mut cache) {
-                    hidden = layer.step::<1>(&hidden, |q, k, v| {
+                    hidden = layer.step(&hidden, Projection::forward, |q, k, v| {
                         attention(q, k, v, &self.rope, kv, group + 1)
                     })?;
                 }
@@ -226,32 +232,28 @@ impl Layer {
         })
     }
 
-    fn step<const SEQ: usize>(
+    fn step(
         &self,
         x: &Tensor,
+        project: impl Fn(&Projection, &Tensor) -> Result<Tensor> + Sync,
         attend: impl FnOnce(&Tensor, &Tensor, &Tensor) -> Result<Tensor>,
     ) -> Result<Tensor> {
-        let batch = x.dim(0)?;
-        let project = if SEQ == 2 {
-            Projection::prefill
-        } else {
-            Projection::forward
-        };
+        let (batch, seq, _) = x.dims3()?;
         let input = ops::rms_norm(x, &self.input_norm, EPS)?;
         // Let workers finishing one projection take rows from the others.
         let (q, (k, v)) = rayon::join(
             || project(&self.q, &input),
             || rayon::join(|| project(&self.k, &input), || project(&self.v, &input)),
         );
-        let q = ops::rms_norm(&q?.reshape((batch, SEQ, 16, 128))?, &self.q_norm, EPS)?;
-        let k = ops::rms_norm(&k?.reshape((batch, SEQ, 8, 128))?, &self.k_norm, EPS)?;
-        let v = v?.reshape((batch, SEQ, 8, 128))?;
+        let q = ops::rms_norm(&q?.reshape((batch, seq, 16, 128))?, &self.q_norm, EPS)?;
+        let k = ops::rms_norm(&k?.reshape((batch, seq, 8, 128))?, &self.k_norm, EPS)?;
+        let v = v?.reshape((batch, seq, 8, 128))?;
         let attn = attend(
             &q.transpose(1, 2)?,
             &k.transpose(1, 2)?,
             &v.transpose(1, 2)?,
         )?;
-        let residual = (x + project(&self.o, &attn.reshape((batch, SEQ, ()))?)?)?;
+        let residual = (x + project(&self.o, &attn.reshape((batch, seq, ()))?)?)?;
         let h = ops::rms_norm(&residual, &self.post_norm, EPS)?;
         let (gate, up) = rayon::join(
             || -> Result<_> { Ok(ops::silu(&project(&self.gate, &h)?)?) },

@@ -26,23 +26,28 @@ impl Projection {
         })
     }
 
-    // The predictor starts each audio frame with two positions per passage.
+    // The predictor starts a frame with two positions per passage. The talker
+    // prefills just the first text position after the common voice prefix.
     // Unlike single-token GEMV, Candle's GEMM sums along the input axis in
     // order. Vectorize across positions instead, without repacking weights.
     pub(super) fn prefill(&self, input: &Tensor) -> Result<Tensor> {
         let (batch, seq, width) = input.dims3()?;
         let (rows, cols) = self.weights.dims2()?;
-        ensure!(seq == 2 && width == cols, "invalid prefill input");
+        ensure!(
+            (1..=MAX_BATCH).contains(&batch)
+                && (seq == 2 || (seq == 1 && batch > 1))
+                && width == cols,
+            "invalid prefill input"
+        );
         ensure!(
             rows % 4 == 0 && width % DEPTH == 0,
             "invalid prefill weights"
         );
         let x = input.flatten_all()?.to_vec1::<f32>()?;
-        let data = match batch {
-            1..=4 => self.prefill_rows::<8>(&x, rows, width)?,
-            5..=8 => self.prefill_rows::<16>(&x, rows, width)?,
-            9..=MAX_BATCH => self.prefill_rows::<20>(&x, rows, width)?,
-            _ => anyhow::bail!("invalid prefill batch size"),
+        let data = match batch * seq {
+            2..=8 => self.prefill_rows::<8>(&x, rows, width)?,
+            9..=16 => self.prefill_rows::<16>(&x, rows, width)?,
+            _ => self.prefill_rows::<20>(&x, rows, width)?,
         };
         Ok(Tensor::from_vec(data, (batch, seq, rows), &Device::Cpu)?)
     }
@@ -285,7 +290,12 @@ mod tests {
             assert!(projection.prefill(&input).is_err());
         }
         let projection = Projection::new(&Tensor::zeros((512, 512), DType::BF16, cpu)?)?;
-        for shape in [(MAX_BATCH + 1, 2, 512), (1, 1, 512), (1, 2, 64)] {
+        for shape in [
+            (MAX_BATCH + 1, 2, 512),
+            (MAX_BATCH + 1, 1, 512),
+            (1, 1, 512),
+            (1, 2, 64),
+        ] {
             let input = Tensor::zeros(shape, DType::F32, cpu)?;
             assert!(projection.prefill(&input).is_err());
         }
@@ -305,17 +315,20 @@ mod tests {
             .narrow(0, 4, 260)?;
         let projection = Projection::new(&w)?;
         let wt = w.to_dtype(DType::F32)?.t()?;
-        for batch in 1..=MAX_BATCH {
-            let x = Tensor::randn(0f32, 1., (batch, 3, width), cpu)?.narrow(1, 1, 2)?;
+        for (batch, seq) in (1..=MAX_BATCH)
+            .map(|n| (n, 2))
+            .chain((2..=MAX_BATCH).map(|n| (n, 1)))
+        {
+            let x = Tensor::randn(0f32, 1., (batch, 3, width), cpu)?.narrow(1, 1, seq)?;
             let actual = projection.prefill(&x)?;
-            assert_eq!(actual.dims(), &[batch, 2, 260]);
-            let x = x.reshape((batch * 2, width))?;
+            assert_eq!(actual.dims(), &[batch, seq, 260]);
+            let x = x.reshape((batch * seq, width))?;
             let part = |i| x.narrow(1, i, DEPTH)?.matmul(&wt.narrow(0, i, DEPTH)?);
             let expected = (part(0)? + part(DEPTH)?)?;
             assert_eq!(
                 actual.flatten_all()?.to_vec1::<f32>()?,
                 expected.flatten_all()?.to_vec1::<f32>()?,
-                "batch {batch}"
+                "batch {batch}, sequence {seq}"
             );
         }
         Ok(())

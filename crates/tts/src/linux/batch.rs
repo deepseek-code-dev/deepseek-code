@@ -3,7 +3,7 @@
 
 use super::{
     predictor::{Predictor, TalkerDecoder},
-    projection::MAX_BATCH,
+    projection::{Projection, MAX_BATCH},
     stream,
     waveform::Waveform,
 };
@@ -12,7 +12,7 @@ use candle_core::{DType, Device, Tensor};
 use ring::rand::{SecureRandom, SystemRandom};
 use std::{collections::HashMap, sync::Mutex};
 use talechime_qwen3_tts::{
-    codec_tokens::{CODEC_EOS, CODEC_VOCAB_SIZE},
+    codec_tokens::{CODEC_BOS, CODEC_EOS, CODEC_VOCAB_SIZE},
     generation::{self, GenerationConfig, SamplingContext, SuppressionMask},
     models::{AnyKVCache, TalkerModel},
     tokenizer::TextTokenizer,
@@ -57,6 +57,13 @@ struct Passage {
     token: u32,
     hidden: Tensor,
     frames: Vec<Vec<u32>>,
+}
+
+struct Prompt {
+    cache: Vec<AnyKVCache>,
+    offset: usize,
+    hidden: Tensor,
+    logits: Tensor,
 }
 
 impl Batch {
@@ -118,13 +125,22 @@ impl Batch {
         let mut output = vec![Vec::new(); texts.len()];
         let mut active = Vec::new();
         while !jobs.is_empty() || !active.is_empty() {
-            while active.len() < capacity {
-                let Some(i) = jobs.pop() else { break };
+            while active.len() < capacity && !jobs.is_empty() {
                 ensure!(!cancel.is_cancelled(), "synthesis cancelled");
-                let seed = passage_seed(options.seed, texts.len())?;
-                let p = self.start(i, &texts[i], language, &config, seed)?;
-                if Some(p.token) != config.eos_token_id {
-                    active.push(p);
+                let first = jobs.len().saturating_sub(capacity - active.len());
+                let ids = jobs[first..]
+                    .iter()
+                    .rev()
+                    .map(|&i| self.tokenizer.encode(&texts[i]))
+                    .collect::<Result<Vec<_>>>()?;
+                let prompts = self.prefill(&ids, language, cancel)?;
+                for ((i, ids), prompt) in jobs.drain(first..).rev().zip(ids).zip(prompts) {
+                    ensure!(!cancel.is_cancelled(), "synthesis cancelled");
+                    let seed = passage_seed(options.seed, texts.len())?;
+                    let p = self.start(i, &ids, prompt, &config, seed)?;
+                    if Some(p.token) != config.eos_token_id {
+                        active.push(p);
+                    }
                 }
             }
             if active.is_empty() {
@@ -165,15 +181,103 @@ impl Batch {
         Ok(output.concat())
     }
 
+    fn prefill(
+        &self,
+        ids: &[Vec<u32>],
+        language: Language,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Prompt>> {
+        if ids.len() > 1
+            && ids.iter().all(|id| !id.is_empty())
+            && self.predictor.supports_batched_prefill()
+        {
+            return rayon::scope(|_| self.shared_prefill(ids, language, cancel));
+        }
+        ids.iter()
+            .map(|id| {
+                ensure!(!cancel.is_cancelled(), "synthesis cancelled");
+                let mut cache = self.talker.new_kv_caches(0);
+                let (hidden, logits) =
+                    self.talker
+                        .prefill_custom_voice(id, Speaker::Serena, language, &mut cache)?;
+                let offset = hidden.dim(1)?;
+                Ok(Prompt {
+                    cache,
+                    offset,
+                    hidden: hidden.narrow(1, offset - 1, 1)?,
+                    logits,
+                })
+            })
+            .collect()
+    }
+
+    fn shared_prefill(
+        &self,
+        ids: &[Vec<u32>],
+        language: Language,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Prompt>> {
+        // Without text, CustomVoice stops just before the first text token.
+        // The role, language and voice are identical within this request.
+        let mut prefix = self.talker.new_kv_caches(0);
+        let (hidden, _) =
+            self.talker
+                .prefill_custom_voice(&[], Speaker::Serena, language, &mut prefix)?;
+        let len = hidden.dim(1)?;
+        ensure!(!cancel.is_cancelled(), "synthesis cancelled");
+        let mut caches = ids
+            .iter()
+            .map(|_| self.talker.new_kv_caches(0))
+            .collect::<Vec<_>>();
+        // A zero-length append returns the full prefix without advancing it.
+        // CPU concat caches share those tensors but append independently.
+        let empty = Tensor::zeros((1, 8, 0, 128), DType::F32, &Device::Cpu)?;
+        for (layer, kv) in prefix.iter_mut().enumerate() {
+            let (k, v) = kv.update(&empty, &empty)?;
+            for cache in &mut caches {
+                cache[layer].update(&k, &v)?;
+            }
+        }
+        let bos = self.talker.get_codec_embedding(CODEC_BOS)?;
+        let inputs = ids
+            .iter()
+            .map(|id| -> Result<_> {
+                Ok(self
+                    .talker
+                    .get_projected_text_embeddings(&id[..1])?
+                    .add(&bos)?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut states = caches
+            .iter_mut()
+            .map(|cache| (len, cache.as_mut_slice()))
+            .collect::<Vec<_>>();
+        // This token was part of a multi-position GEMM in the original model.
+        let (hidden, logits) =
+            self.decoder
+                .step(Tensor::cat(&inputs, 0)?, &mut states, Projection::prefill)?;
+        caches
+            .into_iter()
+            .enumerate()
+            .map(|(i, cache)| {
+                Ok(Prompt {
+                    cache,
+                    offset: len + 1,
+                    hidden: hidden.narrow(0, i, 1)?,
+                    logits: logits.narrow(0, i, 1)?,
+                })
+            })
+            .collect()
+    }
+
     fn start(
         &self,
         index: usize,
-        text: &str,
-        language: Language,
+        ids: &[u32],
+        prompt: Prompt,
         config: &GenerationConfig,
         seed: Option<u64>,
     ) -> Result<Passage> {
-        let ids = self.tokenizer.encode(text)?;
         let eos = self.talker.get_tts_eos_embed()?;
         let trailing = if ids.len() > 1 {
             Tensor::cat(
@@ -183,23 +287,18 @@ impl Batch {
         } else {
             eos
         };
-        let mut cache = self.talker.new_kv_caches(config.max_new_tokens + 256);
-        let (hidden, logits) =
-            self.talker
-                .prefill_custom_voice(&ids, Speaker::Serena, language, &mut cache)?;
-        let offset = hidden.dim(1)?;
         let mut p = Passage {
             index,
-            cache,
-            offset,
+            cache: prompt.cache,
+            offset: prompt.offset,
             trailing,
             rng: SamplingContext::new(seed),
             penalty: Tensor::zeros((1, CODEC_VOCAB_SIZE), DType::F32, &Device::Cpu)?,
             token: 0,
-            hidden: hidden.narrow(1, offset - 1, 1)?,
+            hidden: prompt.hidden,
             frames: Vec::new(),
         };
-        self.sample(&mut p, logits, config)?;
+        self.sample(&mut p, prompt.logits, config)?;
         Ok(p)
     }
 
@@ -233,7 +332,7 @@ impl Batch {
             states.push((p.offset, p.cache.as_mut_slice()));
         }
         let input = summed.add(&Tensor::cat(&text, 0)?)?;
-        let (hidden, logits) = self.decoder.step(input, &mut states)?;
+        let (hidden, logits) = self.decoder.step(input, &mut states, Projection::forward)?;
         for (i, p) in active.iter_mut().enumerate() {
             p.offset += 1;
             p.hidden = hidden.narrow(0, i, 1)?;
@@ -285,6 +384,53 @@ mod tests {
         Ok(())
     }
 
+    fn check_prompt_states(batch: &Batch, cancel: &CancellationToken) -> Result<()> {
+        let empty = Tensor::zeros((1, 8, 0, 128), DType::F32, &Device::Cpu)?;
+        let check = |a: &Tensor, b: &Tensor| -> Result<()> {
+            assert_eq!(a.dims(), b.dims());
+            let bits = |t: &Tensor| -> Result<_> {
+                Ok(t.flatten_all()?
+                    .to_vec1::<f32>()?
+                    .into_iter()
+                    .map(f32::to_bits))
+            };
+            assert!(
+                bits(a)?.eq(bits(b)?),
+                "prompt state differs from serial prefill"
+            );
+            Ok(())
+        };
+        for (lang, texts) in [
+            (Language::Chinese, ["武汉今天", "明天更冷", "武汉明天"]),
+            (Language::English, ["Snow today", "Ice", "Snow tomorrow"]),
+        ] {
+            let ids = texts
+                .iter()
+                .map(|s| batch.tokenizer.encode(s))
+                .collect::<Result<Vec<_>>>()?;
+            let prompts = batch.prefill(&ids, lang, cancel)?;
+            assert_eq!(prompts.len(), ids.len());
+            for (mut prompt, id) in prompts.into_iter().zip(&ids) {
+                let mut reference = batch
+                    .prefill(std::slice::from_ref(id), lang, cancel)?
+                    .pop()
+                    .unwrap();
+                assert_eq!(prompt.offset, reference.offset);
+                assert_eq!(prompt.cache.len(), reference.cache.len());
+                check(&prompt.hidden, &reference.hidden)?;
+                check(&prompt.logits, &reference.logits)?;
+                for (a, b) in prompt.cache.iter_mut().zip(&mut reference.cache) {
+                    let (k, v) = a.update(&empty, &empty)?;
+                    let (rk, rv) = b.update(&empty, &empty)?;
+                    assert_eq!(k.dim(2)?, prompt.offset);
+                    check(&k, &rk)?;
+                    check(&v, &rv)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires 0.6B weights, AVX2/FMA and ten CPU threads"]
     fn batched_predictor_matches_streaming_pcm() -> Result<()> {
@@ -313,6 +459,7 @@ mod tests {
             ..Default::default()
         };
         let cancel = CancellationToken::new();
+        check_prompt_states(batch, &cancel)?;
         let lang = Language::Chinese;
         let budget = Mutex::new(options.max_length * texts.len());
         let mut reference = Vec::new();
