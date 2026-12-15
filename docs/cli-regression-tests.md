@@ -2741,7 +2741,7 @@ cargo check --locked -p deepseek-code-cli --all-targets
 
 ### I61. idle 压缩完成后刷新状态栏与 `ensure_request_fits` 硬容量校验恢复
 
-输入框上边线：用小窗口模型，`/autocompact 80`，分别在剩余 21%、20%、5%、0% 时检查空闲和运行中右侧提示（5% 及以下为警告色）。关闭自动压缩改看整个窗口，未知窗口不提示。40、60、80、160 列按上箭头；空间不足先去掉左侧 History，再去掉右侧提示，不能截断。检查 `/continue` 接入、`--resume`、压缩、`/clear` 和换大窗口后与状态栏用量一致。
+输入框上边线：用普通窗口、`/autocompact 80`，检查空闲和运行中右侧先显示 `x% until reminder compact`，70% 软提醒不切换，达到 75% 强提醒但未压缩时切换为 `x% until auto-compact`。至少 1M 的窗口默认按 40% → 45% 切换。两阶段分别按当前目标的剩余比例检查 21% 隐藏、20% 显示、5% 及以下为警告色。自定义自动阈值不高于提醒时只看自动压缩；关闭自动压缩时提醒仍有效，提醒后改看整个窗口，未知窗口不提示。40、60、80、160 列按上箭头；空间不足先去掉左侧 History，再去掉右侧提示，不能截断。检查 `/continue` 接入、`--resume`、压缩、`/clear` 和换大窗口后与状态栏用量一致。
 
 改动范围：`crates/cli/src/main.rs`、`crates/core/src/native_engine/history_replay.rs`。
 
