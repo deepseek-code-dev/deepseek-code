@@ -157,6 +157,16 @@ fn main() {
         eprintln!("{error}. Use dc-server --help for supported options.");
         std::process::exit(2)
     });
+    // Candle 0.11 otherwise parses /proc/cpuinfo for every TTS matrix multiply.
+    // Make Rayon's existing default explicit while startup is still single-threaded.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("RAYON_NUM_THREADS").is_none()
+        && std::env::var_os("RAYON_RS_NUM_CPUS").is_none()
+    {
+        if let Ok(threads) = std::thread::available_parallelism() {
+            std::env::set_var("RAYON_NUM_THREADS", threads.to_string());
+        }
+    }
     if let Err(error) = run(args) {
         eprintln!("dc-server: {error}");
         std::process::exit(1);

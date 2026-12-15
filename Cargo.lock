@@ -2903,8 +2903,12 @@ name = "deepseek-code-tts"
 version = "3.1.0"
 dependencies = [
  "anyhow",
+ "candle-core",
  "hex",
  "hound",
+ "iana-time-zone",
+ "rayon",
+ "regex",
  "reqwest 0.12.28",
  "ring",
  "talechime-qwen3-tts",

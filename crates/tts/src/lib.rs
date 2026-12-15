@@ -1,22 +1,33 @@
 //! Local Qwen3-TTS. The downloader never receives the text being spoken.
+//!
+//! In `auto` mode the server's time zone (TZ or system setting) selects the first
+//! download source: ModelScope for mainland China, Hugging Face otherwise. If a
+//! download fails, the other source is tried. Set `DEEPSEEK_CODE_TTS_SOURCE` to
+//! `modelscope` or `huggingface` to use only that source, e.g. in a UTC container.
 
+#[cfg(target_os = "linux")]
+mod linux;
 mod model;
 
 use anyhow::{ensure, Context, Result};
+#[cfg(target_os = "linux")]
+use linux::Model;
 use std::{io::Cursor, path::PathBuf, sync::Arc};
-use talechime_qwen3_tts::{auto_device, Language, Qwen3TTS, Speaker, SynthesisOptions};
+use talechime_qwen3_tts::{auto_device, Language, SynthesisOptions};
+#[cfg(not(target_os = "linux"))]
+use talechime_qwen3_tts::{Qwen3TTS as Model, Speaker};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-/// Clones share one model and serialize inference to limit peak memory.
+/// Clones share model weights and serialize requests to limit peak memory.
 #[derive(Clone)]
 pub struct Tts {
     cache: PathBuf,
-    model: Arc<Mutex<Option<Qwen3TTS>>>,
+    model: Arc<Mutex<Option<Model>>>,
 }
 
 impl Tts {
-    /// Does not touch disk, initialize a device or contact ModelScope.
+    /// Does not touch disk, initialize a device or contact a model host.
     pub fn new(cache: PathBuf) -> Self {
         Self {
             cache,
@@ -36,23 +47,27 @@ impl Tts {
             if model.is_none() {
                 let dir = model::prepare(&cache, &cancel)?;
                 let path = dir.to_str().context("invalid TTS cache path")?;
-                *model = Some(Qwen3TTS::from_pretrained(path, auto_device()?)?);
+                *model = Some(Model::from_pretrained(path, auto_device()?)?);
             }
             ensure!(!cancel.is_cancelled(), "synthesis cancelled");
-            let model = model.as_ref().unwrap();
-            let mut session = model.synthesize_streaming(
-                &text,
-                Speaker::Serena,
-                language(&text),
-                SynthesisOptions {
-                    chunk_frames: 50,
-                    ..Default::default()
-                },
-            )?;
-            let mut samples = Vec::new();
-            while let Some(chunk) = session.next_chunk_with_cancel(|| cancel.is_cancelled())? {
-                samples.extend(chunk.samples);
-            }
+            let model = model.as_mut().unwrap();
+            let language = language(&text);
+            let options = SynthesisOptions {
+                chunk_frames: 50,
+                ..Default::default()
+            };
+            #[cfg(target_os = "linux")]
+            let samples = model.synthesize(text, language, options, &cancel)?;
+            #[cfg(not(target_os = "linux"))]
+            let samples = {
+                let mut session =
+                    model.synthesize_streaming(&text, Speaker::Serena, language, options)?;
+                let mut samples = Vec::new();
+                while let Some(chunk) = session.next_chunk_with_cancel(|| cancel.is_cancelled())? {
+                    samples.extend(chunk.samples);
+                }
+                samples
+            };
             ensure!(!cancel.is_cancelled(), "synthesis cancelled");
             wav(&samples)
         })

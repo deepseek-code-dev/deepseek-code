@@ -1,0 +1,299 @@
+//! Long Chinese prompts with compact numeric ranges can lose alignment and
+//! generate silence until the model's frame limit. Restart at natural pauses.
+
+use anyhow::{ensure, Context, Result};
+use candle_core::{safetensors, DType};
+use rayon::prelude::*;
+use regex::{Captures, Regex};
+use std::path::Path;
+use std::sync::{LazyLock, Mutex};
+use talechime_qwen3_tts::{
+    tokenizer::TextTokenizer, Device, Language, Qwen3TTS, Speaker, SynthesisOptions,
+};
+use tokio_util::sync::CancellationToken;
+
+pub(super) struct Model {
+    workers: Vec<Qwen3TTS>,
+}
+
+impl Model {
+    pub(super) fn from_pretrained(path: &str, device: Device) -> Result<Self> {
+        // Single-token CPU projections are serial. Run independent passages on
+        // the same Rayon pool; beyond four streams memory bandwidth dominates.
+        let count = rayon::current_num_threads().min(4);
+        if !device.is_cpu() || count == 1 {
+            return Ok(Self {
+                workers: vec![Qwen3TTS::from_pretrained(path, device)?],
+            });
+        }
+
+        // Qwen3TTS is Send but not Sync. Convert the pinned 0.6B weights once
+        // so each worker gets private state but shares Candle's tensor storage.
+        let dir = Path::new(path);
+        let mut weights = safetensors::load(dir.join("model.safetensors"), &device)?;
+        for tensor in weights.values_mut() {
+            *tensor = tensor.to_dtype(DType::F32)?;
+        }
+        let mut decoder =
+            safetensors::load(dir.join("speech_tokenizer/model.safetensors"), &device)?;
+        // Preset voices never encode reference audio.
+        decoder.retain(|key, _| key.starts_with("decoder."));
+        let mut workers = Vec::with_capacity(count);
+        for _ in 0..count {
+            let tokenizer = TextTokenizer::from_pretrained(path)?;
+            workers.push(Qwen3TTS::from_weights(
+                &weights, &decoder, tokenizer, &device,
+            )?);
+        }
+        Ok(Self { workers })
+    }
+
+    pub(super) fn synthesize(
+        &mut self,
+        text: String,
+        language: Language,
+        options: SynthesisOptions,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<f32>> {
+        let passages = passages(text, language);
+        let remaining = Mutex::new(options.max_length);
+        render(&mut self.workers, &passages, cancel, |worker, text| {
+            let mut options = options.clone();
+            options.max_length = *remaining.lock().unwrap();
+            ensure!(options.max_length > 0, "TTS frame limit reached");
+            let mut session =
+                worker.synthesize_streaming(text, Speaker::Serena, language, options)?;
+            let mut samples = Vec::new();
+            let mut frames = 0;
+            while let Some(chunk) = session.next_chunk_with_cancel(|| cancel.is_cancelled())? {
+                let generated = session.frames_generated();
+                charge_frames(&remaining, generated - frames)?;
+                frames = generated;
+                samples.extend(chunk.samples);
+            }
+            Ok(samples)
+        })
+    }
+}
+
+// Streams can finish chunks concurrently. Never admit more than one request's
+// frame limit, even if each session started with the full budget.
+fn charge_frames(remaining: &Mutex<usize>, frames: usize) -> Result<()> {
+    let mut left = remaining.lock().unwrap();
+    *left = left
+        .checked_sub(frames)
+        .context("TTS frame limit reached")?;
+    Ok(())
+}
+
+fn render<W: Send>(
+    workers: &mut [W],
+    passages: &[String],
+    cancel: &CancellationToken,
+    synthesize: impl Fn(&mut W, &str) -> Result<Vec<f32>> + Sync,
+) -> Result<Vec<f32>> {
+    ensure!(!cancel.is_cancelled(), "synthesis cancelled");
+    if let [text] = passages {
+        return synthesize(&mut workers[0], text);
+    }
+    // Start long passages first to reduce the final wait. Each job owns its
+    // original output slot, and the queue lock is never held during inference.
+    let mut output = vec![Vec::new(); passages.len()];
+    let mut jobs: Vec<_> = passages.iter().zip(&mut output).collect();
+    if workers.len() == 1 {
+        jobs.reverse();
+    } else {
+        jobs.sort_by_key(|(text, _)| text.chars().count());
+    }
+    let jobs = Mutex::new(jobs);
+    let count = workers.len().min(passages.len());
+    workers[..count].par_iter_mut().try_for_each(|worker| {
+        while !cancel.is_cancelled() {
+            let Some((text, slot)) = jobs.lock().unwrap().pop() else {
+                break;
+            };
+            *slot = synthesize(worker, text).inspect_err(|_| cancel.cancel())?;
+        }
+        Ok::<_, anyhow::Error>(())
+    })?;
+    ensure!(!cancel.is_cancelled(), "synthesis cancelled");
+    Ok(output.concat())
+}
+
+fn passages(text: String, language: Language) -> Vec<String> {
+    if language != Language::Chinese {
+        return vec![text];
+    }
+    let mut passages = Vec::new();
+    let mut start = 0;
+    let mut length = 0;
+    for (i, c) in text.char_indices() {
+        if !c.is_whitespace() {
+            length += 1;
+        }
+        // Keep short fragments together. Never cut through a number or a word.
+        if (length >= 16 && matches!(c, '。' | '！' | '？' | '；' | '\n'))
+            || (length >= 32 && c == '，')
+        {
+            let end = i + c.len_utf8();
+            passages.push(spoken_units(text[start..end].trim()));
+            start = end;
+            length = 0;
+        }
+    }
+    let rest = text[start..].trim();
+    if !rest.is_empty() {
+        passages.push(spoken_units(rest));
+    }
+    passages
+}
+
+fn spoken_units(text: &str) -> String {
+    static QUANTITY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?<a>-?[0-9]+(?:\.[0-9]+)?)(?:[–-](?<b>-?[0-9]+(?:\.[0-9]+)?))?(?<unit>℃|%)",
+            r"|(?<from>[0-9]+)–(?<to>[0-9]+)"
+        ))
+        .unwrap()
+    });
+    QUANTITY
+        .replace_all(text, |caps: &Captures<'_>| {
+            let Some(unit) = caps.name("unit") else {
+                return format!("{}到{}", &caps["from"], &caps["to"]);
+            };
+            let speak = |n: &str| match unit.as_str() {
+                "℃" => format!("{}摄氏度", n.replace('-', "零下")),
+                _ => format!("百分之{}", n.replace('-', "负")),
+            };
+            let first = speak(&caps["a"]);
+            match caps.name("b") {
+                Some(last) => format!("{first}到{}", speak(last.as_str())),
+                None => first,
+            }
+        })
+        .into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_each_passage_once_and_restores_input_order() -> Result<()> {
+        let texts = ["1", "333", "22", "4444"].map(str::to_owned);
+        for count in [1, 2, 4] {
+            let mut workers = vec![0; count];
+            let audio = render(
+                &mut workers,
+                &texts,
+                &CancellationToken::new(),
+                |n, text| {
+                    *n += 1;
+                    Ok(vec![text.parse()?])
+                },
+            )?;
+            assert_eq!(audio, [1., 333., 22., 4444.]);
+            assert_eq!(workers.iter().sum::<usize>(), texts.len());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_chunks_share_one_frame_limit_and_stop_on_error() {
+        let cancel = CancellationToken::new();
+        let remaining = Mutex::new(120);
+        let texts = ["一", "二", "三", "四"].map(str::to_owned);
+        let result = render(&mut [(); 2], &texts, &cancel, |_, _| {
+            charge_frames(&remaining, 50)?;
+            Ok(vec![1.])
+        });
+        assert_eq!(result.unwrap_err().to_string(), "TTS frame limit reached");
+        assert_eq!(*remaining.lock().unwrap(), 20);
+        assert!(cancel.is_cancelled());
+    }
+
+    #[test]
+    fn cancellation_skips_queued_passages_and_discards_partial_audio() {
+        let cancel = CancellationToken::new();
+        let texts = ["第一句", "第二句"].map(str::to_owned);
+        let mut calls = [0];
+        let result = render(&mut calls, &texts, &cancel, |n, _| {
+            *n += 1;
+            cancel.cancel();
+            Ok(vec![1.])
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, [1]);
+        assert!(render(&mut [()], &texts[..1], &cancel, |_, _| unreachable!()).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires local 0.6B CustomVoice weights and at least two CPU threads"]
+    fn shared_weights_match_serial_pcm() -> Result<()> {
+        let path = std::env::var("TTS_TEST_MODEL")?;
+        let texts = ["武汉今天", "北部山区有小雨雪", "明天更冷", "请注意保暖"].map(str::to_owned);
+        let probe = |model: &mut Qwen3TTS, text: &str| {
+            let options = SynthesisOptions {
+                seed: Some(42),
+                max_length: 8,
+                chunk_frames: 50,
+                ..Default::default()
+            };
+            let mut session =
+                model.synthesize_streaming(text, Speaker::Serena, Language::Chinese, options)?;
+            Ok(session.next_chunk()?.context("no samples")?.samples)
+        };
+        let cancel = CancellationToken::new();
+        let serial = Qwen3TTS::from_pretrained(&path, Device::Cpu)?;
+        let expected = render(&mut [serial], &texts, &cancel, probe)?;
+        let mut model = Model::from_pretrained(&path, Device::Cpu)?;
+        assert!(model.workers.len() > 1);
+        let actual = render(&mut model.workers, &texts, &cancel, probe)?;
+        assert!(actual == expected, "parallel PCM differs from serial");
+        Ok(())
+    }
+
+    #[test]
+    fn speaks_signed_temperatures_and_both_ends_of_ranges() {
+        assert_eq!(
+            spoken_units("12 月 14 日，3℃ 到 -1℃，湿度 65–95%，北风 3–4 级。"),
+            "12 月 14 日，3摄氏度 到 零下1摄氏度，湿度 百分之65到百分之95，北风 3到4 级。"
+        );
+        assert_eq!(spoken_units("-2.5–0℃"), "零下2.5摄氏度到0摄氏度");
+        assert_eq!(
+            spoken_units("2026-12-14，Rust 1.90"),
+            "2026-12-14，Rust 1.90"
+        );
+    }
+
+    #[test]
+    fn restarts_at_natural_pauses_without_losing_the_last_clause() {
+        let heading = "武汉今天（12 月 14 日，周一）正处在一轮寒潮雨雪过程中：";
+        let sentence = "今晚天气会明显变差：全市转为大雪到暴雪，南部还会出现冻雨或冰粒。";
+        let ending = "注意安全";
+        let text = format!("{heading}\r\n\r\n{sentence}\n\n{ending}");
+        assert_eq!(
+            passages(text, Language::Chinese),
+            [heading, sentence, ending]
+        );
+        let clause = "雪".repeat(32);
+        let text = format!("{clause}，{ending}");
+        let parts = passages(text.clone(), Language::Chinese);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts.concat(), text);
+    }
+
+    #[test]
+    fn leaves_short_fragments_english_and_unbroken_words_together() {
+        for (text, language) in [
+            ("请注意！不要开车。".to_owned(), Language::Chinese),
+            (
+                "Rust 1.90, 65–95%.\nNext line.".to_owned(),
+                Language::English,
+            ),
+            ("晴".repeat(500), Language::Chinese),
+        ] {
+            assert_eq!(passages(text.clone(), language), [text]);
+        }
+    }
+}
