@@ -79,13 +79,14 @@ impl SessionRead<'_> {
         )?.exists(params![delivery, segment, call, path])?)
     }
 
-    pub(crate) fn answered_notifications(&self) -> Result<HashSet<String>> {
+    /// Only a committed final answer counts, not a tool step or a cancelled turn.
+    pub(crate) fn final_notification_ids(&self, field: &str) -> Result<HashSet<String>> {
         let mut query = self.0.prepare_cached(
             "SELECT j.value FROM deepseek_code_message_trajectory_requests r
              JOIN deepseek_code_messages m ON m.id=r.message_id
              JOIN deepseek_code_message_turns mt ON mt.message_id=m.id
              JOIN deepseek_code_execution_turns t ON t.id=mt.turn_id
-             JOIN json_each(CASE WHEN json_valid(r.extra_json) THEN r.extra_json END,'$.taskNotificationReplies') j
+             JOIN json_each(CASE WHEN json_valid(r.extra_json) THEN r.extra_json END,?1) j
              WHERE t.status='completed' AND m.role='assistant' AND trim(m.content)<>''
              AND json_valid(r.extra_json) AND json_extract(r.extra_json,'$.source')='native_engine'
              AND json_extract(r.extra_json,'$.status')='completed'
@@ -96,7 +97,7 @@ impl SessionRead<'_> {
                 JOIN deepseek_code_messages tail ON tail.id=other.message_id
                 WHERE other.turn_id=t.id AND (tail.sort_order,tail.rowid)>(m.sort_order,m.rowid))",
         )?;
-        let ids = query.query_map([], |r| r.get(0))?;
+        let ids = query.query_map([field], |r| r.get(0))?;
         Ok(ids.collect::<rusqlite::Result<_>>()?)
     }
 

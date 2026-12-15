@@ -208,6 +208,10 @@ pub(crate) async fn generate_messages_with_options(
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let mut options = options;
+    let previous_pruning = previous_window
+        .as_ref()
+        .and_then(|window| window.get(pruning::CACHE))
+        .cloned();
     let capture =
         crate::native_engine::request_options::CompactionWire::new(previous_window.map(Into::into));
     options.compaction_wire = Some(capture.clone());
@@ -296,7 +300,16 @@ pub(crate) async fn generate_messages_with_options(
     let mut native = json!({"api":"openai-responses","compaction":true,"usage":result["usage"],
             "provider":provider.provider.id,"base_url":provider.provider.base_url.trim_end_matches('/'),"model":provider.model.id});
     native["items"] = Value::Array(items);
-    if let Some(spans) = pruning::prune(provider, options, &original, &mut native, spans).await {
+    if let Some(spans) = pruning::prune(
+        provider,
+        options,
+        &original,
+        &mut native,
+        spans,
+        previous_pruning,
+    )
+    .await
+    {
         native[pruning::SPANS] = json!(spans);
     }
     crate::native_engine::tool_loop::seal_native_window(

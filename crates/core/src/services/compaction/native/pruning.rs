@@ -1,13 +1,20 @@
 //! Responses echoes user messages without their local provenance. Track the number
 //! of text blocks per original input, never inferring boundaries from the text.
 use super::ResolvedProvider;
-use crate::native_engine::{generation, request_options::RequestOptions};
+use crate::native_engine::{
+    generation, provider_runtime, request_options::RequestOptions, token_counter::TokenCounter,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
 pub(crate) const PRUNING_PURPOSE: &str = "compaction-user-pruning";
 pub(super) const SPANS: &str = "user_input_spans_v1";
+pub(super) const CACHE: &str = "user_pruning_v1";
+const MIN_INPUT_TOKENS: u64 = 2_000;
+const OUTPUT_BUDGET: u32 = 4096;
+const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+const COOLDOWN_SECS: i64 = 300;
 pub(crate) type TypedInputs = HashMap<String, Value>;
 // One entry per user item, [] for an ineligible item. [2] is a single
 // two-part input; [1, 1] is two distinct inputs coalesced on an earlier cut.
@@ -114,6 +121,7 @@ pub(super) async fn prune(
     original: &Value,
     window: &mut Value,
     mut spans: InputSpans,
+    previous: Option<Value>,
 ) -> Option<InputSpans> {
     // Accept only a complete ordered echo. A text lookup is ambiguous even
     // when a host row and a real user quote have exactly the same bytes.
@@ -122,6 +130,7 @@ pub(super) async fn prune(
         return None;
     }
     let mut candidates = Vec::new();
+    let mut tokens = 0;
     for (item, lengths) in users(items).zip(&mut spans) {
         if lengths.is_empty() {
             continue;
@@ -137,7 +146,12 @@ pub(super) async fn prune(
             if input.is_empty() {
                 return None;
             }
-            candidates.push(json!({"index":candidates.len()+1,"parts":input.iter().map(|p| &p["text"]).collect::<Vec<_>>()}));
+            let parts: Vec<_> = input.iter().map(|p| p["text"].as_str().unwrap()).collect();
+            tokens += parts
+                .iter()
+                .map(|s| TokenCounter::estimate_text(s))
+                .sum::<u64>();
+            candidates.push(json!({"index":candidates.len()+1,"parts":parts}));
             rest = tail;
         }
         if !rest.is_empty() {
@@ -147,23 +161,62 @@ pub(super) async fn prune(
     if candidates.is_empty() {
         return None;
     }
-    if candidates.len() == 1 {
+    if candidates.len() == 1 || tokens < MIN_INPUT_TOKENS {
         return Some(spans);
     }
 
+    // Never inherit a long-running main turn's high reasoning budget. Omit
+    // the parameter on models without known or configured reasoning support.
+    let mut provider = provider.clone();
+    provider.model.effort = match provider_runtime::auxiliary_effort(&provider) {
+        Some(Some("high" | "xhigh" | "max")) | Some(None) => None,
+        None if provider.model.effort.is_none() => None,
+        _ => Some("medium".into()),
+    };
+    // Cache only a no-op or timeout on the committed boundary. No raw input
+    // or removal plan is reused, even when the next candidate set is identical.
+    let fingerprint = crate::services::turn_context::key(&json!([
+        TASK,
+        provider.provider.id,
+        provider.provider.base_url,
+        provider.model.id,
+        provider.model.effort,
+        OUTPUT_BUDGET,
+        candidates
+    ]));
+    if let Some(cache) = previous.filter(|cache| {
+        cache["key"] == fingerprint
+            && (cache["empty"] == true
+                || cache["retry_after"]
+                    .as_i64()
+                    .is_some_and(|t| t > chrono::Utc::now().timestamp()))
+    }) {
+        window[CACHE] = cache;
+        return Some(spans);
+    }
     let mut options = options
         .compaction("user-pruning")
         .with_purpose(PRUNING_PURPOSE);
     options.compact = false;
     options.compaction_wire = None;
     let input = serde_json::to_string(&candidates).ok()?;
-    let request = generation::generate_with_budget(provider.clone(), TASK, &input, 4096, options);
-    if let Ok(Ok(text)) = tokio::time::timeout(std::time::Duration::from_secs(20), request).await {
-        if let Some(remove) = validated_removals(&text, candidates.len()) {
-            let mut projected = items.clone();
-            spans = apply(&mut projected, spans, &remove);
-            window["model_items"] = Value::Array(projected);
+    let request = generation::generate_with_budget(provider, TASK, &input, OUTPUT_BUDGET, options);
+    match tokio::time::timeout(TIMEOUT, request).await {
+        Ok(Ok(text)) => {
+            if let Some(remove) = validated_removals(&text, candidates.len()) {
+                if remove.is_empty() {
+                    window[CACHE] = json!({"key":fingerprint,"empty":true});
+                } else {
+                    let mut projected = items.clone();
+                    spans = apply(&mut projected, spans, &remove);
+                    window["model_items"] = Value::Array(projected);
+                }
+            }
         }
+        Err(_) => {
+            window[CACHE] = json!({"key":fingerprint,"retry_after":chrono::Utc::now().timestamp() + COOLDOWN_SECS});
+        }
+        Ok(Err(_)) => {}
     }
     Some(spans)
 }

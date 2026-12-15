@@ -198,8 +198,8 @@ async fn run_model_skill(batch: bool) {
             .contains("LAST_INLINE_BODY only-last"));
         let saved = turn_context::load(&paths.data_dir, &parent).unwrap();
         let reminder = turn_context::invoked_skills_reminder(&saved, &[]).unwrap();
-        assert!(reminder.contains("FIRST_INLINE_BODY"));
-        assert!(reminder.contains("LAST_INLINE_BODY only-last"));
+        assert!(reminder.contains("last, first") && reminder.contains("recall"));
+        assert!(!reminder.contains("INLINE_BODY") && !reminder.contains("only-last"));
         assert!(!reminder.contains("Child skill answer"));
     }
     server.abort();

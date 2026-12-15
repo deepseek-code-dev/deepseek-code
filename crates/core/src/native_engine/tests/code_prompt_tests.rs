@@ -607,7 +607,7 @@ fn compaction_git_keeps_identical_user_occurrences_and_their_attachments() {
             .push(turn_context::for_last(&original[..end], vec![block.into()]).unwrap());
     }
     let mut rows = executor.messages.clone();
-    let mut additions = executor.task_additions(&rows);
+    let mut additions = executor.task_additions(&rows, true);
     executor.prepare_compaction_rows(&mut rows, &mut additions);
     assert_eq!(executor.messages, original);
     assert_eq!(rows.len(), original.len() - 1);
@@ -1332,7 +1332,8 @@ async fn memory_live_replay_bytes_after_clear_compression_and_steering() -> Resu
     assert_eq!(rows.len(), 3);
     let first = std::str::from_utf8(&rows[0])?;
     assert!(
-        first.contains("SAVED_SKILL")
+        first.contains("Skills previously loaded before compaction: example")
+            && !first.contains("SAVED_SKILL")
             && first.contains("PLAN_INDEX_C")
             && !first.contains("OLD_RECEIPT_B")
     );

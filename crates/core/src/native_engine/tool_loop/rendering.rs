@@ -123,7 +123,19 @@ impl ToolLoopExecutor {
         let Some(entry) = crate::services::turn_context::for_last(&self.messages, blocks) else {
             return Ok(());
         };
-        let entry = crate::services::turn_context::Entry { skill, ..entry };
+        let mut entry = crate::services::turn_context::Entry { skill, ..entry };
+        // Repeated prompts and native boundaries can have identical text across cuts.
+        if entry.skill.is_some() && entry.blocks.is_empty() {
+            if let Some(id) = self
+                .messages
+                .iter()
+                .rfind(|row| row["role"] == "user")
+                .and_then(|row| row["id"].as_str().or_else(|| row["_delivery_id"].as_str()))
+            {
+                entry.key = format!("message:{id}");
+                entry.occurrence = 0;
+            }
+        }
         let saved = match (
             self.search_config_path
                 .as_deref()
@@ -330,8 +342,12 @@ impl ToolLoopExecutor {
             .collect()
     }
 
-    pub(super) fn task_additions(&self, messages: &[Value]) -> Vec<MessageAdditions> {
-        crate::services::turn_context::task_blocks(&self.turn_context, messages)
+    pub(super) fn task_additions(
+        &self,
+        messages: &[Value],
+        native_cut: bool,
+    ) -> Vec<MessageAdditions> {
+        crate::services::turn_context::task_blocks(&self.turn_context, messages, native_cut)
             .into_iter()
             .map(|blocks| (Vec::new(), blocks))
             .collect()

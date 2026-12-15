@@ -214,6 +214,7 @@ async fn fixture_with_steer(mode: u8, steer: Option<String>) -> Fixture {
                     }
                     17 => r#"{"remove":[{"index":1,"covered_by":9}]}"#,
                     19 => r#"{"remove":[{"index":1,"covered_by":2}]}"#,
+                    20 => r#"{"remove":[]}"#,
                     _ => "not a plan",
                 }
             } else if host_summary { "HOST_SNAPSHOT_SUMMARY" } else { "done" };
@@ -1571,6 +1572,105 @@ async fn base64_model_boundary_native_compaction_projects_stored_protocol_result
 mod model_output;
 
 #[tokio::test]
+async fn sampled_reports_and_peers_are_summarized_but_not_verified() -> anyhow::Result<()> {
+    use deepseek_code_core::db::turn_repo::TurnStatus;
+    use deepseek_code_core::native_engine::tool_loop::EngineEvent;
+    let f = fixture(12).await;
+    let shard = f.store.db.open_session(&f.id)?;
+    let peer = "Peer says the build is green";
+    let report = "<task-notification><task-id>agent</task-id><status>completed</status><result>agent report</result></task-notification>";
+    let failure = "<task-notification><task-id>job</task-id><status>failed</status><result>missing target</result></task-notification>";
+    let success =
+        "<task-notification><task-id>job</task-id><status>completed</status></task-notification>";
+    let mut ids = Vec::new();
+    for (text, origin) in [
+        (peer, "peer"),
+        (report, "task_notification"),
+        (failure, "task_notification"),
+        (success, "task_notification"),
+    ] {
+        ids.push(f.store.append_prompt(&f.id, text, origin)?);
+    }
+    f.store.append_prompt(&f.id, report, "typed")?;
+    shard.write(|w| {
+        let turn = w.start_turn()?;
+        let segment = w.segment(&turn)?;
+        w.message_content(&segment, "Received.")?;
+        w.snapshots(
+            &segment,
+            &json!([{"id":segment,"status":"completed","source":"native_engine",
+                "finishReason":"stop","sampledHostInputs":ids}]),
+        )?;
+        w.finish_turn(&turn, TurnStatus::Cancelled, 10)
+    })?;
+    let compact =
+        || compaction::compact(&f.engine, &f.store.db, &f.id, "gateway", "gpt-6-astra", "");
+    let history = || shard.read(|r| Ok(r.model_history(&ApiFormat::OpenAI)?.0));
+    compact().await?;
+    let first = history()?;
+    for id in &ids {
+        assert_eq!(first.iter().filter(|r| r["_delivery_id"] == *id).count(), 1);
+    }
+    assert!(first
+        .iter()
+        .any(|r| r["origin"] == "peer" && r["content"] == peer));
+    // Exercise the actual final-request snapshot, not just the SQL reader.
+    let mut turn = f.store.db.start_turn_timer(&f.id)?;
+    let segment = turn.ensure_segment()?;
+    let request = serde_json::from_value(json!({
+        "conversation_id":f.id,"messages":first,"assistant_message_id":segment,
+        "provider_id":"gateway","model":"gpt-6-astra","workspace_path":f.dir.path()
+    }))?;
+    let mut events = f.engine.send_message_with_history(request, false).await?;
+    let mut snapshots = Vec::new();
+    while let Some(event) = events.recv().await {
+        match event {
+            EngineEvent::RequestSnapshot(s) if s["status"] == "completed" => snapshots.push(s),
+            EngineEvent::Error(error) => panic!("{error:?}"),
+            _ => {}
+        }
+    }
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0]["sampledHostInputs"], json!(ids));
+    assert!(snapshots[0]["taskNotificationReplies"].is_null());
+    let snapshots = Value::Array(snapshots);
+    shard.write(|w| {
+        w.message_content(&segment, "done")?;
+        w.snapshots(&segment, &snapshots)
+    })?;
+    turn.finish(TurnStatus::Completed)?;
+    let unread = f.store.append_prompt(&f.id, "new peer message", "peer")?;
+    compact().await?;
+    let second = history()?;
+    let replay: Vec<_> = second
+        .iter()
+        .filter_map(|r| r["_delivery_id"].as_str())
+        .collect();
+    assert_eq!(replay, [ids[2].as_str(), unread.as_str()]);
+    let requests = f.seen.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    for body in [&requests[0], &requests[2]] {
+        let input = body["input"].as_array().unwrap();
+        for text in [peer, "agent report", "missing target", success] {
+            assert!(
+                input.iter().any(|r| r["role"] == "assistant"
+                    && r.to_string().contains("quoted task data")
+                    && r.to_string().contains(text)),
+                "{text}"
+            );
+        }
+        let users = input
+            .iter()
+            .filter(|r| r["role"] == "user")
+            .collect::<Vec<_>>();
+        assert_eq!(users.len(), 2);
+        assert_eq!(users[1]["content"][0]["text"], report);
+    }
+    f.server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn task_notices_follow_delivery_and_completed_replies_across_native_cuts(
 ) -> anyhow::Result<()> {
     use deepseek_code_core::db::turn_repo::TurnStatus;
@@ -1672,8 +1772,6 @@ async fn task_notices_follow_delivery_and_completed_replies_across_native_cuts(
     compact().await?;
     assert_eq!(visible(&reopen()?), [&stopped, &latest].map(Clone::clone));
     let requests = f.seen.lock().unwrap();
-    assert_eq!(requests.len(), 6);
-    let requests: Vec<_> = requests.iter().step_by(2).collect();
     assert_eq!(requests.len(), 3);
     for (n, body) in requests.iter().enumerate() {
         let cut = body["input"].to_string();
@@ -1857,9 +1955,13 @@ async fn compaction_consolidates_only_archived_rows_and_search_recovers_the_orig
                 .count(),
             1
         );
-        assert!(texts
-            .iter()
-            .any(|text| text.contains("quoted task data") && text.contains(diagnostic)));
+        assert!(rows.iter().any(|r| r["role"] == "assistant"
+            && r.to_string().contains("quoted task data")
+            && r["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["text"].as_str().is_some_and(|s| s.contains(diagnostic)))));
         let output = |call| {
             let at = rows
                 .iter()

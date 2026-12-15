@@ -1,18 +1,20 @@
 ---
 name: compaction-task-notification-replay
-description: A handled shell completion persists across Responses cuts, or a pending completion loses its delivery identity after the first cut.
+description: Keep Agent reports, shell completions and peer messages out of opaque Responses user echoes without losing unread deliveries or treating receipt as verification.
 ---
 
 ## Symptom
-After a genuine background wakeup and final reply, later compactions still carry the original notification beside identical user quotations. An opaque-only mock can hide the problem. Requiring a UUID misses a natural log review; matching the UUID and terminal status also retires explicit non-reviews.
+After a genuine background wakeup and final reply, later compactions still carry the original notification beside identical user quotations. Agent reports and peer messages can accumulate as permanent user items. An opaque-only mock can hide the problem. Requiring a UUID misses a natural log review; matching the UUID and terminal status also retires explicit non-reviews.
 
 ## Cause
 Delivery, TaskGet claims and a restatement of completion do not prove handling. The unique wakeup turn, actual Read path, successful tool call and model-visible log are stronger evidence than the subject or a success word. Responses can return every input user item without its host origin. Once sealed, a notice cannot safely be distinguished from a user quote.
 
 ## Fix
-Bind an affirmative final answer to a delivered notification in the main request trajectory and check the completed turn. Reject explicit non-reviews. Without an ID, require a dedicated wakeup, a matching Read/result pair and a successful stored Read of the notified file in the same segment. Require the verdict and verification to accompany a line from the actual output. If the association is ambiguous, keep the notice. Consolidate by delivery order before encoding the cut. Keep mutable task state as quoted data in the native summary input and store its delivery ID and text beside the boundary. Replay without re-enqueuing. Preserve failures until an answered later success for that same task.
+Separate sampling from verification. Record `sampledHostInputs` only for host deliveries actually present in a final request, counting identical user quotations. Require the committed final response of a completed turn. On the disposable Responses cut quote reports and peer messages as task data, never as instructions. Previously sampled successes and peer messages can be summarized; carry unread deliveries and unresolved failures beside the window with their identity and origin. Replay without re-enqueuing. Do not reinterpret opaque items from older windows.
+
+Keep `taskNotificationReplies` stricter: bind an affirmative final answer to a delivered notification. Reject explicit non-reviews. Without an ID, require a dedicated wakeup, a matching Read/result pair and a successful stored Read of the notified file in the same segment. Require the verdict and verification to accompany a line from the actual output. Only a verified later success can retire the same task's earlier simple failure.
 
 ## Verification
 Run `cargo test --locked -p deepseek-code-core --test compaction -- task_notices_follow_delivery unhandled_completion_and_failed_notice parallel_tool_receipts_choose durable_pressure_summary_retains_failure --test-threads=1`. For the CLI, use an isolated local Responses mock that echoes every user item plus an opaque item. Wake after Bash, read the log, acknowledge the exact task ID now or after a cut, quote the notification verbatim, and resume between three cuts. Only the host copy should disappear after acknowledgement. An unresolved failure should remain.
 
-Run `cargo test --locked -p deepseek-code-core --lib -- services::compaction::microcompact::tests --test-threads=1`. Also exercise `--print` with a per-run log marker. The reviewed marker plus a successful verdict needs no UUID. English and Chinese denials, a different UUID, different files with identical bytes, and unrelated replies must retain the host notice and the user quote separately.
+Run `cargo test --locked -p deepseek-code-core --lib -- services::compaction::microcompact::tests --test-threads=1`. English and Chinese denials, a different UUID, different files with identical bytes, and unrelated replies must not count as verification. `native_compaction::sampled_reports_and_peers_are_summarized_but_not_verified` uses a cancelled turn followed by a real engine request to a local echo mock. The second cut retains an unread peer and unresolved failure, while the verbatim typed quotation remains a user item.

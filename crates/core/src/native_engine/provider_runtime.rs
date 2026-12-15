@@ -71,7 +71,7 @@ pub type ProviderStream = Pin<Box<dyn Stream<Item = Result<String>> + Send>>;
 
 /// Outer `None`: unknown model (the caller may probe). Inner `None`: known
 /// model without a declared effort floor; omit the parameter rather than guess.
-pub(super) fn auxiliary_effort(provider: &ResolvedProvider) -> Option<Option<&'static str>> {
+pub(crate) fn auxiliary_effort(provider: &ResolvedProvider) -> Option<Option<&'static str>> {
     let id = super::opencode_catalog::normalize(&provider.model.id);
     let lookup = |vendor: &str, id: &str| {
         catalog_entry(vendor)?["models"]

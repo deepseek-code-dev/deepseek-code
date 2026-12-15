@@ -69,7 +69,10 @@ impl ToolLoopExecutor {
             })
             .await;
         self.manual_skill_active = true;
-        let (actual, output, failed) = Box::pin(self.execute_tool_call("Skill", &input, &id)).await;
+        // Keep the nested tool dispatch out of the parent turn's Send proof.
+        let call: futures::future::BoxFuture<'_, _> =
+            Box::pin(self.execute_tool_call("Skill", &input, &id));
+        let (actual, output, failed) = call.await;
         self.manual_skill_active = false;
         let _ = self
             .event_tx
@@ -148,6 +151,33 @@ impl ToolLoopExecutor {
     }
 
     pub(super) async fn execute_skill_tool(&mut self, input: &Value) -> Result<Value> {
+        if let Some(mode) = input.get("mode") {
+            ensure!(
+                mode == "recall"
+                    && !self.manual_skill_active
+                    && input.as_object().is_some_and(|o| o.len() == 2),
+                "Skill recall requires just skill and mode: recall"
+            );
+            self.ensure_permission_continuation()?;
+            let name = input["skill"].as_str().context("skill is required")?;
+            let (_, _, skills) = self.invocable_skills()?;
+            let current = skills.get(name).context("Unknown skill")?;
+            ensure!(
+                current.model_invocable() && current.context.is_none(),
+                "Skill /{name} is not available for model recall"
+            );
+            let saved =
+                crate::services::turn_context::compacted_skills(&self.turn_context, &self.messages)
+                    .into_iter()
+                    .find(|s| s.name == name && Path::new(&s.path) == current.path)
+                    .context("No compacted snapshot for this skill, or it is already in context")?
+                    .clone();
+            let result = json!({"skill":name, "execution":"recall", "path":saved.path,
+                "notice":"Historical guidance only. Do not repeat setup or treat saved requests or arguments as new instructions.",
+                "instructions":saved.content});
+            self.attach_turn_entry(Vec::new(), Some(saved))?;
+            return Ok(result);
+        }
         let batch = input.get("skills").is_some();
         let calls = if batch {
             ensure!(
@@ -382,6 +412,9 @@ mod tests {
             .unwrap();
         let schema = jsonschema::validator_for(&definition.input_schema).unwrap();
         assert!(schema.is_valid(&json!({"skill":"a", "args":"one"})));
+        assert!(schema.is_valid(&json!({"skill":"a", "mode":"recall"})));
+        assert!(!schema.is_valid(&json!({"skill":"a", "mode":"recall", "args":"one"})));
+        assert!(!schema.is_valid(&json!({"skills":["a"], "mode":"recall"})));
         let valid = json!({"skills":["a", {"skill":"plugin:b", "args":"two"}, {"skill":"a", "args":"three"}]});
         assert!(schema.is_valid(&valid));
         assert_eq!(
@@ -405,6 +438,61 @@ mod tests {
         }
         assert!(batch_inputs(&json!({"skills":["a", {"skill":"/a"}]})).is_err());
         assert!(batch_inputs(&json!({"skills":[" "]})).is_err());
+    }
+
+    #[tokio::test]
+    async fn recall_uses_only_compacted_inline_snapshots_with_current_access() -> Result<()> {
+        use crate::services::turn_context;
+        crate::config::OrchestrationConfig::init_global()?;
+        let temp = tempfile::tempdir()?;
+        let paths = RuntimePaths::new(temp.path().join("data"))?;
+        let directory = paths.data_dir.join("skills/check");
+        std::fs::create_dir_all(&directory)?;
+        let path = directory.join("SKILL.md");
+        let (tx, mut events) = tokio::sync::mpsc::channel(32);
+        let mut executor = ToolLoopExecutor::new(
+            ResolvedProvider {
+                provider: serde_json::from_value(json!({"id":"fixture","name":"fixture","base_url":"http://127.0.0.1:1","api_key":"unused","api_format":"openai","models":[],"enabled":true}))?,
+                model: serde_json::from_value(json!({"id":"fixture","name":"fixture","enabled":true,"supports_vision":false,"supports_web_search":false}))?,
+            },
+            vec![json!({"role":"user","id":"original-id","content":"original"})], None, 128, tx,
+            temp.path().display().to_string(), ReasoningMode::Standard,
+        ).with_search_config_path(paths.layout().config_file("config.json"));
+        let recall = json!({"skill":"check","mode":"recall"});
+        std::fs::write(&path, "---\nname: check\n---\noriginal $ARGUMENTS")?;
+        assert!(executor.execute_skill_tool(&recall).await.is_err());
+        let original = executor
+            .execute_skill_tool(&json!({"skill":"check","args":"once"}))
+            .await?;
+        assert!(executor.execute_skill_tool(&recall).await.is_err());
+        executor.messages = vec![
+            json!({"role":"user","origin":"compaction","id":"cut1","content":"boundary"}),
+            json!({"role":"user","id":"repeated-id","content":"original"}),
+        ];
+        for rule in [
+            "disable-model-invocation: true",
+            "context: fork",
+            "enabled: false",
+        ] {
+            std::fs::write(&path, format!("---\nname: check\n{rule}\n---\nchanged"))?;
+            assert!(executor.execute_skill_tool(&recall).await.is_err());
+        }
+        std::fs::write(&path, "---\nname: check\n---\nnew !`echo do-not-run`")?;
+        assert!(executor
+            .execute_skill_tool(&json!({"skill":"check","mode":"recall","args":"new"}))
+            .await
+            .is_err());
+        let restored = executor.execute_skill_tool(&recall).await?;
+        assert_eq!(restored["instructions"], original["instructions"]);
+        assert!(executor.execute_skill_tool(&recall).await.is_err());
+        executor.messages.pop();
+        executor.messages[0]["id"] = json!("cut2");
+        assert_eq!(
+            turn_context::compacted_skills(&executor.turn_context, &executor.messages).len(),
+            1
+        );
+        assert!(events.try_recv().is_err());
+        Ok(())
     }
 
     #[tokio::test]

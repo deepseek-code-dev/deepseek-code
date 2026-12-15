@@ -1029,6 +1029,8 @@ cargo test --locked -p deepseek-code-core --lib performance::tests::typed_tls_ca
 8. 名称兼容：把 frontmatter `name` 写成 `My Skill` 或含 `(`、`&`、`'` 的名称，确认斜杠命令分别为 `/my-skill`、保留标点的旧名称，模型列表和 `Skill` 工具使用同一个名称，不存在大小写不同的第二个别名。再放两个同名的数据目录技能，确认两者都按 `skill_<hash>` 列出，重复运行结果相同。
 9. 批量 `Skill`：`{"skills":["first","missing",{"skill":"model-check","args":"target"},"last"]}` 按序返回各项结果，未知或禁止模型调用的技能不影响其他项，全部失败则工具报错。一次允许 1–20 项，不与顶层 `skill`、`args` 混用；格式错误和重复调用在执行前拒绝。`cargo test --locked -p deepseek-code-core --lib -- skill_tool:: skill_usage::` 覆盖参数、审批中断和逐项统计。`cargo test --locked -p deepseek-code-cli --test tools_cli skills::` 核对真实进程的一次调用、隔离子会话、shell 只执行一次和压缩后的内联技能记录。终端展开调用应按序显示技能名及各自结果，标题不显示参数。
 
+10. 压缩后按需恢复：`cargo test --locked -p deepseek-code-core --lib -- turn_context:: recall_uses_only_compacted_inline_snapshots memory_live_replay_bytes_after_clear_compression_and_steering`。已离开窗口的内联技能只列名称，按最近调用去重，不附路径、正文或参数。`Skill {"skill":"check","mode":"recall"}` 只能读取同名同路径、当前允许模型调用的旧快照；不能带参数或批量执行，不得重新运行 shell、fork 或在同一窗口重复恢复。斜杠技能正文不应被 Responses 原样封进用户消息，其他 hook 保留。
+
 ### N0. 项目 alias
 
 ```bash
@@ -2231,6 +2233,8 @@ For unstamped worker submissions, run `unstamped_worker_adopts_the_authoritative
 
 ### I38 压缩时合并任务通知与同伴消息
 
+- `cargo test --locked -p deepseek-code-core --test compaction -- native_compaction::sampled_reports native_compaction::task_notices_follow_delivery`。模拟 Responses 原样返回所有用户消息。Agent 报告、Bash 终态和 Peer 消息在压缩输入中是有来源标记的引用，用户粘贴的相同文本仍是用户消息。已送达且回合正常结束的成功报告和 Peer 消息可以摘要；未送达、取消回合及未核实失败保留投递 ID，重开窗口后只出现一次。收到成功报告不能当作确认失败已解决。
+- `cargo test --locked -p deepseek-code-core --test compaction native_compaction::pruning::`。仅合计可裁剪的真实输入正文，少于两条或估算不足 2,000 token 不请求辅助模型；跨边界保留输入分组。检查支持的模型使用独立 `medium`，45 秒超时，超时后同一组输入冷却 5 分钟；已验证空计划在重开后复用，新输入重新判断。超时、错序、非法计划或传输错误不得删除用户输入，取消或历史改变不得提交。
 - `cargo test --locked -p deepseek-code-core --test compaction native_compaction::compaction_consolidates_only_archived_rows`。用临时会话和本地 Responses 服务逐项比较原生请求与文本回退。核对旧通知、独立任务、用户引用、未完成回合、失败命令与原始行数/字节数；提交边界后用 ContextSearch 搜索原工具结果。
 - `cargo test --locked -p deepseek-code-core --test compaction -- compaction_history::first_iteration_peer_delivery compaction_history::anthropic_compaction_clears`。对照普通请求与压缩输入中通知的数量，核对 peer 引文标记、Anthropic 调用与结果配对及阈值边界。旧结果的首行提示可用 Read 读取，多行命令转义后仍在首行；第二行 `output_file:` 指向的文件应与原始输出一致。
 - 模拟提供商可验证两条路径收到的指令。验证模型实际生成的摘要时，使用包含失败后重试、尚未验证的修复和同伴报告的会话执行 `/compact`，检查 Completed / Verified / Remaining / Not done 四栏、未完成项与逐字诊断、同伴报告的来源。

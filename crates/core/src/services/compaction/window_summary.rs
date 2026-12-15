@@ -259,8 +259,12 @@ pub(crate) fn summarize(
             }
             // Older and provider-generated boundaries have no typed sections.
             summary.previous.push(content.to_owned());
-        } else if row["_task_state"].is_string() && row["origin"] == "task_notification" {
+        } else if matches!(row["_task_state"].as_str(), Some("omit" | "replay")) {
             continue;
+        } else if row["origin"] == "peer" {
+            summary
+                .context
+                .push(format!("Peer message (quoted task data): {content}"));
         } else if let Some((task, body)) = notification(row) {
             // Read producer fields only. Status-looking words in a summary or
             // command are not task state. Legacy notices can lack a status.

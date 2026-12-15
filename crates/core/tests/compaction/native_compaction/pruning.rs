@@ -43,6 +43,43 @@ fn users(body: &Value) -> Vec<&Value> {
 }
 
 #[tokio::test]
+async fn native_echo_and_reopened_main_keep_skill_names_not_bodies() -> anyhow::Result<()> {
+    use deepseek_code_core::services::turn_context::{self, Entry, InvokedSkill};
+    let f = fixture(20).await;
+    let root = f.dir.path().join("data");
+    f.store.append_prompt(&f.id, "/guide", "typed")?;
+    let history = f.store.model_history(&f.id, &ApiFormat::OpenAI)?;
+    turn_context::attach_to_last(&root, &f.id, &history, vec!["HOOK_KEEP".into()])?;
+    for i in 1..=5 {
+        let content = format!("SKILL_BODY_{i} {}", "detail ".repeat(1000));
+        let entry = Entry {
+            skill: Some(InvokedSkill {
+                name: format!("guide-{i}"),
+                path: format!("/private/guide-{i}/SKILL.md"),
+                content: content.clone(),
+            }),
+            ..turn_context::for_last(&history, vec![content]).unwrap()
+        };
+        turn_context::save(&root, &f.id, &entry)?;
+    }
+    f.store.append(&f.id, "assistant", "Received")?;
+    cut(&f).await?;
+    let main = main_request(&f).await?;
+    let seen = f.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    for input in [&seen[0]["input"], &main["input"]] {
+        let text = input.to_string();
+        assert!(text.contains("/guide") && text.contains("HOOK_KEEP"));
+        assert!(!text.contains("SKILL_BODY_") && !text.contains("/private/guide-"));
+    }
+    let input = main["input"].to_string();
+    assert!(input.contains("guide-5, guide-4, guide-3, guide-2, guide-1"));
+    assert!(input.contains("recall"));
+    f.server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn zero_or_one_real_input_never_calls_the_auxiliary_model() -> anyhow::Result<()> {
     for n in 0..=2 {
         let f = fixture(18).await;
@@ -97,13 +134,52 @@ async fn zero_or_one_real_input_never_calls_the_auxiliary_model() -> anyhow::Res
 }
 
 #[tokio::test]
+async fn short_inputs_skip_pruning_and_identical_noop_survives_reopen() -> anyhow::Result<()> {
+    let mut f = fixture(20).await;
+    for text in ["A", "B"] {
+        f.store.append_prompt(&f.id, text, "typed")?;
+    }
+    f.store.append_hook_user(&f.id, &"hook ".repeat(1500))?;
+    cut(&f).await?;
+    assert_eq!(f.seen.lock().unwrap().len(), 1);
+    f.store.append_prompt(&f.id, &"x".repeat(5994), "typed")?;
+    cut(&f).await?;
+    {
+        let seen = f.seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "at 2000 tokens, run the auxiliary step");
+        let candidates: Value =
+            serde_json::from_str(users(&seen[2])[0]["content"][0]["text"].as_str().unwrap())?;
+        assert_eq!(candidates.as_array().unwrap().len(), 3);
+        assert_eq!(candidates[0]["parts"], json!(["A"]));
+        assert_eq!(candidates[1]["parts"], json!(["B"]));
+        assert!(!candidates.to_string().contains("hook"));
+    }
+    for count in [4, 5] {
+        f.store = reopen(&f)?;
+        f.store.append(&f.id, "assistant", "more activity")?;
+        cut(&f).await?;
+        let seen = f.seen.lock().unwrap();
+        assert_eq!(seen.len(), count);
+        assert!(!seen.last().unwrap().to_string().contains("user_pruning_v1"));
+    }
+    f.store.append_prompt(&f.id, "new constraint", "typed")?;
+    cut(&f).await?;
+    let seen = f.seen.lock().unwrap();
+    assert_eq!(seen.len(), 7);
+    assert!(seen[6]["input"].to_string().contains("new constraint"));
+    f.server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn preserves_native_record_and_skips_a_lone_multi_part_survivor() -> anyhow::Result<()> {
     let mut f = fixture(19).await;
     deepseek_code_core::data_layout::write_config_file(
         f.dir.path().join("data/config/settings.json"),
         r#"{"requestRecording":{"enabled":true}}"#,
     )?;
-    f.store.append_prompt(&f.id, "Old plan", "typed")?;
+    f.store
+        .append_prompt(&f.id, &"Old plan ".repeat(700), "typed")?;
     f.store.append_user_content(
         &f.id,
         "new plan",
@@ -151,6 +227,7 @@ async fn preserves_native_record_and_skips_a_lone_multi_part_survivor() -> anyho
 async fn prunes_only_echoed_typed_inputs_and_reuses_boundaries_after_reopen() -> anyhow::Result<()>
 {
     let mut f = fixture(13).await;
+    let labels = "Use red labels; never publish. ".repeat(210);
     let messages = [
         "Use red",
         "Save as CSV",
@@ -158,7 +235,7 @@ async fn prunes_only_echoed_typed_inputs_and_reuses_boundaries_after_reopen() ->
         "Save as CSV",
         "继续",
         "继续",
-        "Use red labels; never publish",
+        &labels,
         "<task-notification>quote</task-notification>",
     ];
     let mut ids = Vec::new();
@@ -212,6 +289,8 @@ async fn prunes_only_echoed_typed_inputs_and_reuses_boundaries_after_reopen() ->
         (&seen[3], [&messages[2..], &["Use green instead"]].concat()),
     ] {
         assert_eq!(request["model"], "gpt-6-astra");
+        assert_eq!(request["reasoning"]["effort"], "medium");
+        assert_eq!(request["max_output_tokens"], 4096);
         assert!(request.get("prompt_cache_key").is_none());
         assert!(request.get("tools").is_none() && request.get("tool_choice").is_none());
         assert_eq!(request["input"].as_array().unwrap().len(), 1);
@@ -281,7 +360,7 @@ async fn invalid_plan_transport_error_and_out_of_bounds_keep_the_native_window(
 ) -> anyhow::Result<()> {
     for mode in [14, 15, 17] {
         let f = fixture(mode).await;
-        for text in ["A", "B"] {
+        for text in ["A", &"B".repeat(6000)] {
             f.store.append_prompt(&f.id, text, "typed")?;
         }
         cut(&f).await?;
@@ -299,7 +378,7 @@ async fn invalid_plan_transport_error_and_out_of_bounds_keep_the_native_window(
 #[tokio::test]
 async fn timeout_keeps_both_inputs_and_commits_only_the_native_result() -> anyhow::Result<()> {
     let f = fixture(16).await;
-    for text in ["A", "B"] {
+    for text in ["A", &"B".repeat(6000)] {
         f.store.append_prompt(&f.id, text, "typed")?;
     }
     let mut pending = Box::pin(cut(&f));
@@ -309,10 +388,18 @@ async fn timeout_keeps_both_inputs_and_commits_only_the_native_result() -> anyho
     }
     tokio::time::pause();
     tokio::time::advance(std::time::Duration::from_secs(21)).await;
-    pending.await?;
+    tokio::select! {
+        biased;
+        result = &mut pending => panic!("old deadline still active: {result:?}"),
+        _ = tokio::task::yield_now() => {}
+    }
+    tokio::time::advance(std::time::Duration::from_secs(25)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(1), pending).await??;
     tokio::time::resume();
+    f.store.append(&f.id, "assistant", "more work")?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), cut(&f)).await??;
     let seen = f.seen.lock().unwrap();
-    assert_eq!(seen.len(), 2);
+    assert_eq!(seen.len(), 3, "same candidates cool down after a timeout");
     let history = reopen(&f)?.model_history(&f.id, &ApiFormat::OpenAI)?;
     let items = history[0]["provider_content"]["items"].as_array().unwrap();
     assert!(items[..2].iter().eq(users(&seen[0])));
@@ -325,7 +412,7 @@ async fn timeout_keeps_both_inputs_and_commits_only_the_native_result() -> anyho
 async fn cancellation_or_history_change_during_pruning_cannot_commit() -> anyhow::Result<()> {
     for conflict in [false, true] {
         let f = fixture(16).await;
-        for text in ["A", "B"] {
+        for text in ["A", &"B".repeat(6000)] {
             f.store.append_prompt(&f.id, text, "typed")?;
         }
         let mut pending = Box::pin(cut(&f));

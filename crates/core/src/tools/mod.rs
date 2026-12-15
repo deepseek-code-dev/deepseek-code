@@ -191,6 +191,7 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
                 "type":"object", "additionalProperties":false,
                 "properties":{
                     "skill":{"type":"string", "minLength":1, "description":"Exact skill name from the reminder."},
+                    "mode":{"type":"string", "enum":["recall"], "description":"Restore one compacted inline skill's saved guidance without executing it. No args or batch. Omit for a new invocation."},
                     "args":{"type":"string", "description":"Optional arguments passed to the skill's template."},
                     "skills":{
                         "type":"array", "minItems":1, "maxItems":MAX_SKILLS_PER_CALL, "uniqueItems":true,
@@ -200,7 +201,7 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
                         ]}
                     }
                 },
-                "if":{"required":["skills"]}, "then":{"maxProperties":1}, "else":{"required":["skill"]}
+                "if":{"required":["skills"]}, "then":{"maxProperties":1}, "else":{"required":["skill"],"maxProperties":2}
             }),
         },
         notebook::definition(),
