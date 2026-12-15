@@ -1836,6 +1836,8 @@ ToolScript 保持按需加载。Router 可以加载它来组合允许的工具�
 
 ### 压缩后检索当前会话（ContextSearch）
 
+`context_search_compiles_bounded_unicode_wildcards_and_distinguishes_errors`：跨行搜索 `(?s).{0,180}model-tool.{0,250}`，核对中文摘录和消息 ID。`[` 应报告正则语法错误，`(?s).{0,100000}` 应报告 1 MiB 编译上限并提示使用字面量搜索；查询仍限制为 512 字节。
+
 默认通过 `ToolLoad` 加载，从下一次模型请求起可调用。工具目录在新会话中也可供发现，续接说明只在应用了持久压缩边界后出现。搜索只读当前会话已保存的用户及助手文本和工具结果。允许使用该工具的子代理和队友读取各自的会话。可用 `role`、`tool_name`、`range`（`all`、`before`、`after`）和本会话的 `boundary_id` 过滤。省略边界时，第一次请求选择最近一次压缩边界并随游标保留。结果按时间线从新到旧排列，提供消息 ID、已记录的回合 ID、时间戳以及工具调用 ID。
 
 1. `cargo test --locked -p deepseek-code-core --lib context_search -- --nocapture` 验证两次压缩之间的过滤、父会话与实时 Agent、TeamSpawn 队友及续接的隔离、越过行数与字节预算、跨文本窗口的 UTF-8 匹配、结构化结果投影、以及长匹配与结果上限。过滤器也覆盖无存储、关闭工具、未加载和权限拒绝。

@@ -16,6 +16,7 @@ use super::ToolDefinition;
 
 pub(crate) const NAME: &str = "ContextSearch";
 const QUERY_BYTES: usize = 512;
+const REGEX_COMPILED_BYTES: usize = 1024 * 1024;
 const RESULT_LIMIT: usize = 10;
 const EXCERPT_BYTES: usize = 384;
 const RESPONSE_BYTES: usize = 12 * 1024;
@@ -288,10 +289,15 @@ pub(crate) fn search_multi(
     let matcher = if input.regex {
         Matcher::Regex(
             RegexBuilder::new(&input.query)
-                .size_limit(256 * 1024)
+                .size_limit(REGEX_COMPILED_BYTES)
                 .dfa_size_limit(512 * 1024)
                 .build()
-                .map_err(|_| anyhow::anyhow!("Invalid or oversized ContextSearch regex"))?,
+                .map_err(|error| match error {
+                    regex::Error::CompiledTooBig(_) => anyhow::anyhow!(
+                        "ContextSearch regex exceeds the 1 MiB compiled size limit. Simplify the pattern or use literal search; excerpts already include surrounding text."
+                    ),
+                    _ => anyhow::anyhow!("Invalid ContextSearch regex: {error}"),
+                })?,
         )
     } else {
         Matcher::Literal(&input.query)
@@ -1376,6 +1382,32 @@ mod tests {
         let result = f.search(json!({"query":long}));
         assert_eq!(result["matches"][0]["match_truncated"], true);
         assert_eq!(result["matches"][0]["excerpt"], "字".repeat(128) + "…");
+    }
+
+    #[test]
+    fn context_search_compiles_bounded_unicode_wildcards_and_distinguishes_errors() {
+        let f = Fixture::new();
+        let id = f.append("assistant", "前文\nmodel-tool\n后文");
+        let result = f.search(json!({"query":"(?s).{0,180}model-tool.{0,250}","regex":true}));
+        assert_eq!(result["matches"][0]["message_id"], id);
+        assert_eq!(result["matches"][0]["excerpt"], "前文\nmodel-tool\n后文");
+
+        let session = f.db.open_session(&f.session).unwrap();
+        let error = |query: &str| {
+            session
+                .context_search(json!({"query":query,"regex":true}))
+                .unwrap_err()
+                .to_string()
+        };
+        let syntax = error("[");
+        assert!(syntax.contains("Invalid ContextSearch regex"), "{syntax}");
+        assert!(!syntax.contains("size limit"));
+        let oversized = error("(?s).{0,100000}");
+        assert!(
+            oversized.contains("1 MiB compiled size limit"),
+            "{oversized}"
+        );
+        assert!(oversized.contains("literal search"));
     }
 
     #[test]

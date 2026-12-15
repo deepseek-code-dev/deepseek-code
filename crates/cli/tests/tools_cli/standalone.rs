@@ -1282,7 +1282,7 @@ async fn context_search_resume_preserves_legacy_ties_across_a_compaction_boundar
                     1 => ("ToolLoad", json!({"names":["ContextSearch"]})),
                     2 => (
                         "ContextSearch",
-                        json!({"query":"legacy-marker","range":"before"}),
+                        json!({"query":"(?s).{0,180}legacy-marker.{0,250}","regex":true,"range":"before"}),
                     ),
                     3 => (
                         "ContextSearch",
@@ -1326,20 +1326,24 @@ async fn context_search_resume_preserves_legacy_ties_across_a_compaction_boundar
         .filter(|m| m["role"] != "system")
         .map(|m| (&m["role"], &m["content"]))
         .collect();
-    assert_eq!(wire.len(), 3, "{wire:?}");
-    // The resumed session's first message keeps the frozen session context
-    // before the compacted summary.
+    // The frozen session context and greeting precede the compacted history.
+    assert_eq!(wire.len(), 5, "{wire:?}");
     assert_eq!(wire[0].0, &json!("user"));
     let first = wire[0].1.as_str().unwrap();
-    assert!(first.ends_with("Stored summary"), "{first}");
     assert!(first.contains("<system-reminder>\n# Working environment\n"), "{first}");
     assert!(first.contains("<system-reminder>\nThe current date and time is "), "{first}");
     assert_eq!(
         wire[1],
+        (&json!("assistant"), &json!("Hi! How can I help you?"))
+    );
+    assert_eq!(wire[2].0, &json!("user"));
+    assert!(wire[2].1.as_str().unwrap().ends_with("Stored summary"));
+    assert_eq!(
+        wire[3],
         (&json!("assistant"), &json!("legacy-marker retained reply"))
     );
     assert_eq!(
-        wire[2],
+        wire[4],
         (&json!("user"), &json!("Continue after the summary"))
     );
     for (body, expected) in [(&requests[2], "z-old"), (&requests[3], "a-reply")] {
