@@ -1319,6 +1319,9 @@ mod tests {
         let instructions = vault.render("", "session").unwrap();
         assert!(instructions.contains("$(dc-vault get github token)"));
         assert!(instructions.contains("vault://github/token"));
+        assert!(instructions.contains("dc-vault list cloudflare --json"));
+        assert!(instructions.contains("dc-vault set NAME FIELD --stdin"));
+        assert!(instructions.contains("browserUse.saveToVault()"));
         // The generated legacy skills stay gone. `commit` is now a bundled
         // skill under its real name, so only its old `legacy-commit`
         // directory remains forbidden.

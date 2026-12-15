@@ -1,9 +1,13 @@
 use super::*;
 use crate::tools::vault;
 use anyhow::{bail, Context};
+use deepseek_code_vault::{valid_name, Zeroizing};
 
 pub(super) const NAME: &str = "dc-vault";
-const HELP: &str = "dc-vault status | list [NAME] | get NAME FIELD | exists NAME [FIELD] | audit [NAME]  [--json]\ndc-vault run [--env-file FILE] -- PROGRAM [ARGS...]\nget prints only a vault://NAME/FIELD reference. Use /vault locally to edit credentials.";
+const HELP: &str = "dc-vault status | list [NAME] | get NAME FIELD | exists NAME [FIELD] | audit [NAME]  [--json]\ndc-vault set NAME FIELD --stdin (pipe only, no overwrite)\ndc-vault run [--env-file FILE] -- PROGRAM [ARGS...]\nget prints only a vault://NAME/FIELD reference. Use /vault locally to edit credentials.";
+const SET_FAILED: &str =
+    "Cannot insert Vault field. Use a pipe and a new field in an unlocked Vault.";
+const FIELD_LIMIT: usize = 65536;
 const LOCAL: &str = "Vault requires a local foreground Brush call.";
 
 pub(super) fn exit_code(shell: &Shell<BrushExtensions>, result: ExecutionResult) -> i32 {
@@ -46,6 +50,24 @@ fn resolve(mode: &LaunchMode, request: &mut LaunchRequest) -> std::io::Result<()
 }
 
 pub(super) struct DcVault(Vec<String>);
+
+fn read_value(pipe: impl Read) -> Result<Zeroizing<String>> {
+    // Allow one CRLF plus one byte to detect overflow without waiting for EOF.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(FIELD_LIMIT + 3));
+    pipe.take((FIELD_LIMIT + 3) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
+    }
+    if bytes.is_empty() || bytes.len() > FIELD_LIMIT || bytes.contains(&0) {
+        bail!(SET_FAILED);
+    }
+    let value = std::str::from_utf8(&bytes).map_err(|_| anyhow!(SET_FAILED))?;
+    Ok(Zeroizing::new(value.to_owned()))
+}
 
 impl ParseArgs for DcVault {
     fn content(_: &str, _: ContentType, _: &ContentOptions) -> Result<String, brush_core::Error> {
@@ -97,7 +119,7 @@ impl DcVault {
             return Ok(ExecutionResult::success());
         }
         let launcher = &context.shell.process_launcher().mode;
-        if verb != "run" {
+        if verb != "run" && verb != "set" {
             let (text, status) = match launcher {
                 #[cfg(unix)]
                 LaunchMode::Sandboxed(client) => client.query(&self.0)?,
@@ -113,6 +135,39 @@ impl DcVault {
             || (matches!(launcher, LaunchMode::Embedded(_)) && vault::current().is_none())
         {
             bail!(LOCAL);
+        }
+        if verb == "set" {
+            let [name, field, flag] = args else {
+                bail!(HELP);
+            };
+            if flag != "--stdin"
+                || ![name, field]
+                    .iter()
+                    .all(|s| valid_name(s) && !s.starts_with("--"))
+            {
+                bail!(SET_FAILED);
+            }
+            let Some(pipe @ OpenFile::PipeReader(_)) = context.try_fd(OpenFiles::STDIN_FD) else {
+                bail!(SET_FAILED);
+            };
+            let pipe = pipe.clone();
+            let value = tokio::task::spawn_blocking(move || read_value(pipe))
+                .await
+                .map_err(|_| anyhow!(SET_FAILED))?
+                .map_err(|_| anyhow!(SET_FAILED))?;
+            // A pending pipe read must not keep a foreground capability alive.
+            match launcher {
+                #[cfg(unix)]
+                LaunchMode::Sandboxed(client) => client.insert_field(name, field, value),
+                LaunchMode::Embedded(_) => vault::current()
+                    .context(LOCAL)?
+                    .vault()
+                    .insert_field(name, field, value),
+                LaunchMode::Standalone => bail!(LOCAL),
+            }
+            .map_err(|_| anyhow!(SET_FAILED))?;
+            writeln!(context.stdout(), "vault://{name}/{field}")?;
+            return Ok(ExecutionResult::success());
         }
         let (file, rest) = match args {
             [opt, path, rest @ ..] if opt == "--env-file" => (Some(path), rest),
@@ -157,7 +212,97 @@ impl DcVault {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use deepseek_code_vault::{Entry, Fields, Vault, Zeroizing};
+    use deepseek_code_vault::{Entry, Fields, Vault};
+
+    #[test]
+    fn vault_set_bounds_input_and_removes_only_one_line_ending() -> Result<()> {
+        let max = "x".repeat(FIELD_LIMIT);
+        assert_eq!(
+            read_value(format!("{max}\r\n").as_bytes())?.len(),
+            FIELD_LIMIT
+        );
+        assert_eq!(read_value(&b" a \n\n"[..])?.as_str(), " a \n");
+        assert_eq!(read_value(&b"a\r"[..])?.as_str(), "a\r");
+        assert!(read_value(format!("{max}x\r\n").as_bytes()).is_err());
+        for bad in [b"".as_slice(), b"\n", b"\r\n", b"x\0", b"\xff"] {
+            assert!(read_value(bad).is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn vault_set_only_accepts_foreground_pipe_and_never_overwrites() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path())?;
+        vault.initialize(Some("mock passphrase"))?;
+        let run = |cmd| execute(cmd, dir.path(), Duration::from_secs(6), None);
+        let cmd = "/bin/cat input | dc-vault set demo token --stdin";
+        let path = dir.path().join("input");
+        std::fs::write(&path, "fixture-first\r\n")?;
+        assert_ne!(run(cmd).await?.exit_code, 0);
+        vault::scope(Some(vault.clone()), async {
+            let out = run(cmd).await?;
+            assert_eq!(out.exit_code, 0, "{}", out.stderr);
+            assert_eq!(out.stdout, "vault://demo/token\n");
+            assert!(out.stderr.is_empty());
+            std::fs::write(&path, "fixture-second")?;
+            for invalid in [
+                cmd,
+                "dc-vault set new token --stdin",
+                "dc-vault set new token --stdin < input",
+                "/bin/cat input | dc-vault set new token fixture-inline",
+                "/bin/cat input | dc-vault set new token --stdin fixture-inline",
+                "/bin/cat input | dc-vault set bad/name token --stdin",
+                "/bin/cat input | dc-vault set new .. --stdin; true",
+            ] {
+                let out = run(invalid).await?;
+                assert_ne!(out.exit_code, 0);
+                assert!(out.stdout.is_empty());
+                assert!(!out.stderr.contains("fixture-"));
+            }
+            assert_eq!(vault.list()?.len(), 1);
+            assert_eq!(
+                vault::current().unwrap().expand("vault://demo/token")?,
+                "fixture-first"
+            );
+            vault.lock();
+            let out = run("/bin/cat input | dc-vault set new token --stdin").await?;
+            assert_ne!(out.exit_code, 0);
+            assert!(out.stdout.is_empty() && !out.stderr.contains("fixture-"));
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn vault_set_sandbox_pipe_only_logs_reference_or_safe_error() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path())?;
+        vault.initialize(Some("mock passphrase"))?;
+        std::fs::write(dir.path().join("input"), "fixture-\"sandbox\"\n")?;
+        vault::scope(Some(vault), async {
+            let mode = LaunchMode::Sandboxed(vault::bridge::Client::for_test()?);
+            let mut shell = build_brush_shell(dir.path().into(), mode, false).await?;
+            let cmd = "/bin/cat input | dc-vault set demo token --stdin >out 2>err";
+            let result = shell.run_dash_c_command(cmd).await?;
+            assert_eq!(exit_code(&shell, result), 0);
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("out"))?,
+                "vault://demo/token\n"
+            );
+            assert_eq!(
+                vault::current().unwrap().expand("vault://demo/token")?,
+                "fixture-\"sandbox\""
+            );
+            let result = shell.run_dash_c_command(cmd).await?;
+            assert_ne!(u8::from(result.exit_code), 0);
+            assert!(std::fs::read(dir.path().join("out"))?.is_empty());
+            let err = std::fs::read_to_string(dir.path().join("err"))?;
+            assert!(err.contains(SET_FAILED) && !err.contains("fixture-"));
+            Ok(())
+        })
+        .await
+    }
 
     #[tokio::test]
     async fn vault_errors_survive_later_success_and_redirected_pipelines() -> Result<()> {

@@ -16,12 +16,31 @@ const LIMIT: usize = 8 * 1024 * 1024;
 #[derive(Serialize, Deserialize)]
 enum Request {
     Query(Vec<String>),
+    Insert(String, String, #[serde(with = "secret")] Zeroizing<String>),
     Prepare(PathBuf, Vec<String>, Vec<(String, String)>),
+}
+
+mod secret {
+    use super::*;
+
+    pub(super) fn serialize<S: serde::Serializer>(
+        value: &str,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(value)
+    }
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Zeroizing<String>, D::Error> {
+        String::deserialize(d).map(Zeroizing::new)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
 enum Reply {
     Text(String, i32),
+    Inserted,
     Prepared(Vec<String>, Vec<(String, String)>),
 }
 
@@ -31,6 +50,12 @@ impl Request {
             Self::Query(words) => {
                 let (text, code) = deepseek_code_vault::command(refs.vault(), &words)?;
                 Ok(Reply::Text(text, code))
+            }
+            Self::Insert(name, field, value) => {
+                refs.vault()
+                    .insert_field(&name, &field, value)
+                    .map_err(|_| anyhow::anyhow!("Cannot insert Vault field"))?;
+                Ok(Reply::Inserted)
             }
             Self::Prepare(program, mut args, mut env) => {
                 refs.prepare(&program, &mut args, &mut env)?;
@@ -118,6 +143,18 @@ impl Client {
         Ok((text, code))
     }
 
+    pub(crate) fn insert_field(
+        &self,
+        name: &str,
+        field: &str,
+        value: Zeroizing<String>,
+    ) -> Result<()> {
+        let Reply::Inserted = self.call(Request::Insert(name.into(), field.into(), value))? else {
+            anyhow::bail!("Invalid Vault reply")
+        };
+        Ok(())
+    }
+
     pub(crate) fn prepare(&self, request: &mut brush_core::processes::LaunchRequest) -> Result<()> {
         let mut env = Vec::new();
         request.env.retain(|(key, value)| {
@@ -169,6 +206,9 @@ async fn sandbox_lookups_end_with_the_foreground_call_but_masks_survive() -> Res
     })
     .await?;
     assert!(client.call(request()).is_err());
+    assert!(client
+        .insert_field("new", "token", Zeroizing::new("fixture".into()))
+        .is_err());
     assert_eq!(filter.redact(secret), "[REDACTED]");
     Ok(())
 }

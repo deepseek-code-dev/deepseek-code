@@ -99,6 +99,77 @@ fn disabled_expired_and_unknown_references_fail_closed() -> Result<()> {
 }
 
 #[test]
+fn insert_field_only_appends_and_audits_without_values() -> Result<()> {
+    let dir = tempdir()?;
+    let vault = Vault::open(dir.path())?;
+    vault.initialize(Some(PASSWORD))?;
+    let insert = |name: &str, field: &str, value: &str| {
+        vault.insert_field(name, field, Zeroizing::new(value.into()))
+    };
+    assert!(insert("../bad", "token", SECRET).is_err());
+    assert!(insert("demo", "bad/field", SECRET).is_err());
+    for bad in ["", "a\0b", &"a".repeat(65537)] {
+        assert!(insert("demo", "token", bad).is_err());
+    }
+    assert!(vault.list()?.is_empty());
+    insert("demo", "token", SECRET)?;
+    let mut entry = vault.list()?.remove(0);
+    assert!(entry.enabled && entry.description.is_empty() && entry.expires_at.is_none());
+    entry.description = "preserve".into();
+    entry.expires_at = Some(i64::MAX);
+    vault.save(&entry, &Fields::new())?;
+    insert("demo", "username", USER)?;
+    entry.fields.push("username".into());
+    let err = insert("demo", "token", USER).unwrap_err();
+    assert!(!format!("{err:#}").contains(USER));
+    assert_eq!(vault.list()?, [entry.clone()]);
+    assert_eq!(vault.resolve_field("demo", "token")?.as_str(), SECRET);
+    assert_eq!(vault.resolve_field("demo", "username")?.as_str(), USER);
+    entry.enabled = false;
+    vault.save(&entry, &Fields::new())?;
+    assert!(insert("demo", "other", SECRET).is_err());
+    entry.enabled = true;
+    entry.expires_at = Some(storage::now());
+    vault.save(&entry, &Fields::new())?;
+    assert!(insert("demo", "other", SECRET).is_err());
+    assert_eq!(vault.list()?, [entry]);
+    let audit = vault.audit()?.join(" ");
+    assert_eq!(audit.matches("demo insert saved").count(), 2);
+    assert_eq!(audit.matches("demo insert denied").count(), 3);
+    for value in [SECRET, USER] {
+        assert!(!audit.contains(value));
+        assert!(!serde_json::to_string(&vault.list()?)?.contains(value));
+    }
+    vault.lock();
+    assert!(insert("new", "token", SECRET).is_err());
+    Ok(())
+}
+
+#[test]
+fn concurrent_insert_field_merges_different_fields_and_rejects_duplicates() -> Result<()> {
+    let dir = tempdir()?;
+    let vault = Vault::open(dir.path())?;
+    vault.initialize(Some(PASSWORD))?;
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        let workers = ["a", "b", "c", "a"].map(|field| {
+            let vault = &vault;
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                vault.insert_field("demo", field, Zeroizing::new(SECRET.into()))
+            })
+        });
+        let results = workers.map(|worker| worker.join().unwrap().is_ok());
+        assert!(results[1] && results[2] && results[0] != results[3]);
+    });
+    for field in ["a", "b", "c"] {
+        assert_eq!(vault.resolve_field("demo", field)?.as_str(), SECRET);
+    }
+    Ok(())
+}
+
+#[test]
 fn save_preserves_values_by_name_and_removes_omitted_fields() -> Result<()> {
     let dir = tempdir()?;
     let vault = Vault::open(dir.path())?;

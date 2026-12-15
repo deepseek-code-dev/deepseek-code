@@ -2849,6 +2849,8 @@ mod tests {
         assert!(system.contains("invoke it via Skill"));
         let blocks = cache_blocks(&system).unwrap();
         assert!(blocks[1].0.contains("`dc-vault`"));
+        assert!(blocks[1].0.contains("dc-vault list NAME --json"));
+        assert!(blocks[1].0.contains("Browser args to fill and submit"));
         assert!(!system.contains("dc-vault get"));
         assert!(SKILLS_LEAD_IN.contains("{\"skill\":\"<name>\"}"));
         assert!(SKILLS_LEAD_IN.contains("{\"skills\":["));

@@ -2,6 +2,7 @@
 mod binding;
 mod http;
 mod output;
+mod save;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -20,7 +21,7 @@ pub(crate) fn definition() -> ToolDefinition {
 The tool waits for the local backend and ensures a visible page if the task is missing. No Bash health check, log read, start or binding probe needed. Omit task_id to reuse the session binding. If unbound, send page code directly; the first call allocates and binds a task. Use one controller at a time. Set ensure_page:false for manual browserUse.start({}), attach, close or help. Verify business results. Never replay uncertain actions or shut down the shared service."#.into(),
         input_schema: json!({"type":"object","additionalProperties":false,"required":["code"],"properties":{
             "description":{"type":"string","description":"Give the user a short label for what this script does. The label and code are visible; never include secrets in either."},
-            "code":{"type":"string","minLength":1,"description":"Async JavaScript body, up to 1 MiB. Return the data you need."},
+            "code":{"type":"string","minLength":1,"description":"Async JavaScript body, up to 1 MiB. To save a newly issued credential on a bound HTTPS page use exactly browserUse.saveToVault() with only args {origin,selector,name,field} and optional description. See dc-vault. Never return secrets."},
             "args":{"type":"object","description":"Values accessible via browserUse.args. On an authorized local foreground turn, put vault://name/field only in args string values, never in keys or code. Vault calls return status only; do not log, capture or return secrets."},
             "state":{"type":"boolean","description":"Include final page state, like --state."},
             "timeout_ms":{"type":"integer","minimum":1,"maximum":900000,"description":"Server script timeout; default 300000."},
@@ -82,6 +83,18 @@ fn expand_args(value: &mut Value, vault: &deepseek_code_vault::References) -> Re
 }
 
 impl Backend {
+    fn vault_access(&self) -> Result<deepseek_code_vault::References> {
+        ensure!(
+            matches!(
+                reqwest::Url::parse(&self.base)?.host_str(),
+                Some("localhost" | "127.0.0.1" | "[::1]")
+            ),
+            "Browser Vault references require a local dsb endpoint"
+        );
+        crate::tools::vault::current()
+            .context("Browser Vault references require an authorized local foreground turn")
+    }
+
     pub(crate) async fn execute(
         &self,
         root: &Path,
@@ -129,17 +142,17 @@ impl Backend {
         );
         let args = obj.get("args").cloned().unwrap_or_else(|| json!({}));
         ensure!(args.is_object(), "Browser args must be an object");
-        let vault = if has_reference(&args)? {
+        if code.trim() == "browserUse.saveToVault()" {
             ensure!(
-                matches!(
-                    reqwest::Url::parse(&self.base)?.host_str(),
-                    Some("localhost" | "127.0.0.1" | "[::1]")
-                ),
-                "Browser Vault references require a local dsb endpoint"
+                obj.keys()
+                    .all(|k| matches!(k.as_str(), "code" | "args" | "description"))
+                    && !has_reference(&args)?,
+                "Vault save accepts only origin, selector, name and field in args"
             );
-            let scope = crate::tools::vault::current()
-                .context("Browser Vault references require an authorized local foreground turn")?;
-            Some(scope)
+            return self.save_to_vault(root, session, args).await;
+        }
+        let vault = if has_reference(&args)? {
+            Some(self.vault_access()?)
         } else {
             None
         };

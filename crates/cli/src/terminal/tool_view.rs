@@ -928,7 +928,16 @@ pub(super) fn command_prefix(name: &str, input: &Value) -> String {
                 prefix.push(',');
             }
             if name == "Browser" {
-                browser_references(&input["args"], &mut prefix);
+                let args = &input["args"];
+                if input["code"].as_str().map(str::trim) == Some("browserUse.saveToVault()") {
+                    if let (Some(name), Some(field)) = (args["name"].as_str(), args["field"].as_str()) {
+                        if deepseek_code_vault::valid_name(name) && deepseek_code_vault::valid_name(field) {
+                            prefix.push_str(&format!("save vault://{name}/{field},"));
+                        }
+                    }
+                } else {
+                    browser_references(args, &mut prefix);
+                }
             } else if input["detach"] == true {
                 prefix.push_str("detach,");
             }
@@ -2413,6 +2422,9 @@ mod result_regressions {
     fn browser_shows_description_references_and_code_without_argument_values() {
         use serde_json::json;
 
+        let save = json!({"code":"browserUse.saveToVault()", "args":{
+            "name":"demo", "field":"token", "origin":"https://example.com", "selector":"#private"}});
+        assert_eq!(label("Browser", &save, None), "Browser(save vault://demo/token,browserUse.saveToVault())");
         let code = "await page.goto(browserUse.args.url);\nreturn await page.title()";
         let mut input = json!({"code":code, "args":{"url":"private-value"}});
         assert_eq!(

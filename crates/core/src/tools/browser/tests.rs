@@ -8,6 +8,37 @@ use std::sync::{Arc, Mutex};
 
 type Calls = Arc<Mutex<Vec<Value>>>;
 
+fn encrypted_fixture(args: &Value) -> Value {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use ring::{aead, agreement, rand::SystemRandom};
+    use sha2::{Digest, Sha256};
+
+    let public = STANDARD
+        .decode(args["publicKey"].as_str().unwrap())
+        .unwrap();
+    let peer = agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, public);
+    let private =
+        agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &SystemRandom::new())
+            .unwrap();
+    let public = private.compute_public_key().unwrap();
+    let key = agreement::agree_ephemeral(private, &peer, |shared| {
+        aead::UnboundKey::new(&aead::AES_256_GCM, &Sha256::digest(shared)).unwrap()
+    })
+    .unwrap();
+    let mut data = b"issued-fixture".to_vec();
+    aead::LessSafeKey::new(key)
+        .seal_in_place_append_tag(
+            aead::Nonce::assume_unique_for_key([0; 12]),
+            aead::Aad::empty(),
+            &mut data,
+        )
+        .unwrap();
+    if args["selector"] == "#tampered" {
+        data[0] ^= 1;
+    }
+    json!({"key":STANDARD.encode(public),"nonce":STANDARD.encode([0;12]),"data":STANDARD.encode(data)})
+}
+
 pub(crate) async fn mock() -> (Backend, Calls) {
     async fn tasks(State(calls): State<Calls>) -> Json<Value> {
         let mut tasks = vec![json!({"id":72}), json!({"id":"9007199254740993"})];
@@ -25,6 +56,10 @@ pub(crate) async fn mock() -> (Backend, Calls) {
         }
         assert_eq!(body["method"], "run_script");
         let data = match body["params"]["code"].as_str().unwrap() {
+            include_str!("save.js") => {
+                let result = encrypted_fixture(&body["params"]["args"]);
+                json!({"result":result,"logs":["issued-fixture".repeat(1000)]})
+            }
             "return browserUse.args" | "throw browserUse.args" => {
                 let args = &body["params"]["args"];
                 return Json(json!({
@@ -125,6 +160,62 @@ async fn vault_only_expands_script_args_and_withholds_echoes_and_artifacts() -> 
             call["params"]["args"],
             json!({"nested":[false,3,{"header":format!("Bearer {secret}")}]})
         );
+    }
+    let dir = crate::data_layout::DataLayout::from_root(root).cache_dir("tool-outputs");
+    assert!(!dir.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn vault_save_requires_bound_page_and_authenticated_ciphertext() -> Result<()> {
+    let (b, calls) = mock().await;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let vault = deepseek_code_vault::Vault::open(root)?;
+    vault.initialize(Some("fixture passphrase"))?;
+    let mut input = json!({"code":"browserUse.saveToVault()", "args":{
+        "name":"demo", "field":"token", "origin":"https://example.org", "selector":"#new"}});
+    assert!(b.execute(root, "V", &input).await.is_err());
+    crate::tools::vault::scope(Some(vault.clone()), async {
+        assert!(b.execute(root, "V", &input).await.is_err());
+        binding::bind(root, "V", &b, Some(72))?;
+        let remote = Backend::new("https://example.org", None)?;
+        assert!(remote.execute(root, "V", &input).await.is_err());
+        for key in ["state", "task_id"] {
+            let mut bad = input.clone();
+            bad[key] = json!(true);
+            assert!(b.execute(root, "V", &bad).await.is_err());
+        }
+        for (key, value) in [("selector", "vault://demo/password"), ("extra", "ignored")] {
+            let mut bad = input.clone();
+            bad["args"][key] = json!(value);
+            assert!(b.execute(root, "V", &bad).await.is_err());
+        }
+        for origin in ["https://example.org/", "http://example.org", "https://x@y"] {
+            let mut bad = input.clone();
+            bad["args"]["origin"] = json!(origin);
+            assert!(b.execute(root, "V", &bad).await.is_err());
+        }
+        assert!(calls.lock().unwrap().is_empty());
+        input["args"]["selector"] = json!("#tampered");
+        let err = b.execute(root, "V", &input).await.unwrap_err();
+        assert!(!format!("{err:#}").contains("issued-fixture"));
+        assert!(vault.list()?.is_empty());
+        input["args"]["selector"] = json!("#new");
+        let saved = b.execute(root, "V", &input).await?;
+        assert_eq!(saved, format!("Saved vault://demo/token\n{}", bound(72)));
+        assert!(b.execute(root, "V", &input).await.is_err());
+        let access = crate::tools::vault::current().unwrap();
+        assert!(access.expand("vault://demo/token")? == "issued-fixture");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?;
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    for call in calls.iter() {
+        assert_eq!(call["params"]["sensitive"], true);
+        assert_eq!(call["params"]["state"], false);
+        assert!(call["params"]["args"].get("name").is_none());
     }
     let dir = crate::data_layout::DataLayout::from_root(root).cache_dir("tool-outputs");
     assert!(!dir.exists());

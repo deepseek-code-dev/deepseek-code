@@ -55,6 +55,25 @@ as active control, including inside ToolScript. Never stop the shared service.
    in `args` values, resolve only at dispatch to loopback dsb. Suppress diagnostics
    and page state, return status and binding only, and do not cache the payload.
 
+## Save a newly issued credential
+
+On an authorized foreground turn, use this exact Browser input shape after
+verifying issuance by a non-secret indicator on a trusted HTTPS page:
+
+```json
+{"code":"browserUse.saveToVault()","args":{"origin":"https://example.org","selector":"#new-token","name":"demo","field":"token"}}
+```
+
+This is a DCL operation, not a dsb method. Only `description` may be added.
+It reuses an active bound loopback task without startup, navigation or retry.
+The fixed script checks the top-level origin and one visible read-only text
+input, read-only textarea, `code` or `pre`. It seals the value in the page
+with an ephemeral P-256 exchange and AES-GCM before returning through dsb.
+The host decrypts and inserts a new field without overwriting an existing one.
+Only the reference and binding are returned. Neither the selector nor encryption
+can establish that the site issued a fresh token or protect against a malicious
+page. Do not capture page state, screenshots, responses or values for debugging.
+
 ## Live verification
 
 Use a configured local dsb installation, an unused test port and a visible

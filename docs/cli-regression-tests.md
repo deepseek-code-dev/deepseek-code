@@ -668,6 +668,10 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 8. 在 `/vault` 选中已有凭据按 `E`，焦点应在 `Name`。`Ctrl+U` 清空后输入已占用的名称，保存应被拒绝，`Esc` 取消后两条记录不变。再改为未占用的名称，不重填字段，`Ctrl+S` 保存。重启后核对新引用保留原值，旧引用失效；`dcl vault update 旧名` 也应能改名。
 9. macOS/Linux 本机同一数据目录、同一 dcl 启动两个独立交互终端。A 用 `/vault` 解锁后，在已打开的 B 直接提交本地提示，模拟模型先调用 `dc-vault list demo --json` 再用 `Browser` 的 `description` 和 `args` 引用假凭据；核对脚本、引用可见，原值不进入终端、模型和历史。另开终端应可用；非交互 `dcl vault status` 仍锁定。B 按 `L` 后 A 不得再解析，重新解锁并退出持钥终端后其他终端也不可用。验证 `dc-vault list demo; true` 的实际查询错误仍失败，`exists` 未命中仍可用于条件分支。
 
+10. macOS/Linux 上用同一用户的交互式 SSH 终端重复第 9 项。设置 `DEEPSEEK_CODE_VAULT_SHARE=0` 后启动的终端既不发布也不发现共享；无 TTY、嵌套 dcl 不能共享。
+11. 在本机隔离模型中验证内置 `dc-vault`：未登录时应先在前台 Brush 实际查 `dc-vault list demo --json`，再用 Browser 引用填写并提交。令本地测试程序只输出随机假令牌，管道接 `dc-vault set demo token --stdin`。核对新增、重复拒绝、锁定拒绝、审计及同一引用再次使用。不要把假值写进模型脚本。
+12. 对已绑定 dsb 的测试 HTTPS 页，用 [Browser 固定保存操作](./browser-tool.md#save-a-newly-issued-credential) 保存新假令牌。验收唯一可见只读框或代码块、来源不符、密码框、隐藏或多个匹配、已有字段、篡改密文和未绑定任务；检查 dsb 脚本结果只有密文，模型和终端只收到引用或安全错误，历史和输出缓存没有原值。
+
 ### H5. `dc-grep` 的 grep 写法
 
 `cargo test --locked -p deepseek-code-core --lib brush_dc_builtins`：接受 `-r`、`-rn`、`-C3`、`-E`、`-F`、`-w`、`-e`、`--include`、`--exclude`、`--exclude-dir`；多个 `--glob` 同时生效；`a\|b` 没有字面匹配时按“或”再查一次。不支持的选项（如 `-v`）仍然报错。

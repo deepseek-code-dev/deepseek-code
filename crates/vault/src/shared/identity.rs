@@ -105,16 +105,52 @@ fn parent(pid: i32) -> Result<i32> {
         .parse()?)
 }
 
+#[cfg(target_os = "linux")]
+fn sshd(status: &str) -> bool {
+    let name = status.lines().find_map(|line| line.strip_prefix("Name:"));
+    matches!(name.map(str::trim), Some("sshd" | "sshd-session"))
+}
+
+#[cfg(target_os = "linux")]
+fn root_sshd(status: &str) -> bool {
+    let uid = status.lines().find_map(|line| line.strip_prefix("Uid:"));
+    sshd(status) && uid.is_some_and(|uids| uids.split_whitespace().eq(["0"; 4]))
+}
+
+fn ancestor(pid: i32) -> Result<PathBuf> {
+    let path = executable(pid)?.canonicalize();
+    // Linux can deny readlink on both the privileged monitor and its session child.
+    // Never trust a user-controlled process name alone, or stop walking at sshd.
+    #[cfg(target_os = "linux")]
+    if path.is_err() {
+        let read = |id: i32| fs::read_to_string(format!("/proc/{id}/status"));
+        let status = read(pid)?;
+        if root_sshd(&status) || (sshd(&status) && root_sshd(&read(parent(pid)?)?)) {
+            return Ok("sshd".into());
+        }
+    }
+    Ok(path?)
+}
+
+fn allows_sharing(tty: [bool; 3], setting: Option<&std::ffi::OsStr>) -> bool {
+    tty == [true; 3] && setting != Some(std::ffi::OsStr::new("0"))
+}
+
+fn nested(this: &std::path::Path, path: &std::path::Path) -> bool {
+    path == this || path.file_name().is_some_and(|name| name == "dcl")
+}
+
 /// A nested CLI launched by a tool can have a fresh PTY and a clean environment.
 pub fn top_level_terminal() -> bool {
     use std::io::IsTerminal;
-    if !std::io::stdin().is_terminal()
-        || !std::io::stdout().is_terminal()
-        || !std::io::stderr().is_terminal()
-        || ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
-            .iter()
-            .any(|k| std::env::var_os(k).is_some())
-    {
+    if !allows_sharing(
+        [
+            std::io::stdin().is_terminal(),
+            std::io::stdout().is_terminal(),
+            std::io::stderr().is_terminal(),
+        ],
+        std::env::var_os("DEEPSEEK_CODE_VAULT_SHARE").as_deref(),
+    ) {
         return false;
     }
     fn check() -> Result<()> {
@@ -125,16 +161,34 @@ pub fn top_level_terminal() -> bool {
             if pid <= 1 {
                 return Ok(());
             }
-            let path = executable(pid)?.canonicalize()?;
-            ensure!(
-                path != this
-                    && !matches!(
-                        path.file_name().and_then(|s| s.to_str()),
-                        Some("dcl" | "sshd" | "sshd-session")
-                    )
-            );
+            ensure!(!nested(&this, &ancestor(pid)?));
         }
         anyhow::bail!("Cannot establish terminal ancestry")
     }
     check().is_ok()
+}
+
+#[test]
+fn ssh_interactive_only_and_no_nested_cli() {
+    use std::path::Path;
+    assert!(allows_sharing([true; 3], None));
+    assert!(!allows_sharing([true; 3], Some("0".as_ref())));
+    for i in 0..3 {
+        let mut tty = [true; 3];
+        tty[i] = false;
+        assert!(!allows_sharing(tty, None));
+    }
+    let this = Path::new("/bin/renamed-cli");
+    assert!(!nested(this, Path::new("/usr/sbin/sshd")));
+    assert!(!nested(this, Path::new("/usr/libexec/sshd-session")));
+    assert!(nested(this, Path::new("/usr/local/bin/dcl")));
+    assert!(nested(this, this));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn inaccessible_ssh_monitor_requires_root() {
+    assert!(root_sshd("Name:\tsshd-session\nUid:\t0\t0\t0\t0\n"));
+    assert!(!root_sshd("Name:\tsshd\nUid:\t1000\t1000\t1000\t1000\n"));
+    assert!(!root_sshd("Name:\tdcl\nUid:\t0\t0\t0\t0\n"));
 }

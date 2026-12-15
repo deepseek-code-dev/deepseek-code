@@ -22,6 +22,11 @@ const RECORD: &[u8] = b"credential/v1";
 // Authenticated payload prefix. Legacy records start directly with a JSON object.
 const MULTI_FIELD: u8 = 2;
 const AUDIT: &[u8] = b"audit/v1";
+pub(super) const MAX_FIELD_BYTES: usize = 65536;
+
+fn valid_value(value: &str) -> bool {
+    !value.is_empty() && value.len() <= MAX_FIELD_BYTES && !value.contains('\0')
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -449,12 +454,92 @@ impl Vault {
         self.save_from(None, entry, values)
     }
 
+    /// Append one field without granting permission to replace or enable anything.
+    pub fn insert_field(&self, name: &str, field: &str, value: Zeroizing<String>) -> Result<()> {
+        ensure!(valid_name(name) && valid_name(field), "Invalid Vault name");
+        ensure!(valid_value(&value), "Invalid Vault field value");
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(peer) = &self.peer {
+            return peer.insert_field(name, field, value);
+        }
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let key = self.key(&tx)?;
+        let old = rows(&tx, &key)?.into_iter().find(|r| r.entry.name == name);
+        let mut entry = if let Some(row) = &old {
+            if !row.entry.enabled
+                || row.entry.expires_at.is_some_and(|t| t <= now())
+                || row.values.contains_key(field)
+            {
+                log(&tx, &key, name, "insert", "denied")?;
+                tx.commit()?;
+                bail!("Vault field already exists or credential unavailable");
+            }
+            row.entry.clone()
+        } else {
+            Entry {
+                name: name.into(),
+                ..Entry::default()
+            }
+        };
+        entry.fields.push(field.into());
+        let values = Fields::from([(field.into(), value)]);
+        Self::write_record(&tx, &key, &entry, &values, old)?;
+        drop(values);
+        log(&tx, &key, name, "insert", "saved")?;
+        // Serialize commit with local lock, even for an in-flight frontend request.
+        let keys = KEYS.lock().unwrap();
+        ensure!(
+            keys.get(&self.path).and_then(Option::as_ref).is_some(),
+            "Vault locked; use /vault locally"
+        );
+        tx.commit()?;
+        Ok(())
+    }
+
     /// With an original name, update that existing record, never another entry.
     pub fn save_from(
         &self,
         original_name: Option<&str>,
         entry: &Entry,
         values: &Fields,
+    ) -> Result<()> {
+        let mut db = self.db()?;
+        let key = self.key(&db)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let records = rows(&tx, &key)?;
+        let source = original_name.unwrap_or(&entry.name);
+        let renaming = source != entry.name;
+        if renaming {
+            ensure!(
+                !records.iter().any(|r| r.entry.name == entry.name),
+                "Credential name already used"
+            );
+        }
+        let old = records.into_iter().find(|r| r.entry.name == source);
+        ensure!(
+            original_name.is_none() || old.is_some(),
+            "Credential not found"
+        );
+        let action = if renaming {
+            "rename"
+        } else if old.is_some() {
+            "update"
+        } else {
+            "add"
+        };
+        Self::write_record(&tx, &key, entry, values, old)?;
+        log(&tx, &key, &entry.name, action, "saved")?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn write_record(
+        tx: &rusqlite::Transaction<'_>,
+        key: &Key,
+        entry: &Entry,
+        values: &Fields,
+        old: Option<Row>,
     ) -> Result<()> {
         ensure!(
             valid_name(&entry.name),
@@ -475,33 +560,13 @@ impl Vault {
                 && values.keys().all(|s| names.contains(s)),
             "Invalid, duplicate or missing Vault field name"
         );
-        let mut db = self.db()?;
-        let key = self.key(&db)?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let records = rows(&tx, &key)?;
-        let source = original_name.unwrap_or(&entry.name);
-        let renaming = source != entry.name;
-        if renaming {
-            ensure!(
-                !records.iter().any(|r| r.entry.name == entry.name),
-                "Credential name already used"
-            );
-        }
-        let old = records.into_iter().find(|r| r.entry.name == source);
-        ensure!(
-            original_name.is_none() || old.is_some(),
-            "Credential not found"
-        );
         let mut fields = Vec::with_capacity(entry.fields.len());
         for name in &entry.fields {
             let value = values
                 .get(name)
                 .or_else(|| old.as_ref()?.values.get(name))
                 .context("Enter a value for every new Vault field")?;
-            ensure!(
-                !value.is_empty() && value.len() <= 65536 && !value.contains('\0'),
-                "Invalid Vault field value"
-            );
+            ensure!(valid_value(value), "Invalid Vault field value");
             fields.push(value.as_bytes());
         }
         let mut data = Zeroizing::new(vec![MULTI_FIELD]);
@@ -512,20 +577,12 @@ impl Vault {
             data.push(0);
             data.extend_from_slice(value);
         }
-        let blob = seal(&key, RECORD, &data)?;
+        let blob = seal(key, RECORD, &data)?;
+        drop(data);
         tx.execute(
             "INSERT OR REPLACE INTO credentials(id,blob) VALUES(?,?)",
             params![old.as_ref().map(|r| r.id), blob],
         )?;
-        let action = if renaming {
-            "rename"
-        } else if old.is_some() {
-            "update"
-        } else {
-            "add"
-        };
-        log(&tx, &key, &entry.name, action, "saved")?;
-        tx.commit()?;
         Ok(())
     }
 

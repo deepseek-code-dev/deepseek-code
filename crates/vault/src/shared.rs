@@ -1,5 +1,5 @@
-//! A live REPL owns the key. Other local REPLs can ask it to resolve one
-//! reference, never to export the key or decrypt the database wholesale.
+//! A live REPL owns the key. Other terminals can resolve or insert one field,
+//! never export the key or decrypt the database wholesale.
 use crate::{Entry, State, Vault, Zeroizing};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,7 @@ enum Request {
     List,
     Audit,
     Resolve(String, String),
+    Insert(String, String),
     Lock,
 }
 
@@ -88,13 +89,34 @@ impl Peer {
         peer.available().then_some(peer)
     }
 
-    fn call(&self, operation: Request) -> Result<Zeroizing<Vec<u8>>> {
+    fn start(&self, operation: Request) -> Result<UnixStream> {
         let mut stream = UnixStream::connect(&self.socket)
             .context("Vault owner unavailable; unlock locally with /vault")?;
         authenticate(&stream)?;
         send(&mut stream, self.db.as_os_str().as_encoded_bytes())?;
         send(&mut stream, &serde_json::to_vec(&operation)?)?;
+        Ok(stream)
+    }
+
+    fn call(&self, operation: Request) -> Result<Zeroizing<Vec<u8>>> {
+        let mut stream = self.start(operation)?;
         receive(&mut stream, 1 << 20).context("Vault locked or request denied; check /vault")
+    }
+
+    pub(super) fn insert_field(
+        &self,
+        name: &str,
+        field: &str,
+        value: Zeroizing<String>,
+    ) -> Result<()> {
+        let mut stream = self.start(Request::Insert(name.into(), field.into()))?;
+        // Wait for the owner to verify the database before sending any secret.
+        // A separate raw frame keeps the value out of JSON and its scratch buffers.
+        receive(&mut stream, 0).context("Vault locked or request denied; check /vault")?;
+        send(&mut stream, value.as_bytes())?;
+        drop(value);
+        receive(&mut stream, 0).context("Vault field not confirmed; check /vault")?;
+        Ok(())
     }
 
     pub(super) fn available(&self) -> bool {
@@ -136,6 +158,14 @@ fn respond(stream: &mut UnixStream, db: &Path, vault: &Vault) -> Result<bool> {
         Request::Audit => send(stream, &serde_json::to_vec(&vault.audit()?)?)?,
         Request::Resolve(name, field) => {
             send(stream, vault.resolve_field(&name, &field)?.as_bytes())?
+        }
+        Request::Insert(name, field) => {
+            send(stream, &[])?;
+            let bytes = receive(stream, crate::storage::MAX_FIELD_BYTES)?;
+            let value = Zeroizing::new(std::str::from_utf8(&bytes)?.to_owned());
+            drop(bytes);
+            vault.insert_field(&name, &field, value)?;
+            send(stream, &[])?;
         }
         Request::Lock => return Ok(true),
     }
