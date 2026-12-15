@@ -113,12 +113,78 @@ impl Projection {
         Ok(Tensor::from_vec(data, (batch, 1, rows), &Device::Cpu)?)
     }
 
+    // Pack the product directly into the down projection's input layout.
+    // Never use this single-position reduction for the initial text token.
+    pub(super) fn gated(&self, input: &Tensor, gate: &Self, up: &Self) -> Result<Tensor> {
+        let (batch, seq, width) = input.dims3()?;
+        let (rows, inner) = self.weights.dims2()?;
+        ensure!(
+            seq == 1
+                && gate.weights.dims() == [inner, width]
+                && up.weights.dims() == [inner, width],
+            "invalid gated projection shape"
+        );
+        let (storage, layout) = input.storage_and_layout();
+        let Storage::Cpu(CpuStorage::F32(data)) = &*storage else {
+            anyhow::bail!("expected F32 CPU activations");
+        };
+        let (start, end) = layout.contiguous_offsets().context("strided gated input")?;
+        let x = &data[start..end];
+        let data = match batch {
+            8 => self.gated_rows::<8>(x, gate, up)?,
+            9 => self.gated_rows::<9>(x, gate, up)?,
+            MAX_BATCH => self.gated_rows::<MAX_BATCH>(x, gate, up)?,
+            _ => anyhow::bail!("invalid gated batch size"),
+        };
+        Ok(Tensor::from_vec(data, (batch, 1, rows), &Device::Cpu)?)
+    }
+
+    fn gated_rows<const N: usize>(&self, x: &[f32], gate: &Self, up: &Self) -> Result<Vec<f32>> {
+        let (rows, inner) = self.weights.dims2()?;
+        let (_, width) = gate.weights.dims2()?;
+        let tiles = pack::<N>(x, width);
+        let (gs, gl) = gate.weights.storage_and_layout();
+        let (us, ul) = up.weights.storage_and_layout();
+        let (Storage::Cpu(CpuStorage::BF16(g)), Storage::Cpu(CpuStorage::BF16(u))) = (&*gs, &*us)
+        else {
+            anyhow::bail!("expected BF16 CPU weights");
+        };
+        let (a, b) = gl.contiguous_offsets().context("strided gate weights")?;
+        let (c, d) = ul.contiguous_offsets().context("strided up weights")?;
+        let mut product = vec![[[0.; 64]; N]; inner / 64];
+        product
+            .par_iter_mut()
+            .zip(g[a..b].par_chunks_exact(64 * width))
+            .zip(u[c..d].par_chunks_exact(64 * width))
+            .for_each(|((tile, gate), up)| {
+                let mut left = [[0.; N]; 64];
+                let mut right = [[0.; N]; 64];
+                for (w, out) in [(gate, &mut left), (up, &mut right)] {
+                    project_chunk(w, width, &tiles, out, |x| {
+                        f32::from_bits(u32::from(x.to_bits()) << 16)
+                    });
+                }
+                // Match Candle's F32 SiLU and multiply, without an intermediate tensor.
+                for i in 0..64 {
+                    for b in 0..N {
+                        let v = left[i][b];
+                        tile[b][i] = (v / (1. + (-v).exp())) * right[i][b];
+                    }
+                }
+            });
+        self.apply_tiles(&product, rows, inner)
+    }
+
     fn apply<const N: usize>(&self, input: &[f32], rows: usize, width: usize) -> Result<Vec<f32>> {
-        let x = input.as_chunks::<64>().0;
-        let blocks = width / 64;
-        let tiles: Vec<[[f32; 64]; N]> = (0..blocks)
-            .map(|i| std::array::from_fn(|b| x[b * blocks + i]))
-            .collect();
+        self.apply_tiles(&pack::<N>(input, width), rows, width)
+    }
+
+    fn apply_tiles<const N: usize>(
+        &self,
+        tiles: &[[[f32; 64]; N]],
+        rows: usize,
+        width: usize,
+    ) -> Result<Vec<f32>> {
         let mut output = vec![[0.; N]; rows];
         let chunk = rows.div_ceil(rayon::current_num_threads());
         let (storage, layout) = self.weights.storage_and_layout();
@@ -130,26 +196,38 @@ impl Projection {
             .par_chunks_mut(chunk)
             .zip(weights[start..end].par_chunks(chunk * width))
             .for_each(|(out, w)| {
-                // SAFETY: check the selected kernel's features on the executing CPU.
-                if N >= 9 && is_x86_feature_detected!("avx512f") {
-                    unsafe {
-                        project_wide(w, width, &tiles, out, |x| {
-                            f32::from_bits(u32::from(x.to_bits()) << 16)
-                        })
-                    }
-                } else {
-                    assert!(supported());
-                    unsafe {
-                        project_rows(w, width, &tiles, out, |x| {
-                            f32::from_bits(u32::from(x.to_bits()) << 16)
-                        })
-                    }
-                }
+                project_chunk(w, width, tiles, out, |x| {
+                    f32::from_bits(u32::from(x.to_bits()) << 16)
+                });
             });
         if N == 1 {
             return Ok(output.into_flattened());
         }
         Ok(deinterleave(&output, N))
+    }
+}
+
+fn pack<const N: usize>(input: &[f32], width: usize) -> Vec<[[f32; 64]; N]> {
+    let x = input.as_chunks::<64>().0;
+    let blocks = width / 64;
+    (0..blocks)
+        .map(|i| std::array::from_fn(|b| x[b * blocks + i]))
+        .collect()
+}
+
+fn project_chunk<T: Copy, const N: usize>(
+    weights: &[T],
+    width: usize,
+    tiles: &[[[f32; 64]; N]],
+    out: &mut [[f32; N]],
+    unpack: impl Fn(T) -> f32,
+) {
+    // SAFETY: check the selected kernel's features on the executing CPU.
+    if N >= 9 && is_x86_feature_detected!("avx512f") {
+        unsafe { project_wide(weights, width, tiles, out, unpack) }
+    } else {
+        assert!(supported());
+        unsafe { project_rows(weights, width, tiles, out, unpack) }
     }
 }
 
@@ -330,6 +408,41 @@ mod tests {
                 expected.flatten_all()?.to_vec1::<f32>()?,
                 "batch {batch}, sequence {seq}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gated_tiles_match_separate_projections_and_silu() -> Result<()> {
+        if !supported() {
+            return Ok(());
+        }
+        let cpu = &Device::Cpu;
+        let projection = |rows, width| -> Result<_> {
+            let w = Tensor::randn(0f32, 0.1, (rows + 1, width), cpu)?.to_dtype(DType::BF16)?;
+            Projection::new(&w.narrow(0, 1, rows)?)
+        };
+        let (gate, up, down) = (
+            projection(960, 512)?,
+            projection(960, 512)?,
+            projection(512, 960)?,
+        );
+        for n in 8..=MAX_BATCH {
+            let h = Tensor::randn(0f32, 1., (n + 1, 1, 512), cpu)?.narrow(0, 1, n)?;
+            let product = (gate.forward(&h)?.silu()? * up.forward(&h)?)?;
+            let expected = down.forward(&product)?.flatten_all()?.to_vec1::<f32>()?;
+            let actual = down
+                .gated(&h, &gate, &up)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert!(
+                actual
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .eq(expected.into_iter().map(f32::to_bits)),
+                "batch {n}"
+            );
+            assert!(down.gated(&h, &gate, &down).is_err());
         }
         Ok(())
     }

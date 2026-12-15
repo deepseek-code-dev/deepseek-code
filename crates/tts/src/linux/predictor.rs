@@ -16,6 +16,13 @@ type Weights = HashMap<String, Tensor>;
 const PREFIX: &str = "talker.code_predictor";
 const EPS: f32 = 1e-6;
 
+// Both phases can have a single input position after sharing the voice prefix.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Phase {
+    Prefill,
+    Decode,
+}
+
 pub(super) struct TalkerDecoder {
     rope: RoPEType,
     layers: Vec<Layer>,
@@ -50,10 +57,10 @@ impl TalkerDecoder {
         &self,
         mut hidden: Tensor,
         states: &mut [(usize, &mut [AnyKVCache])],
-        project: impl Fn(&Projection, &Tensor) -> Result<Tensor> + Copy + Sync,
+        phase: Phase,
     ) -> Result<(Tensor, Tensor)> {
         for (layer_idx, layer) in self.layers.iter().enumerate() {
-            hidden = layer.step(&hidden, project, |q, k, v| {
+            hidden = layer.step(&hidden, phase, |q, k, v| {
                 // Each passage may have started at a different time. Do not pad
                 // the histories or allow attention across passage boundaries.
                 let outputs = states
@@ -141,7 +148,7 @@ impl Predictor {
     fn prefill(&self, input: &Tensor, mask: &Tensor, cache: &mut [AnyKVCache]) -> Result<Tensor> {
         let mut hidden = input.clone();
         for (layer, kv) in self.layers.iter().zip(cache) {
-            hidden = layer.step(&hidden, Projection::prefill, |q, k, v| {
+            hidden = layer.step(&hidden, Phase::Prefill, |q, k, v| {
                 let (q, k) = self.rope.apply(q, k, 0)?;
                 let (k, v) = kv.update(&k, v)?;
                 prefill_attention(&q, &k, &v, mask)
@@ -164,7 +171,7 @@ impl Predictor {
         for (group, head) in self.heads.iter().enumerate() {
             if group > 0 {
                 for (layer, kv) in self.layers.iter().zip(&mut cache) {
-                    hidden = layer.step(&hidden, Projection::forward, |q, k, v| {
+                    hidden = layer.step(&hidden, Phase::Decode, |q, k, v| {
                         attention(q, k, v, &self.rope, kv, group + 1)
                     })?;
                 }
@@ -235,10 +242,14 @@ impl Layer {
     fn step(
         &self,
         x: &Tensor,
-        project: impl Fn(&Projection, &Tensor) -> Result<Tensor> + Sync,
+        phase: Phase,
         attend: impl FnOnce(&Tensor, &Tensor, &Tensor) -> Result<Tensor>,
     ) -> Result<Tensor> {
         let (batch, seq, _) = x.dims3()?;
+        let project = match phase {
+            Phase::Prefill => Projection::prefill,
+            Phase::Decode => Projection::forward,
+        };
         let input = ops::rms_norm(x, &self.input_norm, EPS)?;
         // Let workers finishing one projection take rows from the others.
         let (q, (k, v)) = rayon::join(
@@ -255,6 +266,9 @@ impl Layer {
         )?;
         let residual = (x + project(&self.o, &attn.reshape((batch, seq, ()))?)?)?;
         let h = ops::rms_norm(&residual, &self.post_norm, EPS)?;
+        if phase == Phase::Decode && batch >= 8 {
+            return Ok(residual.add(&self.down.gated(&h, &self.gate, &self.up)?)?);
+        }
         let (gate, up) = rayon::join(
             || -> Result<_> { Ok(ops::silu(&project(&self.gate, &h)?)?) },
             || project(&self.up, &h),

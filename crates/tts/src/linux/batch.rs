@@ -2,8 +2,8 @@
 //! while keeping independent talker histories, RNGs and stopping points.
 
 use super::{
-    predictor::{Predictor, TalkerDecoder},
-    projection::{Projection, MAX_BATCH},
+    predictor::{Phase, Predictor, TalkerDecoder},
+    projection::MAX_BATCH,
     stream,
     waveform::Waveform,
 };
@@ -255,7 +255,7 @@ impl Batch {
         // This token was part of a multi-position GEMM in the original model.
         let (hidden, logits) =
             self.decoder
-                .step(Tensor::cat(&inputs, 0)?, &mut states, Projection::prefill)?;
+                .step(Tensor::cat(&inputs, 0)?, &mut states, Phase::Prefill)?;
         caches
             .into_iter()
             .enumerate()
@@ -332,7 +332,7 @@ impl Batch {
             states.push((p.offset, p.cache.as_mut_slice()));
         }
         let input = summed.add(&Tensor::cat(&text, 0)?)?;
-        let (hidden, logits) = self.decoder.step(input, &mut states, Projection::forward)?;
+        let (hidden, logits) = self.decoder.step(input, &mut states, Phase::Decode)?;
         for (i, p) in active.iter_mut().enumerate() {
             p.offset += 1;
             p.hidden = hidden.narrow(0, i, 1)?;
