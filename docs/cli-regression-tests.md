@@ -206,6 +206,11 @@ Windows 另跑 `cargo test --locked -p deepseek-code-cli --test worker_sessions 
 - Linux：`cargo test --locked -p deepseek-code-cli --test terminal_pty -- cursor_timeout:: terminal_hangup::`。在 inline 模式完成一轮后，改变窗口大小触发光标查询，分别在 3 秒后回复和完全不回复。不得报 stdout 错误或退出；迟到的 `CSI 2;1R` 不能进入草稿或代替下一次查询的回答。另测连续移动鼠标、Page Up 和滚轮报告，Ctrl+End 返回后提交新问题，必须收到新答复；已知行号时不发查询。退出时与 Enter 一起发送鼠标报告，后继 shell 读取 0 字节。真实输出失败和断开仍由 `terminal_output::`、`terminal_hangup::` 覆盖。
 - 手工补测 SSH、macOS、Windows Terminal / ConPTY（Windows 使用控制台 API，不等 ANSI 光标回复）：长回复结束后立刻 Page Up、移动鼠标并滚轮滚动，回到底部，调整窗口大小并继续提问。切换历史、面板和运行视图时连续输入不得丢字。分别正常退出、触发可控 I/O 错误、发送可捕获终止信号、用测试版本触发 panic 展开。确认先关闭鼠标和括号粘贴，清空待处理输入后恢复控制台模式，shell 不出现鼠标报告、位置回复或多余按键，输入、回显、粘贴正常。强杀或终端已断开时不保证能写出复位序列。
 
+### `/model` 短名和全名同一行
+
+1. 用本地模拟提供商配置有短名、没有独立短名和中文短名的模型。打开 `/model`，确认每个模型只占一行，例如 `GLM-5.2  opencode-go:glm-5.2(xhigh)`。有短名时全名列按显示宽度对齐，没有独立短名时只显示全名。缩窄窗口，先缩减列间空白，放不下两列时优先显示全名。
+2. 在内联终端分别按短名和提供商 ID 搜索，选择第二项，按 `→` 再按 `←`。每次调档后标题、搜索框、搜索词、选中项和底部提示都应仍然可见，不能只剩模型行。`Enter` 切换后重新打开，`✔` 应跟在当前模型全名后；`Esc` 不保存临时选择。
+
 ### `/effort` 跨启动记忆
 
 用独立数据目录和本地模拟提供商启动 `dcl`。输入 `/effort high` 后退出，不带参数重开新会话：`/effort` 和状态栏都应显示 `high`，主请求也应携带该档位。另起 `dcl --effort low` 只覆盖本次；下一次普通启动仍为 `high`。用快捷键或 `/model` 调整强度后，新会话应沿用确认的档位。执行 `/effort default` 后再新开会话，应回到模型默认；恢复之前设为 `high` 的会话应仍是 `high`。

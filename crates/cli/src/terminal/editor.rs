@@ -1130,6 +1130,12 @@ impl Screen {
             queue!(out, MoveUp(self.cursor_row as u16))?;
         }
         queue!(out, Clear(ClearType::FromCursorDown), ResetColor)?;
+        // A relative picker can reuse this Screen after leaving the alternate screen.
+        // The next draw starts at the origin with no rows to diff against.
+        self.previous.clear();
+        self.height = 0;
+        self.cursor_row = 0;
+        self.cursor_col = 0;
         Ok(())
     }
     fn finish(
@@ -4855,6 +4861,30 @@ mod tests {
         assert_eq!(screen.height, 0);
         assert_eq!(screen.cursor_row, 0);
         assert!(screen.previous.is_empty());
+    }
+
+    #[test]
+    fn relative_picker_redraws_unchanged_rows_after_erase() {
+        let mut screen = Screen::default();
+        let mut lines = [
+            ("Select model".into(), TextStyle::Accent),
+            ("⌕ glm".into(), TextStyle::Plain),
+            (
+                "GLM-5.2  opencode-go:glm-5.2(high)".into(),
+                TextStyle::Selected,
+            ),
+            ("Enter to switch".into(), TextStyle::Muted),
+        ];
+        screen.draw_to(&mut Vec::new(), &lines, 1, 5).unwrap();
+        screen.erase(&mut Vec::new()).unwrap();
+        lines[2].0 = "GLM-5.2  opencode-go:glm-5.2(xhigh)".into();
+        let mut output = Vec::new();
+        screen.draw_to(&mut output, &lines, 1, 5).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(output.matches('\n').count(), lines.len() - 1);
+        for (text, _) in lines {
+            assert!(output.contains(&text), "{output:?}");
+        }
     }
 
     #[test]

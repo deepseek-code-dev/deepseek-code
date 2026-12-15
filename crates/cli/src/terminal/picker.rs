@@ -10,7 +10,7 @@ use std::io::{self, IsTerminal};
 
 pub struct Entry {
     pub title: String,
-    /// Shown muted under the title, such as `24 minutes ago · main · 168KB`.
+    /// Shown muted under the title, or as the leading short name in `/model`.
     pub detail: String,
 }
 
@@ -564,6 +564,8 @@ impl Picker<'_> {
         fill: bool,
         fallback: Option<SearchFallback<'_>>,
     ) -> (Vec<DisplayLine>, usize, usize) {
+        use unicode_width::UnicodeWidthStr;
+
         let width = width.saturating_sub(1).max(20);
         let mut lines = vec![(clipped(&format!(" {}", self.heading), width), TextStyle::Accent)];
         if let Some(subtitle) = self.subtitle {
@@ -575,6 +577,7 @@ impl Picker<'_> {
             }
         }
         let spaced = self.heading == "Resume session";
+        let model_picker = self.heading == "Select model";
         let mut search_cursor: Option<(usize, usize)> = None;
         if self.search {
             let active = !query.is_empty();
@@ -610,13 +613,25 @@ impl Picker<'_> {
             };
             search_cursor = Some((content_row, cursor_col));
             lines.push((format!("  ╰{rule}╯"), border_style));
-            if spaced || self.heading == "Select model" {
+            if spaced || model_picker {
                 lines.push((String::new(), TextStyle::Plain));
             }
         }
-        // An entry takes its title row, a detail row when it has one, and a blank
-        // row between entries in the spaced Resume list.
-        let per_entry = 1 + usize::from(shown.iter().any(|index| !self.entries[*index].detail.is_empty())) + usize::from(spaced);
+        // Keep the full-name column stable when filtering or scrolling through models.
+        let name_width = if model_picker {
+            self.entries
+                .iter()
+                .map(|entry| entry.detail.width())
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let detail_row = !model_picker
+            && shown
+                .iter()
+                .any(|index| !self.entries[*index].detail.is_empty());
+        let per_entry = 1 + usize::from(detail_row) + usize::from(spaced);
         let page = height.saturating_sub(lines.len() + 3) / per_entry;
         // Other menus keep their short page; the Installed tab fills the screen.
         let page = if fill { page.max(1) } else { page.clamp(1, 8) };
@@ -642,12 +657,29 @@ impl Picker<'_> {
                 list_cursor = lines.len();
             }
             let marker = if current { " \u{276f} " } else { "   " };
-            lines.push((clipped(&format!("{marker}{}", entry.title), width), if current { TextStyle::Selected } else { TextStyle::Plain }));
-            if !entry.detail.is_empty() {
-                lines.push((clipped(&format!("   {}", entry.detail), width), TextStyle::Muted));
+            let mut row = String::from(marker);
+            if model_picker && !entry.detail.is_empty() {
+                // Drop padding first, then the optional name, before clipping the model ID.
+                let room = width.saturating_sub(marker.width() + entry.title.width() + 2);
+                if entry.detail.width() <= room {
+                    row.push_str(&pad_right(&entry.detail, name_width.min(room) + 2));
+                }
+            }
+            row.push_str(&entry.title);
+            let style = if current {
+                TextStyle::Selected
+            } else {
+                TextStyle::Plain
+            };
+            lines.push((clipped(&row, width), style));
+            if detail_row && !entry.detail.is_empty() {
+                lines.push((
+                    clipped(&format!("   {}", entry.detail), width),
+                    TextStyle::Muted,
+                ));
             }
         }
-        if self.heading == "Select model" && !self.hint.is_empty() {
+        if model_picker && !self.hint.is_empty() {
             lines.push((String::new(), TextStyle::Plain));
         }
         for row in wrap_hint(self.hint, width) {
@@ -1654,6 +1686,48 @@ mod tests {
         // A row exactly `width - 1` columns wide stays one row.
         let exact = "x".repeat(29);
         assert_eq!(wrap_rows(&[exact], 29).len(), 1);
+    }
+
+    #[test]
+    fn model_picker_aligns_short_names_and_counts_one_row_per_model() {
+        let entries = [
+            Entry {
+                title: "deepseek:deepseek-flash(xhigh) ✔".into(),
+                detail: String::new(),
+            },
+            Entry {
+                title: "opencode-go:glm-5.2(xhigh)".into(),
+                detail: "GLM-5.2".into(),
+            },
+            Entry {
+                title: "local:chat(xhigh)".into(),
+                detail: "本地模型".into(),
+            },
+        ];
+        let picker = Picker {
+            heading: "Select model",
+            subtitle: None,
+            entries: &entries,
+            search: true,
+            hint: "Enter to switch",
+            selected: 1,
+        };
+        // Eleven rows leave room for three entries, not three pairs of rows.
+        let (lines, _) = picker.render_lines(1, "", 80, 11, false);
+        assert_eq!(lines[5].0, "   deepseek:deepseek-flash(xhigh) ✔");
+        assert_eq!(lines[6].0, " ❯ GLM-5.2   opencode-go:glm-5.2(xhigh)");
+        assert_eq!(lines[6].1, TextStyle::Selected);
+        assert_eq!(lines[7].0, "   本地模型  local:chat(xhigh)");
+        assert!(lines[8].0.is_empty());
+        assert_eq!(picker.matching("本地"), [2]);
+        assert_eq!(picker.matching("opencode-go:glm"), [1]);
+
+        let (filtered, _) = picker.render_lines(0, "glm", 80, 11, false);
+        assert_eq!(filtered[5], lines[6]);
+        let (compact, _) = picker.render_lines(0, "glm", 39, 11, false);
+        assert_eq!(compact[5].0, " ❯ GLM-5.2  opencode-go:glm-5.2(xhigh)");
+        let (narrow, _) = picker.render_lines(0, "glm", 35, 11, false);
+        assert_eq!(narrow[5].0, " ❯ opencode-go:glm-5.2(xhigh)");
     }
 
     #[test]
