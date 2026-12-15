@@ -221,11 +221,24 @@ async fn idle_compaction_succeeds_after_ctrl_c_advances_foreground_scope() {
     pty.wait_for(
         Duration::from_secs(20),
         "idle prompt after Ctrl+C",
-        |rows| idle(rows) && !rows.iter().any(|row| row.contains("… (")),
+        |rows| {
+            rows.iter().any(|row| row.contains("Interrupted ·"))
+                && prompt_row(rows).is_some_and(|idx| rows[idx].trim() == "❯")
+                && !rows.iter().any(|row| row.contains("… ("))
+        },
         |_| {},
     )
     .await;
 
+    // The interrupted turn can paint an empty prompt before the editor re-enters raw mode.
+    #[cfg(unix)]
+    {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pty.master.get_termios().unwrap().local_flags.bits() & libc::ICANON != 0 {
+            assert!(Instant::now() < deadline, "editor did not resume raw input");
+            pump_for(&mut pty, Duration::from_millis(20)).await;
+        }
+    }
     // Submit a new explicit turn under the incremented foreground scope.
     pty.send(b"hello");
     pty.wait_for(

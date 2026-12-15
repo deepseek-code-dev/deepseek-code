@@ -33,6 +33,7 @@ struct GateState {
     threshold_retry_at: usize,
     local_retry_at: usize,
     completed_mid_turn: usize,
+    advisory_sent: bool,
     failure: Option<FailedGeneration>,
 }
 
@@ -82,6 +83,11 @@ impl AutoCompactionGate {
         self.state().may_start()
     }
 
+    /// One advisory per live prefix. The immediate reminder can still repeat.
+    pub(crate) fn take_advisory(&self) -> bool {
+        !std::mem::replace(&mut self.state().advisory_sent, true)
+    }
+
     pub(crate) fn defer_threshold(&self) {
         let mut state = self.state();
         state.threshold_retry_at = state.iteration.saturating_add(3);
@@ -95,12 +101,14 @@ impl AutoCompactionGate {
 
     pub fn committed(&self) {
         let mut state = self.state();
+        state.advisory_sent = false;
         state.local_retry_at = 0;
         state.failure = None;
     }
 
     pub(crate) fn committed_mid_turn(&self) {
         let mut state = self.state();
+        state.advisory_sent = false;
         state.failure = None;
         state.local_retry_at = 0;
         state.completed_mid_turn += 1;

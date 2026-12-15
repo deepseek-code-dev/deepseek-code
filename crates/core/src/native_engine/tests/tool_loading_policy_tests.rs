@@ -1394,7 +1394,7 @@ fn compact_context_is_resident_only_with_context_usage() {
 #[test]
 fn compact_context_is_not_offered_to_subagents() {
     let root = tempfile::tempdir().unwrap();
-    let mut executor = context_executor(root.path()).with_context_usage(Some((60, 100)));
+    let mut executor = context_executor(root.path()).with_context_usage(Some((75, 100)));
     executor.delegation_depth = 1;
     assert!(!executor
         .builtin_catalog()
@@ -1453,7 +1453,7 @@ fn expected_context_usage_reminder(used: u64, threshold: u8) -> String {
 }
 
 #[test]
-fn context_usage_reminder_starts_at_sixty_percent() {
+fn context_usage_reminder_is_advisory_once_then_requests_compaction() {
     let root = tempfile::tempdir().unwrap();
     let mut executor = context_executor(root.path());
     let messages = [
@@ -1461,16 +1461,34 @@ fn context_usage_reminder_starts_at_sixty_percent() {
         json!({"role":"assistant","content":"ok"}),
         json!({"role":"user","content":"continue"}),
     ];
-    for used in [59, 60, 65] {
-        executor.context_usage = Some((used, 100));
+    for used in [
+        157_376, 180_599, 180_600, 190_000, 193_499, 193_500, 200_000,
+    ] {
+        executor.context_usage = Some((used, 258_000));
         let additions = executor.message_additions(&messages);
         // Usage belongs at the live tail, never inside a historical user row.
         assert!(additions.iter().all(|(a, b)| a.is_empty() && b.is_empty()));
-        assert_eq!(
-            compact_reminder(&executor),
-            (used >= 60).then(|| expected_context_usage_reminder(used, 60))
-        );
+        let reminder = compact_reminder(&executor);
+        match used {
+            180_600 => {
+                let text = reminder.unwrap();
+                assert!(text.contains("finish without compacting"), "{text}");
+                assert!(!text.contains("once now"));
+            }
+            193_500.. => {
+                let text = reminder.unwrap();
+                assert!(text.contains("reaching the 75% compaction threshold"));
+                assert!(text.contains("Call `CompactContext` once now"));
+            }
+            _ => assert!(reminder.is_none(), "{used}: {reminder:?}"),
+        }
     }
+    executor.compaction_gate.committed_mid_turn();
+    executor.context_usage = Some((71, 100));
+    assert!(compact_reminder(&executor)
+        .unwrap()
+        .contains("finish without compacting"));
+    assert!(compact_reminder(&executor).is_none());
 }
 
 #[test]
@@ -1480,14 +1498,17 @@ fn context_usage_reminder_starts_at_forty_percent_for_a_1m_window() {
     for (used, window, fires) in [
         (399_999, 1_000_000, false),
         (400_000, 1_000_000, true),
-        (500_000, 999_999, false),
-        (600_000, 999_999, true),
+        (440_000, 1_000_000, true),
+        (800_000, 2_000_000, true),
+        (699_999, 999_999, false),
+        (750_000, 999_999, true),
     ] {
         executor.context_usage = Some((used, window));
         let reminder = compact_reminder(&executor);
         assert_eq!(reminder.is_some(), fires, "{used}/{window}: {reminder:?}");
         if let Some(text) = reminder {
-            let threshold = if window >= 1_000_000 { 40 } else { 60 };
+            let threshold = if window >= 1_000_000 { 40 } else { 75 };
+            assert!(text.contains("Call `CompactContext` once now"));
             assert!(
                 text.contains(&format!("reaching the {threshold}% compaction threshold")),
                 "{text}"
@@ -1499,7 +1520,7 @@ fn context_usage_reminder_starts_at_forty_percent_for_a_1m_window() {
 #[test]
 fn context_usage_reminder_uses_the_configured_threshold() {
     let root = tempfile::tempdir().unwrap();
-    let mut executor = context_executor(root.path()).with_context_usage(Some((60, 100)));
+    let mut executor = context_executor(root.path()).with_context_usage(Some((70, 100)));
     executor
         .goal_db
         .as_ref()
@@ -1510,17 +1531,19 @@ fn context_usage_reminder_uses_the_configured_threshold() {
             write.set_setting(
                 crate::db::session_store::settings::PREFERENCES,
                 &crate::db::session_store::settings::Preferences {
-                    compact_reminder_percent: Some(70.try_into().unwrap()),
+                    compact_reminder_percent: Some(78.try_into().unwrap()),
                     ..Default::default()
                 },
             )
         })
         .unwrap();
     assert!(compact_reminder(&executor).is_none());
-    executor.context_usage = Some((70, 100));
+    executor.context_usage = Some((75, 100));
+    assert!(compact_reminder(&executor).is_none());
+    executor.context_usage = Some((78, 100));
     assert_eq!(
         compact_reminder(&executor),
-        Some(expected_context_usage_reminder(70, 70))
+        Some(expected_context_usage_reminder(78, 78))
     );
 }
 
@@ -1555,14 +1578,14 @@ async fn compact_context_stops_repeating_reminder_and_respects_configured_min_pe
     assert!(output.contains("at least 30% is required"), "{output}");
     assert!(executor.requested_compaction.is_none());
 
-    let mut snapshot = json!({"normalizedUsage":{"input_uncached":5,"cache_read":55}});
+    let mut snapshot = json!({"normalizedUsage":{"input_uncached":5,"cache_read":70}});
     executor.record_request_usage(
         &mut snapshot,
         &[json!({"role":"user","content":"continue"})],
     );
     assert_eq!(
         compact_reminder(&executor),
-        Some(expected_context_usage_reminder(60, 60))
+        Some(expected_context_usage_reminder(75, 75))
     );
     let (_, output, failed) = executor
         .execute_tool_call(
@@ -1580,7 +1603,9 @@ async fn compact_context_stops_repeating_reminder_and_respects_configured_min_pe
 fn context_usage_reminder_respects_disabled_tool_settings() {
     let root = tempfile::tempdir().unwrap();
     write_switches(root.path(), &[("CompactContext", false, false)]);
-    let executor = context_executor(root.path()).with_context_usage(Some((60, 100)));
+    let mut executor = context_executor(root.path()).with_context_usage(Some((70, 100)));
+    assert!(compact_reminder(&executor).is_none());
+    executor.context_usage = Some((75, 100));
     assert!(compact_reminder(&executor).is_none());
 }
 

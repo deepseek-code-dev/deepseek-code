@@ -299,7 +299,7 @@ async fn run_with_failure(
                 }
 
                 let step = main_step.fetch_add(1, Ordering::SeqCst);
-                if reminder && step < 3 {
+                if reminder && step < 5 {
                     if let (0, Some((db, session))) = (step, steer) {
                         use deepseek_code_core::services::input_queue::{enqueue, QueueMode, QueueOrigin};
                         enqueue(
@@ -307,12 +307,13 @@ async fn run_with_failure(
                             QueueMode::Steer, QueueOrigin::User,
                         ).unwrap();
                     }
-                    // The first small tool result takes the request past 60% (28,800).
+                    // Cross 70% and 75% via tool growth, spending two steps in each range.
                     let call = format!("reminder-{step}");
-                    let (name, args, tokens) = if step == 2 && failure != Failure::ReminderIgnored {
-                        ("CompactContext", json!({"keep":KEEP}), 34_000)
+                    let (name, args, tokens) = if step == 4 && failure != Failure::ReminderIgnored {
+                        ("CompactContext", json!({"keep":KEEP}), 37_500)
                     } else {
-                        ("Read", json!({"file_path":format!("missing-{step}.txt")}), [28_799, 32_000, 39_000][step])
+                        let tokens = [33_599, 34_500, 35_999, 36_800, 39_000][step];
+                        ("Read", json!({"file_path":format!("missing-{step}.txt")}), tokens)
                     };
                     let stream = match protocol {
                         Protocol::OpenAIChat => openai_sse(
@@ -492,7 +493,7 @@ async fn run_with_failure(
     );
 
     if requested {
-        engine.set_context_usage(Some((30_000, 48_000)));
+        engine.set_context_usage(Some((36_000, 48_000)));
     } else if reminder {
         engine.set_context_usage(Some((0, 48_000)));
     }
@@ -759,24 +760,36 @@ async fn compact_context_repeats_at_the_live_tail_until_requested_or_automatic_c
                 "messages"
             };
             assert!(!calls[0].2.to_string().contains(HINT));
-            for step in 1..=2 {
+            for step in 1..=4 {
                 let rows = calls[step].2[key].as_array().unwrap();
                 if failure == Failure::ReminderAfterSteer {
                     assert_eq!(calls[step].2[key].to_string().matches(STEER).count(), 1);
                 }
                 let last = rows.last().unwrap();
-                assert_eq!(last["role"], "user", "step {step}");
                 let tail = last["content"].to_string();
-                assert_eq!(tail.matches(HINT).count(), 1, "step {step}");
-                assert!(tail.contains("reaching the 60% compaction threshold"));
-                let (usage, _) = tail.split_once("/48000 tokens").unwrap();
-                let used: u64 = usage.rsplit_once('(').unwrap().1.parse().unwrap();
-                let range = if step == 1 {
-                    28_800..32_000
+                assert_eq!(
+                    calls[step].2[key]
+                        .to_string()
+                        .matches("finish without compacting")
+                        .count(),
+                    1
+                );
+                if step == 2 {
+                    assert!(!tail.contains(HINT), "repeated advisory: {tail}");
                 } else {
-                    32_000..38_400
-                };
-                assert!(range.contains(&used), "step {step}: {used}");
+                    assert_eq!(last["role"], "user", "step {step}");
+                    assert_eq!(tail.matches(HINT).count(), 1, "step {step}");
+                    let (usage, _) = tail.split_once("/48000 tokens").unwrap();
+                    let used: u64 = usage.rsplit_once('(').unwrap().1.parse().unwrap();
+                    if step == 1 {
+                        assert!((33_600..36_000).contains(&used), "{used}");
+                        assert!(!tail.contains("once now"));
+                    } else {
+                        assert!((36_000..38_400).contains(&used), "{used}");
+                        assert!(tail.contains("reaching the 75% compaction threshold"));
+                        assert!(tail.contains("Call `CompactContext` once now"));
+                    }
+                }
                 let mut previous = calls[step - 1].2[key].as_array().unwrap().clone();
                 if protocol == Protocol::Anthropic {
                     // The ephemeral breakpoint moves to the newest user block.
@@ -795,12 +808,12 @@ async fn compact_context_repeats_at_the_live_tail_until_requested_or_automatic_c
                 );
             }
             assert!(
-                !calls[3].2.to_string().contains(HINT),
+                !calls[5].2.to_string().contains(HINT),
                 "{protocol:?} {failure:?}: repeated reminder instead of compacting"
             );
-            assert_eq!(calls.len(), 5, "expected three steps, cut, continuation");
-            assert_eq!(calls[3].2.to_string().contains(KEEP), requested);
-            assert!(!calls[4].2.to_string().contains(HINT));
+            assert_eq!(calls.len(), 7, "expected five steps, cut, continuation");
+            assert_eq!(calls[5].2.to_string().contains(KEEP), requested);
+            assert!(!calls[6].2.to_string().contains(HINT));
             assert_eq!(
                 events
                     .iter()
@@ -831,6 +844,7 @@ async fn compact_context_runs_before_the_next_model_step_even_with_autocompact_o
             .2
             .to_string()
             .contains("Call `CompactContext` once now"));
+        assert!(!calls[0].2.to_string().contains("finish without compacting"));
         let compact = &calls[1].2;
         let resumed = calls[2].2.to_string();
         if protocol == Protocol::OpenAIResponses {

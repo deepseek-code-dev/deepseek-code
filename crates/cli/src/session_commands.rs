@@ -559,9 +559,12 @@ pub async fn handle(
             let window = session.context_window().await.map(u64::from);
             let percent = settings.compact_reminder_percent(window);
             let default = if settings.compact_reminder_percent.is_some() {
-                ""
+                String::new()
+            } else if let Some(early) = window.and_then(settings::default_compact_advisory_percent)
+            {
+                format!(" (default; advisory at {early}%)")
             } else {
-                " (default)"
+                " (default)".into()
             };
             command_eprintln!(
                 "Compact reminder: {percent}% of the configured context window{default}"
@@ -1297,8 +1300,8 @@ mod tests {
     #[test]
     fn compact_reminder_default_follows_the_window_unless_set() {
         let mut settings = Settings::default();
-        assert_eq!(settings.compact_reminder_percent(None), 60);
-        assert_eq!(settings.compact_reminder_percent(Some(999_999)), 60);
+        assert_eq!(settings.compact_reminder_percent(None), 75);
+        assert_eq!(settings.compact_reminder_percent(Some(999_999)), 75);
         assert_eq!(settings.compact_reminder_percent(Some(1_000_000)), 40);
         settings.compact_reminder_percent = Some(70);
         assert_eq!(settings.compact_reminder_percent(Some(1_000_000)), 70);

@@ -270,6 +270,8 @@ impl ToolLoopExecutor {
         &self,
         tools: &[crate::tools::ToolDefinition],
     ) -> Option<String> {
+        use crate::db::session_store::{settings, SessionAccess};
+
         if self.requested_compaction.is_some() || !self.compaction_gate.may_start() {
             return None;
         }
@@ -281,16 +283,27 @@ impl ToolLoopExecutor {
             return None;
         }
         let history = self.session_search_storage()?;
-        let threshold = crate::db::session_store::SessionAccess::select_session(&history, history.id())
+        let prefs = history
+            .select_session(history.id())
             .ok()?
-            .preference(crate::db::session_store::settings::PREFERENCES)
+            .preference(settings::PREFERENCES)
             .ok()?
-            .unwrap_or_default()
-            .compact_reminder_percent(window);
-        if used.saturating_mul(100) < window.saturating_mul(u64::from(threshold)) {
-            return None;
-        }
+            .unwrap_or_default();
+        let threshold = prefs.compact_reminder_percent(window);
         let percent = used.saturating_mul(100) / window;
+        if percent < u64::from(threshold) {
+            let advisory = settings::default_compact_advisory_percent(window)?;
+            if prefs.compact_reminder_percent.is_some()
+                || percent < u64::from(advisory)
+                || !self.compaction_gate.take_advisory()
+            {
+                return None;
+            }
+            return Some(format!(
+                "<system-reminder>\nEstimated context-window usage is now {percent}% ({used}/{window} tokens).\n\n\
+                 If the task is nearly complete, finish without compacting. If substantial work remains, consider calling `CompactContext` at a natural task boundary before usage reaches {threshold}%.\n</system-reminder>"
+            ));
+        }
         Some(format!("<system-reminder>\nEstimated context-window usage is now {percent}% ({used}/{window} tokens), reaching the {threshold}% compaction threshold.\n\nCall `CompactContext` once now. Set `keep` to a concise description of what compaction must preserve: the user's current goal and constraints, completed and pending work, key decisions, relevant file paths, verification results and unresolved failures, and the next steps.\n\nCompaction runs immediately after this tool batch. Continue the current task from the summary without waiting for user input. If the call fails or is refused, do not retry in a loop.\n</system-reminder>"))
     }
 
