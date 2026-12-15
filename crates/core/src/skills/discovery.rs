@@ -1524,6 +1524,51 @@ mod tests {
     }
 
     #[test]
+    fn bundled_model_tool_follows_path_and_respects_explicit_off() {
+        use crate::skills::states::{self, SkillState};
+
+        let _lock = states::PATH_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        crate::skills::SkillsManager::with_path(data.join("skills"))
+            .ensure_installed()
+            .unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let _path = TestPathGuard::set(&bin);
+        let discover = || discover_runtime_from(&data, temp.path()).0;
+        assert!(installed_bundled_skills(&data).contains_key("model-tool"));
+        assert!(!discover().contains_key("model-tool"));
+
+        let tool = bin.join(if cfg!(windows) {
+            "model-tool.exe"
+        } else {
+            "model-tool"
+        });
+        std::fs::write(&tool, b"fixture").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert!(!discover().contains_key("model-tool"));
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let found = discover();
+        let skill = &found["model-tool"];
+        assert!(is_bundled_path(&skill.path, &data));
+        assert!(skill.user_invocable && skill.model_invocable() && !skill.always_inline);
+        assert!(skill.description.contains("SafeTensors"));
+        let prompt = skill.render("inspect sample.safetensors", "test").unwrap();
+        assert!(prompt.contains("inspect sample.safetensors"));
+        for op in ["info", "list", "read", "stats", "compare", "export"] {
+            assert!(prompt.contains(&format!("model-tool {op} ")), "{op}");
+        }
+        states::set(&data, "model-tool", SkillState::Off).unwrap();
+        assert!(!discover().contains_key("model-tool"));
+    }
+
+    #[test]
     fn fresh_install_lists_only_default_builtins_for_the_model() {
         let _lock = crate::skills::states::PATH_ENV_LOCK
             .lock()
