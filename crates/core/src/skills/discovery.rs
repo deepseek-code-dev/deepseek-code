@@ -1312,6 +1312,13 @@ mod tests {
             creators[0].path,
             data.join("skills/bundled/skill-creator/SKILL.md")
         );
+        let vault = &found["dc-vault"];
+        assert!(vault.model_invocable() && vault.user_invocable);
+        assert!(!vault.always_inline);
+        assert!(!found.contains_key("vault"));
+        let instructions = vault.render("", "session").unwrap();
+        assert!(instructions.contains("$(dc-vault get github token)"));
+        assert!(instructions.contains("vault://github/token"));
         // The generated legacy skills stay gone. `commit` is now a bundled
         // skill under its real name, so only its old `legacy-commit`
         // directory remains forbidden.

@@ -249,7 +249,7 @@ impl Cli {
         });
         let matches = command.try_get_matches_from_mut(args).map_err(|error| {
             if vault && error.use_stderr() {
-                clap::Error::raw(error.kind(), "Usage: dcl vault [list|add|update|delete|audit] [NAME]. Enter credentials only in the terminal panel.\n")
+                clap::Error::raw(error.kind(), "Usage: dcl vault [list|get|exists|status|audit|run|add|update|delete]. See dcl vault --help. Enter credentials only in the terminal panel.\n")
             } else {
                 error
             }
@@ -645,7 +645,8 @@ pub enum Commands {
         #[command(subcommand)]
         action: McpCommands,
     },
-    /// Manage credentials locally. Only pass a public name, never a credential.
+    /// Manage credentials locally. Pass only public names and references, never values.
+    #[command(after_help = "Queries support --json. Management requires a local terminal. Enabled entries allow any program to use their values.")]
     Vault {
         #[command(subcommand)]
         action: Option<crate::vault_panel::Command>,

@@ -643,7 +643,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
     let paths = RuntimePaths::new(absolute(data_dir)?)?;
     if let Some(Commands::Vault { action }) = &cli.command {
         ensure!(cli.prompt.is_none(), "Do not pass a prompt with dcl vault.");
-        return vault_panel::run(&paths, action.as_ref());
+        return forward_exit(vault_panel::run(&paths, action.as_ref())?);
     }
     if let Ok(saved) = paths.read_config() {
         deepseek_code_core::config::ui_language::set_language(saved.language.as_deref());
@@ -1808,6 +1808,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
             terminal::SCROLL_SPEED.store(speed, std::sync::atomic::Ordering::Relaxed);
         }
         'repl: loop {
+            session.local_vault_input = false;
             terminal::scrollback::Scrollback::finish_panel(false)?;
             if crate::signals::terminating() {
                 observing_exit |=
@@ -2482,7 +2483,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
                     command_eprintln!("{}", vault_panel::LOCAL_ONLY);
                 } else if worker_frontend::Shutdown::dispatch(action).is_ok() {
                     idle_compaction.cancel_or_drain(&session, &paths, input.as_ref());
-                    if let Err(error) = vault_panel::run(&paths, None) {
+                    if let Err(error) = vault_panel::run_interactive(&paths) {
                         command_eprintln!("Vault: {error}");
                     }
                     session.attach_vault_frontend();
@@ -2493,6 +2494,13 @@ async fn run(cli: &mut Cli) -> Result<()> {
             use terminal::prompt::Input;
             if matches!(&submission, Input::Prompt(p) | Input::Command(p) if !p.trim().is_empty()) {
                 idle_compaction.cancel_or_drain(&session, &paths, input.as_ref());
+                if !scheduled && !read_only_missing && !remote.is_connected()
+                    && matches!(action, worker_frontend::ActionOrigin::Explicit(_))
+                    && input.as_ref().is_some_and(|reader| !reader.is_fixture())
+                {
+                    session.local_vault_input = true;
+                    session.attach_vault_frontend();
+                }
             }
             if !read_only_missing && matches!(&submission, Input::Prompt(p) | Input::Command(p) if !p.trim().is_empty())
                 && worker_frontend::Shutdown::dispatch(action).is_err()

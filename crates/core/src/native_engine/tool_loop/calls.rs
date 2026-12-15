@@ -489,8 +489,7 @@ impl ToolLoopExecutor {
         let Some(hooks) = self.hooks.clone() else {
             let mut start = None;
             let step =
-                Box::pin(self.dispatch_tool_call(name, input, id, provider_id, &mut start, false))
-                    .await;
+                Box::pin(self.dispatch_tool_call(name, input, id, provider_id, &mut start)).await;
             return PreparedCall {
                 pre_contexts: None,
                 step,
@@ -520,13 +519,8 @@ impl ToolLoopExecutor {
                 format!("PreToolUse hook blocked tool: {}", pre.reason),
             );
         }
-        let vault = crate::tools::vault::is_vault(name);
-        if vault && pre.updated_input.is_some() {
-            return finished(input.clone(), "Hooks cannot rewrite Vault requests".into());
-        }
         let mut input = pre.updated_input.unwrap_or_else(|| input.clone());
-        if !vault
-            && pre.ask_permission
+        if pre.ask_permission
             && !self.permission_manager.as_ref().is_some_and(|manager| {
                 manager.get_mode() == crate::permissions::PermissionMode::BypassPermissions
             })
@@ -560,8 +554,7 @@ impl ToolLoopExecutor {
                 pre_tool_hook: false,
             });
         }
-        if !vault
-            && pre.allow_permission
+        if pre.allow_permission
             && !pre.ask_permission
             && !matches!(
                 name,
@@ -587,15 +580,8 @@ impl ToolLoopExecutor {
         }
         // Updated arguments pass through the complete normal permission path.
         let mut start = None;
-        let step = Box::pin(self.dispatch_tool_call(
-            name,
-            &input,
-            id,
-            provider_id,
-            &mut start,
-            pre.ask_permission,
-        ))
-        .await;
+        let step =
+            Box::pin(self.dispatch_tool_call(name, &input, id, provider_id, &mut start)).await;
         let inline_duration = start.map_or(Duration::ZERO, |s| s.elapsed());
         self.approved_call = None;
         for warning in pre.warnings {

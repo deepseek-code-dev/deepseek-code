@@ -539,7 +539,9 @@ impl ToolLoopExecutor {
                 Some(backend) => backend.clone(),
                 None => crate::tools::browser::Backend::discover()?,
             };
-            return Box::pin(backend.execute(root, session, tool_input)).await.map(Value::String);
+            let vault = self.vault_for_call(tool_name, tool_input, tool_use_id);
+            let run = Box::pin(backend.execute(root, session, tool_input));
+            return crate::tools::vault::scope(vault, run).await.map(Value::String);
         }
         if tool_name == "DeepSeekCode" {
             if let Some(parent) = self.conv_id.as_deref() {
@@ -659,6 +661,8 @@ impl ToolLoopExecutor {
             self.openai_client.request_options.clone(),
             self.file_state.session.clone(),
         ));
+        let vault = self.vault_for_call(tool_name, &input, tool_use_id);
+        let run = crate::tools::vault::scope(vault, run);
         let run =
             crate::tools::path_scope::approved_auto_call(tool_name, &input, cwd, approved, run);
         let run = crate::tools::path_scope::with_permissions(self.permission_manager.clone(), run);

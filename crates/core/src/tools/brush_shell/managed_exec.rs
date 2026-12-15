@@ -70,12 +70,12 @@ impl Builtin<BrushExtensions> for ManagedExec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::brush_shell::{build_brush_shell, JobProcessLauncher};
+    use crate::tools::brush_shell::{build_brush_shell, LaunchMode};
 
     #[tokio::test]
     async fn embedded_launcher_refuses_raw_process_replacement_even_without_a_job() {
         let dir = tempfile::tempdir().unwrap();
-        let mut shell = build_brush_shell(dir.path().into(), JobProcessLauncher::default(), true)
+        let mut shell = build_brush_shell(dir.path().into(), LaunchMode::default(), true)
             .await
             .unwrap();
         let params = shell.default_exec_params();

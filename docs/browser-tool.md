@@ -5,6 +5,7 @@ runtime. Use the same async function body as `dsb -e`:
 
 ```js
 await tools.call('Browser', {
+  description: 'Read example.org title',
   code: 'await page.goto(browserUse.args.url); return await page.title()',
   args: {url: 'https://example.org'}, state: true
 });
@@ -12,8 +13,10 @@ await tools.call('Browser', {
 
 `code` is required (nonblank, up to 1 MiB). `args` is an object. `timeout_ms`
 sets the server script budget (1..900000, default 300000); the HTTP timeout
-adds five seconds. `state` requests a final state. `sensitive` suppresses the CLI
-code preview and limits dsb diagnostics, not the stored input or returned data.
+adds five seconds. `state` requests a final state. The optional `description`
+labels the CLI preview; it is not sent to dsb. The CLI shows the code and Vault
+references, not arbitrary argument values. Legacy `sensitive:true` no longer
+hides the script. Never put plaintext credentials in the label, code or input.
 The old method/params and steps formats are not accepted. An approved script
 can use the dsb registry, not just the old list of page commands. Treat Browser
 as active control, including inside ToolScript. Never stop the shared service.
@@ -48,6 +51,9 @@ as active control, including inside ToolScript. Never stop the shared service.
    and envelope-level `responseMode:compact`. Keep results, failed-step info,
    logs, artifacts and state. Preview 4,000 characters and save longer output
    to the tool-output cache. Never resend on timeout or unknown outcome.
+   Exception: on authorized local foreground calls with `vault://name/field`
+   in `args` values, resolve only at dispatch to loopback dsb. Suppress diagnostics
+   and page state, return status and binding only, and do not cache the payload.
 
 ## Live verification
 
@@ -68,6 +74,6 @@ For a CLI check, point a disposable CLI profile at the local OpenAI fixture
 `crates/cli/tests/fixtures/conpty-manual-mock.py` and use another offline private
 dsb port. Submit `CONPTY browser` in ConPTY. Approve the two page reads only.
 Expect `ToolLoad(Browser)`, a Browser header showing the URL script, then
-`Browser([redacted])`, with the same task ID for both results. Approval details
-still show the input for review. Close that ID on the private endpoint before
+`Browser(Read page title,return await page.title())`, with the same task ID
+for both results. Close that ID on the private endpoint before
 stopping the idle test backend and fixture.

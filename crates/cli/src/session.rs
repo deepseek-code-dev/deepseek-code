@@ -245,6 +245,7 @@ pub struct Session {
     /// Whether this host owned lifecycle hooks before a missing-directory
     /// session temporarily suspended them.
     host_lifecycle_owned: bool,
+    pub(crate) local_vault_input: bool,
     remote_relay: std::sync::Mutex<Option<deepseek_code_core::services::remote_control::Relay>>,
     /// Registry incarnation owned by this session; closed on resume or teardown.
     pub(crate) coordination:
@@ -966,7 +967,7 @@ impl Session {
         std::env::var_os(crate::remote_host::HOST_ENV).is_none()
             && std::env::var_os(deepseek_code_core::services::background_sessions::CONTROL_ENV)
                 .is_none()
-            && deepseek_code_vault::Vault::open(&paths.data_dir)
+            && deepseek_code_vault::Vault::frontend(&paths.data_dir)
                 .is_ok_and(|vault| vault.available_to_frontend())
     }
 
@@ -1424,6 +1425,7 @@ impl Session {
             sdk_mcp_transport: None,
             lifecycle_owned: false,
             host_lifecycle_owned: false,
+            local_vault_input: false,
             remote_relay: Default::default(),
             coordination: None,
             coordination_context: None,
@@ -3215,7 +3217,8 @@ impl Session {
             && !crate::display_commands::load(self)?.focus;
         let local_terminal = self.prepare_request_host(input.is_some()).await?;
         self.engine.set_vault_frontend(
-            matches!(origin, TurnOrigin::User(_))
+            self.local_vault_input
+                && matches!(origin, TurnOrigin::User(_))
                 && input.as_ref().is_some_and(|reader| !reader.is_fixture())
                 && self.sdk_permissions.is_none()
                 && self.remote_relay().is_none()
@@ -3816,23 +3819,6 @@ impl Session {
                     },
                     EngineEvent::ToolPermission { request_id, tool_use_id, tool_name, input: tool_input } => {
                         progress.clear();
-                        if matches!(tool_name.as_str(), "VaultList" | "VaultRequest" | "VaultExec") {
-                            let mut completion = self.engine.permission_completion(&request_id).await;
-                            if *completion.borrow() { continue; }
-                            let mut allow = false;
-                            if input.is_some() && self.sdk_permissions.is_none() && self.remote_relay().is_none() && Self::local_vault(&self.paths) {
-                                let question = format!("{tool_name}\n{tool_input}\nAllow this Vault operation once? [y/N]");
-                                let answer = tokio::select! {
-                                    biased;
-                                    _ = completion.changed() => continue,
-                                    answer = turn_answer(self, &mut progress, input, question) => answer?,
-                                };
-                                allow = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
-                            }
-                            let _ = self.engine.resume_with_answer(&request_id, if allow { "yes" } else { "no" }.into()).await;
-                            progress.set_activity("Working");
-                            continue;
-                        }
                         let auto = tool_name != "ExitPlanMode" && self.approval_auto_available().await;
                         let mut approval = (tool_name != "ExitPlanMode").then(|| crate::terminal::tool_view::approval(&tool_name, &tool_input, Some(&self.workspace), auto));
                         if let (Some(approval), Some(origin)) = (&mut approval, deepseek_code_core::native_engine::permission_response::toolscript_origin(&request_id)) {

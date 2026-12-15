@@ -21,7 +21,7 @@ def actions(prompt):
     if 'conpty browser' in prompt:
         return [('ToolLoad', {'names': ['Browser']}),
                 ('Browser', {'code': 'return await page.evaluate(() => location.href)'}),
-                ('Browser', {'code': 'return await page.title()', 'sensitive': True})]
+                ('Browser', {'code': 'return await page.title()', 'description': 'Read page title'})]
     load = ('ToolLoad', {'names': ['TaskInput', 'TaskGet', 'TaskStop']})
     read = ('TaskGet', {'task_id': '$task', 'block': True, 'timeout': 1000})
     if 'get' in prompt:

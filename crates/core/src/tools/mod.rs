@@ -426,7 +426,6 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
     ];
 
     defs.extend(cua_repl::definitions());
-    defs.extend(vault::definitions());
     defs.push(browser::definition());
     defs.push(ToolDefinition {
         summary: Some("Legacy global-coordinate mouse/keyboard input and full-screen screenshots (prefer cua_js / ToolLoad computer_use for Accessibility computer use)".into()),

@@ -108,7 +108,6 @@ pub(in crate::terminal) fn expanded_shell_header(
 ) -> Option<Vec<Line>> {
     let command = match name {
         "Bash" | "PowerShell" | "SSH" => input["command"].as_str(),
-        "Browser" if input["sensitive"] == true => Some("[redacted]"),
         "Python" | "cua_js" | "Browser" => input["code"].as_str(),
         _ => None,
     }?;
