@@ -208,21 +208,25 @@ impl Waveform {
             for (j, dilation) in [1, 3, 9].into_iter().enumerate() {
                 ensure!(!cancel.is_cancelled(), "synthesis cancelled");
                 let unit = format!("{block}.{}", j + 2);
-                let mut h = self.snake(&x, &format!("{unit}.act1"))?;
-                h = self.causal(&h, &format!("{unit}.conv1.conv"), dilation, cancel)?;
-                h = self.snake(&h, &format!("{unit}.act2"))?;
-                let w = self.weight(&format!("{unit}.conv2.conv.weight"))?;
-                let bias = self.weight(&format!("{unit}.conv2.conv.bias"))?;
-                x = x.add(&h.matmul(&w.squeeze(2)?.t()?)?.broadcast_add(bias)?)?;
+                x = self.residual(&x, &unit, dilation, cancel)?;
             }
         }
         x = self.snake(&x, "decoder.decoder.5")?;
-        let pcm = self.causal(&x, "decoder.decoder.6.conv", 1, cancel)?;
+        // 384 divides the 1,920 samples/frame and keeps even the last tile
+        // above gemm's 256-element horizontal reduction threshold.
+        let pcm = causal_tiles(
+            &x,
+            self.weight("decoder.decoder.6.conv.weight")?,
+            self.weight("decoder.decoder.6.conv.bias")?,
+            1,
+            384,
+            None,
+            cancel,
+        )?;
         Ok(pcm.clamp(-1f32, 1f32)?.squeeze(1)?.to_vec1()?)
     }
 
-    fn snake(&self, x: &Tensor, key: &str) -> Result<Tensor> {
-        let (n, channels) = x.dims2()?;
+    fn activation(&self, key: &str, channels: usize) -> Result<SnakeBeta> {
         let alpha = self
             .weight(&format!("{key}.alpha"))?
             .exp()?
@@ -234,6 +238,12 @@ impl Waveform {
             alpha.len() == channels && beta.len() == channels,
             "invalid SnakeBeta weights"
         );
+        Ok(SnakeBeta { alpha, beta })
+    }
+
+    fn snake(&self, x: &Tensor, key: &str) -> Result<Tensor> {
+        let (n, channels) = x.dims2()?;
+        let activation = self.activation(key, channels)?;
         let mut out = vec![0f32; n * channels];
         let (storage, layout) = x.storage_and_layout();
         let data = samples(&storage, layout)?;
@@ -241,8 +251,7 @@ impl Waveform {
             .zip(data.par_chunks(channels))
             .for_each(|(y, x)| {
                 for c in 0..channels {
-                    let s = (x[c] * alpha[c]).sin();
-                    y[c] = x[c] + s * s * beta[c];
+                    y[c] = activation.value(c, x[c]);
                 }
             });
         Ok(Tensor::from_vec(out, (n, channels), &Device::Cpu)?)
@@ -280,18 +289,85 @@ impl Waveform {
         Ok(Tensor::from_vec(out, (n, channels), &Device::Cpu)?)
     }
 
-    fn causal(
+    fn residual(
         &self,
         x: &Tensor,
         key: &str,
         dilation: usize,
         cancel: &CancellationToken,
     ) -> Result<Tensor> {
-        let w = self.weight(&format!("{key}.weight"))?;
-        let bias = self.weight(&format!("{key}.bias"))?;
-        // Limit im2col scratch to 32 MiB, even for the last (24 kHz) layer.
-        let tile = (8 * 1024 * 1024 / (7 * x.dim(1)?)) / 128 * 128;
-        causal_tiles(x, w, bias, dilation, tile, cancel)
+        let channels = x.dim(1)?;
+        let h = self.snake(x, &format!("{key}.act1"))?;
+        let w = self.weight(&format!("{key}.conv2.conv.weight"))?;
+        let bias = self.weight(&format!("{key}.conv2.conv.bias"))?;
+        ensure!(
+            w.dims3()? == (channels, channels, 1),
+            "invalid pointwise kernel"
+        );
+        let (weights, layout) = w.storage_and_layout();
+        let (skip, skip_layout) = x.storage_and_layout();
+        let residual = Residual {
+            activation: self.activation(&format!("{key}.act2"), channels)?,
+            weights: samples(&weights, layout)?,
+            bias: bias.to_vec1()?,
+            skip: samples(&skip, skip_layout)?,
+        };
+        // 32/64/128/128 rows for the four stages, at most 672 KiB of
+        // unfolded data per active job. Don't split the reduction dimension.
+        let tile = (24 * 1024 / channels).min(128);
+        causal_tiles(
+            &h,
+            self.weight(&format!("{key}.conv1.conv.weight"))?,
+            self.weight(&format!("{key}.conv1.conv.bias"))?,
+            dilation,
+            tile,
+            Some(&residual),
+            cancel,
+        )
+    }
+}
+
+struct SnakeBeta {
+    alpha: Vec<f32>,
+    beta: Vec<f32>,
+}
+
+impl SnakeBeta {
+    fn value(&self, c: usize, x: f32) -> f32 {
+        let s = (x * self.alpha[c]).sin();
+        x + s * s * self.beta[c]
+    }
+}
+
+struct Residual<'a> {
+    activation: SnakeBeta,
+    weights: &'a [f32],
+    bias: Vec<f32>,
+    skip: &'a [f32],
+}
+
+impl Residual<'_> {
+    fn finish(&self, start: usize, tile: &mut [f32], scratch: &mut [f32]) -> Result<()> {
+        let channels = self.bias.len();
+        for row in tile.chunks_mut(channels) {
+            for (c, v) in row.iter_mut().enumerate() {
+                *v = self.activation.value(c, *v);
+            }
+        }
+        // The seven-tap input is no longer needed. Reuse its storage.
+        let projected = &mut scratch[..tile.len()];
+        project(tile, self.weights, projected, channels, channels)?;
+        let skip = &self.skip[start * channels..];
+        for ((dst, src), x) in tile
+            .chunks_mut(channels)
+            .zip(projected.chunks(channels))
+            .zip(skip.chunks(channels))
+        {
+            for c in 0..channels {
+                dst[c] = x[c] + (src[c] + self.bias[c]);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -301,38 +377,107 @@ fn causal_tiles(
     bias: &Tensor,
     dilation: usize,
     tile: usize,
+    residual: Option<&Residual<'_>>,
     cancel: &CancellationToken,
 ) -> Result<Tensor> {
     let (n, channels) = x.dims2()?;
+    let outputs = w.dim(0)?;
     ensure!(
-        tile > 0 && w.dim(2)? == 7 && w.dim(1)? == channels,
+        tile > 0
+            && channels > 0
+            && outputs > 0
+            && w.dims3()? == (outputs, channels, 7)
+            && bias.dims1()? == outputs,
         "invalid causal kernel"
     );
-    let w = w.flatten_from(1)?.t()?;
+    if let Some(r) = residual {
+        ensure!(
+            outputs == channels && r.bias.len() == channels && r.skip.len() == n * channels,
+            "invalid residual shape"
+        );
+    }
+    let (weights, weight_layout) = w.storage_and_layout();
+    let weights = samples(&weights, weight_layout)?;
+    let bias = bias.to_vec1::<f32>()?;
     let (storage, layout) = x.storage_and_layout();
     let input = samples(&storage, layout)?;
     let width = channels * 7;
-    let mut tiles = Vec::new();
-    for start in (0..n).step_by(tile) {
-        ensure!(!cancel.is_cancelled(), "synthesis cancelled");
-        let len = tile.min(n - start);
-        let mut col = vec![0f32; len * width];
-        col.par_chunks_mut(width).enumerate().for_each(|(i, row)| {
-            let t = start + i;
-            // Time is relative to the full passage, not the current tile.
-            for j in 0..7 {
-                if let Some(time) = t.checked_sub((6 - j) * dilation) {
-                    let src = &input[time * channels..(time + 1) * channels];
-                    for (taps, v) in row.chunks_exact_mut(7).zip(src) {
-                        taps[j] = *v;
+    let mut out = vec![0f32; n * outputs];
+    out.par_chunks_mut(tile * outputs)
+        .enumerate()
+        .try_for_each_init(Vec::new, |col, (index, dst)| -> Result<()> {
+            ensure!(!cancel.is_cancelled(), "synthesis cancelled");
+            let start = index * tile;
+            col.resize(dst.len() / outputs * width, 0f32);
+            for (i, row) in col.chunks_mut(width).enumerate() {
+                // History crosses tile boundaries. A reused row needs explicit
+                // zero padding only at the beginning of the whole passage.
+                let t = start + i;
+                if t < 6 * dilation {
+                    row.fill(0.);
+                }
+                for j in 0..7 {
+                    if let Some(time) = t.checked_sub((6 - j) * dilation) {
+                        let src = &input[time * channels..(time + 1) * channels];
+                        for (taps, v) in row.chunks_exact_mut(7).zip(src) {
+                            taps[j] = *v;
+                        }
                     }
                 }
             }
-        });
-        let col = Tensor::from_vec(col, (len, width), &Device::Cpu)?;
-        tiles.push(col.matmul(&w)?.broadcast_add(bias)?);
+            project(col, weights, dst, width, outputs)?;
+            for row in dst.chunks_mut(outputs) {
+                for (v, b) in row.iter_mut().zip(&bias) {
+                    *v += b;
+                }
+            }
+            if let Some(r) = residual {
+                r.finish(start, dst, col)?;
+            }
+            Ok(())
+        })?;
+    Ok(Tensor::from_vec(out, (n, outputs), &Device::Cpu)?)
+}
+
+// Match Candle's F32 matmul with transposed weights, but parallelize over
+// independent time tiles instead of dispatching a second Rayon job per GEMM.
+fn project(x: &[f32], weights: &[f32], dst: &mut [f32], k: usize, n: usize) -> Result<()> {
+    ensure!(
+        n > 0 && k > 0 && !dst.is_empty() && dst.len() % n == 0,
+        "invalid projection shape"
+    );
+    let m = dst.len() / n;
+    ensure!(
+        m.checked_mul(k) == Some(x.len()) && n.checked_mul(k) == Some(weights.len()),
+        "invalid projection inputs"
+    );
+    // SAFETY: the checks above cover the full contiguous [m,k], [n,k] and
+    // [m,n] slices. Only the disjoint output is writable; the transposed
+    // weight view swaps strides, not the underlying bounds.
+    unsafe {
+        gemm::gemm(
+            m,
+            n,
+            k,
+            dst.as_mut_ptr(),
+            1,
+            n as isize,
+            false,
+            x.as_ptr(),
+            1,
+            k as isize,
+            weights.as_ptr(),
+            k as isize,
+            1,
+            0.,
+            1.,
+            false,
+            false,
+            false,
+            gemm::Parallelism::None,
+        );
     }
-    Ok(Tensor::cat(&tiles, 0)?)
+    Ok(())
 }
 
 fn samples<'a>(storage: &'a Storage, layout: &candle_core::Layout) -> Result<&'a [f32]> {
@@ -353,6 +498,47 @@ mod tests {
     use talechime_qwen3_tts::models::codec::Decoder12Hz;
 
     #[test]
+    fn rejects_mismatched_slices_before_gemm() {
+        let mut dst = [0.; 6];
+        assert!(project(&[1.; 8], &[1.; 12], &mut dst, 4, 0).is_err());
+        assert!(project(&[1.; 8], &[1.; 12], &mut dst, 4, 4).is_err());
+        assert!(project(&[1.; 7], &[1.; 12], &mut dst, 4, 3).is_err());
+        assert!(project(&[1.; 8], &[1.; 11], &mut dst, 4, 3).is_err());
+        assert!(project(&[], &[], &mut dst, usize::MAX, 3).is_err());
+    }
+
+    #[test]
+    fn residual_matches_separate_operations_with_partial_tile() -> Result<()> {
+        let cpu = &Device::Cpu;
+        let skip = (0..202).map(|i| i as f32 / 64.).collect::<Vec<_>>();
+        let x = Tensor::from_slice(&skip, (101, 2), cpu)?;
+        let w = (Tensor::arange(0f32, 28., cpu)?.reshape((2, 2, 7))? / 128.)?;
+        let bias = Tensor::new(&[0.25f32, -0.5], cpu)?;
+        let residual = Residual {
+            activation: SnakeBeta {
+                alpha: vec![0.5, 2.],
+                beta: vec![0.75, 0.25],
+            },
+            weights: &[0.5, 1., -2., 0.25],
+            bias: vec![0.3, -1.2],
+            skip: &skip,
+        };
+        let cancel = CancellationToken::new();
+        let actual = causal_tiles(&x, &w, &bias, 9, 16, Some(&residual), &cancel)?;
+        let conv = CausalConv1d::from_weights(w, Some(bias), 9)?;
+        let h = conv.forward(&x.t()?.unsqueeze(0)?)?.squeeze(0)?.t()?;
+        let alpha = Tensor::from_slice(&residual.activation.alpha, 2, cpu)?;
+        let beta = Tensor::from_slice(&residual.activation.beta, 2, cpu)?;
+        let sine = h.broadcast_mul(&alpha)?.sin()?;
+        let h = h.add(&sine.sqr()?.broadcast_mul(&beta)?)?;
+        let point = Tensor::from_slice(residual.weights, (2, 2), cpu)?;
+        let bias = Tensor::from_slice(&residual.bias, 2, cpu)?;
+        let expected = x.add(&h.matmul(&point.t()?)?.broadcast_add(&bias)?)?;
+        assert_eq!(actual.to_vec2::<f32>()?, expected.to_vec2::<f32>()?);
+        Ok(())
+    }
+
+    #[test]
     fn causal_history_extends_across_tiles() -> Result<()> {
         let cpu = &Device::Cpu;
         let x = Tensor::arange(0f32, 202., cpu)?.reshape((101, 2))?;
@@ -362,11 +548,11 @@ mod tests {
         for dilation in [1, 3, 9] {
             let conv = CausalConv1d::from_weights(w.clone(), Some(bias.clone()), dilation)?;
             let expected = conv.forward(&x.t()?.unsqueeze(0)?)?.squeeze(0)?.t()?;
-            let actual = causal_tiles(&x, &w, &bias, dilation, 16, &cancel)?;
+            let actual = causal_tiles(&x, &w, &bias, dilation, 16, None, &cancel)?;
             assert_eq!(actual.to_vec2::<f32>()?, expected.to_vec2::<f32>()?);
         }
         cancel.cancel();
-        let err = causal_tiles(&x, &w, &bias, 1, 16, &cancel).unwrap_err();
+        let err = causal_tiles(&x, &w, &bias, 1, 16, None, &cancel).unwrap_err();
         assert_eq!(err.to_string(), "synthesis cancelled");
         Ok(())
     }
@@ -385,7 +571,9 @@ mod tests {
         let cancel = CancellationToken::new();
         assert!(waveform.decode(&[], &cancel).is_err());
         assert!(waveform.decode(&[vec![0; 15]], &cancel).is_err());
-        for n in [1, 8, 100, 150] {
+        // A 12,416-row final tile used to leave 128/256 samples at 13/26
+        // frames, changing the summation order only at the end of the PCM.
+        for n in [1, 8, 13, 26, 100, 150] {
             let frames: Vec<Vec<u32>> = (0..n)
                 .map(|i| {
                     (0..16)
@@ -413,7 +601,10 @@ mod tests {
             );
             assert_eq!(actual.len(), n * 1920);
             assert_eq!(actual.len(), expected.len());
-            let diff = actual.iter().zip(expected).position(|(&x, y)| x != y);
+            let diff = actual
+                .iter()
+                .zip(expected)
+                .position(|(&x, y)| x.to_bits() != y.to_bits());
             assert_eq!(diff, None, "{n} frames: first PCM difference");
         }
         cancel.cancel();
