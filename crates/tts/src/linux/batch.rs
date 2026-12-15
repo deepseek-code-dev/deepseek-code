@@ -1,0 +1,320 @@
+//! Batch only passages in this request. Share each projection's weight scan
+//! while keeping independent talker histories, RNGs and stopping points.
+
+use super::{
+    predictor::{Predictor, TalkerDecoder},
+    stream,
+    waveform::Waveform,
+};
+use anyhow::{ensure, Context, Result};
+use candle_core::{DType, Device, Tensor};
+use std::{collections::HashMap, sync::Mutex};
+use talechime_qwen3_tts::{
+    codec_tokens::{CODEC_EOS, CODEC_VOCAB_SIZE},
+    generation::{self, GenerationConfig, SamplingContext, SuppressionMask},
+    models::{AnyKVCache, TalkerModel},
+    tokenizer::TextTokenizer,
+    Language, Qwen3TTS, Speaker, SynthesisOptions,
+};
+use tokio_util::sync::CancellationToken;
+
+// Bound full-passage waveform maps; use streaming for unusually long speech.
+const MAX_DECODE_FRAMES: usize = 224;
+
+pub(super) struct Batch {
+    tokenizer: TextTokenizer,
+    talker: TalkerModel,
+    decoder: TalkerDecoder,
+    predictor: Predictor,
+    waveform: Waveform,
+    suppression: SuppressionMask,
+    pad: Tensor,
+}
+
+struct Passage {
+    index: usize,
+    cache: Vec<AnyKVCache>,
+    offset: usize,
+    trailing: Tensor,
+    rng: SamplingContext,
+    penalty: Tensor,
+    token: u32,
+    hidden: Tensor,
+    frames: Vec<Vec<u32>>,
+}
+
+impl Batch {
+    pub(super) fn load(
+        path: &str,
+        weights: &HashMap<String, Tensor>,
+        checkpoint: &HashMap<String, Tensor>,
+        codec: &HashMap<String, Tensor>,
+    ) -> Result<Self> {
+        let talker = TalkerModel::from_weights(weights, &Device::Cpu)?;
+        Ok(Self {
+            tokenizer: TextTokenizer::from_pretrained(path)?,
+            pad: talker.get_tts_pad_embed()?,
+            talker,
+            decoder: TalkerDecoder::load(checkpoint)?,
+            predictor: Predictor::load(weights, checkpoint)?,
+            waveform: Waveform::load(codec)?,
+            suppression: generation::build_suppression_mask(
+                CODEC_VOCAB_SIZE,
+                CODEC_EOS,
+                &Device::Cpu,
+            )?,
+        })
+    }
+
+    pub(super) fn render(
+        &self,
+        workers: &[Qwen3TTS],
+        texts: &[String],
+        language: Language,
+        options: &SynthesisOptions,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<f32>> {
+        self.generate(
+            workers,
+            texts,
+            language,
+            options,
+            cancel,
+            options.max_length,
+        )
+    }
+
+    fn generate(
+        &self,
+        workers: &[Qwen3TTS],
+        texts: &[String],
+        language: Language,
+        options: &SynthesisOptions,
+        cancel: &CancellationToken,
+        mut remaining: usize,
+    ) -> Result<Vec<f32>> {
+        let config = options.to_gen_config();
+        let mut jobs: Vec<_> = (0..texts.len()).collect();
+        jobs.sort_by_key(|&i| texts[i].chars().count());
+        let mut output = vec![Vec::new(); texts.len()];
+        let mut active = Vec::new();
+        while !jobs.is_empty() || !active.is_empty() {
+            while active.len() < workers.len() {
+                let Some(i) = jobs.pop() else { break };
+                ensure!(!cancel.is_cancelled(), "synthesis cancelled");
+                let p = self.start(i, &texts[i], language, &config, options.seed)?;
+                if Some(p.token) != config.eos_token_id {
+                    active.push(p);
+                }
+            }
+            if active.is_empty() {
+                continue;
+            }
+            ensure!(!cancel.is_cancelled(), "synthesis cancelled");
+            remaining = remaining
+                .checked_sub(active.len())
+                .context("TTS frame limit reached")?;
+            // Enter the existing pool once per frame, not once per projection.
+            rayon::scope(|_| self.advance(&mut active, &config, cancel))?;
+
+            for i in (0..active.len()).rev() {
+                let p = &active[i];
+                let done =
+                    Some(p.token) == config.eos_token_id || p.frames.len() == options.max_length;
+                if !done && p.frames.len() < MAX_DECODE_FRAMES {
+                    continue;
+                }
+                ensure!(!cancel.is_cancelled(), "synthesis cancelled");
+                let p = active.swap_remove(i);
+                output[p.index] = if done {
+                    rayon::scope(|_| self.waveform.decode(&p.frames, cancel))?
+                } else {
+                    // Restart only this outlier in the bounded streaming decoder,
+                    // rather than cutting its history or allocating an unbounded WAV.
+                    let budget = Mutex::new(remaining + p.frames.len());
+                    let samples = stream(
+                        &workers[0],
+                        &texts[p.index],
+                        language,
+                        options.clone(),
+                        cancel,
+                        &budget,
+                    )?;
+                    remaining = budget.into_inner().unwrap();
+                    samples
+                };
+            }
+        }
+        ensure!(!cancel.is_cancelled(), "synthesis cancelled");
+        Ok(output.concat())
+    }
+
+    fn start(
+        &self,
+        index: usize,
+        text: &str,
+        language: Language,
+        config: &GenerationConfig,
+        seed: Option<u64>,
+    ) -> Result<Passage> {
+        let ids = self.tokenizer.encode(text)?;
+        let eos = self.talker.get_tts_eos_embed()?;
+        let trailing = if ids.len() > 1 {
+            Tensor::cat(
+                &[self.talker.get_projected_text_embeddings(&ids[1..])?, eos],
+                1,
+            )?
+        } else {
+            eos
+        };
+        let mut cache = self.talker.new_kv_caches(config.max_new_tokens + 256);
+        let (hidden, logits) =
+            self.talker
+                .prefill_custom_voice(&ids, Speaker::Serena, language, &mut cache)?;
+        let offset = hidden.dim(1)?;
+        let mut p = Passage {
+            index,
+            cache,
+            offset,
+            trailing,
+            rng: SamplingContext::new(seed),
+            penalty: Tensor::zeros((1, CODEC_VOCAB_SIZE), DType::F32, &Device::Cpu)?,
+            token: 0,
+            hidden: hidden.narrow(1, offset - 1, 1)?,
+            frames: Vec::new(),
+        };
+        self.sample(&mut p, logits, config)?;
+        Ok(p)
+    }
+
+    fn advance(
+        &self,
+        active: &mut [Passage],
+        config: &GenerationConfig,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let inputs = active
+            .iter()
+            .map(|p| {
+                let embed = self.talker.get_codec_embedding(p.token)?;
+                Ok(Tensor::cat(&[&p.hidden, &embed], 1)?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let (codes, summed) = self.predictor.frame(&inputs)?;
+        ensure!(!cancel.is_cancelled(), "synthesis cancelled");
+
+        let mut text = Vec::with_capacity(active.len());
+        let mut states = Vec::with_capacity(active.len());
+        for (p, acoustic) in active.iter_mut().zip(codes) {
+            let frame = p.frames.len();
+            p.frames
+                .push(std::iter::once(p.token).chain(acoustic).collect());
+            text.push(if frame < p.trailing.dim(1)? {
+                p.trailing.narrow(1, frame, 1)?
+            } else {
+                self.pad.clone()
+            });
+            states.push((p.offset, p.cache.as_mut_slice()));
+        }
+        let input = summed.add(&Tensor::cat(&text, 0)?)?;
+        let (hidden, logits) = self.decoder.step(input, &mut states)?;
+        for (i, p) in active.iter_mut().enumerate() {
+            p.offset += 1;
+            p.hidden = hidden.narrow(0, i, 1)?;
+            self.sample(p, logits.narrow(0, i, 1)?, config)?;
+        }
+        Ok(())
+    }
+
+    fn sample(&self, p: &mut Passage, logits: Tensor, config: &GenerationConfig) -> Result<()> {
+        let logits = generation::apply_repetition_penalty_with_mask(
+            &logits.squeeze(1)?,
+            &p.penalty,
+            config.repetition_penalty,
+        )?;
+        let mut logits = generation::apply_token_suppression_with_mask(&logits, &self.suppression)?;
+        if p.frames.len() < config.min_new_tokens {
+            if let Some(eos) = config.eos_token_id {
+                let i = eos as usize;
+                let suppressed = Tensor::new(&[[f32::NEG_INFINITY]], &Device::Cpu)?;
+                logits = logits.slice_assign(&[0..1, i..i + 1], &suppressed)?;
+            }
+        }
+        p.token = generation::sample(&logits, config, &mut p.rng)?
+            .reshape(())?
+            .to_scalar()?;
+        let i = p.token as usize;
+        p.penalty = p
+            .penalty
+            .slice_assign(&[0..1, i..i + 1], &Tensor::new(&[[1f32]], &Device::Cpu)?)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::linux::{projection, Model};
+    use std::time::Instant;
+
+    #[test]
+    #[ignore = "requires 0.6B weights, AVX2/FMA and four CPU threads"]
+    fn batched_predictor_matches_streaming_pcm() -> Result<()> {
+        ensure!(projection::supported() && rayon::current_num_threads() >= 4);
+        let path = std::env::var("TTS_TEST_MODEL")?;
+        let model = Model::from_pretrained(&path, Device::Cpu)?;
+        let batch = model.batch.as_ref().context("missing batch engine")?;
+        let texts = [
+            "武汉今天",
+            "北部山区有小雨雪",
+            "明天更冷",
+            "请注意保暖",
+            "风雪",
+        ]
+        .map(str::to_owned);
+        let options = SynthesisOptions {
+            seed: Some(42),
+            max_length: 8,
+            chunk_frames: 50,
+            ..Default::default()
+        };
+        let cancel = CancellationToken::new();
+        let lang = Language::Chinese;
+        let budget = Mutex::new(options.max_length * texts.len());
+        let mut reference = Vec::new();
+        for text in &texts {
+            reference.extend(stream(
+                &model.workers[0],
+                text,
+                lang,
+                options.clone(),
+                &cancel,
+                &budget,
+            )?);
+        }
+        // The fifth passage reuses a freed slot and must start with fresh state.
+        for n in [1, 2, 3, 4, 5] {
+            let start = Instant::now();
+            let frames = options.max_length * n;
+            let pcm =
+                batch.generate(&model.workers, &texts[..n], lang, &options, &cancel, frames)?;
+            eprintln!(
+                "{n} passages: {:.2} ms/frame",
+                start.elapsed().as_secs_f64() * 1000. / frames as f64
+            );
+            let expected = &reference[..frames * 1920];
+            assert_eq!(pcm.len(), expected.len());
+            let diff = pcm.iter().zip(expected).position(|(a, b)| a != b);
+            assert_eq!(diff, None, "batch {n}: first PCM difference");
+        }
+        let err = batch
+            .generate(&model.workers, &texts, lang, &options, &cancel, 3)
+            .unwrap_err();
+        assert_eq!(err.to_string(), "TTS frame limit reached");
+        cancel.cancel();
+        assert!(batch
+            .render(&model.workers, &texts, lang, &options, &cancel)
+            .is_err());
+        Ok(())
+    }
+}

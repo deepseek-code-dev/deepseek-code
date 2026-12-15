@@ -1,0 +1,18 @@
+---
+name: tts-linux-batched-projections
+description: Linux x86-64 Qwen3-TTS passages can share a BF16 projection scan without sharing attention state or changing F32 reduction order.
+---
+
+## Symptom
+Four CPU workers sharing F32 tensors still needed 227.86 s for 71.28 s of speech on a Ryzen 7 8745H. Increasing the worker count helped little. The first projection comparison, using only 37 output rows, also differed from Candle in the last bits.
+
+## Cause
+Sharing tensor storage does not combine the four matrix-vector products. Each frame uses a 28-layer talker and a 5-layer predictor with one prefill and 14 single-token steps. The predictor starts over every frame, while talker histories can have different lengths. The `gemm` 0.19 AVX2 single-vector path uses eight 8-lane accumulators and a specific reduction order. Tiny test matrices with 256 or fewer outputs dispatch to a different kernel.
+
+## Fix
+For the pinned 0.6B checkpoint on AVX2/FMA Linux CPUs, read the original BF16 rows once for up to four inputs, expand each weight to F32 and match the F32 fused multiply-add and reduction order. Batch only within one request. Rebuild the predictor cache per frame, keep talker attention and sampling state per passage, and restore the original order after refilling slots. Keep the F32 prefill and streaming fallback. Do not enable these kernels in the Apple build.
+
+## Verification
+Run `TTS_TEST_MODEL=/path/to/Qwen3-TTS-12Hz-0.6B-CustomVoice RAYON_NUM_THREADS=16 cargo test --locked --release -p deepseek-code-tts --lib batched_ -- --include-ignored --test-threads=1 --nocapture`. The projection test uses widths 1024, 2048 and 3072 with 1024 output rows. The real-model test matched the original streaming PCM sample for sample for one through five short passages (seed 42, eight frames each, up to four active). It also checked cancellation and a too-small shared frame budget. This is not a claim that two unseeded long requests produce identical speech.
+
+One warmed Release `/api/tts` run per variant on the same four-paragraph input took 143.03 s for the predictor alone (71.92 s audio), then 124.81 s for both transformers (72.48 s audio, RTF 1.72, peak RSS 7.14 GiB). The final recording reached the last sentence with no continuous second below −45 dBFS. A separate disconnect after 3 s of generation was followed by a successful short request in 2.86 s including synthesis. Apple target Candle features were unchanged; M2 timings were not measured.

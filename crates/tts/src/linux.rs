@@ -1,6 +1,15 @@
 //! Long Chinese prompts with compact numeric ranges can lose alignment and
 //! generate silence until the model's frame limit. Restart at natural pauses.
 
+#[cfg(target_arch = "x86_64")]
+mod batch;
+#[cfg(target_arch = "x86_64")]
+mod predictor;
+#[cfg(target_arch = "x86_64")]
+mod projection;
+#[cfg(target_arch = "x86_64")]
+mod waveform;
+
 use anyhow::{ensure, Context, Result};
 use candle_core::{safetensors, DType};
 use rayon::prelude::*;
@@ -14,6 +23,8 @@ use tokio_util::sync::CancellationToken;
 
 pub(super) struct Model {
     workers: Vec<Qwen3TTS>,
+    #[cfg(target_arch = "x86_64")]
+    batch: Option<batch::Batch>,
 }
 
 impl Model {
@@ -24,6 +35,8 @@ impl Model {
         if !device.is_cpu() || count == 1 {
             return Ok(Self {
                 workers: vec![Qwen3TTS::from_pretrained(path, device)?],
+                #[cfg(target_arch = "x86_64")]
+                batch: None,
             });
         }
 
@@ -31,6 +44,21 @@ impl Model {
         // so each worker gets private state but shares Candle's tensor storage.
         let dir = Path::new(path);
         let mut weights = safetensors::load(dir.join("model.safetensors"), &device)?;
+        #[cfg(target_arch = "x86_64")]
+        // Tensor clones share storage. Keep the original BF16 projections for
+        // decode, but release the large text embedding before loading the codec.
+        let checkpoint = projection::supported().then(|| {
+            weights
+                .iter()
+                .filter(|(name, _)| {
+                    name.starts_with("talker.model.layers.")
+                        || name.starts_with("talker.model.norm.")
+                        || name.starts_with("talker.codec_head.")
+                        || name.starts_with("talker.code_predictor.")
+                })
+                .map(|(key, tensor)| (key.clone(), tensor.clone()))
+                .collect()
+        });
         for tensor in weights.values_mut() {
             *tensor = tensor.to_dtype(DType::F32)?;
         }
@@ -38,6 +66,10 @@ impl Model {
             safetensors::load(dir.join("speech_tokenizer/model.safetensors"), &device)?;
         // Preset voices never encode reference audio.
         decoder.retain(|key, _| key.starts_with("decoder."));
+        #[cfg(target_arch = "x86_64")]
+        let batch = checkpoint
+            .map(|bf16| batch::Batch::load(path, &weights, &bf16, &decoder))
+            .transpose()?;
         let mut workers = Vec::with_capacity(count);
         for _ in 0..count {
             let tokenizer = TextTokenizer::from_pretrained(path)?;
@@ -45,7 +77,11 @@ impl Model {
                 &weights, &decoder, tokenizer, &device,
             )?);
         }
-        Ok(Self { workers })
+        Ok(Self {
+            workers,
+            #[cfg(target_arch = "x86_64")]
+            batch,
+        })
     }
 
     pub(super) fn synthesize(
@@ -56,24 +92,42 @@ impl Model {
         cancel: &CancellationToken,
     ) -> Result<Vec<f32>> {
         let passages = passages(text, language);
+        #[cfg(target_arch = "x86_64")]
+        if let Some(batch) = &self.batch {
+            // Long unbroken text is more likely to exceed the bounded decoder
+            // window. Start it directly with the incremental streaming decoder.
+            if passages.iter().all(|p| p.chars().count() <= 64) {
+                return batch.render(&self.workers, &passages, language, &options, cancel);
+            }
+        }
         let remaining = Mutex::new(options.max_length);
         render(&mut self.workers, &passages, cancel, |worker, text| {
             let mut options = options.clone();
             options.max_length = *remaining.lock().unwrap();
             ensure!(options.max_length > 0, "TTS frame limit reached");
-            let mut session =
-                worker.synthesize_streaming(text, Speaker::Serena, language, options)?;
-            let mut samples = Vec::new();
-            let mut frames = 0;
-            while let Some(chunk) = session.next_chunk_with_cancel(|| cancel.is_cancelled())? {
-                let generated = session.frames_generated();
-                charge_frames(&remaining, generated - frames)?;
-                frames = generated;
-                samples.extend(chunk.samples);
-            }
-            Ok(samples)
+            stream(worker, text, language, options, cancel, &remaining)
         })
     }
+}
+
+fn stream(
+    worker: &Qwen3TTS,
+    text: &str,
+    language: Language,
+    options: SynthesisOptions,
+    cancel: &CancellationToken,
+    remaining: &Mutex<usize>,
+) -> Result<Vec<f32>> {
+    let mut session = worker.synthesize_streaming(text, Speaker::Serena, language, options)?;
+    let mut samples = Vec::new();
+    let mut frames = 0;
+    while let Some(chunk) = session.next_chunk_with_cancel(|| cancel.is_cancelled())? {
+        let generated = session.frames_generated();
+        charge_frames(remaining, generated - frames)?;
+        frames = generated;
+        samples.extend(chunk.samples);
+    }
+    Ok(samples)
 }
 
 // Streams can finish chunks concurrently. Never admit more than one request's

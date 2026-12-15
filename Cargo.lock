@@ -2917,6 +2917,7 @@ version = "3.1.0"
 dependencies = [
  "anyhow",
  "candle-core",
+ "candle-nn",
  "hex",
  "hound",
  "iana-time-zone",
