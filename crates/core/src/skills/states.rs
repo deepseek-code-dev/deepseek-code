@@ -3,7 +3,7 @@
 //! A skill without an entry gets its default state: [`SkillState::User`], except
 //! the bundled translation skills, which default to [`SkillState::UserOnly`],
 //! and installed built-in skills, which default to [`SkillState::Off`] except
-//! `skill-creator`, the repository tooling skills, and `codegraph` when CodeGraph
+//! `skill-creator`, `dc-vault`, the repository tooling skills, and `codegraph` when CodeGraph
 //! is installed. Existing installations therefore keep a stored user choice
 //! until the user changes it, while a built-in the user never touched follows
 //! the current defaults.
@@ -122,6 +122,7 @@ pub fn bundled_default_state(name: &str) -> SkillState {
         "skill-creator"
         | "computer-use"
         | "dc-docs"
+        | "dc-vault"
         | "llm-proxy-data-troubleshooting"
         | "paddle-ocr-docs"
         | "project-docs" => SkillState::User,
@@ -421,6 +422,7 @@ mod tests {
         for name in [
             "skill-creator",
             "dc-docs",
+            "dc-vault",
             "llm-proxy-data-troubleshooting",
             "project-docs",
         ] {

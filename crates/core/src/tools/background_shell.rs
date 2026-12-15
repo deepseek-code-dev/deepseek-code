@@ -1222,8 +1222,8 @@ pub(super) async fn run_foreground(
         description,
         command_text,
         move |logs| {
-            tokio::spawn(crate::foreground::inherit(super::bash_spill::inherit(
-                async move {
+            tokio::spawn(super::vault::carry(crate::foreground::inherit(
+                super::bash_spill::inherit(async move {
                     let _guard = guard;
                     super::bash_process::run_logged_with_capture(
                         &mut command,
@@ -1233,7 +1233,7 @@ pub(super) async fn run_foreground(
                         None,
                     )
                     .await
-                },
+                }),
             )))
         },
         |(output, _)| output,

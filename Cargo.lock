@@ -2955,15 +2955,13 @@ dependencies = [
  "aes-gcm",
  "anyhow",
  "argon2",
- "axum 0.8.9",
  "base64 0.22.1",
  "keyring",
- "reqwest 0.12.28",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
- "tokio",
  "zeroize",
 ]
 

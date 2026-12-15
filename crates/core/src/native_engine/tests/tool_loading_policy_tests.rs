@@ -562,141 +562,114 @@ fn mark_request(executor: &mut ToolLoopExecutor) {
 }
 
 #[tokio::test]
-async fn vault_tools_are_deferred_and_never_available_to_child_or_host_calls() {
+async fn vault_tools_are_absent_even_with_a_local_frontend() {
     let (_root, mut executor) = setup();
     let (tx, _rx) = mpsc::channel(8);
     executor.event_tx = tx;
-    let names = ["VaultList", "VaultRequest", "VaultExec"];
-    let load = json!({"names":names});
-    assert!(executor.execute_tool_load(&load).await.2);
     executor.vault_frontend = true;
-    let before = request_names(&executor);
-    assert!(names.iter().all(|name| !has(&before, name)));
-    let (_, output, failed) = executor.execute_tool_load(&load).await;
-    assert!(!failed, "{output}");
-    let loaded = request_names(&executor);
-    assert!(names.iter().all(|name| has(&loaded, name)));
+    let catalog = executor.builtin_catalog();
+    for name in ["VaultList", "VaultRequest", "VaultExec"] {
+        assert!(!catalog.iter().any(|tool| tool.name == name));
+        let load = json!({"names":[name]});
+        assert!(executor.execute_tool_load(&load).await.2, "{name}");
+    }
+}
+
+#[test]
+fn vault_requires_a_direct_foreground_brush_or_browser_call() {
+    use crate::permissions::PermissionMode;
+    let (root, mut executor) = setup();
+    let (tx, rx) = mpsc::channel(8);
+    executor.event_tx = tx;
+    let id = Some("call");
+    let browser =
+        |executor: &ToolLoopExecutor| executor.vault_for_call("Browser", &json!({}), id).is_some();
+    executor.vault_frontend = true;
+    assert!(!browser(&executor));
+    executor.vault_frontend = false;
+    let db = Arc::new(crate::db::session_store::Stores::open(root.path()).unwrap());
+    executor = executor.with_goal_state(db);
+    assert!(!browser(&executor));
+    executor.vault_frontend = true;
+    assert!(browser(&executor));
+    let brush = json!({"shell":"brush", "command":"dc-vault list"});
+    assert!(executor.vault_for_call("Bash", &brush, id).is_some());
+    let default_shell = json!({"command":"KEY=vault://demo/token client"});
+    assert!(executor
+        .vault_for_call("Bash", &default_shell, id)
+        .is_some());
+    assert!(executor
+        .vault_for_call("Bash", &json!({"command":"client $(cat file)"}), id)
+        .is_none());
+    let mut settings = crate::services::shell_settings::load(root.path()).unwrap();
+    settings.tool_default = "bash".into();
+    crate::services::shell_settings::save(root.path(), &settings).unwrap();
+    assert!(executor
+        .vault_for_call("Bash", &default_shell, id)
+        .is_none());
+    assert!(executor.vault_for_call("Bash", &brush, id).is_some());
+    let mut sandboxed = brush.clone();
+    sandboxed["__sandbox"] = json!({"mode":"workspace-write"});
+    assert!(executor.vault_for_call("Bash", &sandboxed, id).is_some());
+    for name in ["Bash", "Browser"] {
+        assert!(executor.vault_for_call(name, &brush, None).is_none());
+    }
+    for name in ["Monitor", "Python", "PowerShell"] {
+        assert!(executor.vault_for_call(name, &brush, id).is_none());
+    }
+    for mut input in [
+        json!({"shell":"bash"}),
+        json!({"shell":"brush","run_in_background":true}),
+        json!({"shell":"brush","detach":true}),
+        json!({"shell":"brush","interaction":"pipe"}),
+    ] {
+        input["command"] = json!("dc-vault list");
+        assert!(executor.vault_for_call("Bash", &input, id).is_none());
+    }
+    let manager = executor.permission_manager.clone().unwrap();
+    manager.set_mode(PermissionMode::PlanMode);
+    assert!(!browser(&executor));
+    manager.set_mode(PermissionMode::BypassPermissions);
     executor.delegation_depth = 1;
-    assert!(!executor.vault_available());
+    assert!(!browser(&executor));
     executor.delegation_depth = 0;
     executor.subagent_hook_context = Some(("agent".into(), "test".into()));
-    assert!(!executor.vault_available());
+    assert!(!browser(&executor));
     executor.subagent_hook_context = None;
-    executor.host_tool = Some("VaultList".into());
-    assert!(!executor.vault_available());
+    executor.host_tool = Some("Browser".into());
+    assert!(!browser(&executor));
     executor.host_tool = None;
     executor.permission_host_available = false;
-    let hidden = request_names(&executor);
-    assert!(names.iter().all(|name| !has(&hidden, name)));
-    let (_, output, failed) = executor
-        .execute_tool_call("VaultList", &json!({}), "no-host")
-        .await;
-    assert!(failed && output.contains("authorized local"), "{output}");
+    assert!(!browser(&executor));
+    executor.permission_host_available = true;
+    assert!(browser(&executor));
+    drop(rx);
+    assert!(!browser(&executor));
 }
 
 #[tokio::test]
-async fn vault_ask_is_single_use_even_in_bypass_and_never_exposes_the_secret() {
-    use crate::native_engine::permission_response::{self, PermissionResponse};
+async fn vault_frontend_does_not_override_live_tool_denials() {
     use crate::permissions::{rules::PermissionAction, PermissionMode};
-    use deepseek_code_vault::{Entry, Policy, Vault};
-
     let (root, mut executor) = setup();
     let db = Arc::new(crate::db::session_store::Stores::open(root.path()).unwrap());
     executor = executor.with_goal_state(db).with_vault_frontend(true);
-    let (tx, mut rx) = mpsc::channel(8);
+    let (tx, _rx) = mpsc::channel(8);
     executor.event_tx = tx;
-    let vault = Vault::open(root.path()).unwrap();
-    vault.initialize(Some("fixture passphrase")).unwrap();
-    let entry = Entry {
-        name: "fixture".into(),
-        target: "https://example.invalid/api".into(),
-        operations: vec!["GET".into()],
-        policy: Policy::Ask,
-        ..Default::default()
-    };
-    vault.save(&entry, None, Some("not-a-real-token")).unwrap();
-    let load = json!({"names":["VaultList", "VaultRequest"]});
-    assert!(!executor.execute_tool_load(&load).await.2);
-    let (_, output, failed) = executor
-        .execute_tool_call("VaultList", &json!({}), "list")
-        .await;
-    assert!(
-        !failed && output.contains("fixture") && !output.contains("not-a-real-token"),
-        "{output}"
-    );
-    let args = json!({"credential":entry.name,"method":"GET","url":entry.target});
-    let mailbox = executor.permission_mailbox.clone();
-    for answer in [
-        PermissionResponse::Text("always_allow".into()),
-        PermissionResponse::Allow {
-            updated_input: Some(args.clone()),
-            commit: None,
-            note: None,
-        },
-        PermissionResponse::Allow {
-            updated_input: None,
-            commit: Some(Box::new(|| panic!("must not commit"))),
-            note: None,
-        },
-    ] {
-        let call = executor.execute_tool_call("VaultRequest", &args, "same-id");
-        let host = async {
-            let Some(EngineEvent::ToolPermission {
-                request_id, input, ..
-            }) = rx.recv().await
-            else {
-                panic!("expected a Vault approval");
-            };
-            assert_eq!(input["target"], entry.target);
-            assert!(!input.to_string().contains("not-a-real-token"));
-            permission_response::respond(&mailbox, &request_id, answer)
-                .await
-                .unwrap();
-        };
-        let ((_, output, failed), ()) =
-            timeout(Duration::from_secs(5), async { tokio::join!(call, host) })
-                .await
-                .unwrap();
-        assert!(failed && output.contains("one-time approval"), "{output}");
-        assert!(mailbox.lock().await.is_empty());
-    }
-    let audit = vault.audit().unwrap();
-    assert_eq!(audit.iter().filter(|line| line.contains("denied")).count(), 3);
     let manager = executor.permission_manager.clone().unwrap();
-    manager.set_mode(PermissionMode::DontAsk);
-    let (_, output, failed) = executor
-        .execute_tool_call("VaultRequest", &args, "silent")
-        .await;
-    assert!(failed && output.contains("dontAsk"), "{output}");
-    manager.set_mode(PermissionMode::PlanMode);
-    let list = json!({});
-    assert!(executor.execute_tool_call("VaultList", &list, "plan").await.2);
-    manager.set_mode(PermissionMode::BypassPermissions);
-    let session = executor.conv_id.as_deref().unwrap();
-    manager.set_session_rules(
-        session,
-        HashMap::from([("VaultList".into(), PermissionAction::Deny)]),
-    );
-    assert!(executor.permission_hard_denial("VaultList", &list).is_some());
-    manager.set_session_rules(
-        session,
-        HashMap::from([("VaultList".into(), PermissionAction::Confirm)]),
-    );
-    let call = executor.execute_tool_call("VaultList", &list, "explicit");
-    let host = async {
-        let Some(EngineEvent::ToolPermission { request_id, .. }) = rx.recv().await else {
-            panic!("expected an explicit ask");
-        };
-        let yes = PermissionResponse::Text("yes".into());
-        permission_response::respond(&mailbox, &request_id, yes)
-            .await
-            .unwrap();
-    };
-    let ((_, output, failed), ()) =
-        timeout(Duration::from_secs(5), async { tokio::join!(call, host) })
-            .await
-            .unwrap();
-    assert!(!failed, "{output}");
+    manager.set_mode(PermissionMode::AskPermissions);
+    for (name, input) in [
+        ("Browser", json!({"code":"return 1"})),
+        ("Bash", json!({"command":"echo ok", "shell":"brush"})),
+    ] {
+        manager.set_session_rules(
+            executor.conv_id.as_deref().unwrap(),
+            HashMap::from([(name.into(), PermissionAction::Deny)]),
+        );
+        assert!(matches!(
+            executor.check_permission(name, &input, "call").await,
+            PermissionResult::Denied(_)
+        ));
+    }
 }
 
 #[test]

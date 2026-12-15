@@ -626,7 +626,7 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 验证首个真实请求恢复工具、当前开关及代理限制仍生效，错误/非助手/其他会话/压缩边界前记录不授予加载资格。
 这些 core 结果不能代替终端 `/tools` 同会话联动或 Desktop 原生界面验收。
 
-**Browser（dsb）**：运行 `tools::browser::tests::`，核对 `run_script` 的代码、参数、自动启动范围、绑定复用、后端重启、失败不重放及长输出落盘。`browser_branch_and_denied_call_share_normal_dispatch` 验证 QuickJS 分支和拒绝后没有 POST；`sdk::responses_offline_browser_loads_with_binding_hint` 检查后端离线时仍能发现并加载 Browser；`sdk::responses_browser_exposes_binding_and_sends_code` 核对真实 CLI 请求里的未绑定和已绑定提示；Unix 另跑 `sdk::toolscript_approval::sdk_resident_browser_reaches_toolscript_worker`。`browser_shows_script_but_not_args_or_sensitive_code` 核对 CLI 折叠和展开。默认 SDK fixture 使用不可达的 `DSB_BASE_URL`。按 [验收步骤](browser-tool.md) 在独立端口单独运行 `tools::browser::tests::live_owned_blank_page -- --ignored --exact --nocapture`，验证本地冷启动和可见页面复用。
+**Browser（dsb）**：运行 `tools::browser::tests::`，核对 `run_script` 的代码、参数、自动启动范围、绑定复用、后端重启、失败不重放及长输出落盘。`browser_branch_and_denied_call_share_normal_dispatch` 验证 QuickJS 分支和拒绝后没有 POST；`sdk::responses_offline_browser_loads_with_binding_hint` 检查后端离线时仍能发现并加载 Browser；`sdk::responses_browser_exposes_binding_and_sends_code` 核对真实 CLI 请求里的未绑定和已绑定提示；Unix 另跑 `sdk::toolscript_approval::sdk_resident_browser_reaches_toolscript_worker`。`browser_shows_description_references_and_code_without_argument_values` 核对 CLI 折叠和展开，旧调用也显示脚本。默认 SDK fixture 使用不可达的 `DSB_BASE_URL`。按 [验收步骤](browser-tool.md) 在独立端口单独运行 `tools::browser::tests::live_owned_blank_page -- --ignored --exact --nocapture`，验证本地冷启动和可见页面复用。
 
 `cargo test --locked -p deepseek-code-cli --test diagnostics stable_prefix::`：用真实 dcl、模拟 dsb 和 Responses 服务检查首次绑定及后台任务唤醒。WebSocket 后续请求只发新增输入和 `previous_response_id`；HTTP 发送完整历史，已有前缀不变。比较 `instructions`、工具定义、Deep 规则和已有输入；另查恢复及原生压缩后绑定提示在末尾，只有一次 `start`。
 
@@ -651,10 +651,15 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 
 ### H4a. Vault 凭据保管与授权
 
-1. `cargo test --locked -p deepseek-code-vault`、`cargo test --locked -p deepseek-code-core --lib vault` 和 `cargo test --locked -p deepseek-code-cli --bin dcl vault`：核对密文存储、授权范围、请求与返回值、工具加载、一次性确认和输入遮罩。
-2. 使用隔离的 `--data-dir`、本地模拟模型和随机假凭据。在真实终端打开 `/vault`，选 `M`，新增 `Basic`，编辑、取消删除、查看审计、锁定；重启后用错误和正确主密码解锁。检查终端输出、历史、模型请求和数据文件都没有明文用户名、密码或主密码。另在 macOS、Windows 和有 Secret Service 的 Linux 用 `K` 验证系统取钥与手动锁定；密钥环不可用时不应降级为明文。
-3. 让模型用 `ToolLoad` 加载 `VaultList`、`VaultRequest`、`VaultExec`。对指定 HTTPS 目标重复请求：`Auto` 不额外询问，`Ask` 每次只允许确认一次，拒绝后不发送，`Deny`、过期、越权、审批中修改或删除条目都不能执行。以模拟服务验证重定向、响应回显和 Pages 跨项目操作，不访问真实账户。
-4. 验证 `/vault` 带参数、排队输入、共享远控、子 Agent、SDK、MCP 和 ToolScript 不能代替本地用户解锁或批准。关闭面板后普通对话和 MCP 工具仍应可用。
+1. `cargo test --locked -p deepseek-code-vault`、`cargo test --locked -p deepseek-code-core --lib vault` 和 `cargo test --locked -p deepseek-code-cli --bin dcl vault`：核对旧记录默认禁用、密文与审计、多字段编辑、内置命令与 Browser、调用范围及输入遮罩。`VaultList`、`VaultRequest`、`VaultExec` 均不再可加载，技能 `dc-vault` 不占用 `/vault`。
+2. 用隔离的 `--data-dir`、本地模拟模型和随机假凭据。打开 `/vault`，选 `M`，新增 `demo`，用 `Ctrl+A` 追加 `username` 和 `token`，`Ctrl+S` 保存。编辑时同名空值保留，验证取消删除、审计和锁定；重启后用错误和正确主密码解锁。另在 macOS、Windows 和有 Secret Service 的 Linux 用 `K` 验证系统取钥与手动锁定；密钥环不可用时不应降级为明文。
+3. 在默认沙箱和进程内 Brush 分别用 `vault://demo/token` 与 `$(dc-vault get demo token)` 给 curl 传参。核对本机模拟端点收到两次正确的值；两种写法换成不存在的字段后都不发请求，不能发送空凭据。前台转后台后，新引用应失败，已启动程序的输出仍应遮罩。普通 Shell 用 `dcl vault run --env-file refs.env -- ...`，核对退出码保留。测试禁用、过期、锁定、权限拒绝不发送；检查终端、模型请求、历史、日志和截断文件没有原值。重定向文件、接收程序主动转发或编码不属于输出遮罩保证。
+4. 本地 dsb 仅用 `--arg`，Browser 仅用 `args` 的值。检查敏感标记和回显抑制。验证 `/vault` 带参数、排队输入、共享远控、子 Agent、后台、SDK、MCP 和 ToolScript 不继承前台解锁。关闭面板后普通对话和 MCP 工具仍应可用。
+5. 在真实终端用 `↑↓` 选择保护方式，`Enter` 确认；确认 `K` / `M` 快捷键仍可用。主密码和确认框同屏，`Tab`、`↑↓` 切换；太短或不一致时留在表单，重输确认即可。检查新建、确认、解锁三处的光标都从对应标签后开始。逐键输入、粘贴中文、退格、`Ctrl+U` 时，每个输入字符对应一个圆点，光标紧跟圆点，窄屏不越界；`Esc` 取消。`Value` 输入也应跟随光标，切走后非空值及已保存的值都只显示固定 8 个圆点。检查终端原始输出没有测试密码明文。
+6. 检查标题、内容、底部操作提示之间各有一行留白。不用快捷键，在空列表按回车新建，选 `Custom`，填完第一组字段，选 `+ Add field` 按回车追加，焦点应到第二组字段名；选 `Save` 回车保存。再次编辑检查两组字段，空白行不可选，`Ctrl+D` 仅移除当前组，取消后原数据仍在。缩小窗口，选中项和光标仍应可见。
+7. `A` 新增，方向键选 GitHub，确认预填 `github` 且光标在 `token` 的值上。全空拒绝，只填令牌保存后列表只列 `token`。重新选择相同平台不能覆盖，可另取名。Cloudflare、Google、Gitee 应预填对应字段，值全部遮罩，允许追加自定义字段；取消后不留条目。`dcl vault add cloudflare` 应直接打开同一模板；编辑时只加载已保存字段。
+8. 在 `/vault` 选中已有凭据按 `E`，焦点应在 `Name`。`Ctrl+U` 清空后输入已占用的名称，保存应被拒绝，`Esc` 取消后两条记录不变。再改为未占用的名称，不重填字段，`Ctrl+S` 保存。重启后核对新引用保留原值，旧引用失效；`dcl vault update 旧名` 也应能改名。
+9. macOS/Linux 本机同一数据目录、同一 dcl 启动两个独立交互终端。A 用 `/vault` 解锁后，在已打开的 B 直接提交本地提示，模拟模型先调用 `dc-vault list demo --json` 再用 `Browser` 的 `description` 和 `args` 引用假凭据；核对脚本、引用可见，原值不进入终端、模型和历史。另开终端应可用；非交互 `dcl vault status` 仍锁定。B 按 `L` 后 A 不得再解析，重新解锁并退出持钥终端后其他终端也不可用。验证 `dc-vault list demo; true` 的实际查询错误仍失败，`exists` 未命中仍可用于条件分支。
 
 ### H5. `dc-grep` 的 grep 写法
 

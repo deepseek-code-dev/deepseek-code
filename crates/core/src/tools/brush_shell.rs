@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
 mod linux_job;
 mod managed_exec;
+mod vault_builtin;
 #[cfg(test)]
 mod worker_env_tests;
 
@@ -214,6 +215,22 @@ fn run_exec_role(args: &[OsString]) -> i32 {
             return 1;
         }
     };
+    let launcher = LaunchMode::Standalone;
+    #[cfg(unix)]
+    let launcher = if args
+        .get(i + 2)
+        .is_some_and(|v| v == super::vault::bridge::FLAG)
+    {
+        match super::vault::bridge::Client::from_stdin() {
+            Ok(client) => LaunchMode::Sandboxed(client),
+            Err(_) => {
+                eprintln!("brush: Vault channel unavailable");
+                return 1;
+            }
+        }
+    } else {
+        launcher
+    };
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -243,7 +260,6 @@ fn run_exec_role(args: &[OsString]) -> i32 {
             _ => None,
         };
         super::brush_mcp::scope(bridge_ctx, async move {
-            let launcher = JobProcessLauncher::Standalone;
             let mut shell = match build_brush_shell(cwd, launcher, pipefail).await {
                 Ok(s) => s,
                 Err(err) => {
@@ -252,7 +268,7 @@ fn run_exec_role(args: &[OsString]) -> i32 {
                 }
             };
             match shell.run_dash_c_command(script).await {
-                Ok(res) => u8::from(res.exit_code) as i32,
+                Ok(res) => vault_builtin::exit_code(&shell, res),
                 Err(err) => {
                     eprintln!("brush: {err}");
                     1
@@ -376,15 +392,24 @@ impl BrushJob {
 }
 
 #[derive(Clone)]
-enum JobProcessLauncher {
+enum LaunchMode {
     Embedded(Option<Arc<BrushJob>>),
+    #[cfg(unix)]
+    Sandboxed(super::vault::bridge::Client),
     Standalone,
 }
 
-impl Default for JobProcessLauncher {
+impl Default for LaunchMode {
     fn default() -> Self {
         Self::Embedded(None)
     }
+}
+
+#[derive(Clone, Default)]
+struct JobProcessLauncher {
+    mode: LaunchMode,
+    // Shared by pipeline and substitution clones, never by separate scripts.
+    vault_failed: Arc<AtomicBool>,
 }
 
 /// Short-lived CLI clients that auto-spawn a persistent host daemon (e.g. `adb`
@@ -399,26 +424,36 @@ fn is_persistent_daemon_client(program: &Path) -> bool {
 }
 
 impl ProcessLauncher for JobProcessLauncher {
-    fn spawn(&self, request: LaunchRequest) -> std::result::Result<ChildProcess, std::io::Error> {
+    fn spawn(
+        &self,
+        mut request: LaunchRequest,
+    ) -> std::result::Result<ChildProcess, std::io::Error> {
+        vault_builtin::prepare(self, &mut request)?;
         let keep_daemon_alive = is_persistent_daemon_client(&request.program);
         #[cfg(target_os = "linux")]
-        if let Self::Embedded(Some(job)) = self {
+        if let LaunchMode::Embedded(Some(job)) = &self.mode {
             return job.linux.spawn(request, keep_daemon_alive);
         }
         let child = DefaultProcessLauncher.spawn(request)?;
         #[cfg(not(target_os = "linux"))]
         if !keep_daemon_alive {
-            if let (Self::Embedded(Some(job)), Some(pid)) = (self, child.pid()) {
+            if let (LaunchMode::Embedded(Some(job)), Some(pid)) = (&self.mode, child.pid()) {
                 job.assign_pid(pid);
             }
         }
         Ok(child)
     }
 
-    fn exec(&self, request: LaunchRequest) -> std::io::Error {
-        match self {
-            Self::Standalone => DefaultProcessLauncher.exec(request),
-            Self::Embedded(_) => std::io::Error::other(
+    fn exec(&self, mut request: LaunchRequest) -> std::io::Error {
+        match &self.mode {
+            LaunchMode::Standalone if self.vault_failed.load(Ordering::Relaxed) => {
+                std::io::Error::other("Cannot replace Brush after a Vault error. Check /vault.")
+            }
+            LaunchMode::Standalone => match vault_builtin::prepare(self, &mut request) {
+                Ok(()) => DefaultProcessLauncher.exec(request),
+                Err(error) => error,
+            },
+            _ => std::io::Error::other(
                 "Cannot replace the session worker. The exec target was not started; earlier commands may have run. Do not replay the whole script.",
             ),
         }
@@ -1065,6 +1100,7 @@ fn mcp_command_names_for_shell(
             !existing.contains_key(name)
                 && !bundled.iter().any(|b| b == name)
                 && !DC_TOOL_BUILTINS.contains(&name.as_str())
+                && name != vault_builtin::NAME
                 && name != super::brush_rg::COMMAND
                 && !super::brush_todo::COMMANDS.contains(&name.as_str())
         })
@@ -1075,7 +1111,7 @@ const CAPTURE_LIMIT: usize = 1024 * 1024;
 const CAPTURE_MARKER: &[u8] = b"\n... (capture truncated; middle omitted) ...\n";
 
 fn read_bounded(
-    mut reader: std::io::PipeReader,
+    mut reader: impl Read,
     log_path: Option<PathBuf>,
     spill: super::bash_spill::Writer,
 ) -> (Vec<u8>, bool) {
@@ -1198,13 +1234,16 @@ impl BackgroundBrush {
 
 async fn build_brush_shell(
     cwd: PathBuf,
-    launcher: JobProcessLauncher,
+    mode: LaunchMode,
     pipefail: bool,
 ) -> Result<Shell<BrushExtensions>> {
-    let standalone = matches!(launcher, JobProcessLauncher::Standalone);
+    let standalone = matches!(mode, LaunchMode::Standalone);
     let mut builder = Shell::builder_with_extensions::<BrushExtensions>()
         .shell_name("brush".to_string())
-        .process_launcher(launcher)
+        .process_launcher(JobProcessLauncher {
+            mode,
+            vault_failed: Arc::default(),
+        })
         .profile(ProfileLoadBehavior::Skip)
         .rc(RcLoadBehavior::Skip)
         .working_dir(cwd)
@@ -1214,6 +1253,10 @@ async fn build_brush_shell(
     }
     let existing = brush_builtins::default_builtins::<BrushExtensions>(
         brush_builtins::BuiltinSet::BashMode,
+    );
+    builder = builder.builtin(
+        vault_builtin::NAME,
+        Registration::of::<vault_builtin::DcVault>(),
     );
     if !standalone {
         builder = builder.builtin(
@@ -1289,27 +1332,27 @@ pub(crate) fn spawn_background_thread(
     let allowed_roots = super::path_scope::allowed_roots();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let writers = super::bash_spill::writers();
+    let run = super::vault::carry(async move {
+        let run = execute_inner(
+            &command,
+            &cwd,
+            timeout,
+            env_script.as_deref(),
+            Some(logs),
+            stdin_file,
+            job_for_thread.clone(),
+            writers,
+        );
+        #[cfg(target_os = "linux")]
+        if let Some(job) = &job_for_thread {
+            return job.run_until_stopped(run).await;
+        }
+        run.await
+    });
     std::thread::Builder::new()
         .name("dcl-brush-bg".into())
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
-            let run = execute_inner(
-                &command,
-                &cwd,
-                timeout,
-                env_script.as_deref(),
-                Some(logs),
-                stdin_file,
-                job_for_thread.clone(),
-                writers,
-            );
-            #[cfg(target_os = "linux")]
-            let run = async {
-                match &job_for_thread {
-                    Some(job) => job.run_until_stopped(run).await,
-                    None => run.await,
-                }
-            };
             let outcome = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -1381,7 +1424,7 @@ pub(crate) fn spawn_monitor_thread(
                 Ok(rt) => rt.block_on(super::path_scope::with_permissions(
                     permissions,
                     super::brush_mcp::scope(mcp_ctx, super::brush_todo::scope(todo_ctx, async move {
-                    let launcher = JobProcessLauncher::Embedded(job_for_thread);
+                    let launcher = LaunchMode::Embedded(job_for_thread);
                     let mut shell = match build_brush_shell(cwd, launcher, true).await {
                         Ok(s) => s,
                         Err(err) => {
@@ -1402,7 +1445,7 @@ pub(crate) fn spawn_monitor_thread(
                         _ = cancelled => return 143,
                     };
                     match result {
-                        Ok(res) => u8::from(res.exit_code) as i32,
+                        Ok(res) => vault_builtin::exit_code(&shell, res),
                         Err(err) => {
                             if let Some(mut err_out) = shell.open_files().try_stderr().cloned() {
                                 let _ = writeln!(err_out, "brush monitor error: {err}");
@@ -1463,12 +1506,17 @@ async fn execute_inner(
         Some((out, err)) => (Some(out), Some(err)),
         None => (None, None),
     };
-    let stdout_task =
-        tokio::task::spawn_blocking(move || read_bounded(stdout_reader, stdout_log, out_spill));
-    let stderr_task =
-        tokio::task::spawn_blocking(move || read_bounded(stderr_reader, stderr_log, err_spill));
+    let capture = |reader, log, spill| {
+        let vault = super::vault::current();
+        tokio::task::spawn_blocking(move || match vault {
+            Some(vault) => read_bounded(vault.filter(reader), log, spill),
+            None => read_bounded(reader, log, spill),
+        })
+    };
+    let stdout_task = capture(stdout_reader, stdout_log, out_spill);
+    let stderr_task = capture(stderr_reader, stderr_log, err_spill);
 
-    let launcher = JobProcessLauncher::Embedded(job.clone());
+    let launcher = LaunchMode::Embedded(job.clone());
     let mut shell = build_brush_shell(cwd.to_path_buf(), launcher, true).await?;
 
     let files: Vec<(ShellFd, OpenFile)> = vec![
@@ -1495,7 +1543,7 @@ async fn execute_inner(
     };
 
     let (exit_code, timed_out) = match run_result {
-        Some(Ok(exec_res)) => (u8::from(exec_res.exit_code) as i32, false),
+        Some(Ok(exec_res)) => (vault_builtin::exit_code(&shell, exec_res), false),
         Some(Err(err)) => {
             let mut err_out = shell.open_files().try_stderr().cloned();
             if let Some(ref mut w) = err_out {
@@ -1626,7 +1674,7 @@ mod tests {
     async fn early_brush_stop_skips_builtin_redirection_and_rejects_spawn() {
         let dir = tempfile::tempdir().unwrap();
         let job = BrushJob::new().unwrap();
-        let launcher = JobProcessLauncher::Embedded(Some(job.clone()));
+        let launcher = LaunchMode::Embedded(Some(job.clone()));
         let mut shell = build_brush_shell(dir.path().into(), launcher, true)
             .await
             .unwrap();

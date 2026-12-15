@@ -889,10 +889,37 @@ fn printable(line: &str) -> String {
         .collect()
 }
 
+// Only copy validated reference tokens, never keys or surrounding argument text.
+fn browser_references(value: &Value, prefix: &mut String) {
+    match value {
+        Value::Array(items) => items.iter().for_each(|v| browser_references(v, prefix)),
+        Value::Object(obj) => obj.values().for_each(|v| browser_references(v, prefix)),
+        Value::String(text) => {
+            for token in text.split("vault://").skip(1) {
+                let Some((name, rest)) = token.split_once('/') else {
+                    continue;
+                };
+                let end = rest
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
+                    .count();
+                let (field, after) = rest.split_at(end);
+                if deepseek_code_vault::valid_name(name)
+                    && deepseek_code_vault::valid_name(field)
+                    && !after.starts_with('/')
+                {
+                    prefix.push_str(&format!("vault://{name}/{field},"));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Shared by the one-line preview and the expanded multiline command.
 pub(super) fn command_prefix(name: &str, input: &Value) -> String {
     match name {
-        "Bash" => {
+        "Bash" | "Browser" => {
             let mut prefix = input["description"]
                 .as_str()
                 .map(|text| super::progress::single_line(&plain_terminal_text(text)))
@@ -900,7 +927,9 @@ pub(super) fn command_prefix(name: &str, input: &Value) -> String {
             if !prefix.is_empty() {
                 prefix.push(',');
             }
-            if input["detach"] == true {
+            if name == "Browser" {
+                browser_references(&input["args"], &mut prefix);
+            } else if input["detach"] == true {
                 prefix.push_str("detach,");
             }
             prefix
@@ -1431,6 +1460,9 @@ pub fn approval(
                     }
                     lines.push(rule);
                     lines.push(change_view::body("This command requires approval"));
+                }
+                ("Browser", _) => {
+                    lines.extend(expanded_header(name, input, "", false, workspace));
                 }
                 ("Python", _) => {
                     let width = crate::terminal::size().0.saturating_sub(1).max(20) as usize;
@@ -2378,15 +2410,35 @@ mod result_regressions {
     }
 
     #[test]
-    fn browser_shows_script_but_not_args_or_sensitive_code() {
-        let mut input = serde_json::json!({"code":"await page.goto(browserUse.args.url);\nreturn await page.title()", "args":{"url":"private-value"}});
-        assert_eq!(label("Browser", &input, None), "Browser(await page.goto(browserUse.args.url); return await page.title())");
-        let expanded = |input: &Value| change_view::plain(&compact::expanded("Browser", input, "result: ready", false, None));
-        assert!(expanded(&input).contains(";\nreturn await page.title()"));
-        assert!(!expanded(&input).contains("private-value"));
-        input["sensitive"] = Value::Bool(true);
-        assert_eq!(label("Browser", &input, None), "Browser([redacted])");
-        assert!(!expanded(&input).contains("page.goto"));
+    fn browser_shows_description_references_and_code_without_argument_values() {
+        use serde_json::json;
+
+        let code = "await page.goto(browserUse.args.url);\nreturn await page.title()";
+        let mut input = json!({"code":code, "args":{"url":"private-value"}});
+        assert_eq!(
+            label("Browser", &input, None),
+            "Browser(await page.goto(browserUse.args.url); return await page.title())"
+        );
+        input["description"] = json!("Check\nlogin");
+        input["args"]["nested"] = json!([
+            {"header":"private-prefix vault://login/token?private-suffix"},
+            "vault://site/user", "vault://invalid/path/private", "vault://../private"
+        ]);
+        let header = format!("Browser(Check login,vault://login/token,vault://site/user,{code})");
+        for sensitive in [false, true] {
+            input["sensitive"] = json!(sensitive);
+            assert_eq!(label("Browser", &input, None), header.replace('\n', " "));
+            let approval = approval("Browser", &input, None, false).text();
+            assert!(approval.contains(&header), "{approval}");
+            assert!(!approval.contains("private"));
+            for compact in [false, true] {
+                let _presentation = crate::terminal::presentation::scoped(false, compact);
+                let rows = expanded_block("Browser", &input, "ok", false, None, None);
+                let expanded = change_view::plain(&rows);
+                assert!(expanded.contains(&header), "{expanded}");
+                assert!(!expanded.contains("private"));
+            }
+        }
     }
 
     #[test]

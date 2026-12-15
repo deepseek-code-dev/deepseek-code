@@ -2847,6 +2847,9 @@ mod tests {
         );
         // code.md keeps the slash-command rule and must name the same tool.
         assert!(system.contains("invoke it via Skill"));
+        let blocks = cache_blocks(&system).unwrap();
+        assert!(blocks[1].0.contains("`dc-vault`"));
+        assert!(!system.contains("dc-vault get"));
         assert!(SKILLS_LEAD_IN.contains("{\"skill\":\"<name>\"}"));
         assert!(SKILLS_LEAD_IN.contains("{\"skills\":["));
         assert!(SKILLS_LEAD_IN.contains("Skill tool"));

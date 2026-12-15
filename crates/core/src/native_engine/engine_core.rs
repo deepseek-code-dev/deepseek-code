@@ -1737,9 +1737,6 @@ impl QueryEngine {
             if self.mcp_registry.is_none() {
                 catalog.retain(|tool| tool.name != "McpInstall");
             }
-            if !vault_frontend {
-                catalog.retain(|tool| !crate::tools::vault::is_vault(&tool.name));
-            }
             let catalog = customization.described(catalog);
             crate::native_engine::tool_loop::loadable_tool_lists(
                 &customization,

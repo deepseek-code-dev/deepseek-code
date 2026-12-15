@@ -1248,7 +1248,6 @@ const TOOL_GROUPS: &[(&str, &[&str])] = &[
     ),
     ("Shell & system", &["Bash", "Monitor", "Python", "SSH", "cua_js", "cua_js_reset", "computer_control"]),
     ("Databases", &["MySQL", "Postgres", "SQLite"]),
-    ("Vault", &["VaultExec", "VaultList", "VaultRequest"]),
     ("MCP", &["ListMcpResources", "McpInstall", "ReadMcpResource"]),
     ("Web & services", &["Browser", "GitHub", "ImNotify", "ImageGenerate", "WebFetch", "WebSearch"]),
     (

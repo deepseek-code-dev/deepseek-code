@@ -172,24 +172,37 @@ async fn capture(
     output: &mut Captured,
     log: Option<std::path::PathBuf>,
     stderr: bool,
+    vault: Option<&deepseek_code_vault::References>,
 ) -> std::io::Result<()> {
     let observer = OBSERVATION.try_with(Clone::clone).ok();
     let writer = &super::bash_spill::writers()[usize::from(stderr)];
     let mut log = log.map(std::fs::File::create).transpose()?;
     let mut buffer = [0u8; 8192];
+    let mut pending = deepseek_code_vault::Zeroizing::new(Vec::new());
+    let mut masked = Vec::new();
     loop {
         let count = pipe.read(&mut buffer).await?;
+        let bytes = if let Some(vault) = vault {
+            vault.mask_chunk(&mut pending, &buffer[..count], &mut masked);
+            masked.as_slice()
+        } else {
+            &buffer[..count]
+        };
+        if !bytes.is_empty() {
+            let keep = bytes
+                .len()
+                .min(OUTPUT_LIMIT.saturating_sub(output.extent.bytes));
+            writer.push(bytes);
+            output.push(bytes);
+            if let Some(observer) = &observer {
+                observer.bytes(stderr, bytes);
+            }
+            if let Some(log) = log.as_mut() {
+                std::io::Write::write_all(log, &bytes[..keep])?;
+            }
+        }
         if count == 0 {
             break;
-        }
-        let keep = count.min(OUTPUT_LIMIT.saturating_sub(output.extent.bytes));
-        writer.push(&buffer[..count]);
-        output.push(&buffer[..count]);
-        if let Some(observer) = &observer {
-            observer.bytes(stderr, &buffer[..count]);
-        }
-        if let Some(log) = log.as_mut() {
-            std::io::Write::write_all(log, &buffer[..keep])?;
         }
     }
     Ok(())
@@ -390,7 +403,17 @@ pub(super) async fn run_logged_with_capture(
     stdin: Option<std::fs::File>,
 ) -> Result<(Value, Option<ShellCapture>)> {
     let started = Instant::now();
-    let run = run_captured(command, timeout, logs, stdin, OUTPUT_LIMIT, true).await?;
+    #[cfg(unix)]
+    let (stdin, vault) = match (shell, stdin, super::vault::current()) {
+        ("brush", None, Some(refs)) => {
+            command.arg(super::vault::bridge::FLAG);
+            (Some(super::vault::bridge::channel()?), Some(refs))
+        }
+        (_, stdin, _) => (stdin, None),
+    };
+    #[cfg(not(unix))]
+    let vault = None;
+    let run = run_captured(command, timeout, logs, stdin, OUTPUT_LIMIT, true, vault).await?;
     let duration_ms = started.elapsed().as_millis() as u64;
     let (stdout, stdout_truncated, stdout_stats) = run.stdout.present();
     let (stderr, stderr_truncated, stderr_stats) = run.stderr.present();
@@ -445,7 +468,7 @@ pub(crate) async fn run_raw(
     limit: usize,
     stdin: Option<std::fs::File>,
 ) -> Result<Value> {
-    let run = run_captured(command, Some(timeout), None, stdin, limit, false).await?;
+    let run = run_captured(command, Some(timeout), None, stdin, limit, false, None).await?;
     let mut value = json!({
         "stdout":run.stdout.text(),
         "stderr":run.stderr.text(),
@@ -502,6 +525,7 @@ async fn run_captured(
     stdin: Option<std::fs::File>,
     limit: usize,
     collect_lines: bool,
+    vault: Option<deepseek_code_vault::References>,
 ) -> Result<CapturedRun> {
     command
         .kill_on_drop(true)
@@ -537,8 +561,8 @@ async fn run_captured(
         };
         let (status, out, err) = tokio::join!(
             wait,
-            capture(stdout, &mut stdout_bytes, out_log, false),
-            capture(stderr, &mut stderr_bytes, err_log, true)
+            capture(stdout, &mut stdout_bytes, out_log, false, vault.as_ref()),
+            capture(stderr, &mut stderr_bytes, err_log, true, vault.as_ref())
         );
         out?;
         err?;

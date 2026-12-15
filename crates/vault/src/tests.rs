@@ -1,27 +1,24 @@
 use super::*;
+use anyhow::Result;
 use tempfile::tempdir;
 
 const PASSWORD: &str = "isolated-test-passphrase";
 const SECRET: &str = "credential-fixture-secret";
 const USER: &str = "credential-fixture-user";
-const URL: &str = "https://service.example/status";
 
 fn example() -> Entry {
     Entry {
         name: "test-alias".into(),
-        target: URL.into(),
-        operations: vec!["GET".into()],
-        kind: Kind::Basic,
+        fields: vec!["username".into(), "password".into()],
         ..Entry::default()
     }
 }
 
-fn get() -> Action {
-    Action::Request {
-        method: "GET".into(),
-        url: URL.into(),
-        body: None,
-    }
+fn values() -> Fields {
+    Fields::from([
+        ("username".into(), Zeroizing::new(USER.into())),
+        ("password".into(), Zeroizing::new(SECRET.into())),
+    ])
 }
 
 #[test]
@@ -36,31 +33,40 @@ fn encrypted_persistence_lock_wrong_password_and_audit() -> Result<()> {
     vault.initialize(Some(PASSWORD))?;
     assert!(vault.initialize(Some(PASSWORD)).is_err());
     let mut entry = example();
-    vault.save(&entry, Some(USER), Some(SECRET))?;
+    vault.save(&entry, &values())?;
     entry.description = "internal-health-check".into();
-    vault.save(&entry, None, None)?;
-    let permit = vault.prepare(&entry.name, get())?;
+    vault.save(&entry, &Fields::new())?;
     let second = Vault::open(root.path())?;
     second.lock();
     assert_eq!(vault.state()?, State::Locked);
-    assert!(vault.recheck(&permit).is_err());
+    assert!(vault.resolve_field(&entry.name, "username").is_err());
+    assert!(!second.available_to_frontend());
     assert!(second.unlock("not the password").is_err());
     assert!(vault.list().is_err());
     second.unlock(PASSWORD)?;
     assert_eq!(vault.state()?, State::Unlocked);
+    assert!(second.available_to_frontend());
     assert_eq!(second.list()?, [entry.clone()]);
-    let actual = vault.recheck(&vault.prepare(&entry.name, get())?)?;
-    assert!(actual.username.as_str() == USER && actual.value.as_str() == SECRET);
+    assert!(vault.resolve_field(&entry.name, "username")?.as_str() == USER);
+    assert!(vault.resolve_field(&entry.name, "password")?.as_str() == SECRET);
     let metadata = serde_json::to_string(&second.list()?)?;
     second.delete(&entry.name)?;
     assert!(second.list()?.is_empty());
     let audit = vault.audit()?.join(" ");
     assert!(audit.contains("test-alias delete removed"));
+    assert!(audit.contains("test-alias use resolved"));
     for text in [PASSWORD, USER, SECRET] {
         assert!(!metadata.contains(text) && !audit.contains(text));
     }
     let bytes = std::fs::read(&path)?;
-    for text in [PASSWORD, USER, SECRET, URL, &entry.name, &entry.description] {
+    for text in [
+        PASSWORD,
+        USER,
+        SECRET,
+        "username",
+        &entry.name,
+        &entry.description,
+    ] {
         assert!(!bytes.windows(text.len()).any(|w| w == text.as_bytes()));
     }
     #[cfg(unix)]
@@ -72,45 +78,127 @@ fn encrypted_persistence_lock_wrong_password_and_audit() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn scope_approval_revocation_and_expiry_fail_closed() -> Result<()> {
+#[test]
+fn disabled_expired_and_unknown_references_fail_closed() -> Result<()> {
     let dir = tempdir()?;
     let vault = Vault::open(dir.path())?;
     vault.initialize(Some(PASSWORD))?;
     let mut entry = example();
-    vault.save(&entry, Some(USER), Some(SECRET))?;
-    assert!(!vault.prepare(&entry.name, get())?.needs_approval());
-    let injected = Action::Request {
-        method: SECRET.into(),
-        url: URL.into(),
-        body: None,
-    };
-    assert!(vault.prepare(&entry.name, injected).is_err());
-    assert!(!vault.audit()?.join("").contains(SECRET));
-    entry.target = "https://other.example/".into();
-    assert!(vault.save(&entry, None, None).is_err());
-    entry.target = URL.into();
-    entry.policy = Policy::Ask;
-    vault.save(&entry, None, None)?;
-    let ask = vault.prepare(&entry.name, get())?;
-    assert!(ask.needs_approval());
-    assert!(ask.execute(false).await.is_err());
-    let stale = vault.prepare(&entry.name, get())?;
-    vault.save(&entry, None, Some("rotated"))?;
-    assert!(stale
-        .execute(true)
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("changed"));
-    entry.policy = Policy::Deny;
-    vault.save(&entry, None, None)?;
-    assert!(vault.prepare(&entry.name, get()).is_err());
-    entry.policy = Policy::Auto;
+    entry.enabled = false;
+    vault.save(&entry, &values())?;
+    assert!(vault.resolve_field(&entry.name, "password").is_err());
+    entry.enabled = true;
     entry.expires_at = Some(storage::now());
-    vault.save(&entry, None, None)?;
-    assert!(vault.prepare(&entry.name, get()).is_err());
-    assert!(!vault.audit()?.join("").contains("started"));
+    vault.save(&entry, &Fields::new())?;
+    assert!(vault.resolve_field(&entry.name, "password").is_err());
+    assert!(vault.resolve_field(SECRET, "password").is_err());
+    let audit = vault.audit()?.join(" ");
+    assert_eq!(audit.matches("test-alias use denied").count(), 2);
+    assert!(!audit.contains(SECRET));
+    Ok(())
+}
+
+#[test]
+fn save_preserves_values_by_name_and_removes_omitted_fields() -> Result<()> {
+    let dir = tempdir()?;
+    let vault = Vault::open(dir.path())?;
+    vault.initialize(Some(PASSWORD))?;
+    let mut entry = example();
+    vault.save(&entry, &values())?;
+    entry.fields.reverse();
+    entry.fields.push("token".into());
+    assert!(vault.save(&entry, &Fields::new()).is_err());
+    let changes = Fields::from([
+        ("password".into(), Zeroizing::new("rotated".into())),
+        ("token".into(), Zeroizing::new("多行\n密钥".into())),
+    ]);
+    vault.save(&entry, &changes)?;
+    assert_eq!(vault.resolve_field(&entry.name, "username")?.as_str(), USER);
+    assert_eq!(
+        vault.resolve_field(&entry.name, "password")?.as_str(),
+        "rotated"
+    );
+    assert_eq!(
+        vault.resolve_field(&entry.name, "token")?.as_str(),
+        "多行\n密钥"
+    );
+    entry.fields.pop();
+    vault.save(&entry, &Fields::new())?;
+    assert!(vault.resolve_field(&entry.name, "token").is_err());
+    assert!(vault.audit()?[0].contains("test-alias use denied"));
+    entry.fields.push("token".into());
+    assert!(vault.save(&entry, &Fields::new()).is_err());
+    Ok(())
+}
+
+#[test]
+fn rename_preserves_encrypted_values_and_rejects_missing_or_taken_names() -> Result<()> {
+    let dir = tempdir()?;
+    let vault = Vault::open(dir.path())?;
+    vault.initialize(Some(PASSWORD))?;
+    let mut entry = example();
+    entry.name = "cloudfalre".into();
+    entry.description = "account".into();
+    entry.expires_at = Some(i64::MAX);
+    vault.save(&entry, &values())?;
+    let original = entry.name.clone();
+    entry.name = "cloudflare".into();
+    assert!(vault.save_from(Some("missing"), &entry, &values()).is_err());
+    let mut other = values();
+    other.insert("password".into(), Zeroizing::new("other".into()));
+    vault.save(&entry, &other)?;
+    assert!(vault.save_from(Some(&original), &entry, &values()).is_err());
+    assert_eq!(
+        vault.resolve_field(&entry.name, "password")?.as_str(),
+        "other"
+    );
+    assert_eq!(vault.resolve_field(&original, "password")?.as_str(), SECRET);
+    vault.delete(&entry.name)?;
+    vault.save_from(Some(&original), &entry, &Fields::new())?;
+    assert!(vault.audit()?[0].contains("cloudflare rename saved"));
+    vault.lock();
+    let reopened = Vault::open(dir.path())?;
+    reopened.unlock(PASSWORD)?;
+    assert_eq!(reopened.list()?, [entry]);
+    assert!(reopened.resolve_field(&original, "password").is_err());
+    assert_eq!(
+        reopened.resolve_field("cloudflare", "username")?.as_str(),
+        USER
+    );
+    assert_eq!(
+        reopened.resolve_field("cloudflare", "password")?.as_str(),
+        SECRET
+    );
+    Ok(())
+}
+
+#[test]
+fn names_and_values_are_validated_before_replacing_a_record() -> Result<()> {
+    let dir = tempdir()?;
+    let vault = Vault::open(dir.path())?;
+    vault.initialize(Some(PASSWORD))?;
+    vault.save(&example(), &values())?;
+    assert!(valid_name("A.1_b-3") && valid_name(&"a".repeat(64)));
+    for bad in ["", ".", "..", "a/b", "a b", "名字", &"a".repeat(65)] {
+        assert!(!valid_name(bad));
+        let mut entry = example();
+        entry.name = bad.into();
+        assert!(vault.save(&entry, &values()).is_err());
+        let mut entry = example();
+        entry.fields.push(bad.into());
+        let mut fields = values();
+        fields.insert(bad.into(), Zeroizing::new(SECRET.into()));
+        assert!(vault.save(&entry, &fields).is_err());
+    }
+    let mut duplicate = example();
+    duplicate.fields.push("username".into());
+    assert!(vault.save(&duplicate, &values()).is_err());
+    for bad in ["", "a\0b", &"a".repeat(65537)] {
+        let mut fields = values();
+        fields.insert("password".into(), Zeroizing::new(bad.into()));
+        assert!(vault.save(&example(), &fields).is_err());
+    }
+    assert_eq!(vault.list()?, [example()]);
     Ok(())
 }
 
@@ -120,7 +208,7 @@ fn detects_ciphertext_changes_and_isolates_directories() -> Result<()> {
     let second = tempdir()?;
     let vault = Vault::open(dir.path())?;
     vault.initialize(Some(PASSWORD))?;
-    vault.save(&example(), Some(USER), Some(SECRET))?;
+    vault.save(&example(), &values())?;
     let path = dir.path().join("vault/credentials.db");
     let other = second.path().join("vault");
     std::fs::create_dir(&other)?;
@@ -134,6 +222,6 @@ fn detects_ciphertext_changes_and_isolates_directories() -> Result<()> {
     let db = rusqlite::Connection::open(path)?;
     db.execute("UPDATE credentials SET blob = zeroblob(length(blob))", [])?;
     assert!(vault.list().is_err());
-    assert!(vault.prepare("test-alias", get()).is_err());
+    assert!(vault.resolve_field("test-alias", "password").is_err());
     Ok(())
 }

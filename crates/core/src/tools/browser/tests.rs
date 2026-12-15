@@ -25,6 +25,15 @@ pub(crate) async fn mock() -> (Backend, Calls) {
         }
         assert_eq!(body["method"], "run_script");
         let data = match body["params"]["code"].as_str().unwrap() {
+            "return browserUse.args" | "throw browserUse.args" => {
+                let args = &body["params"]["args"];
+                return Json(json!({
+                    "ok":body["params"]["code"] == "return browserUse.args",
+                    "msg":args.to_string(),"error":args,
+                    "data":{"result":args,"logs":[args],"artifacts":["screenshot.png"],
+                        "state":"private".repeat(1000)}
+                }));
+            }
             "return await page.url()" => json!({"result":"about:blank"}),
             "return 'large'" => json!({"result":"界".repeat(5000),"steps":["noise"]}),
             "throw Error('oops')" => {
@@ -53,6 +62,90 @@ pub(crate) async fn mock() -> (Backend, Calls) {
     let base = format!("http://{}", socket.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
     (Backend::new(&base, None).unwrap(), calls)
+}
+
+#[tokio::test]
+async fn vault_only_expands_script_args_and_withholds_echoes_and_artifacts() -> Result<()> {
+    use deepseek_code_vault::{Entry, Fields, Vault, Zeroizing};
+
+    let (b, calls) = mock().await;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let vault = Vault::open(root)?;
+    vault.initialize(Some("fixture passphrase"))?;
+    let secret = "fixture-\"secret\\value";
+    let values = Fields::from([("token".into(), Zeroizing::new(secret.to_owned()))]);
+    for (name, enabled) in [("login", true), ("disabled", false)] {
+        vault.save(
+            &Entry {
+                name: name.into(),
+                fields: vec!["token".into()],
+                enabled,
+                ..Entry::default()
+            },
+            &values,
+        )?;
+    }
+    let mut input = json!({"code":"return browserUse.args","task_id":72,
+        "args":{"nested":[false, 3, {"header":"Bearer vault://login/token"}]},
+        "state":true,"description":"Check login"});
+    assert!(b.execute(root, "V", &input).await.is_err());
+    crate::tools::vault::scope(Some(vault), async {
+        for bad in [
+            json!({"code":"return 'vault://login/token'"}),
+            json!({"code":"return 1","args":{"a":["vault://login/token",{"vault://login/token":1}]}}),
+            json!({"code":"return 1","task_id":72,"args":{"a":["vault://login/token","vault://missing/token"]}}),
+            json!({"code":"return 1","task_id":72,"args":{"a":"vault://disabled/token"}}),
+        ] {
+            let err = b.execute(root, "V", &bad).await.unwrap_err();
+            assert!(!format!("{err:#}").contains("fixture-"));
+        }
+        assert!(calls.lock().unwrap().is_empty());
+        let success = b.execute(root, "V", &input).await?;
+        input["code"] = json!("throw browserUse.args");
+        input["sensitive"] = json!(false);
+        let failure = b.execute(root, "V", &input).await.unwrap_err();
+        assert_eq!(success, format!("run_script OK\n{}", bound(72)));
+        assert_eq!(format!("{failure:#}").trim_end(), format!("run_script FAILED\n{}", bound(72)));
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?;
+    assert_eq!(
+        input["args"]["nested"][2]["header"],
+        "Bearer vault://login/token"
+    );
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    for call in calls.iter() {
+        assert_eq!(call["method"], "run_script");
+        assert_eq!(call["params"]["sensitive"], true);
+        assert!(call["params"].get("description").is_none());
+        assert_eq!(call["params"]["state"], false);
+        assert_eq!(
+            call["params"]["args"],
+            json!({"nested":[false,3,{"header":format!("Bearer {secret}")}]})
+        );
+    }
+    let dir = crate::data_layout::DataLayout::from_root(root).cache_dir("tool-outputs");
+    assert!(!dir.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn description_is_display_only_and_legacy_sensitive_is_still_accepted() -> Result<()> {
+    let schema = definition().input_schema;
+    assert_eq!(schema["properties"]["description"]["type"], "string");
+    assert!(schema["properties"].get("sensitive").is_none());
+    let (b, calls) = mock().await;
+    let tmp = tempfile::tempdir()?;
+    let input = json!({"code":"return await page.url()", "task_id":72,
+        "description":"Check current page", "sensitive":true});
+    b.execute(tmp.path(), "A", &input).await?;
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0]["params"].get("description").is_none());
+    assert_eq!(calls[0]["params"]["sensitive"], true);
+    Ok(())
 }
 
 #[tokio::test]

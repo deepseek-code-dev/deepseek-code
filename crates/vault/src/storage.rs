@@ -1,4 +1,4 @@
-use super::{authorize, transport, Action, Entry, Kind, Permit, Secret, Zeroizing};
+use super::{valid_name, Entry, Fields, Zeroizing};
 use aes_gcm::{
     aead::{rand_core::RngCore, Aead, OsRng, Payload},
     Aes256Gcm, KeyInit, Nonce,
@@ -7,7 +7,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use argon2::{Algorithm, Argon2, Params, Version};
 use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex},
@@ -19,6 +19,8 @@ type Key = Zeroizing<[u8; 32]>;
 static KEYS: LazyLock<Mutex<HashMap<PathBuf, Option<Key>>>> = LazyLock::new(Default::default);
 const CHECK: &[u8] = b"deepseek-code-vault/v1";
 const RECORD: &[u8] = b"credential/v1";
+// Authenticated payload prefix. Legacy records start directly with a JSON object.
+const MULTI_FIELD: u8 = 2;
 const AUDIT: &[u8] = b"audit/v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +33,8 @@ pub enum State {
 #[derive(Clone)]
 pub struct Vault {
     path: PathBuf,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    peer: Option<crate::shared::Peer>,
 }
 
 pub(super) fn now() -> i64 {
@@ -105,13 +109,68 @@ fn system_key(_: &[u8], _: bool) -> Result<Key> {
 
 struct Row {
     id: i64,
-    revision: Vec<u8>,
     entry: Entry,
-    secret: Secret,
+    values: Fields,
 }
 
-// No plaintext index: names, policy and destination are authenticated together
-// with the secret. The small local list is scanned only on explicit Vault use.
+#[derive(serde::Deserialize)]
+struct LegacyEntry {
+    name: String,
+    description: String,
+    kind: String,
+    expires_at: Option<i64>,
+}
+
+fn decode(raw: &[u8]) -> Result<(Entry, Fields)> {
+    let invalid = || anyhow!("Invalid Vault credential");
+    let raw = std::str::from_utf8(raw).map_err(|_| invalid())?;
+    let (multi, raw) = match raw.strip_prefix(char::from(MULTI_FIELD)) {
+        Some(data) => (true, data),
+        None => (false, raw),
+    };
+    let (metadata, mut payload) = raw.split_once('\0').ok_or_else(invalid)?;
+    let entry: Entry = if multi {
+        serde_json::from_str(metadata).map_err(|_| invalid())?
+    } else {
+        let old: LegacyEntry = serde_json::from_str(metadata).map_err(|_| invalid())?;
+        let mut fields = Vec::new();
+        if let Some(secret) = payload.strip_prefix('\0') {
+            payload = secret;
+        } else {
+            fields.push("username".into());
+        }
+        fields.push(
+            match old.kind.as_str() {
+                "basic" | "database" => "password",
+                "bearer" | "o_auth" => "token",
+                "api_key" => "apikey",
+                "ssh_key" => "private_key",
+                _ => return Err(invalid()),
+            }
+            .into(),
+        );
+        // No old grant, even Auto for a specific endpoint, allows general use.
+        Entry {
+            name: old.name,
+            description: old.description,
+            fields,
+            enabled: false,
+            expires_at: old.expires_at,
+        }
+    };
+    let mut parts = payload.split('\0');
+    let mut values = Fields::new();
+    for field in &entry.fields {
+        let value = parts.next().filter(|s| !s.is_empty()).ok_or_else(invalid)?;
+        values.insert(field.clone(), Zeroizing::new(value.to_owned()));
+    }
+    if parts.next().is_some() || values.is_empty() || values.len() != entry.fields.len() {
+        return Err(invalid());
+    }
+    Ok((entry, values))
+}
+
+// No plaintext index: metadata and values are authenticated together.
 fn rows(db: &Connection, key: &Key) -> Result<Vec<Row>> {
     let mut stmt = db.prepare("SELECT id, blob FROM credentials")?;
     let mut cursor = stmt.query([])?;
@@ -119,23 +178,11 @@ fn rows(db: &Connection, key: &Key) -> Result<Vec<Row>> {
     while let Some(row) = cursor.next()? {
         let blob: Vec<u8> = row.get(1)?;
         let raw = unseal(key, RECORD, &blob)?;
-        let mut fields = raw.splitn(3, |v| *v == 0);
-        let invalid = || anyhow!("Invalid Vault credential");
-        let entry =
-            serde_json::from_slice(fields.next().ok_or_else(invalid)?).map_err(|_| invalid())?;
-        let mut field = || -> Result<_> {
-            let value =
-                std::str::from_utf8(fields.next().ok_or_else(invalid)?).map_err(|_| invalid())?;
-            Ok(Zeroizing::new(value.to_owned()))
-        };
+        let (entry, values) = decode(&raw)?;
         records.push(Row {
             id: row.get(0)?,
-            revision: blob[..12].to_vec(),
             entry,
-            secret: Secret {
-                username: field()?,
-                value: field()?,
-            },
+            values,
         });
     }
     Ok(records)
@@ -172,7 +219,71 @@ impl Vault {
                 }
             }
         }
-        Ok(Self { path })
+        Ok(Self {
+            path,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            peer: None,
+        })
+    }
+
+    /// Only for an authorized interactive frontend, never the general CLI or worker.
+    pub fn frontend(data_dir: &Path) -> Result<Self> {
+        let vault = Self::open(data_dir)?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if vault.path.is_file()
+            && !vault.available_to_frontend()
+            && crate::shared::top_level_terminal()
+        {
+            return Ok(Self {
+                peer: crate::shared::Peer::discover(&vault.path),
+                ..vault
+            });
+        }
+        Ok(vault)
+    }
+
+    pub fn is_peer(&self) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        return self.peer.is_some();
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        false
+    }
+
+    /// A passphrase stays in its owning REPL. Never export an OS keyring unlock.
+    pub fn share_frontend(&self) -> Result<()> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if !self.is_peer()
+            && self.state()? == State::Unlocked
+            && crate::shared::top_level_terminal()
+        {
+            let system: bool =
+                self.db()?
+                    .query_row("SELECT system FROM header WHERE id=1", [], |r| r.get(0))?;
+            if !system {
+                if let Err(error) = crate::shared::serve(&self.path, self.clone(), random()?) {
+                    self.lock();
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn lock_frontend(&self) -> Result<()> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(peer) = &self.peer {
+            return peer.lock();
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if crate::shared::top_level_terminal() {
+            if let Some(peer) = crate::shared::Peer::discover(&self.path) {
+                let result = peer.lock();
+                self.lock();
+                return result;
+            }
+        }
+        self.lock();
+        Ok(())
     }
 
     fn db(&self) -> Result<Connection> {
@@ -187,6 +298,9 @@ impl Vault {
 
     /// Decide which host can own the next turn without prompting the OS keyring.
     pub fn available_to_frontend(&self) -> bool {
+        if self.is_peer() {
+            return self.state().is_ok_and(|s| s == State::Unlocked);
+        }
         if !self.path.is_file() {
             return false;
         }
@@ -201,6 +315,14 @@ impl Vault {
     }
 
     pub fn state(&self) -> Result<State> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(peer) = &self.peer {
+            return Ok(if peer.available() {
+                State::Unlocked
+            } else {
+                State::Locked
+            });
+        }
         if !self.path.try_exists()? {
             return Ok(State::New);
         }
@@ -310,6 +432,10 @@ impl Vault {
     }
 
     pub fn list(&self) -> Result<Vec<Entry>> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(peer) = &self.peer {
+            return peer.list();
+        }
         let db = self.db()?;
         let mut entries: Vec<_> = rows(&db, &self.key(&db)?)?
             .into_iter()
@@ -319,13 +445,19 @@ impl Vault {
         Ok(entries)
     }
 
-    pub fn save(&self, entry: &Entry, username: Option<&str>, secret: Option<&str>) -> Result<()> {
+    pub fn save(&self, entry: &Entry, values: &Fields) -> Result<()> {
+        self.save_from(None, entry, values)
+    }
+
+    /// With an original name, update that existing record, never another entry.
+    pub fn save_from(
+        &self,
+        original_name: Option<&str>,
+        entry: &Entry,
+        values: &Fields,
+    ) -> Result<()> {
         ensure!(
-            (1..=64).contains(&entry.name.len())
-                && entry
-                    .name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+            valid_name(&entry.name),
             "Use a 1-64 character Vault name (letters, numbers, ., _, -)"
         );
         ensure!(
@@ -333,54 +465,66 @@ impl Vault {
                 && !entry.description.chars().any(char::is_control),
             "Invalid credential description"
         );
-        transport::validate(entry)?;
+        let mut names = HashSet::new();
+        ensure!(
+            !entry.fields.is_empty()
+                && entry
+                    .fields
+                    .iter()
+                    .all(|s| valid_name(s) && names.insert(s))
+                && values.keys().all(|s| names.contains(s)),
+            "Invalid, duplicate or missing Vault field name"
+        );
         let mut db = self.db()?;
         let key = self.key(&db)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let old = rows(&tx, &key)?
-            .into_iter()
-            .find(|r| r.entry.name == entry.name);
-        let prior = old
-            .as_ref()
-            .filter(|r| r.entry.target == entry.target && r.entry.kind == entry.kind);
-        let username = username
-            .or_else(|| prior.map(|r| r.secret.username.as_str()))
-            .unwrap_or("");
-        let secret = secret
-            .or_else(|| prior.map(|r| r.secret.value.as_str()))
-            .unwrap_or("");
-        ensure!(
-            !secret.is_empty() && secret.len() <= 65536 && !secret.contains('\0'),
-            "Enter a secret when adding or changing destination/type"
-        );
-        ensure!(
-            username.len() <= 1024 && !username.chars().any(char::is_control),
-            "Invalid username"
-        );
-        if entry.kind == Kind::Basic {
+        let records = rows(&tx, &key)?;
+        let source = original_name.unwrap_or(&entry.name);
+        let renaming = source != entry.name;
+        if renaming {
             ensure!(
-                !username.is_empty() && !username.contains(':'),
-                "Basic requires a username without ':'"
+                !records.iter().any(|r| r.entry.name == entry.name),
+                "Credential name already used"
             );
         }
-        let mut data = Zeroizing::new(serde_json::to_vec(entry)?);
-        data.reserve(username.len() + secret.len() + 2);
-        data.push(0);
-        data.extend_from_slice(username.as_bytes());
-        data.push(0);
-        data.extend_from_slice(secret.as_bytes());
+        let old = records.into_iter().find(|r| r.entry.name == source);
+        ensure!(
+            original_name.is_none() || old.is_some(),
+            "Credential not found"
+        );
+        let mut fields = Vec::with_capacity(entry.fields.len());
+        for name in &entry.fields {
+            let value = values
+                .get(name)
+                .or_else(|| old.as_ref()?.values.get(name))
+                .context("Enter a value for every new Vault field")?;
+            ensure!(
+                !value.is_empty() && value.len() <= 65536 && !value.contains('\0'),
+                "Invalid Vault field value"
+            );
+            fields.push(value.as_bytes());
+        }
+        let mut data = Zeroizing::new(vec![MULTI_FIELD]);
+        serde_json::to_writer(&mut *data, entry)?;
+        // Reserve before appending plaintext so reallocation cannot leave copies.
+        data.reserve(fields.iter().map(|v| v.len() + 1).sum());
+        for value in fields {
+            data.push(0);
+            data.extend_from_slice(value);
+        }
         let blob = seal(&key, RECORD, &data)?;
         tx.execute(
             "INSERT OR REPLACE INTO credentials(id,blob) VALUES(?,?)",
             params![old.as_ref().map(|r| r.id), blob],
         )?;
-        log(
-            &tx,
-            &key,
-            &entry.name,
-            if old.is_some() { "update" } else { "add" },
-            "saved",
-        )?;
+        let action = if renaming {
+            "rename"
+        } else if old.is_some() {
+            "update"
+        } else {
+            "add"
+        };
+        log(&tx, &key, &entry.name, action, "saved")?;
         tx.commit()?;
         Ok(())
     }
@@ -400,6 +544,10 @@ impl Vault {
     }
 
     pub fn audit(&self) -> Result<Vec<String>> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(peer) = &self.peer {
+            return peer.audit();
+        }
         let db = self.db()?;
         let key = self.key(&db)?;
         let mut stmt = db.prepare("SELECT blob FROM audit ORDER BY id DESC")?;
@@ -412,42 +560,77 @@ impl Vault {
         Ok(lines)
     }
 
-    pub(super) fn record(&self, name: &str, op: &str, status: &str) -> Result<()> {
-        let db = self.db()?;
-        log(&db, &self.key(&db)?, name, op, status)
-    }
-
-    fn lookup(&self, name: &str) -> Result<Row> {
-        let db = self.db()?;
-        rows(&db, &self.key(&db)?)?
-            .into_iter()
-            .find(|r| r.entry.name == name)
-            .context("Credential not found")
-    }
-
-    pub fn prepare(&self, name: &str, action: Action) -> Result<Permit> {
-        let row = self.lookup(name)?;
-        if let Err(err) = authorize(&row.entry, &action) {
-            // Never log an unvalidated model-supplied URL, operation or body.
-            self.record(name, "use", "denied")?;
-            return Err(err);
+    pub(crate) fn resolve_field(&self, name: &str, field: &str) -> Result<Zeroizing<String>> {
+        ensure!(valid_name(name) && valid_name(field), "Invalid Vault name");
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(peer) = &self.peer {
+            return peer.resolve(name, field);
         }
-        Ok(Permit {
-            vault: self.clone(),
-            entry: row.entry,
-            revision: row.revision,
-            action,
-        })
+        let mut db = self.db()?;
+        let key = self.key(&db)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = rows(&tx, &key)?.into_iter().find(|r| r.entry.name == name);
+        // Do not copy an arbitrary unknown reference into the audit trail.
+        let audit_name = if row.is_some() { name } else { "<unknown>" };
+        let result = match row {
+            None => Err(anyhow!("Credential not found")),
+            Some(r) if !r.entry.enabled => Err(anyhow!("Credential disabled")),
+            Some(r) if r.entry.expires_at.is_some_and(|t| t <= now()) => {
+                Err(anyhow!("Credential expired"))
+            }
+            Some(mut r) => r.values.remove(field).context("Vault field not found"),
+        };
+        let status = if result.is_ok() { "resolved" } else { "denied" };
+        log(&tx, &key, audit_name, "use", status)?;
+        tx.commit()?;
+        result
     }
+}
 
-    pub(super) fn recheck(&self, permit: &Permit) -> Result<Secret> {
-        let row = self.lookup(&permit.entry.name)?;
-        ensure!(
-            row.revision == permit.revision,
-            "Credential changed; request a new approval"
-        );
-        authorize(&row.entry, &permit.action)?;
-        self.record(&row.entry.name, permit.action.operation(), "started")?;
-        Ok(row.secret)
+#[test]
+fn legacy_grants_require_explicit_enablement() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = Vault::open(dir.path())?;
+    vault.initialize(Some("isolated-test-passphrase"))?;
+    let db = vault.db()?;
+    let key = vault.key(&db)?;
+    let cases = [
+        ("basic", "deny", "user", "password"),
+        ("api_key", "ask", "", "apikey"),
+        ("bearer", "auto", "", "token"),
+        ("o_auth", "auto", "", "token"),
+        ("ssh_key", "auto", "user", "private_key"),
+        ("database", "auto", "user", "password"),
+    ];
+    for (kind, policy, username, _) in cases {
+        let storage_only = matches!(kind, "database" | "ssh_key");
+        let metadata = serde_json::json!({
+            "name": kind, "description": "legacy", "kind": kind, "policy": policy,
+            "target": if storage_only { "" } else { "https://example.org/api" },
+            "operations": if storage_only { vec![] } else { vec!["GET"] },
+            "expires_at": i64::MAX,
+        });
+        let raw = format!("{metadata}\0{username}\0fixture");
+        db.execute(
+            "INSERT INTO credentials(blob) VALUES (?)",
+            [seal(&key, b"credential/v1", raw.as_bytes())?],
+        )?;
     }
+    let entries = vault.list()?;
+    assert_eq!(entries.len(), cases.len());
+    for (kind, _, username, field) in cases {
+        let mut entry = entries.iter().find(|e| e.name == kind).unwrap().clone();
+        assert!(!entry.enabled);
+        assert_eq!(entry.expires_at, Some(i64::MAX));
+        assert!(vault.resolve_field(kind, field).is_err());
+        entry.enabled = true;
+        vault.save(&entry, &Fields::new())?;
+        assert_eq!(vault.resolve_field(kind, field)?.as_str(), "fixture");
+        if username.is_empty() {
+            assert!(!entry.fields.iter().any(|key| key == "username"));
+        } else {
+            assert_eq!(vault.resolve_field(kind, "username")?.as_str(), username);
+        }
+    }
+    Ok(())
 }
