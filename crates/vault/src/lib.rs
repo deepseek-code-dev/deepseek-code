@@ -10,6 +10,8 @@ mod tests;
 pub use commands::{command, env_file, run};
 pub use references::References;
 use serde::{Deserialize, Serialize};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use shared::agent::run_agent_from_args;
 pub use storage::{State, Vault};
 pub use zeroize::Zeroizing;
 

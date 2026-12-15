@@ -666,9 +666,9 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 6. 检查标题、内容、底部操作提示之间各有一行留白。不用快捷键，在空列表按回车新建，选 `Custom`，填完第一组字段，选 `+ Add field` 按回车追加，焦点应到第二组字段名；选 `Save` 回车保存。再次编辑检查两组字段，空白行不可选，`Ctrl+D` 仅移除当前组，取消后原数据仍在。缩小窗口，选中项和光标仍应可见。
 7. `A` 新增，方向键选 GitHub，确认预填 `github` 且光标在 `token` 的值上。全空拒绝，只填令牌保存后列表只列 `token`。重新选择相同平台不能覆盖，可另取名。Cloudflare、Google、Gitee 应预填对应字段，值全部遮罩，允许追加自定义字段；取消后不留条目。`dcl vault add cloudflare` 应直接打开同一模板；编辑时只加载已保存字段。
 8. 在 `/vault` 选中已有凭据按 `E`，焦点应在 `Name`。`Ctrl+U` 清空后输入已占用的名称，保存应被拒绝，`Esc` 取消后两条记录不变。再改为未占用的名称，不重填字段，`Ctrl+S` 保存。重启后核对新引用保留原值，旧引用失效；`dcl vault update 旧名` 也应能改名。
-9. macOS/Linux 本机同一数据目录、同一 dcl 启动两个独立交互终端。A 用 `/vault` 解锁后，在已打开的 B 直接提交本地提示，模拟模型先调用 `dc-vault list demo --json` 再用 `Browser` 的 `description` 和 `args` 引用假凭据；核对脚本、引用可见，原值不进入终端、模型和历史。另开终端应可用；非交互 `dcl vault status` 仍锁定。B 按 `L` 后 A 不得再解析，重新解锁并退出持钥终端后其他终端也不可用。验证 `dc-vault list demo; true` 的实际查询错误仍失败，`exists` 未命中仍可用于条件分支。
+9. macOS/Linux 本机同一数据目录、同一 dcl 启动两个独立交互终端。A 用 `/vault` 解锁后，在已打开的 B 直接提交本地提示，模拟模型先调用 `dc-vault list demo --json` 再用 `Browser` 的 `description` 和 `args` 引用假凭据；核对脚本、引用可见，原值不进入终端、模型和历史。A 仍可编辑，B 不可直接编辑或删除。另开终端应可用；非交互 `dcl vault status` 仍锁定。B 按 `L` 后 A 不得再解析。验证 `dc-vault list demo; true` 的实际查询错误仍失败，`exists` 未命中仍可用于条件分支。
 
-10. macOS/Linux 上用同一用户的交互式 SSH 终端重复第 9 项。设置 `DEEPSEEK_CODE_VAULT_SHARE=0` 后启动的终端既不发布也不发现共享；无 TTY、嵌套 dcl 不能共享。
+10. macOS/Linux 上用同一用户的交互式 SSH 终端重复第 9 项。重新解锁后退出所有交互终端，再连接并启动 dcl，不打开 `/vault` 也应能在前台执行第 9 项的查询和模拟登录。用 `/vault` 的 `L` 锁定，确认 Agent 退出、旧引用失效，新终端需重新解锁。用隔离数据目录模拟 Agent 异常退出，遗留的定位文件不能恢复密钥；主密码再次解锁应可用。检查进程参数、环境和文件没有主密码、解密密钥或凭据。设置 `DEEPSEEK_CODE_VAULT_SHARE=0` 后启动的终端既不发布也不发现共享；无 TTY、嵌套 dcl 不能共享。系统密钥环模式不得启动 Agent。
 11. 在本机隔离模型中验证内置 `dc-vault`：未登录时应先在前台 Brush 实际查 `dc-vault list demo --json`，再用 Browser 引用填写并提交。令本地测试程序只输出随机假令牌，管道接 `dc-vault set demo token --stdin`。核对新增、重复拒绝、锁定拒绝、审计及同一引用再次使用。不要把假值写进模型脚本。
 12. 对已绑定 dsb 的测试 HTTPS 页，用 [Browser 固定保存操作](./browser-tool.md#save-a-newly-issued-credential) 保存新假令牌。验收唯一可见只读框或代码块、来源不符、密码框、隐藏或多个匹配、已有字段、篡改密文和未绑定任务；检查 dsb 脚本结果只有密文，模型和终端只收到引用或安全错误，历史和输出缓存没有原值。
 

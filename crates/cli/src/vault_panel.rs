@@ -150,7 +150,7 @@ fn run_inner(paths: &RuntimePaths, command: Option<&Command>, repl: bool) -> Res
         );
         std::fs::create_dir_all(&paths.data_dir)?;
     }
-    let vault = if repl {
+    let mut vault = if repl {
         Vault::frontend(&paths.data_dir)
     } else {
         Vault::open(&paths.data_dir)
@@ -159,6 +159,10 @@ fn run_inner(paths: &RuntimePaths, command: Option<&Command>, repl: bool) -> Res
     let state = vault
         .state()
         .map_err(|_| anyhow::anyhow!("Cannot read vault state."))?;
+    if state == State::Locked && vault.is_peer() {
+        // The agent stopped between discovery and opening the panel.
+        vault = Vault::open(&paths.data_dir)?;
+    }
     if !management
         && state == State::Locked
         && interactive
@@ -482,11 +486,11 @@ impl Panel {
         loop {
             let entries = vault.list()?;
             let mut rows: Vec<_> = entries.iter().map(summary).collect();
-            let actions = if vault.is_peer() {
+            let actions = if !vault.can_manage() {
                 if rows.is_empty() {
                     rows.push("No credentials".into());
                 }
-                "↑↓ select · H audit · L lock all · Edit in the unlocking terminal · Esc close"
+                "↑↓ select · H audit · L lock all · Lock and unlock here to edit · Esc close"
             } else if rows.is_empty() {
                 rows.push("+ Add credential".into());
                 "Enter add · H audit · L lock · Esc close"
@@ -496,7 +500,7 @@ impl Panel {
             index = index.min(rows.len() - 1);
             loop {
                 let title = if vault.is_peer() {
-                    "Credentials · Shared"
+                    "Credentials · Shared until reboot or lock (L locks all)"
                 } else {
                     "Credentials"
                 };
@@ -508,7 +512,7 @@ impl Panel {
                     KeyCode::Up => index = index.saturating_sub(1),
                     KeyCode::Down => index = (index + 1).min(rows.len() - 1),
                     KeyCode::Char('a' | 'A' | 'd' | 'D' | 'e' | 'E') | KeyCode::Enter
-                        if vault.is_peer() =>
+                        if !vault.can_manage() =>
                     {
                         continue
                     }
