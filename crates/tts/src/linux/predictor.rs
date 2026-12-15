@@ -1,4 +1,4 @@
-//! Single-token decoding for the pinned 0.6B checkpoint. Both transformers
+//! CPU decoding for the pinned 0.6B checkpoint. Both transformers
 //! have the same layer shapes, but only the predictor shares a position.
 
 use super::projection::Projection;
@@ -7,6 +7,7 @@ use candle_core::{DType, Device, Layout, Storage, Tensor, D};
 use candle_nn::{ops, VarBuilder};
 use rayon::prelude::*;
 use std::collections::HashMap;
+use talechime_qwen3_tts::models::transformer::create_causal_mask;
 use talechime_qwen3_tts::models::{
     AnyKVCache, CodePredictor, CodePredictorConfig, MRoPE, RoPEType, RotaryEmbedding, TalkerConfig,
 };
@@ -51,7 +52,7 @@ impl TalkerDecoder {
         states: &mut [(usize, &mut [AnyKVCache])],
     ) -> Result<(Tensor, Tensor)> {
         for (layer_idx, layer) in self.layers.iter().enumerate() {
-            hidden = layer.step(&hidden, |q, k, v| {
+            hidden = layer.step::<1>(&hidden, |q, k, v| {
                 // Each passage may have started at a different time. Do not pad
                 // the histories or allow attention across passage boundaries.
                 let outputs = states
@@ -79,6 +80,7 @@ impl TalkerDecoder {
 
 pub(super) struct Predictor {
     model: CodePredictor,
+    prefill_mask: Option<Tensor>,
     rope: RoPEType,
     layers: Vec<Layer>,
     norm: Tensor,
@@ -101,28 +103,62 @@ impl Predictor {
             .map(|i| projection(checkpoint, &format!("{PREFIX}.lm_head.{i}")))
             .collect::<Result<_>>()?;
         let vb = VarBuilder::from_tensors(weights.clone(), DType::F32, &Device::Cpu).pp(PREFIX);
-        let norm = vb.get(config.hidden_size, "model.norm.weight")?;
-        Ok(Self {
+        let width = config.hidden_size;
+        let norm = vb.get(width, "model.norm.weight")?;
+        let mut predictor = Self {
             model: CodePredictor::new(config, vb)?,
+            prefill_mask: None,
             rope,
             layers,
             norm,
             heads,
-        })
+        };
+        // The CPU GEMM reduction depth can vary with the detected caches.
+        // Compare all five layers on a nonuniform input before opting in.
+        let mask = create_causal_mask(2, 0, &Device::Cpu)?;
+        let probe = Tensor::arange(0f32, (2 * width) as f32, &Device::Cpu)?
+            .sin()?
+            .reshape((1, 2, width))?;
+        let model = &predictor.model;
+        let reference = model.forward_prefill(&probe, &[], &mut model.new_kv_caches())?;
+        let actual = predictor.prefill(&probe, &mask, &mut model.new_kv_caches())?;
+        let bits = |t: Tensor| -> Result<_> {
+            let values = t.flatten_all()?.to_vec1::<f32>()?;
+            Ok(values.into_iter().map(f32::to_bits))
+        };
+        if bits(actual)?.eq(bits(reference)?) {
+            predictor.prefill_mask = Some(mask);
+        }
+        Ok(predictor)
+    }
+
+    fn prefill(&self, input: &Tensor, mask: &Tensor, cache: &mut [AnyKVCache]) -> Result<Tensor> {
+        let mut hidden = input.clone();
+        for (layer, kv) in self.layers.iter().zip(cache) {
+            hidden = layer.step::<2>(&hidden, |q, k, v| {
+                let (q, k) = self.rope.apply(q, k, 0)?;
+                let (k, v) = kv.update(&k, v)?;
+                prefill_attention(&q, &k, &v, mask)
+            })?;
+        }
+        Ok(ops::rms_norm(&hidden, &self.norm, EPS)?)
     }
 
     // Return all 15 codes per passage and the sum of the 16 embeddings.
     pub(super) fn frame(&self, input: &[Tensor]) -> Result<(Vec<Vec<u32>>, Tensor)> {
         let mut cache = self.model.new_kv_caches();
         let input = Tensor::cat(input, 0)?;
-        let prefill = self.model.forward_prefill(&input, &[], &mut cache)?;
+        let prefill = match &self.prefill_mask {
+            Some(mask) => self.prefill(&input, mask, &mut cache)?,
+            None => self.model.forward_prefill(&input, &[], &mut cache)?,
+        };
         let mut hidden = prefill.narrow(1, 1, 1)?;
         let mut embeddings = vec![input.narrow(1, 1, 1)?];
         let mut codes = Vec::with_capacity(self.heads.len());
         for (group, head) in self.heads.iter().enumerate() {
             if group > 0 {
                 for (layer, kv) in self.layers.iter().zip(&mut cache) {
-                    hidden = layer.step(&hidden, |q, k, v| {
+                    hidden = layer.step::<1>(&hidden, |q, k, v| {
                         attention(q, k, v, &self.rope, kv, group + 1)
                     })?;
                 }
@@ -190,32 +226,56 @@ impl Layer {
         })
     }
 
-    // Single token only: all cached keys are causal.
-    fn step(
+    fn step<const SEQ: usize>(
         &self,
         x: &Tensor,
         attend: impl FnOnce(&Tensor, &Tensor, &Tensor) -> Result<Tensor>,
     ) -> Result<Tensor> {
         let batch = x.dim(0)?;
+        let project = if SEQ == 2 {
+            Projection::prefill
+        } else {
+            Projection::forward
+        };
         let input = ops::rms_norm(x, &self.input_norm, EPS)?;
         // Let workers finishing one projection take rows from the others.
         let (q, (k, v)) = rayon::join(
-            || self.q.forward(&input),
-            || rayon::join(|| self.k.forward(&input), || self.v.forward(&input)),
+            || project(&self.q, &input),
+            || rayon::join(|| project(&self.k, &input), || project(&self.v, &input)),
         );
-        let q = ops::rms_norm(&q?.reshape((batch, 16, 1, 128))?, &self.q_norm, EPS)?;
-        let k = ops::rms_norm(&k?.reshape((batch, 8, 1, 128))?, &self.k_norm, EPS)?;
-        let v = v?.reshape((batch, 8, 1, 128))?;
-        let attn = attend(&q, &k, &v)?;
-        let residual = (x + self.o.forward(&attn.reshape((batch, 1, ()))?)?)?;
+        let q = ops::rms_norm(&q?.reshape((batch, SEQ, 16, 128))?, &self.q_norm, EPS)?;
+        let k = ops::rms_norm(&k?.reshape((batch, SEQ, 8, 128))?, &self.k_norm, EPS)?;
+        let v = v?.reshape((batch, SEQ, 8, 128))?;
+        let attn = attend(
+            &q.transpose(1, 2)?,
+            &k.transpose(1, 2)?,
+            &v.transpose(1, 2)?,
+        )?;
+        let residual = (x + project(&self.o, &attn.reshape((batch, SEQ, ()))?)?)?;
         let h = ops::rms_norm(&residual, &self.post_norm, EPS)?;
         let (gate, up) = rayon::join(
-            || -> Result<_> { Ok(ops::silu(&self.gate.forward(&h)?)?) },
-            || self.up.forward(&h),
+            || -> Result<_> { Ok(ops::silu(&project(&self.gate, &h)?)?) },
+            || project(&self.up, &h),
         );
         let gated = (gate? * up?)?;
-        Ok(residual.add(&self.down.forward(&gated)?)?)
+        Ok(residual.add(&project(&self.down, &gated)?)?)
     }
+}
+
+// The two positions share a passage, not a timestamp. Preserve the causal
+// mask and Candle's small-matrix reduction for this first attention step.
+fn prefill_attention(q: &Tensor, k: &Tensor, v: &Tensor, mask: &Tensor) -> Result<Tensor> {
+    let batch = q.dim(0)?;
+    let repeat = |t: &Tensor| {
+        t.unsqueeze(2)?
+            .expand((batch, 8, 2, 2, 128))?
+            .reshape((batch, 16, 2, 128))
+    };
+    let kt = repeat(k)?.transpose(2, 3)?.contiguous()?;
+    let scores = (q.contiguous()?.matmul(&kt)? * (1.0 / 128f64.sqrt()))?;
+    Ok(ops::softmax_last_dim(&scores.broadcast_add(mask)?)?
+        .matmul(&repeat(v)?.contiguous()?)?
+        .transpose(1, 2)?)
 }
 
 fn attention(
@@ -354,6 +414,27 @@ fn candle_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefill_masks_future_positions_and_keeps_head_pairs_separate() -> Result<()> {
+        let cpu = &Device::Cpu;
+        let q = Tensor::zeros((2, 16, 2, 128), DType::F32, cpu)?;
+        let k = Tensor::zeros((2, 8, 2, 128), DType::F32, cpu)?;
+        let v = Tensor::arange(0f32, 32., cpu)?
+            .reshape((2, 8, 2, 1))?
+            .expand((2, 8, 2, 128))?;
+        let out = prefill_attention(&q, &k, &v, &create_causal_mask(2, 0, cpu)?)?;
+        assert_eq!(out.dims(), &[2, 2, 16, 128]);
+        let out = out.narrow(3, 0, 1)?.squeeze(3)?.to_vec3::<f32>()?;
+        for (i, passage) in out.iter().enumerate() {
+            for h in 0..16 {
+                let first = (i * 16 + h / 2 * 2) as f32;
+                assert_eq!(passage[0][h], first);
+                assert_eq!(passage[1][h], first + 0.5);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn attention_respects_offsets_and_time_major_keys() -> Result<()> {

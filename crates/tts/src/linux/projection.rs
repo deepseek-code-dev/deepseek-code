@@ -1,4 +1,4 @@
-//! One weight scan for up to ten independent single-token projections.
+//! One weight scan for up to ten independent passages.
 //! Only checkpoint weights are BF16; neither activations nor sums are rounded.
 
 use anyhow::{ensure, Context, Result};
@@ -24,6 +24,59 @@ impl Projection {
         Ok(Self {
             weights: tensor.contiguous()?,
         })
+    }
+
+    // The predictor starts each audio frame with two positions per passage.
+    // Unlike single-token GEMV, Candle's GEMM sums along the input axis in
+    // order. Vectorize across positions instead, without repacking weights.
+    pub(super) fn prefill(&self, input: &Tensor) -> Result<Tensor> {
+        let (batch, seq, width) = input.dims3()?;
+        let (rows, cols) = self.weights.dims2()?;
+        ensure!(seq == 2 && width == cols, "invalid prefill input");
+        ensure!(
+            rows % 4 == 0 && width % DEPTH == 0,
+            "invalid prefill weights"
+        );
+        let x = input.flatten_all()?.to_vec1::<f32>()?;
+        let data = match batch {
+            1..=4 => self.prefill_rows::<8>(&x, rows, width)?,
+            5..=8 => self.prefill_rows::<16>(&x, rows, width)?,
+            9..=MAX_BATCH => self.prefill_rows::<20>(&x, rows, width)?,
+            _ => anyhow::bail!("invalid prefill batch size"),
+        };
+        Ok(Tensor::from_vec(data, (batch, seq, rows), &Device::Cpu)?)
+    }
+
+    fn prefill_rows<const N: usize>(
+        &self,
+        x: &[f32],
+        rows: usize,
+        width: usize,
+    ) -> Result<Vec<f32>> {
+        let mut positions = vec![[0.; N]; width];
+        for (i, row) in x.chunks_exact(width).enumerate() {
+            for (dst, value) in positions.iter_mut().zip(row) {
+                dst[i] = *value;
+            }
+        }
+        let (storage, layout) = self.weights.storage_and_layout();
+        let (start, end) = layout.contiguous_offsets().context("strided weights")?;
+        let Storage::Cpu(CpuStorage::BF16(weights)) = &*storage else {
+            anyhow::bail!("expected BF16 CPU weights");
+        };
+        let mut out = vec![[0.; N]; rows];
+        out.par_chunks_mut(64)
+            .zip(weights[start..end].par_chunks(64 * width))
+            .for_each(|(dst, w)| {
+                assert!(supported());
+                // SAFETY: the executing CPU supports AVX2 and FMA.
+                unsafe {
+                    prefill_four(w, &positions, dst, |v| {
+                        f32::from_bits(u32::from(v.to_bits()) << 16)
+                    })
+                }
+            });
+        Ok(deinterleave(&out, x.len() / width))
     }
 
     pub(super) fn forward(&self, input: &Tensor) -> Result<Tensor> {
@@ -91,15 +144,55 @@ impl Projection {
         if N == 1 {
             return Ok(output.into_flattened());
         }
-        // The next layer consumes contiguous passages. Deinterleave the short
-        // fixed-width rows directly rather than walking a strided tensor.
-        let mut data = vec![0.; N * rows];
-        for (i, column) in data.chunks_exact_mut(rows).enumerate() {
-            for (dst, row) in column.iter_mut().zip(&output) {
-                *dst = row[i];
+        Ok(deinterleave(&output, N))
+    }
+}
+
+// Return contiguous passages, omitting any unused SIMD lanes.
+fn deinterleave<const N: usize>(output: &[[f32; N]], count: usize) -> Vec<f32> {
+    let mut data = vec![0.; count * output.len()];
+    for (i, column) in data.chunks_exact_mut(output.len()).enumerate() {
+        for (dst, row) in column.iter_mut().zip(output) {
+            *dst = row[i];
+        }
+    }
+    data
+}
+
+// gemm 0.19 chooses the reduction depth from the CPU cache geometry. The
+// predictor checks compatibility with this depth once at model load.
+const DEPTH: usize = 512;
+
+#[target_feature(enable = "avx2,fma")]
+fn prefill_four<T: Copy, const N: usize>(
+    weights: &[T],
+    x: &[[f32; N]],
+    out: &mut [[f32; N]],
+    unpack: impl Fn(T) -> f32,
+) {
+    let blocks = x.as_chunks::<DEPTH>().0;
+    for (w, dst) in weights
+        .chunks_exact(4 * x.len())
+        .zip(out.as_chunks_mut::<4>().0)
+    {
+        let w = w.as_chunks::<DEPTH>().0;
+        for (i, block) in blocks.iter().enumerate() {
+            let rows: [_; 4] = std::array::from_fn(|r| &w[r * blocks.len() + i]);
+            let mut sums = [[0.; N]; 4];
+            for j in 0..DEPTH {
+                for r in 0..4 {
+                    let weight = unpack(rows[r][j]);
+                    for b in 0..N {
+                        sums[r][b] = block[j][b].mul_add(weight, sums[r][b]);
+                    }
+                }
+            }
+            for r in 0..4 {
+                for b in 0..N {
+                    dst[r][b] += sums[r][b];
+                }
             }
         }
-        Ok(data)
     }
 }
 
@@ -189,6 +282,41 @@ mod tests {
         for shape in [(MAX_BATCH + 1, 1, 64), (1, 2, 64), (1, 1, 128)] {
             let input = Tensor::zeros(shape, DType::F32, cpu)?;
             assert!(projection.forward(&input).is_err());
+            assert!(projection.prefill(&input).is_err());
+        }
+        let projection = Projection::new(&Tensor::zeros((512, 512), DType::BF16, cpu)?)?;
+        for shape in [(MAX_BATCH + 1, 2, 512), (1, 1, 512), (1, 2, 64)] {
+            let input = Tensor::zeros(shape, DType::F32, cpu)?;
+            assert!(projection.prefill(&input).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_preserves_position_order_and_block_rounding() -> Result<()> {
+        if !supported() {
+            return Ok(());
+        }
+        let cpu = &Device::Cpu;
+        let width = 2 * DEPTH;
+        // Exercise a nonzero weight offset, partial row group and unused lanes.
+        let w = Tensor::randn(0f32, 0.1, (264, width), cpu)?
+            .to_dtype(DType::BF16)?
+            .narrow(0, 4, 260)?;
+        let projection = Projection::new(&w)?;
+        let wt = w.to_dtype(DType::F32)?.t()?;
+        for batch in 1..=MAX_BATCH {
+            let x = Tensor::randn(0f32, 1., (batch, 3, width), cpu)?.narrow(1, 1, 2)?;
+            let actual = projection.prefill(&x)?;
+            assert_eq!(actual.dims(), &[batch, 2, 260]);
+            let x = x.reshape((batch * 2, width))?;
+            let part = |i| x.narrow(1, i, DEPTH)?.matmul(&wt.narrow(0, i, DEPTH)?);
+            let expected = (part(0)? + part(DEPTH)?)?;
+            assert_eq!(
+                actual.flatten_all()?.to_vec1::<f32>()?,
+                expected.flatten_all()?.to_vec1::<f32>()?,
+                "batch {batch}"
+            );
         }
         Ok(())
     }
