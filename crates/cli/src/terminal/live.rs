@@ -1876,18 +1876,6 @@ fn finish_answer(state: &mut State, screen: &mut Frame) {
     state.block_start = true;
 }
 
-/// Puts the status line and input box (`anchored`) back on the bottom rows
-/// after a scroll moved them up, bottom row first, so each row is overwritten
-/// only after its replacement below is already on screen. Only rows below
-/// `transcript_end` are touched: the transcript stays.
-fn paint_anchored(out: &mut String, anchored: &[String], rows: usize, transcript_end: usize) {
-    let room = rows.saturating_sub(transcript_end);
-    let tail = &anchored[anchored.len().saturating_sub(room)..];
-    for (index, line) in tail.iter().enumerate().rev() {
-        out.push_str(&format!("\x1b[{};1H{line}\x1b[K", rows - tail.len() + index + 1));
-    }
-}
-
 #[derive(Default)]
 struct Frame {
     pinned: super::pinned_prompt::PinnedPrompt,
@@ -2153,35 +2141,66 @@ impl Frame {
         Ok(handled)
     }
 
-    /// Writes the queued transcript lines from the frame's first row over
-    /// the old frame and moves the frame below them. Each row is overwritten
-    /// and its tail erased, never blanked first: a slow link that splits the
-    /// write must not show the input box and status line missing. Every
-    /// caller rewrites the rows below, down to the bottom, after this.
-    /// Writes the queued log lines into the transcript, leaving `reserve`
-    /// rows below for the frame. When a line has no room, the screen scrolls
-    /// first and `anchored`, the status line and input box, is put straight
-    /// back on the bottom rows, so a log line never overwrites the box.
-    fn write_logs(&mut self, out: &mut String, rows: usize, anchored: &[String], reserve: usize) {
-        let Some(top) = self.top else { return; };
-        if self.logs.is_empty() {
+    /// Scroll only the transcript, even on terminals that ignore synchronized
+    /// output. Keep the upper margin at row one and use LF for native history.
+    /// Reset the margins before drawing the live frame or returning to idle.
+    fn write_logs(&mut self, out: &mut String, rows: usize, reserve: usize) {
+        let Some(top) = self.top else { return };
+        let mut row = usize::from(top).min(rows);
+        let limit = rows.saturating_sub(reserve);
+        let bottom = row + self.logs.iter().map(|(_, height)| height).sum::<usize>();
+        if bottom > limit && self.pinned.height > 0 && !self.scrollback.has_welcome() {
+            // The scrollback already includes the queued lines. Restore what
+            // was under the overlay *before* those lines enter the viewport.
+            let height = self.pinned.height.min(row);
+            let bg = self
+                .scrollback
+                .screen(bottom.min(u16::MAX as usize) as u16, height as u16);
+            for (index, text) in bg.iter().enumerate() {
+                out.push_str(&format!("\x1b[{};1H\x1b[0m{text}\x1b[K", index + 1));
+            }
+        }
+        // A growing live frame first needs room below the old transcript.
+        if row > limit {
+            if row > 1 {
+                out.push_str(&format!("\x1b[1;{row}r\x1b[{row};1H"));
+                out.push_str(&"\r\n".repeat(row - limit));
+                out.push_str("\x1b[r");
+            }
+            row = limit;
+        }
+        self.top = Some(bottom.min(limit) as u16);
+        if limit <= 1 {
+            // A one-row DECSTBM region is invalid and would scroll the whole
+            // screen. Show the last row; history retains the complete log.
+            if let (1, Some((text, _))) = (limit, self.logs.last()) {
+                let last = text.rsplit("\r\n").next().unwrap_or_default();
+                let width = crate::terminal::size().0.max(1) as usize;
+                let line = super::markdown::wrap_styled(last, "", "", width)
+                    .pop()
+                    .unwrap_or_default();
+                out.push_str(&format!("\x1b[1;1H{line}\x1b[K"));
+            }
+            self.logs.clear();
             return;
         }
-        let box_top = rows.saturating_sub(reserve.max(anchored.len()));
-        let mut row = top as usize;
+        let scroll = bottom > limit && !self.logs.is_empty() && reserve > 0;
+        if scroll {
+            out.push_str(&format!("\x1b[1;{limit}r"));
+        }
         for (text, height) in self.logs.drain(..) {
-            while row > 0 && row + height > box_top {
-                out.push_str(&format!("\x1b[{rows};1H\r\n"));
-                row -= 1;
-                paint_anchored(out, anchored, rows, row);
+            if row == limit {
+                out.push_str(&format!("\x1b[{limit};1H\r\n"));
+            } else {
+                out.push_str(&format!("\x1b[{};1H", row + 1));
             }
-            out.push_str(&format!("\x1b[{};1H", row + 1));
             out.push_str(&text.replace("\r\n", "\x1b[K\r\n"));
             out.push_str("\x1b[K");
-            row += height;
+            row = (row + height).min(limit);
         }
-        self.top = Some(row.min(rows.saturating_sub(1)) as u16);
-        self.lines.clear();
+        if scroll {
+            out.push_str("\x1b[r");
+        }
     }
     /// Writes anything queued and removes the frame from the screen.
     fn clear(&mut self) -> io::Result<()> {
@@ -2191,8 +2210,11 @@ impl Frame {
         if self.top.is_none() && !self.logs.is_empty() {
             self.top = Some(crate::terminal::cursor_position().map_or(0, |(_, row)| row));
         }
-        self.write_logs(&mut out, rows, &[], 0);
-        if let (Some(top), false) = (self.top, self.lines.is_empty()) {
+        self.write_logs(&mut out, rows, 0);
+        if let (Some(top), false) = (
+            self.top.filter(|&top| usize::from(top) < rows),
+            self.lines.is_empty(),
+        ) {
             out.push_str(&format!("\x1b[{};1H\x1b[J", top + 1));
         }
         self.lines.clear();
@@ -2206,9 +2228,10 @@ impl Frame {
     /// follows takes over without the box moving or blinking.
     fn hand_off(&mut self) -> io::Result<()> {
         // A reader scrolled up keeps the place; the next prompt reopens it.
+        let restore_box = self.history_view.active();
         self.history_view.park()?;
         let rows = (crate::terminal::size().1 as usize).max(1);
-        match self.hand_off_output(rows) {
+        match self.hand_off_output(rows, restore_box) {
             Some((out, row)) => {
                 write(&out)?;
                 crate::terminal::hand_off(row);
@@ -2218,7 +2241,7 @@ impl Frame {
         }
     }
     /// The hand-off output and the row the prompt continues on.
-    fn hand_off_output(&mut self, rows: usize) -> Option<(String, u16)> {
+    fn hand_off_output(&mut self, rows: usize, restore_box: bool) -> Option<(String, u16)> {
         let box_height = self
             .box_height
             .max(super::prompt_display::SINGLE_LINE_BOX_ROWS);
@@ -2229,21 +2252,19 @@ impl Frame {
         {
             return None;
         }
-        let input_box = self.lines[self.lines.len() - box_height..].to_vec();
         let mut out = std::mem::take(&mut self.pending);
         // The prompt writes a separator row only when the transcript does not
         // already end with a blank row, plus its own reserved blank row above the box.
-        let height = usize::from(self.scrollback.needs_separator()) + 1 + input_box.len();
-        self.write_logs(&mut out, rows, &input_box, height);
-        let mut top = self.top.unwrap_or(0) as usize;
-        let scrolls = (top + height).saturating_sub(rows);
-        for step in 0..scrolls {
-            out.push_str(&format!("\x1b[{rows};1H\r\n"));
-            paint_anchored(&mut out, &input_box, rows, top - step - 1);
+        let height = usize::from(self.scrollback.needs_separator()) + 1 + box_height;
+        self.write_logs(&mut out, rows, height);
+        let top = self.top.unwrap_or(0) as usize;
+        if restore_box {
+            // The composer was last drawn on the alternate screen.
+            for (offset, line) in self.lines.iter().rev().take(box_height).enumerate() {
+                out.push_str(&format!("\x1b[{};1H{line}\x1b[K", rows - offset));
+            }
         }
-        top -= scrolls;
-        paint_anchored(&mut out, &input_box, rows, top);
-        for row in top..rows - input_box.len() {
+        for row in top..rows - box_height {
             out.push_str(&format!("\x1b[{};1H\x1b[K", row + 1));
         }
         out.push_str(&format!("\x1b[{};1H\x1b[?25h", top + 1));
@@ -2382,7 +2403,6 @@ impl Frame {
                     return block;
                 }
                 self.logs.clear();
-                self.lines.clear();
                 self.top = Some(start);
                 self.logs.extend(lines);
                 return block;
@@ -2397,7 +2417,6 @@ impl Frame {
             return false;
         };
         self.logs.clear();
-        self.lines.clear();
         self.top = Some(start);
         for line in lines {
             let text = line.text.clone();
@@ -2430,10 +2449,7 @@ impl Frame {
             }
             if handed_off && self.size == (0, 0) {
                 let top = self.top.unwrap_or(0).min(rows.saturating_sub(1) as u16) as usize;
-                // The retained idle box is overwritten in place, never blanked
-                // first: scrolling up keeps it on screen (the scroll below
-                // repaints it on the bottom rows), and the rows above `top`
-                // that scroll out are transcript.
+                // The retained idle box stays below the scrolling region.
                 self.top = Some(top as u16);
                 self.lines.clear();
             } else {
@@ -2445,45 +2461,9 @@ impl Frame {
                 self.lines.clear();
             }
         }
-        // Scroll before writing the new rows. ConPTY paints what is pending
-        // right before each scroll, so the first scroll comes before any
-        // change and every later one after putting the status line and input
-        // box back on their final rows: no flush shows them moved or missing.
-        let anchored: Vec<String> = {
-            let anchored = &lines[content_rows.min(lines.len())..];
-            anchored[anchored.len().saturating_sub(rows)..].to_vec()
-        };
-        self.write_logs(&mut out, rows, &anchored, lines.len());
-        if let Some(top) = self.top.map(usize::from) {
-            let lift = (top + lines.len()).saturating_sub(rows).min(top);
-            for step in 0..lift {
-                // The first scroll also follows a frame already on the bottom
-                // rows (a handed-off idle box), which must not leave them.
-                if step > 0 || handed_off {
-                    paint_anchored(&mut out, &anchored, rows, top - step);
-                }
-                out.push_str(&format!("\x1b[{rows};1H\r\n"));
-            }
-            if lift > 0 {
-                // Put the status line and input box straight back on the
-                // bottom rows before the transcript lines are written.
-                paint_anchored(&mut out, &anchored, rows, top - lift);
-                self.top = Some((top - lift) as u16);
-                self.lines.clear();
-            }
-        }
+        self.write_logs(&mut out, rows, lines.len());
         let mut top = self.top.unwrap_or(0) as usize;
         let mut repaint = self.lines.is_empty();
-        if top + lines.len() > rows {
-            // The frame grew past the bottom: the transcript scrolls up, and
-            // the input box returns to the bottom rows after each line.
-            for step in 0..top + lines.len() - rows {
-                out.push_str(&format!("\x1b[{rows};1H\r\n"));
-                paint_anchored(&mut out, &anchored, rows, top.saturating_sub(step + 1));
-            }
-            top = rows.saturating_sub(lines.len());
-            repaint = true;
-        }
         let mut padding = rows - top - lines.len().min(rows - top);
         if !std::mem::replace(&mut self.aligned, true) {
             // The turn's first frame: a short transcript moves down onto it,
@@ -2500,11 +2480,11 @@ impl Frame {
         input_row += padding;
         self.content_bottom =
             (padding > 0).then_some((top + content_rows + padding - 1) as u16);
-        // Bottom row first: the input box is drawn before any row above it
-        // changes, so a terminal that shows a frame half-written never shows
-        // the box missing.
+        // Both frames end at the bottom of the screen. Compare physical rows,
+        // not offsets from a transcript that may have grown or shrunk.
+        let mut previous = self.lines.iter().rev();
         for (index, line) in lines.iter().enumerate().rev() {
-            if !repaint && self.lines.get(index) == Some(line) {
+            if !repaint && previous.next() == Some(line) {
                 continue;
             }
             out.push_str(&format!("\x1b[{};1H{line}\x1b[K", top + index + 1));
@@ -2847,23 +2827,6 @@ impl Frame {
             Some((_, column)) => column,
             None => draft_column.min(width),
         };
-        // Before the primary screen scrolls up, restore any rows overlaid by the
-        // pinned prompt so real transcript rows (never stale `❯ <prompt>` copies)
-        // enter the terminal scrollback buffer.
-        if self.pinned.height > 0 && !self.scrollback.has_welcome() {
-            let cur_top = self.top.unwrap_or(0) as usize;
-            let log_rows: usize = self.logs.iter().map(|(_, h)| *h).sum();
-            let will_scroll = cur_top + log_rows + lines.len() > rows;
-            if will_scroll {
-                let bg = self.scrollback.screen(self.top.unwrap_or(0), size.1);
-                let mut restore = String::new();
-                for row in 0..self.pinned.height.min(size.1 as usize) {
-                    let text = bg.get(row).map(String::as_str).unwrap_or_default();
-                    restore.push_str(&format!("\x1b[{};1H\x1b[0m{text}\x1b[K", row + 1));
-                }
-                self.pending.insert_str(0, &restore);
-            }
-        }
         let Some(out) = self.place(lines, content_rows, input_row, cursor_column, size, &mut || {
             crate::terminal::cursor_position().map_or(0, |(_, row)| row as usize)
         }) else {
@@ -3336,8 +3299,6 @@ fn run(
                         )?;
                     }
                     state.agent_detail = None;
-                    // A reader scrolled up keeps the place; the next prompt reopens it.
-                    screen.history_view.park()?;
                     finish_text(state, screen);
                     for notice in std::mem::take(&mut state.notices) {
                         screen.separate_block();
@@ -4930,7 +4891,7 @@ mod tests {
             frame.log_rendered("");
             frame.log_rendered("\u{273b} Worked for 2s");
             frame.input_box = true;
-            let (output, row) = frame.hand_off_output(rows).unwrap();
+            let (output, row) = frame.hand_off_output(rows, false).unwrap();
             terminal.process(output.as_bytes());
             let done = screen(&terminal);
             assert_eq!(row as usize, rows - 6);
@@ -4960,7 +4921,7 @@ mod tests {
         frame.log_rendered("Interrupted");
         frame.log_rendered("");
         frame.input_box = true;
-        let (output, row) = frame.hand_off_output(rows).unwrap();
+        let (output, row) = frame.hand_off_output(rows, false).unwrap();
         terminal.process(output.as_bytes());
         let done = screen(&terminal);
         // Scrollback already ends with a blank separator, so only the idle
@@ -5056,18 +5017,16 @@ mod tests {
     }
 
     /// Feeds `output` one byte at a time, as a slow link may deliver it,
-    /// and fails if any intermediate screen lacks the input box or the
-    /// status line on the bottom rows.
+    /// and checks the exact rows, not just visibility near the bottom.
     fn assert_box_never_missing(terminal: &mut vt100::Parser, output: &str) {
         let rows = terminal.screen().size().0 as usize;
         for (index, byte) in output.as_bytes().iter().enumerate() {
             terminal.process(&[*byte]);
             let shown = screen(terminal);
-            let bottom = &shown[rows.saturating_sub(6)..];
-            assert!(
-                bottom.iter().any(|row| row.contains("> draft"))
-                    && bottom.iter().any(|row| row.contains("footer")),
-                "input box or status line missing after byte {index} of {output:?}: {shown:?}"
+            assert_eq!(
+                &shown[rows - 4..],
+                ["rule", "> draft", "rule", "footer"],
+                "input moved after byte {index} of {output:?}: {shown:?}"
             );
         }
     }
@@ -5087,9 +5046,95 @@ mod tests {
             let input_row = lines.len() - 3;
             let output = frame.place(lines, 2, input_row, 2, (80, 20), &mut || 0).unwrap();
             assert!(!output.contains("\x1b[J"), "{output:?}");
+            assert!(!output.contains("> draft"), "{output:?}");
             assert_box_never_missing(&mut terminal, &output);
         }
         assert!(screen(&terminal).iter().any(|row| row == "line 25-24"));
+    }
+
+    #[test]
+    fn live_growth_and_wrapped_logs_keep_the_input_fixed_and_reset_margins() {
+        let mut terminal = vt100::Parser::new(20, 80, 200);
+        let mut frame = Frame::default();
+        for index in 0..12 {
+            frame.log_rendered(&format!("line {index}"));
+        }
+        place(&mut frame, &mut terminal, &[], "working", 0);
+        for (count, log) in [(2, false), (2, true), (0, false)] {
+            if log {
+                frame
+                    .logs
+                    .push((format!("{}wrapped\r\nlast", "x".repeat(80)), 3));
+            }
+            let mut lines = vec!["live".to_owned(); count];
+            lines.extend(composer("working"));
+            let input = lines.len() - 3;
+            let output = frame
+                .place(lines, count, input, 2, (80, 20), &mut || 0)
+                .unwrap();
+            assert!(!output.contains("> draft"), "{output:?}");
+            assert_box_never_missing(&mut terminal, &output);
+        }
+        let shown = screen(&terminal);
+        assert_eq!(shown[0], "line 5");
+        assert_eq!(&shown[8..12], ["wrapped", "last", "", ""]);
+        // A subsequent ordinary LF at the bottom scrolls the entire terminal.
+        terminal.process(b"\x1b[20;1H\r\n");
+        assert_eq!(screen(&terminal)[18], "footer");
+    }
+
+    #[test]
+    fn a_single_transcript_row_never_scrolls_the_box() {
+        let mut terminal = vt100::Parser::new(9, 80, 0);
+        let mut frame = Frame::default();
+        place(&mut frame, &mut terminal, &[], "working", 0);
+        frame.log_rendered("first");
+        frame.log_rendered("last");
+        let output = frame
+            .place(composer("working"), 0, 5, 2, (80, 9), &mut || 0)
+            .unwrap();
+        assert!(!output.contains("\x1b[1;1r"));
+        assert_box_never_missing(&mut terminal, &output);
+        assert_eq!(screen(&terminal)[0], "last");
+    }
+
+    #[test]
+    fn pinned_prompt_restores_the_row_before_queued_logs_scroll_it_out() {
+        let mut terminal = vt100::Parser::new(12, 80, 0);
+        let mut frame = Frame::default();
+        for line in ["original", "second", "third", "fourth"] {
+            frame.log_rendered(line);
+        }
+        place(&mut frame, &mut terminal, &[], "working", 0);
+        terminal.process(b"\x1b[1;1Hpinned\x1b[K");
+        frame.pinned.height = 1;
+        frame.log_rendered("fifth");
+        let output = frame
+            .place(composer("working"), 0, 5, 2, (80, 12), &mut || 0)
+            .unwrap();
+        assert!(output.split_once("\r\n").unwrap().0.contains("original"));
+        assert_box_never_missing(&mut terminal, &output);
+        assert_eq!(
+            &screen(&terminal)[..4],
+            ["second", "third", "fourth", "fifth"]
+        );
+    }
+
+    #[test]
+    fn hand_off_from_history_restores_the_box_on_the_primary_screen() {
+        let mut terminal = vt100::Parser::new(20, 80, 0);
+        let mut frame = Frame {
+            top: Some(10),
+            input_box: true,
+            lines: composer("working"),
+            ..Frame::default()
+        };
+        let (output, _) = frame.hand_off_output(20, true).unwrap();
+        terminal.process(output.as_bytes());
+        assert_eq!(
+            &screen(&terminal)[16..],
+            ["rule", "> draft", "rule", "footer"]
+        );
     }
 
     #[test]
@@ -5102,8 +5147,9 @@ mod tests {
         frame.log_rendered("");
         frame.log_rendered("\u{273b} Worked for 2s");
         frame.input_box = true;
-        let (output, _) = frame.hand_off_output(rows).unwrap();
+        let (output, _) = frame.hand_off_output(rows, false).unwrap();
         assert!(!output.contains("\x1b[J"), "{output:?}");
+        assert!(!output.contains("> draft"), "{output:?}");
         assert_box_never_missing(&mut terminal, &output);
         assert!(screen(&terminal).iter().any(|row| row == "\u{273b} Worked for 2s"));
     }
@@ -5123,6 +5169,7 @@ mod tests {
         let input_row = lines.len() - 3;
         let output = frame.place(lines, 0, input_row, 2, (80, 20), &mut || 0).unwrap();
         assert!(!output.contains("\x1b[J"), "{output:?}");
+        assert!(!output.contains("> draft"), "{output:?}");
         assert_box_never_missing(&mut terminal, &output);
     }
 
