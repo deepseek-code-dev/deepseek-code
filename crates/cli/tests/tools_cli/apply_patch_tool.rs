@@ -830,6 +830,28 @@ async fn accept_edits_persisted_confirmation_blocks_apply_patch_and_edit_alike()
 }
 
 #[tokio::test]
+async fn full_access_patches_a_sibling_via_parent_components_after_read() {
+    let patch = json!({"patch": "*** Begin Patch\n*** Update File: ../docs/page.md\n@@\n-before\n+after\n*** Add File: ../docs/new/page.md\n+new\n*** End Patch"});
+    let env = start(vec![
+        ("ApplyPatch", patch.clone()),
+        ("Read", json!({"file_path":"../docs/page.md"})),
+        ("ApplyPatch", patch),
+    ])
+    .await;
+    let docs = env._temp.path().join("docs");
+    std::fs::create_dir(&docs).unwrap();
+    std::fs::write(docs.join("page.md"), "before\n").unwrap();
+    tool_loading::enable(&env.data, &["ApplyPatch"]);
+    let output = run_with_flags(&env, "update sibling docs", &["--yolo"]).await;
+    assert!(output.status.success(), "{output:?}");
+    let requests = env.fixture.requests.lock().unwrap();
+    let first = last_tool_output(&requests[1]).unwrap();
+    assert!(first.contains("Call Read"), "{first}");
+    assert_eq!(std::fs::read(docs.join("page.md")).unwrap(), b"after\n");
+    assert_eq!(std::fs::read(docs.join("new/page.md")).unwrap(), b"new\n");
+}
+
+#[tokio::test]
 async fn only_full_access_can_patch_an_external_file_after_reading_it() {
     for full_access in [true, false] {
         let outside = tempfile::tempdir().unwrap();

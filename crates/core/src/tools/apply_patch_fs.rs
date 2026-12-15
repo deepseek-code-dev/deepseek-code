@@ -10,8 +10,8 @@
 //!
 //! - [`TrustedRoots::new`] takes the workspace plus additional roots. Every
 //!   root must already exist and is canonicalized.
-//! - Relative patch paths join the workspace. Only full access also permits
-//!   explicit absolute paths outside the roots, without link redirection.
+//! - Relative patch paths start at the workspace. Only full access permits
+//!   targets outside the roots, without link redirection.
 //! - Parent directories may be symbolic links only when the canonical parent
 //!   stays inside a trusted root. A final-component symbolic link is rejected
 //!   rather than followed, so a read, rename or delete always acts on the same
@@ -73,46 +73,51 @@ impl TrustedRoots {
         })
     }
 
-    /// Join a patch path to the workspace and normalize `.` components.
-    ///
-    /// `..` is rejected outright: lexical normalization of `..` after a
-    /// symbolic-link component would not denote the same object the kernel
-    /// resolves, so accepting it could silently edit a different file than the
-    /// patch text denotes. Callers use paths relative to a trusted root.
+    /// Only cancel a directory with `..` if it exists and is not a redirect.
+    /// Walk the original components: joining onto a Windows verbatim path can
+    /// otherwise discard `..` before we inspect the directory it crosses.
     fn resolve_patch_path(&self, raw: &str) -> Result<PathBuf, FsPatchError> {
         let requested = Path::new(raw);
-        if requested
-            .components()
-            .any(|component| matches!(component, Component::ParentDir))
-        {
-            return Err(FsPatchError::Path {
-                path: raw.to_string(),
-                message: "'..' components are not supported; after a symbolic link they would not denote the same object as lexical normalization. Use a path relative to a trusted root".into(),
-            });
-        }
-        let joined = if requested.is_absolute() {
-            requested.to_path_buf()
+        let mut normalized = if requested.is_absolute() {
+            PathBuf::new()
         } else {
-            self.workspace.join(requested)
+            self.workspace.clone()
         };
-        let mut normalized = PathBuf::new();
-        for component in joined.components() {
+        for component in requested.components() {
             match component {
                 Component::CurDir => {}
+                Component::ParentDir => {
+                    if !normalized.is_dir()
+                        || crate::services::checkpoints::no_links(&normalized).is_err()
+                    {
+                        return Err(FsPatchError::Path {
+                            path: raw.to_string(),
+                            message: format!(
+                                "'..' requires an existing directory without symbolic links or junctions: '{}'",
+                                normalized.display()
+                            ),
+                        });
+                    }
+                    normalized.pop();
+                }
                 other => normalized.push(other.as_os_str()),
             }
         }
         Ok(normalized)
     }
 
-    fn require_contained(&self, raw: &str, canonical: &Path) -> Result<(), FsPatchError> {
+    fn require_contained(
+        &self,
+        raw: &str,
+        lexical: &Path,
+        canonical: &Path,
+    ) -> Result<(), FsPatchError> {
         // Inspect the requested components for redirects. Canonicalization can
         // change Windows casing and prefixes even for a direct path.
-        let requested = Path::new(raw);
         if self.roots.iter().any(|root| canonical.starts_with(root))
             || (self.full_access
-                && requested.is_absolute()
-                && crate::services::checkpoints::no_links(requested).is_ok())
+                && lexical.is_absolute()
+                && crate::services::checkpoints::no_links(lexical).is_ok())
         {
             return Ok(());
         }
@@ -179,7 +184,7 @@ impl TrustedRoots {
             });
         }
         let canonical = fs::canonicalize(&lexical).map_err(|error| io_error(&lexical, error))?;
-        self.require_contained(raw, &canonical)?;
+        self.require_contained(raw, &lexical, &canonical)?;
         Ok((canonical, permission_bits(&metadata)))
     }
 
@@ -291,7 +296,7 @@ impl TrustedRoots {
                             ),
                         });
                     }
-                    self.require_contained(raw, &canonical_parent)?;
+                    self.require_contained(raw, lexical, &canonical_parent)?;
                     let mut resolved = canonical_parent;
                     for name in missing.iter().rev() {
                         resolved.push(name);
@@ -866,7 +871,7 @@ mod tests {
     }
 
     #[test]
-    fn full_access_allows_absolute_targets_but_keeps_link_and_traversal_checks() {
+    fn full_access_allows_direct_external_targets_but_keeps_link_checks() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().canonicalize().unwrap();
         let work = dir.join("work");
@@ -894,7 +899,14 @@ mod tests {
                 );
             }
         }
-        assert!(roots.resolve_existing("../outside/config.json").is_err());
+        assert_eq!(
+            roots.resolve_existing("../outside/config.json").unwrap().0,
+            file
+        );
+        assert_eq!(
+            roots.resolve_new("../outside/new/config.json").unwrap(),
+            target
+        );
         let link = work.join("linked");
         #[cfg(unix)]
         {
@@ -924,6 +936,34 @@ mod tests {
     }
 
     #[test]
+    fn parent_paths_resolve_within_workspace_and_additional_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let work = temp.path().join("work");
+        let extra = temp.path().join("docs");
+        fs::create_dir_all(work.join("src")).unwrap();
+        fs::create_dir(&extra).unwrap();
+        fs::write(work.join("a.txt"), "old\n").unwrap();
+        let roots = TrustedRoots::new(&work, std::slice::from_ref(&extra)).unwrap();
+        let plan = preflight_patch(
+            &roots,
+            &patch("*** Begin Patch\n*** Update File: src/../a.txt\n*** Move to: ../docs/new/a.txt\n*** End Patch"),
+        )
+        .unwrap();
+        let DiskChange::Move { from, to, .. } = &plan.changes[0] else {
+            panic!("expected move");
+        };
+        assert_eq!(from, &work.canonicalize().unwrap().join("a.txt"));
+        assert_eq!(to, &extra.canonicalize().unwrap().join("new/a.txt"));
+        assert!(!extra.join("new").exists());
+        assert!(roots.resolve_new("missing/../new.txt").is_err());
+        assert!(roots.resolve_new("a.txt/../new.txt").is_err());
+        let alias = patch(
+            "*** Begin Patch\n*** Add File: src/../b\n+x\n*** Add File: b\n+y\n*** End Patch",
+        );
+        conflict_error(preflight_patch(&roots, &alias));
+    }
+
+    #[test]
     fn traversal_and_absolute_escape_are_rejected() {
         let temp = tempfile::tempdir().unwrap();
         let work = temp.path().join("work");
@@ -939,10 +979,7 @@ mod tests {
             &patch("*** Begin Patch\n*** Delete File: ../outside/secret.txt\n*** End Patch"),
         ));
         assert_eq!(path, "../outside/secret.txt");
-        assert!(
-            message.contains("'..' components are not supported"),
-            "{message}"
-        );
+        assert!(message.contains("outside the trusted"), "{message}");
 
         let absolute = outside.join("secret.txt").display().to_string();
         let text = format!("*** Begin Patch\n*** Delete File: {absolute}\n*** End Patch");
@@ -975,10 +1012,7 @@ mod tests {
             &patch("*** Begin Patch\n*** Delete File: link/../decoy.txt\n*** End Patch"),
         ));
         assert_eq!(path, "link/../decoy.txt");
-        assert!(
-            message.contains("'..' components are not supported"),
-            "{message}"
-        );
+        assert!(message.contains("symbolic links"), "{message}");
         assert_eq!(tree(temp.path()), before);
     }
 
@@ -1276,10 +1310,7 @@ mod tests {
             ),
         ));
         assert_eq!(path, "../outside/moved.txt");
-        assert!(
-            message.contains("'..' components are not supported"),
-            "{message}"
-        );
+        assert!(message.contains("outside the trusted"), "{message}");
 
         let (path, message) = path_error(preflight_patch(
             &roots,

@@ -78,7 +78,7 @@ The patch is line-oriented and must start with `*** Begin Patch` and end with `*
 - `*** Update File: path` followed by hunks: context lines start with a space, removals with `-`, insertions with `+`. A hunk may start with `@@` or `@@ <context>`; `*** End of File` anchors it to the end. Context and removal lines must match the current file exactly and uniquely.\n\
 - `*** Delete File: path`.\n\
 - `*** Move to: path` immediately after an Update header to rename the file (optionally with hunks).\n\n\
-Every path is validated before anything changes. Traversal and symbolic-link targets are refused. Only full access permits absolute paths outside the workspace/additional directories. Outside bypass mode, sensitive configuration paths require explicit user confirmation. The whole patch is applied or refused, and the result lists applied, unchanged, rolled-back and unrestored paths. This is not crash-atomic across files.".into(),
+Every path is validated before anything changes. Relative paths start at the workspace. `..` can cross existing directories, not symbolic links or junctions. Symbolic-link targets are refused. Only full access permits paths outside the workspace/additional directories. Outside bypass mode, sensitive configuration paths require explicit user confirmation. The whole patch is applied or refused, and the result lists applied, unchanged, rolled-back and unrestored paths. This is not crash-atomic across files.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {

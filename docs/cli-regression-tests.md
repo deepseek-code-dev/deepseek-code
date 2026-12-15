@@ -1209,6 +1209,8 @@ stream-json 宿主在一轮进行中发送的普通用户消息不再只等这�
 
 `unread_patch_tells_the_model_to_read_the_file_before_retrying` 检查发给模型的工具说明、未读文件被拒时的路径与 `Read` 提示，以及读过文件后同一补丁能否成功。
 
+`parent_paths_resolve_within_workspace_and_additional_roots` 检查 `src/../a.txt`、跨授权根移动到新目录和别名冲突。`..` 不能消去缺失目录、普通文件或符号链接。`full_access_patches_a_sibling_via_parent_components_after_read` 用 `--yolo` 验证同级项目先读后改和新增文件；普通 bypass 对未授权的同级项目仍须拒绝整份补丁。
+
 `ApplyPatch` 是模型可见的写工具，解析、只读预检和写盘回滚三个内部模块位于 `crates/core/src/tools/apply_patch*.rs`。改动它们或改动 `tools/mod.rs` 的注册/分发时，至少运行：
 
 ```bash
