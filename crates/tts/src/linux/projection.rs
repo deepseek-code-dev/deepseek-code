@@ -1,9 +1,11 @@
-//! One weight scan for up to four independent single-token projections.
+//! One weight scan for up to eight independent single-token projections.
 //! Only checkpoint weights are BF16; neither activations nor sums are rounded.
 
 use anyhow::{ensure, Context, Result};
 use candle_core::{CpuStorage, DType, Device, Storage, Tensor};
 use rayon::prelude::*;
+
+pub(super) const MAX_BATCH: usize = 8;
 
 pub(super) fn supported() -> bool {
     is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
@@ -34,12 +36,13 @@ impl Projection {
             2 => self.apply::<2>(&x, rows, width)?,
             3 => self.apply::<3>(&x, rows, width)?,
             4 => self.apply::<4>(&x, rows, width)?,
+            5 => self.apply::<5>(&x, rows, width)?,
+            6 => self.apply::<6>(&x, rows, width)?,
+            7 => self.apply::<7>(&x, rows, width)?,
+            MAX_BATCH => self.apply::<MAX_BATCH>(&x, rows, width)?,
             _ => anyhow::bail!("invalid decode batch size"),
         };
-        Ok(Tensor::from_vec(data, (rows, batch), &Device::Cpu)?
-            .t()?
-            .contiguous()?
-            .unsqueeze(1)?)
+        Ok(Tensor::from_vec(data, (batch, 1, rows), &Device::Cpu)?)
     }
 
     fn apply<const N: usize>(&self, input: &[f32], rows: usize, width: usize) -> Result<Vec<f32>> {
@@ -67,7 +70,18 @@ impl Projection {
                     })
                 }
             });
-        Ok(output.into_flattened())
+        if N == 1 {
+            return Ok(output.into_flattened());
+        }
+        // The next layer consumes contiguous passages. Deinterleave the short
+        // fixed-width rows directly rather than walking a strided tensor.
+        let mut data = vec![0.; N * rows];
+        for (i, column) in data.chunks_exact_mut(rows).enumerate() {
+            for (dst, row) in column.iter_mut().zip(&output) {
+                *dst = row[i];
+            }
+        }
+        Ok(data)
     }
 }
 
@@ -118,7 +132,7 @@ mod tests {
             assert!(Projection::new(&Tensor::zeros((rows, width), dtype, cpu)?).is_err());
         }
         let projection = Projection::new(&Tensor::zeros((512, 64), DType::BF16, cpu)?)?;
-        for shape in [(5, 1, 64), (1, 2, 64), (1, 1, 128)] {
+        for shape in [(MAX_BATCH + 1, 1, 64), (1, 2, 64), (1, 1, 128)] {
             let input = Tensor::zeros(shape, DType::F32, cpu)?;
             assert!(projection.forward(&input).is_err());
         }
@@ -135,7 +149,7 @@ mod tests {
             let w = Tensor::randn(0f32, 0.1, (1024, width), &Device::Cpu)?.to_dtype(DType::BF16)?;
             let projection = Projection::new(&w)?;
             let wt = w.to_dtype(DType::F32)?.t()?;
-            for batch in 1..=4 {
+            for batch in 1..=MAX_BATCH {
                 let x = Tensor::randn(0f32, 1., (batch, 1, width), &Device::Cpu)?;
                 let actual = projection.forward(&x)?.to_vec3::<f32>()?;
                 for (i, row) in actual.iter().enumerate() {

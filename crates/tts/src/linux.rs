@@ -97,7 +97,7 @@ impl Model {
             // Long unbroken text is more likely to exceed the bounded decoder
             // window. Start it directly with the incremental streaming decoder.
             if passages.iter().all(|p| p.chars().count() <= 64) {
-                return batch.render(&self.workers, &passages, language, &options, cancel);
+                return batch.render(&self.workers[0], &passages, language, &options, cancel);
             }
         }
         let remaining = Mutex::new(options.max_length);

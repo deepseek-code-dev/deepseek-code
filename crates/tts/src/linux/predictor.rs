@@ -190,8 +190,7 @@ impl Layer {
         })
     }
 
-    // Single token only: all cached keys are causal. Keep the same attention
-    // layout and F32 operations as TaleChime's CPU DecoderLayer.
+    // Single token only: all cached keys are causal.
     fn step(
         &self,
         x: &Tensor,
@@ -220,15 +219,51 @@ fn attention(
     kv: &mut AnyKVCache,
     pos: usize,
 ) -> Result<Tensor> {
-    let batch = q.dim(0)?;
     let (q, k) = rope.apply(q, k, pos)?;
     let (k, v) = kv.update(&k, v)?;
-    let repeat = |t: Tensor| {
-        t.unsqueeze(2)?
-            .expand((batch, 8, 2, pos + 1, 128))?
-            .reshape((batch, 16, pos + 1, 128))
-    };
-    let kt = repeat(k)?.transpose(2, 3)?.contiguous()?;
-    let scores = (q.contiguous()?.matmul(&kt)? * (1.0 / 128f64.sqrt()))?;
-    Ok(ops::softmax_last_dim(&scores)?.matmul(&repeat(v)?)?)
+    grouped_attention(&q, &k, &v)
+}
+
+fn grouped_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
+    // Each pair of queries attends to the same key/value head. Use two
+    // query rows per head instead of duplicating the growing history.
+    let batch = q.dim(0)?;
+    let q = q.reshape((batch, 8, 2, 128))?;
+    // A strided transpose changes the GEMM reduction order for short histories.
+    let kt = k.transpose(2, 3)?.contiguous()?;
+    let scores = (q.matmul(&kt)? * (1.0 / 128f64.sqrt()))?;
+    // Concatenating along time can swap the batch and head strides. Candle's
+    // CPU matmul needs a single stride across both dimensions.
+    Ok(ops::softmax_last_dim(&scores)?
+        .matmul(&v.contiguous()?)?
+        .reshape((batch, 16, 1, 128))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paired_queries_match_repeated_kv_heads() -> Result<()> {
+        for (batch, len) in [(8, 3), (8, 16), (1, 31), (1, 128), (1, 129), (1, 257)] {
+            let rand = |heads, n| Tensor::randn(0f32, 1., (batch, heads, n, 128), &Device::Cpu);
+            let (q, k) = (rand(16, 1)?, rand(8, len)?);
+            // The predictor's concatenated values can be stored time-major.
+            let v = Tensor::randn(0f32, 1., (len, 8, batch, 128), &Device::Cpu)?.transpose(0, 2)?;
+            let repeat = |t: &Tensor| {
+                t.unsqueeze(2)?
+                    .expand((batch, 8, 2, len, 128))?
+                    .reshape((batch, 16, len, 128))
+            };
+            let kt = repeat(&k)?.transpose(2, 3)?.contiguous()?;
+            let scores = (q.matmul(&kt)? * (1.0 / 128f64.sqrt()))?;
+            let expected = ops::softmax_last_dim(&scores)?.matmul(&repeat(&v)?)?;
+            let actual = grouped_attention(&q, &k, &v)?;
+            assert_eq!(actual.dims(), expected.dims());
+            let actual = actual.flatten_all()?.to_vec1::<f32>()?;
+            let expected = expected.flatten_all()?.to_vec1::<f32>()?;
+            assert_eq!(actual, expected, "batch {batch}, length {len}");
+        }
+        Ok(())
+    }
 }

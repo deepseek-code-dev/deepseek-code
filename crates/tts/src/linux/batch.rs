@@ -3,6 +3,7 @@
 
 use super::{
     predictor::{Predictor, TalkerDecoder},
+    projection::MAX_BATCH,
     stream,
     waveform::Waveform,
 };
@@ -68,14 +69,14 @@ impl Batch {
 
     pub(super) fn render(
         &self,
-        workers: &[Qwen3TTS],
+        fallback: &Qwen3TTS,
         texts: &[String],
         language: Language,
         options: &SynthesisOptions,
         cancel: &CancellationToken,
     ) -> Result<Vec<f32>> {
         self.generate(
-            workers,
+            fallback,
             texts,
             language,
             options,
@@ -86,7 +87,7 @@ impl Batch {
 
     fn generate(
         &self,
-        workers: &[Qwen3TTS],
+        fallback: &Qwen3TTS,
         texts: &[String],
         language: Language,
         options: &SynthesisOptions,
@@ -94,12 +95,15 @@ impl Batch {
         mut remaining: usize,
     ) -> Result<Vec<f32>> {
         let config = options.to_gen_config();
+        // Batched projections share a single weight scan, unlike independent
+        // streaming workers. Extra passages need KV state, not more models.
+        let capacity = rayon::current_num_threads().min(MAX_BATCH);
         let mut jobs: Vec<_> = (0..texts.len()).collect();
         jobs.sort_by_key(|&i| texts[i].chars().count());
         let mut output = vec![Vec::new(); texts.len()];
         let mut active = Vec::new();
         while !jobs.is_empty() || !active.is_empty() {
-            while active.len() < workers.len() {
+            while active.len() < capacity {
                 let Some(i) = jobs.pop() else { break };
                 ensure!(!cancel.is_cancelled(), "synthesis cancelled");
                 let p = self.start(i, &texts[i], language, &config, options.seed)?;
@@ -133,7 +137,7 @@ impl Batch {
                     // rather than cutting its history or allocating an unbounded WAV.
                     let budget = Mutex::new(remaining + p.frames.len());
                     let samples = stream(
-                        &workers[0],
+                        fallback,
                         &texts[p.index],
                         language,
                         options.clone(),
@@ -258,9 +262,9 @@ mod tests {
     use std::time::Instant;
 
     #[test]
-    #[ignore = "requires 0.6B weights, AVX2/FMA and four CPU threads"]
+    #[ignore = "requires 0.6B weights, AVX2/FMA and eight CPU threads"]
     fn batched_predictor_matches_streaming_pcm() -> Result<()> {
-        ensure!(projection::supported() && rayon::current_num_threads() >= 4);
+        ensure!(projection::supported() && rayon::current_num_threads() >= MAX_BATCH);
         let path = std::env::var("TTS_TEST_MODEL")?;
         let model = Model::from_pretrained(&path, Device::Cpu)?;
         let batch = model.batch.as_ref().context("missing batch engine")?;
@@ -270,6 +274,10 @@ mod tests {
             "明天更冷",
             "请注意保暖",
             "风雪",
+            "大雪转阴",
+            "能见度降低",
+            "最低气温零下四摄氏度",
+            "出门注意防滑",
         ]
         .map(str::to_owned);
         let options = SynthesisOptions {
@@ -292,12 +300,18 @@ mod tests {
                 &budget,
             )?);
         }
-        // The fifth passage reuses a freed slot and must start with fresh state.
-        for n in [1, 2, 3, 4, 5] {
+        // The last passage reuses a freed slot and must start with fresh state.
+        for n in 1..=MAX_BATCH + 1 {
             let start = Instant::now();
             let frames = options.max_length * n;
-            let pcm =
-                batch.generate(&model.workers, &texts[..n], lang, &options, &cancel, frames)?;
+            let pcm = batch.generate(
+                &model.workers[0],
+                &texts[..n],
+                lang,
+                &options,
+                &cancel,
+                frames,
+            )?;
             eprintln!(
                 "{n} passages: {:.2} ms/frame",
                 start.elapsed().as_secs_f64() * 1000. / frames as f64
@@ -308,12 +322,12 @@ mod tests {
             assert_eq!(diff, None, "batch {n}: first PCM difference");
         }
         let err = batch
-            .generate(&model.workers, &texts, lang, &options, &cancel, 3)
+            .generate(&model.workers[0], &texts, lang, &options, &cancel, 3)
             .unwrap_err();
         assert_eq!(err.to_string(), "TTS frame limit reached");
         cancel.cancel();
         assert!(batch
-            .render(&model.workers, &texts, lang, &options, &cancel)
+            .render(&model.workers[0], &texts, lang, &options, &cancel)
             .is_err());
         Ok(())
     }
