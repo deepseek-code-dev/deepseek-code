@@ -790,6 +790,9 @@ impl ToolLoopExecutor {
         if !self.goal_proposals_available() {
             tools.retain(|tool| tool.name != "ProposeGoal");
         }
+        if !self.vault_available() {
+            tools.retain(|tool| !crate::tools::vault::is_vault(&tool.name));
+        }
         if !self.compaction_requests_available() {
             tools.retain(|tool| tool.name != "CompactContext" && tool.name != "Restart");
         }

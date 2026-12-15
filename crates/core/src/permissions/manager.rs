@@ -935,8 +935,10 @@ impl PermissionManager {
             && super::web_fetch::requires_local_approval(
                 context.tool_input["url"].as_str().unwrap_or_default(),
             );
-        // Plaintext fetches and browser control still honor explicit policy before network I/O.
-        let enforce_network_rules = Self::http_fetch_url(context).is_some() || context.tool_name == "Browser";
+        // These tools still honor explicit policy before network I/O.
+        let vault = crate::tools::vault::is_vault(&context.tool_name);
+        let enforce_network_rules =
+            vault || Self::http_fetch_url(context).is_some() || context.tool_name == "Browser";
         if mode == PermissionMode::BypassPermissions && full_access && !enforce_network_rules {
             return decision(PermissionResult::Granted, Mode);
         }
@@ -1026,6 +1028,12 @@ impl PermissionManager {
                 return decision(PermissionResult::Denied(reason), ToolSetting);
             }
         }
+        if vault && mode == PermissionMode::PlanMode {
+            return decision(
+                PermissionResult::Denied("Vault tools are unavailable in plan mode".into()),
+                PlanBoundary,
+            );
+        }
         if enforce_network_rules || (launch_restrictions && mode == PermissionMode::BypassPermissions) {
             if actions.contains(&PermissionAction::Confirm) {
                 return decision(self.request_confirmation(context), ExplicitRule);
@@ -1033,6 +1041,10 @@ impl PermissionManager {
             if setting.as_ref().is_some_and(|p| p.requires_confirmation) {
                 return decision(self.request_confirmation(context), ToolSetting);
             }
+        }
+        // The native handler enforces the entry policy, never the Auto classifier.
+        if vault {
+            return decision(PermissionResult::Granted, Mode);
         }
         if local_fetch && mode != PermissionMode::BypassPermissions {
             return decision(self.request_confirmation(context), NetworkBoundary);

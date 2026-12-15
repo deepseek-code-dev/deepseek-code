@@ -1325,7 +1325,7 @@ fn opens_panel(text: &str) -> bool {
         command,
         "/config" | "/cost" | "/usage" | "/status"
             | "/skills" | "/plugins" | "/tools" | "tools" | ".tools" | "/provider"
-            | "/agents" | "/subagents" | "/mode" | "/alias" | "/skill-doctor"
+            | "/agents" | "/subagents" | "/mode" | "/vault" | "/alias" | "/skill-doctor"
             | "/experience-doctor" | "/doctor skill" | "/doctor experience"
             | "/" | "/help" | "help" | ".help" | ":h"
     )
@@ -2140,6 +2140,10 @@ impl PromptEditor {
         // Files may have changed since the last prompt; list them again on `@`.
         self.files = None;
         loop {
+            if crate::vault_panel::has_arguments(&buffer.chars) {
+                buffer.set(crate::vault_panel::REJECTED);
+                menu_hidden = true;
+            }
             if selection_copy.is_some()
                 && selection_copy_at
                     .is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(2))
@@ -3658,6 +3662,10 @@ impl PromptEditor {
                             // Restore the main screen before clearing its composer.
                             // Otherwise dropping HistoryView restores a stale input frame.
                             history_view.close()?;
+                            if crate::vault_panel::is_command(&text) {
+                                screen.finish("", "", &mut above)?;
+                                return Ok(Some(super::PromptEvent::Line(text)));
+                            }
                             if opens_panel(&text) {
                                 screen.open_panel(&text, &mut above)?;
                                 if history_pos < self.history.len() && !draft.is_empty() {

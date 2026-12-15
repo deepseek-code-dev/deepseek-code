@@ -55,6 +55,7 @@ mod shell_cwd;
 mod streaming;
 mod todo_reminder;
 mod turn;
+mod vault;
 mod web_fetch_batch;
 mod web_page;
 mod web_search_batch;
@@ -218,6 +219,7 @@ pub struct ToolLoopExecutor {
     approval_origin: Option<crate::native_engine::permission_response::ToolScriptOrigin>,
     toolscript_hosts: Vec<toolscript_approval::HostTask>,
     local_goal_frontend: bool,
+    vault_frontend: bool,
     /// Input tokens and window, seeded by the interactive host and refreshed
     /// during the tool loop. `None` keeps CompactContext unavailable.
     context_usage: Option<(u64, u64)>,

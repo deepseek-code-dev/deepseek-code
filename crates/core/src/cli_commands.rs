@@ -89,6 +89,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/mcp", "Configured MCP servers"),
     ("/mode", "Inspect, create, configure, or switch modes (MCP & skill profiles): [ID|list|use ID|delete ID]"),
     ("/provider", "Inspect/configure providers: [ID|list|refresh [ID]|add|edit ID]"),
+    ("/vault", "Manage credentials locally in a private terminal panel"),
     ("/model", "Inspect/switch models: [ID|list|refresh]"),
     ("/test", "Test provider with an isolated request"),
     (

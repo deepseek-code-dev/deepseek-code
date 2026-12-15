@@ -14,6 +14,7 @@ deepseek-code-acp = { path = "../acp" }
 deepseek-code-app-server = { path = "../app-server" }
 deepseek-code-headless = { path = "../headless" }
 deepseek-code-core = { path = "../core", default-features = false }
+deepseek-code-vault = { path = "../vault" }
 deepseek-code-im = { path = "../im" }
 futures = "0.3"
 # Signing in to and chatting with a dc-server (`dcl server`); same features as core.

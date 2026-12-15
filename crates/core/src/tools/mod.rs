@@ -93,6 +93,7 @@ pub(crate) mod pty_transport;
 mod shell_discovery;
 pub(crate) mod shell_input;
 mod shell_tool_description;
+pub(crate) mod vault;
 mod web;
 pub(crate) mod web_playwright;
 pub(crate) use web::{execute_approved_http_fetch_async, http_url, validate_plaintext_http_input, HttpFallbackRequired};
@@ -424,6 +425,7 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
     ];
 
     defs.extend(cua_repl::definitions());
+    defs.extend(vault::definitions());
     defs.push(browser::definition());
     defs.push(ToolDefinition {
         summary: Some("Legacy global-coordinate mouse/keyboard input and full-screen screenshots (prefer cua_js / ToolLoad computer_use for Accessibility computer use)".into()),

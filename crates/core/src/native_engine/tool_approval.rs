@@ -813,7 +813,8 @@ impl ToolLoopExecutor {
             pre_tool_hook: false,
         });
         let result =
-            Box::pin(self.dispatch_tool_call(tool, &actual, id, provider_id, body_start)).await;
+            Box::pin(self.dispatch_tool_call(tool, &actual, id, provider_id, body_start, false))
+                .await;
         self.approved_call = None;
         result
     }

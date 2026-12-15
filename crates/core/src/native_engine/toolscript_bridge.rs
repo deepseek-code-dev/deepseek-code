@@ -126,6 +126,9 @@ const UNSUPPORTED_LIFECYCLE: &[&str] = &[
 ];
 
 fn unsupported_nested_tool(name: &str, input: &Value) -> Option<String> {
+    if crate::tools::vault::is_vault(name) {
+        return Some("Vault tools require a direct local main-session call".into());
+    }
     if crate::super_agent::tester::assignment::tester_tool(name, input) {
         return Some("Call this tool directly from the assigned Tester turn".into());
     }
@@ -816,6 +819,13 @@ mod abandoned_body_tests {
     use crate::native_engine::engine_core::ReasoningMode;
     use crate::native_engine::provider_manager::ResolvedProvider;
     use serde_json::json;
+
+    #[test]
+    fn vault_calls_are_rejected_before_nested_dispatch() {
+        for name in ["VaultList", "VaultRequest", "VaultExec"] {
+            assert!(unsupported_nested_tool(name, &json!({})).is_some());
+        }
+    }
 
     fn provider() -> ResolvedProvider {
         ResolvedProvider {

@@ -561,6 +561,144 @@ fn mark_request(executor: &mut ToolLoopExecutor) {
     executor.exposed_tools = Some(names);
 }
 
+#[tokio::test]
+async fn vault_tools_are_deferred_and_never_available_to_child_or_host_calls() {
+    let (_root, mut executor) = setup();
+    let (tx, _rx) = mpsc::channel(8);
+    executor.event_tx = tx;
+    let names = ["VaultList", "VaultRequest", "VaultExec"];
+    let load = json!({"names":names});
+    assert!(executor.execute_tool_load(&load).await.2);
+    executor.vault_frontend = true;
+    let before = request_names(&executor);
+    assert!(names.iter().all(|name| !has(&before, name)));
+    let (_, output, failed) = executor.execute_tool_load(&load).await;
+    assert!(!failed, "{output}");
+    let loaded = request_names(&executor);
+    assert!(names.iter().all(|name| has(&loaded, name)));
+    executor.delegation_depth = 1;
+    assert!(!executor.vault_available());
+    executor.delegation_depth = 0;
+    executor.subagent_hook_context = Some(("agent".into(), "test".into()));
+    assert!(!executor.vault_available());
+    executor.subagent_hook_context = None;
+    executor.host_tool = Some("VaultList".into());
+    assert!(!executor.vault_available());
+    executor.host_tool = None;
+    executor.permission_host_available = false;
+    let hidden = request_names(&executor);
+    assert!(names.iter().all(|name| !has(&hidden, name)));
+    let (_, output, failed) = executor
+        .execute_tool_call("VaultList", &json!({}), "no-host")
+        .await;
+    assert!(failed && output.contains("authorized local"), "{output}");
+}
+
+#[tokio::test]
+async fn vault_ask_is_single_use_even_in_bypass_and_never_exposes_the_secret() {
+    use crate::native_engine::permission_response::{self, PermissionResponse};
+    use crate::permissions::{rules::PermissionAction, PermissionMode};
+    use deepseek_code_vault::{Entry, Policy, Vault};
+
+    let (root, mut executor) = setup();
+    let db = Arc::new(crate::db::session_store::Stores::open(root.path()).unwrap());
+    executor = executor.with_goal_state(db).with_vault_frontend(true);
+    let (tx, mut rx) = mpsc::channel(8);
+    executor.event_tx = tx;
+    let vault = Vault::open(root.path()).unwrap();
+    vault.initialize(Some("fixture passphrase")).unwrap();
+    let entry = Entry {
+        name: "fixture".into(),
+        target: "https://example.invalid/api".into(),
+        operations: vec!["GET".into()],
+        policy: Policy::Ask,
+        ..Default::default()
+    };
+    vault.save(&entry, None, Some("not-a-real-token")).unwrap();
+    let load = json!({"names":["VaultList", "VaultRequest"]});
+    assert!(!executor.execute_tool_load(&load).await.2);
+    let (_, output, failed) = executor
+        .execute_tool_call("VaultList", &json!({}), "list")
+        .await;
+    assert!(
+        !failed && output.contains("fixture") && !output.contains("not-a-real-token"),
+        "{output}"
+    );
+    let args = json!({"credential":entry.name,"method":"GET","url":entry.target});
+    let mailbox = executor.permission_mailbox.clone();
+    for answer in [
+        PermissionResponse::Text("always_allow".into()),
+        PermissionResponse::Allow {
+            updated_input: Some(args.clone()),
+            commit: None,
+            note: None,
+        },
+        PermissionResponse::Allow {
+            updated_input: None,
+            commit: Some(Box::new(|| panic!("must not commit"))),
+            note: None,
+        },
+    ] {
+        let call = executor.execute_tool_call("VaultRequest", &args, "same-id");
+        let host = async {
+            let Some(EngineEvent::ToolPermission {
+                request_id, input, ..
+            }) = rx.recv().await
+            else {
+                panic!("expected a Vault approval");
+            };
+            assert_eq!(input["target"], entry.target);
+            assert!(!input.to_string().contains("not-a-real-token"));
+            permission_response::respond(&mailbox, &request_id, answer)
+                .await
+                .unwrap();
+        };
+        let ((_, output, failed), ()) =
+            timeout(Duration::from_secs(5), async { tokio::join!(call, host) })
+                .await
+                .unwrap();
+        assert!(failed && output.contains("one-time approval"), "{output}");
+        assert!(mailbox.lock().await.is_empty());
+    }
+    let audit = vault.audit().unwrap();
+    assert_eq!(audit.iter().filter(|line| line.contains("denied")).count(), 3);
+    let manager = executor.permission_manager.clone().unwrap();
+    manager.set_mode(PermissionMode::DontAsk);
+    let (_, output, failed) = executor
+        .execute_tool_call("VaultRequest", &args, "silent")
+        .await;
+    assert!(failed && output.contains("dontAsk"), "{output}");
+    manager.set_mode(PermissionMode::PlanMode);
+    let list = json!({});
+    assert!(executor.execute_tool_call("VaultList", &list, "plan").await.2);
+    manager.set_mode(PermissionMode::BypassPermissions);
+    let session = executor.conv_id.as_deref().unwrap();
+    manager.set_session_rules(
+        session,
+        HashMap::from([("VaultList".into(), PermissionAction::Deny)]),
+    );
+    assert!(executor.permission_hard_denial("VaultList", &list).is_some());
+    manager.set_session_rules(
+        session,
+        HashMap::from([("VaultList".into(), PermissionAction::Confirm)]),
+    );
+    let call = executor.execute_tool_call("VaultList", &list, "explicit");
+    let host = async {
+        let Some(EngineEvent::ToolPermission { request_id, .. }) = rx.recv().await else {
+            panic!("expected an explicit ask");
+        };
+        let yes = PermissionResponse::Text("yes".into());
+        permission_response::respond(&mailbox, &request_id, yes)
+            .await
+            .unwrap();
+    };
+    let ((_, output, failed), ()) =
+        timeout(Duration::from_secs(5), async { tokio::join!(call, host) })
+            .await
+            .unwrap();
+    assert!(!failed, "{output}");
+}
+
 #[test]
 fn github_write_permissions_follow_live_session_tool_switches() {
     let (root, mut executor) = setup();

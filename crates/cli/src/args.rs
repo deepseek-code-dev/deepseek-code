@@ -243,7 +243,17 @@ impl Cli {
             args[index] = "remote-control".into();
         }
         let mut command = Self::command();
-        let matches = command.try_get_matches_from_mut(args)?;
+        // clap normally echoes unexpected argv values, including a misplaced secret.
+        let vault = args.iter().any(|arg| {
+            arg == "vault" || arg.to_str().is_some_and(crate::vault_panel::is_command)
+        });
+        let matches = command.try_get_matches_from_mut(args).map_err(|error| {
+            if vault && error.use_stderr() {
+                clap::Error::raw(error.kind(), "Usage: dcl vault [list|add|update|delete|audit] [NAME]. Enter credentials only in the terminal panel.\n")
+            } else {
+                error
+            }
+        })?;
         let mut cli = Self::from_arg_matches(&matches)?;
         cli.permission_mode_explicit =
             matches.value_source("permission_mode") == Some(clap::parser::ValueSource::CommandLine);
@@ -634,6 +644,11 @@ pub enum Commands {
     Mcp {
         #[command(subcommand)]
         action: McpCommands,
+    },
+    /// Manage credentials locally. Only pass a public name, never a credential.
+    Vault {
+        #[command(subcommand)]
+        action: Option<crate::vault_panel::Command>,
     },
     /// Manage and switch modes (MCP server and skill profiles).
     Mode {

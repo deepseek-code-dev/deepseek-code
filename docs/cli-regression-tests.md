@@ -649,6 +649,13 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 1. `cargo test --locked -p deepseek-code-core --lib tools::ssh`：连接与数据库连接可以同名，列表不含密码；密码不进入 `ssh` 的参数；以 `-` 开头的主机被拒绝，以 `-` 开头的命令不会被本机 `ssh` 当成选项；非零退出、超时和超长输出都保留已有内容。
 2. 手工检查（单元测试不启动 SSH 服务）：在一次性容器里运行 `sshd`，分别用密码和密钥连接执行带引号、管道和 `exit 3` 的命令；再测密码错误。`ps` 里不应出现密码，终端里的标签应为 `SSH(连接名,命令)`。测完用 `ssh-keygen -R` 删除容器的主机记录。Windows 上还要确认密码登录可用。
 
+### H4a. Vault 凭据保管与授权
+
+1. `cargo test --locked -p deepseek-code-vault`、`cargo test --locked -p deepseek-code-core --lib vault` 和 `cargo test --locked -p deepseek-code-cli --bin dcl vault`：核对密文存储、授权范围、请求与返回值、工具加载、一次性确认和输入遮罩。
+2. 使用隔离的 `--data-dir`、本地模拟模型和随机假凭据。在真实终端打开 `/vault`，选 `M`，新增 `Basic`，编辑、取消删除、查看审计、锁定；重启后用错误和正确主密码解锁。检查终端输出、历史、模型请求和数据文件都没有明文用户名、密码或主密码。另在 macOS、Windows 和有 Secret Service 的 Linux 用 `K` 验证系统取钥与手动锁定；密钥环不可用时不应降级为明文。
+3. 让模型用 `ToolLoad` 加载 `VaultList`、`VaultRequest`、`VaultExec`。对指定 HTTPS 目标重复请求：`Auto` 不额外询问，`Ask` 每次只允许确认一次，拒绝后不发送，`Deny`、过期、越权、审批中修改或删除条目都不能执行。以模拟服务验证重定向、响应回显和 Pages 跨项目操作，不访问真实账户。
+4. 验证 `/vault` 带参数、排队输入、共享远控、子 Agent、SDK、MCP 和 ToolScript 不能代替本地用户解锁或批准。关闭面板后普通对话和 MCP 工具仍应可用。
+
 ### H5. `dc-grep` 的 grep 写法
 
 `cargo test --locked -p deepseek-code-core --lib brush_dc_builtins`：接受 `-r`、`-rn`、`-C3`、`-E`、`-F`、`-w`、`-e`、`--include`、`--exclude`、`--exclude-dir`；多个 `--glob` 同时生效；`a\|b` 没有字面匹配时按“或”再查一次。不支持的选项（如 `-v`）仍然报错。
@@ -1367,6 +1374,7 @@ SDK 用例通过真实 CLI、本地 OpenAI mock、ToolLoad 与私有 worker 验�
 
 ## 按改动范围选择场景
 
+- `crates/vault`、`vault_panel.rs`、`tools/vault.rs` 和 `native_engine/tool_loop/vault.rs`：H4a
 - `tools/sandbox.rs`、`tools/pty_bash.rs` 的沙箱分支、`services/permission_updates.rs` 的沙箱主机与模式写入、`native_engine/tool_approval.rs` 的 read-only 拦截：见“沙箱模式与设置位置”，并跑 `cargo test --locked -p deepseek-code-cli --test sandbox` 与 `cargo test --locked -p deepseek-code-core --test mcp_tools -- sandbox full_access`
 - `terminal/editor.rs`、`terminal/live.rs` 的按键处理：A、A3、A4、B、E1、E2、E3
 - `terminal/live.rs`、`terminal/scrollback.rs`、`terminal/change_view.rs`、`terminal/tool_view.rs` 的显示：B、C、E1

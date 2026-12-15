@@ -1304,6 +1304,10 @@ impl State {
         }
         let text = self.draft.take();
         self.undo.clear();
+        if crate::vault_panel::is_command(&text) {
+            self.notices.push(crate::vault_panel::LOCAL_ONLY.into());
+            return false;
+        }
         self.remember(&text);
         self.queued.push(text.clone());
         let _ = actions.send(Action::Queue(text));
@@ -1343,6 +1347,9 @@ impl State {
     fn submit(&mut self, actions: &async_mpsc::UnboundedSender<Action>) -> Option<String> {
         let text = self.draft.take();
         self.undo.clear();
+        if crate::vault_panel::is_command(&text) {
+            return Some(crate::vault_panel::LOCAL_ONLY.into());
+        }
         if self.answer.is_none() {
             // A stashed draft comes back at the next prompt.
             let mut stash = crate::terminal::stash();
@@ -4215,6 +4222,9 @@ fn run(
                 dirty = true;
             }
         }
+        if crate::vault_panel::has_arguments(&state.draft.characters) {
+            state.draft.set(crate::vault_panel::REJECTED);
+        }
         if last_tick.elapsed() >= Duration::from_millis(120) {
             last_tick = Instant::now();
             state.frame = state.frame.wrapping_add(1);
@@ -5315,6 +5325,18 @@ mod tests {
         assert!(!state.queue_alias_key(enter, "/config", &send));
         assert!(state.submit(&send).unwrap().contains("While working"));
         assert!(receive.try_recv().is_err());
+    }
+
+    #[test]
+    fn vault_commands_never_steer_queue_or_enter_history() {
+        let mut state = State::new("mode".into());
+        let (send, mut receive) = async_mpsc::unbounded_channel();
+        state.draft.insert("/vault add private-value");
+        assert!(!state.queue_message(&send));
+        state.draft.insert("/vault private-value");
+        assert!(!state.submit(&send).unwrap().contains("private-value"));
+        assert!(receive.try_recv().is_err());
+        assert!(state.history.is_empty());
     }
 
     #[test]

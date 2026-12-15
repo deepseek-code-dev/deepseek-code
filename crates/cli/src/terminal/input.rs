@@ -547,6 +547,10 @@ impl TerminalInput {
     }
 
     pub fn queue_prompt(&mut self, prompt: String) {
+        if crate::vault_panel::is_command(&prompt) {
+            self.notice(crate::vault_panel::LOCAL_ONLY.into());
+            return;
+        }
         self.enqueue(PromptEvent::Line(prompt), true);
     }
     pub fn queue_scheduled(&mut self, prompt: String) {
@@ -814,6 +818,14 @@ impl TerminalInput {
 #[cfg(test)]
 mod recall_tests {
     use super::*;
+
+    #[test]
+    fn vault_requests_never_become_deferred_terminal_input() {
+        let mut input = TerminalInput::from(mpsc::unbounded_channel().1);
+        input.queue_prompt("/vault".into());
+        input.queue_prompt("/vault add private-value".into());
+        assert!(input.queued.is_empty());
+    }
 
     #[test]
     fn taking_prompts_back_leaves_what_the_user_cannot_see() {

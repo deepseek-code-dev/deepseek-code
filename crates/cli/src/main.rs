@@ -83,6 +83,7 @@ mod powerup;
 mod idle_compaction;
 mod prompt_suggestion;
 mod provider_panel;
+mod vault_panel;
 mod remote_client;
 mod remote_commands;
 mod remote_host;
@@ -640,6 +641,10 @@ async fn run(cli: &mut Cli) -> Result<()> {
         None => deepseek_code_core::runtime::resolve_default_data_dir()?,
     };
     let paths = RuntimePaths::new(absolute(data_dir)?)?;
+    if let Some(Commands::Vault { action }) = &cli.command {
+        ensure!(cli.prompt.is_none(), "Do not pass a prompt with dcl vault.");
+        return vault_panel::run(&paths, action.as_ref());
+    }
     if let Ok(saved) = paths.read_config() {
         deepseek_code_core::config::ui_language::set_language(saved.language.as_deref());
     }
@@ -1290,6 +1295,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
         }
     }
 
+    ensure!(!vault_panel::is_command(&prompt), "{}", vault_panel::LOCAL_ONLY);
     // Only an interactive REPL may open a saved session whose directory is
     // gone. Print, SDK, forked and init-only runs keep the strict resume.
     let interactive_resume = !single && !sdk_stream && !cli.fork_session && !cli.init_only;
@@ -2409,6 +2415,10 @@ async fn run(cli: &mut Cli) -> Result<()> {
                     let reader = input.as_ref().expect("interactive reader");
                     match remote.handle(update, &mut session, |line| reader.notice(line)).await {
                         Ok(remote_commands::Action::Prompt(prompt)) => {
+                            if vault_panel::is_command(&prompt) {
+                                reader.notice(vault_panel::LOCAL_ONLY.into());
+                                continue 'read;
+                            }
                             let origin = worker_frontend::Shutdown::explicit_action();
                             if read_only_missing {
                                 command_eprintln!("{}", session.missing_workspace_notice("the remote prompt"));
@@ -2463,6 +2473,21 @@ async fn run(cli: &mut Cli) -> Result<()> {
             } };
             fn input_origin(scheduled: bool, text: &str) -> TurnOrigin<'_> {
                 if scheduled { TurnOrigin::Scheduled } else { TurnOrigin::User(text) }
+            }
+            if vault_panel::is_command(&line) {
+                if line.trim() != "/vault" || scheduled || composer.is_pending() || remote.is_connected()
+                    || !matches!(action, worker_frontend::ActionOrigin::Explicit(_))
+                    || input.as_ref().is_none_or(|reader| reader.is_fixture())
+                {
+                    command_eprintln!("{}", vault_panel::LOCAL_ONLY);
+                } else if worker_frontend::Shutdown::dispatch(action).is_ok() {
+                    idle_compaction.cancel_or_drain(&session, &paths, input.as_ref());
+                    if let Err(error) = vault_panel::run(&paths, None) {
+                        command_eprintln!("Vault: {error}");
+                    }
+                    session.attach_vault_frontend();
+                }
+                continue;
             }
             let submission = prompt_submission(scheduled, read_only_missing, &mut composer, line);
             use terminal::prompt::Input;

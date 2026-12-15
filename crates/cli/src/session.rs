@@ -953,9 +953,35 @@ impl Session {
             crate::local_coordination::RegistrationMode::Automatic,
             None,
             !cli.fork_session,
-            McpHost::RemoteWorker,
+            if Self::local_vault(paths) {
+                McpHost::Local
+            } else {
+                McpHost::RemoteWorker
+            },
         )
         .await
+    }
+
+    fn local_vault(paths: &RuntimePaths) -> bool {
+        std::env::var_os(crate::remote_host::HOST_ENV).is_none()
+            && std::env::var_os(deepseek_code_core::services::background_sessions::CONTROL_ENV)
+                .is_none()
+            && deepseek_code_vault::Vault::open(&paths.data_dir)
+                .is_ok_and(|vault| vault.available_to_frontend())
+    }
+
+    /// Keep the unlocked key in this terminal. Move subsequent foreground turns
+    /// to the local engine, not the persistent worker or its control directory.
+    pub(crate) fn attach_vault_frontend(&mut self) {
+        if self.uses_worker() && Self::local_vault(&self.paths) {
+            let manager = Arc::new(McpServerManager::new(self.paths.data_dir.join("mcp-servers.json")));
+            self.engine.set_mcp_registry(Arc::new(
+                McpToolRegistry::new(manager.clone())
+                    .with_ide(self.ide.clone())
+                    .with_sdk(self.sdk_mcp.clone()),
+            ));
+            self.mcp = Some(manager);
+        }
     }
 
     pub(crate) async fn open_with_registration_inner(
@@ -3188,6 +3214,13 @@ impl Session {
             && !cli.print_short
             && !crate::display_commands::load(self)?.focus;
         let local_terminal = self.prepare_request_host(input.is_some()).await?;
+        self.engine.set_vault_frontend(
+            matches!(origin, TurnOrigin::User(_))
+                && input.as_ref().is_some_and(|reader| !reader.is_fixture())
+                && self.sdk_permissions.is_none()
+                && self.remote_relay().is_none()
+                && Self::local_vault(&self.paths),
+        );
         chat_request.context_boundary = context_boundary;
         chat_request.assistant_message_id = Some(assistant_id.clone());
         chat_request.messages = history;
@@ -3783,6 +3816,23 @@ impl Session {
                     },
                     EngineEvent::ToolPermission { request_id, tool_use_id, tool_name, input: tool_input } => {
                         progress.clear();
+                        if matches!(tool_name.as_str(), "VaultList" | "VaultRequest" | "VaultExec") {
+                            let mut completion = self.engine.permission_completion(&request_id).await;
+                            if *completion.borrow() { continue; }
+                            let mut allow = false;
+                            if input.is_some() && self.sdk_permissions.is_none() && self.remote_relay().is_none() && Self::local_vault(&self.paths) {
+                                let question = format!("{tool_name}\n{tool_input}\nAllow this Vault operation once? [y/N]");
+                                let answer = tokio::select! {
+                                    biased;
+                                    _ = completion.changed() => continue,
+                                    answer = turn_answer(self, &mut progress, input, question) => answer?,
+                                };
+                                allow = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+                            }
+                            let _ = self.engine.resume_with_answer(&request_id, if allow { "yes" } else { "no" }.into()).await;
+                            progress.set_activity("Working");
+                            continue;
+                        }
                         let auto = tool_name != "ExitPlanMode" && self.approval_auto_available().await;
                         let mut approval = (tool_name != "ExitPlanMode").then(|| crate::terminal::tool_view::approval(&tool_name, &tool_input, Some(&self.workspace), auto));
                         if let (Some(approval), Some(origin)) = (&mut approval, deepseek_code_core::native_engine::permission_response::toolscript_origin(&request_id)) {

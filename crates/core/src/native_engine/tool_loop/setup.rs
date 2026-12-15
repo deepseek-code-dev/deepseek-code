@@ -38,6 +38,7 @@ impl ToolLoopExecutor {
             approval_origin: None,
             toolscript_hosts: Vec::new(),
             local_goal_frontend: false,
+            vault_frontend: false,
             context_usage: None,
             requested_compaction: None,
             suggestion: None,
@@ -455,6 +456,11 @@ impl ToolLoopExecutor {
 
     pub fn with_local_goal_frontend(mut self, enabled: bool) -> Self {
         self.local_goal_frontend = enabled;
+        self
+    }
+
+    pub(crate) fn with_vault_frontend(mut self, enabled: bool) -> Self {
+        self.vault_frontend = enabled;
         self
     }
 

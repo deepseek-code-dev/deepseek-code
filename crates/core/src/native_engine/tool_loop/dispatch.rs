@@ -49,8 +49,15 @@ impl ToolLoopExecutor {
         provider_id: &'a str,
     ) -> futures::future::BoxFuture<'a, CallStep> {
         Box::pin(async move {
-            self.dispatch_tool_call(tool_name, tool_input, tool_use_id, provider_id, &mut None)
-                .await
+            self.dispatch_tool_call(
+                tool_name,
+                tool_input,
+                tool_use_id,
+                provider_id,
+                &mut None,
+                false,
+            )
+            .await
         })
     }
 
@@ -61,6 +68,7 @@ impl ToolLoopExecutor {
         _tool_use_id: &str,
         provider_id: &str,
         body_start: &mut Option<std::time::Instant>,
+        hook_asks: bool,
     ) -> CallStep {
         if let Err(error) = self.refresh_provider() {
             return CallStep::Finished((tool_input.clone(), error.to_string(), true));
@@ -563,6 +571,15 @@ impl ToolLoopExecutor {
             ));
         }
 
+        if crate::tools::vault::is_vault(tool_name) {
+            *body_start = Some(std::time::Instant::now());
+            let result =
+                Box::pin(self.run_vault(tool_name, tool_input, _tool_use_id, hook_asks)).await;
+            return CallStep::Finished(match result {
+                Ok(value) => (tool_input.clone(), value.to_string(), false),
+                Err(error) => (tool_input.clone(), error.to_string(), true),
+            });
+        }
         let permission_result = self
             .check_permission_with(tool_name, tool_input, _tool_use_id)
             .await;

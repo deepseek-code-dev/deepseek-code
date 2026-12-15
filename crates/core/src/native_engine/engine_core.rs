@@ -381,6 +381,7 @@ pub struct QueryEngine {
     auto_manual_interactive: std::sync::atomic::AtomicBool,
     permission_host_available: std::sync::atomic::AtomicBool,
     local_goal_frontend: std::sync::atomic::AtomicBool,
+    vault_frontend: std::sync::atomic::AtomicBool,
     /// The active history's estimated tokens and the model window, snapshotted
     /// by an interactive host. `None` keeps CompactContext unavailable.
     context_usage: std::sync::Mutex<Option<(u64, u64)>>,
@@ -985,6 +986,7 @@ impl QueryEngine {
             auto_manual_interactive: std::sync::atomic::AtomicBool::new(false),
             permission_host_available: std::sync::atomic::AtomicBool::new(true),
             local_goal_frontend: std::sync::atomic::AtomicBool::new(false),
+            vault_frontend: std::sync::atomic::AtomicBool::new(false),
             context_usage: std::sync::Mutex::new(None),
             bundled_resources: Arc::default(),
             owned_children: Default::default(),
@@ -1012,8 +1014,12 @@ impl QueryEngine {
     }
 
     pub fn with_mcp_registry(mut self, registry: Arc<McpToolRegistry>) -> Self {
-        self.mcp_registry = Some(registry);
+        self.set_mcp_registry(registry);
         self
+    }
+
+    pub fn set_mcp_registry(&mut self, registry: Arc<McpToolRegistry>) {
+        self.mcp_registry = Some(registry);
     }
 
     pub fn with_skills_manager(mut self, manager: Arc<Mutex<SkillsManager>>) -> Self {
@@ -1053,6 +1059,11 @@ impl QueryEngine {
     }
     pub fn set_local_goal_frontend(&self, enabled: bool) {
         self.local_goal_frontend
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// Only for turns authorized by the attached local foreground terminal.
+    pub fn set_vault_frontend(&self, enabled: bool) {
+        self.vault_frontend
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
     /// Only an interactive host that can show the next prompt sets this.
@@ -1694,6 +1705,10 @@ impl QueryEngine {
             })
             .map(|tool| crate::prompt::catalog_revision(&tool.name, tool))
             .collect::<Result<Vec<_>>>()?;
+        let vault_frontend = self.vault_frontend.load(std::sync::atomic::Ordering::Relaxed)
+            && self
+                .permission_host_available
+                .load(std::sync::atomic::Ordering::Relaxed);
         let (loadable_builtin, loadable_mcp) = if tool_load_available {
             let goal_proposals = self
                 .local_goal_frontend
@@ -1721,6 +1736,9 @@ impl QueryEngine {
             catalog.extend(mcp_tools.iter().filter(|tool| crate::mcp::tool_executor::is_resource_tool(&tool.name)).cloned());
             if self.mcp_registry.is_none() {
                 catalog.retain(|tool| tool.name != "McpInstall");
+            }
+            if !vault_frontend {
+                catalog.retain(|tool| !crate::tools::vault::is_vault(&tool.name));
             }
             let catalog = customization.described(catalog);
             crate::native_engine::tool_loop::loadable_tool_lists(
@@ -2327,6 +2345,7 @@ impl QueryEngine {
             self.local_goal_frontend
                 .load(std::sync::atomic::Ordering::Relaxed),
         )
+        .with_vault_frontend(vault_frontend)
         .with_context_usage(
             *self
                 .context_usage
