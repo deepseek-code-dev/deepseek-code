@@ -91,13 +91,23 @@ impl Model {
         options: SynthesisOptions,
         cancel: &CancellationToken,
     ) -> Result<Vec<f32>> {
-        let passages = passages(text, language);
+        #[cfg(target_arch = "x86_64")]
+        let balanced =
+            self.batch.is_some() && rayon::current_num_threads() >= projection::MAX_BATCH;
+        #[cfg(not(target_arch = "x86_64"))]
+        let balanced = false;
+        let passages = passages(text, language, balanced);
         #[cfg(target_arch = "x86_64")]
         if let Some(batch) = &self.batch {
             // Long unbroken text is more likely to exceed the bounded decoder
             // window. Start it directly with the incremental streaming decoder.
             if passages.iter().all(|p| p.chars().count() <= 64) {
-                return batch.render(&self.workers[0], &passages, language, &options, cancel);
+                let mut pcm =
+                    batch.render(&self.workers[0], &passages, language, &options, cancel)?;
+                if passages.len() > 1 {
+                    shorten_silent_gaps(&mut pcm);
+                }
+                return Ok(pcm);
             }
         }
         let remaining = Mutex::new(options.max_length);
@@ -107,6 +117,29 @@ impl Model {
             ensure!(options.max_length > 0, "TTS frame limit reached");
             stream(worker, text, language, options, cancel, &remaining)
         })
+    }
+}
+
+// Occasionally the model generates several seconds of near-zero audio before
+// resuming mid-passage. Only shorten interior gaps with a peak below -60 dBFS
+// for two seconds. Keep 400 ms on either side, including the original edges.
+#[cfg(target_arch = "x86_64")]
+fn shorten_silent_gaps(pcm: &mut Vec<f32>) {
+    use talechime_qwen3_tts::SAMPLES_PER_FRAME as FRAME;
+    let mut quiet = 0;
+    let mut gaps = Vec::new();
+    for (i, frame) in pcm.chunks_exact(FRAME).enumerate() {
+        if frame.iter().all(|s| s.abs() < 0.001) {
+            quiet += 1;
+            continue;
+        }
+        if quiet >= 25 && i > quiet {
+            gaps.push((i - quiet + 5) * FRAME..(i - 5) * FRAME);
+        }
+        quiet = 0;
+    }
+    for gap in gaps.into_iter().rev() {
+        pcm.drain(gap);
     }
 }
 
@@ -174,9 +207,16 @@ fn render<W: Send>(
     Ok(output.concat())
 }
 
-fn passages(text: String, language: Language) -> Vec<String> {
+fn passages(text: String, language: Language, balanced: bool) -> Vec<String> {
     if language != Language::Chinese {
         return vec![text];
+    }
+    if balanced && text.chars().nth(64).is_some() {
+        let parts = balanced_passages(&spoken_units(&text));
+        // Do not push an otherwise batchable input into the streaming fallback.
+        if parts.iter().all(|p| p.chars().count() <= 64) {
+            return parts;
+        }
     }
     let mut passages = Vec::new();
     let mut start = 0;
@@ -200,6 +240,64 @@ fn passages(text: String, language: Language) -> Vec<String> {
         passages.push(spoken_units(rest));
     }
     passages
+}
+
+// Measure after expanding units. A long passage can keep an entire weight
+// scan running for just one lane. Prefer a sentence boundary; when the next
+// clause would exceed the target, back up to the preceding comma instead.
+fn balanced_passages(text: &str) -> Vec<String> {
+    const TARGET: usize = 34;
+    const MIN_CLAUSE: usize = 12;
+    let mut parts = Vec::new();
+    let mut remaining = text.chars().filter(|c| !c.is_whitespace()).count();
+    let mut start = 0;
+    let mut length = 0;
+    let mut comma: Option<(usize, usize)> = None;
+    let mut depth = 0usize;
+    for (i, c) in text.char_indices() {
+        if !c.is_whitespace() {
+            length += 1;
+            remaining -= 1;
+        }
+        match c {
+            '（' | '(' | '“' | '「' => depth += 1,
+            '）' | ')' | '”' | '」' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth != 0 {
+            continue;
+        }
+        let end = i + c.len_utf8();
+        let stop = matches!(c, '。' | '！' | '？' | '；' | '\n') || end == text.len();
+        if !stop && c != '，' {
+            continue;
+        }
+        if let Some((split, before)) = comma {
+            if length > TARGET && (!stop || length - before >= MIN_CLAUSE) {
+                parts.push(text[start..split].trim().to_owned());
+                start = split;
+                length -= before;
+                comma = None;
+            }
+        }
+        // Leave enough text for the next passage, even with repeated stops.
+        if remaining < MIN_CLAUSE {
+            continue;
+        }
+        if stop && length >= MIN_CLAUSE {
+            parts.push(text[start..end].trim().to_owned());
+            start = end;
+            length = 0;
+            comma = None;
+        } else if c == '，' && length >= MIN_CLAUSE {
+            comma = Some((end, length));
+        }
+    }
+    let rest = text[start..].trim();
+    if !rest.is_empty() {
+        parts.push(rest.to_owned());
+    }
+    parts
 }
 
 fn spoken_units(text: &str) -> String {
@@ -231,6 +329,34 @@ fn spoken_units(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn only_shortens_long_interior_silence() {
+        use talechime_qwen3_tts::SAMPLES_PER_FRAME as FRAME;
+        let gap = |frames: usize| vec![0.0005; frames * FRAME];
+        let mut normal = gap(30);
+        for n in [24, 14, 14] {
+            normal.push(0.001);
+            normal.extend(gap(n + 1).into_iter().skip(1));
+        }
+        let voice = vec![-0.25; FRAME];
+        let sample = |a, b| {
+            [
+                normal.clone(),
+                voice.clone(),
+                gap(a),
+                voice.clone(),
+                gap(b),
+                voice.clone(),
+                gap(30),
+            ]
+            .concat()
+        };
+        let mut pcm = sample(25, 90);
+        shorten_silent_gaps(&mut pcm);
+        assert_eq!(pcm, sample(10, 10));
+    }
 
     #[test]
     fn renders_each_passage_once_and_restores_input_order() -> Result<()> {
@@ -327,14 +453,53 @@ mod tests {
         let ending = "注意安全";
         let text = format!("{heading}\r\n\r\n{sentence}\n\n{ending}");
         assert_eq!(
-            passages(text, Language::Chinese),
+            passages(text, Language::Chinese, false),
             [heading, sentence, ending]
         );
         let clause = "雪".repeat(32);
         let text = format!("{clause}，{ending}");
-        let parts = passages(text.clone(), Language::Chinese);
+        let parts = passages(text.clone(), Language::Chinese, false);
         assert_eq!(parts.len(), 2);
         assert_eq!(parts.concat(), text);
+    }
+
+    #[test]
+    fn balances_spoken_units_at_commas_outside_parentheses() {
+        let heading = "周末天气（1 月 5 日，周日）的最新情况：";
+        let forecast = "早晨多云，沿海地区可能会有短时降雨，最高气温 7℃，最低 -2℃，湿度 50–80%，西南风 2–3 级、阵风 4–5 级。";
+        let text = format!("{heading}\r\n\r\n{forecast}");
+        let parts = passages(text, Language::Chinese, true);
+        assert_eq!(
+            parts,
+            [
+                heading,
+                "早晨多云，沿海地区可能会有短时降雨，最高气温 7摄氏度，",
+                "最低 零下2摄氏度，湿度 百分之50到百分之80，",
+                "西南风 2到3 级、阵风 4到5 级。",
+            ]
+        );
+        let quoted = format!(
+            "{}（日期，星期）{}，{}。",
+            "晴".repeat(22),
+            "雨".repeat(9),
+            "雪".repeat(16)
+        );
+        let parts = balanced_passages(&quoted);
+        assert_eq!(parts.len(), 2);
+        assert!(parts[0].contains("（日期，星期）"));
+        assert_eq!(parts.concat(), quoted);
+    }
+
+    #[test]
+    fn keeps_short_endings_and_falls_back_for_an_oversized_passage() {
+        for ending in ["。注意！", "，雨，雪。", "！？？\n"] {
+            let text = format!("{}{ending}", "晴".repeat(34));
+            assert_eq!(balanced_passages(&text), [text.trim()]);
+        }
+        let text = format!("（{}，{}）。", "晴".repeat(35), "雪".repeat(35));
+        let original = passages(text.clone(), Language::Chinese, false);
+        assert_eq!(original.len(), 2);
+        assert_eq!(passages(text, Language::Chinese, true), original);
     }
 
     #[test]
@@ -347,7 +512,9 @@ mod tests {
             ),
             ("晴".repeat(500), Language::Chinese),
         ] {
-            assert_eq!(passages(text.clone(), language), [text]);
+            for balanced in [true, false] {
+                assert_eq!(passages(text.clone(), language, balanced), [text.clone()]);
+            }
         }
     }
 }

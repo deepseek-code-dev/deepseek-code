@@ -245,7 +245,17 @@ mod tests {
 
     #[test]
     fn paired_queries_match_repeated_kv_heads() -> Result<()> {
-        for (batch, len) in [(8, 3), (8, 16), (1, 31), (1, 128), (1, 129), (1, 257)] {
+        for (batch, len) in [
+            (8, 3),
+            (8, 16),
+            (9, 3),
+            (10, 3),
+            (10, 16),
+            (1, 31),
+            (1, 128),
+            (1, 129),
+            (1, 257),
+        ] {
             let rand = |heads, n| Tensor::randn(0f32, 1., (batch, heads, n, 128), &Device::Cpu);
             let (q, k) = (rand(16, 1)?, rand(8, len)?);
             // The predictor's concatenated values can be stored time-major.

@@ -1,11 +1,11 @@
-//! One weight scan for up to eight independent single-token projections.
+//! One weight scan for up to ten independent single-token projections.
 //! Only checkpoint weights are BF16; neither activations nor sums are rounded.
 
 use anyhow::{ensure, Context, Result};
 use candle_core::{CpuStorage, DType, Device, Storage, Tensor};
 use rayon::prelude::*;
 
-pub(super) const MAX_BATCH: usize = 8;
+pub(super) const MAX_BATCH: usize = 10;
 
 pub(super) fn supported() -> bool {
     is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
@@ -39,6 +39,8 @@ impl Projection {
             5 => self.apply::<5>(&x, rows, width)?,
             6 => self.apply::<6>(&x, rows, width)?,
             7 => self.apply::<7>(&x, rows, width)?,
+            8 => self.apply::<8>(&x, rows, width)?,
+            9 => self.apply::<9>(&x, rows, width)?,
             MAX_BATCH => self.apply::<MAX_BATCH>(&x, rows, width)?,
             _ => anyhow::bail!("invalid decode batch size"),
         };

@@ -9,6 +9,7 @@ use super::{
 };
 use anyhow::{ensure, Context, Result};
 use candle_core::{DType, Device, Tensor};
+use ring::rand::{SecureRandom, SystemRandom};
 use std::{collections::HashMap, sync::Mutex};
 use talechime_qwen3_tts::{
     codec_tokens::{CODEC_EOS, CODEC_VOCAB_SIZE},
@@ -21,6 +22,20 @@ use tokio_util::sync::CancellationToken;
 
 // Bound full-passage waveform maps; use streaming for unusually long speech.
 const MAX_DECODE_FRAMES: usize = 224;
+
+// TaleChime 0.4.1's unseeded draws stay below 0.06 over our frame budget.
+// Use its seeded PCG independently per passage, preserving explicit seeds
+// and the existing single-passage path.
+fn passage_seed(seed: Option<u64>, passages: usize) -> Result<Option<u64>> {
+    if seed.is_some() || passages <= 1 {
+        return Ok(seed);
+    }
+    let mut bytes = [0; 8];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("cannot seed TTS sampling"))?;
+    Ok(Some(u64::from_ne_bytes(bytes)))
+}
 
 pub(super) struct Batch {
     tokenizer: TextTokenizer,
@@ -106,7 +121,8 @@ impl Batch {
             while active.len() < capacity {
                 let Some(i) = jobs.pop() else { break };
                 ensure!(!cancel.is_cancelled(), "synthesis cancelled");
-                let p = self.start(i, &texts[i], language, &config, options.seed)?;
+                let seed = passage_seed(options.seed, texts.len())?;
+                let p = self.start(i, &texts[i], language, &config, seed)?;
                 if Some(p.token) != config.eos_token_id {
                     active.push(p);
                 }
@@ -136,14 +152,10 @@ impl Batch {
                     // Restart only this outlier in the bounded streaming decoder,
                     // rather than cutting its history or allocating an unbounded WAV.
                     let budget = Mutex::new(remaining + p.frames.len());
-                    let samples = stream(
-                        fallback,
-                        &texts[p.index],
-                        language,
-                        options.clone(),
-                        cancel,
-                        &budget,
-                    )?;
+                    let mut retry = options.clone();
+                    retry.seed = passage_seed(options.seed, texts.len())?;
+                    let samples =
+                        stream(fallback, &texts[p.index], language, retry, cancel, &budget)?;
                     remaining = budget.into_inner().unwrap();
                     samples
                 };
@@ -262,7 +274,19 @@ mod tests {
     use std::time::Instant;
 
     #[test]
-    #[ignore = "requires 0.6B weights, AVX2/FMA and eight CPU threads"]
+    fn seeds_only_implicit_multi_passage_sampling() -> Result<()> {
+        assert_eq!(passage_seed(None, 1)?, None);
+        for n in [1, 2, MAX_BATCH + 1] {
+            for seed in [0, 42, u64::MAX] {
+                assert_eq!(passage_seed(Some(seed), n)?, Some(seed));
+            }
+        }
+        assert!(passage_seed(None, 2)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires 0.6B weights, AVX2/FMA and ten CPU threads"]
     fn batched_predictor_matches_streaming_pcm() -> Result<()> {
         ensure!(projection::supported() && rayon::current_num_threads() >= MAX_BATCH);
         let path = std::env::var("TTS_TEST_MODEL")?;
@@ -278,6 +302,8 @@ mod tests {
             "能见度降低",
             "最低气温零下四摄氏度",
             "出门注意防滑",
+            "今晚有冻雨",
+            "路面容易结冰",
         ]
         .map(str::to_owned);
         let options = SynthesisOptions {
