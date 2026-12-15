@@ -30,18 +30,26 @@ impl Projection {
         let (batch, seq, width) = input.dims3()?;
         let (rows, cols) = self.weights.dims2()?;
         ensure!(seq == 1 && width == cols, "invalid decode input");
-        let x = input.flatten_all()?.to_vec1::<f32>()?;
+        // Borrow contiguous activations while packing the tiles. The first
+        // predictor head can instead be a strided view of the prefill.
+        let input = input.contiguous()?;
+        let (storage, layout) = input.storage_and_layout();
+        let Storage::Cpu(CpuStorage::F32(data)) = &*storage else {
+            anyhow::bail!("expected F32 CPU activations");
+        };
+        let (start, end) = layout.contiguous_offsets().context("strided activations")?;
+        let x = &data[start..end];
         let data = match batch {
-            1 => self.apply::<1>(&x, rows, width)?,
-            2 => self.apply::<2>(&x, rows, width)?,
-            3 => self.apply::<3>(&x, rows, width)?,
-            4 => self.apply::<4>(&x, rows, width)?,
-            5 => self.apply::<5>(&x, rows, width)?,
-            6 => self.apply::<6>(&x, rows, width)?,
-            7 => self.apply::<7>(&x, rows, width)?,
-            8 => self.apply::<8>(&x, rows, width)?,
-            9 => self.apply::<9>(&x, rows, width)?,
-            MAX_BATCH => self.apply::<MAX_BATCH>(&x, rows, width)?,
+            1 => self.apply::<1>(x, rows, width)?,
+            2 => self.apply::<2>(x, rows, width)?,
+            3 => self.apply::<3>(x, rows, width)?,
+            4 => self.apply::<4>(x, rows, width)?,
+            5 => self.apply::<5>(x, rows, width)?,
+            6 => self.apply::<6>(x, rows, width)?,
+            7 => self.apply::<7>(x, rows, width)?,
+            8 => self.apply::<8>(x, rows, width)?,
+            9 => self.apply::<9>(x, rows, width)?,
+            MAX_BATCH => self.apply::<MAX_BATCH>(x, rows, width)?,
             _ => anyhow::bail!("invalid decode batch size"),
         };
         Ok(Tensor::from_vec(data, (batch, 1, rows), &Device::Cpu)?)
@@ -64,12 +72,20 @@ impl Projection {
             .par_chunks_mut(chunk)
             .zip(weights[start..end].par_chunks(chunk * width))
             .for_each(|(out, w)| {
-                // SAFETY: check both target features on the executing CPU.
-                assert!(supported());
-                unsafe {
-                    project_rows(w, width, &tiles, out, |x| {
-                        f32::from_bits(u32::from(x.to_bits()) << 16)
-                    })
+                // SAFETY: check the selected kernel's features on the executing CPU.
+                if N >= 9 && is_x86_feature_detected!("avx512f") {
+                    unsafe {
+                        project_wide(w, width, &tiles, out, |x| {
+                            f32::from_bits(u32::from(x.to_bits()) << 16)
+                        })
+                    }
+                } else {
+                    assert!(supported());
+                    unsafe {
+                        project_rows(w, width, &tiles, out, |x| {
+                            f32::from_bits(u32::from(x.to_bits()) << 16)
+                        })
+                    }
                 }
             });
         if N == 1 {
@@ -105,18 +121,54 @@ fn project_rows<T: Copy, const N: usize>(
                 }
             }
         }
-        // Match gemm 0.19's F32 AVX2 GEMV: eight accumulators of eight
-        // lanes, pairwise reduction first, then sum lanes in order. Changing
-        // the addition order can change an argmax later in the frame.
-        for (d, v) in dst.iter_mut().zip(sums) {
-            *d = (0..8)
-                .map(|i| {
-                    ((v[i] + v[i + 8]) + (v[i + 16] + v[i + 24]))
-                        + ((v[i + 32] + v[i + 40]) + (v[i + 48] + v[i + 56]))
-                })
-                .sum();
-        }
+        *dst = sums.map(reduce);
     }
+}
+
+// At nine or ten passages, four 16-lane sums per passage no longer fit in
+// 32 registers. Accumulate half of each 64-element block at a time instead.
+#[target_feature(enable = "avx512f")]
+fn project_wide<T: Copy, const N: usize>(
+    weights: &[T],
+    width: usize,
+    tiles: &[[[f32; 64]; N]],
+    output: &mut [[f32; N]],
+    unpack: impl Fn(T) -> f32,
+) {
+    for (row, dst) in weights.chunks_exact(width).zip(output) {
+        let mut sums = [[0f32; 64]; N];
+        // The bounded range lets LLVM prove both halves fit and keep the
+        // accumulators in registers; iterating [0, 32] can spill them.
+        for part in 0..2 {
+            let start = part * 32;
+            let mut half = [[0f32; 32]; N];
+            for (tile, block) in tiles.iter().zip(row.as_chunks::<64>().0) {
+                for j in 0..32 {
+                    let w = unpack(block[start + j]);
+                    for b in 0..N {
+                        half[b][j] = w.mul_add(tile[b][start + j], half[b][j]);
+                    }
+                }
+            }
+            for b in 0..N {
+                sums[b][start..start + 32].copy_from_slice(&half[b]);
+            }
+        }
+        *dst = sums.map(reduce);
+    }
+}
+
+// Match gemm 0.19's F32 AVX2 GEMV: eight accumulators of eight lanes,
+// pairwise reduction first, then sum lanes in order. Changing the addition
+// order can change an argmax later in the frame.
+#[inline(always)]
+fn reduce(v: [f32; 64]) -> f32 {
+    (0..8)
+        .map(|i| {
+            ((v[i] + v[i + 8]) + (v[i + 16] + v[i + 24]))
+                + ((v[i + 32] + v[i + 40]) + (v[i + 48] + v[i + 56]))
+        })
+        .sum()
 }
 
 #[cfg(test)]
@@ -142,6 +194,32 @@ mod tests {
     }
 
     #[test]
+    fn wide_and_avx2_kernels_match_for_nine_and_ten_passages() {
+        if !supported() || !is_x86_feature_detected!("avx512f") {
+            return;
+        }
+        fn check<const N: usize>() {
+            let width = 3 * 64;
+            let weights = (0..5 * width)
+                .map(|i| (i as f32 * 0.31).sin())
+                .collect::<Vec<_>>();
+            let tiles: [[[f32; 64]; N]; 3] = std::array::from_fn(|i| {
+                std::array::from_fn(|b| std::array::from_fn(|j| ((i + b * 3 + j) as f32).cos()))
+            });
+            let mut expected = [[0.; N]; 5];
+            let mut actual = [[0.; N]; 5];
+            // SAFETY: both kernels' target features were checked above.
+            unsafe {
+                project_rows(&weights, width, &tiles, &mut expected, |x| x);
+                project_wide(&weights, width, &tiles, &mut actual, |x| x);
+            }
+            assert_eq!(actual, expected);
+        }
+        check::<9>();
+        check::<10>();
+    }
+
+    #[test]
     fn batched_rows_match_independent_candle_projections() -> Result<()> {
         if !supported() {
             return Ok(());
@@ -152,7 +230,8 @@ mod tests {
             let projection = Projection::new(&w)?;
             let wt = w.to_dtype(DType::F32)?.t()?;
             for batch in 1..=MAX_BATCH {
-                let x = Tensor::randn(0f32, 1., (batch, 1, width), &Device::Cpu)?;
+                let x =
+                    Tensor::randn(0f32, 1., (batch, 2, width), &Device::Cpu)?.narrow(1, 1, 1)?;
                 let actual = projection.forward(&x)?.to_vec3::<f32>()?;
                 for (i, row) in actual.iter().enumerate() {
                     assert_eq!(*row, x.get(i)?.matmul(&wt)?.to_vec2::<f32>()?);

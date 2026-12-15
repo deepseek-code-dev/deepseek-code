@@ -3,7 +3,7 @@
 
 use super::projection::Projection;
 use anyhow::{Context, Result};
-use candle_core::{DType, Device, Tensor, D};
+use candle_core::{DType, Device, Layout, Storage, Tensor, D};
 use candle_nn::{ops, VarBuilder};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -198,15 +198,22 @@ impl Layer {
     ) -> Result<Tensor> {
         let batch = x.dim(0)?;
         let input = ops::rms_norm(x, &self.input_norm, EPS)?;
-        let q = self.q.forward(&input)?.reshape((batch, 16, 1, 128))?;
-        let k = self.k.forward(&input)?.reshape((batch, 8, 1, 128))?;
-        let v = self.v.forward(&input)?.reshape((batch, 8, 1, 128))?;
-        let q = ops::rms_norm(&q, &self.q_norm, EPS)?;
-        let k = ops::rms_norm(&k, &self.k_norm, EPS)?;
+        // Let workers finishing one projection take rows from the others.
+        let (q, (k, v)) = rayon::join(
+            || self.q.forward(&input),
+            || rayon::join(|| self.k.forward(&input), || self.v.forward(&input)),
+        );
+        let q = ops::rms_norm(&q?.reshape((batch, 16, 1, 128))?, &self.q_norm, EPS)?;
+        let k = ops::rms_norm(&k?.reshape((batch, 8, 1, 128))?, &self.k_norm, EPS)?;
+        let v = v?.reshape((batch, 8, 1, 128))?;
         let attn = attend(&q, &k, &v)?;
         let residual = (x + self.o.forward(&attn.reshape((batch, 1, ()))?)?)?;
         let h = ops::rms_norm(&residual, &self.post_norm, EPS)?;
-        let gated = (ops::silu(&self.gate.forward(&h)?)? * self.up.forward(&h)?)?;
+        let (gate, up) = rayon::join(
+            || -> Result<_> { Ok(ops::silu(&self.gate.forward(&h)?)?) },
+            || self.up.forward(&h),
+        );
+        let gated = (gate? * up?)?;
         Ok(residual.add(&self.down.forward(&gated)?)?)
     }
 }
@@ -225,8 +232,113 @@ fn attention(
 }
 
 fn grouped_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
-    // Each pair of queries attends to the same key/value head. Use two
-    // query rows per head instead of duplicating the growing history.
+    // Keep a small, bounded score buffer per worker. Very short products
+    // use a different reduction in gemm; leave those and long tails to Candle.
+    let (batch, heads, len, width) = k.dims4()?;
+    if !(3..=MAX_HISTORY).contains(&len)
+        || (heads, width) != (8, 128)
+        || v.dims() != k.dims()
+        || q.dims() != [batch, 16, 1, 128]
+        || !q.is_contiguous()
+        || k.stride()[3] != 1
+        || v.stride()[3] != 1
+        || !super::projection::supported()
+    {
+        return candle_attention(q, k, v);
+    }
+
+    let (qs, ql) = q.storage_and_layout();
+    let (ks, kl) = k.storage_and_layout();
+    let (vs, vl) = v.storage_and_layout();
+    let q = &floats(&qs)?[ql.start_offset()..];
+    let k = floats(&ks)?;
+    let v = floats(&vs)?;
+    let mut output = vec![0.; batch * 16 * 128];
+    output.par_chunks_mut(256).enumerate().for_each(|(i, dst)| {
+        let keys = History::head(k, kl, i);
+        let values = History::head(v, vl, i);
+        let queries = &q[i * 256..][..256];
+        // SAFETY: the fast path requires AVX2 and FMA.
+        unsafe { attend_pair(queries, keys, values, len, dst) };
+    });
+    Ok(Tensor::from_vec(output, (batch, 16, 1, 128), &Device::Cpu)?)
+}
+
+fn floats(storage: &Storage) -> Result<&[f32]> {
+    let Storage::Cpu(cpu) = storage else {
+        anyhow::bail!("expected CPU attention inputs");
+    };
+    Ok(cpu.as_slice()?)
+}
+
+// Concat caches can be time-major; preallocated caches and narrowed views
+// can also have padding or a nonzero offset. Only the last axis is packed.
+struct History<'a> {
+    data: &'a [f32],
+    stride: usize,
+}
+
+impl<'a> History<'a> {
+    fn head(data: &'a [f32], layout: &Layout, i: usize) -> Self {
+        let strides = layout.stride();
+        let start = layout.start_offset() + i / 8 * strides[0] + i % 8 * strides[1];
+        Self {
+            data: &data[start..],
+            stride: strides[2],
+        }
+    }
+
+    fn at(&self, t: usize) -> &[f32] {
+        &self.data[t * self.stride..][..128]
+    }
+}
+
+const MAX_HISTORY: usize = 256;
+
+// Share each key and value between its two queries. Match the contiguous
+// Candle GEMMs: accumulate scores in channel order and values in time order.
+#[target_feature(enable = "avx2,fma")]
+fn attend_pair(q: &[f32], keys: History, values: History, len: usize, dst: &mut [f32]) {
+    use candle_core::cpu::kernels::VecOps;
+
+    let mut scores = [[0.; MAX_HISTORY]; 2];
+    let scale = (1. / 128f64.sqrt()) as f32;
+    for t in 0..len {
+        let k = keys.at(t);
+        let (mut a, mut b) = (0., 0.);
+        for j in 0..128 {
+            a = k[j].mul_add(q[j], a);
+            b = k[j].mul_add(q[128 + j], b);
+        }
+        scores[0][t] = a * scale;
+        scores[1][t] = b * scale;
+    }
+    for row in &mut scores {
+        let row = &mut row[..len];
+        let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        for x in row.iter_mut() {
+            *x = (*x - max).exp();
+        }
+        let mut sum = 0.;
+        // SAFETY: use Candle's softmax reduction on exactly the live slice.
+        unsafe { f32::vec_reduce_sum(row.as_ptr(), &mut sum, row.len()) };
+        for x in row {
+            *x /= sum;
+        }
+    }
+    let mut output = [[0.; 128]; 2];
+    for t in 0..len {
+        let v = values.at(t);
+        for j in 0..128 {
+            for h in 0..2 {
+                output[h][j] = scores[h][t].mul_add(v[j], output[h][j]);
+            }
+        }
+    }
+    dst.copy_from_slice(output.as_flattened());
+}
+
+fn candle_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
     let batch = q.dim(0)?;
     let q = q.reshape((batch, 8, 2, 128))?;
     // A strided transpose changes the GEMM reduction order for short histories.
@@ -242,6 +354,33 @@ fn grouped_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attention_respects_offsets_and_time_major_keys() -> Result<()> {
+        let cpu = &Device::Cpu;
+        let batch = 3;
+        let q = Tensor::randn(0f32, 1., (batch + 1, 16, 1, 128), cpu)?.narrow(0, 1, batch)?;
+        for len in (2..=16).chain([MAX_HISTORY, MAX_HISTORY + 1]) {
+            let k = Tensor::randn(0f32, 1., (len + 1, 8, batch, 128), cpu)?
+                .narrow(0, 1, len)?
+                .transpose(0, 2)?;
+            let v = Tensor::randn(0f32, 1., (batch, 8, len + 3, 128), cpu)?.narrow(2, 2, len)?;
+            let actual = grouped_attention(&q, &k, &v)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let expected = candle_attention(&q, &k, &v)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert!(
+                actual
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .eq(expected.iter().map(|x| x.to_bits())),
+                "history length {len}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn paired_queries_match_repeated_kv_heads() -> Result<()> {
