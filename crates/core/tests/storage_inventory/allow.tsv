@@ -22,6 +22,8 @@ crates/cli/tests/tools_cli/standalone.rs	deepseek_code.db	1	f97c12b607890ff4376b
 crates/cli/tests/tools_cli/standalone.rs	peripheral_settings	1	3f38b4ab72cdebc247fe426ec407c08055d247efbf47a924b4c3d13450241b0f	standalone integration or repository fixture
 crates/cli/tests/worker_sessions/session_trust.rs	with_conn	1	9949d5a7ae8a5785b8f319bbd0cd57ec496bfb21a0eae53edeeeea929b6c9a54	Standalone task database fixture
 crates/cli/tests/worker_sessions/worktree_startup.rs	Connection::open	1	0934b9b4a8ba9437c5b2cdfe9617b48d27d792e825e26c96dbda2773a4641df4	worktree_startup integration or repository fixture
+crates/computer-use/src/ipc.rs	Connection::open	3	bdf06d42dfa67323ca689a9c301eb7d43d96fc63acb251e1226e5cd987153392	Helper dispatch, permission check and reset use a Unix socket, not SQLite
+crates/computer-use/src/ipc/probe.rs	Connection::open	2	0049be7a41d81e94b6c55ecf6f70ccd3a04bb0b3827ea34753c1803ff9b8ea70	Helper liveness and identity probes connect to a Unix socket
 crates/core/src/db/activity_tests.rs	Connection::open	2	fb05ce67c179e1af6f114383d9b2114fefd94f5409de7b4652059ba3187e9b85	activity_tests integration or repository fixture
 crates/core/src/db/activity_tests.rs	peripheral_settings	2	952cea3bdc30bf08a5b5fea13146f2b79a94f7a8e4e3bda20964d8fbbeb4c00d	activity_tests integration or repository fixture
 crates/core/src/db/activity_tests.rs	with_conn	3	0e22da1bfdf66327d4e1bca716cd9d86f85e28591ac36682bee35f418de32d65	activity_tests integration or repository fixture
@@ -82,7 +84,7 @@ crates/core/src/services/session_messages.rs	with_conn	8	c6ce85d7ae5f3d743e31219
 crates/core/src/services/session_parking.rs	peripheral_settings	1	df4385ddb55df9691f1051b21adf5beefdbcc6e897f9738d243c038b724039aa	Colocated session_parking repository fixture
 crates/core/src/services/session_permission_mode.rs	with_conn	1	5fccce3241cc33e69ef29a1490594d753a17c94c7751afdedb3f559a50461c8f	Repository retry budget fixture
 crates/core/src/services/session_workspace.rs	with_conn	2	fa6bf7ddfdcbef622fe1c9ab2792af3e9cfdbea800de28b6d15541eb8fccc73a	Workspace binding repository fixture
-crates/core/src/services/skill_usage.rs	with_conn	4	44dd060132de99879840431d4b2feebe24f764c40069215b1726eafe813e560f	DbManager usage adapter and fixture
+crates/core/src/services/skill_usage.rs	with_conn	5	e1d69d3ef23ac20774261ee88a5c99f2b11be401d471ef651f43451fddc71d94	DbManager usage adapters and isolated fixtures comparing batch skill and panel snapshots
 crates/core/src/services/statusline_setup.rs	Connection::open	1	3e5bcdedef6f2a159f9afc3e9da89662cc68c19d5228d901c8a694652fd13996	Colocated statusline_setup repository fixture
 crates/core/src/services/subagents.rs	Connection::open	1	5a83b8af97489da936018e98dda7bbb38394d93706dee7bc436b7aa06cd56ab1	DbManager invocation repository and isolated fixtures
 crates/core/src/services/subagents.rs	peripheral_settings	6	f5993c306643e86940b0d2dd830b8c98b1db413b399fb4f670a0226fd727c2e9	DbManager invocation repository and isolated fixtures
@@ -129,3 +131,5 @@ crates/core/src/db/peripheral_schemas.rs	Connection::open	1	5a83b8af97489da93601
 crates/core/src/db/peripheral_schemas.rs	peripheral_settings	2	fe77bdf80bc7bc68e57032b9581e7d9a69cb86bd0f97848e4a01a90e6ec60131	Unified peripheral DDL and its legacy table-name list for the prefix rename
 crates/cli/tests/terminal_pty/background_panel.rs	Connection::open	1	4e6e9a49eae844f4e1a13d1a0d533b4e7e90bdf5934e70101fa10cebc30f58c2	The /tasks panel test reads and locks its own session task database
 crates/users/src/lib.rs	Connection::open	2	1d63cf271f780b4b629172269fc200c77340db2d2ca52c751ac59bb53489021c	The account store opens users.db; its credential-storage test inspects a temporary users.db, not conversation storage.
+crates/vault/src/storage.rs	Connection::open	1	f00a1dffd3bc60a37defc7b5dc4cd57ccae8384d06a2064f69e0d59133bd58df	Vault opens its own credentials.db, not conversation storage
+crates/vault/src/tests.rs	Connection::open	1	3ba0de93261f6964f18ca02506731056f759fc07f99728efe0b628d5ab030ed8	Corruption fixture modifies only the temporary vault database

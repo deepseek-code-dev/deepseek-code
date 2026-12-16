@@ -122,12 +122,21 @@ async fn base64_review_ordinary_progressive_budget_matches_main() {
         ]);
     }
     messages.push(json!({"role":"user","content":"continue"}));
+    let retained = messages[messages.len() - 20..].to_vec();
     let sent = pressure_request(messages, 39360).await;
-    assert_eq!(sent.len(), 21);
-    assert!(sent.iter().all(|m| m["role"] != "tool"));
-    assert!(sent
-        .iter()
-        .any(|m| m["role"] == "system" && m.to_string().contains("plain_symbol")));
+    // The execution policy is separate from the summary and retained history.
+    let (policy, history) = sent.split_first().unwrap();
+    assert_eq!(policy["role"], "system");
+    assert!(policy["content"]
+        .as_str()
+        .unwrap()
+        .starts_with("# Execution Policy\n"));
+    assert_eq!(history.len(), 21);
+    assert_eq!(history[0]["role"], "system");
+    let summary = history[0]["content"].as_str().unwrap();
+    assert!(summary.starts_with("[Compressed context]"));
+    assert!(summary.contains("plain_symbol"));
+    assert_eq!(&history[1..], retained);
 }
 
 #[tokio::test]

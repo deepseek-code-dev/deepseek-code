@@ -449,25 +449,30 @@ async fn piped_input_stream_json_and_legacy_import_are_scriptable() {
     assert!(events.iter().any(|v| v["type"] == "text"));
     assert_eq!(events.last().unwrap()["type"], "result");
     let requests = fixture.requests.lock().unwrap();
-    let first_user = requests[0]["messages"]
-        .as_array()
+    let messages = requests[0]["messages"].as_array().unwrap();
+    let mut wire = messages.iter().filter(|m| m["role"] != "system");
+    let prefix = wire.next().unwrap();
+    assert_eq!(prefix["role"], "user");
+    let context = prefix["content"].as_str().unwrap();
+    assert!(context.contains("# Working environment"));
+    assert!(!context.contains("piped 中文"));
+    let greeting = wire.next().unwrap();
+    assert_eq!(greeting["role"], "assistant");
+    assert_eq!(greeting["content"], "Hi! How can I help you?");
+    let task_input = wire.next().unwrap();
+    assert_eq!(task_input["role"], "user");
+    assert!(task_input["content"]
+        .as_str()
         .unwrap()
-        .iter()
-        .find(|m| m["role"] == "user")
-        .and_then(|m| m["content"].as_str())
-        .unwrap();
-    assert!(first_user.ends_with("piped 中文"));
+        .ends_with("piped 中文"));
+    assert!(wire.next().is_none());
     let rule = "\n# Runtime\nLaunched using the dcl command and running directly in a terminal. No Desktop window or Bridge server.";
-    assert!(requests[0]["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|message| {
-            message["role"] == "system"
-                && message["content"]
-                    .as_str()
-                    .is_some_and(|s| s.contains(rule))
-        }));
+    assert!(messages.iter().any(|message| {
+        message["role"] == "system"
+            && message["content"]
+                .as_str()
+                .is_some_and(|s| s.contains(rule))
+    }));
     task.abort();
     let old = temp.path().join("settings.json");
     let original = json!({"model":"deepseek-chat","api":{"base_url":"https://api.deepseek.com","api_key":"legacy-only-secret","max_tokens":4096}}).to_string();

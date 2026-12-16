@@ -74,16 +74,16 @@ fn bypasses<'a>(file: &str, source: &'a str) -> Vec<&'a str> {
             }
             continue;
         }
-        if file == "cua_commands.rs" && name == "install_macos_helper" {
-            // current_exe is copied, not launched. Check every executable,
-            // including any added after the first launchctl invocation.
-            for hit in constructors.find_iter(body) {
-                if ![r#""/bin/launchctl")"#, r#""/usr/bin/codesign")"#]
-                    .iter()
-                    .any(|path| body[hit.end()..].starts_with(path))
-                {
-                    hits.push(hit.as_str());
-                }
+        if file == "cua_commands.rs" {
+            // run_helper copies the installed executable. Only MacSystem::run
+            // spawns a process, forwarding the system utility and its argv.
+            let argv = launch.split_whitespace().collect::<String>();
+            if !body.starts_with("run(&self, tool: &str, args: &[&str])")
+                || constructors.find_iter(body).count() != 1
+                || calls.find_iter(launch).count() != 1
+                || !argv.starts_with("tool).args(args)")
+            {
+                hits.push(name);
             }
             continue;
         }
@@ -181,6 +181,8 @@ fn reviewed_self_lookup(file: &str, function: &str) -> bool {
         ) | ("batch_commands.rs", "launch")
             | ("worker_frontend.rs", "single_turn")
             | ("restart.rs", "command")
+            // Checks the installation before replacing an idle session worker.
+            | ("restart.rs", "refresh_after_restart")
             | (
                 "worker_binding.rs",
                 "retain_for_transfer" | "start_retirement"
@@ -203,7 +205,7 @@ fn reviewed_self_lookup(file: &str, function: &str) -> bool {
             | ("session_worker.rs", "supervisor_command" | "engine_command")
             | ("background_sessions.rs", "supervisor_command" | "supervise")
             | ("dc-server.rs", "default_web_dir")
-            | ("cua_commands.rs", "install_macos_helper")
+            | ("cua_commands.rs", "run_helper")
             | ("im_commands.rs", "restart_daemon" | "relaunch_im_run")
             // Internal brush roles run shell commands and bundled utilities.
             | ("mod.rs", "tool_bash_async")
@@ -316,8 +318,14 @@ fn dcl_prompt_launches_require_the_origin_builder() {
         (
             "cua_commands.rs",
             include_str!("../../../cli/src/cua_commands.rs"),
-            r#"Command::new("/usr/bin/codesign")"#,
+            "Command::new(tool)",
             "Command::new(current_exe)",
+        ),
+        (
+            "cua_commands.rs",
+            include_str!("../../../cli/src/cua_commands.rs"),
+            ".args(args)",
+            ".args(args).arg(task)",
         ),
     ] {
         let mutated = source.replace(from, to);

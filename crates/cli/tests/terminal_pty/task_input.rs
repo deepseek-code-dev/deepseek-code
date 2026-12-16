@@ -72,20 +72,18 @@ fn tool_history(body: &Value) -> Vec<(String, Value)> {
         .collect()
 }
 
-/// Number of plain user turns this process has been given (SDK input frames).
-fn user_turns(body: &Value) -> usize {
+/// The frozen session prefix also has role=user. Wait for the actual SDK input.
+fn has_user_prompt(body: &Value, prompt: &str) -> bool {
     body["messages"]
         .as_array()
-        .into_iter()
-        .flatten()
+        .unwrap()
+        .iter()
         .filter(|message| message["role"] == "user")
-        .filter(|message| {
-            message["content"].is_string()
-                || message["content"]
-                    .as_array()
-                    .is_some_and(|blocks| blocks.iter().any(|b| b["text"].is_string()))
+        .any(|message| match &message["content"] {
+            Value::String(text) => text.ends_with(prompt),
+            Value::Array(blocks) => blocks.iter().any(|block| block["text"] == prompt),
+            _ => false,
         })
-        .count()
 }
 
 fn tool_call_frame(id: &str, name: &str, arguments: &Value) -> Vec<Value> {
@@ -113,6 +111,8 @@ fn stream(frames: Vec<Value>) -> axum::response::Response {
 
 const FIRST: &str = "第一条消息 😀\n";
 const SECOND: &str = "第二条消息 ✅\n";
+const CONTINUE_SHELL: &str = "continue the same shell";
+const CONTINUE_RECORDS: &str = "write the second message";
 
 async fn respond(
     State(fixture): State<Fixture>,
@@ -130,7 +130,6 @@ async fn respond(
         .map(|(_, value)| value.clone())
         .collect();
     let eof = inputs.iter().any(|value| value["eof"] == true);
-    let turn = user_turns(&body);
     let framed = if !loaded {
         // Both TaskInput and TaskGet are deferred: load them before use.
         tool_call_frame(
@@ -164,7 +163,7 @@ async fn respond(
                 &json!({"task_id":id,"data":FIRST}),
             )
         } else if !eof {
-            if turn < 2 {
+            if !has_user_prompt(&body, CONTINUE_SHELL) {
                 // The first turn ends after its single message.
                 text_frames("first turn complete")
             } else if inputs.len() == 1 {
@@ -371,7 +370,7 @@ async fn cli_pipe_shell_takes_utf8_input_across_two_turns() {
     assert_eq!(inputs[0]["eof"], false, "{inputs:?}");
 
     // The second turn runs in the same owning process and writes again.
-    owner.send(user("continue the same shell")).await;
+    owner.send(user(CONTINUE_SHELL)).await;
     let second = owner.result().await;
     assert_eq!(second["is_error"], false, "{second}");
     assert!(
@@ -717,7 +716,6 @@ async fn records_respond(
     let has_bash = history.iter().any(|(name, _)| name == "Bash");
     let has_get = history.iter().any(|(name, _)| name == "TaskGet");
     let has_eof = inputs.iter().any(|value| value["eof"] == true);
-    let turn = user_turns(&body);
     let framed = if !loaded {
         tool_call_frame(
             "records-search",
@@ -750,7 +748,7 @@ async fn records_respond(
                 "TaskInput",
                 &json!({"task_id":id,"data":RECORDS_FIRST}),
             )
-        } else if turn < 2 {
+        } else if !has_user_prompt(&body, CONTINUE_RECORDS) {
             text_frames("first turn recorded")
         } else if inputs.len() == 1 {
             tool_call_frame(
@@ -803,7 +801,7 @@ async fn cli_task_input_records_each_call_and_fires_tool_hooks() {
     owner.send(user("start the recorded shell")).await;
     let first = owner.result().await;
     assert_eq!(first["is_error"], false, "{first}");
-    owner.send(user("write the second message")).await;
+    owner.send(user(CONTINUE_RECORDS)).await;
     let second = owner.result().await;
     assert_eq!(second["is_error"], false, "{second}");
     assert!(

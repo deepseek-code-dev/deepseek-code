@@ -1107,7 +1107,6 @@ async fn native_window_survives_reload_fork_and_actual_next_request_without_rewr
         "Available skills:",
         "# Skill: codegraph",
         "# Working environment",
-        "The current date and time is ",
     ];
     assert_eq!(&input[0], &window()[0]);
     assert_eq!(
@@ -1154,12 +1153,23 @@ async fn native_window_survives_reload_fork_and_actual_next_request_without_rewr
         assert_eq!(&input[2..5], window().as_array().unwrap());
         assert_eq!(input[5]["role"], "user");
         let parts = input[0]["content"].as_array().unwrap();
-        assert_eq!(parts.len(), 6);
-        for (part, heading) in parts.iter().zip(headings).take(5) {
+        assert_eq!(parts.len(), headings.len() + 2);
+        for (part, heading) in parts.iter().zip(headings) {
             assert_eq!(part["type"], "input_text");
             assert!(part["text"].as_str().unwrap().strip_prefix("<system-reminder>\n").unwrap().starts_with(heading));
         }
-        assert_eq!(&parts[5], if session == &id { &parent_date } else { &fork_date });
+        assert_eq!(
+            &parts[headings.len()],
+            if session == &id {
+                &parent_date
+            } else {
+                &fork_date
+            }
+        );
+        assert_eq!(
+            parts[headings.len() + 1],
+            json!({"type":"input_text", "text":"<system-reminder>\nSkip the fluff. Get straight to the point.\n</system-reminder>"})
+        );
         let receipts = input[5]["content"].as_array().unwrap();
         assert_eq!(receipts.len(), 1);
         assert_eq!(receipts[0]["type"], "input_text");
