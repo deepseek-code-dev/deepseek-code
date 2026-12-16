@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../App';
 import MainContent from './MainContent';
@@ -37,11 +37,15 @@ describe('home and composer controls with the English interface', () => {
     }
   });
 
-  it('names the title bar Help button in English', async () => {
+  it('opens English help from the account menu alongside Usage', async ({ onTestFinished }) => {
+    vi.stubGlobal('__APP_VERSION__', 'test');
+    onTestFinished(() => { vi.unstubAllGlobals(); });
     window.location.hash = '#/';
     render(<App />);
-    expect(await screen.findByRole('button', { name: en.common.help })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '帮助' })).not.toBeInTheDocument();
+    fireEvent.click(await screen.findByRole('button', { name: /\bUser\b/ }));
+    expect(screen.getByRole('menuitem', { name: en.shell.usage })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('menuitem', { name: en.sidebar.getHelp }));
+    expect(screen.getByRole('dialog', { name: en.sidebar.supportTitle })).toBeInTheDocument();
   });
 
   it('names the model selector and its empty placeholder in English', () => {
@@ -76,6 +80,26 @@ describe('home and composer controls with the English interface', () => {
     </MemoryRouter>);
     const stop = await screen.findByRole('button', { name: en.chat.stopGenerating });
     expect(stop).toHaveAttribute('title', en.chat.stopGenerating);
+  });
+
+  it('restores the title and project when reopening a buffered conversation', async () => {
+    Element.prototype.scrollTo = vi.fn();
+    vi.mocked(getStreamStatus).mockResolvedValueOnce({ active: true, eventCount: 0 })
+      .mockResolvedValue({ active: false, eventCount: 0 });
+    vi.mocked(getConversation).mockImplementation(async id => ({
+      id, title: `Session ${id}`, project_id: `project-${id}`, messages: [],
+    } as never));
+    const onTitleChange = vi.fn();
+    render(<MemoryRouter initialEntries={['/chat/first']}>
+      <Link to="/chat/first">First</Link><Link to="/chat/second">Second</Link>
+      <Routes><Route path="/chat/:id" element={<MainContent onNewChat={vi.fn()} onTitleChange={onTitleChange} />} /></Routes>
+    </MemoryRouter>);
+    await screen.findByRole('button', { name: en.chat.stopGenerating });
+    fireEvent.click(screen.getByText('Second'));
+    await waitFor(() => expect(onTitleChange).toHaveBeenLastCalledWith('Session second'));
+    fireEvent.click(screen.getByText('First'));
+    await waitFor(() => expect(onTitleChange).toHaveBeenLastCalledWith('Session first'));
+    expect(useProjectStore.getState().currentProjectId).toBe('project-first');
   });
 
   it('names the voice input dialog and close button in English', () => {

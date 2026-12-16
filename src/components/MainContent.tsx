@@ -700,16 +700,17 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
       if (buffered && buffered.length > 0) {
         setMessages(buffered);
         setLoading(isStreaming(activeId));
-        // Restore model from server even when using buffer for messages
+        // The buffer contains messages, not the session header or workspace.
         const buffConvId = activeId;
         getConversation(buffConvId).then(data => {
-          if (data?.model && viewingIdRef.current === buffConvId) {
+          if (!data || viewingIdRef.current !== buffConvId) return;
+          if (data.model) {
             setCurrentModelString(isModelSelectable(data.model) ? data.model : resolveModelForNewChat(data.model));
           }
-          if (viewingIdRef.current === buffConvId) {
-            useWorkspaceModeStore.getState().setMode(conversationWorkspaceMode(data));
-            setReadyConversationId(buffConvId);
-          }
+          setConversationTitle(data.title || 'New Chat');
+          setCurrentProjectId(data.project_id || null);
+          useWorkspaceModeStore.getState().setMode(conversationWorkspaceMode(data));
+          setReadyConversationId(buffConvId);
         }).catch(() => {});
       } else {
         setLoading(false);

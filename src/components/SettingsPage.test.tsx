@@ -24,6 +24,8 @@ vi.mock('./ProviderSettings', () => ({ default: () => null }));
 vi.mock('./ShellSettings', () => ({ default: () => null }));
 vi.mock('./McpSettingsPage', () => ({ default: () => <h2>MCP Servers</h2> }));
 vi.mock('./ServicesSettings', () => ({ default: () => <p>Services content</p> }));
+vi.mock('./IMIntegrationPanel', () => ({ default: ({ onClose }: { onClose: () => void }) => <button onClick={onClose}>Close IM</button> }));
+vi.mock('./ComputerUsePermissionCard', () => ({ ComputerUsePermissionCard: () => <p>Permission checks</p> }));
 
 function OtherLanguageConsumer() {
   const { t } = useI18n();
@@ -72,6 +74,14 @@ afterEach(() => {
 });
 
 describe('general preferences', () => {
+  it('opens IM integration and Computer Use permissions from Settings', async () => {
+    await renderSettings();
+    fireEvent.click(screen.getByRole('button', { name: en.sidebar.imIntegration }));
+    fireEvent.click(screen.getByRole('button', { name: 'Close IM' }));
+    expect(screen.getByRole('button', { name: en.settings.general })).toHaveAttribute('aria-current', 'page');
+    fireEvent.click(screen.getByRole('button', { name: en.sidebar.computerUse }));
+    expect(screen.getByText('Permission checks')).toBeInTheDocument();
+  });
   it('manages all four customization sections inside settings and filters plugin categories', async () => {
     await renderSettings();
     expect(screen.queryByRole('button', { name: en.settings.mcpServers })).not.toBeInTheDocument();

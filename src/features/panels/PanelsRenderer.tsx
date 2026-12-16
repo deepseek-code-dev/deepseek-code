@@ -72,8 +72,9 @@ export default function PanelsRenderer({
       {/* H5 Access Panel */}
       {showH5Panel && activeId && (
         <H5AccessPanel
+          key={activeId}
           conversationId={activeId}
-          onOpenChange={(open) => { if (!open) setShowH5Panel(false); }}
+          onClose={() => setShowH5Panel(false)}
         />
       )}
 

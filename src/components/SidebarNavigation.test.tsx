@@ -1,47 +1,42 @@
 import { fireEvent, render, screen } from '@testing-library/react';
-import { MemoryRouter, useLocation } from 'react-router-dom';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { MemoryRouter } from 'react-router-dom';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import SidebarNavigation from './SidebarNavigation';
+import { useGeneralSettingsStore } from '../stores/useGeneralSettingsStore';
 import { useUIStore } from '../stores/useUIStore';
 import en from '../locales/en.json';
 
-function Location() {
-  return <output data-testid="location">{useLocation().pathname}</output>;
-}
-
 beforeEach(() => {
-  const toolbar = document.createElement('div');
-  toolbar.id = 'desktop-tool-menus';
-  document.body.append(toolbar);
+  useUIStore.getState().setLanguage('en');
+  useGeneralSettingsStore.setState({ showCodingView: true });
 });
-afterEach(() => document.getElementById('desktop-tool-menus')?.remove());
 
-describe('extension navigation', () => {
-  it.each([false, true])('opens Computer Use from Tools (collapsed=%s)', collapsed => {
-    useUIStore.getState().setLanguage('en');
-    render(<MemoryRouter><SidebarNavigation collapsed={collapsed} onNewChat={vi.fn()} onSearch={vi.fn()} onPanel={vi.fn()} onNavigate={vi.fn()} onSwarm={vi.fn()} /></MemoryRouter>);
-    fireEvent.click(screen.getByRole('button', { name: 'Tools' }));
-    fireEvent.click(screen.getByRole('menuitem', { name: en.sidebar.computerUse }));
-    expect(screen.getByRole('dialog')).toHaveTextContent(en.sidebar.computerUse);
-    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
-    expect(screen.queryByRole('dialog')).toBeNull();
+describe('sidebar tools', () => {
+  it.each([false, true])('keeps workspace actions in the sidebar and setup pages out of Tools (collapsed=%s)', collapsed => {
+    const panel = vi.fn();
+    render(<MemoryRouter><SidebarNavigation collapsed={collapsed} onNewChat={vi.fn()} onSearch={vi.fn()} onPanel={panel} onNavigate={vi.fn()} onSwarm={vi.fn()} /></MemoryRouter>);
+    const tools = screen.getByRole('button', { name: 'Tools' });
+    expect(screen.getByRole('navigation')).toContainElement(tools);
+    expect(screen.queryByRole('button', { name: en.sidebar.extensions })).toBeNull();
+    fireEvent.click(tools);
+    for (const name of [en.sidebar.computerUse, en.sidebar.imIntegration, en.sidebar.customize, en.sidebar.h5Access]) {
+      expect(screen.queryByRole('menuitem', { name })).toBeNull();
+    }
+    fireEvent.click(screen.getByRole('menuitem', { name: 'GitHub' }));
+    expect(panel).toHaveBeenCalledWith('github');
+    fireEvent.click(tools);
+    fireEvent.click(screen.getByRole('menuitem', { name: en.shell.agentWorktree }));
+    expect(panel).toHaveBeenCalledWith('worktrees');
+    expect(tools).toHaveAttribute('aria-expanded', 'false');
   });
-  it.each([false, true])('opens customization without directory or standalone MCP (collapsed=%s)', collapsed => {
-    useUIStore.getState().setLanguage('en');
-    render(<MemoryRouter>
-      <SidebarNavigation collapsed={collapsed} onNewChat={vi.fn()} onSearch={vi.fn()} onPanel={vi.fn()} onNavigate={vi.fn()} onSwarm={vi.fn()} />
-      <Location />
-    </MemoryRouter>);
-    fireEvent.click(screen.getByRole('button', { name: en.sidebar.extensions }));
-    expect(screen.getByRole('button', { name: en.sidebar.extensions }).closest('#desktop-tool-menus')).not.toBeNull();
-    expect(screen.queryByRole('menuitem', { name: en.sidebar.directory })).not.toBeInTheDocument();
-    expect(screen.queryByRole('menuitem', { name: 'MCP' })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('menuitem', { name: en.sidebar.customize }));
-    expect(screen.getByTestId('location')).toHaveTextContent('/customize');
-    if (collapsed) expect(screen.getByRole('button', { name: en.sidebar.extensions })).toHaveAttribute('aria-expanded', 'false');
+  it('hides both agent entries when Coding View is disabled', () => {
+    useGeneralSettingsStore.setState({ showCodingView: false });
+    render(<MemoryRouter><SidebarNavigation collapsed={false} onNewChat={vi.fn()} onSearch={vi.fn()} onPanel={vi.fn()} onNavigate={vi.fn()} onSwarm={vi.fn()} /></MemoryRouter>);
+    fireEvent.click(screen.getByRole('button', { name: 'Tools' }));
+    expect(screen.queryByRole('menuitem', { name: en.sidebar.agent })).toBeNull();
+    expect(screen.queryByRole('menuitem', { name: en.shell.agentWorktree })).toBeNull();
   });
   it('keeps tools available with a collapsed sidebar and supports keyboard menu navigation', () => {
-    useUIStore.getState().setLanguage('en');
     const panel = vi.fn();
     render(<MemoryRouter><SidebarNavigation collapsed onNewChat={vi.fn()} onSearch={vi.fn()} onPanel={panel} onNavigate={vi.fn()} onSwarm={vi.fn()} /></MemoryRouter>);
     const trigger = screen.getByRole('button', { name: 'Tools' });
@@ -49,7 +44,7 @@ describe('extension navigation', () => {
     const terminal = screen.getByRole('menuitem', { name: en.sidebar.terminal });
     expect(terminal).toHaveFocus();
     fireEvent.keyDown(terminal, { key: 'End' });
-    expect(screen.getByRole('menuitem', { name: en.sidebar.browser })).toHaveFocus();
+    expect(screen.getByRole('menuitem', { name: en.sidebar.appStudio })).toHaveFocus();
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(screen.queryByRole('menu')).not.toBeInTheDocument();
     expect(trigger).toHaveFocus();

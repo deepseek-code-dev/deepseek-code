@@ -1,10 +1,10 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { loginEnabled } from './utils/login';
 import { HashRouter, Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom';
-import { BellRing, ArrowLeft, ArrowRight, GitBranch, BarChart3, HelpCircle, ZoomIn } from 'lucide-react';
+import { BellRing, ArrowLeft, ArrowRight, ZoomIn } from 'lucide-react';
 import Modal from './components/ui/Modal';
-import Sidebar from './components/Sidebar';
-import AppTitleBar, { WindowFrame } from './components/AppTitleBar';
+import Sidebar, { SIDEBAR_COLLAPSED_WIDTH } from './components/Sidebar';
+import AppTitleBar, { hasMacTitleBar, WindowDragRegion, WindowFrame } from './components/AppTitleBar';
 import MainContent from './components/MainContent';
 import { IconSidebarToggle } from './components/Icons';
 import { updateConversation, deleteConversation, exportConversation, getUnreadAnnouncements, markAnnouncementRead, getSystemStatus, detectBridgePort } from './api';
@@ -58,7 +58,6 @@ const Layout = () => {
   const [newChatKey, setNewChatKey] = useState(0);
   const [authChecked, setAuthChecked] = useState(false);
   const [authValid, setAuthValid] = useState(true);
-  const [showHelpModal, setShowHelpModal] = useState(false);
 
   // Check auth validity on mount
   useEffect(() => {
@@ -127,15 +126,12 @@ const Layout = () => {
   const sidebarWasCollapsedRef = useRef(false);
   const contentContainerRef = useRef<HTMLDivElement>(null);
 
-  const [isMac, setIsMac] = useState(false);
+  const isMac = hasMacTitleBar();
   useEffect(() => {
     if (tauriAPI.isTauri) {
-      tauriAPI.getPlatform().then((p) => setIsMac(p.os === 'darwin'));
       tauriAPI.showMainWindow();
     }
   }, []);
-
-  const [titleBarHeight, setTitleBarHeight] = useState(44);
 
   const location = useLocation();
   const navigate = useNavigate();
@@ -389,6 +385,22 @@ const Layout = () => {
     return <WindowFrame><Auth /></WindowFrame>;
   }
 
+  const sidebarHeader = !narrowScreen && !isSidebarCollapsed;
+  // Native traffic lights don't scale with CSS zoom. The collapsed rail covers part of their inset.
+  const railWidth = !narrowScreen && isSidebarCollapsed ? SIDEBAR_COLLAPSED_WIDTH : 0;
+  const navigation = (
+    <div dir="ltr" className="flex h-11 shrink-0 items-center gap-1 pr-2" style={{ paddingLeft: isMac ? Math.max(8, 84 / zoomLevel - railWidth) : 8 }}>
+      <Tooltip position="bottom" content={isSidebarCollapsed ? t('shell.expandSidebar') : t('shell.collapseSidebar')}>
+        <button type="button" aria-label={isSidebarCollapsed ? t('shell.expandSidebar') : t('shell.collapseSidebar')} aria-expanded={!isSidebarCollapsed} onClick={() => setIsSidebarCollapsed(!isSidebarCollapsed)} className={titleButtonClass}><IconSidebarToggle size={20} className="dark:invert opacity-80" /></button>
+      </Tooltip>
+      {!narrowScreen && <>
+        {sidebarHeader && <WindowDragRegion />}
+        <Tooltip position="bottom" content={t('shell.back')}><button type="button" aria-label={t('shell.back')} disabled={!canGoBack} onClick={handleNavBack} className={titleButtonClass}><ArrowLeft size={16} strokeWidth={1.75} /></button></Tooltip>
+        <Tooltip position="bottom" content={t('shell.forward')}><button type="button" aria-label={t('shell.forward')} disabled={!canGoForward} onClick={handleNavForward} className={titleButtonClass}><ArrowRight size={16} strokeWidth={1.75} /></button></Tooltip>
+      </>}
+    </div>
+  );
+
   return (
     <>
       <div className="relative flex w-full h-dvh overflow-hidden bg-deepseek-bg font-sans antialiased" style={{ zoom: zoomLevel }}>
@@ -399,37 +411,21 @@ const Layout = () => {
             <button type="button" onClick={() => { setZoomLevel(1); localStorage.setItem('app_zoom', '1'); }} className="ml-1 rounded-xs px-1.5 py-0.5 text-[11px] bg-white/15 hover:bg-white/25 dark:bg-black/10 dark:hover:bg-black/20 transition-colors">{t('shell.zoomReset')}</button>
           </div>
         )}
-        <AppTitleBar height={titleBarHeight} trailing={
-          <div className="h-full flex items-center gap-0.5 pr-2" style={{ pointerEvents: 'auto', WebkitAppRegion: 'no-drag' } as React.CSSProperties}>
-            {!narrowScreen && (<>
-              {showCodingView && <Tooltip content={`${t('shell.agentWorktree')} (Ctrl+Shift+A)`}><button type="button" aria-label={t('shell.agentWorktree')} onClick={() => { setShowAgentPanel(true); setShowAnalyticsPanel(false); }} className={titleButtonClass}><GitBranch size={16} strokeWidth={1.75} /></button></Tooltip>}
-              <Tooltip content={t('shell.usage')}><button type="button" aria-label={t('shell.usage')} onClick={() => { setShowAnalyticsPanel(true); setShowAgentPanel(false); }} className={titleButtonClass}><BarChart3 size={16} strokeWidth={1.75} /></button></Tooltip>
-              <Tooltip content={t('common.help')}><button type="button" aria-label={t('common.help')} aria-haspopup="dialog" aria-expanded={showHelpModal} onClick={() => setShowHelpModal(true)} className={titleButtonClass}><HelpCircle size={16} strokeWidth={1.75} /></button></Tooltip>
-            </>)}
-            {rightSidebarAllowed && <>
-              {!narrowScreen && <span aria-hidden="true" className="mx-1 h-4 w-px bg-deepseek-border" />}
-              <RightSidebarToggle expanded={rightSidebar.visible} onToggle={rightSidebar.toggle} shortcutLabel={isMac ? '⌘⌥B' : 'Ctrl+Alt+B'} />
-            </>}
-          </div>
-        }>
-          <div className="h-full flex items-center gap-0.5 pr-2" style={{ pointerEvents: 'auto', WebkitAppRegion: 'no-drag', paddingLeft: isMac ? '78px' : '8px' } as React.CSSProperties}>
-            <Tooltip content={isSidebarCollapsed ? t('shell.expandSidebar') : t('shell.collapseSidebar')}><button type="button" aria-label={isSidebarCollapsed ? t('shell.expandSidebar') : t('shell.collapseSidebar')} aria-expanded={!isSidebarCollapsed} onClick={() => setIsSidebarCollapsed(!isSidebarCollapsed)} className={`${titleButtonClass} md:p-1.5 p-2`}><IconSidebarToggle size={22} className="dark:invert transition-[filter] duration-200 opacity-80" /></button></Tooltip>
-            {!narrowScreen && (<>
-              <Tooltip content={t('shell.back')}><button type="button" aria-label={t('shell.back')} disabled={!canGoBack} onClick={handleNavBack} className={titleButtonClass}><ArrowLeft size={16} strokeWidth={1.75} /></button></Tooltip>
-              <Tooltip content={t('shell.forward')}><button type="button" aria-label={t('shell.forward')} disabled={!canGoForward} onClick={handleNavForward} className={titleButtonClass}><ArrowRight size={16} strokeWidth={1.75} /></button></Tooltip>
-              <span aria-hidden="true" className="mx-1.5 h-4 w-px bg-deepseek-border" />
-            </>)}
-          </div>
-          <div id="desktop-tool-menus" className="flex h-full shrink-0 items-center" />
-        </AppTitleBar>
         {narrowScreen && !isSidebarCollapsed && (
-          <div className="fixed inset-0 z-40 bg-black/30" aria-hidden="true" onClick={() => setIsSidebarCollapsed(true)} />
+          <div className="fixed inset-0 z-50 bg-black/30" aria-hidden="true" onClick={() => setIsSidebarCollapsed(true)} />
         )}
-        <Sidebar overlay={narrowScreen} isCollapsed={isSidebarCollapsed} toggleSidebar={() => setIsSidebarCollapsed(!isSidebarCollapsed)} refreshTrigger={refreshTrigger} onNewChatClick={handleNewChat} onOpenSettings={() => { navigate('/settings'); setShowUpgrade(false); }} onCloseOverlays={() => setShowUpgrade(false)} titleBarHeight={titleBarHeight} showHelpModal={showHelpModal} onHelpModalChange={setShowHelpModal} />
-        <div className="flex-1 flex flex-col h-full min-w-0 overflow-hidden relative" style={{ paddingTop: `${titleBarHeight}px` }}>
-          {isChatMode && !showUpgrade && (location.pathname === '/' || location.pathname.startsWith('/chat/')) && (
-            <ChatHeader title={currentChatTitle} showArtifacts={showArtifacts} documentPanelDoc={documentPanelDoc} onOpenArtifacts={handleOpenArtifacts} hasArtifacts={artifacts.length > 0} onTitleRename={handleTitleChange} />
-          )}
+        <Sidebar header={sidebarHeader ? navigation : null} overlay={narrowScreen} isCollapsed={isSidebarCollapsed} toggleSidebar={() => setIsSidebarCollapsed(!isSidebarCollapsed)} refreshTrigger={refreshTrigger} onNewChatClick={handleNewChat} onOpenSettings={() => { navigate('/settings'); setShowUpgrade(false); }} onCloseOverlays={() => setShowUpgrade(false)} />
+        <div className="flex-1 flex flex-col h-full min-w-0 overflow-hidden relative">
+          <AppTitleBar
+            workspace={isChatMode && rightSidebarAllowed ? (
+              <ChatHeader title={currentChatTitle} showArtifacts={showArtifacts} documentPanelDoc={documentPanelDoc} onOpenArtifacts={handleOpenArtifacts} hasArtifacts={artifacts.length > 0} onTitleRename={handleTitleChange} />
+            ) : null}
+            trailing={rightSidebarAllowed && <div className="flex h-11 shrink-0 items-center pr-2">
+              <RightSidebarToggle expanded={rightSidebar.visible} onToggle={rightSidebar.toggle} shortcutLabel={isMac ? '⌘⌥B' : 'Ctrl+Alt+B'} />
+            </div>}
+          >
+            {!sidebarHeader && navigation}
+          </AppTitleBar>
           <div className="flex-1 flex overflow-hidden relative" ref={contentContainerRef}>
             <div className="flex-1 flex flex-col h-full min-w-0">
               <SearchStartupReminder />

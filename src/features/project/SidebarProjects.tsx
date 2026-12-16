@@ -762,8 +762,31 @@ export default function SidebarProjects({
 
   return (
     <div className="project-sidebar-tree flex min-h-0 flex-1 flex-col" aria-busy={busy}>
-      <div className="grid min-h-0 min-w-0 flex-1 grid-cols-[minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)] gap-2" data-sidebar-lists>
-      <section aria-label={t("sidebar.projects")} className="flex max-h-[40vh] min-h-0 flex-col">
+      <div className={`grid min-h-0 min-w-0 flex-1 grid-cols-[minmax(0,1fr)] gap-2 ${preferences.projectsCollapsed && !recentsCollapsed ? 'grid-rows-[minmax(0,1fr)_auto]' : 'grid-rows-[fit-content(55%)_minmax(0,1fr)]'}`} data-sidebar-lists>
+        <section
+          aria-label={t("sidebar.recentChats")}
+          className="flex min-h-0 flex-col"
+          data-recents-mode={mode === 'code' ? 'code' : 'home'}
+        >
+          <button
+            type="button"
+            className="project-section-heading"
+            aria-expanded={!recentsCollapsed}
+            onClick={() => toggleRecents(recentsMode)}
+          >
+            {t("sidebar.recents")}
+            <ChevronDown
+              size={13}
+              className={recentsCollapsed ? "-rotate-90" : ""}
+            />
+          </button>
+          {!recentsCollapsed && <div className="min-h-0 flex-1 overflow-y-auto sidebar-scroll" data-recent-list>
+            {recent.length ? chatList(recent, `recents:${recentsMode}`) : (
+              <p className="px-2 py-1.5 text-xs text-deepseek-textTertiary">{t("sidebar.noRecentChats")}</p>
+            )}
+          </div>}
+        </section>
+      <section aria-label={t("sidebar.projects")} className="flex min-h-0 flex-col">
         <div className="flex items-center">
           <button
             type="button"
@@ -890,29 +913,6 @@ export default function SidebarProjects({
           </div>
         )}
       </section>
-        <section
-          aria-label={t("sidebar.recentChats")}
-          className="flex min-h-0 flex-col"
-          data-recents-mode={mode === 'code' ? 'code' : 'home'}
-        >
-          <button
-            type="button"
-            className="project-section-heading"
-            aria-expanded={!recentsCollapsed}
-            onClick={() => toggleRecents(recentsMode)}
-          >
-            {t("sidebar.recents")}
-            <ChevronDown
-              size={13}
-              className={recentsCollapsed ? "-rotate-90" : ""}
-            />
-          </button>
-          {!recentsCollapsed && <div className="min-h-0 flex-1 overflow-y-auto sidebar-scroll" data-recent-list>
-            {recent.length ? chatList(recent, `recents:${recentsMode}`) : (
-              <p className="px-2 py-1.5 text-xs text-deepseek-textTertiary">{t("sidebar.noRecentChats")}</p>
-            )}
-          </div>}
-        </section>
       </div>
       {error && (
         <div

@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useStreamingStore } from '../stores/useStreamingStore';
+import { useUIStore } from '../stores/useUIStore';
 import { useWorkspaceModeStore } from '../stores/useWorkspaceModeStore';
 import { useGeneralSettingsStore } from '../stores/useGeneralSettingsStore';
 import { useI18n } from '../hooks/useI18n';
@@ -8,17 +9,15 @@ import { isRightSidebarRoute } from '../stores/useRightSidebarStore';
 import { OPEN_PANEL_EVENT } from '../features/rightSidebar/useRightSidebarController';
 import { useProjectStore } from '../stores/useProjectStore';
 import { IconCode } from './Icons';
-import { ChevronsUpDown, Settings, HelpCircle, LogOut, Shield, X, Home, Server, Download, Loader2 } from 'lucide-react';
+import { BarChart3, ChevronsUpDown, Settings, HelpCircle, LogOut, Shield, X, Home, Server, Download, Loader2 } from 'lucide-react';
 import Modal from './ui/Modal';
 import DeepSeekCodeLogo from './DeepSeekCodeLogo';
 import { getConversations, getUser, getUserUsage, logout, getUserProfile } from '../api';
 
 import SearchModal from './SearchModal';
-import SidebarNavigation, { SEARCH_SHORTCUT_LABEL } from './SidebarNavigation';
+import SidebarNavigation, { SEARCH_SHORTCUT_LABEL, type SidebarPanel } from './SidebarNavigation';
 import SidebarProjects from '../features/project/SidebarProjects';
 import SwarmCollaboration from './SwarmCollaboration';
-import H5AccessPanel from './H5AccessPanel';
-import IMIntegrationPanel from './IMIntegrationPanel';
 import AgentExecutionView from './AgentExecutionView';
 import KnowledgePanel from './KnowledgePanel';
 import AppStudioPanel from './AppStudioPanel';
@@ -35,16 +34,13 @@ interface SidebarProps {
   onNewChatClick?: () => void;
   onOpenSettings?: () => void;
   onCloseOverlays?: () => void;
-  titleBarHeight?: number;
-  activeConversationId?: string;
-  showHelpModal: boolean;
-  onHelpModalChange: (open: boolean) => void;
+  header?: React.ReactNode;
 }
 
 export const SIDEBAR_WIDTH = 272;
 export const SIDEBAR_COLLAPSED_WIDTH = 52;
 
-const Sidebar = ({ overlay = false, isCollapsed, toggleSidebar, refreshTrigger, onNewChatClick, onOpenSettings, onCloseOverlays, titleBarHeight, activeConversationId, showHelpModal, onHelpModalChange: setShowHelpModal }: SidebarProps) => {
+const Sidebar = ({ overlay = false, isCollapsed, toggleSidebar, refreshTrigger, onNewChatClick, onOpenSettings, onCloseOverlays, header }: SidebarProps) => {
   const { t } = useI18n();
   const showCodingView = useGeneralSettingsStore(state => state.showCodingView);
   const navigate = useNavigate();
@@ -53,6 +49,7 @@ const Sidebar = ({ overlay = false, isCollapsed, toggleSidebar, refreshTrigger, 
   const chatRequest = useRef(0);
   const [userUser, setUserUser] = useState<any>(null);
   const [showUserMenu, setShowUserMenu] = useState(false);
+  const [showHelpModal, setShowHelpModal] = useState(false);
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
   const [userMenuPos, setUserMenuPos] = useState<{ bottom: number; left: number } | null>(null);
   const [planName, setPlanName] = useState('');
@@ -86,22 +83,23 @@ const Sidebar = ({ overlay = false, isCollapsed, toggleSidebar, refreshTrigger, 
   }, []);
 
   // New states for tool panels; the browser lives in the right sidebar's Browser tab.
-  const [showH5Panel, setShowH5Panel] = useState(false);
-  const [showIMPanel, setShowIMPanel] = useState(false);
   const [showAgentView, setShowAgentView] = useState(false);
   const [showLivePreview, setShowLivePreview] = useState(false);
   const [showKnowledgePanel, setShowKnowledgePanel] = useState(false);
   const [showGitHubHub, setShowGitHubHub] = useState(false);
   const [showAppStudio, setShowAppStudio] = useState(false);
 
-  const openPanel = (panel: 'browser' | 'h5' | 'im' | 'terminal' | 'agent' | 'preview' | 'knowledge' | 'github' | 'appstudio') => {
-    setShowH5Panel(panel === 'h5' ? !showH5Panel : false);
-    setShowIMPanel(panel === 'im' ? !showIMPanel : false);
+  const openPanel = (panel: SidebarPanel) => {
+    if (overlay && !isCollapsed) toggleSidebar();
     setShowAgentView(panel === 'agent' ? !showAgentView : false);
     setShowLivePreview(panel === 'preview' ? !showLivePreview : false);
     setShowKnowledgePanel(panel === 'knowledge' ? !showKnowledgePanel : false);
     setShowGitHubHub(panel === 'github' ? !showGitHubHub : false);
     setShowAppStudio(panel === 'appstudio' ? !showAppStudio : false);
+    if (panel === 'worktrees') {
+      useUIStore.getState().setShowAnalyticsPanel(false);
+      useUIStore.getState().setShowAgentPanel(true);
+    }
     if (panel === 'browser' || panel === 'terminal') {
       // The right sidebar only exists on chat views; go Home from full-page routes.
       if (!isRightSidebarRoute(location.pathname)) navigate('/');
@@ -153,8 +151,6 @@ const Sidebar = ({ overlay = false, isCollapsed, toggleSidebar, refreshTrigger, 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (showH5Panel) setShowH5Panel(false);
-        if (showIMPanel) setShowIMPanel(false);
         if (showAgentView) setShowAgentView(false);
         if (showLivePreview) setShowLivePreview(false);
         if (showKnowledgePanel) setShowKnowledgePanel(false);
@@ -164,7 +160,7 @@ const Sidebar = ({ overlay = false, isCollapsed, toggleSidebar, refreshTrigger, 
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [showH5Panel, showIMPanel, showAgentView, showLivePreview, showKnowledgePanel, showGitHubHub, showAppStudio]);
+  }, [showAgentView, showLivePreview, showKnowledgePanel, showGitHubHub, showAppStudio]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const userMenuRef = useRef<HTMLDivElement>(null);
@@ -319,14 +315,11 @@ const Sidebar = ({ overlay = false, isCollapsed, toggleSidebar, refreshTrigger, 
     : null;
   const displayName = accountUser?.username || userUser?.display_name || userUser?.full_name || userUser?.nickname || t('sidebar.user');
   const selfHosted = localStorage.getItem('user_mode') === 'selfhosted';
-  const panelTop = titleBarHeight || 44;
   const sidebarWidth = isCollapsed ? SIDEBAR_COLLAPSED_WIDTH : SIDEBAR_WIDTH;
   const showUpdate = !!updateStatus && !isCollapsed && ['available', 'progress', 'downloaded'].includes(updateStatus.type);
   const menuItemClass = 'flex h-8 w-full items-center gap-2.5 rounded-md px-2 text-[13px] text-deepseek-text transition-colors hover:bg-deepseek-hover';
   // Tool panels slide out next to the sidebar and share one frame.
-  const toolPanels: { open: boolean; width: string; surface?: 'sidebar'; node: React.ReactNode }[] = [
-    { open: showH5Panel, width: 'min(500px, 50vw)', surface: 'sidebar', node: <H5AccessPanel conversationId={activeConversationId || ''} onOpenChange={(open) => { if (!open) setShowH5Panel(false); }} /> },
-    { open: showIMPanel, width: 'min(500px, 50vw)', surface: 'sidebar', node: <IMIntegrationPanel onClose={() => setShowIMPanel(false)} /> },
+  const toolPanels = [
     { open: showCodingView && showAgentView, width: 'min(420px, 40vw)', node: <AgentExecutionView onClose={() => setShowAgentView(false)} /> },
     { open: showLivePreview, width: 'min(520px, 50vw)', node: <LivePreviewRenderer onClose={() => setShowLivePreview(false)} /> },
     { open: showKnowledgePanel, width: 'min(700px, 55vw)', node: <KnowledgePanel onClose={() => setShowKnowledgePanel(false)} /> },
@@ -338,19 +331,21 @@ const Sidebar = ({ overlay = false, isCollapsed, toggleSidebar, refreshTrigger, 
     <>
       <aside
         aria-label={t('sidebar.mainNavigation')}
+        inert={overlay && isCollapsed}
         className={`h-dvh bg-deepseek-sidebar border-r border-deepseek-border flex-shrink-0 text-deepseek-text antialiased flex flex-col transition-[width] duration-200 ease-out overflow-hidden ${overlay ? 'fixed left-0 top-0 z-50 shadow-elev-xl' : 'relative'}`}
         style={{
-          paddingTop: `${panelTop}px`,
           width: overlay ? (isCollapsed ? '0px' : `min(${SIDEBAR_WIDTH}px, 85vw)`) : `${sidebarWidth}px`,
           borderRightWidth: overlay && isCollapsed ? 0 : undefined,
         }}
       >
+        {header}
+        {!overlay && isCollapsed && <div className="h-11 shrink-0" />}
         {overlay && !isCollapsed && <div className="flex shrink-0 items-center justify-between px-3 py-1 border-b border-deepseek-border">
           <span className="flex items-center gap-2 text-sm font-semibold"><span className="h-5 w-5"><DeepSeekCodeLogo color="var(--bg-deepseek-accent)" /></span>DeepSeek Code</span>
           <button type="button" aria-label={t('common.close')} onClick={toggleSidebar} className="flex h-11 w-11 items-center justify-center rounded-lg hover:bg-deepseek-hover"><X size={20} /></button>
         </div>}
         {!isCollapsed && (
-          <div className="flex-shrink-0 px-3 pt-3">
+          <div className="flex-shrink-0 px-3 pt-1">
             <div className="segmented" role="group" aria-label={t('sidebar.workspaceMode')}>
               {[
                 { id: 'home' as const, icon: <Home size={14} />, label: t('sidebar.homeMode') },
@@ -369,8 +364,8 @@ const Sidebar = ({ overlay = false, isCollapsed, toggleSidebar, refreshTrigger, 
             </div>
           </div>
         )}
-        <div className={`shrink-0 pt-3 ${isCollapsed ? 'px-2' : 'px-3'}`}>
-          <SidebarNavigation collapsed={isCollapsed} onNewChat={handleNewChat} onSearch={() => setShowSearch(true)} onPanel={panel => openPanel(panel as Parameters<typeof openPanel>[0])} onNavigate={handleNavClick} onSwarm={() => setShowSwarm(true)} />
+        <div className="shrink-0 px-2 pt-2">
+          <SidebarNavigation collapsed={isCollapsed} onNewChat={handleNewChat} onSearch={() => setShowSearch(true)} onPanel={openPanel} onNavigate={handleNavClick} onSwarm={() => setShowSwarm(true)} />
         </div>
         <div ref={scrollRef} className="flex min-h-0 flex-1 flex-col overflow-hidden px-2 pb-2">
           {!isCollapsed && <SidebarProjects chats={chats} streamingIds={streamingIds} onOpenChat={id => { onCloseOverlays?.(); navigate(`/chat/${id}`); }} />}
@@ -475,6 +470,15 @@ const Sidebar = ({ overlay = false, isCollapsed, toggleSidebar, refreshTrigger, 
                 <Settings size={15} className="text-deepseek-textSecondary" />
                 <span className="flex-1 text-left">{t('sidebar.settings')}</span>
               </button>
+              <button type="button" role="menuitem" onClick={() => {
+                setShowUserMenu(false);
+                if (overlay) toggleSidebar();
+                useUIStore.getState().setShowAgentPanel(false);
+                useUIStore.getState().setShowAnalyticsPanel(true);
+              }} className={menuItemClass}>
+                <BarChart3 size={15} className="text-deepseek-textSecondary" />
+                <span className="flex-1 text-left">{t('shell.usage')}</span>
+              </button>
               {isAdmin && !selfHosted && (
                 <button type="button" role="menuitem" className={menuItemClass} onClick={() => { setShowUserMenu(false); navigate('/admin'); }}>
                   <Shield size={15} className="text-deepseek-textSecondary" />
@@ -516,11 +520,11 @@ const Sidebar = ({ overlay = false, isCollapsed, toggleSidebar, refreshTrigger, 
         chats={chats}
       />
 
-      {toolPanels.map((panel, index) => panel.open && !isCollapsed && (
+      {toolPanels.map((panel, index) => panel.open && (
         <div
           key={index}
-          className={`fixed z-40 flex flex-col overflow-hidden rounded-r-xl border border-l-0 border-deepseek-border shadow-elev-xl animate-fade-in ${panel.surface === 'sidebar' ? 'bg-deepseek-sidebar' : 'bg-deepseek-bg'}`}
-          style={{ top: `${panelTop}px`, left: `${SIDEBAR_WIDTH}px`, width: panel.width, height: `calc(100vh - ${panelTop}px)` }}
+          className="fixed top-11 bottom-0 z-40 flex flex-col overflow-hidden rounded-r-xl border border-l-0 border-deepseek-border bg-deepseek-bg shadow-elev-xl animate-fade-in"
+          style={{ left: overlay ? 0 : sidebarWidth, width: overlay ? '100%' : panel.width }}
         >
           {panel.node}
         </div>
