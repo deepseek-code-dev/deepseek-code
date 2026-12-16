@@ -785,6 +785,7 @@ cargo test --locked -p deepseek-code-cli --bin dcl -- --ignored --exact terminal
 3. 恢复的会话在 `/continue` 或发送新消息前不触发。
 4. 同一项目开两个会话时，持久任务只在一个会话触发。
 5. `/loop 1m 提示词`、`/loop stop`、`ScheduleWakeup` 可用。
+6. `CronCreate` 创建会话级一次性任务后，用同一数据目录启动另一个 CLI：启动和 `/doctor` 都不应把 `cron/` 报为未知项，`cron/<会话 ID>.json` 不变，原会话到期只执行一次。另建 `cron-other/` 仍应告警。自动回归：`cargo test --locked -p deepseek-code-core --lib tools::cron_jobs::tests::session_cron_survives_layout_checks_without_hiding_unknown_entries`。
 
 ### E. 基础流程
 
