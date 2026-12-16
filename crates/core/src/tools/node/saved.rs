@@ -178,11 +178,18 @@ mod tests {
 
     #[test]
     fn fifo_and_symlink_lock_entries_are_refused_without_reading_them() {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
         let work = tempfile::tempdir().unwrap();
         let plan = super::super::plan_saved_target(work.path(), Path::new("test.js")).unwrap();
         disk::create_dir(&plan.root).unwrap();
         let path = plan.root.join(".test.js.dcl-node.lock");
-        fs::mkfifoat(fs::CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+        // rustix::fs::mkfifoat is unavailable on Apple platforms.
+        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: c_path is NUL-terminated and lives through the call.
+        if unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) } != 0 {
+            panic!("mkfifo: {}", std::io::Error::last_os_error());
+        }
         assert!(SavedLock::acquire(&plan).is_err());
         disk::remove_file(&path).unwrap();
         symlink("absent", &path).unwrap();
