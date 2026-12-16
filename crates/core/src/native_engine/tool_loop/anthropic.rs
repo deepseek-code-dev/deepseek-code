@@ -787,6 +787,11 @@ impl ToolLoopExecutor {
                                 if is_standalone_inline_python_command(command) {
                                     inline_python_calls += 1;
                                 }
+                                if is_standalone_inline_node_command(command)
+                                    && self.node_tool_available_or_loadable()
+                                {
+                                    self.bash_coaching.observe_inline_node();
+                                }
                                 if has_wrapped_powershell_command(&actual_input, command) {
                                     wrapped_powershell_calls += 1;
                                 }

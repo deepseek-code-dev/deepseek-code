@@ -7,8 +7,7 @@ async fn allowlisted_domains_pass_and_others_are_refused() {
     if !std::path::Path::new("/usr/bin/bwrap").exists() || !std::path::Path::new("/usr/bin/curl").exists() {
         return;
     }
-    deepseek_code_core::config::OrchestrationConfig::init_global().unwrap();
-    std::env::set_var("DCL_SANDBOX_BRIDGE", env!("CARGO_BIN_EXE_dcl"));
+    super::init_bridge();
     let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = server.local_addr().unwrap().port();
     tokio::spawn(async move {

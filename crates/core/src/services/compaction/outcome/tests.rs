@@ -190,6 +190,7 @@ fn outcome_fields_belong_to_their_producers() {
     for name in [
         "Bash",
         "Python",
+        "Node",
         "PowerShell",
         "Monitor",
         "TaskGet",
@@ -213,6 +214,23 @@ fn outcome_fields_belong_to_their_producers() {
         assert!(result.failed && result.exit_code.is_none());
         assert!(read(name, false, &json!({"status":"running"})).unfinished());
     }
+}
+
+#[test]
+fn node_outcome_distinguishes_failed_runs_from_promoted_tasks() {
+    let read = |fields: Value| tool_outcome("Node", false, &fields, &Value::Null);
+    for fields in [
+        json!({"exit_code":141}),
+        json!({"signal":15}),
+        json!({"timed_out":true}),
+    ] {
+        let outcome = read(fields);
+        assert!(outcome.failed && !outcome.unfinished());
+    }
+    let promoted = read(json!({"task_id":"job", "status":"running", "timed_out_to_background":true}));
+    assert!(!promoted.failed && promoted.unfinished());
+    let cancelled = read(json!({"task_id":"job", "status":"cancelled"}));
+    assert_eq!(cancelled.terminal_for, Some((promoted.pending.unwrap(), TerminalState::Cancelled)));
 }
 
 #[test]

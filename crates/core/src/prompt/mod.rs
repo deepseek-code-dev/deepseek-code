@@ -1616,6 +1616,8 @@ mod tests {
         assert!(prompt.contains("`~/code/<owner>/<repo>` (fetch if already cloned) and read it there."));
         assert!(prompt.contains("Never clone into the project directory."));
         assert!(prompt.contains("prefer the Python tool over a Bash heredoc"));
+        assert!(prompt.contains("prefer the `Node` tool over `node -e`"));
+        assert!(prompt.contains("`ToolScript` for bounded JavaScript that calls tools"));
         assert_eq!(prompt.matches("# Working efficiently").count(), 1);
         for required in [
             "Stay strictly on task",

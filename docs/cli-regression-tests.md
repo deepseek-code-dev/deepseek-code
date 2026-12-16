@@ -325,7 +325,7 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions prompt_submit_st
 1. 编辑文件后，修改行显示 `● #N Updated 路径 (+x -y) (click to expand)`，默认只有一行。
 2. 点击后显示完整 diff，末尾有 `(click to collapse)`；再点击回到折叠状态。
    在 `Color scheme = e-ink` 下展开已完成的 ApplyPatch，检查未改动行的正文（包括代码关键字、数字和窄屏折行）跟随终端默认前景色；行号、增删标记和替换字符保留原配色。切回 `default`，同一段上下文恢复主题配色。
-3. Bash、Python、PowerShell 的结果默认只留带 `(click to expand)` 的标题。点击显示完整多行命令和输出，收起后恢复一行。
+3. Bash、Python、Node、PowerShell 的结果默认只留带 `(click to expand)` 的标题。点击显示完整多行命令和输出，收起后恢复一行。
    用 `searches`、`queries`、`urls` 分别提交 Grep、Glob、WebSearch 和 WebFetch 批量调用。检查标题包含模式和路径、搜索词或网址。超过三项时保留前两项和剩余数量，展开后查看全部参数。Bash 有非空描述时显示 `Bash(描述,命令)`，无描述时保留原有格式。检查运行中、完成后、Ctrl+O 和恢复后的记录。Windows 盘符和 UNC 路径在标题、错误和目录列表中使用普通写法，历史记录中的扩展路径也应正确显示。
    自动检查用 `cargo test --locked -p deepseek-code-cli --bin dcl -- batch_arguments_show bash_description_precedes restored_tool_errors format_directories`。
 4. `--resume` 后，修改行的显示和点击效果与上面相同。
@@ -1407,6 +1407,7 @@ SDK 用例通过真实 CLI、本地 OpenAI mock、ToolLoad 与私有 worker 验�
 - `memory.rs`、`display_commands.rs`、`crates/core/src/memory`：G
 - `services/customization.rs`、`prompt/`、`native_engine/tool_loop.rs` 与 `native_engine/tool_loop/`：H，以及 SDK 测试
 - `tools/python.rs`、`services/python_settings.rs`、`prompt/` 的 Python 环境行、`native_engine/model_tool_output.rs` 的 Python 渲染：P（Python 工具），以及 H（工具加载、权限与自定义）
+- `tools/node.rs`、内联 Node 提醒、Node 的模型输出、压缩与终端展示：P1（Node 工具），以及 H（工具加载、权限与自定义）
 - `tools/context_search.rs`、`db/context_search_repo.rs`、`db/context_search_index.rs` 与 ContextSearch 的工具注册：H、L 和下文“压缩后检索当前会话（ContextSearch）”。
 - `crates/core/src/skills/discovery.rs`、`crates/core/src/native_engine/engine_core.rs` 的技能列表、`crates/core/src/native_engine/skill_tool.rs`：N
 - `crates/core/src/skills/mod.rs` 的 bundled 安装、`bundled.rs`、`bundled_resources.rs`、`bundled_manifest.rs`、`skill_creator.rs`、`skills/bundled/`：O（发现与整树发布见 N、O、O3）
@@ -2304,6 +2305,26 @@ cargo test --locked -p deepseek-code-cli --bin dcl shell_configuration_is_shared
 7. 开启沙箱（Linux/macOS）后 Python 被解释器级包装，网络允许列表和主机审批与 Bash 相同；Windows 上明确报错。计划模式拒绝 Python；`Python(*)` 和裸 `Python` 放行任意代码，`Python(import *)` 只按前缀匹配。
 8. 模型预览按 `interpreter:`（仅与请求不同或有工作区虚拟环境覆盖时）→ `script:` → `Exit code:` → 小写 `stdout:`/`stderr:` 顺序显示，路径是单反斜杠，不落入 `Metadata:`。
 9. CLI 审批框显示完整代码、`env`、`cwd`、`interpreter`/`conda` 和 `save_name` 目标；不提供 Allow for Session。工具调用摘要显示 `Python(description | 首行代码或保存路径)`，不再只有描述。`/permissions allow Python(*)` 后的调用不再询问。
+
+### P1 Node 工具
+
+先记录 PATH 中的 `node --version` 和实际可执行文件路径。用本机 Node.js 和本地包，不访问 npm；缺少解释器时不能把执行场景记作通过。
+
+```bash
+cargo test --locked -p deepseek-code-core --lib -- tools::node::tests node_policy inline_node inline_python node_output node_outcome
+cargo test --locked -p deepseek-code-core --test environment node_tool:: -- --test-threads=1
+cargo test --locked -p deepseek-code-cli --bin dcl node_ui
+cargo test --locked -p deepseek-code-cli --test tools_cli node_tool:: -- --nocapture
+# Linux：真实交互终端及 bubblewrap 代理问答（核对未输出 skipping）
+cargo test --locked -p deepseek-code-cli --test terminal_pty background_panel::node:: -- --nocapture
+cargo test --locked -p deepseek-code-cli --test sandbox node_policy_sandbox -- --nocapture
+```
+
+1. 分别核对 Chat Completions、Responses、Anthropic：首轮按需目录有 Node、无 schema，`ToolLoad` 后下一请求有八个参数且只要求 `code`。支持工具搜索的 Responses 在 `tool_search_output` 中提供定义。核对真实入口文件和回传的 `script:`、`stdout:`、`stderr:`。用 `DCL_NODE_TEST_BINARY` 指定绝对路径，单独跑 `node_tool::installed_binary_smoke -- --exact` 检查安装产物。
+2. 两次独立前台 Bash 执行 `node -e 'console.log(42)'` 和 `node -p '9 * 9'`，检查工具结果后的独立提醒（Anthropic 为同一 user 消息中的后续文本块）。随后四个工具轮次没有重复提醒。管道、额外标志、带参脚本和不可用的 Node 不触发，Python 单独计数。
+3. 真实 PTY 检查 `/tools` 的 Shell & system 分组。ask 模式检查完整源码、环境、目录、解释器、超时、后台意图与覆盖路径；拒绝不写文件，允许一次后下次仍询问。分别在默认、紧凑布局下检查运行中输出、窄窗口多行展开收起、恢复历史、转后台后的任务 ID、`TaskGet` 和 `TaskStop`。
+4. 临时 `.cjs` 读 stdin 为 EOF，退出后删除；保存的 `.mjs` 支持顶层 await，`.js` 按包作用域解析。相对导入基于入口文件而非 `cwd`，ESM 不搜索 `NODE_PATH`。重复保存原子覆盖，穿越、链接、只读或受保护目标必须拒绝。非零退出（包括 141）、超时和取消不能显示为成功。
+5. 原生 Linux/macOS 在系统临时目录外检查工作区可写、越界写失败、代理主机审批和只读临时执行。Windows 分开核对显式要求沙箱时先报错且不落盘，以及无沙箱时的 `.exe` 执行。
 
 ### I42. Experience 索引与变更提醒
 

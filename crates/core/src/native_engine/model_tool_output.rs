@@ -443,7 +443,7 @@ fn render_with_spans(
     }
     if !matches!(
         name,
-        "Bash" | "PowerShell" | "Python" | "SSH" | "Read" | "ListDir"
+        "Bash" | "PowerShell" | "Python" | "Node" | "SSH" | "Read" | "ListDir"
     ) {
         return output.into();
     }
@@ -522,7 +522,12 @@ fn render_with_spans(
         }
         bodies.push(content);
     } else {
-        if !fields.contains_key("stdout")
+        let interpreter = matches!(name, "Python" | "Node");
+        let running = name == "Node"
+            && fields.get("task_id").is_some_and(Value::is_string)
+            && fields.get("status").and_then(Value::as_str) == Some("running");
+        if !running
+            && !fields.contains_key("stdout")
             && !fields.contains_key("stderr")
             && !fields.contains_key("error")
         {
@@ -531,8 +536,7 @@ fn render_with_spans(
         let requested_shell = fields
             .remove("shell")
             .and_then(|shell| shell.as_str().map(str::to_owned));
-        let python = name == "Python";
-        if python {
+        if interpreter {
             // The interpreter is only news when it is not the one requested, or
             // when a project environment replaced the default silently.
             if let Some(Value::String(path)) = fields.remove("interpreter") {
@@ -568,9 +572,18 @@ fn render_with_spans(
             }
             fields.remove("script_saved");
         }
-        // Python's interpreter/script lines are not a status; an empty run still
+        // Interpreter/script lines are not a status; an empty run still
         // says it completed.
         let status_start = parts.len();
+        if running {
+            if let Some(Value::String(id)) = fields.remove("task_id") {
+                parts.push(format!("Running in background: {id}"));
+            }
+            fields.remove("status");
+            if let Some(Value::String(message)) = fields.remove("message") {
+                parts.push(message);
+            }
+        }
         // A zero exit code is the normal case; only a failure needs naming.
         let mut exit_shown = false;
         if fields.get("exit_code").is_none_or(Value::is_null) {
@@ -668,7 +681,7 @@ fn render_with_spans(
             })
             .count()
             .max(1);
-        let (stdout_label, stderr_label) = if python {
+        let (stdout_label, stderr_label) = if interpreter {
             ("stdout", "stderr")
         } else {
             ("stdout", "Stderr")
@@ -693,13 +706,13 @@ fn render_with_spans(
                 }
             }
         }
-        if python && bodies.is_empty() && parts.len() == status_start {
+        if interpreter && bodies.is_empty() && parts.len() == status_start {
             parts.push("(Completed with no output)".into());
         }
         // Without a status line or a second stream, the `Output:` label adds
-        // nothing: the body is simply the command's output. Python keeps its
-        // lowercase `stdout:` label even when it is the only line.
-        if !python && prefix.is_empty() && parts.is_empty() && fields.is_empty() {
+        // nothing: the body is simply the command's output. Interpreter tools
+        // keep their lowercase `stdout:` label even when it is the only line.
+        if !interpreter && prefix.is_empty() && parts.is_empty() && fields.is_empty() {
             if let [(0, label_len, ranges)] = span_parts.as_slice() {
                 spans[0] = Some(BodySpan {
                     start: 0,
@@ -1283,7 +1296,7 @@ fn database_model_content(output: &str) -> Option<String> {
 pub(super) fn is_shell_result(name: &str) -> bool {
     matches!(
         name,
-        "Bash" | "Python" | "PowerShell" | "TaskGet" | "TaskOutput"
+        "Bash" | "Python" | "Node" | "PowerShell" | "TaskGet" | "TaskOutput"
     )
 }
 
@@ -1430,7 +1443,7 @@ fn command_preview_with_room(
     digest: &mut Option<String>,
 ) -> String {
     use command_output_summary::Stream;
-    let shell_like = matches!(name, "Bash" | "Python");
+    let shell_like = matches!(name, "Bash" | "Python" | "Node");
     let capture = match metadata {
         Some(
             CommandMetadata::Shell(s)
@@ -2431,6 +2444,49 @@ mod tests {
             render("Bash", &raw, None),
             "Command failed\nStderr:\ndenied\n"
         );
+    }
+
+    #[test]
+    fn node_output_renders_interpreter_streams_and_task_handles() {
+        assert!(is_shell_result("Node"));
+        let mut value = json!({
+            "interpreter":"/bin/node", "interpreter_source":"PATH", "interpreter_changed":false,
+            "script_saved":false, "shell":"node", "stdout":"", "stderr":"", "exit_code":0
+        });
+        let view = |v: &Value| render("Node", &v.to_string(), None);
+        assert_eq!(view(&value), "(Completed with no output)");
+        value["stdout"] = json!("42\n");
+        assert_eq!(view(&value), "stdout:\n42\n");
+        value["interpreter_changed"] = json!(true);
+        value["interpreter_requested"] = json!("node");
+        value["script_path"] = json!("/work/temp/file.mjs");
+        value["script_saved"] = json!(true);
+        value["exit_code"] = json!(141);
+        value["stderr"] = json!("oops");
+        let text = view(&value);
+        for line in ["interpreter: /bin/node", "script: /work/temp/file.mjs", "Exit code: 141", "stdout:\n42", "stderr:\noops"] {
+            assert_eq!(text.matches(line).count(), 1, "{text}");
+        }
+        assert!(!text.contains("Metadata:"));
+        for fields in [
+            json!({"status":"running", "task_id":"bg-42", "message":"Continue work"}),
+            json!({"status":"running", "task_id":"bg-42", "stdout":"", "backgrounded":true}),
+        ] {
+            let text = view(&fields);
+            assert!(text.contains("bg-42") && !text.contains("Completed"), "{text}");
+        }
+        assert!(view(&json!({"stdout":"", "timed_out":true})).contains("timed out"));
+    }
+
+    #[test]
+    fn node_output_retains_large_streams_outside_the_bounded_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = json!({"stdout":"line\n".repeat(30000), "stderr":"diagnostic", "exit_code":7}).to_string();
+        let text = command_preview("Node", &raw, Some(dir.path()), None, true);
+        assert!(text.len() < raw.len());
+        for part in ["stdout:", "stderr:\ndiagnostic", "Exit code: 7", "Saved tool result", "Omitted output:"] {
+            assert!(text.contains(part), "missing {part}");
+        }
     }
 
     #[test]

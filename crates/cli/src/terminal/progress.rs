@@ -666,11 +666,11 @@ pub(crate) fn display_name(name: &str) -> &str {
     }
 }
 
-/// `description | code or filepath`: a Python call should say what it is for
+/// `description | code or filepath`: an interpreter call says what it is for
 /// and what it runs. Flatten the full code into a single line (like Bash/SSH)
 /// so the terminal renderer clips it to the viewport width with `(click to expand)`
 /// and reveals the full multi-line script when expanded.
-fn python_preview(input: &Value) -> Option<String> {
+fn interpreter_preview(input: &Value) -> Option<String> {
     let description = input["description"]
         .as_str()
         .map(single_line)
@@ -729,8 +729,8 @@ pub(crate) fn tool_preview_in_workspace(name: &str, input: &Value, workspace: Op
             parts.push(limit.to_string());
         }
         (!parts.is_empty()).then(|| parts.join(","))
-    } else if name == "Python" {
-        python_preview(input)
+    } else if matches!(name.as_str(), "Python" | "Node") {
+        interpreter_preview(input)
     } else if name == "CompactContext" {
         input["keep"]
             .as_str()

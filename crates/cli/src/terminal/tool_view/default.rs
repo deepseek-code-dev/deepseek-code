@@ -19,7 +19,7 @@ pub(super) fn summary(name: &str, output: &str, failed: bool) -> (Vec<String>, u
             }
         }
     }
-    if matches!(name, "Bash" | "Python")
+    if matches!(name, "Bash" | "Python" | "Node")
         && !failed
         && serde_json::from_str::<Value>(output)
             .is_ok_and(|value| value["task_id"].is_string() && value["status"] == "running")

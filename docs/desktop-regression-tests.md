@@ -226,7 +226,7 @@ Desktop 与 CLI 共用 `crates/core` 的监控服务。Bridge 在 `src-tauri/src
 - `crates/core` 的摘要实现（`native_engine/generation.rs`、`services/compaction*`）：D3，以及 `cli-regression-tests.md` 的 L 节
 - 语音输入（`VoiceInput`、`peripheral.rs` 的 `voice_transcribe`）：Desktop 中配置音频转写后端，录音 5 秒后停止并转写，文本正确；录音以二进制传给后端（无 JSON 数字数组）。浏览器的 HTTP 和 HTTPS 页面点击麦克风都提示需要桌面应用，不请求录音权限；网页的服务设置仍能保存转写配置。
 - `features/trajectory/`（工具调用分组）：D6
-- `ToolPermissionPrompt`、`ToolCallDisplay`、`ToolDiffView`、`AssistantMessage` 的 Python 分支：D1，以及下方“Python 工具审批与展示”
+- `ToolPermissionPrompt`、`ToolDiffView`、`features/trajectory/WorkDetails` 的 Python 和 Node 分支：D1、D6，以及下方两种工具的审批与展示
 - `crates/core` 的技能发现、模型技能列表和 `Skill` 工具：D4，以及 `cli-regression-tests.md` 的 N 节
 - 其他范围：至少跑 D1
 
@@ -251,6 +251,19 @@ A 节旧流程适用于显式 Legacy archive 入口；默认 Project memories �
 5. 在临时 data-dir 中为各 scope 的 `MEMORY.md` 和正文写不同标记。对照 Desktop 实际模型请求：首条用户消息在项目指令之后依次是 global、可选 team、project、仅子代理的 subagent、当前 session；各有路径，无自动附加的正文，也无父 session 泄漏。编辑两份索引后，下次请求仅新增一条合并提醒，冻结首条不变；重复发送不新增提醒。手动 compact 后索引各一次，无边界前提醒；关闭重开会话比较相同历史前缀，再改一个索引确认仅它产生新提醒。构建检查不等于此 WebView 场景通过。
 6. Plan Read 成功，Write/Edit/ApplyPatch 删除拒绝；Router/Coder 门禁、显式 deny/ask 与 hooks 不被目录免确认绕过。禁用记忆后不注入，配置远程 HTTP 后只有远程工具可加载；本地工具目录不得残留 memory_search/ingest。
 7. 自动化组件覆盖文件编辑、CAS 参数、冲突草稿、删除取消和显式旧归档入口；这不代表原生 Desktop/WebView2、Windows reparse 和服务器/手机操作已验证。
+
+## Node 工具审批与展示
+
+```bash
+npx tsc --noEmit
+npm run test:run -- src/components/ToolPermissionPrompt.test.tsx src/components/NodeToolDisplay.test.tsx src/features/trajectory/trajectory.test.tsx src/features/trajectory/toolGroups.test.tsx src/locales/keys.test.ts src/locales/languages.test.ts
+```
+
+用独立数据目录和本地模型 fixture 在真实 Desktop/WebView 中另行检查，组件测试不代替 Bridge 和窗口操作：
+
+1. 在工具设置切换 Node 的启用和按需加载。默认先 `ToolLoad`，下一轮才调用；两项关闭后新会话不再列出。Plan 下不得执行。
+2. ask 模式给出多行代码、描述、`cwd`、`env`、解释器、超时、后台意图和已有的 `save_name`。核对审批显示完整输入和 `<工作区>/temp/<save_name>` 绝对路径，无整会话放行。分别选择拒绝、取消回合和允许一次，对照 Bridge 事件和目标文件；只有批准才覆盖，再次调用仍询问。
+3. 检查回复轨迹、Work Details、展开的代码块和恢复后的记录。区分 stdout、stderr、空输出、非零退出及后台任务；折叠不丢失多行源码或保存路径。记录真实平台、截图和 Bridge 证据，Windows WebView2 单列。
 
 ## Python 工具审批与展示
 

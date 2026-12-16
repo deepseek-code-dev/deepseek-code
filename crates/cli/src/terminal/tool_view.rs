@@ -105,10 +105,11 @@ pub(super) fn is_shell_header(line: &Line) -> bool {
         && line.0.iter().any(|span| {
             matches!(
                 span.text.as_str(),
-                "Bash" | "PowerShell" | "Python" | "SSH" | "cua_js" | "Browser"
+                "Bash" | "PowerShell" | "Python" | "Node" | "SSH" | "cua_js" | "Browser"
             ) || span.text.starts_with("Bash(")
                 || span.text.starts_with("PowerShell(")
                 || span.text.starts_with("Python(")
+                || span.text.starts_with("Node(")
                 || span.text.starts_with("SSH(")
                 || span.text.starts_with("cua_js(")
                 || span.text.starts_with("Browser(")
@@ -447,6 +448,42 @@ pub fn result_text(output: &str) -> String {
 
 /// Tool-specific presentation; stored history and model results stay structured.
 pub fn named_result_text(name: &str, output: &str) -> String {
+    if name == "Node" {
+        let json = output.strip_prefix("Error: ").unwrap_or(output);
+        if let Ok(value) = serde_json::from_str::<Value>(json) {
+            let mut rows = Vec::new();
+            if value["interpreter_changed"] == true {
+                if let Some(path) = value["interpreter"].as_str() {
+                    rows.push(format!("interpreter: {path}"));
+                }
+            }
+            if let Some(path) = value["script_path"].as_str() {
+                rows.push(format!("script: {path}"));
+            }
+            if let Some(id) = value["task_id"].as_str().filter(|_| value["status"] == "running") {
+                rows.push(format!("Running in background: {id}"));
+            }
+            if let Some(code) = value["exit_code"].as_i64().filter(|code| *code != 0) {
+                rows.push(format!("Exit code {code}"));
+            } else if let Some(signal) = value["signal"].as_i64() {
+                rows.push(format!("Terminated by signal {signal}"));
+            }
+            if value["timed_out"] == true {
+                rows.push("Timed out".into());
+            }
+            if let Some(error) = value["error"].as_str() {
+                rows.push(format!("Error: {error}"));
+            }
+            for stream in ["stdout", "stderr"] {
+                if let Some(text) = value[stream].as_str().filter(|s| !s.is_empty()) {
+                    rows.push(format!("{stream}:\n{}", text.trim_end()));
+                }
+            }
+            if !rows.is_empty() {
+                return plain_terminal_text(&rows.join("\n"));
+            }
+        }
+    }
     if name == "TodoRead" {
         if let Some(items) = super::todos::from_write(&Value::Null, output) {
             if items.is_empty() {
@@ -577,7 +614,7 @@ pub(crate) struct ShellReceipt {
 }
 
 pub(crate) fn shell_receipt(name: &str, output: &str, failed: bool) -> Option<ShellReceipt> {
-    if failed || !matches!(name, "Bash" | "PowerShell" | "Python") { return None; }
+    if failed || !matches!(name, "Bash" | "PowerShell" | "Python" | "Node") { return None; }
     let value: Value = serde_json::from_str(output).ok()?;
     if value["status"] != "running"
         && value["backgrounded"] != true
@@ -1354,7 +1391,7 @@ fn file_name(path: &str) -> String {
 /// A rule that allows this call again, when one can be written safely.
 fn session_rule(name: &str, input: &Value) -> Option<String> {
     let rule = match (name, input["command"].as_str()) {
-        ("Bash" | "PowerShell" | "Python", _) => return None,
+        ("Bash" | "PowerShell" | "Python" | "Node", _) => return None,
         // Each ApplyPatch call lists its own paths; do not create a blanket rule.
         ("ApplyPatch", _) => return None,
         // As in the reference CLI: don't ask again for this host.
@@ -1390,7 +1427,7 @@ pub fn approval(
         && deepseek_code_core::permissions::web_fetch::requires_local_approval(
             input["url"].as_str().unwrap_or_default(),
         );
-    let auto = auto && !local_fetch;
+    let auto = auto && !local_fetch && name != "Node";
     let edits = matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit");
     let preview = workspace
         .and_then(|workspace| deepseek_code_core::tools::file_change::preview(name, input, workspace));
@@ -1473,10 +1510,10 @@ pub fn approval(
                 ("Browser", _) => {
                     lines.extend(expanded_header(name, input, "", false, workspace));
                 }
-                ("Python", _) => {
+                ("Python" | "Node", _) => {
                     let width = crate::terminal::size().0.saturating_sub(1).max(20) as usize;
                     let rule = change_view::muted(&"\u{254c}".repeat(width));
-                    lines.push(change_view::heading("Python code"));
+                    lines.push(change_view::heading(&format!("{name} code")));
                     if let Some(description) = input["description"].as_str() {
                         lines.push(change_view::muted(&printable(description)));
                     }
@@ -1485,7 +1522,7 @@ pub fn approval(
                         lines.push(change_view::body(&printable(line)));
                     }
                     lines.push(rule);
-                    if let Some(conda) = input["conda"].as_str() {
+                    if let Some(conda) = input["conda"].as_str().filter(|_| name == "Python") {
                         lines.push(change_view::muted(&format!("  Conda environment: {}", printable(conda))));
                     } else if let Some(interpreter) = input["interpreter"].as_str() {
                         lines.push(change_view::muted(&format!("  Interpreter: {}", printable(interpreter))));
@@ -1502,6 +1539,12 @@ pub fn approval(
                                 printable(value.as_str().unwrap_or_default())
                             )));
                         }
+                    }
+                    if let Some(ms) = input["timeout"].as_u64() {
+                        lines.push(change_view::muted(&format!("  Timeout: {ms} ms")));
+                    }
+                    if let Some(background) = input["run_in_background"].as_bool() {
+                        lines.push(change_view::muted(&format!("  Run in background: {background}")));
                     }
                     if let Some(save_name) = input["save_name"].as_str() {
                         let resolved = workspace.map(|workspace| {
@@ -1539,8 +1582,8 @@ pub fn approval(
                 "Do you want to allow DeepSeek Code to fetch this content?".to_owned()
             } else if name == "SandboxNetwork" {
                 "Do you want to allow this connection?".to_owned()
-            } else if name == "Python" {
-                "Do you want to run this Python code?".to_owned()
+            } else if matches!(name, "Python" | "Node") {
+                format!("Do you want to run this {name} code?")
             } else {
                 "Do you want to proceed?".to_owned()
             }
@@ -2036,6 +2079,56 @@ mod tests {
         assert_eq!(auto_write.decide("3").grant, Some(Remember::EditsSession));
         assert_eq!(auto_write.decide("4").grant, Some(Remember::Auto));
         assert!(!auto_write.decide("5").allowed);
+    }
+
+    #[test]
+    fn node_ui_approval_describes_the_overwrite_and_only_allows_once() {
+        let workspace = tempfile::tempdir().unwrap();
+        let target = workspace.path().join("temp").join("probe.mjs");
+        std::fs::create_dir(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, "old").unwrap();
+        let input = json!({
+            "code":"const x = 42;\nconsole.log(x)", "save_name":"probe.mjs",
+            "description":"Inspect package", "interpreter":"node", "cwd":"src",
+            "env":{"FIXTURE":"yes"}, "timeout":2500, "run_in_background":true
+        });
+        assert_eq!(label("Node", &input, None), "Node(Inspect package | probe.mjs)");
+        for auto in [false, true] {
+            let menu = approval("Node", &input, Some(workspace.path()), auto);
+            assert_eq!(menu.remember, None);
+            assert_eq!(menu.options, ["Yes", "No"]);
+            assert!(!menu.auto);
+            let text = menu.text();
+            for expected in [
+                "Node code\nInspect package", "const x = 42;\nconsole.log(x)",
+                "Interpreter: node", "Working directory: src", "FIXTURE=yes",
+                "Timeout: 2500 ms", "Run in background: true", "overwrites the existing file",
+                &format!("Save script: {}", target.display()),
+            ] {
+                assert!(text.contains(expected), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn node_ui_expands_streams_and_binds_background_receipts_in_both_modes() {
+        let input = json!({"code":"const x = 42;\nconsole.log(x)"});
+        let output = json!({"stdout":"42\n", "stderr":"diagnostic", "exit_code":7,
+            "script_path":"/repo/temp/example.cjs", "interpreter":"/bin/node", "interpreter_changed":false});
+        let id = uuid::Uuid::new_v4().to_string();
+        let task = json!({"task_id":id, "status":"running"}).to_string();
+        for compact in [false, true] {
+            let _mode = crate::terminal::presentation::scoped(false, compact);
+            let lines = expanded("Node", &input, &output.to_string(), true, None);
+            let view = change_view::plain(&lines);
+            for expected in ["console.log(x)", "Exit code 7", "stdout:", "42", "stderr:", "diagnostic", "script: /repo/temp/example.cjs"] {
+                assert!(view.contains(expected), "{view}");
+            }
+            assert!(!view.contains("/bin/node"));
+            assert_eq!(shell_receipt("Node", &task, false).unwrap().id, id);
+            let view = change_view::plain(&expanded("Node", &input, &task, false, None));
+            assert!(view.contains("Running in background"), "{view}");
+        }
     }
 
     #[test]

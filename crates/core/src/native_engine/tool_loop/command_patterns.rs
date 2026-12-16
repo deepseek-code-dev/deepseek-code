@@ -941,7 +941,88 @@ fn parse_heredoc_delimiter(raw: &str) -> Option<(String, bool)> {
 /// with `-c` or a heredoc `<<`), optionally preceded by `cd ... &&`, with NO top-level
 /// pipe `|` and NOT chained with other non-`cd` shell commands.
 pub(super) fn is_standalone_inline_python_command(command: &str) -> bool {
-    let trimmed = command.trim();
+    standalone_inline_command(command, InlineInterpreter::Python)
+}
+
+pub(super) fn is_standalone_inline_node_command(command: &str) -> bool {
+    // Most Bash calls need no second pass through the shell scanner.
+    (command.contains("node") || (cfg!(windows) && command.to_ascii_lowercase().contains("node")))
+        && standalone_inline_command(command, InlineInterpreter::Node)
+}
+
+enum InlineInterpreter {
+    Python,
+    Node,
+}
+
+fn node_arguments(mut words: &[String]) -> Option<&[String]> {
+    while words.first().is_some_and(|s| is_shell_env_assignment(s)) {
+        words = &words[1..];
+    }
+    if matches!(words.first().map(String::as_str), Some("command" | "exec")) {
+        words = &words[1..];
+    }
+    if words.first().is_some_and(|s| s == "env") {
+        words = &words[1..];
+        while words.first().is_some_and(|s| is_shell_env_assignment(s)) {
+            words = &words[1..];
+        }
+    }
+    let (executable, args) = words.split_first()?;
+    let base = executable.rsplit(std::path::is_separator).next()?;
+    let is_node = if cfg!(windows) {
+        base.eq_ignore_ascii_case("node") || base.eq_ignore_ascii_case("node.exe")
+    } else {
+        matches!(base, "node" | "node.exe")
+    };
+    is_node.then_some(args)
+}
+
+/// The shell expands unquoted heredocs even inside JavaScript string literals.
+/// Accept only one literal body, never another redirect or trailing command.
+fn node_heredoc(source: &str) -> bool {
+    let Some((header, body)) = source.split_once('\n') else {
+        return false;
+    };
+    let header = header.trim_end_matches('\r');
+    let Some((delimiter, strip_tabs)) = parse_heredoc_delimiter(header) else {
+        return false;
+    };
+    if !delimiter
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return false;
+    }
+    let quoted = header.contains(['\'', '"', '\\']);
+    let mut nonempty = false;
+    let mut lines = body.lines();
+    while let Some(line) = lines.next() {
+        let line = if strip_tabs {
+            line.trim_start_matches('\t')
+        } else {
+            line
+        };
+        if line == delimiter {
+            return nonempty
+                && lines.all(|s| s.trim().is_empty() || s.trim_start().starts_with('#'));
+        }
+        if !quoted && (line.contains(['$', '`']) || line.ends_with('\\')) {
+            return false;
+        }
+        nonempty |= !line.trim().is_empty();
+    }
+    false
+}
+
+fn standalone_inline_command(command: &str, interpreter: InlineInterpreter) -> bool {
+    let node = matches!(interpreter, InlineInterpreter::Node);
+    // Trailing spaces on the closing delimiter make a Node heredoc incomplete.
+    let trimmed = if node {
+        command.trim_start()
+    } else {
+        command.trim()
+    };
     if trimmed.is_empty() {
         return false;
     }
@@ -987,6 +1068,8 @@ pub(super) fn is_standalone_inline_python_command(command: &str) -> bool {
                 current_word.push(ch);
             } else if ch == '"' {
                 in_double = false;
+            } else if node && matches!(ch, '$' | '`') {
+                return false;
             } else {
                 current_word.push(ch);
             }
@@ -994,6 +1077,17 @@ pub(super) fn is_standalone_inline_python_command(command: &str) -> bool {
         }
 
         match ch {
+            '$' | '`' | ';' | '>' | '(' | ')' | '*' | '?' | '[' | '{' | '~' if node => {
+                return false;
+            }
+            '<' if node => {
+                if in_word {
+                    current_segment.push(current_word);
+                }
+                return node_arguments(&current_segment).is_some_and(|args| {
+                    (args.is_empty() || args == ["-"]) && node_heredoc(&trimmed[idx..])
+                });
+            }
             '\\' => {
                 escaped = true;
                 in_word = true;
@@ -1047,7 +1141,14 @@ pub(super) fn is_standalone_inline_python_command(command: &str) -> bool {
                         current_segment.push(word);
                         in_word = false;
                     }
-                    if !current_segment.is_empty() {
+                    if node {
+                        if !matches!(current_segment.as_slice(), [cd, dir]
+                            if cd == "cd" && !dir.is_empty() && !dir.starts_with('-'))
+                        {
+                            return false;
+                        }
+                        current_segment.clear();
+                    } else if !current_segment.is_empty() {
                         segments.push(std::mem::take(&mut current_segment));
                     }
                 } else if current_word.ends_with('>') {
@@ -1112,6 +1213,9 @@ pub(super) fn is_standalone_inline_python_command(command: &str) -> bool {
             }
         }
     }
+    if node && (escaped || in_single || in_double) {
+        return false;
+    }
     if in_word {
         let word = std::mem::take(&mut current_word);
         if let Some(strip_tabs) = expect_heredoc_delim.take() {
@@ -1155,6 +1259,20 @@ pub(super) fn is_standalone_inline_python_command(command: &str) -> bool {
                 return false;
             }
         }
+    }
+
+    if node {
+        return match segments.first().and_then(|words| node_arguments(words)) {
+            Some([flag, source]) => {
+                matches!(flag.as_str(), "-e" | "--eval" | "-p" | "--print")
+                    && !source.trim().is_empty()
+                    && !source.starts_with('-')
+            }
+            Some([arg]) => arg
+                .strip_prefix("--eval=")
+                .is_some_and(|s| !s.trim().is_empty()),
+            _ => false,
+        };
     }
 
     // Strip any leading `cd ...` segments.
@@ -1204,4 +1322,45 @@ pub(super) fn is_standalone_inline_python_command(command: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+#[test]
+fn inline_node_matches_only_literal_standalone_snippets() {
+    for command in [
+        "node -e \"console.log('a|b && c;')\"",
+        "node --eval 'console.log(`$HOME`)'",
+        "cd 'a b' && cd sub && node --eval=\"console.log(1)\"",
+        "A=1 B=two env C='3 4' /usr/bin/node -p '6*7'",
+        "command node.exe --print '6*7'",
+        "exec './path with spaces/node' -p '1 +\n2' # trailing comment",
+        "node <<'JS'\nconsole.log(`$HOME`)\nJS\n# done",
+        "node - << \"JS\"\nconsole.log(42)\nJS",
+        "node - <<-'JS'\n\tconsole.log(1)\n\tJS",
+        "cd project && node << EOF\nconsole.log(1)\nEOF\n",
+    ] {
+        assert!(is_standalone_inline_node_command(command), "{command:?}");
+    }
+    for command in [
+        "node", "node -e", "node -p ''", "node --eval=", "node -e '1' arg",
+        "node -e '1' --", "node -pe '1'", "node -p6*7", "node --print=42",
+        "node script.js", "node -- script.js", "node -i", "node --test",
+        "node --run build", "node -c file", "node --check file", "node -m mod",
+        "node --import x -e '1'", "node -r mod -e 1", "node --require mod -e 1",
+        "node --input-type=module -e 1", "node --inspect -e 1", "node -p --help",
+        "node.cmd -e 1", "node.bat -p 1", "npm exec node -e 1", "npx node -e 1",
+        "nvm exec node -e 1", "echo 'node -e 1'", "cd dir; node -e 1",
+        "cd dir && node file.js", "cd $DIR && node -e 1", "echo ok && node -p 2",
+        "cat file | node -e 1", "node -p 1 | head", "node -p 1 &", "node -p 1;",
+        "node -p 1 || true", "node -p 1 && echo", "node -p 1\necho x",
+        "node -p 1>out", "node -p 1 2>&1", "node -e 1 <in", "node <<< '42'",
+        "node -e \"$(cmd)\"", "node -e `cmd`", "$NODE -p 1", "node -e 'open",
+        "node -e \"open", "node -p 1\\", "node <<JS\n42", "node <<JS\n42\nBAD",
+        "node <<JS\n42\nJS ", "node <<JS\n\nJS", "node <<JS\n42\nJS\nls",
+        "node <<JS\n$HOME\nJS", "node <<JS\n`cmd`\nJS", "node file <<JS\n42\nJS",
+        "node <<'JS' >out\n42\nJS", "node <<'JS\n42\nJS", "node -p 1 <<JS\n42\nJS",
+    ] {
+        assert!(!is_standalone_inline_node_command(command), "{command:?}");
+    }
+    assert_eq!(is_standalone_inline_node_command("NODE.EXE -p 1"), cfg!(windows));
 }

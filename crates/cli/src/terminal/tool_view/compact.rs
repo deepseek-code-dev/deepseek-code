@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) fn result_note(name: &str, output: &str, failed: bool) -> Option<String> {
-    if !failed && matches!(name, "Bash" | "PowerShell" | "Python" | "Agent") {
+    if !failed && matches!(name, "Bash" | "PowerShell" | "Python" | "Node" | "Agent") {
         if let Ok(value) = serde_json::from_str::<Value>(output) {
             if value["timed_out_to_background"] == true {
                 let timeout = timeout_label(value["timeout_ms"].as_u64().unwrap_or(0));
@@ -16,7 +16,7 @@ pub(super) fn result_note(name: &str, output: &str, failed: bool) -> Option<Stri
                 }
                 return Some(note);
             }
-            if matches!(name, "Bash" | "PowerShell" | "Python")
+            if matches!(name, "Bash" | "PowerShell" | "Python" | "Node")
                 && value["task_id"].is_string()
                 && value["status"] == "running"
             {
@@ -108,11 +108,11 @@ pub(in crate::terminal) fn expanded_shell_header(
 ) -> Option<Vec<Line>> {
     let command = match name {
         "Bash" | "PowerShell" | "SSH" => input["command"].as_str(),
-        "Python" | "cua_js" | "Browser" => input["code"].as_str(),
+        "Python" | "Node" | "cua_js" | "Browser" => input["code"].as_str(),
         _ => None,
     }?;
     let mut label = format!("{name}({}", command_prefix(name, input));
-    if name == "Python" {
+    if matches!(name, "Python" | "Node") {
         for value in ["description", "save_name"]
             .iter()
             .filter_map(|key| input[*key].as_str())

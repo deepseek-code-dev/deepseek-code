@@ -695,6 +695,14 @@ pub fn blocked_since(policy: &Value, mark: usize) -> Vec<String> {
     hosts
 }
 
+/// HTTPS clients may report only a reset, so identify the blocked hosts.
+pub(super) fn annotate_blocked_hosts(policy: &Value, mark: usize, result: &mut Value) {
+    let hosts = blocked_since(policy, mark);
+    if let (false, Some(object)) = (hosts.is_empty(), result.as_object_mut()) {
+        object.insert("sandbox_network".into(), json!(format!("The sandbox blocked network access to {}: not in sandbox.network.allowedDomains (or listed in deniedDomains) in .agents/settings.json. Ask the user to allow the domain; do not retry with other hosts.", hosts.join(", "))));
+    }
+}
+
 /// The proxy for `rules`, started on the current runtime when first needed:
 /// a Unix socket path on Linux, a local TCP port on other platforms.
 fn ensure_proxy(rules: &Value) -> Result<String> {

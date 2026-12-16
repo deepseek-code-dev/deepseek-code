@@ -16,6 +16,8 @@ dcl 已有沙箱，按 Claude Code 的设计实现，默认关闭。用户文档
 - 相关但独立：[protected_paths.rs](../crates/core/src/permissions/protected_paths.rs) 让 `.git`、`.vscode`、`.idea`、`.claude`、`.deepseek-code` 和 shell 配置文件的编辑始终需要确认；这是审批规则，不是沙箱。
 - 测试：`crates/core/tests/mcp_tools/sandbox_defaults.rs`、`full_access.rs`，`crates/cli/tests/sandbox/sandbox_network.rs`，以及 sandbox.rs 内的单元测试。
 
+后续新增的 [Node](../crates/core/src/tools/node.rs) 与 Python 一样直接包装解释器，不提供单次关闭沙箱的参数。用户环境在包装器内应用，保留宿主管理的代理设置。`save_name` 由宿主写入工作区 `temp/`，必须在落盘前校验有效策略和受保护路径；只读模式仍可运行临时 `.cjs`。显式要求沙箱而后端不可用时，不能保存或执行脚本。原生平台验收见 [CLI 回归 P1](cli-regression-tests.md#p1-node-工具)。
+
 ## 需求
 
 1. 沙箱设置改为从项目的 `.agents/` 下读取。

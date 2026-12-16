@@ -581,6 +581,11 @@ impl ToolLoopExecutor {
             )
             .await;
         }
+        // Only the host may supply the sandbox policy, even when permission
+        // was granted automatically and no approval prompt validated the input.
+        if tool_name == "Node" {
+            crate::tools::node::validate_public_input(tool_input)?;
+        }
         let mut input = shell_state_input(
             tool_name,
             &self.tool_run_input(tool_name, tool_input),

@@ -518,7 +518,7 @@ struct Choice {
 }
 impl Choice {
     fn command_preview(&self) -> bool {
-        self.preview.first().is_some_and(|line| matches!(change_view::plain(std::slice::from_ref(line)).trim(), "Bash command" | "PowerShell command" | "Python code"))
+        self.preview.first().is_some_and(|line| matches!(change_view::plain(std::slice::from_ref(line)).trim(), "Bash command" | "PowerShell command" | "Python code" | "Node code"))
     }
     fn click_preview(&mut self, row: usize, total: usize) -> bool {
         if !self.command_preview() || row < 3 || row >= total.saturating_sub(self.options.len() + 2) {
@@ -902,6 +902,12 @@ impl State {
         }
     }
 
+    fn running_command(&self) -> bool {
+        self.activity.starts_with("Running Bash")
+            || self.activity.starts_with("Running Node(")
+            || self.activity == "Running Node"
+    }
+
     fn status_line(&self) -> String {
         let label = if self.answer.is_some() {
             "Waiting for your answer".to_owned()
@@ -909,7 +915,7 @@ impl State {
             hook.clone()
         } else if !self.foreground_agents.is_empty() {
             "Waiting for foreground agent".to_owned()
-        } else if self.activity.starts_with("Running Bash")
+        } else if self.running_command()
             || (self.activity.starts_with("Running") && !self.running.is_empty())
         {
             // The call itself shows above, in its transcript form.
@@ -1590,7 +1596,7 @@ fn running_lines(
     }
     let mut rows = Vec::new();
     let mut shell = None;
-    let foreground = state.activity.starts_with("Running Bash");
+    let foreground = state.running_command();
     let calls = &state.running[..];
     // Reserve one header/status pair per call before spending rows on gaps,
     // output or the background hint. If the screen is too short, omit whole calls.
@@ -2065,7 +2071,7 @@ impl Frame {
         let page = (height as usize).saturating_sub(self.composer_height);
         self.history_view.refresh(&[], &self.scrollback.presentation(), width, page);
         self.history_view.set_messages(self.scrollback.message_count());
-        if state.activity.starts_with("Running Bash") {
+        if state.running_command() {
             self.history_view.append(&format!("\n{}", state.activity), width);
         }
         if !state.queued.is_empty() {
@@ -2088,7 +2094,7 @@ impl Frame {
             && state.queued.is_empty()
             && preview.is_empty()
             && state.group.is_none()
-            && !state.activity.starts_with("Running Bash");
+            && !state.running_command();
         // The compact transcript opens at its tail. Give the running calls only
         // the rows that stay visible, so gaps and hints never push a header off
         // the top while its status remains; whole calls are omitted if needed.
@@ -3582,7 +3588,7 @@ fn run(
                         continue;
                     } else if control && key.code == KeyCode::Char('s') && state.chord.take().is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
                         let _ = actions.send(Action::SendNow);
-                    } else if control && key.code == KeyCode::Char('b') && state.activity.starts_with("Running Bash") {
+                    } else if control && key.code == KeyCode::Char('b') && state.running_command() {
                         // As in the reference CLI, a running command can continue
                         // in the background; otherwise Ctrl+B detaches the session.
                         let _ = actions.send(Action::BackgroundShell);
@@ -4061,7 +4067,7 @@ fn run(
                         }
                     }
                     if mouse.kind == MouseEventKind::Down(MouseButton::Left)
-                        && state.activity.starts_with("Running Bash")
+                        && state.running_command()
                         && mouse.row.checked_sub(screen.top.unwrap_or(0))
                             .is_some_and(|row| screen.shell_rows.as_ref().is_some_and(|rows| rows.contains(&(row as usize))))
                     {
@@ -5718,6 +5724,16 @@ mod tests {
         assert!(!update.contains("\x1b[J"));
     }
     #[test]
+    fn node_ui_only_the_node_tool_gets_command_controls() {
+        let mut state = State::new("ask".into());
+        state.activity = "Running Node(console.log(42))".into();
+        assert!(state.running_command());
+        assert!(!state.status_line().contains("console.log"));
+        state.activity = "Running NodeInfo(query)".into();
+        assert!(!state.running_command());
+    }
+
+    #[test]
     fn bash_activity_keeps_command_out_of_working_status() {
         let mut state = State::new("ask".into());
         state.activity = "Running Bash(echo fixture)".into();
@@ -6449,9 +6465,8 @@ impl TurnDisplay {
             }
             self.tools
                 .insert(id.to_owned(), (Instant::now(), name.to_owned()));
-            if super::presentation::current().compact
-                && !matches!(name, "Bash" | "PowerShell" | "Python")
-            {
+            let shell = matches!(name, "Bash" | "PowerShell" | "Python" | "Node");
+            if super::presentation::current().compact && !shell {
                 let _ = live.updates.send(Update::Detail(
                     id.into(),
                     name.into(),
@@ -6466,7 +6481,7 @@ impl TurnDisplay {
             let next = self.numbers.values().copied().max().unwrap_or(0) + 1;
             let number = *self.numbers.entry(id.to_owned()).or_insert(next);
             let header = change_view::running_tool_call(&label, Some(number));
-            live.tool_started(id, header, matches!(name, "Bash" | "PowerShell" | "Python"));
+            live.tool_started(id, header, shell);
             let activity = super::tool_view::task_output_activity(name, input)
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("Running {label}"));

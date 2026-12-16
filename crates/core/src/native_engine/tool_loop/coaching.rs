@@ -127,6 +127,9 @@ Do NOT poll with foreground `sleep` or `for`/`while` wait loops.\n\
 const INLINE_PYTHON_COACHING_TEXT: &str = "\
 Prefer the dedicated `Python` tool over `Bash` heredocs (`python - <<'EOF'`) or `python -c` for inline Python snippets and data inspection. If `Python` is on-demand, load it first with `ToolLoad({\"names\":[\"Python\"]})`.";
 
+const INLINE_NODE_COACHING_TEXT: &str = "\
+Prefer the dedicated `Node` tool for standalone Node.js snippets run with `node -e`, `node -p`, or a Bash heredoc. Use `console.log` to print a value and `cwd` to select a working directory. If `Node` is on-demand, load it first with `ToolLoad({\"names\":[\"Node\"]})`.";
+
 const WRAPPED_POWERSHELL_COACHING_TEXT: &str = "\
 You are invoking `powershell`/`pwsh` inside the Bash shell. Pass `shell: \"powershell\"` (or `\"pwsh\"`) directly on the `Bash` tool and write native PowerShell in `command` without a `powershell -NoProfile -Command` wrapper or Unix pipes:\n\
 - Bad:  `shell: \"bash\"` with `powershell -NoProfile -Command \"Get-Process\" 2>&1 | head -40`\n\
@@ -181,6 +184,9 @@ pub(super) struct BashCoachingState {
     foreground_sleep_cooldown: usize,
     inline_python_count: usize,
     inline_python_cooldown: usize,
+    inline_node_count: usize,
+    inline_node_pending: bool,
+    inline_node_cooldown: usize,
     wrapped_powershell_count: usize,
     wrapped_powershell_cooldown: usize,
     nested_powershell_pending: bool,
@@ -249,6 +255,9 @@ impl BashCoachingState {
         self.foreground_sleep_cooldown = 0;
         self.inline_python_count = 0;
         self.inline_python_cooldown = 0;
+        self.inline_node_count = 0;
+        self.inline_node_pending = false;
+        self.inline_node_cooldown = 0;
         self.wrapped_powershell_count = 0;
         self.wrapped_powershell_cooldown = 0;
         self.nested_powershell_pending = false;
@@ -293,6 +302,11 @@ impl BashCoachingState {
         } else {
             singles
         };
+    }
+
+    pub(super) fn observe_inline_node(&mut self) {
+        self.inline_node_count = self.inline_node_count.saturating_add(1);
+        self.inline_node_pending = true;
     }
 
     pub(super) fn observe_nested_powershell(&mut self) {
@@ -348,6 +362,14 @@ impl BashCoachingState {
         } else if effective_python_calls > 0 && self.inline_python_count >= 2 {
             notices.push(INLINE_PYTHON_COACHING_TEXT.to_owned());
             self.inline_python_cooldown = BASH_COACHING_COOLDOWN_TURNS;
+        }
+
+        let inline_node = std::mem::take(&mut self.inline_node_pending);
+        if self.inline_node_cooldown > 0 {
+            self.inline_node_cooldown -= 1;
+        } else if inline_node && self.inline_node_count >= 2 {
+            notices.push(INLINE_NODE_COACHING_TEXT.to_owned());
+            self.inline_node_cooldown = BASH_COACHING_COOLDOWN_TURNS;
         }
 
         if wrapped_powershell_calls > 0 {
@@ -818,6 +840,35 @@ mod bash_coaching_tests {
         assert!(!should_trigger(
             json!({"command": "for i in $(seq 1 10); do sleep 1; done", "detach": true})
         ));
+    }
+
+    #[test]
+    fn inline_node_coaching_counts_calls_but_cools_down_by_turn() {
+        let mut state = BashCoachingState::default();
+        let node = super::INLINE_NODE_COACHING_TEXT;
+        let reminder = format!("<system-reminder>\n{node}\n</system-reminder>");
+        state.observe_inline_node();
+        assert_eq!(shell_turn(&mut state, &[], BOTH), None);
+        state.observe_inline_node();
+        assert_eq!(shell_turn(&mut state, &[], BOTH).as_ref(), Some(&reminder));
+        for i in 0..4 {
+            if i % 2 == 0 {
+                state.observe_inline_node();
+            }
+            assert_eq!(shell_turn(&mut state, &[], BOTH), None);
+        }
+        state.observe_inline_node();
+        assert_eq!(shell_turn(&mut state, &[], BOTH), Some(reminder));
+        state.reset();
+        state.observe_inline_node();
+        state.observe_inline_node();
+        assert_eq!(
+            state.build_turn_reminder(None, false, 2, true, 0, 0, false, 0, &[], None),
+            Some(format!("<system-reminder>\n{INLINE_PYTHON_COACHING_TEXT}\n\n{node}\n</system-reminder>"))
+        );
+        state.reset();
+        state.observe_inline_node();
+        assert_eq!(shell_turn(&mut state, &[], BOTH), None);
     }
 
     #[test]

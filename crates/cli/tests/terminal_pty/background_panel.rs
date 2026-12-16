@@ -1,5 +1,6 @@
 //! A real managed Bash task in the interactive CLI, observed during and after its turn.
 mod supervisor;
+mod node;
 mod phases;
 mod restore;
 

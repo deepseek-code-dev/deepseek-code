@@ -15,6 +15,11 @@ use std::{
 };
 use tokio::process::Command;
 
+#[cfg(unix)]
+mod saved;
+#[cfg(unix)]
+use saved::SavedLock;
+
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
 const MAX_ENV_KEYS: usize = 32;
@@ -98,7 +103,7 @@ pub(crate) fn execute_blocking(input: Value, cwd: &str) -> Result<Value> {
 }
 
 pub(crate) async fn execute(input: Value, cwd: &str) -> Result<Value> {
-    validate_fields(&input)?;
+    validate_fields(&input, true)?;
     let code = input
         .get("code")
         .and_then(Value::as_str)
@@ -136,7 +141,13 @@ pub(crate) async fn execute(input: Value, cwd: &str) -> Result<Value> {
     let script = match &saved_plan {
         Some(plan) => plan.root.join(&plan.relative),
         None => {
-            let directory = tempfile::Builder::new()
+            let mut builder = tempfile::Builder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(std::fs::Permissions::from_mode(0o700));
+            }
+            let directory = builder
                 .prefix(TEMP_PREFIX)
                 .tempdir()
                 .context("Creating a private temporary directory for the Node snippet")?;
@@ -167,15 +178,29 @@ pub(crate) async fn execute(input: Value, cwd: &str) -> Result<Value> {
     let saved_lock = match &saved_plan {
         Some(plan) => {
             ensure_save_allowed(policy, plan)?;
-            let target = materialize_saved_target(plan)?;
-            let lock = acquire_save_lock(&target)?;
-            verify_saved_target(plan, &target)?;
-            write_script_atomically(&target, code)?;
-            saved_target = Some(target);
+            if let Some(policy) = policy {
+                ensure!(
+                    sandbox::available_backend(policy).is_some(),
+                    "Node cannot save the script: the configured sandbox could not start."
+                );
+            }
+            let lock = SavedLock::acquire(plan)?;
+            lock.write_script(plan, code)?;
+            saved_target = Some(script.clone());
             Some(lock)
         }
         None => {
-            std::fs::write(&script, code)
+            let mut options = OpenOptions::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options
+                .write(true)
+                .create_new(true)
+                .open(&script)
+                .and_then(|mut file| file.write_all(code.as_bytes()))
                 .with_context(|| format!("Cannot write the Node snippet {}", script.display()))?;
             None
         }
@@ -207,7 +232,9 @@ pub(crate) async fn execute(input: Value, cwd: &str) -> Result<Value> {
             Interaction::None,
         )
     } else {
-        background_shell::run_foreground(
+        let filtered = policy.filter(|p| p["network_rules"].is_object());
+        let mark = filtered.map(sandbox::blocked_mark);
+        let mut result = background_shell::run_foreground(
             command,
             timeout.unwrap_or(Duration::from_millis(DEFAULT_TIMEOUT_MS)),
             "node",
@@ -215,7 +242,11 @@ pub(crate) async fn execute(input: Value, cwd: &str) -> Result<Value> {
             &label,
             guard,
         )
-        .await
+        .await?;
+        if let (Some(policy), Some(mark)) = (filtered, mark) {
+            sandbox::annotate_blocked_hosts(policy, mark, &mut result);
+        }
+        Ok(result)
     };
     let mut result = result?;
     result["interpreter"] = json!(display_script_path(&interpreter.program).to_string_lossy());
@@ -232,10 +263,12 @@ pub(crate) async fn execute(input: Value, cwd: &str) -> Result<Value> {
     Ok(result)
 }
 
-/// Reject fields the public schema does not allow. `__sandbox` and the shell
-/// cwd bookkeeping are attached by the host after the public input is
-/// validated; Node ignores the latter.
-fn validate_fields(input: &Value) -> Result<()> {
+/// Model input is checked before the host adds a sandbox policy.
+pub(crate) fn validate_public_input(input: &Value) -> Result<()> {
+    validate_fields(input, false)
+}
+
+fn validate_fields(input: &Value, host_input: bool) -> Result<()> {
     let object = input
         .as_object()
         .context("Node input must be a JSON object.")?;
@@ -243,10 +276,7 @@ fn validate_fields(input: &Value) -> Result<()> {
         if PUBLIC_FIELDS.contains(&key.as_str()) {
             continue;
         }
-        if matches!(
-            key.as_str(),
-            "__sandbox" | "__cwd_state" | "__cwd_start" | "__cwd_defer_persist"
-        ) {
+        if host_input && key == "__sandbox" {
             continue;
         }
         match key.as_str() {
@@ -394,8 +424,8 @@ fn parse_save_name(input: &Value) -> Result<Option<PathBuf>> {
     else {
         return Ok(None);
     };
-    let name = name.trim();
     let message = "Node save_name must be a relative .cjs, .mjs or .js path under temp/.";
+    ensure!(name == name.trim(), "{message}");
     ensure!(!name.is_empty() && name.len() <= MAX_SAVE_PATH, "{message}");
     let parts: Vec<&str> = name.split(['/', '\\']).collect();
     ensure!(
@@ -539,6 +569,7 @@ fn plan_saved_target(workspace: &Path, relative: &Path) -> Result<SavedPlan> {
 
 /// Create the intermediate directories and verify every component again: a
 /// symlink introduced after planning must still be refused.
+#[cfg(not(unix))]
 fn materialize_saved_target(plan: &SavedPlan) -> Result<PathBuf> {
     std::fs::create_dir_all(&plan.root)
         .with_context(|| format!("Cannot create {}", plan.root.display()))?;
@@ -597,6 +628,7 @@ fn materialize_saved_target(plan: &SavedPlan) -> Result<PathBuf> {
     Ok(current)
 }
 
+#[cfg(not(unix))]
 fn verify_saved_target(plan: &SavedPlan, target: &Path) -> Result<()> {
     let root = plan
         .root
@@ -670,6 +702,7 @@ fn is_link_or_reparse(metadata: &std::fs::Metadata) -> bool {
 
 /// Replace the destination with one complete file. The temporary file lives in
 /// the same directory, so the rename replaces the target atomically.
+#[cfg(not(unix))]
 fn write_script_atomically(target: &Path, code: &str) -> Result<()> {
     let parent = target
         .parent()
@@ -679,7 +712,11 @@ fn write_script_atomically(target: &Path, code: &str) -> Result<()> {
         .context("Node save_name has no file name.")?
         .to_string_lossy();
     let temporary = parent.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
-    std::fs::write(&temporary, code)
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temporary)
+        .and_then(|mut file| file.write_all(code.as_bytes()))
         .with_context(|| format!("Cannot write the Node script {}", temporary.display()))?;
     match std::fs::rename(&temporary, target) {
         Ok(()) => Ok(()),
@@ -691,38 +728,30 @@ fn write_script_atomically(target: &Path, code: &str) -> Result<()> {
     }
 }
 
+#[cfg(not(unix))]
 struct SavedLock {
     path: PathBuf,
+    target: PathBuf,
 }
 
+#[cfg(not(unix))]
 impl Drop for SavedLock {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
 }
 
-fn acquire_save_lock(target: &Path) -> Result<SavedLock> {
-    let parent = target
-        .parent()
-        .context("Node save_name has no parent directory.")?;
-    let name = target
-        .file_name()
-        .context("Node save_name has no file name.")?;
-    let mut lock_name = OsString::from(".");
-    lock_name.push(name);
-    lock_name.push(".dcl-node.lock");
-    let path = parent.join(lock_name);
-    for attempt in 0..2 {
+#[cfg(not(unix))]
+impl SavedLock {
+    fn acquire(plan: &SavedPlan) -> Result<Self> {
+        let target = materialize_saved_target(plan)?;
+        let name = target
+            .file_name()
+            .context("Node save_name has no file name.")?;
+        let path = target.with_file_name(format!(".{}.dcl-node.lock", name.to_string_lossy()));
         match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => {
-                let _ = write!(file, "{}", std::process::id());
-                return Ok(SavedLock { path });
-            }
+            Ok(_) => Ok(Self { path, target }),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if attempt == 0 && lock_is_stale(&path) {
-                    let _ = std::fs::remove_file(&path);
-                    continue;
-                }
                 bail!(
                     "Node save_name target is busy: another dcl run is writing {}. Retry after it finishes.",
                     target.display()
@@ -735,32 +764,11 @@ fn acquire_save_lock(target: &Path) -> Result<SavedLock> {
             }
         }
     }
-    unreachable!("the second lock attempt returns")
-}
 
-/// A lock file whose owner process no longer exists is stale. This is positive
-/// evidence on Unix; elsewhere a stale lock must be removed by hand.
-#[cfg(unix)]
-fn lock_is_stale(path: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(pid) = text.trim().parse::<i32>() else {
-        return false;
-    };
-    if pid <= 0 {
-        return false;
+    fn write_script(&self, plan: &SavedPlan, code: &str) -> Result<()> {
+        verify_saved_target(plan, &self.target)?;
+        write_script_atomically(&self.target, code)
     }
-    let result = unsafe { libc::kill(pid, 0) };
-    if result == 0 {
-        return false;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-}
-
-#[cfg(not(unix))]
-fn lock_is_stale(_path: &Path) -> bool {
-    false
 }
 
 #[derive(Debug)]
@@ -1081,8 +1089,10 @@ fn ensure_save_allowed(policy: Option<&Value>, plan: &SavedPlan) -> Result<()> {
         .filter_map(Value::as_str)
         .filter_map(|path| std::fs::canonicalize(path).ok())
         .collect();
+    // A workspace can itself be inside the writable system temp directory.
+    // Scratch space for an ephemeral script does not authorize a host save.
     ensure!(
-        writable.iter().any(|root| scoped.starts_with(root)),
+        policy["mode"] != "read-only" && writable.iter().any(|root| scoped.starts_with(root)),
         "The sandbox keeps {} read-only. Omit save_name to run a temporary snippet, or allow writes in the sandbox settings.",
         target.display()
     );
@@ -1092,13 +1102,11 @@ fn ensure_save_allowed(policy: Option<&Value>, plan: &SavedPlan) -> Result<()> {
         .flatten()
         .filter_map(Value::as_str)
     {
-        if let Ok(protected) = std::fs::canonicalize(protected) {
-            ensure!(
-                !scoped.starts_with(&protected),
-                "The sandbox keeps {} read-only (protected path). Omit save_name to run a temporary snippet, or allow writes in the sandbox settings.",
-                target.display()
-            );
-        }
+        ensure!(
+            !scoped.starts_with(canonical_scope(Path::new(protected))),
+            "The sandbox keeps {} read-only (protected path). Omit save_name to run a temporary snippet, or allow writes in the sandbox settings.",
+            target.display()
+        );
     }
     Ok(())
 }
@@ -1265,6 +1273,8 @@ mod tests {
         let too_deep = "1/2/3/4/5/6/7/8/9/x.js";
         for name in [
             "/absolute.js",
+            " a.js",
+            "a.js ",
             "../escape.js",
             "./dot.js",
             "a/./b.js",
@@ -1297,21 +1307,16 @@ mod tests {
     fn saved_targets_stay_under_temp_and_refuse_links_and_directories() {
         let workspace = tempfile::tempdir().unwrap();
         let plan = plan_saved_target(workspace.path(), Path::new("nested/kept.cjs")).unwrap();
-        let target = materialize_saved_target(&plan).unwrap();
-        verify_saved_target(&plan, &target).unwrap();
+        let target = plan.root.join(&plan.relative);
+        let lock = SavedLock::acquire(&plan).unwrap();
         assert!(target.starts_with(plan.root.canonicalize().unwrap()));
         std::fs::write(&target, "old").unwrap();
-        write_script_atomically(&target, "new").unwrap();
+        lock.write_script(&plan, "new").unwrap();
+        drop(lock);
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
-        assert!(!target
-            .parent()
-            .unwrap()
-            .join(format!(".kept.cjs.{}.tmp", "missing"))
-            .exists());
         assert_eq!(
-            materialize_saved_target(&plan).unwrap(),
-            target,
-            "a repeat save resolves the same target"
+            std::fs::read_dir(target.parent().unwrap()).unwrap().count(),
+            1
         );
 
         let directory_target = plan.root.join("dir.cjs");
@@ -1324,9 +1329,8 @@ mod tests {
         let root_file = workspace.path().join("temp/root.cjs");
         std::fs::write(&root_file, "old").unwrap();
         let plan = plan_saved_target(workspace.path(), Path::new("root.cjs")).unwrap();
-        let target = materialize_saved_target(&plan).unwrap();
-        verify_saved_target(&plan, &target).unwrap();
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
+        let _lock = SavedLock::acquire(&plan).unwrap();
+        assert_eq!(std::fs::read_to_string(&root_file).unwrap(), "old");
 
         #[cfg(unix)]
         {
@@ -1514,6 +1518,15 @@ mod tests {
             "protected": []
         });
         assert!(ensure_save_allowed(Some(&allowed), &plan).is_ok());
+        for settings in [
+            json!({"mode":"read-only"}),
+            json!({"mode":"workspace-write","filesystem":{"protect":["temp/x.cjs"]}}),
+        ] {
+            let policy =
+                sandbox::policy(&settings, workspace.path(), workspace.path(), &[]).unwrap();
+            assert!(ensure_save_allowed(Some(&policy), &plan).is_err());
+            assert!(!workspace.path().join("temp").exists());
+        }
         let denied = json!({"writable": [], "protected": []});
         let error = ensure_save_allowed(Some(&denied), &plan)
             .unwrap_err()
@@ -1573,18 +1586,19 @@ mod tests {
     #[test]
     fn competing_saved_writes_are_busy_and_the_target_is_unchanged() {
         let directory = tempfile::tempdir().unwrap();
-        let target = directory.path().join("saved.cjs");
+        let plan = plan_saved_target(directory.path(), Path::new("saved.cjs")).unwrap();
+        let target = plan.root.join(&plan.relative);
+        let lock = SavedLock::acquire(&plan).unwrap();
         std::fs::write(&target, "old").unwrap();
-        let lock = acquire_save_lock(&target).unwrap();
-        match acquire_save_lock(&target) {
+        match SavedLock::acquire(&plan) {
             Ok(_) => panic!("a second writer must not acquire the lock"),
             Err(error) => assert!(error.to_string().contains("busy"), "{error}"),
         }
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
         drop(lock);
-        let lock = acquire_save_lock(&target).unwrap();
+        let lock = SavedLock::acquire(&plan).unwrap();
         drop(lock);
-        assert!(!directory.path().join(".saved.cjs.dcl-node.lock").exists());
+        assert!(!plan.root.join(".saved.cjs.dcl-node.lock").exists());
     }
 
     #[tokio::test]
@@ -1615,7 +1629,7 @@ mod tests {
         let cwd = workspace.path().to_str().unwrap();
         let output = execute(
             json!({
-                "code": "const fs = require('fs'); console.log(__filename); console.log(__dirname); console.log(typeof require); console.log(typeof module); console.log(fs.readFileSync(0).length); console.log(process.cwd());"
+                "code": "const fs = require('fs'); console.log(__filename); console.log(__dirname); console.log(typeof require); console.log(typeof module); console.log(fs.readFileSync(0).length); console.log(process.cwd()); for (const p of [__dirname, __filename]) console.log((fs.statSync(p).mode & 0o777).toString(8));"
             }),
             cwd,
         )
@@ -1639,6 +1653,11 @@ mod tests {
             PathBuf::from(lines.next().unwrap()).canonicalize().unwrap(),
             workspace.path().canonicalize().unwrap()
         );
+        #[cfg(unix)]
+        {
+            assert_eq!(lines.next(), Some("700"));
+            assert_eq!(lines.next(), Some("600"));
+        }
         assert!(
             !directory.exists(),
             "the temporary directory must be removed"

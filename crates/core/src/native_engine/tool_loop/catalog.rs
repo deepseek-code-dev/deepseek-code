@@ -869,16 +869,35 @@ impl ToolLoopExecutor {
         self.tool_available_or_loadable("Python")
     }
 
-    /// Whether the dedicated `Node` tool is currently enabled or loadable via
-    /// `ToolLoad` in this executor.
+    /// Only recommend Node when it can actually be reached on the next turn.
     pub(super) fn node_tool_available_or_loadable(&self) -> bool {
-        self.tool_available_or_loadable("Node")
-    }
-
-    /// Whether `ToolLoad` itself can be called, so a tool that is only on
-    /// demand can actually be reached in this session.
-    pub(super) fn tool_load_available_or_loadable(&self) -> bool {
-        self.tool_available_or_loadable("ToolLoad")
+        use crate::permissions::{PermissionContext, PermissionMode, PermissionResult};
+        let Ok(settings) = self.customization() else { return false };
+        let loaded = self.loaded_tools.contains("Node");
+        let allowed = self.allowed_tools.as_deref();
+        if !self.builtin_names().contains("Node")
+            || settings.custom_tool("Node").is_some()
+            || !settings.can_offer_builtin("Node", allowed, loaded)
+        {
+            return false;
+        }
+        let Some(manager) = &self.permission_manager else { return true };
+        let denied = |name: &str| {
+            let context = PermissionContext {
+                tool_name: name.into(),
+                tool_input: serde_json::json!({}),
+                conversation_id: self.conv_id.clone().unwrap_or_default(),
+                workspace_path: Some(self.workspace_cwd.clone()),
+                user_id: None,
+                mcp_read_only: false,
+            };
+            matches!(manager.check_permission(&context), PermissionResult::Denied(_))
+        };
+        // Agents without ToolLoad get their allowed tools directly.
+        let needs_loader = !loaded && !settings.loading("Node").enabled
+            && allowed.is_none_or(|names| names.iter().any(|name| name == "ToolLoad"));
+        manager.get_mode() != PermissionMode::PlanMode
+            && !denied("Node") && !(needs_loader && denied("ToolLoad"))
     }
 
     /// Whether the dedicated `Grep` tool is currently enabled or loadable
@@ -1328,7 +1347,7 @@ mod node_policy_tests {
         assert_eq!(catalog_nodes.len(), 1);
         assert!(catalog_nodes[0].input_schema["properties"]["code"].is_object());
         assert!(executor.node_tool_available_or_loadable());
-        assert!(executor.tool_load_available_or_loadable());
+        assert!(executor.tool_available_or_loadable("ToolLoad"));
         // On demand means absent from the first request until ToolLoad runs.
         assert!(nodes(&executor.tool_definitions().unwrap()).is_empty());
         let violation = executor
@@ -1380,12 +1399,69 @@ mod node_policy_tests {
     }
 
     #[test]
+    fn inline_node_requires_a_reachable_tool_not_just_an_on_demand_switch() {
+        let temp = tempfile::tempdir().unwrap();
+        customization::save(
+            temp.path(),
+            &Customization {
+                tool_loading: std::collections::BTreeMap::from([(
+                    "ToolLoad".into(),
+                    ToolLoading { enabled: false, on_demand: true },
+                )]),
+                ..Default::default()
+            },
+            &[],
+        )
+        .unwrap();
+        let mut executor = executor(temp.path());
+        assert!(!executor.node_tool_available_or_loadable());
+        executor.loaded_tools.insert("Node".into());
+        assert!(executor.node_tool_available_or_loadable());
+        executor.loaded_tools = Default::default();
+        executor.allowed_tools = Some(vec!["Node".into()]);
+        assert!(executor.node_tool_available_or_loadable());
+        executor.permission_manager.as_ref().unwrap()
+            .set_mode(crate::permissions::PermissionMode::PlanMode);
+        assert!(!executor.node_tool_available_or_loadable());
+    }
+
+    #[test]
+    fn inline_node_respects_node_and_loader_denials() {
+        use crate::permissions::{rules::PermissionAction, PermissionMode};
+        let temp = tempfile::tempdir().unwrap();
+        let mut executor = executor(temp.path());
+        let manager = executor.permission_manager.clone().unwrap();
+        manager.set_mode(PermissionMode::AskPermissions);
+        let session = "node-policy-fixture";
+        assert!(executor.node_tool_available_or_loadable());
+        manager.set_session_rules(session, [("ToolLoad".into(), PermissionAction::Deny)].into());
+        assert!(!executor.node_tool_available_or_loadable());
+        executor.loaded_tools.insert("Node".into());
+        assert!(executor.node_tool_available_or_loadable());
+        manager.set_launch_rules(session, [("Node".into(), PermissionAction::Deny)].into()).unwrap();
+        assert!(!executor.node_tool_available_or_loadable());
+    }
+
+    #[tokio::test]
+    async fn node_policy_rejects_private_fields_before_attaching_host_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut executor = executor(temp.path());
+        executor.loaded_tools.insert("Node".into());
+        for key in ["__sandbox", "__cwd_state", "__cwd_start", "__cwd_defer_persist"] {
+            let input = json!({"code":"console.log(42)", "save_name":"test.js", (key):{}});
+            let (_, output, failed) = executor.execute_tool_call("Node", &input, key).await;
+            assert!(failed && output.contains(key), "{output}");
+            assert!(!temp.path().join("temp/test.js").exists());
+        }
+    }
+
+    #[test]
     fn node_policy_agent_allowlist_excludes_node_and_tool_load() {
         let temp = tempfile::tempdir().unwrap();
         let mut executor = executor(temp.path());
         executor.allowed_tools = Some(vec!["Read".into()]);
         assert!(!executor.node_tool_available_or_loadable());
-        assert!(!executor.tool_load_available_or_loadable());
+        assert!(!executor.tool_available_or_loadable("ToolLoad"));
         assert!(nodes(&executor.tool_definitions().unwrap()).is_empty());
         let violation = executor
             .loading_violation("Node")
@@ -1422,6 +1498,7 @@ mod node_policy_tests {
         assert_eq!(node_definitions.len(), 1);
         assert!(node_definitions[0].input_schema["properties"]["code"].is_object());
         assert!(node_definitions[0].input_schema["properties"].get("payload").is_none());
+        assert!(!executor.node_tool_available_or_loadable());
         let saved = executor.customization().unwrap();
         assert_eq!(saved.custom_tools.len(), 1);
         assert_eq!(

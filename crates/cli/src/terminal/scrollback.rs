@@ -999,7 +999,7 @@ impl Scrollback {
             };
             failed += usize::from(*error);
             let kind = match name.as_str() {
-                "Bash" | "PowerShell" | "Python" | "SSH" => Some(0),
+                "Bash" | "PowerShell" | "Python" | "Node" | "SSH" => Some(0),
                 "Read" => Some(1),
                 "Grep" => Some(2),
                 "Glob" => Some(3),
@@ -2171,6 +2171,26 @@ mod mcp_wrapping_tests {
         let full = super::super::tool_view::expanded(name, &input, "ok", false, None);
         let expanded = rendered(&full[..1]).concat();
         assert!(expanded.contains(&format!("{name}({input})")));
+    }
+
+    #[test]
+    fn node_ui_narrow_header_discloses_multiline_source() {
+        let _presentation = crate::terminal::presentation::scoped(false, false);
+        let input = serde_json::json!({
+            "description":"Inspect project dependencies and report the result",
+            "code":"const x = 42;\nconsole.log(x);"
+        });
+        let short = super::super::tool_view::numbered(
+            super::super::tool_view::finished("Node", &input, "42", false, None, None),
+            Some(7),
+        );
+        let rows = collapsed_at_width(&short[..1], 54);
+        assert_eq!(rows.len(), 1);
+        let row = super::super::tool_view::plain_terminal_text(&rows[0]);
+        assert!(row.starts_with("● #7 Node(") && row.ends_with("(click to expand)"), "{row}");
+        assert!(unicode_width::UnicodeWidthStr::width(row.as_str()) <= 54);
+        let full = super::super::tool_view::expanded("Node", &input, "42", false, None);
+        assert!(change_view::plain(&full).contains("const x = 42;\nconsole.log(x);"));
     }
 
     #[test]
