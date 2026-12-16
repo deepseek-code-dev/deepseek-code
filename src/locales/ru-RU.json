@@ -1260,6 +1260,7 @@
     "dismiss": "Скрыть напоминание"
   },
   "chatChrome": {
+    "jumpToLatest": "К последнему сообщению",
     "local": "Местный",
     "selectProject": "Выберите проект",
     "noProjects": "Проектов пока нет",

@@ -409,6 +409,12 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const restoreInputFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (!restoreInputFocus.current) return;
+    restoreInputFocus.current = false;
+    if (document.activeElement === document.body) inputRef.current?.focus({ preventScroll: true });
+  }, [messages.length]);
   const messageContentRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const inputWrapperRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -419,9 +425,9 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
     scrollContainerRef,
     scrollbarWidth,
     isAtBottomRef,
-    scrollToBottom,
+    showJumpToLatest,
+    jumpToLatest,
     scheduleScrollToBottomAfterRender,
-    handleScroll,
   } = useScrollToBottom(messages, loading, inputHeight, activeId);
 
   const toggleResearchMode = useCallback(async () => {
@@ -1302,6 +1308,8 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
       tempUserMsg.has_attachments = 1;
       tempUserMsg.attachments = optimisticAttachments;
     }
+    // Sending the first prompt replaces the landing textarea with the chat composer.
+    restoreInputFocus.current = !activeId && document.activeElement === inputRef.current;
     setMessages(prev => [...prev, tempUserMsg]);
 
     // Force scroll to bottom and track state
@@ -2034,6 +2042,8 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
                 <div className="relative flex items-center">
                   <button
                     ref={plusBtnRef}
+                    aria-label={t('chatsPage.more')}
+                    aria-expanded={showPlusMenu}
                     onClick={() => setShowPlusMenu(prev => !prev)}
                     className="p-2 text-deepseek-textSecondary hover:text-deepseek-text hover:bg-deepseek-hover rounded-lg transition-colors"
                   >
@@ -2073,6 +2083,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
                       onClick={toggleVoiceInput}
                       className={`p-2 rounded-lg transition-all ${isListening ? 'bg-red-500 text-white animate-pulse shadow-lg shadow-red-500/30 scale-110' : 'text-deepseek-textSecondary hover:bg-deepseek-hover hover:text-deepseek-text'}`}
                       title={isListening ? t('chat.stopRecording') : t('chat.voiceInput')}
+                      aria-label={isListening ? t('chat.stopRecording') : t('chat.voiceInput')}
                     >
                       <IconVoice size={20} />
                     </button>
@@ -2082,6 +2093,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
                     onClick={() => handleSend()}
                     disabled={codeProjectRequired || gitSetupPending || modeChanging || (!inputText.trim() && !pendingFiles.some(f => f.status === 'done')) || pendingFiles.some(f => f.status === 'uploading')}
                     title={t('chat.send')}
+                    aria-label={t('chat.send')}
                     className="flex h-9 w-9 items-center justify-center bg-accent text-accent-on rounded-lg shadow-xs hover:bg-accent-hover active:bg-accent-active transition-colors disabled:bg-deepseek-btnHover disabled:text-deepseek-textTertiary disabled:shadow-none disabled:cursor-not-allowed"
                   >
                     <ArrowUp size={18} strokeWidth={2.25} />
@@ -2122,10 +2134,9 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
       <div className={`flex-1 min-h-0 relative ${showCodingView && conversationView === 'trajectory' ? 'hidden' : 'flex flex-col'}`}>
         <div className="relative flex flex-1 min-h-0">
         <div
-          className="flex-1 min-h-0 overflow-y-auto chat-scroll"
+          className="flex-1 min-h-0 min-w-0 overflow-y-auto chat-scroll"
           tabIndex={0}
           ref={scrollContainerRef}
-          onScroll={handleScroll}
         >
           <div
             className="chat-transcript mx-auto px-4 py-8 pb-2"
@@ -2156,6 +2167,11 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
             <div ref={messagesEndRef} />
           </div>
         </div>
+        {showJumpToLatest && <button type="button" onClick={jumpToLatest}
+          className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full border border-deepseek-border bg-deepseek-input p-2 shadow-md hover:bg-deepseek-hover"
+          aria-label={t('chatChrome.jumpToLatest')} title={t('chatChrome.jumpToLatest')}>
+          <ChevronDown size={18} />
+        </button>}
         <TurnNavigator key={activeId || 'new'} messages={messages} scrollRef={scrollContainerRef} onNavigate={() => { isAtBottomRef.current = false; }} />
         </div>
 
@@ -2233,6 +2249,8 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
                   <div className="relative flex items-center">
                     <button
                       ref={plusBtnRef}
+                      aria-label={t('chatsPage.more')}
+                      aria-expanded={showPlusMenu}
                       onClick={() => setShowPlusMenu(prev => !prev)}
                       className="p-2 text-deepseek-textSecondary hover:text-deepseek-text hover:bg-deepseek-hover rounded-lg transition-colors"
                     >
@@ -2277,7 +2295,8 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
                         onMouseDown={(e) => e.preventDefault()}
                         onClick={toggleVoiceInput}
                         className={`p-2 rounded-lg transition-all ${isListening ? 'bg-red-500 text-white animate-pulse' : 'text-deepseek-textSecondary hover:bg-deepseek-hover hover:text-deepseek-text'}`}
-                        title={t('chat.voiceInput')}
+                        title={isListening ? t('chat.stopRecording') : t('chat.voiceInput')}
+                        aria-label={isListening ? t('chat.stopRecording') : t('chat.voiceInput')}
                       >
                         <IconVoice size={20} />
                       </button>
@@ -2298,6 +2317,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
                         onClick={() => handleSend()}
                         disabled={codeProjectRequired || gitSetupPending || modeChanging || (!inputText.trim() && !pendingFiles.some(f => f.status === 'done')) || pendingFiles.some(f => f.status === 'uploading')}
                         title={t('chat.send')}
+                        aria-label={t('chat.send')}
                         className="flex h-9 w-9 items-center justify-center bg-accent text-accent-on rounded-lg shadow-xs hover:bg-accent-hover active:bg-accent-active transition-colors disabled:bg-deepseek-btnHover disabled:text-deepseek-textTertiary disabled:shadow-none disabled:cursor-not-allowed"
                       >
                         <ArrowUp size={18} strokeWidth={2.25} />

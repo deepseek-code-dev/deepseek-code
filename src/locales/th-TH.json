@@ -1260,6 +1260,7 @@
     "dismiss": "ปิดการแจ้งเตือน"
   },
   "chatChrome": {
+    "jumpToLatest": "ไปที่ข้อความล่าสุด",
     "local": "ท้องถิ่น",
     "selectProject": "เลือกโครงการ",
     "noProjects": "ยังไม่มีโครงการ",

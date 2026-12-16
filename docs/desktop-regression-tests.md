@@ -90,6 +90,9 @@ Vite 默认只绑定 `127.0.0.1`。需要从另一台机器打开界面时，用
 ### D. 基础流程
 
 1. 启动、新建会话、发送消息、流式显示回答。
+   - macOS：从 Finder 双击 Release 版 `dcd.app`，不预设可写工作目录。确认窗口保持打开，日志在数据目录的 `diagnostics/logs`；日志目录不可用时用 `desktop_logging_is_optional_when_directory_is_blocked` 验证降级。
+   - Home 不选项目，按 Enter 发送首问，直接继续输入追问。长回答生成时跟随到末尾；向上阅读时停留，点「跳到最新消息」恢复。打开 Files、关闭再打开，确认显示会话私有目录而非只读错误；聊天列宽约 318px 时模型、语音和发送同排，模型菜单不越界。
+   - HTTP 400 折叠时显示本地化标题和状态码，展开、复制详情再收起，已有回答不丢失。切换中英文复测。
 2. 工具审批、中断、恢复会话。审批时只出现一个对话框；在浏览器和手机上点击“允许”后工具照常执行。
    `AskUserQuestion` 的 `multiSelect: true` 提问应显示复选框：先勾选 C、再勾选 A，提交后模型收到 `A, C`；只勾 A 并补充 `also D` 得到 `A, also D`。用空格和 Enter 取消所有勾选，清空补充文字，得到 `The user submitted no choices.`；普通单选题仍只提交最后点击的一项。组件回归：`npm run test:run -- src/features/chat/AskUserDialog.test.tsx`。
 3. 项目和工作区切换、文件面板。

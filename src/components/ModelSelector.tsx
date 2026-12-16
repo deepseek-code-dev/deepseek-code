@@ -18,11 +18,25 @@ export default function ModelSelector({ currentModelString, models, onModelChang
   const [open, setOpen] = useState(false);
   const [panel, setPanel] = useState<'main' | 'model' | 'effort'>('main');
   const [up, setUp] = useState(false);
+  const [menuHeight, setMenuHeight] = useState<number>();
   const [search, setSearch] = useState('');
   const ref = useRef<HTMLDivElement>(null);
   const selected = models.find(m => m.id === currentModelString);
   const label = selected?.name || splitModelKey(currentModelString).modelId || t('models.selectModel');
   const currentEffort = ['off', 'low', 'high', 'max'].includes(effort || '') ? effort! : 'off';
+  const toggleMenu = (event: React.MouseEvent<HTMLButtonElement>) => {
+    const button = event.currentTarget;
+    const bounds = button.getBoundingClientRect();
+    const landing = button.closest('.chat-landing-column')?.getBoundingClientRect();
+    const above = bounds.top - (landing?.top ?? 0);
+    const below = (landing?.bottom ?? window.innerHeight) - bounds.bottom;
+    const showAbove = dropdownPosition ? dropdownPosition === 'top' : below < 390 && above > below;
+    setUp(showAbove);
+    setMenuHeight(landing ? Math.max(0, (showAbove ? above : below) - 16) : undefined);
+    setOpen(!open);
+    setPanel('main');
+    setSearch('');
+  };
   useEffect(() => { const close = (e: MouseEvent) => { if (!ref.current?.contains(e.target as Node)) setOpen(false); }; document.addEventListener('mousedown', close); return () => document.removeEventListener('mousedown', close); }, []);
   const groups = new Map<string, SelectableModel[]>();
   for (const model of models) {
@@ -33,8 +47,8 @@ export default function ModelSelector({ currentModelString, models, onModelChang
   for (const items of groups.values()) items.sort(compareModelNames);
   const row = 'w-full flex items-center justify-between gap-4 px-3 py-2 text-sm rounded-lg hover:bg-deepseek-hover text-left';
   return <div ref={ref} className="composer-model-selector relative inline-block min-w-0">
-    <button aria-label={t('models.modelAndEffort')} title={selected?.providerName} className="flex h-8 items-center gap-1.5 rounded-md px-2.5 text-[13px] text-deepseek-textSecondary transition-colors hover:bg-deepseek-hover hover:text-deepseek-text" onClick={() => { setUp(dropdownPosition === 'top' || (dropdownPosition !== 'bottom' && window.innerHeight - (ref.current?.getBoundingClientRect().bottom || 0) < 350)); setOpen(!open); setPanel('main'); setSearch(''); }}><span className="max-w-[200px] truncate">{label}</span><ChevronDown size={14} /></button>
-    {open && <div role="dialog" aria-label={t('providerSettings.selectorTitle')} className={`absolute right-0 ${up ? 'bottom-full mb-2' : 'top-full mt-2'} w-[290px] max-w-[85vw] bg-deepseek-input text-deepseek-text rounded-lg border border-deepseek-border shadow-elev-lg p-1 z-[100]`}>
+    <button aria-label={t('models.modelAndEffort')} aria-expanded={open} title={selected?.providerName} className="flex h-8 items-center gap-1.5 rounded-md px-2.5 text-[13px] text-deepseek-textSecondary transition-colors hover:bg-deepseek-hover hover:text-deepseek-text" onClick={toggleMenu}><span className="max-w-[200px] truncate">{label}</span><ChevronDown size={14} /></button>
+    {open && <div role="dialog" aria-label={t('providerSettings.selectorTitle')} style={{ maxHeight: menuHeight }} className={`absolute right-0 ${up ? 'bottom-full mb-2' : 'top-full mt-2'} flex flex-col overflow-y-auto w-[290px] max-w-[85vw] bg-deepseek-input text-deepseek-text rounded-lg border border-deepseek-border shadow-elev-lg p-1 z-[100]`}>
       {panel === 'main' ? <><button className={row} onClick={() => setPanel('model')}><span>{t('chatChrome.model')}</span><span className="flex gap-2 items-center text-deepseek-textSecondary truncate">{label}<ChevronRight size={14} /></span></button><button className={row} onClick={() => setPanel('effort')}><span>{t('chatChrome.effort')}</span><span className="flex gap-2 items-center text-deepseek-textSecondary capitalize">{currentEffort}<ChevronRight size={14} /></span></button></> : <>
         <button className={row} onClick={() => setPanel('main')}><span className="flex gap-2 items-center"><ArrowLeft size={13} />{panel === 'model' ? t('chatChrome.model') : t('chatChrome.effort')}</span></button>
         {panel === 'effort' ? (['off', 'low', 'high', 'max'] as Effort[]).map(value => <button key={value} className={`${row} capitalize`} onClick={() => { onEffortChange?.(value); setOpen(false); }}>{value}{currentEffort === value && <Check size={14} />}</button>) : <>

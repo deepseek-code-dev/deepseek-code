@@ -1260,6 +1260,7 @@
     "dismiss": "Odrzuć przypomnienie"
   },
   "chatChrome": {
+    "jumpToLatest": "Przejdź do najnowszej wiadomości",
     "local": "Lokalny",
     "selectProject": "Wybierz projekt",
     "noProjects": "[0477] Nie ma jeszcze projektów",

@@ -10,10 +10,7 @@
   max-width: calc(var(--chat-reading-width) + 32px);
 }
 
-.chat-transcript {
-  width: calc(100% - 32px);
-}
-
+.chat-transcript,
 .chat-landing-column {
   max-width: calc(var(--chat-reading-width) + 64px);
 }

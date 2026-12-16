@@ -1260,6 +1260,7 @@
     "dismiss": "अनुस्मारक ख़ारिज करें"
   },
   "chatChrome": {
+    "jumpToLatest": "सबसे नए संदेश पर जाएँ",
     "local": "स्थानीय",
     "selectProject": "प्रोजेक्ट चुनें",
     "noProjects": "अभी तक कोई परियोजना नहीं",

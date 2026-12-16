@@ -1260,6 +1260,7 @@
     "dismiss": "Ignorar lembrete"
   },
   "chatChrome": {
+    "jumpToLatest": "Ir para a mensagem mais recente",
     "local": "Versão local",
     "selectProject": "Selecione o projeto",
     "noProjects": "Nenhum projeto ainda",

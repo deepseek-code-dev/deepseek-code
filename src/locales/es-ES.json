@@ -1260,6 +1260,7 @@
     "dismiss": "Descartar recordatorio"
   },
   "chatChrome": {
+    "jumpToLatest": "Ir al último mensaje",
     "local": "Versión local",
     "selectProject": "Seleccionar proyecto",
     "noProjects": "Aún no hay proyectos",

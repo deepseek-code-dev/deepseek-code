@@ -1260,6 +1260,7 @@
     "dismiss": "Dismiss reminder"
   },
   "chatChrome": {
+    "jumpToLatest": "Jump to latest message",
     "local": "Local",
     "selectProject": "Select project",
     "noProjects": "No projects yet",

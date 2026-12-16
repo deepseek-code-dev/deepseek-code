@@ -86,9 +86,11 @@ describe('useScrollToBottom', () => {
     act(() => resize());
     expect(frames.size).toBe(0);
     expect(api.isAtBottomRef.current).toBe(false);
+    expect(api.showJumpToLatest).toBe(true);
     element.scrollTop = 800; fireEvent.scroll(element);
     act(() => resize()); flush();
     expect(api.isAtBottomRef.current).toBe(true);
+    expect(api.showJumpToLatest).toBe(false);
     expect(element.scrollTo).toHaveBeenLastCalledWith({ top: 1000, behavior: 'auto' });
   });
 
@@ -116,6 +118,27 @@ describe('useScrollToBottom', () => {
     expect(frames.size).toBe(0);
   });
 
+  it('keeps following when WebKit shifts the scroll anchor before reporting reply growth', () => {
+    const view = render(<Harness />);
+    const element = view.getByTestId('scroll'); geometry(element); flush();
+    // Replacing the pending turn moved the viewport up 60px while the maximum grew 27px.
+    element.scrollTop = 740;
+    Object.defineProperty(element, 'scrollHeight', { configurable: true, value: 1027 });
+    fireEvent.scroll(element);
+    act(() => resize());
+    expect(api.isAtBottomRef.current).toBe(true);
+    expect(api.showJumpToLatest).toBe(false);
+    expect(element.scrollTo).toHaveBeenLastCalledWith({ top: 1027, behavior: 'auto' });
+
+    fireEvent.wheel(element, { deltaY: -10 });
+    element.scrollTop = 730;
+    Object.defineProperty(element, 'scrollHeight', { configurable: true, value: 1100 });
+    fireEvent.scroll(element);
+    act(() => resize());
+    expect(api.isAtBottomRef.current).toBe(false);
+    expect(api.showJumpToLatest).toBe(true);
+  });
+
   it('retains follow when shrinking content clamps the scroll position', () => {
     const view = render(<Harness />); const element = view.getByTestId('scroll'); geometry(element); flush();
     Object.defineProperty(element, 'scrollHeight', { configurable: true, value: 500 });
@@ -128,15 +151,31 @@ describe('useScrollToBottom', () => {
     expect(element.scrollTo).toHaveBeenLastCalledWith({ top: 500, behavior: 'auto' });
   });
 
-  it('keeps following growth without treating a stale scroll event as upward intent', () => {
+  it('reveals growth during layout even with a pending frame and a fractional WebKit scroll event', () => {
     const view = render(<Harness />); const element = view.getByTestId('scroll'); geometry(element); flush();
+    act(() => api.scheduleScrollToBottomAfterRender());
+    element.scrollTop = 799.5;
     Object.defineProperty(element, 'scrollHeight', { configurable: true, value: 1600 });
     fireEvent.scroll(element);
     act(() => resize());
     expect(api.isAtBottomRef.current).toBe(true);
-    expect(frames.size).toBe(1);
-    flush();
+    expect(frames.size).toBe(0);
     expect(element.scrollTo).toHaveBeenLastCalledWith({ top: 1600, behavior: 'auto' });
+  });
+
+  it('resumes following on demand without moving the reader during growth', () => {
+    const view = render(<Harness />); const element = view.getByTestId('scroll'); geometry(element); flush();
+    element.scrollTop = 250;
+    fireEvent.scroll(element);
+    vi.mocked(element.scrollTo).mockClear();
+    Object.defineProperty(element, 'scrollHeight', { configurable: true, value: 1400 });
+    act(() => resize());
+    expect(element.scrollTo).not.toHaveBeenCalled();
+    expect(api.showJumpToLatest).toBe(true);
+    act(() => api.jumpToLatest());
+    expect(element.scrollTo).toHaveBeenCalledWith({ top: 1400, behavior: 'auto' });
+    expect(api.showJumpToLatest).toBe(false);
+    expect(api.isAtBottomRef.current).toBe(true);
   });
 
   it('resets the position baseline when switching to a shorter session', () => {

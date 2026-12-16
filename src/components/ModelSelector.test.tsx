@@ -4,6 +4,20 @@ import ModelSelector from './ModelSelector';
 import { useUIStore } from '../stores/useUIStore';
 import en from '../locales/en.json';
 
+it('fits the model list and search inside the taller side of the landing pane', () => {
+  useUIStore.getState().setLanguage('en');
+  const view = render(<div className="chat-landing-column"><ModelSelector models={[]} currentModelString="example" onModelChange={vi.fn()} /></div>);
+  const button = screen.getByRole('button', { name: en.models.modelAndEffort });
+  vi.spyOn(view.container.firstElementChild!, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 76, 700, 593));
+  vi.spyOn(button, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 317, 100, 32));
+  fireEvent.click(button);
+  const menu = screen.getByRole('dialog');
+  fireEvent.click(within(menu).getByRole('button', { name: /^Model / }));
+  expect(menu.classList.contains('top-full')).toBe(true);
+  expect(menu.style.maxHeight).toBe('304px');
+  expect(within(menu).getByRole('textbox')).toBeVisible();
+});
+
 it('orders models by name ascending within each provider without changing the source list', () => {
   const names = ['gpt-10', 'claude-sonnet-4-6', 'gpt-2', 'Gemini-3'];
   const models = names.map(name => ({ id: `provider::${name}`, name, enabled: 1, providerId: 'provider', providerName: 'Provider' }));

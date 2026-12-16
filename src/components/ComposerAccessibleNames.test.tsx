@@ -50,6 +50,24 @@ describe('home and composer controls with the English interface', () => {
     expect(button).toHaveTextContent(en.models.selectModel);
   });
 
+  it('names the landing composer actions even when Send is disabled', () => {
+    render(<MemoryRouter><MainContent onNewChat={vi.fn()} /></MemoryRouter>);
+    expect(screen.getByRole('button', { name: en.chatsPage.more })).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.getByRole('button', { name: en.chat.send })).toHaveAttribute('aria-label', en.chat.send);
+  });
+
+  it('keeps keyboard focus in the replacement composer after the first Enter', async () => {
+    Element.prototype.scrollTo = vi.fn();
+    render(<MemoryRouter><MainContent onNewChat={vi.fn()} /></MemoryRouter>);
+    const landing = document.querySelector('textarea')!;
+    landing.focus();
+    fireEvent.change(landing, { target: { value: 'First question' } });
+    fireEvent.keyDown(landing, { key: 'Enter' });
+    await screen.findByText('First question');
+    expect(landing).not.toBeInTheDocument();
+    expect(document.querySelector('textarea')).toHaveFocus();
+  });
+
   it('names the Stop generation button while a response is streaming', async () => {
     Element.prototype.scrollTo = vi.fn();
     vi.mocked(getStreamStatus).mockResolvedValue({ active: true, eventCount: 0 });
@@ -82,6 +100,8 @@ describe('home and composer controls with the English interface', () => {
       <Routes><Route path="/chat/:id" element={<MainContent onNewChat={vi.fn()} />} /></Routes>
     </MemoryRouter>);
     expect(await screen.findByText('Earlier answer')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: en.chatsPage.more })).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.getByRole('button', { name: en.chat.send })).toHaveAttribute('aria-label', en.chat.send);
     const composer = document.querySelector('textarea')!;
     fireEvent.change(composer, { target: { value: 'New question' } });
     fireEvent.keyDown(composer, { key: 'Enter' });
