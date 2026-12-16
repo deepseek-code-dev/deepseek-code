@@ -376,7 +376,7 @@ const MessageList = React.memo<MessageListProps>(({
               )}
               {waiting && (
                 <div role="status" className="flex items-center gap-2 ml-1 text-[14px] text-deepseek-textSecondary font-sans">
-                  <span aria-hidden="true" className="shrink-0"><DeepSeekCodeLogo breathe style={{ width: '40px', height: '40px' }} /></span>
+                  <span aria-hidden="true" className="shrink-0"><DeepSeekCodeLogo autoAnimate style={{ width: '40px', height: '40px' }} /></span>
                   {!readingMode && searching && !msg.searchLogs?.length ? (
                     <><Globe size={18} /><span className="animate-shimmer-text">Searching the web</span></>
                   ) : <span>{i18n.t(thinking ? 'chat.thinking' : 'chatChrome.working')}</span>}

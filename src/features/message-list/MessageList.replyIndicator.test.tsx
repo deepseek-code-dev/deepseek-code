@@ -10,9 +10,10 @@ const baseProps = {
 };
 
 describe('reply indicator', () => {
-  it('shows the indicator while the running answer has no text yet', () => {
+  it('spins the reply logo as soon as the assistant placeholder appears', () => {
     render(<MessageList {...baseProps} loading messages={[{ role: 'user', content: 'Question' }, { role: 'assistant', content: '' }]} />);
     expect(screen.getByRole('status')).toHaveTextContent('Working…');
+    expect(screen.getByRole('status').querySelector('svg')).toHaveClass('deepseek-code-logo-spin');
   });
 
   it('keeps the indicator while the model is thinking without visible output', () => {
@@ -21,6 +22,7 @@ describe('reply indicator', () => {
       { role: 'assistant', content: '', thinking: 'Reasoning in progress', isThinking: true },
     ]} />);
     expect(screen.getByRole('status')).toHaveTextContent('Thinking...');
+    expect(screen.getByRole('status').querySelector('svg')).toHaveClass('deepseek-code-logo-spin');
   });
 
   it.each([false, true])('keeps one visible status through search, fetch and the wait for text (reading=%s)', readingMode => {
@@ -36,7 +38,7 @@ describe('reply indicator', () => {
       rerender(view({ toolCalls: tools, requestSnapshots: [{ source: 'web_search', responseBlocks: [{ type: 'text', text: 'auxiliary' }] }] }));
       expect(screen.getByRole('status')).toHaveTextContent('Working…');
       expect(screen.getByText('Working…')).not.toHaveClass('sr-only');
-      expect(container.querySelector('.deepseek-code-logo-breathe')).toBeInTheDocument();
+      expect(screen.getByRole('status').querySelector('.deepseek-code-logo-spin')).toBeInTheDocument();
       expect(screen.queryByText(/Thinking/)).toBeNull();
     }
     rerender(view({ toolCalls, content: 'Answer' }));

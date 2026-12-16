@@ -23,4 +23,10 @@
   .deepseek-code-logo-breathe {
     animation: none;
   }
+
+  /* Keep reply progress visible without continuous motion. A 45° step would
+     leave the eight rays in the same positions. */
+  .conversation-content .deepseek-code-logo-spin {
+    animation: deepseek-code-logo-spin 8s steps(16) infinite !important;
+  }
 }
