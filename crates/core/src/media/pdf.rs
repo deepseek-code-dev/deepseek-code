@@ -94,7 +94,11 @@ impl Snapshot {
         let mut need_ocr = mode == Delivery::Text;
         let mut missing_pages = self.missing_ocr_pages.clone();
         let mut text = String::new();
-        if mode == Delivery::Pages {
+        // When Read already completed local OCR for a scanned PDF with no
+        // missing pages, prefer the extracted OCR text over redundantly
+        // rendering and attaching every page image.
+        let skip_images_for_ocr = self.read && self.ocr_complete;
+        if mode == Delivery::Pages && !skip_images_for_ocr {
             let path = dir.join(&self.digest);
             for page in first..=last {
                 if !self.read && text.len() < 256 * 1024 {
@@ -103,9 +107,9 @@ impl Snapshot {
                         text.push_str(&format!("\nPage {page}: {}", extracted.text));
                     }
                 }
-                let image = sample::page(&path, page).await;
+                let image = sample::page(&path, &self.digest, page).await;
                 let label = Part::Text(format!("Page {page}:"));
-                let reason = match image {
+                match image {
                     Ok(bytes) => {
                         let image = Part::data("image/png", "page.png", bytes);
                         let cost = label.cost() + image.cost();
@@ -115,14 +119,30 @@ impl Snapshot {
                             parts.extend([label, image]);
                             continue;
                         }
-                        "request budget reached"
+                        parts.push(Part::Notice(format!(
+                            "Page {page} image not sent: request budget reached."
+                        )));
+                        need_ocr = true;
                     }
-                    Err(_) => "page renderer unavailable or failed",
-                };
-                parts.push(Part::Notice(format!(
-                    "Page {page} image not sent: {reason}."
-                )));
-                need_ocr = true;
+                    Err(err) => {
+                        let notice = if page < last {
+                            format!("Pages {page}-{last} images not sent: page renderer unavailable or failed.")
+                        } else {
+                            format!(
+                                "Page {page} image not sent: page renderer unavailable or failed."
+                            )
+                        };
+                        tracing::debug!(
+                            page,
+                            last,
+                            error = %err,
+                            "PDF page renderer unavailable or failed; short-circuiting remaining pages"
+                        );
+                        parts.push(Part::Notice(notice));
+                        need_ocr = true;
+                        break;
+                    }
+                }
             }
         }
         drop(doc);

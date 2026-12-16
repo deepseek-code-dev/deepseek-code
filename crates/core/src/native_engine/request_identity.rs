@@ -39,6 +39,12 @@ impl TurnIdentity {
     }
 }
 
+pub(crate) fn current_session_id() -> Option<String> {
+    TURN.try_with(|identity| identity.session.clone())
+        .ok()
+        .flatten()
+}
+
 pub(super) fn annotate(snapshot: &mut Value) {
     let _ = TURN.try_with(|identity| {
         snapshot["sessionId"] = json!(identity.session);
@@ -74,13 +80,11 @@ pub(super) fn prompt_cache_key(explicit: Option<&str>) -> Option<String> {
         .try_with(|identity| identity.cache_scope.clone())
         .ok()
         .flatten();
-    let seed = scope
-        .or_else(|| explicit.map(str::to_owned))
-        .or_else(|| {
-            TURN.try_with(|identity| identity.session.clone())
-                .ok()
-                .flatten()
-        })?;
+    let seed = scope.or_else(|| explicit.map(str::to_owned)).or_else(|| {
+        TURN.try_with(|identity| identity.session.clone())
+            .ok()
+            .flatten()
+    })?;
     let mut hash = Sha256::new();
     hash.update(b"dcl-prompt-cache-v1:");
     hash.update(seed.as_bytes());
@@ -101,7 +105,9 @@ pub(crate) struct RequestIdentity {
 
 impl RequestIdentity {
     pub(super) fn id(&self) -> &str {
-        self.headers["x-request-id"].to_str().expect("generated request ID")
+        self.headers["x-request-id"]
+            .to_str()
+            .expect("generated request ID")
     }
 
     /// Identity for a normal model request. The session in the options is a
@@ -226,7 +232,10 @@ impl RequestIdentity {
         // OpenCode requires a routing session on every request, including
         // connection tests that run before a conversation exists.
         if opencode {
-            set("x-opencode-session", session.as_deref().unwrap_or(&request_id));
+            set(
+                "x-opencode-session",
+                session.as_deref().unwrap_or(&request_id),
+            );
         }
         Self {
             headers,

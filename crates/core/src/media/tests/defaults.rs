@@ -402,3 +402,135 @@ async fn two_hour_video_samples_the_entire_timeline_within_deadline() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn media_warning_deduplicates_across_turns_in_same_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let session_a = format!("session-a-{}", Uuid::new_v4());
+    let session_b = format!("session-b-{}", Uuid::new_v4());
+    with_account_scope(account(dir.path()), async {
+        let block = store(&root().unwrap(), "voice.mp3", b"ID3fixture", None).unwrap();
+
+        let (tx1, mut rx1) = mpsc::channel(8);
+        crate::native_engine::request_identity::TurnIdentity::new(Some(session_a.clone()), None)
+            .scope(scope(tx1, None, async {
+                let _ = expand(request(&block), &unknown(), "openai-codex-responses").await;
+            }))
+            .await;
+        assert!(matches!(
+            rx1.recv().await,
+            Some(EngineEvent::MediaNotice(_))
+        ));
+        assert!(rx1.recv().await.is_none());
+
+        // A second turn in the same session replaying the same historical media
+        // must not re-emit the TUI MediaNotice.
+        let (tx2, mut rx2) = mpsc::channel(8);
+        crate::native_engine::request_identity::TurnIdentity::new(Some(session_a), None)
+            .scope(scope(tx2, None, async {
+                let _ = expand(request(&block), &unknown(), "openai-codex-responses").await;
+            }))
+            .await;
+        assert!(rx2.recv().await.is_none());
+
+        // A distinct session still receives its own warning once.
+        let (tx3, mut rx3) = mpsc::channel(8);
+        crate::native_engine::request_identity::TurnIdentity::new(Some(session_b), None)
+            .scope(scope(tx3, None, async {
+                let _ = expand(request(&block), &unknown(), "openai-codex-responses").await;
+            }))
+            .await;
+        assert!(matches!(
+            rx3.recv().await,
+            Some(EngineEvent::MediaNotice(_))
+        ));
+        assert!(rx3.recv().await.is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn scanned_pdf_read_with_complete_ocr_skips_redundant_page_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = include_bytes!("../../../tests/fixtures/queue-text.pdf");
+    let pdf_path = dir.path().join("decision.pdf");
+    fs::write(&pdf_path, fixture).unwrap();
+    with_account_scope(account(dir.path()), async {
+        let complete_marker = pdf_marker(&pdf_path, fixture, None)(&json!({
+            "content": "OCR extracted text from scanned page 1",
+            "ocr_pages": 1,
+            "partial": false
+        }));
+        let body = json!({
+            "input": [{
+                "type": "function_call_output",
+                "output": format!("{complete_marker}\nOCR extracted text from scanned page 1")
+            }]
+        });
+        let vision_model = model(&["text", "image"]);
+        let projected = expand(body, &vision_model, "openai-responses")
+            .await
+            .to_string();
+        assert!(!projected.contains("input_image"), "{projected}");
+        assert!(!projected.contains("image not sent"), "{projected}");
+        assert!(projected.contains("OCR extracted text from scanned page 1"));
+
+        // When OCR is missing/partial, the vision model still receives page images
+        // (or a single renderer notice if unavailable).
+        let partial_marker = pdf_marker(&pdf_path, fixture, None)(&json!({
+            "content": "",
+            "ocr_pages": 0,
+            "partial": true
+        }));
+        let partial_body = json!({
+            "input": [{
+                "type": "function_call_output",
+                "output": partial_marker
+            }]
+        });
+        let partial_projected = expand(partial_body, &vision_model, "openai-responses")
+            .await
+            .to_string();
+        assert!(
+            partial_projected.contains("input_image")
+                || partial_projected.contains("image not sent"),
+            "{partial_projected}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cached_ocr_png_is_reused_without_spawning_renderer() {
+    let dir = tempfile::tempdir().unwrap();
+    let digest = "a".repeat(64);
+    let fake_png = b"\x89PNG\r\n\x1a\ncached-ocr-page";
+    with_account_scope(account(dir.path()), async {
+        let cache_dir = crate::runtime::resolve_default_data_dir()
+            .unwrap()
+            .join("cache")
+            .join("ocr")
+            .join(&digest);
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(cache_dir.join("p0001_dpi150.png"), fake_png).unwrap();
+        let nonexistent = dir.path().join("does-not-exist.pdf");
+        let bytes = sample::page(&nonexistent, &digest, 1).await.unwrap();
+        assert_eq!(bytes, fake_png);
+    })
+    .await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_native_pdf_renderer_produces_png_without_ocr_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = include_bytes!("../../../tests/fixtures/queue-text.pdf");
+    let blob_path = dir.path().join("no_extension_blob");
+    fs::write(&blob_path, fixture).unwrap();
+    with_account_scope(account(dir.path()), async {
+        let bytes = sample::page(&blob_path, &"0".repeat(64), 1).await.unwrap();
+        assert!(bytes.starts_with(b"\x89PNG"), "expected PNG header");
+        assert!(bytes.len() > 100, "expected non-trivial PNG payload");
+    })
+    .await;
+}

@@ -8,9 +8,25 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     future::Future,
+    sync::{LazyLock, Mutex},
     time::SystemTime,
 };
 use tokio::sync::mpsc;
+
+const MAX_WARNED_SESSIONS: usize = 256;
+static SESSION_WARNED: LazyLock<Mutex<HashMap<String, HashSet<String>>>> =
+    LazyLock::new(Default::default);
+
+fn record_session_warning(name: &str) -> bool {
+    let Some(session) = crate::native_engine::request_identity::current_session_id() else {
+        return true;
+    };
+    let mut sessions = SESSION_WARNED.lock().unwrap_or_else(|e| e.into_inner());
+    if !sessions.contains_key(&session) && sessions.len() >= MAX_WARNED_SESSIONS {
+        sessions.clear();
+    }
+    sessions.entry(session).or_default().insert(name.to_owned())
+}
 
 struct Turn {
     events: mpsc::Sender<EngineEvent>,
@@ -100,10 +116,8 @@ pub(crate) async fn warn(name: &str, reason: &str) {
         .unwrap_or(name);
     let line = format!("{file}: {reason}").replace(char::is_control, " ");
     if let Ok(Some(tx)) = TURN.try_with(|turn| {
-        turn.warned
-            .borrow_mut()
-            .insert(name.to_owned())
-            .then(|| turn.events.clone())
+        let first_in_turn = turn.warned.borrow_mut().insert(name.to_owned());
+        (first_in_turn && record_session_warning(name)).then(|| turn.events.clone())
     }) {
         let _ = tx.send(EngineEvent::MediaNotice(line)).await;
     }

@@ -2794,3 +2794,19 @@ cargo check --locked -p deepseek-code-cli --all-targets
 
 `cargo build --locked --release -p deepseek-code-cli --bin dcl` 后执行
 `python3 -I scripts/test-print-memory.py target/release/dcl`。使用隔离数据目录和本地 Responses 模拟服务，开启请求记录，连续 300 次请求，返回大段 Read 结果和加密推理，确认自动压缩成功、记录落盘、输出完成。每 10 次请求从 `/proc` 记录 RSS 和请求大小，第 300 次相对第 50 次增长须小于 64 MiB。另运行 `cargo test --locked -p deepseek-code-core --lib pending_snapshots` 验证不同工具定义、空提示词与逐请求推理数据可完整恢复。
+
+### I63. 扫描 PDF OCR 优先、会话级媒体告警去重与 Windows 原生 `Windows.Data.Pdf` 渲染
+
+改动范围：`crates/core/Cargo.toml`、`crates/core/src/media.rs`、`crates/core/src/media/{pdf,sample,turn}.rs`、`crates/core/src/media/tests/defaults.rs`、`crates/core/src/native_engine/request_identity.rs`。
+
+1. **会话级媒体告警去重与渲染失败熔断**：`media::turn::warn` 按会话 ID 去重，避免历史回合的 `[[dc-media:...]]` 在后续新回合重放时重复向 TUI 弹出 `Page 1 image not sent...`；多页 PDF 渲染器失败时在首个失败页熔断并合并提示。
+2. **扫描 PDF 默认 OCR 优先**：`Read` 对扫描 PDF 完整完成本地 OCR（`ocr_pages > 0 && !missing_text && missing_ocr_pages.is_empty()`）时，`Snapshot::ocr_complete` 为 `true`，发送阶段直接交付 OCR 文本而不重复附带整份页面 PNG；缺 OCR 或直接附件仍走图片交付；单张图片 `Read` 不受影响。
+3. **Windows 原生单文件渲染与 OCR 缓存复用**：`sample::page` 优先复用 `cache/ocr/<digest>/pXXXX_dpi150.png`，其次在 Windows 上通过内置 `Windows.Data.Pdf.PdfDocument`（零外部 `pdfium.dll` / `dc-ocr-worker.exe` 依赖）渲染 PNG，失败后再回退外部渲染器。
+
+验证命令：
+
+```bash
+cargo test --locked -p deepseek-code-core --lib -- media::tests::defaults::media_warning_deduplicates_across_turns_in_same_session media::tests::defaults::scanned_pdf_read_with_complete_ocr_skips_redundant_page_images media::tests::defaults::cached_ocr_png_is_reused_without_spawning_renderer media::tests::defaults::windows_native_pdf_renderer_produces_png_without_ocr_worker media::tests::defaults::pdf_unknown_uses_png_and_oversized_original_uses_derived_pages media::tests::defaults::undeclared_audio_warns_user_once_and_never_sends_bytes tools::read::tests::media_read
+cargo check --locked -p deepseek-code-cli --all-targets
+cargo check --locked -p deepseek-code-desktop --all-targets
+```

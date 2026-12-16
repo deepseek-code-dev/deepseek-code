@@ -96,6 +96,8 @@ struct Snapshot {
     read: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     missing_text: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ocr_complete: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     missing_ocr_pages: Vec<u32>,
 }
@@ -147,6 +149,7 @@ impl Snapshot {
             scan: input["scan"] == true,
             read: args.is_some(),
             missing_text: input["missing_text"] == true,
+            ocr_complete: input["ocr_complete"] == true,
             missing_ocr_pages: Vec::new(),
         }
     }
@@ -226,6 +229,9 @@ pub(crate) fn pdf_marker(
                     snap.missing_ocr_pages =
                         serde_json::from_value(result["failed_ocr_pages"].clone())?;
                 }
+                snap.ocr_complete = result["ocr_pages"].as_u64().unwrap_or(0) > 0
+                    && !snap.missing_text
+                    && snap.missing_ocr_pages.is_empty();
                 marker(&snap.save(&dir)?)
             })
             .unwrap_or_else(|err| format!("[{name}: {err}]"))

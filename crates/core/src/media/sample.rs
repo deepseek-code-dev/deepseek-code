@@ -260,9 +260,116 @@ pub(super) async fn audio(path: &Path, mime: &str, start: f64, length: f64) -> R
     Ok(bytes)
 }
 
-pub(super) async fn page(path: &Path, page: usize) -> Result<Vec<u8>> {
+async fn cached_ocr_page(digest: &str, page: usize, limit: usize) -> Option<Vec<u8>> {
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let cache = crate::runtime::resolve_default_data_dir()
+        .ok()?
+        .join("cache")
+        .join("ocr")
+        .join(digest)
+        .join(format!("p{page:04}_dpi150.png"));
+    let meta = tokio::fs::metadata(&cache).await.ok()?;
+    if meta.len() == 0 || meta.len() > limit as u64 {
+        return None;
+    }
+    let bytes = tokio::fs::read(&cache).await.ok()?;
+    if bytes.len() <= limit && bytes.starts_with(b"\x89PNG") {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn render_page_windows_blocking(path: &Path, page: usize, limit: usize) -> Result<Vec<u8>> {
+    use windows::{
+        Data::Pdf::{PdfDocument, PdfPageRenderOptions},
+        Storage::Streams::{DataReader, DataWriter, InMemoryRandomAccessStream},
+        Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
+    };
+
+    struct RoGuard(bool);
+    impl Drop for RoGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { RoUninitialize() };
+            }
+        }
+    }
+
+    let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
+    let _guard = RoGuard(initialized);
+
+    let pdf_bytes = std::fs::read(path)?;
+    let input_stream = InMemoryRandomAccessStream::new()?;
+    let writer = DataWriter::CreateDataWriter(&input_stream)?;
+    writer.WriteBytes(&pdf_bytes)?;
+    writer.StoreAsync()?.get()?;
+    writer.FlushAsync()?.get()?;
+    let _ = writer.DetachStream()?;
+    input_stream.Seek(0)?;
+
+    let doc = PdfDocument::LoadFromStreamAsync(&input_stream)?.get()?;
+    let page_idx = u32::try_from(page.checked_sub(1).context("Invalid PDF page number")?)?;
+    ensure!(page_idx < doc.PageCount()?, "PDF page {page} out of range");
+    let pdf_page = doc.GetPage(page_idx)?;
+    let size = pdf_page.Size()?;
+    let max_side = size.Width.max(size.Height).max(1.0);
+    let scale = (1450.0 / max_side).min(150.0 / 72.0);
+    let width = ((size.Width * scale).round() as u32).clamp(1, 1450);
+    let height = ((size.Height * scale).round() as u32).clamp(1, 1450);
+    let opts = PdfPageRenderOptions::new()?;
+    opts.SetDestinationWidth(width)?;
+    opts.SetDestinationHeight(height)?;
+
+    let out_stream = InMemoryRandomAccessStream::new()?;
+    pdf_page
+        .RenderWithOptionsToStreamAsync(&out_stream, &opts)?
+        .get()?;
+    let out_size = out_stream.Size()?;
+    ensure!(
+        out_size > 0 && out_size <= limit as u64,
+        "Rendered PDF page exceeds {limit} bytes"
+    );
+    out_stream.Seek(0)?;
+    let reader = DataReader::CreateDataReader(&out_stream)?;
+    let len = u32::try_from(out_size)?;
+    reader.LoadAsync(len)?.get()?;
+    let mut png = vec![0u8; len as usize];
+    reader.ReadBytes(&mut png)?;
+    ensure!(
+        png.starts_with(b"\x89PNG"),
+        "Windows PDF renderer did not produce PNG"
+    );
+    Ok(png)
+}
+
+#[cfg(windows)]
+async fn render_page_windows(path: &Path, page: usize, limit: usize) -> Result<Vec<u8>> {
+    let path = path.to_path_buf();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || render_page_windows_blocking(&path, page, limit)),
+    )
+    .await
+    .context("Windows PDF page renderer exceeded 10 seconds")??
+}
+
+pub(super) async fn page(path: &Path, digest: &str, page: usize) -> Result<Vec<u8>> {
     let number = page.to_string();
     const LIMIT: usize = 2 * 1024 * 1024;
+    if let Some(bytes) = cached_ocr_page(digest, page, LIMIT).await {
+        return Ok(bytes);
+    }
+    #[cfg(windows)]
+    match render_page_windows(path, page, LIMIT).await {
+        Ok(bytes) => return Ok(bytes),
+        Err(err) => {
+            tracing::debug!(page, error = %err, "Windows.Data.Pdf page render failed");
+        }
+    }
     if let Some(service) = crate::ocr::service() {
         let config = service.config();
         let mut cmd = Command::new(&config.worker);
@@ -270,9 +377,13 @@ pub(super) async fn page(path: &Path, page: usize) -> Result<Vec<u8>> {
         if let Some(dll) = &config.pdfium_dll {
             cmd.arg(dll);
         }
-        if let Ok(bytes) = run(cmd, LIMIT).await {
-            if bytes.starts_with(b"\x89PNG") {
-                return Ok(bytes);
+        match run(cmd, LIMIT).await {
+            Ok(bytes) if bytes.starts_with(b"\x89PNG") => return Ok(bytes),
+            Ok(_) => {
+                tracing::debug!(page, "dc-ocr-worker --render-page did not return PNG");
+            }
+            Err(err) => {
+                tracing::debug!(page, error = %err, "dc-ocr-worker --render-page failed");
             }
         }
     }
