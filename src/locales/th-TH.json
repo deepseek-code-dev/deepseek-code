@@ -1533,6 +1533,9 @@
     "cwdPlaceholder": "เส้นทางสัมบูรณ์ทางเลือก"
   },
   "trace": {
+    "startupContext": "บริบทเมื่อเริ่มต้น",
+    "searchRequest": "WebSearch · คำขอไปยังโมเดลค้นหา",
+    "cachedContext": "กู้คืนจากแคชของเซสชัน เนื้อหาอาจไม่ครบถ้วน",
     "tabSummary": "สรุป",
     "tabPayload": "เพย์โหลด",
     "tabResult": "ผลลัพธ์",
@@ -2919,6 +2922,7 @@
     "inputTokens": "โทเค็นอินพุต",
     "outputTokens": "โทเค็นเอาท์พุต",
     "analytics": {
+      "scope": "เฉพาะเหตุการณ์ที่บันทึกในแอปเดสก์ท็อป (UTC) ไม่รวม CLI และกิจกรรมที่ไม่ได้รายงาน",
       "overview": "ภาพรวม",
       "events": "กิจกรรม",
       "messageSent": "ส่งข้อความแล้ว",

@@ -1533,6 +1533,9 @@
     "cwdPlaceholder": "オプションの絶対パス"
   },
   "trace": {
+    "startupContext": "起動時のコンテキスト",
+    "searchRequest": "WebSearch · 検索モデルへのリクエスト",
+    "cachedContext": "セッションのキャッシュから復元したため、内容が一部欠けている可能性があります。",
     "tabSummary": "まとめ",
     "tabPayload": "ペイロード",
     "tabResult": "結果",
@@ -2919,6 +2922,7 @@
     "inputTokens": "入力トークン",
     "outputTokens": "出力トークン",
     "analytics": {
+      "scope": "デスクトップ版が記録したイベントのみ（UTC）。CLI や未報告の操作は含みません。",
       "overview": "概要",
       "events": "イベント",
       "messageSent": "メッセージが送信されました",

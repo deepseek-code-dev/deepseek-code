@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect } from 'react';
 import { BarChart3, TrendingUp, MessageSquare, Zap, AlertTriangle, Mic, Hash, FileUp, Activity, Calendar, ChevronLeft, ChevronRight, X } from 'lucide-react';
 import { getAnalyticsSummary, getAnalyticsRange, getAnalyticsEventCounts, getAnalyticsRecentEvents } from '../api';
 import CostTracker from './CostTracker';
@@ -61,15 +61,18 @@ const EVENT_KEYS: Record<string, string> = {
 
 function MiniBarChart({ data, dataKey, color = "var(--bg-deepseek-accent)" }: { data: DailyStats[]; dataKey: keyof DailyStats; color?: string }) {
   const { t } = useI18n();
-  if (data.length === 0) return <div className="h-24 flex items-center justify-center text-xs text-deepseek-textSecondary">{t('insights.analytics.emptyChart')}</div>;
   const values = data.map(d => d[dataKey] as number);
+  if (!values.some(value => value > 0)) {
+    const unreported = dataKey === 'tools_executed' || dataKey === 'errors';
+    return <div className="h-24 flex items-center justify-center text-xs text-deepseek-textSecondary">{t(unreported ? 'contextUsage.notReported' : 'insights.analytics.emptyChart')}</div>;
+  }
   const max = Math.max(...values, 1);
 
   return (
     <div className="flex items-end gap-px h-24">
       {data.map((d, i) => {
         const val = d[dataKey] as number;
-        const h = Math.max((val / max) * 100, 2);
+        const h = val ? Math.max((val / max) * 100, 2) : 0;
         return (
           <div key={i} className="flex-1 relative group" style={{ height: '100%' }}>
             <div
@@ -97,33 +100,38 @@ const AnalyticsPanel = ({ onClose }: { onClose: () => void }) => {
   const [dailyStats, setDailyStats] = useState<DailyStats[]>([]);
   const [eventCounts, setEventCounts] = useState<EventTypeCount[]>([]);
   const [recentEvents, setRecentEvents] = useState<AnalyticsEvent[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [revision, setRevision] = useState(0);
+  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const today = dailyStats[dailyStats.length - 1];
 
-  const refresh = useCallback(async () => {
-    setLoading(true);
-    try {
-      const end = new Date();
-      const start = new Date();
-      start.setDate(start.getDate() - period);
-      const from = start.toISOString().slice(0, 10);
-      const to = end.toISOString().slice(0, 10);
-
-      const [sumRes, rangeRes, countsRes, eventsRes] = await Promise.all([
-        getAnalyticsSummary(period),
-        getAnalyticsRange(from, to),
-        getAnalyticsEventCounts(period),
-        getAnalyticsRecentEvents(30),
-      ]);
-
-      if (sumRes.success) setSummary(sumRes.summary);
-      if (rangeRes.success) setDailyStats(rangeRes.stats || []);
-      if (countsRes.success) setEventCounts(countsRes.counts || []);
-      if (eventsRes.success) setRecentEvents(eventsRes.events || []);
-    } catch (_) {}
-    setLoading(false);
-  }, [period]);
-
-  useEffect(() => { refresh(); }, [refresh]);
+  useEffect(() => {
+    let cancelled = false;
+    setStatus('loading');
+    const start = new Date();
+    const to = start.toISOString().slice(0, 10);
+    // AnalyticsStore uses UTC dates and includes both endpoints.
+    start.setUTCDate(start.getUTCDate() - period + 1);
+    const from = start.toISOString().slice(0, 10);
+    Promise.all([
+      getAnalyticsSummary(period),
+      getAnalyticsRange(from, to),
+      getAnalyticsEventCounts(period),
+      getAnalyticsRecentEvents(30),
+    ]).then(([sumRes, rangeRes, countsRes, eventsRes]) => {
+      if (cancelled) return;
+      setSummary(sumRes.success ? sumRes.summary : null);
+      setDailyStats(rangeRes.success ? rangeRes.stats : []);
+      setEventCounts(countsRes.success ? countsRes.counts : []);
+      setRecentEvents(eventsRes.success ? eventsRes.events.filter((event: AnalyticsEvent) => {
+        const date = event.timestamp.slice(0, 10);
+        return from <= date && date <= to;
+      }) : []);
+      setStatus('ready');
+    }).catch(() => {
+      if (!cancelled) setStatus('error');
+    });
+    return () => { cancelled = true; };
+  }, [period, revision]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -133,21 +141,24 @@ const AnalyticsPanel = ({ onClose }: { onClose: () => void }) => {
     return () => document.removeEventListener('keydown', handleKeyDown);
   }, [onClose]);
 
+  // The desktop does not emit tool, error or voice events on every path.
+  const reportedCount = (count: number) => count ? formatNumber(count) : t('contextUsage.notReported');
   const statCards = summary ? [
     { label: 'contextUsage.catMessages', value: formatNumber(summary.total_messages), icon: MessageSquare, color: 'text-blue-500' },
     { label: 'customize.conversations', value: formatNumber(summary.total_conversations), icon: BarChart3, color: 'text-green-500' },
     { label: 'insights.inputTokens', value: formatNumber(summary.total_tokens_input), icon: TrendingUp, color: 'text-purple-500' },
     { label: 'insights.outputTokens', value: formatNumber(summary.total_tokens_output), icon: TrendingUp, color: 'text-orange-500' },
-    { label: 'insights.analytics.toolCalls', value: formatNumber(summary.total_tools), icon: Zap, color: 'text-yellow-500' },
-    { label: 'adminPages.keyPool.errors', value: formatNumber(summary.total_errors), icon: AlertTriangle, color: 'text-red-500' },
-    { label: 'insights.analytics.voiceInputs', value: formatNumber(summary.total_voice_inputs ?? 0), icon: Mic, color: 'text-pink-500' },
+    { label: 'insights.analytics.toolCalls', value: reportedCount(summary.total_tools), icon: Zap, color: 'text-yellow-500' },
+    { label: 'adminPages.keyPool.errors', value: reportedCount(summary.total_errors), icon: AlertTriangle, color: 'text-red-500' },
+    { label: 'insights.analytics.voiceInputs', value: reportedCount(summary.total_voice_inputs), icon: Mic, color: 'text-pink-500' },
     { label: 'insights.analytics.streak', value: summary.streak_days.toString(), icon: Activity, color: 'text-cyan-500' },
   ] : [];
 
   return (
     <div className="fixed inset-0 z-[200] bg-black/40 flex items-center justify-center" onClick={onClose}>
       <div
-        className="bg-deepseek-input border border-deepseek-border rounded-2xl shadow-2xl w-[680px] max-h-[85vh] overflow-hidden flex flex-col"
+        role="dialog" aria-label={t('general.showUsage')}
+        className="bg-deepseek-input border border-deepseek-border rounded-2xl shadow-2xl w-[680px] h-[760px] max-h-[85vh] overflow-hidden flex flex-col"
         onClick={e => e.stopPropagation()}
       >
         <div className="flex items-center justify-between px-6 py-4 border-b border-deepseek-border">
@@ -159,14 +170,15 @@ const AnalyticsPanel = ({ onClose }: { onClose: () => void }) => {
             {PERIOD_OPTIONS.map(days => (
               <button
                 key={days}
+                aria-pressed={period === days}
                 onClick={() => setPeriod(days)}
-                className={`btn text-xs ${period === days ? 'btn-primary' : 'btn-secondary'}`}
+                className={`btn text-xs ${period === days ? 'btn-primary border border-transparent' : 'btn-secondary'}`}
               >
                 {t('adminPages.dashboard.days', { count: days })}
               </button>
             ))}
-            <button onClick={refresh} aria-label={t('customize.refresh')} className="ml-2 p-1.5 rounded-md hover:bg-deepseek-hover text-deepseek-textSecondary">
-              <Activity size={16} />
+            <button onClick={() => setRevision(value => value + 1)} aria-label={t('customize.refresh')} className="ml-2 p-1.5 rounded-md hover:bg-deepseek-hover text-deepseek-textSecondary">
+              <Activity size={16} className={status === 'loading' ? 'animate-spin' : ''} />
             </button>
             <button onClick={onClose} aria-label={t('common.close')} className="p-1.5 rounded-md hover:bg-deepseek-hover text-deepseek-textSecondary">
               <X size={16} />
@@ -190,14 +202,13 @@ const AnalyticsPanel = ({ onClose }: { onClose: () => void }) => {
           ))}
         </div>
 
-        <div className="flex-1 overflow-y-auto p-6">
-          {loading ? (
-            <div className="flex items-center justify-center py-12 text-deepseek-textSecondary">
-              <Activity size={20} className="animate-spin mr-2" />{t('common.loading')}
-            </div>
+        <p className="px-6 pt-3 text-xs text-deepseek-textSecondary">{t('insights.analytics.scope')}</p>
+        <div className="flex-1 overflow-y-auto p-6" aria-busy={status === 'loading'}>
+          {status === 'error' ? (
+            <button className="btn btn-secondary" onClick={() => setRevision(value => value + 1)}>{t('common.retry')}</button>
           ) : tab === 'overview' ? (
             <div className="space-y-6">
-              <CostTracker compact />
+              <CostTracker compact todayTokens={today ? today.tokens_input + today.tokens_output : null} />
               <div className="grid grid-cols-4 gap-3">
                 {statCards.map(card => (
                   <div key={card.label} className="bg-deepseek-hover rounded-lg p-3">
@@ -205,7 +216,7 @@ const AnalyticsPanel = ({ onClose }: { onClose: () => void }) => {
                       <card.icon size={14} className={card.color} />
                       <span className="text-xs text-deepseek-textSecondary">{t(card.label)}</span>
                     </div>
-                    <div className="text-xl font-bold text-deepseek-text">{card.value}</div>
+                    <div className={card.value === t('contextUsage.notReported') ? 'text-sm text-deepseek-textSecondary' : 'text-xl font-bold text-deepseek-text'}>{card.value}</div>
                   </div>
                 ))}
               </div>

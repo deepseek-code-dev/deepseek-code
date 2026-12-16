@@ -1533,6 +1533,9 @@
     "cwdPlaceholder": "İsteğe bağlı mutlak yol"
   },
   "trace": {
+    "startupContext": "Başlangıç bağlamı",
+    "searchRequest": "WebSearch · Arama modeli isteği",
+    "cachedContext": "Oturum önbelleğinden yeniden oluşturuldu. İçerik eksik olabilir.",
     "tabSummary": "Özet",
     "tabPayload": "Yük",
     "tabResult": "Sonuç",
@@ -2919,6 +2922,7 @@
     "inputTokens": "Giriş jetonları",
     "outputTokens": "Çıkış jetonları",
     "analytics": {
+      "scope": "Yalnızca masaüstü olayları (UTC). CLI ve bildirilmeyen etkinlikler dahil değildir.",
       "overview": "Genel Bakış",
       "events": "Olaylar",
       "messageSent": "Mesaj gönderildi",

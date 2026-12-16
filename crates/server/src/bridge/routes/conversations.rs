@@ -435,6 +435,20 @@ async fn conversation_context_size(
     Ok(Json(serde_json::json!({ "tokens": tokens, "limit": limit })))
 }
 
+async fn startup_context(
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+) -> Result<Json<Option<deepseek_code_core::prompt::startup_context::StartupContext>>, StatusCode> {
+    tokio::task::spawn_blocking(move || {
+        let shard = state.db_manager.open_session(&id).map_err(|_| StatusCode::NOT_FOUND)?;
+        deepseek_code_core::prompt::startup_context::cached(&shard)
+            .map(Json)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+}
+
 async fn conversation_generation_status(Path(id): Path<String>, State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(state.generation_runs.generation_status(&id))
 }
@@ -467,6 +481,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/conversations/{id}/warm", post(conversation_warm_handler))
         .route("/api/conversations/{id}/compact", post(compact::handler))
         .route("/api/conversations/{id}/context-size", get(conversation_context_size))
+        .route("/api/conversations/{id}/startup-context", get(startup_context))
         .route("/api/conversations/{id}/generation-status", get(conversation_generation_status))
         .route("/api/conversations/{id}/stream-status", get(conversation_stream_status))
         .route("/api/conversations/{id}/stop-generation", post(conversation_stop_generation))

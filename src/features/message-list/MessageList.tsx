@@ -1,7 +1,7 @@
 import CopyButton from '../trajectory/CopyButton';
 import React from 'react';
 import UserContentBlocks from './UserContentBlocks';
-import { turnLabel } from './turnTiming';
+import { readTurn, turnLabel } from './turnTiming';
 import { useI18n } from '../../hooks/useI18n';
 import { useWorkspaceModeStore } from '../../stores/useWorkspaceModeStore';
 import { contentBlocks, hasUnavailableImages, type UserContent } from '../../utils/userContent';
@@ -38,6 +38,16 @@ import {
 
 // 草稿存储：在切换对话、打开设置页面时保留输入内容和附件
 export const draftsStore = new Map<string, { text: string; files: PendingFile[]; height: number }>();
+
+function streamingAssistantIndex(messages: any[], loading: boolean) {
+  if (!loading) return -1;
+  // Steered follow-ups can already be visible while the preceding answer streams.
+  let index = messages.length - 1;
+  while (index >= 0 && messages[index].pendingSteer) index--;
+  const message = messages[index];
+  const turn = readTurn(message?.turn);
+  return message?.role === 'assistant' && (!turn || turn.status === 'running') ? index : -1;
+}
 
 /** Memoized message list — skips re-render when only inputText changes */
 interface MessageListProps {
@@ -76,10 +86,11 @@ const MessageList = React.memo<MessageListProps>(({
   const showCodingView = useGeneralSettingsStore(state => state.showCodingView);
   // Code mode shows written files as diffs and in the file tree, not as document cards.
   const documentOptions = { includeWrites: useWorkspaceModeStore(state => state.mode) !== 'code' };
+  const streamingIndex = streamingAssistantIndex(messages, loading);
   const visibleMessages = messages.map((msg, idx) => ({ msg, idx })).filter(({ msg, idx }) => {
     if (!readingMode) return true;
     // The running answer has no text yet; keep it so its reply indicator stays visible.
-    if (loading && idx === messages.length - 1 && msg.role === 'assistant') return true;
+    if (idx === streamingIndex) return true;
     if (msg.is_summary === 1 || msg.is_compact_boundary || !['user', 'assistant'].includes(msg.role)) return false;
     return msg.role === 'user' || messageSteps(msg).some(step => step.kind === 'text' && step.text?.trim()) || normalizeMessageDocuments(msg, documentOptions).length > 0 || msg.codeImages?.length > 0;
   });
@@ -107,7 +118,14 @@ const MessageList = React.memo<MessageListProps>(({
       `}</style>
       {visibleMessages.map(({ msg, idx }, visibleIndex) => {
         const readingDivider = readingMode && visibleIndex > 0 && visibleMessages[visibleIndex - 1].msg.role !== msg.role;
-        const isCurrentlyStreaming = loading && idx === messages.length - 1;
+        const isCurrentlyStreaming = idx === streamingIndex;
+        // Earlier commentary is not an answer to the most recent tool call.
+        const steps = isCurrentlyStreaming ? messageSteps(msg) : [];
+        const tail = steps[steps.length - 1];
+        const searching = isCurrentlyStreaming && msg.searchStatus && (msg.content || '').length === (msg._contentLenBeforeSearch || 0);
+        const streamingText = !searching && tail?.kind === 'text' && !!tail.text?.trim();
+        const thinking = !readingMode && !searching && msg.isThinking && tail?.kind === 'thinking' && tail.endedAt == null && !!tail.text?.trim();
+        const waiting = isCurrentlyStreaming && !streamingText && (readingMode || !normalizeDocumentDrafts(msg).some(draft => !draft.done));
         const timingLabel = msg.role === 'assistant' && (msg.turn?.status !== 'running' || loading) && !messages.slice(0, idx).some(previous => previous.role === 'assistant' && previous.turn?.turnId === msg.turn?.turnId) ? turnLabel(msg.turn, i18n.t) : null;
         const beforeReply = !readingMode && msg.role === 'user' && visibleMessages[visibleIndex + 1]?.msg.role === 'assistant';
         return (
@@ -240,7 +258,7 @@ const MessageList = React.memo<MessageListProps>(({
             )
           ) : (
             <div className="text-deepseek-text text-[16.5px] leading-normal">
-              {!readingMode && timingLabel && <div className="mb-2 flex items-center gap-3 text-[13px] tabular-nums text-deepseek-textSecondary" aria-label={i18n.t('chatChrome.turnDuration')}>{timingLabel}<div className="h-px flex-1 bg-deepseek-border" /></div>}
+              {!readingMode && !waiting && timingLabel && <div className="mb-2 flex items-center gap-3 text-[13px] tabular-nums text-deepseek-textSecondary" aria-label={i18n.t('chatChrome.turnDuration')}>{timingLabel}<div className="h-px flex-1 bg-deepseek-border" /></div>}
               {/* Research badge */}
               {!readingMode && msg.research && (
                 <button
@@ -267,14 +285,6 @@ const MessageList = React.memo<MessageListProps>(({
                 </button>
               )}
               <WorkDetails textOnly={readingMode} conversationId={conversationId} message={msg} index={idx} live={isCurrentlyStreaming} onInspect={onInspect} />
-              {!readingMode && msg.searchStatus && (!msg.searchLogs || msg.searchLogs.length === 0) && (!msg.content || msg.content.length === (msg._contentLenBeforeSearch || 0)) && loading && idx === messages.length - 1 && (
-                <div className="flex items-center justify-center gap-2 text-[15px] font-medium mb-4 w-full">
-                  <Globe size={18} className="text-deepseek-textSecondary" />
-                  <span className="animate-shimmer-text">
-                    Searching the web
-                  </span>
-                </div>
-              )}
 
               {!readingMode && msg.searchLogs && msg.searchLogs.length > 0 && (
                 <SearchProcess logs={msg.searchLogs} isThinking={msg.isThinking} isDone={(msg.content || '').length > (msg._contentLenBeforeSearch || 0)} />
@@ -364,14 +374,15 @@ const MessageList = React.memo<MessageListProps>(({
                   ))}
                 </div>
               )}
-              {loading && idx === messages.length - 1 && !msg.content && !msg.searchStatus && normalizeDocumentDrafts(msg).length === 0 && !(msg.toolCalls && msg.toolCalls.length > 0) && (
+              {waiting && (
                 <div role="status" className="flex items-center gap-2 ml-1 text-[14px] text-deepseek-textSecondary font-sans">
                   <span aria-hidden="true" className="shrink-0"><DeepSeekCodeLogo breathe style={{ width: '40px', height: '40px' }} /></span>
-                  {/* The turn heading above already says it is working; keep the text for screen readers only. */}
-                  <span className={timingLabel ? 'sr-only' : ''}>{i18n.t('chatChrome.working')}</span>
+                  {!readingMode && searching && !msg.searchLogs?.length ? (
+                    <><Globe size={18} /><span className="animate-shimmer-text">Searching the web</span></>
+                  ) : <span>{i18n.t(thinking ? 'chat.thinking' : 'chatChrome.working')}</span>}
                 </div>
               )}
-              {loading && idx === messages.length - 1 && !msg.isThinking && (msg.content || (msg.searchStatus && msg.content)) && (
+              {streamingText && (
                 <span className="inline-block ml-1 align-middle" style={{ verticalAlign: 'middle' }}>
                   <DeepSeekCodeLogo autoAnimate style={{ width: '40px', height: '40px', display: 'inline-block' }} />
                 </span>

@@ -1533,6 +1533,9 @@
     "cwdPlaceholder": "المسار المطلق الاختياري"
   },
   "trace": {
+    "startupContext": "سياق بدء التشغيل",
+    "searchRequest": "WebSearch · طلب إلى نموذج البحث",
+    "cachedContext": "أُعيد إنشاؤه من ذاكرة التخزين المؤقت للجلسة، وقد يكون غير مكتمل.",
     "tabSummary": "ملخص",
     "tabPayload": "الحمولة",
     "tabResult": "نتيجة",
@@ -2919,6 +2922,7 @@
     "inputTokens": "رموز الإدخال",
     "outputTokens": "رموز الإخراج",
     "analytics": {
+      "scope": "أحداث تطبيق سطح المكتب فقط (UTC). لا تشمل واجهة CLI أو الأنشطة غير المبلّغ عنها.",
       "overview": "ملخص",
       "events": "الأحداث",
       "messageSent": "تم إرسال الرسالة",

@@ -294,8 +294,7 @@ const SettingsPage = ({ onCreateWithDeepSeek }: { onCreateWithDeepSeek?: () => v
     <div className="flex-1 flex flex-col min-h-0 h-full overflow-hidden bg-deepseek-bg text-deepseek-text">
       <div className="flex flex-1 min-h-0 flex-col overflow-hidden md:flex-row">
         {/* Navigation: a scrollable tab row on phones, a sidebar on wider screens. */}
-        {/* Customize brings its own navigation and back button; a second nav column would squeeze its detail pane. */}
-        {tab !== 'customize' && <nav aria-label={t('settings.title')} className="settings-navigation flex w-full flex-shrink-0 flex-row gap-0.5 overflow-x-auto border-b border-deepseek-border px-3 py-2 md:w-[232px] md:flex-col md:overflow-x-visible md:overflow-y-auto md:border-b-0 md:border-r md:px-3 md:py-5">
+        <nav aria-label={t('settings.title')} className="settings-navigation flex w-full flex-shrink-0 flex-row gap-0.5 overflow-x-auto border-b border-deepseek-border px-3 py-2 md:w-[232px] md:flex-col md:overflow-x-visible md:overflow-y-auto md:border-b-0 md:border-r md:px-3 md:py-5">
           <button
             onClick={() => navigate('/')}
             className="mb-3 hidden h-7 items-center gap-1.5 rounded-md px-2 text-[12px] text-deepseek-textSecondary transition-colors hover:bg-deepseek-hover hover:text-deepseek-text md:flex"
@@ -310,11 +309,11 @@ const SettingsPage = ({ onCreateWithDeepSeek }: { onCreateWithDeepSeek?: () => v
               <item.icon size={15} className={tab === item.id ? 'text-accent' : 'text-deepseek-textSecondary'} />{item.label}
             </button>
           ))}
-        </nav>}
+        </nav>
 
         {/* Right Content Area */}
         <div className={`flex-1 min-w-0 ${tab === 'customize' ? 'overflow-hidden' : 'overflow-y-auto'}`}>
-          {tab === 'customize' ? <CustomizePage onBack={() => setTab('general')} onCreateWithDeepSeek={onCreateWithDeepSeek} /> : <div className="mx-auto max-w-[800px] px-4 pt-6 pb-24 md:px-8 md:pt-8">
+          {tab === 'customize' ? <CustomizePage embedded onCreateWithDeepSeek={onCreateWithDeepSeek} /> : <div className="mx-auto max-w-[800px] px-4 pt-6 pb-24 md:px-8 md:pt-8">
             {activeNav && tab !== 'tasks' && tab !== 'im' && <div className="mb-6"><h2 className="page-title">{activeNav.label}</h2></div>}
             {tab === 'im' && <IMIntegrationPanel onClose={() => setTab('general')} />}
             {tab === 'computerUse' && <ComputerUsePermissionCard />}

@@ -1533,6 +1533,9 @@
     "cwdPlaceholder": "可选，绝对路径"
   },
   "trace": {
+    "startupContext": "启动上下文",
+    "searchRequest": "WebSearch · 搜索模型请求",
+    "cachedContext": "根据会话缓存还原，内容可能不完整。",
     "tabSummary": "摘要",
     "tabPayload": "参数",
     "tabResult": "结果",
@@ -2919,6 +2922,7 @@
     "inputTokens": "输入词元数",
     "outputTokens": "输出词元数",
     "analytics": {
+      "scope": "仅统计桌面端记录的事件（UTC），不含 CLI 或未上报的活动。",
       "overview": "概览",
       "events": "事件",
       "messageSent": "已发送消息",

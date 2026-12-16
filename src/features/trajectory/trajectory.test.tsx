@@ -8,6 +8,7 @@ import TrajectoryView from './TrajectoryView';
 import { useGeneralSettingsStore } from '../../stores/useGeneralSettingsStore';
 import { useTabStore } from '../../stores/useTabStore';
 import { useWorkspaceModeStore } from '../../stores/useWorkspaceModeStore';
+import * as client from '../../api/client';
 
 vi.mock('../../components/MarkdownRenderer', () => ({ default: ({ content }: { content: string }) => <p>{content}</p> }));
 vi.mock('../../components/ToolDiffView', () => ({ default: () => null, shouldUseDiffView: () => false }));
@@ -66,6 +67,59 @@ describe('Git add output', () => {
     const { container } = render(<ToolOutput name="git_add" result={result} />);
     expect(container.textContent).toBe('pathspec missing did not match\nExit code 128');
     expect(container.textContent).not.toContain('completed');
+  });
+});
+
+describe('trajectory startup context', () => {
+  const base = { source: 'native_engine', number: 1, startedAt: 100, model: 'main', systemPrompt: 'prompt', systemMessages: [], tools: [] };
+  const user = { role: 'user', content: '今天武汉天气怎么样' };
+  const messages = [user, { role: 'assistant', content: '', requestSnapshots: [{ ...base, id: 'failed', status: 'error' }] }, user,
+    { role: 'assistant', content: 'answer', requestSnapshots: [
+      { ...base, id: 'call', responseBlocks: [{ type: 'tool_call', name: 'WebSearch', id: 'web' }] },
+      { ...base, id: 'search', number: 3, source: 'web_search', searchQuery: '武汉 今日天气', model: 'lookup', systemPrompt: null },
+      { ...base, id: 'answer', responseBlocks: [{ type: 'text', text: 'answer' }] },
+    ] }];
+  const context = { firstUser: 'environment', firstAssistant: 'greeting', secondUserPrefix: '<memory>cached</memory>\n# gitStatus' };
+
+  it('shows the cached prefix separately from two submissions and labels the auxiliary search', async () => {
+    const api = vi.spyOn(client, 'request').mockResolvedValueOnce(Response.json(context));
+    try {
+      render(<TrajectoryView conversationId="work" messages={messages} loading={false} focusId={null} />);
+      const list = within(screen.getByLabelText('Steps'));
+      await list.findByText('first-user-message');
+      expect(api).toHaveBeenCalledWith('/conversations/work/startup-context', expect.objectContaining({ signal: expect.anything() }));
+      expect(list.getByText('first-assistant-message')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /Turn 0/ })).toBeNull();
+      expect(list.getAllByText(user.content)).toHaveLength(2);
+      expect(list.getByText('Failed · main')).toBeInTheDocument();
+      fireEvent.click(list.getByText('second-user-message'));
+      expect(screen.getByRole('tabpanel')).toHaveTextContent(/Reconstructed from the session cache/);
+      expect(screen.getByRole('tabpanel').querySelector('pre')?.textContent).toBe(context.secondUserPrefix);
+      const search = list.getByRole('button', { name: /Turn 2 · Step 3 Request WebSearch · Search model request · lookup/ });
+      fireEvent.click(search);
+      expect(screen.getByRole('tabpanel')).toHaveTextContent('lookup');
+      expect(screen.getByRole('tabpanel')).toHaveTextContent('武汉 今日天气');
+      fireEvent.click(screen.getByRole('button', { name: /Request #3/ }));
+      expect(screen.getByRole('tab', { name: 'Request' })).toHaveAttribute('aria-selected', 'true');
+      expect(screen.queryByRole('tab', { name: 'System Prompt' })).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: 'Turns' }));
+      expect(list.getAllByRole('button', { name: /^Turn \d$/ })).toHaveLength(2);
+      expect(list.getByText('second-user-message')).toBeInTheDocument();
+    } finally { api.mockRestore(); }
+  });
+
+  it('does not reuse another conversation’s late cache result or invent a missing prefix', async () => {
+    let resolve!: (response: Response) => void;
+    const api = vi.spyOn(client, 'request').mockReturnValueOnce(new Promise(done => { resolve = done; }))
+      .mockResolvedValueOnce(Response.json({ ...context, secondUserPrefix: '' }));
+    try {
+      const props = { messages, loading: false, focusId: null };
+      const view = render(<TrajectoryView {...props} conversationId="a" />);
+      view.rerender(<TrajectoryView {...props} conversationId="b" />);
+      await screen.findByText('first-user-message');
+      await act(async () => { resolve(Response.json(context)); });
+      expect(screen.queryByText('second-user-message')).toBeNull();
+    } finally { api.mockRestore(); }
   });
 });
 

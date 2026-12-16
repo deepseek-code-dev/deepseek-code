@@ -1533,6 +1533,9 @@
     "cwdPlaceholder": "Opcjonalna ścieżka bezwzględna"
   },
   "trace": {
+    "startupContext": "Kontekst uruchomienia",
+    "searchRequest": "WebSearch · Żądanie do modelu wyszukiwania",
+    "cachedContext": "Odtworzono z pamięci podręcznej sesji. Treść może być niepełna.",
     "tabSummary": "Streszczenie",
     "tabPayload": "Ładunek",
     "tabResult": "Wynik",
@@ -2919,6 +2922,7 @@
     "inputTokens": "Tokeny wejściowe",
     "outputTokens": "Tokeny wyjściowe",
     "analytics": {
+      "scope": "Tylko zdarzenia aplikacji komputerowej (UTC). Nie obejmuje CLI ani niezgłoszonej aktywności.",
       "overview": "Przegląd",
       "events": "Wydarzenia",
       "messageSent": "Wiadomość wysłana",

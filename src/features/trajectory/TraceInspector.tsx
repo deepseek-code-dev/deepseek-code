@@ -18,11 +18,13 @@ const statusKey: Record<string, string> = {
   done: 'trace.statusCompleted', completed: 'trace.statusCompleted', running: 'trace.statusRunning', error: 'trace.statusFailed',
   interrupted: 'trace.statusInterrupted', recorded: 'trace.recorded', '未记录结果': 'trace.notRecordedResult', '未保存': 'trace.notSaved', '未记录': 'trace.notRecorded',
 };
-export const roleKey = (role: string) => role === 'tool' ? 'trace.roleTool' : role === 'system' ? 'trace.roleSystem' : role === 'user' ? 'trace.roleUser' : 'trace.roleAssistant';
+export const roleKey = ({ role, request }: TraceRecord) => role === 'tool' ? 'trace.roleTool' : role === 'system' ? 'trace.roleSystem' : role === 'user' ? 'trace.roleUser' : request?.source === 'web_search' ? 'trace.tabRequest' : 'trace.roleAssistant';
 
 export default function TraceInspector({ record: r, onClose, onSelectRequest }: { record: TraceRecord; onClose: () => void; onSelectRequest?: (id: string) => void }) {
   const { t } = useI18n();
-  const tabs: Tab[] = r.role === 'tool' ? ['Summary', 'Payload', 'Result', 'Schema', 'Timing']
+  const search = r.request?.source === 'web_search' ? r.request : null;
+  const tabs: Tab[] = r.status === 'cached' ? ['Raw'] : search ? ['Summary', 'Request']
+    : r.role === 'tool' ? ['Summary', 'Payload', 'Result', 'Schema', 'Timing']
     : r.role === 'system' ? ['System Prompt', 'Tools', ...(r.request ? ['Request' as const] : [])] : ['Summary', 'Preview', 'Raw'];
   const [chosen, setChosen] = useState<Tab>(tabs[0]);
   const tab = tabs.includes(chosen) ? chosen : tabs[0];
@@ -42,15 +44,20 @@ export default function TraceInspector({ record: r, onClose, onSelectRequest }: 
   const requestRef = r.request ? t('trace.requestRef', { n: r.request.number, model: r.request.model }) : null;
   const preview = r.blocks ? <AssistantResponse blocks={r.blocks} streaming={r.status === 'running'} /> : <div className="min-w-0 break-words"><MarkdownRenderer content={r.text || ''} isStreaming={r.status === 'running'} /></div>;
   return <aside className="flex min-h-0 max-h-[60%] w-full shrink-0 flex-col border-t border-deepseek-border lg:max-h-none lg:w-[42%] lg:border-l lg:border-t-0" aria-label={t('trace.details')}>
-    <div className="flex items-center gap-2 border-b border-deepseek-border px-3 py-2 text-xs"><b>{t(roleKey(r.role))}</b><span className="text-deepseek-textSecondary">{t('trace.turnStep', { turn: r.turn, step: r.step })}</span><button type="button" aria-label={t('trace.closeDetails')} className="ml-auto" onClick={onClose}><X size={16} /></button></div>
+    <div className="flex items-center gap-2 border-b border-deepseek-border px-3 py-2 text-xs"><b>{t(roleKey(r))}</b><span className="text-deepseek-textSecondary">{r.startup ? t('trace.startupContext') : t('trace.turnStep', { turn: r.turn, step: r.step })}</span><button type="button" aria-label={t('trace.closeDetails')} className="ml-auto" onClick={onClose}><X size={16} /></button></div>
     <div className="flex overflow-x-auto border-b border-deepseek-border" role="tablist">{tabs.map(id => <button type="button" key={id} role="tab" aria-selected={tab === id} onClick={() => setChosen(id)} className={`whitespace-nowrap px-3 py-2 text-xs ${tab === id ? 'border-b-2 border-accent text-accent' : 'text-deepseek-textSecondary'}`}>{t(tabKey[id])}</button>)}</div>
     <div className="min-h-0 flex-1 overflow-auto p-3 text-sm" role="tabpanel">
-      {tab === 'Summary' && <>
+      {r.status === 'cached' && <p className="mb-3 text-xs text-deepseek-textSecondary">{t('trace.cachedContext')}</p>}
+      {tab === 'Summary' && search && <>
+        {details(t('trace.searchRequest'), search.searchQuery)}
+        <RequestMetrics request={search} status={r.status} onSelectRequest={() => setChosen('Request')} />
+      </>}
+      {tab === 'Summary' && !search && <>
         {r.request && r.role === 'assistant' ? <RequestMetrics request={r.request} status={r.status} summaryOnly onSelectRequest={onSelectRequest} /> : <dl className="mb-4 grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-xs"><dt>{t('trace.status')}</dt><dd>{statusKey[r.status] ? t(statusKey[r.status]) : r.status}</dd><dt>{t('trace.source')}</dt><dd>{requestRef ?? missing}</dd></dl>}
         {r.role === 'tool' ? <><h4 className="mb-2 text-xs font-medium [overflow-wrap:anywhere]">{r.displayTitle || r.title}</h4>{details(t('trace.tabPayload'), r.input)}{output}</> : <><h4 className="mb-2 text-xs font-medium">{t('trace.tabPreview')}</h4>{preview}<div className="my-4 border-t border-deepseek-border" />{r.request ? <RequestMetrics request={r.request} status={r.status} timingOnly /> : timing}</>}
       </>}
       {tab === 'Preview' && preview}
-      {tab === 'Raw' && (r.blocks ? <AssistantResponse blocks={r.blocks} raw /> : details(t('trace.tabRaw'), r.text))}
+      {tab === 'Raw' && (r.blocks ? <AssistantResponse blocks={r.blocks} raw /> : details(r.startup ? r.title : t('trace.tabRaw'), r.text))}
       {tab === 'Payload' && details(t('trace.tabPayload'), r.input, t('trace.copyArgs'))}
       {tab === 'Result' && output}
       {tab === 'Schema' && details(t('trace.tabSchema'), r.schema, t('trace.copySchema'))}

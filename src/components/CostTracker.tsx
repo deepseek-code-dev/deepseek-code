@@ -38,10 +38,11 @@ interface DashboardData {
 interface CostTrackerProps {
   conversationId?: string;
   compact?: boolean;
+  todayTokens?: number | null;
   apiBase?: string;
 }
 
-export default function CostTracker({ conversationId, compact = false, apiBase = '/api' }: CostTrackerProps) {
+export default function CostTracker({ conversationId, compact = false, todayTokens, apiBase = '/api' }: CostTrackerProps) {
   const { t, locale } = useI18n();
   const [summary, setSummary] = useState<CostSummary | null>(null);
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
@@ -52,7 +53,10 @@ export default function CostTracker({ conversationId, compact = false, apiBase =
   const [dailyBudget, setDailyBudget] = useState('');
   const [monthlyBudget, setMonthlyBudget] = useState('');
   const [trendDays, setTrendDays] = useState<7 | 30>(7);
-  const { daily_percent, monthly_percent } = dashboard?.usage_stats ?? {};
+  const { monthly_percent } = dashboard?.usage_stats ?? {};
+  const dailyUsage = todayTokens === undefined ? usageStats?.daily_usage : todayTokens;
+  const daily_percent = todayTokens === undefined ? dashboard?.usage_stats.daily_percent
+    : todayTokens != null && usageStats?.daily_budget ? Math.floor(todayTokens * 100 / usageStats.daily_budget) : null;
   const budgetWarning = daily_percent != null && daily_percent >= 80
     ? t('insights.cost.dailyWarning', { percent: daily_percent })
     : monthly_percent != null && monthly_percent >= 80
@@ -180,11 +184,11 @@ export default function CostTracker({ conversationId, compact = false, apiBase =
           <TrendingUp size={14} className="text-accent-text" />
           <span className="text-xs text-deepseek-textSecondary">{t('insights.cost.today')}</span>
         </div>
-        {usageStats ? (
+        {dailyUsage != null ? (
           <div className="flex items-baseline gap-2">
-            <span className="text-2xl font-semibold tabular-nums text-deepseek-text">{formatTokens(usageStats.daily_usage)}</span>
+            <span className="text-2xl font-semibold tabular-nums text-deepseek-text">{formatTokens(dailyUsage)}</span>
             <span className="text-xs text-deepseek-textSecondary">{t('insights.cost.tokens')}</span>
-            {usageStats.daily_budget != null && usageStats.daily_budget > 0 && (
+            {usageStats?.daily_budget != null && usageStats.daily_budget > 0 && (
               <span className="ml-auto text-xs text-deepseek-textSecondary">{t('insights.cost.dailyLimit', { limit: formatTokens(usageStats.daily_budget) })}</span>
             )}
           </div>

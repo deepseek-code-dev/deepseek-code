@@ -1533,6 +1533,9 @@
     "cwdPlaceholder": "Optionaler absoluter Pfad"
   },
   "trace": {
+    "startupContext": "Startkontext",
+    "searchRequest": "WebSearch · Anfrage an das Suchmodell",
+    "cachedContext": "Aus dem Sitzungscache rekonstruiert. Der Inhalt ist möglicherweise unvollständig.",
     "tabSummary": "Zusammenfassung",
     "tabPayload": "Nutzlast",
     "tabResult": "Ergebnis",
@@ -2919,6 +2922,7 @@
     "inputTokens": "Eingabe-Tokens",
     "outputTokens": "Ausgabetoken",
     "analytics": {
+      "scope": "Nur erfasste Desktop-Ereignisse (UTC). CLI und nicht gemeldete Aktivitäten sind ausgeschlossen.",
       "overview": "Überblick",
       "events": "Veranstaltungen",
       "messageSent": "Nachricht gesendet",

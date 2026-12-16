@@ -1533,6 +1533,9 @@
     "cwdPlaceholder": "Đường dẫn tuyệt đối tùy chọn"
   },
   "trace": {
+    "startupContext": "Ngữ cảnh khởi động",
+    "searchRequest": "WebSearch · Yêu cầu gửi đến mô hình tìm kiếm",
+    "cachedContext": "Được khôi phục từ bộ nhớ đệm của phiên nên nội dung có thể không đầy đủ.",
     "tabSummary": "Bản tóm tắt",
     "tabPayload": "Tải trọng",
     "tabResult": "Kết quả",
@@ -2919,6 +2922,7 @@
     "inputTokens": "Mã thông báo đầu vào",
     "outputTokens": "Mã thông báo đầu ra",
     "analytics": {
+      "scope": "Chỉ tính sự kiện trên ứng dụng máy tính (UTC). Không bao gồm CLI hoặc hoạt động chưa báo cáo.",
       "overview": "Tổng quan",
       "events": "Sự kiện",
       "messageSent": "Đã gửi tin nhắn",

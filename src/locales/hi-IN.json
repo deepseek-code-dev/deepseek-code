@@ -1533,6 +1533,9 @@
     "cwdPlaceholder": "वैकल्पिक निरपेक्ष पथ"
   },
   "trace": {
+    "startupContext": "स्टार्टअप संदर्भ",
+    "searchRequest": "WebSearch · खोज मॉडल को अनुरोध",
+    "cachedContext": "सत्र के कैश से फिर बनाया गया है। सामग्री अधूरी हो सकती है।",
     "tabSummary": "सारांश",
     "tabPayload": "पेलोड",
     "tabResult": "परिणाम",
@@ -2919,6 +2922,7 @@
     "inputTokens": "इनपुट टोकन",
     "outputTokens": "आउटपुट टोकन",
     "analytics": {
+      "scope": "केवल डेस्कटॉप पर दर्ज इवेंट (UTC)। CLI और रिपोर्ट न की गई गतिविधियाँ शामिल नहीं हैं।",
       "overview": "सिंहावलोकन",
       "events": "घटनाएँ",
       "messageSent": "संदेश भेजा गया",

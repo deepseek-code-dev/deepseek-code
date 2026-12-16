@@ -82,11 +82,16 @@ describe('general preferences', () => {
     fireEvent.click(screen.getByRole('button', { name: en.sidebar.computerUse }));
     expect(screen.getByText('Permission checks')).toBeInTheDocument();
   });
-  it('manages all four customization sections inside settings and filters plugin categories', async () => {
+  it('keeps Settings navigation available throughout Customize and filters plugin categories', async () => {
     await renderSettings();
     expect(screen.queryByRole('button', { name: en.settings.mcpServers })).not.toBeInTheDocument();
-    await act(async () => fireEvent.click(screen.getByRole('button', { name: en.customize.title })));
+    const settings = within(screen.getByRole('navigation', { name: en.settings.title }));
+    const customize = settings.getByRole('button', { name: en.customize.title });
+    await act(async () => fireEvent.click(customize));
+    expect(customize).toHaveAttribute('aria-current', 'page');
+    expect(screen.getByRole('heading', { name: en.customize.title })).toBeVisible();
     const nav = within(screen.getByRole('navigation', { name: en.customize.title }));
+    expect(nav.getAllByRole('button').map(button => button.textContent)).toEqual(['Skills', 'MCP', 'Connectors', 'Plugins', 'Prompts', 'Tools']);
     fireEvent.click(nav.getByRole('button', { name: en.customize.plugins }));
     expect(screen.getAllByRole('article')).toHaveLength(6);
     fireEvent.change(screen.getByRole('searchbox', { name: en.customize.searchPlugins }), { target: { value: 'formatting' } });
@@ -100,11 +105,8 @@ describe('general preferences', () => {
     expect(screen.getByText(en.customize.notConnectedGithub)).toBeInTheDocument();
     await act(async () => fireEvent.click(nav.getByRole('button', { name: en.customize.skills })));
     expect(screen.getByText(en.customize.noSkillsFound)).toBeInTheDocument();
-    const customizeBack = screen.getAllByRole('button', { name: en.customize.title }).find(button => button.getAttribute('aria-current') !== 'page')!;
-    fireEvent.click(customizeBack);
-    fireEvent.click(customizeBack);
-    expect(screen.getByRole('spinbutton', { name: 'Font size' })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: en.settings.general }));
+    expect(customize).toBeVisible();
+    fireEvent.click(settings.getByRole('button', { name: en.settings.general }));
     expect(screen.queryByRole('navigation', { name: en.customize.title })).not.toBeInTheDocument();
     expect(screen.getByRole('spinbutton', { name: 'Font size' })).toBeInTheDocument();
   });

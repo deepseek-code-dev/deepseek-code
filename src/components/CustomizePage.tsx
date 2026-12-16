@@ -168,7 +168,7 @@ const FileTreeNode: React.FC<FileTreeNodeProps> = ({
   );
 };
 
-const CustomizePage = ({ onCreateWithDeepSeek, onBack }: { onCreateWithDeepSeek?: () => void; onBack?: () => void }) => {
+const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWithDeepSeek?: () => void; embedded?: boolean }) => {
   const { t } = useI18n();
   const navigate = useNavigate();
   const [tab, setTab] = useState<'overview' | 'skills' | 'mcp' | 'connectors' | 'plugins' | 'prompts' | 'tools'>('overview');
@@ -426,25 +426,23 @@ const CustomizePage = ({ onCreateWithDeepSeek, onBack }: { onCreateWithDeepSeek?
   );
 
   return (
-    <div className="flex h-full min-h-0 w-full overflow-hidden bg-deepseek-bg text-deepseek-text font-sans">
+    <div className={`h-full min-h-0 w-full overflow-hidden bg-deepseek-bg text-deepseek-text font-sans ${embedded ? 'grid grid-cols-[auto_minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)]' : 'flex'}`}>
 
-      {/* 1. Left Navigation (Fixed width) */}
-      <div className="w-[160px] xl:w-[200px] 2xl:w-[240px] border-r border-deepseek-border flex flex-col pt-4 pb-4 flex-shrink-0 bg-deepseek-bg">
-        <div className="px-4 mb-6">
-          <button onClick={() => {
-            if (tab !== 'overview') setTab('overview');
-            else if (onBack) onBack();
-            else navigate(-1);
-          }}
-            className="flex items-center gap-2 text-deepseek-text font-medium hover:text-deepseek-text/80 transition-colors">
-            <ArrowLeft size={20} />
-            <span className="text-lg font-semibold">{t('customize.title')}</span>
-          </button>
+      {/* In Settings, keep the section switcher above the list and detail panes. */}
+      <div className={embedded ? 'col-span-full min-w-0 border-b border-deepseek-border px-4 pt-6 md:px-8 md:pt-8' : 'w-[160px] xl:w-[200px] 2xl:w-[240px] border-r border-deepseek-border flex flex-col pt-4 pb-4 flex-shrink-0 bg-deepseek-bg'}>
+        <div className={embedded ? 'mb-3' : 'px-4 mb-6'}>
+          {embedded && tab === 'overview' ? <h2 className="page-title">{t('customize.title')}</h2> : (
+            <button onClick={() => tab === 'overview' ? navigate(-1) : setTab('overview')}
+              className="flex items-center gap-2 text-deepseek-text font-medium hover:text-deepseek-text/80 transition-colors">
+              <ArrowLeft size={20} />
+              <span className="text-lg font-semibold">{t('customize.title')}</span>
+            </button>
+          )}
         </div>
-        <nav aria-label={t('customize.title')} className="flex-1 px-2 space-y-1 overflow-y-auto">
+        <nav aria-label={t('customize.title')} className={embedded ? 'flex gap-1 overflow-x-auto pb-2' : 'flex-1 px-2 space-y-1 overflow-y-auto'}>
           {entries.map(item => (
             <button key={item.id} aria-current={tab === item.id ? 'page' : undefined} onClick={() => setTab(item.id)}
-              className={`w-full flex items-center gap-3 px-3 py-2 text-[15px] font-medium rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${tab === item.id ? 'bg-deepseek-hover text-deepseek-text' : 'text-deepseek-text hover:bg-deepseek-hover'}`}>
+              className={`${embedded ? 'shrink-0 gap-2 text-[13px]' : 'w-full gap-3 text-[15px]'} flex items-center px-3 py-2 font-medium rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${tab === item.id ? 'bg-deepseek-hover text-deepseek-text' : 'text-deepseek-text hover:bg-deepseek-hover'}`}>
               {'image' in item ? <img src={item.image} alt="" className="w-[22px] h-[22px] dark:invert" /> : <item.icon size={22} />}
               {item.label}
             </button>
@@ -477,7 +475,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, onBack }: { onCreateWithDeepSeek?
                 {showPlusMenu && (
                   <>
                     <div className="fixed inset-0 z-40" onClick={() => setShowPlusMenu(false)} />
-                    <div className="absolute top-full right-0 mt-2 w-64 bg-white dark:bg-[#202020] rounded-[16px] shadow-[0_4px_24px_rgba(0,0,0,0.15)] border border-deepseek-border py-2 z-50">
+                    <div className={`absolute top-full ${embedded ? '-right-16' : 'right-0'} mt-2 w-64 bg-white dark:bg-[#202020] rounded-[16px] shadow-[0_4px_24px_rgba(0,0,0,0.15)] border border-deepseek-border py-2 z-50`}>
                       <button className="w-full flex items-center gap-3.5 px-4 py-3 text-[14.5px] font-medium text-deepseek-text hover:bg-black/5 dark:hover:bg-white/5 transition-colors text-left" onClick={() => { setShowPlusMenu(false); onCreateWithDeepSeek?.(); }}>
                         <MessageSquare size={18} className="text-deepseek-textSecondary" />
                         {t('customize.createWithDeepSeek')}
@@ -649,7 +647,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, onBack }: { onCreateWithDeepSeek?
       ) : null}
 
       {/* 3. Right Column: Detail / Create / Overview */}
-      <div className="flex-1 flex flex-col min-w-0">
+      <div className="col-start-2 flex-1 flex flex-col min-w-0 min-h-0">
         {tab === 'skills' && skillError && <div role="alert" className="m-4 p-3 rounded-lg border border-red-500/30 text-red-500 text-sm">
           {skillError}
           <button onClick={fetchList} className="ml-3 underline">{t('customize.refresh')}</button>

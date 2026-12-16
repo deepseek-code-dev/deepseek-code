@@ -13,6 +13,7 @@ export interface ProcessStep {
 export interface RequestSnapshot {
   id: string;
   source?: 'native_engine' | 'conversation' | 'web_search';
+  searchQuery?: string;
   number: number;
   startedAt: number;
   model: string;
@@ -67,7 +68,13 @@ export interface ResponseBlock {
   arguments?: string;
   [key: string]: unknown;
 }
+export interface StartupContext {
+  firstUser: string;
+  firstAssistant: string;
+  secondUserPrefix: string;
+}
 export interface TraceRecord extends ProcessStep {
+  startup?: boolean;
   durationMs?: number;
   turn: number;
   step: number;
@@ -328,7 +335,7 @@ export const recordId = (messageIndex: number, stepId: string) => `message:${mes
 export function elapsedMs(timing: { durationMs?: number; startedAt?: number; endedAt?: number }) {
   return timing.durationMs ?? (timing.startedAt != null && timing.endedAt != null ? timing.endedAt - timing.startedAt : undefined);
 }
-export function buildTrace(messages: any[], loading = false): TraceRecord[] {
+export function buildTrace(messages: any[], loading = false, startup?: StartupContext | null): TraceRecord[] {
   let turn = 0;
   let step = 0;
   let previousSystemContext: string | undefined;
@@ -428,9 +435,20 @@ export function buildTrace(messages: any[], loading = false): TraceRecord[] {
     const first = records.findIndex(r => r.role === 'system' && (r.request || r.text));
     if (first >= 0) {
       const [initial] = records.splice(first, 1);
-      records.unshift({ ...initial, turn: 0, title: 'Initial System Prompt' });
+      records.unshift({ ...initial, startup: true, turn: 0, title: 'Initial System Prompt' });
     } else {
-      records.unshift({ id: 'system:unrecorded', kind: 'text', role: 'system', turn: 0, step: 0, title: 'Initial System Prompt', status: '未记录' });
+      records.unshift({ id: 'system:unrecorded', kind: 'text', role: 'system', startup: true, turn: 0, step: 0, title: 'Initial System Prompt', status: '未记录' });
+    }
+    // The engine prepends these on a send-only copy. Keep transcript IDs and real turn numbers intact.
+    if (startup) {
+      const prefix = [
+        ['first-user-message', 'user', startup.firstUser],
+        ['first-assistant-message', 'assistant', startup.firstAssistant],
+        ['second-user-message', 'user', startup.secondUserPrefix],
+      ];
+      records.splice(1, 0, ...prefix.flatMap<TraceRecord>(([title, role, text]) => text ? [{
+        id: `startup:${title}`, kind: 'text', startup: true, turn: 0, step: 0, role, title, text, status: 'cached',
+      }] : []));
     }
   }
   return records;

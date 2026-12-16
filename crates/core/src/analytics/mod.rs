@@ -206,7 +206,8 @@ impl AnalyticsStore {
 
     pub async fn get_usage_summary(&self, days: u32) -> UsageSummary {
         let end = Utc::now();
-        let start = end - Duration::days(days as i64);
+        // Both endpoints of get_stats_range are inclusive, including today.
+        let start = end - Duration::days(i64::from(days) - 1);
 
         let stats = self.get_stats_range(
             &start.format("%Y-%m-%d").to_string(),
@@ -234,6 +235,7 @@ impl AnalyticsStore {
 
         let most_active_day = stats
             .iter()
+            .filter(|s| s.messages_sent > 0)
             .max_by_key(|s| s.messages_sent)
             .map(|s| s.date.clone())
             .unwrap_or_default();
@@ -257,7 +259,7 @@ impl AnalyticsStore {
 
     pub fn get_event_type_counts(&self, days: u32) -> Vec<EventTypeCount> {
         let end = Utc::now();
-        let start = end - Duration::days(days as i64);
+        let start = end - Duration::days(i64::from(days) - 1);
 
         let events_dir = self.store_dir.join("events");
         if !events_dir.exists() {
@@ -337,5 +339,46 @@ impl AnalyticsStore {
             event_types,
             recent_events,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn usage_counts_exact_utc_days_across_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AnalyticsStore::new(dir.path().to_owned());
+        for session in ["first", "second"] {
+            store
+                .track_event(&TrackEventRequest {
+                    event_type: "message_sent".into(),
+                    properties: None,
+                    session_id: Some(session.into()),
+                })
+                .await
+                .unwrap();
+        }
+        let yesterday = (Utc::now() - Duration::days(1)).date_naive().to_string();
+        let mut stats = store.load_stats(&yesterday).await;
+        stats.messages_sent = 1;
+        store.save_stats(&stats).await.unwrap();
+        let mut event = store.get_recent_events(1).pop().unwrap();
+        event.timestamp = format!("{yesterday}T23:59:59Z");
+        fs::write(
+            dir.path().join("events/yesterday.json"),
+            serde_json::to_vec(&event).unwrap(),
+        )
+        .unwrap();
+
+        let today = store.get_usage_summary(1).await;
+        assert_eq!(today.total_messages, 2);
+        assert_eq!(today.streak_days, 1);
+        assert_eq!(store.get_event_type_counts(1)[0].count, 2);
+        let both = store.get_usage_summary(2).await;
+        assert_eq!(both.total_messages, 3);
+        assert_eq!(both.avg_daily_messages, 1.5);
+        assert_eq!(store.get_event_type_counts(2)[0].count, 3);
     }
 }

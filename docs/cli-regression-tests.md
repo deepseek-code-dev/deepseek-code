@@ -574,6 +574,8 @@ cargo test --locked -p deepseek-code-cli --bin dcl -- monitor_events_are_queued_
 
 ### H. 提示词与工具配置
 
+启动上下文回看：`cargo test --locked -p deepseek-code-core --lib -- startup_inspection_uses_only_frozen_inputs usage_counts_exact_utc_days`。从会话缓存检查环境、问候、记忆与 Git 顺序；缺少缓存不生成内容，空 Git 文件不触发重新采集，消息表不增加行。核对桌面事件汇总与事件分类计数使用同一组 UTC 日期，首尾均计入。
+
 执行策略：`cargo test --locked -p deepseek-code-core --lib -- deep_confirmation_rule execution_policy_follows` 检查六种权限模式、三种推理模式与宿主交互能力，默认、追加和替换时 `# Execution Policy` 只在系统末尾出现一次，轮内保持快照，下一轮可切换且静态缓存前缀不变。`cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::deep_confirmation_rule_reaches_print_and_sdk_hosts` 用本地 mock 核对普通、`--yolo`、`auto` 的真实请求；另跑 `--test diagnostics codex_websocket::stable_prefix::` 和 core `--test compaction compaction_cache_prefix::`，确认工具续接、恢复和压缩后不累加，摘要请求不带该段。
 
 无人回答问题：`cargo test --locked -p deepseek-code-cli --test sessions_misc -- unanswered_question sdk_question_answers`。用真实 `dcl` 和本地 mock 核对：普通 `--print`、SDK 宿主拒答（OpenAI / Anthropic）、宿主声明 `canUseTool:false` 时，工具列表仍包含 `AskUserQuestion`；后续请求收到一次无人可答的提示，不把它当作用户回答；最终输出文本并退出 0。单独的 `interrupt` 控制帧和带 `interrupt:true` 的拒答都必须取消回合，不发后续模型请求。宿主篡改题目和等待回答时 EOF 仍报错。

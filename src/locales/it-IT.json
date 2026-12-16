@@ -1533,6 +1533,9 @@
     "cwdPlaceholder": "Percorso assoluto facoltativo"
   },
   "trace": {
+    "startupContext": "Contesto di avvio",
+    "searchRequest": "WebSearch · Richiesta al modello di ricerca",
+    "cachedContext": "Ricostruito dalla cache della sessione. Il contenuto potrebbe essere incompleto.",
     "tabSummary": "Riepilogo",
     "tabPayload": "Carico utile",
     "tabResult": "Risultato",
@@ -2919,6 +2922,7 @@
     "inputTokens": "Gettoni di input",
     "outputTokens": "Gettoni di uscita",
     "analytics": {
+      "scope": "Solo eventi desktop (UTC). Sono escluse la CLI e le attività non registrate.",
       "overview": "Panoramica",
       "events": "Eventi",
       "messageSent": "Messaggio inviato",

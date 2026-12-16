@@ -2129,7 +2129,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
   return (
     <div className="relative flex h-full min-h-0 min-w-0 flex-1 overflow-hidden">
     <div className="desktop-chat-layout flex-1 min-h-0 min-w-0 bg-deepseek-bg h-full flex flex-col overflow-clip text-deepseek-text chat-root chat-font-scope chat-surface">
-      {showCodingView && conversationView === 'trajectory' && <div className="min-h-0 flex-1"><TrajectoryView messages={messages} loading={loading} focusId={inspectId} /></div>}
+      {showCodingView && conversationView === 'trajectory' && <div className="min-h-0 flex-1"><TrajectoryView key={activeId} conversationId={activeId} messages={messages} loading={loading} focusId={inspectId} /></div>}
 
       {/* Content area - positioning container for scroll + bottom bars */}
       <div className={`flex-1 min-h-0 relative ${showCodingView && conversationView === 'trajectory' ? 'hidden' : 'flex flex-col'}`}>

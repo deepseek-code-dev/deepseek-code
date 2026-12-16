@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import CustomizePage from './CustomizePage';
 import * as api from '../api';
@@ -37,6 +37,19 @@ beforeEach(() => {
 });
 
 describe('Customize management', () => {
+  it('returns from the standalone overview to the previous page', async () => {
+    await act(async () => {
+      render(<MemoryRouter initialEntries={['/', '/customize']}>
+        <Routes>
+          <Route path="/" element={<p>Home</p>} />
+          <Route path="/customize" element={<CustomizePage />} />
+        </Routes>
+      </MemoryRouter>);
+    });
+    fireEvent.click(screen.getByRole('button', { name: en.customize.title }));
+    expect(screen.getByText('Home')).toBeVisible();
+  });
+
   it('previews a selected Markdown skill in the editable create form before saving', async () => {
     await openSkills();
     fireEvent.click(screen.getByLabelText(en.customize.createNewSkills));

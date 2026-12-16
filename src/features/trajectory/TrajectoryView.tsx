@@ -1,22 +1,37 @@
 import { useEffect, useRef, useState } from 'react';
 import { Clock, Rows3, ListTree, Search, ChevronRight } from 'lucide-react';
-import { buildTrace, rawText, requestSystemPrompt, type TraceRecord } from './model';
+import { buildTrace, rawText, requestSystemPrompt, type RequestSnapshot, type StartupContext, type TraceRecord } from './model';
+import { request } from '../../api/client';
 import TraceInspector, { roleKey } from './TraceInspector';
 import { useI18n } from '../../hooks/useI18n';
 
 const colors: Record<string, string> = { input: 'bg-emerald-500', model: 'bg-purple-400', tools: 'bg-amber-500' };
-const lane = (r: TraceRecord) => r.role === 'tool' ? 'tools' : r.role === 'assistant' ? 'model' : 'input';
+const lane = (r: TraceRecord) => r.role === 'tool' ? 'tools' : r.role === 'assistant' && !r.startup ? 'model' : 'input';
 const systemTitleKey: Record<string, string> = { 'Initial System Prompt': 'trace.initialSystemPrompt', 'System Prompt': 'trace.tabSystemPrompt' };
 type Translate = (key: string, params?: Record<string, string | number>) => string;
 const preview = (r: TraceRecord, t: Translate) => {
+  if (r.startup) return r.title;
+  if (r.request?.source === 'web_search') return `${t('trace.searchRequest')} · ${r.request.model}`;
   if (r.text) return r.text;
+  if (r.role === 'assistant' && r.status === 'error' && r.request) return `${t('trace.statusFailed')} · ${r.request.model}`;
   const calls = r.blocks?.filter(block => block.type === 'tool_call');
   if (calls?.length) return t('trace.toolCallsPreview', { n: calls.length, names: calls.map(call => call.name || t('trace.tool')).join(', ') });
   return [r.displayTitle || r.title, rawText(r.input)].filter(Boolean).join(' · ');
 };
-export default function TrajectoryView({ messages, loading, focusId }: { messages: any[]; loading: boolean; focusId: string | null }) {
+export default function TrajectoryView({ conversationId, messages, loading, focusId }: { conversationId?: string | null; messages: any[]; loading: boolean; focusId: string | null }) {
   const { t } = useI18n();
-  const records = buildTrace(messages, loading);
+  const hasNativeRequest = messages.some(m => m.requestSnapshots?.some((r: RequestSnapshot) => r.source === 'native_engine' && !r.originSession));
+  const [startup, setStartup] = useState<{ id: string; data: StartupContext } | null>(null);
+  useEffect(() => {
+    if (!conversationId || !hasNativeRequest) return;
+    const controller = new AbortController();
+    request(`/conversations/${encodeURIComponent(conversationId)}/startup-context`, { signal: controller.signal })
+      .then(response => response.json())
+      .then(data => { if (data && !controller.signal.aborted) setStartup({ id: conversationId, data }); })
+      .catch(() => { /* Earlier bridges and expired caches only have the persisted transcript. */ });
+    return () => controller.abort();
+  }, [conversationId, hasNativeRequest]);
+  const records = buildTrace(messages, loading, startup && startup.id === conversationId && hasNativeRequest ? startup.data : null);
   const [selectedId, setSelectedId] = useState<string | null>(focusId);
   const [query, setQuery] = useState('');
   const [duration, setDuration] = useState(false);
@@ -37,7 +52,7 @@ export default function TrajectoryView({ messages, loading, focusId }: { message
   const resolvedId = selected?.id;
   useEffect(() => { if (resolvedId) rowRefs.current.get(resolvedId)?.scrollIntoView?.({ block: 'nearest' }); }, [resolvedId, calls, collapsed, query]);
   const q = query.trim().toLowerCase();
-  const filtered = records.filter(r => (!q || `${preview(r, t)} ${rawText(r.result)} ${rawText(r.blocks)}`.toLowerCase().includes(q)) && (calls || r.role !== 'tool'));
+  const filtered = records.filter(r => (!q || `${preview(r, t)} ${r.text || ''} ${rawText(r.result)} ${rawText(r.blocks)}`.toLowerCase().includes(q)) && (calls || r.role !== 'tool'));
   const groups = Array.from(new Set(filtered.map(r => r.turn))).map(turn => ({ turn, rows: filtered.filter(r => r.turn === turn) }));
   const turns = collapsed.size === 0;
   const toggleTurn = (turn: number) => setCollapsed(prev => { const next = new Set(prev); if (next.has(turn)) next.delete(turn); else next.add(turn); return next; });
@@ -58,7 +73,9 @@ export default function TrajectoryView({ messages, loading, focusId }: { message
           if (lane(r) !== name || duration && r.startedAt == null) return null;
           const left = duration ? (r.startedAt! - start) / span * 100 : i / Math.max(1, records.length) * 100;
           const width = duration ? Math.max(.3, ((r.endedAt ?? (r.status === 'running' ? Date.now() : r.startedAt!)) - r.startedAt!) / span * 100) : 100 / Math.max(1, records.length) - .15;
-          return <button type="button" key={r.id} aria-label={t('trace.locate', { title: r.displayTitle || r.title, turn: r.turn, step: r.step })} title={`${r.displayTitle || r.title} · ${t('trace.turnStep', { turn: r.turn, step: r.step })}`} onClick={() => select(r.id)} className={`absolute top-1 h-2 min-w-[3px] rounded-sm ${colors[name]} ${r.id === resolvedId ? 'ring-2 ring-accent ring-offset-1' : ''}`} style={{ left: `${left}%`, width: `${Math.min(width, 100 - left)}%` }} />;
+          const title = r.request?.source === 'web_search' ? t('trace.searchRequest') : r.displayTitle || r.title;
+          const label = r.startup ? `${t('trace.startupContext')} · ${title}` : t('trace.locate', { title, turn: r.turn, step: r.step });
+          return <button type="button" key={r.id} aria-label={label} title={label} onClick={() => select(r.id)} className={`absolute top-1 h-2 min-w-[3px] rounded-sm ${colors[name]} ${r.id === resolvedId ? 'ring-2 ring-accent ring-offset-1' : ''}`} style={{ left: `${left}%`, width: `${Math.min(width, 100 - left)}%` }} />;
         })}
       </div></div>)}
       {duration && timed.length < records.length && <p className="mt-1 text-xs text-deepseek-textSecondary">{t('trace.partialTiming')}</p>}
@@ -72,8 +89,8 @@ export default function TrajectoryView({ messages, loading, focusId }: { message
             const narrowMetadata = toolLoad ? '[@container_(max-width:_16rem)]:w-auto' : '';
             return <div key={r.id}>
               <button type="button" ref={el => { if (el) rowRefs.current.set(r.id, el); else rowRefs.current.delete(r.id); }} aria-pressed={r.id === resolvedId} onClick={() => setSelectedId(r.id)} className={`flex w-full min-w-0 items-center gap-3 border-b border-deepseek-border px-3 py-1.5 text-left text-xs ${toolLoad ? '[@container_(max-width:_16rem)]:flex-wrap [@container_(max-width:_16rem)]:gap-1' : ''} ${r.id === resolvedId ? 'bg-accent-subtle ring-1 ring-inset ring-accent' : 'hover:bg-deepseek-hover'}`}>
-                <span className={`w-24 shrink-0 whitespace-nowrap text-[10px] text-deepseek-textSecondary ${narrowMetadata}`}>{t('trace.turnStep', { turn: r.turn, step: r.step })}</span>
-                <span className={`w-20 shrink-0 rounded px-1.5 py-0.5 text-center font-semibold ${narrowMetadata} ${r.role === 'tool' ? 'bg-amber-500/10 text-amber-600' : r.role === 'assistant' ? 'bg-purple-500/10 text-purple-500' : 'bg-blue-500/10 text-blue-500'}`}>{t(roleKey(r.role))}</span>
+                <span className={`w-24 shrink-0 text-[10px] text-deepseek-textSecondary ${narrowMetadata}`}>{r.startup ? t('trace.startupContext') : t('trace.turnStep', { turn: r.turn, step: r.step })}</span>
+                <span className={`w-20 shrink-0 rounded px-1.5 py-0.5 text-center font-semibold ${narrowMetadata} ${r.role === 'tool' ? 'bg-amber-500/10 text-amber-600' : r.role === 'assistant' ? 'bg-purple-500/10 text-purple-500' : 'bg-blue-500/10 text-blue-500'}`}>{t(roleKey(r))}</span>
                 <span className={`min-w-0 flex-1 ${toolLoad ? '[overflow-wrap:anywhere] [@container_(max-width:_16rem)]:basis-full' : 'truncate'} ${r.status === 'error' ? 'text-danger' : ''}`}>{text || t('trace.noContent')}</span>
                 {r.status === 'running' && <span className="animate-pulse">{t('trace.running')}</span>}
               </button>

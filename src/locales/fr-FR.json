@@ -1533,6 +1533,9 @@
     "cwdPlaceholder": "Chemin absolu facultatif"
   },
   "trace": {
+    "startupContext": "Contexte de démarrage",
+    "searchRequest": "WebSearch · Requête au modèle de recherche",
+    "cachedContext": "Reconstitué à partir du cache de la session. Le contenu peut être incomplet.",
     "tabSummary": "Résumé",
     "tabPayload": "Charge utile",
     "tabResult": "Résultat",
@@ -2919,6 +2922,7 @@
     "inputTokens": "Jetons d'entrée",
     "outputTokens": "Jetons de sortie",
     "analytics": {
+      "scope": "Événements de l’application de bureau uniquement (UTC), hors CLI et activités non signalées.",
       "overview": "Aperçu",
       "events": "Événements",
       "messageSent": "Message envoyé",

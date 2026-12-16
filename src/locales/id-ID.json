@@ -1533,6 +1533,9 @@
     "cwdPlaceholder": "Jalur absolut opsional"
   },
   "trace": {
+    "startupContext": "Konteks awal",
+    "searchRequest": "WebSearch · Permintaan ke model pencarian",
+    "cachedContext": "Direkonstruksi dari cache sesi. Isinya mungkin tidak lengkap.",
     "tabSummary": "Ringkasan",
     "tabPayload": "Muatan",
     "tabResult": "Hasil",
@@ -2919,6 +2922,7 @@
     "inputTokens": "Token masukan",
     "outputTokens": "Token keluaran",
     "analytics": {
+      "scope": "Hanya peristiwa desktop (UTC). CLI dan aktivitas yang tidak dilaporkan tidak disertakan.",
       "overview": "Ringkasan",
       "events": "Acara",
       "messageSent": "Pesan terkirim",

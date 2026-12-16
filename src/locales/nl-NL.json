@@ -1533,6 +1533,9 @@
     "cwdPlaceholder": "Optioneel absoluut pad"
   },
   "trace": {
+    "startupContext": "Opstartcontext",
+    "searchRequest": "WebSearch · Verzoek aan het zoekmodel",
+    "cachedContext": "Hersteld uit de sessiecache. De inhoud kan onvolledig zijn.",
     "tabSummary": "Samenvatting",
     "tabPayload": "Laadvermogen",
     "tabResult": "Resultaat",
@@ -2919,6 +2922,7 @@
     "inputTokens": "Invoertokens",
     "outputTokens": "Uitvoertokens",
     "analytics": {
+      "scope": "Alleen desktopgebeurtenissen (UTC). De CLI en niet-gemelde activiteiten tellen niet mee.",
       "overview": "Overzicht",
       "events": "Evenementen",
       "messageSent": "Bericht verzonden",

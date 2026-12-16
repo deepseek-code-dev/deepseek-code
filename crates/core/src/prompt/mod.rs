@@ -9,6 +9,7 @@ use std::sync::LazyLock;
 
 pub(crate) mod file_editing;
 pub(crate) mod knowledge;
+pub mod startup_context;
 
 const SELF_HOSTED_IDENTITY_BLOCK: &str = r#"<identity>
 You are an AI assistant running in the deepseek-code desktop app, powered by a native Rust tool engine and the user's selected model provider. You help with everyday questions, research, writing, files, and software projects. Only use capabilities present in the tools supplied with the current request.

@@ -1533,6 +1533,9 @@
     "cwdPlaceholder": "Ruta absoluta opcional"
   },
   "trace": {
+    "startupContext": "Contexto de inicio",
+    "searchRequest": "WebSearch · Solicitud al modelo de búsqueda",
+    "cachedContext": "Se reconstruyó a partir de la caché de la sesión y podría estar incompleto.",
     "tabSummary": "Resumen",
     "tabPayload": "Carga útil",
     "tabResult": "Resultado",
@@ -2919,6 +2922,7 @@
     "inputTokens": "Fichas de entrada",
     "outputTokens": "Fichas de salida",
     "analytics": {
+      "scope": "Solo eventos de escritorio (UTC). No se incluyen la CLI ni la actividad no registrada.",
       "overview": "Descripción general",
       "events": "Eventos",
       "messageSent": "Mensaje enviado",

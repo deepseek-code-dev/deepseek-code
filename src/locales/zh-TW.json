@@ -1533,6 +1533,9 @@
     "cwdPlaceholder": "選填，絕對路徑"
   },
   "trace": {
+    "startupContext": "啟動上下文",
+    "searchRequest": "WebSearch · 搜尋模型請求",
+    "cachedContext": "根據工作階段快取還原，內容可能不完整。",
     "tabSummary": "摘要",
     "tabPayload": "參數",
     "tabResult": "結果",
@@ -2919,6 +2922,7 @@
     "inputTokens": "輸入詞元數",
     "outputTokens": "輸出詞元數",
     "analytics": {
+      "scope": "僅統計桌面版記錄的事件（UTC），不含 CLI 或未回報的活動。",
       "overview": "概覽",
       "events": "事件",
       "messageSent": "已發送訊息",

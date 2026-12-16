@@ -1533,6 +1533,9 @@
     "cwdPlaceholder": "Optional absolute path"
   },
   "trace": {
+    "startupContext": "Startup context",
+    "searchRequest": "WebSearch · Search model request",
+    "cachedContext": "Reconstructed from the session cache; may be incomplete.",
     "tabSummary": "Summary",
     "tabPayload": "Payload",
     "tabResult": "Result",
@@ -2919,6 +2922,7 @@
     "inputTokens": "Input tokens",
     "outputTokens": "Output tokens",
     "analytics": {
+      "scope": "Desktop events only (UTC). CLI and unreported activity are not included.",
       "overview": "Overview",
       "events": "Events",
       "messageSent": "Message sent",

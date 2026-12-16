@@ -47,7 +47,7 @@ impl ToolLoopExecutor {
         };
         self.session_prefix = vec![
             json!({"role":"user", "content":content}),
-            json!({"role":"assistant", "content":"Hi! How can I help you?"}),
+            json!({"role":"assistant", "content":crate::prompt::startup_context::GREETING}),
         ];
         Ok(())
     }

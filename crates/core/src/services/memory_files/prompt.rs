@@ -21,7 +21,7 @@ const SCOPES: [&str; 3] = ["global", "team", "project"];
 const INDEX: Setting<IndexState> = Setting::new("memory.prompt.index");
 const NEXT_INPUT: Setting<String> = Setting::new("memory.prompt.next-input");
 const EPOCH: Setting<u64> = Setting::new("memory.prompt.epoch");
-const PROFILE: Setting<String> = Setting::new("memory.prompt.profile");
+pub(crate) const PROFILE: Setting<String> = Setting::new("memory.prompt.profile");
 const CHANGE: &str = "MEMORY.md changed.\n";
 const TRUNCATED: &str = "[MEMORY.md truncated; read the full index at the path above.]\n";
 

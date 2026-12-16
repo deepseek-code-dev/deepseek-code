@@ -1533,6 +1533,9 @@
     "cwdPlaceholder": "선택적 절대 경로"
   },
   "trace": {
+    "startupContext": "시작 컨텍스트",
+    "searchRequest": "WebSearch · 검색 모델 요청",
+    "cachedContext": "세션 캐시에서 복원했으므로 일부 내용이 누락될 수 있습니다.",
     "tabSummary": "요약",
     "tabPayload": "유효 탑재량",
     "tabResult": "결과",
@@ -2919,6 +2922,7 @@
     "inputTokens": "입력 토큰",
     "outputTokens": "출력 토큰",
     "analytics": {
+      "scope": "데스크톱에 기록된 이벤트만 집계합니다(UTC). CLI 및 보고되지 않은 활동은 제외됩니다.",
       "overview": "개요",
       "events": "이벤트",
       "messageSent": "메시지가 전송되었습니다",
