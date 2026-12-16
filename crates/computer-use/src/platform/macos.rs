@@ -575,6 +575,10 @@ fn ax_copy_bool(elem: AXUIElementRef, attr: &str) -> Option<bool> {
     Some(bool::from(b))
 }
 
+fn needs_text_area_focus(role: &str, focused: Option<bool>) -> bool {
+    role == "AXTextArea" && focused == Some(false)
+}
+
 struct CfVisitedSet {
     buckets: HashMap<usize, Vec<CFTypeRef>>,
 }
@@ -1401,6 +1405,13 @@ impl PlatformBackend for MacOsBackend {
             let win = resolve_mac_window(&req.app, req.window_id.as_deref())?;
             let elem = find_ax_element_by_path(win.pid, &target.runtime_id)?;
             let attr = CFString::new("AXValue");
+            if ax_copy_bool(elem, "AXEnabled") == Some(false) {
+                unsafe { CFRelease(elem) };
+                return Err(CuaError::InvalidArgument(format!(
+                    "element_index {} is disabled; refresh the AX tree before acting",
+                    target.index
+                )));
+            }
             let mut settable = false;
             let err = unsafe {
                 AXUIElementIsAttributeSettable(elem, attr.as_concrete_TypeRef(), &mut settable)
@@ -1411,6 +1422,19 @@ impl PlatformBackend for MacOsBackend {
                     "element_index {} AXValue is not settable",
                     target.index
                 )));
+            }
+            // WebKit can acknowledge AXValue but discard it on an unfocused editor.
+            // Request focus on the same element, never click or replay the write.
+            if needs_text_area_focus(&target.role, ax_copy_bool(elem, "AXFocused")) {
+                let focus = CFString::new("AXFocused");
+                let yes = CFBoolean::true_value();
+                unsafe {
+                    AXUIElementSetAttributeValue(
+                        elem,
+                        focus.as_concrete_TypeRef(),
+                        yes.as_CFTypeRef(),
+                    );
+                }
             }
             let val = CFString::new(&req.value);
             let set_err = unsafe {
@@ -1639,6 +1663,15 @@ impl PlatformBackend for MacOsBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_value_only_requests_focus_for_unfocused_text_areas() {
+        assert!(needs_text_area_focus("AXTextArea", Some(false)));
+        assert!(!needs_text_area_focus("AXTextArea", Some(true)));
+        assert!(!needs_text_area_focus("AXTextArea", None));
+        assert!(!needs_text_area_focus("AXTextField", Some(false)));
+        assert!(!needs_text_area_focus("AXSlider", Some(false)));
+    }
 
     #[tokio::test]
     async fn listing_absent_windows_returns_an_empty_snapshot() {

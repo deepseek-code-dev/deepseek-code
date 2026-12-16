@@ -1126,6 +1126,7 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::
   - 对照私有总线 `Action.GetName` 与 `findElements('OfflineBlue')` 的动作顺序。拒绝按钮写入和未知动作，不补点；仅蓝窗变为 `ClickedBlue`。普通文本框只写一次 `BlueTest42`：若 Chrome 没有 `EditableText`，须在交付前拒绝，改在独立 GTK 用例写 `FixtureTextBeta`。用进程内 `Gtk.Entry.get_text()` 和独立 Chrome `Text.GetText` 核对目标与未改动的同名实例，不使用键盘回退。
 - macOS：Finder 双击可丢弃的测试文件，核对只打开一次；`AXOpen` 返回 `-25205` 时应提示结果不确定并作废索引，先观察，不能自动补点。双栏窗口分别按元素和窗口内坐标滚动，只有目标栏移动。退出后 `listWindows` 返回空列表，不能重启应用。
 - macOS 真机：在非零原点的测试窗口双击选词，激活后拖动选中指定文本；按关闭按钮触发应用退出，若 `AXPress` 返回 `-25204`，核对提示先检查结果，不补点、不报缺少坐标，并用 `listWindows` 确认窗口已关闭。
+- macOS WebKit：在 DCD 空白会话按 Tab 使输入框失焦，确认 AX 树的 `AXTextArea` 可编辑且没有 `focused`。不先点击，直接用 `cua_js` 的 `setValue` 写中文；回读值应完全一致，发送按钮可用。再在已聚焦时清空草稿，确认发送禁用。不得自动补点、重复写入或发送。
 - Unix Helper 协议（仅临时 Unix socket、假服务和 `MockBackend`，不需要桌面）：`cargo test --locked -p deepseek-code-computer-use --lib -- ipc:: unix_socket_ipc`。核对旧客户端无握手分派、新客户端到新服务与两代无版本服务、版本差异和未知能力、缺 `element_query` 的 AX 文本回退、截图和错误类型。检查假服务收到的帧：同连接先 `ping`，畸形帧、未知协议、超时或错误身份不发输入、不回退本地；丢失点击回执只发一次。另核对无 socket 时仍允许本地模式。
 - `cargo test --locked -p deepseek-code-cli --bin dcl -- cua_commands`：可在该测试进程设置 `DEEPSEEK_CODE_CUA_FORCE_LOCAL=1`，确认 `status` 仍只向指定测试 socket 发 `ping` 和 `diagnostics`。核对原 JSON 字段和 `compatibility/capabilities/reason`；区分缺失、拒连和不兼容，拒绝本地或异路径诊断，PID 改变只重探一次，锁屏不改变协议判定。以上过滤器都要核对实际运行数，不能以编译成功代替测试。
 - 只升级 CLI 的真机验收需另行批准，在可回滚测试机核对替换前后 Helper 的 PID、App 二进制摘要、签名要求、两项权限和 `via_helper`，确认没有安装、重签、重启或弹窗。临时 socket 只验证协议和请求序列，不能证明真实授权继承；单改 `--data-dir` 不隔离 App 或 LaunchAgent。
