@@ -724,7 +724,7 @@ fn supervisor_command(
     environment: &[(String, String)],
     token: Option<&str>,
 ) -> Command {
-    let mut command = Command::new(supervisor);
+    let mut command = Command::new(crate::executable::private_for(supervisor));
     strip_internal_env(&mut command);
     command
         .envs(environment.iter().map(|(key, value)| (key, value)))
@@ -1044,7 +1044,14 @@ fn spawn_at(
         .create(true)
         .append(true)
         .open(dir.join("supervisor.stderr.log"))
-        .and_then(|log| crate::foreground::launch(|| command.stderr(Stdio::from(log)).spawn()));
+        .and_then(|log| {
+            crate::foreground::launch(|| {
+                command
+                    .stderr(Stdio::from(log))
+                    .spawn()
+                    .map_err(crate::executable::start_error)
+            })
+        });
     match spawned {
         Ok(mut child) => {
             if let Some(claim) = claim.as_mut() {
@@ -1195,7 +1202,7 @@ fn supervise(dir: &Path, job: &mut Job) -> Result<Option<std::process::Child>> {
         job.status = "cancelled".into();
         return Ok(None);
     }
-    let mut command = Command::new(&launch.executable);
+    let mut command = Command::new(crate::executable::private_for(&launch.executable));
     let completion = job.foreground.then(|| {
         let token = uuid::Uuid::new_v4();
         command.env(FOREGROUND_COMPLETION_ENV, token.to_string());
@@ -1220,7 +1227,10 @@ fn supervise(dir: &Path, job: &mut Job) -> Result<Option<std::process::Child>> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = command.spawn().context("Starting background CLI task")?;
+    let mut child = command
+        .spawn()
+        .map_err(crate::executable::start_error)
+        .context("Starting background CLI task")?;
     job.child_pid = Some(child.id());
     job.status = "running".into();
     let mut cancel_started: Option<std::time::Instant> = None;
@@ -1629,6 +1639,33 @@ fn read_worker_failure(dir: &Path) -> Option<String> {
     let bytes = std::fs::read(dir.join(FAILURE_FILE)).ok()?;
     let failure: WorkerFailure = serde_json::from_slice(&bytes).ok()?;
     (!failure.summary.trim().is_empty()).then_some(failure.summary)
+}
+
+/// The final answer of a job's last `result` event. The whole log is read:
+/// one result line can be larger than the bounded tail the other readers use,
+/// and the answer must not be lost when it is.
+fn final_result(root: &Path, id: &str) -> Result<Option<String>> {
+    use std::io::BufRead as _;
+    let path = directory(root, id)?.join("output.jsonl");
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("Reading {}", path.display())),
+    };
+    let mut result = None;
+    for line in std::io::BufReader::new(file).split(b'\n') {
+        let line = line.with_context(|| format!("Reading {}", path.display()))?;
+        // Parse only the lines that can be a result event.
+        if !line.windows(8).any(|window| window == b"\"result\"") {
+            continue;
+        }
+        if let Ok(event) = serde_json::from_slice::<serde_json::Value>(&line) {
+            if event["type"] == "result" {
+                result = event["result"].as_str().map(str::to_owned);
+            }
+        }
+    }
+    Ok(result)
 }
 
 pub fn output(root: &Path, id: &str) -> Result<(String, String)> {
@@ -2081,13 +2118,8 @@ pub fn collect_completed(
             continue;
         }
         let execution_session = super::session_worker::recorded_job_target(root, &job)?;
-        let (output, errors) = output(root, &job.id)?;
-        let result = output
-            .lines()
-            .rev()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .find(|event| event["type"] == "result")
-            .and_then(|event| event["result"].as_str().map(str::to_owned));
+        let (_, errors) = output(root, &job.id)?;
+        let result = final_result(root, &job.id)?;
         let result = if execution_session != job.session_id {
             owners.report(root, &job, &store.db)?.or(result)
         } else if job.session_id == parent {
@@ -2101,7 +2133,9 @@ pub fn collect_completed(
         };
         let body = result.filter(|text| !text.is_empty()).unwrap_or_else(|| {
             job.error.clone().unwrap_or_else(|| {
-                if errors.is_empty() {
+                // A finished job's stderr holds engine notices such as retry
+                // lines, not its answer; only a failure explains itself there.
+                if errors.is_empty() || job.status == "completed" {
                     "No final answer is available in the bounded output log; inspect the source session for the full transcript.".into()
                 } else {
                     errors.chars().take(8192).collect()
@@ -3031,6 +3065,23 @@ mod tests {
         assert_eq!(history[0]["role"], "user");
         assert_eq!(history[0]["content"], text);
         Ok(())
+    }
+
+    #[test]
+    fn a_result_line_larger_than_the_tail_window_is_still_the_report() {
+        let (root, paths, parent, job) = completed_report_fixture();
+        let dir = directory(root.path(), &job.id).unwrap();
+        let padding = "x".repeat(600 * 1024);
+        let line = serde_json::json!({"type":"result","result":"child answer","usage":{"padding":padding}});
+        fs::write(dir.join("output.jsonl"), format!("{line}\n")).unwrap();
+        fs::write(dir.join("stderr.log"), "Reconnecting... 1/5\n").unwrap();
+        let store = crate::runtime::SessionStore::new(paths.open_database().unwrap());
+        let notices = collect_completed(&store, root.path(), &parent).unwrap();
+        assert_eq!(notices.len(), 1);
+        let history = store.history(&parent).unwrap();
+        let content = history[0]["content"].as_str().unwrap();
+        assert!(content.contains("child answer"), "{content}");
+        assert!(!content.contains("Reconnecting"), "{content}");
     }
 
     #[test]

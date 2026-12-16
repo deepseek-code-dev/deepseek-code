@@ -14,9 +14,13 @@ pub mod providers;
 pub mod search_settings;
 pub mod shell_settings;
 pub mod config;
+mod design;
+mod permission_mode;
 pub mod skills;
 pub mod tasks;
+mod scheduled_tasks;
 pub mod mcp;
+mod mcp_manage;
 pub mod engines;
 pub mod research;
 pub mod git;
@@ -44,14 +48,17 @@ pub mod caveman;
 pub mod customization;
 pub mod computer_use;
 pub mod peripheral;
+mod knowledge;
 pub mod github;
 pub mod mcp_endpoint;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub(super) mod tts;
 
 mod subagents;
 
 use axum::Router;
 
-pub fn build_all_routes() -> Router<AppState> {
+pub fn build_all_routes(knowledge: std::sync::Arc<crate::knowledge::KnowledgeBase>) -> Router<AppState> {
     Router::new()
         .merge(system::routes())
         .merge(customization::routes())
@@ -67,9 +74,13 @@ pub fn build_all_routes() -> Router<AppState> {
         .merge(search_settings::routes())
         .merge(shell_settings::routes())
         .merge(config::routes())
+        .merge(design::routes())
+        .merge(permission_mode::routes())
         .merge(skills::routes())
         .merge(tasks::routes())
+        .merge(scheduled_tasks::routes())
         .merge(mcp::routes())
+        .merge(mcp_manage::routes())
         .merge(engines::routes())
         .merge(research::routes())
         .merge(git::routes())
@@ -95,4 +106,5 @@ pub fn build_all_routes() -> Router<AppState> {
         .merge(workspace_files::routes())
         .merge(caveman::routes())
         .merge(peripheral::routes())
+        .merge(knowledge::routes(knowledge))
 }

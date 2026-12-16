@@ -31,12 +31,7 @@ pub fn image_mode(model: &crate::native_engine::provider_manager::ModelConfig) -
         Some("ocr_text") => ImageMode::OcrText,
         Some("preserve") => ImageMode::Preserve,
         Some(_) | None => {
-            let sees_images = model.supports_vision.unwrap_or_else(|| {
-                crate::native_engine::provider_manager::default_supports_vision(&model.id)
-            });
-            let known_text_only = !sees_images
-                && !crate::native_engine::provider_manager::default_supports_vision(&model.id);
-            if known_text_only {
+            if model.accepts("image") == Some(false) {
                 ImageMode::OcrText
             } else {
                 ImageMode::Preserve

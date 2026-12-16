@@ -407,6 +407,9 @@ impl SessionRead<'_> {
     pub fn requests(&self, id: &str) -> Result<Value> {
         messages::get_request_snapshots(self.0, id)
     }
+    pub(crate) fn requests_for_merge(&self, id: &str) -> Result<Value> {
+        messages::request_snapshots(self.0, id, false)
+    }
     pub fn step_thinkings(&self, id: &str) -> Result<Vec<messages::StepThinking>> {
         messages::get_step_thinkings(self.0, id)
     }
@@ -699,8 +702,8 @@ impl SessionWrite<'_> {
         messages::update_message_content(self.0, id, content)
     }
     pub fn snapshots(&self, message: &str, requests: &Value) -> Result<()> {
-        let previous = messages::get_request_snapshots(self.0, message)?;
-        if previous != *requests {
+        let previous = messages::request_snapshots(self.0, message, false)?;
+        if !messages::same_request_snapshots(self.0, &previous, requests)? {
             if let Some(old) = previous.as_array() {
                 let retained: std::collections::HashSet<&str> = requests
                     .as_array()

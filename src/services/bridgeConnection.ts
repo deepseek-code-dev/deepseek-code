@@ -29,7 +29,8 @@ export function connectionMode(): ConnectionMode {
   const tauri = tauriPresent();
   // The mobile app runs its own engine until the user connects it to a server.
   if (tauri && /Android|iPhone|iPad|iPod/i.test(userAgent)) return savedServerUrl() ? 'web' : 'local';
-  if (tauri) return 'desktop';
+  // Desktop runs its own Bridge unless the user signed in to a server.
+  if (tauri) return savedServerUrl() ? 'web' : 'desktop';
   if (useDevProxy && !savedServerUrl()) return 'dev-proxy';
   return 'web';
 }
@@ -52,8 +53,8 @@ function normalizeServerUrl(url: string): string {
 function webOrigin(): string {
   const saved = savedServerUrl();
   if (saved) return saved;
-  // The mobile app has no same-origin server; the login screen asks for one.
-  if (isMobileApp) return '';
+  // The apps have no same-origin server; the login screen asks for one.
+  if (tauriPresent()) return '';
   return typeof location !== 'undefined' ? location.origin : '';
 }
 
@@ -74,7 +75,46 @@ export function bridgeOrigin(): string {
 }
 
 /** Why a server connection or login failed; the login screen translates the code. */
-export type ServerLoginCode = 'needsServer' | 'unreachable' | 'needsToken' | 'expired' | 'invalidUrl' | 'badToken' | 'failed';
+export type ServerLoginCode = 'needsServer' | 'unreachable' | 'needsToken' | 'expired' | 'invalidUrl' | 'badToken' | 'failed'
+  | 'badCredentials' | 'registrationClosed' | 'usernameTaken' | 'weakPassword' | 'invalidUsername' | 'disabled'
+  | 'keyLoginDisabled';
+
+/** An account on a dc-server that has user accounts. */
+export interface ServerUser {
+  id: string;
+  username: string;
+  role: 'admin' | 'member';
+  disabled: boolean;
+  created_at: string;
+}
+
+/** What a dc-server says about the current sign-in (`GET /api/auth/status`). */
+export interface ServerAuthStatus {
+  authenticated: boolean;
+  server_mode: boolean;
+  /** The server has user accounts; older servers and `--no-accounts` only take the access token. */
+  accounts?: boolean;
+  /** Signed in with the access token: the server's owner. */
+  owner?: boolean;
+  admin?: boolean;
+  user?: ServerUser | null;
+  registration_open?: boolean;
+  has_users?: boolean;
+  /** The login page may offer the access token. */
+  key_login?: boolean;
+}
+
+/** Server error codes and the login screen's codes for them. */
+const SERVER_CODES: Record<string, ServerLoginCode> = {
+  invalid_credentials: 'badCredentials',
+  registration_closed: 'registrationClosed',
+  username_taken: 'usernameTaken',
+  weak_password: 'weakPassword',
+  invalid_username: 'invalidUsername',
+  disabled: 'disabled',
+  key_login_disabled: 'keyLoginDisabled',
+  invalid_key: 'badToken',
+};
 
 export class ServerLoginError extends Error {
   constructor(public readonly code: ServerLoginCode, detail = '') {
@@ -131,7 +171,66 @@ function portOf(origin: string): number {
   }
 }
 
-async function authStatus(origin: string, token: string | null): Promise<{ authenticated: boolean; server_mode: boolean } | null> {
+let currentAccount: ServerAuthStatus | null = null;
+
+/**
+ * Browser-stored data that belongs to one account rather than to the device:
+ * profile, models, queued messages, project and design state. Theme, language
+ * and similar device preferences are shared.
+ */
+const ACCOUNT_SCOPED_KEYS = [
+  'user', 'user_profile', 'default_model', 'model_effort', 'chat_models', 'cross_mode_overrides',
+  'permission_mode', 'permission_bypass_confirmed', 'workspace-mode', 'last_conversation_id',
+  'project-sidebar-preferences', 'message-feedback-v1', 'durable-queue-outbox-v1',
+  'design_projects', 'design_saved_designs', 'design_skills_cache', 'app_studio_projects',
+  'app_conversations', 'gh_repos_cache_v1', 'sync_autoSyncEnabled',
+];
+const ACCOUNT_ID_KEY = 'dcd_account';
+
+/**
+ * Keeps each account's browser data apart when people share a browser: the
+ * previous account's values are set aside and the new account's restored.
+ * Returns whether another account's data was in use, so the page must reload
+ * for stores that already read it. The first account in a browser keeps what
+ * is there.
+ */
+export function switchAccountStorage(account: string): boolean {
+  const previous = localStorage.getItem(ACCOUNT_ID_KEY);
+  if (previous === account) return false;
+  localStorage.setItem(ACCOUNT_ID_KEY, account);
+  if (previous === null) return false;
+  for (const key of ACCOUNT_SCOPED_KEYS) {
+    const value = localStorage.getItem(key);
+    if (value !== null) localStorage.setItem(`${ACCOUNT_ID_KEY}:${previous}:${key}`, value);
+    localStorage.removeItem(key);
+    const saved = localStorage.getItem(`${ACCOUNT_ID_KEY}:${account}:${key}`);
+    if (saved !== null) localStorage.setItem(key, saved);
+  }
+  return true;
+}
+
+function accountKey(status: ServerAuthStatus): string | null {
+  if (!status.accounts || !status.authenticated) return null;
+  return status.user ? `user:${status.user.id}` : status.owner ? 'owner' : null;
+}
+
+/** The sign-in of the connected dc-server; `null` for Desktop and the phone's own engine. */
+export function serverAccount(): ServerAuthStatus | null {
+  return currentAccount;
+}
+
+/** The sign-in options of a server, for the login screen. */
+export async function serverAuthStatus(serverUrl?: string): Promise<ServerAuthStatus | null> {
+  let origin: string;
+  try {
+    origin = serverUrl?.trim() ? normalizeServerUrl(serverUrl) : webOrigin();
+  } catch {
+    return null;
+  }
+  return origin ? authStatus(origin, localStorage.getItem(ACCESS_TOKEN_KEY)) : null;
+}
+
+async function authStatus(origin: string, token: string | null): Promise<ServerAuthStatus | null> {
   try {
     const response = await fetch(`${origin}/api/auth/status`, {
       cache: 'no-store',
@@ -144,25 +243,31 @@ async function authStatus(origin: string, token: string | null): Promise<{ authe
   }
 }
 
-/** Mobile app: stop using the saved server and return to the engine on this phone. */
+/** Desktop and mobile apps: stop using the saved server and return to this device's engine. */
 export function switchToLocalEngine(): void {
   localStorage.removeItem(SERVER_URL_KEY);
   localStorage.removeItem(ACCESS_TOKEN_KEY);
   localStorage.removeItem('bridge_api_key');
   resetBridgePort();
   // Conversation IDs belong to one engine and cannot cross this boundary.
-  if (isMobileApp) window.location.hash = '/';
+  if (tauriPresent()) window.location.hash = '/';
 }
 
 async function connectWeb(): Promise<void> {
   const origin = webOrigin();
   if (!origin) throw new LoginRequiredError(true, 'needsServer');
   if (!(await isHealthy(`${origin}/health`, 5000))) {
-    throw new LoginRequiredError(isMobileApp || !!savedServerUrl(), 'unreachable', origin);
+    throw new LoginRequiredError(tauriPresent() || !!savedServerUrl(), 'unreachable', origin);
   }
   const token = localStorage.getItem(ACCESS_TOKEN_KEY);
   const status = await authStatus(origin, token);
-  if (status && !status.authenticated) throw new LoginRequiredError(isMobileApp || !!savedServerUrl(), 'needsToken');
+  currentAccount = status;
+  const account = status && accountKey(status);
+  if (account && switchAccountStorage(account)) {
+    // Stores already loaded the previous account's data.
+    window.location.reload();
+  }
+  if (status && !status.authenticated) throw new LoginRequiredError(tauriPresent() || !!savedServerUrl(), 'needsToken');
   // Existing request helpers send this key as a Bearer token; without one the
   // same-origin session cookie authenticates, so drop any Desktop key left over.
   if (token) localStorage.setItem('bridge_api_key', token);
@@ -228,40 +333,75 @@ export async function detectBridgePort(): Promise<number> {
  * allow credentialed cross-origin requests.
  */
 export async function loginToServer(token: string, serverUrl?: string): Promise<void> {
+  await postLogin('login', { token: token.trim() }, serverUrl);
+}
+
+/** Signs in to (or registers on) a dc-server with user accounts. */
+export async function signInToServer(
+  credentials: { username: string; password: string },
+  options: { register?: boolean; serverUrl?: string } = {},
+): Promise<void> {
+  await postLogin(options.register ? 'register' : 'login', {
+    username: credentials.username.trim(),
+    password: credentials.password,
+  }, options.serverUrl);
+}
+
+async function postLogin(route: 'login' | 'register', body: Record<string, string>, serverUrl?: string): Promise<void> {
   const origin = serverUrl?.trim() ? normalizeServerUrl(serverUrl) : webOrigin();
   if (!origin) throw new ServerLoginError('needsServer');
-  const changingMobileEngine = isMobileApp && (connectionMode() === 'local' || savedServerUrl() !== origin);
+  // Conversation IDs belong to one engine; switching engines starts on the home page.
+  const changingEngine = tauriPresent() && (connectionMode() !== 'web' || savedServerUrl() !== origin);
   let response: Response;
   try {
-    response = await fetch(`${origin}/api/auth/login`, {
+    response = await fetch(`${origin}/api/auth/${route}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: token.trim() }),
+      body: JSON.stringify(body),
       signal: AbortSignal.timeout(10_000),
     });
   } catch {
     throw new ServerLoginError('unreachable', origin);
   }
-  if (response.status === 401) throw new ServerLoginError('badToken');
-  if (!response.ok) throw new ServerLoginError('failed', String(response.status));
+  // An error page or an empty body has no JSON to read.
+  const result = await Promise.resolve().then(() => response.json()).catch(() => ({})) as { code?: string; token?: string };
+  if (!response.ok) {
+    const code = result.code && SERVER_CODES[result.code];
+    if (code) throw new ServerLoginError(code);
+    if (response.status === 401) throw new ServerLoginError(body.token ? 'badToken' : 'badCredentials');
+    throw new ServerLoginError('failed', String(response.status));
+  }
   if (serverUrl?.trim()) localStorage.setItem(SERVER_URL_KEY, origin);
-  localStorage.setItem(ACCESS_TOKEN_KEY, token.trim());
-  localStorage.setItem('bridge_api_key', token.trim());
+  // An account login returns its own session token; a key login keeps the key.
+  rememberServerToken(result.token || body.token);
   resetBridgePort();
-  if (changingMobileEngine) window.location.hash = '/';
+  if (changingEngine) window.location.hash = '/';
+}
+
+/** Keeps the credential later requests send as a Bearer token. */
+export function rememberServerToken(token: string): void {
+  localStorage.setItem(ACCESS_TOKEN_KEY, token);
+  localStorage.setItem('bridge_api_key', token);
 }
 
 export async function logoutFromServer(): Promise<void> {
   const origin = webOrigin();
   if (origin) {
-    await fetch(`${origin}/api/auth/logout`, { method: 'POST' }).catch(() => undefined);
+    // Cross-origin clients (the mobile app) have no cookie; the Bearer token
+    // lets the server end this account session.
+    const token = localStorage.getItem(ACCESS_TOKEN_KEY);
+    await fetch(`${origin}/api/auth/logout`, {
+      method: 'POST',
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    }).catch(() => undefined);
   }
   localStorage.removeItem(ACCESS_TOKEN_KEY);
   localStorage.removeItem('bridge_api_key');
+  currentAccount = null;
   resetBridgePort();
 }
 
-/** Mobile app in local mode: show the server login screen. */
+/** Desktop or mobile app on its own engine: show the server login screen. */
 export function requestServerLogin(): void {
   emitLoginRequired(new LoginRequiredError(true, 'needsServer'));
 }
@@ -271,5 +411,5 @@ export function notifyUnauthorized(): void {
   if (connectionMode() !== 'web') return;
   localStorage.removeItem(ACCESS_TOKEN_KEY);
   apiReady = null;
-  emitLoginRequired(new LoginRequiredError(isMobileApp || !!savedServerUrl(), 'expired'));
+  emitLoginRequired(new LoginRequiredError(tauriPresent() || !!savedServerUrl(), 'expired'));
 }

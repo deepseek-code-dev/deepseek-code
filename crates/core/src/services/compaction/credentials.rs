@@ -1,0 +1,183 @@
+//! Scrub the compaction copy, not the original conversation. In particular,
+//! a quoted user request is not a safe substitute for a credential reference.
+use regex::Regex;
+use serde_json::Value;
+use std::sync::LazyLock;
+
+static CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        // Account/password pairs may contain arbitrary ASCII punctuation.
+        r#"(?i)(?:账号|帐号|用户名)和密码[ \t]*(?:是|为|[:：=])[ \t]*\S+[ \t]+([^\s，。；]+)|"#,
+        r#"(?:"#,
+        r#"(?:(?:(?:access|refresh)[ _-]?)?token|api[ _-]?key|password|secret|authorization|密码|密钥|令牌)["']?[ \t]*(?:是|为|[:：=]|\bis\b)[ \t]*)"#,
+        r#"(?:`([^`\n]+)`|"([^"\n]+)"|'([^'\n]+)'|([^\s,，。;；”"'}\[\]]+))"#,
+    )).unwrap()
+});
+
+fn credentials(text: &str) -> impl Iterator<Item = regex::Match<'_>> {
+    CREDENTIAL.captures_iter(text).filter_map(|captures| {
+        captures
+            .iter()
+            .skip(1)
+            .flatten()
+            .next()
+            .filter(|v| !v.as_str().starts_with("[REDACTED"))
+    })
+}
+
+pub(crate) fn redact(text: &str) -> String {
+    masked(text, &[])
+}
+
+pub(super) fn masked(text: &str, secrets: &[String]) -> String {
+    // Remove bearer tokens before assignment matching (Authorization: Bearer ...).
+    let mut result = crate::services::feedback::redact_tokens(text, secrets);
+    let ranges: Vec<_> = credentials(&result).map(|v| v.range()).collect();
+    for range in ranges.into_iter().rev() {
+        result.replace_range(range, "[REDACTED]");
+    }
+    result
+}
+
+pub(super) fn user_secrets(rows: &[Value]) -> Vec<String> {
+    // Also remove copies in subsequent assistant messages and tool arguments
+    // where a value may have been used without the original label.
+    let mut secrets = Vec::new();
+    for row in rows.iter().filter(|r| r["role"] == "user") {
+        let content = &row["content"];
+        for text in content.as_str().into_iter().chain(
+            content
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p["text"].as_str()),
+        ) {
+            secrets.extend(
+                credentials(text)
+                    .map(|v| v.as_str())
+                    .filter(|v| v.len() >= 6 && !v.eq_ignore_ascii_case("bearer"))
+                    .map(str::to_owned),
+            );
+        }
+    }
+    secrets.sort_unstable();
+    secrets.dedup();
+    secrets
+}
+
+pub(crate) fn redact_rows(rows: &mut [Value]) {
+    let secrets = user_secrets(rows);
+    for row in rows {
+        for field in ["content", "reasoning_content", "tool_calls"] {
+            if let Some(value) = row.get_mut(field) {
+                scrub(value, &secrets);
+            }
+        }
+        // Some transports replay the provider's copy instead of the normalized
+        // message. Never rewrite an already sealed compaction window.
+        if let Some(native) = row.get_mut("provider_content") {
+            if native["compaction"] != true {
+                if let Some(items) = native.get_mut("items") {
+                    scrub(items, &secrets);
+                }
+            }
+        }
+    }
+}
+
+fn scrub(value: &mut Value, secrets: &[String]) {
+    match value {
+        Value::String(text) => *text = masked(text, secrets),
+        Value::Array(items) => items.iter_mut().for_each(|item| scrub(item, secrets)),
+        Value::Object(fields) => {
+            for (key, item) in fields {
+                match key.as_str() {
+                    "id" | "type" | "name" | "tool_use_id" | "call_id" | "source" | "image_url"
+                    | "signature" | "thoughtSignature" | "encrypted_content" => (),
+                    "arguments" if item.is_string() => {
+                        if let Ok(mut args) = serde_json::from_str::<Value>(item.as_str().unwrap())
+                        {
+                            let before = args.clone();
+                            scrub(&mut args, secrets);
+                            if args != before {
+                                *item = Value::String(args.to_string());
+                            }
+                        } else {
+                            scrub(item, secrets);
+                        }
+                    }
+                    "password" | "token" | "api_key" | "access_token" | "refresh_token"
+                    | "authorization" | "secret"
+                        if item.is_string() =>
+                    {
+                        *item = Value::String("[REDACTED]".into());
+                    }
+                    _ => scrub(item, secrets),
+                }
+            }
+        }
+        _ => (),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn native_replay_redacts_readable_copies_without_editing_signed_state() {
+        let mut rows = [
+            json!({"role":"user","content":"password: fixture_123"}),
+            json!({"role":"assistant","provider_content":{"items":[
+                {"type":"message","content":[{"type":"output_text","text":"echo fixture_123"}]},
+                {"type":"reasoning","encrypted_content":"opaque-fixture_123"}
+            ]}}),
+            json!({"provider_content":{"compaction":true,"items":[{"id":"sealed","text":"fixture_123"}]}}),
+        ];
+        let sealed = rows[2].clone();
+        redact_rows(&mut rows);
+        let items = &rows[1]["provider_content"]["items"];
+        assert_eq!(items[0]["content"][0]["text"], "echo [REDACTED]");
+        assert_eq!(items[1]["encrypted_content"], "opaque-fixture_123");
+        assert_eq!(rows[2], sealed);
+    }
+
+    #[test]
+    fn quoted_credentials_and_reused_arguments_are_scrubbed_without_breaking_json() {
+        let mut rows = [
+            json!({"role":"user","content":[{"type":"text","text":"token是fixture_A123-xyz,继续"}]}),
+            json!({"role":"assistant","tool_calls":[{"id":"call1","function":{"name":"Bash","arguments":r#"{"command":"echo fixture_A123-xyz"}"#}}]}),
+        ];
+        redact_rows(&mut rows);
+        assert!(!json!(rows).to_string().contains("fixture_A123-xyz"));
+        let args: Value = serde_json::from_str(
+            rows[1]["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(args["command"], "echo [REDACTED]");
+        assert_eq!(
+            redact("Token ID: 1234, token budget: 100"),
+            "Token ID: 1234, token budget: 100"
+        );
+        assert_eq!(redact("密码是`a b/c!`，继续"), "密码是`[REDACTED]`，继续");
+        assert_eq!(
+            redact("账号和密码是 user a;b]cd$e}f，继续"),
+            "账号和密码是 user [REDACTED]，继续"
+        );
+        assert_eq!(
+            redact("password: 1; step 1"),
+            "password: [REDACTED]; step 1"
+        );
+        let json = r#"{"password":"a b","token":"123"}"#;
+        let masked = r#"{"password":"[REDACTED]","token":"[REDACTED]"}"#;
+        assert_eq!(redact(json), masked);
+        assert_eq!(redact(masked), masked);
+        assert_eq!(
+            redact("Authorization: Bearer fixture_123"),
+            "Authorization: [REDACTED]"
+        );
+    }
+}

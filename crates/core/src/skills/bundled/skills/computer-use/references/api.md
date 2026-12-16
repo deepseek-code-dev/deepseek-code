@@ -10,6 +10,8 @@ type DiagnosticsReport = {
   accessibility_trusted?: boolean;
   screen_recording_granted?: boolean;
   screen_locked?: boolean;
+  via_helper?: boolean;
+  supports_element_query?: boolean;
   visible_window_count?: number;
   ready: boolean;
   hints: string[];
@@ -74,7 +76,11 @@ interface AppHandle {
   getAXState(opts?: ObserveOptions): Promise<AppSnapshot>;
   getScreenshot(opts?: ObserveOptions): Promise<AppSnapshot>;
   getAXStateAndScreenshot(opts?: ObserveOptions): Promise<AppSnapshot>;
-  findElements(query: string, opts?: ObserveOptions): Promise<Array<{ index: number; role: string; line: string }>>;
+  findElements(query: string, opts?: ObserveOptions): Promise<Array<{
+    index: number; role: string; line: string;
+    // Older desktop helpers only return the three fields above.
+    enabled?: boolean; editable?: boolean; frame?: Rect; actions?: string[];
+  }>>;
   click(
     target: number | [number, number] | { element_index?: number; x?: number; y?: number },
     opts?: { windowId?: string; button?: "left" | "right" | "middle"; clickCount?: number },

@@ -362,6 +362,7 @@ async fn choose_models(
     protocol: &str,
     url: &str,
     api_key: Option<&str>,
+    declarations: &mut std::collections::HashMap<String, Vec<String>>,
 ) -> Result<Vec<String>> {
     let mut listing_failed = false;
     let listed = match api_key.filter(|key| !key.is_empty()) {
@@ -372,11 +373,21 @@ async fn choose_models(
             );
             match tokio::time::timeout(
                 std::time::Duration::from_secs(20),
-                deepseek_code_core::native_engine::model_listing::list_models(protocol, url, key),
+                deepseek_code_core::native_engine::model_listing::list_models_detailed(
+                    protocol, url, key,
+                ),
             )
             .await
             {
-                Ok(Ok(models)) => models,
+                Ok(Ok(models)) => models
+                    .into_iter()
+                    .map(|m| {
+                        if let Some(types) = m.input {
+                            declarations.insert(m.id.clone(), types);
+                        }
+                        m.id
+                    })
+                    .collect(),
                 Ok(Err(error)) => {
                     command_eprintln!(
                         "  Could not list models: {}",
@@ -556,7 +567,15 @@ pub async fn wizard(
         (None, Some(name)) => std::env::var(name).ok(),
         (None, None) => None,
     };
-    let models = choose_models(input, list_protocol, &url, key_for_listing.as_deref()).await?;
+    let mut declarations = std::collections::HashMap::new();
+    let models = choose_models(
+        input,
+        list_protocol,
+        &url,
+        key_for_listing.as_deref(),
+        &mut declarations,
+    )
+    .await?;
     let mut provider = previous.unwrap_or_else(|| config::provider_template(&models[0]));
     provider.id = id.clone();
     provider.name = id.clone();
@@ -577,7 +596,15 @@ pub async fn wizard(
     provider.models = models
         .iter()
         .map(|id| {
-            let mut model = config::provider_template(id).models.remove(0);
+            let mut model = provider
+                .models
+                .iter()
+                .find(|m| m.id == *id)
+                .cloned()
+                .unwrap_or_else(|| config::provider_template(id).models.remove(0));
+            if let Some(types) = declarations.remove(id) {
+                model.catalog_input = Some(types);
+            }
             model.id = id.clone();
             model.name = id.clone();
             model.api = Some(protocol.clone());
@@ -959,7 +986,7 @@ async fn refresh_provider(
     let listed = tokio::select! {
         result = tokio::time::timeout(
             std::time::Duration::from_secs(20),
-            deepseek_code_core::native_engine::model_listing::list_models(protocol, &base_url, &key),
+            deepseek_code_core::native_engine::model_listing::list_models_detailed(protocol, &base_url, &key),
         ) => match result {
             Ok(result) => result,
             Err(_) => bail!("The model list query timed out after 20 seconds; nothing was changed"),
@@ -985,9 +1012,9 @@ async fn refresh_provider(
         .models
         .iter()
         .find_map(|model| model.api.clone().filter(|api| !api.is_empty()));
-    let (models, sync) = deepseek_code_core::native_engine::model_listing::apply_upstream(
+    let (mut models, sync) = deepseek_code_core::native_engine::model_listing::apply_upstream(
         &provider.models,
-        &listed,
+        &listed.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
         |model_id| {
             let mut model = config::provider_template(model_id).models.remove(0);
             model.id = model_id.to_owned();
@@ -997,6 +1024,15 @@ async fn refresh_provider(
         },
     );
 
+    for model in &mut models {
+        if let Some(input) = listed
+            .iter()
+            .find(|m| m.id == model.id)
+            .and_then(|m| m.input.clone())
+        {
+            model.catalog_input = Some(input);
+        }
+    }
     let enabled: std::collections::HashSet<&str> = models
         .iter()
         .filter(|model| model.enabled)
@@ -1362,14 +1398,8 @@ fn preset_provider(
                     config.max_tokens = model["maxTokens"]
                         .as_u64()
                         .map(|value| (value as u32).min(32_000));
-                    config.supports_vision = model["inputTypes"]
-                        .as_array()
-                        .map(|items| {
-                            items
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .any(|item| item.eq_ignore_ascii_case("image"))
-                        });
+                    config.catalog_input =
+                        deepseek_code_core::native_engine::model_listing::parse_input(model);
                     config
                 })
                 .collect();
@@ -2940,6 +2970,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wizard_deepseek_messages_survives_reload_without_a_catalog_id() {
+        use deepseek_code_core::native_engine::provider_manager::ApiFormat;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path().to_path_buf()).unwrap();
+        wizard(&paths, &mut answers(&[
+            "manual", "3", "1", "https://api.deepseek.com", "UNSET_MANUAL_MESSAGES_KEY", "deepseek-chat",
+        ]), None).await.unwrap();
+        let provider = paths.providers().unwrap().remove(0);
+        assert_eq!(provider.base_url, "https://api.deepseek.com/anthropic");
+        assert!(provider.builtin_id.is_none());
+        assert_eq!(provider.models[0].api.as_deref(), Some("anthropic-messages"));
+        assert!(matches!(provider.api_format, ApiFormat::Anthropic));
+        wizard(&paths, &mut answers(&[
+            "2", "1", "https://api.deepseek.com", "UNSET_MANUAL_MESSAGES_KEY", "deepseek-chat",
+        ]), Some("manual")).await.unwrap();
+        assert!(matches!(paths.providers().unwrap()[0].api_format, ApiFormat::OpenAI));
+    }
+
+    #[tokio::test]
     async fn wizard_saves_responses_transport_and_edit_clears_it() {
         let dir = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::new(dir.path().to_path_buf()).unwrap();
@@ -4150,6 +4199,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concise_output_style_uses_the_session_preference_not_the_system_prompt() -> Result<()> {
+        use crate::display_commands::{self, load, style_prompt, Settings, BUILTIN_OUTPUT_STYLES};
+        use deepseek_code_core::db::session_store::settings::DISPLAY;
+
+        let dir = tempfile::tempdir()?;
+        let paths = RuntimePaths::new(dir.path().to_path_buf())?;
+        let mut session = config_test_session(&paths).await;
+        let repo = session.selected_session()?.repository();
+        assert_eq!(BUILTIN_OUTPUT_STYLES[0], "concise");
+        assert!(repo.preference(DISPLAY)?.is_none());
+        assert_eq!(load(&session)?.output_style, "concise");
+        assert!(style_prompt(&session)?.is_empty());
+        let partial: Settings = serde_json::from_str(r#"{"theme":"light"}"#)?;
+        assert_eq!(partial.output_style, "concise");
+        assert_eq!(partial.color, "default");
+        assert_eq!(partial.tui, "default");
+        let old = Settings { output_style: "default".into(), ..partial };
+        repo.set_preference(DISPLAY, Some(&old))?;
+        assert_eq!(load(&session)?.output_style, "standard");
+        assert!(style_prompt(&session)?.is_empty());
+        assert_eq!(repo.preference(DISPLAY)?, Some(old));
+
+        handle("/config output-style concise", &paths, &mut session, &mut answers(&[])).await?;
+        assert_eq!(load(&session)?.output_style, "concise");
+        assert!(style_prompt(&session)?.is_empty());
+        handle("/config output-style default", &paths, &mut session, &mut answers(&[])).await?;
+        assert_eq!(repo.preference(DISPLAY)?.unwrap().output_style, "standard");
+        for style in ["learning", "concise", "standard", "explanatory", "default"] {
+            assert!(display_commands::handle("/output-style", style, &paths, &mut session).await?);
+            let expected = if style == "default" { "standard" } else { style };
+            assert_eq!(load(&session)?.output_style, expected);
+            assert_eq!(repo.preference(DISPLAY)?.unwrap().output_style, expected);
+            assert_eq!(style_prompt(&session)?.is_empty(), matches!(expected, "concise" | "standard"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn search_config_interactive_and_quick_forms_save_masked_values() {
         let dir = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::new(dir.path().to_path_buf()).unwrap();
@@ -4664,6 +4751,65 @@ mod tests {
         );
         session.close().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn responses_transport_defaults_to_auto_and_preserves_other_settings() {
+        use deepseek_code_core::config::responses_transport;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path().to_path_buf()).unwrap();
+        let mut session = config_test_session(&paths).await;
+        let mut input = answers(&[]);
+        assistant_name::set(&paths.data_dir, "Fixture").unwrap();
+        assert_eq!(responses_transport::load(&paths.data_dir).unwrap(), "auto");
+        for mode in ["http", "invalid", "auto"] {
+            let command = format!("/config responses-transport {mode}");
+            let result = handle(&command, &paths, &mut session, &mut input).await;
+            assert_eq!(result.is_err(), mode == "invalid");
+            let expected = if mode == "auto" { "auto" } else { "http" };
+            assert_eq!(
+                responses_transport::load(&paths.data_dir).unwrap(),
+                expected
+            );
+            assert_eq!(assistant_name::load(&paths.data_dir).unwrap(), "Fixture");
+        }
+        session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn config_fetch_playwright_toggles_and_persists_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path().to_path_buf()).unwrap();
+        let mut session = config_test_session(&paths).await;
+        let mut input = answers(&[]);
+
+        assert!(
+            deepseek_code_core::config::web_fetch::load_settings(&paths.data_dir)
+                .unwrap()
+                .playwright_fallback
+        );
+        handle("/config fetch-playwright off", &paths, &mut session, &mut input)
+            .await
+            .unwrap();
+        assert!(
+            !deepseek_code_core::config::web_fetch::load_settings(&paths.data_dir)
+                .unwrap()
+                .playwright_fallback
+        );
+        handle("/config fetch-playwright on", &paths, &mut session, &mut input)
+            .await
+            .unwrap();
+        assert!(
+            deepseek_code_core::config::web_fetch::load_settings(&paths.data_dir)
+                .unwrap()
+                .playwright_fallback
+        );
+        assert!(
+            handle("/config fetch-playwright maybe", &paths, &mut session, &mut input)
+                .await
+                .is_err()
+        );
+        session.close().await.unwrap();
+    }
 }
 
 fn memory_status(paths: &RuntimePaths, session: &str, scope: Option<&str>) -> Result<String> {
@@ -4707,6 +4853,10 @@ async fn settings_menu(
             );
             command_eprintln!("Settings | {}\nProvider: {} | Model: {}\nSearch: {} | WebFetch proxy: {} | Shell: {}\nPermissions: {} | Theme: {} | Color: {} | Focus: {} | Renderer: {}\nprovider | model | language | permissions | theme | color | color-scheme | tool-display | focus | output-style | statusline | tui | effort | autocompact | compact-reminder | search | fetch-proxy | shell\nChoose a setting, or enter done to return.", paths.data_dir.display(), session.binding_state().provider_id, session.binding_state().model, search_status(&saved.deepseek_search), fetch_proxy_status(&saved.web_fetch), shell_status(&paths.data_dir), session.permission_mode(), display.theme, display.color, display.focus, display.tui);
             command_eprintln!("Assistant name: {}\n{} [NAME|clear]", assistant_name::load(&paths.data_dir)?, assistant_name::KEY);
+            command_eprintln!(
+                "Responses transport: {} · responses-transport [auto|http]",
+                deepseek_code_core::config::responses_transport::load(&paths.data_dir)?
+            );
             command_eprintln!("Memory prompt switches: {}\nmemory [global|project|team|session|profile [on|off]]", memory_status(paths, &session.id, None)?);
             ask(input, "Setting").await?
         };
@@ -4747,8 +4897,10 @@ async fn settings_menu(
                 "autocompact",
                 "compact-reminder",
                 "compact-min",
+                "responses-transport",
                 "search",
                 "fetch-proxy",
+                "fetch-playwright",
                 "shell",
                 assistant_name::KEY,
                 "memory",
@@ -4757,8 +4909,18 @@ async fn settings_menu(
             "Unknown setting"
         );
         let value = if value.trim().is_empty()
-            && !matches!(setting, "provider" | "model" | "search" | "fetch-proxy" | "shell" | "memory" | assistant_name::KEY)
-        {
+            && !matches!(
+                setting,
+                "provider"
+                    | "model"
+                    | "responses-transport"
+                    | "search"
+                    | "fetch-proxy"
+                    | "fetch-playwright"
+                    | "shell"
+                    | "memory"
+                    | assistant_name::KEY
+            ) {
             ask(
                 input,
                 &format!("{setting} value (blank uses command default)"),
@@ -4775,6 +4937,15 @@ async fn settings_menu(
                 input,
             ))
             .await?;
+        } else if setting == "responses-transport" {
+            use deepseek_code_core::config::responses_transport;
+            if !value.is_empty() {
+                responses_transport::set(&paths.data_dir, &value)?;
+            }
+            command_eprintln!(
+                "Responses transport: {} (auto|http)",
+                responses_transport::load(&paths.data_dir)?
+            );
         } else if setting == "language" {
             let saved_value = set_language(paths, &value)?;
             command_eprintln!("Language: {saved_value}");
@@ -4799,6 +4970,21 @@ async fn settings_menu(
             search_config(&value, paths, input).await?;
         } else if setting == "fetch-proxy" {
             fetch_proxy(&value, paths, input).await?;
+        } else if setting == "fetch-playwright" {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                let enabled = deepseek_code_core::config::web_fetch::load_settings(&paths.data_dir)?
+                    .effective_playwright_fallback();
+                command_eprintln!("WebFetch Playwright fallback: {}", if enabled { "on" } else { "off" });
+            } else {
+                let enabled = match trimmed.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => true,
+                    "off" | "false" | "0" => false,
+                    _ => bail!("Usage: /config fetch-playwright [on|off]"),
+                };
+                deepseek_code_core::config::web_fetch::set_playwright_fallback(&paths.data_dir, enabled)?;
+                command_eprintln!("WebFetch Playwright fallback: {}", if enabled { "on" } else { "off" });
+            }
         } else if setting == "shell" {
             configure_shell(&value, paths, input).await?;
         } else if setting == "statusline" {

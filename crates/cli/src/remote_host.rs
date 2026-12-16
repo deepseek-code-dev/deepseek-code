@@ -555,7 +555,7 @@ pub async fn run(
         .map_err(|error| anyhow::anyhow!("Cannot open a pseudo-terminal: {error}"))?;
     let control = TcpListener::bind(("127.0.0.1", 0)).await?;
     let secret = uuid::Uuid::new_v4().simple().to_string();
-    let mut command = CommandBuilder::new(std::env::current_exe()?);
+    let mut command = CommandBuilder::new(deepseek_code_core::executable::private()?);
     command.args(&launch.arguments);
     command.cwd(workspace);
     if !launch.inherit_api_base_url {
@@ -577,8 +577,11 @@ pub async fn run(
         deepseek_code_core::foreground::scope() == launch.scope,
         "Remote handoff was interrupted"
     );
-    let mut child = deepseek_code_core::foreground::launch(|| pty.slave.spawn_command(command))
-        .map_err(|error| anyhow::anyhow!("Cannot start the session: {error}"))?;
+    let mut child = deepseek_code_core::foreground::launch(|| {
+        pty.slave
+            .spawn_command(command)
+            .context(deepseek_code_core::executable::START_ERROR)
+    })?;
     drop(pty.slave);
     let mut reader = pty
         .master

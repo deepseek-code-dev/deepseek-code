@@ -31,11 +31,30 @@ pub fn normalize_user_content(content: &Value) -> Result<Value> {
         "User content requires 1..64 blocks"
     );
     ensure!(
-        serde_json::to_vec(content)?.len() <= 8 * 1024 * 1024,
-        "User content exceeds 8 MiB"
+        serde_json::to_vec(content)?.len() <= 32 * 1024 * 1024,
+        "User content exceeds 32 MiB"
     );
     let mut result = Vec::new();
     for block in blocks {
+        if matches!(
+            block["type"].as_str(),
+            Some(
+                "attachment"
+                    | "audio"
+                    | "input_audio"
+                    | "video"
+                    | "input_video"
+                    | "document"
+                    | "input_file"
+                    | "file"
+                    | "pdf"
+            )
+        ) {
+            if let Some(normalized) = crate::media::normalize(block)? {
+                result.push(normalized);
+                continue;
+            }
+        }
         match block["type"].as_str() {
             Some("text") => {
                 let text = block["text"].as_str().context("Text block needs text")?;
@@ -149,6 +168,9 @@ pub fn normalize_user_content(content: &Value) -> Result<Value> {
 /// Validate self-contained attachments and derive provider text from their saved bytes.
 /// No path or upload reference supplied by a client is opened here.
 pub(crate) fn attachment_text(block: &Value) -> Result<String> {
+    if block["source"]["type"] == "media_ref" {
+        return crate::media::marker(block);
+    }
     ensure!(
         block
             .as_object()
@@ -314,8 +336,12 @@ mod tests {
         let bytes = include_bytes!("../tests/fixtures/queue-text.pdf");
         let block = json!({"type":"attachment","fileName":"queue-text.pdf","size":bytes.len(),
             "source":{"type":"base64","media_type":"application/pdf","data":base64::engine::general_purpose::STANDARD.encode(bytes)}});
-        assert!(attachment_text(&block).unwrap().contains("PDF_QUEUE_CODE_7391"));
-        assert_eq!(normalize_user_content(&json!([block])).unwrap(), json!([block]));
+        assert!(attachment_text(&block)
+            .unwrap()
+            .contains("PDF_QUEUE_CODE_7391"));
+        let stored = normalize_user_content(&json!([block])).unwrap();
+        assert_eq!(stored[0]["source"]["type"], "media_ref");
+        assert_eq!(normalize_user_content(&stored).unwrap(), stored);
     }
     #[test]
     fn invalid_images_and_unhandled_content_are_rejected_without_dropping_fields() {

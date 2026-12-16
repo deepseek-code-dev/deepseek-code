@@ -9,7 +9,7 @@ use deepseek_code_core::native_engine::permission_response::PermissionResponse;
 use deepseek_code_core::services::input_queue::{self, QueueMode, QueueState};
 use serde_json::{json, Value};
 enum Reply {
-    Question(String),
+    Question(Option<String>),
     Permission(PermissionResponse),
 }
 use std::{
@@ -61,7 +61,7 @@ impl Permissions {
         tool_use_id: &str,
         question: &str,
         original: &Value,
-    ) -> Result<String> {
+    ) -> Result<Option<String>> {
         ensure!(
             original["question"] == question,
             "Active question does not match its tool input"
@@ -232,7 +232,7 @@ impl Permissions {
                                 .context("SDK session permission updates unavailable")?
                                 .apply(updates)?;
                         }
-                        Ok(Reply::Question(answer))
+                        Ok(Reply::Question(Some(answer)))
                     } else {
                         let updated_input = result
                             .get("updatedInput")
@@ -257,9 +257,6 @@ impl Permissions {
                         }))
                     }
                 }
-                Some("deny") if matches!(kind, RequestKind::Question(_)) => {
-                    bail!("SDK host declined the user question")
-                }
                 Some("deny") => {
                     let message = result
                         .get("message")
@@ -276,6 +273,10 @@ impl Permissions {
                         })
                         .transpose()?
                         .unwrap_or(false);
+                    if matches!(kind, RequestKind::Question(_)) {
+                        ensure!(!interrupt, "Interrupted by SDK host: {message}");
+                        return Ok(Reply::Question(None));
+                    }
                     Ok(Reply::Permission(PermissionResponse::Deny {
                         message,
                         interrupt,
@@ -793,14 +794,17 @@ async fn run_inner(
                 envelope["uuid"] = json!(message_uuid);
                 crate::session::emit_json(&envelope)?;
             }
-            let mut image_content = message
+            let mut rich_content = message
                 .content
                 .as_array()
-                .filter(|blocks| blocks.iter().any(|b| b["type"] == "image_url"))
+                .filter(|blocks| blocks.iter().any(|b| b["type"] != "text"))
                 .map(|_| message.content.clone());
-            let command = if image_content.is_none() && message.source != UserSource::SessionStartHook {
-                crate::headless_commands::parse(session, &message.text)?
-            } else { None };
+            let command =
+                if rich_content.is_none() && message.source != UserSource::SessionStartHook {
+                    crate::headless_commands::parse(session, &message.text)?
+                } else {
+                    None
+                };
             if let Some(command) = command {
                 let requires_host = session.sdk_hooks.as_ref().is_some_and(|hooks| hooks.has_callbacks())
                     || !session.sdk_mcp.names().is_empty();
@@ -848,9 +852,8 @@ async fn run_inner(
                 }
             }
             let mut terminal = None;
-            let alias =
-                crate::alias_submission::sdk(session, cli, &mut message, &mut image_content);
-            session.sdk_content = image_content;
+            let alias = crate::alias_submission::sdk(session, cli, &mut message, &mut rich_content);
+            session.sdk_content = rich_content;
             let text = match session.sdk_overrides.initial_prompt.take() {
                 Some(initial) if !initial.trim().is_empty() => {
                     if message.text.trim().is_empty() {

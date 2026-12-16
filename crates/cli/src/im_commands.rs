@@ -19,8 +19,7 @@ use deepseek_code_core::runtime::{self, RuntimePaths};
 use deepseek_code_core::cache::FileCache;
 use deepseek_code_im::agent_port::{
     AgentPort, AgentTurnEvent, ImRestartRequest, ModelCatalog, ModelInfo, ModelSelection,
-    PermissionDecision, PromptInput, QuestionAnswer, QuestionOption, RestartSupport,
-    SessionSummary, WorkspaceInfo,
+    PermissionDecision, PromptInput, QuestionAnswer, RestartSupport, SessionSummary, WorkspaceInfo,
 };
 use deepseek_code_im::channel::{AuthState, ImChannel};
 use deepseek_code_im::channels::dingtalk::{DingTalkAccount, DingTalkChannel};
@@ -124,7 +123,8 @@ async fn run_command(paths: &RuntimePaths, action: &ImCommands) -> Result<()> {
                         .map(str::trim)
                         .unwrap_or("")
                         .to_string();
-                    if key.is_empty() && webhook_url.as_deref().unwrap_or("").trim().is_empty() {
+                    let webhook = webhook_url.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                    if webhook.is_none() && (key.is_empty() || secret.is_empty()) {
                         bail!("Provide --app-id + --app-secret, or --webhook-url for dingtalk");
                     }
                     let acc_id = if !key.is_empty() {
@@ -136,13 +136,14 @@ async fn run_command(paths: &RuntimePaths, action: &ImCommands) -> Result<()> {
                         app_key: key,
                         app_secret: secret,
                         robot_code: robot_code.clone(),
-                        webhook_url: webhook_url.clone(),
+                        webhook_url: webhook.map(str::to_owned),
                     })?;
                     state
                         .save_account(AccountRecord {
                             channel_id: "dingtalk".into(),
                             account_id: acc_id.clone(),
-                            display_name: Some(acc_id),
+                            display_name: name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                                .map(str::to_owned).or(Some(acc_id)),
                             data,
                             updated_at: Utc::now(),
                         })
@@ -196,7 +197,8 @@ async fn run_command(paths: &RuntimePaths, action: &ImCommands) -> Result<()> {
                         .save_account(AccountRecord {
                             channel_id: "telegram".into(),
                             account_id: acc_id.clone(),
-                            display_name: robot_code.clone().or(Some(acc_id)),
+                            display_name: name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                                .map(str::to_owned).or_else(|| robot_code.clone()).or(Some(acc_id)),
                             data,
                             updated_at: Utc::now(),
                         })
@@ -774,7 +776,7 @@ async fn restart_daemon(
             .append(true)
             .open(&log_path)?;
         let err_file = log_file.try_clone()?;
-        let exe = std::env::current_exe().context("Failed to locate current dcl executable")?;
+        let exe = deepseek_code_core::executable::installed()?;
         let mut cmd = std::process::Command::new(exe);
         cmd.arg("--data-dir").arg(&paths.data_dir);
         cmd.args(["im", "run"]);
@@ -787,7 +789,9 @@ async fn restart_daemon(
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::from(log_file))
             .stderr(std::process::Stdio::from(err_file));
-        let child = cmd.spawn().context("Failed to spawn new `dcl im run` daemon")?;
+        let child = cmd
+            .spawn()
+            .context(deepseek_code_core::executable::START_ERROR)?;
         let new_pid = child.id();
         if is_chinese() {
             println!(
@@ -832,6 +836,22 @@ async fn wait_for_shutdown_signal() -> Result<()> {
     }
 }
 
+async fn daemon_workspace(state: &ImStateStore, workspace: Option<PathBuf>) -> Result<Option<PathBuf>> {
+    let path = match workspace {
+        Some(path) => path,
+        None => match state.read(|s| s.settings.default_workspace.clone()).await {
+            Some(saved) => saved,
+            None => std::env::current_dir()?,
+        },
+    };
+    let ws = path.canonicalize().with_context(|| format!("Invalid workspace: {}", path.display()))?;
+    if !ws.is_dir() {
+        bail!("Not a workspace directory: {}", ws.display());
+    }
+    state.update(|s| s.settings.default_workspace = Some(ws.clone())).await?;
+    Ok(Some(ws))
+}
+
 async fn run_daemon(
     paths: &RuntimePaths,
     im_dir: &Path,
@@ -857,20 +877,7 @@ async fn run_daemon(
         );
     }
 
-    // Set default workspace if provided (or fall back to current directory).
-    let default_ws = match workspace {
-        Some(w) => Some(std::fs::canonicalize(&w).with_context(|| format!("Invalid workspace: {}", w.display()))?),
-        None => std::env::current_dir().ok(),
-    };
-    if let Some(ref ws) = default_ws {
-        let _ = state
-            .update(|s| {
-                if s.settings.default_workspace.is_none() {
-                    s.settings.default_workspace = Some(ws.clone());
-                }
-            })
-            .await;
-    }
+    let default_ws = daemon_workspace(&state, workspace).await?;
 
     let db = paths.open_database()?;
     let app_config = paths.read_config().unwrap_or_default();
@@ -1029,7 +1036,7 @@ fn relaunch_im_run(
     workspace: Option<&Path>,
     model_override: Option<&str>,
 ) -> Result<()> {
-    let exe = std::env::current_exe().context("Failed to locate current dcl executable")?;
+    let exe = deepseek_code_core::executable::installed()?;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--data-dir").arg(&paths.data_dir);
     cmd.args(["im", "run"]);
@@ -1042,12 +1049,12 @@ fn relaunch_im_run(
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        let err = cmd.exec();
-        bail!("Failed to exec new `dcl im run`: {err}");
+        Err(deepseek_code_core::executable::start_error(cmd.exec()).into())
     }
     #[cfg(not(unix))]
     {
-        cmd.spawn().context("Failed to spawn new `dcl im run`")?;
+        cmd.spawn()
+            .context(deepseek_code_core::executable::START_ERROR)?;
         Ok(())
     }
 }
@@ -1600,18 +1607,9 @@ impl AgentPort for CliAgentPort {
                             input,
                         };
                     }
-                    EngineEvent::AskUser { request_id, tool_use_id, question, options, .. } => {
+                    EngineEvent::AskUser { request_id, tool_use_id, question, options, tool_input } => {
                         pending_tools.lock().await.insert(request_id.clone(), tool_use_id.clone());
-                        yield AgentTurnEvent::QuestionRequested {
-                            request_id,
-                            tool_use_id,
-                            question,
-                            options: options
-                                .into_iter()
-                                .map(|label| QuestionOption { label, description: String::new() })
-                                .collect(),
-                            multi_select: false,
-                        };
+                        yield AgentTurnEvent::question_requested(request_id, tool_use_id, question, options, &tool_input);
                     }
                     EngineEvent::MessageStop { full_text, stop_reason } => {
                         let to_save = if !full_text.trim().is_empty() {
@@ -1861,6 +1859,18 @@ impl AgentPort for CliAgentPort {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn daemon_workspace_matches_the_persisted_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ImStateStore::open(dir.path().join("state.json")).unwrap();
+        let explicit = dir.path().canonicalize().unwrap();
+        daemon_workspace(&state, None).await.unwrap();
+        assert_eq!(daemon_workspace(&state, Some(explicit.clone())).await.unwrap(), Some(explicit.clone()));
+        assert_eq!(state.read(|s| s.settings.default_workspace.clone()).await, Some(explicit.clone()));
+        assert!(daemon_workspace(&state, Some(explicit.join("state.json"))).await.is_err());
+        assert_eq!(daemon_workspace(&state, None).await.unwrap(), Some(explicit));
+    }
 
     #[test]
     fn daemon_pid_guard_only_removes_matching_pid() {

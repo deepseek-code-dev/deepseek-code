@@ -1,0 +1,32 @@
+{"client":{"id":10,"jsonrpc":"2.0","method":"initialize","params":{"clientCapabilities":{},"protocolVersion":1}}}
+{"server":{"id":10,"jsonrpc":"2.0","result":{"agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":false,"sse":false},"promptCapabilities":{"audio":false,"embeddedContext":true,"image":false},"sessionCapabilities":{"list":{}}},"agentInfo":{"name":"deepseek-code","title":"DeepSeek Code","version":"$VERSION"},"authMethods":[],"protocolVersion":1}}}
+{"client":{"id":11,"jsonrpc":"2.0","method":"session/new","params":{"cwd":"$ROOT/project","mcpServers":[]}}}
+{"server":{"id":11,"jsonrpc":"2.0","result":{"models":{"availableModels":[{"modelId":"fixture-provider::fixture","name":"Fixture model (Fixture)"}],"currentModelId":"fixture-provider::fixture"},"sessionId":"$id0"}}}
+{"client":{"id":12,"jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"run it","type":"text"}],"sessionId":"$id0"}}}
+{"server":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$id0","update":{"kind":"execute","rawInput":{"command":"touch repeat-shell.txt"},"sessionUpdate":"tool_call","status":"in_progress","title":"Bash: touch repeat-shell.txt","toolCallId":"inv-$id1-1"}}}}
+{"server":{"id":1,"jsonrpc":"2.0","method":"session/request_permission","params":{"options":[{"kind":"allow_once","name":"Allow","optionId":"allow_once"},{"kind":"allow_always","name":"Allow for this session","optionId":"allow_always"},{"kind":"reject_once","name":"Reject","optionId":"reject_once"}],"sessionId":"$id0","toolCall":{"kind":"execute","rawInput":{"command":"touch repeat-shell.txt"},"status":"pending","title":"Bash: touch repeat-shell.txt","toolCallId":"inv-$id1-1"}}}}
+{"client":{"id":13,"jsonrpc":"2.0","method":"session/steer","params":{"sessionId":"$id0"}}}
+{"server":{"error":{"code":-32601,"message":"Method not found: session/steer"},"id":13,"jsonrpc":"2.0"}}
+{"client":{"id":1,"jsonrpc":"2.0","result":{"outcome":{"optionId":"allow_once","outcome":"selected"}}}}
+{"server":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$id0","update":{"content":[{"content":{"text":"","type":"text"},"type":"content"}],"sessionUpdate":"tool_call_update","status":"completed","toolCallId":"inv-$id1-1"}}}}
+{"server":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$id0","update":{"content":{"text":"reply-2","type":"text"},"sessionUpdate":"agent_message_chunk"}}}}
+{"server":{"id":12,"jsonrpc":"2.0","result":{"stopReason":"end_turn"}}}
+{"client":{"id":14,"jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"interrupt me","type":"text"}],"sessionId":"$id0"}}}
+{"server":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$id0","update":{"kind":"execute","rawInput":{"command":"touch repeat-shell.txt"},"sessionUpdate":"tool_call","status":"in_progress","title":"Bash: touch repeat-shell.txt","toolCallId":"inv-$id2-1"}}}}
+{"server":{"id":2,"jsonrpc":"2.0","method":"session/request_permission","params":{"options":[{"kind":"allow_once","name":"Allow","optionId":"allow_once"},{"kind":"allow_always","name":"Allow for this session","optionId":"allow_always"},{"kind":"reject_once","name":"Reject","optionId":"reject_once"}],"sessionId":"$id0","toolCall":{"kind":"execute","rawInput":{"command":"touch repeat-shell.txt"},"status":"pending","title":"Bash: touch repeat-shell.txt","toolCallId":"inv-$id2-1"}}}}
+{"client":{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"$id0"}}}
+{"server":{"id":14,"jsonrpc":"2.0","result":{"stopReason":"cancelled"}}}
+{"client":{"id":15,"jsonrpc":"2.0","method":"session/load","params":{"cwd":"$ROOT/project","mcpServers":[],"sessionId":"$id0"}}}
+{"server":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$id0","update":{"content":{"text":"run it","type":"text"},"sessionUpdate":"user_message_chunk"}}}}
+{"server":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$id0","update":{"kind":"execute","rawInput":{"command":"touch repeat-shell.txt"},"sessionUpdate":"tool_call","status":"in_progress","title":"Bash: touch repeat-shell.txt","toolCallId":"inv-$id1-1"}}}}
+{"server":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$id0","update":{"content":[{"content":{"text":"","type":"text"},"type":"content"}],"sessionUpdate":"tool_call_update","status":"completed","toolCallId":"inv-$id1-1"}}}}
+{"server":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$id0","update":{"content":{"text":"reply-2","type":"text"},"sessionUpdate":"agent_message_chunk"}}}}
+{"server":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$id0","update":{"content":{"text":"interrupt me","type":"text"},"sessionUpdate":"user_message_chunk"}}}}
+{"server":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$id0","update":{"kind":"execute","rawInput":{"command":"touch repeat-shell.txt"},"sessionUpdate":"tool_call","status":"in_progress","title":"Bash: touch repeat-shell.txt","toolCallId":"inv-$id2-1"}}}}
+{"server":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$id0","update":{"content":[{"content":{"text":"The tool did not finish: the session ended before a result was recorded, so its outcome is unknown. Check the current state before repeating it.","type":"text"},"type":"content"}],"sessionUpdate":"tool_call_update","status":"failed","toolCallId":"inv-$id2-1"}}}}
+{"server":{"id":15,"jsonrpc":"2.0","result":{"models":{"availableModels":[{"modelId":"fixture-provider::fixture","name":"Fixture model (Fixture)"}],"currentModelId":"fixture-provider::fixture"}}}}
+{"client":{"id":16,"jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aY9sAAAAASUVORK5CYII=","mimeType":"image/png","type":"image"}],"sessionId":"$id0"}}}
+{"server":{"error":{"code":-32602,"message":"prompt has no text content"},"id":16,"jsonrpc":"2.0"}}
+{"client":{"id":17,"jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"continue","type":"text"}],"sessionId":"$id0"}}}
+{"server":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$id0","update":{"content":{"text":"reply-4","type":"text"},"sessionUpdate":"agent_message_chunk"}}}}
+{"server":{"id":17,"jsonrpc":"2.0","result":{"stopReason":"end_turn"}}}

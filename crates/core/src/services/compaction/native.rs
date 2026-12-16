@@ -12,6 +12,9 @@ use std::{
     time::Duration,
 };
 
+mod pruning;
+pub(crate) use pruning::{typed_inputs, PRUNING_PURPOSE};
+
 fn unsupported_compact_endpoints() -> &'static Mutex<HashSet<String>> {
     static ENDPOINTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     ENDPOINTS.get_or_init(|| Mutex::new(HashSet::new()))
@@ -134,6 +137,7 @@ pub(crate) async fn with_summary_fallback<T>(
 
 pub(crate) async fn generate(
     history: &[Value],
+    typed: pruning::TypedInputs,
     id: &str,
     provider: &ResolvedProvider,
     instructions: &str,
@@ -150,6 +154,7 @@ pub(crate) async fn generate(
         provider,
         options.compaction("native"),
         messages,
+        pruning::input_spans(history, typed),
         instructions,
         Some(id),
         root,
@@ -169,6 +174,7 @@ pub(crate) async fn generate_messages(
         crate::native_engine::request_options::RequestOptions::for_session(session)
             .compaction("native"),
         messages,
+        Vec::new(),
         instructions,
         session,
         None,
@@ -180,6 +186,7 @@ pub(crate) async fn generate_messages_with_options(
     provider: &ResolvedProvider,
     options: crate::native_engine::request_options::RequestOptions,
     messages: Vec<OpenAIMessage>,
+    spans: pruning::InputSpans,
     instructions: &str,
     session: Option<&str>,
     root: Option<&std::path::Path>,
@@ -191,6 +198,9 @@ pub(crate) async fn generate_messages_with_options(
         .find(|v| v["compaction"] == true)
         .cloned();
     let body = provider_runtime::compaction_request(provider, messages, instructions, session)?;
+    let original = body["input"].clone();
+    let (protocol, _) = provider_runtime::resolved_transport(provider)?;
+    let body = crate::media::expand(body, &provider.model, protocol).await;
     let (url, headers) = provider_runtime::compact_endpoint(provider)?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(600))
@@ -198,6 +208,10 @@ pub(crate) async fn generate_messages_with_options(
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let mut options = options;
+    let previous_pruning = previous_window
+        .as_ref()
+        .and_then(|window| window.get(pruning::CACHE))
+        .cloned();
     let capture =
         crate::native_engine::request_options::CompactionWire::new(previous_window.map(Into::into));
     options.compaction_wire = Some(capture.clone());
@@ -268,9 +282,11 @@ pub(crate) async fn generate_messages_with_options(
         result["object"] == "response.compaction",
         "Gateway did not return a native response.compaction result"
     );
-    let items = result["output"]
+    let mut items = result["output"]
         .as_array()
-        .context("Native compaction output must be an array")?;
+        .context("Native compaction output must be an array")?
+        .clone();
+    restore_media(&original, &body["input"], &mut items);
     ensure!(
         items.iter().any(|v| v["type"] == "compaction"
             && v["encrypted_content"]
@@ -278,16 +294,29 @@ pub(crate) async fn generate_messages_with_options(
                 .is_some_and(|s| !s.is_empty())),
         "Native compaction output has no encrypted compaction item"
     );
-    let mut native = json!({"api":"openai-responses","compaction":true,"items":items,"usage":result["usage"],
+    if let Some(metrics) = metrics {
+        metrics.finish("compact", "completed")?;
+    }
+    let mut native = json!({"api":"openai-responses","compaction":true,"usage":result["usage"],
             "provider":provider.provider.id,"base_url":provider.provider.base_url.trim_end_matches('/'),"model":provider.model.id});
+    native["items"] = Value::Array(items);
+    if let Some(spans) = pruning::prune(
+        provider,
+        options,
+        &original,
+        &mut native,
+        spans,
+        previous_pruning,
+    )
+    .await
+    {
+        native[pruning::SPANS] = json!(spans);
+    }
     crate::native_engine::tool_loop::seal_native_window(
         &mut native,
         root,
         session.unwrap_or_default(),
     );
-    if let Some(metrics) = metrics {
-        metrics.finish("compact", "completed")?;
-    }
     Ok(GeneratedSummary {
         text: "Native Responses compaction completed. The encrypted context is saved and will be restored for this provider/model. Earlier messages remain in session history.".into(),
         input: capture.input(result["usage"]["input_tokens"].as_u64()),
@@ -295,9 +324,50 @@ pub(crate) async fn generate_messages_with_options(
     })
 }
 
+// Retain references, not the wire bytes echoed by the compact endpoint.
+fn restore_media(original: &Value, projected: &Value, items: &mut [Value]) {
+    for (source, sent) in original
+        .as_array()
+        .into_iter()
+        .flatten()
+        .zip(projected.as_array().into_iter().flatten())
+    {
+        if source == sent {
+            continue;
+        }
+        for item in &mut *items {
+            if sent["role"] == "user"
+                && item["role"] == "user"
+                && item["content"] == sent["content"]
+            {
+                item["content"] = source["content"].clone();
+            } else if sent["type"] == "function_call_output"
+                && item["type"] == "function_call_output"
+                && item["call_id"] == sent["call_id"]
+            {
+                // Restore the complete original call result, including its
+                // call ID and references, not a provider's projected copy.
+                item.clone_from(source);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_compaction_replaces_echoed_parts_with_durable_references() {
+        let original = json!([{"role":"user","content":[{"type":"input_text","text":"[[dc-media:ref]]"}]},{"type":"function_call_output","call_id":"c","output":"[[dc-media:ref]]"}]);
+        let media = json!([{"type":"input_audio","audio_url":"data:audio/wav;base64,AAEC"}]);
+        let sent = json!([{"role":"user","content":media},{"type":"function_call_output","call_id":"c","output":media}]);
+        let mut output = sent.as_array().unwrap().clone();
+        output.push(json!({"type":"compaction","encrypted_content":"opaque"}));
+        restore_media(&original, &sent, &mut output);
+        assert_eq!(output[..2], original.as_array().unwrap()[..]);
+        assert_eq!(output[2]["encrypted_content"], "opaque");
+    }
 
     #[test]
     fn native_compaction_commit_is_atomic_and_rejects_changed_history() {

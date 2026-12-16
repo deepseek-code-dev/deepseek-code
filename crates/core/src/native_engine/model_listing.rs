@@ -132,7 +132,7 @@ pub struct ListedModel {
     pub name: Option<String>,
     pub context_window: Option<u32>,
     pub max_tokens: Option<u32>,
-    pub supports_vision: Option<bool>,
+    pub input: Option<Vec<String>>,
     pub capabilities: Vec<String>,
 }
 
@@ -143,23 +143,46 @@ fn positive_u32(value: Option<&Value>) -> Option<u32> {
         .and_then(|n| u32::try_from(n).ok())
 }
 
-fn parse_supports_vision(entry: &Value) -> Option<bool> {
+pub fn parse_input(entry: &Value) -> Option<Vec<String>> {
     for path in [
         entry.get("modalities").and_then(|m| m.get("input")),
+        entry.get("input"),
+        entry.get("input_modalities"),
+        entry.get("supportedInputModalities"),
+        entry.pointer("/capabilities/input_modalities"),
         entry.get("inputTypes"),
         entry.get("input_types"),
         entry.get("architecture").and_then(|a| a.get("input_modalities")),
     ] {
         if let Some(items) = path.and_then(Value::as_array) {
-            if !items.is_empty() {
-                let sees = items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .any(|item| item.to_ascii_lowercase().starts_with("image"));
-                return Some(sees);
+            let mut types = Vec::new();
+            for item in items.iter().filter_map(Value::as_str) {
+                let lower = item.trim().to_ascii_lowercase();
+                let kind = match lower.as_str() {
+                    "application/pdf" | "document" => "pdf",
+                    other => other.split('/').next().unwrap_or_default(),
+                };
+                if super::provider_manager::INPUT_TYPES.contains(&kind)
+                    && !types.iter().any(|v| v == kind)
+                {
+                    types.push(kind.to_owned());
+                }
+            }
+            if !types.is_empty() {
+                return Some(types);
             }
         }
     }
+    parse_vision_hint(entry).map(|yes| {
+        if yes {
+            vec!["text".into(), "image".into()]
+        } else {
+            vec!["text".into()]
+        }
+    })
+}
+
+fn parse_vision_hint(entry: &Value) -> Option<bool> {
     if let Some(value) = entry
         .get("supports_vision")
         .or_else(|| entry.get("supportsVision"))
@@ -239,14 +262,14 @@ fn listed_model(entry: &Value, field: IdField, index: usize) -> Result<ListedMod
                     .and_then(|tp| tp.get("max_completion_tokens")),
             )
         });
-    let supports_vision = parse_supports_vision(entry);
+    let input = parse_input(entry);
     let capabilities = parse_capabilities(entry);
     Ok(ListedModel {
         id,
         name,
         context_window,
         max_tokens,
-        supports_vision,
+        input,
         capabilities,
     })
 }
@@ -403,6 +426,33 @@ fn is_opencode_host(url: &reqwest::Url) -> bool {
         .is_some_and(|host| host == "opencode.ai" || host.ends_with(".opencode.ai"))
 }
 
+/// A listing failure that shows the connection itself is wrong: the address
+/// could not be reached, or the endpoint refused the credential. Other
+/// failures, such as an endpoint without a model list, leave the connection
+/// usable with a model entered by hand.
+#[derive(Debug)]
+pub enum ConnectionRejected {
+    Unreachable(String),
+    Credential(String),
+}
+
+impl std::fmt::Display for ConnectionRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreachable(message) | Self::Credential(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for ConnectionRejected {}
+
+/// The rejection behind a listing error, if the connection itself failed.
+pub fn connection_rejected(error: &anyhow::Error) -> Option<&ConnectionRejected> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ConnectionRejected>())
+}
+
 async fn get_page(client: &Client, url: reqwest::Url, auth: Auth, api_key: &str) -> Result<Value> {
     let mut request = authenticated(client.get(url.clone()), auth, api_key);
     if is_opencode_host(&url) {
@@ -421,7 +471,11 @@ async fn get_page(client: &Client, url: reqwest::Url, auth: Auth, api_key: &str)
             } else {
                 "the request failed"
             };
-            bail!("Could not reach {}: {reason}", display_url(url.as_str(), api_key));
+            return Err(ConnectionRejected::Unreachable(format!(
+                "Could not reach {}: {reason}",
+                display_url(url.as_str(), api_key)
+            ))
+            .into());
         }
     };
     let status = response.status();
@@ -437,6 +491,18 @@ async fn get_page(client: &Client, url: reqwest::Url, auth: Auth, api_key: &str)
             display_url(url.as_str(), api_key)
         ),
     };
+    // Gemini answers 400 for an invalid key; a gateway may refuse with a page.
+    if matches!(status.as_u16(), 400 | 401 | 403) {
+        let excerpt = if is_web_page(&body, content_type.as_deref()) {
+            "a web page".to_owned()
+        } else {
+            redacted_excerpt(&body, api_key)
+        };
+        return Err(ConnectionRejected::Credential(format!(
+            "The endpoint answered {status}: {excerpt}"
+        ))
+        .into());
+    }
     if is_web_page(&body, content_type.as_deref()) {
         return Err(web_page_error(status));
     }
@@ -735,6 +801,21 @@ mod tests {
         )
     }
 
+    #[test]
+    fn imports_modalities_without_collapsing_to_vision() {
+        use serde_json::json;
+        for entry in [
+            json!({"architecture":{"input_modalities":["text","image","application/pdf","audio/wav","video/mp4"]}}),
+            json!({"supportedInputModalities":["TEXT","IMAGE","DOCUMENT","AUDIO","VIDEO","audio"]}),
+        ] {
+            assert_eq!(
+                parse_input(&entry).unwrap(),
+                ["text", "image", "pdf", "audio", "video"]
+            );
+        }
+        assert!(parse_input(&json!({"id":"unknown"})).is_none());
+    }
+
     #[tokio::test]
     async fn openai_listing_uses_bearer_auth_and_removes_duplicates() {
         let router = Router::new().route(
@@ -801,6 +882,40 @@ mod tests {
         let base = serve(router).await;
         let error = list_models("openai", &base, "bad-key").await.unwrap_err();
         assert!(error.to_string().contains("401"), "{error:#}");
+        assert!(matches!(
+            connection_rejected(&error),
+            Some(ConnectionRejected::Credential(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_address_or_missing_list_is_classified() {
+        // Nothing listens on the port once the listener is dropped.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        drop(listener);
+        let error = list_models("openai", &base, "fixture-key")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            connection_rejected(&error),
+            Some(ConnectionRejected::Unreachable(_))
+        ));
+        // An endpoint without a model list does not reject the connection.
+        let router = Router::new().route(
+            "/v1/models",
+            get(|| async {
+                (
+                    axum::http::StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({})),
+                )
+            }),
+        );
+        let base = serve(router).await;
+        let error = list_models("openai", &base, "fixture-key")
+            .await
+            .unwrap_err();
+        assert!(connection_rejected(&error).is_none(), "{error:#}");
     }
 
     #[tokio::test]
@@ -1257,9 +1372,10 @@ mod tests {
             name: name.into(),
             enabled,
             max_tokens: Some(4096),
-            supports_vision: Some(true),
+            input: Some(vec!["text".into(), "image".into()]),
+            catalog_input: None,
             image_mode: None,
-            supports_text: true,
+            pdf_text_only: false,
             api: None,
             supports_tools: true,
             supports_streaming: true,
@@ -1336,20 +1452,25 @@ mod tests {
         assert_eq!(models[0].id, "beam-free");
         assert_eq!(models[0].context_window, None);
         assert_eq!(models[0].max_tokens, None);
-        assert_eq!(models[0].supports_vision, None);
+        assert_eq!(models[0].input, None);
         assert!(models[0].capabilities.is_empty());
 
         assert_eq!(models[1].id, "claude-haiku-5-5");
         assert_eq!(models[1].context_window, Some(1_000_000));
         assert_eq!(models[1].max_tokens, Some(128_000));
-        assert_eq!(models[1].supports_vision, Some(true));
+        assert!(models[1]
+            .input
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|t| t == "image"));
         assert_eq!(models[1].capabilities, ["reasoning", "tools"]);
 
         assert_eq!(models[2].id, "deepseek-v4-pro");
         assert_eq!(models[2].name.as_deref(), Some("DeepSeek V4 Pro"));
         assert_eq!(models[2].context_window, Some(1_000_000));
         assert_eq!(models[2].max_tokens, Some(384_000));
-        assert_eq!(models[2].supports_vision, Some(false));
+        assert_eq!(models[2].input.as_ref().unwrap(), &["text"]);
         assert!(models[2].capabilities.is_empty());
     }
 

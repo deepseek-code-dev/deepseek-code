@@ -14,6 +14,7 @@ mod bedrock;
 mod cloud_auth;
 mod events;
 pub(super) mod messages;
+mod loaded_tools;
 #[cfg(test)]
 mod tests;
 
@@ -29,13 +30,10 @@ pub fn catalog_entry(id: &str) -> Option<&'static Value> {
         .find(|entry| entry["id"] == id)
 }
 
-/// Image support for every exact model ID in the embedded catalog.
-///
-/// Conflicting entries resolve to image support: a false negative sends an
-/// image to an endpoint that reports a visible error, while a false positive
-/// would silently replace a capable model's images with OCR text.
-static CATALOG_VISION: LazyLock<HashMap<String, bool>> = LazyLock::new(|| {
-    let mut vision = HashMap::new();
+/// Union declarations for aliases shared by several providers. A provider's
+/// own list, when present, takes precedence over this fallback.
+static CATALOG_INPUT: LazyLock<HashMap<String, Vec<String>>> = LazyLock::new(|| {
+    let mut inputs = HashMap::<String, Vec<String>>::new();
     for entry in CATALOG["providers"].as_array().into_iter().flatten() {
         for model in entry["models"].as_array().into_iter().flatten() {
             let Some(id) = model["id"].as_str() else {
@@ -46,25 +44,92 @@ static CATALOG_VISION: LazyLock<HashMap<String, bool>> = LazyLock::new(|| {
                 // leave the fallback rules in charge.
                 continue;
             };
-            let accepts_images = input_types.iter().any(|kind| kind == "image");
-            vision
-                .entry(id.to_ascii_lowercase())
-                .and_modify(|known| *known |= accepts_images)
-                .or_insert(accepts_images);
+            for key in [id, super::opencode_catalog::normalize(id)] {
+                let list = inputs.entry(key.to_ascii_lowercase()).or_default();
+                for kind in input_types.iter().filter_map(Value::as_str) {
+                    if !list.iter().any(|old| old == kind) {
+                        list.push(kind.to_owned());
+                    }
+                }
+            }
         }
     }
-    vision
+    inputs
 });
 
-/// `Some(true)` when the catalog lists the exact model ID with image input,
-/// `Some(false)` when every listed entry is text-only, `None` when unknown.
-pub fn catalog_supports_vision(model_id: &str) -> Option<bool> {
-    CATALOG_VISION
+pub fn catalog_input(model_id: &str) -> Option<&'static [String]> {
+    CATALOG_INPUT
         .get(&model_id.to_ascii_lowercase())
-        .copied()
+        .map(Vec::as_slice)
+}
+
+pub fn catalog_supports_vision(model_id: &str) -> Option<bool> {
+    catalog_input(model_id).map(|types| types.iter().any(|t| t == "image"))
 }
 
 pub type ProviderStream = Pin<Box<dyn Stream<Item = Result<String>> + Send>>;
+
+/// Outer `None`: unknown model (the caller may probe). Inner `None`: known
+/// model without a declared effort floor; omit the parameter rather than guess.
+pub(crate) fn auxiliary_effort(provider: &ResolvedProvider) -> Option<Option<&'static str>> {
+    let id = super::opencode_catalog::normalize(&provider.model.id);
+    let lookup = |vendor: &str, id: &str| {
+        catalog_entry(vendor)?["models"]
+            .as_array()?
+            .iter()
+            .find(|model| model["id"] == id)
+    };
+    let model = provider
+        .provider
+        .builtin_id
+        .as_deref()
+        .and_then(|vendor| lookup(vendor, id))
+        // Custom proxies need not have a catalog entry of their own.
+        .or_else(|| {
+            [
+                "openai",
+                "anthropic",
+                "google",
+                "deepseek",
+                "opencode",
+                "opencode-go",
+            ]
+            .into_iter()
+            .find_map(|vendor| lookup(vendor, id))
+        })
+        .or_else(|| {
+            // Versioned GPT-6 reasoning models share the base family's floor.
+            if matches!(gpt_version(id), Some((6, _)))
+                && matches!(id.rsplit('-').next(), Some("astra" | "sol" | "luna"))
+            {
+                lookup("openai", "gpt-6-astra")
+            } else {
+                None
+            }
+        })
+        .or_else(|| super::opencode_catalog::model(id))?;
+    if model["reasoning"] != true {
+        return Some(None);
+    }
+    let map = &model["thinkingLevelMap"];
+    // Some providers list only overrides for the upper levels. Those don't
+    // establish a floor: don't turn a cheap summary into a max-effort call.
+    if !map["off"].is_string() && !map["minimal"].is_string() && map.get("low").is_none() {
+        return Some(None);
+    }
+    let floor = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        .into_iter()
+        .find_map(|key| map[key].as_str())
+        .and_then(|wire| match wire {
+            "none" | "off" => Some("off"),
+            "MINIMAL" => Some("minimal"),
+            "LOW" => Some("low"),
+            "HIGH" => Some("high"),
+            "default" => None,
+            level => Some(level),
+        });
+    Some(floor)
+}
 
 pub(crate) fn compaction_request(
     provider: &ResolvedProvider,
@@ -93,17 +158,18 @@ pub(crate) fn compaction_request(
 
 // The compact API accepts prompt_cache_options starting with GPT-5.6.
 fn supports_prompt_cache_options(model: &str) -> bool {
-    let Some(version) = model
+    gpt_version(model).is_some_and(|version| version >= (5, 6))
+}
+
+/// `(major, minor)` of a `gpt-X.Y…` model ID, with or without a vendor prefix.
+fn gpt_version(model: &str) -> Option<(u32, u32)> {
+    let version = model
         .rsplit('/')
         .next()
         .and_then(|id| id.strip_prefix("gpt-"))
-        .and_then(|s| s.split('-').next())
-    else {
-        return false;
-    };
+        .and_then(|s| s.split('-').next())?;
     let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
     major.parse::<u32>().ok().zip(minor.parse::<u32>().ok())
-        .is_some_and(|version| version >= (5, 6))
 }
 
 pub(super) fn metadata(provider: &ResolvedProvider) -> Result<(&'static Value, &'static Value)> {
@@ -391,7 +457,7 @@ async fn stream_with_options_client_budget(
     } else {
         "user"
     };
-    let wire = request_body(
+    let mut wire = request_body(
         provider,
         messages,
         system,
@@ -400,6 +466,16 @@ async fn stream_with_options_client_budget(
         response_schema,
         options.session_id.as_deref(),
     )?;
+    // A best-effort pruning pass must neither retry nor use the turn's cache slot.
+    let (client, budget) = if options.purpose == crate::services::compaction::native::PRUNING_PURPOSE {
+        wire.body.as_object_mut().unwrap().remove("prompt_cache_key");
+        (
+            super::model_http::single_post_client()?,
+            crate::performance::AttemptBudget::single_attempt(),
+        )
+    } else {
+        (client, budget)
+    };
     stream_body(
         provider,
         wire.body,
@@ -432,6 +508,9 @@ pub(super) fn request_body(
     if api == "openai-responses" {
         if let Some(key) = super::request_identity::prompt_cache_key(session) {
             body["prompt_cache_key"] = serde_json::json!(key);
+        }
+        if loaded_tools::supports_tool_search(&provider.model.id) {
+            loaded_tools::deliver_in_input(&mut body);
         }
     }
     if let Some(schema) = response_schema.filter(|_| {
@@ -813,6 +892,7 @@ pub(super) async fn stream_body(
     let account_state = provider.binding_snapshot();
     let (entry, _) = metadata(provider)?;
     let (protocol, api) = resolved_transport(provider)?;
+    let body = crate::media::expand(body, &provider.model, protocol).await;
     let key = credential(provider, entry["id"].as_str().unwrap_or_default());
     let (url, region) = resolve_endpoint(provider, protocol, api, &key)?;
     let transport_headers = catalog_headers(entry, protocol, api, &key, initiator, vision)?;
@@ -907,17 +987,13 @@ pub(super) async fn stream_body(
                         .record_transport(&api, &body, provider.model.context_window, max_tokens, Some(vision), &url, &provider.model.id)
                         .await;
                 }
-                checked_response(
-                    super::request_recording::send(
-                        request,
-                        &options.clone().observed(capture.as_ref()),
-                        &provider,
-                        &api,
-                        true,
-                    )
-                    .await?,
+                let options = options.observed(capture.as_ref());
+                let responses = matches!(protocol, "openai-responses" | "openai-codex-responses").then_some(body);
+                let response = super::request_recording::send_with_transport(
+                    request, &options, &provider, &api, true, responses,
                 )
-                .await
+                .await?;
+                checked_response(response).await
             })
         }
     };
@@ -927,7 +1003,7 @@ pub(super) async fn stream_body(
     super::stream_retry::attempts_with_budget(
         identity,
         opened,
-        move |response| provider_decoder(api.clone(), response),
+        move |response, idle| provider_decoder(api.clone(), response, idle),
         budget,
     )
     .await
@@ -935,8 +1011,32 @@ pub(super) async fn stream_body(
 
 /// Decode one Chat Completions response. Kept as a named entry for tests and
 /// callers that specifically exercise Chat Completions framing.
-pub(super) fn chat_decoder(response: reqwest::Response) -> super::stream_retry::DecodedStream {
-    provider_decoder("openai-completions".to_owned(), response)
+pub(super) fn chat_decoder(
+    response: reqwest::Response,
+    idle: super::stream_retry::BodyIdle,
+) -> super::stream_retry::DecodedStream {
+    provider_decoder("openai-completions".to_owned(), response, idle)
+}
+
+/// Responses keeps encrypted reasoning private until the final output array.
+/// Losing it before completion discards only this attempt's decoder state.
+/// Do not relax the raw-stream guard for consumers that expose these events.
+pub(super) fn responses_metadata(event: &Value) -> bool {
+    if !event["error"].is_null() || event["response_content_started"] == true {
+        return false;
+    }
+    match event["type"].as_str() {
+        Some("codex.rate_limits" | "codex.response.metadata") => true,
+        Some("response.output_item.added" | "response.output_item.done") => {
+            let item = &event["item"];
+            item["type"] == "reasoning"
+                && ["summary", "content"].iter().all(|key| {
+                    item[*key].is_null() || item[*key].as_array().is_some_and(Vec::is_empty)
+                })
+                && (item["encrypted_content"].is_null() || item["encrypted_content"].is_string())
+        }
+        _ => false,
+    }
 }
 
 /// Decode one built-in provider response stream. Parser state is rebuilt for
@@ -946,9 +1046,12 @@ pub(super) fn chat_decoder(response: reqwest::Response) -> super::stream_retry::
 fn provider_decoder(
     api: String,
     response: reqwest::Response,
+    idle: super::stream_retry::BodyIdle,
 ) -> super::stream_retry::DecodedStream {
     Box::pin(async_stream::try_stream! {
-        let mut bytes = response.bytes_stream();
+        let websocket = response.extensions().get::<super::codex_websocket::Framed>().is_some();
+        let bytes = idle.bytes(response);
+        futures::pin_mut!(bytes);
         let mut pending = Vec::new();
         let mut state = events::State::default();
         // Closed as soon as a second attempt could duplicate received data.
@@ -964,20 +1067,23 @@ fn provider_decoder(
                     let has_partial = if api == "bedrock-converse-stream" {
                         !pending.is_empty()
                     } else {
-                        !pending.iter().all(u8::is_ascii_whitespace)
+                        super::stream_retry::partial_sse_data(&pending)
                     };
                     let failure = if barrier || has_partial {
                         anyhow::Error::new(super::stream_retry::NoReplay::with_terminal_marker(
                             error, terminal,
                         ))
                     } else {
-                        anyhow::Error::new(error)
+                        error
                     };
                     Err::<bytes::Bytes, _>(failure)?
                 }
             };
             pending.extend_from_slice(&part);
-            if pending.len() > 16 * 1024 * 1024 { Err(anyhow::anyhow!("Provider SSE frame exceeds 16 MiB"))?; }
+            if !websocket && pending.len() > 16 * 1024 * 1024 { Err(anyhow::anyhow!("Provider SSE frame exceeds 16 MiB"))?; }
+            if websocket && pending.len() > super::codex_websocket::MAX_MESSAGE + 8 {
+                Err(anyhow::anyhow!("Provider WebSocket frame exceeds 64 MiB"))?;
+            }
             if api == "bedrock-converse-stream" {
                 while let Some(value) = bedrock::next(&mut pending)? {
                     barrier = true;
@@ -1001,25 +1107,24 @@ fn provider_decoder(
                     continue;
                 }
                 let value: Value = serde_json::from_str(&data).context("Invalid provider SSE JSON")?;
-                if !barrier && (!value["error"].is_null() || value["type"] == "error") {
-                    let payload = if !value["error"].is_null() {
-                        &value["error"]
-                    } else {
-                        &value
-                    };
-                    if let Some(retryable) = super::stream_retry::transient_stream_error(payload) {
-                        Err(anyhow::Error::new(retryable))?;
+                if chat_error(&value).is_some() || (api == "openai-responses"
+                    && (value["type"] == "response.failed" || value["response"]["status"] == "failed")) {
+                    // The error itself isn't content. Only the decoder knows
+                    // whether a preceding event closed the replay window.
+                    if !barrier {
+                        if let Some(retryable) = super::stream_retry::transient_stream_error(&value) {
+                            Err(anyhow::Error::new(retryable))?;
+                        }
                     }
-                }
-                if api == "openai-completions" {
-                    if let Some(error) = chat_error(&value) {
-                        // Remote text is reduced here, before any diagnostic exists.
-                        let failure = crate::performance::RequestFailure::remote_event(error, None, None, barrier);
-                        Err(anyhow::Error::new(failure))?;
-                    }
+                    let failure = crate::performance::RequestFailure::remote_event(&value, None, None, barrier);
+                    Err(anyhow::Error::new(failure))?;
                 }
                 // Raw eligibility is decided before normalization can drop data.
-                if !super::stream_retry::empty_prelude_value(&value) { barrier = true; }
+                if !super::stream_retry::empty_prelude_value(&value)
+                    && !(api == "openai-responses" && responses_metadata(&value))
+                {
+                    barrier = true;
+                }
                 for chunk in state.convert(&api, value)? {
                     barrier |= !super::stream_retry::empty_prelude_value(&chunk);
                     yield format!("data: {}\n\n", chunk);
@@ -1028,10 +1133,10 @@ fn provider_decoder(
                 if state.finished { barrier = true; }
             }
         }
-        if !pending.iter().all(u8::is_ascii_whitespace) { Err(anyhow::anyhow!("Provider stream ended inside an SSE frame"))?; }
+        if !pending.iter().all(u8::is_ascii_whitespace) { Err(anyhow::Error::new(crate::performance::IncompleteStream("Provider stream ended inside an SSE frame")))?; }
         if !state.finished {
             if barrier {
-                Err(anyhow::anyhow!("Provider stream ended before completion"))?;
+                Err(anyhow::Error::new(crate::performance::IncompleteStream("Provider stream ended before completion")))?;
             }
         } else {
             if let Some(chunk) = state.complete(&api) { yield format!("data: {}\n\n", chunk); }

@@ -58,7 +58,7 @@ impl ToolCallHandler for BridgeHandler {
         let sent = self
             .tx
             .send(NestedRequest {
-                name: request.name,
+                name: unqualified_tool_name(&request.name).to_owned(),
                 args: request.args,
                 reply: reply_tx,
                 alive: alive_rx,
@@ -942,7 +942,7 @@ mod abandoned_body_tests {
         let (tx, mut rx) = mpsc::channel(8);
         let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
         let executor = executor(root, tx);
-        let input = json!({"command":"echo $$ > root.pid; sleep 2; touch late.txt"});
+        let input = json!({"command":"echo $$ > root.pid; sleep 2; touch late.txt", "shell":"bash"});
         let (reply, _reply_rx) = oneshot::channel();
         let (alive_tx, alive_rx) = oneshot::channel();
         let mut slots = vec![Slot {

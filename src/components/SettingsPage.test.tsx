@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
 import SettingsPage from './SettingsPage';
 import { useI18n } from '../hooks/useI18n';
 import { useUIStore } from '../stores/useUIStore';
@@ -8,6 +9,9 @@ import en from '../locales/en.json';
 import zh from '../locales/zh.json';
 import { normalizeGeneralSettings, useGeneralSettingsStore } from '../stores/useGeneralSettingsStore';
 import { useChatStore } from '../stores/useChatStore';
+
+vi.unmock('../platform/native');
+vi.mock('../services/bridgeConnection', async original => ({ ...(await original<object>()), waitForApiReady: async () => {} }));
 
 vi.mock('../api', () => ({
   getUserUsage: vi.fn(async () => ({})),
@@ -19,8 +23,7 @@ vi.mock('../api', () => ({
 vi.mock('./ProviderSettings', () => ({ default: () => null }));
 vi.mock('./ShellSettings', () => ({ default: () => null }));
 vi.mock('./McpSettingsPage', () => ({ default: () => <h2>MCP Servers</h2> }));
-vi.mock('./TaskList', () => ({ default: () => null }));
-vi.mock('./NewTaskModal', () => ({ default: () => null }));
+vi.mock('./ServicesSettings', () => ({ default: () => <p>Services content</p> }));
 
 function OtherLanguageConsumer() {
   const { t } = useI18n();
@@ -45,6 +48,27 @@ beforeEach(() => {
   localStorage.setItem('user_mode', 'selfhosted');
   useUIStore.getState().setLanguage('en');
   useGeneralSettingsStore.setState({ ...normalizeGeneralSettings({}), saveError: '' });
+});
+
+it('persists an occupation-only change without waiting for a different field to blur', async () => {
+  localStorage.setItem('user_profile', JSON.stringify({ work_function: '数据科学', full_name: 'Test' }));
+  const view = await renderSettings();
+  fireEvent.click(screen.getByText('Account'));
+  const select = view.container.querySelector('option[value="产品管理"]')!.closest('select')!;
+  expect(select).toHaveValue('数据科学');
+  vi.useFakeTimers();
+  try {
+    fireEvent.change(select, { target: { value: '产品管理' } });
+    await act(() => vi.advanceTimersByTimeAsync(150));
+    expect(JSON.parse(localStorage.getItem('user_profile')!)).toMatchObject({ work_function: '产品管理', full_name: 'Test' });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+afterEach(() => {
+  delete (window as any).__TAURI_INTERNALS__;
+  vi.restoreAllMocks();
 });
 
 describe('general preferences', () => {
@@ -73,6 +97,126 @@ describe('general preferences', () => {
     fireEvent.click(screen.getByRole('button', { name: en.settings.general }));
     expect(screen.queryByRole('navigation', { name: en.customize.title })).not.toBeInTheDocument();
     expect(screen.getByRole('spinbutton', { name: 'Font size' })).toBeInTheDocument();
+  });
+
+  it('lists scheduled tasks from the Bridge in a browser and opens the editor', async () => {
+    expect((window as any).__TAURI_INTERNALS__).toBeUndefined();
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json([
+      { id: '1', name: 'Weekday report', cron_expression: '0 9 * * 1-5', task_type: 'report', task_config: 'Summarize the day', is_enabled: true },
+    ]));
+    await renderSettings();
+    fireEvent.click(screen.getByRole('button', { name: en.tasks.title }));
+    expect(await screen.findByText('Weekday report')).toBeVisible();
+    expect(fetch).toHaveBeenCalledWith(expect.stringMatching(/\/api\/scheduled-tasks$/), expect.objectContaining({ method: 'GET' }));
+    fireEvent.click(screen.getByRole('button', { name: en.sidebar.edit }));
+    expect(screen.getByRole('heading', { name: en.tasks.editTask })).toBeVisible();
+    expect(screen.getByDisplayValue('Weekday report')).toBeVisible();
+  });
+
+  it.each(['Web', 'Desktop'])('opens saved run history and shows new output after Execute now on %s', async platform => {
+    const tasks = [{ id: '1', name: 'Check', task_type: 'system', cron_expression: '* * * * *', task_config: 'echo check', is_enabled: true }];
+    const started = '2026-12-10T21:30:59+00:00';
+    const output = 'manual-check '.repeat(90) + 'end-of-output';
+    let executed = false;
+    const runs = () => executed ? [
+      { id: '2', started_at: started, status: 'success', duration_ms: 17, output },
+      { id: '1', started_at: started, status: 'failed', duration_ms: 0, error_message: 'Previous failure' },
+    ] : [];
+    if (platform === 'Desktop') {
+      (window as any).__TAURI_INTERNALS__ = { invoke };
+      vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+        if (cmd === 'list_scheduled_tasks') return tasks;
+        if (cmd === 'execute_task_now' && (args as any).taskId === '1') { executed = true; return 'executed'; }
+        if (cmd === 'get_task_runs' && (args as any).taskId === '1') return runs();
+        throw new Error(String(cmd));
+      });
+    } else {
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+        if (String(url).endsWith('/api/scheduled-tasks')) return Response.json(tasks);
+        if (String(url).endsWith('/1/run') && init?.method === 'POST') { executed = true; return Response.json('executed'); }
+        if (String(url).endsWith('/1/runs')) return Response.json(runs());
+        throw new Error(String(url));
+      });
+    }
+    await renderSettings();
+    fireEvent.click(screen.getByRole('button', { name: en.tasks.title }));
+    await screen.findByText('Check');
+    fireEvent.click(screen.getByRole('button', { name: 'Run history' }));
+    const empty = within(await screen.findByRole('dialog', { name: 'Run history' }));
+    expect(await empty.findByText(en.tasks.notRun)).toBeVisible();
+    fireEvent.click(empty.getByRole('button', { name: en.common.close }));
+    fireEvent.click(screen.getByRole('button', { name: en.tasks.execute }));
+    const history = within(await screen.findByRole('dialog', { name: 'Run history' }));
+    expect(await history.findByText(en.toolPanel.statusDone)).toBeVisible();
+    expect(history.getByText(en.toolPanel.statusError)).toBeVisible();
+    expect(history.getByText('Previous failure')).toBeVisible();
+    expect(history.getAllByText(new Date(started).toLocaleString('en-US'))).toHaveLength(2);
+    expect(history.getByText('17 ms')).toBeVisible();
+    expect(history.getByText('0 ms')).toBeVisible();
+    expect(history.queryByText(/end-of-output/)).not.toBeInTheDocument();
+    fireEvent.click(history.getByRole('button', { name: en.sidebar.showMore }));
+    expect(history.getByText(/end-of-output/)).toHaveTextContent(output);
+    fireEvent.click(history.getByRole('button', { name: en.sidebar.showLess }));
+    expect(history.queryByText(/end-of-output/)).not.toBeInTheDocument();
+  });
+
+  it.each(['invalid cron', 'refused type'])('retains the draft and reports %s inside the editor until a successful retry', async failure => {
+    const edit = failure === 'invalid cron';
+    const task = { id: 't', name: 'Morning check', cron_expression: '* * * * *', task_type: 'system', task_config: 'echo check', is_enabled: true };
+    const alert = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    let saves = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      if (init?.method === 'GET') return Response.json(edit ? [task] : []);
+      if (++saves === 1) return Response.json({ error: failure }, { status: edit ? 400 : 403 });
+      return Response.json(edit ? null : task);
+    });
+    await renderSettings();
+    fireEvent.click(screen.getByRole('button', { name: en.tasks.title }));
+    fireEvent.click(await screen.findByRole('button', { name: edit ? en.sidebar.edit : en.tasks.newTask }));
+    const field = (placeholder: string) => screen.getByPlaceholderText(placeholder);
+    const fill = (el: HTMLElement, value: string) => fireEvent.change(el, { target: { value } });
+    fill(field(en.tasks.namePlaceholder), 'Draft name');
+    fill(field(en.tasks.descriptionPlaceholder), 'Notes');
+    fill(field(en.tasks.cronPlaceholder), edit ? '61 * * * *' : '* * * * *');
+    fill(screen.getByRole('combobox'), 'system');
+    fill(field(en.tasks.configPlaceholder), 'echo draft');
+    fill(field(en.tasks.conversationPlaceholder), 'conversation-1');
+    const submit = screen.getByRole('button', { name: edit ? en.tasks.saveChanges : en.tasks.create });
+    await act(async () => fireEvent.click(submit));
+    expect(field(en.tasks.namePlaceholder)).toHaveValue('Draft name');
+    expect(field(en.tasks.descriptionPlaceholder)).toHaveValue('Notes');
+    expect(field(en.tasks.cronPlaceholder)).toHaveValue(edit ? '61 * * * *' : '* * * * *');
+    expect(screen.getByRole('combobox')).toHaveValue('system');
+    expect(field(en.tasks.configPlaceholder)).toHaveValue('echo draft');
+    expect(field(en.tasks.conversationPlaceholder)).toHaveValue('conversation-1');
+    expect(within(screen.getByRole('dialog')).getByRole('alert')).toHaveTextContent(failure);
+    expect(alert).not.toHaveBeenCalled();
+    if (edit) fill(field(en.tasks.cronPlaceholder), '*/5 * * * *');
+    else fill(screen.getByRole('combobox'), 'prompt');
+    await act(async () => fireEvent.click(submit));
+    expect(saves).toBe(2);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: en.tasks.newTask }));
+    expect(field(en.tasks.namePlaceholder)).toHaveValue('');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('opens services and team from its navigation item', async () => {
+    await renderSettings();
+    fireEvent.click(screen.getByRole('button', { name: en.services.nav }));
+    expect(screen.getByRole('heading', { name: en.services.nav })).toBeInTheDocument();
+    expect(screen.getByText('Services content')).toBeInTheDocument();
+  });
+
+  it('opens and closes the task editor from the tasks tab', async () => {
+    (window as any).__TAURI_INTERNALS__ = {};
+    vi.mocked(invoke).mockResolvedValueOnce([]);
+    await renderSettings();
+    fireEvent.click(screen.getByRole('button', { name: en.tasks.title }));
+    fireEvent.click(await screen.findByRole('button', { name: en.tasks.newTask }));
+    expect(screen.getByRole('heading', { name: en.tasks.newScheduledTask })).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: en.common.cancel }));
+    expect(screen.queryByRole('heading', { name: en.tasks.newScheduledTask })).not.toBeInTheDocument();
   });
 
   it('places Account first and About after the other navigation items', async () => {

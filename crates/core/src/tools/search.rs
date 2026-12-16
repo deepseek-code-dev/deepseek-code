@@ -5,6 +5,11 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+mod batch;
+pub(crate) use batch::execute;
+#[cfg(test)]
+mod batch_tests;
+
 const GLOB_LIMIT: usize = 100;
 const GLOB_MAX_PATTERNS: usize = 50;
 const DEFAULT_HEAD_LIMIT: usize = 250;
@@ -15,22 +20,23 @@ pub fn definitions() -> Vec<super::ToolDefinition> {
         super::ToolDefinition {
             summary: Some("Find files by glob pattern".into()),
             name: "Glob".into(),
-            description: "Find files by glob pattern(s). Glob walks the directory (the working directory by default), skips .git and .gitignore matches, and matches `pattern` (or all entries in `patterns` in a single walk) against each file path. Results are deduplicated file paths ordered newest first and capped at 100; when more match, the result says how to narrow the search. Prefer Glob over shell find and batch independent Glob calls in parallel in one turn.".into(),
-            input_schema: json!({
+            description: "Find files by glob pattern(s). Glob walks the directory (the working directory by default), skips .git and .gitignore matches, and matches `pattern` (or all entries in `patterns` in a single walk) against each file path. Results are deduplicated file paths ordered newest first and capped at 100 per search. Use `searches` for independent searches in one call, including different directories; results are grouped in request order. Prefer Glob over shell find.".into(),
+            input_schema: batch::schema(json!({
                 "type": "object",
                 "properties": {
                     "pattern": {"description": "Single glob pattern matched against file paths, such as \"src/**/*.rs\". Provide either pattern or patterns.", "type": "string"},
                     "patterns": {"description": "Multiple glob patterns matched in a single directory walk, such as [\"src/**/*.rs\", \"crates/**/Cargo.toml\"]. Results are deduplicated and ordered newest first.", "type": "array", "items": {"type": "string"}, "minItems": 1},
                     "path": {"description": "Directory to walk; defaults to the working directory.", "type": "string"}
                 },
+                "oneOf": [{"required":["pattern"]}, {"required":["patterns"]}],
                 "additionalProperties": false
-            }),
+            })),
         },
         super::ToolDefinition {
             summary: Some("Search file contents with a regular expression".into()),
             name: "Grep".into(),
-            description: "Search file contents with a regular expression. Grep walks the path recursively, honors .gitignore, includes hidden files, and skips .git and binary files. output_mode selects the result shape: files_with_matches (default) lists paths, content shows matching lines with optional context, count reports matches per file. head_limit caps the result at 250 entries by default and 0 removes the cap; offset skips entries. Narrow the walk with glob or type; multiline lets a pattern span lines. Prefer Grep over shell grep/rg and batch independent Grep calls in parallel in one turn.".into(),
-            input_schema: json!({
+            description: r#"Search file contents using regular expressions (powered by ripgrep). Use Grep to find unknown content or file locations; use Read directly when inspecting a known file's contents. Write patterns in ripgrep (Rust) regex syntax, which differs from POSIX grep syntax (for example, escape braces as `\{` to match a literal `{`). Grep walks the path recursively, honors .gitignore, searches hidden files by default, and skips .git and binary files. output_mode selects the result shape: files_with_matches (default) lists paths, content shows matching lines with optional context, count reports matches per file. head_limit caps the result at 250 entries by default and 0 removes the cap; offset skips entries. Narrow the walk with glob or type; multiline lets a pattern span lines. Put several independent searches in one call via `searches`, e.g. {"searches":[{"pattern":"fn static_decision","path":"crates/core/src/permissions"},{"pattern":"covered_gh_write","glob":"*.rs"}]}; results are grouped in request order. Use built-in `rg` when chaining with pipes or `&&` in Bash."#.into(),
+            input_schema: batch::schema(json!({
                 "type": "object",
                 "properties": {
                     "pattern": {"description": "Regular expression to match, using Rust regex syntax.", "type": "string"},
@@ -51,7 +57,7 @@ pub fn definitions() -> Vec<super::ToolDefinition> {
                 },
                 "required": ["pattern"],
                 "additionalProperties": false
-            }),
+            })),
         },
     ]
 }
@@ -74,6 +80,22 @@ fn modified(path: &Path) -> SystemTime {
 /// Most recently modified first, then by path for a stable order.
 fn sort_by_mtime(paths: &mut [PathBuf]) {
     paths.sort_by_cached_key(|path| (std::cmp::Reverse(modified(path)), path.clone()));
+}
+
+fn format_search_path(path: &Path, cwd: &str, forward_slashes: bool) -> String {
+    let format = |path: &Path, cwd: &Path| {
+        super::format_path(path.strip_prefix(cwd).unwrap_or(path), forward_slashes)
+    };
+    // A root such as `../other` lexically starts with cwd after resolution, but can leave it.
+    if path
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        if let (Ok(path), Ok(cwd)) = (dunce::canonicalize(path), dunce::canonicalize(cwd)) {
+            return format(&path, &cwd);
+        }
+    }
+    format(path, Path::new(cwd))
 }
 
 fn parse_glob_patterns(input: &Value) -> Result<Vec<String>> {
@@ -111,6 +133,10 @@ fn parse_glob_patterns(input: &Value) -> Result<Vec<String>> {
 }
 
 pub fn glob(input: Value, cwd: &str) -> Result<Value> {
+    execute("Glob", input, cwd, None)
+}
+
+fn glob_one(input: Value, cwd: &str) -> Result<Value> {
     let patterns = parse_glob_patterns(&input)?;
     let base = super::resolve_read_path(input["path"].as_str().unwrap_or(cwd), cwd)?;
     anyhow::ensure!(
@@ -150,7 +176,7 @@ pub fn glob(input: Value, cwd: &str) -> Result<Value> {
     let forward_slashes = super::uses_brush_shell();
     let files: Vec<String> = files
         .iter()
-        .map(|p| super::format_path(p, forward_slashes))
+        .map(|p| format_search_path(p, cwd, forward_slashes))
         .collect();
     let mut content = if files.is_empty() {
         "No files found".to_owned()
@@ -180,6 +206,10 @@ fn number(input: &Value, key: &str) -> Option<usize> {
 }
 
 pub fn grep(input: Value, cwd: &str) -> Result<Value> {
+    execute("Grep", input, cwd, None)
+}
+
+fn grep_one(input: Value, cwd: &str) -> Result<Value> {
     let pattern = input["pattern"]
         .as_str()
         .ok_or_else(|| anyhow!("pattern required"))?;
@@ -203,11 +233,12 @@ pub fn grep(input: Value, cwd: &str) -> Result<Value> {
         multiline: input["multiline"].as_bool().unwrap_or(false),
         mode,
     };
-    let regex = regex::RegexBuilder::new(pattern)
+    let matcher = grep_regex::RegexMatcherBuilder::new()
         .case_insensitive(input["-i"].as_bool().unwrap_or(false))
         .multi_line(true)
         .dot_matches_new_line(options.multiline)
-        .build()?;
+        .build(pattern)?;
+    let mut searcher = build_searcher(&options);
 
     let mut builder = walker(root);
     if let Some(glob) = input["glob"].as_str().filter(|g| !g.is_empty()) {
@@ -233,60 +264,55 @@ pub fn grep(input: Value, cwd: &str) -> Result<Value> {
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
-        let Ok(bytes) = std::fs::read(entry.path()) else {
-            continue;
-        };
-        if bytes[..bytes.len().min(8192)].contains(&0) {
+        let file = format_search_path(entry.path(), cwd, forward_slashes);
+        let mut sink = GrepSink::new(&matcher, &file, &options);
+        if searcher.search_path(&matcher, entry.path(), &mut sink).is_err() {
             continue;
         }
-        let content = String::from_utf8_lossy(&bytes);
-        let (lines, count) = search_file(
-            &regex,
-            &content,
-            entry.path().strip_prefix(cwd).unwrap_or(entry.path()),
-            &options,
-            forward_slashes,
-        );
-        if count > 0 {
-            hits.push((entry.path().to_path_buf(), lines, count));
+        if sink.count > 0 {
+            hits.push((entry.path().to_path_buf(), sink.lines, sink.count));
         }
     }
-    let mut paths: Vec<PathBuf> = hits.iter().map(|(p, _, _)| p.clone()).collect();
+    // Keep the originating path through pagination. Parsing a rendered context
+    // line back into a filename is ambiguous (filenames can contain '-' or ':').
     if options.mode == "files_with_matches" {
-        sort_by_mtime(&mut paths);
+        hits.sort_by_cached_key(|(p, _, _)| (std::cmp::Reverse(modified(p)), p.clone()));
     } else {
-        paths.sort();
+        hits.sort_by(|a, b| a.0.cmp(&b.0));
     }
-    let output: Vec<String> = match options.mode.as_str() {
-        "files_with_matches" => paths
-            .iter()
-            .map(|p| super::format_path(p.strip_prefix(cwd).unwrap_or(p), forward_slashes))
-            .collect(),
-        "count" => paths
-            .iter()
-            .map(|p| {
-                let hit = hits.iter().find(|h| &h.0 == p).unwrap();
-                format!(
-                    "{}:{}",
-                    super::format_path(p.strip_prefix(cwd).unwrap_or(p), forward_slashes),
-                    hit.2
-                )
-            })
-            .collect(),
-        _ => paths
-            .iter()
-            .flat_map(|p| hits.iter().find(|h| &h.0 == p).unwrap().1.clone())
-            .collect(),
-    };
     let skip = number(&input, "offset").unwrap_or(0);
     let head = number(&input, "head_limit").unwrap_or(DEFAULT_HEAD_LIMIT);
-    let total = output.len();
-    let page: Vec<String> = output
-        .into_iter()
-        .skip(skip)
-        .take(if head == 0 { usize::MAX } else { head })
-        .collect();
-    let truncated = skip + page.len() < total;
+    let end = if head == 0 {
+        usize::MAX
+    } else {
+        skip.saturating_add(head)
+    };
+    let num_files = hits.len();
+    let mut total = 0usize;
+    let mut page = Vec::new();
+    let mut files = Vec::new();
+    for (path, mut lines, count) in hits {
+        let file = format_search_path(&path, cwd, forward_slashes);
+        match options.mode.as_str() {
+            "files_with_matches" => lines.push(file.clone()),
+            "count" => lines.push(format!("{file}:{count}")),
+            _ => {}
+        }
+        let start = total;
+        total += lines.len();
+        if start < end && total > skip && !lines.is_empty() {
+            if options.mode != "count" {
+                files.push(file);
+            }
+            page.extend(
+                lines
+                    .into_iter()
+                    .take(end - start)
+                    .skip(skip.saturating_sub(start)),
+            );
+        }
+    }
+    let truncated = skip.saturating_add(page.len()) < total;
     let mut content = if page.is_empty() {
         "No matches found".to_owned()
     } else {
@@ -300,7 +326,7 @@ pub fn grep(input: Value, cwd: &str) -> Result<Value> {
         ));
     }
     Ok(
-        json!({"mode": options.mode, "content": content, "numFiles": hits.len(), "count": total, "truncated": truncated}),
+        json!({"mode": options.mode, "content": content, "files": files, "numFiles": num_files, "count": total, "truncated": truncated}),
     )
 }
 
@@ -314,83 +340,165 @@ fn clip(line: &str) -> String {
     )
 }
 
-/// Returns rendered content lines and the number of matches in one file.
-fn search_file(
-    regex: &regex::Regex,
-    content: &str,
-    path: &Path,
-    options: &Options,
-    forward_slashes: bool,
-) -> (Vec<String>, usize) {
-    let file = super::format_path(path, forward_slashes);
-    let starts: Vec<usize> = std::iter::once(0)
-        .chain(content.match_indices('\n').map(|(i, _)| i + 1))
-        .collect();
-    let line_of = |offset: usize| starts.partition_point(|&start| start <= offset) - 1;
-    let lines: Vec<&str> = content.lines().collect();
-    let mut matched_lines = std::collections::BTreeSet::new();
-    let mut count = 0;
-    let mut only = Vec::new();
-    for found in regex.find_iter(content) {
-        if found.as_str().is_empty() && !options.multiline && found.start() >= content.len() {
-            continue;
+fn build_searcher(options: &Options) -> grep_searcher::Searcher {
+    let want_context = options.mode == "content" && !options.only_matching;
+    grep_searcher::SearcherBuilder::new()
+        .binary_detection(grep_searcher::BinaryDetection::quit(b'\x00'))
+        .line_number(true)
+        .before_context(if want_context { options.before } else { 0 })
+        .after_context(if want_context { options.after } else { 0 })
+        .multi_line(options.multiline)
+        .build()
+}
+
+fn trim_line_end(bytes: &[u8]) -> &[u8] {
+    let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    bytes.strip_suffix(b"\r").unwrap_or(bytes)
+}
+
+struct GrepSink<'a> {
+    matcher: &'a grep_regex::RegexMatcher,
+    file: &'a str,
+    options: &'a Options,
+    lines: Vec<String>,
+    count: usize,
+}
+
+impl<'a> GrepSink<'a> {
+    fn new(matcher: &'a grep_regex::RegexMatcher, file: &'a str, options: &'a Options) -> Self {
+        Self {
+            matcher,
+            file,
+            options,
+            lines: Vec::new(),
+            count: 0,
         }
-        count += 1;
-        let (first, last) = (
-            line_of(found.start()),
-            line_of(found.end().saturating_sub(1).max(found.start())),
-        );
-        for line in first..=last {
-            matched_lines.insert(line);
+    }
+
+    fn format_line(&self, separator: char, line_number: u64, text: &str) -> String {
+        let text = clip(text);
+        if self.options.line_numbers {
+            format!("{}{separator}{line_number}{separator}{text}", self.file)
+        } else {
+            format!("{}{separator}{text}", self.file)
         }
-        if options.only_matching && !found.as_str().is_empty() {
-            only.push(if options.line_numbers {
-                format!("{file}:{}:{}", first + 1, clip(found.as_str()))
-            } else {
-                format!("{file}:{}", clip(found.as_str()))
+    }
+}
+
+impl grep_searcher::Sink for GrepSink<'_> {
+    type Error = std::io::Error;
+
+    fn matched(
+        &mut self,
+        _searcher: &grep_searcher::Searcher,
+        mat: &grep_searcher::SinkMatch<'_>,
+    ) -> std::result::Result<bool, Self::Error> {
+        use grep_matcher::Matcher as _;
+
+        if self.options.mode == "files_with_matches" {
+            self.count = 1;
+            return Ok(false);
+        }
+
+        let bytes = mat.bytes();
+        let base_line = mat.line_number().unwrap_or(1);
+
+        if self.options.mode == "count" {
+            let mut found = 0usize;
+            let _ = self.matcher.find_iter(bytes, |_| {
+                found += 1;
+                true
             });
+            self.count += found.max(1);
+            return Ok(true);
         }
+
+        if self.options.only_matching {
+            let _ = self.matcher.find_iter(bytes, |m| {
+                self.count += 1;
+                let slice = &bytes[m.start()..m.end()];
+                if !slice.is_empty() {
+                    let line_offset =
+                        bytes[..m.start()].iter().filter(|&&b| b == b'\n').count() as u64;
+                    let text = String::from_utf8_lossy(trim_line_end(slice));
+                    self.lines.push(self.format_line(':', base_line + line_offset, &text));
+                }
+                true
+            });
+            return Ok(true);
+        }
+
+        self.count += 1;
+        let trimmed = trim_line_end(bytes);
+        for (idx, raw_line) in trimmed.split(|&b| b == b'\n').enumerate() {
+            let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+            let text = String::from_utf8_lossy(raw_line);
+            self.lines
+                .push(self.format_line(':', base_line + idx as u64, &text));
+        }
+        Ok(true)
     }
-    if count == 0 || options.mode != "content" {
-        return (Vec::new(), count);
+
+    fn context(
+        &mut self,
+        _searcher: &grep_searcher::Searcher,
+        ctx: &grep_searcher::SinkContext<'_>,
+    ) -> std::result::Result<bool, Self::Error> {
+        if self.options.mode != "content" || self.options.only_matching {
+            return Ok(true);
+        }
+        let line_number = ctx.line_number().unwrap_or(1);
+        let text = String::from_utf8_lossy(trim_line_end(ctx.bytes()));
+        self.lines.push(self.format_line('-', line_number, &text));
+        Ok(true)
     }
-    if options.only_matching {
-        return (only, count);
-    }
-    let mut shown = std::collections::BTreeSet::new();
-    for &line in &matched_lines {
-        for context in line.saturating_sub(options.before)
-            ..=(line + options.after).min(lines.len().saturating_sub(1))
+
+    fn context_break(
+        &mut self,
+        _searcher: &grep_searcher::Searcher,
+    ) -> std::result::Result<bool, Self::Error> {
+        if self.options.mode == "content"
+            && !self.options.only_matching
+            && (self.options.before > 0 || self.options.after > 0)
         {
-            shown.insert(context);
+            self.lines.push("--".to_owned());
         }
+        Ok(true)
     }
-    let mut out = Vec::new();
-    let mut previous: Option<usize> = None;
-    for line in shown {
-        // Like rg, groups are separated only when context lines are shown.
-        if (options.before > 0 || options.after > 0) && previous.is_some_and(|p| line > p + 1) {
-            out.push("--".to_owned());
-        }
-        let separator = if matched_lines.contains(&line) {
-            ':'
-        } else {
-            '-'
-        };
-        let text = clip(lines.get(line).copied().unwrap_or_default());
-        out.push(if options.line_numbers {
-            format!("{file}{separator}{}{separator}{text}", line + 1)
-        } else {
-            format!("{file}{separator}{text}")
-        });
-        previous = Some(line);
-    }
-    (out, count)
+}
+
+/// Returns rendered content lines and the number of matches in one slice.
+#[cfg(test)]
+fn search_file(
+    matcher: &grep_regex::RegexMatcher,
+    content: &str,
+    file: &str,
+    options: &Options,
+) -> (Vec<String>, usize) {
+    let mut searcher = build_searcher(options);
+    let mut sink = GrepSink::new(matcher, file, options);
+    let _ = searcher.search_slice(matcher, content.as_bytes(), &mut sink);
+    (sink.lines, sink.count)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grep_reports_only_files_in_the_visible_context_page() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.rs", "pre-1-name.rs"] {
+            std::fs::write(dir.path().join(name), "before\nmatch\n").unwrap();
+        }
+        let page = grep(
+            json!({"pattern":"match", "output_mode":"content", "-n":false, "-B":1, "offset":2, "head_limit":1}),
+            dir.path().to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(page["content"], "pre-1-name.rs-before\n(Showing 1 of 4 entries from offset 2; pass offset=3 to continue.)");
+        assert_eq!(page["files"], json!(["pre-1-name.rs"]));
+    }
 
     #[test]
     fn grep_modes_filters_context_and_paging() {
@@ -431,7 +539,10 @@ mod tests {
             "No matches found"
         );
 
-        let a = Path::new("src").join("a.rs").display().to_string();
+        let a = super::super::format_path(
+            &Path::new("src").join("a.rs"),
+            super::super::uses_brush_shell(),
+        );
         let lines = run(json!({"pattern":"beta","output_mode":"content","-B":1,"path":"src"}));
         assert_eq!(
             lines["content"],
@@ -441,6 +552,14 @@ mod tests {
             json!({"pattern":"fn \\w+","output_mode":"content","-o":true,"path":"src","-n":false}),
         );
         assert_eq!(only["content"], format!("{a}:fn alpha\n{a}:fn beta"));
+        assert_eq!(only["files"], json!([a]));
+        let page =
+            run(json!({"pattern":"alpha", "output_mode":"content", "offset":1, "head_limit":1}));
+        assert_eq!(page["files"], json!(["b.py"]));
+        assert_eq!(
+            run(json!({"pattern":"alpha", "output_mode":"count"}))["files"],
+            json!([])
+        );
         assert_eq!(
             run(json!({"pattern":"fn","output_mode":"count","path":"src"}))["content"],
             format!("{a}:2")
@@ -485,26 +604,50 @@ mod tests {
         old.set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000))
             .unwrap();
         let out = glob(json!({"pattern":"**/*.ts"}), root.to_str().unwrap()).unwrap();
-        let files: Vec<&str> = out["files"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|f| f.as_str().unwrap())
-            .collect();
-        assert_eq!(files.len(), 2, "{out}");
-        assert!(files[0].ends_with("new.ts") && files[1].ends_with("old.ts"));
-        assert_eq!(
-            glob(
-                json!({"pattern":"*.ts","path":"src"}),
-                root.to_str().unwrap()
-            )
-            .unwrap()["count"],
-            1
-        );
+        let expected = [
+            Path::new("src").join("deep").join("new.ts"),
+            Path::new("src").join("old.ts"),
+        ]
+        .map(|p| super::super::format_path(&p, super::super::uses_brush_shell()));
+        assert_eq!(out["content"], expected.join("\n"));
+        assert_eq!(out["files"], json!(expected));
+        let scoped = glob(
+            json!({"pattern":"*.ts","path":"src"}),
+            root.to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(scoped["content"], expected[1]);
         assert_eq!(
             glob(json!({"pattern":"*.md"}), root.to_str().unwrap()).unwrap()["content"],
             "No files found"
         );
+    }
+
+    #[test]
+    fn glob_outside_cwd_keeps_absolute_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("project");
+        let outside = dir.path().join("project-cache");
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let file = outside.join("result.txt");
+        std::fs::write(&file, "").unwrap();
+        super::super::path_scope::sync_scope_allowed(vec![outside.clone()], || {
+            for path in [outside.as_path(), Path::new("../project-cache")] {
+                let out = glob(
+                    json!({"path":path,"pattern":"*.txt"}),
+                    cwd.to_str().unwrap(),
+                )
+                .unwrap();
+                let line = out["content"].as_str().unwrap();
+                assert!(Path::new(line).is_absolute(), "{line}");
+                assert_eq!(
+                    dunce::canonicalize(line).unwrap(),
+                    dunce::canonicalize(&file).unwrap()
+                );
+                assert_eq!(out["files"], json!([line]));
+            }
+        });
     }
 
     #[test]
@@ -550,7 +693,7 @@ mod tests {
         );
         assert_eq!(super::super::format_tool_path(win_path, false), win_path);
 
-        let regex = regex::Regex::new("needle").unwrap();
+        let matcher = grep_regex::RegexMatcher::new("needle").unwrap();
         let opts = Options {
             mode: "content".into(),
             before: 0,
@@ -560,11 +703,10 @@ mod tests {
             multiline: false,
         };
         let (lines, count) = search_file(
-            &regex,
+            &matcher,
             "first\nneedle here\n",
-            Path::new(r"src\sub\file.rs"),
+            &format_search_path(Path::new(r"src\sub\file.rs"), ".", true),
             &opts,
-            true,
         );
         assert_eq!(count, 1);
         assert_eq!(lines, vec!["src/sub/file.rs:2:needle here"]);

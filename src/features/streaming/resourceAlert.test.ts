@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { createReconnectSystemCallback, createStreamCallbacks } from './createStreamCallbacks';
 import { nextResourceAlertToast } from './resourceAlert';
+import { useChatStore } from '../../stores/useChatStore';
 
 vi.mock('../../api', () => ({ getConversation: vi.fn(), getContextSize: vi.fn(), getAttachmentUrl: vi.fn(), compactConversation: vi.fn() }));
 vi.mock('../../api/conversations', () => ({ persistMessages: vi.fn() }));
@@ -27,6 +28,16 @@ function harness(active = true) {
   const updates = () => setMessagesFor.mock.calls.length + setMessages.mock.calls.length;
   return { callbacks: createStreamCallbacks(ctx), context: ctx, onResourceAlert, updates, message: () => messages[messages.length - 1] };
 }
+
+it('keeps a line per undelivered attachment across reconnect without changing chat history', () => {
+  const { context, callbacks, updates } = harness();
+  const reconnect = createReconnectSystemCallback({ ...context, convId: 'test', showResourceAlert: vi.fn() });
+  callbacks.onSystemEvents('media_notice', 'a.mp3: enable Audio', {});
+  callbacks.onSystemEventsLight('media_notice', 'b.pdf: cannot decode', {});
+  reconnect('media_notice', 'a.mp3: enable Audio', {});
+  expect(useChatStore.getState().mediaNotices.test).toEqual(['a.mp3: enable Audio', 'b.pdf: cannot decode']);
+  expect(updates()).toBe(0);
+});
 
 describe('compaction notices', () => {
   it('shows one notice when MainContent reconnects to a running turn', () => {

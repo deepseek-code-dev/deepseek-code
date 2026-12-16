@@ -3,7 +3,7 @@ use crate::cost_tracker::{BudgetCheckResult, CostTracker};
 use crate::db::session_store::GlobalSetting;
 use crate::db::session_store::Stores;
 use crate::mcp::McpToolRegistry;
-use crate::native_engine::provider_manager::{InputKind, ProviderManager};
+use crate::native_engine::provider_manager::ProviderManager;
 use crate::native_engine::tool_loop::{EngineEvent, ToolLoopExecutor};
 use crate::permissions::{
     audit::{AuditAction, AuditEntry},
@@ -119,11 +119,44 @@ pub(crate) struct SessionRequestOptions {
     response_schema: Option<Value>,
     standalone_frontend: bool,
     workspace_path: Option<String>,
+    // Resolved at admission, before a later compaction can replace the first prompt.
     reasoning_mode: Option<ReasoningMode>,
+    // Only the automatic catalog choice, never a user override or a task ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    browser_resident: Option<bool>,
     effort: Option<String>,
     max_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_origin: Option<crate::prompt::SessionOrigin>,
+}
+
+impl SessionRequestOptions {
+    fn for_turn(request: &ChatRequest, previous: Option<&Self>) -> Self {
+        // Never classify a wakeup, summary or a display-only history in place
+        // of the original prompt. The host's explicit mode always wins. Keep
+        // permission policy out of this snapshot: the live host supplies it.
+        let reasoning_mode = request.reasoning_mode.clone().or_else(|| {
+            previous
+                .filter(|saved| saved.effort == request.effort)
+                .and_then(|saved| saved.reasoning_mode.clone())
+        });
+        Self {
+            reasoning_mode: reasoning_mode.or_else(|| {
+                let first = request.messages.iter().find(|m| m["role"] == "user")?;
+                Some(analyze_complexity(
+                    first["content"].as_str().unwrap_or_default(),
+                ))
+            }),
+            browser_resident: previous.and_then(|saved| saved.browser_resident),
+            response_schema: request.response_schema.clone(),
+            system_prompt: request.system_prompt.clone(),
+            standalone_frontend: request.standalone_frontend,
+            workspace_path: request.workspace_path.clone(),
+            effort: request.effort.clone(),
+            max_tokens: request.max_tokens,
+            session_origin: request.session_origin.clone(),
+        }
+    }
 }
 
 enum TurnPurpose {
@@ -348,6 +381,7 @@ pub struct QueryEngine {
     auto_manual_interactive: std::sync::atomic::AtomicBool,
     permission_host_available: std::sync::atomic::AtomicBool,
     local_goal_frontend: std::sync::atomic::AtomicBool,
+    vault_frontend: std::sync::atomic::AtomicBool,
     /// The active history's estimated tokens and the model window, snapshotted
     /// by an interactive host. `None` keeps CompactContext unavailable.
     context_usage: std::sync::Mutex<Option<(u64, u64)>>,
@@ -625,6 +659,12 @@ impl QueryEngine {
         if crate::services::compaction::native::has_foreign_window(&history, &provider) {
             (history, boundary) =
                 shard.read(|r| r.readable_history_before(&provider.provider.api_format, before))?;
+        } else {
+            crate::services::compaction::replay_saved_microcompact(
+                &shard,
+                boundary.as_deref(),
+                &mut history,
+            )?;
         }
         let native = crate::services::compaction::native::supports(&provider);
         self.generate_replay_compaction(
@@ -657,11 +697,8 @@ impl QueryEngine {
             Self::saved_request_template(&shard, &provider, model_selector)?;
         request.messages = history;
         request.context_boundary = boundary;
-        let mut turn = self.prepare_replay(&shard, request).await?;
+        let turn = self.prepare_replay(&shard, request).await?;
         let durable = turn.executor.compaction_history(..)?;
-        if !native {
-            turn.executor.apply_reasoning_prompt();
-        }
         turn.executor
             .generate_compaction_snapshot(
                 &shard,
@@ -726,6 +763,9 @@ impl QueryEngine {
         else {
             anyhow::bail!("Cannot prepare a summary request");
         };
+        // Retained-token estimates use the same main request as a resumed turn.
+        // Compaction itself renders only the canonical history.
+        turn.executor.prepare_session_prefix()?;
         turn.executor.restore_request_context().await?;
         Ok(turn)
     }
@@ -946,6 +986,7 @@ impl QueryEngine {
             auto_manual_interactive: std::sync::atomic::AtomicBool::new(false),
             permission_host_available: std::sync::atomic::AtomicBool::new(true),
             local_goal_frontend: std::sync::atomic::AtomicBool::new(false),
+            vault_frontend: std::sync::atomic::AtomicBool::new(false),
             context_usage: std::sync::Mutex::new(None),
             bundled_resources: Arc::default(),
             owned_children: Default::default(),
@@ -973,8 +1014,12 @@ impl QueryEngine {
     }
 
     pub fn with_mcp_registry(mut self, registry: Arc<McpToolRegistry>) -> Self {
-        self.mcp_registry = Some(registry);
+        self.set_mcp_registry(registry);
         self
+    }
+
+    pub fn set_mcp_registry(&mut self, registry: Arc<McpToolRegistry>) {
+        self.mcp_registry = Some(registry);
     }
 
     pub fn with_skills_manager(mut self, manager: Arc<Mutex<SkillsManager>>) -> Self {
@@ -1016,6 +1061,11 @@ impl QueryEngine {
         self.local_goal_frontend
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
+    /// Only for turns authorized by the attached local foreground terminal.
+    pub fn set_vault_frontend(&self, enabled: bool) {
+        self.vault_frontend
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
     /// Only an interactive host that can show the next prompt sets this.
     pub fn set_context_usage(&self, usage: Option<(u64, u64)>) {
         *self
@@ -1039,7 +1089,27 @@ impl QueryEngine {
             user_id: None,
             workspace_path,
         };
-        self.permission_manager.check_permission(&context)
+        self.permission_manager
+            .evaluate_with_github(&context, &|| {
+                let workspace =
+                    std::path::Path::new(context.workspace_path.as_deref().unwrap_or("."));
+                let Ok(settings) = crate::services::customization::load_for_workspace(
+                    self.db_manager.data_dir(),
+                    workspace,
+                ) else {
+                    return false;
+                };
+                crate::services::agents::for_session(&self.db_manager, conversation_id).is_ok_and(
+                    |agent| {
+                        settings.can_offer_builtin(
+                            "GitHub",
+                            agent.as_ref().and_then(|a| a.tools.as_deref()),
+                            false,
+                        )
+                    },
+                )
+            })
+            .result
     }
 
     /// Apply an enabled skill to the normal conversation executor and stream real results.
@@ -1273,6 +1343,9 @@ impl QueryEngine {
     ) -> Result<std::ops::ControlFlow<mpsc::Receiver<EngineEvent>, PreparedTurn>> {
         let replay = matches!(purpose, TurnPurpose::Summary);
         let hook_wake = matches!(purpose, TurnPurpose::HookWake);
+        use crate::db::session_store::settings::MODEL_REQUEST_OPTIONS;
+        let previous = selected.read(|r| r.setting(MODEL_REQUEST_OPTIONS))?;
+        let mut options = SessionRequestOptions::for_turn(&request, previous.as_ref());
         let applied_compaction = if replay {
             request.context_boundary.clone()
         } else {
@@ -1401,7 +1474,29 @@ impl QueryEngine {
             Some(&workspace),
         );
         let customization = crate::services::customization::load(&plugin_context.paths.data_dir)?
-            .with_mode(&mode)
+            .with_mode(&mode);
+        // Probe only to choose the session default. A backend coming online
+        // later must not reorder the catalog; ToolLoad and explicit settings
+        // still work, and execution always verifies the current endpoint.
+        let browser = if customization.loading("Browser").on_demand
+            && !customization.tool_loading.contains_key("Browser")
+            && !customization.is_disabled("Browser")
+        {
+            use crate::tools::browser::Backend;
+            match options.browser_resident {
+                Some(true) => Backend::discover().ok(),
+                Some(false) => None,
+                None => {
+                    let backend = Backend::probe().await;
+                    options.browser_resident = Some(backend.is_some());
+                    backend
+                }
+            }
+        } else {
+            None
+        };
+        let customization = customization
+            .with_browser_available(browser.is_some())
             .with_edit_profile(edit_tool_profile);
         let memory = match crate::services::memory_files::config(&plugin_context) {
             Ok(config) => config,
@@ -1416,13 +1511,13 @@ impl QueryEngine {
             .flatten()
             .collect::<Vec<_>>()
             .join("\n\n");
-        request.system_prompt = Some(crate::prompt::compose_customized(
+        let (system, file_editing_slot) = crate::prompt::compose_request_template(
             Some(&additional),
-            prompt_profile,
             &customization.system_prompt,
             &memory,
             &crate::prompt::runtime_assistant_name(&plugin_context.paths.data_dir),
-        ));
+        );
+        request.system_prompt = Some(system);
         let snapshot_root = plugin_context.paths.data_dir.clone();
         let snapshot_session = conv_id.clone();
         let snapshot_workspace = workspace.clone();
@@ -1455,7 +1550,10 @@ impl QueryEngine {
         })
         .await?;
         let workspace_path = workspace.to_string_lossy().into_owned();
-        let mut discovered_skills = crate::services::plugins::skill_commands(&plugin_context)?;
+        let mut discovered_skills = crate::services::plugins::skill_commands_for_workspace(
+            &plugin_context,
+            Some(&workspace),
+        )?;
         crate::skills::SkillsManager::with_path(plugin_context.paths.data_dir.join("skills"))
             .ensure_installed()?;
         discovered_skills.extend(crate::skills::discovery::discover(
@@ -1607,6 +1705,10 @@ impl QueryEngine {
             })
             .map(|tool| crate::prompt::catalog_revision(&tool.name, tool))
             .collect::<Result<Vec<_>>>()?;
+        let vault_frontend = self.vault_frontend.load(std::sync::atomic::Ordering::Relaxed)
+            && self
+                .permission_host_available
+                .load(std::sync::atomic::Ordering::Relaxed);
         let (loadable_builtin, loadable_mcp) = if tool_load_available {
             let goal_proposals = self
                 .local_goal_frontend
@@ -1623,16 +1725,18 @@ impl QueryEngine {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .is_some();
-            let catalog = crate::native_engine::tool_loop::builtin_catalog_for_session(
+            let mut catalog = crate::native_engine::tool_loop::builtin_catalog_for_session(
                 prompt_profile,
                 true,
                 goal_proposals,
                 compaction_requests,
                 true,
                 true,
-                self.permission_host_available
-                    .load(std::sync::atomic::Ordering::Relaxed),
             );
+            catalog.extend(mcp_tools.iter().filter(|tool| crate::mcp::tool_executor::is_resource_tool(&tool.name)).cloned());
+            if self.mcp_registry.is_none() {
+                catalog.retain(|tool| tool.name != "McpInstall");
+            }
             let catalog = customization.described(catalog);
             crate::native_engine::tool_loop::loadable_tool_lists(
                 &customization,
@@ -1652,6 +1756,7 @@ impl QueryEngine {
         let first_message_root = plugin_context.paths.data_dir.clone();
         let first_message_session = conv_id.clone();
         let experience_enabled = crate::experience::enabled(&plugin_context);
+        let knowledge_enabled = crate::project_knowledge::enabled(&plugin_context);
         let experience_workspace =
             (!crate::experience::is_internal_workspace(&workspace, &self.workspaces_dir))
                 .then(|| workspace.clone());
@@ -1664,6 +1769,7 @@ impl QueryEngine {
             available_skills_listing,
             inline_skills,
             experience,
+            knowledge,
             set_changes,
             mcp_changes,
         ) = tokio::task::spawn_blocking(move || {
@@ -1701,7 +1807,15 @@ impl QueryEngine {
                 .iter()
                 .map(|entry| entry.name.clone())
                 .collect::<Vec<_>>();
-            let changes = (has_user_message && !replay)
+            let observe_changes = has_user_message && !replay;
+            let mut knowledge = crate::prompt::knowledge::prepare(
+                &first_message_root,
+                &first_message_session,
+                experience_workspace.as_deref(),
+                knowledge_enabled,
+                observe_changes,
+            );
+            let changes = observe_changes
                 .then(|| {
                     let (now, gone) = if tool_load_available {
                         crate::prompt::set_changes(
@@ -1762,10 +1876,11 @@ impl QueryEngine {
                         updated,
                         new_experience,
                         removed_experience,
+                        std::mem::take(&mut knowledge.changes),
                     )
                 })
                 .flatten();
-            let mcp_changes = (has_user_message && !replay)
+            let mcp_changes = observe_changes
                 .then(|| {
                     crate::prompt::mcp_changes_reminder(
                         &first_message_root,
@@ -1779,6 +1894,7 @@ impl QueryEngine {
                 available_skills,
                 inline_skills,
                 experience,
+                knowledge,
                 changes,
                 mcp_changes,
             )
@@ -1901,15 +2017,14 @@ impl QueryEngine {
             Ok(())
         })
         .await??;
-        // The first user message opens with the stable session context; skills
-        // whose message a compaction removed follow, as in the reference CLI.
+        // Keep the host sources classified until the main request is rendered.
         let (user_instructions, project_instructions) =
             crate::project_instructions::reminder_parts(&instructions);
         let memory_session = selected.clone();
         let memory_context = plugin_context.clone();
         let (file_memory, resident_indexes, turn_context) = {
             use crate::services::memory_files::FileMemory;
-            let memory = Some(FileMemory::session(&memory_context, memory_session.id())?);
+            let memory = Some(FileMemory::from_session(&memory_context, memory_session.clone(), None)?);
             if applied_compaction.is_none() {
                 crate::services::memory_files::prompt::Admission::ensure_first_prefix(
                     &memory_session,
@@ -1940,7 +2055,7 @@ impl QueryEngine {
                 None
             }
         };
-        let context_reminders = crate::prompt::SessionReminders {
+        let mut context_reminders = crate::prompt::SessionReminders {
             user_instructions,
             environment: Some(environment),
             project_instructions,
@@ -1950,6 +2065,7 @@ impl QueryEngine {
                 memory.profile_enabled,
             )?,
             experience,
+            knowledge: None,
             standalone_frontend,
             loadable_tools,
             available_skills: available_skills_listing,
@@ -2038,16 +2154,10 @@ impl QueryEngine {
             }
         }
 
-        let reasoning_mode = request.reasoning_mode.clone().unwrap_or_else(|| {
-            let first_user_msg = request
-                .messages
-                .iter()
-                .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
-                .and_then(|m| m.get("content"))
-                .and_then(|c| c.as_str())
-                .unwrap_or("");
-            analyze_complexity(first_user_msg)
-        });
+        let reasoning_mode = options
+            .reasoning_mode
+            .clone()
+            .unwrap_or(ReasoningMode::Quick);
 
         tracing::info!(
             module = "EngineCore",
@@ -2111,7 +2221,10 @@ impl QueryEngine {
         if max_tokens == 0 {
             anyhow::bail!("max_tokens must be positive");
         }
-        if let Some(context) = provider.model.context_window {
+        // The CLI admits a durable transcript, not a model request. Check its
+        // budget in replay_window, after rendering tool previews and reminders.
+        let cli_turn = standalone_frontend && request.assistant_message_id.is_some();
+        if let Some(context) = provider.model.context_window.filter(|_| !cli_turn) {
             let estimated =
                 crate::native_engine::token_counter::TokenCounter::estimate(&request.messages)
                     as u64;
@@ -2161,7 +2274,7 @@ impl QueryEngine {
         } else {
             None
         };
-        let history = crate::db::session_store::ExecutorHistory::Session(selected);
+        let history = crate::db::session_store::ExecutorHistory::Session(selected.clone());
         // The monitor samples disk pressure for the turn's actual workspace, so
         // a conversation on another mount is measured instead of the data dir.
         if !replay {
@@ -2202,7 +2315,7 @@ impl QueryEngine {
         .with_read_only_shell(agent.as_ref().is_some_and(|d| d.read_only_shell))
         .with_prompt_profile(prompt_profile)
         .with_edit_tool_profile(edit_tool_profile)
-        .with_session_reminders(context_reminders)
+        .with_browser(browser)
         .with_turn_context(turn_context)
         .with_bundled_resources(self.bundled_resources.clone())
         .with_search_config_path(search_config_path)
@@ -2229,6 +2342,7 @@ impl QueryEngine {
             self.local_goal_frontend
                 .load(std::sync::atomic::Ordering::Relaxed),
         )
+        .with_vault_frontend(vault_frontend)
         .with_context_usage(
             *self
                 .context_usage
@@ -2245,6 +2359,7 @@ impl QueryEngine {
             self.resource_monitor.clone()
         });
         executor.compaction_gate = compaction_gate;
+        executor.file_editing_slot = file_editing_slot;
 
         if let Some(memory) = file_memory {
             executor = executor.with_file_memory(memory);
@@ -2258,6 +2373,12 @@ impl QueryEngine {
 
         if let Some(ref registry) = self.mcp_registry {
             executor = executor.with_mcp_registry(registry.clone());
+        }
+        (context_reminders.knowledge, executor.knowledge_hints) =
+            knowledge.finish(|| executor.tool_definitions())?;
+        executor = executor.with_session_reminders(context_reminders);
+        if !replay && previous.as_ref() != Some(&options) {
+            selected.write(|w| w.set_setting(MODEL_REQUEST_OPTIONS, &options))?;
         }
         Ok(std::ops::ControlFlow::Continue(PreparedTurn {
             executor,
@@ -2302,17 +2423,6 @@ impl QueryEngine {
             .recompact_foreign_native_boundary(&selected, &mut request)
             .await?;
         let conv_id = request.conversation_id.clone();
-        let options = SessionRequestOptions {
-            response_schema: request.response_schema.clone(),
-            system_prompt: request.system_prompt.clone(),
-            standalone_frontend: request.standalone_frontend,
-            workspace_path: request.workspace_path.clone(),
-            reasoning_mode: request.reasoning_mode.clone(),
-            effort: request.effort.clone(),
-            max_tokens: request.max_tokens,
-            session_origin: request.session_origin.clone(),
-        };
-        let option_store = selected.clone();
         let PreparedTurn {
             mut executor,
             history,
@@ -2321,7 +2431,7 @@ impl QueryEngine {
             sender: event_tx,
         } = match self
             .prepare_turn(
-                selected,
+                selected.clone(),
                 request,
                 if hook_wake {
                     TurnPurpose::HookWake
@@ -2338,18 +2448,10 @@ impl QueryEngine {
         if let Some(notice) = recompaction_notice {
             let _ = event_tx.send(EngineEvent::CompactionNotice(notice)).await;
         }
-        use crate::db::session_store::settings::MODEL_REQUEST_OPTIONS;
-        if option_store
-            .read(|r| r.setting(MODEL_REQUEST_OPTIONS))?
-            .as_ref()
-            != Some(&options)
-        {
-            option_store.write(|w| w.set_setting(MODEL_REQUEST_OPTIONS, &options))?;
-        }
         let event_tx_for_turn = event_tx.clone();
         if executor.super_agent_role.is_router() {
             self.permission_manager
-                .own_router_policy(&option_store, &lease)?;
+                .own_router_policy(&selected, &lease)?;
         }
         let execution_lease = Some(lease);
         // Ownership stays with the executor for its entire task lifetime,
@@ -2953,14 +3055,27 @@ impl QueryEngine {
             )
             .await;
         }
-        let mut waiters = self.answer_waiters.lock().await;
-        if let Some(tx) = waiters.remove(conv_id) {
+        self.resume_with_question_answer(conv_id, Some(answer)).await
+    }
+
+    /// A host can resolve a question without supplying user text. Dropping its
+    /// one-shot sender wakes just that tool, not the whole turn.
+    pub async fn resume_with_question_answer(
+        &self,
+        request_id: &str,
+        answer: Option<String>,
+    ) -> Result<()> {
+        let tx = self
+            .answer_waiters
+            .lock()
+            .await
+            .remove(request_id)
+            .ok_or_else(|| anyhow!("No pending AskUserQuestion for request {request_id}"))?;
+        if let Some(answer) = answer {
             tx.send(answer)
                 .map_err(|_| anyhow!("Failed to send answer: receiver already dropped"))?;
-            Ok(())
-        } else {
-            anyhow::bail!("No pending AskUserQuestion for conversation {}", conv_id)
         }
+        Ok(())
     }
 
     pub async fn record_tool_call(
@@ -3099,81 +3214,22 @@ pub(super) fn skill_listing_line(
     line
 }
 
-/// Non-text media carried by a content part. Images are deliberately not
-/// classified: their capability metadata may be stale, so the endpoint decides.
-fn part_input_kind(part: &Value) -> Option<InputKind> {
-    match part["type"].as_str().unwrap_or("") {
-        "input_audio" | "audio" => return Some(InputKind::Audio),
-        "video" => return Some(InputKind::Video),
-        _ => {}
-    }
-    if part.get("input_audio").is_some() {
-        return Some(InputKind::Audio);
-    }
-    if part.get("video").is_some() {
-        return Some(InputKind::Video);
-    }
-    if part.get("image").is_some() || part.get("image_url").is_some() {
-        return None;
-    }
-    let declared = part["type"].as_str().unwrap_or("");
-    let carries_file = matches!(declared, "document" | "input_file" | "file")
-        || ["document", "file", "inlineData", "inline_data", "fileData", "file_data"]
-            .iter()
-            .any(|key| part.get(*key).is_some());
-    if !carries_file {
-        return None;
-    }
-    match media_type(part)? {
-        mime if mime.eq_ignore_ascii_case("application/pdf") => Some(InputKind::Pdf),
-        mime if mime.starts_with("video/") => Some(InputKind::Video),
-        mime if mime.starts_with("audio/") => Some(InputKind::Audio),
-        _ => None,
-    }
-}
-
-/// Media type under any wire spelling a provider block may use.
-fn media_type(value: &Value) -> Option<&str> {
-    match value {
-        Value::Object(map) => {
-            for key in ["media_type", "mediaType", "mime_type", "mimeType"] {
-                if let Some(mime) = map.get(key).and_then(Value::as_str) {
-                    return Some(mime);
-                }
-            }
-            map.values().find_map(media_type)
-        }
-        Value::Array(items) => items.iter().find_map(media_type),
-        _ => None,
-    }
-}
-
 fn validate_model_input(
     model: &crate::native_engine::provider_manager::ModelConfig,
     messages: &[Value],
 ) -> Result<()> {
     for message in messages.iter().filter(|m| m["role"] == "user") {
         let content = &message["content"];
-        if content.as_str().is_some_and(|s| !s.is_empty()) && !model.supports_text {
+        if content.as_str().is_some_and(|s| !s.is_empty()) && model.accepts("text") == Some(false) {
             anyhow::bail!("Selected model does not accept Text input");
         }
         if let Some(parts) = content.as_array() {
             for part in parts {
                 match part["type"].as_str().unwrap_or("") {
-                    "text" | "input_text" if !model.supports_text => {
+                    "text" | "input_text" if model.accepts("text") == Some(false) => {
                         anyhow::bail!("Selected model does not accept Text input")
                     }
                     _ => {}
-                }
-                // Only a catalogue entry that omits the kind rejects locally;
-                // unknown models stay with the endpoint.
-                if let Some(kind) = part_input_kind(part) {
-                    if model.accepts_input(kind) == Some(false) {
-                        anyhow::bail!(
-                            "Selected model does not accept {} input",
-                            kind.label()
-                        );
-                    }
                 }
             }
         }
@@ -3183,6 +3239,37 @@ fn validate_model_input(
 
 #[cfg(test)]
 mod skill_listing_tests {
+    #[test]
+    fn turn_options_reuse_resolved_reasoning_but_honor_host_changes() {
+        use super::{ChatRequest, ReasoningMode, SessionRequestOptions};
+        use serde_json::json;
+
+        let mut request: ChatRequest = serde_json::from_value(json!({
+            "conversation_id":"fixture", "model":"fixture", "effort":"xhigh",
+            "messages":[{"role":"user","content":"Which format?"}]
+        }))
+        .unwrap();
+        let first = SessionRequestOptions::for_turn(&request, None);
+        assert_eq!(first.reasoning_mode, Some(ReasoningMode::Deep));
+        for messages in [
+            json!([]),
+            json!([{"role":"user","content":"<task-notification>done"}]),
+            json!([{"role":"user","origin":"compaction","content":[{"type":"text","text":"summary"}]}]),
+        ] {
+            request.messages = serde_json::from_value(messages).unwrap();
+            let next = SessionRequestOptions::for_turn(&request, Some(&first));
+            assert_eq!(next.reasoning_mode, first.reasoning_mode);
+        }
+        request.reasoning_mode = Some(ReasoningMode::Standard);
+        let explicit = SessionRequestOptions::for_turn(&request, Some(&first));
+        assert_eq!(explicit.reasoning_mode, request.reasoning_mode);
+        request.reasoning_mode = None;
+        request.effort = Some("off".into());
+        let changed = SessionRequestOptions::for_turn(&request, Some(&first));
+        assert_eq!(changed.effort, request.effort);
+        assert_eq!(changed.reasoning_mode, Some(ReasoningMode::Quick));
+    }
+
     #[test]
     fn skills_are_listed_as_text_lines_with_context() {
         assert_eq!(
@@ -3232,7 +3319,7 @@ mod provider_input_tests {
         for kind in ["image", "image_url", "input_image"] {
             assert!(validate_model_input(&model,&[serde_json::json!({"role":"user","content":[{"type":kind,"image_url":{"url":"data:image/png;base64,AA=="}}]})]).is_ok());
         }
-        model.supports_text = false;
+        model.input = Some(vec!["image".into()]);
         assert!(validate_model_input(
             &model,
             &[serde_json::json!({"role":"user","content":"hello"})]
@@ -3241,20 +3328,20 @@ mod provider_input_tests {
     }
 
     #[test]
-    fn declared_non_text_input_kinds_are_enforced() {
+    fn media_is_handled_by_delivery_not_rejected_at_turn_start() {
         let model: crate::native_engine::provider_manager::ModelConfig = serde_json::from_value(
             serde_json::json!({"id":"kimi-k3.1-pro","name":"Kimi","enabled":true,"supports_web_search":false}),
         )
         .unwrap();
         let audio = serde_json::json!({"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}}]});
-        assert!(validate_model_input(&model, &[audio.clone()]).is_err());
+        assert!(validate_model_input(&model, &[audio.clone()]).is_ok());
         let video = serde_json::json!({"role":"user","content":[{"type":"video","source":{"media_type":"video/mp4","data":"AA=="}}]});
         assert!(validate_model_input(&model, &[video]).is_ok());
         let document = serde_json::json!({"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"AA=="}}]});
-        assert!(validate_model_input(&model, &[document]).is_err());
+        assert!(validate_model_input(&model, &[document]).is_ok());
         // Gemini-style inline blocks are classified by their media type.
         let inline_pdf = serde_json::json!({"role":"user","content":[{"inlineData":{"mimeType":"application/pdf","data":"AA=="}}]});
-        assert!(validate_model_input(&model, &[inline_pdf]).is_err());
+        assert!(validate_model_input(&model, &[inline_pdf]).is_ok());
         let inline_video = serde_json::json!({"role":"user","content":[{"inline_data":{"mime_type":"video/webm","data":"AA=="}}]});
         assert!(validate_model_input(&model, &[inline_video]).is_ok());
         // Extracted text attachments are not gated by a media kind.

@@ -91,7 +91,7 @@ export interface ProviderConfig {
     id: string;
     name: string;
     enabled: boolean;
-    supports_vision?: boolean;
+    input?: string[];
     supports_web_search?: boolean;
   }>;
   web_search_strategy?: string;

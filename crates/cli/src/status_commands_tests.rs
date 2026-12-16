@@ -215,6 +215,43 @@ async fn auxiliary_search_cannot_replace_live_parent_context() {
 }
 
 #[tokio::test]
+async fn pre_turn_context_uses_cached_input_and_only_new_history() {
+    use crate::session_commands::{active_history, status_bar};
+    let (_root, session) = fixture("fixture", Some(258_000)).await;
+    session
+        .store
+        .append(&session.id, "user", &"x".repeat(682_225))
+        .unwrap();
+    let main = json!({"id":"main", "source":"native_engine", "model":"fixture",
+        "providerId":"fixture", "status":"completed", "startedAt":1,
+        "normalizedUsage":{"input_uncached":215,"cache_read":133376},
+        "contextUsage":{"estimated_input_tokens":227409}});
+    save_snapshot(&session, main);
+    // The assistant's final reply ("fixture") was not part of the measured input.
+    assert_eq!(active_history(&session).unwrap(), (2, 133_594));
+    assert_eq!(
+        status_bar(&session).await.context_usage.as_deref(),
+        Some("(133.6k/258k)")
+    );
+    assert_eq!(status_bar(&session).await.context_note, None);
+
+    session
+        .store
+        .append(&session.id, "user", &"y".repeat(225_000))
+        .unwrap();
+    assert_eq!(active_history(&session).unwrap(), (3, 208_594));
+    assert_eq!(
+        status_bar(&session).await.context_note.as_ref().map(|note| note.text.as_str()),
+        Some("0% until auto-compact")
+    );
+    assert_eq!(
+        status_bar(&session).await.context_usage.as_deref(),
+        Some("(208.6k/258k)")
+    );
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_committed_compaction_replaces_pre_compaction_usage_and_counts_once() {
     let (_root, session) = fixture("gpt-6-astra", Some(128000)).await;
     session.store.append(&session.id, "user", "task").unwrap();
@@ -237,6 +274,7 @@ async fn a_committed_compaction_replaces_pre_compaction_usage_and_counts_once() 
         })
         .unwrap()
         .unwrap();
+    assert!(crate::session_commands::status_bar(&session).await.context_note.is_some());
     let prepared =
         deepseek_code_core::services::compaction::prepare(&session.store.db, &session.id).unwrap();
     deepseek_code_core::services::compaction::commit(
@@ -251,6 +289,7 @@ async fn a_committed_compaction_replaces_pre_compaction_usage_and_counts_once() 
     )
     .unwrap()
     .expect("a boundary");
+    assert!(crate::session_commands::status_bar(&session).await.context_note.is_none());
     let boundary_id = boundary.id.clone();
     let estimate = deepseek_code_core::services::context_usage::estimated_after_compaction(
         &session.store,
@@ -261,6 +300,10 @@ async fn a_committed_compaction_replaces_pre_compaction_usage_and_counts_once() 
     .unwrap()
     .expect("a post-compaction estimate");
     assert!(estimate.complete, "{estimate:?}");
+    assert_eq!(
+        crate::session_commands::active_history(&session).unwrap(),
+        (1, estimate.tokens as usize)
+    );
     let report = consistent_report(&session).await;
     assert_eq!(field(&report, "Compactions"), "1");
     let usage = field(&report, "Context usage");

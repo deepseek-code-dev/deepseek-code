@@ -2,6 +2,8 @@ import CopyButton from '../trajectory/CopyButton';
 import React from 'react';
 import UserContentBlocks from './UserContentBlocks';
 import { turnLabel } from './turnTiming';
+import { useI18n } from '../../hooks/useI18n';
+import { useWorkspaceModeStore } from '../../stores/useWorkspaceModeStore';
 import { contentBlocks, hasUnavailableImages, type UserContent } from '../../utils/userContent';
 import WorkDetails from '../trajectory/WorkDetails';
 import { messageSteps } from '../trajectory/model';
@@ -69,13 +71,17 @@ const MessageList = React.memo<MessageListProps>(({
   onToggleExpand, onResend, onEdit, onBranch, onOpenDocument, onSetMessages,
   messageContentRefs, onOpenResearch, onInspect, t,
 }) => {
+  // The turn label follows the app language even when callers pass their own `t`.
+  const i18n = useI18n();
   const showCodingView = useGeneralSettingsStore(state => state.showCodingView);
+  // Code mode shows written files as diffs and in the file tree, not as document cards.
+  const documentOptions = { includeWrites: useWorkspaceModeStore(state => state.mode) !== 'code' };
   const visibleMessages = messages.map((msg, idx) => ({ msg, idx })).filter(({ msg, idx }) => {
     if (!readingMode) return true;
     // The running answer has no text yet; keep it so its reply indicator stays visible.
     if (loading && idx === messages.length - 1 && msg.role === 'assistant') return true;
     if (msg.is_summary === 1 || msg.is_compact_boundary || !['user', 'assistant'].includes(msg.role)) return false;
-    return msg.role === 'user' || messageSteps(msg).some(step => step.kind === 'text' && step.text?.trim()) || normalizeMessageDocuments(msg).length > 0 || msg.codeImages?.length > 0;
+    return msg.role === 'user' || messageSteps(msg).some(step => step.kind === 'text' && step.text?.trim()) || normalizeMessageDocuments(msg, documentOptions).length > 0 || msg.codeImages?.length > 0;
   });
   return (
     <div className="conversation-content" onClickCapture={event => {
@@ -102,7 +108,7 @@ const MessageList = React.memo<MessageListProps>(({
       {visibleMessages.map(({ msg, idx }, visibleIndex) => {
         const readingDivider = readingMode && visibleIndex > 0 && visibleMessages[visibleIndex - 1].msg.role !== msg.role;
         const isCurrentlyStreaming = loading && idx === messages.length - 1;
-        const timingLabel = msg.role === 'assistant' && (msg.turn?.status !== 'running' || loading) && !messages.slice(0, idx).some(previous => previous.role === 'assistant' && previous.turn?.turnId === msg.turn?.turnId) ? turnLabel(msg.turn) : null;
+        const timingLabel = msg.role === 'assistant' && (msg.turn?.status !== 'running' || loading) && !messages.slice(0, idx).some(previous => previous.role === 'assistant' && previous.turn?.turnId === msg.turn?.turnId) ? turnLabel(msg.turn, i18n.t) : null;
         const isPairStart = msg.role === 'user' && (idx === 0 || messages[idx - 1]?.role === 'assistant');
         return (
         <div key={msg.id || idx} data-message-index={idx} className="group" style={{ marginBottom: isPairStart && idx > 0 ? '28px' : 'var(--msg-gap)' }}>
@@ -110,16 +116,16 @@ const MessageList = React.memo<MessageListProps>(({
           {(msg.is_summary === 1 || msg.is_compact_boundary) && (
             <div className="flex items-center gap-3 mb-5 mt-2">
               <div className="flex-1 h-px bg-deepseek-border" />
-              <span className="text-[12px] text-deepseek-textSecondary whitespace-nowrap">Context compacted above this point</span>
+              <span className="text-[12px] text-deepseek-textSecondary whitespace-nowrap">{i18n.t('chatChrome.compacted')}</span>
               <div className="flex-1 h-px bg-deepseek-border" />
             </div>
           )}
           {(msg.is_summary === 1 || msg.is_compact_boundary) ? null : msg.role === 'user' ? (
             !readingMode && !readOnly && editingMessageIdx === idx ? (
-              <div className="w-full bg-[#F0EEE7] dark:bg-deepseek-btnHover rounded-xl p-3 border border-black/5 dark:border-white/10">
-                <div className="bg-white dark:bg-black/20 rounded-lg border border-black/10 dark:border-white/10 focus-within:ring-2 focus-within:ring-blue-500/20 focus-within:border-blue-500 transition-all p-3">
+              <div className="w-full bg-deepseek-hover rounded-xl p-3 border border-deepseek-border">
+                <div className="bg-deepseek-input rounded-lg border border-deepseek-border focus-within:ring-2 focus-within:ring-accent/20 focus-within:border-accent transition-all p-3">
                   <textarea
-                    className="w-full bg-transparent text-deepseek-text outline-none resize-none text-[16px] leading-relaxed font-sans font-[350] block"
+                    className="message-edit-input w-full bg-transparent text-deepseek-text outline-none resize-none text-[16px] leading-relaxed font-sans font-[350] block"
                     value={editingContent}
                     onChange={(e) => {
                       onSetEditingContent?.(e.target.value);
@@ -147,14 +153,14 @@ const MessageList = React.memo<MessageListProps>(({
                   <div className="flex items-center gap-2 shrink-0">
                     <button
                       onClick={onEditCancel}
-                      className="px-3 py-1.5 text-[13px] font-medium text-deepseek-text bg-white dark:bg-deepseek-bg border border-black/10 dark:border-white/10 hover:bg-gray-50 dark:hover:bg-deepseek-hover rounded-lg transition-colors"
+                      className="btn btn-secondary"
                     >
                       {t('chat.cancelEdit')}
                     </button>
                     <button
                       onClick={onEditSave}
                       disabled={!editingContent.trim() || editingContent === extractTextContent(msg.content)}
-                      className="px-3 py-1.5 text-[13px] font-medium text-white bg-deepseek-text hover:bg-deepseek-textSecondary rounded-lg transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
+                      className="btn btn-primary"
                     >
                       {t('chat.saveEdit')}
                     </button>
@@ -175,7 +181,7 @@ const MessageList = React.memo<MessageListProps>(({
                     </div>
                   </div>
                 )}
-                {contentBlocks(msg.content) ? <UserContentBlocks content={msg.content} /> : !!extractTextContent(msg.content).trim() && (
+                {contentBlocks(msg.content) ? <UserContentBlocks content={msg.content} attachments={msg.attachments} /> : !!extractTextContent(msg.content).trim() && (
                   <div className="max-w-[85%] w-fit">
                     <div
                       className="conversation-text bg-[var(--msg-user-bg)] text-deepseek-text px-4 py-[10px] text-[15px] leading-relaxed font-sans font-[400] whitespace-pre-wrap break-words relative overflow-hidden"
@@ -212,7 +218,7 @@ const MessageList = React.memo<MessageListProps>(({
                       return (
                         <div className="bg-[#F0EEE7] dark:bg-deepseek-btnHover rounded-b-2xl px-3.5 pb-3 pt-1 -mt-[1px] relative" style={{ borderTopLeftRadius: 0, borderTopRightRadius: 0 }}>
                           <button onClick={() => onToggleExpand(idx)} className="text-[13px] text-deepseek-textSecondary hover:text-deepseek-text transition-colors">
-                            {expandedMessages.has(idx) ? 'Show less' : 'Show more'}
+                            {i18n.t(expandedMessages.has(idx) ? 'chatChrome.showLess' : 'chatChrome.showMore')}
                           </button>
                         </div>
                       );
@@ -225,8 +231,8 @@ const MessageList = React.memo<MessageListProps>(({
                     <span className="text-[12px] tabular-nums text-deepseek-textSecondary mr-1">{formatMessageTime(msg.created_at)}</span>
                   )}
                   <div className="message-actions flex items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
-                    {!readOnly && <button onClick={() => onResend?.(msg.content, idx)} className="p-1 text-deepseek-textSecondary hover:text-deepseek-text hover:bg-deepseek-hover rounded transition-colors" title="重新发送"><RotateCcw size={14} /></button>}
-                    {!readOnly && <button onClick={() => onEdit?.(msg.content, idx)} className="p-1 text-deepseek-textSecondary hover:text-deepseek-text hover:bg-deepseek-hover rounded transition-colors" title="编辑"><Pencil size={14} /></button>}
+                    {!readOnly && <button onClick={() => onResend?.(msg.content, idx)} className="p-1 text-deepseek-textSecondary hover:text-deepseek-text hover:bg-deepseek-hover rounded transition-colors" title={i18n.t('chatChrome.resend')} aria-label={i18n.t('chatChrome.resend')}><RotateCcw size={14} /></button>}
+                    {!readOnly && <button onClick={() => onEdit?.(msg.content, idx)} className="p-1 text-deepseek-textSecondary hover:text-deepseek-text hover:bg-deepseek-hover rounded transition-colors" title={i18n.t('chatChrome.edit')} aria-label={i18n.t('chatChrome.edit')}><Pencil size={14} /></button>}
                     <CopyButton key={`${conversationId}:${idx}`} text={extractTextContent(msg.content)} />
                   </div>
                 </div>}
@@ -234,7 +240,7 @@ const MessageList = React.memo<MessageListProps>(({
             )
           ) : (
             <div className="text-deepseek-text text-[16.5px] leading-normal mt-2">
-              {!readingMode && timingLabel && <div className="mb-4 text-sm tabular-nums text-deepseek-textSecondary" aria-label="Turn duration">{timingLabel}<div className="mt-3 h-px w-full bg-deepseek-border" /></div>}
+              {!readingMode && timingLabel && <div className="mb-4 text-sm tabular-nums text-deepseek-textSecondary" aria-label={i18n.t('chatChrome.turnDuration')}>{timingLabel}<div className="mt-3 h-px w-full bg-deepseek-border" /></div>}
               {/* Research badge */}
               {!readingMode && msg.research && (
                 <button
@@ -250,7 +256,7 @@ const MessageList = React.memo<MessageListProps>(({
                     <div className="text-[12.5px] font-medium text-[#2E7CF6] leading-tight">
                       {msg.research.completed
                         ? `Research complete · ${(msg.research.sources || []).length} sources`
-                        : msg.research.phase_label || 'Researching...'}
+                        : msg.research.phase_label || i18n.t('chatChrome.researching')}
                     </div>
                     {msg.research.plan?.title && (
                       <div className="text-[11px] text-[#2E7CF6]/70 leading-tight mt-0.5 truncate max-w-[400px]">
@@ -328,9 +334,9 @@ const MessageList = React.memo<MessageListProps>(({
                   ))}
                 </div>
               )}
-              {normalizeMessageDocuments(msg).length > 0 && (
+              {normalizeMessageDocuments(msg, documentOptions).length > 0 && (
                 <div className="mt-2 mb-1 space-y-2">
-                  {normalizeMessageDocuments(msg).map((doc, docIdx) => (
+                  {normalizeMessageDocuments(msg, documentOptions).map((doc, docIdx) => (
                     <DocumentCard
                       key={doc.id || `${idx}-${docIdx}`}
                       document={doc}
@@ -353,7 +359,7 @@ const MessageList = React.memo<MessageListProps>(({
                 <div className="my-3 space-y-2">
                   {(msg as any).codeImages.map((url: string, i: number) => (
                     <div key={i} className="rounded-lg overflow-hidden">
-                      <img src={withAuthToken(url)} alt={`图表 ${i + 1}`} className="max-w-full" />
+                      <img src={withAuthToken(url)} alt={i18n.t('chatChrome.chartAlt', { n: i + 1 })} className="max-w-full" />
                     </div>
                   ))}
                 </div>
@@ -361,7 +367,8 @@ const MessageList = React.memo<MessageListProps>(({
               {loading && idx === messages.length - 1 && !msg.content && !msg.searchStatus && normalizeDocumentDrafts(msg).length === 0 && !(msg.toolCalls && msg.toolCalls.length > 0) && (
                 <div role="status" className="flex items-center gap-2 ml-1 text-[14px] text-deepseek-textSecondary font-sans">
                   <span aria-hidden="true" className="shrink-0"><DeepSeekCodeLogo breathe style={{ width: '40px', height: '40px' }} /></span>
-                  <span>Working on it...</span>
+                  {/* The turn heading above already says it is working; keep the text for screen readers only. */}
+                  <span className={timingLabel ? 'sr-only' : ''}>{i18n.t('chatChrome.working')}</span>
                 </div>
               )}
               {loading && idx === messages.length - 1 && !msg.isThinking && (msg.content || (msg.searchStatus && msg.content)) && (

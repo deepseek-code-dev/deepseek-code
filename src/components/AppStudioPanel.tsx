@@ -3,7 +3,7 @@ import { invokeDesktop as invoke } from '../platform/native';
 import { Smartphone, Tablet, Monitor, Code, Database, Server, Globe, QrCode, Play, Share2, Download, X, ChevronRight, ChevronDown, Layers, Palette, Terminal, Loader2, CheckCircle2, ArrowRight, Sparkles, FileCode, Cpu, RefreshCw, FolderOpen, FileText } from 'lucide-react';
 
 type DeviceType = 'iphone14' | 'pixel7' | 'harmony' | 'tablet';
-type StudioTab = 'design' | 'code' | 'deploy' | 'api';
+type StudioTab = 'design' | 'code' | 'api';
 
 interface ScreenComponent {
   id: string; name: string; type: string; props: Record<string, any>;
@@ -35,10 +35,8 @@ const AppStudioPanel: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   const [projectName, setProjectName] = useState('');
   const [selectedTemplate, setSelectedTemplate] = useState('');
   const [project, setProject] = useState<AppProject | null>(null);
-  const [deployUrl, setDeployUrl] = useState('');
   const [generating, setGenerating] = useState(false);
   const [generatedFiles, setGeneratedFiles] = useState<{ path: string; content: string }[]>([]);
-  const [showExport, setShowExport] = useState(false);
   const [projects, setProjects] = useState<AppProject[]>(() => {
     try { return JSON.parse(localStorage.getItem('app_studio_projects') || '[]'); } catch { return []; }
   });
@@ -91,7 +89,6 @@ const AppStudioPanel: React.FC<{ onClose: () => void }> = ({ onClose }) => {
       setProjects(updated);
       localStorage.setItem('app_studio_projects', JSON.stringify(updated));
       setProject(project);
-      setShowExport(true);
     } catch (e) {
       console.error('Generation failed, using local preview:', e);
       // Fallback: generate preview HTML locally
@@ -100,15 +97,6 @@ const AppStudioPanel: React.FC<{ onClose: () => void }> = ({ onClose }) => {
 
     setGenerating(false);
   }, [projectName, selectedTemplate, projects]);
-
-  const handleExportToCode = () => {
-    // Navigate to Code workspace with project context
-    window.open(`#/code?project=${project?.id || ''}`, '_self');
-  };
-
-  const handleDeploy = () => {
-    setDeployUrl(`exp://127.0.0.1:8081`);
-  };
 
   const openInCode = () => {
     window.open('#/code', '_self');
@@ -132,7 +120,6 @@ const AppStudioPanel: React.FC<{ onClose: () => void }> = ({ onClose }) => {
           { id: 'design' as StudioTab, label: '设计', icon: Palette },
           { id: 'code' as StudioTab, label: '代码', icon: Code },
           { id: 'api' as StudioTab, label: 'API', icon: Database },
-          { id: 'deploy' as StudioTab, label: '部署', icon: Rocket },
         ].map(t => (
           <button key={t.id} onClick={() => setActiveTab(t.id)}
             className={`flex-1 flex items-center justify-center gap-1 py-2 text-[11px] font-medium transition-colors ${activeTab === t.id ? 'text-emerald-400 border-b-2 border-emerald-400' : 'text-deepseek-textSecondary hover:text-deepseek-text'}`}>
@@ -190,19 +177,7 @@ const AppStudioPanel: React.FC<{ onClose: () => void }> = ({ onClose }) => {
                 {generating ? '生成中...' : '创建项目'}
               </button>
 
-              {showExport && project && (
-                <div className="pt-2 border-t border-deepseek-border space-y-2">
-                  <div className="text-[11px] font-semibold text-deepseek-text uppercase tracking-wider">导出</div>
-                  <button onClick={handleExportToCode}
-                    className="w-full py-2 bg-blue-500/15 text-blue-400 text-[11px] rounded-lg hover:bg-blue-500/25 transition-colors flex items-center justify-center gap-1.5">
-                    <Code size={12} /> 导出到 Code 工作区
-                  </button>
-                  <button onClick={() => setPreviewHtml(previewHtml)}
-                    className="w-full py-1.5 bg-deepseek-hover text-deepseek-textSecondary text-[11px] rounded-lg hover:bg-deepseek-btnHover transition-colors">
-                    刷新预览
-                  </button>
-                </div>
-              )}
+              <p className="text-[11px] text-deepseek-textSecondary">此版本仅支持生成和预览项目，暂不支持部署和导出。</p>
             </div>
           )}
 
@@ -252,44 +227,10 @@ const AppStudioPanel: React.FC<{ onClose: () => void }> = ({ onClose }) => {
             </div>
           )}
 
-          {activeTab === 'deploy' && (
-            <div className="p-4 space-y-3">
-              <div className="text-[11px] font-semibold text-deepseek-text uppercase tracking-wider">部署</div>
-              {deployUrl ? (
-                <div className="space-y-3">
-                  <div className="p-4 rounded-xl bg-deepseek-hover text-center">
-                    <div className="w-32 h-32 mx-auto bg-white dark:bg-black rounded-xl flex items-center justify-center border border-deepseek-border">
-                      <div className="text-center">
-                        <div className="text-[40px] font-mono font-bold tracking-widest text-black dark:text-white opacity-20">⬛⬛⬛</div>
-                        <div className="text-[8px] text-deepseek-textSecondary mt-1">Expo QR Code</div>
-                      </div>
-                    </div>
-                    <p className="text-[11px] text-deepseek-textSecondary mt-2">用 Expo Go 扫码安装到手机</p>
-                  </div>
-                  <div className="text-[10px] bg-deepseek-hover p-2 rounded-lg font-mono text-deepseek-textSecondary break-all select-all">{deployUrl}</div>
-                  <div className="flex gap-2">
-                    <button onClick={() => setDeployUrl('')} className="flex-1 py-2 bg-deepseek-hover text-deepseek-textSecondary text-[11px] rounded-lg hover:bg-deepseek-btnHover">停止</button>
-                    <button onClick={handleDeploy} className="flex-1 py-2 bg-emerald-500/20 text-emerald-400 text-[11px] rounded-lg hover:bg-emerald-500/30 flex items-center justify-center gap-1">
-                      <RefreshCw size={12} /> 重新部署
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  <button onClick={handleDeploy} className="w-full py-2 bg-emerald-500/20 text-emerald-400 text-[11px] rounded-lg hover:bg-emerald-500/30 flex items-center justify-center gap-1.5">
-                    <Play size={12} /> 启动 Expo 开发服务器
-                  </button>
-                  <p className="text-[10px] text-deepseek-textSecondary/60 text-center">需要本地安装 Node.js + Expo CLI</p>
-                </div>
-              )}
-            </div>
-          )}
         </div>
       </div>
     </div>
   );
 };
-
-const Rocket = ({ size }: { size?: number }) => <svg width={size || 16} height={size || 16} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M12 2s-3 4-3 9a3 3 0 0 0 6 0c0-5-3-9-3-9z"/><circle cx="12" cy="11" r="1"/><path d="M5 14c-1 2-2 5-2 5s3-1 5-2"/><path d="M19 14c1 2 2 5 2 5s-3-1-5-2"/></svg>;
 
 export default AppStudioPanel;

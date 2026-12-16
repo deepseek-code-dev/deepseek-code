@@ -157,14 +157,10 @@ pub(super) fn render(
                 }
                 continue;
             }
-            if tool.name == "TodoWrite" && !tool.is_error {
-                if let Some(items) = tool
-                    .output
-                    .as_deref()
-                    .and_then(|output| crate::terminal::todos::from_write(&input, output))
-                {
-                    todos = items;
-                }
+            if let Some(items) = tool.output.as_deref().and_then(|output| {
+                crate::terminal::todos::from_tool(&tool.name, &input, output, tool.is_error)
+            }) {
+                todos = items;
             }
             let output = tool.output.as_deref().unwrap_or("No result recorded");
             let display_output = tool_view::display_receipt(&tool.name, output, Some(owner));
@@ -292,6 +288,9 @@ pub(super) fn render(
                     .or_default()
                     .text_seen = message.content.len();
             }
+        }
+        if entry.omit_restart_footer(index + 1 == rows.len(), resumed.as_deref()) {
+            continue;
         }
         let saved = source
             .data_dir

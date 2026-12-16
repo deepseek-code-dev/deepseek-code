@@ -1,0 +1,210 @@
+//! Permission-gated dsb scripts, scoped to a single session and endpoint.
+mod binding;
+mod http;
+mod output;
+mod save;
+#[cfg(test)]
+pub(crate) mod tests;
+
+use super::ToolDefinition;
+use anyhow::{ensure, Context, Result};
+use serde_json::{json, Value};
+use std::{path::Path, time::Duration};
+
+pub(crate) use http::Backend;
+
+pub(crate) fn definition() -> ToolDefinition {
+    ToolDefinition {
+        name: "Browser".into(),
+        summary: Some("Run dsb JavaScript directly (like dsb -e); automatically start the local backend and reuse or open a visible page".into()),
+        description: r#"Run JavaScript on the dsb server, like dsb -e. Pass code directly, not a file or method/steps. Use page, context, expect and browserUse. Example: await page.goto(browserUse.args.url); return {title: await page.title(), url: await page.evaluate(() => location.href)};
+The tool waits for the local backend and ensures a visible page if the task is missing. No Bash health check, log read, start or binding probe needed. Omit task_id to reuse the session binding. If unbound, send page code directly; the first call allocates and binds a task. Use one controller at a time. Set ensure_page:false for manual browserUse.start({}), attach, close or help. Verify business results. Never replay uncertain actions or shut down the shared service."#.into(),
+        input_schema: json!({"type":"object","additionalProperties":false,"required":["code"],"properties":{
+            "description":{"type":"string","description":"Give the user a short label for what this script does. The label and code are visible; never include secrets in either."},
+            "code":{"type":"string","minLength":1,"description":"Async JavaScript body, up to 1 MiB. To save a newly issued credential on a bound HTTPS page use exactly browserUse.saveToVault() with only args {origin,selector,name,field} and optional description. See dc-vault. Never return secrets."},
+            "args":{"type":"object","description":"Values accessible via browserUse.args. On an authorized local foreground turn, put vault://name/field only in args string values, never in keys or code. Vault calls return status only; do not log, capture or return secrets."},
+            "state":{"type":"boolean","description":"Include final page state, like --state."},
+            "timeout_ms":{"type":"integer","minimum":1,"maximum":900000,"description":"Server script timeout; default 300000."},
+            "ensure_page":{"type":"boolean","description":"Open a visible page only if absent (default true)."},
+            "task_id":{"description":"Only for initial handoff of an owned task. Use a decimal string for long IDs.","anyOf":[{"type":"string"},{"type":"integer"}]}
+        }}),
+    }
+}
+
+pub(crate) const UNBOUND: &str = "Task binding: unbound. Send page code directly; the first call allocates and binds a new task.";
+
+fn bound(id: i64) -> String {
+    format!("Task binding: bound (task_id={id}); omit task_id to reuse it. Binding alone does not guarantee an open page.")
+}
+
+pub(crate) fn binding_hint(root: &Path, session: &str, backend: Option<&Backend>) -> String {
+    let current = backend
+        .cloned()
+        .map_or_else(Backend::discover, Ok)
+        .and_then(|b| Ok(binding::saved(root, session, &b, None)?.or(b.host_task)));
+    match current {
+        Ok(Some(id)) => bound(id),
+        Ok(None) => UNBOUND.into(),
+        Err(e) => format!("Task binding unavailable: {e}"),
+    }
+}
+
+fn has_reference(value: &Value) -> Result<bool> {
+    let mut found = false;
+    match value {
+        Value::String(text) => found = text.contains("vault://"),
+        Value::Array(items) => {
+            for item in items {
+                found |= has_reference(item)?;
+            }
+        }
+        Value::Object(obj) => {
+            for (key, item) in obj {
+                ensure!(
+                    !key.contains("vault://"),
+                    "Vault references are not allowed in Browser args keys"
+                );
+                found |= has_reference(item)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(found)
+}
+
+fn expand_args(value: &mut Value, vault: &deepseek_code_vault::References) -> Result<()> {
+    match value {
+        Value::String(text) => *text = vault.expand(text)?,
+        Value::Array(items) => items.iter_mut().try_for_each(|v| expand_args(v, vault))?,
+        Value::Object(obj) => obj.values_mut().try_for_each(|v| expand_args(v, vault))?,
+        _ => {}
+    }
+    Ok(())
+}
+
+impl Backend {
+    fn vault_access(&self) -> Result<deepseek_code_vault::References> {
+        ensure!(
+            matches!(
+                reqwest::Url::parse(&self.base)?.host_str(),
+                Some("localhost" | "127.0.0.1" | "[::1]")
+            ),
+            "Browser Vault references require a local dsb endpoint"
+        );
+        crate::tools::vault::current()
+            .context("Browser Vault references require an authorized local foreground turn")
+    }
+
+    pub(crate) async fn execute(
+        &self,
+        root: &Path,
+        session: &str,
+        input: &Value,
+    ) -> Result<String> {
+        // Startup or transport can fail after an ID was reserved. Report the
+        // saved binding even then, without retrying an uncertain action.
+        self.run(root, session, input).await.map_err(|error| {
+            let hint = binding_hint(root, session, Some(self));
+            if error.to_string().contains(&hint) {
+                error
+            } else {
+                anyhow::anyhow!("{hint}\n{error:#}")
+            }
+        })
+    }
+
+    async fn run(&self, root: &Path, session: &str, input: &Value) -> Result<String> {
+        let obj = input.as_object().context("Expected Browser input object")?;
+        ensure!(
+            obj.keys().all(|key| matches!(
+                key.as_str(),
+                "code"
+                    | "description"
+                    | "args"
+                    | "state"
+                    | "timeout_ms"
+                    | "task_id"
+                    | "ensure_page"
+                    | "sensitive"
+            )),
+            "Browser expects JavaScript in code, not method/steps or a file"
+        );
+        let code = input["code"]
+            .as_str()
+            .context("Expected JavaScript in code")?;
+        ensure!(
+            !code.trim().is_empty() && code.len() <= 1 << 20,
+            "Expected nonempty code of at most 1 MiB"
+        );
+        ensure!(
+            !code.contains("vault://"),
+            "Put Vault references in Browser args values, not code"
+        );
+        let args = obj.get("args").cloned().unwrap_or_else(|| json!({}));
+        ensure!(args.is_object(), "Browser args must be an object");
+        if code.trim() == "browserUse.saveToVault()" {
+            ensure!(
+                obj.keys()
+                    .all(|k| matches!(k.as_str(), "code" | "args" | "description"))
+                    && !has_reference(&args)?,
+                "Vault save accepts only origin, selector, name and field in args"
+            );
+            return self.save_to_vault(root, session, args).await;
+        }
+        let vault = if has_reference(&args)? {
+            Some(self.vault_access()?)
+        } else {
+            None
+        };
+        let boolean = |key: &str, default| {
+            obj.get(key).map_or(Ok(default), |v| {
+                v.as_bool()
+                    .with_context(|| format!("Expected boolean {key}"))
+            })
+        };
+        let ensure_page = boolean("ensure_page", true)?;
+        let state = boolean("state", false)?;
+        // Legacy calls may still request dsb diagnostic protection.
+        let sensitive = boolean("sensitive", false)?;
+        let ms = obj
+            .get("timeout_ms")
+            .map_or(Some(300_000), Value::as_u64)
+            .filter(|ms| (1..=900_000).contains(ms))
+            .context("Expected timeout_ms in 1..900000")?;
+        let requested = input.get("task_id").map(binding::number).transpose()?;
+        let saved = binding::saved(root, session, self, requested)?;
+        self.ensure_ready().await?;
+        let id = match saved {
+            Some(id) => id,
+            None => binding::bind(root, session, self, requested)?,
+        };
+        if ensure_page && !self.task_active(id).await? {
+            let started = self
+                .command(id, "start", json!({"headless":false}), self.timeout)
+                .await?;
+            ensure!(
+                started["ok"] == true,
+                "Browser task {id} start failed; script not sent: {}",
+                started["msg"]
+            );
+        }
+        let mut params = json!({"code":code,"args":args,"state":state && vault.is_none(),
+            "timeoutMs":ms,"sensitive":sensitive || vault.is_some()});
+        let timeout = Duration::from_millis(ms + 5000).min(self.timeout);
+        if let Some(vault) = vault {
+            expand_args(&mut params["args"], &vault)
+                .map_err(|e| anyhow::anyhow!("{}", vault.redact(&format!("{e:#}"))))?;
+            // Scripts can echo transformed credentials, including screenshots. Never
+            // pass their payload, diagnostics or attachments to the spill renderer.
+            let ok = self
+                .command(id, "run_script", params, timeout)
+                .await
+                .ok()
+                .and_then(|reply| reply["ok"].as_bool())
+                .context("Browser Vault script outcome unknown; do not replay")?;
+            return output::render(root, id, &json!({"ok":ok}));
+        }
+        let value = self.command(id, "run_script", params, timeout).await?;
+        output::render(root, id, &value)
+    }
+}

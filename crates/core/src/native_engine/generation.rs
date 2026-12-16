@@ -651,6 +651,7 @@ impl<'a, 'b> Summarizer<'a, 'b> {
             .as_deref()
             .and_then(|cache| cache.get(&self.request_key(text, output)))
             .filter(|text| is_summary_text(text))
+            .map(|text| crate::services::compaction::credentials::redact(&text))
     }
 
     fn session(&self) -> Option<String> {
@@ -758,6 +759,7 @@ impl<'a, 'b> Summarizer<'a, 'b> {
             }
         };
         ensure!(is_summary_text(&summary), "Compaction returned a JSON value instead of a continuation summary; original history retained");
+        let summary = crate::services::compaction::credentials::redact(&summary);
         if let Some(capture) = capture {
             self.full_input = capture.input(measured);
         }
@@ -1516,7 +1518,7 @@ async fn generate_request(
     options: super::request_options::RequestOptions,
 ) -> Result<(String, Option<u64>)> {
     ensure!(
-        provider.model.supports_text,
+        provider.model.accepts("text") != Some(false),
         "Selected model does not accept text"
     );
     // Compaction resolves the budget before calling; a zero/invalid configured
@@ -1825,6 +1827,26 @@ pub(crate) async fn generate_with_budget(
     )
     .await
     .map(|(text, _)| text)
+}
+
+/// Tool-free generation with a caller-chosen output ceiling, for hosts that
+/// need one long answer (for example a generated HTML page). The ceiling still
+/// shrinks to what the model's context window leaves after the input.
+pub async fn generate_with_output_budget(
+    provider: ResolvedProvider,
+    system: &str,
+    input: &str,
+    max_tokens: u32,
+    purpose: &str,
+) -> Result<String> {
+    generate_with_budget(
+        provider,
+        system,
+        input,
+        max_tokens,
+        super::request_options::RequestOptions::for_session(None).with_purpose(purpose),
+    )
+    .await
 }
 
 /// Whether a generation error is the structured "stopped at its output limit"

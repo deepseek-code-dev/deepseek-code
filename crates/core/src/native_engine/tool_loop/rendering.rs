@@ -2,6 +2,119 @@
 use super::*;
 
 impl ToolLoopExecutor {
+    /// Split before restoring archived ToolLoad results. Memory receipts, Git
+    /// and invoked skills belong to a particular window, not the session.
+    pub(in crate::native_engine) fn prepare_session_prefix(&mut self) -> Result<()> {
+        use crate::db::session_store::{settings::DISPLAY, SessionAccess};
+
+        if !self.session_prefix.is_empty() {
+            return Ok(());
+        }
+        let parts = &mut self.session_reminders;
+        let mut blocks = if self.session_system_rules.is_empty() {
+            // Standalone executors can supply preclassified context directly.
+            std::mem::take(&mut self.context_reminders)
+        } else {
+            let fixed = crate::prompt::SessionReminders {
+                experience: parts.experience.take(),
+                knowledge: parts.knowledge.take(),
+                loadable_tools: parts.loadable_tools.take(),
+                available_skills: parts.available_skills.take(),
+                inline_skills: parts.inline_skills.take(),
+                environment: parts.environment.take(),
+                date: parts.date.take(),
+                session_origin: parts.session_origin.take(),
+                ..Default::default()
+            };
+            self.context_reminders = crate::prompt::first_message_reminders(parts.clone());
+            crate::prompt::first_message_reminders(fixed)
+        };
+        if let Some(history) = &self.executor_history {
+            let display = history.select_session(history.id())?.preference(DISPLAY)?;
+            if display.unwrap_or_default().output_style == "concise" {
+                blocks.push("<system-reminder>\nSkip the fluff. Get straight to the point.\n</system-reminder>".into());
+            }
+        }
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        let content = if self.provider.provider.api_format == ApiFormat::Anthropic
+            || super::super::provider_runtime::responses_api(&self.provider)
+        {
+            Value::Array(blocks.into_iter().map(|text| json!({"type":"text", "text":text})).collect())
+        } else {
+            Value::String(blocks.join("\n\n"))
+        };
+        self.session_prefix = vec![
+            json!({"role":"user", "content":content}),
+            json!({"role":"assistant", "content":"Hi! How can I help you?"}),
+        ];
+        Ok(())
+    }
+
+    /// Only the disposable send copy gets the example. In particular, never
+    /// count its rows in durable_len, tool pairing or reminder anchors.
+    pub(super) fn prepend_session_prefix<M: serde::de::DeserializeOwned>(
+        &self,
+        messages: &mut Vec<M>,
+    ) -> Result<()> {
+        let prefix = self.session_prefix.iter().map(serde::Deserialize::deserialize)
+            .collect::<serde_json::Result<Vec<M>>>()?;
+        messages.splice(..0, prefix);
+        Ok(())
+    }
+
+    /// Binding is live session state, not part of the cached tool schema. A
+    /// direct call reports it in the result; a resumed or compacted window,
+    /// ToolLoad or a binding made by another controller may need a reminder.
+    pub(super) fn browser_binding_reminder(
+        &mut self,
+        tools: &[crate::tools::ToolDefinition],
+    ) -> Option<String> {
+        use crate::tools::browser::{binding_hint, UNBOUND};
+        if !tools.iter().any(|tool| tool.name == "Browser") {
+            self.browser_binding = None;
+            return None;
+        }
+        let root = crate::data_layout::data_root_of(self.search_config_path.as_deref()?)?;
+        let hint = binding_hint(root, self.conv_id.as_deref()?, self.browser.as_ref());
+        let previous = self
+            .browser_binding
+            .replace((self.context_boundary(), hint.clone()));
+        if let Some((boundary, last)) = previous {
+            if last == hint && (boundary == self.context_boundary_id || hint == UNBOUND) {
+                return None;
+            }
+            // auto_history is the current tool batch before any mid-turn cut.
+            // Never rely on those results once the boundary has changed.
+            if boundary == self.context_boundary_id && self.batch_reports_binding(&hint) {
+                return None;
+            }
+        } else if hint == UNBOUND && self.exposed_tools.is_none() {
+            // The static definition already explains first use.
+            return None;
+        }
+        Some(format!(
+            "<system-reminder>\nBrowser: {hint}\n</system-reminder>"
+        ))
+    }
+
+    fn batch_reports_binding(&self, hint: &str) -> bool {
+        self.auto_history
+            .iter()
+            .rev()
+            .take_while(|row| row["role"] != "assistant")
+            .any(|row| {
+                let reports = |text: &Value| text.as_str().is_some_and(|s| s.contains(hint));
+                (row["role"] == "tool" && reports(&row["content"]))
+                    || row["content"].as_array().is_some_and(|blocks| {
+                        blocks.iter().any(|block| {
+                            block["type"] == "tool_result" && reports(&block["content"])
+                        })
+                    })
+            })
+    }
+
     pub(in crate::native_engine) fn attach_turn_entry(
         &mut self,
         blocks: Vec<String>,
@@ -10,7 +123,19 @@ impl ToolLoopExecutor {
         let Some(entry) = crate::services::turn_context::for_last(&self.messages, blocks) else {
             return Ok(());
         };
-        let entry = crate::services::turn_context::Entry { skill, ..entry };
+        let mut entry = crate::services::turn_context::Entry { skill, ..entry };
+        // Repeated prompts and native boundaries can have identical text across cuts.
+        if entry.skill.is_some() && entry.blocks.is_empty() {
+            if let Some(id) = self
+                .messages
+                .iter()
+                .rfind(|row| row["role"] == "user")
+                .and_then(|row| row["id"].as_str().or_else(|| row["_delivery_id"].as_str()))
+            {
+                entry.key = format!("message:{id}");
+                entry.occurrence = 0;
+            }
+        }
         let saved = match (
             self.search_config_path
                 .as_deref()
@@ -26,99 +151,206 @@ impl ToolLoopExecutor {
         saved
     }
 
-    /// Text blocks to place before and after each message's own content: the
-    /// context reminders open the first user message, and recorded turn
-    /// context follows the message it was recorded for.
-    fn context_usage_reminder(&self) -> Option<String> {
-        if self.compaction_queued {
+    /// Records reminders that a request carried after the row named by `key`,
+    /// so every later rebuild of the window puts them back in that place.
+    pub(super) fn record_anchored(&mut self, key: String, blocks: Vec<String>) {
+        if blocks.is_empty() {
+            return;
+        }
+        let entry = crate::services::turn_context::anchored(key, blocks);
+        if let (Some(root), Some(session)) = (
+            self.search_config_path
+                .as_deref()
+                .and_then(crate::data_layout::data_root_of),
+            self.conv_id.as_deref(),
+        ) {
+            // A lost record only costs prompt-cache reuse on a later rebuild.
+            if let Err(error) = crate::services::turn_context::save(root, session, &entry) {
+                tracing::warn!("Could not record a turn reminder: {error:#}");
+            }
+        }
+        self.turn_context.push(entry);
+    }
+
+    /// Marks the window's current last row as the place later reminders follow.
+    pub(super) fn anchor_reminders(&mut self, key: Option<String>, window_len: usize) {
+        self.reminder_anchor = key.map(|key| (key, window_len));
+    }
+
+    /// The anchor key while the window still ends at the anchored row.
+    fn live_anchor(&self, window_len: usize) -> Option<String> {
+        self.reminder_anchor
+            .as_ref()
+            .filter(|(_, len)| *len == window_len)
+            .map(|(key, _)| key.clone())
+    }
+
+    /// Sends a host reminder as its own user message and records it for replay.
+    pub(super) fn push_openai_reminder(&mut self, window: &mut Vec<OpenAIMessage>, text: String) {
+        let anchor = self.live_anchor(window.len());
+        window.push(openai_user_text(text.clone()));
+        if let Some(key) = anchor {
+            self.reminder_anchor = Some((key.clone(), window.len()));
+            self.record_anchored(key, vec![text]);
+        }
+    }
+
+    /// Adds a host reminder to the trailing user message and records it for replay.
+    pub(super) fn push_anthropic_reminder(
+        &mut self,
+        window: &mut Vec<AnthropicMessage>,
+        text: String,
+    ) {
+        let anchor = self.live_anchor(window.len());
+        append_anthropic_user_reminder(window, text.clone());
+        if let Some(key) = anchor {
+            self.reminder_anchor = Some((key.clone(), window.len()));
+            self.record_anchored(key, vec![text]);
+        }
+    }
+
+    /// The anchor for reminders sent at turn start: the last saved user message
+    /// when the window was rendered from saved history and ends with it.
+    pub(super) fn turn_start_anchor(&self) -> Option<String> {
+        if self.in_flight_window.is_some() {
+            return None;
+        }
+        let last = self.messages.last()?;
+        (last["role"] == "user")
+            .then(|| last["id"].as_str())
+            .flatten()
+            .map(|id| format!("{}{id}", crate::services::turn_context::AFTER_MESSAGE))
+    }
+
+    /// Puts recorded reminders back after the rows they followed. `push` is the
+    /// same operation the live loop used, so the rebuilt window matches the
+    /// one already sent.
+    fn replay_anchored<M>(
+        &self,
+        messages: &[Value],
+        built: Vec<M>,
+        push: impl Fn(&mut Vec<M>, String),
+    ) -> Vec<M> {
+        use crate::services::turn_context::{anchored_blocks, AFTER_CALL, AFTER_MESSAGE};
+        if !self
+            .turn_context
+            .iter()
+            .any(|entry| entry.key.starts_with(AFTER_CALL) || entry.key.starts_with(AFTER_MESSAGE))
+        {
+            return built;
+        }
+        let mut out = Vec::with_capacity(built.len());
+        let mut rows = built.into_iter();
+        for msg in messages {
+            // The encoders skip exactly these rows.
+            let encoded = msg.get("role").and_then(Value::as_str).is_some()
+                && msg
+                    .get("content")
+                    .is_some_and(|content| content.is_string() || content.is_array());
+            if !encoded {
+                continue;
+            }
+            let Some(row) = rows.next() else { break };
+            out.push(row);
+            let mut keys = Vec::new();
+            if let Some(id) = msg["tool_call_id"].as_str() {
+                keys.push(format!("{AFTER_CALL}{id}"));
+            }
+            for block in msg["content"].as_array().into_iter().flatten() {
+                if block["type"] == "tool_result" {
+                    if let Some(id) = block["tool_use_id"].as_str() {
+                        keys.push(format!("{AFTER_CALL}{id}"));
+                    }
+                }
+            }
+            if msg["role"] == "user" {
+                if let Some(id) = msg["id"].as_str() {
+                    keys.push(format!("{AFTER_MESSAGE}{id}"));
+                }
+            }
+            for key in &keys {
+                for block in anchored_blocks(&self.turn_context, key) {
+                    push(&mut out, block.clone());
+                }
+            }
+        }
+        out.extend(rows);
+        out
+    }
+
+    pub(super) fn context_usage_reminder(
+        &self,
+        tools: &[crate::tools::ToolDefinition],
+    ) -> Option<String> {
+        use crate::db::session_store::{settings, SessionAccess};
+
+        if self.requested_compaction.is_some() || !self.compaction_gate.may_start() {
             return None;
         }
         let (used, window) = self.context_usage?;
         if window == 0 || !self.compaction_requests_available() {
             return None;
         }
-        let customization = self.customization().ok()?;
-        if !customization.exposes("CompactContext", &self.loaded_tools)
-            || !self.tool_is_allowed("CompactContext")
-        {
+        if !tools.iter().any(|tool| tool.name == "CompactContext") {
             return None;
         }
         let history = self.session_search_storage()?;
-        let threshold = crate::db::session_store::SessionAccess::select_session(&history, history.id())
+        let prefs = history
+            .select_session(history.id())
             .ok()?
-            .preference(crate::db::session_store::settings::PREFERENCES)
+            .preference(settings::PREFERENCES)
             .ok()?
-            .unwrap_or_default()
-            .compact_reminder_percent(window);
-        if used.saturating_mul(100) < window.saturating_mul(u64::from(threshold)) {
-            return None;
-        }
+            .unwrap_or_default();
+        let threshold = prefs.compact_reminder_percent(window);
         let percent = used.saturating_mul(100) / window;
-        Some(format!("<system-reminder>\nEstimated context-window usage is now {percent}% ({used}/{window} tokens), reaching the {threshold}% compaction threshold.\n\nCall `CompactContext` once now. Set `keep` to a concise description of what compaction must preserve: the user's current goal and constraints, completed and pending work, key decisions, relevant file paths, verification results and unresolved failures, and the next steps.\n\nThis only queues compaction before the next user message; it does not compact the conversation immediately. After the call, continue the current task normally. If compaction is already queued or the tool refuses the request, do not retry in a loop.\n</system-reminder>"))
+        if percent < u64::from(threshold) {
+            let advisory = settings::default_compact_advisory_percent(window)?;
+            if prefs.compact_reminder_percent.is_some()
+                || percent < u64::from(advisory)
+                || !self.compaction_gate.take_advisory()
+            {
+                return None;
+            }
+            return Some(format!(
+                "<system-reminder>\nEstimated context-window usage is now {percent}% ({used}/{window} tokens).\n\n\
+                 If the task is nearly complete, finish without compacting. If substantial work remains, consider calling `CompactContext` at a natural task boundary before usage reaches {threshold}%.\n</system-reminder>"
+            ));
+        }
+        Some(format!("<system-reminder>\nEstimated context-window usage is now {percent}% ({used}/{window} tokens), reaching the {threshold}% compaction threshold.\n\nCall `CompactContext` once now. Set `keep` to a concise description of what compaction must preserve: the user's current goal and constraints, completed and pending work, key decisions, relevant file paths, verification results and unresolved failures, and the next steps.\n\nCompaction runs immediately after this tool batch. Continue the current task from the summary without waiting for user input. If the call fails or is refused, do not retry in a loop.\n</system-reminder>"))
     }
 
     pub(super) fn message_additions(&self, messages: &[Value]) -> Vec<MessageAdditions> {
-        let usage_reminder = self.context_usage_reminder();
-        let target = (!self.context_reminders.is_empty())
-            .then(|| {
-                messages
-                    .iter()
-                    .position(|msg| msg.get("role").and_then(Value::as_str) == Some("user"))
-            })
-            .flatten();
-        let usage_target = usage_reminder
-            .is_some()
-            .then(|| {
-                messages
-                    .iter()
-                    .rposition(|msg| msg.get("role").and_then(Value::as_str) == Some("user"))
-            })
-            .flatten();
-        let mut additions: Vec<_> =
-            crate::services::turn_context::resolve(&self.turn_context, messages)
-                .into_iter()
-                .enumerate()
-                .map(|(index, mut after)| {
-                    (
-                        {
-                            let mut before = if Some(index) == target {
-                                self.context_reminders.clone()
-                            } else {
-                                Vec::new()
-                            };
-                            if let Some(id) = messages[index]["id"].as_str() {
-                                let key = format!("before-message:{id}");
-                                for entry in self.turn_context.iter().filter(|e| e.key == key) {
-                                    before.extend(entry.blocks.iter().cloned());
-                                }
-                            }
-                            before
-                        },
-                        {
-                            if Some(index) == usage_target {
-                                if let Some(reminder) = &usage_reminder {
-                                    after.push(reminder.clone());
-                                }
-                            }
-                            after
-                        },
-                    )
-                })
-                .collect();
-        if self.mid_turn_continuation_cue {
-            if let Some(first) = messages.first() {
-                let is_native = first
-                    .get("provider_content")
-                    .is_some_and(|v| v["compaction"] == true);
-                if !is_native && first.get("role").and_then(Value::as_str) == Some("user") {
-                    if let Some((_, after)) = additions.first_mut() {
-                        after.push("<system-reminder>\nContext was automatically compacted mid-turn. Continue executing the current task immediately from where you left off without waiting for a new user prompt.\n</system-reminder>".into());
-                    }
-                }
-            }
+        let mut additions = self.turn_additions(messages);
+        if let Some(first) = messages.iter().position(|m| m["role"] == "user") {
+            additions[first].0.splice(..0, self.context_reminders.iter().cloned());
         }
-
         additions
+    }
+
+    pub(super) fn turn_additions(&self, messages: &[Value]) -> Vec<MessageAdditions> {
+        crate::services::turn_context::resolve(&self.turn_context, messages)
+            .into_iter()
+            .zip(messages)
+            .map(|(after, message)| {
+                let mut before = Vec::new();
+                if let Some(id) = message["id"].as_str() {
+                    let key = format!("before-message:{id}");
+                    before.extend(crate::services::turn_context::anchored_blocks(&self.turn_context, &key).cloned());
+                }
+                (before, after)
+            })
+            .collect()
+    }
+
+    pub(super) fn task_additions(
+        &self,
+        messages: &[Value],
+        native_cut: bool,
+    ) -> Vec<MessageAdditions> {
+        crate::services::turn_context::task_blocks(&self.turn_context, messages, native_cut)
+            .into_iter()
+            .map(|blocks| (Vec::new(), blocks))
+            .collect()
     }
 
     pub(super) fn render_canonical_history<M>(
@@ -128,9 +360,26 @@ impl ToolLoopExecutor {
     ) -> Result<RenderedHistory<M>> {
         // Saved turn context is keyed by the original content and its occurrence.
         let additions = self.message_additions(canonical);
-        let mut normalized = canonical.to_vec();
+        self.render_with_additions(canonical.to_vec(), additions, encode, false)
+    }
+
+    pub(super) fn render_with_additions<M>(
+        &self,
+        mut normalized: Vec<Value>,
+        mut additions: Vec<MessageAdditions>,
+        encode: WireRowEncoder<M>,
+        for_compaction: bool,
+    ) -> Result<RenderedHistory<M>> {
         self.render_history(&mut normalized)?;
         multimodal::normalize_rows(&mut normalized)?;
+        if for_compaction {
+            // A previous boundary's memory receipt is replaced at the new cut.
+            // Keep the first real task's following hooks and skills.
+            if let Some(first) = normalized.iter().position(|m| m["role"] == "user") {
+                additions[first].0.clear();
+            }
+            self.prepare_compaction_rows(&mut normalized, &mut additions);
+        }
         let wire_rows = encode(self, &normalized, &additions)?;
         Ok(RenderedHistory {
             normalized,
@@ -157,7 +406,7 @@ impl ToolLoopExecutor {
         messages: &[Value],
         additions: &[MessageAdditions],
     ) -> Result<Vec<AnthropicMessage>> {
-        Ok(messages
+        let built = messages
             .iter()
             .enumerate()
             .filter_map(|(index, msg)| {
@@ -251,7 +500,10 @@ impl ToolLoopExecutor {
                     content: anthropic_content,
                 })
             })
-            .collect())
+            .collect();
+        Ok(self.replay_anchored(messages, built, |window, text| {
+            append_anthropic_user_reminder(window, text)
+        }))
     }
 
     pub(super) fn build_openai_messages(&self) -> Result<Vec<OpenAIMessage>> {
@@ -278,7 +530,7 @@ impl ToolLoopExecutor {
         // one string because several compatible servers reject arrays there.
         let separate_parts = super::super::provider_runtime::responses_api(&self.provider);
 
-        let mut built: Vec<_> = messages
+        let built: Vec<_> = messages
             .iter()
             .enumerate()
             .filter_map(|(index, msg)| {
@@ -391,6 +643,9 @@ impl ToolLoopExecutor {
                 })
             })
             .collect();
+        let mut built = self.replay_anchored(messages, built, |window, text| {
+            window.push(openai_user_text(text))
+        });
         // Responses replays the compact window verbatim and ignores the display
         // text of its boundary row. A compact-time session reminder goes before
         // the opaque window, without changing any provider-issued item.
@@ -399,17 +654,46 @@ impl ToolLoopExecutor {
             .and_then(|m| m.provider_content.as_ref())
             .filter(|v| v["compaction"] == true)
         {
+            let has_git = messages
+                .get(1)
+                .is_some_and(|m| m["origin"] == "compaction_git");
+            // The first row after the window, its Git row and its reminders.
+            let mut next = 1 + usize::from(has_git);
             if let Some((at, reminders)) =
                 project_memory_context::boundary_reminders(&additions[0].0, native)
             {
                 // Keep the sealed Git row directly after the complete opaque window.
-                let after_git = at == 1
-                    && messages
-                        .get(1)
-                        .is_some_and(|m| m["origin"] == "compaction_git");
-                built.insert(at + usize::from(after_git), reminders);
+                let at = at + usize::from(at == 1 && has_git);
+                built.insert(at, reminders);
+                if at <= next {
+                    next += 1;
+                }
+            }
+            // A mid-turn compaction told the model to continue right after
+            // this block; every later request repeats it there.
+            if let Some(id) = messages[0]["id"].as_str() {
+                let key = format!("{}{id}", crate::services::turn_context::AFTER_BOUNDARY);
+                let cues: Vec<_> =
+                    crate::services::turn_context::anchored_blocks(&self.turn_context, &key)
+                        .cloned()
+                        .collect();
+                for (offset, cue) in cues.into_iter().enumerate() {
+                    built.insert(next + offset, openai_user_text(cue));
+                }
             }
         }
         Ok(built)
+    }
+}
+
+/// A plain user message carrying host text, as the live loop sends it.
+pub(super) fn openai_user_text(text: String) -> OpenAIMessage {
+    OpenAIMessage {
+        role: "user".into(),
+        content: OpenAIContent::Text(text),
+        tool_calls: None,
+        tool_call_id: None,
+        reasoning_content: None,
+        provider_content: None,
     }
 }

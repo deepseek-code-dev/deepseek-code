@@ -16,7 +16,11 @@ struct AppServer {
 
 impl AppServer {
     fn start(root: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_dcl"))
+        Self::start_from(root, Path::new(env!("CARGO_BIN_EXE_dcl")))
+    }
+
+    fn start_from(root: &Path, exe: &Path) -> Self {
+        let mut child = Command::new(exe)
             .args([
                 "--data-dir",
                 root.join("data").to_str().unwrap(),
@@ -199,6 +203,177 @@ fn note<'a>(notes: &'a [Value], method: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no {method} in {notes:?}"))
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn replaced_executable_before_first_turn_and_removal_without_replacement() {
+    use crate::replaced_executable::{inode, install};
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start(false, Mode::Text).await;
+    write_provider(root.path(), &server.url);
+    let cwd = project(root.path());
+    let exe = install(root.path());
+    let mut app = AppServer::start_from(root.path(), &exe);
+    app.initialize().await;
+    let thread = app.start_thread(&cwd, json!({})).await;
+    install(root.path());
+    let notes = app.turn(&thread, "after update").await;
+    let done = &note(&notes, "turn/completed")["params"]["turn"];
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(agent_text(&notes), "reply-1");
+    let child = children(&app)[0];
+    assert_eq!(inode(format!("/proc/{child}/exe")), inode(&exe));
+
+    std::fs::remove_file(&exe).unwrap();
+    let other = app.start_thread(&cwd, json!({})).await;
+    let notes = app.turn(&other, "cannot start").await;
+    let failed = &note(&notes, "turn/completed")["params"]["turn"];
+    assert_eq!(failed["status"], "failed", "{failed}");
+    let error = failed["error"]["message"].as_str().unwrap().to_lowercase();
+    assert!(
+        error.contains("dcl was updated or removed") && error.contains("restart the host"),
+        "{error}"
+    );
+    // The other session's launch failure must not evict the live child.
+    assert_eq!(
+        agent_text(&app.turn(&thread, "still connected").await),
+        "reply-2"
+    );
+    assert_eq!(children(&app), [child]);
+    app.close().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn replaced_executable_during_approval_preserves_steer_and_resume() {
+    use crate::replaced_executable::install;
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start(false, Mode::ShellApproval).await;
+    write_provider(root.path(), &server.url);
+    let cwd = project(root.path());
+    let mut app = AppServer::start_from(root.path(), &install(root.path()));
+    app.initialize().await;
+    let thread = app
+        .start_thread(&cwd, json!({"approvalPolicy":"untrusted"}))
+        .await;
+    let turn = app.start_turn(&thread, "before update").await;
+    let approval = app.message().await;
+    assert_eq!(approval["method"], "item/commandExecution/requestApproval");
+    let first = children(&app);
+    install(root.path());
+    let steer = app
+        .call(
+            "turn/steer",
+            json!({"threadId":thread,"expectedTurnId":turn,
+                "input":[{"type":"text","text":"A1-steered"}]}),
+        )
+        .await;
+    assert_eq!(steer["turnId"], turn);
+    app.send(json!({"id":approval["id"],"result":{"decision":"accept"}}))
+        .await;
+    let done = app.until("turn/completed").await;
+    assert_eq!(done["params"]["turn"]["status"], "completed", "{done}");
+    assert_eq!(agent_text(&app.take_notes()), "reply-2");
+    assert!(server.fixture.requests.lock().unwrap()[1]["messages"]
+        .to_string()
+        .contains("A1-steered"));
+
+    let resumed = app.call("thread/resume", json!({"threadId":thread})).await;
+    assert_eq!(resumed["thread"]["id"], thread);
+    assert!(resumed["thread"]["turns"].to_string().contains("reply-2"));
+    // An effort change forces --resume in a fresh process, not just a warm turn.
+    app.call(
+        "turn/start",
+        json!({"threadId":thread,"effort":"high",
+            "input":[{"type":"text","text":"after update"}]}),
+    )
+    .await;
+    let done = app.until("turn/completed").await;
+    assert_eq!(done["params"]["turn"]["status"], "completed", "{done}");
+    assert_ne!(children(&app), first);
+    assert_eq!(agent_text(&app.take_notes()), "reply-3");
+    let history = server.fixture.requests.lock().unwrap()[2]["messages"].to_string();
+    for marker in ["before update", "A1-steered", "reply-2", "after update"] {
+        assert_eq!(history.matches(marker).count(), 1, "{marker}");
+    }
+    app.close().await;
+}
+
+#[tokio::test]
+async fn app_server_loads_local_images_and_persists_thread_edits() {
+    use base64::Engine as _;
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start(false, Mode::Text).await;
+    super::acp::write_provider_with_vision(root.path(), &server.url, true);
+    let cwd = project(root.path());
+    let mut app = AppServer::start(root.path());
+    app.initialize().await;
+    let thread = app.start_thread(&cwd, json!({})).await;
+    let png = super::protocol_golden::PNG;
+    let path = root.path().join("sample.png");
+    let pixels = base64::engine::general_purpose::STANDARD.decode(png).unwrap();
+    std::fs::write(&path, pixels).unwrap();
+    app.call(
+        "turn/start",
+        json!({"threadId":thread,"input":[
+            {"type":"text","text":"see"},{"type":"localImage","path":path}
+        ]}),
+    )
+    .await;
+    let done = app.until("turn/completed").await;
+    assert_eq!(done["params"]["turn"]["status"], "completed", "{done}");
+    assert!(server.fixture.requests.lock().unwrap()[0]["messages"]
+        .to_string()
+        .contains(png));
+    app.call(
+        "thread/name/set",
+        json!({"threadId":thread,"name":"renamed"}),
+    )
+    .await;
+    app.close().await;
+
+    let mut app = AppServer::start(root.path());
+    app.initialize().await;
+    let saved = app.call("thread/read", json!({"threadId":thread})).await;
+    assert_eq!(saved["thread"]["name"], "renamed");
+    let fork = app.call("thread/fork", json!({"threadId":thread})).await;
+    assert_eq!(fork["thread"]["forkedFromId"], thread);
+    assert_ne!(fork["thread"]["id"], thread);
+    let target = json!({"threadId":fork["thread"]["id"]});
+    app.call("thread/archive", target.clone()).await;
+    let archived = app.call("thread/list", json!({"archived":true})).await;
+    assert_eq!(archived["data"][0]["id"], target["threadId"]);
+    let restored = app.call("thread/unarchive", target.clone()).await;
+    assert_eq!(restored["thread"]["id"], target["threadId"]);
+    app.close().await;
+}
+
+#[tokio::test]
+async fn app_server_rejects_the_entire_turn_for_bad_images() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start(false, Mode::Text).await;
+    write_provider(root.path(), &server.url);
+    let cwd = project(root.path());
+    let mut app = AppServer::start(root.path());
+    app.initialize().await;
+    let thread = app.start_thread(&cwd, json!({})).await;
+    let bad = root.path().join("not-an-image.bmp");
+    std::fs::write(&bad, "not pixels").unwrap();
+    for image in [
+        json!({"type":"localImage","path":root.path().join("missing.png")}),
+        json!({"type":"localImage","path":bad}),
+        json!({"type":"image","url":"https://example.invalid/file.jpg"}),
+        json!({"type":"image","url":"data:image/png;base64,broken"}),
+    ] {
+        let error = app.error("turn/start", json!({"threadId":thread,"input":[
+            {"type":"text","text":"must not submit"}, image
+        ]})).await;
+        assert_eq!(error["code"], -32600, "{image}: {error}");
+        assert!(error["message"].as_str().unwrap().to_lowercase().contains("image"), "{error}");
+    }
+    assert_eq!(agent_text(&app.turn(&thread, "accepted").await), "reply-1");
+    app.close().await;
+}
+
 #[tokio::test]
 async fn app_server_threads_stream_list_and_resume_after_restart() {
     let root = tempfile::tempdir().unwrap();
@@ -237,11 +412,10 @@ async fn app_server_threads_stream_list_and_resume_after_restart() {
             json!({"name":"fixture","roots":[{"path":cwd}],"idempotencyKey":"fixture-project-0001"}),
         )
         .await;
-    assert_eq!(
-        created["project"]["roots"],
-        json!([{"path":cwd}]),
-        "{created}"
-    );
+    // Project roots and listed sessions use ordinary Windows paths.
+    let display_cwd = deepseek_code_core::fs::display_paths(&cwd);
+    let project_roots = json!([{"path":display_cwd}]);
+    assert_eq!(created["project"]["roots"], project_roots, "{created}");
     let again = app
         .call(
             "project/create",
@@ -307,14 +481,10 @@ async fn app_server_threads_stream_list_and_resume_after_restart() {
     let data = listed["data"].as_array().unwrap();
     assert_eq!(data.len(), 1, "{listed}");
     assert_eq!(data[0]["id"], thread);
-    assert_eq!(data[0]["cwd"], cwd);
+    assert_eq!(data[0]["cwd"], display_cwd.as_ref());
     assert_eq!(data[0]["status"]["type"], "idle");
     let projects = app.call("project/list", json!({"limit":100})).await;
-    assert_eq!(
-        projects["data"][0]["roots"],
-        json!([{"path":cwd}]),
-        "{projects}"
-    );
+    assert_eq!(projects["data"][0]["roots"], project_roots, "{projects}");
 
     let history = app
         .call(

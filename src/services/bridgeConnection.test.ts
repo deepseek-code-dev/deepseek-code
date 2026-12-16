@@ -160,6 +160,32 @@ describe('dc-server connection', () => {
     expect(localStorage.getItem('dcd_access_token')).toBeNull();
   });
 
+  it('runs Desktop on its own Bridge until the user signs in to a server', async () => {
+    (window as any).__TAURI_INTERNALS__ = {};
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit');
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => url.endsWith('/health')
+      ? { ok: true, json: async () => ({ status: 'healthy', database: true }) }
+      : { ok: true, json: async () => ({ token: 'dcu_desktop', authenticated: true, server_mode: true }) }));
+    const bridge = await import('./bridgeConnection');
+    expect(bridge.isMobileApp).toBe(false);
+    expect(bridge.connectionMode()).toBe('desktop');
+    expect(bridge.hasNativeDesktop()).toBe(true);
+
+    window.location.hash = '/chat/local-only';
+    await bridge.signInToServer({ username: 'alice', password: 'correct horse' }, { serverUrl: 'https://team.example/' });
+    expect(bridge.connectionMode()).toBe('web');
+    expect(bridge.hasNativeDesktop()).toBe(false);
+    expect(bridge.savedServerUrl()).toBe('https://team.example');
+    expect(localStorage.getItem('bridge_api_key')).toBe('dcu_desktop');
+    expect(window.location.hash).toBe('#/');
+    await bridge.waitForApiReady();
+    expect(bridge.API_BASE).toBe('https://team.example/api');
+
+    bridge.switchToLocalEngine();
+    expect(bridge.connectionMode()).toBe('desktop');
+    expect(localStorage.getItem('bridge_api_key')).toBeNull();
+  });
+
   it('runs the mobile app on its own engine until a server is chosen', async () => {
     (window as any).__TAURI_INTERNALS__ = {};
     vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Linux; Android 14) AppleWebKit');
@@ -205,5 +231,28 @@ describe('dc-server connection', () => {
     await bridge.loginToServer('renewed', 'https://server.example');
     expect(window.location.hash).toBe('#/chat/remote-only');
     vi.restoreAllMocks();
+  });
+});
+
+describe('account storage', () => {
+  beforeEach(() => localStorage.clear());
+
+  it('keeps each account\'s browser data apart and restores it on return', async () => {
+    const { switchAccountStorage } = await import('./bridgeConnection');
+    localStorage.setItem('user_profile', '{"full_name":"Legacy"}');
+    localStorage.setItem('theme', 'dark');
+    expect(switchAccountStorage('user:alice')).toBe(false);
+    expect(localStorage.getItem('user_profile')).toBe('{"full_name":"Legacy"}');
+
+    expect(switchAccountStorage('user:bob')).toBe(true);
+    expect(localStorage.getItem('user_profile')).toBeNull();
+    expect(localStorage.getItem('theme')).toBe('dark');
+    localStorage.setItem('user_profile', '{"full_name":"Bob"}');
+
+    expect(switchAccountStorage('user:alice')).toBe(true);
+    expect(localStorage.getItem('user_profile')).toBe('{"full_name":"Legacy"}');
+    expect(switchAccountStorage('user:alice')).toBe(false);
+    expect(switchAccountStorage('user:bob')).toBe(true);
+    expect(localStorage.getItem('user_profile')).toBe('{"full_name":"Bob"}');
   });
 });

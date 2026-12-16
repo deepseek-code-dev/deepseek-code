@@ -49,6 +49,9 @@ struct CompletedRequest {
     provider: ResolvedProvider,
     options: RequestOptions,
     finished: Instant,
+    /// The text the model answered with. The captured body is the request,
+    /// so without it the suggestion would not see the turn's final answer.
+    reply: String,
 }
 
 impl SuggestionCapture {
@@ -59,13 +62,29 @@ impl SuggestionCapture {
         builtin_vision: Option<bool>,
         url: &str,
         model: &str,
+        session_prefix_len: usize,
     ) {
+        let request = WireRequest {
+            api: protocol.to_owned(),
+            body: body.clone(),
+            builtin_vision,
+        };
+        // The suggestion is an independent request. Validate the logical input
+        // before retaining it, but keep the fixed prefix exactly as sent.
+        let complete = session_prefix_len == 0
+            || body[request.messages_key()].as_array().is_some_and(|rows| {
+                let start = rows.iter()
+                    .take_while(|m| matches!(m["role"].as_str(), Some("system" | "developer")))
+                    .count();
+                matches!(rows[start..].get(..session_prefix_len), Some([user, reply])
+                    if user["role"] == "user" && matches!(reply["role"].as_str(), Some("assistant" | "model")))
+            });
+        if !complete || body.get("previous_response_id").is_some() {
+            *self.0.lock().unwrap() = CaptureState::default();
+            return;
+        }
         *self.0.lock().unwrap() = CaptureState {
-            body: Some(WireRequest {
-                api: protocol.to_owned(),
-                body: body.clone(),
-                builtin_vision,
-            }),
+            body: Some(request),
             automatic_cache: automatic_cache(url, model),
             completed: None,
         };
@@ -97,6 +116,7 @@ impl SuggestionCapture {
                 provider: provider.clone(),
                 options: options.clone().with_purpose("suggestion"),
                 finished: Instant::now(),
+                reply: reply_text(snapshot),
             });
         } else {
             *capture = CaptureState::default();
@@ -111,6 +131,7 @@ impl SuggestionCapture {
                 provider,
                 mut options,
                 finished,
+                reply,
             }),
         ) = (capture.body, capture.completed)
         else {
@@ -124,6 +145,9 @@ impl SuggestionCapture {
             return Ok(None);
         }
         options.suggestion_guard = Some((guard.clone(), finished + TTL));
+        if !reply.trim().is_empty() {
+            request.append_assistant_text(&reply)?;
+        }
         request.append_instruction(INSTRUCTION)?;
         let identity = TurnIdentity::new(options.session_id.clone(), None);
         let operation = async {
@@ -187,6 +211,17 @@ impl SuggestionCapture {
     }
 }
 
+/// The text blocks of a finished response, in order.
+fn reply_text(snapshot: &Value) -> String {
+    snapshot["responseBlocks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str())
+        .collect()
+}
+
 // Groq documents automatic prompt caching only for these model families.
 // Every other Groq model must show a cache read like any custom endpoint.
 const GROQ_CACHED_MODEL_PREFIXES: &[&str] = &[
@@ -234,6 +269,36 @@ fn automatic_cache(url: &str, model: &str) -> bool {
 mod tests {
     use super::*;
     use crate::native_engine::provider_manager::Provider;
+
+    #[test]
+    fn incomplete_wire_input_invalidates_the_previous_template() {
+        let capture = SuggestionCapture::default();
+        let record = |body: &Value, prefix| {
+            capture.record(
+                "openai-responses",
+                body,
+                None,
+                "http://localhost",
+                "mock",
+                prefix,
+            );
+        };
+        let full = json!({"input":[{"role":"developer"},{"role":"user"},{"role":"assistant"},{"role":"user"}]});
+        for (body, prefix) in [
+            (json!({"input":[{"type":"function_call_output"}]}), 2),
+            (json!({"input":[{"role":"developer"},{"role":"user"}]}), 2),
+            (
+                json!({"previous_response_id":"r1","input":full["input"]}),
+                2,
+            ),
+            (json!({"previous_response_id":"r1","input":[]}), 0),
+        ] {
+            record(&full, 2);
+            assert!(capture.0.lock().unwrap().body.is_some());
+            record(&body, prefix);
+            assert!(capture.0.lock().unwrap().body.is_none());
+        }
+    }
 
     #[test]
     fn wire_effort_reads_every_protocol_field_and_timeout_is_45s() {
@@ -345,6 +410,7 @@ mod tests {
                 None,
                 &provider.provider.base_url,
                 &provider.model.id,
+                0,
             );
             capture.finish(
                 &json!({"status":"completed","cacheReadTokens":cached}),
@@ -373,6 +439,7 @@ mod tests {
     async fn groq_fixture() -> (
         String,
         Arc<std::sync::atomic::AtomicUsize>,
+        Arc<Mutex<Vec<Value>>>,
         tokio::task::JoinHandle<()>,
     ) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -380,11 +447,41 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = requests.clone();
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let seen = bodies.clone();
         let task = tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut raw = Vec::new();
                 let mut buf = [0u8; 8192];
-                let _ = stream.read(&mut buf).await;
+                // Read the headers, then the whole body by its length.
+                loop {
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw).into_owned();
+                    let Some(end) = text.find("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= end + 4 + length {
+                        if let Ok(body) = serde_json::from_slice(&raw[end + 4..end + 4 + length]) {
+                            seen.lock().unwrap().push(body);
+                        }
+                        break;
+                    }
+                }
                 let events = concat!(
                     "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"run the checks\"},\"finish_reason\":null}]}\n\n",
                     "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
@@ -398,7 +495,7 @@ mod tests {
                 let _ = stream.shutdown().await;
             }
         });
-        (url, requests, task)
+        (url, requests, bodies, task)
     }
 
     #[tokio::test]
@@ -412,7 +509,7 @@ mod tests {
             ("llama-3.1-8b-instant", None),
             ("openai/gpt-oss-120b", Some("run the checks")),
         ] {
-            let (base_url, requests, server) = groq_fixture().await;
+            let (base_url, requests, bodies, server) = groq_fixture().await;
             let config: Provider = serde_json::from_value(json!({
                 "id":"groq-fixture","name":"fixture","base_url":base_url,
                 "api_key":"mock","api_format":"openai","enabled":true,
@@ -442,15 +539,22 @@ mod tests {
             let guard = Arc::new(origin.complete(&assistant).unwrap().unwrap());
 
             let capture = SuggestionCapture::default();
+            let main = json!({"messages":[{"role":"user","content":"host"},
+                {"role":"assistant","content":"Hi! How can I help you?"},
+                {"role":"user","content":"fix it"}]});
             capture.record(
                 "openai-completions",
-                &json!({"messages":[]}),
+                &main,
                 None,
                 "https://api.groq.com/openai/v1/chat/completions",
                 model,
+                2,
             );
             capture.finish(
-                &json!({"status":"completed","cacheReadTokens":0}),
+                &json!({"status":"completed","cacheReadTokens":0,"responseBlocks":[
+                    {"type":"text","text":"Fixed. "},
+                    {"type":"text","text":"Run the checks?"}
+                ]}),
                 &provider,
                 &RequestOptions::for_session(Some("session")),
             );
@@ -464,12 +568,28 @@ mod tests {
                 usize::from(expected.is_some()),
                 "{model}"
             );
+            if expected.is_some() {
+                // The turn's final answer comes before the instruction, after
+                // the unchanged request it answered.
+                let bodies = bodies.lock().unwrap();
+                let messages = bodies[0]["messages"].as_array().unwrap();
+                let [prefix @ .., reply, instruction] = messages.as_slice() else {
+                    panic!("missing suggestion suffix");
+                };
+                assert_eq!(prefix, main["messages"].as_array().unwrap());
+                assert_eq!(
+                    *reply,
+                    json!({"role":"assistant","content":"Fixed. Run the checks?"})
+                );
+                assert_eq!(instruction["role"], "user");
+                assert!(instruction.to_string().contains("likely to type"));
+            }
             server.abort();
         }
     }
 
     #[test]
-    fn append_only_one_user_message_in_each_wire_format() {
+    fn append_the_reply_and_one_user_message_in_each_wire_format() {
         for (api, key) in [
             ("openai-completions", "messages"),
             ("openai-responses", "input"),
@@ -486,9 +606,18 @@ mod tests {
                 body: original.clone(),
                 builtin_vision: None,
             };
+            request.append_assistant_text("done").unwrap();
             request.append_instruction(INSTRUCTION).unwrap();
             let mut body = request.body;
             let added = body[key].as_array_mut().unwrap().pop().unwrap();
+            let reply = body[key].as_array_mut().unwrap().pop().unwrap();
+            let role = if api == "google-generative-ai" {
+                "model"
+            } else {
+                "assistant"
+            };
+            assert_eq!(reply["role"], role, "{api}");
+            assert!(reply.to_string().contains("\"done\""), "{api}");
             assert_eq!(added["role"], "user");
             assert!(added.to_string().contains(INSTRUCTION));
             assert!(!added.to_string().contains("cache_control"));

@@ -147,8 +147,8 @@ pub const DEFAULT_AUTOCOMPACT_PERCENT: u8 = 80;
 /// Large windows compact at 45%, e.g. 450k of a 1M window.
 pub const LARGE_WINDOW_AUTOCOMPACT_PERCENT: u8 = 45;
 
-/// Default context percentage at which the model is reminded to queue compaction.
-pub const DEFAULT_COMPACT_REMINDER_PERCENT: u8 = 60;
+/// Default context percentage at which the model is asked to compact immediately.
+pub const DEFAULT_COMPACT_REMINDER_PERCENT: u8 = 75;
 /// Large windows remind the model at 40%, e.g. 400k of a 1M window.
 pub const LARGE_WINDOW_COMPACT_REMINDER_PERCENT: u8 = 40;
 /// Default minimum context percentage required for model-initiated `CompactContext`.
@@ -172,7 +172,12 @@ pub fn default_autocompact_tokens(window: u64) -> Option<u64> {
     Some(window * u64::from(default_autocompact_percent(window)) / 100).filter(|tokens| *tokens > 0)
 }
 
-/// The default compaction reminder threshold in percent for this window.
+/// Only ordinary windows have an advisory before the default immediate reminder.
+pub fn default_compact_advisory_percent(window: u64) -> Option<u8> {
+    (window > 0 && !is_large_window(window)).then_some(70)
+}
+
+/// The default immediate compaction reminder threshold in percent for this window.
 pub fn default_compact_reminder_percent(window: u64) -> u8 {
     if is_large_window(window) {
         LARGE_WINDOW_COMPACT_REMINDER_PERCENT
@@ -238,7 +243,7 @@ impl Default for Display {
             theme: "dark".into(),
             color: "default".into(),
             focus: false,
-            output_style: "default".into(),
+            output_style: "concise".into(),
             statusline: None,
             tui: "default".into(),
             diff_panel: false,
@@ -315,6 +320,8 @@ pub const RESTART_REQUEST: Setting<crate::services::restart_requests::Request> =
 pub const EXTRA_SYSTEM_PROMPT: Setting<String> = Setting::new("cli.extra-system-prompt");
 pub const MICROCOMPACT: Setting<Microcompact> = Setting::new("microcompact");
 pub const SESSION_START_CONTEXT: Setting<String> = Setting::new("session-start-context");
+pub(crate) const MISSING_COMMAND_NOTICES: Setting<std::collections::BTreeSet<String>> =
+    Setting::new("shell.missing-command-notices");
 pub const SEEN_INSTRUCTIONS: Setting<Vec<(PathBuf, String)>> =
     Setting::new("lifecycle-instructions");
 pub const INSTRUCTIONS_BOUNDARY: Setting<String> = Setting::new("lifecycle-instructions.boundary");
@@ -348,7 +355,10 @@ mod tests {
         assert_eq!(default_autocompact_tokens(999_999), Some(799_999));
         assert_eq!(default_autocompact_tokens(1_000_000), Some(450_000));
         assert_eq!(default_autocompact_tokens(0), None);
-        assert_eq!(default_compact_reminder_percent(999_999), 60);
+        assert_eq!(default_autocompact_tokens(258_000), Some(206_400));
+        assert_eq!(default_compact_advisory_percent(999_999), Some(70));
+        assert_eq!(default_compact_advisory_percent(1_000_000), None);
+        assert_eq!(default_compact_reminder_percent(999_999), 75);
         assert_eq!(default_compact_reminder_percent(1_000_000), 40);
         let explicit = Preferences {
             autocompact_percent: Some(70.try_into().unwrap()),

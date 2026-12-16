@@ -12,6 +12,13 @@ pub struct Launch {
     pub resume_terminal: bool,
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn is_worker_restart(cli: &Cli, remote_handoff: bool) -> bool {
+    // Both the released and current /restart transfer the binding generation.
+    // Remote-control uses the same argv, but identifies its own relay child.
+    cli.binding_generation.is_some() && cli.resume.is_some() && !cli.fork_session && !remote_handoff
+}
+
 impl Launch {
     pub fn with_auto_continue(mut self, enabled: bool) -> Self {
         if enabled {
@@ -121,8 +128,7 @@ pub fn resume(cli: &Cli, session: &Session) -> Result<Launch> {
 }
 
 fn command(launch: Launch) -> Result<std::process::Command> {
-    let executable =
-        std::env::current_exe().context("Cannot find the dcl executable to restart")?;
+    let executable = deepseek_code_core::executable::installed()?;
     let mut command = std::process::Command::new(executable);
     command.args(launch.arguments);
     if !launch.inherit_api_base_url {
@@ -154,7 +160,7 @@ pub fn relaunch(launch: Launch) -> Result<()> {
                 std::process::ExitCode::SUCCESS
             }
             Err(error) => {
-                eprintln!("Cannot restart dcl: {error}");
+                eprintln!("{}", deepseek_code_core::executable::start_error(error));
                 std::process::ExitCode::FAILURE
             }
         };
@@ -283,6 +289,13 @@ mod tests {
 
         let kept = inspect(resume(&cli, &session).unwrap());
         assert!(!kept.restart_continue);
+        #[cfg(target_os = "macos")]
+        {
+            // The released CLI already sends this pair; plain --resume doesn't.
+            assert!(is_worker_restart(&kept, false));
+            assert!(!is_worker_restart(&kept, true));
+            assert!(!is_worker_restart(&parse(["dcl", "--resume", &session.id]), false));
+        }
         let continued = inspect(resume(&cli, &session).unwrap().with_auto_continue(true));
         assert_eq!(continued.resume.as_deref(), Some(session.id.as_str()));
         assert!(continued.restart_continue);

@@ -1,0 +1,18 @@
+[package]
+name = "deepseek-code-headless"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+description = "Shared turn and session interface for DeepSeek Code protocol servers"
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["sync", "io-util", "rt"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros"] }
+
+[[example]]
+name = "engine"
+test = true

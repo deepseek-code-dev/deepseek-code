@@ -193,6 +193,19 @@ impl Terminal {
         }
     }
 
+    pub(crate) fn resize(&self, rows: u16, cols: u16) {
+        self.master
+            .as_ref()
+            .unwrap()
+            .resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+    }
+
     pub(crate) fn send(&self, bytes: &[u8]) {
         let fd = self.master.as_ref().unwrap().as_raw_fd().unwrap();
         let count = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };

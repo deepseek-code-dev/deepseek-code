@@ -44,8 +44,15 @@ fn attachment(workspace: &Path, mention: &str) -> Option<String> {
     if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
         return None;
     }
-    let text = String::from_utf8(std::fs::read(&path).ok()?).ok()?;
-    Some(format!("<mentioned-file path=\"{mention}\">\n{}\n</mentioned-file>", text.trim_end()))
+    let bytes = std::fs::read(&path).ok()?;
+    if deepseek_code_core::media::detect(&bytes).is_some() {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    Some(format!(
+        "<mentioned-file path=\"{mention}\">\n{}\n</mentioned-file>",
+        text.trim_end()
+    ))
 }
 
 /// The prompt with mentioned files and directories attached, or `None` when

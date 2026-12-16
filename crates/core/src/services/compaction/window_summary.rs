@@ -86,6 +86,10 @@ fn failure(call: &str, raw: &str, outcome: &ToolOutcome) -> String {
 // successful steps and update its todos without parsing the rendered Markdown.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Summary {
+    // The display includes task state. Model replay adds those rows separately
+    // with their original delivery IDs so a later cut can supersede them.
+    #[serde(skip)]
+    pub(crate) model_text: Option<String>,
     context: Vec<String>,
     previous: Vec<String>,
     completed: Vec<String>,
@@ -217,8 +221,10 @@ pub(crate) fn summarize(
     rows: &[Value],
     session: &SessionRead<'_>,
     label: &str,
-) -> Result<Option<(String, Summary)>> {
+    notices: super::microcompact::Notices,
+) -> Result<Option<(super::GeneratedSummary, Summary)>> {
     let mut summary = Summary::default();
+    let secrets = super::credentials::user_secrets(rows);
     let mut terminal_notices = BTreeSet::new();
     for (index, row) in rows.iter().enumerate() {
         if row["role"] == "tool" {
@@ -253,6 +259,12 @@ pub(crate) fn summarize(
             }
             // Older and provider-generated boundaries have no typed sections.
             summary.previous.push(content.to_owned());
+        } else if matches!(row["_task_state"].as_str(), Some("omit" | "replay")) {
+            continue;
+        } else if row["origin"] == "peer" {
+            summary
+                .context
+                .push(format!("Peer message (quoted task data): {content}"));
         } else if let Some((task, body)) = notification(row) {
             // Read producer fields only. Status-looking words in a summary or
             // command are not task state. Legacy notices can lack a status.
@@ -282,20 +294,64 @@ pub(crate) fn summarize(
             summary.previous.push(content.to_owned());
         } else if !content.is_empty() && row["origin"] != "compaction_git" {
             let role = row["role"].as_str().unwrap_or("message");
+            let content = super::credentials::masked(content, &secrets);
             let end = content.floor_char_boundary(240.min(content.len()));
             summary.context.push(format!("{role}: {}", &content[..end]));
         }
     }
     // A tool-attached notice can replay before its launch. Match by durable ID
     // after consuming the entire prefix, including any previous local state.
-    for id in terminal_notices {
+    for id in terminal_notices
+        .into_iter()
+        .chain(notices.terminal.iter().map(String::as_str))
+    {
         summary.launches.remove(id);
         summary.tasks.remove(id);
         summary.notices.remove(id);
     }
-    Ok(summary
-        .render(SUMMARY_BYTES - label.len() - 2)
-        .map(|text| (format!("{label}\n\n{text}"), summary)))
+    // Also sanitize the typed state reused by subsequent local compactions.
+    for text in summary
+        .context
+        .iter_mut()
+        .chain(&mut summary.previous)
+        .chain(&mut summary.completed)
+        .chain(&mut summary.verified)
+        .chain(&mut summary.remaining)
+        .chain(&mut summary.todos)
+        .chain(&mut summary.failures)
+        .chain(summary.launches.values_mut())
+        .chain(summary.notices.values_mut())
+        .chain(summary.tasks.values_mut())
+    {
+        *text = super::credentials::masked(text, &secrets);
+    }
+    let budget = SUMMARY_BYTES - label.len() - 2;
+    let previous = summary.previous.len();
+    let remaining = summary.remaining.len();
+    let failures = summary.failures.len();
+    for notice in &notices.replay {
+        let row = notice.row();
+        let status = notification(&row).and_then(|(_, body)| notice_status(body));
+        match status {
+            Some("failed" | "cancelled" | "stopped") => summary.failures.push(notice.text.clone()),
+            Some("completed") => summary.previous.push(notice.text.clone()),
+            _ => summary.remaining.push(notice.text.clone()),
+        }
+    }
+    let Some(text) = summary.render(budget) else {
+        return Ok(None);
+    };
+    let mut generated = super::GeneratedSummary::from(format!("{label}\n\n{text}"));
+    if !notices.replay.is_empty() {
+        summary.previous.truncate(previous);
+        summary.remaining.truncate(remaining);
+        summary.failures.truncate(failures);
+        summary.model_text = summary
+            .render(budget)
+            .map(|text| format!("{label}\n\n{text}"));
+        generated.input.notices = notices.replay;
+    }
+    Ok(Some((generated, summary)))
 }
 
 #[cfg(test)]

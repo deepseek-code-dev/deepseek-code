@@ -446,6 +446,26 @@ mod tests {
         }
         let ping = ipc::ping_helper(&sock).await.expect("helper pingable");
         assert_eq!(ping["alive"], true);
+        assert_eq!(ping["pid"], std::process::id());
+        assert_eq!(ping["platform"], "mock");
+        assert_eq!(ping["socket"], json!(sock));
+        assert_eq!(ping["protocol_version"], 1);
+        assert_eq!(ping["helper_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(ping["capabilities"], json!(["element_query"]));
+
+        // An old client dispatches directly without any handshake.
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let mut stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        stream
+            .write_all(b"{\"method\":\"dispatch\",\"tool\":\"diagnostics\",\"args\":{}}\n")
+            .await
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).await.unwrap();
+        let old: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(old["ok"], true);
+        assert_eq!(old["value"]["via_helper"], true);
+        assert_eq!(old["value"]["supports_element_query"], true);
 
         let diag = ipc::try_dispatch_via_helper(&sock, "diagnostics", &json!({}))
             .await
@@ -453,16 +473,19 @@ mod tests {
             .expect("diagnostics ok");
         assert_eq!(diag.value["via_helper"], true);
         assert_eq!(diag.value["ready"], true);
+        assert_eq!(diag.value["supports_element_query"], true);
+        assert_eq!(diag.value["hints"], json!([]));
 
         let state = ipc::try_dispatch_via_helper(
             &sock,
             "get_app_state",
-            &json!({ "app": "Notepad", "include_ax": true, "include_screenshot": true }),
+            &json!({ "app": "Notepad", "include_ax": true, "include_screenshot": true, "element_query":"" }),
         )
         .await
         .expect("helper reachable")
         .expect("get_app_state ok");
         assert_eq!(state.value["app"], "Notepad");
+        assert_eq!(state.value["matches"][0]["enabled"], true);
         assert!(state.screenshot.is_some(), "screenshot bytes preserved over IPC");
 
         assert!(ipc::try_reset_via_helper(&sock).await);

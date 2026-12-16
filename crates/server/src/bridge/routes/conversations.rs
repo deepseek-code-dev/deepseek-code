@@ -90,6 +90,8 @@ pub(super) fn share_snapshot_parts(messages: &mut [serde_json::Value]) -> serde_
     parts
 }
 
+mod export;
+
 #[derive(Deserialize, Default)]
 struct ConversationQuery {
     /// Set by clients that expand `snapshotParts` (see `share_snapshot_parts`).
@@ -216,6 +218,28 @@ struct AnswerRequest {
     answers: Option<serde_json::Value>,
 }
 
+// Desktop posts a question-to-answer map; a native multi-choice waiter needs
+// the answer string itself. Other requests (notably plan approval) keep their JSON.
+fn native_question_answer(
+    request_id: &str,
+    answers: &serde_json::Value,
+) -> Result<String, StatusCode> {
+    if let Some(owner) =
+        deepseek_code_core::native_engine::permission_response::request_owner(request_id)
+    {
+        if owner.input["multiSelect"] == true {
+            let question = owner.input["question"]
+                .as_str()
+                .ok_or(StatusCode::BAD_REQUEST)?;
+            return answers[question]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or(StatusCode::BAD_REQUEST);
+        }
+    }
+    Ok(answers.to_string())
+}
+
 async fn conversation_answer_handler(
     Path(id): Path<String>,
     State(state): State<AppState>,
@@ -227,7 +251,10 @@ async fn conversation_answer_handler(
     if let Some(engine) = state.native_engine.lock().await.as_ref() {
         drop(pool);
         let tool = req.tool_use_id.as_deref().ok_or(StatusCode::BAD_REQUEST)?;
-        let answer = req.answers.as_ref().ok_or(StatusCode::BAD_REQUEST)?.to_string();
+        let answer = native_question_answer(
+            &req.request_id,
+            req.answers.as_ref().ok_or(StatusCode::BAD_REQUEST)?,
+        )?;
         return engine.resume_scoped_answer(&id, &req.request_id, tool, answer, false).await
             .map(Json).map_err(|error| {
                 tracing::warn!("Question response rejected: {error:#}");
@@ -254,7 +281,7 @@ async fn conversation_answer_handler(
             let native_engine = state.native_engine.clone();
             let engine_guard: tokio::sync::MutexGuard<'_, Option<NativeEngine>> = native_engine.lock().await;
             if let Some(engine) = engine_guard.as_ref() {
-                let answer_str = serde_json::to_string(&answers).unwrap_or_default();
+                let answer_str = native_question_answer(&req.request_id, &answers)?;
                 match engine.resume_scoped_answer(&id, &req.request_id, &tool_use_id, answer_str, false).await.map(|_| ()) {
                     Ok(()) => Ok(Json(serde_json::json!({ "ok": true }))),
                     Err(e) => {
@@ -429,6 +456,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/conversations/{id}", post(conversation_update))
         .route("/api/conversations/{id}", delete(conversation_delete))
         .route("/api/conversations/{id}/messages", get(conversation_messages))
+        .route("/api/conversations/{id}/export", get(export::download))
         .route("/api/conversations/{id}/messages/{mid}", delete(conversation_message_delete))
         .route("/api/conversations/{id}/messages-tail/{count}", delete(conversation_messages_tail_delete))
         .route("/api/conversations/{id}/branch", post(conversation_branch_handler))
@@ -442,6 +470,32 @@ pub fn routes() -> Router<AppState> {
         .route("/api/conversations/{id}/generation-status", get(conversation_generation_status))
         .route("/api/conversations/{id}/stream-status", get(conversation_stream_status))
         .route("/api/conversations/{id}/stop-generation", post(conversation_stop_generation))
+}
+
+#[cfg(test)]
+#[test]
+fn multi_select_waiter_receives_the_answer_not_the_desktop_envelope() {
+    use deepseek_code_core::native_engine::permission_response::{register_owner, remove_owner};
+    let id = uuid::Uuid::new_v4().to_string();
+    register_owner(
+        &id,
+        "session",
+        "tool",
+        "question",
+        serde_json::json!({"question":"Q?", "multiSelect":true}),
+        None,
+        None,
+        None,
+    );
+    assert_eq!(
+        native_question_answer(&id, &serde_json::json!({"Q?":"A, C"})),
+        Ok("A, C".into())
+    );
+    assert_eq!(
+        native_question_answer(&id, &serde_json::json!({"Other?":"A"})),
+        Err(StatusCode::BAD_REQUEST)
+    );
+    remove_owner(&id);
 }
 
 #[cfg(test)]

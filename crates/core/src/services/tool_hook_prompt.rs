@@ -98,7 +98,7 @@ pub(super) fn select_provider(
             .clone();
     }
     ensure!(
-        provider.model.supports_text,
+        provider.model.accepts("text") != Some(false),
         "Prompt hook model must support text"
     );
     provider.model.effort = None;

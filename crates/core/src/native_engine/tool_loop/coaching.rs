@@ -1,15 +1,6 @@
 //! Reminders that steer the model away from wasteful tool calls.
 use super::*;
 
-/// Number of foreground `Bash` calls to skip after emitting a redundant-`cd`,
-/// shell-read/search, or multi-Bash coaching note so repeated calls do not spam `tool_result`.
-pub(super) const REDUNDANT_CD_HINT_COOLDOWN_CALLS: usize = 3;
-
-/// Sentinel stored in `shell_redundant_cd_cooldown` while one foreground `Bash`
-/// call has claimed the coaching-hint slot and is still running, so concurrent
-/// calls in the same batch cannot stamp duplicate notes.
-pub(super) const BASH_HINT_CLAIMED: usize = usize::MAX;
-
 pub(super) fn is_foreground_bash_call(name: &str, input: &Value) -> bool {
     name == "Bash" && input["run_in_background"] != true && input["detach"] != true
 }
@@ -21,137 +12,107 @@ pub(super) fn count_foreground_bash_calls(calls: &[PendingToolCall]) -> usize {
         .count()
 }
 
-pub(super) fn is_bash_coaching_note(note: &str) -> bool {
-    note.contains(crate::tools::REDUNDANT_CD_NOTE_PREFIX)
-        || note.contains(crate::tools::SHELL_READ_SEARCH_NOTE_PREFIX)
-        || note.contains(crate::tools::BASH_BATCH_NOTE_PREFIX)
-        || note.contains(crate::tools::SERIAL_BASH_NOTE_PREFIX)
+/// Whether a call is a foreground `Bash` that only reads or searches files.
+pub(super) fn is_read_only_bash_call(name: &str, input: &Value) -> bool {
+    is_foreground_bash_call(name, input)
+        && input["command"]
+            .as_str()
+            .is_some_and(crate::tools::is_pure_shell_read_or_search)
 }
 
-/// Tracks consecutive turns that emitted only a single foreground `Bash` call.
-/// Returns `true` starting on the 2nd consecutive single-`Bash` turn and resets
-/// to 0 on any turn with 0 calls, multiple calls, or a non-foreground-`Bash` call.
-pub(super) fn update_consecutive_single_bash_turns(
-    counter: &std::sync::atomic::AtomicUsize,
-    calls: &[PendingToolCall],
-) -> bool {
-    let single_fg_bash =
-        calls.len() == 1 && is_foreground_bash_call(&calls[0].name, &calls[0].input);
-    if single_fg_bash {
-        let next = counter
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-            .saturating_add(1);
-        next >= 2
-    } else {
-        counter.store(0, std::sync::atomic::Ordering::Release);
-        false
-    }
+/// Ways the model can read and search files other than one shell command per
+/// turn; the shell coaching notices only name the ones it can actually use.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct ReadAlternatives {
+    /// The `Read`, `Grep` and `Glob` tools are enabled or loadable.
+    pub(super) tools: bool,
+    /// `dc-read`, `rg` and `dc-glob` are available inside the shell.
+    pub(super) shell: bool,
 }
 
-pub(super) fn try_claim_bash_hint(cooldown: &std::sync::atomic::AtomicUsize) -> bool {
-    cooldown
-        .compare_exchange(
-            0,
-            BASH_HINT_CLAIMED,
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Acquire,
-        )
-        .is_ok()
-}
-
-fn release_bash_hint_claim(cooldown: &std::sync::atomic::AtomicUsize) {
-    let _ = cooldown.compare_exchange(
-        BASH_HINT_CLAIMED,
-        0,
-        std::sync::atomic::Ordering::AcqRel,
-        std::sync::atomic::Ordering::Acquire,
-    );
-}
-
-pub(super) struct BatchBashHintGuard {
-    pub(super) flag: Arc<std::sync::atomic::AtomicBool>,
-    pub(super) previous: bool,
-}
-
-impl BatchBashHintGuard {
-    pub(super) fn set(flag: &Arc<std::sync::atomic::AtomicBool>, value: bool) -> Self {
-        let previous = flag.swap(value, std::sync::atomic::Ordering::AcqRel);
-        Self {
-            flag: Arc::clone(flag),
-            previous,
+impl ReadAlternatives {
+    fn phrase(self) -> Option<&'static str> {
+        match (self.tools, self.shell) {
+            (true, true) => Some(
+                "use parallel `Read`/`Grep`/`Glob` calls, or chain `dc-read`/`rg`/`dc-glob` in one Bash call",
+            ),
+            (true, false) => Some("use parallel `Read`/`Grep`/`Glob` calls"),
+            (false, true) => Some("chain `dc-read`/`rg`/`dc-glob` in one Bash call"),
+            (false, false) => None,
         }
     }
 }
 
-impl Drop for BatchBashHintGuard {
-    fn drop(&mut self) {
-        self.flag
-            .store(self.previous, std::sync::atomic::Ordering::Release);
-    }
+/// The shape of one tool-calling turn's foreground shell work, recorded by the
+/// tool loop and turned into at most one shell coaching notice.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct ShellTurn {
+    /// Tool calls in the turn, of any kind.
+    pub(super) calls: usize,
+    pub(super) foreground_bash: usize,
+    /// Foreground `Bash` calls that only read or search files.
+    pub(super) read_only_bash: usize,
+    pub(super) alternatives: ReadAlternatives,
 }
 
-pub(super) struct BashHintClaim<'a> {
-    pub(super) cooldown: &'a std::sync::atomic::AtomicUsize,
-    pub(super) active: bool,
-}
-
-impl<'a> BashHintClaim<'a> {
-    pub(super) fn try_acquire(cooldown: &'a std::sync::atomic::AtomicUsize) -> Self {
+impl ShellTurn {
+    /// `alternatives` is only consulted when a read-only command ran, the
+    /// only case whose notices name them.
+    pub(super) fn of(
+        calls: &[PendingToolCall],
+        alternatives: impl FnOnce() -> ReadAlternatives,
+    ) -> Self {
+        let read_only_bash = calls
+            .iter()
+            .filter(|call| is_read_only_bash_call(&call.name, &call.input))
+            .count();
         Self {
-            cooldown,
-            active: try_claim_bash_hint(cooldown),
-        }
-    }
-
-    pub(super) fn is_claimed(&self) -> bool {
-        self.active
-    }
-
-    pub(super) fn finish(mut self, hinted: bool) {
-        if self.active {
-            self.active = false;
-            if hinted {
-                self.cooldown.store(
-                    REDUNDANT_CD_HINT_COOLDOWN_CALLS,
-                    std::sync::atomic::Ordering::Release,
-                );
+            calls: calls.len(),
+            foreground_bash: count_foreground_bash_calls(calls),
+            read_only_bash,
+            alternatives: if read_only_bash > 0 {
+                alternatives()
             } else {
-                release_bash_hint_claim(self.cooldown);
-            }
-        } else {
-            update_redundant_cd_cooldown(self.cooldown, hinted);
+                ReadAlternatives::default()
+            },
         }
+    }
+
+    fn single_read_only_bash(&self) -> bool {
+        self.calls == 1 && self.read_only_bash == 1
     }
 }
 
-impl Drop for BashHintClaim<'_> {
-    fn drop(&mut self) {
-        if self.active {
-            release_bash_hint_claim(self.cooldown);
-        }
-    }
+/// Consecutive turns, each only one read-only foreground `Bash`, before the
+/// serial notice. Fewer would flag ordinary look-then-act sequences.
+const SERIAL_READ_ONLY_TURNS: usize = 3;
+
+const BASH_BATCH_COACHING_TEXT: &str = "\
+This turn split shell work across several Bash calls, which run one after another anyway. Chain related commands in one Bash call (`&&` stops at the first failure, `;` keeps going).";
+
+fn format_serial_read_only_coaching(alternatives: ReadAlternatives) -> String {
+    let how = alternatives
+        .phrase()
+        .unwrap_or("chain them in one Bash call with `&&`");
+    format!(
+        "Several read-only shell commands ran one per turn. When the next reads are already known, issue them together: {how}. A command that needs the previous output can stay a separate call."
+    )
 }
 
-pub(super) fn update_redundant_cd_cooldown(cooldown: &std::sync::atomic::AtomicUsize, hinted: bool) {
-    if hinted {
-        cooldown.store(
-            REDUNDANT_CD_HINT_COOLDOWN_CALLS,
-            std::sync::atomic::Ordering::Release,
-        );
-    } else {
-        let mut current = cooldown.load(std::sync::atomic::Ordering::Acquire);
-        while current > 0 && current != BASH_HINT_CLAIMED {
-            match cooldown.compare_exchange_weak(
-                current,
-                current - 1,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => current = actual,
-            }
-        }
-    }
+fn format_read_only_coaching(alternatives: ReadAlternatives) -> Option<String> {
+    let how = alternatives.phrase()?;
+    Some(format!(
+        "Bash was used only to read or search files (cat/sed/grep/find). For that, {how}."
+    ))
+}
+
+fn missing_command_name(line: &str) -> Option<&str> {
+    let line = line.trim();
+    let name = line.strip_prefix("error: command not found: ")
+        .or_else(|| line.strip_prefix("command not found: "))
+        .or_else(|| line.strip_suffix(": command not found")?.rsplit_once(": ").map(|(_, name)| name))?;
+    // Interpolate only plain program names from untrusted stderr.
+    (!name.is_empty() && name.len() <= 255 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))).then_some(name)
 }
 
 /// Number of subsequent tool-using turns to skip after emitting an ephemeral
@@ -183,11 +144,39 @@ Prefer the dedicated `Grep` tool over standalone `Bash` `grep` calls: `Grep` run
 const MULTI_SINGLE_READ_COACHING_TEXT: &str = "\
 Read multiple files in a single `Read` call using `files` instead of issuing multiple single-file `Read` calls, e.g. `Read({\"files\":[{\"file_path\":\"a.ts\",\"offset\":1,\"limit\":120},{\"file_path\":\"b.ts\"}]})`.";
 
+const MULTI_SINGLE_GREP_COACHING_TEXT: &str =
+    "Put independent searches in one `Grep` call using `searches`; results are grouped in request order.";
+
+#[derive(Debug, Default)]
+struct BatchReminder {
+    consecutive: usize,
+    cooldown: usize,
+}
+
+impl BatchReminder {
+    fn triggered(&mut self, calls: usize) -> bool {
+        self.consecutive = if calls == 1 { self.consecutive + 1 } else { 0 };
+        let triggered = calls >= 2 || self.consecutive == 3;
+        if triggered {
+            self.consecutive = 0;
+        }
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+            return false;
+        }
+        if triggered {
+            self.cooldown = BASH_COACHING_COOLDOWN_TURNS;
+        }
+        triggered
+    }
+}
+
 const MULTI_SAME_FILE_EDIT_COACHING_TEXT: &str = "\
 Combine multiple changes to the same file into a single `Edit` call using `edits` instead of issuing separate `Edit` calls, e.g. `Edit({\"file_path\":\"a.vue\",\"edits\":[{\"old_string\":\"...\",\"new_string\":\"...\"},{\"old_string\":\"...\",\"new_string\":\"...\"}]})`.";
 
 #[derive(Debug, Default)]
 pub(super) struct BashCoachingState {
+    missing_commands: std::collections::HashSet<String>,
     redundant_cd_cooldown: usize,
     foreground_sleep_cooldown: usize,
     inline_python_count: usize,
@@ -200,14 +189,61 @@ pub(super) struct BashCoachingState {
     redundant_ps_utf8_cooldown: usize,
     standalone_grep_count: usize,
     standalone_grep_cooldown: usize,
-    consecutive_single_read_turns: usize,
-    multi_single_read_cooldown: usize,
+    read_batch: BatchReminder,
+    grep_batch: BatchReminder,
+    single_greps: usize,
     last_single_edit_target: Option<String>,
     multi_same_file_edit_cooldown: usize,
     db_cli_cooldown: usize,
+    shell_turn_pending: Option<ShellTurn>,
+    consecutive_read_only_bash_turns: usize,
+    serial_bash_cooldown: usize,
+    batch_bash_cooldown: usize,
+    read_only_bash_count: usize,
+    read_only_bash_cooldown: usize,
 }
 
 impl BashCoachingState {
+    /// Only a failed shell result's stderr, never its command or stdout,
+    /// can produce an installation reminder.
+    pub(super) fn append_missing_command_notice(
+        &mut self,
+        error: &str,
+        session: Option<&crate::db::session_store::SessionDb>,
+        output: &mut String,
+    ) {
+        if !error.contains("command not found") {
+            return;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(error) else { return };
+        let Some(stderr) = value["stderr"].as_str() else { return };
+        for name in stderr.lines().filter_map(missing_command_name) {
+            // Use the shell that actually ran this call, not the session default:
+            // an explicit external shell has no access to Brush's built-in rg.
+            if name == "rg" && value["shell"] == "brush" {
+                continue;
+            }
+            if !self.missing_commands.insert(name.to_owned()) {
+                continue;
+            }
+            if let Some(session) = session {
+                use crate::db::session_store::settings::MISSING_COMMAND_NOTICES;
+                let first = session.write(|w| {
+                    let mut seen = w.setting(MISSING_COMMAND_NOTICES)?.unwrap_or_default();
+                    let first = seen.insert(name.to_owned());
+                    if first {
+                        w.set_setting(MISSING_COMMAND_NOTICES, &seen)?;
+                    }
+                    Ok(first)
+                });
+                if matches!(first, Ok(false)) {
+                    continue;
+                }
+            }
+            output.push_str(&format!("\n<system-reminder>{name} is not installed. Install it first (user-local, no sudo), then rerun; do not retry the same command before installing.</system-reminder>"));
+        }
+    }
+
     pub(super) fn reset(&mut self) {
         self.redundant_cd_cooldown = 0;
         self.foreground_sleep_cooldown = 0;
@@ -221,11 +257,42 @@ impl BashCoachingState {
         self.redundant_ps_utf8_cooldown = 0;
         self.standalone_grep_count = 0;
         self.standalone_grep_cooldown = 0;
-        self.consecutive_single_read_turns = 0;
-        self.multi_single_read_cooldown = 0;
+        self.read_batch = BatchReminder::default();
+        self.grep_batch = BatchReminder::default();
+        self.single_greps = 0;
         self.last_single_edit_target = None;
         self.multi_same_file_edit_cooldown = 0;
         self.db_cli_cooldown = 0;
+        self.shell_turn_pending = None;
+        self.consecutive_read_only_bash_turns = 0;
+        self.serial_bash_cooldown = 0;
+        self.batch_bash_cooldown = 0;
+        self.read_only_bash_count = 0;
+        self.read_only_bash_cooldown = 0;
+    }
+
+    /// Records this turn's foreground shell work for the next
+    /// [`Self::build_turn_reminder`].
+    pub(super) fn observe_shell_turn(&mut self, turn: ShellTurn) {
+        self.shell_turn_pending = Some(turn);
+    }
+
+    pub(super) fn observe_grep_turn(&mut self, calls: &[PendingToolCall]) {
+        let singles = calls
+            .iter()
+            .filter(|call| {
+                call.name == "Grep"
+                    && call.input["pattern"].is_string()
+                    && call.input.get("searches").is_none()
+            })
+            .count();
+        // A mixed turn can trigger the same-response notice, but it breaks
+        // the streak of consecutive single-search requests.
+        self.single_greps = if singles == 1 && calls.len() != 1 {
+            0
+        } else {
+            singles
+        };
     }
 
     pub(super) fn observe_nested_powershell(&mut self) {
@@ -330,27 +397,21 @@ impl BashCoachingState {
             self.standalone_grep_cooldown = BASH_COACHING_COOLDOWN_TURNS;
         }
 
-        let multi_single_read_triggered = if single_file_read_calls >= 2 {
-            self.consecutive_single_read_turns = 0;
-            true
-        } else if single_file_read_calls == 1 {
-            self.consecutive_single_read_turns =
-                self.consecutive_single_read_turns.saturating_add(1);
-            if self.consecutive_single_read_turns >= 3 {
-                self.consecutive_single_read_turns = 0;
-                true
-            } else {
-                false
-            }
-        } else {
-            self.consecutive_single_read_turns = 0;
-            false
-        };
-        if self.multi_single_read_cooldown > 0 {
-            self.multi_single_read_cooldown -= 1;
-        } else if multi_single_read_triggered {
+        let grep_noticed = notices
+            .last()
+            .is_some_and(|notice| notice == STANDALONE_GREP_COACHING_TEXT);
+        if let Some(notice) = self.shell_turn_notice(grep_noticed) {
+            notices.push(notice);
+        }
+
+        if self.read_batch.triggered(single_file_read_calls) {
             notices.push(MULTI_SINGLE_READ_COACHING_TEXT.to_owned());
-            self.multi_single_read_cooldown = BASH_COACHING_COOLDOWN_TURNS;
+        }
+        if self
+            .grep_batch
+            .triggered(std::mem::take(&mut self.single_greps))
+        {
+            notices.push(MULTI_SINGLE_GREP_COACHING_TEXT.to_owned());
         }
 
         let mut seen_edit_targets = std::collections::HashSet::new();
@@ -391,6 +452,51 @@ impl BashCoachingState {
                 notices.join("\n\n")
             ))
         }
+    }
+
+    /// At most one notice about how the turn's shell work was split: serial
+    /// read-only turns first, then several Bash calls in one turn, then a lone
+    /// read-only command (skipped when the `Grep` notice already covers it).
+    fn shell_turn_notice(&mut self, grep_noticed: bool) -> Option<String> {
+        let turn = self.shell_turn_pending.take().unwrap_or_default();
+        if turn.single_read_only_bash() {
+            self.consecutive_read_only_bash_turns += 1;
+        } else {
+            self.consecutive_read_only_bash_turns = 0;
+        }
+        self.read_only_bash_count = self
+            .read_only_bash_count
+            .saturating_add(turn.read_only_bash);
+        let serial = self.consecutive_read_only_bash_turns >= SERIAL_READ_ONLY_TURNS;
+        let batch = turn.foreground_bash >= 2;
+        let read_only = turn.read_only_bash > 0 && self.read_only_bash_count >= 2;
+        // Like the other categories: a cooling-down category skips this turn.
+        fn ready(cooldown: &mut usize) -> bool {
+            if *cooldown > 0 {
+                *cooldown -= 1;
+                false
+            } else {
+                true
+            }
+        }
+        let serial_ready = ready(&mut self.serial_bash_cooldown);
+        let batch_ready = ready(&mut self.batch_bash_cooldown);
+        let read_only_ready = ready(&mut self.read_only_bash_cooldown);
+        if serial && serial_ready {
+            self.consecutive_read_only_bash_turns = 0;
+            self.serial_bash_cooldown = BASH_COACHING_COOLDOWN_TURNS;
+            return Some(format_serial_read_only_coaching(turn.alternatives));
+        }
+        if batch && batch_ready {
+            self.batch_bash_cooldown = BASH_COACHING_COOLDOWN_TURNS;
+            return Some(BASH_BATCH_COACHING_TEXT.to_owned());
+        }
+        if read_only && !grep_noticed && read_only_ready {
+            let notice = format_read_only_coaching(turn.alternatives)?;
+            self.read_only_bash_cooldown = BASH_COACHING_COOLDOWN_TURNS;
+            return Some(notice);
+        }
+        None
     }
 }
 
@@ -460,25 +566,6 @@ fn format_redundant_cd_coaching(cwd: &str) -> String {
     )
 }
 
-/// Extracts the working directory from a foreground `Bash` tool result's
-/// redundant-`cd` note (e.g. `"Bash already runs in <cwd>; omit redundant leading 'cd'."`).
-pub(super) fn extract_redundant_cd_cwd(raw_output: &str) -> Option<String> {
-    let prefix = crate::tools::REDUNDANT_CD_NOTE_PREFIX;
-    let source = serde_json::from_str::<Value>(raw_output)
-        .ok()
-        .and_then(|value| value.get("note").and_then(Value::as_str).map(str::to_owned));
-    let haystack = source.as_deref().unwrap_or(raw_output);
-    let start = haystack.find(prefix)? + prefix.len();
-    let rest = &haystack[start..];
-    let end = rest
-        .find("; omit redundant leading 'cd'")
-        .or_else(|| rest.find(';'))
-        .or_else(|| rest.find('\n'))
-        .unwrap_or(rest.len());
-    let cwd = rest[..end].trim();
-    (!cwd.is_empty()).then(|| cwd.to_owned())
-}
-
 pub(super) fn is_deepseek_v4_1_model(model: &str) -> bool {
     let bare = model
         .rsplit_once("::")
@@ -513,10 +600,9 @@ pub(super) fn build_cwd_switch_reminder(cwd: &str) -> String {
 #[cfg(test)]
 mod bash_coaching_tests {
     use super::{
-        detect_standalone_db_cli_tool, extract_redundant_cd_cwd, format_db_cli_coaching,
-        format_redundant_cd_coaching, has_foreground_sleep_command,
-        has_nested_powershell_command, has_wrapped_powershell_command, is_foreground_bash_call,
-        is_single_file_read_call,
+        detect_standalone_db_cli_tool, format_db_cli_coaching, format_redundant_cd_coaching,
+        has_foreground_sleep_command, has_nested_powershell_command,
+        has_wrapped_powershell_command, is_foreground_bash_call, is_single_file_read_call,
         is_standalone_grep_command, is_standalone_inline_python_command, single_hunk_edit_target,
         BashCoachingState, BASH_COACHING_COOLDOWN_TURNS, FOREGROUND_SLEEP_COACHING_TEXT,
         INLINE_PYTHON_COACHING_TEXT, MULTI_SAME_FILE_EDIT_COACHING_TEXT,
@@ -525,39 +611,157 @@ mod bash_coaching_tests {
     };
     use serde_json::json;
 
+    fn shell_call(command: &str) -> super::PendingToolCall {
+        super::PendingToolCall {
+            provider_id: "p".into(),
+            id: "i".into(),
+            name: "Bash".into(),
+            input: json!({"command": command}),
+            concurrent: false,
+        }
+    }
+
+    const BOTH: super::ReadAlternatives = super::ReadAlternatives {
+        tools: true,
+        shell: true,
+    };
+
+    /// Records one turn of calls and returns that turn's reminder.
+    fn shell_turn(
+        state: &mut BashCoachingState,
+        calls: &[super::PendingToolCall],
+        alternatives: super::ReadAlternatives,
+    ) -> Option<String> {
+        state.observe_shell_turn(super::ShellTurn::of(calls, || alternatives));
+        state.build_turn_reminder(None, false, 0, false, 0, 0, false, 0, &[], None)
+    }
+
     #[test]
-    fn redundant_cd_coaching_extracts_cwd_and_formats_exact_reminder() {
-        let raw_json = json!({
-            "stdout": "ok\n",
-            "stderr": "",
-            "exit_code": 0,
-            "cwd": "D:/code/project/HuLa",
-            "note": "Bash already runs in D:/code/project/HuLa; omit redundant leading 'cd'."
+    fn serial_notice_needs_three_read_only_turns_and_names_dc_tools() {
+        let mut state = BashCoachingState::default();
+        let read = [shell_call("grep -n foo src/a.rs")];
+        // A look-then-act pair is not flagged: the action is not read-only.
+        assert_eq!(shell_turn(&mut state, &read, BOTH), None);
+        assert_eq!(
+            shell_turn(&mut state, &[shell_call("xcrun devicectl list")], BOTH),
+            None
+        );
+        // The second read-only call gets the lone read-only notice.
+        let lone = shell_turn(&mut state, &read, BOTH).unwrap();
+        assert!(
+            lone.contains("Bash was used only to read or search files"),
+            "{lone}"
+        );
+        assert_eq!(shell_turn(&mut state, &read, BOTH), None);
+        // The third read-only turn in a row gets the serial notice.
+        let serial = shell_turn(&mut state, &read, BOTH).unwrap();
+        assert_eq!(
+            serial,
+            "<system-reminder>\nSeveral read-only shell commands ran one per turn. When the next reads are already known, issue them together: use parallel `Read`/`Grep`/`Glob` calls, or chain `dc-read`/`rg`/`dc-glob` in one Bash call. A command that needs the previous output can stay a separate call.\n</system-reminder>"
+        );
+        // The serial streak restarts after the notice and cools down.
+        for _ in 0..2 {
+            assert_eq!(shell_turn(&mut state, &read, BOTH), None);
+        }
+    }
+
+    #[test]
+    fn shell_notices_name_only_available_alternatives() {
+        let read = [shell_call("cat a.rs")];
+        let notice = |alternatives| {
+            let mut state = BashCoachingState::default();
+            shell_turn(&mut state, &read, alternatives);
+            shell_turn(&mut state, &read, alternatives)
+        };
+        let tools_only = notice(super::ReadAlternatives {
+            tools: true,
+            shell: false,
         })
-        .to_string();
-        assert_eq!(
-            extract_redundant_cd_cwd(&raw_json).as_deref(),
-            Some("D:/code/project/HuLa")
+        .unwrap();
+        assert!(
+            tools_only.contains("use parallel `Read`/`Grep`/`Glob` calls."),
+            "{tools_only}"
         );
-
-        let combined_note_json = json!({
-            "note": "Bash already runs in /workspace/app; omit redundant leading 'cd'. Prefer Read/Grep/Glob tools in parallel."
+        assert!(!tools_only.contains("dc-read"), "{tools_only}");
+        let shell_only = notice(super::ReadAlternatives {
+            tools: false,
+            shell: true,
         })
-        .to_string();
-        assert_eq!(
-            extract_redundant_cd_cwd(&combined_note_json).as_deref(),
-            Some("/workspace/app")
+        .unwrap();
+        assert!(
+            shell_only.contains("chain `dc-read`/`rg`/`dc-glob` in one Bash call."),
+            "{shell_only}"
         );
+        assert!(!shell_only.contains("`Read`"), "{shell_only}");
+        // With neither, the lone read-only notice has nothing to suggest.
+        assert_eq!(notice(super::ReadAlternatives::default()), None);
 
-        let plain_note = "Bash already runs in /tmp/demo; omit redundant leading 'cd'.";
-        assert_eq!(
-            extract_redundant_cd_cwd(plain_note).as_deref(),
-            Some("/tmp/demo")
+        let mut state = BashCoachingState::default();
+        let read = [shell_call("ls src")];
+        for _ in 0..2 {
+            shell_turn(&mut state, &read, super::ReadAlternatives::default());
+        }
+        let serial = shell_turn(&mut state, &read, super::ReadAlternatives::default()).unwrap();
+        assert!(
+            serial.contains("chain them in one Bash call with `&&`"),
+            "{serial}"
         );
+    }
 
-        let unrelated = json!({"stdout": "ok", "note": "Shell cwd was reset to /repo"}).to_string();
-        assert_eq!(extract_redundant_cd_cwd(&unrelated), None);
+    #[test]
+    fn several_bash_calls_in_one_turn_get_the_batch_notice_once() {
+        let mut state = BashCoachingState::default();
+        let pair = [shell_call("cargo build"), shell_call("cargo test")];
+        let batch = shell_turn(&mut state, &pair, BOTH).unwrap();
+        assert_eq!(
+            batch,
+            "<system-reminder>\nThis turn split shell work across several Bash calls, which run one after another anyway. Chain related commands in one Bash call (`&&` stops at the first failure, `;` keeps going).\n</system-reminder>"
+        );
+        assert_eq!(shell_turn(&mut state, &pair, BOTH), None);
+        // Background and detached calls are not foreground shell work.
+        let mut state = BashCoachingState::default();
+        let mut background = shell_call("npm run dev");
+        background.input["run_in_background"] = json!(true);
+        assert_eq!(
+            shell_turn(&mut state, &[shell_call("cargo build"), background], BOTH),
+            None
+        );
+    }
 
+    #[test]
+    fn grep_notice_replaces_the_read_only_notice() {
+        let mut state = BashCoachingState::default();
+        let grep = [shell_call("grep -rn foo src")];
+        state.observe_shell_turn(super::ShellTurn::of(&grep, || BOTH));
+        state.build_turn_reminder(None, false, 0, false, 0, 1, true, 0, &[], None);
+        state.observe_shell_turn(super::ShellTurn::of(&grep, || BOTH));
+        let reminder = state
+            .build_turn_reminder(None, false, 0, false, 0, 1, true, 0, &[], None)
+            .unwrap();
+        assert!(
+            reminder.contains(STANDALONE_GREP_COACHING_TEXT),
+            "{reminder}"
+        );
+        assert!(!reminder.contains("Bash was used only"), "{reminder}");
+    }
+
+    #[test]
+    fn alternatives_are_only_looked_up_for_read_only_turns() {
+        let looked_up = std::cell::Cell::new(false);
+        super::ShellTurn::of(&[shell_call("cargo test")], || {
+            looked_up.set(true);
+            BOTH
+        });
+        assert!(!looked_up.get());
+        super::ShellTurn::of(&[shell_call("head -5 a.rs")], || {
+            looked_up.set(true);
+            BOTH
+        });
+        assert!(looked_up.get());
+    }
+
+    #[test]
+    fn redundant_cd_coaching_formats_exact_reminder() {
         let mut state = BashCoachingState::default();
         let reminder = state
             .build_turn_reminder(Some("/workspace/app"), false, 0, false, 0, 0, false, 0, &[], None)
@@ -938,6 +1142,42 @@ mod bash_coaching_tests {
         assert!(all_eight.contains(MULTI_SAME_FILE_EDIT_COACHING_TEXT));
         assert!(all_eight.contains(&format_db_cli_coaching("MySQL")));
         assert_eq!(all_eight.matches("<system-reminder>").count(), 1);
+    }
+
+    #[test]
+    fn grep_batch_coaching_groups_singles_and_observes_cooldown() {
+        let mut state = BashCoachingState::default();
+        let mut turn = |inputs: &[serde_json::Value]| {
+            let calls: Vec<_> = inputs
+                .iter()
+                .map(|input| super::PendingToolCall {
+                    name: if input.get("command").is_some() { "Bash" } else { "Grep" }.into(),
+                    input: input.clone(),
+                    ..shell_call("")
+                })
+                .collect();
+            state.observe_grep_turn(&calls);
+            state.build_turn_reminder(None, false, 0, false, 0, 0, false, 0, &[], None)
+        };
+        let one = [json!({"pattern":"x"})];
+        let two = [one[0].clone(), json!({"pattern":"y"})];
+        let batched = [json!({"searches": two})];
+        let notice = Some(format!(
+            "<system-reminder>\n{}\n</system-reminder>",
+            super::MULTI_SINGLE_GREP_COACHING_TEXT
+        ));
+        assert_eq!(turn(&two), notice);
+        for _ in 0..BASH_COACHING_COOLDOWN_TURNS {
+            assert_eq!(turn(&two), None);
+        }
+        assert_eq!(turn(&one), None);
+        assert_eq!(turn(&one), None);
+        assert_eq!(turn(&batched), None);
+        assert_eq!(turn(&one), None);
+        assert_eq!(turn(&[one[0].clone(), json!({"command":"pwd"})]), None);
+        assert_eq!(turn(&one), None);
+        assert_eq!(turn(&one), None);
+        assert_eq!(turn(&one), notice);
     }
 
     #[test]

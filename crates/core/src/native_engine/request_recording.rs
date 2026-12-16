@@ -287,7 +287,7 @@ fn cleanup_locked(root: &Path, now: SystemTime) -> Result<()> {
     Ok(())
 }
 
-struct Attempt {
+pub(super) struct Attempt {
     _lease: Lease,
     path: PathBuf,
     meta: Value,
@@ -299,6 +299,31 @@ struct Attempt {
     started: std::time::Instant,
 }
 impl Attempt {
+    pub(super) fn transport(
+        &mut self,
+        transport: &str,
+        previous: Option<&str>,
+        bytes: usize,
+        reason: Option<&str>,
+    ) {
+        let send = json!({"transport":transport, "incremental":previous.is_some(),
+            "previous_response_id":previous, "bytes_sent":bytes, "full_reason":reason});
+        // One logical attempt may also include a rejected continuation or a
+        // fallback. Keep the final dispatch easy to query and all sends auditable.
+        self.meta
+            .as_object_mut()
+            .unwrap()
+            .extend(send.as_object().unwrap().clone());
+        self.meta["sends"].as_array_mut().unwrap().push(send);
+        // HTTP status, errors and cancellation already flush metadata. A
+        // WebSocket can stay open while waiting for its first content event.
+        if transport == "websocket" {
+            if let Err(error) = save_meta(&self.path, &self.meta) {
+                warn(error);
+            }
+        }
+    }
+
     async fn start(
         options: &RequestOptions,
         provider: &ResolvedProvider,
@@ -352,7 +377,7 @@ impl Attempt {
             "session_id":session,"parent_session_id":context.parent_session_id,"provider":provider.provider.id,
             "model":provider.model.id,"api_format":api,"method":request.method().as_str(),"url":url.as_str(),"purpose":options.purpose,
             "compaction_stage":options.compaction_stage,"compaction_label":options.compaction_label,"attempt":attempt,"http_status":null,
-            "started_at":chrono::Utc::now().to_rfc3339(),"ended_at":null,"error":null,"stream_completed":false});
+            "started_at":chrono::Utc::now().to_rfc3339(),"ended_at":null,"error":null,"stream_completed":false,"sends":[]});
         write_new(&path, &serde_json::to_vec_pretty(&meta)?)?;
         if let Some((path, sequences)) = &options.compaction_record {
             sequences
@@ -532,6 +557,17 @@ pub async fn send(
     api: &str,
     streaming: bool,
 ) -> Result<reqwest::Response> {
+    send_with_transport(request, options, provider, api, streaming, None).await
+}
+
+pub(super) async fn send_with_transport(
+    request: reqwest::RequestBuilder,
+    options: &RequestOptions,
+    provider: &ResolvedProvider,
+    api: &str,
+    streaming: bool,
+    responses: Option<Value>,
+) -> Result<reqwest::Response> {
     provider.ensure_current()?;
     let (client, request) = request.build_split();
     let mut request = request?;
@@ -541,7 +577,9 @@ pub async fn send(
     if options.recording.is_some() {
         // These are reqwest/hyper's defaults for the byte bodies used by model
         // clients. Making them explicit lets the record include wire headers.
-        use reqwest::header::{HeaderValue, ACCEPT, CONTENT_LENGTH, HOST, TRANSFER_ENCODING};
+        use reqwest::header::{
+            HeaderValue, ACCEPT, ACCEPT_ENCODING, CONTENT_LENGTH, HOST, TRANSFER_ENCODING,
+        };
         let host = request
             .url()
             .host_str()
@@ -557,6 +595,11 @@ pub async fn send(
         headers
             .entry(ACCEPT)
             .or_insert(HeaderValue::from_static("*/*"));
+        // reqwest negotiates the codecs enabled in core's Cargo.toml after
+        // build_split. Preserve an explicit provider override.
+        headers
+            .entry(ACCEPT_ENCODING)
+            .or_insert(HeaderValue::from_static("gzip,deflate,br"));
         if let Some(host) = host.and_then(|host| HeaderValue::from_str(&host).ok()) {
             headers.entry(HOST).or_insert(host);
         }
@@ -585,7 +628,31 @@ pub async fn send(
             anyhow::bail!("Suggestion expired before dispatch");
         }
     }
-    let response = match crate::foreground::send(reqwest::RequestBuilder::from_parts(client, request)).await {
+    let dispatch = async {
+        if let Some(body) = responses.filter(|_| streaming) {
+            if let Some(response) = super::codex_websocket::open(
+                &mut request,
+                body,
+                options,
+                provider,
+                recording.as_mut(),
+            )
+            .await?
+            {
+                return Ok(response);
+            }
+            provider.ensure_current()?;
+        }
+        if let Some(attempt) = &mut recording {
+            let bytes = request
+                .body()
+                .and_then(reqwest::Body::as_bytes)
+                .map_or(0, <[u8]>::len);
+            attempt.transport("http", None, bytes, None);
+        }
+        crate::foreground::send(reqwest::RequestBuilder::from_parts(client, request)).await
+    };
+    let response = match dispatch.await {
         Ok(response) => response,
         Err(error) => {
             if let Some(recording) = &mut recording {
@@ -668,12 +735,13 @@ pub fn list(root: &Path, session: &str) -> Result<String> {
             }
         };
         result.push_str(&format!(
-            "\n{}: purpose={} model={} HTTP={} completed={}\n",
+            "\n{}: purpose={} model={} HTTP={} completed={} transport={}\n",
             meta["sequence"],
             meta["purpose"],
             meta["model"],
             meta["http_status"],
-            meta["stream_completed"]
+            meta["stream_completed"],
+            meta["transport"].as_str().unwrap_or("http")
         ));
         let base = name.trim_end_matches(".meta.json");
         for suffix in [
@@ -720,8 +788,13 @@ impl CompactionRecord {
             let sequence = next_sequence(&dir, true)?;
             let path = dir.join(format!("compaction-{sequence:04}.json"));
             let rows = serde_json::from_str::<Value>(transcript).unwrap_or(Value::Null);
+            let before_estimated_tokens = rows
+                .as_array()
+                .map(|messages| super::token_counter::TokenCounter::estimate(messages) as u64)
+                .unwrap_or_else(|| transcript.chars().count().div_ceil(3) as u64);
             let meta = json!({"session_id":session,"trigger":trigger,"started_at":chrono::Utc::now().to_rfc3339(),
-                "ended_at":null,"completed":false,"before_estimated_tokens":transcript.chars().count().div_ceil(3),
+                "ended_at":null,"completed":false,"before_estimated_tokens":before_estimated_tokens,
+                "before_estimate_basis":"transcript_before_rendering",
                 "before_messages":rows,"summary":null,"after_boundary":null,"request_sequences":[]});
             write_new(&path, &serde_json::to_vec_pretty(&meta)?)?;
             crate::fs::unlock_file(&lock)?;
@@ -751,6 +824,8 @@ impl CompactionRecord {
         self.meta["ended_at"] = json!(chrono::Utc::now().to_rfc3339());
         self.meta["summary"] = json!(summary.text);
         self.meta["after_boundary"] = json!(boundary);
+        self.meta["compaction_input_tokens"] = json!(summary.input.measured);
+        self.meta["compaction_input_estimated_tokens"] = json!(summary.input.estimated);
         self.meta["after_native_content"] = json!(summary.native);
         self.save();
     }

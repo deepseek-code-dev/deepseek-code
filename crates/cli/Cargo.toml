@@ -10,9 +10,15 @@ name = "dcl"
 path = "src/main.rs"
 
 [dependencies]
+deepseek-code-acp = { path = "../acp" }
+deepseek-code-app-server = { path = "../app-server" }
+deepseek-code-headless = { path = "../headless" }
 deepseek-code-core = { path = "../core", default-features = false }
+deepseek-code-vault = { path = "../vault" }
 deepseek-code-im = { path = "../im" }
 futures = "0.3"
+# Signing in to and chatting with a dc-server (`dcl server`); same features as core.
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 async-stream = "0.3"
 async-trait = "0.1"
 rusqlite = { version = "0.31", features = ["bundled", "chrono"] }
@@ -43,6 +49,9 @@ vte = "0.15"
 libc = "0.2.186"
 signal-hook = "0.3"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+plist = "1"
+
 [target.'cfg(not(target_os = "android"))'.dependencies]
 # The workflow script engine; the crate ships no Android bindings. `futures`
 # only: the runner uses plain `Async`/`Func` APIs and no `#[rquickjs::…]`
@@ -60,6 +69,7 @@ png = "0.18"
 
 [dev-dependencies]
 axum = "0.8"
+tokio-tungstenite = "0.24"
 # Paused/virtual time for the admission-window regression tests. This unions a
 # feature onto the existing `tokio` dependency for test builds only; it changes
 # no version and no product API.

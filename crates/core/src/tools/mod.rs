@@ -11,7 +11,12 @@ use tokio::process::Command;
 use tokio::sync::RwLock;
 
 pub(crate) mod base64_collapse;
+pub(crate) mod bash_spill;
+pub(crate) mod browser;
+pub(crate) mod brush_mcp;
+pub(crate) mod brush_rg;
 pub mod brush_shell;
+pub(crate) mod brush_todo;
 pub(crate) mod database;
 mod lsp;
 pub mod managed_work;
@@ -20,7 +25,7 @@ pub mod ocr;
 pub mod plan_import;
 pub(crate) mod read;
 pub use read::allow_user_selected_file;
-mod search;
+pub(crate) mod search;
 mod sleep_guard;
 pub(crate) mod ssh;
 pub mod tasks;
@@ -89,8 +94,10 @@ pub(crate) mod pty_transport;
 mod shell_discovery;
 pub(crate) mod shell_input;
 mod shell_tool_description;
+pub(crate) mod vault;
 mod web;
-pub(crate) use web::{execute_approved_http_fetch_async, validate_plaintext_http_input, HttpFallbackRequired};
+pub(crate) mod web_playwright;
+pub(crate) use web::{execute_approved_http_fetch_async, http_url, validate_plaintext_http_input, HttpFallbackRequired};
 pub use provider_search::search as search_provider;
 
 /// The SSH password prompt alone, for hosts without the managed-PTY roles.
@@ -171,12 +178,33 @@ pub struct ToolDefinition {
     pub summary: Option<String>,
 }
 
+pub(crate) const MAX_SKILLS_PER_CALL: usize = 20;
+
 pub fn get_tool_definitions() -> Vec<ToolDefinition> {
     let bash_tool = shell_tool_description::bash_tool();
     let mut defs = vec![
         image_generation::definition(),
         ToolDefinition {
-        summary: Some("Invoke a skill by name; its instructions come back in this turn".into()), name: "Skill".into(), description: "Invoke a skill by name. The available skills are listed in a system reminder in the conversation, one line each with an optional description and execution context. Pass the exact name from that list without a leading slash; plugin-provided skills use the plugin:skill form. args is optional and is passed to the skill's template. A skill marked context: fork runs in an isolated child conversation and returns its result. Call this tool rather than opening a skill's file yourself; the tool supplies shell context and fork isolation.".into(), input_schema:serde_json::json!({"type":"object","properties":{"skill":{"description":"Exact skill name from the reminder, without a leading slash; plugin skills use plugin:skill.","type":"string"},"args":{"description":"Optional arguments passed to the skill's template.","type":"string"}},"required":["skill"],"additionalProperties":false}) },
+            summary: Some("Invoke one or more skills by name in this turn".into()),
+            name: "Skill".into(),
+            description: "Invoke a skill by name, or pass several in skills, e.g. {\"skills\":[\"a\",{\"skill\":\"b\",\"args\":\"target\"}]}. Use exact names from the available skills reminder, without a leading slash (plugin:skill for plugins). Put arguments on each entry, not at the top level, when batching. Results and errors are returned in order; do not repeat identical calls. A skill marked context: fork runs in an isolated child conversation and returns its result. Call this tool rather than opening a skill's file yourself; the tool supplies shell context and fork isolation.".into(),
+            input_schema: serde_json::json!({
+                "type":"object", "additionalProperties":false,
+                "properties":{
+                    "skill":{"type":"string", "minLength":1, "description":"Exact skill name from the reminder."},
+                    "mode":{"type":"string", "enum":["recall"], "description":"Restore one compacted inline skill's saved guidance without executing it. No args or batch. Omit for a new invocation."},
+                    "args":{"type":"string", "description":"Optional arguments passed to the skill's template."},
+                    "skills":{
+                        "type":"array", "minItems":1, "maxItems":MAX_SKILLS_PER_CALL, "uniqueItems":true,
+                        "items":{"anyOf":[
+                            {"type":"string", "minLength":1},
+                            {"type":"object", "properties":{"skill":{"type":"string", "minLength":1}, "args":{"type":"string"}}, "required":["skill"], "additionalProperties":false}
+                        ]}
+                    }
+                },
+                "if":{"required":["skills"]}, "then":{"maxProperties":1}, "else":{"required":["skill"],"maxProperties":2}
+            }),
+        },
         notebook::definition(),
         lsp::definition(),
         // `worktree` stays dispatchable for older transcripts; the model sees Enter/ExitWorktree.
@@ -190,7 +218,7 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             summary: Some("Load deferred tools by their exact names so the next request carries them".into()),
             name: TOOL_LOAD_NAME.into(),
-            description: "Load deferred tools by their exact, case-sensitive names. Use the names listed in the conversation's system reminder and pass them as an array, for example {\"names\":[\"LSP\",\"WebFetch\"]}. Call the loaded tools starting with the next model request. Tool loading does not grant permission to run a tool.".into(),
+            description: "Load deferred tools by their exact, case-sensitive names. The reminder is a snapshot: call tools already available directly, even after compaction. Pass missing names as an array, for example {\"names\":[\"LSP\",\"WebFetch\"]}. Call the loaded tools starting with the next model request. Tool loading does not grant permission to run a tool.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -213,11 +241,12 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
             input_schema: serde_json::json!({"type":"object","properties":{"plugin":{"type":"string"},"command":{"type":"string"},"input":{}},"required":["plugin","command"]}),
         },
         github::definition(),
+        crate::mcp::install::definition(),
         read::definition(),
         ToolDefinition {
             summary: Some("Create a file or replace its whole contents".into()),
             name: "Write".to_string(),
-            description: "Create a file or replace its whole contents with UTF-8 text. Missing parent directories are created. If the path already exists, read it in this conversation first and leave it unchanged since, or the call is refused. For a partial change to an existing file, use Edit instead. The result reports the resolved path and how many bytes were written.".to_string(),
+            description: "Create a file or replace its whole contents with UTF-8 text. Missing parent directories are created. If the path already exists, read it in this conversation first and leave it unchanged since, or the call is refused. The result reports the resolved path and how many bytes were written.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -319,30 +348,35 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             summary: Some("Read a web page and answer a prompt from it with the session model".into()),
             name: "WebFetch".to_string(),
-            description: "Read a web page and answer prompt from it with the session's model. The result is that answer, not the page markup or the raw response body. http(s) only; public HTTP tries HTTPS first. Plaintext HTTP requires a separate user grant and is labeled unencrypted. A one-request grant cannot follow redirects; an origin grant permits redirects only on that origin. Local and private HTTPS addresses need approval unless the session is in bypass mode. Public redirects are followed automatically, but a public page is never allowed to redirect to a local or private address. HTML becomes readable text, and text, JSON, XML and JavaScript are read as-is. Cleaned text of 20,000 characters or fewer is returned directly; only longer text is summarized by the model from prompt, and a summary that exceeds its output limit falls back to the first 20,000 characters of the page text. Eligible public HTTPS pages can fall back to Jina Reader. HTTP requests are never sent to the reader. Downloads stop at 2 MiB, answers cover up to 50,000 characters from offset, and next_offset continues a truncated page; eligible HTTPS downloads are reused for fifteen minutes. When you need the exact response body, such as from a local JSON endpoint, run curl or a similar command through Bash instead.".to_string(),
+            description: "Read a web page or PDF, or ask one question of up to ten distinct pages: {\"urls\":[\"https://docs.rs/\",\"https://rust-lang.org/\"],\"prompt\":\"Who is this for?\"}. With urls, resolve permissions one URL at a time before fetching; answers, errors and denials appear in request order and share the output budget. Use url (not urls) with offset to continue one page. HTTP(S) only. A single public HTTP URL without a grant tries HTTPS first; a batch reviews plaintext access up front. Plaintext requires its own grant and is labeled unencrypted. A one-request grant cannot follow redirects; an origin grant permits redirects only on that origin. Local/private HTTPS needs approval outside bypass. Public redirects cannot reach private destinations. HTML and PDFs (with OCR when available) become readable text. With url, text up to 20,000 characters is returned directly; longer pages use the session model. With urls, the model answers each readable page separately. Eligible HTTPS downloads use configured external readers, then optional Playwright, and are cached for fifteen minutes; HTTP never goes to external readers or Playwright. Downloads stop at 2 MiB (20 MiB for PDF); each read covers up to 50,000 characters. For exact response bodies use curl through Bash.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "url": { "description": "Page address to fetch; http(s) only.", "type": "string", "format": "uri" },
+                    "urls": { "description": "Distinct page addresses, in result order; cannot be combined with url or offset.", "type": "array", "minItems": 1, "maxItems": 10, "uniqueItems": true, "items": { "type": "string", "format": "uri" } },
                     "prompt": { "description": "Question for the session's model to answer from the page text.", "type": "string" },
-                    "offset": { "description": "Zero-based character position to begin at; pass next_offset from a truncated result.", "type": "integer", "minimum": 0 }
+                    "offset": { "description": "Zero-based character position to begin at; pass next_offset from a truncated result.", "type": "integer", "minimum": 0 },
+                    "pages": { "description": "Optional page range for PDF documents (e.g. \"1-5\" or \"11-20\").", "type": "string" }
                 },
-                "required": ["url", "prompt"],
+                "required": ["prompt"],
+                "oneOf": [{"required":["url"]}, {"required":["urls"]}],
+                "not": {"required":["urls", "offset"]},
                 "additionalProperties": false
             }),
         },
         ToolDefinition {
             summary: Some("Search the web with the provider native search, or its public adapter when configured".into()),
             name: "WebSearch".to_string(),
-            description: "Use the provider's native web search, or its public adapter when configured. Each call returns at most eight results with a title, URL and snippet. allowed_domains keeps matching hosts and blocked_domains drops them; both include subdomains. The query must be non-empty and at most 2,000 characters. If the provider has no native search or has search disabled, the call fails with a settings error; do not report that as a successful search. Use the system prompt date to judge recency. When citing multiple web sources, list each source on its own bullet line (`- [Title](url)`) under a `Sources:` / `来源：` heading instead of joining them on one line.".to_string(),
+            description: "Use the provider's native web search, or its public adapter when configured. Pass query, or up to five queries together: {\"queries\":[\"Rust release notes\",\"Cargo release notes\"]}. Each query returns at most eight results with a title, URL and snippet. A batch groups results in query order, lists each shared URL under its first query, and reports how many duplicates were dropped. allowed_domains keeps matching hosts and blocked_domains drops them for every query; both include subdomains. Queries must be non-empty and at most 2,000 characters. If the provider has no native search or has search disabled, do not report that as a successful search. Use the system prompt date to judge recency. When citing multiple web sources, list each source on its own bullet line (`- [Title](url)`) under a `Sources:` / `来源：` heading instead of joining them on one line.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "query": { "description": "Search terms; non-empty and at most 2,000 characters.", "type": "string", "minLength": 2 },
+                    "queries": { "description": "Search terms in result order; use instead of query.", "type": "array", "minItems": 1, "maxItems": 5, "items": { "type": "string", "minLength": 2, "maxLength": 2000 } },
                     "allowed_domains": { "description": "Keep only results whose host matches one of these domains or a subdomain.", "type": "array", "items": { "type": "string" } },
                     "blocked_domains": { "description": "Drop results from these domains and their subdomains.", "type": "array", "items": { "type": "string" } }
                 },
-                "required": ["query"],
+                "oneOf": [{"required":["query"]}, {"required":["queries"]}],
                 "additionalProperties": false
             }),
         },
@@ -394,6 +428,7 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
     ];
 
     defs.extend(cua_repl::definitions());
+    defs.push(browser::definition());
     defs.push(ToolDefinition {
         summary: Some("Legacy global-coordinate mouse/keyboard input and full-screen screenshots (prefer cua_js / ToolLoad computer_use for Accessibility computer use)".into()),
         name: "computer_control".to_string(),
@@ -504,6 +539,7 @@ macro_rules! tool_dispatch {
             "AskUserQuestion" => tool_ask_user_question($input),
             "cua_js" => sync_runtime::run(cua_repl::execute_cua_js($input)),
             "cua_js_reset" => sync_runtime::run(cua_repl::execute_cua_js_reset($input)),
+            "Browser" => Err(anyhow!("Browser requires a session-bound executor")),
             "computer_control" => tool_computer_control($input),
             _ if $name.is_empty() => Ok(serde_json::json!({
                 "error": "Tool call has no name; the model returned an incomplete tool call"
@@ -810,6 +846,11 @@ fn is_path_allowed(resolved_path: &Path, cwd: &str) -> bool {
             }
         }
     };
+    // A confined account (multi-user server) reaches only its own workspace
+    // and data, whatever the session's directory or added directories say.
+    if crate::runtime::confined_workspace().is_some() {
+        return crate::runtime::account_allows(&canonical);
+    }
     if path_scope::allows(&canonical) {
         return true;
     }
@@ -884,22 +925,11 @@ fn same_directory(a: &str, b: &str) -> bool {
     }
 }
 
-/// Prefix of the one-line coaching note added to a foreground `Bash` result
-/// when the command starts with a redundant `cd` into the already-active cwd.
-pub(crate) const REDUNDANT_CD_NOTE_PREFIX: &str = "Bash already runs in ";
-
-/// Prefix of the one-line coaching note added to a foreground `Bash` result
-/// when the command only reads or searches files via shell utilities instead
-/// of using parallel `Read`/`Grep`/`Glob` tool calls.
-pub(crate) const SHELL_READ_SEARCH_NOTE_PREFIX: &str = "Use dedicated Read/Grep/Glob";
-
-/// Prefix of the one-line coaching note added to a foreground `Bash` result
-/// when a single turn splits work across multiple foreground `Bash` tool calls.
-pub(crate) const BASH_BATCH_NOTE_PREFIX: &str = "Avoid splitting multiple Bash calls in one turn";
-
-/// Prefix of the one-line coaching note added to a foreground `Bash` result
-/// when consecutive turns emit one foreground `Bash` call at a time.
-pub(crate) const SERIAL_BASH_NOTE_PREFIX: &str = "Avoid serial single-Bash turns";
+/// Internal field on an engine-run foreground `Bash` result naming the shell
+/// directory when the command began with a redundant `cd` into it. The tool
+/// loop removes it before the result is stored or shown and turns it into a
+/// separate `<system-reminder>`.
+pub(crate) const REDUNDANT_CD_FIELD: &str = "__redundant_cd";
 
 /// Returns true when `command` only uses shell read/search utilities (`cat`,
 /// `sed -n`, `head`, `tail`, `grep`, `rg`, `find`, `ls`, `wc`) — optionally
@@ -1171,7 +1201,7 @@ fn redundant_leading_cd_windows_and_git_bash_variants() {
 
 #[cfg(test)]
 #[tokio::test]
-async fn bash_subrepo_redundant_cd_emits_note_even_without_hint_flag() {
+async fn bash_marks_redundant_cd_without_a_note() {
     crate::config::OrchestrationConfig::init_global().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().to_path_buf();
@@ -1181,7 +1211,17 @@ async fn bash_subrepo_redundant_cd_emits_note_even_without_hint_flag() {
     let subrepo_str = subrepo.to_str().unwrap();
     let state = workspace.join("cwd-state");
 
-    // At workspace root without __hint_redundant_cd, redundant cd stays quiet.
+    // Outside the engine (no cwd state) nothing is marked.
+    let direct = tool_bash_async(
+        serde_json::json!({"command": "cd . && echo ok", "shell": "bash"}),
+        workspace_str,
+    )
+    .await
+    .unwrap();
+    assert!(direct.get(REDUNDANT_CD_FIELD).is_none(), "{direct}");
+
+    // At the workspace root the redundant `cd .` is marked for the tool loop,
+    // and the result itself carries no coaching note.
     let at_root = tool_bash_async(
         serde_json::json!({
             "command": "cd . && echo ok",
@@ -1192,6 +1232,7 @@ async fn bash_subrepo_redundant_cd_emits_note_even_without_hint_flag() {
     )
     .await
     .unwrap();
+    assert!(at_root[REDUNDANT_CD_FIELD].is_string(), "{at_root}");
     assert!(at_root.get("note").is_none(), "{at_root}");
 
     // Move into sub-repo `HuLa` so persisted shell-cwd != workspace_root.
@@ -1206,13 +1247,13 @@ async fn bash_subrepo_redundant_cd_emits_note_even_without_hint_flag() {
     .await
     .unwrap();
     assert_eq!(moved["success"], true, "{moved}");
+    assert!(moved.get(REDUNDANT_CD_FIELD).is_none(), "{moved}");
     assert!(
         same_directory(moved["cwd"].as_str().unwrap_or_default(), subrepo_str),
         "expected cwd in subrepo, got: {moved}"
     );
 
-    // Inside sub-repo (shell-cwd != workspace_root), a redundant leading cd
-    // emits the explicit hint even without __hint_redundant_cd.
+    // Inside the sub-repo a redundant leading cd is detected against it.
     let subrepo_bash_path = if cfg!(windows) {
         let stripped = subrepo_str.strip_prefix(r"\\?\").unwrap_or(subrepo_str);
         let bytes = stripped.as_bytes();
@@ -1235,11 +1276,12 @@ async fn bash_subrepo_redundant_cd_emits_note_even_without_hint_flag() {
     )
     .await
     .unwrap();
-    let note = redundant["note"].as_str().unwrap_or_default();
+    let marked = redundant[REDUNDANT_CD_FIELD].as_str().unwrap_or_default();
     assert!(
-        note.starts_with(REDUNDANT_CD_NOTE_PREFIX) && note.contains("HuLa"),
-        "expected explicit redundant-cd hint for sub-repo shell-cwd, got: {redundant}"
+        same_directory(marked, subrepo_str),
+        "expected the sub-repo marked as redundant cd, got: {redundant}"
     );
+    assert!(redundant.get("note").is_none(), "{redundant}");
 }
 
 #[cfg(test)]
@@ -1331,189 +1373,6 @@ fn pure_shell_read_or_search_detection_cases() {
 
 #[cfg(all(test, unix))]
 #[tokio::test]
-async fn bash_adds_redundant_cd_note_only_when_requested_for_same_cwd() {
-    crate::config::OrchestrationConfig::init_global().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let project = dir.path().canonicalize().unwrap();
-    let sub = project.join("sub");
-    std::fs::create_dir_all(&sub).unwrap();
-    let cwd = project.to_str().unwrap();
-    let sub_str = sub.to_str().unwrap();
-    let state = project.join("cwd-state");
-
-    // Without __hint_redundant_cd, no coaching note is attached.
-    let quiet = tool_bash_async(
-        serde_json::json!({
-            "command": format!("cd {cwd} && pwd -P"),
-            "__cwd_state": state.to_string_lossy()
-        }),
-        cwd,
-    )
-    .await
-    .unwrap();
-    assert!(quiet.get("note").is_none(), "{quiet}");
-
-    // With __hint_redundant_cd, redundant leading cd gets a concise note.
-    let hinted = tool_bash_async(
-        serde_json::json!({
-            "command": format!("cd {cwd} && pwd -P"),
-            "__cwd_state": state.to_string_lossy(),
-            "__hint_redundant_cd": true
-        }),
-        cwd,
-    )
-    .await
-    .unwrap();
-    let note = hinted["note"].as_str().unwrap_or_default();
-    assert!(
-        note.starts_with(REDUNDANT_CD_NOTE_PREFIX) && note.contains(cwd),
-        "expected redundant-cd note, got: {hinted}"
-    );
-
-    // Moving into a different directory never triggers the redundant-cd note.
-    let moved = tool_bash_async(
-        serde_json::json!({
-            "command": format!("cd {sub_str} && pwd -P"),
-            "__cwd_state": state.to_string_lossy(),
-            "__hint_redundant_cd": true
-        }),
-        cwd,
-    )
-    .await
-    .unwrap();
-    assert!(moved.get("note").is_none(), "{moved}");
-
-    // Once persisted cwd is `sub`, a redundant `cd sub_str` is detected against `sub`.
-    let hinted_sub = tool_bash_async(
-        serde_json::json!({
-            "command": format!("cd {sub_str} && pwd -P"),
-            "__cwd_state": state.to_string_lossy(),
-            "__hint_redundant_cd": true
-        }),
-        cwd,
-    )
-    .await
-    .unwrap();
-    let sub_note = hinted_sub["note"].as_str().unwrap_or_default();
-    assert!(
-        sub_note.starts_with(REDUNDANT_CD_NOTE_PREFIX) && sub_note.contains(sub_str),
-        "expected redundant-cd note for persisted sub cwd, got: {hinted_sub}"
-    );
-}
-
-#[cfg(all(test, unix))]
-#[tokio::test]
-async fn bash_adds_redundant_cd_and_read_search_combined_note() {
-    crate::config::OrchestrationConfig::init_global().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let project = dir.path().canonicalize().unwrap();
-    std::fs::write(project.join("a.rs"), "fn foo() {}\n").unwrap();
-    let cwd = project.to_str().unwrap();
-    let state = project.join("cwd-state");
-
-    let combined = tool_bash_async(
-        serde_json::json!({
-            "command": format!("cd {cwd} && grep -n foo a.rs"),
-            "__cwd_state": state.to_string_lossy(),
-            "__hint_redundant_cd": true
-        }),
-        cwd,
-    )
-    .await
-    .unwrap();
-    let note = combined["note"].as_str().unwrap_or_default();
-    assert!(
-        note.contains(REDUNDANT_CD_NOTE_PREFIX) && note.contains(SHELL_READ_SEARCH_NOTE_PREFIX),
-        "expected combined redundant-cd + read/search note, got: {combined}"
-    );
-    assert_eq!(
-        note,
-        format!(
-            "{REDUNDANT_CD_NOTE_PREFIX}{cwd}; omit redundant leading 'cd'. {SHELL_READ_SEARCH_NOTE_PREFIX} tools in parallel instead of Bash cat/sed/grep."
-        )
-    );
-}
-
-#[cfg(all(test, unix))]
-#[tokio::test]
-async fn bash_adds_redundant_cd_batch_hint_note() {
-    crate::config::OrchestrationConfig::init_global().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let project = dir.path().canonicalize().unwrap();
-    let cwd = project.to_str().unwrap();
-    let state = project.join("cwd-state");
-
-    let batched = tool_bash_async(
-        serde_json::json!({
-            "command": "pwd -P",
-            "__cwd_state": state.to_string_lossy(),
-            "__hint_batch_bash": true
-        }),
-        cwd,
-    )
-    .await
-    .unwrap();
-    let note = batched["note"].as_str().unwrap_or_default();
-    assert!(
-        note.starts_with(BASH_BATCH_NOTE_PREFIX),
-        "expected batch-bash note, got: {batched}"
-    );
-
-    let combined = tool_bash_async(
-        serde_json::json!({
-            "command": format!("cd {cwd} && pwd -P"),
-            "__cwd_state": state.to_string_lossy(),
-            "__hint_redundant_cd": true,
-            "__hint_batch_bash": true
-        }),
-        cwd,
-    )
-    .await
-    .unwrap();
-    let combined_note = combined["note"].as_str().unwrap_or_default();
-    assert!(
-        combined_note.contains(REDUNDANT_CD_NOTE_PREFIX)
-            && combined_note.contains(BASH_BATCH_NOTE_PREFIX),
-        "expected combined redundant-cd + batch-bash note, got: {combined}"
-    );
-
-    let serial = tool_bash_async(
-        serde_json::json!({
-            "command": "pwd -P",
-            "__cwd_state": state.to_string_lossy(),
-            "__hint_serial_bash": true
-        }),
-        cwd,
-    )
-    .await
-    .unwrap();
-    let serial_note = serial["note"].as_str().unwrap_or_default();
-    assert!(
-        serial_note.starts_with(SERIAL_BASH_NOTE_PREFIX),
-        "expected serial-bash note, got: {serial}"
-    );
-
-    let combined_serial = tool_bash_async(
-        serde_json::json!({
-            "command": format!("cd {cwd} && pwd -P"),
-            "__cwd_state": state.to_string_lossy(),
-            "__hint_redundant_cd": true,
-            "__hint_serial_bash": true
-        }),
-        cwd,
-    )
-    .await
-    .unwrap();
-    let combined_serial_note = combined_serial["note"].as_str().unwrap_or_default();
-    assert!(
-        combined_serial_note.contains(REDUNDANT_CD_NOTE_PREFIX)
-            && combined_serial_note.contains(SERIAL_BASH_NOTE_PREFIX),
-        "expected combined redundant-cd + serial-bash note, got: {combined_serial}"
-    );
-}
-
-#[cfg(all(test, unix))]
-#[tokio::test]
 async fn bash_keeps_its_directory_and_resets_outside_the_project() {
     crate::config::OrchestrationConfig::init_global().unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -1522,8 +1381,16 @@ async fn bash_keeps_its_directory_and_resets_outside_the_project() {
     let cwd = project.to_str().unwrap();
     let state = project.join("cwd-state");
     let run = |command: &str| serde_json::json!({"command":command,"__cwd_state":state.to_string_lossy()});
+    // The workspace root is in the environment reminder; no cwd line for it.
     let initial = tool_bash_async(run("pwd -P"), cwd).await.unwrap();
-    assert_eq!(initial["cwd"], serde_json::json!(cwd));
+    assert!(initial.get("cwd").is_none(), "{initial}");
+    let forced_root = tool_bash_async(
+        serde_json::json!({"command":"pwd -P","__cwd_state":state.to_string_lossy(),"__report_cwd":true}),
+        cwd,
+    )
+    .await
+    .unwrap();
+    assert!(forced_root.get("cwd").is_none(), "{forced_root}");
     let moved = tool_bash_async(run("cd sub"), cwd).await.unwrap();
     assert_eq!(
         moved["cwd"].as_str().unwrap(),
@@ -1674,6 +1541,22 @@ fn search_results_follow_domain_filters() {
     assert_eq!(urls(serde_json::json!({})).len(), 4);
 }
 
+/// Saved results can be read back without making the cache a writable root.
+fn saved_tool_output_path(path: &Path) -> Option<PathBuf> {
+    if crate::runtime::confined_workspace().is_some() {
+        return None;
+    }
+    let data = crate::runtime::resolve_default_data_dir()
+        .ok()?
+        .canonicalize()
+        .ok()?;
+    let target = path.canonicalize().ok()?;
+    // Anchor at the real data directory so a symlink cannot redirect the grant.
+    target
+        .starts_with(data.join("cache/tool-outputs"))
+        .then_some(target)
+}
+
 /// Plan and Auto can inspect files anywhere without expanding writable roots.
 pub(super) fn resolve_read_path(file_path: &str, cwd: &str) -> Result<String> {
     if path_scope::external_reads() {
@@ -1686,7 +1569,11 @@ pub(super) fn resolve_read_path(file_path: &str, cwd: &str) -> Result<String> {
         .to_string_lossy()
         .into_owned());
     }
-    resolve_path(file_path, cwd)
+    resolve_path(file_path, cwd).or_else(|denied| {
+        saved_tool_output_path(&Path::new(cwd).join(file_path))
+            .map(|path| path.to_string_lossy().into_owned())
+            .ok_or(denied)
+    })
 }
 
 pub fn resolve_path(file_path: &str, cwd: &str) -> Result<String> {
@@ -1921,15 +1808,33 @@ async fn tool_computer_control_async(input: serde_json::Value) -> Result<serde_j
 
     let manager = ComputerUseManager::new(ComputerUseConfig::default());
     let result = manager.execute_action(action).await?;
-    let screenshot = match result.screenshot.as_deref().filter(|data| !data.is_empty()) {
-        Some(data) => {
+    let mut warning = None;
+    let error = if result.success {
+        warning = result.error;
+        None
+    } else {
+        result.error
+    };
+    let screenshot = result
+        .screenshot
+        .as_deref()
+        .filter(|data| !data.is_empty())
+        .map(|data| {
             let directory = crate::data_layout::DataLayout::from_root(
                 &crate::runtime::resolve_default_data_dir()?,
             )
             .screenshots();
-            Some(screenshot_file::save(&directory, data)?)
+            screenshot_file::save(&directory, data)
+        })
+        .transpose();
+    let screenshot = match screenshot {
+        Err(e) if result.success && action_type_str != "Screenshot" => {
+            warning = Some(format!(
+                "Cannot save screenshot: {e}. Verify the UI before retrying input."
+            ));
+            None
         }
-        None => None,
+        other => other?,
     };
     if action_type_str == "Screenshot" && result.success && screenshot.is_none() {
         return Err(anyhow!("Screenshot capture returned no image"));
@@ -1940,7 +1845,8 @@ async fn tool_computer_control_async(input: serde_json::Value) -> Result<serde_j
         "action": action_type_str,
         "screenshot_path": screenshot.as_ref().map(|(path, _)| path),
         "mime_type": screenshot.as_ref().map(|(_, mime)| mime),
-        "error": result.error,
+        "error": error,
+        "warning": warning,
         "duration_ms": result.duration_ms,
     }))
 }
@@ -2096,18 +2002,39 @@ pub(crate) async fn tool_bash_async(
         None => default_bash_timeout_secs() * 1000,
     };
     let max_ms = if background { 86_400_000 } else { 600_000 };
-    anyhow::ensure!(
-        timeout_ms <= max_ms,
-        "Bash timeout must be at most {max_ms} milliseconds"
-    );
+    // In a managed session, a foreground call automatically moves to the
+    // background on timeout instead of killing the process. Clamping a
+    // >600000 ms foreground timeout (up to the 24h ceiling) avoids rejecting
+    // long build commands up front.
+    let timeout_ms = if !background
+        && timeout_ms > max_ms
+        && timeout_ms <= 86_400_000
+        && background_shell::has_managed_session()
+    {
+        max_ms
+    } else {
+        anyhow::ensure!(
+            timeout_ms <= max_ms,
+            "Bash timeout must be at most {max_ms} milliseconds (for longer runs set run_in_background: true or omit timeout to auto-background on timeout)"
+        );
+        timeout_ms
+    };
     let timeout = std::time::Duration::from_millis(timeout_ms);
     let settings = background_shell::shell_settings()?;
     let pinned = bash_process::OBSERVATION.try_with(|_| ()).is_ok();
     // Built-in brush serves plain commands. A PTY needs a real shell as its
     // session leader and a pinned test command a real process tree to
     // observe, so when brush is only the default those use Bash.
+    // Detached and sandboxed brush runs as `<exe> brush`; a host that does
+    // not register that role (an embedding library, a test binary) uses Bash.
+    let brush_role_missing = !brush_shell::internal_role_enabled()
+        && (detach || input.get("__sandbox").is_some_and(|policy| policy.is_object()));
     let shell = match input["shell"].as_str() {
-        None if settings.tool_default == "brush" && (pinned || pty_size.is_some()) => Some("bash"),
+        None if settings.tool_default == "brush"
+            && (pinned || pty_size.is_some() || brush_role_missing) =>
+        {
+            Some("bash")
+        }
         shell => shell,
     };
     let resolved = if pinned && matches!(shell.unwrap_or(&settings.tool_default), "bash" | "sh") {
@@ -2255,13 +2182,25 @@ pub(crate) async fn tool_bash_async(
             _ => cwd.to_owned(),
         };
         let env_script = background_shell::session_environment()?;
-        let out = brush_shell::execute(
+        let description = input["description"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or(command);
+        let out = match background_shell::run_foreground_brush(
             command,
-            Path::new(&safe_cwd),
+            PathBuf::from(&safe_cwd),
             timeout,
-            env_script.as_deref(),
+            env_script,
+            display_shell,
+            description,
         )
-        .await?;
+        .await?
+        {
+            background_shell::ForegroundBrushOutcome::Completed(out) => out,
+            background_shell::ForegroundBrushOutcome::Promoted(promoted) => {
+                return Ok(annotate(promoted));
+            }
+        };
         let success = !out.timed_out && (out.exit_code == 0 || out.exit_code == 141);
         let stderr = if out.timed_out && is_unfiltered_recursive_grep(command) {
             format!(
@@ -2282,6 +2221,9 @@ pub(crate) async fn tool_bash_async(
             "stderr_truncated": out.stderr_truncated,
             "duration_ms": out.duration_ms,
         }));
+        if let Some(todos) = brush_todo::take_snapshot() {
+            result["todo_snapshot"] = todos;
+        }
         let force_report_cwd = input["__report_cwd"].as_bool().unwrap_or(false);
         if !out.timed_out {
         if let Some(state) = &cwd_state {
@@ -2334,7 +2276,11 @@ pub(crate) async fn tool_bash_async(
                         );
                     }
                 }
-                if changed || force_report_cwd {
+                // The environment reminder already names the workspace root, so
+                // an unchanged directory is only news when it is somewhere else.
+                if (changed || force_report_cwd)
+                    && (moved_changed || !same_directory(&moved, cwd))
+                {
                     if let Some(object) = result.as_object_mut() {
                         object.insert("cwd".into(), serde_json::json!(moved));
                         if moved_changed {
@@ -2345,14 +2291,7 @@ pub(crate) async fn tool_bash_async(
             }
         }
         }
-        append_bash_coaching_notes(
-            &input,
-            command,
-            &safe_cwd,
-            cwd,
-            cwd_state.is_some(),
-            &mut result,
-        );
+        mark_redundant_cd(command, &safe_cwd, cwd_state.is_some(), &mut result);
         return Ok(result);
     }
     if resolved.wsl.is_some()
@@ -2367,8 +2306,12 @@ pub(crate) async fn tool_bash_async(
             brush_shell::internal_role_enabled(),
             "This binary does not support brush subprocess roles; pass shell: \"git-bash\" or \"pwsh\""
         );
-        let exe = std::env::current_exe()
-            .map_err(|e| anyhow!("Cannot locate current executable for brush subprocess: {e}"))?;
+        // A sandbox wrapper doing the exec would interpret /proc/self as itself.
+        let exe = if input["__sandbox"].is_object() && input["dangerouslyDisableSandbox"] != true {
+            crate::executable::installed()?
+        } else {
+            crate::executable::private()?
+        };
         (
             exe.to_string_lossy().into_owned(),
             Some(brush_shell::BRUSH_SUBCOMMAND),
@@ -2425,8 +2368,42 @@ pub(crate) async fn tool_bash_async(
     // not reach it, nor the nested CLI or test runner it may start.
     crate::services::background_sessions::strip_internal_env(&mut cmd);
 
-    // Expose `dc-glob`, `dc-grep`, and `dc-read` to non-`brush` host shells via
+    // Expose `dc-glob`, `dc-read`, and `rg` to non-`brush` host shells via
     // lightweight PATH shims forwarding to `dcl tool <name>`.
+    let _brush_mcp_bridge = if brush_needs_subprocess && !detach {
+        match brush_mcp::current() {
+            Some(ctx) => match brush_mcp::start_bridge(ctx).await {
+                Ok(bridge) => {
+                    cmd.env(brush_mcp::BRUSH_MCP_ADDR_ENV, &bridge.addr);
+                    cmd.env(brush_mcp::BRUSH_MCP_TOKEN_ENV, &bridge.token);
+                    Some(bridge)
+                }
+                Err(err) => {
+                    tracing::debug!(%err, "Could not start brush MCP loopback bridge");
+                    None
+                }
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
+    // A `dcl brush` child cannot see this task's session, so it is passed on
+    // for `dc-todo-read`/`dc-todo-write`.
+    let mut todo_receipt = None;
+    if brush_needs_subprocess && !detach {
+        if let Some(todo) = brush_todo::task_context() {
+            cmd.env(brush_todo::ROOT_ENV, &todo.root);
+            cmd.env(brush_todo::SESSION_ENV, &todo.session);
+            cmd.env_remove(brush_todo::RECEIPT_ENV);
+            if !background {
+                todo_receipt = todo.child_receipt();
+                if let Some(file) = &todo_receipt {
+                    cmd.env(brush_todo::RECEIPT_ENV, file.path());
+                }
+            }
+        }
+    }
     if resolved.wsl.is_none() {
         if let Some(shim_dir) = crate::runtime::resolve_default_data_dir()
             .ok()
@@ -2753,6 +2730,12 @@ pub(crate) async fn tool_bash_async(
         )
         .await?;
         let mut result = annotate(result);
+        if let Some(file) = todo_receipt.filter(|_| result.get("task_id").is_none()) {
+            let reader = std::io::BufReader::new(file);
+            if let Ok(todos @ serde_json::Value::Array(_)) = serde_json::from_reader(reader) {
+                result["todo_snapshot"] = todos;
+            }
+        }
         if let Some(policy) = sandbox_policy.filter(|_| input["dangerouslyDisableSandbox"] != true)
         {
             if let (Some(note), Some(object)) = (
@@ -2824,7 +2807,11 @@ pub(crate) async fn tool_bash_async(
                         );
                     }
                 }
-                if changed || force_report_cwd {
+                // The environment reminder already names the workspace root, so
+                // an unchanged directory is only news when it is somewhere else.
+                if (changed || force_report_cwd)
+                    && (moved_changed || !same_directory(&moved, cwd))
+                {
                     if let Some(object) = result.as_object_mut() {
                         object.insert("cwd".into(), serde_json::json!(moved));
                         if moved_changed {
@@ -2836,7 +2823,9 @@ pub(crate) async fn tool_bash_async(
                 && result.as_object().is_some()
             {
                 if let Some(object) = result.as_object_mut() {
-                    object.insert("cwd".into(), serde_json::json!(safe_cwd));
+                    if !same_directory(&safe_cwd, cwd) {
+                        object.insert("cwd".into(), serde_json::json!(safe_cwd));
+                    }
                     if defer_cwd_persist && !state.exists() {
                         object.insert(
                             "__cwd_commit".into(),
@@ -2852,59 +2841,22 @@ pub(crate) async fn tool_bash_async(
                 }
             }
         }
-        append_bash_coaching_notes(
-            &input,
-            &raw_command,
-            &safe_cwd,
-            cwd,
-            cwd_state.is_some(),
-            &mut result,
-        );
+        mark_redundant_cd(&raw_command, &safe_cwd, cwd_state.is_some(), &mut result);
         Ok(result)
     }
 }
 
-fn append_bash_coaching_notes(
-    input: &serde_json::Value,
+/// Marks an engine-run result whose command began with `cd` into the shell's
+/// current directory; see [`REDUNDANT_CD_FIELD`].
+fn mark_redundant_cd(
     raw_command: &str,
     safe_cwd: &str,
-    workspace_cwd: &str,
     has_cwd_state: bool,
     result: &mut serde_json::Value,
 ) {
-    let hint_redundant_cd = input["__hint_redundant_cd"].as_bool().unwrap_or(false);
-    let hint_batch_bash = input["__hint_batch_bash"].as_bool().unwrap_or(false);
-    let hint_serial_bash = input["__hint_serial_bash"].as_bool().unwrap_or(false);
-    let non_root_shell_cwd = has_cwd_state && !same_directory(safe_cwd, workspace_cwd);
-    let redundant_leading_cd = (hint_redundant_cd || non_root_shell_cwd)
-        && has_redundant_leading_cd(raw_command, safe_cwd);
-    if redundant_leading_cd || hint_redundant_cd || hint_batch_bash || hint_serial_bash {
-        let mut notes = Vec::new();
-        if redundant_leading_cd {
-            notes.push(format!(
-                "{REDUNDANT_CD_NOTE_PREFIX}{safe_cwd}; omit redundant leading 'cd'."
-            ));
-        }
-        if hint_redundant_cd && is_pure_shell_read_or_search(raw_command) {
-            notes.push(format!(
-                "{SHELL_READ_SEARCH_NOTE_PREFIX} tools in parallel instead of Bash cat/sed/grep."
-            ));
-        }
-        if hint_batch_bash {
-            notes.push(format!(
-                "{BASH_BATCH_NOTE_PREFIX}; chain related shell commands with && or ; in one Bash call, or use parallel Read/Grep/Glob."
-            ));
-        } else if hint_serial_bash {
-            notes.push(format!(
-                "{SERIAL_BASH_NOTE_PREFIX}; chain related shell commands in one Bash call with && or ; (or use parallel Read/Grep/Glob)."
-            ));
-        }
-        if !notes.is_empty() {
-            if let Some(object) = result.as_object_mut() {
-                object
-                    .entry("note".to_owned())
-                    .or_insert_with(|| serde_json::json!(notes.join(" ")));
-            }
+    if has_cwd_state && has_redundant_leading_cd(raw_command, safe_cwd) {
+        if let Some(object) = result.as_object_mut() {
+            object.insert(REDUNDANT_CD_FIELD.to_owned(), serde_json::json!(safe_cwd));
         }
     }
 }
@@ -3100,6 +3052,7 @@ pub fn filter_search_domains(result: &mut serde_json::Value, input: &serde_json:
 
 /// The model's WebFetch: the URL policy applies before any request is made.
 fn model_fetch_input(mut input: serde_json::Value) -> Result<(serde_json::Value, bool)> {
+    anyhow::ensure!(input.get("urls").is_none(), "WebFetch urls requires per-URL approval in a conversation; do not combine url and urls");
     let url = input["url"]
         .as_str()
         .ok_or_else(|| anyhow!("url required"))?;
@@ -3114,6 +3067,17 @@ fn tool_web_fetch_blocking(input: serde_json::Value) -> Result<serde_json::Value
 }
 async fn tool_web_fetch_async(input: serde_json::Value) -> Result<serde_json::Value> {
     execute_web_fetch_async(input, None).await
+}
+/// WebFetch with the configured transport proxy, settings, data root, and event channel.
+pub(crate) async fn execute_web_fetch_async_with_settings(
+    input: serde_json::Value,
+    proxy: Option<&str>,
+    settings: &crate::config::WebFetchSettings,
+    data_root: Option<&Path>,
+    event_tx: Option<tokio::sync::mpsc::Sender<crate::native_engine::tool_loop::EngineEvent>>,
+) -> Result<serde_json::Value> {
+    let (input, upgraded) = model_fetch_input(input)?;
+    web::fetch_model_with_settings(input, proxy, settings, data_root, event_tx, upgraded).await
 }
 /// WebFetch with the configured transport proxy, after the same URL policy.
 pub(crate) async fn execute_web_fetch_async(

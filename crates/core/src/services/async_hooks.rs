@@ -240,6 +240,24 @@ pub fn has_pending_wake(root: &std::path::Path, session: &str) -> bool {
     })
 }
 
+/// A retiring worker's close would cancel hooks shared with this session.
+#[cfg(target_os = "macos")]
+pub(super) fn has_live_owner(root: &std::path::Path, session: &str) -> Result<bool> {
+    let path = directory(root, session);
+    if !path.try_exists()? {
+        return Ok(false);
+    }
+    for entry in path.read_dir()? {
+        let file = std::fs::File::open(entry?.path().join("owner"))?;
+        match crate::fs::try_lock_file(&file) {
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(true),
+            Err(error) => return Err(error.into()),
+            Ok(()) => crate::fs::unlock_file(&file)?,
+        }
+    }
+    Ok(false)
+}
+
 fn output_messages(stdout: &str) -> Vec<String> {
     for line in stdout
         .lines()

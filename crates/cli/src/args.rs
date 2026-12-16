@@ -29,7 +29,8 @@ impl Continuation {
     version,
     args_override_self = true,
     disable_help_subcommand = true,
-    about = "DeepSeek Code — standalone CLI using the Desktop engine"
+    about = "DeepSeek Code — standalone CLI using the Desktop engine",
+    after_help = "Manage project aliases with /alias inside an interactive session. There is no dcl alias subcommand."
 )]
 pub struct Cli {
     /// Run initialization hooks before starting the session.
@@ -151,7 +152,7 @@ pub struct Cli {
     /// Sandbox mode for this launch, overriding sandbox.mode in settings.
     #[arg(long, global = true, value_name = "MODE", value_parser = ["read-only", "workspace-write", "danger-full-access"])]
     pub sandbox: Option<String>,
-    /// Record exact model HTTP requests and responses in the data directory.
+    /// Record model HTTP requests and responses or logical WebSocket exchanges (not raw frames) in the data directory.
     #[arg(long, global = true)]
     pub record_requests: bool,
     /// Allow matching tools without confirmation for this launch; deny and Plan still apply.
@@ -242,7 +243,17 @@ impl Cli {
             args[index] = "remote-control".into();
         }
         let mut command = Self::command();
-        let matches = command.try_get_matches_from_mut(args)?;
+        // clap normally echoes unexpected argv values, including a misplaced secret.
+        let vault = args.iter().any(|arg| {
+            arg == "vault" || arg.to_str().is_some_and(crate::vault_panel::is_command)
+        });
+        let matches = command.try_get_matches_from_mut(args).map_err(|error| {
+            if vault && error.use_stderr() {
+                clap::Error::raw(error.kind(), "Usage: dcl vault [list|get|exists|status|audit|run|add|update|delete]. See dcl vault --help. Enter credentials only in the terminal panel.\n")
+            } else {
+                error
+            }
+        })?;
         let mut cli = Self::from_arg_matches(&matches)?;
         cli.permission_mode_explicit =
             matches.value_source("permission_mode") == Some(clap::parser::ValueSource::CommandLine);
@@ -409,7 +420,7 @@ pub enum PermissionModeArg {
     Bypass,
     #[value(alias = "dontAsk", alias = "dont_ask")]
     DontAsk,
-    /// Rust extension: requires an explicitly configured automatic classifier.
+    /// Automatic permission checks with an optional classifier.
     Auto,
 }
 
@@ -432,8 +443,18 @@ impl From<RoleArg> for deepseek_code_core::super_agent::Role {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// List recorded HTTP requests for a session (plain text).
+    /// Check repository project knowledge files without starting a session.
+    Doctor {
+        #[command(subcommand)]
+        action: DoctorCommands,
+    },
+    /// List recorded HTTP requests and logical WebSocket exchanges for a session (plain text).
     Requests { session_id: String },
+    /// Sign in to an account on a dc-server and chat with it: server login URL | status | logout | chat [PROMPT].
+    Server {
+        #[command(subcommand)]
+        action: ServerCommands,
+    },
     /// Manage this application's Anthropic account without provider setup.
     Auth {
         #[command(subcommand)]
@@ -624,6 +645,12 @@ pub enum Commands {
         #[command(subcommand)]
         action: McpCommands,
     },
+    /// Manage credentials locally. Pass only public names and references, never values.
+    #[command(after_help = "Queries support --json. Management requires a local terminal. Enabled entries allow any program to use their values.")]
+    Vault {
+        #[command(subcommand)]
+        action: Option<crate::vault_panel::Command>,
+    },
     /// Manage and switch modes (MCP server and skill profiles).
     Mode {
         #[command(subcommand)]
@@ -645,8 +672,8 @@ pub enum Commands {
     },
     /// Run a built-in read-only workspace tool (`glob`, `grep`, or `read`).
     Tool {
-        /// Tool name: glob, grep, or read.
-        #[arg(value_parser = ["glob", "grep", "read"])]
+        /// Tool name: glob, read, or rg.
+        #[arg(value_parser = ["glob", "read", "rg"])]
         name: String,
         /// Arguments forwarded to the tool (pass `--help` for tool-specific flags).
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -708,7 +735,7 @@ pub enum ImCommands {
     },
     /// Run built-in IM channels in the foreground and bridge messages to DeepSeek Code.
     Run {
-        /// Default workspace directory for new IM sessions (defaults to current directory).
+        /// Save the default workspace for new IM sessions (otherwise use the saved default or current directory).
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Override default model ID for IM sessions.
@@ -717,7 +744,7 @@ pub enum ImCommands {
     },
     /// Stop any running `dcl im run` daemon and start a new one.
     Restart {
-        /// Default workspace directory for new IM sessions (defaults to previous daemon's workspace or current directory).
+        /// Save the default workspace for new IM sessions (otherwise use the previous daemon's workspace, saved default or current directory).
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Override default model ID for IM sessions (defaults to previous daemon's model).
@@ -785,6 +812,34 @@ pub enum RemoteControlCommands {
         /// The token printed by `/remote-control listen`; asked for when omitted.
         #[arg(long, num_args = 0..=1, default_missing_value = "", env = "DCL_REMOTE_CONTROL_TOKEN", hide_env_values = true)]
         token: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ServerCommands {
+    /// Sign in to an account on a dc-server; the password is read without echo.
+    Login {
+        /// The server address, such as https://dc.example.com.
+        server: String,
+        #[arg(long, short = 'u')]
+        username: Option<String>,
+        /// Read the password from the first line of standard input.
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Sign out on the server and forget the saved session.
+    Logout,
+    /// Show which server and account this computer is signed in to.
+    Status,
+    /// Chat with your account on the server; without PROMPT, read prompts line by line.
+    Chat {
+        prompt: Option<String>,
+        /// Continue a conversation instead of starting one.
+        #[arg(long)]
+        conversation: Option<String>,
+        /// Model for this conversation, as provider::model on the server.
+        #[arg(long, value_name = "MODEL")]
+        chat_model: Option<String>,
     },
 }
 
@@ -1006,12 +1061,25 @@ pub enum ServiceCommands {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum DoctorCommands {
+    /// Report the overview, cards, stale items and uncovered busy directories.
+    Knowledge {
+        /// Fail if a file is skipped or the overview is stale.
+        #[arg(long)]
+        strict: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum ConfigCommands {
     /// Show effective saved configuration with credentials redacted.
     Show,
     /// Set model, base_url, api_format, api_key, max_tokens, tools.<name>.enabled|on_demand, or permissions.auto for the CLI provider;
     /// search.api_key, search.base_url, search.model and search.provider configure web search (provider: deepseek, openai, anthropic);
     /// fetch.proxy (alias web_fetch.proxy) sets or clears the WebFetch HTTP proxy;
+    /// shell.toolDefault, shell.terminalDefault, shell.bashPath, shell.wsl.distribution, shell.wsl.bashPath and python.path select interpreters;
+    /// experience.enabled, knowledge.enabled, memory.<scope>_enabled and summarize_long_command_output take true or false;
+    /// superAgent.agents.<role>.model selects a coder, reviewer or tester model; superAgent.agents.tester.enabled toggles the tester;
     /// assistant_name sets the assistant's name (an empty value restores the default).
     Set { key: String, value: String },
     /// Review or revoke saved plaintext HTTP origin approvals for this user.
@@ -1110,7 +1178,7 @@ pub enum SkillsCommands {
         preview: bool,
     },
     List,
-    /// Show or set a skill's state: off, user, name-only or user-only.
+    /// Show or set a skill's state: off, user, name-only, user-only or always.
     State { skill: Option<String>, state: Option<String> },
     Search {
         query: String,
@@ -1230,6 +1298,14 @@ pub enum PluginCommands {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn alias_help_explains_the_interactive_command_and_optional_classifier() {
+        use clap::Parser;
+        let help = super::Cli::try_parse_from(["dcl", "alias", "--help"]).unwrap_err().to_string();
+        assert!(help.contains("/alias") && help.contains("optional classifier"), "{help}");
+        assert_eq!(super::Cli::try_parse_from(["dcl", "alias"]).unwrap().prompt.as_deref(), Some("alias"));
+    }
+
+    #[test]
     fn role_is_optional_validated_and_defaults_to_no_override() {
         use clap::Parser;
         assert!(super::Cli::try_parse_from(["dcl"]).unwrap().role.is_none());
@@ -1247,6 +1323,15 @@ mod tests {
         ));
         for role in ["supervisor", "tester", "coder", "reviewer"] {
             assert!(super::Cli::try_parse_from(["dcl", "--role", role]).is_err());
+        }
+    }
+
+    #[test]
+    fn request_help_describes_both_recorded_transports() {
+        use clap::Parser;
+        for args in [vec!["dcl", "--help"], vec!["dcl", "requests", "--help"]] {
+            let help = super::Cli::try_parse_from(args).unwrap_err().to_string();
+            assert!(help.contains("HTTP") && help.contains("logical WebSocket"), "{help}");
         }
     }
 
@@ -1270,6 +1355,16 @@ mod tests {
         ));
     }
     #[test]
+    fn config_help_includes_peripheral_keys() {
+        use clap::Parser;
+        let help = super::Cli::try_parse_from(["dcl", "config", "set", "--help"]).unwrap_err().to_string();
+        for key in ["shell.toolDefault", "python.path", "knowledge.enabled", "experience.enabled",
+                    "memory.", "superAgent.agents.", "summarize_long_command_output"] {
+            assert!(help.contains(key), "{key}: {help}");
+        }
+    }
+
+    #[test]
     fn permission_mode_tracks_explicit_ask_without_confusing_default() {
         let default = super::Cli::try_parse_with_mode_source(["dcl"]).unwrap();
         assert!(matches!(default.permission_mode, super::PermissionModeArg::Auto));
@@ -1281,6 +1376,16 @@ mod tests {
         );
     }
     use super::*;
+    #[test]
+    fn skill_help_lists_all_five_states() {
+        use clap::Parser;
+        let help = super::Cli::try_parse_from(["dcl", "skills", "state", "--help"]).unwrap_err().to_string();
+        let (_, slash) = deepseek_code_core::cli_commands::COMMANDS.iter().find(|(cmd, _)| *cmd == "/skills").unwrap();
+        for state in ["off", "user", "name-only", "user-only", "always"] {
+            assert!(help.split("Usage:").next().unwrap().contains(state) && slash.contains(state), "{help} {slash}");
+        }
+    }
+
     #[test]
     fn original_permission_flags_are_explicit_and_unambiguous() {
         let mut cli = Cli::try_parse_from(["dcl", "--dangerously-skip-permissions"]).unwrap();
@@ -1438,6 +1543,15 @@ mod tests {
 
 #[derive(Debug, Subcommand)]
 pub enum FileMemoryCommands {
+    /// Preview a new memory binding for --session without changing its workspace or files.
+    Rebind {
+        /// Explicit project root or directory within the session's trusted workspace.
+        #[arg(long)]
+        project_path: PathBuf,
+        /// Apply the exact binding returned by the preview.
+        #[arg(long)]
+        confirm: Option<String>,
+    },
     /// Preview catalog pointer repairs; pass the returned token to apply that exact preview.
     Repair {
         #[arg(long)]
@@ -1488,7 +1602,11 @@ pub enum CuaCommands {
 #[derive(Debug, Clone, Subcommand)]
 pub enum CuaHelperCommands {
     /// Install & sign `~/Applications/DeepSeek Computer Use.app` and start its Aqua LaunchAgent (macOS).
-    Install,
+    Install {
+        /// Exact local code-signing identity name or certificate SHA-1. Required for stable upgrades.
+        #[arg(long, value_name = "IDENTITY")]
+        signing_identity: Option<String>,
+    },
     /// Run the Unix domain socket Computer Use helper daemon in the foreground.
     Serve {
         /// Optional Unix socket path override (defaults to `$DEEPSEEK_CODE_DATA_DIR/state/cua-helper.sock`).
@@ -1497,6 +1615,9 @@ pub enum CuaHelperCommands {
     },
     /// Check whether the Computer Use Helper App daemon is running and reachable.
     Status,
+    /// Check the installed Aqua Helper and recover its service if needed. Print one JSON report.
+    #[cfg(target_os = "macos")]
+    Ensure,
     /// Stop and unload the Computer Use Helper App LaunchAgent (macOS).
     Stop,
 }

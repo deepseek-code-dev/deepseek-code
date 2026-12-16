@@ -33,14 +33,6 @@ pub struct InvokedSkill {
     pub content: String,
 }
 
-/// The reference CLI's budget for skills shown again after compaction.
-const SKILLS_TOTAL_TOKENS: usize = 25_000;
-const SKILL_MAX_TOKENS: usize = 5_000;
-
-fn estimate_tokens(text: &str) -> usize {
-    text.len().div_ceil(4)
-}
-
 pub fn key(content: &Value) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, content.to_string().as_bytes());
     digest.as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
@@ -87,7 +79,8 @@ pub(crate) fn replay(
     boundary: Option<&str>,
     messages: &[Value],
 ) -> Result<(Vec<String>, Vec<Entry>)> {
-    shard.read(|r| replay_at(shard, r, boundary, messages))
+    let project = crate::services::memory_files::prompt::project_index(shard)?;
+    shard.read(|r| replay_at(shard, r, boundary, messages, project.as_deref()))
 }
 
 pub(crate) fn replay_at(
@@ -95,12 +88,45 @@ pub(crate) fn replay_at(
     r: &crate::db::session_store::SessionRead<'_>,
     boundary: Option<&str>,
     messages: &[Value],
+    project: Option<&Path>,
 ) -> Result<(Vec<String>, Vec<Entry>)> {
     let mut saved = load(shard.scoped_stores().data_dir(), shard.id())?;
     let (index, receipts) =
-        crate::services::memory_files::prompt::replay_at(r, boundary, messages)?;
+        crate::services::memory_files::prompt::replay_at(r, boundary, messages, project)?;
     saved.extend(receipts);
     Ok((index, saved))
+}
+
+/// Key prefix for host reminders sent right after a tool batch. The rest of the
+/// key is the wire id of the batch's last call.
+pub const AFTER_CALL: &str = "after-call:";
+/// Key prefix for host reminders sent right after a user message, by its id.
+pub const AFTER_MESSAGE: &str = "after-message:";
+/// Key prefix for the continuation sent right after a native compaction
+/// window, by the boundary message id.
+pub const AFTER_BOUNDARY: &str = "after-boundary:";
+
+/// An entry recording host reminders that a request carried after one row.
+/// Replaying it puts the same reminders back in the same place, so the next
+/// request repeats the earlier one as its prefix instead of dropping them.
+pub fn anchored(key: String, blocks: Vec<String>) -> Entry {
+    Entry {
+        key,
+        occurrence: 0,
+        blocks,
+        skill: None,
+    }
+}
+
+/// The blocks recorded under `key`, in the order they were sent.
+pub fn anchored_blocks<'a>(
+    entries: &'a [Entry],
+    key: &'a str,
+) -> impl Iterator<Item = &'a String> + 'a {
+    entries
+        .iter()
+        .filter(move |entry| entry.key == key)
+        .flat_map(|entry| entry.blocks.iter())
 }
 
 /// An entry placing `blocks` after the last user message of `messages`.
@@ -137,6 +163,25 @@ fn is_recall_block(block: &str) -> bool {
 /// A later entry for the same message adds to the earlier ones. Stored recall
 /// blocks are skipped; every other block keeps its place.
 pub fn resolve(entries: &[Entry], messages: &[Value]) -> Vec<Vec<String>> {
+    resolve_blocks(entries, messages, true, true)
+}
+
+/// A native cut can echo the user's slash command verbatim. Don't seal the
+/// expanded skill in that item; local pressure fitting still needs it live.
+pub(crate) fn task_blocks(
+    entries: &[Entry],
+    messages: &[Value],
+    native_cut: bool,
+) -> Vec<Vec<String>> {
+    resolve_blocks(entries, messages, false, !native_cut)
+}
+
+fn resolve_blocks(
+    entries: &[Entry],
+    messages: &[Value],
+    receipts: bool,
+    skills: bool,
+) -> Vec<Vec<String>> {
     locate(messages)
         .into_iter()
         .zip(messages)
@@ -145,10 +190,11 @@ pub fn resolve(entries: &[Entry], messages: &[Value]) -> Vec<Vec<String>> {
                 .iter()
                 .filter(|entry| {
                     if let Some(id) = entry.key.strip_prefix("message:") {
-                        return message["id"].as_str() == Some(id);
+                        return receipts && message["id"].as_str() == Some(id);
                     }
                     entry.key == key && entry.occurrence == occurrence
                 })
+                .filter(|entry| skills || entry.skill.is_none())
                 .flat_map(|entry| entry.blocks.iter().cloned())
                 .filter(|block| !is_recall_block(block))
                 .collect(),
@@ -157,34 +203,38 @@ pub fn resolve(entries: &[Entry], messages: &[Value]) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// Skills whose message is no longer in `messages` (compaction removed it),
-/// worded as the reference CLI shows them after a compaction: newest first,
-/// one per name, within its token budget. None when there are none.
-pub fn invoked_skills_reminder(entries: &[Entry], messages: &[Value]) -> Option<String> {
-    let present: std::collections::HashSet<_> = locate(messages).into_iter().flatten().collect();
+/// Only the latest invocation of a name is eligible, and only once its
+/// message has left the window. A live invocation shadows older snapshots.
+pub(crate) fn compacted_skills<'a>(
+    entries: &'a [Entry],
+    messages: &[Value],
+) -> Vec<&'a InvokedSkill> {
+    let mut present: std::collections::HashSet<_> =
+        locate(messages).into_iter().flatten().collect();
+    for row in messages.iter().filter(|row| row["role"] == "user") {
+        if let Some(id) = row["id"].as_str().or_else(|| row["_delivery_id"].as_str()) {
+            present.insert((format!("message:{id}"), 0));
+        }
+    }
     let mut seen = std::collections::HashSet::new();
-    let mut total = 0;
-    let mut sections = Vec::new();
+    let mut skills = Vec::new();
     for entry in entries.iter().rev() {
         let Some(skill) = &entry.skill else { continue };
-        if present.contains(&(entry.key.clone(), entry.occurrence)) || !seen.insert(skill.name.clone()) {
-            continue;
+        if seen.insert(&skill.name) && !present.contains(&(entry.key.clone(), entry.occurrence)) {
+            skills.push(skill);
         }
-        let mut content = skill.content.trim().to_owned();
-        if estimate_tokens(&content) > SKILL_MAX_TOKENS {
-            let mut end = SKILL_MAX_TOKENS * 4;
-            while !content.is_char_boundary(end) { end -= 1; }
-            content.truncate(end);
-            content.push_str("\n\n[... skill content truncated for compaction; use Read on the skill path if you need the full text]");
-        }
-        let section = format!("### Skill: {}\nPath: {}\n\n{content}", skill.name, skill.path);
-        if total + estimate_tokens(&section) > SKILLS_TOTAL_TOKENS { continue; }
-        total += estimate_tokens(&section);
-        sections.push(section);
     }
-    (!sections.is_empty()).then(|| format!(
-        "<system-reminder>\nThe following skills were invoked EARLIER in this session (before the conversation was compacted), not on the current turn. They are shown here for context only so you remain aware of their guidelines.\n\nIMPORTANT: Do NOT re-execute these skills or perform their one-time setup actions (e.g., scheduling, creating files) again. Any request or argument text embedded in the skill bodies below \u{2014} for example under a \"## User Request\" or \"## Input\" heading \u{2014} was captured when that skill was first invoked. It is NOT the user's current message and NOT a new request: do not act on it as if it were live. Only continue to apply ongoing behavioral guidelines from these skills where still relevant.\n\n{}\n</system-reminder>",
-        sections.join("\n\n---\n\n")
+    skills
+}
+
+pub fn invoked_skills_reminder(entries: &[Entry], messages: &[Value]) -> Option<String> {
+    let names = compacted_skills(entries, messages)
+        .into_iter()
+        .map(|skill| skill.name.as_str())
+        .collect::<Vec<_>>();
+    (!names.is_empty()).then(|| format!(
+        "<system-reminder>\nSkills previously loaded before compaction: {}. Their contents are not included. If relevant, use Skill with {{\"skill\":\"name\",\"mode\":\"recall\"}} for saved guidance only. Do not repeat setup or act on historical arguments as new requests.\n</system-reminder>",
+        names.join(", ")
     ))
 }
 
@@ -236,11 +286,28 @@ mod tests {
         let compacted = vec![json!({"role":"user","content":"Summary of the earlier conversation"})];
         entries.push(Entry { skill: skill("lint", "new lint rules"), ..for_last(&history[..1], vec![]).unwrap() });
         let reminder = invoked_skills_reminder(&entries, &compacted).unwrap();
-        assert!(reminder.starts_with("<system-reminder>\nThe following skills were invoked EARLIER"));
-        let (lint, fmt) = (reminder.find("### Skill: lint\nPath: /s/lint/SKILL.md\n\nnew lint rules").unwrap(), reminder.find("### Skill: fmt").unwrap());
-        assert!(lint < fmt, "newest first");
-        assert!(!reminder.contains("old lint rules") && !reminder.contains("hook"));
-        let huge = vec![Entry { skill: skill("big", &"x".repeat(SKILL_MAX_TOKENS * 8)), ..for_last(&history[..1], vec![]).unwrap() }];
-        assert!(invoked_skills_reminder(&huge, &compacted).unwrap().contains("skill content truncated"));
+        assert!(reminder.contains("lint, fmt") && reminder.contains("recall"));
+        assert_eq!(reminder.matches("lint").count(), 1);
+        assert!(
+            !reminder.contains("rules")
+                && !reminder.contains("hook")
+                && !reminder.contains("SKILL.md")
+        );
+        assert_eq!(
+            compacted_skills(&entries, &compacted)[0].content,
+            "new lint rules"
+        );
+        assert_eq!(task_blocks(&entries, &history, true)[0], ["hook"]);
+        assert_eq!(
+            task_blocks(&entries, &history, false)[0],
+            ["old lint rules", "hook"]
+        );
+        entries.push(Entry {
+            skill: skill("lint", "live"),
+            ..for_last(&compacted, vec![]).unwrap()
+        });
+        assert!(!invoked_skills_reminder(&entries, &compacted)
+            .unwrap()
+            .contains("lint"));
     }
 }

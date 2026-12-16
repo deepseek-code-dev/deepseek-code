@@ -251,7 +251,7 @@ pub fn definitions(role: Role, member: Option<MemberRole>) -> Vec<ToolDefinition
                         "properties":{
                             "title":{"type":"string"},
                             "workspace":{"type":"string"},
-                            "targets":{"type":"array","items":{"type":"string"}},
+                            "targets":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"string"}},
                             "goal":{"type":"string"},
                             "requirements":{"type":"array","items":{"type":"string"}},
                             "acceptance_criteria":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"description":{"type":"string"}},"required":["id","description"]}},
@@ -260,7 +260,7 @@ pub fn definitions(role: Role, member: Option<MemberRole>) -> Vec<ToolDefinition
                             "target_branch":{"type":"string"},
                             "repository_target_branches":{"type":"object","additionalProperties":{"type":"string"}}
                         },
-                        "required":["title","workspace","goal"]
+                        "required":["title","workspace","targets","goal"]
                     }
                 },
                 "required":["spec"],

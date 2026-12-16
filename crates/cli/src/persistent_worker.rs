@@ -696,7 +696,8 @@ async fn execute(
     service::check_turn_start(worker, id)?;
     let result = match input_kind {
         Some(WorkerInput::Images(paths)) => {
-            let content = crate::images::content_from_paths(&session.workspace, prompt, &paths)?;
+            let content =
+                crate::images::content_from_paths(&session.workspace, prompt, &paths).await?;
             let origin = crate::session::TurnOrigin::command_line(&cli, prompt);
             if matches!(origin, crate::session::TurnOrigin::User(_)) {
                 deepseek_code_core::services::permission_authority::record_user(&session.store.db, &session.id, &content)?;

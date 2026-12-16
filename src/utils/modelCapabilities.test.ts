@@ -27,10 +27,10 @@ describe('automatic model capabilities', () => {
     expect(inferModelCapabilities({ id: 'gpt-4', name: '' }).inputTypes).toEqual(['text']);
   });
 
-  it('defaults unknown models to images and does not mistake parameter counts for tokens', () => {
-    expect(inferModelCapabilities({ id: 'custom-vl-72b-256k', name: 'Custom' })).toMatchObject({ contextWindow: 256000, inputTypes: ['text', 'image'] });
+  it('keeps unknown inputs distinct and does not mistake parameter counts for tokens', () => {
+    expect(inferModelCapabilities({ id: 'custom-vl-72b-256k', name: 'Custom' })).toMatchObject({ contextWindow: 256000, inputTypes: undefined });
     expect(inferModelCapabilities({ id: 'unknown', name: 'Custom Vision (1.5M)' }).contextWindow).toBe(1500000);
-    expect(inferModelCapabilities({ id: 'custom-72b', name: 'Custom' })).toEqual({ contextWindow: undefined, maxTokens: undefined, inputTypes: ['text', 'image'] });
+    expect(inferModelCapabilities({ id: 'custom-72b', name: 'Custom' })).toEqual({ contextWindow: undefined, maxTokens: undefined, inputTypes: undefined });
     expect(inferModelCapabilities({ id: 'future-gpt-900', name: '' }).contextWindow).toBeUndefined();
     expect(inferModelCapabilities({ id: 'gpt-4o', name: 'GPT-4o 8K' })).toMatchObject({ contextWindow: 8000, maxTokens: 8000 });
   });
@@ -48,11 +48,11 @@ describe('automatic model capabilities', () => {
       .toMatchObject({ contextWindow: 32000, inputTypes: ['text'] });
   });
 
-  it('keeps existing limits for unknown models but applies visual name hints', () => {
+  it('keeps existing declarations rather than guessing from names', () => {
     const old = { id: 'custom-vl', name: 'My model', contextWindow: 42000, inputTypes: ['text'] };
     expect(mergeDiscoveredModel({ id: 'custom-vl', name: 'Custom' }, old))
-      .toMatchObject({ contextWindow: 42000, inputTypes: ['text', 'image'] });
+      .toMatchObject({ contextWindow: 42000, inputTypes: ['text'] });
     expect(mergeDiscoveredModel({ id: 'private-model', name: 'Private' }, { ...old, id: 'private-model', inputTypes: ['image'] }))
-      .toMatchObject({ contextWindow: 42000, inputTypes: ['text', 'image'] });
+      .toMatchObject({ contextWindow: 42000, inputTypes: ['image'] });
   });
 });

@@ -166,7 +166,7 @@ pub async fn run(
         &provider,
     )?;
     let environment = crate::background_commands::worker_environment(session.auto_route, &provider)?;
-    let executable = std::env::current_exe()?;
+    let executable = deepseek_code_core::executable::installed()?;
     background_sessions::spawn(
         &paths.data_dir,
         &executable,

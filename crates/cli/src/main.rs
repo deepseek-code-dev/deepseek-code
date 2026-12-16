@@ -7,8 +7,6 @@ mod linux_terminal;
 #[macro_use]
 mod terminal_output;
 mod request_attempts;
-mod acp;
-mod app_server;
 mod signals;
 mod session_export;
 // Local command output shares the terminal's display-only history.
@@ -31,6 +29,7 @@ macro_rules! command_println {
     }};
 }
 mod account_commands;
+mod server_account;
 mod agent_commands;
 mod alias_panel;
 mod alias_submission;
@@ -84,6 +83,7 @@ mod powerup;
 mod idle_compaction;
 mod prompt_suggestion;
 mod provider_panel;
+mod vault_panel;
 mod remote_client;
 mod remote_commands;
 mod remote_host;
@@ -227,12 +227,80 @@ fn wait_for_main(events: std::sync::mpsc::Receiver<MainEvent>) -> std::process::
     }
 }
 
+async fn startup_enabled_mcp_ids(paths: &RuntimePaths, session: &session::Session) -> Vec<String> {
+    use deepseek_code_core::mcp::states::{self as mcp_states, McpState};
+    let Ok((servers, _)) = session.mcp_servers_snapshot().await else {
+        return Vec::new();
+    };
+    let stored = mcp_states::load(&paths.data_dir);
+    let mut ids: Vec<String> = servers
+        .into_iter()
+        .filter(|server| !mcp_menu::untouched_preset(server))
+        .filter(|server| mcp_states::shown(&stored, &server.id, server.enabled) != McpState::Off)
+        .map(|server| server.id)
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+fn startup_loaded_skill_names(paths: &RuntimePaths, session: &session::Session) -> Vec<String> {
+    use deepseek_code_core::skills::states::{self as skill_states, SkillState};
+    let _ = deepseek_code_core::skills::SkillsManager::with_path(paths.data_dir.join("skills"))
+        .ensure_installed();
+    let mut commands =
+        deepseek_code_core::skills::discovery::discover(&paths.data_dir, &session.workspace)
+            .unwrap_or_default();
+    if let Ok(context) = services::context(paths) {
+        if let Ok(plugin_skills) = deepseek_code_core::services::plugins::skill_commands_for_workspace(
+            &context,
+            Some(&session.workspace),
+        ) {
+            commands.extend(plugin_skills);
+        }
+    }
+    let states = skill_states::load(&paths.data_dir);
+    let active_mode = deepseek_code_core::modes::active_mode_for_workspace(
+        &paths.data_dir,
+        Some(&session.workspace),
+    );
+    let bundled = deepseek_code_core::skills::discovery::bundled_dir(&paths.data_dir);
+    let mut names: Vec<String> = commands
+        .into_iter()
+        .filter(|(name, cmd)| {
+            let is_bundled = cmd.path.starts_with(&bundled);
+            deepseek_code_core::modes::effective_skill_state(
+                &active_mode,
+                &states,
+                name,
+                is_bundled,
+            ) != SkillState::Off
+        })
+        .map(|(name, _)| name)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 fn forward_exit(code: i32) -> Result<()> {
     MAIN_EVENTS.try_with(|events| events.send(MainEvent::ExitCode(code))).context("Missing frontend exit owner")??;
     Ok(())
 }
 
 fn main() -> std::process::ExitCode {
+    // Large request buffers migrate between Tokio threads. On many-core hosts
+    // glibc otherwise strands a separate high-water heap on each worker.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none()
+        && std::env::var_os("GLIBC_TUNABLES").is_none()
+    {
+        // SAFETY: positive process-local arena limit, before starting workers.
+        unsafe { libc::mallopt(libc::M_ARENA_MAX, 2) };
+    }
+    // Remember the installation name before an update can move the image.
+    // A lookup failure must not prevent commands that don't need a child.
+    let _ = deepseek_code_core::executable::installed();
     cli_main(Cli::parse_with_mode_source)
 }
 
@@ -243,56 +311,11 @@ pub(crate) fn worker_executable() -> std::io::Result<std::path::PathBuf> {
     if let Some(path) = std::env::var_os("DCL_TEST_SELF_EXE") {
         return Ok(path.into());
     }
-    std::env::current_exe()
-}
-
-fn try_fast_public_subcommand() -> Option<i32> {
-    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let sub = raw_args.get(1)?.to_str()?;
-    match sub {
-        "tool" => {
-            let tool = raw_args.get(2)?.to_str()?;
-            if matches!(tool, "glob" | "grep" | "read") {
-                let forwarded: Vec<String> = raw_args[3..]
-                    .iter()
-                    .map(|a| a.to_string_lossy().into_owned())
-                    .collect();
-                return Some(deepseek_code_core::tools::brush_shell::run_dc_tool_from_env(
-                    tool, &forwarded,
-                ));
-            }
-            None
-        }
-        "brush" => {
-            let rest = &raw_args[2..];
-            if rest.is_empty()
-                || (rest.len() == 1
-                    && rest[0]
-                        .to_str()
-                        .is_some_and(|arg| matches!(arg, "-h" | "--help")))
-            {
-                return None;
-            }
-            Some(deepseek_code_core::tools::brush_shell::run_brush_subcommand(rest))
-        }
-        "applet" => {
-            let rest = &raw_args[2..];
-            if rest.is_empty()
-                || (rest.len() == 1
-                    && rest[0]
-                        .to_str()
-                        .is_some_and(|arg| matches!(arg, "-h" | "--help")))
-            {
-                return None;
-            }
-            Some(deepseek_code_core::tools::brush_shell::run_bundled_coreutil(rest))
-        }
-        _ => None,
-    }
+    deepseek_code_core::executable::installed()
 }
 
 fn cli_main(parse_cli: fn() -> Result<Cli, clap::Error>) -> std::process::ExitCode {
-    if let Some(code) = try_fast_public_subcommand() {
+    if let Some(code) = deepseek_code_core::tools::brush_shell::run_internal_role_from_args() {
         return std::process::ExitCode::from(code.clamp(0, 255) as u8);
     }
     deepseek_code_core::tools::brush_shell::enable_bundled_coreutils();
@@ -485,7 +508,7 @@ async fn prompt_turn(
         }
         return session.turn(cli, prompt, input, origin).await;
     }
-    let Some(content) = images::content(&session.workspace, typed, prompt)? else {
+    let Some(content) = images::content(&session.workspace, typed, prompt).await? else {
         return session.turn(cli, prompt, input, origin).await;
     };
     session.sdk_content = Some(content);
@@ -618,6 +641,10 @@ async fn run(cli: &mut Cli) -> Result<()> {
         None => deepseek_code_core::runtime::resolve_default_data_dir()?,
     };
     let paths = RuntimePaths::new(absolute(data_dir)?)?;
+    if let Some(Commands::Vault { action }) = &cli.command {
+        ensure!(cli.prompt.is_none(), "Do not pass a prompt with dcl vault.");
+        return forward_exit(vault_panel::run(&paths, action.as_ref())?);
+    }
     if let Ok(saved) = paths.read_config() {
         deepseek_code_core::config::ui_language::set_language(saved.language.as_deref());
     }
@@ -686,7 +713,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
         return im_commands::run(&paths, &resolved).await;
     }
     if let Some(Commands::Cua { action }) = &cli.command {
-        return cua_commands::run(action).await;
+        return cua_commands::run(action, &paths.data_dir).await;
     }
     if let Some(Commands::Tool { name, args }) = &cli.command {
         if let Some(path) = &cli.path {
@@ -765,6 +792,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
             | Commands::Applet { .. },
         ) => unreachable!("handled before startup"),
         Some(Commands::Auth { action }) => return account_commands::run(&paths, action).await,
+        Some(Commands::Server { action }) => return server_account::run(&paths, action).await,
         Some(Commands::Plugin { action }) => return plugins::run(&paths, action).await,
         Some(Commands::Update { url }) => {
             let update =
@@ -869,13 +897,29 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 .then(|| cli.permission_mode.to_possible_value())
                 .flatten()
                 .map(|value| value.get_name().to_owned());
+            let engine = headless::DclEngine(paths.clone());
+            let (input, output) = (tokio::io::stdin(), tokio::io::stdout());
             return match command {
-                Commands::Acp => acp::run(paths.clone(), mode).await,
-                _ => app_server::run(paths.clone(), mode).await,
+                Commands::Acp => {
+                    let options = deepseek_code_acp::Options {
+                        permission_mode: mode,
+                        model: std::env::var("DCL_ACP_MODEL").ok().filter(|m| !m.is_empty()),
+                    };
+                    deepseek_code_acp::serve(engine, options, input, output).await
+                }
+                _ => {
+                    let options = deepseek_code_app_server::Options {
+                        home: paths.data_dir.clone(),
+                        permission_mode: mode,
+                        local_image: deepseek_code_core::runtime::image_block_from_file,
+                        normalize_images: deepseek_code_core::runtime::normalize_user_content,
+                    };
+                    deepseek_code_app_server::serve(engine, options, input, output).await
+                }
             };
         }
         Some(Commands::InitEnv { target, dry_run }) => {
-            let workspace = cli.path.clone().map_or_else(std::env::current_dir, Ok)?;
+            let workspace = std::env::current_dir()?;
             return env_init::run(&paths, &workspace, target, *dry_run).await;
         }
         Some(Commands::RemoteControl {
@@ -996,6 +1040,11 @@ async fn run(cli: &mut Cli) -> Result<()> {
         }
         Some(Commands::Services { action }) => {
             return services::services(&services::context(&paths)?, action).await;
+        }
+        Some(Commands::Doctor {
+            action: args::DoctorCommands::Knowledge { strict },
+        }) => {
+            return doctor_commands::knowledge::run(&std::env::current_dir()?, &paths, *strict);
         }
         Some(Commands::Config { action }) => return config::run(&paths, action),
         Some(Commands::Mcp { action }) => return mcp(&paths, action).await,
@@ -1246,6 +1295,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
         }
     }
 
+    ensure!(!vault_panel::is_command(&prompt), "{}", vault_panel::LOCAL_ONLY);
     // Only an interactive REPL may open a saved session whose directory is
     // gone. Print, SDK, forked and init-only runs keep the strict resume.
     let interactive_resume = !single && !sdk_stream && !cli.fork_session && !cli.init_only;
@@ -1360,6 +1410,9 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 .await?;
             for warning in result.warnings {
                 eprintln!("SessionStart hook: {warning}");
+            }
+            if resumed.is_some() {
+                repl::show_memory_warning(&context, &id)?;
             }
             Ok::<(), anyhow::Error>(())
         };
@@ -1527,9 +1580,31 @@ async fn run(cli: &mut Cli) -> Result<()> {
     let mut screen_mode = terminal::screen_mode::ScreenMode::default();
     // Set by /restart; the replacement starts after this session is closed.
     let mut restart_launch = None;
+    let mut parked_notice = None;
     let mut observing_exit = false;
+    let resume_queue = single && !sdk_stream && normal_frontend && cli.resume.is_some()
+        && !cli.fork_session && cli.command.is_none() && prompt.trim().is_empty();
     let result = async {
+        #[cfg(target_os = "macos")]
+        if !single && !sdk_stream && normal_frontend && !session.is_missing_workspace()
+            && restart::is_worker_restart(cli, std::env::var_os(remote_host::HANDOFF_ENV).is_some())
+        {
+            // Session::open has recovered even a launch-only provider snapshot
+            // from the old worker. Refresh before hooks, queued input or --continue.
+            if let Err(error) = deepseek_code_core::services::session_worker::refresh_after_restart(
+                &session.selected_session()?, &session.binding_state(),
+            ).await {
+                command_eprintln!("Worker upgrade not confirmed: {error:#}. Use /tasks to inspect work and retry /restart when idle. No automatic continuation was submitted.");
+                cli.restart_continue = false;
+            }
+        }
         session.admit_launch_prompt(&mut prompt, single)?;
+        if resume_queue {
+            if let Some(owner) = worker_frontend::occupancy(&session)? {
+                observing_exit = true;
+                anyhow::bail!("{} The queued input was not submitted.", worker_frontend::occupancy_message(&session, &owner));
+            }
+        }
         // Applied inside the cleanup scope so a startup failure reaches teardown
         // and publishes no incarnation. A missing directory is read-only: no
         // settings, hooks or workspace options may touch it.
@@ -1560,12 +1635,14 @@ async fn run(cli: &mut Cli) -> Result<()> {
         // Startup succeeded and the final workspace is known: publish now, so a
         // failed startup never leaves a registry row or owner lease behind.
         // A one-shot run with nothing to do is rejected before it can publish.
-        if !sdk_stream && single {
-            anyhow::ensure!(
-                session.initial_hook_message.is_some() || !prompt.trim().is_empty(),
-                "A prompt or piped stdin is required"
-            );
-        }
+        let queued = if !sdk_stream && single && session.initial_hook_message.is_none() && prompt.trim().is_empty() {
+            anyhow::ensure!(resume_queue, "A prompt or piped stdin is required");
+            // Peek only: dispatch_input claims this exact revision under the execution lease.
+            Some(session.store.db.next_desktop_input(&session.id)?
+                .context("No queued input is ready for this session. Supply a prompt or piped stdin.")?)
+        } else {
+            None
+        };
         session.activate_coordination(prepared).await;
         if !single {
             terminal::presentation::Presentation::load(&paths)?.apply();
@@ -1574,6 +1651,13 @@ async fn run(cli: &mut Cli) -> Result<()> {
             terminal::style::configure(&display.theme, &display.color);
             if std::env::var_os(remote_host::HANDOFF_ENV).is_none() {
                 let banner = terminal::banner(&session.binding_state().model, &session.workspace);
+                let enabled_mcps = startup_enabled_mcp_ids(&paths, &session).await;
+                let loaded_skills = startup_loaded_skill_names(&paths, &session);
+                let loaded_summary = terminal::startup_loaded_summary(
+                    &enabled_mcps,
+                    &loaded_skills,
+                    terminal::size().0 as usize,
+                );
                 let search_reminder = terminal::startup_reminder(
                     &deepseek_code_core::config::ConfigManager::new(paths.data_dir.clone())
                         .get_config()
@@ -1584,8 +1668,8 @@ async fn run(cli: &mut Cli) -> Result<()> {
                     ),
                 );
                 let welcome = match search_reminder {
-                    Some(reminder) => format!("{banner}\n{reminder}"),
-                    None => banner,
+                    Some(reminder) => format!("{banner}\n{loaded_summary}\n{reminder}"),
+                    None => format!("{banner}\n{loaded_summary}"),
                 };
                 eprintln!("{welcome}");
                 if resumed.is_none() {
@@ -1595,7 +1679,16 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 }
             }
             // --resume and --continue show the conversation so far, as in the reference CLI.
-            if resumed.is_some() && std::env::var_os(remote_host::HANDOFF_ENV).is_none() { repl::show_resumed(&session, false)?; }
+            if resumed.is_some() && std::env::var_os(remote_host::HANDOFF_ENV).is_none() {
+                let display = if cli.restart_continue && !session.is_missing_workspace() {
+                    repl::HistoryDisplay::RestartContinue
+                } else {
+                    repl::HistoryDisplay::Resume
+                };
+                repl::show_resumed(&session, display)?;
+            }
+        } else if resumed.is_some() {
+            repl::show_memory_warning(&session.hook_service_context(), &session.id)?;
         }
         if session.is_missing_workspace() && !prompt.trim().is_empty() {
             command_eprintln!("{}", session.missing_workspace_notice("the prompt"));
@@ -1605,13 +1698,17 @@ async fn run(cli: &mut Cli) -> Result<()> {
             if session.is_missing_workspace() {
                 command_eprintln!("{}", session.missing_workspace_notice("/continue"));
             } else {
-                command_eprintln!("Restart complete; continuing this session.");
+                command_eprintln!("\n● Restart complete; continuing this session.");
                 if let Err(error) = Box::pin(background_commands::handle(cli, "/continue", "", TurnOrigin::Continuation, &paths, &mut session, &mut input)).await {
                     report_error(error)?;
                 }
             }
         }
         let mut ran_turn = false;
+        if let Some(item) = queued {
+            Box::pin(session.dispatch_input(cli, item, &mut input)).await?;
+            ran_turn = true;
+        }
         if !sdk_stream {
             let initial = session.initial_hook_message.take();
             if single {
@@ -1654,6 +1751,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
             // is still running: its completion notification starts the next
             // turn. SDK runs have their own frame pump and handle this inside.
             if !sdk_stream && ran_turn {
+                if resume_queue { session.allow_automatic_wake(); }
                 Box::pin(background_commands::wait_for_managed_background(cli, &mut session)).await?;
             }
             return Ok(());
@@ -1710,6 +1808,8 @@ async fn run(cli: &mut Cli) -> Result<()> {
             terminal::SCROLL_SPEED.store(speed, std::sync::atomic::Ordering::Relaxed);
         }
         'repl: loop {
+            session.local_vault_input = false;
+            terminal::scrollback::Scrollback::finish_panel(false)?;
             if crate::signals::terminating() {
                 observing_exit |=
                     leaving_observing_session(&session, observe_announced, observe_state);
@@ -1805,17 +1905,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 deepseek_code_core::services::restart_requests::take(&session.store.db, &session.id)
             {
                 if deepseek_code_core::foreground::check().is_err() { continue; }
-                use deepseek_code_core::services::restart_requests::Request;
-                let (reason, auto_continue) = match request {
-                    Request::Wait(reason) => (reason, false),
-                    Request::Continue { reason } => (reason, true),
-                };
-                if reason.is_empty() {
-                    command_eprintln!("Restarting dcl and resuming this session...");
-                } else {
-                    command_eprintln!("Restarting dcl ({reason})...");
-                }
-                restart_launch = Some(restart::resume(cli, &session)?.with_auto_continue(auto_continue));
+                restart_launch = Some((restart::resume(cli, &session)?, request));
                 break 'repl;
             }
             if observing && !observe_announced {
@@ -1900,7 +1990,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
             let ghost = suggestions_enabled.then(|| prompt_suggestion::Ghost::load(&session)).flatten();
             let mut shown_suggestion = ghost.as_ref().map(|ghost| ghost.saved.clone());
             reader.set_suggestion(ghost);
-            let (loaded_skills, context_note, bar) = tokio::join!(
+            let (loaded_skills, bar) = tokio::join!(
                 async {
                     if skills_fresh {
                         Ok(None)
@@ -1911,13 +2001,6 @@ async fn run(cli: &mut Cli) -> Result<()> {
                         )
                         .await
                         .map(Some)
-                    }
-                },
-                async {
-                    if read_only_missing {
-                        None
-                    } else {
-                        session_commands::context_status(&session).await
                     }
                 },
                 session_commands::status_bar(&session),
@@ -1950,7 +2033,6 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 .unwrap()
                 .set_provider_ids(interactive_config::provider_ids(&paths));
             input.as_ref().unwrap().set_workspace(&session.workspace);
-            input.as_ref().unwrap().set_context_note(context_note);
             let counts = session.background_counts();
             let (shells, monitors) = counts.current();
             input.as_ref().unwrap().set_background(shells, monitors);
@@ -2322,8 +2404,10 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 },
                 Some(finished) = idle_compaction.finished() => {
                     idle_compaction.deliver_finished(finished, &session, &paths, input.as_ref());
-                    if let Some(status) = last_observation_status.as_ref() {
-                        if let Some(reader) = input.as_ref() {
+                    if let Some(reader) = input.as_ref() {
+                        let bar = session_commands::status_bar(&session).await;
+                        reader.set_status_bar(bar);
+                        if let Some(status) = last_observation_status.as_ref() {
                             reader.set_observation_status(Some(status.clone()));
                         }
                     }
@@ -2332,6 +2416,10 @@ async fn run(cli: &mut Cli) -> Result<()> {
                     let reader = input.as_ref().expect("interactive reader");
                     match remote.handle(update, &mut session, |line| reader.notice(line)).await {
                         Ok(remote_commands::Action::Prompt(prompt)) => {
+                            if vault_panel::is_command(&prompt) {
+                                reader.notice(vault_panel::LOCAL_ONLY.into());
+                                continue 'read;
+                            }
                             let origin = worker_frontend::Shutdown::explicit_action();
                             if read_only_missing {
                                 command_eprintln!("{}", session.missing_workspace_notice("the remote prompt"));
@@ -2387,10 +2475,32 @@ async fn run(cli: &mut Cli) -> Result<()> {
             fn input_origin(scheduled: bool, text: &str) -> TurnOrigin<'_> {
                 if scheduled { TurnOrigin::Scheduled } else { TurnOrigin::User(text) }
             }
+            if vault_panel::is_command(&line) {
+                if line.trim() != "/vault" || scheduled || composer.is_pending() || remote.is_connected()
+                    || !matches!(action, worker_frontend::ActionOrigin::Explicit(_))
+                    || input.as_ref().is_none_or(|reader| reader.is_fixture())
+                {
+                    command_eprintln!("{}", vault_panel::LOCAL_ONLY);
+                } else if worker_frontend::Shutdown::dispatch(action).is_ok() {
+                    idle_compaction.cancel_or_drain(&session, &paths, input.as_ref());
+                    if let Err(error) = vault_panel::run_interactive(&paths) {
+                        command_eprintln!("Vault: {error}");
+                    }
+                    session.attach_vault_frontend();
+                }
+                continue;
+            }
             let submission = prompt_submission(scheduled, read_only_missing, &mut composer, line);
             use terminal::prompt::Input;
             if matches!(&submission, Input::Prompt(p) | Input::Command(p) if !p.trim().is_empty()) {
                 idle_compaction.cancel_or_drain(&session, &paths, input.as_ref());
+                if !scheduled && !read_only_missing && !remote.is_connected()
+                    && matches!(action, worker_frontend::ActionOrigin::Explicit(_))
+                    && input.as_ref().is_some_and(|reader| !reader.is_fixture())
+                {
+                    session.local_vault_input = true;
+                    session.attach_vault_frontend();
+                }
             }
             if !read_only_missing && matches!(&submission, Input::Prompt(p) | Input::Command(p) if !p.trim().is_empty())
                 && worker_frontend::Shutdown::dispatch(action).is_err()
@@ -2495,6 +2605,13 @@ async fn run(cli: &mut Cli) -> Result<()> {
             }
             use doctor_commands::StatsDoctor;
             let doctor = StatsDoctor::parse(&line);
+            if doctor == Some(StatsDoctor::Knowledge) {
+                match StatsDoctor::Knowledge.rows(&session).await {
+                    Ok(rows) => command_eprintln!("{}", rows.join("\n")),
+                    Err(error) => command_eprintln!("Error: {error:#}"),
+                }
+                continue;
+            }
             if doctor == Some(StatsDoctor::Experience) {
                 if terminal::picker::available() {
                     match doctor_commands::experience_rows(&session, plugins_panel::StatsStyle::Panel { notice: false }) {
@@ -2717,7 +2834,8 @@ async fn run(cli: &mut Cli) -> Result<()> {
             }
             match background_commands::handle(cli, command, argument, input_origin(scheduled, argument.trim()), &paths, &mut session, &mut input).await {
                 Ok(background_commands::Outcome::Handled) => continue,
-                Ok(background_commands::Outcome::Exit) => {
+                Ok(background_commands::Outcome::Exit(notice)) => {
+                    parked_notice = Some(notice);
                     observing_exit |= leaving_observing_session(&session, observe_announced, observe_state);
                     break;
                 },
@@ -2859,7 +2977,13 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 if let Err(error) = worker_binding::retain_for_transfer(&session).await { command_eprintln!("Relaunch did not apply: {error:#}"); continue; }
                 observing_exit |= leaving_observing_session(&session, observe_announced, observe_state);
                 let launch = restart::resume(cli, &session)?;
-                restart_launch = Some(launch.with_auto_continue(argument == "--continue"));
+                use deepseek_code_core::services::restart_requests::Request;
+                let request = if argument == "--continue" {
+                    Request::Continue { reason: String::new() }
+                } else {
+                    Request::Wait(String::new())
+                };
+                restart_launch = Some((launch, request));
                 break;
             }
             match line.trim() {
@@ -2973,6 +3097,10 @@ async fn run(cli: &mut Cli) -> Result<()> {
     }
     // A read-only view leaves the session running in the other worker: the
     // conversation did not end and this process must not cancel its hooks.
+    if resume_queue && !observing_exit && result.is_err() {
+        // An owner may have acquired the lease between our queue peek and dispatch.
+        observing_exit = worker_frontend::occupancy(&session).is_ok_and(|owner| owner.is_some());
+    }
     if !observing_exit {
         session
             .end_hooks(if result.is_ok() && !single && !signals::terminating() {
@@ -2995,23 +3123,35 @@ async fn run(cli: &mut Cli) -> Result<()> {
         session.close_owned().await
     };
     // Restore the shell before printing the one message that must survive cleanup.
+    if parked_notice.is_some() {
+        terminal::release_handoff();
+    }
     drop(input);
     drop(screen_mode);
     drop(_exit_cleanup);
-    if resume_hint {
+    if let Some(notice) = parked_notice {
+        eprintln!("{notice}");
+    } else if resume_hint {
         eprintln!(
             "\nResume this session with:\ndcl --resume {}",
             session.id
         );
     }
-    if let Some(launch) = restart_launch.take() {
+    if let Some((launch, request)) = restart_launch.take() {
         // The replacement inherits the session's current native root.
         local_coordination::export_session_child_root(session.coordination_child_root());
         // Release the session and its database before the replacement opens it.
         shutdown?;
         drop(session);
-        eprintln!("Restarting dcl in this conversation\u{2026}");
-        return restart::relaunch(launch);
+        use deepseek_code_core::services::restart_requests::Request;
+        if let Request::Wait(reason) = &request {
+            if reason.is_empty() {
+                eprintln!("Restarting dcl in this conversation…");
+            } else {
+                eprintln!("Restarting dcl ({reason})...");
+            }
+        }
+        return restart::relaunch(launch.with_auto_continue(matches!(request, Request::Continue { .. })));
     }
     // A completed single turn already wrote its terminal result. Shutdown may
     // still fail, but stdout must not acquire a second result record.

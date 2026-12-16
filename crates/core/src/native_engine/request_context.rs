@@ -15,12 +15,54 @@ impl Estimate {
         if value.is_null() {
             return;
         }
+        let prior_media = self
+            .estimated_tokens
+            .saturating_sub(self.serialized_utf8_bytes.div_ceil(3));
         self.serialized_utf8_bytes = self.serialized_utf8_bytes.saturating_add(bytes(
             value,
             opaque,
             &mut self.unknown_parts,
         ));
-        self.estimated_tokens = self.serialized_utf8_bytes.div_ceil(3);
+        self.estimated_tokens = self
+            .serialized_utf8_bytes
+            .div_ceil(3)
+            .saturating_add(prior_media);
+        if opaque {
+            self.estimated_tokens = self.estimated_tokens.saturating_add(media_tokens(value));
+        }
+    }
+}
+
+// Approximate media separately; encoded byte counts are not token counts.
+// Keep unknown_parts for items without a measured tokenizer cost.
+fn media_tokens(value: &Value) -> u64 {
+    match value {
+        Value::String(s) => s.matches("[[dc-media:").count() as u64 * 1024,
+        Value::Array(items) => items.iter().map(media_tokens).sum(),
+        Value::Object(map) => {
+            let inline = &value["inlineData"];
+            let mime = inline["mimeType"]
+                .as_str()
+                .or_else(|| value.pointer("/source/media_type").and_then(Value::as_str))
+                .unwrap_or_default();
+            match value["type"].as_str().unwrap_or_default() {
+                "input_audio" | "audio" => {
+                    let bytes = value["audio_url"]
+                        .as_str()
+                        .or_else(|| value.pointer("/input_audio/data").and_then(Value::as_str))
+                        .map_or(0, |s| s.len() as u64 * 3 / 4);
+                    (bytes / 1600).max(128)
+                }
+                "input_file" | "document" | "file" => 1500,
+                "attachment" if value["source"]["type"] == "media_ref" => 1024,
+                "input_image" => 765,
+                _ if mime.starts_with("video/") => 2400,
+                _ if mime.starts_with("audio/") => 512,
+                _ if mime == "application/pdf" => 1500,
+                _ => map.values().map(media_tokens).sum(),
+            }
+        }
+        _ => 0,
     }
 }
 
@@ -40,6 +82,7 @@ fn bytes(value: &Value, opaque: bool, unknown: &mut u64) -> u64 {
                             | "audio"
                             | "document"
                             | "input_file"
+                            | "file"
                             | "video"
                             | "redacted_thinking"
                     )
@@ -263,6 +306,7 @@ impl TransportContext {
 #[derive(Clone, Default)]
 pub struct ContextCapture {
     pub(super) native_window: Option<Arc<Value>>,
+    pub(super) session_prefix_len: usize,
     pub(super) suggestion: Option<super::suggestion::SuggestionCapture>,
     pub(super) latest: Arc<Mutex<Option<TransportContext>>>,
     pub(super) event: Option<(
@@ -296,7 +340,7 @@ impl ContextCapture {
         model: &str,
     ) {
         if let Some(capture) = &self.suggestion {
-            capture.record(protocol, body, builtin_vision, url, model);
+            capture.record(protocol, body, builtin_vision, url, model, self.session_prefix_len);
         }
         self.record(protocol, body, window, requested).await;
     }

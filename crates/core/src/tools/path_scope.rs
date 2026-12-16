@@ -18,6 +18,10 @@ pub(crate) async fn with_permissions<F: Future>(
     PERMISSIONS.scope(manager, future).await
 }
 
+pub(crate) fn permission_manager() -> Option<std::sync::Arc<crate::permissions::PermissionManager>> {
+    PERMISSIONS.try_with(Clone::clone).ok().flatten()
+}
+
 pub(crate) async fn scope<F: Future>(directories: Vec<PathBuf>, future: F) -> F::Output {
     let roots = directories
         .into_iter()
@@ -30,10 +34,19 @@ pub(crate) async fn with_edit_session<F: Future>(session: Option<String>, future
     EDIT_SESSION.scope(session, future).await
 }
 
+// ALLOWED holds canonical paths captured at admission. A missing root must
+// not authorize creation under it, and callers must not recanonicalize a
+// stale grant into a different directory (including through an ancestor).
+fn still_bound(root: &Path) -> bool {
+    root.is_dir() && root.canonicalize().is_ok_and(|current| current == root)
+}
+
 /// The session's additional trusted directories, for tools that resolve many
 /// paths in one call. Empty outside an engine turn.
 pub(crate) fn allowed_roots() -> Vec<PathBuf> {
-    ALLOWED.try_with(Clone::clone).unwrap_or_default()
+    ALLOWED
+        .try_with(|roots| roots.iter().filter(|p| still_bound(p)).cloned().collect())
+        .unwrap_or_default()
 }
 
 pub(crate) fn sync_scope_allowed<R>(directories: Vec<PathBuf>, work: impl FnOnce() -> R) -> R {
@@ -246,6 +259,9 @@ where
     let patch = PATCH_APPROVAL
         .try_with(|approved| *approved)
         .unwrap_or_default();
+    let mcp_ctx = super::brush_mcp::current();
+    let todo_ctx = super::brush_todo::task_context();
+    let future = super::vault::carry(future);
     async move {
         crate::foreground::SCOPE
             .scope(
@@ -258,7 +274,16 @@ where
                             patch,
                             ALLOWED.scope(
                                 roots,
-                                EXACT_FETCH.scope(fetch, EXACT_WRITE.scope(exact, future)),
+                                EXACT_FETCH.scope(
+                                    fetch,
+                                    EXACT_WRITE.scope(
+                                        exact,
+                                        super::brush_mcp::scope(
+                                            mcp_ctx,
+                                            super::brush_todo::scope(todo_ctx, future),
+                                        ),
+                                    ),
+                                ),
                             ),
                         ),
                     ),
@@ -303,13 +328,45 @@ pub(super) fn allows(canonical: &Path) -> bool {
         return true;
     }
     ALLOWED
-        .try_with(|roots| roots.iter().any(|root| canonical.starts_with(root)))
+        .try_with(|roots| {
+            roots
+                .iter()
+                .any(|root| canonical.starts_with(root) && still_bound(root))
+        })
         .unwrap_or(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn removed_add_dir_never_follows_a_redirected_ancestor() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let parent = root.join("trees");
+        let added = parent.join("docs");
+        let outside = root.join("elsewhere");
+        std::fs::create_dir_all(&added).unwrap();
+        std::fs::create_dir_all(outside.join("docs")).unwrap();
+        scope(vec![added.clone()], async {
+            assert!(allows(&added.join("file")));
+            std::fs::rename(&parent, root.join("saved")).unwrap();
+            assert!(!allows(&added.join("file")));
+            assert!(allowed_roots().is_empty());
+            std::os::unix::fs::symlink(&outside, &parent).unwrap();
+            assert!(added.is_dir());
+            assert!(!allows(&added.join("file")));
+            assert!(!allows(&outside.join("docs/file")));
+            assert!(allowed_roots().is_empty());
+            std::fs::rename(&parent, root.join("redirect")).unwrap();
+            std::fs::rename(root.join("saved"), &parent).unwrap();
+            assert_eq!(allowed_roots(), [added]);
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn explicit_path_rules_cover_every_file_edit_tool_and_deny_wins() {
         use crate::permissions::rules::PermissionAction;
@@ -469,6 +526,75 @@ mod tests {
         })
         .await;
         assert!(super::super::resolve_read_path(file.to_str().unwrap(), cwd).is_err());
+    }
+
+    #[test]
+    fn saved_tool_outputs_are_read_only_from_an_unrelated_workspace() {
+        use crate::runtime::{with_scope_sync, AccountScope};
+        use crate::tools::execute_tool;
+        use serde_json::json;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let cwd = workspace.path().to_str().unwrap();
+        let outputs = data.path().join("cache/tool-outputs");
+        let config = data.path().join("config/config.json");
+        std::fs::create_dir(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, "{}").unwrap();
+        let scope = AccountScope {
+            data_dir: data.path().to_owned(),
+            confined: false,
+        };
+        let manager = crate::runtime::default_permissions();
+        manager.set_mode(crate::permissions::PermissionMode::AcceptEdits);
+        with_scope_sync(scope, || {
+            PERMISSIONS.sync_scope(Some(manager), || {
+                for dir in [&outputs, &outputs.join("session")] {
+                    let path = crate::performance::save_output_in(dir, b"cached marker\n").unwrap();
+                    let read = execute_tool("Read", json!({"file_path": path}), cwd).unwrap();
+                    assert_eq!(read["content"], "     1\tcached marker");
+                    let grep = execute_tool(
+                        "Grep",
+                        json!({"path": path, "pattern": "marker", "output_mode": "content"}),
+                        cwd,
+                    )
+                    .unwrap();
+                    assert!(grep["content"].as_str().unwrap().contains("cached marker"));
+                    let glob = execute_tool("Glob", json!({"path": dir, "pattern": "*.txt"}), cwd)
+                        .unwrap();
+                    assert_eq!(glob["count"], 1);
+                    let err = execute_tool(
+                        "Write",
+                        json!({"file_path": path, "content": "changed"}),
+                        cwd,
+                    )
+                    .unwrap_err();
+                    assert!(
+                        err.to_string().contains("outside allowed directories"),
+                        "{err}"
+                    );
+                    assert_eq!(std::fs::read(path).unwrap(), b"cached marker\n");
+                }
+                for path in [&config, &outputs.join("../../config/config.json")] {
+                    let err = execute_tool("Read", json!({"file_path": path}), cwd).unwrap_err();
+                    assert!(
+                        err.to_string().contains("outside allowed directories"),
+                        "{err}"
+                    );
+                }
+                #[cfg(unix)]
+                {
+                    let link = outputs.join("redirect.txt");
+                    std::os::unix::fs::symlink(&config, &link).unwrap();
+                    let err = execute_tool("Grep", json!({"path": link, "pattern": "."}), cwd)
+                        .unwrap_err();
+                    assert!(
+                        err.to_string().contains("outside allowed directories"),
+                        "{err}"
+                    );
+                }
+            })
+        });
     }
 
     #[tokio::test]

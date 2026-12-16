@@ -1024,6 +1024,14 @@ impl PlatformBackend for MacOsBackend {
             let mut fallback_label: Option<String> = None;
             if let Some(ident) = target {
                 let elem = find_ax_element_by_path(win.pid, &ident.runtime_id)?;
+                // The control may have been disabled since the last snapshot.
+                // Do not fall back to a coordinate click in that case.
+                if ax_copy_bool(elem, "AXEnabled") == Some(false) {
+                    unsafe { CFRelease(elem) };
+                    return Err(CuaError::InvalidArgument(format!(
+                        "element_index {} is disabled; refresh the AX tree before acting", ident.index
+                    )));
+                }
                 for act in ["AXPress", "AXConfirm", "AXOpen"] {
                     let k = CFString::new(act);
                     if unsafe { AXUIElementPerformAction(elem, k.as_concrete_TypeRef()) }

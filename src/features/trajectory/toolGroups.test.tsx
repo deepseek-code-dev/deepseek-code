@@ -82,8 +82,8 @@ describe('collapsible tool-call groups', () => {
     const { rerender } = render(<WorkDetails message={running} index={0} live />);
     const group = () => screen.getByRole('button', { name: /^Ran commands/ });
     expect(group()).toHaveAttribute('aria-expanded', 'true');
-    expect(group()).toHaveTextContent('运行中');
-    expect(within(screen.getByRole('button', { name: /Bash · Step 2/ })).getByRole('img', { name: '运行中' })).toBeInTheDocument();
+    expect(group()).toHaveTextContent('Running');
+    expect(within(screen.getByRole('button', { name: /Bash · Step 2/ })).getByRole('img', { name: 'Running' })).toBeInTheDocument();
 
     // A third call streams in: the same group grows instead of being recreated.
     const grown = { ...running, toolCalls: [...running.toolCalls, command(3, { status: 'running', result: undefined })],
@@ -113,7 +113,19 @@ describe('collapsible tool-call groups', () => {
     fireEvent.click(group);
     fireEvent.click(screen.getByRole('button', { name: /Bash · Step 1/ }));
     expect(screen.getByText('permission denied')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Bash · Step 2/ })).toHaveTextContent('已中断');
+    expect(screen.getByRole('button', { name: /Bash · Step 2/ })).toHaveTextContent('Interrupted');
+  });
+
+  it('reports recovered failures as a count instead of marking the whole group failed', () => {
+    const message = { role: 'assistant', content: '', toolCalls: [
+      command(1, { status: 'error', result: { stderr: 'shell unavailable', exit_code: 1 } }), command(2), command(3),
+    ] };
+    render(<WorkDetails message={message} index={0} live={false} />);
+    const group = screen.getByRole('button', { name: /^Ran commands/ });
+    expect(group).not.toHaveClass('text-red-500');
+    expect(group).toHaveTextContent('1 failed');
+    fireEvent.click(group);
+    expect(within(screen.getByRole('button', { name: /Bash · Step 1/ })).getByRole('img', { name: 'Failed' })).toBeInTheDocument();
   });
 
   it('only changes presentation: the message and its steps are untouched', () => {

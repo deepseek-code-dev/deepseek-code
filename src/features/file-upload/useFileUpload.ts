@@ -2,8 +2,9 @@ import { uploadFile, attachLocalFile, deleteAttachment, createConversation, warm
 import { PendingFile } from '../../components/FileUploadPreview';
 import { draftsStore } from '../message-list/MessageList';
 import { isNativeDesktopFileDialogAvailable, pickNativeDesktopFiles } from './nativeFileDialog';
+import { inlineLimit } from './inlineLimit';
 
-const ACCEPTED_TYPES = 'image/png,image/jpeg,image/jpg,image/gif,image/webp,video/mp4,video/webm,video/quicktime,video/x-msvideo,audio/mpeg,audio/wav,audio/ogg,audio/webm,application/pdf,.docx,.xlsx,.pptx,.odt,.rtf,.epub,.txt,.md,.csv,.json,.xml,.yaml,.yml,.js,.jsx,.ts,.tsx,.py,.java,.cpp,.c,.h,.cs,.go,.rs,.rb,.php,.swift,.kt,.scala,.html,.css,.scss,.less,.sql,.sh,.bash,.vue,.svelte,.lua,.r,.m,.pl,.ex,.exs,.mp4,.webm,.mov,.avi,.mp3,.wav,.ogg,.m4a';
+const ACCEPTED_TYPES = 'image/png,image/jpeg,image/jpg,image/gif,image/webp,video/mp4,video/webm,video/quicktime,video/x-msvideo,audio/mpeg,audio/wav,audio/ogg,audio/webm,audio/flac,audio/mp4,application/pdf,.docx,.xlsx,.pptx,.odt,.rtf,.epub,.txt,.md,.csv,.json,.xml,.yaml,.yml,.js,.jsx,.ts,.tsx,.py,.java,.cpp,.c,.h,.cs,.go,.rs,.rb,.php,.swift,.kt,.scala,.html,.css,.scss,.less,.sql,.sh,.bash,.vue,.svelte,.lua,.r,.m,.pl,.ex,.exs,.mp4,.webm,.mov,.avi,.mp3,.wav,.ogg,.m4a,.flac';
 
 export { ACCEPTED_TYPES };
 
@@ -36,8 +37,11 @@ export function useFileUpload(opts: UseFileUploadOpts) {
     const maxFiles = 20;
     const currentCount = pendingFiles.length;
     const allowed = fileArray.slice(0, maxFiles - currentCount);
+    if (allowed.length < fileArray.length) window.alert(`Not attached: ${fileArray.length - allowed.length} files over the ${maxFiles}-file limit.`);
 
     for (const file of allowed) {
+      const limit = inlineLimit(file.name, file.size);
+      if (limit) { window.alert(limit); continue; }
       const id = Math.random().toString(36).slice(2);
       const isImage = file.type.startsWith('image/');
       const isVideo = file.type.startsWith('video/');
@@ -70,10 +74,11 @@ export function useFileUpload(opts: UseFileUploadOpts) {
         reader.readAsText(file);
       }
 
-      if (!activeId) return;
+      // /upload issues an independent file ID. The first send binds it to
+      // the new conversation after the user has chosen a model and project.
       uploadFile(file, (percent) => {
         setPendingFiles(prev => prev.map(f => f.id === id ? { ...f, progress: percent } : f));
-      }, activeId).then((result) => {
+      }, activeId ?? undefined).then((result) => {
         setPendingFiles(prev => prev.map(f => f.id === id ? {
           ...f,
           fileId: result.fileId,
@@ -97,6 +102,7 @@ export function useFileUpload(opts: UseFileUploadOpts) {
     const maxFiles = 20;
     const currentCount = pendingFiles.length;
     const allowed = paths.slice(0, Math.max(0, maxFiles - currentCount));
+    if (allowed.length < paths.length) window.alert(`Not attached: ${paths.length - allowed.length} files over the ${maxFiles}-file limit.`);
 
     for (const filePath of allowed) {
       const id = Math.random().toString(36).slice(2);
@@ -122,6 +128,7 @@ export function useFileUpload(opts: UseFileUploadOpts) {
           mimeType: result.mimeType,
           size: result.size,
           storedPath: result.storedPath || filePath,
+          mediaBlock: result.mediaBlock,
           pdfManifest: result.pdfManifest,
           dataUrl: result.dataUrl,
           previewUrl: result.dataUrl || f.previewUrl,

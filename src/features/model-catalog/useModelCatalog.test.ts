@@ -52,15 +52,17 @@ it('resolves an existing unqualified model before applying a new-session default
   const { result } = renderHook(() => useModelCatalog({ current: 'legacy-conversation' }));
   await waitFor(() => expect(result.current.selectorModels).toHaveLength(3));
   expect(result.current.resolveModelForNewChat('other')).toBe('a::other');
+  expect(result.current.resolveConversationModel('other')).toBe('a::other');
+  expect(result.current.resolveConversationModel('removed::other')).toBeUndefined();
   expect(result.current.resolveModelForNewChat()).toBe('b::same');
 });
 
-it('restores conversations by model name across provider prefixes without selecting disabled models', async () => {
+it('never guesses a provider on resume or selects disabled models', async () => {
   const { result } = renderHook(() => useModelCatalog({ current: 'legacy-conversation' }));
   await waitFor(() => expect(result.current.selectorModels).toHaveLength(4));
-  expect(result.current.resolveConversationModel('same')).toBe('a::same');
+  expect(result.current.resolveConversationModel('same')).toBeUndefined();
   expect(result.current.resolveConversationModel('b::same')).toBe('b::same');
-  expect(result.current.resolveConversationModel('removed::other')).toBe('a::other');
+  expect(result.current.resolveConversationModel('removed::other')).toBeUndefined();
   expect(result.current.resolveConversationModel('disabled')).toBeUndefined();
   expect(result.current.resolveConversationModel('unknown')).toBeUndefined();
 });

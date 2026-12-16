@@ -202,7 +202,7 @@ async fn pick(paths: &RuntimePaths, session: &mut Session) -> Result<bool> {
         subtitle: Some(&subtitle),
         entries: &options,
         search: false,
-        hint: "\u{26a0} Restored files go back whole, losing later changes by anyone. Bash changes to other files are not undone.",
+        hint: RESTORE_HINT,
         selected: 0,
     };
     let Some(action) = confirm.run()?.map(|choice| choices[choice].0).filter(|action| !action.is_empty()) else {
@@ -236,6 +236,14 @@ async fn pick(paths: &RuntimePaths, session: &mut Session) -> Result<bool> {
         command_eprintln!("  \u{23bf}  Restored {count} file{} to before: {}", if count == 1 { "" } else { "s" }, entries[index].title);
     }
     Ok(true)
+}
+
+const RESTORE_HINT: &str = "\u{26a0} Restore replaces whole tracked files and stops on conflicts with later edits. Bash changes to other files are not undone.";
+
+#[test]
+fn rewind_hint_explains_conflicts_and_scope() {
+    assert!(RESTORE_HINT.contains("conflict") && RESTORE_HINT.contains("Bash"));
+    assert!(!RESTORE_HINT.contains("losing later changes"));
 }
 
 /// `app.py +5 -1`, or for a restore the reverse, `+1 -5 in app.py`.

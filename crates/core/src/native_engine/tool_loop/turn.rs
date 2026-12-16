@@ -5,7 +5,7 @@ use super::*;
 pub(super) const MAX_OUTPUT_RECOVERIES: usize = 3;
 
 pub(super) fn output_limit_resume(limit: u32) -> String {
-    format!("Output token limit hit ({limit} tokens); any tool call in that response was incomplete and did not run. Resume directly \u{2014} no apology, no recap of what you were doing. Pick up mid-thought if that is where the cut happened. Break remaining work into smaller pieces, e.g. write a large file in parts: create it with Write, then append with Edit.")
+    format!("Output token limit hit ({limit} tokens); any tool call in that response was incomplete and did not run. Resume directly \u{2014} no apology, no recap of what you were doing. Pick up mid-thought if that is where the cut happened. Break remaining work into smaller pieces, e.g. create a large file in parts with smaller editing calls.")
 }
 
 pub(super) fn output_limit_notice(limit: u32, attempt: usize) -> EngineEvent {
@@ -153,9 +153,49 @@ impl ToolLoopExecutor {
         Ok(())
     }
 
-    pub(super) fn record_request_usage(&mut self, snapshot: &Value) {
-        let reported =
-            crate::request_usage::RequestTokens::from_snapshot(snapshot).input_including_cache();
+    pub(super) fn update_context_usage(&mut self, tokens: u64) {
+        if let Some((_, window)) = self.context_usage {
+            let window = self
+                .provider
+                .model
+                .context_window
+                .map(u64::from)
+                .unwrap_or(window);
+            self.context_usage = Some((tokens, window));
+        }
+    }
+
+    pub(super) fn record_request_usage<M: serde::Serialize>(
+        &mut self,
+        snapshot: &mut Value,
+        sent_messages: &[M],
+    ) {
+        let reported = crate::request_usage::RequestTokens::from_snapshot(snapshot)
+            .input_including_cache()
+            .filter(|&tokens| tokens > 0);
+        let window_tokens = sent_messages
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<serde_json::Result<Vec<_>>>()
+            .ok()
+            .map(|rows| {
+                crate::services::compaction::microcompact::record_notification_replies(
+                    snapshot,
+                    &self.messages,
+                    &rows,
+                    |delivery, call, path| {
+                        let (Some(ExecutorHistory::Session(shard)), Some(segment)) =
+                            (&self.executor_history, self.parent_message_id.as_deref())
+                        else {
+                            return false;
+                        };
+                        shard
+                            .read(|r| r.notification_log_read(delivery, segment, call, path))
+                            .unwrap_or(false)
+                    },
+                );
+                TokenCounter::estimate(&rows) as u64
+            });
         if let Some(cu) = snapshot.get("contextUsage").filter(|v| v.is_object()) {
             let overhead = cu["instructions"]["estimated_tokens"]
                 .as_u64()
@@ -167,12 +207,13 @@ impl ToolLoopExecutor {
                         .unwrap_or(0),
                 );
             self.last_request_overhead_tokens = overhead;
-            if let Some(tokens) = reported {
-                self.last_reported_input_tokens = Some(tokens);
-                self.last_request_message_tokens = cu["history"]["estimated_tokens"].as_u64();
-            }
-        } else if let Some(tokens) = reported {
+        }
+        if let Some(tokens) = reported {
+            // CompactContext can be called in this response, before the next preflight.
+            self.update_context_usage(tokens);
             self.last_reported_input_tokens = Some(tokens);
+            self.last_request_message_tokens = window_tokens
+                .or_else(|| snapshot["contextUsage"]["history"]["estimated_tokens"].as_u64());
         }
     }
 
@@ -200,6 +241,11 @@ impl ToolLoopExecutor {
             .unwrap_or_else(|e| e.into_inner())
             .poll_turn(false, 8)?;
         for input in &inputs {
+            // Live appends skip the history reload that normally collects typed
+            // inputs for acknowledgement after the next successful model call.
+            if let (Some("typed"), Some(id)) = (input.prompt_origin.as_deref(), &input.message_id) {
+                self.pending_inputs.push(id.clone());
+            }
             let _ = self
                 .event_tx
                 .send(EngineEvent::QueuedInput(input.clone()))
@@ -376,7 +422,6 @@ impl ToolLoopExecutor {
             self.require_pending_peer_message = false;
         }
 
-        self.restore_request_context().await?;
         let mut directories = self.allowed_directories.clone();
         if let (Some(manager), Some(conv)) = (&self.permission_manager, self.conv_id.as_deref()) {
             directories.extend(manager.session_directories(conv));
@@ -387,7 +432,7 @@ impl ToolLoopExecutor {
             .and_then(crate::data_layout::data_root_of)
             .map(|root| (root.to_path_buf(), self.conv_id.clone().unwrap_or_default()));
         let history = self.session_search_storage();
-        let (options, recorded_parent) = match &history {
+        let (mut options, recorded_parent) = match &history {
             Some(storage) => super::super::request_options::RequestOptions::with_recording_parent(
                 storage,
                 self.conv_id.as_deref(),
@@ -413,9 +458,20 @@ impl ToolLoopExecutor {
             let job = crate::services::background_sessions::read_job(&dir).ok()?;
             (job.parent_session_id != session).then_some(job.parent_session_id)
         });
+        // In-process children can inherit the parent's binding, not its socket.
+        if self.delegation_depth > 0 {
+            options.purpose = "subagent".into();
+        } else if let Some(pool) = self.provider.codex_pool() {
+            options.codex_pool = pool;
+        }
+        let mut sockets = super::super::codex_websocket::Turn::new(&options);
         self.openai_client.request_options = options.clone();
         self.anthropic_client.request_options = options;
         let main_turn = self.delegation_depth == 0 && parent_session.is_none();
+        if main_turn {
+            self.prepare_session_prefix()?;
+        }
+        self.restore_request_context().await?;
         let identity =
             super::super::request_identity::TurnIdentity::new(self.conv_id.clone(), parent_session)
                 .with_cache_scope(self.prompt_cache_scope.clone());
@@ -426,13 +482,32 @@ impl ToolLoopExecutor {
                     context,
                     crate::tools::path_scope::with_permissions(
                         self.permission_manager.clone(),
-                        crate::tools::path_scope::scope(directories, self.execute_scoped(main_turn)),
+                        crate::tools::path_scope::scope(
+                            directories,
+                            crate::services::memory_files::prompt::REMOVED_WORKSPACE.scope(
+                                Default::default(),
+                                crate::media::scope(
+                                    self.event_tx.clone(),
+                                    self.goal_db.clone(),
+                                    // Keep the turn body out of the nested task-local scopes.
+                                    Box::pin(self.execute_scoped(main_turn)),
+                                ),
+                            ),
+                        ),
                     ),
                 ),
             ))
             .await;
         if result.is_ok() {
             async_hook_guard.0 = None;
+        }
+        if result.as_ref().is_ok_and(|(_, reason)| {
+            !matches!(
+                reason.as_deref(),
+                Some("cancelled" | "interrupted" | "error" | "failed" | "stream_error")
+            )
+        }) {
+            sockets.completed();
         }
         result
     }
@@ -499,7 +574,7 @@ impl ToolLoopExecutor {
                 self.conv_id.as_deref(),
             ) {
                 let path = crate::services::plans::path(root, session)?;
-                self.system_prompt.get_or_insert_with(String::new).push_str(&format!("\nWhile planning mode is active, the only writable plan file for this session is: {}. Use its exact absolute path with Write/Edit. Shell commands follow the Plan shell policy; CodeGraph initialization and index refresh are allowed for the current project or external reference directories, including generated index files. Direct project editing tools remain blocked until plan approval.\n", path.display()));
+                self.system_prompt.get_or_insert_with(String::new).push_str(&format!("\nWhile planning mode is active, the only writable plan file for this session is: {}. Use its exact absolute path. Shell commands follow the Plan shell policy; CodeGraph initialization and index refresh are allowed for the current project or external reference directories, including generated index files. Direct project editing tools remain blocked until plan approval.\n", path.display()));
             }
         }
 
@@ -528,6 +603,7 @@ impl ToolLoopExecutor {
         self.restore_persisted_loaded_tools()?;
         self.restore_loaded_tools();
         self.exposed_tools = None;
+        self.browser_binding = None;
         self.prepare_model_input()
     }
 
@@ -561,13 +637,48 @@ impl ToolLoopExecutor {
     }
 
     pub(in crate::native_engine) fn apply_reasoning_prompt(&mut self) {
-        if matches!(self.reasoning_mode, ReasoningMode::Deep) {
-            if let Some(ref sp) = self.system_prompt {
-                self.system_prompt = Some(format!("{}\n\nYou are in deep reasoning mode. For any destructive operations, you MUST ask for user confirmation before proceeding.", sp));
-            } else {
-                self.system_prompt = Some("You are in deep reasoning mode. For any destructive operations, you MUST ask for user confirmation before proceeding.".to_string());
+        use crate::permissions::PermissionMode::*;
+
+        let mode = self
+            .permission_manager
+            .as_ref()
+            .map(|m| m.get_mode())
+            .unwrap_or_default();
+        let mut policy = String::from(
+            "# Execution Policy\n\
+             - Handle the app's own confirmation dialogs directly for expected, authorized actions. \
+             A dialog neither requires asking the user again nor grants more authority. Never bypass permissions or denials.",
+        );
+        let confirm = self.permission_host_available
+            && matches!(mode, AskPermissions | AcceptEdits | PlanMode);
+        if matches!(mode, Auto | BypassPermissions) {
+            policy.push_str(
+                "\n- Work autonomously within the task. Investigate, use reasonable defaults and finish what you can instead of handing it back to the user.",
+            );
+            if self.permission_host_available {
+                policy.push_str(
+                    "\n- Ask only when essential information is unobtainable, the user must participate personally, an irreversible action lacks authorization, or the next step exceeds scope.",
+                );
             }
+        } else if confirm {
+            policy.push_str("\n- Keep all existing confirmation requirements.");
         }
+        if !self.permission_host_available {
+            policy.push_str(
+                "\n- Do not ask for confirmation or assume authorization. If blocked, stop that step without asking questions, continue independent work, and report results and blockers.",
+            );
+        }
+        if self.reasoning_mode == ReasoningMode::Deep {
+            policy.push_str("\n- You are in deep reasoning mode. ");
+            policy.push_str(if confirm {
+                "For any destructive operations, you MUST ask for user confirmation before proceeding."
+            } else if mode == DontAsk && self.permission_host_available {
+                "Avoid unnecessary destructive operations; report required ones without requesting confirmation."
+            } else {
+                "Avoid unnecessary destructive operations; report required ones in your final response."
+            });
+        }
+        self.execution_policy = policy;
     }
 
     pub(super) async fn execute_scoped(&mut self, main_turn: bool) -> Result<(String, Option<String>)> {
@@ -753,6 +864,6 @@ impl ToolLoopExecutor {
     }
 
     pub(super) fn get_workspace_cwd(&self) -> &str {
-        &self.workspace_cwd
+        self.fallback_cwd.as_deref().unwrap_or(&self.workspace_cwd)
     }
 }

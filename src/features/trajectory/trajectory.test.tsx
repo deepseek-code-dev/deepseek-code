@@ -84,22 +84,22 @@ describe('ordered process events', () => {
       names: ['Read', 'Grep', 'Glob', 'Edit', 'TaskGet', 'ListDir'],
     }) })).toBe('ToolLoad(Read, Grep, Glob, Edit, TaskGet, …)');
     rerender(<TrajectoryView messages={[message]} loading={false} focusId={null} />);
-    expect(within(screen.getByLabelText('过程列表')).getByText('ToolLoad(Read, Grep)')).toBeInTheDocument();
+    expect(within(screen.getByLabelText('Steps')).getByText('ToolLoad(Read, Grep)')).toBeInTheDocument();
   });
 
   it('allows ToolLoad metadata and title to occupy separate lines in a narrow trajectory pane', () => {
     const tool = { id: 'narrow-load', name: 'ToolLoad', input: { names: ['Read', 'Grep'] }, status: 'done' };
     const message = { role: 'assistant', content: '', toolCalls: [tool] };
     render(<div style={{ width: '20ch' }}><TrajectoryView messages={[message]} loading={false} focusId={null} /></div>);
-    const list = screen.getByLabelText('过程列表');
+    const list = screen.getByLabelText('Steps');
     const row = within(list).getByRole('button', { name: /ToolLoad\(Read, Grep\)/ });
     expect(list).toHaveClass('[container-type:inline-size]');
     expect(row).toHaveClass('flex', '[@container_(max-width:_16rem)]:flex-wrap');
     expect(within(row).getByText(/Turn \d+ · Step \d+/)).toHaveClass('w-24', '[@container_(max-width:_16rem)]:w-auto');
-    expect(within(row).getByText('TOOL CALL')).toHaveClass('w-20', '[@container_(max-width:_16rem)]:w-auto');
+    expect(within(row).getByText('Tool call')).toHaveClass('w-20', '[@container_(max-width:_16rem)]:w-auto');
     expect(within(row).getByText('ToolLoad(Read, Grep)')).toHaveClass('flex-1', '[@container_(max-width:_16rem)]:basis-full');
     fireEvent.click(row);
-    expect(within(screen.getByLabelText('过程详情')).getByText('ToolLoad(Read, Grep)')).toBeInTheDocument();
+    expect(within(screen.getByLabelText('Step details')).getByText('ToolLoad(Read, Grep)')).toBeInTheDocument();
   });
 
   it('filters directional formatting from the ToolLoad title and preserves raw names', () => {
@@ -137,7 +137,7 @@ describe('ordered process events', () => {
       title: 'ToolLoad', displayTitle: title, input,
     });
     rerender(<TrajectoryView messages={[message]} loading={false} focusId={null} />);
-    expect(within(screen.getByLabelText('过程列表')).getByText(title)).toBeInTheDocument();
+    expect(within(screen.getByLabelText('Steps')).getByText(title)).toBeInTheDocument();
     rerender(<AssistantResponse blocks={[{ type: 'tool_call', id: tool.id, name: tool.name, input }]} />);
     expect(screen.getByText(title)).toBeInTheDocument();
   });
@@ -320,7 +320,7 @@ describe('work details and inspect', () => {
     expect(withResults.filter(r => r.role === 'tool')).toHaveLength(5);
     expect(withResults.filter(r => r.role === 'tool').every(r => r.result && r.status === 'done')).toBe(true);
     render(<TrajectoryView messages={[message]} loading={false} focusId={null} />);
-    expect(screen.getAllByText('TOOL CALL')).toHaveLength(5);
+    expect(screen.getAllByText('Tool call')).toHaveLength(5);
     expect(screen.getByText('5 tool calls · ListDir, Read, Glob, Glob, Glob')).toBeInTheDocument();
   });
 
@@ -391,7 +391,7 @@ describe('work details and inspect', () => {
     fireEvent.click(screen.getByRole('tab', { name: 'Raw' }));
     expect(within(screen.getByRole('tabpanel')).getByText('**First answer**')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Turn 1' })).not.toBeInTheDocument();
-    const list = screen.getByLabelText('过程列表');
+    const list = screen.getByLabelText('Steps');
     fireEvent.click(within(list).getByText('Second answer'));
     expect(within(list).getByText('**First answer**')).toBeInTheDocument();
     expect(within(screen.getByRole('tabpanel')).getByText('Second answer')).toBeInTheDocument();
@@ -415,18 +415,18 @@ describe('work details and inspect', () => {
     render(<WorkDetails message={sample()} index={1} live={false} />);
     openGroups();
     if (level !== 'verbose') fireEvent.click(screen.getByRole('button', { name: /列出文件/ }));
-    const commandCopy = screen.getByRole('button', { name: '复制命令' });
-    const outputCopy = screen.getByRole('button', { name: '复制输出' });
+    const commandCopy = screen.getByRole('button', { name: 'Copy command' });
+    const outputCopy = screen.getByRole('button', { name: 'Copy output' });
     expect(commandCopy).toHaveTextContent('');
     expect(outputCopy).toHaveTextContent('');
     await act(async () => { fireEvent.click(commandCopy); });
     expect(writeText).toHaveBeenLastCalledWith('Get-ChildItem\nGet-Date');
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '复制输出' })); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Copy output' })); });
     expect(writeText).toHaveBeenLastCalledWith(output);
-    expect(screen.getAllByText('已复制')).toHaveLength(2);
-    expect(commandCopy).toHaveAttribute('title', '已复制');
-    expect(outputCopy).toHaveAttribute('title', '已复制');
-    expect(screen.getAllByText('已复制').every(element => element.classList.contains('sr-only'))).toBe(true);
+    expect(screen.getAllByText('Copied')).toHaveLength(2);
+    expect(commandCopy).toHaveAttribute('title', 'Copied');
+    expect(outputCopy).toHaveAttribute('title', 'Copied');
+    expect(screen.getAllByText('Copied').every(element => element.classList.contains('sr-only'))).toBe(true);
   });
   it.each([
     { status: 'done', result: { exit_code: 0 }, failed: false },
@@ -439,7 +439,7 @@ describe('work details and inspect', () => {
     const view = render(<WorkDetails message={message} index={1} live={false} />);
     openGroups();
     const row = screen.getByRole('button', { name: /列出文件/ });
-    expect(within(row).getByRole('img', { name: failed ? '运行失败' : '运行成功' })).toHaveClass(failed ? 'bg-red-500' : 'bg-green-500');
+    expect(within(row).getByRole('img', { name: failed ? 'Failed' : 'Succeeded' })).toHaveClass(failed ? 'bg-red-500' : 'bg-green-500');
     expect(row.classList.contains('text-red-500')).toBe(failed);
     expect(buildTrace([message]).find(r => r.role === 'tool')?.status).toBe(failed ? 'error' : 'done');
     view.unmount();
@@ -447,9 +447,10 @@ describe('work details and inspect', () => {
     message.processSteps = undefined;
     render(<WorkDetails message={message} index={1} live={false} />);
     const group = screen.getByRole('button', { name: /Ran commands · 2/ });
-    // The collapsed header stays quiet unless something failed.
-    expect(within(group).queryByRole('img', { name: '运行失败' }) !== null).toBe(failed);
-    expect(group.classList.contains('text-red-500')).toBe(failed);
+    // The run ended on a successful call, so an earlier failure is only counted.
+    expect(within(group).queryByRole('img', { name: 'Failed' })).toBeNull();
+    expect(group.classList.contains('text-red-500')).toBe(false);
+    expect(group.textContent?.includes('1 failed')).toBe(failed);
   });
   it('compact groups consecutive shell calls and keeps commentary visible', () => {
     useGeneralSettingsStore.getState().update({ workDetailsByMode: { ...useGeneralSettingsStore.getState().workDetailsByMode, chat: 'compact' } });
@@ -468,7 +469,7 @@ describe('work details and inspect', () => {
     // Mixed tools share one group, open while it runs.
     expect(screen.getByRole('button', { name: /Used tools · 4/ })).toHaveAttribute('aria-expanded', 'true');
     expect(screen.queryByRole('button', { name: 'Inspect' })).not.toBeInTheDocument();
-    for (const row of screen.getAllByRole('button', { name: /^运行成功 (Pwsh|Bash) ·/ })) fireEvent.click(row);
+    for (const row of screen.getAllByRole('button', { name: /^Succeeded (Pwsh|Bash) ·/ })) fireEvent.click(row);
     const buttons = screen.getAllByRole('button', { name: 'Inspect' });
     expect(buttons).toHaveLength(2);
     fireEvent.click(buttons[1]);
@@ -485,7 +486,7 @@ describe('work details and inspect', () => {
     expect(screen.getByLabelText('stdout').querySelector('pre')?.textContent).toBe('名称    内存\nQQ      0.67\n');
     expect(screen.getByLabelText('stderr').querySelector('pre')?.textContent).toBe('错误信息\n  行 17\n');
     expect(screen.queryByText(/exit_code|"success"|"shell"/)).not.toBeInTheDocument();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '复制输出' })); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Copy output' })); });
     expect(writeText).toHaveBeenLastCalledWith('名称    内存\nQQ      0.67\n\n错误信息\n  行 17\n');
     view.unmount();
     render(<TrajectoryView messages={[message]} loading={false} focusId="message:0/tool:t1" />);
@@ -517,9 +518,9 @@ describe('work details and inspect', () => {
     fireEvent.click(screen.getByRole('tab', { name: 'Timing' }));
     expect(within(panel).getByText('1000 ms')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('tab', { name: 'Schema' }));
-    expect(within(panel).getByText('未记录')).toBeInTheDocument();
+    expect(within(panel).getByText('Not recorded')).toBeInTheDocument();
     fireEvent.change(screen.getByRole('textbox', { name: 'Search trajectory' }), { target: { value: 'absent-result' } });
-    expect(screen.getByText('没有匹配的过程')).toBeInTheDocument();
+    expect(screen.getByText('No matching steps')).toBeInTheDocument();
   });
   it('keeps tool details available when coding view is disabled, hiding only Inspect', () => {
     useGeneralSettingsStore.setState({ showCodingView: false });
@@ -570,7 +571,7 @@ describe('Node interpreter tool', () => {
     openGroups();
     expect(screen.getByRole('button', { name: /^Ran commands/ })).toHaveAttribute('aria-expanded', 'true');
     const row = screen.getByRole('button', { name: /Node\(Inspect package \| node\/demo\.cjs\)/ });
-    expect(within(row).getByRole('img', { name: '运行失败' })).toBeInTheDocument();
+    expect(within(row).getByRole('img', { name: 'Failed' })).toBeInTheDocument();
     fireEvent.click(row);
     expect(screen.getByText((_text, element) => element?.tagName === 'PRE' && element.textContent === code)).toBeInTheDocument();
     for (const line of ['interpreter: /usr/bin/node', 'cwd: src', 'DCL_TEST=visible', 'saved: /repo/temp/node/demo.cjs', 'timeout: 30000 ms', 'background: yes']) {

@@ -20,6 +20,7 @@ class FakeRecorder {
 }
 beforeEach(() => {
   vi.resetAllMocks(); recordings = []; stopTrack = vi.fn();
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
   useUIStore.getState().setLanguage('en');
   getMedia = vi.fn().mockResolvedValue({getTracks: () => [{stop: stopTrack}]});
   Object.defineProperty(navigator, 'mediaDevices', {configurable: true, value: {getUserMedia: getMedia}});
@@ -38,6 +39,14 @@ beforeEach(() => {
 afterEach(() => {vi.unstubAllGlobals();});
 
 describe('audio recording lifecycle', () => {
+  it.each([true, false])('does not offer recording on the web (secure: %s)', secure => {
+    vi.stubGlobal('__TAURI_INTERNALS__', undefined);
+    vi.stubGlobal('isSecureContext', secure);
+    render(<VoiceInput isOpen onResult={vi.fn()} onClose={vi.fn()} />);
+    expect(screen.getByRole('dialog')).toHaveTextContent(/Desktop/);
+    expect(screen.queryByText('开始录音')).toBeNull();
+    expect(getMedia).not.toHaveBeenCalled();
+  });
   it('uploads audio after stop, releases the device and uses the transcript once', async () => {
     const result = vi.fn(); const close = vi.fn();
     render(<VoiceInput isOpen onResult={result} onClose={close} />);

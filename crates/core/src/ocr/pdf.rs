@@ -1074,9 +1074,9 @@ pub async fn read_pdf(request: PdfReadRequest<'_>) -> Result<serde_json::Value> 
     let mut failed: Vec<u32> = Vec::new();
     let mut ocr_pages = 0usize;
     let mut ocr_available = service.is_some();
-    let mut ocr_error: Option<String> = snapshot_error.clone().or_else(|| {
-        (!ocr_available).then(|| "the optional OCR package is not installed".to_owned())
-    });
+    let mut ocr_error: Option<String> = snapshot_error
+        .clone()
+        .or_else(|| (!ocr_available).then(|| MISSING_PACKAGE.to_owned()));
     let mut batch_budget = settings.batch_pages;
     let render_path = snapshot.as_deref();
 
@@ -1119,7 +1119,7 @@ pub async fn read_pdf(request: PdfReadRequest<'_>) -> Result<serde_json::Value> 
         if !ocr_available || ocr_error.is_some() {
             let message = ocr_error
                 .clone()
-                .unwrap_or_else(|| "the optional OCR package is not installed".to_owned());
+                .unwrap_or_else(|| MISSING_PACKAGE.to_owned());
             blocks.insert(page, failed_block(page, &message));
             failed.push(page);
             continue;
@@ -1387,7 +1387,9 @@ fn ocr_block_full(
     out
 }
 
-fn failed_block(page: u32, message: &str) -> String {
+pub(crate) const MISSING_PACKAGE: &str = "the optional OCR package is not installed";
+
+pub(crate) fn failed_block(page: u32, message: &str) -> String {
     format!("--- Page {page} (OCR failed) ---\n[Page {page}: local OCR failed: {message}]")
 }
 

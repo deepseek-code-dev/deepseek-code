@@ -17,6 +17,7 @@ pub(crate) mod reasoning;
 pub mod request_options;
 pub mod token_counter;
 pub mod opencode_catalog;
+pub mod models_dev;
 pub mod task_context;
 pub mod context_compressor;
 pub mod workspace;
@@ -27,6 +28,7 @@ mod file_state;
 mod utf8_stream;
 mod stream_retry;
 mod model_http;
+mod codex_websocket;
 
 pub use engine_core::{ExecutorWait, NativeEngine};
 

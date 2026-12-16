@@ -28,6 +28,8 @@ pub enum EngineEvent {
     },
     /// Progress or status notice emitted during automatic context compaction.
     CompactionNotice(String),
+    /// A non-fatal attachment delivery warning, not assistant output.
+    MediaNotice(String),
     CompactionCompleted(Box<crate::services::compaction::CompactionResult>),
     /// Live local-OCR progress. A phase that emitted `starting` always ends
     /// with a `done: true` frame so hosts can clear their indicator.
@@ -57,6 +59,11 @@ pub enum EngineEvent {
     ToolArgDelta {
         tool_use_id: String,
         delta: String,
+    },
+    /// Time spent running this occurrence's body, before ordered result delivery.
+    ToolBodyDuration {
+        tool_use_id: String,
+        duration_ms: u64,
     },
     ToolUseDone {
         tool_use_id: String,

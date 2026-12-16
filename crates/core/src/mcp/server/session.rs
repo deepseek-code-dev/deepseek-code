@@ -20,8 +20,8 @@ const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "snake_case")]
 pub struct ServerConfig {
-    /// `auto` (default), `bypass`, `yolo` (bypass without the sandbox) or
-    /// another permission mode name.
+    /// `auto` (default), `bypass` or another permission mode name. Remote
+    /// sessions reject `yolo`: full access is a local CLI launch decision.
     pub permission_mode: String,
     /// Directories `workspace_create` may use. Empty means the home directory.
     pub workspace_roots: Vec<PathBuf>,
@@ -52,7 +52,7 @@ impl ServerConfig {
         }
     }
 
-    /// The permission mode and whether the sandbox is off (`yolo`).
+    /// Parse the requested permission mode and full-access flag, not grants.
     pub fn permissions(&self) -> Result<(PermissionMode, bool)> {
         match self.permission_mode.trim() {
             "yolo" => Ok((PermissionMode::BypassPermissions, true)),
@@ -60,7 +60,21 @@ impl ServerConfig {
         }
     }
 
+    fn remote_permission_mode(&self) -> Result<PermissionMode> {
+        let (mode, full_access) = self.permissions()?;
+        anyhow::ensure!(
+            !full_access,
+            "Remote MCP does not support yolo (CLI full access). Use bypass to skip approvals without disabling the sandbox."
+        );
+        Ok(mode)
+    }
+
     pub fn roots(&self) -> Vec<PathBuf> {
+        // An account on a multi-user server works only in its own workspace,
+        // whatever its configuration file lists.
+        if let Some(workspace) = crate::runtime::confined_workspace() {
+            return vec![workspace];
+        }
         if !self.workspace_roots.is_empty() {
             return self.workspace_roots.clone();
         }
@@ -408,7 +422,7 @@ impl McpSession {
         workspace: PathBuf,
         loaded_tools: Vec<String>,
     ) -> Result<McpToolHost> {
-        let (permission_mode, _sandbox_off) = config.permissions()?;
+        let permission_mode = config.remote_permission_mode()?;
         McpToolHost::open(McpHostOptions {
             data_dir: data_dir.to_path_buf(),
             workspace,
@@ -541,9 +555,7 @@ impl McpSession {
                 instructions.push(json!({"file": path, "content": text}));
             }
         }
-        // `yolo` turning the sandbox off is not wired into the executor yet; it
-        // runs as bypass, and the reported sandbox is the one commands get.
-        let (permission_mode, _sandbox_off) = self.config.permissions()?;
+        let permission_mode = self.config.remote_permission_mode()?;
         let settings = crate::tools::sandbox::settings(&self.data_dir, &workspace);
         let sandbox = crate::tools::sandbox::effective_mode(&settings, permission_mode)
             .as_str()
@@ -1036,6 +1048,35 @@ mod tests {
         assert!(failed && text.contains("workspace_list"), "{text}");
     }
 
+    #[tokio::test]
+    async fn remote_yolo_fails_closed_instead_of_silently_running_as_bypass() {
+        let workspace = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mode = crate::modes::ModeConfig::default_code();
+        let open = |permission_mode: &str| {
+            McpSession::open_host(
+                data.path(),
+                "test",
+                &mode,
+                &ServerConfig {
+                    permission_mode: permission_mode.into(),
+                    ..Default::default()
+                },
+                workspace.path().to_path_buf(),
+                vec![],
+            )
+        };
+        let error = open(" yolo ")
+            .err()
+            .expect("remote MCP cannot grant CLI full access");
+        let message = error.to_string();
+        assert!(
+            message.contains("yolo") && message.contains("bypass") && message.contains("sandbox"),
+            "{message}"
+        );
+        assert!(open("bypass").is_ok());
+    }
+
     #[test]
     fn config_defaults_and_yolo() {
         let data = tempfile::tempdir().unwrap();
@@ -1135,23 +1176,31 @@ mod tests {
         assert!(!failed, "{text}");
         let (text, failed) = call(&first, "workspace_switch", json!({"workspace": "next"})).await;
         assert!(!failed, "{text}");
-        assert!(!tool_names(&first).await.contains(&"NotebookEdit".to_owned()));
+        assert!(!tool_names(&first)
+            .await
+            .contains(&"NotebookEdit".to_owned()));
         let (text, failed) = call(&first, "ToolLoad", json!({"names": ["NotebookEdit"]})).await;
         assert!(!failed, "{text}");
         assert!(
-            tool_names(&first).await.contains(&"NotebookEdit".to_owned()),
+            tool_names(&first)
+                .await
+                .contains(&"NotebookEdit".to_owned()),
             "loaded in this session"
         );
 
         let next = f.root.path().canonicalize().unwrap().join("next");
         let second = f.open(Some("client1"));
         assert_eq!(second.workspace().await, next);
-        assert!(tool_names(&second).await.contains(&"NotebookEdit".to_owned()));
+        assert!(tool_names(&second)
+            .await
+            .contains(&"NotebookEdit".to_owned()));
 
         // Another client, and a session without one, start fresh.
         for other in [f.open(Some("client2")), f.open(None)] {
             assert_eq!(other.workspace().await.file_name().unwrap(), "start");
-            assert!(!tool_names(&other).await.contains(&"NotebookEdit".to_owned()));
+            assert!(!tool_names(&other)
+                .await
+                .contains(&"NotebookEdit".to_owned()));
         }
 
         // A workspace that was archived since is not resumed.

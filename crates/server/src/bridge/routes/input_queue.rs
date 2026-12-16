@@ -265,7 +265,14 @@ pub(super) async fn stop(state: AppState, id: String) -> Response {
 }
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/api/conversations/{id}/queue", get(list).post(enqueue))
+        .route(
+            "/api/conversations/{id}/queue",
+            get(list)
+                .post(enqueue)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    super::chat::INPUT_BODY_BYTES,
+                )),
+        )
         .route("/api/conversations/{id}/queue/resume", post(resume))
         .route(
             "/api/conversations/{id}/queue/{item}",

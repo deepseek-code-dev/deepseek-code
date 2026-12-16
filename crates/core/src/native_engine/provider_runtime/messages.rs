@@ -263,6 +263,8 @@ pub(in crate::native_engine) fn conversation_input(
     let mut input = Vec::new();
     let mut compact_prefix = 0;
     let mut names = HashMap::new();
+    let summary_only = api == "openai-responses"
+        && crate::services::customization::is_openai_family_model(model_id);
     for message in messages {
         if let Some(calls) = &message.tool_calls {
             for call in calls {
@@ -284,15 +286,21 @@ pub(in crate::native_engine) fn conversation_input(
                         let issued_here = native["provider"].as_str() == Some(provider_id)
                             && native["model"].as_str() == Some(model_id);
                         if api == "openai-responses" {
+                            let replay = |item: &Value| {
+                                replay_reasoning_item(
+                                    item,
+                                    issued_here,
+                                    reasoning_replay,
+                                    summary_only,
+                                )
+                            };
                             // Compact windows have already passed the session boundary issuer check.
                             if (!issued_here && native["compaction"] != true)
                                 || native["reasoning_only"] == true
                                 || (native["reasoning_only"] == false
                                     && !matches_responses_row(items, &message))
                             {
-                                input.extend(items.iter().filter_map(|item| {
-                                    replay_reasoning_item(item, issued_here, reasoning_replay)
-                                }));
+                                input.extend(items.iter().filter_map(replay));
                             } else {
                                 // Compact windows are replayed verbatim. Other stateless requests
                                 // replay same-issuer reasoning verbatim, and foreign reasoning as
@@ -302,7 +310,7 @@ pub(in crate::native_engine) fn conversation_input(
                                     if window || item["type"] != "reasoning" {
                                         Some(item.clone())
                                     } else {
-                                        replay_reasoning_item(item, issued_here, reasoning_replay)
+                                        replay(item)
                                     }
                                 }));
                                 if window {
@@ -439,6 +447,7 @@ fn replay_reasoning_item(
     item: &Value,
     issued_here: bool,
     capability: crate::config::ReasoningReplay,
+    summary_only: bool,
 ) -> Option<Value> {
     use crate::config::ReasoningReplay;
     if item["type"] != "reasoning" {
@@ -447,7 +456,7 @@ fn replay_reasoning_item(
     if !issued_here {
         return capability
             .allows_foreign_plaintext()
-            .then(|| super::super::reasoning::plaintext_only(item))
+            .then(|| super::super::reasoning::plaintext_only(item, summary_only))
             .flatten();
     }
     match capability {

@@ -17,6 +17,15 @@ beforeEach(() => {
 afterEach(() => document.getElementById('desktop-tool-menus')?.remove());
 
 describe('extension navigation', () => {
+  it.each([false, true])('opens Computer Use from Tools (collapsed=%s)', collapsed => {
+    useUIStore.getState().setLanguage('en');
+    render(<MemoryRouter><SidebarNavigation collapsed={collapsed} onNewChat={vi.fn()} onSearch={vi.fn()} onPanel={vi.fn()} onNavigate={vi.fn()} onSwarm={vi.fn()} /></MemoryRouter>);
+    fireEvent.click(screen.getByRole('button', { name: 'Tools' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: en.sidebar.computerUse }));
+    expect(screen.getByRole('dialog')).toHaveTextContent(en.sidebar.computerUse);
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
   it.each([false, true])('opens customization without directory or standalone MCP (collapsed=%s)', collapsed => {
     useUIStore.getState().setLanguage('en');
     render(<MemoryRouter>

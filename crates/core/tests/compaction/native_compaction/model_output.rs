@@ -177,9 +177,12 @@ fn assigned_reviewer(f: &Fixture) -> ToolRuntime {
     let router = f.store.create(f.dir.path(), "fixture", "fixture").unwrap();
     let data_dir = f.store.db.data_dir().to_owned();
     let tasks = TaskStore::new(f.store.db.clone(), data_dir.clone());
-    let spec: TaskSpec = serde_json::from_value(
-        json!({"title":"Review", "workspace":f.dir.path(), "goal":"Inspect session evidence"}),
-    )
+    let spec: TaskSpec = serde_json::from_value(json!({
+        "title": "Review",
+        "workspace": f.dir.path(),
+        "targets": [f.dir.path()],
+        "goal": "Inspect session evidence"
+    }))
     .unwrap();
     let task = tasks.create_task(&router, spec, "create").unwrap();
     tasks
@@ -247,8 +250,7 @@ async fn base64_review_session_messages_on_provider_wire() {
     let _ = f.server.await;
 }
 
-/// These expected strings are shared with the main-revision control. Each consumer
-/// has its own representation: history and native compaction keep JSON, I6 renders stdout.
+/// Stored history keeps JSON; native compaction uses the same views as the main request.
 #[tokio::test]
 async fn base64_review_ordinary_consumer_wire_matrix() {
     let f = fixture(0).await;
@@ -323,7 +325,7 @@ async fn base64_review_ordinary_consumer_wire_matrix() {
         .filter(|i| i["type"] == "function_call_output")
         .map(|i| &i["output"])
         .collect();
-    assert_eq!(outputs, vec![&json!(raw); 2]);
+    assert_eq!(outputs, vec![&json!(cases[0].2), &json!(cases[1].2)]);
     f.server.abort();
     let _ = f.server.await;
 }

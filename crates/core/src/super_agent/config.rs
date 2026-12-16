@@ -156,10 +156,17 @@ impl Default for WatcherConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SuperAgentConfig {
+    // Read and validate old files, but never publish an override: the router
+    // runs with its session binding, not a second model selection.
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
     pub router: AgentSelection,
     pub agents: AgentsConfig,
     pub approvals: ApprovalsConfig,
     pub review: ReviewConfig,
+    // Legacy input only. The scheduler does not implement these limits.
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
     pub scheduler: SchedulerConfig,
     pub delivery: DeliveryConfig,
     pub watcher: WatcherConfig,
@@ -324,8 +331,9 @@ impl ModelFallback {
     }
 }
 
-/// Reads the Router's configured model, tolerating the documented `default`
-/// placeholder, and returns why the fallback was used when it is not a model.
+/// Compatibility helper for interpreting an old router entry. This is not
+/// the model selection used by the running router.
+#[doc(hidden)]
 pub fn router_model(
     config: &SuperAgentConfig,
     provider: &Provider,
@@ -453,6 +461,14 @@ mod tests {
     }
 
     #[test]
+    fn effective_settings_omit_unenforced_scheduler_limits() {
+        let config = parse(&json!({"scheduler":{"maxConcurrentPairs":1, "maxSpawnedTasksPerTask":2}})).unwrap();
+        let shown = serde_json::to_value(config).unwrap();
+        assert!(shown.get("scheduler").is_none(), "{shown}");
+        assert_eq!(shown["review"]["maxTaskProposals"], ReviewConfig::default().max_task_proposals);
+    }
+
+    #[test]
     fn defaults_match_the_documented_policy_and_are_valid() {
         let config = SuperAgentConfig::default();
         config.validate().unwrap();
@@ -552,6 +568,14 @@ mod tests {
         );
         assert_eq!(resolved.id, "router-model");
         assert!(warning.is_some());
+    }
+
+    #[test]
+    fn effective_settings_do_not_advertise_an_unused_router_override() {
+        let config = parse(&json!({"router":{"model":"unused"}, "agents":{"coder":{"model":"used"}}})).unwrap();
+        let shown = serde_json::to_value(config).unwrap();
+        assert!(shown.get("router").is_none(), "{shown}");
+        assert_eq!(shown["agents"]["coder"]["model"], "used");
     }
 
     #[test]

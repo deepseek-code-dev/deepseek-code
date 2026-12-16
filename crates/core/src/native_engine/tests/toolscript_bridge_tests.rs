@@ -344,6 +344,59 @@ async fn repeated_calls_and_replayed_events_keep_distinct_rows() {
 }
 
 #[tokio::test]
+async fn browser_branch_and_denied_call_share_normal_dispatch() {
+    crate::config::OrchestrationConfig::init_global().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (backend, calls) = crate::tools::browser::tests::mock().await;
+    let mut h = harness(temp.path(), PermissionMode::BypassPermissions);
+    assert!(!h.executor.customization().unwrap().loading("Browser").enabled);
+    h.executor = h.executor.with_browser(Some(backend));
+    assert!(h.executor.customization().unwrap().loading("Browser").enabled);
+    let browser = |h: &Harness| h.executor.tool_definitions().unwrap().into_iter()
+        .find(|t| t.name == "Browser").unwrap().description;
+    let initial = browser(&h);
+    assert!(!initial.contains("Task binding:"));
+    let tools = h.executor.tool_definitions().unwrap();
+    assert!(h.executor.browser_binding_reminder(&tools).is_none());
+    let script = r#"
+        const url = await tools.call('Browser', {code:'return await page.url()', task_id:72});
+        if (!url.includes('about:blank')) return {blank:false};
+        const title = await tools.call('Browser', {code:'return await page.title()'});
+        return {blank:true, fixture:title.includes('result: Fixture')};
+    "#;
+    let result = run(&mut h, script, Value::Null, "branch").await.unwrap();
+    assert_eq!(result.value, json!({"blank":true,"fixture":true}));
+    assert_eq!(result.calls_succeeded, 2);
+    assert_eq!(browser(&h), initial);
+    // The nested tool output is not in the parent's model history.
+    let reminder = h.executor.browser_binding_reminder(&tools).unwrap();
+    assert!(reminder.contains("Task binding: bound (task_id=72)"));
+    assert!(h.executor.browser_binding_reminder(&tools).is_none());
+    h.manager.set_session_rules("toolscript-fixture", [("Browser".into(), crate::permissions::rules::PermissionAction::Deny)].into());
+    let denied = run(&mut h, "try {await tools.call('Browser',{code:'await browserUse.close({})'});return 'ran'} catch(e){return e.code}", Value::Null, "denied").await.unwrap();
+    assert_eq!(denied.value, "permission_denied");
+    assert_eq!(calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn namespaced_nested_read_uses_normal_permissions() {
+    crate::config::OrchestrationConfig::init_global().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("a.txt"), "nested sentinel").unwrap();
+    let mut h = harness(temp.path(), PermissionMode::BypassPermissions);
+    let source = "return (await tools.call('functions.Read', {file_path:'a.txt'})).includes('nested sentinel')";
+    let result = run(&mut h, source, Value::Null, "read").await.unwrap();
+    assert_eq!(result.value, true);
+    h.manager.set_session_rules(
+        "toolscript-fixture",
+        [("Read".into(), crate::permissions::rules::PermissionAction::Deny)].into(),
+    );
+    let caught = format!("try {{ {source} }} catch(e) {{ return e.code }}");
+    let result = run(&mut h, &caught, Value::Null, "deny").await.unwrap();
+    assert_eq!(result.value, "permission_denied");
+}
+
+#[tokio::test]
 async fn plan_mode_denies_edit_without_a_file_effect() {
     crate::config::OrchestrationConfig::init_global().unwrap();
     let temp = tempfile::tempdir().unwrap();
@@ -588,7 +641,7 @@ async fn cancellation_during_bash_terminates_the_exact_owned_processes() {
         }
     };
     let run = h.executor.run_toolscript(
-        r#"return await tools.call("Bash", { command: "echo $$ > root.pid; sleep 2 & echo $! > child.pid; wait; touch late.txt" });"#,
+        r#"return await tools.call("Bash", { command: "echo $$ > root.pid; sleep 2 & echo $! > child.pid; wait; touch late.txt", shell: "bash" });"#,
         &json!(null),
         "parent-cancel",
         &cancellation,

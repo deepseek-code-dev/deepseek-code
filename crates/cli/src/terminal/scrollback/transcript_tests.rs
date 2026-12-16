@@ -61,6 +61,71 @@ fn numbered_tool(name: &str, input: &Value, output: &str, number: usize) -> (Vec
 }
 
 #[test]
+fn mcp_install_click_reveals_submitted_inputs_then_result_in_both_layouts() {
+    for compact in [false, true] {
+        let _presentation = crate::terminal::presentation::scoped(false, compact);
+        for (input, label, failed, result) in [
+            (json!({"id":"mobile-mcp","name":"Mobile MCP","transport":"stdio","command":"npx",
+                "args":["-y","fixture"],"env":{"TEST_VAR":"fixture-value"},"cwd":"test"}),
+                "McpInstall(mobile-mcp, Mobile MCP, stdio)", false, r#"{"running":true}"#),
+            (json!({"id":"remote","transport":"http","url":"https://example.invalid",
+                "headers":{"Authorization":"fixture-value"}}),
+                "McpInstall(remote, remote, http)", true, "connection failed"),
+            (json!({"id":"probe","command":"test"}),
+                "McpInstall(probe, probe, stdio)", false, r#"{"running":true}"#),
+        ] {
+            let name = "McpInstall";
+            let short = tool_view::finished(name, &input, result, failed, None, None);
+            let full = tool_view::expanded_block(name, &input, result, failed, None, None);
+            let mut history = history_for(name, short, full);
+            let closed = history.all();
+            let title = tool_view::plain_terminal_text(&closed.join("\n"));
+            assert_eq!(closed.len(), 1);
+            assert!(title.contains(label) && title.ends_with("(click to expand)"), "{title}");
+            assert!(history.toggle_history(0));
+            let opened = tool_view::plain_terminal_text(&history.all().join("\n"));
+            let (_, body) = opened.split_once("Input:\n").unwrap();
+            let (params, output) = body.split_once(tool_view::OUTPUT_DIVIDER).unwrap();
+            let mut expected = input.clone();
+            for (group, key) in [("env", "TEST_VAR"), ("headers", "Authorization")] {
+                if expected.get(group).is_some() {
+                    expected[group][key] = json!("[redacted]");
+                }
+            }
+            assert_eq!(serde_json::from_str::<Value>(params).unwrap(), expected);
+            assert!(output.contains(if failed { result } else { "\"running\"" }), "{output}");
+            assert!(history.toggle_history(0));
+            assert_eq!(history.all(), closed);
+        }
+    }
+}
+
+#[test]
+fn todo_read_renders_recorded_items_in_preview_and_history() {
+    let result = json!({"todos":[{"content":"first","status":"completed"},
+        {"content":"second","status":"in_progress"},{"content":"last","status":"pending"}]}).to_string();
+    for compact in [false, true] {
+        let _presentation = crate::terminal::presentation::scoped(false, compact);
+        let (short, full) = numbered_tool("TodoRead", &json!({}), &result, 1);
+        let mut history = history_for("TodoRead", short, full);
+        let preview = tool_view::plain_terminal_text(&history.all().join("\n"));
+        assert!(!preview.contains("\"todos\""));
+        if !compact {
+            assert!(preview.contains("[x] first"));
+        }
+        assert!(history.toggle_history(0));
+        let opened = tool_view::plain_terminal_text(&history.all().join("\n"));
+        let detail = tool_view::detail_body("TodoRead", &json!({}), &result);
+        for row in ["[x] first", "[~] second", "[ ] last"] {
+            assert!(opened.contains(row), "{opened}");
+            assert!(detail.contains(row), "{detail}");
+        }
+    }
+    assert_eq!(tool_view::named_result_text("TodoRead", r#"{"todos":[]}"#), "No todos.");
+    assert_eq!(tool_view::named_result_text("TodoRead", "Error: unavailable"), "Error: unavailable");
+}
+
+#[test]
 fn todo_foregrounds_in_all_six_themes() {
     let _presentation = crate::terminal::presentation::scoped(true, true);
     let input = json!({"todos": [
@@ -80,9 +145,9 @@ fn todo_foregrounds_in_all_six_themes() {
     );
     let current = [
         "39;1",
-        "38;2;32;32;32;1",
         "39;1",
-        "38;2;32;32;32;1",
+        "39;1",
+        "39;1",
         "1",
         "1",
     ];
@@ -95,7 +160,7 @@ fn todo_foregrounds_in_all_six_themes() {
         "90;9",
     ];
     assert_palette(&rows[0], &[SUCCESS, MUTED, TOOL_NAME_EINK]);
-    for (row, style) in rows[1..].iter().zip([BODY, current, done]) {
+    for (row, style) in rows[1..].iter().zip([DEFAULT, current, done]) {
         assert_palette(row, &[MUTED, style, style]);
     }
 }
@@ -124,7 +189,7 @@ fn edit_header_foregrounds_in_all_six_themes() {
             change_view::plain(&short[..1]),
             format!("● #50 Updated {path} (+12 -1) (click to expand)")
         );
-        assert_palette(&short[0], &[success, MUTED, TOOL_NAME_EINK, BODY, MUTED]);
+        assert_palette(&short[0], &[success, MUTED, DEFAULT, DEFAULT, MUTED]);
     }
 }
 

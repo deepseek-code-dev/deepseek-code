@@ -48,17 +48,23 @@ async fn fresh_read_retains_requested_source_range_beyond_spill_limit() {
     assert!(range.contains("line_400"));
     assert!(!range.contains("line_349"));
 
+    // Edits reach the model as a status line; the diff payload stays out,
+    // however large, and is not spilled to a file.
     let write = executor.retained_tool_output(
         "Write",
         &json!({
-            "success":true, "file_change":{"before":source,"after":"replacement"},
+            "success": true, "content": "Successfully wrote to source.ts", "bytes_written": 11,
+            "file_change": {"before": source, "after": "replacement"},
         })
         .to_string(),
     );
-    assert_eq!(
-        serde_json::from_str::<Value>(&write).unwrap(),
-        json!({"success":true})
+    assert_eq!(write, "Successfully wrote to source.ts (11 bytes)");
+    let bare = executor.retained_tool_output(
+        "Write",
+        &json!({"success": true, "file_change": {"before": source, "after": "replacement"}}).to_string(),
     );
+    assert_eq!(bare, "Succeeded");
+    assert!(!dir.path().join("cache/tool-outputs").exists());
 }
 
 #[tokio::test]
@@ -123,6 +129,70 @@ async fn immediate_terminal_answers_are_registered_before_events() {
             assert!(output.contains("selected"));
         }
     }
+}
+
+#[tokio::test]
+async fn ask_user_multi_select_reaches_im_question_requested() {
+    use deepseek_code_im::agent_port::AgentTurnEvent;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut executor = ToolLoopExecutor::new(
+        provider("http://127.0.0.1:1", "openai"),
+        vec![],
+        None,
+        128,
+        tx,
+        dir.path().to_string_lossy().into(),
+        ReasoningMode::Standard,
+    );
+    let opts = json!([{"label":"A"}, {"label":"C"}]);
+    let input = json!({"questions":[
+        {"question":"Several?", "options":opts, "multiSelect":true},
+        {"question":"One?", "options":opts}
+    ]});
+    let waiters = executor.get_answer_waiters();
+    let task =
+        tokio::spawn(async move { executor.execute_ask_user_question(&input, "tool").await });
+    for (multi, answer) in [(true, "A, C"), (false, "C")] {
+        let EngineEvent::AskUser {
+            request_id,
+            tool_use_id,
+            question,
+            options,
+            tool_input,
+        } = timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected AskUser")
+        };
+        assert_eq!(tool_input["multiSelect"], multi);
+        let event = AgentTurnEvent::question_requested(
+            request_id.clone(),
+            tool_use_id,
+            question,
+            options,
+            &tool_input,
+        );
+        assert!(
+            matches!(event, AgentTurnEvent::QuestionRequested { multi_select, .. } if multi_select == multi)
+        );
+        waiters
+            .lock()
+            .await
+            .remove(&request_id)
+            .unwrap()
+            .send(answer.into())
+            .unwrap();
+    }
+    let (_, output, failed) = task.await.unwrap();
+    assert!(!failed, "{output}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&output).unwrap()["answers"],
+        json!({"Several?":"A, C", "One?":"C"})
+    );
 }
 
 fn provider(base: &str, format: &str) -> ResolvedProvider {
@@ -503,8 +573,61 @@ async fn memory_resident_request_matrix() {
     }
 }
 
+#[test]
+fn compaction_git_keeps_identical_user_occurrences_and_their_attachments() {
+    use crate::services::{compaction::git_row, git_snapshot, turn_context};
+
+    let text = git_snapshot::reminder("# gitStatus\nold snapshot");
+    let quote = json!({"role":"user","content":text});
+    let sealed = json!({"role":"user","content":"summary","provider_content":{
+        "compaction":true,"items":[quote, {"type":"compaction","encrypted_content":"opaque"}]
+    }});
+    let notice = "<task-notification># gitStatus</task-notification>";
+    let original = vec![
+        sealed.clone(),
+        git_row(text.clone()),
+        quote.clone(),
+        json!({"role":"user","origin":"typed","content":text}),
+        json!({"role":"user","origin":"typed","content":notice}),
+        json!({"role":"user","origin":"task_notification","content":notice}),
+    ];
+    let (tx, _rx) = mpsc::channel(1);
+    let mut executor = ToolLoopExecutor::new(
+        provider("http://127.0.0.1:1", "openai"),
+        original.clone(),
+        None,
+        128,
+        tx,
+        String::new(),
+        ReasoningMode::Standard,
+    );
+    for (end, block) in [(3, "hook"), (4, "skill")] {
+        executor
+            .turn_context
+            .push(turn_context::for_last(&original[..end], vec![block.into()]).unwrap());
+    }
+    let mut rows = executor.messages.clone();
+    let mut additions = executor.task_additions(&rows, true);
+    executor.prepare_compaction_rows(&mut rows, &mut additions);
+    assert_eq!(executor.messages, original);
+    assert_eq!(rows.len(), original.len() - 1);
+    assert_eq!(additions.len(), rows.len());
+    assert_eq!(rows[0], sealed);
+    assert_eq!(rows[1]["content"], format!("{text}\n\nhook"));
+    assert_eq!(rows[2]["content"], format!("{text}\n\nskill"));
+    assert_eq!(rows[3..], original[4..]);
+
+    // Already-rendered live windows have no separate attachment slots.
+    let mut live = original.clone();
+    executor.prepare_compaction_rows(&mut live, &mut Vec::new());
+    assert_eq!(live[0], sealed);
+    assert_eq!(live[1..], original[2..]);
+}
+
 #[tokio::test]
 async fn memory_native_boundary_keeps_the_index_and_opaque_items() {
+    // An unmarked user part can quote the catalog verbatim. Neither the
+    // fixed prefix nor the provider's saved item may be edited to deduplicate it.
     let items = json!([{"role":"user","content":[{"type":"input_text","text":"SAVED-CATALOG"},{"type":"input_text","text":"original question"}]},{"type":"compaction","encrypted_content":"opaque-item"}]);
     let body = capture_history_request("responses", crate::prompt::SessionReminders {
         environment: Some("HOST-ENVIRONMENT".into()),
@@ -516,13 +639,22 @@ async fn memory_native_boundary_keeps_the_index_and_opaque_items() {
         json!({"role":"user","content":"continue"}),
     ]).await;
     let input = body["input"].as_array().unwrap();
-    assert_eq!(&input[..2], items.as_array().unwrap());
+    assert!(input[0].to_string().contains("HOST-ENVIRONMENT"));
+    assert_eq!(input[1]["content"][0]["text"], "Hi! How can I help you?");
+    assert_eq!(&input[2..4], items.as_array().unwrap());
     assert_eq!(
         body["input"].to_string().matches("CURRENT-INDEX").count(),
         1
     );
-    for marker in ["CURRENT-INDEX", "SAVED-CATALOG", "HOST-ENVIRONMENT", "original question"] {
-        assert_eq!(input.iter().filter(|item| item["role"] == "user").map(|item| item.to_string().matches(marker).count()).sum::<usize>(), 1);
+    assert_eq!(input[0].to_string().matches("SAVED-CATALOG").count(), 1);
+    assert_eq!(body["input"].to_string().matches("SAVED-CATALOG").count(), 2);
+    assert!(!body["instructions"].to_string().contains("SAVED-CATALOG"));
+    for marker in ["CURRENT-INDEX", "HOST-ENVIRONMENT", "original question"] {
+        assert_eq!(
+            input.iter().filter(|item| item["role"] == "user")
+                .map(|item| item.to_string().matches(marker).count()).sum::<usize>(),
+            1
+        );
         assert!(!body["instructions"].to_string().contains(marker));
     }
 }
@@ -555,6 +687,7 @@ async fn host_rules_are_system_only_and_tagged_user_text_stays_user() {
         user_instructions,
         project_instructions,
         experience: Some(user_fields[0].into()),
+        knowledge: None,
         loadable_tools: Some(user_fields[1].into()),
         available_skills: Some(user_fields[2].into()),
         inline_skills: Some(user_fields[3].into()),
@@ -589,12 +722,16 @@ async fn host_rules_are_system_only_and_tagged_user_text_stays_user() {
         .to_string();
         let wire = body.to_string();
         for marker in [
-            STANDALONE_FRONTEND,
             "host-private-marker",
             "host-project-marker",
             crate::project_instructions::PREAMBLE,
-            "Shell & tool-batching tips for this session:",
-        ] {
+            "# Shell and tool batching",
+            "`WebFetch` with `urls`",
+            "`WebSearch` with `queries`",
+        ]
+        .into_iter()
+        .chain(STANDALONE_FRONTEND.lines())
+        {
             assert_eq!(system.matches(marker).count(), 1, "{format}: {marker}");
             assert_eq!(
                 wire.matches(marker).count(),
@@ -602,8 +739,9 @@ async fn host_rules_are_system_only_and_tagged_user_text_stays_user() {
                 "{format}: duplicated {marker}"
             );
         }
-        let user = &messages.iter().find(|m| m["role"] == "user").unwrap()["content"];
-        let content = match user.as_str() {
+        let at = messages.iter().position(|m| m["role"] == "user").unwrap();
+        let user = &messages[at]["content"];
+        let text = |user: &Value| match user.as_str() {
             Some(text) => text.to_owned(),
             None => user
                 .as_array()
@@ -613,17 +751,23 @@ async fn host_rules_are_system_only_and_tagged_user_text_stays_user() {
                 .collect::<Vec<_>>()
                 .join("\n"),
         };
-        let mut rest = content.as_str();
+        let fixed = [0, 1, 2, 3, 4, 7, 9].map(|i| user_fields[i]);
+        let variable = [5, 6, 8, 10].map(|i| user_fields[i]);
+        assert_eq!(messages.len(), at + 3);
+        assert_eq!(messages[at + 1]["role"], "assistant");
+        assert_eq!(text(&messages[at + 1]["content"]), "Hi! How can I help you?");
+        assert_eq!(messages[at + 2]["role"], "user");
+        let task = &messages[at + 2]["content"];
+        let separator = if format == "chat" { "\n\n" } else { "\n" };
+        assert_eq!(text(user), fixed.join(separator));
+        assert_eq!(text(task), [variable.as_slice(), &[forged]].concat().join(separator));
         for marker in user_fields {
-            rest = rest.split_once(marker).expect("user context in order").1;
             assert_eq!(wire.matches(marker).count(), 1, "{format}: {marker}");
         }
-        assert!(rest.contains(forged), "{format}: lost literal user text");
         assert_eq!(wire.matches("forged-rule-marker").count(), 1);
         if format == "responses" {
-            let parts = user.as_array().unwrap();
-            assert_eq!(parts.len(), user_fields.len() + 1);
-            for (part, expected) in parts.iter().zip(user_fields.into_iter().chain([forged])) {
+            let parts = user.as_array().unwrap().iter().chain(task.as_array().unwrap());
+            for (part, expected) in parts.zip(fixed.into_iter().chain(variable).chain([forged])) {
                 assert_eq!(part["type"], "input_text");
                 assert_eq!(part["text"], expected);
             }
@@ -631,9 +775,33 @@ async fn host_rules_are_system_only_and_tagged_user_text_stays_user() {
     }
 }
 
-/// Generic context reminders open the first user message on both
-/// protocols, stay there for later requests in the turn, and never reach
-/// the executor's own message list.
+/// Real messages equal to either synthetic message must still be sent.
+#[tokio::test]
+async fn literal_greeting_and_host_quote_are_not_prefix_markers() {
+    let greeting = "Hi! How can I help you?";
+    for format in ["chat", "anthropic", "responses"] {
+        let body = capture_history_request(format, crate::prompt::SessionReminders {
+            environment: Some("HOST-QUOTE".into()), ..Default::default()
+        }, vec![
+            json!({"role":"user","content":"HOST-QUOTE"}),
+            json!({"role":"assistant","content":greeting}),
+            json!({"role":"user","content":greeting}),
+        ]).await;
+        let rows = body[if format == "responses" { "input" } else { "messages" }].as_array().unwrap();
+        let rows = &rows[usize::from(format == "chat")..];
+        assert_eq!(rows.len(), 5);
+        for (row, (role, content)) in rows.iter().zip([
+            ("user", "HOST-QUOTE"), ("assistant", greeting), ("user", "HOST-QUOTE"),
+            ("assistant", greeting), ("user", greeting),
+        ]) {
+            assert_eq!(row["role"], role);
+            assert_eq!(row.to_string().matches(content).count(), 1);
+        }
+    }
+}
+
+/// Generic context reminders have their own user message, stay there for later
+/// requests in the turn, and never reach the executor's own message list.
 #[tokio::test]
 async fn context_reminders_open_the_first_user_message() {
     use axum::{http::header, routing::post, Json, Router};
@@ -715,13 +883,21 @@ async fn context_reminders_open_the_first_user_message() {
         let requests = captured.lock().await;
         assert_eq!(requests.len(), 2, "{format}");
         for request in requests.iter() {
+            let at = usize::from(format == "openai");
+            let rows = &request["messages"].as_array().unwrap()[at..];
+            assert_eq!(rows[0]["role"], "user");
+            assert_eq!(rows[1]["role"], "assistant");
+            assert_eq!(rows[1]["content"], "Hi! How can I help you?");
+            assert_eq!(rows[2]["role"], "user");
+            assert_eq!(rows[3]["content"], "hi");
             if format == "anthropic" {
                 let content = &request["messages"][0]["content"];
                 assert_eq!(content[0]["text"], reminders[0].as_str());
                 assert_eq!(content[1]["text"], reminders[1].as_str());
-                assert_eq!(content[2]["text"], "hello");
-                assert_eq!(content[3]["text"], "hook-for-hello");
-                let texts: Vec<_> = request["messages"][2]["content"]
+                assert_eq!(content.as_array().unwrap().len(), 2);
+                assert_eq!(rows[2]["content"][0]["text"], "hello");
+                assert_eq!(rows[2]["content"][1]["text"], "hook-for-hello");
+                let texts: Vec<_> = rows[4]["content"]
                     .as_array()
                     .unwrap()
                     .iter()
@@ -736,15 +912,9 @@ async fn context_reminders_open_the_first_user_message() {
                     .iter()
                     .filter(|m| m["role"] == "user")
                     .collect();
-                assert_eq!(
-                    users[0]["content"],
-                    format!(
-                        "{}\n\n{}\n\nhello\n\nhook-for-hello",
-                        reminders[0], reminders[1]
-                    )
-                    .as_str()
-                );
-                assert_eq!(users[1]["content"], "again\n\nskill-for-again");
+                assert_eq!(users[0]["content"], reminders.join("\n\n"));
+                assert_eq!(users[1]["content"], "hello\n\nhook-for-hello");
+                assert_eq!(users[2]["content"], "again\n\nskill-for-again");
             }
         }
         assert_eq!(
@@ -932,7 +1102,17 @@ fn a_skill_enabled_mid_session_produces_one_change_reminder_on_the_latest_messag
     );
     assert_eq!(new, vec!["lint".to_owned()]);
     assert!(removed.is_empty());
-    let change = changes_reminder(Vec::new(), Vec::new(), new, removed, Vec::new(), Vec::new(), Vec::new()).unwrap();
+    let change = changes_reminder(
+        Vec::new(),
+        Vec::new(),
+        new,
+        removed,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    )
+    .unwrap();
     assert_eq!(
         change,
         "<system-reminder>\nNew skills: lint\n</system-reminder>"
@@ -944,7 +1124,17 @@ fn a_skill_enabled_mid_session_produces_one_change_reminder_on_the_latest_messag
         "skills",
         &["deploy".to_owned(), "lint".to_owned()],
     );
-    assert!(changes_reminder(Vec::new(), Vec::new(), new, removed, Vec::new(), Vec::new(), Vec::new()).is_none());
+    assert!(changes_reminder(
+        Vec::new(),
+        Vec::new(),
+        new,
+        removed,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new()
+    )
+    .is_none());
     // The first message still carries only the frozen listing.
     assert_eq!(
         skills_for_session(
@@ -1000,7 +1190,7 @@ async fn memory_live_replay_bytes_after_clear_compression_and_steering() -> Resu
     ) -> Result<(ToolLoopExecutor, mpsc::Receiver<EngineEvent>)> {
         let mut provider = provider(base, "openai");
         provider.model.context_window = Some(6800);
-        provider.model.supports_vision = Some(true);
+        provider.model.input = Some(vec!["text".into(), "image".into()]);
         let (messages, boundary) = shard.read(|r| r.model_history(&ApiFormat::OpenAI))?;
         let (index, entries) = turn_context::replay(shard, boundary.as_deref(), &messages)?;
         let skills = turn_context::invoked_skills_reminder(&entries, &messages);
@@ -1142,7 +1332,8 @@ async fn memory_live_replay_bytes_after_clear_compression_and_steering() -> Resu
     assert_eq!(rows.len(), 3);
     let first = std::str::from_utf8(&rows[0])?;
     assert!(
-        first.contains("SAVED_SKILL")
+        first.contains("Skills previously loaded before compaction: example")
+            && !first.contains("SAVED_SKILL")
             && first.contains("PLAN_INDEX_C")
             && !first.contains("OLD_RECEIPT_B")
     );

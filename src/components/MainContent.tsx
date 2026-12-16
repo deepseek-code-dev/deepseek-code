@@ -1,15 +1,16 @@
-import { contentBlocks, hasUnavailableImages, readImageDataUrl, replaceUserText, type UserContent } from '../utils/userContent';
+import { contentBlocks, hasUnavailableImages, replaceUserText, type UserContent } from '../utils/userContent';
 import { appendPdfManifestsToMessage } from '../utils/pdfManifest';
 import { useComposerDrop } from '../features/chat/useComposerDrop';
 import PlanApprovalController from '../features/chat/PlanApprovalController';
+import AskUserDialog from '../features/chat/AskUserDialog';
 import { useCommittedCallback } from '../features/chat/useCommittedCallback';
 import React, { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react';
 import { planModeFromTool, approvedPermissionModeFromTool } from '../features/streaming/planMode';
-import { ChevronDown, FileText, ArrowUp, RotateCcw, Pencil, Copy, Check, AlertTriangle, Paperclip, ListCollapse, Globe, Clock, Info, Github, Plus, Loader2, Smartphone, Terminal, Monitor } from 'lucide-react';
+import { ChevronDown, FileText, ArrowUp, RotateCcw, Pencil, Copy, Check, AlertTriangle, Paperclip, ListCollapse, Globe, Clock, Info, Github, Plus, Loader2, Smartphone, Terminal, Monitor, Square } from 'lucide-react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { IconPlus, IconVoice, IconWebSearch } from './Icons';
 import DeepSeekCodeLogo from './DeepSeekCodeLogo';
-import { getConversation, sendMessage, createConversation, getUser, updateConversation, deleteMessagesFrom, deleteMessagesTail, branchConversation, answerUserQuestion, respondToolPermission, getUserUsage, getGenerationStatus, stopGeneration, getContextSize, getStreamStatus, reconnectStream, getSkills, warmEngine, getProjects, getProject, createProjectConversation, attachConversationToProject, Project, getProviders } from '../api';
+import { getConversation, sendMessage, createConversation, getUser, updateConversation, deleteMessagesFrom, deleteMessagesTail, branchConversation, respondToolPermission, getUserUsage, getGenerationStatus, stopGeneration, getContextSize, getStreamStatus, reconnectStream, getSkills, warmEngine, getProjects, getProject, createProjectConversation, attachConversationToProject, Project, getProviders } from '../api';
 import { listSkillCommands } from '../api/skills';
 import ToolPermissionPrompt from './ToolPermissionPrompt';
 import PermissionDialog, { ApprovalInfo } from './PermissionDialog';
@@ -91,7 +92,7 @@ import SkillTag from '../features/chat/SkillTag';
 import { useScrollToBottom } from '../features/chat/useScrollToBottom';
 import TurnNavigator from '../features/message-list/TurnNavigator';
 import { useDraftPersistence } from '../features/chat/useDraftPersistence';
-import { submitBusyMessage } from '../features/chat/submitBusyMessage';
+import { attachmentBlock, submitBusyMessage } from '../features/chat/submitBusyMessage';
 
 import { SkillInputOverlay } from '../features/input-bar/SkillInputOverlay';
 import SessionUsageBar from '../features/usage/SessionUsageBar';
@@ -101,7 +102,6 @@ import { hasNativeDesktop } from '../services/bridgeConnection';
 interface MainContentProps {
   onNewChat: () => void; // Callback to tell sidebar to refresh
   resetKey?: number;
-  tunerConfig?: any;
   onOpenDocument?: (doc: DocumentInfo) => void;
   onArtifactsUpdate?: (docs: DocumentInfo[]) => void;
   onOpenArtifacts?: () => void;
@@ -110,7 +110,7 @@ interface MainContentProps {
 }
 
 
-const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtifactsUpdate, onOpenArtifacts, onTitleChange, onChatModeChange }: MainContentProps) => {
+const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, onOpenArtifacts, onTitleChange, onChatModeChange }: MainContentProps) => {
   const { t } = useI18n();
   const showCodingView = useGeneralSettingsStore(s => s.showCodingView);
   const showAiDisclaimer = useGeneralSettingsStore(s => s.showAiDisclaimer);
@@ -152,7 +152,7 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
     crossModeWarning, setCrossModeWarning,
     providersCache, setProvidersCache,
     webSearchToast, setWebSearchToast,
-    permissionMode, setPermissionMode,
+    setPermissionMode,
     reasoningMode, setReasoningMode,
   } = useChatStore();
   const {
@@ -186,7 +186,7 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
   const {
     activeTasks, setActiveTasks,
     toolPermissionDialog, setToolPermissionDialog,
-    askUserDialog, setAskUserDialog,
+    setAskUserDialog,
     expandedMessages, toggleExpandedMessage,
     editingMessageIdx, setEditingMessageIdx,
     editingContent, setEditingContent,
@@ -210,22 +210,6 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
   useEffect(() => {
     getProviders().then(setProvidersCache).catch(() => {});
   }, []);
-
-  // Ctrl+Shift+P: cycle permission mode
-  useEffect(() => {
-    const modes = ['ask_permissions', 'accept_edits', 'plan_mode', 'bypass_permissions'] as const;
-    const handler = (e: KeyboardEvent) => {
-      if (e.ctrlKey && e.shiftKey && e.key === 'P') {
-        e.preventDefault();
-        const idx = modes.indexOf(permissionMode as any);
-        const next = modes[(idx + 1) % modes.length];
-        setPermissionMode(next);
-        localStorage.setItem('permission_mode', next);
-      }
-    };
-    window.addEventListener('keydown', handler);
-    return () => window.removeEventListener('keydown', handler);
-  }, [permissionMode, setPermissionMode]);
 
   // Notify parent about artifacts
   useEffect(() => {
@@ -358,25 +342,16 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
     onTitleChange?.(conversationTitle);
   }, [conversationTitle, onTitleChange]);
 
-  // Welcome greeting — randomized per new chat, time-aware
-  const welcomeGreeting = useMemo(() => {
-    const hour = new Date().getHours();
-    const name = user?.display_name || user?.nickname || 'there';
-    const timeGreetings = hour < 6
-      ? [`Night owl mode, ${name}`, `Burning the midnight oil, ${name}?`, `Still up, ${name}?`]
-      : hour < 12
-        ? [`Good morning, ${name}`, `Morning, ${name}`, `Rise and shine, ${name}`]
-        : hour < 18
-          ? [`Good afternoon, ${name}`, `Hey there, ${name}`, `What's on your mind, ${name}?`]
-          : [`Good evening, ${name}`, `Evening, ${name}`, `Winding down, ${name}?`];
-    const general = [`What can I help with?`, `How can I help you today?`, `Let's get to work, ${name}`, `Ready when you are, ${name}`];
-    const pool = [...timeGreetings, ...general];
-    return pool[Math.floor(Math.random() * pool.length)];
-  }, [resetKey, user?.nickname]);
+  // Landing greeting: a fixed, localized line; it includes the user's name when one is set.
+  const welcomeName = (user?.display_name || user?.nickname || '').trim();
+  const welcomeGreeting = isCodeMode
+    ? t('home.codeGreeting')
+    : welcomeName ? t('home.greetingNamed', { name: welcomeName }) : t('home.greeting');
 
   // 输入栏参数
   const inputBarMinHeight = 32;
-  const inputBarRadius = 22;
+  // One radius for the landing and in-chat composers.
+  const inputBarRadius = 14;
   const inputBarBaseHeight = inputBarMinHeight + 16; // border-box: content + padding (pt-4=16px + pb-0=0px)
   const textareaHeightVal = useRef(inputBarBaseHeight);
 
@@ -469,6 +444,16 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
   const [projectToTrust, setProjectToTrust] = useState<Project | null>(null);
   const [projectAddToast, setProjectAddToast] = useState<string | null>(null);
   const [resourceAlertToast, setResourceAlertToast] = useState<ResourceAlertToast | null>(null);
+  const notices = useChatStore(state => activeId ? state.mediaNotices[activeId] : undefined);
+  useEffect(() => {
+    if (!activeId || !notices) return;
+    const timer = setTimeout(() => useChatStore.setState(state => {
+      const mediaNotices = { ...state.mediaNotices };
+      delete mediaNotices[activeId];
+      return { mediaNotices };
+    }), 8000);
+    return () => clearTimeout(timer);
+  }, [activeId, notices]);
   useEffect(() => {
     const duration = { notice: 8000, done: 4000, error: 3000, idle: 0, compacting: 0 }[compactStatus.state];
     if (!duration) return;
@@ -642,7 +627,7 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
               };
               setTimeout(() => {
                 setMessages([assistantMsg]);
-                // Open the artifact in DocumentPanel
+                // Open the artifact in the document panel
                 if (remix.code?.content && onOpenDocument) {
                   const isReactArtifact = remix.code?.type === 'application/vnd.ant.react';
                   onOpenDocument({
@@ -1143,7 +1128,7 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
 
   const requestCodeProject = () => {
     if (!codeProjectRequired) return false;
-    const projectButton = document.querySelector<HTMLButtonElement>('[data-project-workspace] button[aria-label="Select project"]');
+    const projectButton = document.querySelector<HTMLButtonElement>('[data-project-workspace] button[data-project-select]');
     projectButton?.focus();
     if (projectButton?.getAttribute('aria-expanded') !== 'true') projectButton?.click();
     return true;
@@ -1171,20 +1156,19 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
     // Skill slug is already in the text (inserted when selected from menu)
     setSelectedSkill(null);
     const hasFiles = files.some(f => f.status === 'done');
-    const hasErrorFiles = files.some(f => f.status === 'error');
-    if (!effectiveText.trim() && !hasFiles) {
-      if (!loading && !effectiveText.trim() && !hasFiles && hasErrorFiles) {
-        alert('有文件上传失败，请先删除失败文件后再发送');
-      }
+    const failed = files.filter(f => f.status === 'error');
+    if (failed.length) {
+      alert(failed.map(f => `${f.fileName} not sent: ${f.error || t('chat.uploadFailedFiles')}`).join('\n'));
       return;
     }
+    if (!effectiveText.trim() && !hasFiles) return;
     if (!loading && activeRequestCountRef.current >= 2) {
-      alert('最多同时进行 2 个对话，请等待其他对话完成');
+      alert(t('chat.maxConcurrent'));
       return;
     }
     const isUploading = files.some(f => f.status === 'uploading');
     if (isUploading) {
-      alert('文件仍在上传中，请稍等完成后再发送');
+      alert(t('chat.uploadInProgress'));
       return;
     }
 
@@ -1239,6 +1223,17 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
     }
 
     const userMessageText = effectiveText;
+    const mediaBlocks: Record<string, any>[] = [];
+    try {
+      for (const file of files) {
+        if (file.status !== 'done' || file.source === 'github') continue;
+        const block = await attachmentBlock(file);
+        if (block) mediaBlocks.push(block);
+      }
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : String(error));
+      return;
+    }
     setInputText("");
 
     // 收集已上传的附件
@@ -1294,23 +1289,12 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
     }
 
     // Optimistic UI: Add user message immediately
-    const imageFiles = files.filter(f => f.status === 'done' && f.fileType === 'image' && (f.dataUrl || f.previewUrl));
-    const hasImages = imageFiles.length > 0;
-
     let tempUserMsg: any;
-    if (hasImages) {
-      // Multi-content block message with images
-      const contentBlocks: any[] = await Promise.all(imageFiles.map(async f => {
-        if (f.dataUrl) {
-          return { type: 'image_url' as const, image_url: { url: f.dataUrl } };
-        }
-        const { url: dataUrl } = await readImageDataUrl(f.file, `无法读取图片：${f.fileName}`);
-        return { type: 'image_url' as const, image_url: { url: dataUrl } };
-      }));
+    if (mediaBlocks.length) {
       if (userMessageText.trim()) {
-        contentBlocks.push({ type: 'text', text: userMessageText });
+        mediaBlocks.push({ type: 'text', text: userMessageText });
       }
-      tempUserMsg = { role: 'user', content: contentBlocks, created_at: new Date().toISOString() };
+      tempUserMsg = { role: 'user', content: mediaBlocks, created_at: new Date().toISOString() };
     } else {
       tempUserMsg = { role: 'user', content: userMessageText, created_at: new Date().toISOString() };
     }
@@ -1536,7 +1520,7 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
       // Keep the stream alive until the backend has saved its terminal timing.
       const result = await stopGeneration(conversationId);
       if (result.settled === false) {
-        alert('Stopping is still in progress. Please wait for the backend to finish.');
+        alert(t('chat.stopPending'));
         return false;
       }
       abortStreamSession(conversationId);
@@ -1550,18 +1534,18 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
       return true;
     } catch (error) {
       console.error('[Stop] error:', error);
-      alert('Unable to confirm that generation stopped. Please try again.');
+      alert(t('chat.stopUnconfirmed'));
       return false;
     }
   };
   // 重新发送消息
   const handleResendMessage = async (content: UserContent, idx: number) => {
     if (requestCodeProject()) return;
-    if (hasUnavailableImages(content)) { alert('Image unavailable. Attach the original image before resending.'); return; }
+    if (hasUnavailableImages(content)) { alert(t('chat.imageUnavailable')); return; }
     content = contentBlocks(content) || content;
     if (loading) return;
     if (activeRequestCountRef.current >= 2) {
-      alert('最多同时进行 2 个对话，请等待其他对话完成');
+      alert(t('chat.maxConcurrent'));
       return;
     }
     const msg = messages[idx];
@@ -1679,12 +1663,12 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
     if (requestCodeProject()) return;
     if (editingMessageIdx === null || !editingContent.trim() || loading) return;
     if (activeRequestCountRef.current >= 2) {
-      alert('最多同时进行 2 个对话，请等待其他对话完成');
+      alert(t('chat.maxConcurrent'));
       return;
     }
     const idx = editingMessageIdx;
     const msg = messages[idx];
-    if (hasUnavailableImages(msg.content)) { alert('Image unavailable. Attach the original image before resending.'); return; }
+    if (hasUnavailableImages(msg.content)) { alert(t('chat.imageUnavailable')); return; }
     const newContent = replaceUserText(msg.content, editingContent.trim());
     const { attachmentIds, attachmentsPayload, optimisticAttachments } = extractMessageAttachments(msg);
 
@@ -1792,7 +1776,7 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
     inputBarBaseHeight,
   });
 
-  // Handle creating a new chat from TabBar
+  // Handle creating a new chat
   const handleNewChat = useCallback(() => {
     // Navigate to root chat path (no conversation ID)
     navigate('/', { replace: true });
@@ -1813,19 +1797,19 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
   const { composerRef, isDragging, handleDragOver, handleDragLeave, handleDrop } = useComposerDrop(handleFilesSelected, activeId);
 
   const handlePaste = (e: React.ClipboardEvent) => {
-    // 1. 优先检查图片
+    // Prefer actual clipboard files over text representations of their paths.
     const items = e.clipboardData?.items;
     if (items) {
-      const imageFiles: File[] = [];
+      const pasted: File[] = [];
       for (let i = 0; i < items.length; i++) {
-        if (items[i].type.startsWith('image/')) {
+        if (items[i].kind === 'file' || items[i].type.startsWith('image/')) {
           const file = items[i].getAsFile();
-          if (file) imageFiles.push(file);
+          if (file) pasted.push(file);
         }
       }
-      if (imageFiles.length > 0) {
+      if (pasted.length > 0) {
         e.preventDefault();
-        handleFilesSelected(imageFiles);
+        handleFilesSelected(pasted);
         return;
       }
     }
@@ -1868,7 +1852,7 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
     onToggleResearch: () => { toggleResearchMode(); setShowPlusMenu(false); },
     onWebSearch: () => {
       if (currentProviderSupportsWebSearch) { setShowPlusMenu(false); }
-      else { setWebSearchToast('当前模型的供应商不支持网页搜索'); setShowPlusMenu(false); }
+      else { setWebSearchToast(t('chat.webSearchUnsupported')); setShowPlusMenu(false); }
     },
   }), [handleAttachToProject, toggleResearchMode, currentProviderSupportsWebSearch]);
 
@@ -1903,13 +1887,14 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
           </div>
         ) : (
         <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[300] px-4 py-2 bg-deepseek-input border border-deepseek-border rounded-lg shadow-lg text-[13px] text-deepseek-text flex items-center gap-2">
-          <Check size={14} className="text-[#C6613F]" />
+          <Check size={14} className="text-accent-text" />
           {projectAddToast}
         </div>
         )
       )}
-      {(webSearchToast || resourceAlertToast || compactStatus.message || (activeOcrProgress && !activeOcrProgress.done)) && (
+      {(notices || webSearchToast || resourceAlertToast || compactStatus.message || (activeOcrProgress && !activeOcrProgress.done)) && (
         <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[300] flex flex-col items-center gap-2 max-w-[92vw]">
+          {notices?.map(line => <div key={line} role="status" className="max-w-[92vw] px-4 py-2 bg-deepseek-input border border-deepseek-border rounded-lg shadow-lg text-[13px] text-deepseek-text">{line}</div>)}
           {activeOcrProgress && !activeOcrProgress.done && (
             <OcrProgressBanner progress={activeOcrProgress} />
           )}
@@ -1948,7 +1933,7 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
   // MODE 1: Landing Page (No ID)
   if (!activeId && messages.length === 0) {
     return (
-      <div ref={slashCommandBoundaryRef} className={`desktop-chat-layout flex-1 min-h-0 min-w-0 bg-deepseek-bg h-full flex flex-col relative overflow-hidden text-deepseek-text chat-font-scope chat-surface ${showEntranceAnimation ? 'animate-slide-in' : ''}`} style={{ '--chat-custom-width': tunerConfig?.mainContentWidth ? `${tunerConfig.mainContentWidth}px` : undefined } as React.CSSProperties}>
+      <div ref={slashCommandBoundaryRef} className={`desktop-chat-layout flex-1 min-h-0 min-w-0 bg-deepseek-bg h-full flex flex-col relative overflow-hidden text-deepseek-text chat-font-scope chat-surface ${showEntranceAnimation ? 'animate-slide-in' : ''}`}>
 
         {/* Centered Content */}
         <div
@@ -1958,22 +1943,11 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
           }}
         >
 
-          <div
-            className="flex items-center justify-center gap-4 w-full min-w-0 shrink-0 mt-auto"
-            style={{ marginBottom: 0 }}
-          >
-            <div className="w-[80px] h-[80px] shrink-0 flex items-center justify-center -mx-[16px]" style={{ marginTop: '-16px', marginBottom: '-16px' }}>
-              <DeepSeekCodeLogo color="#D97757" maxScale={0.17} />
+          <div className="flex w-full min-w-0 shrink-0 flex-col items-center gap-4 mt-auto mb-6">
+            <div className="h-11 w-11 shrink-0">
+              <DeepSeekCodeLogo color="var(--bg-deepseek-accent)" />
             </div>
-            <h1
-              className="min-w-0 text-deepseek-text dark:!text-[#d6cec3] tracking-tight leading-tight pt-1 transition-all duration-100 ease-out"
-              style={{
-                fontFamily: 'Optima, Candara, "Segoe UI", Segoe, "Humanist 521", sans-serif',
-                fontSize: 'clamp(28px, 3.2vw, 46px)',
-                fontWeight: 500,
-                letterSpacing: '-0.05em',
-              }}
-            >
+            <h1 className="min-w-0 text-center text-[26px] font-semibold leading-tight tracking-[-0.015em] text-deepseek-text">
               {welcomeGreeting}
             </h1>
           </div>
@@ -2008,7 +1982,7 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
             />
             <div
               className="chat-composer border flex flex-col max-h-[60vh] font-sans"
-              style={{ borderRadius: `${tunerConfig?.inputRadius || 16}px` }}
+              style={{ borderRadius: `${inputBarRadius}px` }}
               ref={composerRef}
               data-dragging={isDragging}
               onDragOver={handleDragOver}
@@ -2026,7 +2000,7 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
                   <textarea
                     ref={inputRef}
                     className={`w-full pl-5 pr-4 pt-5 pb-1 placeholder:text-deepseek-textSecondary text-[16px] outline-none resize-none overflow-hidden bg-transparent font-sans font-normal ${inputText.match(/^\/[a-zA-Z0-9_-]+/) ? 'text-transparent caret-deepseek-text' : 'text-deepseek-text'}`}
-                    style={{ minHeight: '48px', borderRadius: `${tunerConfig?.inputRadius || 16}px ${tunerConfig?.inputRadius || 16}px 0 0` }}
+                    style={{ minHeight: '48px', borderRadius: `${inputBarRadius}px ${inputBarRadius}px 0 0` }}
                     placeholder={selectedSkill ? `Describe what you want ${selectedSkill.name} to do...` : t('chat.inputPlaceholder')}
                     value={inputText}
                     onChange={(e) => {
@@ -2108,26 +2082,15 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
                     onClick={() => handleSend()}
                     disabled={codeProjectRequired || gitSetupPending || modeChanging || (!inputText.trim() && !pendingFiles.some(f => f.status === 'done')) || pendingFiles.some(f => f.status === 'uploading')}
                     title={t('chat.send')}
-                    className="p-2 bg-[#C6613F] text-white rounded-lg hover:bg-[#D97757] transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                    className="flex h-9 w-9 items-center justify-center bg-accent text-accent-on rounded-lg shadow-xs hover:bg-accent-hover active:bg-accent-active transition-colors disabled:bg-deepseek-btnHover disabled:text-deepseek-textTertiary disabled:shadow-none disabled:cursor-not-allowed"
                   >
-                    <ArrowUp size={22} strokeWidth={2.5} />
+                    <ArrowUp size={18} strokeWidth={2.25} />
                   </button>
                 </div>
               </div>
             </div>
-            {false && (
-              <div className="mx-4 flex items-center justify-between px-4 py-1.5 bg-deepseek-bgSecondary border-x border-b border-deepseek-border rounded-b-xl text-deepseek-textSecondary text-xs">
-                <span>您当前没有可用套餐，无法发送消息</span>
-                <button
-                  onClick={() => window.dispatchEvent(new CustomEvent('open-upgrade'))}
-                  className="px-2 py-0.5 bg-deepseek-btnHover hover:bg-deepseek-hover text-deepseek-text text-xs font-medium rounded transition-colors border border-deepseek-border hover:border-blue-500 hover:text-blue-600"
-                >
-                  购买套餐
-                </button>
-              </div>
-            )}
             {modeError && <p role="alert" className="text-xs text-red-500">{modeError}</p>}
-            {!isCodeMode && showAiDisclaimer && <p className="pt-2 pb-2 text-center text-[12px] text-deepseek-textSecondary font-sans">DeepSeek Code is AI and can make mistakes. Please double-check responses.</p>}
+            {!isCodeMode && showAiDisclaimer && <p className="pt-2 pb-2 text-center text-[12px] text-deepseek-textTertiary font-sans">{t('home.disclaimer')}</p>}
           </div>
           <div className="w-full shrink-0 mb-auto pb-4">
             <PromptSuggestionsPanel key={isCodeMode ? 'code' : 'home'} mode={isCodeMode ? 'code' : 'home'} onSelectPrompt={(prompt) => {
@@ -2152,7 +2115,7 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
   // MODE 2: Chat Interface (Has ID or Messages)
   return (
     <div className="relative flex h-full min-h-0 min-w-0 flex-1 overflow-hidden">
-    <div className="desktop-chat-layout flex-1 min-h-0 min-w-0 bg-deepseek-bg h-full flex flex-col overflow-clip text-deepseek-text chat-root chat-font-scope chat-surface" style={{ '--chat-custom-width': tunerConfig?.mainContentWidth ? `${tunerConfig.mainContentWidth}px` : undefined } as React.CSSProperties}>
+    <div className="desktop-chat-layout flex-1 min-h-0 min-w-0 bg-deepseek-bg h-full flex flex-col overflow-clip text-deepseek-text chat-root chat-font-scope chat-surface">
       {showCodingView && conversationView === 'trajectory' && <div className="min-h-0 flex-1"><TrajectoryView messages={messages} loading={loading} focusId={inspectId} /></div>}
 
       {/* Content area - positioning container for scroll + bottom bars */}
@@ -2324,22 +2287,9 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
                         onClick={handleStop}
                         aria-label={t('chat.stopGenerating')}
                         title={t('chat.stopGenerating')}
-                        className="p-2 text-deepseek-text hover:bg-deepseek-hover rounded-lg transition-colors"
+                        className="flex h-9 w-9 items-center justify-center rounded-lg bg-deepseek-text text-deepseek-bg shadow-xs transition-opacity hover:opacity-85"
                       >
-                        <svg
-                          xmlns="http://www.w3.org/2000/svg"
-                          width="24"
-                          height="24"
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="2"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                        >
-                          <circle cx="12" cy="12" r="10" />
-                          <rect x="9" y="9" width="6" height="6" fill="currentColor" stroke="none" />
-                        </svg>
+                        <Square size={12} fill="currentColor" strokeWidth={0} />
                       </button>
                     ) : (
                       <>
@@ -2348,9 +2298,9 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
                         onClick={() => handleSend()}
                         disabled={codeProjectRequired || gitSetupPending || modeChanging || (!inputText.trim() && !pendingFiles.some(f => f.status === 'done')) || pendingFiles.some(f => f.status === 'uploading')}
                         title={t('chat.send')}
-                        className="p-2 bg-[#C6613F] text-white rounded-lg hover:bg-[#D97757] transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                        className="flex h-9 w-9 items-center justify-center bg-accent text-accent-on rounded-lg shadow-xs hover:bg-accent-hover active:bg-accent-active transition-colors disabled:bg-deepseek-btnHover disabled:text-deepseek-textTertiary disabled:shadow-none disabled:cursor-not-allowed"
                       >
-                        <ArrowUp size={22} strokeWidth={2.5} />
+                        <ArrowUp size={18} strokeWidth={2.25} />
                       </button>
                       </>
                     )}
@@ -2359,18 +2309,7 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
               </div>
               {modeError && <p role="alert" className="text-xs text-red-500">{modeError}</p>}
               {showUsage && messages.some(message => message.role === 'user') && <SessionUsageBar key={`usage:${activeId || 'new'}`} messages={messages} contextLimit={selectorModels.find(model => model.id === currentModelString)?.contextWindow} />}
-              {!isCodeMode && showAiDisclaimer && <p className="pt-2 pb-2 text-center text-[12px] text-deepseek-textSecondary font-sans">DeepSeek Code is AI and can make mistakes. Please double-check responses.</p>}
-              {false && (
-                <div className="mx-4 flex items-center justify-between px-4 py-1.5 bg-deepseek-bgSecondary border-x border-b border-deepseek-border rounded-b-xl text-deepseek-textSecondary text-xs pointer-events-auto">
-                  <span>您当前没有可用套餐，无法发送消息</span>
-                  <button
-                    onClick={() => window.dispatchEvent(new CustomEvent('open-upgrade'))}
-                    className="px-2 py-0.5 bg-deepseek-btnHover hover:bg-deepseek-hover text-deepseek-text text-xs font-medium rounded transition-colors border border-deepseek-border hover:border-blue-500 hover:text-blue-600"
-                  >
-                    购买套餐
-                  </button>
-                </div>
-              )}
+              {!isCodeMode && showAiDisclaimer && <p className="pt-2 pb-2 text-center text-[12px] text-deepseek-textTertiary font-sans">{t('home.disclaimer')}</p>}
             </div>
           </div>
         </div>
@@ -2400,84 +2339,16 @@ const MainContent = ({ onNewChat, resetKey, tunerConfig, onOpenDocument, onArtif
 
       {/* AskUserQuestion dialog */}
       <PlanApprovalController sessionId={activeId} executing={loading} />
-      {askUserDialog && !askUserDialog.planApprovalRequest && (
-        <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/40">
-          <div className="bg-deepseek-bg border border-deepseek-border rounded-2xl shadow-xl w-[480px] max-h-[80vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
-            <div className="px-5 pt-5 pb-3">
-              <h3 className="text-[15px] font-semibold text-deepseek-text mb-1 flex items-center gap-2">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-                DeepSeek Code needs your input
-              </h3>
-            </div>
-            <div className="px-5 pb-4 flex flex-col gap-4">
-              {askUserDialog.questions.map((q, qi) => (
-                <div key={qi} className="flex flex-col gap-1.5">
-                  <label className="text-[13px] font-medium text-deepseek-text">{q.question}</label>
-                  {q.options && q.options.length > 0 ? (
-                    <div className="flex flex-col gap-1">
-                      {q.options.map((opt, oi) => {
-                        const selected = askUserDialog.answers[q.question] === opt.label;
-                        return (
-                          <button
-                            key={oi}
-                            onClick={() => setAskUserDialog(prev => prev ? { ...prev, answers: { ...prev.answers, [q.question]: opt.label } } : null)}
-                            className={`text-left px-3 py-2 rounded-lg border text-[13px] transition-colors ${selected ? 'border-[#C6613F] bg-[#C6613F]/10 text-deepseek-text' : 'border-deepseek-border hover:bg-deepseek-hover text-deepseek-textSecondary'}`}
-                          >
-                            <div className="font-medium text-deepseek-text">{opt.label}</div>
-                            {opt.description && <div className="text-[12px] text-deepseek-textSecondary mt-0.5">{opt.description}</div>}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ) : (
-                    <input
-                      type="text"
-                      className="w-full bg-deepseek-input border border-deepseek-border rounded-lg px-3 py-2 text-[13px] text-deepseek-text outline-none focus:border-deepseek-textSecondary/40 transition-colors"
-                      placeholder="Type your answer..."
-                      value={askUserDialog.answers[q.question] || ''}
-                      onChange={e => setAskUserDialog(prev => prev ? { ...prev, answers: { ...prev.answers, [q.question]: e.target.value } } : null)}
-                      onKeyDown={e => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          document.getElementById('ask-user-submit-btn')?.click();
-                        }
-                      }}
-                      autoFocus={qi === 0}
-                    />
-                  )}
-                </div>
-              ))}
-            </div>
-            <div className="flex items-center justify-end gap-2 px-5 pb-4">
-              <button
-                id="ask-user-submit-btn"
-                onClick={async () => {
-                  if (!askUserDialog || !activeId) return;
-                  const { request_id, tool_use_id, answers } = askUserDialog;
-                  setAskUserDialog(null);
-                  try {
-                    await answerUserQuestion(activeId, request_id, tool_use_id, answers);
-                  } catch (err) {
-                    console.error('Failed to send answer:', err);
-                  }
-                }}
-                className="px-4 py-1.5 text-[13px] text-white bg-[#C6613F] hover:bg-[#D97757] rounded-lg transition-colors font-medium"
-              >
-                Submit
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <AskUserDialog sessionId={activeId} />
 
       {toolPermissionDialog && !permissionApproval && <ToolPermissionPrompt key={toolPermissionDialog.request_id} request={toolPermissionDialog} workspace={(() => { const project = projectList.find(project => project.id === (activeId ? currentProjectId : pendingProjectId)); return project?.workspace_path || project?.path; })()} onCancel={async () => {
         const current = toolPermissionDialog;
-        if (!await handleStop()) throw new Error('Turn cancellation could not be confirmed');
+        if (!await handleStop()) throw new Error(t('chat.cancelUnconfirmed'));
         setToolPermissionDialog(pending => pending?.request_id === current.request_id ? null : pending);
       }} onRespond={async choice => {
         const current = toolPermissionDialog;
         const target = current.session_id || activeId;
-        if (!target) throw new Error('Permission session unavailable');
+        if (!target) throw new Error(t('chat.permissionSessionMissing'));
         await respondToolPermission(target, current.request_id, current.tool_use_id, choice);
         setToolPermissionDialog(pending => pending?.request_id === current.request_id ? null : pending);
       }} />}

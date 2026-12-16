@@ -345,21 +345,24 @@ fn persisted_search(root: &std::path::Path, untrusted_only: bool) -> Arc<crate::
             sessions.append(session, "user", "search").unwrap();
             let assistant = sessions.append(session, "assistant", "done").unwrap();
             let success = json!({"success":true,"loaded_tools":["ListDir"]}).to_string();
-            db.fixture_shard(session, |conn| {
-                crate::db::message_repo::insert_tool_call(
-                    conn,
-                    &format!("{session}-search"),
-                    &assistant,
-                    "ToolLoad",
-                    Some("{}"),
-                    Some(&success),
-                    false,
-                    0,
-                )
-            })
-            .unwrap()
-            .unwrap();
-            if untrusted_only && session == "10000000-0000-4000-8000-000000000001" {
+            let untrusted = untrusted_only && session == "10000000-0000-4000-8000-000000000001";
+            if !untrusted {
+                db.fixture_shard(session, |conn| {
+                    crate::db::message_repo::insert_tool_call(
+                        conn,
+                        &format!("{session}-search"),
+                        &assistant,
+                        "ToolLoad",
+                        Some("{}"),
+                        Some(&success),
+                        false,
+                        0,
+                    )
+                })
+                .unwrap()
+                .unwrap();
+            }
+            if untrusted {
                 let boundary = sessions.append(session, "user", "summary").unwrap();
                 db.fixture_shard(session, |conn| {
                     conn.execute(
@@ -423,7 +426,7 @@ async fn provider_loop_durable_search_obeys_current_switches_and_agent_grants() 
 }
 
 #[tokio::test]
-async fn provider_loop_durable_search_ignores_failed_foreign_and_compacted_records() {
+async fn provider_loop_durable_search_ignores_failed_foreign_and_forged_records() {
     for format in ["anthropic", "openai", "responses"] {
         provider_loop_case(format, "restore_untrusted").await;
     }
@@ -556,6 +559,156 @@ fn has(names: &[String], name: &str) -> bool {
 fn mark_request(executor: &mut ToolLoopExecutor) {
     let names: std::collections::HashSet<String> = request_names(executor).into_iter().collect();
     executor.exposed_tools = Some(names);
+}
+
+#[tokio::test]
+async fn vault_tools_are_absent_even_with_a_local_frontend() {
+    let (_root, mut executor) = setup();
+    let (tx, _rx) = mpsc::channel(8);
+    executor.event_tx = tx;
+    executor.vault_frontend = true;
+    let catalog = executor.builtin_catalog();
+    for name in ["VaultList", "VaultRequest", "VaultExec"] {
+        assert!(!catalog.iter().any(|tool| tool.name == name));
+        let load = json!({"names":[name]});
+        assert!(executor.execute_tool_load(&load).await.2, "{name}");
+    }
+}
+
+#[test]
+fn vault_requires_a_direct_foreground_brush_or_browser_call() {
+    use crate::permissions::PermissionMode;
+    let (root, mut executor) = setup();
+    let (tx, rx) = mpsc::channel(8);
+    executor.event_tx = tx;
+    let id = Some("call");
+    let browser =
+        |executor: &ToolLoopExecutor| executor.vault_for_call("Browser", &json!({}), id).is_some();
+    executor.vault_frontend = true;
+    assert!(!browser(&executor));
+    executor.vault_frontend = false;
+    let db = Arc::new(crate::db::session_store::Stores::open(root.path()).unwrap());
+    executor = executor.with_goal_state(db);
+    assert!(!browser(&executor));
+    executor.vault_frontend = true;
+    assert!(browser(&executor));
+    let brush = json!({"shell":"brush", "command":"dc-vault list"});
+    assert!(executor.vault_for_call("Bash", &brush, id).is_some());
+    let default_shell = json!({"command":"KEY=vault://demo/token client"});
+    assert!(executor
+        .vault_for_call("Bash", &default_shell, id)
+        .is_some());
+    assert!(executor
+        .vault_for_call("Bash", &json!({"command":"client $(cat file)"}), id)
+        .is_none());
+    let mut settings = crate::services::shell_settings::load(root.path()).unwrap();
+    settings.tool_default = "bash".into();
+    crate::services::shell_settings::save(root.path(), &settings).unwrap();
+    assert!(executor
+        .vault_for_call("Bash", &default_shell, id)
+        .is_none());
+    assert!(executor.vault_for_call("Bash", &brush, id).is_some());
+    let mut sandboxed = brush.clone();
+    sandboxed["__sandbox"] = json!({"mode":"workspace-write"});
+    assert!(executor.vault_for_call("Bash", &sandboxed, id).is_some());
+    for name in ["Bash", "Browser"] {
+        assert!(executor.vault_for_call(name, &brush, None).is_none());
+    }
+    for name in ["Monitor", "Python", "PowerShell"] {
+        assert!(executor.vault_for_call(name, &brush, id).is_none());
+    }
+    for mut input in [
+        json!({"shell":"bash"}),
+        json!({"shell":"brush","run_in_background":true}),
+        json!({"shell":"brush","detach":true}),
+        json!({"shell":"brush","interaction":"pipe"}),
+    ] {
+        input["command"] = json!("dc-vault list");
+        assert!(executor.vault_for_call("Bash", &input, id).is_none());
+    }
+    let manager = executor.permission_manager.clone().unwrap();
+    manager.set_mode(PermissionMode::PlanMode);
+    assert!(!browser(&executor));
+    manager.set_mode(PermissionMode::BypassPermissions);
+    executor.delegation_depth = 1;
+    assert!(!browser(&executor));
+    executor.delegation_depth = 0;
+    executor.subagent_hook_context = Some(("agent".into(), "test".into()));
+    assert!(!browser(&executor));
+    executor.subagent_hook_context = None;
+    executor.host_tool = Some("Browser".into());
+    assert!(!browser(&executor));
+    executor.host_tool = None;
+    executor.permission_host_available = false;
+    assert!(!browser(&executor));
+    executor.permission_host_available = true;
+    assert!(browser(&executor));
+    drop(rx);
+    assert!(!browser(&executor));
+}
+
+#[tokio::test]
+async fn vault_frontend_does_not_override_live_tool_denials() {
+    use crate::permissions::{rules::PermissionAction, PermissionMode};
+    let (root, mut executor) = setup();
+    let db = Arc::new(crate::db::session_store::Stores::open(root.path()).unwrap());
+    executor = executor.with_goal_state(db).with_vault_frontend(true);
+    let (tx, _rx) = mpsc::channel(8);
+    executor.event_tx = tx;
+    let manager = executor.permission_manager.clone().unwrap();
+    manager.set_mode(PermissionMode::AskPermissions);
+    for (name, input) in [
+        ("Browser", json!({"code":"return 1"})),
+        ("Bash", json!({"command":"echo ok", "shell":"brush"})),
+    ] {
+        manager.set_session_rules(
+            executor.conv_id.as_deref().unwrap(),
+            HashMap::from([(name.into(), PermissionAction::Deny)]),
+        );
+        assert!(matches!(
+            executor.check_permission(name, &input, "call").await,
+            PermissionResult::Denied(_)
+        ));
+    }
+}
+
+#[test]
+fn github_write_permissions_follow_live_session_tool_switches() {
+    let (root, mut executor) = setup();
+    executor
+        .permission_manager
+        .as_ref()
+        .unwrap()
+        .set_mode(crate::permissions::PermissionMode::PlanMode);
+    let input = json!({"command": "gh issue create -t fixture"});
+    let assert_routing = |executor: &ToolLoopExecutor, guarded: bool| {
+        let reason = executor.permission_hard_denial("Bash", &input);
+        let decision =
+            futures::executor::block_on(executor.check_permission("Bash", &input, "call"));
+        if guarded {
+            let reason = reason.expect("must redirect the shell before prompting");
+            assert!(reason.contains("operation \"issue_create\""), "{reason}");
+            assert_eq!(decision, PermissionResult::Denied(reason));
+        } else {
+            assert_eq!(reason, None);
+            assert_eq!(decision, PermissionResult::Granted);
+        }
+    };
+    assert_routing(&executor, true); // GitHub is on demand and not yet loaded.
+    write_switches(root.path(), &[("GitHub", false, false)]);
+    assert_routing(&executor, false);
+    write_switches(
+        root.path(),
+        &[("GitHub", false, true), ("ToolLoad", false, false)],
+    );
+    assert_routing(&executor, false);
+    executor.loaded_tools.insert("GitHub".into());
+    assert_routing(&executor, true);
+    write_switches(root.path(), &[("GitHub", false, false)]);
+    assert_routing(&executor, false);
+    write_switches(root.path(), &[("GitHub", false, true)]);
+    executor.allowed_tools = Some(vec!["Bash".into()]);
+    assert_routing(&executor, false);
 }
 
 #[test]
@@ -785,6 +938,54 @@ fn tool_load_computer_use_alias_loads_cua_js_and_reset() {
     assert_eq!(loaded, vec!["cua_js", "cua_js_reset"]);
     assert!(executor.loading_violation("cua_js").is_none());
     assert!(executor.loading_violation("cua_js_reset").is_none());
+}
+
+#[test]
+fn tool_load_cua_js_brings_its_reset_tool_in_the_same_request() {
+    let (_root, mut executor) = setup();
+    let (_, output, failed) =
+        futures::executor::block_on(executor.execute_tool_load(&json!({"names":["cua_js"]})));
+    assert!(!failed, "{output}");
+    let parsed: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(parsed["loaded_tools"], json!(["cua_js", "cua_js_reset"]));
+    assert!(executor.loading_violation("cua_js_reset").is_none());
+    // The skill reminder is its own user reminder, not part of the result.
+    let content = parsed["content"].as_str().unwrap();
+    assert_eq!(
+        content,
+        "Loaded cua_js, cua_js_reset. Available from the next request."
+    );
+    assert_eq!(executor.pending_tool_load_reminders.len(), 1);
+    let reminder = &executor.pending_tool_load_reminders[0];
+    assert!(reminder.starts_with("<system-reminder>Before writing `cua_js` code"));
+    assert!(reminder.contains(r#"Skill({"skill": "computer-use"})"#));
+    assert!(reminder.ends_with("</system-reminder>"));
+}
+
+/// A mode that leaves out the `computer-use` skill gets no reminder to load
+/// it: the `Skill` call would fail with "Unknown skill".
+#[test]
+fn tool_load_cua_js_skips_the_skill_reminder_when_the_mode_hides_the_skill() {
+    let (root, mut executor) = setup();
+    crate::modes::upsert_mode(
+        root.path(),
+        crate::modes::ModeConfig {
+            id: "mobile".into(),
+            name: "mobile".into(),
+            description: String::new(),
+            mcp_servers: crate::modes::ResourceFilter::All,
+            skills: crate::modes::ResourceFilter::selected(["dc-docs".into()]),
+            tools: crate::modes::ResourceFilter::All,
+        },
+    )
+    .unwrap();
+    crate::modes::set_active_mode(root.path(), "mobile").unwrap();
+    let (_, output, failed) =
+        futures::executor::block_on(executor.execute_tool_load(&json!({"names":["cua_js"]})));
+    assert!(!failed, "{output}");
+    let parsed: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(parsed["loaded_tools"], json!(["cua_js", "cua_js_reset"]));
+    assert!(executor.pending_tool_load_reminders.is_empty());
 }
 
 #[test]
@@ -1128,12 +1329,17 @@ fn tool_load_has_no_agent_listing_when_agent_cannot_load() {
     );
 }
 
-/// A session-backed executor, as the CLI runs it: CompactContext also needs the
-/// database and conversation it would write the request to.
+/// CompactContext needs an active assistant segment in a session-backed executor.
 fn context_executor(root: &std::path::Path) -> ToolLoopExecutor {
     let db = Arc::new(crate::db::session_store::Stores::open(root).unwrap());
-    db.create("tool-loading-fixture", Default::default()).unwrap();
-    executor(root).with_goal_state(db)
+    let shard = db
+        .create("tool-loading-fixture", Default::default())
+        .unwrap();
+    executor(root)
+        .with_goal_state(db)
+        .with_executor_history(ExecutorHistory::Session(shard))
+        .unwrap()
+        .with_parent_message_id("assistant".into())
 }
 
 #[test]
@@ -1161,14 +1367,13 @@ fn compact_context_is_resident_only_with_context_usage() {
 #[test]
 fn compact_context_is_not_offered_to_subagents() {
     let root = tempfile::tempdir().unwrap();
-    let mut executor = context_executor(root.path()).with_context_usage(Some((60, 100)));
+    let mut executor = context_executor(root.path()).with_context_usage(Some((75, 100)));
     executor.delegation_depth = 1;
     assert!(!executor
         .builtin_catalog()
         .iter()
         .any(|tool| tool.name == "CompactContext"));
-    let messages = [json!({"role":"user","content":"continue"})];
-    assert!(executor.message_additions(&messages)[0].0.is_empty());
+    assert!(compact_reminder(&executor).is_none());
 }
 
 #[tokio::test]
@@ -1205,15 +1410,23 @@ async fn compact_context_runs_without_tool_load() {
         )
         .await;
     assert!(!failed, "{output}");
-    assert!(output.starts_with("Compaction queued."), "{output}");
+    assert!(output.contains("before the next model request"), "{output}");
+    assert_eq!(
+        executor.requested_compaction.as_deref(),
+        Some("Preserve open work")
+    );
+}
+
+fn compact_reminder(executor: &ToolLoopExecutor) -> Option<String> {
+    executor.context_usage_reminder(&executor.tool_definitions().unwrap())
 }
 
 fn expected_context_usage_reminder(used: u64, threshold: u8) -> String {
-    format!("<system-reminder>\nEstimated context-window usage is now {used}% ({used}/100 tokens), reaching the {threshold}% compaction threshold.\n\nCall `CompactContext` once now. Set `keep` to a concise description of what compaction must preserve: the user's current goal and constraints, completed and pending work, key decisions, relevant file paths, verification results and unresolved failures, and the next steps.\n\nThis only queues compaction before the next user message; it does not compact the conversation immediately. After the call, continue the current task normally. If compaction is already queued or the tool refuses the request, do not retry in a loop.\n</system-reminder>")
+    format!("<system-reminder>\nEstimated context-window usage is now {used}% ({used}/100 tokens), reaching the {threshold}% compaction threshold.\n\nCall `CompactContext` once now. Set `keep` to a concise description of what compaction must preserve: the user's current goal and constraints, completed and pending work, key decisions, relevant file paths, verification results and unresolved failures, and the next steps.\n\nCompaction runs immediately after this tool batch. Continue the current task from the summary without waiting for user input. If the call fails or is refused, do not retry in a loop.\n</system-reminder>")
 }
 
 #[test]
-fn context_usage_reminder_starts_at_sixty_percent() {
+fn context_usage_reminder_is_advisory_once_then_requests_compaction() {
     let root = tempfile::tempdir().unwrap();
     let mut executor = context_executor(root.path());
     let messages = [
@@ -1221,39 +1434,57 @@ fn context_usage_reminder_starts_at_sixty_percent() {
         json!({"role":"assistant","content":"ok"}),
         json!({"role":"user","content":"continue"}),
     ];
-    for used in [59, 60, 65] {
-        executor.context_usage = Some((used, 100));
+    for used in [
+        157_376, 180_599, 180_600, 190_000, 193_499, 193_500, 200_000,
+    ] {
+        executor.context_usage = Some((used, 258_000));
         let additions = executor.message_additions(&messages);
-        // Never mutate the first user message so the historical prompt cache prefix stays intact.
-        assert!(additions[0].0.is_empty() && additions[0].1.is_empty());
-        let after = &additions[2].1;
-        if used < 60 {
-            assert!(after.is_empty(), "{used}%: {after:?}");
-        } else {
-            assert_eq!(after, &vec![expected_context_usage_reminder(used, 60)]);
+        // Usage belongs at the live tail, never inside a historical user row.
+        assert!(additions.iter().all(|(a, b)| a.is_empty() && b.is_empty()));
+        let reminder = compact_reminder(&executor);
+        match used {
+            180_600 => {
+                let text = reminder.unwrap();
+                assert!(text.contains("finish without compacting"), "{text}");
+                assert!(!text.contains("once now"));
+            }
+            193_500.. => {
+                let text = reminder.unwrap();
+                assert!(text.contains("reaching the 75% compaction threshold"));
+                assert!(text.contains("Call `CompactContext` once now"));
+            }
+            _ => assert!(reminder.is_none(), "{used}: {reminder:?}"),
         }
     }
+    executor.compaction_gate.committed_mid_turn();
+    executor.context_usage = Some((71, 100));
+    assert!(compact_reminder(&executor)
+        .unwrap()
+        .contains("finish without compacting"));
+    assert!(compact_reminder(&executor).is_none());
 }
 
 #[test]
 fn context_usage_reminder_starts_at_forty_percent_for_a_1m_window() {
     let root = tempfile::tempdir().unwrap();
     let mut executor = context_executor(root.path());
-    let messages = [json!({"role":"user","content":"continue"})];
     for (used, window, fires) in [
         (399_999, 1_000_000, false),
         (400_000, 1_000_000, true),
-        (500_000, 999_999, false),
-        (600_000, 999_999, true),
+        (440_000, 1_000_000, true),
+        (800_000, 2_000_000, true),
+        (699_999, 999_999, false),
+        (750_000, 999_999, true),
     ] {
         executor.context_usage = Some((used, window));
-        let after = &executor.message_additions(&messages)[0].1;
-        assert_eq!(after.is_empty(), !fires, "{used}/{window}: {after:?}");
-        if fires {
-            let threshold = if window >= 1_000_000 { 40 } else { 60 };
+        let reminder = compact_reminder(&executor);
+        assert_eq!(reminder.is_some(), fires, "{used}/{window}: {reminder:?}");
+        if let Some(text) = reminder {
+            let threshold = if window >= 1_000_000 { 40 } else { 75 };
+            assert!(text.contains("Call `CompactContext` once now"));
             assert!(
-                after[0].contains(&format!("reaching the {threshold}% compaction threshold")),
-                "{after:?}"
+                text.contains(&format!("reaching the {threshold}% compaction threshold")),
+                "{text}"
             );
         }
     }
@@ -1262,7 +1493,7 @@ fn context_usage_reminder_starts_at_forty_percent_for_a_1m_window() {
 #[test]
 fn context_usage_reminder_uses_the_configured_threshold() {
     let root = tempfile::tempdir().unwrap();
-    let mut executor = context_executor(root.path()).with_context_usage(Some((60, 100)));
+    let mut executor = context_executor(root.path()).with_context_usage(Some((70, 100)));
     executor
         .goal_db
         .as_ref()
@@ -1273,18 +1504,19 @@ fn context_usage_reminder_uses_the_configured_threshold() {
             write.set_setting(
                 crate::db::session_store::settings::PREFERENCES,
                 &crate::db::session_store::settings::Preferences {
-                    compact_reminder_percent: Some(70.try_into().unwrap()),
+                    compact_reminder_percent: Some(78.try_into().unwrap()),
                     ..Default::default()
                 },
             )
         })
         .unwrap();
-    let messages = [json!({"role":"user","content":"continue"})];
-    assert!(executor.message_additions(&messages)[0].1.is_empty());
-    executor.context_usage = Some((70, 100));
+    assert!(compact_reminder(&executor).is_none());
+    executor.context_usage = Some((75, 100));
+    assert!(compact_reminder(&executor).is_none());
+    executor.context_usage = Some((78, 100));
     assert_eq!(
-        executor.message_additions(&messages)[0].1,
-        vec![expected_context_usage_reminder(70, 70)]
+        compact_reminder(&executor),
+        Some(expected_context_usage_reminder(78, 78))
     );
 }
 
@@ -1317,11 +1549,17 @@ async fn compact_context_stops_repeating_reminder_and_respects_configured_min_pe
         .await;
     assert!(failed, "{output}");
     assert!(output.contains("at least 30% is required"), "{output}");
-    assert!(!executor.compaction_queued);
+    assert!(executor.requested_compaction.is_none());
 
-    executor.context_usage = Some((60, 100));
-    let messages = [json!({"role":"user","content":"continue"})];
-    assert!(!executor.message_additions(&messages)[0].1.is_empty());
+    let mut snapshot = json!({"normalizedUsage":{"input_uncached":5,"cache_read":70}});
+    executor.record_request_usage(
+        &mut snapshot,
+        &[json!({"role":"user","content":"continue"})],
+    );
+    assert_eq!(
+        compact_reminder(&executor),
+        Some(expected_context_usage_reminder(75, 75))
+    );
     let (_, output, failed) = executor
         .execute_tool_call(
             "CompactContext",
@@ -1330,17 +1568,18 @@ async fn compact_context_stops_repeating_reminder_and_respects_configured_min_pe
         )
         .await;
     assert!(!failed, "{output}");
-    assert!(executor.compaction_queued);
-    assert!(executor.message_additions(&messages)[0].1.is_empty());
+    assert!(executor.requested_compaction.is_some());
+    assert!(compact_reminder(&executor).is_none());
 }
 
 #[test]
 fn context_usage_reminder_respects_disabled_tool_settings() {
     let root = tempfile::tempdir().unwrap();
     write_switches(root.path(), &[("CompactContext", false, false)]);
-    let executor = context_executor(root.path()).with_context_usage(Some((60, 100)));
-    let messages = [json!({"role":"user","content":"continue"})];
-    assert!(executor.message_additions(&messages)[0].1.is_empty());
+    let mut executor = context_executor(root.path()).with_context_usage(Some((70, 100)));
+    assert!(compact_reminder(&executor).is_none());
+    executor.context_usage = Some((75, 100));
+    assert!(compact_reminder(&executor).is_none());
 }
 
 #[tokio::test]
@@ -1356,7 +1595,7 @@ async fn compact_context_reports_the_validation_cause() {
         )
         .await;
     assert!(failed, "{output}");
-    assert!(output.contains("queue compaction failed"), "{output}");
+    assert!(!output.contains("queue compaction failed"), "{output}");
     assert!(
         output.contains(
             "Compaction not needed: the context is 5% of the window (at least 10% is required)."

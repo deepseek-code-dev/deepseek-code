@@ -34,8 +34,132 @@ pub const DATA_DIR_NAME: &str = ".deepseek-code";
 /// Explicit data directory override.
 pub const DATA_DIR_ENV: &str = "DEEPSEEK_CODE_DATA_DIR";
 
-/// The data directory: `DEEPSEEK_CODE_DATA_DIR` when set, else `~/.deepseek-code`.
+/// The account a request or engine runs for on a multi-user server. Each
+/// account is served from its own data directory, so code that looks the
+/// directory up instead of receiving it must see that account's directory,
+/// never the server's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountScope {
+    pub data_dir: PathBuf,
+    /// Files may only be read or written inside the account's workspace
+    /// ([`AccountScope::workspace`]) and data directory.
+    pub confined: bool,
+}
+
+impl AccountScope {
+    /// Where the account's projects live.
+    pub fn workspace(&self) -> PathBuf {
+        self.data_dir.join("workspace")
+    }
+}
+
+tokio::task_local! {
+    static SCOPE: AccountScope;
+}
+
+std::thread_local! {
+    static THREAD_SCOPE: std::cell::RefCell<Option<AccountScope>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `future` inside `scope`.
+pub async fn with_account_scope<F: std::future::Future>(scope: AccountScope, future: F) -> F::Output {
+    SCOPE.scope(scope, future).await
+}
+
+/// Runs `work` on this thread as `scope`, restoring the previous binding.
+pub fn with_scope_sync<T>(scope: AccountScope, work: impl FnOnce() -> T) -> T {
+    let previous = THREAD_SCOPE.with(|slot| slot.replace(Some(scope)));
+    let result = work();
+    THREAD_SCOPE.with(|slot| *slot.borrow_mut() = previous);
+    result
+}
+
+/// Where a session starts when the client names no directory: a confined
+/// account's workspace, else the home directory.
+pub fn default_project_dir() -> Option<PathBuf> {
+    confined_workspace().or_else(dirs::home_dir)
+}
+
+/// Binds this thread to an account. A multi-user server gives each account
+/// its own runtime and binds every thread of it, so tasks spawned from a
+/// request stay in that account.
+pub fn bind_thread_account_scope(scope: Option<AccountScope>) {
+    THREAD_SCOPE.with(|slot| *slot.borrow_mut() = scope);
+}
+
+/// The account the current code runs for, if any.
+pub fn account_scope() -> Option<AccountScope> {
+    SCOPE
+        .try_with(Clone::clone)
+        .ok()
+        .or_else(|| THREAD_SCOPE.with(|slot| slot.borrow().clone()))
+}
+
+/// The data directory of the current account scope, if any.
+pub fn scoped_data_dir() -> Option<PathBuf> {
+    account_scope().map(|scope| scope.data_dir)
+}
+
+/// The directory a confined account must stay in, if the current one is.
+pub fn confined_workspace() -> Option<PathBuf> {
+    account_scope().filter(|scope| scope.confined).map(|scope| scope.workspace())
+}
+
+/// Resolves `path` (following symlinks, also for parts that do not exist yet).
+pub fn canonical_path(path: &std::path::Path) -> Option<PathBuf> {
+    if let Ok(found) = path.canonicalize() {
+        return Some(found);
+    }
+    let mut current = path.to_path_buf();
+    let mut suffix = PathBuf::new();
+    loop {
+        if let Ok(found) = current.canonicalize() {
+            return Some(found.join(suffix));
+        }
+        let name = current.file_name()?.to_owned();
+        if name == ".." {
+            return None;
+        }
+        suffix = PathBuf::from(name).join(suffix);
+        current = current.parent()?.to_path_buf();
+    }
+}
+
+/// Whether the current account may use `path`: always outside a confined
+/// account; inside one, only its workspace and data directory.
+pub fn account_allows(path: &std::path::Path) -> bool {
+    let Some(scope) = account_scope().filter(|scope| scope.confined) else {
+        return true;
+    };
+    let Some(path) = canonical_path(path) else {
+        return false;
+    };
+    [scope.workspace(), scope.data_dir.clone()]
+        .iter()
+        .filter_map(|root| {
+            let _ = std::fs::create_dir_all(root);
+            root.canonicalize().ok()
+        })
+        .any(|root| path.starts_with(root))
+}
+
+/// Fails with a message the user can act on when [`account_allows`] refuses.
+pub fn ensure_account_allows(path: &std::path::Path) -> Result<()> {
+    ensure!(
+        account_allows(path),
+        "{} is outside your workspace; on this server your projects live in {}",
+        path.display(),
+        confined_workspace().unwrap_or_default().display()
+    );
+    Ok(())
+}
+
+/// The data directory: the current account scope ([`AccountScope`]), else
+/// `DEEPSEEK_CODE_DATA_DIR` when set, else `~/.deepseek-code`.
 pub fn resolve_default_data_dir() -> Result<PathBuf> {
+    if let Some(scoped) = scoped_data_dir() {
+        return Ok(scoped);
+    }
     resolve(std::env::var_os(DATA_DIR_ENV), dirs::home_dir())
 }
 
@@ -101,11 +225,8 @@ impl RuntimePaths {
         if !path.exists() {
             return Ok(AppConfig::default());
         }
-        let mut config: AppConfig = serde_json::from_str(&std::fs::read_to_string(&path)?)
+        let config: AppConfig = serde_json::from_str(&std::fs::read_to_string(&path)?)
             .with_context(|| format!("Invalid config: {}", path.display()))?;
-        // Match `ConfigManager`: stored flags written before images were the
-        // default must not hide the image policy for a known multimodal model.
-        crate::config::normalize_model_capabilities(&mut config);
         Ok(config)
     }
 
@@ -122,13 +243,8 @@ impl RuntimePaths {
         if !path.exists() {
             return Ok(Vec::new());
         }
-        let mut providers: Vec<Provider> = serde_json::from_str(&std::fs::read_to_string(&path)?)
+        let providers: Vec<Provider> = serde_json::from_str(&std::fs::read_to_string(&path)?)
             .with_context(|| format!("Invalid providers: {}", path.display()))?;
-        for provider in &mut providers {
-            for model in &mut provider.models {
-                crate::native_engine::provider_manager::normalize_model_vision(model);
-            }
-        }
         Ok(providers)
     }
 
@@ -146,7 +262,8 @@ pub fn provider_from_config(p: &ProviderConfig) -> Provider {
         name: p.name.clone(),
         base_url: p.base_url.clone(),
         api_key: p.api_key.clone().unwrap_or_default(),
-        api_format: if p.provider_type == "anthropic" && !p.base_url.contains("deepseek") {
+        // A direct provider's saved API selects its transport, not the host name.
+        api_format: if p.provider_type == "anthropic" {
             ApiFormat::Anthropic
         } else {
             ApiFormat::OpenAI
@@ -161,24 +278,21 @@ pub fn provider_from_config(p: &ProviderConfig) -> Provider {
         models: p
             .models
             .iter()
-            .map(|m| {
-                let mut model = ModelConfig {
-                    id: m.id.clone(),
-                    name: m.name.clone(),
-                    enabled: m.enabled,
-                    max_tokens: m.max_tokens,
-                    context_window: m.context_window,
-                    supports_text: m.supports_text,
-                    supports_vision: m.supports_vision,
-                    image_mode: m.image_mode.clone(),
-                    api: m.api.clone(),
-                    effort: None,
-                    fast: false,
-                    supports_web_search: false,
-                    reasoning_replay: m.reasoning_replay,
-                };
-                crate::native_engine::provider_manager::normalize_model_vision(&mut model);
-                model
+            .map(|m| ModelConfig {
+                id: m.id.clone(),
+                name: m.name.clone(),
+                enabled: m.enabled,
+                max_tokens: m.max_tokens,
+                context_window: m.context_window,
+                input: m.input.clone(),
+                catalog_input: m.catalog_input.clone(),
+                pdf_text_only: m.pdf_text_only,
+                image_mode: m.image_mode.clone(),
+                api: m.api.clone(),
+                effort: None,
+                fast: false,
+                supports_web_search: false,
+                reasoning_replay: m.reasoning_replay,
             })
             .collect(),
     }
@@ -608,6 +722,28 @@ pub(crate) fn replay_rows(
         .filter(|(m, _)| m.is_compact_boundary)
         .map(|(m, _)| m.id.clone());
     let mut reports = Vec::new();
+    use rusqlite::OptionalExtension;
+    let append_boundary_context = |history: &mut Vec<Value>, message: &str| -> Result<()> {
+        if let Some(git) = crate::services::git_snapshot::read_boundary(conn, message)? {
+            history.push(crate::services::compaction::git_row(git));
+        }
+        if conn
+            .prepare_cached(
+                "SELECT 1 FROM sqlite_schema WHERE name='deepseek_code_message_metadata'",
+            )?
+            .exists([])?
+        {
+            let raw: Option<String> = conn.prepare_cached(
+                "SELECT json_extract(value,'$.taskNoticesV1') FROM deepseek_code_message_metadata WHERE message_id=?1 AND json_extract(value,'$.promptOrigin')='compaction'",
+            )?.query_row([message], |r| r.get(0)).optional()?.flatten();
+            if let Some(raw) = raw {
+                let notices: Vec<crate::services::compaction::microcompact::TaskNotice> =
+                    serde_json::from_str(&raw)?;
+                history.extend(notices.iter().map(|notice| notice.row()));
+            }
+        }
+        Ok(())
+    };
     for (message, collapsed) in messages.iter().skip(start) {
         if let Some(mut native) = native(&message.id)? {
             crate::native_engine::tool_loop::prepare_native_window(
@@ -630,9 +766,7 @@ pub(crate) fn replay_rows(
                 row["origin"] = json!("compaction");
             }
             history.push(row);
-            if let Some(git) = crate::services::git_snapshot::read_boundary(conn, &message.id)? {
-                history.push(crate::services::compaction::git_row(git));
-            }
+            append_boundary_context(&mut history, &message.id)?;
             continue;
         }
         if message.role == "system" && !message.is_compact_boundary {
@@ -795,7 +929,6 @@ pub(crate) fn replay_rows(
         if message.role == "assistant" && ended_on_tool_step {
             continue;
         }
-        use rusqlite::OptionalExtension;
         let structured: Option<String> = conn
             .query_row(
                 "SELECT content_json FROM deepseek_code_message_user_content WHERE message_id=?1",
@@ -844,7 +977,7 @@ pub(crate) fn replay_rows(
                 }
             }
         }
-        if collapsed {
+        if collapsed && !message.is_compact_boundary {
             item["_collapsed_monitor"] = Value::Bool(true);
         }
         if include_provenance && message.role == "user" {
@@ -856,9 +989,7 @@ pub(crate) fn replay_rows(
         let summary = message.is_compact_boundary || item["origin"] == "summary";
         history.push(item);
         if summary {
-            if let Some(git) = crate::services::git_snapshot::read_boundary(conn, &message.id)? {
-                history.push(crate::services::compaction::git_row(git));
-            }
+            append_boundary_context(&mut history, &message.id)?;
         }
     }
     background_replay::merge(&mut history, reports);
@@ -1242,7 +1373,7 @@ mod data_dir_tests {
     }
 
     #[test]
-    fn providers_file_repairs_stale_vision_flags_and_config_is_normalized() {
+    fn providers_and_config_ignore_legacy_vision_flags() {
         let root = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::new(root.path().join("data")).unwrap();
         std::fs::create_dir_all(paths.layout().config_root()).unwrap();
@@ -1256,8 +1387,8 @@ mod data_dir_tests {
         )
         .unwrap();
         let providers = paths.providers().unwrap();
-        assert_eq!(providers[0].models[0].supports_vision, Some(true));
-        assert_eq!(providers[0].models[1].supports_vision, Some(false));
+        assert_eq!(providers[0].models[0].inputs(), None);
+        assert_eq!(providers[0].models[1].accepts("image"), Some(false));
 
         std::fs::remove_file(paths.layout().config_file("providers.json")).unwrap();
         std::fs::write(
@@ -1270,7 +1401,7 @@ mod data_dir_tests {
         )
         .unwrap();
         let config = paths.read_config().unwrap();
-        assert_eq!(config.providers[0].models[0].supports_vision, Some(true));
+        assert_eq!(config.providers[0].models[0].input, None);
     }
 }
 
@@ -2122,5 +2253,38 @@ mod model_history_step_replay_tests {
             contents,
             vec!["first ask", "first reply", "deferred steer", "second reply"]
         );
+    }
+}
+
+#[cfg(test)]
+mod account_scope_tests {
+    use super::*;
+
+    #[test]
+    fn a_confined_account_reaches_only_its_workspace_and_data() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let scope = AccountScope {
+            data_dir: root.path().join("users").join("bob"),
+            confined: true,
+        };
+        std::fs::create_dir_all(scope.workspace()).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), scope.workspace().join("escape")).unwrap();
+        with_scope_sync(scope.clone(), || {
+            assert_eq!(resolve_default_data_dir().unwrap(), scope.data_dir);
+            assert!(account_allows(&scope.workspace().join("new/file.rs")));
+            assert!(account_allows(&scope.data_dir.join("config/config.json")));
+            assert!(!account_allows(outside.path()));
+            assert!(!account_allows(&scope.workspace().join("../../alice")));
+            #[cfg(unix)]
+            assert!(!account_allows(&scope.workspace().join("escape/secret")));
+            let error = crate::tools::resolve_path("/etc/hostname", &scope.workspace().to_string_lossy())
+                .unwrap_err();
+            assert!(error.to_string().contains("outside allowed directories"));
+        });
+        let owner = AccountScope { confined: false, ..scope };
+        with_scope_sync(owner, || assert!(account_allows(outside.path())));
+        assert!(account_scope().is_none(), "the binding ends with the closure");
     }
 }

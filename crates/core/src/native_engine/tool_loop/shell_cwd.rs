@@ -419,7 +419,99 @@ pub(super) fn shell_state_input(
     input
 }
 
+pub(super) struct AddedDirectory {
+    path: std::path::PathBuf,
+    notified: bool,
+}
+
+impl AddedDirectory {
+    fn removed(&self) -> Result<bool> {
+        match self.path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(e).with_context(|| format!("Cannot inspect {}", self.path.display())),
+            Ok(meta) if meta.is_symlink() => Ok(true),
+            Ok(_) => {
+                // A parent may have been redirected. Compare in the same
+                // canonical display form used at admission (including UNC).
+                let saved = [self.path.to_string_lossy().into_owned()];
+                Ok(crate::db::project_repo::normalize_folders(&saved)? != saved)
+            }
+        }
+    }
+}
+
 impl ToolLoopExecutor {
+    /// Called between provider steps, never to admit a new turn.
+    pub(super) fn recover_removed_workspace(&mut self, iteration: usize) -> Result<Vec<String>> {
+        if iteration == 0 {
+            return Ok(Vec::new());
+        }
+        let mut notices = Vec::new();
+        if let Some(notice) = self.recover_primary_workspace() {
+            notices.push(notice);
+        }
+        let mut removed = Vec::new();
+        if self.fallback_cwd.is_some() {
+            removed.push(std::path::PathBuf::from(&self.workspace_cwd));
+        }
+        // The first project root is the primary (or its bound worktree).
+        // Never substitute a parent or follow a replacement for an added root.
+        if self.added_directories.is_empty() && self.allowed_directories.len() > 1 {
+            self.added_directories = self
+                .allowed_directories
+                .drain(1..)
+                .map(|path| AddedDirectory {
+                    path,
+                    notified: false,
+                })
+                .collect();
+        }
+        self.allowed_directories.truncate(1);
+        for added in &mut self.added_directories {
+            if !added.removed()? {
+                self.allowed_directories.push(added.path.clone());
+                continue;
+            }
+            removed.push(added.path.clone());
+            if !added.notified {
+                notices.push(format!("<system-reminder>\nThe additional directory was removed: {}. It is no longer available to tools. Other directory permissions are unchanged.\n</system-reminder>", added.path.display()));
+                added.notified = true;
+            }
+        }
+        if let Some(memory) = &mut self.file_memory {
+            memory.suspend_removed_workspace(removed);
+        }
+        Ok(notices)
+    }
+
+    /// Do not treat a permission error, a replaced primary folder, or a
+    /// dangling link as removal.
+    fn recover_primary_workspace(&mut self) -> Option<String> {
+        use std::path::Path;
+        let workspace = Path::new(&self.workspace_cwd);
+        if !workspace.is_absolute()
+            || !std::fs::symlink_metadata(self.get_workspace_cwd())
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return None;
+        }
+        let next = saved_shell_directory(self.shell_cwd_state_path().as_deref()).or_else(|| {
+            workspace
+                .ancestors()
+                .skip(1)
+                .find(|p| p.is_dir())?
+                .to_str()
+                .map(str::to_owned)
+        })?;
+        if self.fallback_cwd.is_some() {
+            self.fallback_cwd = Some(next);
+            return None;
+        }
+        let notice = format!("<system-reminder>\nThe workspace was removed: {}. Tools now use {next} as their default directory for this turn. Directory permissions are unchanged.\n</system-reminder>", workspace.display());
+        self.fallback_cwd = Some(next);
+        Some(notice)
+    }
+
     fn shell_cwd_state_path(&self) -> Option<std::path::PathBuf> {
         let root = self
             .search_config_path
@@ -427,6 +519,19 @@ impl ToolLoopExecutor {
             .and_then(crate::data_layout::data_root_of)?;
         let session = self.conv_id.as_deref()?;
         Some(root.join("state/shell-cwd").join(session))
+    }
+
+    pub(super) fn shell_result_cwd(&self) -> String {
+        self.shell_cwd_batch
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|batch| batch.start_cwd.clone()))
+            .unwrap_or_else(|| {
+                read_shell_cwd_snapshot(
+                    self.shell_cwd_state_path().as_deref(),
+                    self.get_workspace_cwd(),
+                )
+            })
     }
 
     pub(super) fn begin_turn_shell_cwd_batch(&self, calls: &[PendingToolCall]) -> Option<TurnShellCwdGuard> {
@@ -770,20 +875,19 @@ pub(super) struct TurnShellCwdBatch {
     pub(super) outcomes: HashMap<String, ShellCwdCommitOutcome>,
 }
 
+fn saved_shell_directory(state_path: Option<&std::path::Path>) -> Option<String> {
+    let text = std::fs::read_to_string(state_path?).ok()?;
+    let saved = text.trim_start_matches('\u{feff}').trim();
+    let path = std::path::Path::new(saved);
+    (path.is_absolute() && path.is_dir()).then(|| saved.to_owned())
+}
+
 fn read_shell_cwd_snapshot(state_path: Option<&std::path::Path>, workspace_cwd: &str) -> String {
-    if let Some(saved) = state_path.and_then(|path| {
-        std::fs::read_to_string(path)
-            .ok()
-            .map(|text| text.trim_start_matches('\u{feff}').trim().to_owned())
-    }) {
-        if !saved.is_empty()
-            && std::path::Path::new(&saved).is_dir()
-            && crate::tools::is_shell_cwd_allowed(std::path::Path::new(&saved), workspace_cwd)
-        {
-            return saved;
-        }
-    }
-    workspace_cwd.to_owned()
+    saved_shell_directory(state_path)
+        .filter(|saved| {
+            crate::tools::is_shell_cwd_allowed(std::path::Path::new(saved), workspace_cwd)
+        })
+        .unwrap_or_else(|| workspace_cwd.to_owned())
 }
 
 impl TurnShellCwdBatch {
@@ -919,17 +1023,12 @@ impl Drop for TurnShellCwdGuard {
 #[cfg(test)]
 mod shell_state_input_tests {
     use super::{
-        count_foreground_bash_calls, is_bash_coaching_note, read_shell_cwd_snapshot,
-        shell_state_input, try_claim_bash_hint, update_consecutive_single_bash_turns,
-        update_redundant_cd_cooldown, BashHintClaim, PendingToolCall, TurnShellCwdBatch,
-        TurnShellCwdGuard, BASH_HINT_CLAIMED, REDUNDANT_CD_HINT_COOLDOWN_CALLS,
+        count_foreground_bash_calls, read_shell_cwd_snapshot, shell_state_input, PendingToolCall,
+        TurnShellCwdBatch, TurnShellCwdGuard,
     };
     use crate::permissions::PermissionMode;
     use serde_json::json;
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
-    };
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn shell_cwd_batch_snapshot_isolates_mid_turn_cd_and_commits_last_success() {
@@ -1079,102 +1178,6 @@ mod shell_state_input_tests {
     }
 
     #[test]
-    fn redundant_cd_cooldown_rate_limits_hints() {
-        let cooldown = AtomicUsize::new(0);
-        // Normal calls at 0 stay at 0 without underflowing.
-        update_redundant_cd_cooldown(&cooldown, false);
-        assert_eq!(cooldown.load(Ordering::Acquire), 0);
-
-        // Emitting a hint arms the cooldown.
-        update_redundant_cd_cooldown(&cooldown, true);
-        assert_eq!(
-            cooldown.load(Ordering::Acquire),
-            REDUNDANT_CD_HINT_COOLDOWN_CALLS
-        );
-
-        // Each subsequent unhinted call ticks the cooldown down until 0.
-        for expected in (0..REDUNDANT_CD_HINT_COOLDOWN_CALLS).rev() {
-            update_redundant_cd_cooldown(&cooldown, false);
-            assert_eq!(cooldown.load(Ordering::Acquire), expected);
-        }
-        update_redundant_cd_cooldown(&cooldown, false);
-        assert_eq!(cooldown.load(Ordering::Acquire), 0);
-    }
-
-    #[test]
-    fn combined_coaching_notes_trigger_cooldown_detection() {
-        let redundant_cd = format!(
-            "{}/repo; omit redundant leading 'cd'.",
-            crate::tools::REDUNDANT_CD_NOTE_PREFIX
-        );
-        let read_search = format!(
-            "{} tools in parallel instead of Bash cat/sed/grep.",
-            crate::tools::SHELL_READ_SEARCH_NOTE_PREFIX
-        );
-        let batch_bash = format!(
-            "{}; chain related shell commands with && or ; in one Bash call, or use parallel Read/Grep/Glob.",
-            crate::tools::BASH_BATCH_NOTE_PREFIX
-        );
-        let combined_cd_read = format!("{redundant_cd} {read_search}");
-        let combined_cd_batch = format!("{redundant_cd} {batch_bash}");
-
-        assert!(is_bash_coaching_note(&redundant_cd));
-        assert!(is_bash_coaching_note(&read_search));
-        assert!(is_bash_coaching_note(&batch_bash));
-        assert!(is_bash_coaching_note(&combined_cd_read));
-        assert!(is_bash_coaching_note(&combined_cd_batch));
-        assert!(!is_bash_coaching_note("Shell cwd was reset to /repo"));
-    }
-
-    #[test]
-    fn bash_hint_claim_is_atomic_for_parallel_batches() {
-        let cooldown = AtomicUsize::new(0);
-
-        // Only the first concurrent caller claims the slot; peers cannot stamp duplicate notes.
-        let first = BashHintClaim::try_acquire(&cooldown);
-        let second = BashHintClaim::try_acquire(&cooldown);
-        assert!(first.is_claimed());
-        assert!(!second.is_claimed());
-        assert_eq!(cooldown.load(Ordering::Acquire), BASH_HINT_CLAIMED);
-
-        // An unhinted peer finishing while the first is in flight must not corrupt the sentinel.
-        second.finish(false);
-        assert_eq!(cooldown.load(Ordering::Acquire), BASH_HINT_CLAIMED);
-
-        // Finishing without emitting a note releases the slot back to 0.
-        first.finish(false);
-        assert_eq!(cooldown.load(Ordering::Acquire), 0);
-
-        // Dropping an unfinished claim (error/cancel) also releases the slot back to 0.
-        {
-            let dropped = BashHintClaim::try_acquire(&cooldown);
-            assert!(dropped.is_claimed());
-            assert!(!try_claim_bash_hint(&cooldown));
-        }
-        assert_eq!(cooldown.load(Ordering::Acquire), 0);
-
-        // Finishing with a coaching note arms cooldown and blocks new claims until expired.
-        let hinted = BashHintClaim::try_acquire(&cooldown);
-        assert!(hinted.is_claimed());
-        hinted.finish(true);
-        assert_eq!(
-            cooldown.load(Ordering::Acquire),
-            REDUNDANT_CD_HINT_COOLDOWN_CALLS
-        );
-        assert!(!try_claim_bash_hint(&cooldown));
-
-        for _ in 0..REDUNDANT_CD_HINT_COOLDOWN_CALLS {
-            let peer = BashHintClaim::try_acquire(&cooldown);
-            assert!(!peer.is_claimed());
-            peer.finish(false);
-        }
-        assert_eq!(cooldown.load(Ordering::Acquire), 0);
-        let next = BashHintClaim::try_acquire(&cooldown);
-        assert!(next.is_claimed());
-        next.finish(false);
-    }
-
-    #[test]
     fn foreground_bash_batch_counter_excludes_background_and_other_tools() {
         let call = |name: &str, input: serde_json::Value| PendingToolCall {
             provider_id: "p".into(),
@@ -1195,44 +1198,6 @@ mod shell_state_input_tests {
         ];
         assert_eq!(count_foreground_bash_calls(&calls), 2);
         assert_eq!(count_foreground_bash_calls(&calls[..2]), 1);
-    }
-
-    #[test]
-    fn consecutive_single_bash_turns_arm_serial_hint_and_reset_on_other_turns() {
-        let call = |name: &str, input: serde_json::Value| PendingToolCall {
-            provider_id: "p".into(),
-            id: "i".into(),
-            name: name.into(),
-            input,
-            concurrent: true,
-        };
-        let counter = AtomicUsize::new(0);
-        let one_bash = vec![call("Bash", json!({"command": "cargo test"}))];
-        let one_read = vec![call("Read", json!({"file_path": "a.rs"}))];
-        let one_bg = vec![call(
-            "Bash",
-            json!({"command": "sleep 5", "run_in_background": true}),
-        )];
-        let two_tools = vec![
-            call("Bash", json!({"command": "git status"})),
-            call("Read", json!({"file_path": "a.rs"})),
-        ];
-
-        assert!(!update_consecutive_single_bash_turns(&counter, &one_bash));
-        assert!(update_consecutive_single_bash_turns(&counter, &one_bash));
-        assert!(update_consecutive_single_bash_turns(&counter, &one_bash));
-
-        // Any batched turn or non-foreground-Bash turn resets the streak.
-        assert!(!update_consecutive_single_bash_turns(&counter, &two_tools));
-        assert!(!update_consecutive_single_bash_turns(&counter, &one_bash));
-        assert!(!update_consecutive_single_bash_turns(&counter, &one_read));
-        assert!(!update_consecutive_single_bash_turns(&counter, &one_bash));
-        assert!(!update_consecutive_single_bash_turns(&counter, &one_bg));
-        assert!(!update_consecutive_single_bash_turns(&counter, &one_bash));
-        assert!(update_consecutive_single_bash_turns(&counter, &one_bash));
-        assert!(is_bash_coaching_note(
-            "Avoid serial single-Bash turns; chain related shell commands."
-        ));
     }
 
     #[test]

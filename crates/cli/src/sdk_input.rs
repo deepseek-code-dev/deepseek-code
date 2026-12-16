@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::io::{BufRead, Read};
 use tokio::sync::mpsc;
 
-const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UserSource {
@@ -151,7 +151,7 @@ pub fn frames_from_reader(
                 }
                 ensure!(
                     bytes.len() <= MAX_FRAME_BYTES,
-                    "SDK input frame exceeds 8 MiB"
+                    "SDK input frame exceeds 32 MiB"
                 );
                 let text = std::str::from_utf8(&bytes).context("SDK input must be UTF-8")?;
                 if text.trim().is_empty() {

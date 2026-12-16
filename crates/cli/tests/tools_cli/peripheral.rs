@@ -28,6 +28,28 @@ async fn output(path: &Path, args: &[&str]) -> Output {
         .unwrap()
         .unwrap()
 }
+#[cfg(unix)]
+#[tokio::test]
+async fn relative_init_env_uses_the_selected_directory_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    // Do not install anything. Capture the actual cwd of the child shell.
+    let stub = root.join("bash");
+    std::fs::write(&stub, "#!/bin/sh\npwd > child-cwd\n").unwrap();
+    std::fs::set_permissions(stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let out = cli(&root.join("data"))
+        .env("PATH", root)
+        .current_dir(root)
+        .args(["-C", "sub", "init-env", "node"])
+        .output().await.unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let cwd = std::fs::read_to_string(sub.join("child-cwd")).unwrap();
+    assert_eq!(Path::new(cwd.trim()), sub.canonicalize().unwrap());
+}
+
 async fn run(path: &Path, args: &[&str]) -> Value {
     let result = output(path, args).await;
     assert!(
@@ -76,6 +98,82 @@ async fn config_memory_switches_persist_independently() {
     assert_eq!(run(dir.path(), &["config", "show"]).await["experience"]["enabled"], false);
     assert!(output(dir.path(), &["config", "set", "experience.enabled", "true"]).await.status.success());
     assert_eq!(run(dir.path(), &["config", "show"]).await["experience"]["enabled"], true);
+}
+
+#[tokio::test]
+async fn project_knowledge_doctor_rows_strict_exit_and_config() {
+    let data = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("ws/.agents/knowledge");
+    std::fs::create_dir_all(&dir).unwrap();
+    let doctor = |strict| {
+        let mut cmd = cli(data.path());
+        cmd.current_dir(root.path())
+            .args(["-C", "ws", "doctor", "knowledge"]);
+        if strict {
+            cmd.arg("--strict");
+        }
+        async move { cmd.output().await.unwrap() }
+    };
+    std::fs::write(
+        dir.join("router.md"),
+        "---\nname: router\ndescription: Routes\npaths: src/**\n---\n",
+    )
+    .unwrap();
+    let result = doctor(true).await;
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(result.status.success(), "{text}");
+    assert!(text.contains("Project knowledge: off for sessions\nOverview: absent"));
+    let row = "router | .agents/knowledge/router.md | unknown base | ";
+    assert!(text.lines().any(|s| s.strip_prefix(row) == Some("0")));
+    assert_eq!(
+        run(data.path(), &["config", "show"]).await["knowledge"]["enabled"],
+        false
+    );
+    for val in ["true", "false"] {
+        assert!(
+            output(data.path(), &["config", "set", "knowledge.enabled", val])
+                .await
+                .status
+                .success()
+        );
+        assert_eq!(
+            run(data.path(), &["config", "show"]).await["knowledge"]["enabled"],
+            val == "true"
+        );
+        if val == "true" {
+            let result = doctor(true).await;
+            assert!(result.status.success());
+            let text = String::from_utf8(result.stdout).unwrap();
+            assert!(text.contains("Project knowledge: on\nOverview: absent"));
+            let cost = text.lines().find_map(|s| s.strip_prefix(row)).unwrap();
+            assert!(cost.parse::<u64>().unwrap() > 0);
+        }
+    }
+    std::fs::write(dir.join("bad.md"), "no header").unwrap();
+    assert!(!doctor(true).await.status.success());
+    let result = doctor(false).await;
+    assert!(result.status.success());
+    assert!(String::from_utf8(result.stdout)
+        .unwrap()
+        .contains("bad.md: missing frontmatter"));
+    std::fs::remove_file(dir.join("bad.md")).unwrap();
+    let overview = dir.join("OVERVIEW.md");
+    let body =
+        "---\nname: overview\nwatch: manifest\n---\n## Area map\n- Router: dead → router.md\n";
+    std::fs::write(&overview, body).unwrap();
+    let result = doctor(true).await;
+    assert!(!result.status.success());
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(text.contains(&format!("OVERVIEW.md ({} bytes; stale)", body.len())));
+    assert!(text.contains("Router: missing path dead; unknown base"));
+    assert!(text.contains("Busy areas without a card"));
+    std::fs::write(overview, vec![b'x'; 6145]).unwrap();
+    let result = doctor(true).await;
+    assert!(!result.status.success());
+    assert!(String::from_utf8(result.stdout)
+        .unwrap()
+        .contains("6145 bytes exceeds 6144"));
 }
 
 #[tokio::test]
@@ -302,6 +400,10 @@ async fn plugins_diagnostics_and_topic_help_are_standalone() {
     run(dir.path(),&["plugin","enable","fixture"]).await;
     assert_eq!(run(dir.path(),&["stress-test","-c","2","-i","2"]).await["succeeded"],4);
     assert!(output(dir.path(),&["help","--topic","plugins"]).await.status.success());
+    let voice = output(dir.path(), &["help", "--topic", "voice"]).await;
+    assert!(voice.status.success());
+    let topic = String::from_utf8(voice.stdout).unwrap();
+    assert!(topic.contains("voice-config URL") && !topic.contains("--endpoint"), "{topic}");
     let help = output(dir.path(), &["help", "mcp"]).await;
     assert!(help.status.success(), "{}", String::from_utf8_lossy(&help.stderr));
     assert!(String::from_utf8_lossy(&help.stdout).contains("mcp"));

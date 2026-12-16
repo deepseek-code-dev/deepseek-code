@@ -457,7 +457,7 @@ async fn piped_input_stream_json_and_legacy_import_are_scriptable() {
         .and_then(|m| m["content"].as_str())
         .unwrap();
     assert!(first_user.ends_with("piped 中文"));
-    let rule = "Launched using the dcl command and running directly in a terminal. No Desktop window or Bridge server.";
+    let rule = "\n# Runtime\nLaunched using the dcl command and running directly in a terminal. No Desktop window or Bridge server.";
     assert!(requests[0]["messages"]
         .as_array()
         .unwrap()
@@ -488,6 +488,63 @@ async fn piped_input_stream_json_and_legacy_import_are_scriptable() {
     let shown = String::from_utf8(shown.stdout).unwrap();
     assert!(!shown.contains("legacy-only-secret"));
     assert!(shown.contains("[redacted]"));
+}
+
+#[tokio::test]
+async fn config_set_model_routes_print_to_the_saved_provider() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let (url, fixture, task) = server(None, false).await;
+    let models = ["first-model", "gpt-6.3-astra"].map(|id| {
+        json!({
+            "id": id, "name": id, "enabled": true,
+            "supports_tools": true, "supports_streaming": true
+        })
+    });
+    let config = json!({"providers": [{
+        "id": "java-llm-proxy", "name": "Local mock", "provider_type": "openai",
+        "base_url": format!("{url}/v1"), "settings": {"apiKeyEnv": "CLAUDE_FIXTURE_KEY"},
+        "enabled": true, "is_default": false, "supports_web_search": false,
+        "models": models
+    }]});
+    deepseek_code_core::data_layout::write_config_file(
+        data.join("config/config.json"),
+        config.to_string(),
+    )
+    .unwrap();
+    let mut cli = command(&data, temp.path());
+    cli.args(["config", "set", "model", "java-llm-proxy::gpt-6.3-astra"]);
+    let set = execute(cli).await;
+    let message = String::from_utf8_lossy(&set.stderr);
+    assert!(set.status.success(), "{message}");
+
+    let mut cli = command(&data, temp.path());
+    cli.args(["--print", "Use the saved model"]);
+    let output = execute(cli).await;
+    assert!(
+        output.status.success(),
+        "{message}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    task.abort();
+    assert_eq!(
+        fixture.requests.lock().unwrap()[0]["model"],
+        "gpt-6.3-astra"
+    );
+    assert!(message.contains("Updated model: java-llm-proxy::gpt-6.3-astra"));
+
+    let mut cli = command(&data, temp.path());
+    cli.args(["config", "set", "model", "java-llm-proxy::missing"]);
+    let rejected = execute(cli).await;
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("gpt-6.3-astra"));
+
+    let mut cli = command(&data, temp.path());
+    cli.args(["config", "set", "max_tokens", "4096"]);
+    let updated = execute(cli).await;
+    let message = String::from_utf8_lossy(&updated.stderr);
+    assert!(updated.status.success(), "{message}");
+    assert!(message.contains("CLI provider") && message.contains("not the current default model"));
 }
 
 #[tokio::test]
@@ -1225,7 +1282,7 @@ async fn context_search_resume_preserves_legacy_ties_across_a_compaction_boundar
                     1 => ("ToolLoad", json!({"names":["ContextSearch"]})),
                     2 => (
                         "ContextSearch",
-                        json!({"query":"legacy-marker","range":"before"}),
+                        json!({"query":"(?s).{0,180}legacy-marker.{0,250}","regex":true,"range":"before"}),
                     ),
                     3 => (
                         "ContextSearch",
@@ -1269,20 +1326,24 @@ async fn context_search_resume_preserves_legacy_ties_across_a_compaction_boundar
         .filter(|m| m["role"] != "system")
         .map(|m| (&m["role"], &m["content"]))
         .collect();
-    assert_eq!(wire.len(), 3, "{wire:?}");
-    // The resumed session's first message keeps the frozen session context
-    // before the compacted summary.
+    // The frozen session context and greeting precede the compacted history.
+    assert_eq!(wire.len(), 5, "{wire:?}");
     assert_eq!(wire[0].0, &json!("user"));
     let first = wire[0].1.as_str().unwrap();
-    assert!(first.ends_with("Stored summary"), "{first}");
     assert!(first.contains("<system-reminder>\n# Working environment\n"), "{first}");
-    assert!(first.contains("<system-reminder>\nToday's date is "), "{first}");
+    assert!(first.contains("<system-reminder>\nThe current date and time is "), "{first}");
     assert_eq!(
         wire[1],
+        (&json!("assistant"), &json!("Hi! How can I help you?"))
+    );
+    assert_eq!(wire[2].0, &json!("user"));
+    assert!(wire[2].1.as_str().unwrap().ends_with("Stored summary"));
+    assert_eq!(
+        wire[3],
         (&json!("assistant"), &json!("legacy-marker retained reply"))
     );
     assert_eq!(
-        wire[2],
+        wire[4],
         (&json!("user"), &json!("Continue after the summary"))
     );
     for (body, expected) in [(&requests[2], "z-old"), (&requests[3], "a-reply")] {

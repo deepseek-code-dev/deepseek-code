@@ -37,8 +37,16 @@ pub struct TurnProgress {
     /// the call's command/path label.
     inputs: HashMap<String, Value>,
     numbers: HashMap<String, usize>,
-    finished_tools: HashMap<String, (String, Value, String, bool)>,
+    finished_tools: HashMap<String, (String, Value, [u8; 32], bool)>,
     agents: HashMap<String, Instant>,
+}
+
+// Mirrored completion events need an equality key, not another transcript.
+pub(super) fn output_digest(output: &str) -> [u8; 32] {
+    ring::digest::digest(&ring::digest::SHA256, output.as_bytes())
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 digest")
 }
 
 impl TurnProgress {
@@ -131,7 +139,7 @@ impl TurnProgress {
         let next = self.numbers.values().copied().max().unwrap_or(0) + 1;
         let number = *self.numbers.entry(id.to_owned()).or_insert(next);
         if let Some(title) = title { self.tool_titles.insert(id.into(), title.into()); }
-        let preview = if title.is_some() {
+        let preview = if title.is_some() || show_call_arguments(name) {
             super::tool_view::display_label(name, input, self.workspace.as_deref(), title)
         } else {
             tool_preview_in_workspace(name, input, self.workspace.as_deref())
@@ -152,6 +160,7 @@ impl TurnProgress {
         self.set_activity(&label);
     }
 
+    #[cfg(test)]
     pub fn tool_finished(
         &mut self,
         id: &str,
@@ -159,6 +168,18 @@ impl TurnProgress {
         input: &Value,
         output: &str,
         failed: bool,
+    ) {
+        self.tool_finished_with_duration(id, name, input, output, failed, None);
+    }
+
+    pub fn tool_finished_with_duration(
+        &mut self,
+        id: &str,
+        name: &str,
+        input: &Value,
+        output: &str,
+        failed: bool,
+        body_duration: Option<Duration>,
     ) {
         // A mirrored/legacy completion may omit the input; use the start input
         // for both deduplication and the label so it never prints twice or bare.
@@ -169,19 +190,21 @@ impl TurnProgress {
         };
         // The pipeline can mirror ToolUseDone with PipelineToolResult. Each
         // unique tool call gets one completion line and retains its timing.
+        let digest = output_digest(output);
         if self.finished_tools.get(id).is_some_and(|previous| {
             previous.0 == name
                 && previous.1 == effective_input
-                && previous.2 == output
+                && previous.2 == digest
                 && previous.3 == failed
         }) {
             return;
         }
         self.finished_tools.insert(
             id.into(),
-            (name.into(), effective_input.clone(), output.into(), failed),
+            (name.into(), effective_input.clone(), digest, failed),
         );
-        let elapsed = self.tools.remove(id).map(|start| start.elapsed());
+        let start = self.tools.remove(id);
+        let elapsed = body_duration.or_else(|| start.map(|start| start.elapsed()));
         let next = self.numbers.values().copied().max().unwrap_or(0) + 1;
         let number = format!("#{} ", self.numbers.entry(id.to_owned()).or_insert(next));
         let summary_prefix = if let Some(call) = super::tool_view::mcp_call(name, &effective_input)
@@ -191,7 +214,15 @@ impl TurnProgress {
         } else {
             FINISHED_MARKER
         };
-        let label = self.tool_titles.get(id).map(|title| super::tool_view::display_label(name, &effective_input, self.workspace.as_deref(), Some(title)));
+        let title = self.tool_titles.get(id).map(String::as_str);
+        let label = (title.is_some() || show_call_arguments(name)).then(|| {
+            super::tool_view::display_label(
+                name,
+                &effective_input,
+                self.workspace.as_deref(),
+                title,
+            )
+        });
         self.notice(&format!("{summary_prefix}{number}{}", tool_result_summary(label.as_deref().unwrap_or(name), output, failed, elapsed).trim_start()));
         self.set_activity("Working");
     }
@@ -622,6 +653,10 @@ pub(crate) fn tool_preview(name: &str, input: &Value) -> String {
     tool_preview_in_workspace(name, input, None)
 }
 
+fn show_call_arguments(name: &str) -> bool {
+    matches!(name, "Bash" | "Grep" | "Glob" | "WebSearch" | "WebFetch")
+}
+
 /// The name the reference CLI shows for a tool.
 pub(crate) fn display_name(name: &str) -> &str {
     match name {
@@ -659,15 +694,41 @@ fn python_preview(input: &Value) -> Option<String> {
 }
 
 pub(crate) fn tool_preview_in_workspace(name: &str, input: &Value, workspace: Option<&std::path::Path>) -> String {
+    if name == "Restart" {
+        return super::tool_view::restart_label(input);
+    }
     if name == deepseek_code_core::tools::TOOL_LOAD_NAME {
         return tool_load_label(input, 80);
     }
     if let Some(label) = super::tool_view::mcp_call(name, input) { return label; }
+    if let Some(label) = super::tool_view::batch_label(name, input, workspace, false) {
+        return label;
+    }
     let name = single_line(name);
     let preview = if name == "WebFetch" {
         input["url"].as_str().map(single_line)
     } else if name == "WebSearch" {
         input["query"].as_str().map(|query| format!("\"{}\"", single_line(query)))
+    } else if name == "ContextSearch" {
+        let mut parts = Vec::new();
+        if let Some(query) = input["query"]
+            .as_str()
+            .map(single_line)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(query);
+        }
+        if let Some(scope) = input["scope"]
+            .as_str()
+            .map(single_line)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(scope);
+        }
+        if let Some(limit) = input["limit"].as_u64() {
+            parts.push(limit.to_string());
+        }
+        (!parts.is_empty()).then(|| parts.join(","))
     } else if name == "Python" {
         python_preview(input)
     } else if name == "CompactContext" {
@@ -675,6 +736,14 @@ pub(crate) fn tool_preview_in_workspace(name: &str, input: &Value, workspace: Op
             .as_str()
             .map(single_line)
             .filter(|keep| !keep.is_empty())
+    } else if name == "Browser" {
+        input["code"].as_str().map(|code| {
+            format!(
+                "{}{}",
+                super::tool_view::command_prefix(&name, input),
+                single_line(code)
+            )
+        })
     } else if name == "cua_js" {
         input["code"]
             .as_str()
@@ -1219,7 +1288,11 @@ mod tests {
             progress.before_text("Streamed text\n");
             eprintln!("Streamed text");
             progress.tool_finished("mcp", mcp, &effective, "ok", false);
-            progress.tool_started("bash", "Bash", &serde_json::json!({"command": "pwd"}));
+            progress.tool_started(
+                "bash",
+                "Bash",
+                &serde_json::json!({"command": "pwd", "description": "Show cwd"}),
+            );
             progress.tool_finished("bash", "Bash", &serde_json::Value::Null, "ok", false);
             progress.clear();
             return;
@@ -1233,6 +1306,8 @@ mod tests {
                 "--nocapture",
             ])
             .env(CHILD, "1")
+            // Match the 100x40 vt100 parser even when the host console is wider.
+            .env("DCL_TEST_GOLDEN_TRANSCRIPT", "1")
             .output()
             .unwrap();
         assert!(child.status.success());
@@ -1253,7 +1328,11 @@ mod tests {
             r#"● #1 mcp__fixture__probe({"q":"effective"})"#
         );
         assert_eq!(screen.matches("● #1").count(), 1);
-        assert!(screen.contains("● #2 Bash · done"), "{screen}");
+        assert!(screen.contains("○ #2 Bash(Show cwd,pwd)"), "{screen}");
+        assert!(
+            screen.contains("● #2 Bash(Show cwd,pwd) · done"),
+            "{screen}"
+        );
     }
 
     #[test]
@@ -1297,11 +1376,13 @@ mod tests {
         progress.tool_finished("one", "Read", &old, "old", false);
         progress.tool_finished("one", "Other", &revised, "changed", true);
         assert_eq!(progress.finished_tools.len(), 1);
-        assert_eq!(progress.finished_tools["one"], ("Other".into(), revised.clone(), "changed".into(), true));
+        assert_eq!(progress.finished_tools["one"], ("Other".into(), revised.clone(), output_digest("changed"), true));
         assert!(progress.tools.is_empty());
         progress.set_activity("Another task");
         progress.tool_finished("one", "Other", &revised, "changed", true);
         assert_eq!(progress.activity, "Another task");
+        progress.tool_finished("one", "Other", &revised, "replaced", true);
+        assert_eq!(progress.finished_tools["one"].2, output_digest("replaced"));
     }
 
     #[test]

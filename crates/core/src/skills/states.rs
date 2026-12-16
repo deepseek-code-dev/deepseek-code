@@ -3,8 +3,8 @@
 //! A skill without an entry gets its default state: [`SkillState::User`], except
 //! the bundled translation skills, which default to [`SkillState::UserOnly`],
 //! and installed built-in skills, which default to [`SkillState::Off`] except
-//! `skill-creator`, the repository tooling skills, and `codegraph` when CodeGraph
-//! is installed. Existing installations therefore keep a stored user choice
+//! `skill-creator`, `dc-vault`, the repository tooling skills, and `codegraph` or
+//! `model-tool` when their CLI is installed. Existing installations keep a stored user choice
 //! until the user changes it, while a built-in the user never touched follows
 //! the current defaults.
 use crate::skills::discovery::SkillCommand;
@@ -122,35 +122,28 @@ pub fn bundled_default_state(name: &str) -> SkillState {
         "skill-creator"
         | "computer-use"
         | "dc-docs"
+        | "dc-vault"
         | "llm-proxy-data-troubleshooting"
         | "paddle-ocr-docs"
         | "project-docs" => SkillState::User,
         "codegraph" if codegraph_installed() => SkillState::Always,
+        "model-tool" if program_on_path(name, std::env::var_os("PATH").as_deref()) => {
+            SkillState::User
+        }
         _ => SkillState::Off,
     }
 }
 
 /// Whether a `codegraph` executable is on `PATH`.
 pub fn codegraph_installed() -> bool {
-    let Some(paths) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&paths).any(|directory| {
-        codegraph_names()
-            .iter()
-            .any(|name| executable(&directory.join(name)))
-    })
+    program_on_path("codegraph", std::env::var_os("PATH").as_deref())
 }
 
-fn codegraph_names() -> &'static [&'static str] {
-    #[cfg(windows)]
-    {
-        &["codegraph", "codegraph.exe", "codegraph.cmd", "codegraph.bat"]
-    }
-    #[cfg(not(windows))]
-    {
-        &["codegraph"]
-    }
+pub(crate) fn program_on_path(name: &str, paths: Option<&std::ffi::OsStr>) -> bool {
+    paths.is_some_and(|paths| std::env::split_paths(paths).any(|dir| {
+        let path = dir.join(name);
+        executable(&path) || (cfg!(windows) && ["exe", "cmd", "bat", "com"].iter().any(|ext| executable(&path.with_extension(ext))))
+    }))
 }
 
 fn executable(path: &Path) -> bool {
@@ -432,6 +425,7 @@ mod tests {
         for name in [
             "skill-creator",
             "dc-docs",
+            "dc-vault",
             "llm-proxy-data-troubleshooting",
             "project-docs",
         ] {

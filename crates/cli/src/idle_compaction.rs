@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) const KEY: &str = "idleCompaction";
 pub(crate) const STATUS_LABEL: &str = "Idle compacting…";
-/// Dynamic threshold bounds: `clamp(context_window * 50%, 64K, 200K)`.
+/// Dynamic threshold bounds: `clamp(context_window * 65%, 64K, 200K)`.
 const MIN_TOKENS_FLOOR: usize = 64_000;
 const MIN_TOKENS_CEILING: usize = 200_000;
 const MIN_TOKENS_ENV: &str = "DEEPSEEK_CODE_IDLE_COMPACT_MIN_TOKENS";
@@ -47,7 +47,7 @@ pub(crate) fn min_tokens(context_window: Option<u32>) -> usize {
     }
     match context_window {
         Some(window) if window > 0 => {
-            ((window as usize) / 2).clamp(MIN_TOKENS_FLOOR, MIN_TOKENS_CEILING)
+            ((u64::from(window) * 65 / 100) as usize).clamp(MIN_TOKENS_FLOOR, MIN_TOKENS_CEILING)
         }
         _ => MIN_TOKENS_CEILING,
     }
@@ -336,9 +336,12 @@ mod tests {
         if std::env::var_os(MIN_TOKENS_ENV).is_some() {
             return;
         }
-        assert_eq!(min_tokens(Some(256_000)), 128_000);
+        assert_eq!(min_tokens(Some(258_000)), 167_700);
+        assert_eq!(min_tokens(Some(1_000_000)), 200_000);
         assert_eq!(min_tokens(Some(1_048_576)), 200_000);
-        assert_eq!(min_tokens(Some(100_000)), 64_000);
+        assert_eq!(min_tokens(Some(100_000)), 65_000);
+        assert_eq!(min_tokens(Some(96_000)), 64_000);
+        assert_eq!(min_tokens(Some(0)), 200_000);
         assert_eq!(min_tokens(None), 200_000);
     }
 

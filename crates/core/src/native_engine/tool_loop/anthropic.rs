@@ -6,6 +6,7 @@ impl ToolLoopExecutor {
         &mut self,
         gate: &AutoCompactionGate,
     ) -> Result<(String, Option<String>)> {
+        self.apply_reasoning_prompt();
         let messages = self.build_anthropic_messages()?;
         self.continue_anthropic(
             gate,
@@ -25,9 +26,6 @@ impl ToolLoopExecutor {
         cursor: Continuation<AnthropicMessage>,
     ) -> Result<(String, Option<String>)> {
         let mut conversation_messages = cursor.messages;
-        if cursor.iteration == 0 {
-            self.apply_reasoning_prompt();
-        }
 
         let mut full_text = cursor.text;
         let mut stop_reason = None;
@@ -63,7 +61,12 @@ impl ToolLoopExecutor {
             let api_key_len = self.provider.provider.api_key.len();
             self.ensure_permission_continuation()?;
             self.resume_pending_owned_children().await;
+            let cwd_notices = self.recover_removed_workspace(iteration)?;
             self.retain_in_flight_additions(&conversation_messages)?;
+            if iteration == 0 {
+                let anchor = self.turn_start_anchor();
+                self.anchor_reminders(anchor, conversation_messages.len());
+            }
             let queued = self
                 .deliver_queued_inputs(std::mem::take(&mut after_tool_results))
                 .await?;
@@ -75,6 +78,9 @@ impl ToolLoopExecutor {
             if memory_changed || (iteration > 0 && self.boundary_changed()?) {
                 self.reload_session_history()?;
                 conversation_messages = self.build_anthropic_messages()?;
+                // The rebuilt window ends at the saved history's last row.
+                let anchor = (iteration == 0).then(|| self.turn_start_anchor()).flatten();
+                self.anchor_reminders(anchor, conversation_messages.len());
             } else if !queued.is_empty() || !peers.is_empty() {
                 // Append queued/background notifications and peer messages in place
                 // so the in-flight prefix stays byte-identical for prompt caching.
@@ -93,7 +99,12 @@ impl ToolLoopExecutor {
                 }
             }
             let durable_len = conversation_messages.len();
+            for notice in cwd_notices {
+                self.push_anthropic_reminder(&mut conversation_messages, notice);
+            }
             for context in self.drain_async_hook_messages() {
+                // Async hook output is delivered once: it stays out of the
+                // recorded reminders, so a resumed history does not repeat it.
                 conversation_messages.push(AnthropicMessage {
                     role: "user".into(),
                     content: AnthropicContent::Text(format!(
@@ -102,10 +113,7 @@ impl ToolLoopExecutor {
                 });
             }
             for alert in self.drain_resource_alerts().await {
-                conversation_messages.push(AnthropicMessage {
-                    role: "user".into(),
-                    content: AnthropicContent::Text(alert.notification()),
-                });
+                self.push_anthropic_reminder(&mut conversation_messages, alert.notification());
             }
             for content in self.drain_approval_notes().into_iter().map(Value::String) {
                 let content = multimodal::anthropic_content(&content)?;
@@ -115,13 +123,10 @@ impl ToolLoopExecutor {
                 });
             }
             for reminder in std::mem::take(&mut self.pending_tool_load_reminders) {
-                append_anthropic_user_reminder(&mut conversation_messages, reminder);
+                self.push_anthropic_reminder(&mut conversation_messages, reminder);
             }
             if let Some(reminder) = self.sync_mcp_tools_if_changed().await? {
-                conversation_messages.push(AnthropicMessage {
-                    role: "user".into(),
-                    content: AnthropicContent::Text(reminder),
-                });
+                self.push_anthropic_reminder(&mut conversation_messages, reminder);
             }
             if iteration == 0 {
                 let last_called_todo =
@@ -130,7 +135,7 @@ impl ToolLoopExecutor {
                     .build_turn_start_todo_reminder(last_called_todo)
                     .await
                 {
-                    append_anthropic_user_reminder(&mut conversation_messages, reminder);
+                    self.push_anthropic_reminder(&mut conversation_messages, reminder);
                 }
             }
 
@@ -155,7 +160,7 @@ impl ToolLoopExecutor {
             let mut active_durable_len = durable_len;
             let mut mid_turn_managed = false;
             if iteration > 0 {
-                match Box::pin(self.maybe_mid_turn_auto_compact(
+                match Box::pin(self.maybe_compact_mid_turn(
                     gate,
                     &full_text,
                     &mut request_messages,
@@ -220,6 +225,16 @@ impl ToolLoopExecutor {
                 system_prompt,
                 ..
             } = self.prepare_request()?;
+            if let Some(reminder) = self.browser_binding_reminder(&tools) {
+                self.push_anthropic_reminder(&mut conversation_messages, reminder.clone());
+                append_anthropic_user_reminder(&mut request_messages, reminder);
+            }
+            // Keep the sent prefix in this loop, but never replay stale usage after a cut.
+            if let Some(reminder) = self.context_usage_reminder(&tools) {
+                append_anthropic_user_reminder(&mut conversation_messages, reminder.clone());
+                append_anthropic_user_reminder(&mut request_messages, reminder);
+            }
+            self.prepend_session_prefix(&mut request_messages)?;
             self.exposed_tools = Some(tools.iter().map(|tool| tool.name.clone()).collect());
             self.streaming_tool_args.clear();
             let mut request_trace = RequestTrace::new(json!({
@@ -249,6 +264,7 @@ impl ToolLoopExecutor {
             let http_attempts: crate::performance::AttemptCounter;
             let mut context_capture = request_trace.capture_context(self.event_tx.clone());
             context_capture.suggestion = self.suggestion.clone();
+            context_capture.session_prefix_len = self.session_prefix.len();
 
             let stream = self
                 .anthropic_client
@@ -418,8 +434,8 @@ impl ToolLoopExecutor {
                                     let name = block
                                         .and_then(|b| b.get("name"))
                                         .and_then(|n| n.as_str())
-                                        .unwrap_or("")
-                                        .to_string();
+                                        .unwrap_or("");
+                                    let name = unqualified_tool_name(name).to_owned();
                                     let invocation = self.next_invocation_id();
                                     current_tool_use_id = Some(id.clone());
                                     current_tool_name = Some(name.clone());
@@ -627,7 +643,7 @@ impl ToolLoopExecutor {
                 .unwrap_or("Model response ended before completion")
                 .to_string();
             if response_status == "completed" {
-                self.record_request_usage(&snapshot);
+                self.record_request_usage(&mut snapshot, &conversation_messages);
                 self.retain_replay_snapshot(&snapshot);
             }
             let step_request_id = snapshot["id"].as_str().map(str::to_owned);
@@ -685,7 +701,6 @@ impl ToolLoopExecutor {
             }
             if has_tool_use && !pending_tool_calls.is_empty() {
                 let mut tool_results: Vec<ContentBlock> = Vec::new();
-                let mut redundant_cd_cwd: Option<String> = None;
                 let mut switched_cwd: Option<String> = None;
                 let mut foreground_sleep_detected = false;
                 let mut inline_python_calls = 0usize;
@@ -704,17 +719,12 @@ impl ToolLoopExecutor {
                     }
                 }
 
-                let _batch_bash_guard = BatchBashHintGuard::set(
-                    &self.shell_batch_bash_hint,
-                    count_foreground_bash_calls(&pending_tool_calls) >= 2,
-                );
-                let _serial_bash_guard = BatchBashHintGuard::set(
-                    &self.shell_serial_bash_hint,
-                    update_consecutive_single_bash_turns(
-                        &self.shell_consecutive_single_bash,
-                        &pending_tool_calls,
-                    ),
-                );
+                let shell_turn = ShellTurn::of(&pending_tool_calls, || self.read_alternatives());
+                let mut missing_playwright_urls: Vec<String> = Vec::new();
+                self.bash_coaching.observe_grep_turn(&pending_tool_calls);
+                if let Ok(mut slot) = self.shell_redundant_cd.lock() {
+                    *slot = None;
+                }
                 let turn_cwd_guard = self.begin_turn_shell_cwd_batch(&pending_tool_calls);
                 for batch in tool_batches(&pending_tool_calls) {
                     let results = self.execute_tool_batch(batch).await;
@@ -740,7 +750,7 @@ impl ToolLoopExecutor {
                         );
                         let mcp = self.mcp_outputs.remove(&tc.id);
                         let mcp =
-                            self.finish_mcp_output(&tc.id, &tc.name, &output_str, is_error, mcp)?;
+                            self.finish_mcp_output(&tc.id, &tc.name, &actual_input, &output_str, is_error, mcp)?;
                         if !is_error {
                             if let Some(manager) = &self.permission_manager {
                                 manager.record_tool_success(self.conv_id.as_deref().unwrap_or(""));
@@ -755,7 +765,7 @@ impl ToolLoopExecutor {
                                 is_error
                             )?),
                         };
-                        if !is_error && tc.name == "TodoWrite" {
+                        if !is_error && is_todo_write_call(&tc.name, &actual_input) {
                             called_todo_write = true;
                         }
                         if is_single_file_read_call(&tc.name, &actual_input) {
@@ -765,9 +775,6 @@ impl ToolLoopExecutor {
                             single_hunk_edit_targets.push(target);
                         }
                         if is_foreground_bash_call(&tc.name, &actual_input) {
-                            if let Some(cwd) = extract_redundant_cd_cwd(&output_str) {
-                                redundant_cd_cwd = Some(cwd);
-                            }
                             if !is_error {
                                 if let Some(cwd) = extract_switched_cwd(&output_str) {
                                     switched_cwd = Some(cwd);
@@ -795,6 +802,21 @@ impl ToolLoopExecutor {
                                 if db_cli_tool.is_none() {
                                     db_cli_tool = detect_standalone_db_cli_tool(command);
                                 }
+                            }
+                        }
+                        if tc.name == "WebFetch"
+                            && is_error
+                            && output_str
+                                .contains(crate::tools::web_playwright::MISSING_PLAYWRIGHT_MARKER)
+                        {
+                            let url = actual_input["url"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|u| !u.is_empty())
+                                .unwrap_or_default();
+                            if !url.is_empty() && !missing_playwright_urls.iter().any(|u| u == url)
+                            {
+                                missing_playwright_urls.push(url.to_owned());
                             }
                         }
                         let _ = self
@@ -830,6 +852,13 @@ impl ToolLoopExecutor {
                     standalone_grep_calls > 0 && self.grep_tool_available_or_loadable();
                 let db_cli_tool =
                     db_cli_tool.filter(|tool| self.tool_available_or_loadable(tool));
+                let redundant_cd_cwd = self
+                    .shell_redundant_cd
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.take());
+                let mut reminders = Vec::new();
+                self.bash_coaching.observe_shell_turn(shell_turn);
                 if let Some(reminder) = self.bash_coaching.build_turn_reminder(
                     redundant_cd_cwd.as_deref(),
                     foreground_sleep_detected,
@@ -842,28 +871,55 @@ impl ToolLoopExecutor {
                     &single_hunk_edit_targets,
                     db_cli_tool,
                 ) {
-                    tool_results.push(ContentBlock::Text { text: reminder });
+                    reminders.push(reminder);
                 }
                 if let Some(reminder) = self
                     .build_stale_todo_turn_reminder(called_todo_write)
                     .await
                 {
-                    tool_results.push(ContentBlock::Text { text: reminder });
+                    reminders.push(reminder);
+                }
+                if !missing_playwright_urls.is_empty() {
+                    reminders.push(crate::tools::web_playwright::missing_playwright_reminder(
+                        &missing_playwright_urls,
+                    ));
                 }
                 if let Some(cwd) = switched_cwd.as_deref() {
                     if is_deepseek_v4_1_model(&self.provider.model.id) {
-                        tool_results.push(ContentBlock::Text {
-                            text: build_cwd_switch_reminder(cwd),
-                        });
+                        reminders.push(build_cwd_switch_reminder(cwd));
                     }
                 }
 
-                // All results for one assistant turn belong in a single user message.
+                // All results for one assistant turn belong in a single user
+                // message; the host reminders follow them inside it.
+                let batch_anchor = tool_results
+                    .iter()
+                    .rev()
+                    .find_map(|block| match block {
+                        ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.clone()),
+                        _ => None,
+                    })
+                    .map(|id| format!("{}{id}", crate::services::turn_context::AFTER_CALL));
                 conversation_messages.push(AnthropicMessage {
                     role: "user".to_string(),
                     content: AnthropicContent::Blocks(tool_results),
                 });
+                self.anchor_reminders(batch_anchor, conversation_messages.len());
+                for reminder in reminders {
+                    self.push_anthropic_reminder(&mut conversation_messages, reminder);
+                }
                 after_tool_results = true;
+                if self.requested_compaction.is_some()
+                    && Box::pin(self.compact_after_tools(
+                        gate,
+                        &mut full_text,
+                        &mut conversation_messages,
+                        Self::render_anthropic_rows,
+                    ))
+                    .await?
+                {
+                    return Ok((full_text, Some("interrupted".into())));
+                }
                 if self.pending_plan_reset.is_some() {
                     self.retain_in_flight_additions(&conversation_messages)?;
                 }

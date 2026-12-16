@@ -320,7 +320,8 @@ async fn plaintext_reasoning_replays_after_a_model_switch() {
                             {
                                 "type": "reasoning",
                                 "id": "rs_plain_step1",
-                                "summary": [{"type": "summary_text", "text": "checked the note"}]
+                                "summary": [{"type": "summary_text", "text": "checked the note"}],
+                                "content": [{"type": "reasoning_text", "text": "checked the note"}]
                             },
                             {
                                 "type": "message",
@@ -349,7 +350,7 @@ async fn plaintext_reasoning_replays_after_a_model_switch() {
                     "type": "response.completed",
                     "response": {
                         "id": format!("resp_plain_{step}"),
-                        "model": "deepseek-v4.1-flash",
+                        "model": if step == 1 { "deepseek-v4.1-flash" } else { "gpt-6.3-astra" },
                         "status": "completed",
                         "output": output,
                         "usage": {"input_tokens": 50, "output_tokens": 10}
@@ -388,8 +389,8 @@ async fn plaintext_reasoning_replays_after_a_model_switch() {
                 "context_window": 400000
             },
             {
-                "id": "gpt-6.2-astra",
-                "name": "gpt-6.2-astra",
+                "id": "gpt-6.3-astra",
+                "name": "gpt-6.3-astra",
                 "api": "openai-responses",
                 "enabled": true,
                 "supports_web_search": false,
@@ -464,12 +465,15 @@ async fn plaintext_reasoning_replays_after_a_model_switch() {
     // Turn 2: switch models; the plaintext reasoning is still portable.
     store.append(&id, "user", "What did the note say?").unwrap();
     let history2 = store.model_history(&id, &ApiFormat::OpenAI).unwrap();
+    assert!(history2.iter().any(|row| {
+        row["provider_content"]["items"][0]["content"][0]["text"] == "checked the note"
+    }));
     let asst2 = store.append(&id, "assistant", "").unwrap();
     let req2: ChatRequest = serde_json::from_value(json!({
         "conversation_id": id,
         "messages": history2,
         "assistant_message_id": asst2,
-        "model": "gpt-6.2-astra",
+        "model": "gpt-6.3-astra",
         "provider_id": "gateway",
         "workspace_path": dir.path()
     }))
@@ -505,6 +509,7 @@ async fn plaintext_reasoning_replays_after_a_model_switch() {
         .collect();
     assert_eq!(reasoning.len(), 1);
     assert_eq!(reasoning[0]["summary"][0]["text"], "checked the note");
+    assert!(reasoning[0].get("content").is_none());
     assert!(reasoning[0].get("encrypted_content").is_none());
     // A foreign item ID makes Codex-style upstreams reject the request.
     assert!(reasoning[0].get("id").is_none());

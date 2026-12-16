@@ -1,0 +1,34 @@
+---
+name: dc-vault
+description: Look up and use DeepSeek Code Vault references for authorized browser sign-ins, passwords, API keys and tokens. Save newly issued credentials without returning plaintext to the model.
+---
+
+## Look up a reference
+
+In the Bash tool's default Brush shell, use the `dc-vault` builtin. These queries support `--json`:
+
+- `dc-vault list [name]` lists credential metadata. Narrow the lookup when you know the name.
+- `dc-vault exists NAME [FIELD]` checks a credential or field.
+- `dc-vault get NAME FIELD` returns only `vault://name/field`, never the secret.
+- `dc-vault status` checks the vault; `dc-vault audit [name]` inspects access history.
+
+## Sign in with Browser
+
+1. Check whether already signed in. If not, run a standalone foreground Bash call with `shell: "brush"` and `dc-vault list cloudflare --json` (replace cloudflare with the intended service). This is a local metadata lookup, not another browser controller. Do it **before** requesting manual login or calling `requestHumanInput`, unless the user disallowed it. Loading this skill, an empty login form and no browser autofill are not evidence that credentials are missing.
+2. Check the actual result. If the name is unknown or not found, use `dc-vault list --json` to find aliases. Use only the correct enabled, unexpired account. If locked, ask the user to unlock `/vault`, then retry. Interactive SSH terminals on the same Mac or Linux host can share an unlock by default; `DEEPSEEK_CODE_VAULT_SHARE=0` opts a process out. A denied or unavailable lookup is not a missing entry. Respect denials; do not search files or environment variables for a fallback. If missing, ask the user to add it in `/vault`, never in chat.
+3. Verify the login page and exact trusted HTTPS origin. Choose the actual username/email and password fields. Write the Browser script yourself, passing references **only** in `args`, e.g. `{"username":"vault://site/username","password":"vault://site/password"}`. Recheck the origin in the script before filling with `browserUse.args.username` and `browserUse.args.password` and before submitting. Use a short non-secret `description`. The runtime resolves the references; do not log, capture or return the arguments, form values or page state.
+4. Verify success separately with a non-secret signed-in indicator. The credential call returns status only. Request human help for MFA, CAPTCHA or a confirmed login failure, not just an empty form. Do not retry an uncertain submission.
+
+## Pass a reference
+
+Only inject into a trusted program or verified destination authorized for this task. A child process receiving a secret can read and forward its real value. Output masking does not isolate malicious commands. Prefer a command-scoped environment variable; arguments may be visible in local process listings. Never print, log, persist or return secrets, even for debugging.
+
+- **Brush:** Brush resolves references in arguments and environment values just before launching an external program. For example, `GH_TOKEN="$(dc-vault get github token)" gh auth status` and `GH_TOKEN=vault://github/token gh auth status` use the same reference. Use plain `get`, not JSON, in command substitution.
+- **Other shells:** Use `dcl vault run [--env-file path] -- command ...`. For example, with `GH_TOKEN=vault://github/token` in a reference-only file, run `dcl vault run --env-file refs.env -- gh auth status`. Ordinary `curl` cannot resolve the output of `dcl vault get` by itself.
+
+## Save a newly issued credential
+
+Only save credentials the user authorized. Check the destination first with `dc-vault exists NAME FIELD`. Both paths add one field, never overwrite. For replacements use the `/vault` panel. Confirm only the saved reference, not its value.
+
+- **Brush:** `trusted-producer | dc-vault set NAME FIELD --stdin` in the foreground. Replace the producer with a trusted command that emits only the new value and no secret diagnostics. Never put plaintext in tool input, arguments, variables, `echo`, `printf`, here-docs, `tee`, trace logs or temporary files. No background jobs. This is a Brush builtin, not `dcl vault set`.
+- **Browser tool:** On the already bound trusted HTTPS page, verify issuance by a non-secret success indicator. Do not return the token, take a screenshot, request state or dump the DOM. Use the fixed DCL operation `{"code":"browserUse.saveToVault()","description":"Save the new API token","args":{"origin":"https://example.com","selector":"#new-token","name":"site","field":"token"}}`. Replace the example with the exact origin (no path) and a unique CSS selector for the visible new value (read-only text input, read-only textarea or code block). Never use it on a login form. Do not add other script code or options. This is not a standalone dsb method. If saving fails, keep the page open and check field metadata before taking further action; do not regenerate or expose the value.

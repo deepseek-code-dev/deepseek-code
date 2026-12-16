@@ -322,6 +322,10 @@ async fn queued_images_replay_after_file_removal_without_becoming_approval_notes
     let inputs = engine.deliver_queued_inputs(true).await.unwrap();
     assert_eq!(inputs.len(), 2);
     assert!(engine.deliver_queued_inputs(true).await.unwrap().is_empty());
+    assert_eq!(
+        engine.pending_inputs,
+        [inputs[0].message_id.as_deref().unwrap()]
+    );
     match events.recv().await.unwrap() {
         EngineEvent::QueuedInput(input) => assert_eq!(input, inputs[0]),
         event => panic!("Unexpected event: {event:?}"),

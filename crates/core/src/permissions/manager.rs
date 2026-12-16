@@ -637,7 +637,7 @@ impl PermissionManager {
 
     fn broad_auto_grant(pattern: &str) -> bool {
         let name = pattern.split('(').next().unwrap_or(pattern);
-        matches!(name, "Bash" | "PowerShell" | "SSH" | "Agent" | "Task" | "team")
+        matches!(name, "Bash" | "PowerShell" | "Browser" | "SSH" | "Agent" | "Task" | "team")
             && (!pattern.contains('(') || pattern.contains('*'))
     }
 
@@ -815,7 +815,7 @@ impl PermissionManager {
         context: &PermissionContext,
         plan_document: bool,
     ) -> PermissionResult {
-        self.evaluate_permission_inner(context, plan_document, false)
+        self.evaluate_permission_inner(context, plan_document, false, &|| true)
             .result
     }
 
@@ -829,7 +829,16 @@ impl PermissionManager {
     }
 
     pub fn evaluate_permission(&self, context: &PermissionContext) -> PermissionDecision {
-        self.evaluate_permission_inner(context, false, false)
+        self.evaluate_with_github(context, &|| true)
+    }
+
+    /// Use the host's live catalog only if this shell call would be redirected.
+    pub(crate) fn evaluate_with_github(
+        &self,
+        context: &PermissionContext,
+        github_available: &dyn Fn() -> bool,
+    ) -> PermissionDecision {
+        self.evaluate_permission_inner(context, false, false, github_available)
     }
 
     /// Host-only: the engine has validated one current-scope memory target.
@@ -837,7 +846,9 @@ impl PermissionManager {
         &self,
         context: &PermissionContext,
     ) -> PermissionResult {
-        let direct = self.evaluate_permission_inner(context, false, true).result;
+        let direct = self
+            .evaluate_permission_inner(context, false, true, &|| true)
+            .result;
         if context.tool_name != "ApplyPatch" || matches!(direct, PermissionResult::Denied(_)) {
             return direct;
         }
@@ -848,7 +859,7 @@ impl PermissionManager {
             let mut file_context = context.clone();
             file_context.tool_name = tool.into();
             let file_result = self
-                .evaluate_permission_inner(&file_context, false, true)
+                .evaluate_permission_inner(&file_context, false, true, &|| true)
                 .result;
             match file_result {
                 PermissionResult::Denied(_) => return file_result,
@@ -864,6 +875,7 @@ impl PermissionManager {
         context: &PermissionContext,
         plan_document: bool,
         memory_document: bool,
+        github_available: &dyn Fn() -> bool,
     ) -> PermissionDecision {
         let mode = self.get_mode();
         let inherited = self.member_policy.get().map(|p| p.lock().unwrap());
@@ -878,10 +890,17 @@ impl PermissionManager {
                 memory_document,
                 router.is_none() && super::full_access(),
                 router.is_some(),
+                github_available,
             )
             .in_mode(mode);
         let decision = match router {
-            Some(router) => router.decide(local, context, plan_document, memory_document),
+            Some(router) => router.decide(
+                local,
+                context,
+                plan_document,
+                memory_document,
+                github_available,
+            ),
             None => local,
         };
         self.audit_logger.log(
@@ -908,6 +927,7 @@ impl PermissionManager {
         memory_document: bool,
         full_access: bool,
         launch_restrictions: bool,
+        github_available: &dyn Fn() -> bool,
     ) -> PermissionDecision {
         use DecisionOrigin::*;
         let decision = PermissionDecision::new;
@@ -915,9 +935,10 @@ impl PermissionManager {
             && super::web_fetch::requires_local_approval(
                 context.tool_input["url"].as_str().unwrap_or_default(),
             );
-        // Plaintext requests still enforce explicit policy before any network I/O.
-        let http_fetch = Self::http_fetch_url(context).is_some();
-        if mode == PermissionMode::BypassPermissions && full_access && !http_fetch {
+        // These tools still honor explicit policy before network I/O.
+        let enforce_network_rules =
+            Self::http_fetch_url(context).is_some() || context.tool_name == "Browser";
+        if mode == PermissionMode::BypassPermissions && full_access && !enforce_network_rules {
             return decision(PermissionResult::Granted, Mode);
         }
         let auto = mode == PermissionMode::Auto;
@@ -997,7 +1018,16 @@ impl PermissionManager {
                 ToolSetting,
             );
         }
-        if http_fetch || (launch_restrictions && mode == PermissionMode::BypassPermissions) {
+        // An obsolete read cannot run, even after approval. Give the caller its Bash equivalent.
+        if context.tool_name == "GitHub" {
+            if let Some(reason) = context.tool_input["operation"]
+                .as_str()
+                .and_then(crate::tools::github::removed_read_message)
+            {
+                return decision(PermissionResult::Denied(reason), ToolSetting);
+            }
+        }
+        if enforce_network_rules || (launch_restrictions && mode == PermissionMode::BypassPermissions) {
             if actions.contains(&PermissionAction::Confirm) {
                 return decision(self.request_confirmation(context), ExplicitRule);
             }
@@ -1021,16 +1051,43 @@ impl PermissionManager {
                     context.tool_input["operation"].as_str(),
                     Some("get" | "list" | "merge" | "sources")
                 ))
-            // One tool, two authorities: listing and viewing GitHub data is a
-            // read, while creating, commenting and merging are mutations. The
-            // tool name alone cannot decide that.
+            // PR workflow reads do not authorize writes through the same tool.
             || (context.tool_name == "GitHub"
                 && crate::tools::github::is_read_operation(
                     context.tool_input["operation"].as_str(),
                 ));
+        let shell = matches!(context.tool_name.as_str(), "Bash" | "PowerShell");
+        if shell && !auto && !actions.contains(&PermissionAction::Allow) {
+            use crate::tools::github::{
+                canonical_gh_command, covered_gh_write, covered_gh_write_powershell,
+            };
+            let powershell = context.tool_name == "PowerShell"
+                || matches!(
+                    context.tool_input["shell"].as_str(),
+                    Some("powershell" | "pwsh")
+                );
+            let detect = if powershell {
+                covered_gh_write_powershell
+            } else {
+                covered_gh_write
+            };
+            if let Some(op) = context.tool_input["command"]
+                .as_str()
+                .and_then(detect)
+                .filter(|_| github_available())
+            {
+                let cmd = canonical_gh_command(op).expect("covered GitHub command");
+                let mode = crate::services::session_permission_mode::name(mode);
+                let tool = &context.tool_name;
+                return decision(PermissionResult::Denied(format!(
+                    "Use the GitHub tool for this write: operation \"{op}\" (load it with ToolLoad names [\"GitHub\"] if it is not loaded yet). \
+                     In {mode} mode {tool} cannot run \"{cmd}\" because GitHub writes go through the GitHub tool's approval. \
+                     Keep gh in {tool} for reads such as gh pr view, gh pr checks, gh pr diff and gh api."
+                )), GitHubWrite);
+            }
+        }
         // Plan mode permits shell commands except those rejected by the shared
         // danger filter. Explicit ask/deny settings still take precedence.
-        let shell = matches!(context.tool_name.as_str(), "Bash" | "PowerShell");
         if mode == PermissionMode::PlanMode && shell && context.tool_input["interaction"] == "pty" {
             return decision(
                 PermissionResult::Denied(
@@ -1239,6 +1296,22 @@ impl PermissionManager {
             // The Router supplies the default decision. Only an actual
             // member restriction can make that decision stricter.
             decision(PermissionResult::Granted, Mode)
+        } else if self
+            .launch_rules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&context.conversation_id)
+            .is_some_and(|rules| rules.values().any(|a| *a == PermissionAction::Allow))
+        {
+            // A matching launch grant would already have allowed this call.
+            // This explains a default prompt; it is not an extra deny rule.
+            decision(
+                PermissionResult::RequiresConfirmation(format!(
+                    "{} is outside this run's allowed tools",
+                    context.tool_name
+                )),
+                DefaultPrompt,
+            )
         } else {
             decision(self.request_confirmation(context), DefaultPrompt)
         }
@@ -1667,16 +1740,153 @@ mod policy_tests {
         );
     }
     #[test]
+    fn github_shell_writes_follow_the_mode_matrix() {
+        for (mode, name, guarded) in [
+            (PermissionMode::AskPermissions, "ask", true),
+            (PermissionMode::AcceptEdits, "accept-edits", true),
+            (PermissionMode::PlanMode, "plan", true),
+            (PermissionMode::DontAsk, "dont-ask", true),
+            (PermissionMode::Auto, "auto", false),
+            (PermissionMode::BypassPermissions, "bypass", false),
+        ] {
+            let manager = manager(mode);
+            for (tool, env_write) in [
+                ("Bash", "GH_REPO=o/r gh issue create -t x"),
+                ("PowerShell", "$env:GH_REPO='o/r'; gh issue create -t x"),
+            ] {
+                let mut call = context(tool);
+                for (command, op) in [
+                    ("gh pr create --title t --body-file -", "pr_create"),
+                    (
+                        "set -euo pipefail\ngit push\ngh pr create -t t",
+                        "pr_create",
+                    ),
+                    ("a && gh pr merge 5 --squash", "pr_merge"),
+                    (env_write, "issue_create"),
+                    ("gh -R o/r pr comment 1 -b x", "pr_comment"),
+                    ("$(gh pr create -t t)", "pr_create"),
+                    ("gh issue comment 1 -b x", "issue_comment"),
+                ] {
+                    call.tool_input = serde_json::json!({"command": command});
+                    let decision = manager.evaluate_permission(&call);
+                    let case = format!("{name} {tool}: {command}");
+                    if guarded {
+                        assert_eq!(decision.origin, DecisionOrigin::GitHubWrite, "{case}");
+                        let PermissionResult::Denied(reason) = decision.result else {
+                            panic!("{case} was not refused");
+                        };
+                        assert!(
+                            reason.contains(&format!("operation \"{op}\"")),
+                            "{case}: {reason}"
+                        );
+                        assert!(
+                            reason.contains(&format!("In {name} mode {tool}")),
+                            "{case}: {reason}"
+                        );
+                        assert!(
+                            reason.contains("ToolLoad names [\"GitHub\"]"),
+                            "{case}: {reason}"
+                        );
+                        assert!(!decision.classifier_eligible, "{case}");
+                    } else {
+                        assert_eq!(decision.result, PermissionResult::Granted, "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn github_shell_reads_and_mentions_keep_the_normal_decision() {
+        let manager = manager(PermissionMode::PlanMode);
+        let mut call = context("Bash");
+        for command in [
+            "echo \"gh pr create\"",
+            "# gh pr merge",
+            "grep 'gh issue create' f",
+            "gh pr view",
+            "gh pr checks",
+            "gh pr diff",
+            "gh api /repos/o/r",
+            "gh issue list",
+        ] {
+            call.tool_input = serde_json::json!({"command": command});
+            let decision = manager.evaluate_permission(&call);
+            assert_eq!(decision.result, PermissionResult::Granted, "{command}");
+            assert_eq!(decision.origin, DecisionOrigin::PlanBoundary);
+        }
+    }
+
+    #[test]
+    fn github_shell_write_respects_matching_rules() {
+        let manager = manager(PermissionMode::AskPermissions);
+        let mut call = context("Bash");
+        call.tool_input = serde_json::json!({"command": "gh pr create -t x"});
+        let rule = "Bash(gh pr create:*)";
+        manager.set_session_rules(
+            "session",
+            HashMap::from([(rule.into(), PermissionAction::Confirm)]),
+        );
+        assert_eq!(
+            manager.evaluate_permission(&call).origin,
+            DecisionOrigin::GitHubWrite
+        );
+        manager
+            .set_launch_rules(
+                "session",
+                HashMap::from([(rule.into(), PermissionAction::Allow)]),
+            )
+            .unwrap();
+        let ask = manager.evaluate_permission(&call);
+        assert!(matches!(ask.result, PermissionResult::RequiresConfirmation(_)));
+        assert_eq!(ask.origin, DecisionOrigin::ExplicitRule);
+        manager.set_session_rules("session", HashMap::new());
+        let allowed = manager.evaluate_permission(&call);
+        assert_eq!(allowed.result, PermissionResult::Granted);
+        assert_eq!(allowed.origin, DecisionOrigin::ExplicitRule);
+        call.tool_input["command"] = "gh issue create".into();
+        assert_eq!(
+            manager.evaluate_permission(&call).origin,
+            DecisionOrigin::GitHubWrite
+        );
+        call.tool_input["command"] = "gh pr create -t x".into();
+        manager.set_session_rules(
+            "session",
+            HashMap::from([(rule.into(), PermissionAction::Deny)]),
+        );
+        let denied = manager.evaluate_permission(&call);
+        assert!(matches!(denied.result, PermissionResult::Denied(_)));
+        assert_eq!(denied.origin, DecisionOrigin::ExplicitRule);
+    }
+
+    #[test]
+    fn github_shell_write_skips_unavailable_tool() {
+        use crate::services::customization::{Customization, ToolLoading};
+        let manager = manager(PermissionMode::AskPermissions);
+        let mut call = context("Bash");
+        call.tool_input = serde_json::json!({"command": "gh pr create"});
+        let mut settings = Customization::default();
+        settings.tool_loading.insert(
+            "GitHub".into(),
+            ToolLoading {
+                enabled: false,
+                on_demand: false,
+            },
+        );
+        let decision = manager
+            .evaluate_with_github(&call, &|| settings.can_offer_builtin("GitHub", None, false));
+        assert!(matches!(
+            decision.result,
+            PermissionResult::RequiresConfirmation(_)
+        ));
+        assert_eq!(decision.origin, DecisionOrigin::DefaultPrompt);
+    }
+
+    #[test]
     fn github_reads_are_read_only_and_writes_need_approval() {
         // One tool covers both: the operation, not the tool name, decides.
         let plan = manager(PermissionMode::PlanMode);
-        for operation in [
-            "repo_view",
-            "issue_list",
-            "issue_view",
-            "pr_list",
-            "pr_view",
-        ] {
+        for operation in ["pr_prepare", "pr_status", "pr_review_threads"] {
             let mut call = context("GitHub");
             call.tool_input = serde_json::json!({"operation":operation});
             assert_eq!(
@@ -1696,6 +1906,8 @@ mod policy_tests {
             "pr_create",
             "pr_comment",
             "pr_merge",
+            "pr_reply",
+            "pr_resolve_thread",
         ] {
             let mut call = context("GitHub");
             call.tool_input = serde_json::json!({"operation":operation});
@@ -1716,6 +1928,17 @@ mod policy_tests {
                 manager(PermissionMode::BypassPermissions).check_permission(&call),
                 PermissionResult::Granted,
                 "{operation}"
+            );
+        }
+        for mode in [
+            PermissionMode::PlanMode,
+            PermissionMode::AskPermissions,
+            PermissionMode::DontAsk,
+        ] {
+            let mut call = context("GitHub");
+            call.tool_input = serde_json::json!({"operation":"pr_view"});
+            assert!(
+                matches!(manager(mode).check_permission(&call), PermissionResult::Denied(reason) if reason.contains("gh pr view <n>"))
             );
         }
         // A missing operation is not silently a read.
@@ -2070,6 +2293,18 @@ mod policy_tests {
     }
 
     #[test]
+    fn browser_keeps_network_rules_and_plan_boundary() {
+        let call = context("Browser");
+        let mode = PermissionMode::BypassPermissions;
+        let manager = manager(mode);
+        let plan = manager.static_decision(&call, PermissionMode::PlanMode, false, false, false, false, &|| true);
+        assert!(matches!(plan.result, PermissionResult::Denied(_)));
+        manager.set_session_rules("session", [("Browser".into(), PermissionAction::Deny)].into());
+        let full_access = manager.static_decision(&call, mode, false, false, true, false, &|| true);
+        assert!(matches!(full_access.result, PermissionResult::Denied(_)));
+    }
+
+    #[test]
     fn full_access_keeps_http_rules_without_changing_https() {
         let mode = PermissionMode::BypassPermissions;
         let manager = manager(mode);
@@ -2081,7 +2316,8 @@ mod policy_tests {
             for host in ["example.org", "localhost"] {
                 let mut call = context("WebFetch");
                 call.tool_input = serde_json::json!({"url": format!("http://{host}/")});
-                let decision = manager.static_decision(&call, mode, false, false, true, false);
+                let decision =
+                    manager.static_decision(&call, mode, false, false, true, false, &|| true);
                 assert_eq!(decision.origin, DecisionOrigin::ExplicitRule);
                 assert!(!decision.classifier_eligible);
                 assert!(match action {
@@ -2093,7 +2329,7 @@ mod policy_tests {
                 call.tool_input = serde_json::json!({"url": format!("https://{host}/")});
                 assert_eq!(
                     manager
-                        .static_decision(&call, mode, false, false, true, false)
+                        .static_decision(&call, mode, false, false, true, false, &|| true)
                         .result,
                     PermissionResult::Granted
                 );
@@ -2655,7 +2891,7 @@ mod policy_tests {
         allow("SendMessage", serde_json::json!({"to":"peer","content":"hi"}));
         allow("TaskStop", serde_json::json!({"task_id":"t"}));
         allow("team", serde_json::json!({"operation":"list"}));
-        allow("GitHub", serde_json::json!({"operation":"pr_view"}));
+        allow("GitHub", serde_json::json!({"operation":"pr_status"}));
         allow("Config", serde_json::json!({"operation":"get"}));
         allow("WebFetch", serde_json::json!({"url":"https://docs.python.org/3/","prompt":"p"}));
         // Public https needs no review; plaintext, local hosts and other

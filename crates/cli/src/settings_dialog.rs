@@ -138,6 +138,10 @@ enum ConfigOutcome {
 /// Description shown in the third column of the `/config` table.
 fn setting_description(key: &str) -> &'static str {
     match key {
+        "knowledge" => "Repository overview and area cards in .agents/knowledge/",
+        "responses-transport" => {
+            "auto tries WebSocket first · http forces HTTP for all Responses models"
+        }
         "language" => "auto follows system locale \u{b7} en English \u{b7} zh 中文",
         "color-scheme" => {
             "default uses theme colors \u{b7} e-ink uses the terminal foreground for pale text"
@@ -147,6 +151,7 @@ fn setting_description(key: &str) -> &'static str {
         }
         "idle-compaction" => "compact a long conversation before its prompt cache expires",
         "shell" => "tool and terminal shell (git-bash, brush, pwsh, wsl)",
+        "fetch-playwright" => "on retries failed WebFetch with local headless Chrome via Playwright",
         "sandbox" => "what commands may change: read-only, workspace-write, danger-full-access",
         _ => "",
     }
@@ -177,6 +182,20 @@ fn set_sandbox_mode(paths: &RuntimePaths, session: &Session, value: &str) -> Res
     Ok(())
 }
 
+fn boolean_value(key: &str, enabled: bool) -> String {
+    boolean_choices(key)[usize::from(!enabled)].into()
+}
+
+fn boolean_choices(key: &str) -> &'static [&'static str] {
+    match key {
+        "superAgent.agents.tester.enabled" => &["true", "false"],
+        "editor" => &["vim", "normal"],
+        "focus" | "experience" | "knowledge" | "idle-compaction" | "fetch-playwright" => &["on", "off"],
+        key if key.starts_with("memory.") => &["on", "off"],
+        _ => &[],
+    }
+}
+
 /// The Config tab: each setting with its value; Enter changes it.
 async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut TerminalInput, selected: usize, notice: Option<&str>, frame: &mut Screen) -> Result<ConfigOutcome> {
     let display = crate::display_commands::load(session)?;
@@ -185,14 +204,16 @@ async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut Termina
     let autocompact = crate::session_commands::autocompact_label(session)?;
     let compact_reminder = crate::session_commands::compact_reminder_label(session)?;
     let compact_min = crate::session_commands::compact_min_label(session)?;
-    let memory = deepseek_code_core::services::memory_files::config(&crate::services::context(paths)?)?;
+    let context = crate::services::context(paths)?;
+    let memory = deepseek_code_core::services::memory_files::config(&context)?;
     let on_off = |on| if on { "on" } else { "off" }.to_owned();
     let team_label = if memory.team_enabled && deepseek_code_core::services::teams::team_for_session(&paths.data_dir, &session.id)?.is_none() {
         "Team memory (no bound team)"
     } else {
         "Team memory"
     };
-    let experience = deepseek_code_core::experience::enabled(&crate::services::context(paths)?);
+    let experience = deepseek_code_core::experience::enabled(&context);
+    let knowledge = deepseek_code_core::project_knowledge::enabled(&context);
     let saved = paths.read_config()?;
     let language = ui_language::display_value(saved.language.as_deref());
     let members =
@@ -202,6 +223,11 @@ async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut Termina
     let settings: Vec<(&str, &str, String)> = vec![
         ("model", "Model", session.binding_state().model.clone()),
         ("provider", "Provider", session.binding_state().provider_id.clone()),
+        (
+            "responses-transport",
+            "Responses transport",
+            deepseek_code_core::config::responses_transport::load(&paths.data_dir)?.into(),
+        ),
         ("language", "Language", language),
         (assistant_name::KEY, "Assistant name", assistant_name::load(&paths.data_dir)?),
         ("permissions", "Permission mode", session.permission_mode().to_owned()),
@@ -228,7 +254,8 @@ async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut Termina
         ("memory.team", team_label, on_off(memory.team_enabled)),
         ("memory.session", "Session memory", on_off(memory.session_enabled)),
         ("memory.profile", "Profile memory", on_off(memory.profile_enabled)),
-        ("experience", "Experience", if experience { "on" } else { "off" }.into()),
+        ("experience", "Experience", on_off(experience)),
+        ("knowledge", "Project knowledge", on_off(knowledge)),
         ("theme", "Theme", display.theme.clone()),
         (
             "color-scheme",
@@ -241,13 +268,22 @@ async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut Termina
             presentation.tool_display().into(),
         ),
         // As in the reference CLI; /vim toggles the same setting.
-        ("editor", "Editor mode", if crate::terminal::vim::enabled(&paths.data_dir) { "vim" } else { "normal" }.into()),
+        ("editor", "Editor mode", boolean_value("editor", crate::terminal::vim::enabled(&paths.data_dir))),
         ("color", "Prompt color", display.color.clone()),
-        ("focus", "Focus mode", display.focus.to_string()),
+        ("focus", "Focus mode", boolean_value("focus", display.focus)),
         ("output-style", "Output style", display.output_style.clone()),
         ("tui", "Terminal renderer", display.tui.clone()),
         ("search", "Web search", crate::interactive_config::search_status(&saved.deepseek_search)),
         ("fetch-proxy", "Web fetch proxy", crate::interactive_config::fetch_proxy_status(&saved.web_fetch)),
+        (
+            "fetch-playwright",
+            "Web fetch Playwright",
+            on_off(
+                deepseek_code_core::config::web_fetch::load_settings(&paths.data_dir)
+                    .map(|s| s.effective_playwright_fallback())
+                    .unwrap_or(true),
+            ),
+        ),
         ("shell", "Shell", crate::interactive_config::shell_status(&paths.data_dir)),
         ("statusline", "Status line", "configure \u{203a}".into()),
         (
@@ -263,7 +299,7 @@ async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut Termina
         (
             "superAgent.agents.tester.enabled",
             "Enable Tester",
-            members.tester.enabled.to_string(),
+            boolean_value("superAgent.agents.tester.enabled", members.tester.enabled),
         ),
         (
             "superAgent.agents.tester.model",
@@ -301,24 +337,20 @@ async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut Termina
     let (key, label, value) = &settings[index];
     let choices: &[&str] = match *key {
         "language" => &ui_language::CHOICES,
+        "responses-transport" => deepseek_code_core::config::responses_transport::CHOICES,
         "permissions" => &["ask", "accept-edits", "plan", "auto", "dont-ask"],
         "sandbox" => &["read-only", "workspace-write", "danger-full-access"],
         "effort" => &crate::session_commands::EFFORTS,
         "autocompact" => &["default", "off", "70%", "80%", "90%"],
         "compact-reminder" => &["default", "30%", "40%", "50%", "60%", "70%", "80%", "90%"],
         "compact-min" => &["default", "5%", "10%", "20%", "30%", "40%", "50%"],
-        key if key.starts_with("memory.") => &["on", "off"],
-        "experience" | "idle-compaction" => &["on", "off"],
         "theme" => &["dark", "light", "dark-daltonized", "light-daltonized", "dark-ansi", "light-ansi"],
         "color-scheme" => &["default", "e-ink"],
         "tool-display" => &["default", "compact"],
-        "superAgent.agents.tester.enabled" => &["true", "false"],
         "color" => &["default", "red", "orange", "yellow", "green", "blue", "purple", "pink", "cyan"],
-        "focus" => &["on", "off"],
-        "editor" => &["normal", "vim"],
-        "output-style" => &["default", "explanatory", "learning"],
+        "output-style" => &crate::display_commands::BUILTIN_OUTPUT_STYLES,
         "tui" => &["default", "fullscreen"],
-        _ => &[],
+        _ => boolean_choices(key),
     };
     let result = if choices.is_empty() {
         // Model, provider, search and the proxy keep their own pickers or prompts.
@@ -369,6 +401,10 @@ async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut Termina
                     )
                 }
                 "language" => crate::interactive_config::set_language(paths, choices[choice]).map(|_| ()),
+                "responses-transport" => deepseek_code_core::config::responses_transport::set(
+                    &paths.data_dir,
+                    choices[choice],
+                ),
                 "color-scheme" | "tool-display" => {
                     crate::terminal::presentation::set(paths, key, choices[choice])
                 }
@@ -383,6 +419,16 @@ async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut Termina
                     &crate::services::context(paths)?,
                     choices[choice] == "on",
                 ),
+                "knowledge" => deepseek_code_core::project_knowledge::set_enabled(
+                    &crate::services::context(paths)?,
+                    choices[choice] == "on",
+                ),
+                "fetch-playwright" => {
+                    deepseek_code_core::config::web_fetch::set_playwright_fallback(
+                        &paths.data_dir,
+                        choices[choice] == "on",
+                    )
+                }
                 "effort" | "autocompact" | "compact-reminder" | "compact-min" => crate::session_commands::handle(&format!("/{key}"), choices[choice], paths, session).await.map(|_| ()),
                 _ => crate::display_commands::handle(&format!("/{key}"), choices[choice], paths, session).await.map(|_| ()),
             },
@@ -419,6 +465,19 @@ async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut Termina
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boolean_rows_cycle_both_ways() {
+        for key in ["focus", "editor", "idle-compaction", "experience", "knowledge", "fetch-playwright",
+            "memory.global", "memory.project", "memory.team", "memory.session", "memory.profile", "superAgent.agents.tester.enabled"] {
+            let choices = boolean_choices(key);
+            for enabled in [true, false] {
+                let value = boolean_value(key, enabled);
+                let next = choices.iter().position(|v| *v == value).map_or(0, |i| (i + 1) % choices.len());
+                assert_eq!(choices[next], boolean_value(key, !enabled), "{key} from {value}");
+            }
+        }
+    }
 
     #[test]
     fn failed_config_actions_keep_their_message_for_the_redraw() {

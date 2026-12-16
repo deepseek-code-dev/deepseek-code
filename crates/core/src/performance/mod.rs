@@ -10,7 +10,7 @@ pub mod retry_events;
 
 pub use request_failure::{
     find_failure, parse_failure_summary, sanitize_message, sanitize_remote_text, sanitized_chain,
-    AttemptBudget, FailureSummary, RequestFailure, RequestStage,
+    AttemptBudget, FailureSummary, IncompleteStream, RequestFailure, RequestStage,
 };
 pub(crate) use request_failure::sanitize_url;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,9 +93,17 @@ pub fn is_context_overflow(error: &anyhow::Error) -> bool {
 
 pub(crate) fn classify_raw(error: &anyhow::Error) -> ErrorClass {
     if let Some(api) = request_failure::find_in_chain::<ApiError>(error) {
+        if continuation_reset(api.remote_code.as_deref()) {
+            return ErrorClass::Transient;
+        }
         // A recognized permanent quota/billing error is not a temporary limit:
         // repeating the request cannot succeed and would multiply the load.
-        if is_permanent_quota_error(api.remote_code.as_deref()) {
+        if matches!(api.status, 408 | 429 | 500..=599) && api.remote_code.is_some() {
+            let class = classify_remote_code(api.remote_code.as_deref());
+            if !matches!(class, ErrorClass::RateLimit | ErrorClass::Transient) {
+                return class;
+            }
+        } else if is_permanent_quota_error(api.remote_code.as_deref()) {
             return ErrorClass::Permanent;
         }
         return match api.status {
@@ -116,6 +124,9 @@ pub(crate) fn classify_raw(error: &anyhow::Error) -> ErrorClass {
         if is_transient_transport(http) {
             return ErrorClass::Transient;
         }
+    }
+    if request_failure::find_in_chain::<request_failure::IncompleteStream>(error).is_some() {
+        return ErrorClass::Transient;
     }
     ErrorClass::Permanent
 }
@@ -322,11 +333,20 @@ fn validated_request_id(raw: &str) -> Option<String> {
         .map(|id| id.to_string())
 }
 
+/// The connection or its server-side prefix expired, not the logical request.
+pub(crate) fn continuation_reset(code: Option<&str>) -> bool {
+    matches!(
+        code,
+        Some("previous_response_not_found" | "websocket_connection_limit_reached")
+    )
+}
+
 /// Classify a recognized provider error identifier. Unknown identifiers stay
 /// permanent: an unrecognized mid-stream error is not evidence of a transient
 /// transport fault, so it must not trigger blind repetition.
 pub(crate) fn classify_remote_code(code: Option<&str>) -> ErrorClass {
     match code {
+        code if continuation_reset(code) => ErrorClass::Transient,
         Some(
             "authentication_error" | "invalid_api_key" | "unauthenticated" | "permission_error"
             | "permission_denied",
@@ -334,8 +354,19 @@ pub(crate) fn classify_remote_code(code: Option<&str>) -> ErrorClass {
         Some("rate_limit_error" | "rate_limit_exceeded") => ErrorClass::RateLimit,
         Some("context_length_exceeded" | "request_too_large") => ErrorClass::ContextLimit,
         Some(
-            "overloaded_error" | "api_error" | "server_error" | "internal_error"
-            | "deadline_exceeded" | "unavailable" | "resource_exhausted",
+            "overloaded_error"
+            | "api_error"
+            | "server_error"
+            | "internal_error"
+            | "deadline_exceeded"
+            | "unavailable"
+            | "resource_exhausted"
+            | "websocket_error"
+            | "server_is_overloaded"
+            | "overloaded"
+            | "service_unavailable"
+            | "service_unavailable_error"
+            | "timeout",
         ) => ErrorClass::Transient,
         _ => ErrorClass::Permanent,
     }
@@ -355,8 +386,12 @@ pub fn remote_error_code(value: &serde_json::Value) -> Option<String> {
         &["type"][..],
     ]
     .iter()
-    .find_map(|path| lookup(value, path))
-    .and_then(known_error_identifier)
+    .find_map(|path| {
+        let id = known_error_identifier(lookup(value, path)?)?;
+        // A remote `type: timeout` describes the provider's result. Only
+        // its explicit timeout code previously signaled a retryable error.
+        (id != "timeout" || path.last() == Some(&"code")).then_some(id)
+    })
     .map(str::to_owned)
 }
 
@@ -439,7 +474,15 @@ fn lookup<'a>(value: &'a serde_json::Value, path: &[&str]) -> Option<&'a str> {
 
 /// Project error identifiers, shared by the major providers. A value that is not
 /// on this list is treated as free text and never reproduced.
-const KNOWN_ERROR_IDENTIFIERS: [&str; 29] = [
+const KNOWN_ERROR_IDENTIFIERS: [&str; 37] = [
+    "previous_response_not_found",
+    "websocket_connection_limit_reached",
+    "websocket_error",
+    "server_is_overloaded",
+    "overloaded",
+    "service_unavailable",
+    "service_unavailable_error",
+    "timeout",
     "invalid_request_error",
     "invalid_request",
     "authentication_error",
@@ -668,9 +711,19 @@ pub fn rate_limits() -> Vec<RateLimitState> {
 pub struct AttemptCounter {
     attempts: std::sync::Arc<std::sync::atomic::AtomicU32>,
     status: std::sync::Arc<std::sync::atomic::AtomicU16>,
+    websocket: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AttemptCounter {
+    pub(crate) fn set_websocket(&self, websocket: bool) {
+        self.websocket
+            .store(websocket, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn websocket(&self) -> bool {
+        self.websocket.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn set_attempts(&self, attempts: u32) {
         self.attempts
             .store(attempts, std::sync::atomic::Ordering::Release);
@@ -1032,6 +1085,20 @@ pub(crate) fn save_output_in(
     Ok(path)
 }
 
+/// Persist the original rendered text before choosing a preview. The note's
+/// exact length counts toward the model budget, including the cache path.
+pub(crate) fn save_tool_output_note(
+    root: &std::path::Path,
+    output: &str,
+) -> std::io::Result<String> {
+    let path = save_output_in(&root.join("cache/tool-outputs"), output.as_bytes())?;
+    Ok(format!(
+        "\nSaved tool result ({} bytes, may already be truncated by the tool): {}",
+        output.len(),
+        path.display()
+    ))
+}
+
 /// No preview ranges are returned if persisting fails and the full original is used.
 pub(crate) fn retain_tool_output_with_ranges(
     root: &std::path::Path,
@@ -1042,13 +1109,8 @@ pub(crate) fn retain_tool_output_with_ranges(
     if output == preview && output.len() <= limit {
         return (output.to_string(), Some(PreviewRanges::whole(output.len())));
     }
-    match save_output_in(&root.join("cache/tool-outputs"), output.as_bytes()) {
-        Ok(path) => {
-            let note = format!(
-                "\nSaved tool result ({} bytes, may already be truncated by the tool): {}",
-                output.len(),
-                path.display()
-            );
+    match save_tool_output_note(root, output) {
+        Ok(note) => {
             let (text, ranges) = preview_with_ranges(preview, limit.saturating_sub(note.len()));
             (format!("{text}{note}"), Some(ranges))
         }

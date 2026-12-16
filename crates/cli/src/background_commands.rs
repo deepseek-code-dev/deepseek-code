@@ -11,11 +11,11 @@ use deepseek_code_core::{
     services::ServiceContext,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     NotHandled,
     Handled,
-    Exit,
+    Exit(String),
 }
 
 pub async fn handle(
@@ -69,17 +69,27 @@ pub async fn handle(
                     copy_settings(session, &child).with_context(||format!("Copied session {child}, but settings could not be copied"))?;
                     child
                 } else {session.id.clone()};
-                let executable = std::env::current_exe()?;
+                let executable = deepseek_code_core::executable::installed()?;
                 deepseek_code_core::services::session_parking::park(&context, &session.id, &target, &executable).await
                     .with_context(||format!("Session {target} remains saved; idle worker preparation failed"))?;
-                command_eprintln!("Session {target}: idle worker waiting for input. No model request or task was started. Worker exits after 5 idle minutes; the saved session remains resumable.");
-                command_eprintln!("Resume: dcl --data-dir \"{}\" --resume {target}", paths.data_dir.display());
-                command_eprintln!("Saved provider: {}; model: {}. Temporary provider credentials must be supplied again when resuming. Bypass permissions require explicit opt-in on resume.", session.binding_state().provider_id, session.binding_state().model);
+                // The CLI exports its resolved directory to children, so the
+                // environment no longer tells us the installation default.
+                let default = dirs::home_dir().map(|home| home.join(deepseek_code_core::runtime::DATA_DIR_NAME));
+                let custom = (default.as_ref() != Some(&paths.data_dir)).then_some(paths.data_dir.as_path());
+                let temporary_key = session.owns_startup_transport()
+                    && (cli.api_key_env.is_some() || session.binding_state().provider_id == "cli-runtime");
+                let bypass = (session.permission_mode() == "bypass").then_some(if session.full_access {
+                    "--yolo"
+                } else if cli.dangerously_skip_permissions {
+                    "--dangerously-skip-permissions"
+                } else {
+                    "--permission-mode bypass"
+                });
+                let notice = styled_notice(saved_notice(command == "/fork", &target, custom, temporary_key, bypass));
                 if command == "/background" {
-                    command_eprintln!("Current session moved to the background; returning this terminal to the shell.");
-                    return Ok(Outcome::Exit);
+                    return Ok(Outcome::Exit(notice));
                 }
-                command_eprintln!("Copied session is ready; current session {} retained. /tasks sessions shows live worker state; /tasks stop-session {target} stops its idle worker.", session.id);
+                command_eprintln!("{notice}");
                 return Ok(Outcome::Handled);
             }
             let _parent = session
@@ -94,7 +104,7 @@ pub async fn handle(
             let workspace = session
                 .store
                 .workspace(&child_id, &paths.data_dir.join("data/workspaces"))?;
-            let executable = std::env::current_exe()?;
+            let executable = deepseek_code_core::executable::installed()?;
             let provider = session.launch_provider().await?;
             let arguments = arguments(cli, paths, session, &child_id, prompt, origin, &provider)?;
             let environment = worker_environment(session.auto_route, &provider)?;
@@ -111,7 +121,8 @@ pub async fn handle(
                 prompt,
                 &environment,
             )?;
-            command_eprintln!("Background task {} starting; child session {}. Use /tasks show {} or /tasks cancel {}. Permission questions remain pending; use /tasks pending ID and /tasks answer ID REQUEST ANSWER.", job.id, child_id, job.id, job.id);
+            let pending = background_sessions::pending_question(&paths.data_dir, &job.id, &session.id)?.is_some();
+            command_eprintln!("{}", styled_notice(running_notice(&job.id, pending)));
         }
         "/tasks" | "/workflows" => {
             if command == "/workflows" {
@@ -340,6 +351,62 @@ pub async fn handle(
         _ => return Ok(Outcome::NotHandled),
     }
     Ok(Outcome::Handled)
+}
+
+fn styled_notice(mut notice: String) -> String {
+    use std::io::IsTerminal;
+    if !std::io::stderr().is_terminal() {
+        return notice;
+    }
+    // Keep the entire command on a single row on small terminals too.
+    let width = usize::from(crate::terminal::size().0.saturating_sub(1));
+    if notice.lines().nth(1).is_some_and(|line| line.len() > width) && width < 66 {
+        notice = notice
+            .replacen("\n  Open the copy: ", "\n  Copy: ", 1)
+            .replacen("\n  Follow it: ", "\n  See: ", 1);
+    }
+    if std::env::var_os("NO_COLOR").is_none() {
+        let muted = crate::terminal::style::muted_ansi();
+        notice = notice.replace('\n', &format!("\n\x1b[{muted}m"));
+        notice.push_str("\x1b[0m");
+    }
+    notice
+}
+
+fn saved_notice(
+    fork: bool,
+    target: &str,
+    custom_dir: Option<&std::path::Path>,
+    temporary_key: bool,
+    bypass: Option<&str>,
+) -> String {
+    let label = if fork {
+        "● Session copied. You are still in the original.\n  Open the copy:"
+    } else {
+        "● Session saved. You can come back any time.\n  Reopen:"
+    };
+    // Keep the ID before a potentially long path, even at 80 columns.
+    let mut text = format!("{label} dcl --resume {target}");
+    if let Some(dir) = custom_dir {
+        let quote = if cfg!(windows) { "''" } else { "'\\''" };
+        let path = dir.to_string_lossy().replace('\'', quote);
+        text.push_str(&format!(" --data-dir '{path}'"));
+    }
+    if temporary_key {
+        text.push_str("\n  Pass the API key again when you reopen it.");
+    }
+    if let Some(flag) = bypass {
+        text.push_str(&format!("\n  Add {flag} again to keep bypass permissions."));
+    }
+    text
+}
+
+fn running_notice(id: &str, pending: bool) -> String {
+    let mut text = format!("● Running in the background\n  Follow it: /tasks show {id}");
+    if pending {
+        text.push_str(&format!("\n  Pending question: /tasks pending {id}"));
+    }
+    text
 }
 
 fn print_parked(report: &deepseek_code_core::services::session_parking::ParkedStatus) {
@@ -1231,6 +1298,19 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn background_notices_only_show_the_next_step_and_applicable_hints() {
+        let id = "12345678-1234-1234-1234-123456789abc";
+        let fork = saved_notice(true, id, None, false, None);
+        assert_eq!(fork, format!("● Session copied. You are still in the original.\n  Open the copy: dcl --resume {id}"));
+        assert!(fork.lines().all(|line| line.len() < 80));
+        let saved = saved_notice(false, id, Some("a b's".as_ref()), true, Some("--yolo"));
+        let path = if cfg!(windows) { "'a b''s'" } else { "'a b'\\''s'" };
+        assert_eq!(saved, format!("● Session saved. You can come back any time.\n  Reopen: dcl --resume {id} --data-dir {path}\n  Pass the API key again when you reopen it.\n  Add --yolo again to keep bypass permissions."));
+        assert_eq!(running_notice("job", false), "● Running in the background\n  Follow it: /tasks show job");
+        assert!(running_notice("job", true).ends_with("Pending question: /tasks pending job"));
+    }
+
+    #[test]
     fn workflow_filters_do_not_treat_stale_or_cancelled_records_as_running() {
         for status in ["starting", "running"] {
             assert!(workflow_matches(status, "running"));
@@ -1427,8 +1507,28 @@ pub(crate) fn next_idle_input(session: &Session) -> Result<Option<deepseek_code_
     Ok(item)
 }
 
-/// Starts a turn for task notifications waiting at an idle prompt; the
-/// model reads them as the reference CLI's background command updates.
+#[derive(Debug, PartialEq, Eq)]
+enum WakeDisplay {
+    NotificationHeader(String),
+    UserPrompt(String),
+}
+
+fn wake_display(content: &serde_json::Value) -> Option<WakeDisplay> {
+    let prompt = deepseek_code_core::db::message_repo::prepare_user_message(content)
+        .map(|(text, _)| text)
+        .ok()
+        .or_else(|| content.as_str().map(ToOwned::to_owned))?;
+    if let Some(header) = wake_header(&prompt) {
+        return Some(WakeDisplay::NotificationHeader(header));
+    }
+    if prompt.trim().is_empty() {
+        return None;
+    }
+    Some(WakeDisplay::UserPrompt(prompt))
+}
+
+/// Starts a turn for task notifications or unread queued prompts waiting at an
+/// idle prompt; the model reads them as the next turn.
 pub(crate) async fn wake_for_notifications(cli: &crate::args::Cli, session: &mut Session, input: &mut Option<crate::terminal::input::TerminalInput>) -> Result<bool> {
     let Some(item) = next_idle_input(session)? else { return Ok(false); };
     // Another process may own the session even when this terminal was not
@@ -1440,8 +1540,14 @@ pub(crate) async fn wake_for_notifications(cli: &crate::args::Cli, session: &mut
         // Release any previous turn's handoff cursor position so the resumed
         // turn paints its status bar cleanly instead of misaligning on ConPTY.
         crate::terminal::release_handoff();
-        if let Some(header) = item.content.as_str().and_then(wake_header) {
-            let _ = crate::terminal::print_recorded(&format!("\n{header}"));
+        match wake_display(&item.content) {
+            Some(WakeDisplay::NotificationHeader(header)) => {
+                let _ = crate::terminal::print_recorded(&format!("\n{header}"));
+            }
+            Some(WakeDisplay::UserPrompt(prompt)) => {
+                let _ = crate::terminal::print_recorded_prompt(&prompt);
+            }
+            None => {}
         }
     }
     session.dispatch_input(cli,item,input).await?;
@@ -2443,5 +2549,27 @@ mod live_agent_tail_tests {
             Some("↳ Background command \"Assemble APK\" failed (exit code 1)")
         );
         assert_eq!(super::wake_header("regular user prompt"), None);
+    }
+
+    #[test]
+    fn wake_display_echoes_queued_user_prompts_and_keeps_notification_headers() {
+        let raw = "<task-notification>\n<task-id>abc</task-id>\n<output-file>/tmp/out</output-file>\n<status>completed</status>\n<summary>Background command done</summary>\n</task-notification>";
+        assert_eq!(
+            super::wake_display(&serde_json::json!(raw)),
+            Some(super::WakeDisplay::NotificationHeader(
+                "↳ Background command done".into()
+            ))
+        );
+        assert_eq!(
+            super::wake_display(&serde_json::json!("你看到的skill 有哪些地方需要更新吗?")),
+            Some(super::WakeDisplay::UserPrompt(
+                "你看到的skill 有哪些地方需要更新吗?".into()
+            ))
+        );
+        assert_eq!(
+            super::wake_display(&serde_json::json!([{"type": "text", "text": "follow-up with image"}])),
+            Some(super::WakeDisplay::UserPrompt("follow-up with image".into()))
+        );
+        assert_eq!(super::wake_display(&serde_json::json!("   ")), None);
     }
 }

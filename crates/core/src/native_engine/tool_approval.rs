@@ -128,6 +128,7 @@ impl ToolLoopExecutor {
                 | "ApplyPatch"
                 | "SearchReplace"
                 | "GlobReplace"
+                | "McpInstall"
                 | "Delete"
         ) || self.is_plan_document_tool(tool, input)
         {
@@ -253,7 +254,7 @@ impl ToolLoopExecutor {
         } else if self.is_plan_document_tool(tool, input) {
             manager.check_plan_document_permission(&context)
         } else {
-            let decision = manager.evaluate_permission(&context);
+            let decision = self.evaluate_tool_permission(manager, &context);
             if matches!(decision.result, PermissionResult::Denied(_))
                 && matches!(decision.origin, crate::permissions::DecisionOrigin::DefaultPrompt | crate::permissions::DecisionOrigin::NetworkBoundary)
                 && crate::permissions::PermissionManager::http_fetch_url(&context)
@@ -346,11 +347,19 @@ impl ToolLoopExecutor {
             .map_err(|error| anyhow!("Invalid approved tool input: {error}"))?;
         let paths_to_validate: Vec<&str> = if tool == "Read" {
             crate::tools::read::requested_paths(input)
+        } else if matches!(tool, "Grep" | "Glob") {
+            input["searches"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(input))
+                .iter()
+                .filter_map(|entry| entry["path"].as_str())
+                .collect()
         } else {
             let path_keys: &[&str] = match tool {
                 "Write" | "Edit" | "MultiEdit" => &["file_path"],
                 "NotebookEdit" => &["notebook_path", "path"],
-                "ListDir" | "Grep" | "Glob" => &["path"],
+                "ListDir" => &["path"],
                 "Bash" | "Shell" => &["cwd"],
                 "LSP" | "lsp" => &["filePath", "path"],
                 "worktree" | "EnterWorktree" => &["path", "name"],
@@ -445,6 +454,20 @@ impl ToolLoopExecutor {
                 .request_toolscript_approval(bridge, tool, input, id, hook_asks)
                 .await;
         }
+        // All approval hosts receive the same concrete destination. The GitHub
+        // tool checks this summary again before a push, even if gh changed hosts.
+        let push_input;
+        let input =
+            if tool == "GitHub" && input["operation"] == "pr_create" && input["push"] == true {
+                push_input = Box::pin(crate::tools::github::push_approval_input(
+                    &self.workspace_cwd,
+                    input,
+                ))
+                .await?;
+                &push_input
+            } else {
+                input
+            };
         let reviewed_policy = self
             .permission_manager
             .as_ref()
@@ -576,7 +599,7 @@ impl ToolLoopExecutor {
                             let message = if local_fetch {
                                 "Local WebFetch was not granted: no approval host is available in this session.".into()
                             } else { format!(
-                                "Permission to use {tool} was not granted: no approval host is available in this session. Grant it with --allowed-tools or a permission mode."
+                                "Permission to use {tool} was not granted: this non-interactive run has no approval host."
                             ) };
                             let _ = crate::native_engine::permission_response::respond(
                                 &self.permission_mailbox,
@@ -799,7 +822,9 @@ impl ToolLoopExecutor {
         {
             CallStep::Finished(result) => result,
             CallStep::Builtin(actual, approved) => {
-                self.run_prepared_builtin(tool, &actual, id, approved).await
+                self.run_prepared_builtin(tool, &actual, id, approved)
+                    .await
+                    .0
             }
         }
     }
@@ -812,7 +837,7 @@ impl ToolLoopExecutor {
         id: &str,
         message: &str,
     ) -> CallStep {
-        self.prepare_after_confirmation_with(tool, input, id, id, message)
+        self.prepare_after_confirmation_with(tool, input, id, id, message, &mut None)
             .await
     }
 
@@ -822,14 +847,15 @@ impl ToolLoopExecutor {
         input: &Value,
         id: &str,
         provider_id: &str,
-        _message: &str,
+        message: &str,
+        body_start: &mut Option<std::time::Instant>,
     ) -> CallStep {
         let actual = match self.request_tool_approval_with(tool, input, id).await {
             Ok(actual) => actual,
             Err(error) => {
                 return CallStep::Finished((
                     input.clone(),
-                    format!("Tool approval failed: {error:#}"),
+                    format!("Tool approval failed: {error:#} ({message})"),
                     true,
                 ))
             }
@@ -840,7 +866,8 @@ impl ToolLoopExecutor {
             id: id.into(),
             pre_tool_hook: false,
         });
-        let result = Box::pin(self.execute_tool_call_inner(tool, &actual, id, provider_id)).await;
+        let result =
+            Box::pin(self.dispatch_tool_call(tool, &actual, id, provider_id, body_start)).await;
         self.approved_call = None;
         result
     }

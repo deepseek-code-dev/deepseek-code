@@ -336,8 +336,7 @@ fn supervisor_command() -> Result<PathBuf> {
     }
     #[cfg(not(test))]
     {
-        Ok(std::env::current_exe()
-            .context("Locating the host executable for the PTY supervisor")?)
+        Ok(crate::executable::private()?)
     }
 }
 
@@ -484,8 +483,9 @@ pub(crate) fn spawn(
                 .map_err(std::io::Error::from)
         });
     }
-    let child = crate::foreground::launch(|| command.spawn())
-        .context("Starting the managed PTY supervisor")?;
+    let child =
+        crate::foreground::launch(|| command.spawn().map_err(crate::executable::start_error))
+            .context("Starting the managed PTY supervisor")?;
     let mut handle = SupervisorHandle {
         child,
         directory: directory.to_path_buf(),

@@ -15,10 +15,31 @@ pub struct StatusBarData {
     pub thread_name: Option<String>,
     pub context_usage: Option<String>,
     pub context_window: Option<u64>,
+    pub autocompact_tokens: Option<u64>,
+    pub context_note: Option<ContextNote>,
     pub cost: Option<String>,
     pub missing_workspace: bool,
     pub use_theme_colors: bool,
     pub items: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextNote {
+    pub text: String,
+    pub warning: bool,
+}
+
+fn context_note(used: u64, window: u64, threshold: Option<u64>) -> Option<ContextNote> {
+    let budget = threshold.unwrap_or(window);
+    let left = budget.saturating_sub(used) * 100 / budget.max(1);
+    (left <= 20).then(|| ContextNote {
+        text: if threshold.is_some() {
+            format!("{left}% until auto-compact")
+        } else {
+            format!("Context low ({left}% remaining)")
+        },
+        warning: left <= 5,
+    })
 }
 
 /// Format token counts compactly: `21300` -> `21.3k`, `256000` -> `256k`, `1000000` -> `1m`.
@@ -148,10 +169,13 @@ impl StatusBarData {
             return false;
         };
         let next = format_context_usage(used, window);
-        if self.context_usage == next {
+        // A rounded token counter can stay unchanged across a warning boundary.
+        let note = context_note(used, window, self.autocompact_tokens);
+        if self.context_usage == next && self.context_note == note {
             return false;
         }
         self.context_usage = next;
+        self.context_note = note;
         true
     }
 
@@ -400,6 +424,8 @@ mod tests {
             thread_name: Some("CLI session".into()),
             context_usage: Some("70.2K/512K (14%)".into()),
             context_window: Some(512_000),
+            autocompact_tokens: None,
+            context_note: None,
             cost: Some("$0.12".into()),
             missing_workspace: false,
             use_theme_colors: true,
@@ -555,6 +581,35 @@ mod tests {
             Some("(47.9k/258k)".into())
         );
         assert_eq!(format_context_usage(100, 0), None);
+    }
+
+    #[test]
+    fn context_note_tracks_live_usage_custom_budget_and_window_changes() {
+        let mut data = StatusBarData::default();
+        assert!(!data.update_context_usage(100_000));
+        assert_eq!(data.context_note, None);
+        data.context_window = Some(100_000);
+        data.autocompact_tokens = Some(60_000);
+        for left in [21, 20, 12, 6, 5, 0] {
+            assert!(data.update_context_usage(600 * (100 - left)));
+            let expected = (left <= 20).then(|| ContextNote {
+                text: format!("{left}% until auto-compact"),
+                warning: left <= 5,
+            });
+            assert_eq!(data.context_note, expected);
+        }
+        data.autocompact_tokens = None;
+        data.update_context_usage(95_000);
+        assert_eq!(data.context_note.as_ref().unwrap().text, "Context low (5% remaining)");
+        assert!(data.context_note.as_ref().unwrap().warning);
+        data.context_window = Some(500_000);
+        assert!(data.update_context_usage(95_000));
+        assert_eq!(data.context_note, None);
+        data.update_context_usage(395_000);
+        let rounded = data.context_usage.clone();
+        assert!(data.update_context_usage(395_001));
+        assert_eq!(data.context_usage, rounded);
+        assert!(data.context_note.is_some());
     }
 
     #[test]

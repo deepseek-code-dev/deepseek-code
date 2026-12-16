@@ -114,6 +114,12 @@ async fn start(responses: Vec<(&'static str, Value)>) -> Env {
 /// `std::process::Command::output` would deadlock both sides. The bound also
 /// guarantees cleanup if the child never exits.
 async fn run(env: &Env, prompt: &str, extra: &[&str]) -> std::process::Output {
+    let mut flags = vec!["--permission-mode"];
+    flags.extend_from_slice(extra);
+    run_with_flags(env, prompt, &flags).await
+}
+
+async fn run_with_flags(env: &Env, prompt: &str, flags: &[&str]) -> std::process::Output {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_dcl"));
     command
         .current_dir(&env.workspace)
@@ -133,9 +139,8 @@ async fn run(env: &Env, prompt: &str, extra: &[&str]) -> std::process::Output {
             "--print",
             "--output-format",
             "stream-json",
-            "--permission-mode",
         ])
-        .args(extra)
+        .args(flags)
         .args(["--", prompt])
         .env("APPLY_PATCH_FIXTURE_KEY", "fixture-only")
         .env("NO_PROXY", "127.0.0.1");
@@ -218,6 +223,55 @@ fn session_id(output: &std::process::Output, data: &Path) -> String {
         .expect("a session row")
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn bash_missing_command_reminder_survives_resume_and_ignores_other_failures() {
+    let call = |shell, command| ("Bash", json!({"shell": shell, "command": command}));
+    let env = start(vec![call("brush", "b3-absent-first")]).await;
+    let first = run(&env, "Run the first command", &["bypassPermissions"]).await;
+    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    let id = session_id(&first, &env.data);
+    let first_reply = last_tool_output(&env.fixture.requests.lock().unwrap()[1]).unwrap();
+    assert!(first_reply.contains("<system-reminder>b3-absent-first is not installed."), "{first_reply}");
+
+    // A fresh process, same session shard. Exercise both real shell wordings.
+    let next = start(vec![
+        call("bash", "b3-absent-first"),
+        call("bash", "b3-absent-second"),
+        call("brush", "false"),
+    ]).await;
+    let resumed_env = Env { data: env.data.clone(), workspace: env.workspace.clone(), ..next };
+    let second = run(&resumed_env, "Run the next commands", &["bypassPermissions", "--resume", &id]).await;
+    assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
+    let requests = resumed_env.fixture.requests.lock().unwrap();
+    let outputs: Vec<_> = requests.iter().skip(1).map(|r| last_tool_output(r).unwrap()).collect();
+    assert_eq!(outputs.len(), 3, "{outputs:?}");
+    assert!(outputs[0].contains("command not found") && !outputs[0].contains("is not installed"), "{}", outputs[0]);
+    assert!(outputs[1].contains("<system-reminder>b3-absent-second is not installed."), "{}", outputs[1]);
+    assert!(!outputs[2].contains("is not installed"), "{}", outputs[2]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_rg_missing_command_reminder_uses_the_shell_that_ran() {
+    // Identical diagnostics can come from a script even when the caller has rg.
+    // Do not depend on whether the test host installed an external executable.
+    let diagnostic = "printf 'bash: line 1: rg: command not found\\n' >&2; exit 127";
+    let env = start(vec![
+        ("Bash", json!({"shell":"brush", "command":diagnostic})),
+        ("Bash", json!({"shell":"bash", "command":diagnostic})),
+    ])
+    .await;
+    let output = run(&env, "Check the rg diagnostics", &["bypass"]).await;
+    assert!(output.status.success());
+    let requests = env.fixture.requests.lock().unwrap();
+    let brush = last_tool_output(&requests[1]).unwrap();
+    let bash = last_tool_output(&requests[2]).unwrap();
+    assert!(brush.contains("rg: command not found"), "{brush}");
+    assert!(!brush.contains("rg is not installed"), "{brush}");
+    assert!(bash.contains("<system-reminder>rg is not installed."), "{bash}");
+}
+
 const MIXED_PATCH: &str = "\
 *** Begin Patch
 *** Add File: sub/added.txt
@@ -240,6 +294,78 @@ fn write_mixed_tree(workspace: &Path) {
     std::fs::write(workspace.join("edit.txt"), "one\ntwo\n").unwrap();
     std::fs::write(workspace.join("del.txt"), "gone\n").unwrap();
     std::fs::write(workspace.join("move.txt"), "old\n").unwrap();
+}
+
+#[tokio::test]
+async fn namespaced_direct_read_resolves_once_and_unknown_still_fails() {
+    let args = json!({"file_path":"a.txt"});
+    let env = start(vec![("functions.Read", args.clone()), ("functions.functions.Read", args)]).await;
+    std::fs::write(env.workspace.join("a.txt"), "direct sentinel").unwrap();
+    let output = run(&env, "read the file", &["bypass"]).await;
+    assert!(output.status.success());
+    let requests = env.fixture.requests.lock().unwrap();
+    assert!(last_tool_output(&requests[1]).unwrap().contains("direct sentinel"));
+    assert!(last_tool_output(&requests[2]).unwrap().contains("Unknown tool: functions.Read"));
+}
+
+#[tokio::test]
+async fn unread_patch_tells_the_model_to_read_the_file_before_retrying() {
+    let patch = json!({"patch": "*** Begin Patch\n*** Update File: edit.txt\n@@\n-old\n+new\n*** End Patch"});
+    let env = start(vec![
+        ("ApplyPatch", patch.clone()),
+        ("Read", json!({"file_path": "edit.txt"})),
+        ("ApplyPatch", patch),
+    ])
+    .await;
+    let path = env.workspace.join("edit.txt");
+    std::fs::write(&path, "old\n").unwrap();
+    tool_loading::enable(&env.data, &["ApplyPatch"]);
+    let output = run(&env, "update edit.txt", &["accept-edits"]).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = env.fixture.requests.lock().unwrap();
+    let definition = requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| &tool["function"])
+        .find(|function| function["name"] == "ApplyPatch")
+        .unwrap();
+    assert!(definition["description"]
+        .as_str()
+        .unwrap()
+        .contains("First call `Read`"));
+    let error = last_tool_output(&requests[1]).expect("rejected patch result");
+    assert!(
+        error.contains("edit.txt") && error.contains("Call Read"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "new\n");
+}
+
+#[tokio::test]
+async fn both_full_replacement_forms_require_a_read_and_apply_as_one_update() {
+    for delete in ["", "*** Delete File: edit.txt\n"] {
+        let patch = json!({"patch":format!("*** Begin Patch\n{delete}*** Add File: edit.txt\n+replacement\n*** End Patch")});
+        let env = start(vec![
+            ("ApplyPatch", patch.clone()),
+            ("Read", json!({"file_path":"edit.txt"})),
+            ("ApplyPatch", patch),
+        ]).await;
+        let path = env.workspace.join("edit.txt");
+        std::fs::write(&path, "original sentinel\n").unwrap();
+        tool_loading::enable(&env.data, &["ApplyPatch"]);
+        let output = run(&env, "replace edit.txt", &["bypass"]).await;
+        assert!(output.status.success());
+        let requests = env.fixture.requests.lock().unwrap();
+        assert!(last_tool_output(&requests[1]).unwrap().contains("Call Read"));
+        assert!(last_tool_output(&requests[2]).unwrap().contains("original sentinel"));
+        assert!(last_tool_output(&requests[3]).unwrap().contains("1 updated"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement\n");
+    }
 }
 
 #[tokio::test]
@@ -291,12 +417,27 @@ async fn mixed_patch_applies_through_the_engine_and_persists_one_call() {
     // counts and unresolved state but not the bulk per-file diff rows.
     let requests = env.fixture.requests.lock().unwrap();
     let model_output = last_tool_output(&requests[2]).expect("tool message");
-    let model_value = tool_json(&Value::String(model_output));
-    assert_eq!(model_value["applied"].as_array().unwrap().len(), 4);
-    assert!(model_value["file_change"].is_null());
-    for change in model_value["changes"].as_array().unwrap() {
-        assert!(change.get("file_change").is_none(), "{change}");
-    }
+    let workspace = env.workspace.canonicalize().unwrap();
+    let path = |file: &str| {
+        let target = workspace.join(file);
+        deepseek_code_core::fs::display_paths(&target.to_string_lossy()).into_owned()
+    };
+    assert!(!model_output.contains(r"\\?\"), "{model_output}");
+    assert_eq!(
+        value["applied"][1]["path"],
+        workspace.join("edit.txt").to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        model_output.lines().collect::<Vec<_>>(),
+        [
+            "Applied 4 change(s): 1 added, 1 updated, 1 deleted, 1 moved".to_owned(),
+            "Applied:".to_owned(),
+            format!("- added: {}", path("sub/added.txt")),
+            format!("- updated: {}", path("edit.txt")),
+            format!("- deleted: {}", path("del.txt")),
+            format!("- moved: {} -> {}", path("move.txt"), path("moved.txt")),
+        ]
+    );
     drop(requests);
 
     // The persisted record (what the UI/rewind reads) keeps the diff metadata.
@@ -686,6 +827,175 @@ async fn accept_edits_persisted_confirmation_blocks_apply_patch_and_edit_alike()
             "{case}: {text}"
         );
     }
+}
+
+#[tokio::test]
+async fn full_access_patches_a_sibling_via_parent_components_after_read() {
+    let patch = json!({"patch": "*** Begin Patch\n*** Update File: ../docs/page.md\n@@\n-before\n+after\n*** Add File: ../docs/new/page.md\n+new\n*** End Patch"});
+    let env = start(vec![
+        ("ApplyPatch", patch.clone()),
+        ("Read", json!({"file_path":"../docs/page.md"})),
+        ("ApplyPatch", patch),
+    ])
+    .await;
+    let docs = env._temp.path().join("docs");
+    std::fs::create_dir(&docs).unwrap();
+    std::fs::write(docs.join("page.md"), "before\n").unwrap();
+    tool_loading::enable(&env.data, &["ApplyPatch"]);
+    let output = run_with_flags(&env, "update sibling docs", &["--yolo"]).await;
+    assert!(output.status.success(), "{output:?}");
+    let requests = env.fixture.requests.lock().unwrap();
+    let first = last_tool_output(&requests[1]).unwrap();
+    assert!(first.contains("Call Read"), "{first}");
+    assert_eq!(std::fs::read(docs.join("page.md")).unwrap(), b"after\n");
+    assert_eq!(std::fs::read(docs.join("new/page.md")).unwrap(), b"new\n");
+}
+
+#[tokio::test]
+async fn only_full_access_can_patch_an_external_file_after_reading_it() {
+    for full_access in [true, false] {
+        let outside = tempfile::tempdir().unwrap();
+        let path = outside.path().canonicalize().unwrap().join("config.json");
+        std::fs::write(&path, "before\n").unwrap();
+        let target =
+            deepseek_code_core::fs::display_paths(path.to_str().unwrap()).replace('\\', "/");
+        let patch = json!({"patch": format!(
+            "*** Begin Patch\n*** Update File: {target}\n@@\n-before\n+after\n*** End Patch"
+        )});
+        let env = start(vec![
+            ("ApplyPatch", patch.clone()),
+            ("Read", json!({"file_path": target})),
+            ("ApplyPatch", patch),
+        ])
+        .await;
+        tool_loading::enable(&env.data, &["ApplyPatch"]);
+        let flags: &[&str] = if full_access {
+            &["--yolo"]
+        } else {
+            &["--permission-mode", "bypass"]
+        };
+        let output = run_with_flags(&env, "update external config", flags).await;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let requests = env.fixture.requests.lock().unwrap();
+        let first = last_tool_output(&requests[1]).unwrap();
+        let last = last_tool_output(&requests[3]).unwrap();
+        if full_access {
+            assert!(first.contains("Call Read"), "{first}");
+            assert!(last.contains("1 updated"), "{last}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
+        } else {
+            assert!(last.contains("outside the trusted"), "{last}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "before\n");
+        }
+        for message in [first, last] {
+            assert!(!message.contains(r"\\?\"), "{message}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn full_access_edits_a_workspace_skill_without_an_approval_host() {
+    let (env, output) = edit_skill(&["--yolo"]).await;
+    let events = stdout_events(&output);
+    assert_eq!(tool_result(&events, "ApplyPatch")["is_error"], false);
+    assert_eq!(
+        std::fs::read(env.workspace.join(SKILL)).unwrap(),
+        b"after\n"
+    );
+    let result = events.iter().find(|e| e["type"] == "result").unwrap();
+    assert_eq!(result["permission_denials"], json!([]));
+}
+
+#[tokio::test]
+async fn headless_skill_edit_names_the_path_and_missing_approval_host() {
+    for mode in ["accept-edits", "ask"] {
+        let (env, output) =
+            edit_skill(&["--permission-mode", mode, "--allowed-tools", "Read"]).await;
+        let events = stdout_events(&output);
+        let call = tool_result(&events, "ApplyPatch");
+        assert_eq!(call["is_error"], true);
+        let reason = call["output"].as_str().unwrap();
+        assert!(
+            reason.contains("non-interactive") && reason.contains("requires confirmation"),
+            "{reason}"
+        );
+        assert!(reason.replace('\\', "/").contains(SKILL), "{reason}");
+        assert!(
+            !reason.contains("outside this run's allowed tools"),
+            "{reason}"
+        );
+        assert_eq!(
+            std::fs::read(env.workspace.join(SKILL)).unwrap(),
+            b"before\n"
+        );
+    }
+}
+
+const SKILL: &str = ".agents/skills/x/SKILL.md";
+
+async fn edit_skill(flags: &[&str]) -> (Env, std::process::Output) {
+    let patch =
+        format!("*** Begin Patch\n*** Update File: {SKILL}\n@@\n-before\n+after\n*** End Patch");
+    let env = start(vec![
+        ("Read", json!({"file_path": SKILL})),
+        ("ApplyPatch", json!({"patch": patch})),
+    ])
+    .await;
+    let path = env.workspace.join(SKILL);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "before\n").unwrap();
+    tool_loading::enable(&env.data, &["ApplyPatch"]);
+    let output = run_with_flags(&env, "edit the workspace skill", flags).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (env, output)
+}
+
+#[tokio::test]
+async fn headless_ordinary_edit_outside_launch_grants_keeps_allowed_tools_reason() {
+    let env = start(vec![(
+        "ApplyPatch",
+        json!({"patch": "*** Begin Patch\n*** Add File: normal.txt\n+new\n*** End Patch"}),
+    )])
+    .await;
+    tool_loading::enable(&env.data, &["ApplyPatch"]);
+    let output = run(&env, "add normal.txt", &["ask", "--allowed-tools", "Read"]).await;
+    let events = stdout_events(&output);
+    let call = tool_result(&events, "ApplyPatch");
+    assert_eq!(call["is_error"], true);
+    assert!(
+        call["output"]
+            .as_str()
+            .unwrap()
+            .contains("ApplyPatch is outside this run's allowed tools"),
+        "{call}"
+    );
+    assert!(!env.workspace.join("normal.txt").exists());
+}
+
+#[tokio::test]
+async fn accept_edits_can_add_a_workspace_experience_entry() {
+    let env = start(vec![(
+        "ApplyPatch",
+        json!({"patch": "*** Begin Patch\n*** Add File: .agents/experience/x.md\n+Verified fix\n*** End Patch"}),
+    )])
+    .await;
+    tool_loading::enable(&env.data, &["ApplyPatch"]);
+    let output = run(&env, "record the fix", &["accept-edits"]).await;
+    let events = stdout_events(&output);
+    let result = tool_result(&events, "ApplyPatch");
+    assert_eq!(result["is_error"], false, "{result}");
+    assert_eq!(
+        std::fs::read_to_string(env.workspace.join(".agents/experience/x.md")).unwrap(),
+        "Verified fix\n"
+    );
 }
 
 #[tokio::test]

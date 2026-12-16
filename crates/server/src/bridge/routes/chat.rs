@@ -280,6 +280,7 @@ pub(super) async fn start_authorized_chat(
         let mut origins = deepseek_code_core::services::tool_history::ToolOrigins::new();
         let mut request_links = deepseek_code_core::services::tool_history::ToolRequestLinks::new();
         let mut arguments = std::collections::HashMap::new();
+        let mut durations = std::collections::HashMap::new();
 
         loop {
             let next = tokio::select! {
@@ -334,8 +335,9 @@ pub(super) async fn start_authorized_chat(
                     let content=full_text.clone();
                     let origin=origins.get(tool_use_id).map(|o|(tool_use_id.clone(),o.clone())).into_iter().collect();
                     let link=request_links.get(tool_use_id).map(|l|(tool_use_id.clone(),l.clone())).into_iter().collect();
+                    let duration=durations.get(tool_use_id).map(|ms|(tool_use_id.clone(),*ms)).into_iter().collect();
                     let saved=tokio::task::spawn_blocking(move || writer.save_segment(&message,SegmentUpdate {
-                        text:Some(&content),tools:std::slice::from_ref(&tool),origins:Some(&origin),request_links:Some(&link),..Default::default()
+                        text:Some(&content),tools:std::slice::from_ref(&tool),origins:Some(&origin),request_links:Some(&link),durations:Some(&duration),..Default::default()
                     })).await;
                     if !matches!(saved,Ok(Ok(()))) {tracing::error!("Could not persist tool result: {saved:?}");}
                 }
@@ -343,6 +345,9 @@ pub(super) async fn start_authorized_chat(
             let event_data = match event {
                 crate::native_engine::tool_loop::EngineEvent::CompactionCompleted(report) => {
                     Some(serde_json::json!({"type":"compaction_notice","message":report.notice().join("\n")}))
+                }
+                crate::native_engine::tool_loop::EngineEvent::MediaNotice(message) => {
+                    Some(serde_json::json!({"type":"media_notice","message":message}))
                 }
                 crate::native_engine::tool_loop::EngineEvent::CompactionNotice(message) => {
                     Some(serde_json::json!({"type":"compaction_notice","message":message}))
@@ -371,7 +376,7 @@ pub(super) async fn start_authorized_chat(
                 crate::native_engine::tool_loop::EngineEvent::ContextReset { session_id, boundary_id, assistant_id: reserved, reason } => {
                     if session_id == conv_id {
                         if let Err(error) = history.save_segment(&assistant_id, SegmentUpdate {
-                            placement: SegmentPlacement::Before(&boundary_id), text: Some(&full_text), thinking: Some(""),
+                            placement: SegmentPlacement::Before(&boundary_id), text: Some(&full_text), thinking: Some(""), durations:Some(&durations),
                             tools: &tools, origins:Some(&origins), request_links:Some(&request_links), snapshots:Some(&serde_json::json!(request_snapshots)), ..Default::default()
                         }) {
                             terminal_event = Some(serde_json::json!({"type":"error","error":format!("Cannot archive planning context: {error:#}")}));
@@ -385,6 +390,7 @@ pub(super) async fn start_authorized_chat(
                             }
                         };
                         full_text.clear(); tools.clear(); origins.clear(); request_links.clear(); arguments.clear(); request_snapshots.clear();
+                        durations.clear();
                         run.reset_progress();
                         run.set_turn(turn.record(), &assistant_id);
                         if matches!(reason, crate::native_engine::tool_loop::ContextResetReason::PlanApproval) {
@@ -405,6 +411,7 @@ pub(super) async fn start_authorized_chat(
                             tools: &tools,
                             origins: Some(&origins),
                             request_links: Some(&request_links),
+                            durations: Some(&durations),
                             snapshots: Some(&serde_json::json!(request_snapshots)),
                             ..Default::default()
                         }) {
@@ -418,6 +425,7 @@ pub(super) async fn start_authorized_chat(
                             }
                         };
                         full_text.clear(); tools.clear(); origins.clear(); request_links.clear(); arguments.clear(); request_snapshots.clear();
+                        durations.clear();
                         run.reset_progress();
                         run.set_turn(turn.record(), &assistant_id);
                     }
@@ -506,9 +514,13 @@ pub(super) async fn start_authorized_chat(
                         "delta": delta,
                     }))
                 }
+                EngineEvent::ToolBodyDuration { tool_use_id, duration_ms } => {
+                    durations.insert(tool_use_id, duration_ms);
+                    None
+                }
                 crate::native_engine::tool_loop::EngineEvent::ToolUseDone { tool_use_id, tool_name, tool_input, output, is_error } => {
                     tracing::info!(module = "Chat", "Tool use completed: {} ({}) is_error={}", tool_name, tool_use_id, is_error);
-                    Some(serde_json::json!({
+                    let mut done = serde_json::json!({
                         "type": "tool_use_done",
                         "tool_use_id": tool_use_id,
                         "tool_name": tool_name,
@@ -516,7 +528,9 @@ pub(super) async fn start_authorized_chat(
                         "output": output,
                         "content": output,
                         "is_error": is_error,
-                    }))
+                    });
+                    if let Some(ms) = durations.get(&tool_use_id) { done["duration_ms"] = serde_json::json!(ms); }
+                    Some(done)
                 }
                 crate::native_engine::tool_loop::EngineEvent::MessageDelta { stop_reason } => {
                     Some(serde_json::json!({
@@ -558,6 +572,7 @@ pub(super) async fn start_authorized_chat(
                         "planApprovalRequest": tool_input.get("planApprovalRequest"),
                         "questions": [{
                             "question": question,
+                            "multiSelect": tool_input["multiSelect"].as_bool().unwrap_or(false),
                             "options": options_json
                         }],
                     }))
@@ -666,6 +681,7 @@ pub(super) async fn start_authorized_chat(
             let saved = tokio::task::spawn_blocking(move || {
                 history.save_segment(&assistant_id,SegmentUpdate {
                     placement: SegmentPlacement::Final {observed_boundary:observed_plan_boundary.as_deref()},
+                    durations:Some(&durations),
                     text: Some(&full_text),tools:&tools,origins:Some(&origins),request_links:Some(&request_links),snapshots:Some(&serde_json::json!(request_snapshots)),..Default::default()
                 })
             }).await;
@@ -774,8 +790,14 @@ async fn chat_stream_handler(
     Ok(response)
 }
 
+// Match normalize_user_content's 32 MiB limit, with room for the JSON envelope.
+pub(super) const INPUT_BODY_BYTES: usize = 33 * 1024 * 1024;
+
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/api/chat", post(chat_handler))
+        .route(
+            "/api/chat",
+            post(chat_handler).layer(axum::extract::DefaultBodyLimit::max(INPUT_BODY_BYTES)),
+        )
         .route("/api/chat/stream", get(chat_stream_handler))
 }

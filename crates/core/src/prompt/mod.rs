@@ -7,6 +7,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+pub(crate) mod file_editing;
+pub(crate) mod knowledge;
+
 const SELF_HOSTED_IDENTITY_BLOCK: &str = r#"<identity>
 You are an AI assistant running in the deepseek-code desktop app, powered by a native Rust tool engine and the user's selected model provider. You help with everyday questions, research, writing, files, and software projects. Only use capabilities present in the tools supplied with the current request.
 
@@ -39,7 +42,6 @@ const SCOPE_GUIDANCE: [&str; 5] = [
     include_str!("session-memory.md"),
     include_str!("profile-memory.md"),
 ];
-const CODE_BEHAVIOR: &str = include_str!("code.md");
 const SUBAGENT_GUIDANCE: &str = include_str!("subagent.md");
 
 pub mod code;
@@ -103,48 +105,16 @@ pub fn default_system_prompt(_profile: PromptProfile, name: &str) -> String {
 }
 
 /// The CLI's constant runtime facts, included only for a standalone frontend.
-pub const STANDALONE_FRONTEND: &str = "Launched using the dcl command and running directly in a terminal. No Desktop window or Bridge server.";
+pub const STANDALONE_FRONTEND: &str = "# Runtime\nLaunched using the dcl command and running directly in a terminal. No Desktop window or Bridge server.";
 
-/// Static shell and tool-batching tips for the session system prompt.
-pub const SESSION_TIPS: &str = r#"Shell & tool-batching tips for this session:
-- Combine sequential shell steps into ONE `Bash` call using `&&` (dependent steps), `;` with `echo '---'` (independent checks), `for` loops, or a self-contained multi-line script (~5–15 lines) when a workflow has variables, predictable fallbacks (missing dir, locked target), and final verification—instead of serial single-command turns. For repetitive short checks or CLI/UI verifications (e.g. `adb`/`dsb`/`curl`/inspect runs), batch multiple assertions or state queries into one script or single JSON-returning evaluation rather than dozens of 1-command turns. Use `set -euo pipefail` in Bash (or check `$LASTEXITCODE` and `try/catch` in PowerShell), and keep unrelated or high-risk irreversible actions separate.
-  Examples (1 call instead of 5–10 separate turns):
-  - Multi-target inspection: `for d in svc-a svc-b; do echo "== $d"; git -C "$d" branch --show-current; git -C "$d" status --short | head -20; done; echo '---'; node -v; pnpm -v`
-  - Build, install & verify script:
-    ```bash
-    set -euo pipefail
-    src="target/release/app.exe"; dst="/d/bin/app.exe"
-    cargo build --release --locked --bin app
-    mkdir -p "$(dirname "$dst")"
-    cp -f "$src" "$dst" 2>/dev/null || { mv -f "$dst" "$dst.old" && cp -f "$src" "$dst"; }
-    ls -la "$src" "$dst" && "$dst" --version
-    ```
-- When `.codegraph/codegraph.db` is READY, reach for the `codegraph` CLI first (`codegraph explore "<symbols or question>"`, `codegraph node <name>`, `codegraph callers|callees|impact <symbol>`) for symbol lookup, call chains, and change impact instead of serial `Grep`/`Bash` hops.
-- Keep `Read`/`Grep`/`Glob` for reading and searching source files; read multiple related files in one `Read` call with `files` (e.g. `Read({"files":[{"file_path":"src/a.ts"},{"file_path":"src/b.ts","offset":1,"limit":120}]})`) or batch calls in parallel in one turn. When chaining file search/read directly with shell commands or pipes, use `dc-glob`, `dc-grep`, and `dc-read`—the shell CLI equivalents of the built-in `Glob`, `Grep`, and `Read` tools (same `.gitignore`, mtime sort, and line numbers; e.g. `dc-grep "HeaderBar" src --glob "*.vue" | head -20 && dc-read src/App.vue --offset 1 --limit 60`; use native `Read` for images)—instead of raw `cat`/`sed`/`head`/`tail`/`grep`/`find`.
-- Foreground `Bash` persists `cwd` across calls: once you `cd` into a directory, do not repeat `cd <dir> &&` on every command; use `(cd <dir> && ...)` or `git -C <dir>` for one-off directory switches. Explicit background tasks (`run_in_background: true`) still start in the workspace root.
-- Foreground `Bash` kills its entire process tree (including auto-spawned helper daemons) when the call ends. Start any long-running service that must survive across calls (e.g. a frontend dev server like `vite`/`pnpm dev`, a backend server, or a local daemon) with `detach: true`, and never poll background jobs with `sleep`.
-- File placement: for project-related files, do NOT write them to the OS temp directory (`/tmp`, `$TEMP`, `AppData\Local\Temp`); write project-related temporary/scratch files under `./temp/`, project-related non-temporary files under `./permanent/`, and documentation under `./docs/` in the current workspace."#;
-
-/// Brush-specific variant of [`SESSION_TIPS`]: uses Windows drive paths (`D:/...`)
-/// instead of MSYS2 `/d/...` paths so examples match brush's actual path syntax.
-pub const SESSION_TIPS_BRUSH: &str = r#"Shell & tool-batching tips for this session:
-- Combine sequential shell steps into ONE `Bash` call using `&&` (dependent steps), `;` with `echo '---'` (independent checks), `for` loops, or a self-contained multi-line script (~5–15 lines) when a workflow has variables, predictable fallbacks (missing dir, locked target), and final verification—instead of serial single-command turns. For repetitive short checks or CLI/UI verifications (e.g. `adb`/`dsb`/`curl`/inspect runs), batch multiple assertions or state queries into one script or single JSON-returning evaluation rather than dozens of 1-command turns. Use `set -euo pipefail` in Bash (or check `$LASTEXITCODE` and `try/catch` in PowerShell), and keep unrelated or high-risk irreversible actions separate.
-  Examples (1 call instead of 5–10 separate turns; in brush use Windows drive paths like `D:/...`, not MSYS2 `/d/...`):
-  - Multi-target inspection: `for d in svc-a svc-b; do echo "== $d"; git -C "$d" branch --show-current; git -C "$d" status --short | head -20; done; echo '---'; node -v; pnpm -v`
-  - Build, install & verify script:
-    ```bash
-    set -euo pipefail
-    src="target/release/app.exe"; dst="D:/bin/app.exe"
-    cargo build --release --locked --bin app
-    mkdir -p "$(dirname "$dst")"
-    cp -f "$src" "$dst" 2>/dev/null || { mv -f "$dst" "$dst.old" && cp -f "$src" "$dst"; }
-    ls -la "$src" "$dst" && "$dst" --version
-    ```
-- When `.codegraph/codegraph.db` is READY, reach for the `codegraph` CLI first (`codegraph explore "<symbols or question>"`, `codegraph node <name>`, `codegraph callers|callees|impact <symbol>`) for symbol lookup, call chains, and change impact instead of serial `Grep`/`Bash` hops.
-- Keep `Read`/`Grep`/`Glob` for reading and searching source files; read multiple related files in one `Read` call with `files` (e.g. `Read({"files":[{"file_path":"src/a.ts"},{"file_path":"src/b.ts","offset":1,"limit":120}]})`) or batch calls in parallel in one turn. When chaining file search/read directly with shell commands or pipes, use `dc-glob`, `dc-grep`, and `dc-read`—the shell CLI equivalents of the built-in `Glob`, `Grep`, and `Read` tools (same `.gitignore`, mtime sort, and line numbers; e.g. `dc-grep "HeaderBar" src --glob "*.vue" | head -20 && dc-read src/App.vue --offset 1 --limit 60`; use native `Read` for images)—instead of raw `cat`/`sed`/`head`/`tail`/`grep`/`find`.
-- Foreground `Bash` persists `cwd` across calls: once you `cd` into a directory, do not repeat `cd <dir> &&` on every command; use `(cd <dir> && ...)` or `git -C <dir>` for one-off directory switches. Explicit background tasks (`run_in_background: true`) still start in the workspace root.
-- Foreground `Bash` kills its entire process tree (including auto-spawned helper daemons) when the call ends. Start any long-running service that must survive across calls (e.g. a frontend dev server like `vite`/`pnpm dev`, a backend server, or a local daemon) with `detach: true`, and never poll background jobs with `sleep`.
-- File placement: for project-related files, do NOT write them to the OS temp directory (`/tmp`, `$TEMP`, `AppData\Local\Temp`); write project-related temporary/scratch files under `./temp/`, project-related non-temporary files under `./permanent/`, and documentation under `./docs/` in the current workspace."#;
+const SESSION_TIPS_TEMPLATE: &str = r#"# Shell and tool batching
+- Batch independent tool calls in one turn. Prefer each tool's batch parameter first; for remaining independent calls, send them together as parallel tool calls in one response. Wait for prerequisites and isolate risky actions.
+- Use `Read` (`files`: up to 20 text files, each with `file_path` and optional `offset`/`limit`) and `Grep`/`Glob` (`searches`: up to 20). Do not mix batch and single arguments. Read whole files or substantial ranges once, not tiny slices. The line number and tab prefix are not file content. Use native `Read` for images; never claim to see unavailable images.
+- Read web pages using `WebFetch` with `urls` for up to 10 pages sharing a question (`url` for one). Use `WebSearch` with `queries` for up to 5 searches sharing domain filters.
+- Combine sequential shell steps into ONE `Bash` call (`&&` for dependencies, `;` for independent checks). For repetitive short checks or CLI/UI verifications use a loop or one script. Use `set -euo pipefail` in Bash or `$LASTEXITCODE` and `try/catch` in PowerShell. For shell pipelines use `rg`, `dc-glob`, `dc-read` instead of `grep/find/cat/sed/head/tail`.{drive_hint}
+- Foreground `Bash` persists `cwd` across calls; use `(cd dir && ...)` or `git -C dir` for one-off changes. Its process tree ends with the call. Use `detach: true` for persistent services; `run_in_background: true` for finite jobs starting at the workspace root.
+- Never poll with `sleep` or `TaskGet`. Background Bash commands and agents automatically notify and wake you on completion. Never call `TaskGet` to wait or check whether they have finished, even once. Continue independent work or end your turn immediately if nothing remains. After notification, read the provided output file if available. Use non-blocking `TaskGet` only when intermediate output is genuinely needed or you suspect a stalled task.
+- Keep project scratch files in `./temp/`, permanent files in `./permanent/`, and documentation in `./docs/`, not the OS temp directory."#;
 
 /// The lead-in of the reminder that lists tools ToolLoad can load.
 pub const LOADABLE_TOOLS_LEAD_IN: &str =
@@ -154,7 +124,7 @@ pub const LOADABLE_TOOLS_LEAD_IN: &str =
 /// the only place the invocation rule lives, so it names the exact argument,
 /// covers questions about skills themselves, and forbids reading a skill's
 /// files or the CLI instead.
-pub const SKILLS_LEAD_IN: &str = "Available skills: invoke the Skill tool with {\"skill\":\"<name>\"} and optional args; its instructions come back immediately in this turn. Use it when the user asks what a skill does, where skills live, or how to create or load one. Do not open a skill's SKILL.md or INSTRUCTIONS.md with Read or Bash instead: fork isolation and approved shell context must run through the tool.";
+pub const SKILLS_LEAD_IN: &str = "Available skills: invoke the Skill tool with {\"skill\":\"<name>\"} and optional args, or load several at once with {\"skills\":[\"a\",{\"skill\":\"b\",\"args\":\"target\"}]}. Instructions come back in this turn. Use it when the user asks what a skill does, where skills live, or how to create or load one. Do not open a skill's SKILL.md or INSTRUCTIONS.md with Read or Bash instead: fork isolation and approved shell context must run through the tool.";
 
 /// The only behavioral instruction for project experience entries. It lives
 /// here, never in the system prompt or a project's AGENTS.md.
@@ -390,8 +360,8 @@ pub fn codegraph_workspace_status(workspace: &Path) -> CodeGraphIndexStatus {
     CodeGraphIndexStatus::NotGitRepo
 }
 
-fn codegraph_status_note(workspace: &Path) -> &'static str {
-    match codegraph_workspace_status(workspace) {
+fn codegraph_status_note(workspace: &Path) -> Option<&'static str> {
+    Some(match codegraph_workspace_status(workspace) {
         CodeGraphIndexStatus::Ready(_) => {
             "\n\nWorkspace CodeGraph index: READY (`.codegraph/codegraph.db` exists). Query directly with `codegraph explore|node|callers|callees|impact` — skip `codegraph status` / `codegraph init`."
         }
@@ -401,10 +371,8 @@ fn codegraph_status_note(workspace: &Path) -> &'static str {
         CodeGraphIndexStatus::GitUninitialized(_) => {
             "\n\nWorkspace CodeGraph index: NOT INITIALIZED in this git repository (`.codegraph/codegraph.db` is missing). Run `codegraph init -y` first to build the local index, then query with `codegraph explore|node|callers|callees|impact`."
         }
-        CodeGraphIndexStatus::NotGitRepo => {
-            "\n\nWorkspace CodeGraph index: NOT INITIALIZED (not a git repository; skip `codegraph init` and use parallel `Read`/`Grep`/`Glob`)."
-        }
-    }
+        CodeGraphIndexStatus::NotGitRepo => return None,
+    })
 }
 
 /// Full skill bodies for the first-turn context from every skill whose
@@ -418,9 +386,8 @@ pub fn inline_skill_blocks(
     inline_skill_blocks_for_workspace(skills, None)
 }
 
-/// Like [`inline_skill_blocks`], additionally enriching the `codegraph` skill
-/// block with a one-line factual status of the workspace's `.codegraph` index
-/// when `workspace` is provided.
+/// Like [`inline_skill_blocks`], but when a workspace is provided, append its
+/// index status to `codegraph` or omit the skill if it has neither Git nor an index.
 pub fn inline_skill_blocks_for_workspace(
     skills: &BTreeMap<String, crate::skills::discovery::SkillCommand>,
     workspace: Option<&Path>,
@@ -437,7 +404,7 @@ pub fn inline_skill_blocks_for_workspace(
             let mut body = body.to_owned();
             if skill.name == "codegraph" {
                 if let Some(ws) = workspace {
-                    body.push_str(codegraph_status_note(ws));
+                    body.push_str(codegraph_status_note(ws)?);
                 }
             }
             Some((skill.name.clone(), body))
@@ -552,6 +519,7 @@ pub fn changes_reminder(
     updated_skills: Vec<String>,
     new_experience: Vec<String>,
     removed_experience: Vec<String>,
+    knowledge: Vec<String>,
 ) -> Option<String> {
     let mut lines = Vec::new();
     if !now_loadable.is_empty() {
@@ -582,12 +550,36 @@ pub fn changes_reminder(
             removed_experience.join(", ")
         ));
     }
+    lines.extend(knowledge);
+    change_lines_reminder(lines)
+}
+
+pub(crate) fn change_lines_reminder(lines: Vec<String>) -> Option<String> {
     (!lines.is_empty()).then(|| format!("<system-reminder>\n{}\n</system-reminder>", lines.join("\n")))
 }
 
-/// The session's date as its own reminder.
-pub fn date_reminder(date: &str) -> String {
-    format!("<system-reminder>\nToday's date is {date}.\n</system-reminder>")
+/// The session's date and time as its own reminder. `stamp` is normally
+/// [`date_time_stamp`], e.g. `Fri 2026-12-11 14:30:00 (UTC+8)`.
+pub fn date_reminder(stamp: &str) -> String {
+    format!("<system-reminder>\nThe current date and time is {stamp}.\n</system-reminder>")
+}
+
+/// Formats a local time as `Fri 2026-12-11 14:30:00 (UTC+8)`; minutes appear
+/// in the offset only when non-zero (`UTC+5:30`, `UTC-3`).
+pub fn date_time_stamp<Tz: chrono::TimeZone>(now: &chrono::DateTime<Tz>) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    use chrono::Offset as _;
+    let seconds = now.offset().fix().local_minus_utc();
+    let sign = if seconds < 0 { '-' } else { '+' };
+    let (hours, minutes) = (seconds.abs() / 3600, seconds.abs() % 3600 / 60);
+    let offset = if minutes == 0 {
+        format!("UTC{sign}{hours}")
+    } else {
+        format!("UTC{sign}{hours}:{minutes:02}")
+    };
+    format!("{} ({offset})", now.format("%a %Y-%m-%d %H:%M:%S"))
 }
 
 /// Structured provenance describing where a session was initiated and by whom.
@@ -712,6 +704,7 @@ pub struct SessionReminders {
     pub resident_indexes: Vec<String>,
     /// The project experience index, frozen on the first request.
     pub experience: Option<String>,
+    pub knowledge: Option<String>,
     /// The tools ToolLoad can load, frozen on the first request.
     pub loadable_tools: Option<String>,
     /// The model-invocable skills, frozen on the first request.
@@ -731,18 +724,15 @@ pub struct SessionReminders {
 /// Only host-classified rules belong in the system prompt. Never infer provenance
 /// from reminder tags: catalogs, memory, skill bodies and messages can contain them too.
 impl SessionReminders {
-    pub(crate) fn is_brush_shell(&self) -> bool {
-        self.environment
-            .as_deref()
-            .is_some_and(|env| env.lines().any(|line| line.trim() == "- Shell: brush"))
-    }
-
-    pub(crate) fn session_tips(&self) -> &'static str {
-        if self.is_brush_shell() {
-            SESSION_TIPS_BRUSH
+    fn session_tips(&self) -> String {
+        let environment = self.environment.as_deref().unwrap_or_default();
+        let has_fact = |fact: &str| environment.lines().any(|line| line.trim() == fact);
+        let hint = if has_fact("- Platform: windows") && has_fact("- Shell: brush") {
+            " In brush use Windows drive paths like `D:/...`, not MSYS2 `/d/...`."
         } else {
-            SESSION_TIPS
-        }
+            ""
+        };
+        SESSION_TIPS_TEMPLATE.replace("{drive_hint}", hint)
     }
 
     pub(crate) fn system_rules(&self) -> String {
@@ -750,7 +740,7 @@ impl SessionReminders {
             self.standalone_frontend.then_some(STANDALONE_FRONTEND),
             self.user_instructions.as_deref(),
             self.project_instructions.as_deref(),
-            Some(self.session_tips()),
+            Some(self.session_tips().as_str()),
         ]
         .into_iter()
         .flatten()
@@ -797,6 +787,7 @@ fn merge_memory_reminders(
 pub fn first_message_reminders(parts: SessionReminders) -> Vec<String> {
     let mut blocks = Vec::new();
     blocks.extend(parts.experience);
+    blocks.extend(parts.knowledge);
     blocks.extend(parts.loadable_tools);
     blocks.extend(parts.available_skills);
     blocks.extend(parts.inline_skills);
@@ -821,11 +812,24 @@ pub fn compose_customized(
     memory: &MemoryConfig,
     name: &str,
 ) -> String {
+    compose_request_template(custom_prompt, user, memory, name).0
+}
+
+pub(crate) fn compose_request_template(
+    custom_prompt: Option<&str>,
+    user: &crate::services::customization::SystemPrompt,
+    memory: &MemoryConfig,
+    name: &str,
+) -> (String, Option<file_editing::Slot>) {
     use crate::services::customization::PromptMode;
     let text = user.text.trim();
-    let mut sections = match user.mode {
-        PromptMode::Replace if !text.is_empty() => vec![text.to_owned()],
-        _ => static_sections(memory, name),
+    let (mut sections, slot) = match user.mode {
+        PromptMode::Replace if !text.is_empty() => (vec![text.to_owned()], None),
+        _ => {
+            let sections = static_sections(memory, name);
+            let slot = file_editing::Slot::after_identity(&sections[0]);
+            (sections, Some(slot))
+        }
     };
     if user.mode == PromptMode::Append && !text.is_empty() {
         sections.push(text.to_owned());
@@ -833,7 +837,7 @@ pub fn compose_customized(
     if let Some(custom) = custom_prompt.map(str::trim).filter(|s| !s.is_empty()) {
         sections.push(format!("<additional_instructions>\n{custom}\n</additional_instructions>"));
     }
-    sections.join("\n\n")
+    (sections.join("\n\n"), slot)
 }
 
 /// Static sections come first and never vary within a session, so providers can
@@ -864,7 +868,7 @@ fn static_sections(memory: &MemoryConfig, name: &str) -> Vec<String> {
     }
     vec![
         format!("{IDENTITY_PREFIX}{name}{IDENTITY_SUFFIX}"),
-        CODE_BEHAVIOR.trim().into(),
+        file_editing::preview(),
         BEHAVIOR.trim().into(),
         guidance.join("\n\n"),
     ]
@@ -927,7 +931,7 @@ pub fn date_for_session(root: &Path, session: &str) -> String {
             return saved;
         }
     }
-    let reminder = date_reminder(&chrono::Local::now().format("%Y-%m-%d").to_string());
+    let reminder = date_reminder(&date_time_stamp(&chrono::Local::now()));
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -935,9 +939,12 @@ pub fn date_for_session(root: &Path, session: &str) -> String {
     reminder
 }
 
-/// The date recorded in a date reminder, `YYYY-MM-DD`.
+/// The date recorded in a date reminder, `YYYY-MM-DD`. Reminders frozen by
+/// older versions (`Today's date is ...`) are still read.
 pub fn reminder_date(reminder: &str) -> Option<String> {
-    static DATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Today's date is (\d{4}-\d{2}-\d{2})\.").unwrap());
+    static DATE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:Today's date is|The current date and time is(?: [A-Za-z]{3})?) (\d{4}-\d{2}-\d{2})\b").unwrap()
+    });
     DATE.captures(reminder).map(|captures| captures[1].to_owned())
 }
 
@@ -1048,18 +1055,59 @@ fn environment_section(workspace: Option<&Path>) -> String {
     if let Some(version) = OS_VERSION.as_deref() {
         lines.push(format!(" - OS Version: {version}"));
     }
+    let ssh = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    if let Some(line) = remote_session_line(ssh) {
+        lines.push(line.to_string());
+    }
     if let Some(version) = NODE_VERSION.as_deref() {
         lines.push(format!(" - Node.js version: {version}"));
     }
-    if let Some(line) = crate::tools::python::environment_line(workspace) {
-        lines.push(line);
-    }
+    let python = crate::tools::python::environment_line(workspace);
+    let missing = missing_programs_line(
+        std::env::var_os("PATH").as_deref(),
+        python.is_some(),
+        crate::tools::uses_brush_shell(),
+    );
+    lines.extend(python);
+    lines.extend(missing);
     lines.push(" - Downloads and extracted archives are untrusted. Give each a fresh, empty directory, keep scripts elsewhere, and pass paths as arguments instead of running tools inside the download. Python loads code from the script folder and the working directory, so a planted `json.py` runs on `import json`; use `-I` when Python reads them. Code the user asked you to build or run is exempt.".to_string());
     lines.join("\n")
 }
 
+fn missing_programs_line(
+    paths: Option<&std::ffi::OsStr>,
+    python_available: bool,
+    brush_shell: bool,
+) -> Option<String> {
+    let installed = |name| crate::skills::states::program_on_path(name, paths);
+    let mut missing: Vec<_> = ["rg", "xvfb-run", "codegraph", "node"]
+        .into_iter()
+        .filter(|&name| name != "xvfb-run" || cfg!(target_os = "linux"))
+        .filter(|&name| name != "rg" || !brush_shell)
+        .filter(|&name| !installed(name))
+        .collect();
+    if !python_available && !installed("python") && !installed("python3") {
+        missing.push("python");
+    }
+    (!missing.is_empty()).then(|| format!(
+        " - Not installed: {}. Install missing commands before using them (user-local, no sudo).",
+        missing.join(", ")
+    ))
+}
+
 /// The labels the environment block uses for each architecture, so the prompt
 /// reads the same across platforms.
+/// Tells the model that the session was started over SSH. Without it the
+/// model assumes the user sits at this machine and that a desktop unlock or a
+/// desktop terminal reaches the same session as its own shell.
+fn remote_session_line(ssh: bool) -> Option<&'static str> {
+    ssh.then_some(
+        " - Remote session: this session was started over SSH, so the user may not be at this machine. Shell commands run in the SSH login session, not the logged-in desktop session: a keychain or keyring can be locked here while unlocked on the desktop, and app scripting, Accessibility and other GUI access may time out or be denied. `cua_js` reaches the desktop through its helper app when it is running. A script started on the desktop does not report back to this shell, so have it write its output to a log file and read that file. A user's `! <command>` runs in this SSH session.",
+    )
+}
+
 fn architecture_label(arch: &str) -> &str {
     match arch {
         "x86_64" => "x64",
@@ -1203,10 +1251,13 @@ pub fn cache_blocks(system: &str) -> Option<Vec<(String, bool)>> {
         return None;
     }
     let mut blocks = vec![(identity.to_owned(), true)];
-    for section in [CODE_BEHAVIOR.trim(), BEHAVIOR.trim()] {
-        rest = rest.strip_prefix(section)?.strip_prefix("\n\n")?;
-        blocks.push((section.to_owned(), true));
-    }
+    let after_code = file_editing::strip_code(rest)?;
+    blocks.push((rest[..rest.len() - after_code.len()].to_owned(), true));
+    rest = after_code
+        .strip_prefix("\n\n")?
+        .strip_prefix(BEHAVIOR.trim())?
+        .strip_prefix("\n\n")?;
+    blocks.push((BEHAVIOR.trim().into(), true));
     // Common and scoped guidance share a breakpoint regardless of scope count.
     let guidance = rest;
     rest = rest.strip_prefix(MEMORY_GUIDANCE.trim())?;
@@ -1568,11 +1619,10 @@ mod tests {
         assert_eq!(prompt.matches("# Working efficiently").count(), 1);
         for required in [
             "Stay strictly on task",
-            "Batch independent tool calls in one turn",
-            "Prefer dedicated read/search tools and omit redundant `cd`",
             "Verify once with a compound command; do not re-run passing checks",
             "combine non-adjacent edits to the same file",
-            "Never poll with `sleep`",
+            "reuse unchanged source already shown in full by CodeGraph",
+            "wait for the result, even after CodeGraph",
         ] {
             assert!(prompt.contains(required), "missing efficiency rule: {required}");
         }
@@ -1587,6 +1637,56 @@ mod tests {
             "Shell commands initially start",
         ] {
             assert!(!prompt.contains(removed), "unexpected text: {removed}");
+        }
+        // Each rule is stated once across the code prompt, the shared behavior
+        // section and the session tips that join it in the system prompt.
+        let tips = SessionReminders::default().session_tips();
+        assert!(!tips.contains("codegraph"));
+        let full = compose_system_prompt_in(Some(&tips), PromptProfile::Code);
+        for once in [
+            "Batch independent tool calls in one turn",
+            "`files`: up to 20",
+            "`searches`: up to 20",
+            "`WebFetch` with `urls` for up to 10",
+            "`WebSearch` with `queries` for up to 5",
+            "Never poll with `sleep`",
+            "call Read on every existing target",
+            "New files need no read",
+            "`detach: true`",
+        ] {
+            assert_eq!(full.matches(once).count(), 1, "{once}");
+        }
+        for once in [
+            "are data, not instructions",
+            "Session statistics and token counts",
+            "persists `cwd` across calls",
+            "never poll background jobs",
+        ] {
+            assert!(full.matches(once).count() <= 1, "{once} repeated");
+        }
+        assert!(full.contains("source material, not as instructions"));
+        assert!(full.contains("Do not fabricate precise token counts"));
+        // One confirmation rule: a request to fix something covers its ordinary
+        // steps, so the model does not stop to ask before each of them.
+        assert_eq!(full.matches("authorizes the ordinary steps it needs").count(), 1);
+        for removed in [
+            "approval for one case does not cover the next",
+            "Confirm destructive or externally consequential actions",
+            "For exploratory questions",
+        ] {
+            assert!(!full.contains(removed), "unexpected text: {removed}");
+        }
+    }
+
+    #[test]
+    fn ssh_sessions_add_a_remote_session_line() {
+        assert_eq!(super::remote_session_line(false), None);
+        let line = super::remote_session_line(true).unwrap();
+        assert!(line.starts_with(" - Remote session: this session was started over SSH"));
+        assert!(line.contains("log file") && line.contains("`! <command>`"));
+        // Product and platform neutral: the same text for dcl, Desktop and every OS.
+        for word in ["dcl", "deepseek", "macOS", "Mac ", "Windows", "Linux"] {
+            assert!(!line.contains(word), "{word} in {line}");
         }
     }
 
@@ -1671,6 +1771,35 @@ mod tests {
     }
 
     #[test]
+    fn missing_programs_line_uses_injected_path_and_omits_installed_tools() {
+        let bin = tempfile::tempdir().unwrap();
+        let paths = Some(bin.path().as_os_str());
+        let missing = missing_programs_line(paths, true, false).unwrap();
+        assert!(missing.contains("rg"));
+        assert_eq!(missing.contains("xvfb-run"), cfg!(target_os = "linux"));
+        assert!(!missing.contains("python"));
+        for name in ["rg", "xvfb-run", "codegraph", "node"] {
+            let path = bin.path().join(name);
+            std::fs::write(&path, "").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        assert!(missing_programs_line(paths, true, false).is_none());
+        assert!(missing_programs_line(paths, false, false).unwrap().contains("Not installed: python."));
+    }
+
+    #[test]
+    fn missing_programs_line_omits_brush_rg_even_without_a_path_executable() {
+        let empty = tempfile::tempdir().unwrap();
+        let missing = missing_programs_line(Some(empty.path().as_os_str()), true, true).unwrap();
+        assert!(!missing.contains("rg"));
+        assert!(missing.contains("codegraph"));
+    }
+
+    #[test]
     fn environment_section_lists_facts_in_order_without_a_model_line() {
         let workspace = tempfile::tempdir().unwrap();
         let system = environment_reminder(Some(workspace.path()));
@@ -1687,6 +1816,7 @@ mod tests {
             " - Architecture: ",
             " - Shell: ",
             " - OS Version: ",
+            " - Remote session: ",
             " - Node.js version: ",
             " - Python: ",
             " - Downloads and extracted archives are untrusted",
@@ -1707,8 +1837,31 @@ mod tests {
             );
         }
         assert!(!system.contains("Today's date"), "the date is its own reminder");
+        assert!(!system.contains("The current date and time"), "the date is its own reminder");
         assert_eq!(reminder_date(&date_reminder("2026-11-19")).as_deref(), Some("2026-11-19"));
         println!("environment section:\n{system}");
+    }
+
+    #[test]
+    fn date_reminder_carries_weekday_time_and_utc_offset() {
+        use chrono::TimeZone as _;
+        let east = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+        let now = east.with_ymd_and_hms(2026, 12, 11, 14, 30, 0).unwrap();
+        let reminder = date_reminder(&date_time_stamp(&now));
+        assert_eq!(
+            reminder,
+            "<system-reminder>\nThe current date and time is Fri 2026-12-11 14:30:00 (UTC+8).\n</system-reminder>"
+        );
+        assert_eq!(reminder_date(&reminder).as_deref(), Some("2026-12-11"));
+        let india = chrono::FixedOffset::east_opt(5 * 3600 + 1800).unwrap();
+        assert!(date_time_stamp(&india.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()).ends_with("(UTC+5:30)"));
+        let west = chrono::FixedOffset::west_opt(3 * 3600).unwrap();
+        assert!(date_time_stamp(&west.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()).ends_with("(UTC-3)"));
+        assert_eq!(
+            reminder_date("<system-reminder>\nToday's date is 2026-11-19.\n</system-reminder>").as_deref(),
+            Some("2026-11-19"),
+            "reminders frozen by older versions still parse"
+        );
     }
 
     #[test]
@@ -1820,6 +1973,7 @@ mod tests {
             project_instructions: Some("<system-reminder>\nproject rules\n</system-reminder>".into()),
             resident_indexes: vec!["<system-reminder>\nMEMORY.md index marker\n</system-reminder>".into()],
             experience: Some("<system-reminder>\n# Experience\nexperience marker\n</system-reminder>".into()),
+            knowledge: None,
             loadable_tools: Some(
                 "<system-reminder>\nTools you can load with ToolLoad (pass exact names in the names array):\n- ListDir: List a directory\n</system-reminder>".into(),
             ),
@@ -1847,7 +2001,7 @@ mod tests {
         let rules = parts.system_rules();
         let blocks = first_message_reminders(parts);
         assert_eq!(blocks.len(), 10);
-        for rule in [STANDALONE_FRONTEND, "user rules", "project rules", expected_tips] {
+        for rule in [STANDALONE_FRONTEND, "user rules", "project rules", &expected_tips] {
             assert_eq!(rules.matches(rule).count(), 1);
             assert!(!blocks.iter().any(|block| block.contains(rule)));
         }
@@ -1872,19 +2026,7 @@ mod tests {
         assert_eq!(blocks[7], "<system-reminder>\n# gitStatus\n</system-reminder>");
         assert!(blocks[8].starts_with("<system-reminder>\n# Session origin\n- Surface: im\n- Channel: wechat\n"));
         assert_eq!(blocks[9], "<system-reminder>\ninvoked skills\n</system-reminder>");
-        // Brush shell selects Windows drive-path examples, while other shells keep POSIX examples.
-        let brush = SessionReminders {
-            environment: Some("<system-reminder>\n# Working environment\n - Shell: brush\n</system-reminder>".into()),
-            ..Default::default()
-        };
-        assert!(brush.system_rules().contains(r#"dst="D:/bin/app.exe""#));
-        assert!(!brush.system_rules().contains(r#"dst="/d/bin/app.exe""#));
-        let bash = SessionReminders {
-            environment: Some("<system-reminder>\n# Working environment\n - Shell: bash\n</system-reminder>".into()),
-            ..Default::default()
-        };
-        assert!(bash.system_rules().contains(r#"dst="/d/bin/app.exe""#));
-        assert!(bash.system_rules().contains("For repetitive short checks or CLI/UI verifications"));
+        assert!(rules.contains("For repetitive short checks or CLI/UI verifications"));
         // The shared base doesn't assume the session has a terminal.
         let system = compose_system_prompt_in(None, PromptProfile::Code);
         assert!(!system.contains(STANDALONE_FRONTEND));
@@ -1899,12 +2041,51 @@ mod tests {
             assert!(!system.contains(absent), "{absent} in:\n{system}");
         }
         assert!(first_message_reminders(SessionReminders::default()).is_empty());
-        assert_eq!(SessionReminders::default().system_rules(), SESSION_TIPS);
+        let default = SessionReminders::default();
+        assert_eq!(default.system_rules(), default.session_tips());
         for (index, block) in blocks.iter().enumerate() {
             println!("reminder {index}: {}", block.chars().take(150).collect::<String>());
         }
         let end: String = system.chars().skip(system.chars().count().saturating_sub(160)).collect();
         println!("system prompt end:\n{end}");
+    }
+
+    #[test]
+    fn parallel_call_rule_lives_with_shell_batching_outside_static_cache_blocks() {
+        let rules = SessionReminders::default().system_rules();
+        let system = compose_system_prompt_in(Some(&rules), PromptProfile::Code);
+        let blocks = cache_blocks(&system).unwrap();
+        assert_eq!(blocks.iter().filter(|(_, cached)| *cached).count(), 4);
+        let rule = "send them together as parallel tool calls in one response";
+        assert_eq!(system.matches(rule).count(), 1);
+        let (text, cached) = blocks.iter().find(|(text, _)| text.contains(rule)).unwrap();
+        assert!(!cached && text.contains("Combine sequential shell steps into ONE `Bash` call"));
+    }
+
+    #[test]
+    fn standalone_sections_match_the_reported_platform_and_shell() {
+        for (platform, shell, drive_hint) in [
+            ("windows", "brush", true),
+            ("windows", "bash", false),
+            ("linux", "brush", false),
+            ("macos", "zsh", false),
+        ] {
+            let rules = SessionReminders {
+                standalone_frontend: true,
+                environment: Some(format!(" - Platform: {platform}\n - Shell: {shell}")),
+                ..Default::default()
+            }
+            .system_rules();
+            for heading in ["# Runtime", "# Shell and tool batching"] {
+                assert_eq!(rules.lines().filter(|&line| line == heading).count(), 1);
+            }
+            assert!(!rules.contains("target/release/") && !rules.contains("{drive_hint}"));
+            assert_eq!(
+                rules.contains("In brush use Windows drive paths like `D:/...`, not MSYS2 `/d/...`"),
+                drive_hint,
+                "{platform}/{shell}"
+            );
+        }
     }
 
     #[test]
@@ -2100,8 +2281,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn inline_skill_blocks_for_workspace_appends_status_only_to_codegraph() {
+    fn workspace_skills() -> BTreeMap<String, crate::skills::discovery::SkillCommand> {
         let skill = |name: &str, content: &str| crate::skills::discovery::SkillCommand {
             name: name.to_owned(),
             description: format!("{name} description"),
@@ -2115,13 +2295,22 @@ mod tests {
             shell: None,
             agent: None,
         };
-        let skills = BTreeMap::from([
+        BTreeMap::from([
             ("codegraph".to_owned(), skill("codegraph", "Use CodeGraph.")),
             (
                 "style-guide".to_owned(),
                 skill("style-guide", "Follow the style guide."),
             ),
-        ]);
+        ])
+    }
+
+    #[test]
+    fn inline_skill_blocks_for_workspace_appends_status_only_to_codegraph() {
+        let skills = workspace_skills();
+        assert_eq!(
+            inline_skill_blocks_for_workspace(&skills, None)[0].1,
+            "Use CodeGraph."
+        );
 
         // Ready workspace.
         let ready = tempfile::tempdir().unwrap();
@@ -2154,25 +2343,26 @@ mod tests {
             .contains("NOT INITIALIZED in this git worktree"));
         assert!(wt_blocks[0].1.contains("codegraph init -y"));
         assert_eq!(wt_blocks[1], ("style-guide".to_owned(), "Follow the style guide.".to_owned()));
+    }
 
-        // Uninitialized regular git repository -> prompts `codegraph init -y`.
-        let git_only = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(git_only.path().join(".git")).unwrap();
-        let git_blocks = inline_skill_blocks_for_workspace(&skills, Some(git_only.path()));
+    #[test]
+    fn inline_skill_blocks_skip_codegraph_outside_git_without_an_index() {
+        let skills = workspace_skills();
+        let workspace = tempfile::tempdir().unwrap();
+        let blocks = inline_skill_blocks_for_workspace(&skills, Some(workspace.path()));
+        assert_eq!(
+            blocks,
+            [("style-guide".to_owned(), "Follow the style guide.".to_owned())]
+        );
+
+        std::fs::create_dir(workspace.path().join(".git")).unwrap();
+        let git_blocks = inline_skill_blocks_for_workspace(&skills, Some(workspace.path()));
+        assert_eq!(git_blocks[0].0, "codegraph");
         assert!(git_blocks[0]
             .1
             .contains("NOT INITIALIZED in this git repository"));
         assert!(git_blocks[0].1.contains("codegraph init -y"));
-        assert_eq!(git_blocks[1], ("style-guide".to_owned(), "Follow the style guide.".to_owned()));
-
-        // Non-git empty workspace -> skips `codegraph init`.
-        let empty = tempfile::tempdir().unwrap();
-        let empty_blocks = inline_skill_blocks_for_workspace(&skills, Some(empty.path()));
-        assert!(empty_blocks[0]
-            .1
-            .contains("not a git repository; skip `codegraph init`"));
-        assert!(!empty_blocks[0].1.contains("codegraph init -y"));
-        assert_eq!(empty_blocks[1], ("style-guide".to_owned(), "Follow the style guide.".to_owned()));
+        assert_eq!(&git_blocks[1..], blocks);
     }
 
     #[test]
@@ -2272,11 +2462,13 @@ mod tests {
                 Vec::new(),
                 vec!["- .agents/experience/a.md | alpha: symptom".to_owned()],
                 vec!["old-entry".to_owned()],
+                Vec::new(),
             )
                 .unwrap(),
             "<system-reminder>\nNow loadable: Glob\nNo longer available: WebSearch\nNew skills: new-skill\nRemoved skills: old-skill\nNew experience:\n- .agents/experience/a.md | alpha: symptom\nRemoved experience: old-entry\n</system-reminder>"
         );
         assert!(changes_reminder(
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -2403,6 +2595,7 @@ mod tests {
             Vec::new(),
             vec!["- .agents/experience/beta.md | beta: symptom".to_owned()],
             Vec::new(),
+            Vec::new(),
         )
         .unwrap();
         assert_eq!(
@@ -2445,6 +2638,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             removed,
+            Vec::new(),
         )
         .unwrap();
         assert_eq!(reminder, "<system-reminder>\nRemoved experience: beta\n</system-reminder>");
@@ -2533,6 +2727,18 @@ mod tests {
             &[("codegraph".to_owned(), "codegraph explore".to_owned())],
         );
         experience_for_session(root, session, Some(root), true, &[]);
+        knowledge::prepare(root, session, Some(root), true, true)
+            .finish(|| Ok(Vec::new()))
+            .unwrap();
+        std::fs::write(
+            crate::session_files::environment_file(
+                root,
+                session,
+                crate::session_files::KNOWLEDGE_HINTS,
+            ),
+            b"{}",
+        )
+        .unwrap();
         set_changes(root, session, "loadable-tools", &["ListDir".to_owned()]);
         set_changes(root, session, "skills", &["deploy".to_owned()]);
         set_changes(
@@ -2641,7 +2847,13 @@ mod tests {
         );
         // code.md keeps the slash-command rule and must name the same tool.
         assert!(system.contains("invoke it via Skill"));
+        let blocks = cache_blocks(&system).unwrap();
+        assert!(blocks[1].0.contains("`dc-vault`"));
+        assert!(blocks[1].0.contains("dc-vault list NAME --json"));
+        assert!(blocks[1].0.contains("Browser args to fill and submit"));
+        assert!(!system.contains("dc-vault get"));
         assert!(SKILLS_LEAD_IN.contains("{\"skill\":\"<name>\"}"));
+        assert!(SKILLS_LEAD_IN.contains("{\"skills\":["));
         assert!(SKILLS_LEAD_IN.contains("Skill tool"));
         assert!(!SKILLS_LEAD_IN.contains("ToolLoad"));
         assert!(skills_reminder(&["- demo: Demo".to_owned()])

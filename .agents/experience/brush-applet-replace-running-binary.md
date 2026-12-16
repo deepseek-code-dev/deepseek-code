@@ -13,15 +13,16 @@ failed the same way, so output pipes returned nothing.
 
 ## Cause
 
-The brush shell runs inside `dcl`, and bundled coreutils (`cp`, `head`, `tail`, ...) are brush builtins that re-execute
-`std::env::current_exe()` as `dcl applet <utility>`. Moving the host executable left `current_exe()` pointing at a path that no
-longer existed, so every applet spawn failed before the utility ran; the failing command was the applet's parent, not the
-utility's own error.
+The brush shell runs inside `dcl`, and bundled coreutils (`cp`, `head`, `tail`, ...) re-execute the host as
+`dcl applet <utility>`. On Windows the original installation path must be populated when spawning the applet. Moving
+the host executable away left a gap, so the applet's parent failed before the utility ran. Applets use the public
+CLI and need the installed path on Linux too: executing `/proc/self/exe` would change the process name in
+`/proc/self/status` from `dcl` to `exe` (see [dcl re-entry after update](dcl-reentry-after-update.md)).
 
 ## Fix
 
 Restoring the binary at the original path makes applets resolvable again. For the install itself, do the rename and the copy in
-one non-brush step (PowerShell `Move-Item` + `Copy-Item`), or copy first and rename second, so `current_exe()` always resolves:
+one non-brush step (PowerShell `Move-Item` + `Copy-Item`), so no applet has to start during the gap:
 
 ```powershell
 Move-Item D:\bin\dcl.exe D:\bin\.dcl-previous-<ts>\dcl.exe

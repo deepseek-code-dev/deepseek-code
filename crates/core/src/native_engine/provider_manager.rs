@@ -1,12 +1,10 @@
-use anyhow::{Result, anyhow};
+use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio::time::timeout;
-
-fn default_true() -> bool { true }
 
 /// Model families known to accept only text. Unknown IDs default to vision
 /// because the endpoint, not local metadata, is the authority on input types.
@@ -131,18 +129,36 @@ fn is_known_text_only_fallback(id: &str) -> bool {
     EXACT.contains(&id) || PREFIXES.iter().any(|prefix| id.starts_with(prefix))
 }
 
-/// Repair model metadata written before vision input became the default.
-///
-/// A stored `false` is trusted only for a family above. Any other model is
-/// normalized to `true` so an old text-only default no longer contradicts the
-/// request path, which sends images regardless of this flag.
-pub fn normalize_model_vision(model: &mut ModelConfig) {
-    if model.supports_vision == Some(false) && default_supports_vision(&model.id) {
-        model.supports_vision = Some(true);
+pub const INPUT_TYPES: [&str; 5] = ["text", "image", "pdf", "audio", "video"];
+
+pub fn catalog_input(id: &str) -> Option<Vec<String>> {
+    catalog_input_for(id, None)
+}
+
+pub fn catalog_input_for(id: &str, api: Option<&str>) -> Option<Vec<String>> {
+    let id = one_million_context_base(id.trim()).unwrap_or(id.trim());
+    let bare = super::opencode_catalog::normalize(id);
+    // Verified on Codex Responses, not a family heuristic. M0 wire-formats.md
+    // (2026-12-11), audio trials 02/10, 30/43 and WS 32/49; M1 page/frame trials.
+    const VERIFIED: &[(&str, &str, &[&str])] = &[(
+        "openai-codex-responses",
+        "gpt-6.3-astra",
+        &["text", "image", "audio"],
+    )];
+    for &(protocol, model, inputs) in VERIFIED {
+        if api == Some(protocol) && bare.eq_ignore_ascii_case(model) {
+            return Some(inputs.iter().map(|s| (*s).to_owned()).collect());
+        }
     }
-    if model.supports_vision == Some(true) {
-        model.supports_text = true;
-    }
+    super::opencode_catalog::model(id)
+        .and_then(super::model_listing::parse_input)
+        .or_else(|| {
+            super::provider_runtime::catalog_input(id)
+                .or_else(|| super::provider_runtime::catalog_input(bare))
+                .map(<[_]>::to_vec)
+        })
+        .or_else(|| super::models_dev::cached_input(id, bare))
+        .or_else(|| (!default_supports_vision(id)).then(|| vec!["text".into()]))
 }
 
 /// Only the documented trailing context selector is special; arbitrary custom
@@ -197,7 +213,10 @@ pub struct ModelConfig {
     pub enabled: bool,
     pub max_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supports_vision: Option<bool>,
+    pub input: Option<Vec<String>>,
+    /// Cached provider declaration, not a user override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_input: Option<Vec<String>>,
     /// `preserve` (default) sends the image; `ocr_text` sends local OCR text.
     /// Unknown or absent values follow the known model capability.
     #[serde(default)]
@@ -205,8 +224,8 @@ pub struct ModelConfig {
     pub supports_web_search: bool,
     #[serde(default)]
     pub context_window: Option<u32>,
-    #[serde(default = "default_true")]
-    pub supports_text: bool,
+    #[serde(default)]
+    pub pdf_text_only: bool,
     #[serde(default)]
     pub api: Option<String>,
     #[serde(skip)]
@@ -217,8 +236,7 @@ pub struct ModelConfig {
     pub reasoning_replay: Option<crate::config::ReasoningReplay>,
 }
 
-/// Non-text input kinds that a request can carry. Images keep their own
-/// `supports_vision` handling in the request validator.
+/// Non-image media handled by the attachment delivery policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputKind {
     Video,
@@ -265,17 +283,22 @@ impl ModelConfig {
             self.max_tokens = super::opencode_catalog::max_tokens(&self.id)
                 .map(|tokens| tokens.min(Self::MAX_STORED_OUTPUT));
         }
-        if self.supports_vision.is_none() {
-            self.supports_vision = super::opencode_catalog::supports_vision(&self.id);
-        }
         self
     }
 
-    /// `Some(false)` only when the stored catalogue declares the model and
-    /// omits this input kind. An unknown model leaves the decision to the
-    /// endpoint instead of rejecting a request it may accept.
+    pub fn inputs(&self) -> Option<Vec<String>> {
+        self.input
+            .clone()
+            .or_else(|| self.catalog_input.clone())
+            .or_else(|| catalog_input_for(&self.id, self.api.as_deref()))
+    }
+
+    pub fn accepts(&self, kind: &str) -> Option<bool> {
+        self.inputs().map(|list| list.iter().any(|v| v == kind))
+    }
+
     pub fn accepts_input(&self, kind: InputKind) -> Option<bool> {
-        super::opencode_catalog::accepts(&self.id, kind.key())
+        self.accepts(kind.key())
     }
 }
 
@@ -308,6 +331,26 @@ impl ResolvedProvider {
 }
 
 impl Provider {
+    /// The direct OpenAI client only speaks Chat Completions. A custom proxy
+    /// can explicitly request a Responses adapter without being a catalog vendor.
+    /// Bind only this selection; never change the provider, URL or key on disk,
+    /// or let a missing proxy URL/key fall through to a vendor default.
+    pub(super) fn bind_model(&self, model: ModelConfig) -> ResolvedProvider {
+        let mut provider = self.clone();
+        if provider.builtin_id.is_none()
+            && provider.api_format == ApiFormat::OpenAI
+            && matches!(
+                model.api.as_deref(),
+                Some("openai-responses" | "openai-codex-responses")
+            )
+            && !provider.base_url.trim().is_empty()
+            && !provider.api_key.trim().is_empty()
+        {
+            provider.builtin_id = Some("openai".into());
+        }
+        ResolvedProvider { provider, model }
+    }
+
     /// The child must use the selected transport even when its process was
     /// started with a different endpoint in the environment.
     pub fn child_transport_arguments(&self) -> Vec<String> {
@@ -416,12 +459,7 @@ impl ProviderManager {
     pub fn load(&mut self) {
         if self.config_path.exists() {
             if let Ok(content) = std::fs::read_to_string(&self.config_path) {
-                if let Ok(mut providers) = serde_json::from_str::<Vec<Provider>>(&content) {
-                    for provider in &mut providers {
-                        for model in &mut provider.models {
-                            normalize_model_vision(model);
-                        }
-                    }
+                if let Ok(providers) = serde_json::from_str::<Vec<Provider>>(&content) {
                     self.providers = providers;
                     self.invalidate_cache();
                     tracing::info!(module = "ProviderManager", "Loaded {} providers from {}", self.providers.len(), self.config_path.display());
@@ -510,9 +548,12 @@ impl ProviderManager {
             let pinned = (selector != (state.provider_id.as_str(), state.model.as_str())).then_some(selector);
             return self.binding.resolve_in(&state, pinned);
         }
-        let provider = self.providers.iter().find(|p| p.id == provider_id && p.enabled)?;
-        let model = resolve_model_selection(&provider.models,model_id)?;
-        Some(ResolvedProvider { provider: provider.clone(), model })
+        let provider = self
+            .providers
+            .iter()
+            .find(|p| p.id == provider_id && p.enabled)?;
+        let model = resolve_model_selection(&provider.models, model_id)?;
+        Some(provider.bind_model(model))
     }
 
     fn resolve_provider_internal(&self, model_id: &str) -> Option<ResolvedProvider> {
@@ -547,10 +588,8 @@ impl ProviderManager {
                 for model in &provider.models {
                     if model.id == *try_id && model.enabled {
                         if first_match.is_none() {
-                            first_match = Some(ResolvedProvider {
-                                provider: provider.clone(),
-                                model: model.clone().with_context_default(),
-                            });
+                            first_match =
+                                Some(provider.bind_model(model.clone().with_context_default()));
                         } else {
                             return None;
                         }
@@ -853,8 +892,67 @@ mod provider_selection_tests {
             let model = manager.resolve_selected("p", "kimi-k3.1-pro").unwrap().model;
             assert_eq!(model.context_window, configured.or(Some(1_048_576)));
             assert_eq!(model.max_tokens, expected_max);
-            assert_eq!(model.supports_vision, Some(true));
+            assert_eq!(model.accepts("image"), Some(true));
         }
+    }
+
+    #[test]
+    fn custom_responses_transport_is_local_to_the_selected_model() {
+        let p: Provider = serde_json::from_value(serde_json::json!({
+            "id":"custom","name":"custom","base_url":"http://127.0.0.1:1/v1","api_key":"fixture",
+            "api_format":"openai","enabled":true,
+            "models":[{"id":"astra","name":"custom","enabled":true,"api":"openai-codex-responses","supports_web_search":false},
+                      {"id":"ordinary","name":"custom","enabled":true,"api":"openai-responses","supports_web_search":false},
+                      {"id":"chat","name":"chat","enabled":true,"supports_web_search":false}]
+        })).unwrap();
+        let manager = ProviderManager::in_memory(vec![p.clone()], PathBuf::new());
+        for model in ["astra", "ordinary"] {
+            let resolved = manager.resolve_selected("custom", model).unwrap();
+            assert!(super::super::provider_runtime::responses_api(&resolved));
+            assert_eq!(resolved.provider.base_url, p.base_url);
+            assert_eq!(resolved.provider.id, p.id);
+            assert_eq!(resolved.provider.api_key, p.api_key);
+        }
+        assert!(manager
+            .resolve_selected("custom", "chat")
+            .unwrap()
+            .provider
+            .builtin_id
+            .is_none());
+        assert!(manager.list_providers()[0].builtin_id.is_none());
+    }
+
+    #[test]
+    fn custom_provider_inputs_use_exact_id_and_protocol_unless_overridden() {
+        let provider: Provider = serde_json::from_value(serde_json::json!({
+            "id":"java-llm-proxy","name":"custom","base_url":"http://localhost","api_key":"",
+            "api_format":"openai","enabled":true,
+            "models":[{"id":"proxy/vendor/gpt-6.3-astra","name":"custom","enabled":true,
+                "api":"openai-codex-responses","supports_web_search":false}]
+        }))
+        .unwrap();
+        let mut model =
+            resolve_model_selection(&provider.models, "proxy/vendor/gpt-6.3-astra[1M]").unwrap();
+        assert_eq!(model.inputs().unwrap(), ["text", "image", "audio"]);
+        assert_eq!(
+            catalog_input_for("gpt-6.3-astra[1m]", model.api.as_deref()),
+            model.inputs()
+        );
+        assert_eq!(
+            catalog_input("route/proxy/kimi-k3.1-pro[1M]"),
+            catalog_input("kimi-k3.1-pro")
+        );
+        assert_ne!(
+            catalog_input_for("gpt-6.3-astra", Some("openai-completions")),
+            model.inputs()
+        );
+        assert_eq!(
+            catalog_input_for("gpt-6.3-astra-fake", model.api.as_deref()),
+            None
+        );
+        model.input = Some(vec!["text".into()]);
+        assert_eq!(model.accepts("audio"), Some(false));
+        assert_eq!(model.accepts("image"), Some(false));
     }
 
     #[test]
@@ -863,7 +961,7 @@ mod provider_selection_tests {
             "id":"p","name":"p","base_url":"http://localhost","api_key":"",
             "api_format":"openai","enabled":true,
             "models":[{"id":"kimi-k3.1-pro","name":"Kimi","enabled":true,
-                "supports_vision":false,"supports_web_search":false}]
+                "input":["text","audio"],"catalog_input":["text","image"],"supports_web_search":false}]
         }))
         .unwrap();
         let manager = ProviderManager::in_memory(
@@ -871,7 +969,8 @@ mod provider_selection_tests {
             std::env::temp_dir().join(format!("explicit-vision-{}.json", uuid::Uuid::new_v4())),
         );
         let model = manager.resolve_selected("p", "kimi-k3.1-pro").unwrap().model;
-        assert_eq!(model.supports_vision, Some(false));
+        assert_eq!(model.accepts("image"), Some(false));
+        assert_eq!(model.accepts("audio"), Some(true));
     }
 
     #[test]
@@ -1019,7 +1118,7 @@ mod provider_selection_tests {
     }
 
     #[test]
-    fn legacy_false_vision_is_repaired_only_for_unknown_models() {
+    fn legacy_vision_is_ignored() {
         let model = |id: &str, vision: bool| {
             serde_json::from_value::<ModelConfig>(serde_json::json!({
                 "id": id, "name": id, "enabled": true,
@@ -1027,22 +1126,13 @@ mod provider_selection_tests {
             }))
             .unwrap()
         };
-        let mut unknown = model("images-test", false);
-        normalize_model_vision(&mut unknown);
-        assert_eq!(unknown.supports_vision, Some(true));
-
-        let mut text_only = model("deepseek-v4-pro", false);
-        normalize_model_vision(&mut text_only);
-        assert_eq!(text_only.supports_vision, Some(false));
-
-        let mut explicit = model("claude-opus-4-8", false);
-        normalize_model_vision(&mut explicit);
-        assert_eq!(explicit.supports_vision, Some(true));
-        assert!(explicit.supports_text);
+        assert_eq!(model("images-test", false).inputs(), None);
+        assert_eq!(model("deepseek-v4-pro", true).accepts("image"), Some(false));
+        assert_eq!(model("claude-opus-4-8", false).accepts("image"), Some(true));
     }
 
     #[test]
-    fn loading_providers_repairs_stale_vision_flags() {
+    fn loading_providers_does_not_turn_legacy_flags_into_overrides() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("providers.json");
         std::fs::write(
@@ -1056,7 +1146,7 @@ mod provider_selection_tests {
         .unwrap();
         let manager = ProviderManager::new(path);
         let models = &manager.providers[0].models;
-        assert_eq!(models[0].supports_vision, Some(true));
-        assert_eq!(models[1].supports_vision, Some(false));
+        assert_eq!(models[0].inputs(), None);
+        assert_eq!(models[1].accepts("image"), Some(false));
     }
 }

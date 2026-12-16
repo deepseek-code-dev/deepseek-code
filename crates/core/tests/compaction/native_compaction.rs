@@ -1,5 +1,7 @@
 #[path = "../support/session_sql.rs"]
 mod session_sql;
+#[path = "native_compaction/pruning.rs"]
+mod pruning;
 use session_sql::FixtureSql;
 use axum::{
     http::{HeaderMap, StatusCode},
@@ -81,7 +83,9 @@ async fn fixture_with_steer(mode: u8, steer: Option<String>) -> Fixture {
     .unwrap();
     let store = SessionStore::new(paths.open_database().unwrap());
     let id = store.create(dir.path(), "gpt-6-astra", "gateway").unwrap();
-    store.append(&id, "user", "Finish 中文 tests").unwrap();
+    if mode < 13 {
+        store.append(&id, "user", "Finish 中文 tests").unwrap();
+    }
     store
         .append(&id, "assistant", "Tests remain pending")
         .unwrap();
@@ -101,6 +105,13 @@ async fn fixture_with_steer(mode: u8, steer: Option<String>) -> Fixture {
                 assert!(body.get(excluded).is_none());
             }
             assert_eq!(body["prompt_cache_options"], json!({"mode":"implicit"}));
+            if mode >= 12 {
+                let mut output: Vec<_> = body["input"].as_array().unwrap().iter()
+                    .filter(|item| item["role"] == "user").cloned().collect();
+                output.push(json!({"type":"compaction","encrypted_content":"opaque-B2"}));
+                seen.lock().unwrap().push(body);
+                return Json(json!({"object":"response.compaction","output":output,"usage":{"input_tokens":150,"output_tokens":77}})).into_response();
+            }
             seen.lock().unwrap().push(body);
             arrived.notify_one();
             if mode == 2 { std::future::pending::<()>().await; }
@@ -122,7 +133,13 @@ async fn fixture_with_steer(mode: u8, steer: Option<String>) -> Fixture {
     let queue_session = id.clone();
     let durable_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let read_fixture = dir.path().join("host-evidence.txt");
+    let pruning_arrived = arrived.clone();
+    let pruning_released = released.clone();
     let app = app.route("/tools/codex/v1/responses", post(move |headers: HeaderMap, Json(body): Json<Value>| {
+        let pruning = headers.get("x-dcl-request-kind").is_some_and(|k| k == "compaction-user-pruning");
+        let pruning_arrived = pruning_arrived.clone();
+        let pruning_released = pruning_released.clone();
+        let attempt = captured.lock().unwrap().len();
         let over_budget = if mode == 8 && headers["x-dcl-request-kind"] == "turn" {
             let usage = ContextUsage::from_body("openai-responses", &body, Some(PRESSURE_WINDOW), PRESSURE_OUTPUT);
             let reserve = usage.sent_output_reserve.unwrap_or(u64::from(PRESSURE_OUTPUT));
@@ -133,7 +150,10 @@ async fn fixture_with_steer(mode: u8, steer: Option<String>) -> Fixture {
         } else {
             None
         };
-        let (host_summary, next_read) = if mode == 8 {
+        let (host_summary, next_read) = if matches!(mode, 10 | 11) {
+            let index = durable_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (false, (index == 0 || (mode == 10 && index == 1)).then_some(index))
+        } else if mode == 8 {
             let input = body["input"].to_string();
             let summary = headers.get("x-dcl-request-kind").is_some_and(|kind| kind == "compaction");
             let host_window = input.contains("HOST_SNAPSHOT_SUMMARY");
@@ -161,8 +181,8 @@ async fn fixture_with_steer(mode: u8, steer: Option<String>) -> Fixture {
                 QueueMode::Steer, QueueOrigin::User).unwrap();
         }
         let read_fixture = read_fixture.clone();
-        let step = captured.lock().unwrap().len();
-        let first = step == 0;
+        let first = captured.lock().unwrap().is_empty();
+        let list = mode == 5 && first && headers["x-dcl-request-kind"] == "turn";
         if mode == 4 {
             // The Responses adapter sends the same filtered list: the tool the
             // fixture enabled, never an on-demand one nobody loaded.
@@ -170,16 +190,6 @@ async fn fixture_with_steer(mode: u8, steer: Option<String>) -> Fixture {
             assert!(names.contains(&"ImageGenerate"), "{names:?}");
             assert!(names.contains(&"Read"), "{names:?}");
             assert!(!names.contains(&"ListDir"), "{names:?}");
-        }
-        if mode == 5 {
-            // Step 0 is the compaction exchange; the first turn request follows
-            // it with no restored load, and the search adds the tool from the
-            // next request on.
-            let names: Vec<String> = body["tools"].as_array().map(|tools| tools.iter().filter_map(|tool| tool["name"].as_str().map(str::to_owned)).collect()).unwrap_or_default();
-            match step {
-                1 => assert!(!names.contains(&"ListDir".to_owned()), "{names:?}"),
-                _ => assert!(names.contains(&"ListDir".to_owned()), "{names:?}"),
-            }
         }
         captured.lock().unwrap().push(body);
         async move {
@@ -192,23 +202,39 @@ async fn fixture_with_steer(mode: u8, steer: Option<String>) -> Fixture {
             }
             let call = |id: &str, name: &str, arguments: Value| json!({"type":"function_call","id":format!("fc-{id}"),"call_id":id,"name":name,"arguments":arguments.to_string()});
             let read = next_read.is_some();
-            let reply = if host_summary { "HOST_SNAPSHOT_SUMMARY" } else { "done" };
+            let reply = if pruning {
+                match mode {
+                    13 if attempt == 1 => r#"{"remove":[{"index":1,"covered_by":3},{"index":2,"covered_by":4}]}"#,
+                    13 => r#"{"remove":[{"index":1,"covered_by":7}]}"#,
+                    15 => return (StatusCode::BAD_GATEWAY, "unavailable").into_response(),
+                    16 => {
+                        pruning_arrived.notify_one();
+                        pruning_released.notified().await;
+                        r#"{"remove":[]}"#
+                    }
+                    17 => r#"{"remove":[{"index":1,"covered_by":9}]}"#,
+                    19 => r#"{"remove":[{"index":1,"covered_by":2}]}"#,
+                    20 => r#"{"remove":[]}"#,
+                    _ => "not a plan",
+                }
+            } else if host_summary { "HOST_SNAPSHOT_SUMMARY" } else { "done" };
             let output = if let Some(index) = next_read {
                 json!([call(&format!("host-read-{index}"), "Read", json!({"file_path":read_fixture, "offset":index + 1, "limit":1, "allow_large":true}))])
-            } else if mode == 5 {
-                match step {
-                    1 => json!([call("search-1", "ToolLoad", json!({"names":["ListDir"]}))]),
-                    2 => json!([call("list-1", "ListDir", json!({"path":"."}))]),
-                    _ => json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]),
-                }
+            } else if list {
+                json!([call("list-1", "ListDir", json!({"path":read_fixture.parent().unwrap()}))])
             } else if mode == 4 && first {
                 json!([{"type":"function_call","id":"fc-image","call_id":"call-image","name":"ImageGenerate","arguments":json!({"prompt":"Create an icon","file_path":"assets/图标.png"}).to_string()}])
             } else {
                 json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":reply}]}])
             };
-            let data = json!({"type":"response.completed","response":{"id":"response","status":"completed","output":output,"usage":{"input_tokens":80,"output_tokens":1}}});
-            let tool_step = read || (mode == 4 && first) || (mode == 5 && step <= 2);
-            let delta = if tool_step { String::new() } else { format!("event: response.output_text.delta\ndata: {}\n\n", json!({"type":"response.output_text.delta","delta":reply})) };
+            let tokens = match (mode, next_read) {
+                (10, Some(1)) => 36_000,
+                (11, Some(0)) => 82_000,
+                _ => 80,
+            };
+            let data = json!({"type":"response.completed","response":{"id":"response","status":"completed","output":output,"usage":{"input_tokens":tokens,"output_tokens":1}}});
+            let tool_step = read || (mode == 4 && first) || list;
+            let delta = if list { format!("event: response.output_item.done\ndata: {}\n\n", json!({"type":"response.output_item.done","item":output[0]})) } else if tool_step { String::new() } else { format!("event: response.output_text.delta\ndata: {}\n\n", json!({"type":"response.output_text.delta","delta":reply})) };
             ([("Content-Type", "text/event-stream")], format!("{delta}event: response.completed\ndata: {data}\n\n")).into_response()
         }
     }));
@@ -221,7 +247,8 @@ async fn fixture_with_steer(mode: u8, steer: Option<String>) -> Fixture {
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let provider: Provider = serde_json::from_value(json!({"id":"gateway","name":"gateway","builtin_id":"openai","api_format":"openai","base_url":format!("http://{}/tools/codex/v1",listener.local_addr().unwrap()),"api_key":"gateway-key","enabled":true,"models":[{"id":"gpt-6-astra","name":"model","api":"openai-responses","enabled":true,"supports_web_search":false,"max_tokens":if mode == 8 {21_376} else {8192},"context_window":if matches!(mode,3|7) {16000} else if mode == 8 {PRESSURE_WINDOW} else {256000}}]})).unwrap();
+    let codex = matches!(mode, 10 | 11 | 18);
+    let provider: Provider = serde_json::from_value(json!({"id":"gateway","name":"gateway","builtin_id":"openai","api_format":"openai","base_url":format!("http://{}/tools/codex/v1",listener.local_addr().unwrap()),"api_key":"gateway-key","enabled":true,"models":[{"id":"gpt-6-astra","name":"model","api":if codex {"openai-codex-responses"} else {"openai-responses"},"enabled":true,"supports_web_search":false,"max_tokens":if mode == 8 || codex {21_376} else {8192},"context_window":if matches!(mode,3|7) {16000} else if mode == 8 || codex {PRESSURE_WINDOW} else {256000}}]})).unwrap();
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -240,9 +267,97 @@ async fn fixture_with_steer(mode: u8, steer: Option<String>) -> Fixture {
     Fixture { dir, store, id, engine, seen, arrived, released, server }
 }
 
-// With the host context restored by 543b9515, this cut exceeds the single
-// replay budget. Consume the one native request and both fragments
-// before interpreting any remaining POST as a main request.
+#[tokio::test]
+async fn codex_pressure_after_native_boundary_uses_reported_input_and_delivers_new_results() {
+    use deepseek_code_core::db::session_store::settings::{Preferences, PREFERENCES};
+    use deepseek_code_core::native_engine::tool_loop::EngineEvent;
+    for mode in [10, 11] {
+        let Fixture {
+            dir,
+            store,
+            id,
+            engine,
+            seen,
+            server,
+            ..
+        } = fixture(mode).await;
+        compaction::compact(&engine, &store.db, &id, "gateway", "gpt-6-astra", "")
+            .await
+            .unwrap();
+        let prefs = Preferences {
+            autocompact_percent: Some(95.try_into().unwrap()),
+            ..Default::default()
+        };
+        store
+            .db
+            .open_session(&id)
+            .unwrap()
+            .write(|w| w.set_setting(PREFERENCES, &prefs))
+            .unwrap();
+        // 84k input capacity, 91.2k threshold. Either the local estimate alone
+        // exceeds capacity, or the measured input plus one new result does.
+        let size = if mode == 10 { 130_000 } else { 12_000 };
+        let data = format!(
+            "FIRST_RESULT{}\nSECOND_RESULT{}\n",
+            "a ".repeat(size / 2),
+            "b ".repeat(size / 2)
+        );
+        std::fs::write(dir.path().join("host-evidence.txt"), data).unwrap();
+        store
+            .append_prompt(&id, "Inspect both results", "typed")
+            .unwrap();
+        let mut turn = store.db.start_turn_timer(&id).unwrap();
+        let request = serde_json::from_value(json!({
+            "conversation_id":id, "messages":store.model_history(&id, &ApiFormat::OpenAI).unwrap(),
+            "assistant_message_id":turn.ensure_segment().unwrap(), "provider_id":"gateway",
+            "model":"gpt-6-astra", "workspace_path":dir.path(), "max_tokens":12000, "max_turns":5
+        }))
+        .unwrap();
+        let mut events = engine
+            .send_message_with_history(request, false)
+            .await
+            .unwrap();
+        while let Some(event) = events.recv().await {
+            assert!(!matches!(event, EngineEvent::Error(_)), "{event:?}");
+        }
+        server.abort();
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 4, "mode {mode}");
+        assert!(calls.iter().all(|body| !body
+            .to_string()
+            .contains(compaction::microcompact::CLEARED_TOOL_RESULT)));
+        assert!(
+            calls[2]["input"].to_string().contains("FIRST_RESULT"),
+            "mode {mode}"
+        );
+        if mode == 10 {
+            assert!(calls[2]["stream"] == true);
+            let prior = calls[2]["input"].as_array().unwrap();
+            assert!(calls[3]["input"].as_array().unwrap().starts_with(prior));
+            assert!(calls[3]["input"].to_string().contains("SECOND_RESULT"));
+        } else {
+            assert!(calls[2].get("stream").is_none());
+            assert!(calls[2]["input"]
+                .to_string()
+                .contains("Inspect both results"));
+            assert!(!calls[2].to_string().contains("# Working environment"));
+            assert!(!calls[2].to_string().contains("You are deepseek code"));
+            assert_eq!(calls[3]["input"][0]["role"], "developer");
+            assert_eq!(calls[3]["input"][1]["role"], "user");
+            assert_eq!(calls[3]["input"][2]["role"], "assistant");
+            assert_eq!(calls[3]["input"][2]["content"][0]["text"], "Hi! How can I help you?");
+            assert_eq!(
+                calls[3]
+                    .to_string()
+                    .matches("# Working environment")
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+// Without the main prompt the fallback can fit in one request instead of fragments.
 fn assert_pressure_fragments<'a>(
     calls: &'a [Value],
     included: &[&str],
@@ -250,13 +365,37 @@ fn assert_pressure_fragments<'a>(
 ) -> &'a [Value] {
     let (native, calls) = calls.split_first().expect("one native compact request");
     assert!(native.get("stream").is_none());
+    assert!(!native.to_string().contains("You are deepseek code"));
+    assert!(!native.to_string().contains("# Working environment"));
+    assert!(!native.to_string().contains("Hi! How can I help you?"));
 
-    let (fragments, remaining) = calls.split_at(2);
+    let input = calls[0]["input"].as_array().unwrap();
+    let typed = input.len() > 1;
+    let fragmented =
+        !typed && summary_prompt(&calls[0]).starts_with("Summarize this consecutive fragment");
+    let (fragments, remaining) = calls.split_at(if fragmented { 2 } else { 1 });
     let mut cut = String::new();
     for post in fragments {
+        if typed {
+            assert_eq!(post["stream"], true);
+            let (instruction, rows) = input.split_last().unwrap();
+            assert!(instruction
+                .to_string()
+                .contains("Completed / Verified / Remaining / Not done"));
+            assert_eq!(native["input"].as_array().unwrap(), rows);
+            cut = post["input"].to_string();
+            continue;
+        }
         let text = summary_prompt(post);
-        assert!(text.starts_with("Summarize this consecutive fragment"));
-        cut.push_str(text.split_once("\n\nConversation fragment:\n").unwrap().1);
+        assert!(!text.contains("You are deepseek code"));
+        assert!(!text.contains("# Working environment"));
+        assert!(!text.contains("Hi! How can I help you?"));
+        if fragmented {
+            assert!(text.starts_with("Summarize this consecutive fragment"));
+            cut.push_str(text.split_once("\n\nConversation fragment:\n").unwrap().1);
+        } else {
+            cut.push_str(text);
+        }
     }
     let native_input = native["input"].to_string();
     for marker in included {
@@ -303,8 +442,24 @@ async fn pressure_fallback_summarizes_only_the_cut_and_preserves_explicit_input(
             server,
             ..
         } = fixture(8).await;
-        let prefix = format!("ARCHIVED_EVIDENCE {}", "a".repeat(185_000));
+        // Still require two fragments without the main prompt in the fallback.
+        let prefix = format!("ARCHIVED_EVIDENCE {}", "a".repeat(265_000));
+        if repeats_compaction {
+            assert!(std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(dir.path())
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
         if !in_flight {
+            deepseek_code_core::services::turn_context::attach_to_last(
+                &dir.path().join("data"),
+                &id,
+                &store.model_history(&id, &ApiFormat::OpenAI).unwrap(),
+                vec!["FIRST_NATIVE_TASK_HOOK".into()],
+            ).unwrap().unwrap();
             store.append(&id, "assistant", &prefix).unwrap();
             store
                 .append_prompt(&id, "KEEP_CURRENT_INPUT", "typed")
@@ -346,8 +501,12 @@ async fn pressure_fallback_summarizes_only_the_cut_and_preserves_explicit_input(
         let boundaries = compaction::count(&store.db, &id).unwrap().proven();
         assert_eq!(boundaries, u64::from(!in_flight));
         let calls = seen.lock().unwrap();
+        let mut included = vec![prefix.as_str()];
+        if !in_flight {
+            included.extend(["Finish 中文 tests", "FIRST_NATIVE_TASK_HOOK"]);
+        }
         let after_fragments =
-            assert_pressure_fragments(&calls, &[&prefix], &["KEEP_CURRENT_INPUT"]);
+            assert_pressure_fragments(&calls, &included, &["KEEP_CURRENT_INPUT", "# gitStatus"]);
         let [merge, final_summary, after_summary @ ..] = after_fragments else {
             panic!("expected merge and final summary");
         };
@@ -364,7 +523,7 @@ async fn pressure_fallback_summarizes_only_the_cut_and_preserves_explicit_input(
                 assert_pressure_fragments(
                     rest,
                     &["HOST_SNAPSHOT_SUMMARY", steer, "HOST_READ_ZERO"],
-                    &["Tests remain pending", "HOST_READ_ONE"],
+                    &["Tests remain pending", "HOST_READ_ONE", "# gitStatus"],
                 )
             } else {
                 rest
@@ -380,6 +539,10 @@ async fn pressure_fallback_summarizes_only_the_cut_and_preserves_explicit_input(
                 let input = post["input"].as_array().unwrap();
                 let text = post["input"].to_string();
                 assert!(text.contains("HOST_SNAPSHOT_SUMMARY"), "main {step}");
+                if repeats_compaction {
+                    assert_eq!(text.matches("# gitStatus").count(), 1, "main {step}");
+                    assert!(text.contains("at the time of compaction"));
+                }
                 assert!(
                     !text.contains("Tests remain pending"),
                     "main {step} replayed the shard seed"
@@ -425,7 +588,7 @@ async fn pressure_fallback_summarizes_only_the_cut_and_preserves_explicit_input(
 }
 
 #[tokio::test]
-async fn host_pressure_replaces_large_tool_output_and_delivers_the_short_steer() {
+async fn host_pressure_previews_oversized_fresh_output_and_delivers_the_short_steer() {
     use deepseek_code_core::native_engine::tool_loop::EngineEvent;
     let steer = "KEEP_PENDING_INSTRUCTION";
     let Fixture {
@@ -460,18 +623,15 @@ async fn host_pressure_replaces_large_tool_output_and_delivers_the_short_steer()
     let (last, earlier) = calls.split_last().unwrap();
     let main = last["input"].to_string();
     assert!(main.contains(steer));
-    assert!(
-        main.contains(compaction::microcompact::CLEARED_TOOL_RESULT),
-        "missing placeholder in {}",
-        main.chars().take(2000).collect::<String>()
-    );
+    assert!(main.contains("removable evidence!"));
+    assert!(!main.contains(compaction::microcompact::CLEARED_TOOL_RESULT));
     assert!(earlier.iter().all(|post| !post.to_string().contains(steer)));
     assert_eq!(compaction::count(&store.db, &id).unwrap().proven(), 0);
     server.abort();
 }
 
 #[tokio::test]
-async fn durable_pressure_replaces_large_tool_output_but_stops_for_oversized_input() {
+async fn durable_pressure_previews_fresh_output_but_stops_for_oversized_input() {
     use deepseek_code_core::native_engine::tool_loop::EngineEvent;
     for oversized in [false, true] {
         let marker = "KEEP_PENDING_INSTRUCTION";
@@ -537,11 +697,8 @@ async fn durable_pressure_replaces_large_tool_output_but_stops_for_oversized_inp
                 .all(|post| !post.to_string().contains(marker)));
             let main = last["input"].to_string();
             assert!(main.contains(marker));
-            assert!(
-                main.contains(compaction::microcompact::CLEARED_TOOL_RESULT),
-                "missing placeholder in {}",
-                main.chars().take(2000).collect::<String>()
-            );
+            assert!(main.contains("removable evidence!"));
+            assert!(!main.contains(compaction::microcompact::CLEARED_TOOL_RESULT));
             assert_eq!(compaction::count(&store.db, &id).unwrap().proven(), 1);
         }
         server.abort();
@@ -618,7 +775,7 @@ async fn protected_exchange_must_fit_with_the_host_boundary_and_request_overhead
         ..
     } = fixture(8).await;
     std::fs::write(dir.path().join("host-evidence.txt"), "HOST_READ_ZERO\n").unwrap();
-    let prefix = format!("HOST_ORIGINAL {}", "a".repeat(185_000));
+    let prefix = format!("HOST_ORIGINAL {}", "a".repeat(265_000));
     let request = serde_json::from_value(json!({
         "conversation_id":id, "messages":[{"role":"user","content":prefix}],
         "provider_id":"gateway", "model":"gpt-6-astra", "workspace_path":dir.path(),
@@ -671,12 +828,15 @@ async fn protected_exchange_must_fit_with_the_host_boundary_and_request_overhead
     assert!(summary_prompt(merge).starts_with("Merge these summaries"));
     assert!(summary_prompt(final_summary).starts_with("Write one continuation summary"));
     let rows = main["input"].as_array().unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 4);
     assert!(rows[0]["content"][0]["text"]
         .as_str()
         .unwrap()
         .contains("# Experience"));
-    assert_eq!(rows[1]["content"][0]["text"], "HOST_SNAPSHOT_SUMMARY");
+    assert_eq!(rows[1]["content"][0]["text"], "Hi! How can I help you?");
+    assert!(rows[2].to_string().contains("<global_memory>"));
+    assert_eq!(rows[3]["role"], "user");
+    assert_eq!(rows[3]["content"][0]["text"], "HOST_SNAPSHOT_SUMMARY");
     assert!(main["text"]["format"]["schema"].is_object());
     assert_eq!(compaction::count(&store.db, &id).unwrap().proven(), 0);
     server.abort();
@@ -745,10 +905,13 @@ async fn running_responses_turn_uses_native_compaction_before_local_truncation()
     let requests = seen.lock().unwrap();
     assert_eq!(requests.len(), 2);
     assert!(requests[0]["input"].to_string().contains(&original));
+    assert!(!requests[0].to_string().contains("You are deepseek code"));
+    assert!(!requests[0].to_string().contains("# Working environment"));
+    assert_eq!(requests[1].to_string().matches("# Working environment").count(), 1);
     assert_eq!(requests[0]["prompt_cache_key"].as_str().unwrap().len(), 32);
     assert_eq!(requests[0]["prompt_cache_key"], requests[1]["prompt_cache_key"]);
     assert_eq!(
-        &requests[1]["input"].as_array().unwrap()[..3],
+        &requests[1]["input"].as_array().unwrap()[2..5],
         window().as_array().unwrap()
     );
     let committed = store
@@ -776,7 +939,7 @@ async fn running_responses_turn_uses_native_compaction_before_local_truncation()
     retained["input"]
         .as_array_mut()
         .unwrap()
-        .drain(..window().as_array().unwrap().len());
+        .drain(2..2 + window().as_array().unwrap().len());
     let rest = deepseek_code_core::native_engine::request_context::ContextUsage::from_body(
         "openai-responses",
         &retained,
@@ -787,19 +950,8 @@ async fn running_responses_turn_uses_native_compaction_before_local_truncation()
         committed.context_tokens_after,
         rest.estimated_input_tokens.map(|n| n + 77)
     );
-    let main_overhead = rest
-        .instructions
-        .estimated_tokens
-        .saturating_add(rest.tools.estimated_tokens)
-        .saturating_add(rest.output_schema.estimated_tokens);
-    assert!(
-        main_overhead > 0
-            && committed
-                .context_tokens_before
-                .is_some_and(|before| before >= main_overhead),
-        "native compaction before ({:?}) should include main-turn overhead ({main_overhead})",
-        committed.context_tokens_before
-    );
+    assert_eq!(committed.context_tokens_before, Some(150));
+    assert!(committed.input_tokens_measured);
     assert_eq!(
         notices
             .iter()
@@ -816,6 +968,12 @@ async fn running_responses_turn_uses_native_compaction_before_local_truncation()
             .unwrap();
     assert_eq!(compact["trigger"], "auto");
     assert_eq!(compact["completed"], true);
+    assert_eq!(
+        compact["before_estimate_basis"],
+        "transcript_before_rendering"
+    );
+    assert_eq!(compact["compaction_input_tokens"], 150);
+    assert!(compact["compaction_input_estimated_tokens"].is_number());
     assert_eq!(compact["request_sequences"], json!([1]));
     assert_eq!(compact["after_native_content"]["items"], window());
     let meta_path = std::fs::read_dir(&records)
@@ -926,6 +1084,10 @@ async fn model_invokes_image_tool_and_receives_persisted_actual_image() {
 #[tokio::test]
 async fn native_window_survives_reload_fork_and_actual_next_request_without_rewriting() {
     let Fixture { dir, store, id, engine, seen, server, .. } = fixture(0).await;
+    // Exercise replay of the inline CodeGraph skill in an indexed workspace.
+    let index = dir.path().join(".codegraph");
+    std::fs::create_dir(&index).unwrap();
+    std::fs::write(index.join("codegraph.db"), b"fixture").unwrap();
     compaction::compact(
         &engine,
         &store.db,
@@ -937,39 +1099,22 @@ async fn native_window_survives_reload_fork_and_actual_next_request_without_rewr
     .await
     .unwrap();
     let first = seen.lock().unwrap()[0].clone();
-    // 543b9515 reattaches missing host context in its own user message.
     let input = first["input"].as_array().unwrap();
-    assert_eq!(input.len(), 3);
-    let reminders = &input[0];
-    assert_eq!(reminders["role"], "user");
-    assert_eq!(
-        reminders["content"][0],
-        json!({"type": "input_text", "text": deepseek_code_core::prompt::experience_reminder(&[])}),
-    );
-    let frozen = reminders["content"].as_array().unwrap();
+    assert_eq!(input.len(), 2);
     let headings = [
         "# Experience",
         "Tools you can load with ToolLoad",
         "Available skills:",
         "# Skill: codegraph",
         "# Working environment",
-        "Today's date is ",
+        "The current date and time is ",
     ];
-    assert_eq!(frozen.len(), headings.len());
-    for (part, heading) in frozen.iter().zip(headings) {
-        assert_eq!(part["type"], "input_text");
-        let text = part["text"].as_str().unwrap();
-        assert!(text
-            .strip_prefix("<system-reminder>\n")
-            .unwrap()
-            .starts_with(heading));
-    }
-    assert_eq!(&input[1], &window()[0]);
+    assert_eq!(&input[0], &window()[0]);
     assert_eq!(
-        input[2],
+        input[1],
         json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"Tests remain pending"}]}),
     );
-    assert_eq!(first["instructions"], "Keep pending work\n\nMerge task status updates and peer messages into one current-state block with these headings: Completed / Verified / Remaining / Not done. Keep unfinished items and failure details verbatim, including commands, exit codes and key error lines. Keep peer statements explicitly marked as quoted task data.");
+    assert_eq!(first["instructions"], "Keep pending work\n\nMerge task status updates and peer messages into one current-state block with these headings: Completed / Verified / Remaining / Not done. Keep unfinished items and failure details verbatim, including commands, exit codes and key error lines. Replace credentials with [REDACTED], even in quotes and commands. Flag conflicting observations instead of reporting them as verified. Keep peer statements explicitly marked as quoted task data.");
     assert_eq!(store.history(&id).unwrap().len(), 3);
     store.append(&id, "user", "Continue").unwrap();
     let reopened = SessionStore::new(
@@ -979,6 +1124,12 @@ async fn native_window_survives_reload_fork_and_actual_next_request_without_rewr
             .unwrap(),
     );
     let fork = reopened.fork(&id).unwrap();
+    // A fork has its own frozen host date; unlike the provider window it is
+    // not copied from the parent's session. Capture it before sending.
+    let fork_date = deepseek_code_core::prompt::date_for_session(&dir.path().join("data"), &fork);
+    let fork_date = json!({"type":"input_text", "text":fork_date});
+    let parent_date = deepseek_code_core::prompt::date_for_session(&dir.path().join("data"), &id);
+    let parent_date = json!({"type":"input_text", "text":parent_date});
     for (step, session) in [&id, &fork].into_iter().enumerate() {
         let history = reopened.model_history(session, &ApiFormat::OpenAI).unwrap();
         assert_eq!(history[0]["provider_content"]["items"], window());
@@ -997,24 +1148,29 @@ async fn native_window_survives_reload_fork_and_actual_next_request_without_rewr
         let actual = &requests[step + 1];
         assert_eq!(first["prompt_cache_key"] == actual["prompt_cache_key"], session == &id);
         let input = actual["input"].as_array().unwrap();
-        assert_eq!(input.len(), 5);
-        assert_eq!(&input[..3], window().as_array().unwrap());
-        assert_eq!(input[3]["role"], "user");
-        // One reminder with the resident indexes and the frozen profile precedes
-        // the date on replay.
-        let parts = input[3]["content"].as_array().unwrap();
-        assert_eq!(parts.len(), 7);
-        assert_eq!(&parts[..5], &frozen[..5]);
-        assert_eq!(parts[5]["type"], "input_text");
-        let memory = parts[5]["text"].as_str().unwrap();
+        assert_eq!(input.len(), 7);
+        assert_eq!(input[0]["role"], "user");
+        assert_eq!(input[1], json!({"role":"assistant","type":"message","content":[{"type":"output_text","text":"Hi! How can I help you?"}]}));
+        assert_eq!(&input[2..5], window().as_array().unwrap());
+        assert_eq!(input[5]["role"], "user");
+        let parts = input[0]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 6);
+        for (part, heading) in parts.iter().zip(headings).take(5) {
+            assert_eq!(part["type"], "input_text");
+            assert!(part["text"].as_str().unwrap().strip_prefix("<system-reminder>\n").unwrap().starts_with(heading));
+        }
+        assert_eq!(&parts[5], if session == &id { &parent_date } else { &fork_date });
+        let receipts = input[5]["content"].as_array().unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0]["type"], "input_text");
+        let memory = receipts[0]["text"].as_str().unwrap();
         assert!(memory.starts_with("<system-reminder>\n<global_memory>\n"));
         let sections = ["<global_memory>", "<project_memory>", "<profile_memory>"]
             .map(|scope| memory.find(scope).unwrap());
         assert!(sections.is_sorted(), "{memory}");
         assert_eq!(memory.matches("<system-reminder>").count(), 1);
-        assert_eq!(parts[6], frozen[5]);
         assert_eq!(
-            input[4],
+            input[6],
             json!({"role":"user","content":[{"type":"input_text","text":"Continue"}]})
         );
     }
@@ -1025,12 +1181,11 @@ async fn native_window_survives_reload_fork_and_actual_next_request_without_rewr
     let requests = seen.lock().unwrap();
     assert_eq!(requests.len(), 4);
     let input = requests[3]["input"].as_array().unwrap();
-    assert_eq!(input.len(), 6);
+    assert_eq!(input.len(), 5);
     assert_eq!(&input[..3], window().as_array().unwrap());
-    assert_eq!(&input[3], reminders);
-    assert_eq!(input[4], requests[1]["input"][4]);
+    assert_eq!(input[3], requests[1]["input"][6]);
     assert_eq!(
-        input[5],
+        input[4],
         json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]})
     );
     server.abort();
@@ -1160,11 +1315,9 @@ async fn an_error_response_slower_than_200ms_would_misjudge_the_old_window() {
     server.abort();
 }
 
-/// A real compaction exchange replaces the history that carried a successful
-/// ToolLoad, so the restored session cannot treat the summary as an
-/// authorization; a fresh search loads the tool again for the next request.
+/// The summary replaces visible history, not the session’s successful tool loads.
 #[tokio::test]
-async fn a_compacted_search_record_cannot_authorize_and_a_fresh_search_restores_it() {
+async fn a_compacted_session_calls_its_previously_loaded_tool_without_reloading() {
     let Fixture { dir, store, id, engine, seen, server, .. } = fixture(5).await;
     std::fs::write(dir.path().join("item.txt"), "listing").unwrap();
     let assistant = uuid::Uuid::new_v4().to_string();
@@ -1208,10 +1361,14 @@ async fn a_compacted_search_record_cannot_authorize_and_a_fresh_search_restores_
         "the compaction window must replace the search record: {after:?}"
     );
 
+    seen.lock().unwrap().clear(); // Inspect the new turn independently of compaction traffic.
     store.append(&id, "user", "Continue").unwrap();
-    let request: ChatRequest = serde_json::from_value(json!({"conversation_id":id,"messages":store.model_history(&id,&ApiFormat::OpenAI).unwrap(),"model":"gpt-6-astra","provider_id":"gateway","workspace_path":dir.path(),"max_tokens":8192})).unwrap();
-    let mut events = engine.send_message(request).await.unwrap();
+    let mut turn = store.db.start_turn_timer(&id).unwrap();
+    let assistant_id = turn.ensure_segment().unwrap();
+    let request: ChatRequest = serde_json::from_value(json!({"conversation_id":id,"assistant_message_id":assistant_id,"messages":store.model_history(&id,&ApiFormat::OpenAI).unwrap(),"model":"gpt-6-astra","provider_id":"gateway","workspace_path":dir.path(),"max_tokens":8192})).unwrap();
+    let mut events = engine.send_message_with_history(request, false).await.unwrap();
     let mut errors = Vec::new();
+    let mut executed = Vec::new();
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while let Some(event) = events.recv().await {
             if let deepseek_code_core::native_engine::tool_loop::EngineEvent::ToolUseDone {
@@ -1223,6 +1380,8 @@ async fn a_compacted_search_record_cannot_authorize_and_a_fresh_search_restores_
             {
                 if is_error {
                     errors.push(format!("{tool_name}: {output}"));
+                } else {
+                    executed.push((tool_name, output));
                 }
             }
         }
@@ -1230,10 +1389,11 @@ async fn a_compacted_search_record_cannot_authorize_and_a_fresh_search_restores_
     .await
     .unwrap();
     assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(executed.len(), 1, "expected only the direct ListDir call: {executed:?}");
+    assert_eq!(executed[0].0, "ListDir");
+    assert!(executed[0].1.contains("item.txt"), "{:?}", executed[0]);
     let requests = seen.lock().unwrap();
-    // The compaction exchange, then the first turn request without the tool,
-    // the request after the fresh search, and the request carrying the listing.
-    assert_eq!(requests.len(), 4, "{requests:#?}");
+    assert_eq!(requests.len(), 2, "expected a direct tool call and its result");
     let names = |body: &Value| -> Vec<String> {
         body["tools"]
             .as_array()
@@ -1245,13 +1405,18 @@ async fn a_compacted_search_record_cannot_authorize_and_a_fresh_search_restores_
             })
             .unwrap_or_default()
     };
-    assert!(!names(&requests[1]).contains(&"ListDir".to_owned()));
-    assert!(names(&requests[2]).contains(&"ListDir".to_owned()));
-    assert!(names(&requests[3]).contains(&"ListDir".to_owned()));
-    assert!(
-        requests[3].to_string().contains("item.txt"),
-        "the restored search did not run the tool"
-    );
+    assert!(names(&requests[0]).contains(&"ListDir".to_owned()));
+    for request in requests.iter() {
+        let input = request["input"].to_string();
+        assert!(input.contains("- ContextSearch:"));
+        assert!(request["input"][0].to_string().contains("- ListDir:"));
+        assert_eq!(input.matches("Previously loaded before compaction: ListDir.").count(), 1);
+        assert!(names(request).contains(&"ListDir".to_owned()), "a restored tool is not deferred");
+        assert!(!names(request).contains(&"ContextSearch".to_owned()));
+    }
+    assert!(requests[1]["input"].as_array().unwrap().iter().any(|row|
+        row["type"] == "function_call_output" && row["output"].to_string().contains("item.txt")
+    ), "missing ListDir result in the continuation");
     server.abort();
 }
 
@@ -1307,7 +1472,7 @@ async fn context_search_hint_requires_persisted_compaction_without_host_provenan
     assert!(!fresh.contains(hint), "{fresh}");
     assert!(
         fresh.find("Tools you can load with ToolLoad").unwrap()
-            < fresh.find("Today's date is").unwrap(),
+            < fresh.find("The current date and time is").unwrap(),
         "the loadable tools reminder opens before the date: {fresh}"
     );
     let compacted_system = seen[1]["instructions"].as_str().unwrap();
@@ -1398,13 +1563,247 @@ async fn base64_model_boundary_native_compaction_projects_stored_protocol_result
         assert_eq!(line.split_once(']').unwrap().0, number.to_string());
         assert_eq!(std::fs::read_to_string(file).unwrap(), raw);
     }
-    assert!(items.iter().any(|i| i["output"] == ordinary));
+    assert!(items.iter().any(|i| i["output"] == "ordinary"));
     server.abort();
     let _ = server.await;
 }
 
 #[path = "native_compaction/model_output.rs"]
 mod model_output;
+
+#[tokio::test]
+async fn sampled_reports_and_peers_are_summarized_but_not_verified() -> anyhow::Result<()> {
+    use deepseek_code_core::db::turn_repo::TurnStatus;
+    use deepseek_code_core::native_engine::tool_loop::EngineEvent;
+    let f = fixture(12).await;
+    let shard = f.store.db.open_session(&f.id)?;
+    let peer = "Peer says the build is green";
+    let report = "<task-notification><task-id>agent</task-id><status>completed</status><result>agent report</result></task-notification>";
+    let failure = "<task-notification><task-id>job</task-id><status>failed</status><result>missing target</result></task-notification>";
+    let success =
+        "<task-notification><task-id>job</task-id><status>completed</status></task-notification>";
+    let mut ids = Vec::new();
+    for (text, origin) in [
+        (peer, "peer"),
+        (report, "task_notification"),
+        (failure, "task_notification"),
+        (success, "task_notification"),
+    ] {
+        ids.push(f.store.append_prompt(&f.id, text, origin)?);
+    }
+    f.store.append_prompt(&f.id, report, "typed")?;
+    shard.write(|w| {
+        let turn = w.start_turn()?;
+        let segment = w.segment(&turn)?;
+        w.message_content(&segment, "Received.")?;
+        w.snapshots(
+            &segment,
+            &json!([{"id":segment,"status":"completed","source":"native_engine",
+                "finishReason":"stop","sampledHostInputs":ids}]),
+        )?;
+        w.finish_turn(&turn, TurnStatus::Cancelled, 10)
+    })?;
+    let compact =
+        || compaction::compact(&f.engine, &f.store.db, &f.id, "gateway", "gpt-6-astra", "");
+    let history = || shard.read(|r| Ok(r.model_history(&ApiFormat::OpenAI)?.0));
+    compact().await?;
+    let first = history()?;
+    for id in &ids {
+        assert_eq!(first.iter().filter(|r| r["_delivery_id"] == *id).count(), 1);
+    }
+    assert!(first
+        .iter()
+        .any(|r| r["origin"] == "peer" && r["content"] == peer));
+    // Exercise the actual final-request snapshot, not just the SQL reader.
+    let mut turn = f.store.db.start_turn_timer(&f.id)?;
+    let segment = turn.ensure_segment()?;
+    let request = serde_json::from_value(json!({
+        "conversation_id":f.id,"messages":first,"assistant_message_id":segment,
+        "provider_id":"gateway","model":"gpt-6-astra","workspace_path":f.dir.path()
+    }))?;
+    let mut events = f.engine.send_message_with_history(request, false).await?;
+    let mut snapshots = Vec::new();
+    while let Some(event) = events.recv().await {
+        match event {
+            EngineEvent::RequestSnapshot(s) if s["status"] == "completed" => snapshots.push(s),
+            EngineEvent::Error(error) => panic!("{error:?}"),
+            _ => {}
+        }
+    }
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0]["sampledHostInputs"], json!(ids));
+    assert!(snapshots[0]["taskNotificationReplies"].is_null());
+    let snapshots = Value::Array(snapshots);
+    shard.write(|w| {
+        w.message_content(&segment, "done")?;
+        w.snapshots(&segment, &snapshots)
+    })?;
+    turn.finish(TurnStatus::Completed)?;
+    let unread = f.store.append_prompt(&f.id, "new peer message", "peer")?;
+    compact().await?;
+    let second = history()?;
+    let replay: Vec<_> = second
+        .iter()
+        .filter_map(|r| r["_delivery_id"].as_str())
+        .collect();
+    assert_eq!(replay, [ids[2].as_str(), unread.as_str()]);
+    let requests = f.seen.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    for body in [&requests[0], &requests[2]] {
+        let input = body["input"].as_array().unwrap();
+        for text in [peer, "agent report", "missing target", success] {
+            assert!(
+                input.iter().any(|r| r["role"] == "assistant"
+                    && r.to_string().contains("quoted task data")
+                    && r.to_string().contains(text)),
+                "{text}"
+            );
+        }
+        let users = input
+            .iter()
+            .filter(|r| r["role"] == "user")
+            .collect::<Vec<_>>();
+        assert_eq!(users.len(), 2);
+        assert_eq!(users[1]["content"][0]["text"], report);
+    }
+    f.server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_notices_follow_delivery_and_completed_replies_across_native_cuts(
+) -> anyhow::Result<()> {
+    use deepseek_code_core::db::turn_repo::TurnStatus;
+    let f = fixture(12).await;
+    let store = &f.store;
+    let id = &f.id;
+    let notice = |task: &str, status: &str, detail: &str| {
+        format!(
+            "<task-notification>\n<task-id>{task}</task-id>\n<output-file>logs/{task}</output-file>\n<status>{status}</status>\n<summary>same title {detail}</summary>\n</task-notification>"
+        )
+    };
+    let success = notice("task-a", "completed", "completed (exit code 0)");
+    let failed = notice("task-b", "failed", "failed (exit code 7)");
+    let stopped = notice("task-c", "cancelled", "was stopped");
+    let progress = notice("task-d", "running", "starting");
+    let latest = notice("task-d", "running", "building");
+    let mut original = Vec::new();
+    for text in [&success, &failed, &stopped, &progress] {
+        let message = store.append_prompt(id, text, "task_notification")?;
+        original.push((message, text));
+    }
+    for _ in 0..2 {
+        store.append_prompt(id, &success, "typed")?;
+    }
+    let answer = |ids: &[&String], text: &str, status| {
+        store.db.open_session(id)?.write(|w| {
+            let turn = w.start_turn()?;
+            let segment = w.segment(&turn)?;
+            w.message_content(&segment, text)?;
+            w.snapshots(&segment, &json!([{"id":segment,"status":"completed","source":"native_engine","finishReason":"stop",
+                "taskNotificationReplies":ids,"responseBlocks":[{"type":"text","text":text}]}]))?;
+            w.finish_turn(&turn, status, 10)
+        })
+    };
+    answer(
+        &[&original[0].0],
+        "task-a interrupted",
+        TurnStatus::Cancelled,
+    )?;
+    answer(&[], "Unrelated reply", TurnStatus::Completed)?;
+    let compact = || {
+        compaction::compact(
+            &f.engine,
+            &store.db,
+            id,
+            "gateway",
+            "gpt-6-astra",
+            "Keep evidence",
+        )
+    };
+    compact().await?;
+    let reopen = || -> anyhow::Result<_> {
+        let reopened =
+            SessionStore::new(RuntimePaths::new(f.dir.path().join("data"))?.open_database()?);
+        reopened
+            .db
+            .open_session(id)?
+            .read(|r| Ok(r.model_history(&ApiFormat::OpenAI)?.0))
+    };
+    let replay = reopen()?;
+    assert_eq!(
+        replay
+            .iter()
+            .filter(|r| r["origin"] == "task_notification")
+            .count(),
+        4
+    );
+    let returned = &replay[0]["provider_content"]["items"];
+    assert_eq!(
+        returned.as_array().unwrap().last().unwrap()["encrypted_content"],
+        "opaque-B2"
+    );
+    assert_eq!(returned.to_string().matches("<task-id>task-a").count(), 2);
+    store.append_prompt(id, &latest, "task_notification")?;
+    answer(
+        &[&original[0].0],
+        "task-a verified successful; task-b still failed",
+        TurnStatus::Completed,
+    )?;
+    compact().await?;
+    let second = reopen()?;
+    let visible = |rows: &[Value]| {
+        rows.iter()
+            .filter(|row| row["origin"] == "task_notification")
+            .map(|row| row["content"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        visible(&second),
+        [&failed, &stopped, &latest].map(Clone::clone)
+    );
+    let recovery = notice("task-b", "completed", "completed (exit code 0)");
+    let recovered = store.append_prompt(id, &recovery, "task_notification")?;
+    answer(
+        &[&recovered],
+        "task-b recovery verified",
+        TurnStatus::Completed,
+    )?;
+    compact().await?;
+    assert_eq!(visible(&reopen()?), [&stopped, &latest].map(Clone::clone));
+    let requests = f.seen.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    for (n, body) in requests.iter().enumerate() {
+        let cut = body["input"].to_string();
+        assert_eq!(
+            cut.matches("<task-id>task-a").count(),
+            if n == 0 { 3 } else { 2 }
+        );
+        assert_eq!(cut.contains("failed (exit code 7)"), n < 2);
+        assert!(cut.contains("logs/task-c") && cut.contains("was stopped"));
+        assert_eq!(cut.contains("same title starting"), n == 0);
+        assert_eq!(cut.contains("same title building"), n > 0);
+        if n > 0 {
+            let items = returned.as_array().unwrap();
+            assert_eq!(&body["input"].as_array().unwrap()[..items.len()], items);
+        }
+    }
+    assert!(requests[1]["input"]
+        .to_string()
+        .contains("task-a verified successful"));
+    assert!(requests[2]["input"]
+        .to_string()
+        .contains("task-b recovery verified"));
+    for (message, raw) in original {
+        let text = store
+            .db
+            .open_session(id)?
+            .read(|r| r.user_content(&message))?;
+        assert_eq!(text, json!(raw));
+    }
+    f.server.abort();
+    Ok(())
+}
 
 #[tokio::test]
 async fn compaction_consolidates_only_archived_rows_and_search_recovers_the_original(
@@ -1431,6 +1830,8 @@ async fn compaction_consolidates_only_archived_rows_and_search_recovers_the_orig
     let diagnostic = "build --release\nexit code 9\nerror: missing target";
     let failed_notice = format!("<task-notification>\n<task-id>retry</task-id>\n<status>failed</status>\n<result>{diagnostic}</result>\n</task-notification>");
     store.append_prompt(id, &failed_notice, "task_notification")?;
+    let unresolved = "<task-notification>\n<task-id>job</task-id>\n<output-file>build.log</output-file>\n<status>failed</status>\n<summary>exit code 23</summary>\n</task-notification>";
+    store.append_prompt(id, unresolved, "task_notification")?;
     store.append_prompt(id, &notice("retry", "retry complete"), "task_notification")?;
     let old = format!("ARCHIVED_NEEDLE\n{}\nfin🙂", "word ".repeat(260));
     let failed = format!(
@@ -1487,6 +1888,7 @@ async fn compaction_consolidates_only_archived_rows_and_search_recovers_the_orig
     tool(&current, "current", Some(&old), false, 0)?;
     for text in ["active first", "active latest"] {
         store.append_prompt(id, &notice("live", text), "task_notification")?;
+        store.append_prompt(id, &format!("<task-notification><task-id>building</task-id><status>running</status><summary>pending {text}</summary></task-notification>"), "task_notification")?;
     }
     let before = || -> anyhow::Result<_> {
         Ok(serde_json::to_vec(
@@ -1519,6 +1921,10 @@ async fn compaction_consolidates_only_archived_rows_and_search_recovers_the_orig
             assert!(native["instructions"].as_str().unwrap().contains(state));
         }
         let rendered = json!(rows).to_string();
+        assert_eq!(rendered.matches("exit code 23").count(), 1);
+        assert!(!rows
+            .iter()
+            .any(|r| r["role"] == "user" && r.to_string().contains("exit code 23")));
         for text in ["earliest notice", "middle notice"] {
             assert!(!rendered.contains(text), "{text}");
         }
@@ -1528,6 +1934,8 @@ async fn compaction_consolidates_only_archived_rows_and_search_recovers_the_orig
             "latest notice",
             "active first",
             "active latest",
+            "pending active first",
+            "pending active latest",
             "Remaining: verify the fixture.",
             "Continue the unfinished work.",
         ] {
@@ -1547,9 +1955,13 @@ async fn compaction_consolidates_only_archived_rows_and_search_recovers_the_orig
                 .count(),
             1
         );
-        assert!(texts
-            .iter()
-            .any(|text| text.contains("quoted task data") && text.contains(diagnostic)));
+        assert!(rows.iter().any(|r| r["role"] == "assistant"
+            && r.to_string().contains("quoted task data")
+            && r["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["text"].as_str().is_some_and(|s| s.contains(diagnostic)))));
         let output = |call| {
             let at = rows
                 .iter()
@@ -1563,17 +1975,25 @@ async fn compaction_consolidates_only_archived_rows_and_search_recovers_the_orig
             matching[0]["output"].as_str().unwrap()
         };
         let placeholder = output("old");
-        assert_eq!(placeholder.lines().count(), 1);
+        assert_eq!(placeholder.lines().count(), 2);
+        assert!(placeholder.starts_with(compaction::microcompact::CLEARED_TOOL_RESULT));
         for part in [
             "Read",
             "src/main.rs",
             &format!("3 lines, {} bytes", old.len()),
-            "use ContextSearch to retrieve if needed",
+            "use ContextSearch",
         ] {
             assert!(placeholder.contains(part), "{placeholder}");
         }
+        let (_, path) = placeholder
+            .rsplit_once("\noutput_file: ")
+            .expect("saved Read output");
+        assert_eq!(std::fs::read_to_string(path)?, old);
         assert_eq!(output("failed"), failed);
-        assert_eq!(output("hook-failure"), hook_failure);
+        let failure = output("hook-failure");
+        assert!(failure.starts_with("Exit code: 42\nStderr:\nmissing dependency "));
+        assert_eq!(failure.matches("trace").count(), 200);
+        assert!(failure.ends_with("PostToolUseFailure context: inspect dependency"));
         assert!(output("status-data").contains("use ContextSearch"));
         assert_eq!(output("interrupted"), UNFINISHED_TOOL_RESULT);
         assert_eq!(output("recent"), recent);

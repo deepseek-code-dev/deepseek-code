@@ -2,13 +2,19 @@
 use regex::Regex;
 use std::path::Path;
 
+// Match both direct lookups and the shared selectors, including the function
+// pointer passed to map_or_else when resolving a ToolScript worker.
+const SELF_LOOKUP: &str =
+    r"\b(?:current_exe\s*\(|executable::(?:installed|private|private_for|askpass)\b)";
+
 fn bypasses<'a>(file: &str, source: &'a str) -> Vec<&'a str> {
     static CONSTRUCTOR: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let constructors = CONSTRUCTOR
-        .get_or_init(|| Regex::new(r"\b(?:Command|CommandBuilder)::new\s*\(\s*").unwrap());
+    let constructors = CONSTRUCTOR.get_or_init(|| {
+        Regex::new(r"\b(?:(?:Command|CommandBuilder)::new|Exec::cmd)\s*\(\s*").unwrap()
+    });
     let mut hits = Vec::new();
     static SELF_EXE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let self_exe = SELF_EXE.get_or_init(|| Regex::new(r"\bcurrent_exe\s*\(").unwrap());
+    let self_exe = SELF_EXE.get_or_init(|| Regex::new(SELF_LOOKUP).unwrap());
     static ARG_CALL: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     static ORIGIN_ARGS: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let origin_args = ORIGIN_ARGS.get_or_init(|| {
@@ -16,7 +22,7 @@ fn bypasses<'a>(file: &str, source: &'a str) -> Vec<&'a str> {
             .unwrap()
     });
     let calls = ARG_CALL.get_or_init(|| Regex::new(r"\.(arg|args)\s*\(\s*").unwrap());
-    // The workflow and batch launchers receive current_exe from their callers.
+    // The workflow and batch launchers receive the executable from their callers.
     // Check argv at the command constructor, including subsequent builder calls.
     for function in source.split("fn ") {
         let body = function
@@ -54,7 +60,59 @@ fn bypasses<'a>(file: &str, source: &'a str) -> Vec<&'a str> {
             continue;
         }
         let launch = &body[constructor.end()..];
-        // Functions with an injected executable receive it from a current_exe
+        if file == "brush_shell.rs" && name == "dispatch_applet" {
+            // Only the registered utility's argv may follow the fixed applet role.
+            let argv = launch.split_whitespace().collect::<String>();
+            if constructors.find_iter(body).count() != 1
+                || calls.find_iter(launch).count() != 2
+                || !argv.starts_with(concat!(
+                    "crate::executable::installed()?).arg0(name).arg(APPLET_SUBCOMMAND)",
+                    ".args(args.iter().cloned());"
+                ))
+            {
+                hits.push(name);
+            }
+            continue;
+        }
+        if file == "cua_commands.rs" && name == "install_macos_helper" {
+            // current_exe is copied, not launched. Check every executable,
+            // including any added after the first launchctl invocation.
+            for hit in constructors.find_iter(body) {
+                if ![r#""/bin/launchctl")"#, r#""/usr/bin/codesign")"#]
+                    .iter()
+                    .any(|path| body[hit.end()..].starts_with(path))
+                {
+                    hits.push(hit.as_str());
+                }
+            }
+            continue;
+        }
+        if file == "im_commands.rs" && matches!(name, "restart_daemon" | "relaunch_im_run") {
+            // These two launchers pass only the IM subcommand and option/value
+            // pairs. A missing, replaced, or extra positional tail needs review.
+            let argv = [
+                r#".arg("--data-dir")"#,
+                ".arg(&paths.data_dir)",
+                r#".args(["im", "run"])"#,
+                r#".arg("--workspace")"#,
+                ".arg(ws)",
+                r#".arg("--model")"#,
+                ".arg(model)",
+            ];
+            let args: Vec<_> = calls.find_iter(launch).collect();
+            if constructors.find_iter(body).count() != 1
+                || !launch.starts_with("exe)")
+                || args.len() != argv.len()
+                || !args
+                    .iter()
+                    .zip(argv)
+                    .all(|(m, arg)| launch[m.start()..].starts_with(arg))
+            {
+                hits.push(name);
+            }
+            continue;
+        }
+        // Functions with an injected executable receive it from a host path
         // lookup elsewhere. Only their reviewed option lists may precede the
         // origin builder. Validate argument expressions independently of prompt spelling.
         let options: &[&str] = match (file, name) {
@@ -62,7 +120,19 @@ fn bypasses<'a>(file: &str, source: &'a str) -> Vec<&'a str> {
             ("batch_commands.rs", "planner_command") => &["arguments)", "options)"],
             ("restart.rs", "command") => &["launch.arguments)"],
             ("remote_host.rs", "run") => &["&launch.arguments)"],
+            // The supervisor also constructs fixed taskkill/kill commands on cancel.
+            ("background_sessions.rs", "supervise") => &[
+                "&launch.arguments)",
+                r#"["/PID", &child.id().to_string(), "/T", "/F"])"#,
+                r#"["-TERM", "--", &format!("-{}", child.id())])"#,
+            ],
             ("batch.rs", "supervisor_command") => &[],
+            // This constructor starts ssh, not dcl. Only SSH_ASKPASS names us.
+            ("ssh.rs", "ssh_command")
+                if launch.starts_with("ssh)") && constructors.find_iter(body).count() == 1 =>
+            {
+                continue
+            }
             // The binary re-enters itself as a shell, never as a prompt.
             ("mod.rs", "tool_bash_async") if body.contains("brush_shell::BRUSH_SUBCOMMAND") => {
                 continue
@@ -126,12 +196,18 @@ fn reviewed_self_lookup(file: &str, function: &str) -> bool {
             | ("pty_supervisor.rs", "supervisor_command")
             | ("conpty.rs", "start")
             | ("sandbox.rs", "bridge_executable")
-            // ssh starts it to read a password; it runs no prompt.
-            | ("ssh.rs", "askpass_program")
+            | ("ssh.rs", "ssh_command")
+            | ("executable.rs", "installed")
+            | ("main.rs", "main")
+            | ("batch.rs", "supervisor_command")
+            | ("session_worker.rs", "supervisor_command" | "engine_command")
+            | ("background_sessions.rs", "supervisor_command" | "supervise")
             | ("dc-server.rs", "default_web_dir")
+            | ("cua_commands.rs", "install_macos_helper")
+            | ("im_commands.rs", "restart_daemon" | "relaunch_im_run")
             // Internal brush roles run shell commands and bundled utilities.
             | ("mod.rs", "tool_bash_async")
-            | ("brush_shell.rs", "execute")
+            | ("brush_shell.rs", "execute" | "dispatch_applet")
             // PATH shims that re-enter the read-only `tool` subcommand.
             | ("brush_shell.rs", "ensure_non_brush_tool_shims")
             // Locates the packaged OCR worker and models beside the binary.
@@ -195,7 +271,11 @@ fn renamed_workflow_prompt_requires_origin_builder() {
 #[test]
 fn dcl_prompt_launches_require_the_origin_builder() {
     for mutation in [
+        r#"Command::new(executable::installed()?).arg(task).spawn()"#,
+        r#"CommandBuilder::new(deepseek_code_core::executable::private()?).args([task])"#,
+        r#"Command::new(crate::executable::private_for(&exe)).arg(task).spawn()"#,
         r#"Command::new(std::env::current_exe()?).args(["-p", text]).spawn()"#,
+        r#"subprocess::Exec::cmd(std::env::current_exe()?).args(["-p", text]).join()"#,
         r#"let binary = std::env::current_exe()?; Command::new(binary).args([task]).spawn()"#,
         r#"Command::new("dcl").arg("--print").arg("hello").spawn()"#,
         r#"Command::new(std::env::current_exe()?).arg("hello").spawn()"#,
@@ -214,11 +294,46 @@ fn dcl_prompt_launches_require_the_origin_builder() {
     );
     assert_ne!(mutated, headless);
     assert!(!bypasses("headless.rs", &mutated).is_empty());
+    for (file, source, from, to) in [
+        (
+            "background_sessions.rs",
+            include_str!("../../src/services/background_sessions.rs"),
+            ".args(&launch.arguments)",
+            ".args(&launch.arguments).arg(task)",
+        ),
+        (
+            "brush_shell.rs",
+            include_str!("../../src/tools/brush_shell.rs"),
+            ".arg(APPLET_SUBCOMMAND)",
+            r#".arg("--print")"#,
+        ),
+        (
+            "im_commands.rs",
+            include_str!("../../../cli/src/im_commands.rs"),
+            r#"cmd.args(["im", "run"]);"#,
+            r#"cmd.args(["im", "run"]).arg(task);"#,
+        ),
+        (
+            "cua_commands.rs",
+            include_str!("../../../cli/src/cua_commands.rs"),
+            r#"Command::new("/usr/bin/codesign")"#,
+            "Command::new(current_exe)",
+        ),
+    ] {
+        let mutated = source.replace(from, to);
+        assert_ne!(source, mutated);
+        assert!(!bypasses(file, &mutated).is_empty());
+    }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let test_modules = Regex::new(r"(?ms)^#\[cfg\(test\)\]\s*mod \w+\s*\{.*?^\}").unwrap();
-    let symbols = Regex::new(r"\bfn\s+(\w+)\s*[<(]|\b(current_exe)\s*\(").unwrap();
+    let symbols = Regex::new(&format!(r"\bfn\s+(\w+)\s*[<(]|{SELF_LOOKUP}")).unwrap();
     let mut violations = Vec::new();
-    for tree in ["crates/core/src", "crates/cli/src", "src-tauri/src"] {
+    for tree in [
+        "crates/core/src",
+        "crates/cli/src",
+        "crates/server/src",
+        "src-tauri/src",
+    ] {
         let source_root = root.join(tree);
         let mut visited = 0;
         for entry in walkdir::WalkDir::new(&source_root) {

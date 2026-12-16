@@ -108,7 +108,7 @@ pub(in crate::terminal) fn expanded_shell_header(
 ) -> Option<Vec<Line>> {
     let command = match name {
         "Bash" | "PowerShell" | "SSH" => input["command"].as_str(),
-        "Python" | "cua_js" => input["code"].as_str(),
+        "Python" | "cua_js" | "Browser" => input["code"].as_str(),
         _ => None,
     }?;
     let mut label = format!("{name}({}", command_prefix(name, input));
@@ -167,14 +167,7 @@ fn expanded_result(
             return lines;
         }
     }
-    let mut lines = expanded_shell_header(name, input, failed).unwrap_or_else(|| {
-        let header = result_label(name, input, output, workspace);
-        vec![change_view::tool_call(
-            &header,
-            if failed { "error" } else { "" },
-            failed,
-        )]
-    });
+    let mut lines = expanded_header(name, input, output, failed, workspace);
     if let Some(cwd) = reported_cwd(name, output) {
         lines.push(change_view::muted(&format!("  cwd: {cwd}")));
     }

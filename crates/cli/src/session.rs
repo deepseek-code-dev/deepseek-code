@@ -245,6 +245,7 @@ pub struct Session {
     /// Whether this host owned lifecycle hooks before a missing-directory
     /// session temporarily suspended them.
     host_lifecycle_owned: bool,
+    pub(crate) local_vault_input: bool,
     remote_relay: std::sync::Mutex<Option<deepseek_code_core::services::remote_control::Relay>>,
     /// Registry incarnation owned by this session; closed on resume or teardown.
     pub(crate) coordination:
@@ -426,6 +427,15 @@ impl TurnCompletion<'_> {
 }
 
 /// Fill the same SDK contract for completed attempts and setup/recovery errors.
+/// The reply after the latest tool call, or the whole text when the turn
+/// ended without one.
+fn final_reply(text: &str, start: usize) -> &str {
+    match text.get(start..).map(str::trim_start) {
+        Some(reply) if !reply.trim().is_empty() => reply,
+        _ => text,
+    }
+}
+
 fn complete_sdk_result(payload: Option<Value>, cost: f64) -> Value {
     let mut result = json!({"type":"result", "result":"", "usage":{}, "num_turns":0,
         "permission_denials":[], "structured_output":null, "stop_reason":null,
@@ -799,6 +809,32 @@ impl Session {
         self.binding.install(next)
     }
 
+    pub(crate) async fn refresh_model_context(
+        &mut self,
+        provider_id: &str,
+        model_id: &str,
+        context_window: Option<u32>,
+    ) -> Result<()> {
+        let state = self.binding_state();
+        if state.observation_only || state.provider_id != provider_id || state.model != model_id {
+            return Ok(());
+        }
+        // Keep this session's other model overrides when publishing to the worker.
+        let mut next = (*state).clone();
+        let model = next
+            .providers
+            .iter_mut()
+            .find(|p| p.id == provider_id)
+            .and_then(|p| p.models.iter_mut().find(|m| m.id == model_id))
+            .context("Selected model missing")?;
+        if model.context_window != context_window {
+            model.context_window = context_window;
+            self.publish_selection(next, None).await?;
+            self.real_providers = Some(self.binding_state().providers.clone());
+        }
+        Ok(())
+    }
+
     pub async fn set_fast(&mut self, enabled: bool) -> Result<()> {
         let state = self.binding.read().context("Missing session binding")?;
         anyhow::ensure!(
@@ -918,9 +954,35 @@ impl Session {
             crate::local_coordination::RegistrationMode::Automatic,
             None,
             !cli.fork_session,
-            McpHost::RemoteWorker,
+            if Self::local_vault(paths) {
+                McpHost::Local
+            } else {
+                McpHost::RemoteWorker
+            },
         )
         .await
+    }
+
+    fn local_vault(paths: &RuntimePaths) -> bool {
+        std::env::var_os(crate::remote_host::HOST_ENV).is_none()
+            && std::env::var_os(deepseek_code_core::services::background_sessions::CONTROL_ENV)
+                .is_none()
+            && deepseek_code_vault::Vault::frontend(&paths.data_dir)
+                .is_ok_and(|vault| vault.available_to_frontend())
+    }
+
+    /// Keep the unlocked key in this terminal. Move subsequent foreground turns
+    /// to the local engine, not the persistent worker or its control directory.
+    pub(crate) fn attach_vault_frontend(&mut self) {
+        if self.uses_worker() && Self::local_vault(&self.paths) {
+            let manager = Arc::new(McpServerManager::new(self.paths.data_dir.join("mcp-servers.json")));
+            self.engine.set_mcp_registry(Arc::new(
+                McpToolRegistry::new(manager.clone())
+                    .with_ide(self.ide.clone())
+                    .with_sdk(self.sdk_mcp.clone()),
+            ));
+            self.mcp = Some(manager);
+        }
     }
 
     pub(crate) async fn open_with_registration_inner(
@@ -1363,6 +1425,7 @@ impl Session {
             sdk_mcp_transport: None,
             lifecycle_owned: false,
             host_lifecycle_owned: false,
+            local_vault_input: false,
             remote_relay: Default::default(),
             coordination: None,
             coordination_context: None,
@@ -1477,6 +1540,7 @@ impl Session {
         if !std::mem::take(&mut self.lifecycle_owned) {
             return;
         }
+        self.binding.close_model_transport(&self.id);
         let context = self.hook_service_context();
         for warning in crate::hook_progress::during(
             &self.id,
@@ -2708,6 +2772,12 @@ impl Session {
             .await
     }
 
+    fn sdk_interrupted(&self) -> bool {
+        self.sdk_interrupt
+            .as_ref()
+            .is_some_and(|interrupt| *interrupt.borrow())
+    }
+
     pub(crate) async fn sdk_cancelled(&self) {
         if let Some(mut interrupt) = self.sdk_interrupt.clone() {
             loop {
@@ -2866,7 +2936,8 @@ impl Session {
                         crate::compaction::notice(&format!("Could not save request attempt log: {log_error}"));
                     }
                     // Recovery errors must reach the same finalization as requests.
-                    match crate::session_commands::reactive_compact(self, completion.admitted_message.as_deref(), &mut turn, &compaction_gate, cli.output_format).await {
+                    let local_estimate = format!("{error:#}").contains("exceeds the configured context window");
+                    match crate::session_commands::reactive_compact(self, completion.admitted_message.as_deref(), &mut turn, &compaction_gate, cli.output_format, local_estimate).await {
                         Ok(None) => {
                             recovery_requests.clear();
                             Err(error)
@@ -2894,11 +2965,7 @@ impl Session {
                 result => result,
             }
         }.await;
-        if self
-            .sdk_interrupt
-            .as_ref()
-            .is_some_and(|interrupt| *interrupt.borrow())
-        {
+        if self.sdk_interrupted() {
             result = Err(anyhow::anyhow!("Interrupted by SDK host"));
         }
         let status = match &result {
@@ -3149,6 +3216,14 @@ impl Session {
             && !cli.print_short
             && !crate::display_commands::load(self)?.focus;
         let local_terminal = self.prepare_request_host(input.is_some()).await?;
+        self.engine.set_vault_frontend(
+            self.local_vault_input
+                && matches!(origin, TurnOrigin::User(_))
+                && input.as_ref().is_some_and(|reader| !reader.is_fixture())
+                && self.sdk_permissions.is_none()
+                && self.remote_relay().is_none()
+                && Self::local_vault(&self.paths),
+        );
         chat_request.context_boundary = context_boundary;
         chat_request.assistant_message_id = Some(assistant_id.clone());
         chat_request.messages = history;
@@ -3420,12 +3495,17 @@ impl Session {
         let mut text = String::new();
         // Set when a tool runs, so text from the next model round starts on its own paragraph.
         let mut separate_text = false;
+        // Where the text after the latest tool call begins. The result
+        // reports that final reply, not the narration before earlier tools.
+        let mut reply_start = 0;
         let mut separate_thinking = false;
         let mut thinking_text = String::new();
         let mut error = None;
         let mut completed = false;
         let mut stop = None::<String>;
-        let mut snapshots = Vec::<Value>::new();
+        let mut snapshots = message_repo::PendingSnapshots::default();
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let mut request_count = 0usize;
         best_effort_live_write(
             "request",
             crate::session_commands::save_live_requests(self, &[]),
@@ -3476,7 +3556,7 @@ impl Session {
                             best_effort_live_write("transcript", live_transcript.flush(&transcript, &assistant_id, &text, &thinking_text, &tools));
                         }
                         if interactive_display {
-                            for notice in crate::background_commands::collect_completed(self)? { progress.notice(&notice); }
+                            for notice in crate::background_commands::collect_completed(self)? { progress.background_notice(notice); }
                         }
                         continue;
                     },
@@ -3574,7 +3654,12 @@ impl Session {
                 if cli.output_format == OutputFormat::StreamJson {
                     if let EngineEvent::CompactionCompleted(report) = &event {
                         crate::compaction::emit_completion(cli.output_format, report)?;
-                    } else if let Some(value) = event_json_with(&event, self.sdk_overrides.agent_progress_summaries) { emit_json(&value)?; }
+                    } else if let Some(mut value) = event_json_with(&event, self.sdk_overrides.agent_progress_summaries) {
+                        if let EngineEvent::ToolUseDone { tool_use_id, .. } = &event {
+                            if let Some(ms) = tool_durations.get(tool_use_id) { value["duration_ms"] = json!(ms); }
+                        }
+                        emit_json(&value)?;
+                    }
                 }
                 if let Some(translator) = sdk_messages.as_mut() { translator.observe(&assistant_id, &event)?; }
                 match &event {
@@ -3624,15 +3709,20 @@ impl Session {
                         else { progress.thinking(); }
                     },
                     EngineEvent::MessageStart { .. } => {
+                        progress.flush_background_notices();
                         separate_thinking = true;
-                        progress.set_activity("Composing");
+                        progress.response_started();
+                    },
+                    EngineEvent::MediaNotice(message) => {
+                        if cli.output_format != OutputFormat::StreamJson { progress.notice(&message); }
                     },
                     EngineEvent::CompactionNotice(message) => {
-                        if cli.output_format != OutputFormat::StreamJson { progress.notice(&message); }
+                        if cli.output_format != OutputFormat::StreamJson { progress.compaction_notice(&message); }
                     },
                     EngineEvent::CompactionCompleted(report) => {
                         if cli.output_format != OutputFormat::StreamJson {
                             progress.notice(&crate::compaction::compact_output(&report, crate::compaction::terminal_width()));
+                            progress.flush_background_notices();
                         }
                     },
                     EngineEvent::OcrProgress(ocr) => {
@@ -3650,7 +3740,7 @@ impl Session {
                             placement: SegmentPlacement::Before(&boundary_id), text: Some(&text), thinking: Some(&thinking_text),
                             tools: &tools, origins: Some(&live_transcript.origins), request_links: Some(&live_transcript.request_links),
                             inputs: Some(&queued_inputs_by_tool),
-                            snapshots: Some(&json!(snapshots)), ..Default::default()
+                            snapshots: Some(&Value::Array(snapshots.for_storage())), ..Default::default()
                         })?;
                         assistant_id = turn.resume_reset_segment(reserved)?;
                         text.clear(); thinking_text.clear(); tools.clear(); snapshots.clear();
@@ -3678,11 +3768,12 @@ impl Session {
                             durations: Some(&tool_durations),
                             inputs: Some(&queued_inputs_by_tool),
                             notes: Some(&approval_notes),
-                            snapshots: Some(&json!(snapshots)),
+                            snapshots: Some(&Value::Array(snapshots.for_storage())),
                             ..Default::default()
                         })?;
                         assistant_id = turn.resume_reset_segment(reserved)?;
                         text.clear();
+                        reply_start = 0;
                         thinking_text.clear();
                         tools.clear();
                         snapshots.clear();
@@ -3710,9 +3801,10 @@ impl Session {
                     EngineEvent::Error(message) => { progress.clear(); error = Some(message); },
                     EngineEvent::MessageStop { full_text, stop_reason } => {
                         stop = stop_reason.clone();
-                        if structured_output { text = full_text.clone(); }
+                        if structured_output { text = full_text.clone(); reply_start = 0; }
                         if text.is_empty() && !full_text.is_empty() {
                             text = full_text;
+                            reply_start = 0;
                             if publish && cli.output_format == OutputFormat::Text {
                                 progress.before_text(&text);
                                 if !progress.is_live() {
@@ -3820,12 +3912,7 @@ impl Session {
                                 match grant {
                                     Some(Remember::AcceptEdits) => progress.set_permission_mode("accept-edits"),
                                     Some(Remember::Auto) => progress.set_permission_mode("auto"),
-                                    Some(Remember::Rule(rule)) => {
-                                        if let Err(error) = crate::permission_commands::save_local(self, &rule) {
-                                            progress.notice(&format!("Allowed for this session; saving the rule to .claude/settings.local.json failed: {error:#}"));
-                                        }
-                                    }
-                                    None | Some(Remember::BashSession | Remember::EditsSession) => {}
+                                    None | Some(Remember::Rule(_) | Remember::BashSession | Remember::EditsSession) => {}
                                 }
                             } else if !decision.allowed && !remote_decided && approval.is_some() {
                                 // As in the reference CLI: a bare No stops the turn; No with
@@ -3870,9 +3957,12 @@ impl Session {
                             progress.set_activity("Composing");
                             continue;
                         }
-                        if let Some(sdk)=&self.sdk_permissions {
-                            let answer=self.sdk_cancellable(sdk.ask_question(&request_id,&tool_use_id,&question,&tool_input)).await?;
-                            self.engine.resume_with_answer(&request_id,answer).await?;
+                        if let Some(sdk) = &self.sdk_permissions {
+                            let answer = self.sdk_cancellable(sdk.ask_question(&request_id, &tool_use_id, &question, &tool_input)).await?;
+                            if answer.is_none() && tool_input["planApproval"] == true {
+                                bail!("SDK host declined the plan review");
+                            }
+                            self.engine.resume_with_question_answer(&request_id, answer).await?;
                             progress.set_activity("Composing");
                             continue;
                         }
@@ -3974,9 +4064,13 @@ impl Session {
                         if let Some(index) = pending_inputs.iter().position(|pending| *pending == text) { pending_inputs.remove(index); }
                         progress.queued_delivered(&text);
                     },
+                    EngineEvent::ToolBodyDuration { tool_use_id, duration_ms } => {
+                        tool_durations.insert(tool_use_id, duration_ms);
+                    },
                     EngineEvent::ToolUseStart { tool_use_id, tool_name, tool_input, display_title, .. } => {
                         tool_started.entry(tool_use_id.clone()).or_insert_with(std::time::Instant::now);
                         separate_text = true;
+                        reply_start = text.len();
                         separate_thinking = true;
                         progress.clear();
                         if cli.verbose && !progress.is_live() { eprintln!("\n[{tool_name}]"); }
@@ -3998,8 +4092,9 @@ impl Session {
                         if matches!(tool_name.as_str(), "EnterPlanMode" | "ExitPlanMode") {
                             progress.set_permission_mode(self.permission_mode());
                         }
-                        if let Some(start) = tool_started.remove(&tool_use_id) { tool_durations.entry(tool_use_id.clone()).or_insert(start.elapsed().as_millis().min(u64::MAX as u128) as u64); }
-                        progress.tool_finished(&tool_use_id, &tool_name, &tool_input, &output, is_error);
+                        let body_duration = tool_durations.get(&tool_use_id).copied().map(std::time::Duration::from_millis);
+                        if let Some(start) = tool_started.remove(&tool_use_id) { tool_durations.entry(tool_use_id.clone()).or_insert_with(|| start.elapsed().as_millis().min(u64::MAX as u128) as u64); }
+                        progress.tool_finished_with_duration(&tool_use_id, &tool_name, &tool_input, &output, is_error, body_duration);
                         if let Some((plan_tool, mode)) = plan_mode_after.take() {
                             if plan_tool == tool_use_id && !is_error {
                                 match self.set_permission_mode(mode).await {
@@ -4031,6 +4126,24 @@ impl Session {
                         let is_main = snapshot["source"] == "native_engine"
                             || snapshot.get("source").is_none();
                         if is_main {
+                            if snapshot["status"] == "running" {
+                                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                                {
+                                    request_count += 1;
+                                    // Repeated compaction and serialization leave large free
+                                    // ranges between live allocations. Reclaim them in batches.
+                                    if request_count.is_multiple_of(8) {
+                                        // SAFETY: thread-safe glibc call, no user pointers.
+                                        unsafe { libc::malloc_trim(0) };
+                                    }
+                                }
+                                progress.sending();
+                                // The worker journal is replayed on attach. Publish only
+                                // the boundary, never the request body or credentials.
+                                deepseek_code_core::services::session_worker::emit_event(
+                                    &json!({"type":"request_sending"}),
+                                )?;
+                            }
                             if let Some(used) =
                                 deepseek_code_core::request_usage::RequestTokens::from_snapshot(
                                     &snapshot,
@@ -4046,15 +4159,15 @@ impl Session {
                                 progress.update_context_usage(used);
                             }
                         }
-                        if let Some(old) = snapshots.iter_mut().find(|s| s["id"] == snapshot["id"]) { *old = snapshot; } else { snapshots.push(snapshot); }
-                        best_effort_live_write("request", crate::session_commands::save_live_requests(self, &snapshots));
+                        snapshots.observe(snapshot);
+                        best_effort_live_write("request", crate::session_commands::save_live_requests(self, snapshots.rows()));
                     },
                     EngineEvent::RequestAttempt(event) => {
                         if let Err(error) = crate::request_attempts::record(&self.paths.data_dir, &self.id, &event) {
                             progress.notice(&format!("Could not save request attempt log: {error}"));
                         }
                         if cli.output_format == OutputFormat::StreamJson { emit_json(&event)?; }
-                        if let Some(message) = event["message"].as_str() { progress.notice(message); }
+                        progress.request_attempt(&event);
                     },
                     EngineEvent::BudgetWarning { message, .. } => { progress.notice(&message); },
                     _ => {},
@@ -4101,10 +4214,12 @@ impl Session {
                     EngineEvent::ToolUseStart { .. } => {
                         separate_text = true;
                         separate_thinking = true;
+                        reply_start = text.len();
                     }
                     EngineEvent::MessageStop { full_text, .. } => {
                         if structured_output || text.is_empty() {
                             text = full_text;
+                            reply_start = 0;
                         }
                     }
                     EngineEvent::ContextReset {
@@ -4117,10 +4232,11 @@ impl Session {
                             placement: SegmentPlacement::Before(&boundary_id), text: Some(&text), thinking: Some(&thinking_text),
                             tools: &tools, origins: Some(&live_transcript.origins), request_links: Some(&live_transcript.request_links),
                             inputs: Some(&queued_inputs_by_tool),
-                            snapshots: Some(&json!(snapshots)), ..Default::default()
+                            snapshots: Some(&Value::Array(snapshots.for_storage())), ..Default::default()
                         })?;
                         assistant_id = turn.resume_reset_segment(reserved)?;
                         text.clear();
+                        reply_start = 0;
                         thinking_text.clear();
                         tools.clear();
                         snapshots.clear();
@@ -4147,11 +4263,12 @@ impl Session {
                             durations: Some(&tool_durations),
                             inputs: Some(&queued_inputs_by_tool),
                             notes: Some(&approval_notes),
-                            snapshots: Some(&json!(snapshots)),
+                            snapshots: Some(&Value::Array(snapshots.for_storage())),
                             ..Default::default()
                         })?;
                         assistant_id = turn.resume_reset_segment(reserved)?;
                         text.clear();
+                        reply_start = 0;
                         thinking_text.clear();
                         tools.clear();
                         snapshots.clear();
@@ -4164,12 +4281,7 @@ impl Session {
                     }
                     EngineEvent::RequestSnapshot(snapshot) => {
                         goal_requests.observe(&snapshot);
-                        if let Some(old) = snapshots.iter_mut().find(|s| s["id"] == snapshot["id"])
-                        {
-                            *old = snapshot;
-                        } else {
-                            snapshots.push(snapshot);
-                        }
+                        snapshots.observe(snapshot);
                     }
                     EngineEvent::QueuedInput(delivered) => {
                         // Durable deliveries already have their own transcript row.
@@ -4204,6 +4316,39 @@ impl Session {
                 );
             }
         }
+        // The SDK stops the executor before polling this turn again. A closed
+        // event stream can win the select against the already-set interrupt.
+        let transport_cancelled = self.sdk_interrupted()
+            || turn_result.as_ref().err().is_some_and(is_turn_cancel_error);
+        if let Err(failure) = &turn_result {
+            // Finalization includes the diagnostic in the CLI/SDK result. Keep
+            // terminal loss recognizable as a cancellation across that boundary.
+            error = Some(
+                if failure
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(crate::terminal_output::is_disconnected)
+                {
+                    format!("Interrupted by terminal loss: {failure}")
+                } else {
+                    failure.to_string()
+                },
+            );
+        }
+        if !completed && error.is_none() {
+            error = Some("Incomplete response".into());
+        }
+        let terminal_status =
+            if transport_cancelled || error.as_deref().is_some_and(is_turn_cancellation) {
+                deepseek_code_core::db::turn_repo::TurnStatus::Cancelled
+            } else {
+                deepseek_code_core::db::turn_repo::terminal_status(
+                    stop.as_deref(),
+                    error.is_some() || !completed,
+                )
+            };
+        if terminal_status == deepseek_code_core::db::turn_repo::TurnStatus::Cancelled {
+            snapshots.interrupt_running(chrono::Utc::now().timestamp_millis());
+        }
         // Cancellation may happen after the atomic boundary commit but before its event.
         let latest_boundary =
             deepseek_code_core::services::plan_approval::latest_boundary(&self.store.db, &self.id)?;
@@ -4213,10 +4358,11 @@ impl Session {
                             placement: SegmentPlacement::Before(&boundary), text: Some(&text), thinking: Some(&thinking_text),
                             tools: &tools, origins: Some(&live_transcript.origins), request_links: Some(&live_transcript.request_links),
                             inputs: Some(&queued_inputs_by_tool),
-                            snapshots: Some(&json!(snapshots)), ..Default::default()
+                            snapshots: Some(&Value::Array(snapshots.for_storage())), ..Default::default()
                         })?;
                 assistant_id = turn.new_segment()?;
                 text.clear();
+                reply_start = 0;
                 thinking_text.clear();
                 tools.clear();
                 snapshots.clear();
@@ -4237,27 +4383,13 @@ impl Session {
                 progress.notice(&format!("Could not save code checkpoint: {error:#}"));
             }
         }
-        let transport_cancelled = turn_result.as_ref().err().is_some_and(is_turn_cancel_error);
-        if let Err(failure) = &turn_result {
-            // Finalization includes the diagnostic in the CLI/SDK result. Keep
-            // terminal loss recognizable as a cancellation across that boundary.
-            error = Some(if failure.downcast_ref::<io::Error>().is_some_and(crate::terminal_output::is_disconnected)
-            {
-                format!("Interrupted by terminal loss: {failure}")
-            } else {
-                failure.to_string()
-            });
-        }
-        if !completed && error.is_none() {
-            error = Some("Incomplete response".into());
-        }
         transcript.save_segment(&assistant_id, SegmentUpdate {
             text: Some(&text),
             thinking: (!thinking_text.is_empty()).then_some(thinking_text.as_str()),
             tools: &tools, origins: Some(&live_transcript.origins),
             request_links: Some(&live_transcript.request_links),
             durations: Some(&tool_durations), inputs: Some(&queued_inputs_by_tool),
-            notes: Some(&approval_notes), snapshots: Some(&json!(snapshots)),
+            notes: Some(&approval_notes), snapshots: Some(&Value::Array(snapshots.for_storage())),
             ..Default::default()
         })?;
         best_effort_live_write(
@@ -4276,21 +4408,12 @@ impl Session {
                 unreported,
             )?;
         }
-        let terminal_status =
-            if transport_cancelled || error.as_deref().is_some_and(is_turn_cancellation) {
-                deepseek_code_core::db::turn_repo::TurnStatus::Cancelled
-            } else {
-                deepseek_code_core::db::turn_repo::terminal_status(
-                    stop.as_deref(),
-                    error.is_some() || !completed,
-                )
-            };
-        completion.requests = snapshots.clone();
+        completion.requests = snapshots.for_storage();
         completion.status = Some(terminal_status);
         // An abandoned attempt is kept for diagnostics and usage, but the
         // replacement owns this step's outcome: only a non-abandoned failure
         // can describe how the turn ended.
-        completion.failure = snapshots
+        completion.failure = completion.requests
             .iter()
             .rev()
             .filter(|snapshot| snapshot["abandonedForRecovery"] != true)
@@ -4320,7 +4443,7 @@ impl Session {
                     .map(|cost| cost["known_subtotal_usd"].as_f64().unwrap_or(0.0))
                     .unwrap_or(0.0);
                     completion.sdk_result = Some(
-                        json!({"type":"result","subtype":crate::sdk_messages::result_subtype(error.as_deref()),"session_id":self.id,"result":text,"is_error":error.is_some(),"error":error,"usage":{},
+                        json!({"type":"result","subtype":crate::sdk_messages::result_subtype(error.as_deref()),"session_id":self.id,"result":final_reply(&text, reply_start),"is_error":error.is_some(),"error":error,"usage":{},
                             "num_turns":sdk_messages.as_ref().map_or(model_rounds, |t| t.turns),"total_cost_usd":cost,
                             "stop_reason":stop,"permission_denials":sdk_messages.as_ref().map_or_else(|| denials.clone(), |t| t.denials.clone()),"uuid":uuid::Uuid::new_v4().to_string(),
                             "structured_output":if error.is_none() && structured_output {serde_json::from_str::<Value>(&text).ok()} else {None}}),
@@ -5067,6 +5190,7 @@ pub(crate) fn event_json_with(event: &EngineEvent, summaries: bool) -> Option<Va
             };
             json!({"type":"context_reset","session_id":session_id,"boundary_id":boundary_id,"reason":kind})
         }
+        EngineEvent::MediaNotice(message) => json!({"type":"notice","message":message}),
         EngineEvent::CompactionNotice(message) => {
             json!({"type":"compaction_notice","message":message})
         }
@@ -6202,15 +6326,37 @@ mod event_tests {
             .any(|row| row.instance_id == second_instance && row.lifecycle == Lifecycle::Closed));
     }
 
-    /// One provider entry for the coordination lifecycle fixtures.
-    #[cfg(target_os = "linux")]
-    fn lc_selection() -> Selection {
+    fn fixture_selection() -> Selection {
         let provider = serde_json::from_value(json!({"id":"fixture","name":"Fixture","base_url":"http://127.0.0.1:1","api_key":"unused","api_format":"openai","enabled":true,"models":[{"id":"fixture","name":"Fixture","enabled":true,"supports_vision":false,"supports_web_search":false}]})).unwrap();
         Selection {
             providers: vec![provider],
             provider_id: "fixture".into(),
             model: "fixture".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn model_context_edit_refreshes_only_the_active_binding() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let paths = RuntimePaths::new(root.path().join("data"))?;
+        let cli = Cli::try_parse_with_mode_source(["dcl"])?;
+        let mut session = Session::open(&cli, &paths, fixture_selection(), None).await?;
+        let initial = session.binding_state();
+        for (provider, model) in [("other", "fixture"), ("fixture", "other")] {
+            session
+                .refresh_model_context(provider, model, Some(123))
+                .await?;
+        }
+        assert_eq!(session.binding_state().generation, initial.generation);
+        session
+            .refresh_model_context("fixture", "fixture", Some(1_050_000))
+            .await?;
+        assert_eq!(session.context_window().await, Some(1_050_000));
+        session
+            .refresh_model_context("fixture", "fixture", None)
+            .await?;
+        assert_eq!(session.context_window().await, None);
+        session.close().await
     }
 
     /// An opted-in data directory plus the explicit absolute coordination root.
@@ -6265,7 +6411,7 @@ mod event_tests {
         id: &str,
         dir: &std::path::Path,
     ) -> Session {
-        let mut session = Session::open(cli, paths, lc_selection(), Some(id))
+        let mut session = Session::open(cli, paths, fixture_selection(), Some(id))
             .await
             .unwrap();
         let prepared = crate::local_coordination::prepare_startup(cli, paths, Some(dir)).await;
@@ -7359,6 +7505,15 @@ mod compaction_cancellation_tests {
 #[cfg(test)]
 mod recovery_result_tests {
     use super::*;
+    #[test]
+    fn final_reply_skips_narration_before_the_last_tool_call() {
+        let text = "I'll look first.\n\nThe answer.";
+        assert_eq!(final_reply(text, "I'll look first.".len()), "The answer.");
+        // A turn that ends right after a tool keeps the whole text.
+        assert_eq!(final_reply(text, text.len()), text);
+        assert_eq!(final_reply("", 0), "");
+    }
+
     #[test]
     fn recovery_result_keeps_reported_statistics_and_denials_without_summing_session_cost() {
         let previous = json!({"usage":{"input_tokens":17,"output_tokens":3,"details":{"cached_tokens":4}},

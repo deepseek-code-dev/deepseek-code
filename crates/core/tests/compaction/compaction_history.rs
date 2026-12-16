@@ -220,6 +220,59 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn concise_output_style_defaults_to_fixed_user_until_standard() -> anyhow::Result<()> {
+    use deepseek_code_core::db::session_store::settings::{Display, DISPLAY};
+
+    let text = "Skip the fluff. Get straight to the point.";
+    let block = format!("<system-reminder>\n{text}\n</system-reminder>");
+    for api in ["openai", "anthropic", "openai-responses"] {
+        let mut f = Fixture::new(128_000).await;
+        if api == "openai-responses" {
+            f.provider.builtin_id = Some("openai".into());
+            f.provider.models[0].api = Some(api.into());
+        } else {
+            f.provider.api_format = serde_json::from_value(json!(api))?;
+        }
+        let repo = f.store.db.open_session(&f.id)?.repository();
+        assert!(repo.preference(DISPLAY)?.is_none());
+        for task in ["first task", "next task"] {
+            f.append("user", task);
+            f.main_turn(None).await;
+        }
+        f.compact().await?;
+        f.append("user", "after compact");
+        f.main_turn(None).await;
+        let standard = Display {
+            output_style: "standard".into(),
+            ..Default::default()
+        };
+        repo.set_preference(DISPLAY, Some(&standard))?;
+        f.append("user", "after standard");
+        f.send_normal(None).await;
+        {
+            let calls = f.requests.lock().unwrap();
+            assert_eq!(calls.len(), 5);
+            for i in [0, 1, 3] {
+                let body = &calls[i];
+                assert_eq!(body.to_string().matches(text).count(), 1, "{api} request {i}");
+                let rows = &body[if api == "openai-responses" { "input" } else { "messages" }];
+                let fixed = &rows[usize::from(api == "openai")];
+                assert_eq!(fixed["role"], "user");
+                if api == "openai" {
+                    assert!(fixed["content"].as_str().unwrap().ends_with(&block));
+                } else {
+                    assert_eq!(fixed["content"].as_array().unwrap().last().unwrap()["text"], block);
+                }
+            }
+            assert!(!calls[2].to_string().contains(text), "summary");
+            assert!(!calls[4].to_string().contains(text), "standard");
+        }
+        f.finish().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn summary_uses_the_same_locally_compressed_history_as_the_next_turn() {
     let f = Fixture::new(50_000).await;
     let marker = "ORIGINAL_KEEP_MARKER";
@@ -444,7 +497,11 @@ async fn reasoning_enabled_claude_reuses_the_prefix_on_both_transports() {
                 .to_string()
                 .contains("Keep pending work"));
             assert!(messages.last().unwrap().to_string().contains("last answer"));
-            assert_eq!(body, calls[0], "{api}");
+            assert!(messages[0].to_string().contains("Original question"));
+            assert!(!body.to_string().contains("Custom session instructions"));
+            assert!(!body.to_string().contains("# Working environment"));
+            assert_eq!(body["tools"], calls[0]["tools"], "{api}");
+            assert_eq!(body["toolConfig"], calls[0]["toolConfig"], "{api}");
         }
         f.finish().await;
     }
@@ -764,7 +821,7 @@ fn save_lookup(f: &Fixture, value: &str) -> anyhow::Result<String> {
 }
 
 #[tokio::test]
-async fn compaction_replays_the_next_normal_body_on_every_protocol() -> anyhow::Result<()> {
+async fn compaction_omits_the_main_prompt_and_first_user_reminders_on_every_protocol() -> anyhow::Result<()> {
     for (format, builtin, protocol, model, key) in [
         ("openai", None, None, "chat", "messages"),
         ("anthropic", None, None, "claude-sonnet-4-5", "messages"),
@@ -875,22 +932,38 @@ async fn compaction_replays_the_next_normal_body_on_every_protocol() -> anyhow::
             assert!(instruction.to_string().contains("Keep pending work"));
             let suffix = format!(",{}", serde_json::to_string(&instruction)?);
             assert_eq!(compact.matches(&suffix).count(), 1);
-            assert_eq!(
-                compact.replacen(&suffix, "", 1),
-                std::str::from_utf8(&bodies[0])?,
+            let main: Value = serde_json::from_slice(&bodies[0])?;
+            assert!(main.to_string().contains("Custom session instructions"));
+            assert!(main.to_string().contains("# Working environment"));
+            let rows = main[key].as_array().unwrap();
+            let at = rows.iter().position(|r| r["role"] == "user").unwrap();
+            assert!(rows[at].to_string().contains("# Working environment"));
+            assert!(!rows[at].to_string().contains("APPROVED_RELEASE_PLAN"));
+            assert_eq!(rows[at + 1]["role"], if key == "contents" { "model" } else { "assistant" });
+            assert!(rows[at + 1].to_string().contains("Hi! How can I help you?"));
+            assert_eq!(rows[at + 2]["role"], "user");
+            assert!(rows[at + 2].to_string().contains("APPROVED_RELEASE_PLAN"));
+            assert!(!compact.contains("Hi! How can I help you?"));
+            assert!(
+                !compact.contains("Custom session instructions"),
                 "{model} {protocol:?}"
             );
+            assert!(
+                !compact.contains("# Working environment"),
+                "{model} {protocol:?}"
+            );
+            for field in ["tools", "toolConfig", "model", "stream"] {
+                assert_eq!(parsed[field], main[field], "{model} {protocol:?} {field}");
+            }
             for marker in [
                 "APPROVED_RELEASE_PLAN",
                 "DEPLOY_ONLY_AFTER_QA",
                 "STRUCTURED_DECISION",
-                "Custom session instructions",
             ] {
                 assert!(compact.contains(marker), "{model}: missing {marker}");
             }
-            for marker in ["FROZEN_PLAN_INDEX", "LATER_DISK_INDEX"] {
-                assert_eq!(compact.matches(marker).count(), 1, "{model} {marker}");
-            }
+            assert!(!compact.contains("FROZEN_PLAN_INDEX"), "{model}");
+            assert_eq!(compact.matches("LATER_DISK_INDEX").count(), 1, "{model}");
             for marker in [
                 "DISCARDED_PLAN_GATE",
                 "CURRENT_RECEIPT_INDEX",
@@ -1012,7 +1085,7 @@ async fn visual_fixture(
     answer: fn(&Value) -> Option<&'static str>,
 ) -> anyhow::Result<Fixture> {
     let mut f = Fixture::with_answer(128_000, tempfile::tempdir()?, answer).await;
-    f.provider.models[0].supports_vision = Some(true);
+    f.provider.models[0].input = Some(vec!["text".into(), "image".into()]);
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(filename);
@@ -1171,11 +1244,16 @@ async fn anthropic_compaction_clears_only_recoverable_successful_blocks() -> any
             if let Some(expected) = expected {
                 assert_eq!(text, expected);
             } else {
-                assert_eq!(text.lines().count(), 1);
+                assert_eq!(text.lines().count(), 2);
+                assert!(text.starts_with(compaction::microcompact::CLEARED_TOOL_RESULT));
                 assert!(text.contains(&json!(command).to_string()), "{text}");
                 assert!(text.contains("Bash"));
                 assert!(text.contains("121 lines, 1201 bytes"), "{text}");
-                assert!(text.contains("use ContextSearch to retrieve if needed"));
+                assert!(text.contains("use ContextSearch"));
+                let (_, path) = text
+                    .rsplit_once("\noutput_file: ")
+                    .expect("saved Bash output");
+                assert_eq!(std::fs::read_to_string(path)?, old);
             }
         }
     }

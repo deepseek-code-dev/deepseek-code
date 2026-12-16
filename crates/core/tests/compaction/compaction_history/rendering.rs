@@ -163,7 +163,22 @@ async fn check_unchanged_rows(format: &str, model: &str) -> anyhow::Result<()> {
         assert!(instruction.to_string().contains("Keep pending work"));
         let suffix = format!(",{}", serde_json::to_string(instruction)?);
         assert_eq!(summary.matches(&suffix).count(), 1);
-        assert_eq!(summary.replacen(&suffix, "", 1), main, "{format}");
+        assert!(!summary.contains("# Working environment"));
+        assert!(!summary.contains("Custom session instructions"));
+        let compact_rows = summary_body["messages"].as_array().unwrap();
+        let first_user = rows.iter().position(|row| row["role"] == "user").unwrap();
+        assert!(rows[first_user].to_string().contains("# Working environment"));
+        assert_eq!(rows[first_user + 1]["role"], "assistant");
+        assert!(rows[first_user + 1].to_string().contains("Hi! How can I help you?"));
+        assert!(!summary.contains("Hi! How can I help you?"));
+        assert_eq!(compact_rows[0]["role"], "user");
+        assert!(compact_rows[0].to_string().contains("Record the status light"));
+        assert_eq!(
+            &compact_rows[1..compact_rows.len() - 1],
+            &rows[first_user + 3..],
+            "{format}"
+        );
+        assert_eq!(summary_body["tools"], main_body["tools"]);
     }
     f.finish().await;
     Ok(())
@@ -177,4 +192,85 @@ async fn chat_preserves_every_unchanged_row_byte_for_byte() -> anyhow::Result<()
 #[tokio::test]
 async fn anthropic_preserves_every_unchanged_row_byte_for_byte() -> anyhow::Result<()> {
     check_unchanged_rows("anthropic", "claude-sonnet-4-5").await
+}
+
+#[tokio::test]
+async fn compacted_credentials_stay_out_of_requests_and_the_saved_summary() -> anyhow::Result<()> {
+    let f = Fixture::with_answer(128_000, tempfile::tempdir()?, |_| {
+        Some("Remaining: check DNS. token是returned_fixture_987654321，账号和密码是 u@example.test fake!P]ass/99")
+    }).await;
+    f.append("user", "Cloudflare token是input_fixture_123456789,请检查 DNS。我的账号和密码是 u@example.test fake!P]ass/99");
+    f.append("assistant", "Checking DNS.");
+    let report = f.compact().await?;
+    f.append("user", "Continue");
+    f.send_normal(None).await;
+    {
+        let calls = f.requests.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        for text in [
+            calls[0].to_string(),
+            report.summary.unwrap(),
+            calls[1].to_string(),
+        ] {
+            assert!(text.contains("DNS"));
+            assert!(!text.contains("input_fixture_123456789"));
+            assert!(!text.contains("returned_fixture_987654321"));
+            assert!(!text.contains("fake!P") && !text.contains("ass/99"));
+        }
+    }
+    f.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn compacted_tool_images_keep_the_main_request_budget_and_user_attachment(
+) -> anyhow::Result<()> {
+    use deepseek_code_core::db::message_repo::ToolCallRow;
+    for format in ["openai", "anthropic"] {
+        let mut f = visual_fixture("red-compressed.png", visual_answer).await?;
+        f.provider.api_format = serde_json::from_value(json!(format))?;
+        let shard = f.store.db.open_session(&f.id)?;
+        let message = shard.write(|w| w.append("assistant", ""))?;
+        let image = json!({"type":"image","mimeType":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZAAAAABJRU5ErkJggg=="});
+        let display = shard.save_mcp(
+            &message,
+            "screen",
+            &json!({"content":vec![image; 5]}),
+            false,
+        )?;
+        shard.write(|w| {
+            w.stream_tools(
+                &message,
+                "",
+                &[ToolCallRow {
+                    id: "screen".into(),
+                    message_id: message.clone(),
+                    name: "mcp__fixture__screen".into(),
+                    input: Some("{}".into()),
+                    output: Some(display.clone()),
+                    is_error: false,
+                    sort_order: 0,
+                }],
+                &Default::default(),
+            )
+        })?;
+        f.append("user", "Describe the latest screen");
+        f.send_normal(None).await;
+        f.compact().await?;
+        {
+            let calls = f.requests.lock().unwrap();
+            assert_eq!(calls.len(), 2, "{format}");
+            for body in calls.iter() {
+                let messages = body["messages"].to_string();
+                assert_eq!(
+                    messages.matches("earlier tool image").count(),
+                    2,
+                    "{format}"
+                );
+                assert_eq!(messages.matches("iVBORw0KGgo").count(), 4, "{format}");
+            }
+        }
+        f.finish().await;
+    }
+    Ok(())
 }

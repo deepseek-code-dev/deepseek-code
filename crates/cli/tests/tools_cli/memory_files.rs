@@ -1,4 +1,9 @@
 //! File memories through actual CLI requests and tools, both supported protocols.
+#[cfg(unix)]
+#[path = "removed_add_dir.rs"]
+mod removed_add_dir;
+#[path = "removed_workspace.rs"]
+mod removed_workspace;
 #[path = "../support/tool_loading.rs"]
 mod tool_loading;
 use axum::{extract::State, routing::post, Json, Router};
@@ -177,15 +182,14 @@ async fn respond(
 fn note(name: &str, body: &str) -> String {
     format!("---\nname: {name}\ndescription: 中文测试 fixture preferences\nmetadata:\n  type: user\n---\n{body}\n")
 }
-async fn run(
+fn cli_command(
     root: &std::path::Path,
     workspace: &std::path::Path,
     base: &str,
     protocol: &str,
     mode: &str,
-    resume: Option<&str>,
-    generated: bool,
-) -> std::process::Output {
+    model: &str,
+) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_dcl"));
     command
         .current_dir(workspace)
@@ -201,7 +205,7 @@ async fn run(
             "--api-key-env",
             "MEMORY_FILES_FIXTURE_KEY",
             "--model",
-            "fixture",
+            model,
             "--print",
             "--output-format",
             "stream-json",
@@ -215,6 +219,18 @@ async fn run(
             command.env_remove(key);
         }
     }
+    command
+}
+async fn run(
+    root: &std::path::Path,
+    workspace: &std::path::Path,
+    base: &str,
+    protocol: &str,
+    mode: &str,
+    resume: Option<&str>,
+    generated: bool,
+) -> std::process::Output {
+    let mut command = cli_command(root, workspace, base, protocol, mode, "fixture");
     if let Some(id) = resume {
         command.args(["--resume", id]);
     }
@@ -230,6 +246,9 @@ async fn run(
             "<system-reminder>中文测试 fixture preferences</system-reminder>",
         ]);
     }
+    finish(command).await
+}
+async fn finish(mut command: tokio::process::Command) -> std::process::Output {
     let output = tokio::time::timeout(Duration::from_secs(60), command.output())
         .await
         .expect("CLI timeout")
@@ -314,20 +333,7 @@ async fn scenario(protocol: &'static str, plan: bool) {
     ]);
     }
     let expected_requests = calls.len() + 1;
-    let mock = Arc::new(Mock {
-        protocol,
-        calls,
-        requests: Mutex::new(vec![]),
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let app = Router::new()
-        .route("/v1/chat/completions", post(respond))
-        .route("/v1/messages", post(respond))
-        .with_state(mock.clone());
-    let _server = Server(tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    }));
+    let (mock, base, _server) = serve(protocol, calls).await;
     run(
         &paths.data_dir,
         &workspace,
@@ -356,7 +362,7 @@ async fn scenario(protocol: &'static str, plan: bool) {
             assert!(!first.contains("project-layout-marker"));
             let global = first.find("<global_memory>").unwrap();
             let index = first.find("<project_memory>").unwrap();
-            let date = first.find("Today's date is").unwrap();
+            let date = first.find("The current date and time is").unwrap();
             assert!(global < index && index < date);
             assert!(first[global..index].contains("global-index-row"));
             assert!(first[index..date].contains(PROJECT_ROW));
@@ -466,6 +472,76 @@ async fn scenario(protocol: &'static str, plan: bool) {
     assert_eq!(legacy.stats().await.unwrap().total_memories, 1);
 }
 #[tokio::test]
+async fn gpt_updates_empty_profile_with_apply_patch() {
+    const MODEL: &str = "gpt-5";
+    const PREFERENCE: &str = "- 回答时不要使用表格。";
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("project");
+    std::fs::create_dir(&workspace).unwrap();
+    let data = root.path().join("data");
+    let profile = data.join("memory/profile/MEMORY.md");
+    let read = ("Read", json!({"file_path":profile}));
+    let patch = format!(
+        "*** Begin Patch\n*** Update File: {}\n@@\n+{PREFERENCE}\n*** End Patch",
+        profile.display()
+    );
+    let (mock, base, _server) = serve(
+        "openai",
+        vec![read.clone(), ("ApplyPatch", json!({"patch":patch})), read],
+    )
+    .await;
+    let mut command = cli_command(&data, &workspace, &base, "openai", "dontAsk", MODEL);
+    command.args(["--", "请记住：回答时不要使用表格。"]);
+    finish(command).await;
+
+    let requests = mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0]["model"], MODEL);
+    for request in requests.iter() {
+        let system = request["messages"][0]["content"].as_str().unwrap();
+        assert!(
+            system.contains("ApplyPatch (Add File)") && system.contains("ApplyPatch (Update File)")
+        );
+        let words = system.split(|c: char| !c.is_alphanumeric());
+        assert!(!words.clone().any(|w| matches!(w, "Edit" | "Write")));
+        assert!(system.contains("Update the supplied path in a single-file operation"));
+    }
+    let names: Vec<_> = requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"Read") && names.contains(&"ApplyPatch"));
+    assert!(!["Edit", "Write", "MultiEdit"]
+        .iter()
+        .any(|name| names.contains(name)));
+    let result = |step: usize| {
+        let id = format!("memory-call-{step}");
+        requests[step + 1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+    };
+    let empty_version = deepseek_code_core::memory::files::content_hash(b"");
+    assert!(result(0).contains(&empty_version), "{}", result(0));
+    let patched = result(1);
+    assert!(
+        !patched.starts_with("Error:") && patched.contains("MEMORY.md"),
+        "{patched}"
+    );
+    assert!(result(2).contains(PREFERENCE), "{}", result(2));
+    assert_eq!(
+        std::fs::read_to_string(profile).unwrap(),
+        format!("{PREFERENCE}\n")
+    );
+}
+
+#[tokio::test]
 async fn file_memory_cli_openai_index_tools_and_resume() {
     scenario("openai", false).await;
 }
@@ -476,4 +552,97 @@ async fn file_memory_cli_anthropic_index_tools_and_resume() {
 #[tokio::test]
 async fn file_memory_cli_plan_reads_but_cannot_edit() {
     scenario("openai", true).await;
+}
+
+async fn serve(
+    protocol: &'static str,
+    calls: Vec<(&'static str, Value)>,
+) -> (Arc<Mock>, String, Server) {
+    let mock = Arc::new(Mock {
+        protocol,
+        calls,
+        requests: Mutex::new(vec![]),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route("/v1/chat/completions", post(respond))
+        .route("/v1/messages", post(respond))
+        .with_state(mock.clone());
+    let server = Server(tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    }));
+    (mock, base, server)
+}
+
+#[tokio::test]
+async fn git_init_keeps_original_memory_on_resume_but_new_session_uses_git() {
+    use std::fs;
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("project");
+    fs::create_dir(&workspace).unwrap();
+    let paths = RuntimePaths::new(root.path().join("data")).unwrap();
+    let context = ServiceContext::open(paths.clone(), Arc::new(EnvironmentCredentials)).unwrap();
+    let memory_dir = || {
+        FileMemory::workspace(&context, &workspace)
+            .unwrap()
+            .directory
+    };
+    let plain = memory_dir();
+    fs::create_dir_all(&plain).unwrap();
+    fs::write(plain.join("MEMORY.md"), "plain-before-init").unwrap();
+    let (mock, base, _server) = serve(
+        "openai",
+        vec![(
+            "Bash",
+            json!({"command":"git init -q && git rev-parse --is-inside-work-tree"}),
+        )],
+    )
+    .await;
+    let turn = |resume| {
+        run(
+            &paths.data_dir,
+            &workspace,
+            &base,
+            "openai",
+            "bypassPermissions",
+            resume,
+            false,
+        )
+    };
+    turn(None).await;
+    assert!(workspace.join(".git/HEAD").is_file());
+    {
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            2,
+            "expected the worker to continue after Bash"
+        );
+        assert!(first_user_text(&requests[0]).contains("plain-before-init"));
+        assert!(requests[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool" && m["content"].to_string().contains("true")));
+    }
+
+    let git = memory_dir();
+    assert_ne!(plain, git);
+    fs::create_dir_all(&git).unwrap();
+    fs::write(git.join("MEMORY.md"), "git-only-index").unwrap();
+    fs::write(plain.join("MEMORY.md"), "plain-after-init").unwrap();
+    let id = context.db.latest_code(&workspace).unwrap().unwrap().id;
+    turn(Some(&id)).await;
+    turn(None).await;
+
+    let requests = mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    let resumed = requests[2]["messages"].to_string();
+    assert!(resumed.contains("plain-before-init") && resumed.contains("plain-after-init"));
+    assert!(!resumed.contains("git-only-index"));
+    let fresh = first_user_text(&requests[3]);
+    assert!(fresh.contains("git-only-index"));
+    assert!(!fresh.contains("plain-after-init") && !fresh.contains("plain-before-init"));
 }

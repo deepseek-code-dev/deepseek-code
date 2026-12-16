@@ -10,9 +10,8 @@
 //! 2. Resolve every source and destination against the workspace plus the
 //!    session's additional trusted roots, read the current bytes and compute
 //!    the complete plan. A denied or unresolvable path changes nothing.
-//! 3. Sensitive paths (`.git`, shell profiles, MCP/IDE settings, ...) require
-//!    explicit user confirmation via `PathAuthorization::ConfirmationRequired`;
-//!    unapproved calls refuse them instead of silently editing them.
+//! 3. Outside bypass mode, sensitive paths (`.git`, shell profiles, MCP/IDE
+//!    settings, ...) require explicit confirmation via `PathAuthorization`.
 //! 4. Apply with staging, verification and rollback, and report the structured
 //!    outcome.
 //!
@@ -73,13 +72,13 @@ pub(crate) fn definition() -> super::ToolDefinition {
     super::ToolDefinition {
         summary: Some("Apply one multi-file text patch in the workspace".into()),
         name: "ApplyPatch".into(),
-        description: "Apply one multi-file text patch in the workspace.\n\n\
+        description: "Apply one multi-file text patch in the workspace. First call `Read` on every existing file to be updated, deleted, moved, or overwritten in this session. Wait for the read before patching; skip this step only for new files. If a file has changed since the read, read it again and rebuild the patch.\n\n\
 The patch is line-oriented and must start with `*** Begin Patch` and end with `*** End Patch`:\n\
-- `*** Add File: path` with one `+` line per new line (the file ends with a newline; no `+` lines creates an empty file).\n\
+- `*** Add File: path` supplies the whole file, with one `+` line per line (final newline; no lines means empty). It creates a missing file or replaces an existing file you have read. `*** Delete File: path` immediately followed by `*** Add File: path` requires the file to exist and replaces it in one update.\n\
 - `*** Update File: path` followed by hunks: context lines start with a space, removals with `-`, insertions with `+`. A hunk may start with `@@` or `@@ <context>`; `*** End of File` anchors it to the end. Context and removal lines must match the current file exactly and uniquely.\n\
 - `*** Delete File: path`.\n\
 - `*** Move to: path` immediately after an Update header to rename the file (optionally with hunks).\n\n\
-Every path is validated before anything changes; traversal, symbolic-link targets, and files outside the workspace/additional directories are refused, and sensitive configuration paths require explicit user confirmation. Before updating, deleting, or moving an existing file (or overwriting an existing destination), read it in this conversation first and leave it unchanged since; if a call fails with `File has been modified since read`, re-read the file before generating a new patch. The whole patch is applied or refused, and the result lists applied, unchanged, rolled-back and unrestored paths. This is not crash-atomic across files.".into(),
+Every path is validated before anything changes. Relative paths start at the workspace. `..` can cross existing directories, not symbolic links or junctions. Symbolic-link targets are refused. Only full access permits paths outside the workspace/additional directories. Outside bypass mode, sensitive configuration paths require explicit user confirmation. The whole patch is applied or refused, and the result lists applied, unchanged, rolled-back and unrestored paths. This is not crash-atomic across files.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -95,6 +94,14 @@ Every path is validated before anything changes; traversal, symbolic-link target
 }
 
 pub(crate) fn execute(input: Value, cwd: &str) -> Result<Value> {
+    execute_bound(input, cwd, None)
+}
+
+pub(crate) fn execute_bound(
+    input: Value,
+    cwd: &str,
+    session: Option<&crate::db::session_store::SessionDb>,
+) -> Result<Value> {
     let patch_text = input["patch"]
         .as_str()
         .ok_or_else(|| anyhow!("patch required"))?;
@@ -162,6 +169,16 @@ pub(crate) fn execute(input: Value, cwd: &str) -> Result<Value> {
         _ => {}
     }
 
+    // A new Add target could appear after the executor's read-before-edit
+    // check. Authorize replacements against the actual plan we will install.
+    for (op, change) in parsed.operations.iter().zip(&plan.changes) {
+        if let (apply_patch::PatchOperation::Add { .. } | apply_patch::PatchOperation::Replace { .. },
+                DiskChange::Update { path, .. }) = (op, change)
+        {
+            let session = session.ok_or_else(|| anyhow!("Call Read on {} in a tracked session before replacing it", path.display()))?;
+            session.check_file_write(path)?;
+        }
+    }
     let report = apply_patch_apply::apply_plan(&roots, &plan, ApplyHooks::default());
     Ok(result(&plan, &report))
 }
@@ -221,6 +238,7 @@ pub(crate) fn parsed_raw_paths(input: &Value) -> Option<Vec<String>> {
     for op in parsed.operations {
         match op {
             apply_patch::PatchOperation::Add { path, .. }
+            | apply_patch::PatchOperation::Replace { path, .. }
             | apply_patch::PatchOperation::Update { path, .. }
             | apply_patch::PatchOperation::Delete { path } => paths.push(path),
             apply_patch::PatchOperation::Move { from, to, .. } => {
@@ -254,7 +272,12 @@ fn authorize_plan(plan: &DiskPlan, cwd: &str, session: Option<&str>) -> PathAuth
                     confirmation.push(path.into_owned());
                 }
                 None => {
-                    if crate::permissions::file_requires_explicit_approval(&path, Path::new(cwd)) {
+                    if !path_scope::bypass_permissions()
+                        && crate::permissions::file_requires_explicit_approval(
+                            &path,
+                            Path::new(cwd),
+                        )
+                    {
                         confirmation.push(path.into_owned());
                     }
                 }
@@ -276,7 +299,10 @@ fn trusted_roots(cwd: &str) -> std::result::Result<TrustedRoots, String> {
         .into_iter()
         .filter_map(|path| path.canonicalize().ok())
         .collect();
-    TrustedRoots::new(cwd, &additional).map_err(|error| error.to_string())
+    let mut roots = TrustedRoots::new(cwd, &additional).map_err(|error| error.to_string())?;
+    roots.full_access = path_scope::bypass_permissions()
+        && path_scope::permission_manager().is_some_and(|pm| pm.full_access_available());
+    Ok(roots)
 }
 
 fn change_paths(change: &DiskChange) -> Vec<&Path> {
@@ -325,6 +351,7 @@ fn failure(
     warnings: Vec<String>,
     created_dirs: Vec<PathBuf>,
 ) -> Value {
+    let message = crate::fs::display_paths(&message);
     json!({
         "success": false,
         "content": format!("ApplyPatch failed: {message}"),
@@ -429,7 +456,7 @@ fn result(plan: &DiskPlan, report: &ApplyReport) -> Value {
         "content": content,
         "error": report.error.as_ref().map(|error| json!({
             "kind": apply_error_kind(error),
-            "message": error.to_string(),
+            "message": crate::fs::display_paths(&error.to_string()),
         })),
         "applied": report.applied.iter().map(|change| json!({
             "path": change.path.to_string_lossy(),

@@ -137,8 +137,7 @@ pub async fn step_effort(session: &Session, up: bool) -> Result<String> {
 pub fn save_live_requests(session: &Session, snapshots: &[Value]) -> Result<()> {
     let requests = snapshots
         .iter()
-        .cloned()
-        .map(serde_json::from_value)
+        .map(serde::Deserialize::deserialize)
         .collect::<serde_json::Result<Vec<settings::LiveRequest>>>()?;
     session
         .selected_session()?
@@ -221,14 +220,9 @@ pub(crate) async fn status_bar(session: &Session) -> crate::terminal::status_bar
             .filter(|window| *window > 0)
             .map(u64::from)
     };
-    let context_usage = if missing_workspace {
-        None
-    } else {
-        let used = status_bar_context_used(session);
-        context_window.zip(used).and_then(|(window, used)| {
-            crate::terminal::status_bar::format_context_usage(used, window)
-        })
-    };
+    let autocompact_tokens = context_window.and_then(|window| {
+        load(&session.store.db, &session.id).ok()?.autocompact_tokens(window)
+    });
     let cost = if missing_workspace {
         None
     } else {
@@ -255,7 +249,7 @@ pub(crate) async fn status_bar(session: &Session) -> crate::terminal::status_bar
         .ok()
         .flatten()
         .unwrap_or_default();
-    crate::terminal::status_bar::StatusBarData {
+    let mut bar = crate::terminal::status_bar::StatusBarData {
         active_mode: deepseek_code_core::modes::active_mode_id_for_workspace(
             &session.paths.data_dir,
             Some(&session.workspace),
@@ -267,99 +261,44 @@ pub(crate) async fn status_bar(session: &Session) -> crate::terminal::status_bar
         git_branch,
         project_name,
         thread_name,
-        context_usage,
+        context_usage: None,
+        context_note: None,
+        autocompact_tokens,
         context_window,
         cost,
         missing_workspace,
         use_theme_colors: settings.effective_use_theme_colors(),
         items: settings.effective_items(),
+    };
+    if let Some(used) = context_window.and_then(|_| status_bar_context_used(session)) {
+        bar.update_context_usage(used);
     }
+    bar
 }
 
-/// Resolve the best current context token count for the status bar, preferring
-/// the latest live request, then post-boundary/persisted measurements, then
-/// active history estimation.
+/// While a request is live it may not yet be in the durable history.
 fn status_bar_context_used(session: &Session) -> Option<u64> {
-    let boundary = deepseek_code_core::services::context_usage::latest_boundary(
-        &session.store.db,
-        &session.id,
-    )
-    .ok()
-    .flatten();
-    let boundary_id = boundary.as_ref().map(|entry| entry.id.as_str());
-    let live_used = live_requests(session).ok().and_then(|live| {
-        live.iter().rev().find_map(|snapshot| {
-            let is_main = snapshot["source"] == "native_engine" || snapshot.get("source").is_none();
-            if !is_main {
-                return None;
-            }
-            let matches_boundary = match boundary_id {
-                Some(id) => snapshot["contextBoundary"].as_str() == Some(id),
-                None => snapshot
-                    .get("contextBoundary")
-                    .is_none_or(serde_json::Value::is_null),
-            };
-            if !matches_boundary {
-                return None;
-            }
-            deepseek_code_core::request_usage::RequestTokens::from_snapshot(snapshot)
-                .input_including_cache()
-                .filter(|used| *used > 0)
-                .or_else(|| {
-                    snapshot["contextUsage"]["estimated_input_tokens"]
-                        .as_u64()
-                        .filter(|used| *used > 0)
-                })
-        })
-    });
-    if live_used.is_some() {
-        return live_used;
-    }
-    if let Some(boundary_id) = boundary_id {
-        let model = session.binding_state().model.clone();
-        let provider_id = session.binding_state().provider_id.clone();
-        let after_boundary = deepseek_code_core::services::context_usage::last_request_for(
-            &session.store.db,
-            &session.id,
-            Some(boundary_id),
-            &model,
-            Some(&provider_id),
-        )
+    use deepseek_code_core::services::context_usage;
+    let live = live_requests(session)
         .ok()
-        .flatten()
-        .and_then(|request| {
-            request
-                .reported_input_tokens
-                .filter(|used| *used > 0)
-                .or_else(|| {
-                    request
-                        .usage
-                        .as_ref()
-                        .and_then(|usage| usage.estimated_input_tokens)
-                        .filter(|used| *used > 0)
-                })
-        });
-        return after_boundary
-            .or_else(|| {
-                deepseek_code_core::services::context_usage::estimated_after_compaction(
-                    &session.store,
-                    &session.id,
-                    &model,
-                    Some(&provider_id),
-                )
-                .ok()
-                .flatten()
-                .map(|estimate| estimate.tokens)
+        .filter(|items| !items.is_empty());
+    let live_used = live.and_then(|items| {
+        let state = session.binding_state();
+        let boundary =
+            context_usage::latest_boundary(&session.selected_session().ok()?, &session.id).ok()?;
+        items
+            .iter()
+            .rev()
+            .filter(|s| {
+                s.get("source")
+                    .is_none_or(|source| source == "native_engine")
+                    && s["model"] == state.model
+                    && s["providerId"] == state.provider_id
+                    && s["contextBoundary"].as_str() == boundary.as_ref().map(|b| b.id.as_str())
             })
-            .or_else(|| active_history(session).ok().map(|(_, used)| used as u64));
-    }
-    session
-        .selected_session()
-        .ok()
-        .and_then(|selected| selected.repository().current_usage().ok().flatten())
-        .and_then(|value| value["input_including_cache"].as_u64())
-        .filter(|used| *used > 0)
-        .or_else(|| active_history(session).ok().map(|(_, used)| used as u64))
+            .find_map(context_usage::snapshot_input_tokens)
+    });
+    live_used.or_else(|| active_history(session).ok().map(|(_, used)| used as u64))
 }
 
 /// The shared status fields following the permission mode.
@@ -620,9 +559,12 @@ pub async fn handle(
             let window = session.context_window().await.map(u64::from);
             let percent = settings.compact_reminder_percent(window);
             let default = if settings.compact_reminder_percent.is_some() {
-                ""
+                String::new()
+            } else if let Some(early) = window.and_then(settings::default_compact_advisory_percent)
+            {
+                format!(" (default; advisory at {early}%)")
             } else {
-                " (default)"
+                " (default)".into()
             };
             command_eprintln!(
                 "Compact reminder: {percent}% of the configured context window{default}"
@@ -1096,39 +1038,12 @@ fn parse_goal_verdict(text: &str) -> Result<GoalVerdict> {
 
 /// Messages and estimated tokens since the last compact boundary.
 pub fn active_history(session: &Session) -> Result<(usize, usize)> {
-    let (messages, bytes) = session
-        .selected_session()?
-        .repository()
-        .active_history_size()?;
-    Ok((messages, bytes.div_ceil(3)))
-}
-
-/// The footer note the reference CLI shows once a fifth of the context budget
-/// is left: "N% until auto-compact", or "Context low" without autocompact.
-pub fn context_note(left_percent: u64, autocompact: bool) -> Option<String> {
-    if left_percent > 20 {
-        return None;
-    }
-    Some(if autocompact {
-        format!("{left_percent}% until auto-compact")
-    } else {
-        format!("Context low ({left_percent}% remaining) \u{b7} Run /compact to compact & continue")
-    })
-}
-
-/// The context note for this session, if its history nears the budget.
-pub async fn context_status(session: &Session) -> Option<String> {
-    let window = session
-        .context_window()
-        .await
-        .filter(|window| *window > 0)? as u64;
-    let threshold = load(&session.store.db, &session.id)
-        .ok()?
-        .autocompact_tokens(window);
-    let budget = threshold.unwrap_or(window);
-    let (_, used) = active_history(session).ok()?;
-    let left = budget.saturating_sub(used as u64) * 100 / budget.max(1);
-    context_note(left, threshold.is_some())
+    let state = session.binding_state();
+    deepseek_code_core::services::context_usage::active_history_tokens(
+        &session.selected_session()?,
+        &state.model,
+        &state.provider_id,
+    )
 }
 
 /// Summarize the prefix before the admitted input, then retry that same row.
@@ -1138,6 +1053,7 @@ pub async fn reactive_compact(
     turn: &mut deepseek_code_core::db::turn_repo::TurnTimer,
     gate: &AutoCompactionGate,
     format: OutputFormat,
+    local_estimate: bool,
 ) -> Result<Option<String>> {
     if let Some(error) = gate.provider_rejection() {
         return Err(error);
@@ -1160,7 +1076,11 @@ pub async fn reactive_compact(
     }
     compaction_notice(
         format,
-        "Context limit reached; compacting the conversation and retrying…",
+        if local_estimate {
+            "Estimated request exceeds the context budget; compacting before sending…"
+        } else {
+            "Context limit reached; compacting the conversation and retrying…"
+        },
     )?;
     if let Err(error) = compact_automatic(
         gate,
@@ -1306,26 +1226,26 @@ async fn compact_automatic(
 }
 
 fn normalize_dir_key(path: &str) -> String {
-    let trimmed = path.strip_prefix(r"\\?\").unwrap_or(path);
     #[cfg(windows)]
     {
-        trimmed.replace('/', "\\").to_ascii_lowercase()
+        path.replace('/', "\\").to_ascii_lowercase()
     }
     #[cfg(not(windows))]
     {
-        trimmed.to_owned()
+        path.to_owned()
     }
 }
 
 fn format_directories(workspace: &std::path::Path, folders: &[String]) -> String {
+    use deepseek_code_core::fs::display_paths;
     let primary = workspace.display().to_string();
-    let primary_clean = primary.strip_prefix(r"\\?\").unwrap_or(&primary);
+    let primary_clean = display_paths(&primary);
     let mut added = Vec::new();
-    let mut seen = std::collections::HashSet::from([normalize_dir_key(primary_clean)]);
+    let mut seen = std::collections::HashSet::from([normalize_dir_key(&primary_clean)]);
     for folder in folders {
-        let display = folder.strip_prefix(r"\\?\").unwrap_or(folder);
-        if seen.insert(normalize_dir_key(display)) {
-            added.push(display.to_owned());
+        let display = display_paths(folder);
+        if seen.insert(normalize_dir_key(&display)) {
+            added.push(display);
         }
     }
     let total = 1 + added.len();
@@ -1380,8 +1300,8 @@ mod tests {
     #[test]
     fn compact_reminder_default_follows_the_window_unless_set() {
         let mut settings = Settings::default();
-        assert_eq!(settings.compact_reminder_percent(None), 60);
-        assert_eq!(settings.compact_reminder_percent(Some(999_999)), 60);
+        assert_eq!(settings.compact_reminder_percent(None), 75);
+        assert_eq!(settings.compact_reminder_percent(Some(999_999)), 75);
         assert_eq!(settings.compact_reminder_percent(Some(1_000_000)), 40);
         settings.compact_reminder_percent = Some(70);
         assert_eq!(settings.compact_reminder_percent(Some(1_000_000)), 70);
@@ -1416,12 +1336,7 @@ mod tests {
     }
 
     #[test]
-    fn context_notes_match_the_reference_wording() {
-        assert_eq!(context_note(21, true), None);
-        assert_eq!(
-            context_note(12, true).as_deref(),
-            Some("12% until auto-compact")
-        );
+    fn context_overflow_distinguishes_request_limits_from_other_failures() {
         for overflow in ["Input plus output budget exceeds the configured context window; compact the conversation", "Model API error 400: prompt is too long: 210000 tokens > 200000 maximum", "This model's maximum context length is 65536 tokens"] {
             assert!(deepseek_code_core::performance::is_context_overflow(&anyhow::anyhow!(overflow.to_owned())), "{overflow}");
         }
@@ -1431,10 +1346,6 @@ mod tests {
         assert!(!deepseek_code_core::performance::is_context_overflow(&anyhow::anyhow!(
             "Engine execution failed: Automatic compaction failed. Resume and run /compact. Cause: context_length_exceeded"
         )));
-        assert_eq!(
-            context_note(5, false).as_deref(),
-            Some("Context low (5% remaining) \u{b7} Run /compact to compact & continue")
-        );
     }
 
     #[tokio::test]
@@ -1482,6 +1393,15 @@ mod tests {
 
     #[test]
     fn format_directories_deduplicates_primary_and_labels_added_entries() {
+        let unc = format_directories(
+            std::path::Path::new(r"\\?\UNC\server\repo"),
+            &[r"\\server\repo".into(), r"\\?\C:\src".into()],
+        );
+        assert_eq!(
+            unc,
+            "Directories (2)\n  1. [primary] \\\\server\\repo\n  2. [added]   C:\\src"
+        );
+
         let primary = std::path::Path::new("/workspace/main");
         let single = format_directories(primary, &["/workspace/main".into()]);
         assert_eq!(

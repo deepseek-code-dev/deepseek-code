@@ -92,7 +92,7 @@ pub use task_state::TaskState;
 pub use delivery::*;
 pub use history::*;
 pub use state::{GlobalPreferences, GlobalSetting};
-pub use usage::{CorpusUsage, DailyUsage, McpUsage, SkillUsage};
+pub use usage::{CorpusUsage, DailyUsage, McpUsage, PanelUsage, SkillUsage};
 mod layout;
 pub(crate) use layout::without_lifecycle_wait;
 mod lifecycle;
@@ -564,6 +564,15 @@ impl SessionDb {
         let locks = self.stores.key_lock(&self.key, false, false)?;
         self.check_directory()?;
         Ok(locks)
+    }
+
+    /// Check for submitters that selected a worker but have not attached yet.
+    /// The caller holds the worker startup lock, so later selections cannot pass.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn check_worker_handoff(&self) -> Result<()> {
+        let _locks = layout::without_lifecycle_wait(|| self.stores.key_lock(&self.key, true, false))
+            .context("Session has an active participant")?;
+        self.check_directory()
     }
 
     pub fn incarnation(&self) -> &str {

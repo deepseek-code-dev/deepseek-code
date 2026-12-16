@@ -29,13 +29,13 @@ describe.each([['desktop', sendDesktopMessage], ['modular', sendModularMessage]]
     expect(events).toEqual(['running', 'completed', 'done']);
     expect(JSON.parse(fetchMock.mock.calls[0][1].body).messages[0].content).toEqual(content);
   });
-  it('forwards a compaction notice once', async () => {
-    const notice = { type: 'compaction_notice', message: 'Automatic compaction failed. Continuing.' };
+  it.each(['compaction_notice', 'media_notice'])('forwards %s once', async type => {
+    const notice = { type, message: 'Continuing with the available input.' };
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(`data: ${JSON.stringify(notice)}\n\ndata: {"type":"message_stop"}\n\n`)));
     const system = vi.fn(), error = vi.fn();
     await sendMessage('test', 'hello', null, vi.fn(), vi.fn(), error, undefined, system);
-    await vi.waitFor(() => expect(system).toHaveBeenCalledWith('compaction_notice', notice.message, notice));
-    expect(system.mock.calls.filter(([type]) => type === 'compaction_notice')).toHaveLength(1);
+    await vi.waitFor(() => expect(system).toHaveBeenCalledWith(type, notice.message, notice));
+    expect(system.mock.calls.filter(([event]) => event === type)).toHaveLength(1);
     expect(error).not.toHaveBeenCalled();
   });
 
@@ -88,17 +88,17 @@ describe.each([['desktop', sendDesktopMessage], ['modular', sendModularMessage]]
     const done = vi.fn();
     const push = (data: unknown) => controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(data)}\n\n`));
     const running = sendMessage('test', 'hello', null, (delta) => events.push(`text:${delta}`), done, error,
-      undefined, undefined, undefined, undefined, undefined, undefined, event => events.push(`tool:${event.type}`), undefined, 'test-model');
+      undefined, undefined, undefined, undefined, undefined, undefined, event => events.push(event.type === 'done' ? `done:${event.duration_ms}` : `tool:${event.type}`), undefined, 'test-model');
     push({ type: 'content_block_delta', delta: { type: 'text_delta', text: '我查一下。' } });
     await vi.waitFor(() => expect(events).toEqual(['text:我查一下。']));
     push({ type: 'tool_use_start', tool_use_id: 'search', tool_name: 'WebSearch', tool_input: { query: 'test' } });
-    push({ type: 'tool_use_done', tool_use_id: 'search', content: 'result' });
+    push({ type: 'tool_use_done', tool_use_id: 'search', content: 'result', duration_ms: 0 });
     push({ type: 'content_block_delta', delta: { type: 'text_delta', text: '结果如下。' } });
     push({ type: 'message_stop' });
     controller.close();
     await running;
     expect(error).not.toHaveBeenCalled();
-    expect(events).toEqual(['text:我查一下。', 'tool:start', 'tool:done', 'text:结果如下。']);
+    expect(events).toEqual(['text:我查一下。', 'tool:start', 'done:0', 'text:结果如下。']);
     expect(done).toHaveBeenCalledWith('我查一下。结果如下。');
   });
 

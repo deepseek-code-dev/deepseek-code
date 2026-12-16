@@ -5,6 +5,8 @@
 #[cfg(target_os = "linux")]
 mod background_panel;
 #[cfg(target_os = "linux")]
+mod cursor_timeout;
+#[cfg(target_os = "linux")]
 #[path = "../support/linux_terminal.rs"]
 mod linux_terminal;
 mod interrupt_signals;

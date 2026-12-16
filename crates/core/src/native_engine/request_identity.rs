@@ -170,7 +170,7 @@ impl RequestIdentity {
                 }
             }
         };
-        let cli = std::env::current_exe().ok().is_some_and(|path| {
+        let cli = crate::executable::installed().ok().is_some_and(|path| {
             path.file_stem()
                 .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("dcl"))
         });

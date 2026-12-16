@@ -1,5 +1,5 @@
 import { expandSnapshotParts, SNAPSHOT_PARTS_QUERY } from './utils/snapshotParts';
-import { handleUnauthorized } from './utils/login';
+import { authExpiredError, handleUnauthorized } from './utils/login';
 import { readChatResponseError, formatChatStreamError } from './utils/chatErrors';
 import { pendingMarkerLength } from './utils/streamMarkers';
 import { processMetadata, restoreProcessMetadata } from './features/trajectory/model';
@@ -151,7 +151,7 @@ async function request(path: string, options: RequestInit = {}) {
   const res = await fetch(url, { ...options, headers });
   if (res.status === 401) {
     handleUnauthorized();
-    throw new Error('认证失效');
+    throw authExpiredError();
   }
   if (!res.ok) {
     const errorData = await res.json().catch(() => ({}));
@@ -947,7 +947,7 @@ export async function exportConversation(id: string): Promise<void> {
   });
   if (res.status === 401) {
     handleUnauthorized();
-    throw new Error('认证失效');
+    throw authExpiredError();
   }
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
@@ -1047,6 +1047,17 @@ export async function respondToolPermission(
   return res.json();
 }
 
+/** The execution host's permission mode (shared by Desktop and server clients). */
+export async function getHostPermissionMode(): Promise<{ mode: string; bypass_available: boolean }> {
+  const res = await request('/permissions/mode');
+  return res.json();
+}
+
+export async function updateHostPermissionMode(mode: string): Promise<{ mode: string; bypass_available: boolean }> {
+  const res = await request('/permissions/mode', { method: 'PUT', body: JSON.stringify({ mode }) });
+  return res.json();
+}
+
 export async function sessionBashPermission(conversationId: string, revoke = false): Promise<{ allowed: boolean }> {
   const res = await request(`/conversations/${conversationId}/bash-session`, { method: revoke ? 'DELETE' : 'GET' });
   return res.json();
@@ -1076,6 +1087,9 @@ export function warmEngine(conversationId: string): void {
 export interface ProviderModel {
   id: string; name: string; enabled?: boolean;
   contextWindow?: number; maxTokens?: number; inputTypes?: string[];
+  /** Explicit override. inputTypes holds the automatic catalog declaration. */
+  input?: string[] | null;
+  pdfTextOnly?: boolean;
   /** null/undefined follows the model capability; otherwise forces the view. */
   imageMode?: 'preserve' | 'ocr_text' | null;
   api?: string; reasoning?: boolean; thinkingLevelMap?: Record<string, string | null>;
@@ -1224,6 +1238,17 @@ export async function deleteProvider(id: string): Promise<void> {
 export async function fetchProviderModels(id: string): Promise<ProviderModel[]> {
   return (await providerRequest(`/providers/${encodeURIComponent(id)}/fetch-models`, 'POST')).models;
 }
+export interface ThirdPartyProvider {
+  id: string; name: string; base_url: string; key_env: string | null;
+  protocol: 'openai-completions' | 'openai-responses' | 'anthropic-messages' | 'google-generative-ai';
+  models: { id: string; name: string; context: number | null; max_output: number | null; input: string[] | null }[];
+}
+export interface ThirdPartyCatalog {
+  providers: ThirdPartyProvider[]; stale: boolean; fetched_at: number;
+}
+export function getThirdPartyProviders(refresh = false): Promise<ThirdPartyCatalog> {
+  return providerRequest(`/providers/third-party?refresh=${refresh ? 1 : 0}`);
+}
 export async function getProviderModels(): Promise<Array<ProviderModel & { providerId: string; providerName: string }>> {
   return (await providerRequest('/providers/models')).models || [];
 }
@@ -1242,7 +1267,7 @@ export function reconnectStream(
   onError: (err: string) => void,
   onThinking?: (thinking: string, full: string) => void,
   onSystem?: (event: string, message: string, data: any) => void,
-  onToolUse?: (event: { type: 'start' | 'input' | 'done'; tool_use_id: string; tool_name?: string; tool_input?: any; content?: string; is_error?: boolean; textBefore?: string; display_title?: string }) => void,
+  onToolUse?: (event: { type: 'start' | 'input' | 'done'; tool_use_id: string; tool_name?: string; tool_input?: any; content?: string; is_error?: boolean; duration_ms?: number; textBefore?: string; display_title?: string }) => void,
   signal?: AbortSignal
 ): void {
   let fullText = '';
@@ -1287,7 +1312,7 @@ export function reconnectStream(
               onToolUse({ type: 'input', tool_use_id: parsed.tool_use_id, tool_input: parsed.tool_input });
             }
             if (parsed.type === 'tool_use_done' && onToolUse) {
-              onToolUse({ type: 'done', tool_use_id: parsed.tool_use_id, tool_name: parsed.tool_name, tool_input: parsed.tool_input, content: parsed.content, is_error: parsed.is_error });
+              onToolUse({ type: 'done', tool_use_id: parsed.tool_use_id, tool_name: parsed.tool_name, tool_input: parsed.tool_input, content: parsed.content, duration_ms: parsed.duration_ms, is_error: parsed.is_error });
             }
             if (parsed.type === 'ask_user' && onSystem) {
               onSystem('ask_user', '', parsed);
@@ -1296,8 +1321,8 @@ export function reconnectStream(
               onSystem(parsed.type, '', parsed);
             }
             if ((parsed.type === 'request_snapshot' || parsed.type === 'turn_timing') && onSystem) onSystem(parsed.type, '', parsed);
-            if (parsed.type === 'compaction_notice') {
-              onSystem?.('compaction_notice', parsed.message || '', parsed);
+            if (parsed.type === 'compaction_notice' || parsed.type === 'media_notice') {
+              onSystem?.(parsed.type, parsed.message || '', parsed);
             } else if (parsed.type === 'ocr_progress') {
               onSystem?.('ocr_progress', parsed.message || '', parsed);
             } else if (parsed.type === 'resource_alert' && onSystem) {
@@ -1395,19 +1420,8 @@ export async function deleteMessagesTail(
 }
 
 // 文件上传相关
-import type { PdfUploadManifest } from './api/upload';
-
-export interface UploadResult {
-  fileId: string;
-  fileName: string;
-  fileType: 'image' | 'document' | 'text' | 'video' | 'audio';
-  mimeType: string;
-  size: number;
-  storedPath?: string;
-  pdfManifest?: PdfUploadManifest;
-  dataUrl?: string;
-  lineCount?: number;
-}
+import type { UploadResult } from './api/upload';
+export type { UploadResult } from './api/upload';
 
 export async function attachLocalFile(path: string): Promise<UploadResult> {
   const res = await request('/uploads/local-ref', {
@@ -1440,7 +1454,7 @@ export async function uploadFile(
     xhr.addEventListener('load', () => {
       if (xhr.status === 401) {
         handleUnauthorized();
-        reject(new Error('认证失效'));
+        reject(authExpiredError());
         return;
       }
       const raw = xhr.responseText || '';
@@ -1587,7 +1601,7 @@ async function sendMessageViaProxy(
   onError: (err: string) => void,
   onThinking?: (thinking: string, full: string) => void,
   onSystem?: (event: string, message: string, data: any) => void,
-  onToolUse?: (event: { type: 'start' | 'input' | 'done'; tool_use_id: string; tool_name?: string; tool_input?: any; content?: string; is_error?: boolean; textBefore?: string; display_title?: string }) => void,
+  onToolUse?: (event: { type: 'start' | 'input' | 'done'; tool_use_id: string; tool_name?: string; tool_input?: any; content?: string; is_error?: boolean; duration_ms?: number; textBefore?: string; display_title?: string }) => void,
 ): Promise<() => void> {
   const { apiProxy, resolveProviderForModel } = await import('./utils/apiProxy');
   const providers = await getProviders();
@@ -1791,7 +1805,7 @@ export async function sendMessageNative(
   onError: (err: string) => void,
   onThinking?: (thinking: string, full: string) => void,
   onSystem?: (event: string, message: string, data: any) => void,
-  onToolUse?: (event: { type: 'start' | 'input' | 'done'; tool_use_id: string; tool_name?: string; tool_input?: any; content?: string; is_error?: boolean; textBefore?: string; display_title?: string }) => void,
+  onToolUse?: (event: { type: 'start' | 'input' | 'done'; tool_use_id: string; tool_name?: string; tool_input?: any; content?: string; is_error?: boolean; duration_ms?: number; textBefore?: string; display_title?: string }) => void,
   reasoningMode?: string | null,
 ): Promise<() => void> {
   const token = getToken();
@@ -1926,7 +1940,7 @@ export async function sendMessageNative(
                 tool_input: event.tool_input || {},
                 display_title: event.display_title,
                 content: event.output || event.content || '',
-                is_error: event.is_error === true,
+                duration_ms: event.duration_ms, is_error: event.is_error === true,
               });
             } else if (event.type === 'tool_arg_delta') {
             } else if (event.type === 'turn_timing') {
@@ -1935,8 +1949,8 @@ export async function sendMessageNative(
             } else if (event.type === 'request_snapshot') {
               flushPending();
               onSystem?.('request_snapshot', '', event);
-            } else if (event.type === 'compaction_notice') {
-              onSystem?.('compaction_notice', event.message || '', event);
+            } else if (event.type === 'compaction_notice' || event.type === 'media_notice') {
+              onSystem?.(event.type, event.message || '', event);
             } else if (event.type === 'ocr_progress') {
               onSystem?.('ocr_progress', event.message || '', event);
             } else if (event.type === 'resource_alert') {
@@ -2022,7 +2036,7 @@ export async function sendMessage(
   onDocument?: (document: { id: string; title: string; filename: string; url: string; content?: string; format?: 'markdown' | 'docx' | 'pptx'; slides?: Array<{ title: string; content: string; notes?: string }> }) => void,
   onDocumentDraft?: (draft: { draft_id: string; title?: string; format?: string; preview?: string; preview_available?: boolean; done?: boolean; document?: any }) => void,
   onCodeExecution?: (data: { type: string; executionId: string; code?: string; language?: string; files?: Array<{ id: string; name: string }>; stdout?: string; stderr?: string; images?: string[]; error?: string | null }) => void,
-  onToolUse?: (event: { type: 'start' | 'input' | 'done'; tool_use_id: string; tool_name?: string; tool_input?: any; content?: string; is_error?: boolean; textBefore?: string; display_title?: string }) => void,
+  onToolUse?: (event: { type: 'start' | 'input' | 'done'; tool_use_id: string; tool_name?: string; tool_input?: any; content?: string; is_error?: boolean; duration_ms?: number; textBefore?: string; display_title?: string }) => void,
   signal?: AbortSignal,
   model?: string,
   messages?: any[],
@@ -2433,8 +2447,8 @@ export async function sendMessage(
             continue;
           }
 
-          if (parsed.type === 'compaction_notice') {
-            onSystem?.('compaction_notice', parsed.message || '', parsed);
+          if (parsed.type === 'compaction_notice' || parsed.type === 'media_notice') {
+            onSystem?.(parsed.type, parsed.message || '', parsed);
           } else if (parsed.type === 'ocr_progress') {
             onSystem?.('ocr_progress', parsed.message || '', parsed);
           } else if (parsed.type === 'resource_alert') {
@@ -2494,7 +2508,7 @@ export async function sendMessage(
           if (parsed.type === 'tool_use_done' && onToolUse) {
             if (!activeInlineArtifact) processInlineArtifactText('', true);
             flushPending();
-            try { onToolUse({ type: 'done', tool_use_id: parsed.tool_use_id, tool_name: parsed.tool_name, tool_input: parsed.tool_input, content: parsed.content || parsed.output, is_error: parsed.is_error }); } catch (err) { console.error('[API] onToolUse done callback error:', err); }
+            try { onToolUse({ type: 'done', tool_use_id: parsed.tool_use_id, tool_name: parsed.tool_name, tool_input: parsed.tool_input, content: parsed.content || parsed.output, duration_ms: parsed.duration_ms, is_error: parsed.is_error }); } catch (err) { console.error('[API] onToolUse done callback error:', err); }
           }
 
           // Research mode events — forward as system events for MainContent to handle
@@ -2815,85 +2829,6 @@ export async function multiagentWorkflowStream(
 export { createTerminal, writeTerminal, resizeTerminal, closeTerminal, listTerminals, streamTerminalOutput } from './api/terminal';
 export type { TerminalSession } from './api/terminal';
 
-export interface FsFileNode {
-  name: string;
-  path: string;
-  is_dir: boolean;
-  size: number;
-  children?: FsFileNode[];
-}
-
-export interface FsTreeResponse {
-  success: boolean;
-  path: string;
-  tree: FsFileNode[];
-}
-
-export interface FsReadResponse {
-  success: boolean;
-  path: string;
-  content: string;
-  /** Preview reads (`maxBytes`) only: file size on disk in bytes. */
-  size?: number;
-  /** Preview reads only: only the first `maxBytes` bytes were read. */
-  truncated?: boolean;
-  /** Preview reads only: NUL bytes or invalid UTF-8; `content` is empty. */
-  binary?: boolean;
-}
-
-// Filesystem routes go through the Bridge, which requires the API key that
-// `request` attaches. Failures keep the historical "<action>: <status>" message.
-async function fsRequest<T>(path: string, init: RequestInit, action: string): Promise<T> {
-  let res: Response;
-  try {
-    res = await request(path, init);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    const status = /^Request failed: (\d+)$/.exec(message)?.[1];
-    throw new Error(`${action}: ${status ?? message}`);
-  }
-  return res.json();
-}
-
-/**
- * List a directory. `depth` (Bridge default 10, clamped to 1..10) is the number of
- * levels returned; directories at the last level have no `children` (not loaded).
- */
-export async function getFileSystemTree(dirPath?: string, depth?: number): Promise<FsTreeResponse> {
-  const params = new URLSearchParams();
-  if (dirPath) params.set('path', dirPath);
-  if (depth !== undefined) params.set('depth', String(depth));
-  const query = params.toString();
-  return fsRequest(`/filesystem/tree${query ? `?${query}` : ''}`, {}, 'Failed to get file tree');
-}
-
-/**
- * Read a file. With `maxBytes` the Bridge returns at most that many raw bytes plus
- * `size`, `truncated` and `binary`; without it the whole file is read as text.
- */
-export async function readFileContent(filePath: string, options: { maxBytes?: number } = {}): Promise<FsReadResponse> {
-  const params = new URLSearchParams({ path: filePath });
-  if (options.maxBytes !== undefined) params.set('max_bytes', String(options.maxBytes));
-  return fsRequest(`/filesystem/read?${params}`, {}, 'Failed to read file');
-}
-
-export async function writeFileContent(filePath: string, content: string): Promise<{ success: boolean; path: string }> {
-  return fsRequest('/filesystem/write', {
-    method: 'POST',
-    body: JSON.stringify({ path: filePath, content }),
-  }, 'Failed to write file');
-}
-
-export async function createFileOrDir(filePath: string, isDir = false): Promise<{ success: boolean; path: string }> {
-  return fsRequest('/filesystem/create', {
-    method: 'POST',
-    body: JSON.stringify({ path: filePath, is_dir: isDir }),
-  }, 'Failed to create');
-}
-
-export async function deleteFileOrDir(filePath: string): Promise<{ success: boolean; path: string }> {
-  return fsRequest('/filesystem/delete', {
-    method: 'DELETE',
-    body: JSON.stringify({ path: filePath }),
-  }, 'Failed to delete');
-}
+// ===== Filesystem (Bridge) =====
+export { fsTree as getFileSystemTree, fsRead as readFileContent, fsWrite as writeFileContent, fsCreate as createFileOrDir, fsDelete as deleteFileOrDir } from './api/fs';
+export type { FsFileNode, FsTreeResponse, FsReadResponse } from './api/fs';

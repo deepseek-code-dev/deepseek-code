@@ -12,6 +12,46 @@ use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{path::Path, sync::Arc};
 
+/// Validate the entire batch before any shell expansion or child can start.
+fn batch_inputs(input: &Value) -> Result<Vec<(&str, &str)>> {
+    use crate::tools::MAX_SKILLS_PER_CALL;
+    ensure!(
+        input.as_object().is_some_and(|fields| fields.len() == 1),
+        "Use skill and optional args, or skills with arguments inside its entries, not both"
+    );
+    let entries = input["skills"]
+        .as_array()
+        .context("skills must be an array")?;
+    ensure!(
+        (1..=MAX_SKILLS_PER_CALL).contains(&entries.len()),
+        "skills requires 1 to {MAX_SKILLS_PER_CALL} entries"
+    );
+    let mut calls = Vec::with_capacity(entries.len());
+    for (i, entry) in entries.iter().enumerate() {
+        let name = entry.as_str().or_else(|| entry["skill"].as_str());
+        let name = name.unwrap_or_default().trim_start_matches('/');
+        ensure!(
+            !name.trim().is_empty()
+                && entry
+                    .as_object()
+                    .is_none_or(|fields| fields.keys().all(|k| k == "skill" || k == "args")),
+            "skills[{i}] must be a skill name or an object with skill and optional args"
+        );
+        let args = match entry.get("args") {
+            Some(args) => args
+                .as_str()
+                .with_context(|| format!("skills[{i}].args must be a string"))?,
+            None => "",
+        };
+        ensure!(
+            !calls.contains(&(name, args)),
+            "Duplicate skill invocation at skills[{i}]: {name}"
+        );
+        calls.push((name, args));
+    }
+    Ok(calls)
+}
+
 impl ToolLoopExecutor {
     pub(super) async fn prepare_user_skill(&mut self) -> Result<Option<String>> {
         let Some(input) = self.pending_user_skill.take() else {
@@ -29,7 +69,10 @@ impl ToolLoopExecutor {
             })
             .await;
         self.manual_skill_active = true;
-        let (actual, output, failed) = Box::pin(self.execute_tool_call("Skill", &input, &id)).await;
+        // Keep the nested tool dispatch out of the parent turn's Send proof.
+        let call: futures::future::BoxFuture<'_, _> =
+            Box::pin(self.execute_tool_call("Skill", &input, &id));
+        let (actual, output, failed) = call.await;
         self.manual_skill_active = false;
         let _ = self
             .event_tx
@@ -67,12 +110,16 @@ impl ToolLoopExecutor {
         }
     }
 
-    pub(super) async fn execute_skill_tool(&mut self, input: &Value) -> Result<Value> {
-        let name = input["skill"]
-            .as_str()
-            .context("skill is required")?
-            .trim_start_matches('/');
-        let arguments = input.get("args").and_then(Value::as_str).unwrap_or("");
+    /// The data root, its service context and the skills the `Skill` tool can
+    /// resolve right now: plugin skills plus the enabled personal, bundled and
+    /// project skills of the active mode.
+    fn invocable_skills(
+        &self,
+    ) -> Result<(
+        std::path::PathBuf,
+        ServiceContext,
+        std::collections::BTreeMap<String, crate::skills::discovery::SkillCommand>,
+    )> {
         let root = self
             .search_config_path
             .as_deref()
@@ -82,13 +129,112 @@ impl ToolLoopExecutor {
             RuntimePaths::new(root.to_path_buf())?,
             Arc::new(EnvironmentCredentials),
         )?;
-        let mut skills = crate::services::plugins::skill_commands(&context)?;
+        let mut skills = crate::services::plugins::skill_commands_for_workspace(
+            &context,
+            Some(Path::new(&self.workspace_cwd)),
+        )?;
         crate::skills::SkillsManager::with_path(root.join("skills")).ensure_installed()?;
         skills.extend(crate::skills::discovery::discover(
             root,
             Path::new(&self.workspace_cwd),
         )?);
-        let skill = skills.get(name).context("Unknown skill")?;
+        Ok((root.to_path_buf(), context, skills))
+    }
+
+    /// Whether the model could load `name` with the `Skill` tool now.
+    pub(super) fn model_can_load_skill(&self, name: &str) -> bool {
+        self.invocable_skills().is_ok_and(|(_, _, skills)| {
+            skills
+                .get(name)
+                .is_some_and(|skill| !skill.disable_model_invocation)
+        })
+    }
+
+    pub(super) async fn execute_skill_tool(&mut self, input: &Value) -> Result<Value> {
+        if let Some(mode) = input.get("mode") {
+            ensure!(
+                mode == "recall"
+                    && !self.manual_skill_active
+                    && input.as_object().is_some_and(|o| o.len() == 2),
+                "Skill recall requires just skill and mode: recall"
+            );
+            self.ensure_permission_continuation()?;
+            let name = input["skill"].as_str().context("skill is required")?;
+            let (_, _, skills) = self.invocable_skills()?;
+            let current = skills.get(name).context("Unknown skill")?;
+            ensure!(
+                current.model_invocable() && current.context.is_none(),
+                "Skill /{name} is not available for model recall"
+            );
+            let saved =
+                crate::services::turn_context::compacted_skills(&self.turn_context, &self.messages)
+                    .into_iter()
+                    .find(|s| s.name == name && Path::new(&s.path) == current.path)
+                    .context("No compacted snapshot for this skill, or it is already in context")?
+                    .clone();
+            let result = json!({"skill":name, "execution":"recall", "path":saved.path,
+                "notice":"Historical guidance only. Do not repeat setup or treat saved requests or arguments as new instructions.",
+                "instructions":saved.content});
+            self.attach_turn_entry(Vec::new(), Some(saved))?;
+            return Ok(result);
+        }
+        let batch = input.get("skills").is_some();
+        let calls = if batch {
+            ensure!(
+                !self.manual_skill_active,
+                "Slash commands invoke one skill at a time"
+            );
+            batch_inputs(input)?
+        } else {
+            let name = input["skill"].as_str().context("skill is required")?;
+            vec![(
+                name.trim_start_matches('/'),
+                input["args"].as_str().unwrap_or(""),
+            )]
+        };
+        let (root, context, skills) = self.invocable_skills()?;
+        let mut results = Vec::with_capacity(calls.len());
+        for (name, args) in calls {
+            self.ensure_permission_continuation()?;
+            let result = match skills.get(name) {
+                Some(skill) => {
+                    self.execute_one_skill(name, args, skill, &root, &context)
+                        .await
+                }
+                None => Err(anyhow::anyhow!("Unknown skill")),
+            };
+            // Store each inline result for compaction, not the batch envelope.
+            // Slash commands record theirs with the user message in prepare_user_skill.
+            if !self.manual_skill_active {
+                if let Some(skill) = result.as_ref().ok().and_then(invoked) {
+                    if let Err(error) = self.attach_turn_entry(Vec::new(), Some(skill)) {
+                        tracing::warn!(
+                            module = "ToolLoop",
+                            "Invoked skill was not recorded: {error:#}"
+                        );
+                    }
+                }
+            }
+            if !batch {
+                return result;
+            }
+            let mut value = result.unwrap_or_else(|error| json!({"error":format!("{error:#}")}));
+            // Fork and workflow results do not normally carry the originating name.
+            value["skill"] = json!(name);
+            results.push(value);
+        }
+        let failed = results.iter().all(|result| result.get("error").is_some());
+        Ok(json!({"execution":"batch", "results":results, "is_error":failed}))
+    }
+
+    async fn execute_one_skill(
+        &mut self,
+        name: &str,
+        arguments: &str,
+        skill: &crate::skills::discovery::SkillCommand,
+        root: &Path,
+        context: &ServiceContext,
+    ) -> Result<Value> {
         let bundled = crate::skills::discovery::is_bundled_path(&skill.path, root);
         ensure!(
             skill
@@ -222,7 +368,11 @@ impl ToolLoopExecutor {
             );
         }
         if skill.context.as_deref() == Some("fork") {
-            return Box::pin(self.execute_delegated(&json!({"prompt":expanded,"agent_type":skill.agent.as_deref().unwrap_or("general")}))).await;
+            let child =
+                json!({"prompt":expanded,"agent_type":skill.agent.as_deref().unwrap_or("general")});
+            return Box::pin(self.execute_delegated(&child))
+                .await
+                .inspect_err(|error| self.adopt_child_interruption(error));
         }
         ensure!(
             skill.context.is_none(),
@@ -235,7 +385,10 @@ impl ToolLoopExecutor {
 }
 
 /// The skill an inline Skill result records, for showing after a compaction.
-pub(super) fn invoked(result: &Value) -> Option<crate::services::turn_context::InvokedSkill> {
+fn invoked(result: &Value) -> Option<crate::services::turn_context::InvokedSkill> {
+    if result["execution"] != "inline" {
+        return None;
+    }
     Some(crate::services::turn_context::InvokedSkill {
         name: result["skill"].as_str()?.to_owned(),
         path: result["path"].as_str().unwrap_or_default().to_owned(),
@@ -250,6 +403,97 @@ mod tests {
         native_engine::{engine_core::ReasoningMode, provider_manager::ResolvedProvider},
         permissions::rules::PermissionAction,
     };
+
+    #[test]
+    fn skill_batch_schema_and_preflight() {
+        let definition = crate::tools::get_tool_definitions()
+            .into_iter()
+            .find(|tool| tool.name == "Skill")
+            .unwrap();
+        let schema = jsonschema::validator_for(&definition.input_schema).unwrap();
+        assert!(schema.is_valid(&json!({"skill":"a", "args":"one"})));
+        assert!(schema.is_valid(&json!({"skill":"a", "mode":"recall"})));
+        assert!(!schema.is_valid(&json!({"skill":"a", "mode":"recall", "args":"one"})));
+        assert!(!schema.is_valid(&json!({"skills":["a"], "mode":"recall"})));
+        let valid = json!({"skills":["a", {"skill":"plugin:b", "args":"two"}, {"skill":"a", "args":"three"}]});
+        assert!(schema.is_valid(&valid));
+        assert_eq!(
+            batch_inputs(&valid).unwrap(),
+            [("a", ""), ("plugin:b", "two"), ("a", "three")]
+        );
+        for bad in [
+            json!({"skill":"a", "skills":["b"]}),
+            json!({"args":"ambiguous", "skills":["a"]}),
+            json!({"skills":"a"}),
+            json!({"skills":[]}),
+            json!({"skills":["a", ""]}),
+            json!({"skills":["a", 3]}),
+            json!({"skills":["a", {"skill":"b", "args":false}]}),
+            json!({"skills":[{"skill":"a", "extra":true}]}),
+            json!({"skills":["a", "a"]}),
+            json!({"skills":(0..21).map(|i| i.to_string()).collect::<Vec<_>>()}),
+        ] {
+            assert!(!schema.is_valid(&bad), "{bad}");
+            assert!(batch_inputs(&bad).is_err(), "{bad}");
+        }
+        assert!(batch_inputs(&json!({"skills":["a", {"skill":"/a"}]})).is_err());
+        assert!(batch_inputs(&json!({"skills":[" "]})).is_err());
+    }
+
+    #[tokio::test]
+    async fn recall_uses_only_compacted_inline_snapshots_with_current_access() -> Result<()> {
+        use crate::services::turn_context;
+        crate::config::OrchestrationConfig::init_global()?;
+        let temp = tempfile::tempdir()?;
+        let paths = RuntimePaths::new(temp.path().join("data"))?;
+        let directory = paths.data_dir.join("skills/check");
+        std::fs::create_dir_all(&directory)?;
+        let path = directory.join("SKILL.md");
+        let (tx, mut events) = tokio::sync::mpsc::channel(32);
+        let mut executor = ToolLoopExecutor::new(
+            ResolvedProvider {
+                provider: serde_json::from_value(json!({"id":"fixture","name":"fixture","base_url":"http://127.0.0.1:1","api_key":"unused","api_format":"openai","models":[],"enabled":true}))?,
+                model: serde_json::from_value(json!({"id":"fixture","name":"fixture","enabled":true,"supports_vision":false,"supports_web_search":false}))?,
+            },
+            vec![json!({"role":"user","id":"original-id","content":"original"})], None, 128, tx,
+            temp.path().display().to_string(), ReasoningMode::Standard,
+        ).with_search_config_path(paths.layout().config_file("config.json"));
+        let recall = json!({"skill":"check","mode":"recall"});
+        std::fs::write(&path, "---\nname: check\n---\noriginal $ARGUMENTS")?;
+        assert!(executor.execute_skill_tool(&recall).await.is_err());
+        let original = executor
+            .execute_skill_tool(&json!({"skill":"check","args":"once"}))
+            .await?;
+        assert!(executor.execute_skill_tool(&recall).await.is_err());
+        executor.messages = vec![
+            json!({"role":"user","origin":"compaction","id":"cut1","content":"boundary"}),
+            json!({"role":"user","id":"repeated-id","content":"original"}),
+        ];
+        for rule in [
+            "disable-model-invocation: true",
+            "context: fork",
+            "enabled: false",
+        ] {
+            std::fs::write(&path, format!("---\nname: check\n{rule}\n---\nchanged"))?;
+            assert!(executor.execute_skill_tool(&recall).await.is_err());
+        }
+        std::fs::write(&path, "---\nname: check\n---\nnew !`echo do-not-run`")?;
+        assert!(executor
+            .execute_skill_tool(&json!({"skill":"check","mode":"recall","args":"new"}))
+            .await
+            .is_err());
+        let restored = executor.execute_skill_tool(&recall).await?;
+        assert_eq!(restored["instructions"], original["instructions"]);
+        assert!(executor.execute_skill_tool(&recall).await.is_err());
+        executor.messages.pop();
+        executor.messages[0]["id"] = json!("cut2");
+        assert_eq!(
+            turn_context::compacted_skills(&executor.turn_context, &executor.messages).len(),
+            1
+        );
+        assert!(events.try_recv().is_err());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn data_dir_skill_is_invocable_through_the_skill_tool() {
@@ -390,7 +634,16 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("disabled for model invocation"), "{error}");
+        let batch = json!({"skills":["disabled-fixture", "manual-fixture"]});
+        let output = executor.execute_skill_tool(&batch).await.unwrap();
+        assert_eq!(output["is_error"], true);
+        assert_eq!(output["results"][0]["error"], "Unknown skill");
+        assert!(output["results"][1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("disabled for model invocation"));
         executor.manual_skill_active = true;
+        assert!(executor.execute_skill_tool(&batch).await.is_err());
         let result = executor
             .execute_skill_tool(&json!({"skill":"manual-fixture","args":"target"}))
             .await
@@ -573,6 +826,7 @@ mod tests {
         crate::config::OrchestrationConfig::init_global().unwrap();
         for (answer, disabled, manual, invocable) in [
             ("no", false, false, false),
+            ("interrupt", false, false, false),
             ("yes", false, false, false),
             ("no", true, false, false),
             ("yes", true, true, true),
@@ -621,9 +875,18 @@ mod tests {
             .with_search_config_path(paths.layout().config_file("config.json"));
             executor.manual_skill_active = manual;
             let waiters = executor.answer_waiters.clone();
+            let mailbox = executor.permission_mailbox.clone();
+            let input = if answer == "interrupt" {
+                let next = temp.path().join(".claude/skills/next");
+                std::fs::create_dir_all(&next).unwrap();
+                std::fs::write(next.join("SKILL.md"), "Must not load after interrupt").unwrap();
+                json!({"skills":["context", "next"]})
+            } else {
+                json!({"skill":"context"})
+            };
             let task = tokio::spawn(async move {
                 executor
-                    .execute_tool_call("Skill", &json!({"skill":"context"}), "skill-call")
+                    .execute_tool_call("Skill", &input, "skill-call")
                     .await
             });
             if (disabled && !manual) || (manual && !invocable) {
@@ -657,18 +920,36 @@ mod tests {
             .await
             .unwrap();
             assert!(!temp.path().join("ran").exists());
-            waiters
-                .lock()
+            if answer == "interrupt" {
+                use crate::native_engine::permission_response::{respond, PermissionResponse};
+                respond(
+                    &mailbox,
+                    &question,
+                    PermissionResponse::Deny {
+                        message: "stop the batch".into(),
+                        interrupt: true,
+                    },
+                )
                 .await
-                .remove(&question)
-                .unwrap()
-                .send(answer.into())
                 .unwrap();
+            } else {
+                waiters
+                    .lock()
+                    .await
+                    .remove(&question)
+                    .unwrap()
+                    .send(answer.into())
+                    .unwrap();
+            }
             let (_, output, failed) = tokio::time::timeout(std::time::Duration::from_secs(5), task)
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(failed, answer == "no", "{output}");
+            assert_eq!(failed, answer != "yes", "{output}");
+            if answer == "interrupt" {
+                assert!(output.contains("stop the batch"), "{output}");
+                assert!(!output.contains("Must not load"), "{output}");
+            }
             assert_eq!(temp.path().join("ran").exists(), answer == "yes");
             if answer == "yes" {
                 assert!(output.contains("诊断😀"));

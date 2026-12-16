@@ -20,6 +20,16 @@ pub struct Draft {
 }
 
 pub fn redact(text: &str, secrets: &[String]) -> String {
+    static ASSIGNMENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|authorization)\s*["']?\s*[:=]\s*["']?[^\s"',}\]]+"#).expect("constant feedback pattern")
+    });
+    ASSIGNMENT
+        .replace_all(&redact_tokens(text, secrets), "[REDACTED]")
+        .into_owned()
+}
+
+// Compaction masks assignments separately so quoted JSON and commands stay intact.
+pub(super) fn redact_tokens(text: &str, secrets: &[String]) -> String {
     let mut result = text.to_owned();
     let mut secrets: Vec<_> = secrets.iter().filter(|secret| !secret.is_empty()).collect();
     secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
@@ -27,16 +37,21 @@ pub fn redact(text: &str, secrets: &[String]) -> String {
         result = result.replace(secret, "[REDACTED]");
     }
     static PATTERNS: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
-    for pattern in PATTERNS.get_or_init(|| [
-        r"(?i)\b(?:sk-ant-|sk-|ghp_|github_pat_)[a-z0-9_-]{10,}",
-        r"\bAKIA[A-Z0-9]{16}\b",
-        r"\bAIza[A-Za-z0-9_-]{35}\b",
-        r"(?i)\b(?:bearer\s+)[a-z0-9._~+/-]+=*",
-        r#"(?i)(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|authorization)\s*["']?\s*[:=]\s*["']?[^\s"',}\]]+"#,
-    ].into_iter().map(|pattern| regex::Regex::new(pattern).expect("constant feedback pattern")).collect()) {
-        result = pattern
-            .replace_all(&result, "[REDACTED]")
-            .into_owned();
+    let patterns = PATTERNS.get_or_init(|| {
+        [
+            r"(?i)\b(?:sk-ant-|sk-|ghp_|github_pat_)[a-z0-9_-]{10,}",
+            r"\bAKIA[A-Z0-9]{16}\b",
+            r"\bAIza[A-Za-z0-9_-]{35}\b",
+            r"(?i)\b(?:bearer\s+)[a-z0-9._~+/-]+=*",
+        ]
+        .into_iter()
+        .map(|pattern| regex::Regex::new(pattern).expect("constant feedback pattern"))
+        .collect()
+    });
+    for pattern in patterns {
+        if let std::borrow::Cow::Owned(masked) = pattern.replace_all(&result, "[REDACTED]") {
+            result = masked;
+        }
     }
     result
 }

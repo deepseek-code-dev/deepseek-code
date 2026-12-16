@@ -456,6 +456,12 @@ pub fn render_ax_tree(elements: &[ElementNode], text_limit: TextLimit, truncated
         if node.focused {
             line.push_str(" focused");
         }
+        if !node.enabled {
+            line.push_str(" disabled");
+        }
+        if node.editable {
+            line.push_str(" editable");
+        }
         if !node.actions.is_empty() {
             line.push_str(&format!(" actions=[{}]", node.actions.join(",")));
         }

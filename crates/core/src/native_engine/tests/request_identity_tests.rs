@@ -349,6 +349,7 @@ fn request_identity_covers_every_model_provider_post() {
         ("core/src/scheduler/mod.rs", "scheduled webhook delivery"),
         ("core/src/computer_use/http_bridge.rs", "local computer bridge"),
         ("core/src/computer_use/browserless.rs", "local browserless service"),
+        ("core/src/tools/browser/http.rs", "local dsb browser service"),
         ("core/src/services/anthropic_auth.rs", "OAuth token exchange"),
         ("core/src/services/voice.rs", "speech service"),
         ("core/src/services/remote_control.rs", "remote control sync"),
@@ -377,6 +378,7 @@ fn request_identity_covers_every_model_provider_post() {
         ("core/src/native_engine/request_recording/tests.rs", "transport fixture"),
         ("core/src/tools/image_generation.rs", "provider image API, reviewed separately"),
         ("core/src/research/mod.rs", "provider research adapter, reviewed separately"),
+        ("cli/src/server_account.rs", "dc-server account API; the server adds identity"),
     ];
     fn sources(root: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
         for entry in std::fs::read_dir(root).unwrap() {
@@ -412,6 +414,16 @@ fn request_identity_covers_every_model_provider_post() {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
+        // These tools each POST to one reader service, not to a model. Keep
+        // any additional POST in either file subject to review.
+        if matches!(
+            relative.as_str(),
+            "core/src/tools/web.rs" | "core/src/tools/web_playwright.rs"
+        ) && text.matches(".post(").count() == 1
+            && text.contains(".post(endpoint)")
+        {
+            continue;
+        }
         if !allowed(&relative) && !text.contains("RequestIdentity") {
             failures.push(relative);
         }

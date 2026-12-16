@@ -33,12 +33,12 @@ Serves the DeepSeek Code web UI and API.
   --mcp-public-url <url>     Public base URL for OAuth metadata (default: from the
                              X-Forwarded-Proto and Host headers)
   --print-mcp-client         Print the MCP OAuth Client ID and secret and exit
-  --remote-server <url>      Connect to a deepseek-remote-server URL (env: DS_REMOTE_SERVER)
-  --remote-email <email>     Account email for deepseek-remote-server (env: DS_REMOTE_EMAIL)
-  --remote-password <pass>   Account password for deepseek-remote-server (env: DS_REMOTE_PASSWORD)
-  --remote-name <name>       Host display name on deepseek-remote-server (env: DS_REMOTE_NAME)
   --dangerously-skip-permissions
                              Start in bypass mode
+  --no-accounts              Turn off user accounts: everyone signs in with the access
+                             key and shares one data directory
+  --hide-key-login           Do not offer signing in with the access key on the login
+                             page (API clients may still send it)
 
 Data is stored in DEEPSEEK_CODE_DATA_DIR or ~/.deepseek-code, shared with Desktop.
 Run only one of Desktop and dc-server on the same data directory at a time.";
@@ -51,10 +51,8 @@ struct Args {
     print_token: bool,
     print_mcp_client: bool,
     permissions: Vec<String>,
-    remote_server: Option<String>,
-    remote_email: Option<String>,
-    remote_password: Option<String>,
-    remote_name: Option<String>,
+    accounts: bool,
+    key_login: bool,
 }
 
 fn parse_args(args: Vec<String>) -> anyhow::Result<Args> {
@@ -66,10 +64,8 @@ fn parse_args(args: Vec<String>) -> anyhow::Result<Args> {
         print_token: false,
         print_mcp_client: false,
         permissions: Vec::new(),
-        remote_server: std::env::var("DS_REMOTE_SERVER").ok(),
-        remote_email: std::env::var("DS_REMOTE_EMAIL").ok(),
-        remote_password: std::env::var("DS_REMOTE_PASSWORD").ok(),
-        remote_name: std::env::var("DS_REMOTE_NAME").ok(),
+        accounts: true,
+        key_login: true,
     };
     parsed.options.try_next_ports = false;
     // App origins cannot be produced by web pages, so mobile clients work by default.
@@ -104,13 +100,14 @@ fn parse_args(args: Vec<String>) -> anyhow::Result<Args> {
             "--enable-mcp-server" => parsed.options.enable_mcp_server = true,
             "--mcp-public-url" => parsed.options.mcp_public_url = Some(value("--mcp-public-url")?),
             "--print-mcp-client" => parsed.print_mcp_client = true,
-            "--remote-server" => parsed.remote_server = Some(value("--remote-server")?),
-            "--remote-email" => parsed.remote_email = Some(value("--remote-email")?),
-            "--remote-password" => parsed.remote_password = Some(value("--remote-password")?),
-            "--remote-name" => parsed.remote_name = Some(value("--remote-name")?),
+            "--remote-server" | "--remote-email" | "--remote-password" | "--remote-name" => {
+                anyhow::bail!("The ds-go relay requires local RPC and mux endpoints that dc-server does not implement")
+            }
             "--dangerously-skip-permissions" | "--allow-dangerously-skip-permissions" => {
                 parsed.permissions.push(arg)
             }
+            "--no-accounts" => parsed.accounts = false,
+            "--hide-key-login" => parsed.key_login = false,
             other => anyhow::bail!("Unknown option: {other}"),
         }
     }
@@ -138,6 +135,12 @@ fn main() {
     if let Some(code) = deepseek_code_core::tools::run_ssh_askpass_role() {
         std::process::exit(code);
     }
+    // Detached and sandboxed Bash calls re-enter this executable as `brush`
+    // (and its `tool`/`applet` helpers); those roles must run before startup.
+    if let Some(code) = deepseek_code_core::tools::brush_shell::run_internal_role_from_args() {
+        std::process::exit(code);
+    }
+    deepseek_code_core::tools::brush_shell::enable_bundled_coreutils();
     // Sandboxed commands re-enter this executable to carry the network proxy.
     if let Some(code) = deepseek_code_core::tools::sandbox::run_bridge_from_args() {
         std::process::exit(code);
@@ -154,6 +157,16 @@ fn main() {
         eprintln!("{error}. Use dc-server --help for supported options.");
         std::process::exit(2)
     });
+    // Candle 0.11 otherwise parses /proc/cpuinfo for every TTS matrix multiply.
+    // Make Rayon's existing default explicit while startup is still single-threaded.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("RAYON_NUM_THREADS").is_none()
+        && std::env::var_os("RAYON_RS_NUM_CPUS").is_none()
+    {
+        if let Ok(threads) = std::thread::available_parallelism() {
+            std::env::set_var("RAYON_NUM_THREADS", threads.to_string());
+        }
+    }
     if let Err(error) = run(args) {
         eprintln!("dc-server: {error}");
         std::process::exit(1);
@@ -198,18 +211,25 @@ fn run(mut args: Args) -> anyhow::Result<()> {
         )
         .init();
 
-    let db = paths.open_database()?;
+    // With accounts every account, the owner included, opens its own data
+    // and scheduler when its tenant starts.
+    let db = if args.accounts {
+        None
+    } else {
+        Some(paths.open_database()?)
+    };
 
     let runtime = deepseek_code_server::build_runtime()?;
     runtime.block_on(async move {
-        let scheduler_db = db.clone();
-        let scheduler_dir = data_dir.clone();
-        tokio::spawn(async move {
-            deepseek_code_server::scheduler::ScheduledTaskScheduler::new(scheduler_db)
-                .with_data_dir(scheduler_dir)
-                .start()
-                .await;
-        });
+        if let Some(db) = db.clone() {
+            let scheduler_dir = data_dir.clone();
+            tokio::spawn(async move {
+                deepseek_code_server::scheduler::ScheduledTaskScheduler::new(db)
+                    .with_data_dir(scheduler_dir)
+                    .start()
+                    .await;
+            });
+        }
         let scheme = if args.options.is_https() {
             "https"
         } else {
@@ -239,39 +259,73 @@ fn run(mut args: Args) -> anyhow::Result<()> {
                 token_file.display()
             );
         }
-        let remote_state_dir = paths.layout().root().join("state");
-        if let Some(remote_server) = args.remote_server.clone().filter(|s| !s.trim().is_empty()) {
-            let device_name = args.remote_name.clone().unwrap_or_else(|| {
-                std::env::var("HOSTNAME")
-                    .or_else(|_| {
-                        std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string())
-                    })
-                    .unwrap_or_else(|_| "dc-server".to_string())
-            });
-            let local_host = if args.options.host.is_unspecified() {
-                "127.0.0.1".to_string()
-            } else {
-                args.options.host.to_string()
-            };
-            let local_authority = format!("{local_host}:{}", args.options.port);
-            println!(
-                "Remote Host: connecting to {remote_server} as `{device_name}` (local {local_authority})"
-            );
-            let _remote_handle = deepseek_code_remote_host::spawn_remote_host(
-                deepseek_code_remote_host::RemoteHostConfig {
-                    server_url: remote_server,
-                    email: args.remote_email.clone(),
-                    password: args.remote_password.clone(),
-                    device_name,
-                    state_dir: remote_state_dir,
-                    local_authority,
-                    launch_token: token.clone(),
-                },
-            );
+        if std::env::var("DS_REMOTE_SERVER").is_ok_and(|url| !url.trim().is_empty()) {
+            eprintln!("Ignoring DS_REMOTE_SERVER: dc-server does not support the ds-go relay protocol.");
         }
+        let Some(db) = db else {
+            return serve_accounts(args, data_dir, token, permissions).await;
+        };
         let bridge = BridgeServer::new(data_dir, db).with_launch_permissions(permissions);
         bridge.serve(args.options).await
     })
+}
+
+/// Serves user accounts: each account signs in with a username and password
+/// and gets its own data directory; the access key opens the owner's data.
+async fn serve_accounts(
+    args: Args,
+    data_dir: PathBuf,
+    token: String,
+    permissions: LaunchPermissions,
+) -> anyhow::Result<()> {
+    use deepseek_code_server::bridge::accounts::{AccountsHost, AccountsOptions};
+    let options = args.options;
+    let host = AccountsHost::open(AccountsOptions {
+        root: data_dir,
+        https: options.is_https(),
+        key_login: args.key_login,
+        enable_metrics: options.enable_metrics || server_mode::metrics_enabled_from_env(),
+        static_dir: options.static_dir.clone(),
+        policy: server_mode::AccessPolicy {
+            keys: vec![token],
+            server_mode: true,
+            allowed_origins: options.allowed_origins.clone(),
+            mcp_server: false,
+        },
+        permissions,
+        mcp_server: options.enable_mcp_server,
+        mcp_public_url: options.mcp_public_url.clone(),
+    })?;
+    if options.enable_mcp_server {
+        tracing::info!(module = "Bridge", "Remote MCP endpoint enabled at /api/mcp/{{mode}}/gemini; accounts approve their own clients");
+    }
+    // Start the owner's data now so its scheduled tasks run before anyone signs in.
+    host.start_owner().await?;
+    let origins: Vec<axum::http::HeaderValue> = options
+        .allowed_origins
+        .iter()
+        .filter_map(|origin| origin.parse().ok())
+        .collect();
+    let cors = tower_http::cors::CorsLayer::new()
+        .allow_origin(tower_http::cors::AllowOrigin::list(origins))
+        .allow_credentials(true)
+        .allow_methods([
+            axum::http::Method::GET,
+            axum::http::Method::POST,
+            axum::http::Method::PUT,
+            axum::http::Method::PATCH,
+            axum::http::Method::DELETE,
+            axum::http::Method::OPTIONS,
+        ])
+        .allow_headers([
+            axum::http::header::CONTENT_TYPE,
+            axum::http::header::AUTHORIZATION,
+            axum::http::header::ACCEPT,
+            axum::http::HeaderName::from_static("x-conversation-id"),
+            axum::http::HeaderName::from_static("x-api-key"),
+        ]);
+    let app = host.router().layer(cors);
+    deepseek_code_server::bridge::serve_app(app, &options, None).await
 }
 
 #[cfg(test)]
@@ -280,6 +334,17 @@ mod tests {
 
     fn parse(args: &[&str]) -> anyhow::Result<Args> {
         parse_args(args.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn rejects_incompatible_relay_before_registering_an_unusable_host() {
+        for flags in [vec![], vec!["--no-accounts"], vec!["--tls-cert", "cert", "--tls-key", "key"]] {
+            let mut args = vec!["--remote-server", "https://relay.invalid"];
+            args.extend(flags);
+            let error = parse(&args).err().expect("dc-server has no ds-go RPC or mux endpoint");
+            assert!(error.to_string().contains("relay"));
+        }
+        assert!(!USAGE.contains("--remote-password"));
     }
 
     #[test]

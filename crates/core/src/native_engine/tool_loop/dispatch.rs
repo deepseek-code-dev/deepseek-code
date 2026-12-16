@@ -40,6 +40,7 @@ fn collect_file_tool_paths(value: &Value, out: &mut Vec<String>) {
 }
 
 impl ToolLoopExecutor {
+    #[cfg(test)]
     pub(super) fn execute_tool_call_inner<'a>(
         &'a mut self,
         tool_name: &'a str,
@@ -47,18 +48,27 @@ impl ToolLoopExecutor {
         tool_use_id: &'a str,
         provider_id: &'a str,
     ) -> futures::future::BoxFuture<'a, CallStep> {
-        Box::pin(self.dispatch_tool_call(tool_name, tool_input, tool_use_id, provider_id))
+        Box::pin(async move {
+            self.dispatch_tool_call(tool_name, tool_input, tool_use_id, provider_id, &mut None)
+                .await
+        })
     }
 
-    async fn dispatch_tool_call(
+    pub(super) async fn dispatch_tool_call(
         &mut self,
         tool_name: &str,
         tool_input: &Value,
         _tool_use_id: &str,
         provider_id: &str,
+        body_start: &mut Option<std::time::Instant>,
     ) -> CallStep {
         if let Err(error) = self.refresh_provider() {
             return CallStep::Finished((tool_input.clone(), error.to_string(), true));
+        }
+        // A batch has no single host for domain rules or dontAsk to evaluate.
+        // Its builtin checks all hard gates and permissions on each single input.
+        if tool_name == "WebFetch" && tool_input.get("urls").is_some() {
+            return CallStep::Builtin(tool_input.clone(), false);
         }
         // Hard denials are enforced before any permission prompt. A pending
         // Super Agent plan approval, a Router edit, or an agent tool allowlist
@@ -148,6 +158,7 @@ impl ToolLoopExecutor {
                             _tool_use_id,
                             provider_id,
                             &message,
+                            body_start,
                         )
                         .await
                 }
@@ -158,6 +169,7 @@ impl ToolLoopExecutor {
             }
         }
         if crate::super_agent::crp::handles(tool_name) {
+            *body_start = Some(std::time::Instant::now());
             // Authority is verified from durable records inside the tool, so a
             // stale or forged call is rejected even if it bypassed the schema.
             let output = match &self.super_agent {
@@ -184,12 +196,14 @@ impl ToolLoopExecutor {
                 .is_some_and(|pm| pm.get_mode() == crate::permissions::PermissionMode::PlanMode)
                 && matches!(tool_name, "Write" | "Edit"))
         {
+            *body_start = Some(std::time::Instant::now());
             return CallStep::Finished(
                 self.execute_plan_document(tool_name, tool_input, _tool_use_id)
                     .await,
             );
         }
         if matches!(tool_name, "EnterPlanMode" | "ExitPlanMode") {
+            *body_start = Some(std::time::Instant::now());
             return CallStep::Finished(
                 self.execute_plan_transition(tool_name, tool_input, _tool_use_id)
                     .await,
@@ -215,6 +229,7 @@ impl ToolLoopExecutor {
                             _tool_use_id,
                             provider_id,
                             &message,
+                            body_start,
                         )
                         .await
                 }
@@ -222,6 +237,7 @@ impl ToolLoopExecutor {
             }
         }
         if tool_name == "team" && tool_input["operation"] == "run" {
+            *body_start = Some(std::time::Instant::now());
             let result = Box::pin(self.execute_team(tool_input)).await;
             let failed = result.is_err();
             let output = match result {
@@ -250,11 +266,13 @@ impl ToolLoopExecutor {
                             _tool_use_id,
                             provider_id,
                             &message,
+                            body_start,
                         )
                         .await
                 }
                 PermissionResult::Granted => {}
             }
+            *body_start = Some(std::time::Instant::now());
             let result = if tool_name == "TeamSpawn" {
                 Box::pin(self.execute_team_spawn(tool_input)).await
             } else {
@@ -285,6 +303,7 @@ impl ToolLoopExecutor {
             return CallStep::Finished((tool_input.clone(), output, failed));
         }
         if tool_name == "ListAgents" {
+            *body_start = Some(std::time::Instant::now());
             let result = match (
                 self.search_config_path
                     .as_deref()
@@ -348,11 +367,13 @@ impl ToolLoopExecutor {
                             _tool_use_id,
                             provider_id,
                             &message,
+                            body_start,
                         )
                         .await
                 }
                 PermissionResult::Granted => {}
             }
+            *body_start = Some(std::time::Instant::now());
             let result = match (
                 self.search_config_path
                     .as_deref()
@@ -423,6 +444,7 @@ impl ToolLoopExecutor {
             return CallStep::Finished((tool_input.clone(), output, failed));
         }
         if tool_name == "Agent" {
+            *body_start = Some(std::time::Instant::now());
             let normalized = if tool_name == "Agent" {
                 delegation::normalize_agent_input(
                     tool_input,
@@ -444,12 +466,14 @@ impl ToolLoopExecutor {
             return CallStep::Finished((tool_input.clone(), output, failed));
         }
         if tool_name == "AskUserQuestion" {
+            *body_start = Some(std::time::Instant::now());
             return CallStep::Finished(
                 self.execute_ask_user_question(tool_input, _tool_use_id)
                     .await,
             );
         }
         if tool_name == "CompactContext" {
+            *body_start = Some(std::time::Instant::now());
             let result = (|| -> Result<String> {
                 anyhow::ensure!(
                     self.compaction_requests_available(),
@@ -461,20 +485,26 @@ impl ToolLoopExecutor {
                 let (used, window) = self.context_usage.context(
                     "CompactContext is only available in an interactive terminal session",
                 )?;
-                crate::services::compaction_requests::request(
-                    &self
-                        .session_search_storage()
-                        .context("Compaction history unavailable")?,
-                    self.conv_id.as_deref().unwrap(),
-                    keep,
-                    used,
-                    window,
-                )
+                let Some(ExecutorHistory::Session(shard)) = &self.executor_history else {
+                    anyhow::bail!("Compaction history unavailable");
+                };
+                anyhow::ensure!(
+                    self.parent_message_id.is_some() && self.in_flight_window.is_none(),
+                    "CompactContext requires an active session transcript"
+                );
+                let minimum = shard
+                    .read(|r| r.setting(crate::db::session_store::settings::PREFERENCES))?
+                    .unwrap_or_default()
+                    .compact_min_percent();
+                crate::services::compaction_requests::validate(keep, used, window, minimum)?;
+                anyhow::ensure!(
+                    self.compaction_gate.may_start(),
+                    "Compaction is in cooldown"
+                );
+                self.requested_compaction = Some(keep.to_owned());
+                Ok("Compacting after this tool batch, before the next model request. Continue the current task without repeating the call.".into())
             })();
             let failed = result.is_err();
-            if !failed {
-                self.compaction_queued = true;
-            }
             return CallStep::Finished((
                 tool_input.clone(),
                 result.unwrap_or_else(|error| format!("{error:#}")),
@@ -482,6 +512,7 @@ impl ToolLoopExecutor {
             ));
         }
         if tool_name == "Restart" {
+            *body_start = Some(std::time::Instant::now());
             let result = (|| -> Result<String> {
                 anyhow::ensure!(
                     self.compaction_requests_available(),
@@ -505,6 +536,7 @@ impl ToolLoopExecutor {
             ));
         }
         if tool_name == "ProposeGoal" {
+            *body_start = Some(std::time::Instant::now());
             let result = (|| -> Result<Value> {
                 anyhow::ensure!(self.goal_proposals_available(), "ProposeGoal is only available in an attached local main session outside plan mode");
                 crate::services::goal_proposals::propose(
@@ -550,12 +582,15 @@ impl ToolLoopExecutor {
                         _tool_use_id,
                         provider_id,
                         &message,
+                        body_start,
                     )
                     .await;
             }
             PermissionResult::Granted => {}
         }
 
+        // Inline handlers below run here, not in the later builtin batch.
+        *body_start = Some(std::time::Instant::now());
         if crate::tools::toolscript::is_toolscript(tool_name) {
             return CallStep::Finished(
                 self.execute_toolscript_tool(tool_input, _tool_use_id).await,
@@ -564,6 +599,18 @@ impl ToolLoopExecutor {
 
         if tool_name == TOOL_LOAD_NAME {
             return CallStep::Finished(self.execute_tool_load(tool_input).await);
+        }
+
+        if tool_name == "McpInstall" {
+            let result = match &self.mcp_registry {
+                Some(registry) if self.delegation_depth == 0 && self.mode_override.is_none() =>
+                    registry.install(tool_input, std::path::Path::new(&self.workspace_cwd)).await,
+                _ => Err(anyhow!("McpInstall requires the main session's MCP manager")),
+            };
+            return CallStep::Finished(match result {
+                Ok(value) => (tool_input.clone(), value.to_string(), false),
+                Err(error) => (tool_input.clone(), format!("{error:#}"), true),
+            });
         }
 
         if tool_name == crate::tools::context_search::NAME {
@@ -717,7 +764,7 @@ impl ToolLoopExecutor {
                 let run = crate::tools::tasks::execute_for_session_async(
                     tool_name, tool_input.clone(), root, session,
                 );
-                self.retain_command_metadata(tool_name, _tool_use_id, run).await
+                self.retain_command_metadata(tool_name, _tool_use_id, None, run).await
             }.await;
             return CallStep::Finished((
                 tool_input.clone(),
@@ -731,33 +778,25 @@ impl ToolLoopExecutor {
 
         if tool_name == "Skill" {
             let result = Box::pin(self.execute_skill_tool(tool_input)).await;
-            // A skill the model ran inline is recorded for after a compaction; its
-            // content is already in this tool result. Slash commands record theirs
-            // in prepare_user_skill.
-            if let Ok(value) = &result {
-                if value["execution"] == "inline" && !self.manual_skill_active {
-                    if let Some(skill) = skill_tool::invoked(value) {
-                        if let Err(error) = self.attach_turn_entry(Vec::new(), Some(skill)) {
-                            tracing::warn!(
-                                module = "ToolLoop",
-                                "Invoked skill was not recorded: {error:#}"
-                            );
-                        }
-                    }
-                }
-            }
             return CallStep::Finished((
                 tool_input.clone(),
                 match &result {
                     Ok(value) => value.to_string(),
                     Err(error) => format!("Skill failed: {error:#}"),
                 },
-                result.is_err(),
+                result
+                    .as_ref()
+                    .map_or(true, |value| value["is_error"] == true),
             ));
         }
 
         if let Some(ref registry) = self.mcp_registry {
-            if let Some(server) = crate::mcp::states::server_of(tool_name) {
+            let target = if crate::mcp::tool_executor::is_resource_tool(tool_name) {
+                tool_input["server_id"].as_str().map(|id| id.strip_prefix("sdk:").unwrap_or(id))
+            } else {
+                crate::mcp::states::server_of(tool_name)
+            };
+            if let Some(server) = target {
                 let state = match self
                     .search_config_path
                     .as_deref()
@@ -920,6 +959,18 @@ impl ToolLoopExecutor {
         self.file_state.record(&key, store.as_deref());
     }
 
+    pub(super) fn forget_codegraph_view(&self, file_path: &str) {
+        self.file_state.views.forget(&self.file_key(file_path));
+    }
+
+    pub(super) fn record_codegraph_view(&self, project: &std::path::Path, preview: &str) {
+        let root = project
+            .ancestors()
+            .find(|path| path.join(".codegraph").is_dir())
+            .unwrap_or(project);
+        self.file_state.views.record(root, preview);
+    }
+
     pub(super) fn record_codegraph_result(&mut self, name: &str, input: &Value, output: &str, failed: bool) {
         if failed || name != "mcp__codegraph__codegraph_explore" {
             return;
@@ -962,7 +1013,10 @@ impl ToolLoopExecutor {
                     self.file_state
                         .check("Edit", &path, store.as_deref(), || history.clone())
                 {
-                    return Some(format!("{}: {error}", path.display()));
+                    return Some(format!(
+                        "{}: {error}",
+                        crate::fs::display_paths(&path.to_string_lossy())
+                    ));
                 }
             }
             return None;

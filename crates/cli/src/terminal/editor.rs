@@ -10,6 +10,7 @@ use crossterm::{
     style::{Attribute, ResetColor, SetAttribute, SetForegroundColor},
     terminal::{self, Clear, ClearType},
 };
+#[cfg(test)]
 use crate::terminal::todos::pinned_rows;
 use std::io::{self, Write};
 use unicode_segmentation::UnicodeSegmentation;
@@ -173,6 +174,10 @@ fn repaint_main_viewport_to(
     out.write_all(frame.as_bytes())?;
     out.write_all(b"\x1b[?25h\x1b[?2026l")?;
     out.flush()?;
+    // repaint() leaves the cursor at the transcript end, even if a resize
+    // invalidated the old frame while history was open.
+    screen.top = Some(bottom);
+    screen.transcript_end = Some(bottom.into());
     screen.invalidated = true;
     Ok(true)
 }
@@ -218,8 +223,6 @@ pub struct PromptEditor {
     /// Project root for `@` file completion, and its files once listed.
     workspace: Option<std::path::PathBuf>,
     files: Option<Vec<String>>,
-    /// "12% until auto-compact" once the context budget runs low.
-    context_note: Option<String>,
     /// Background shells still running, shown as "1 shell · ↓ to manage".
     shells: usize,
     /// Background monitors still running, shown next to the shells.
@@ -267,7 +270,6 @@ impl Default for PromptEditor {
             suggestion: None,
             workspace: None,
             files: None,
-            context_note: None,
             shells: 0,
             monitors: 0,
             background_counter: None,
@@ -288,7 +290,9 @@ impl Default for PromptEditor {
         }
     }
 }
-struct RawMode;
+struct RawMode {
+    exiting: bool,
+}
 impl Drop for RawMode {
     fn drop(&mut self) {
         let _ = execute!(
@@ -297,7 +301,7 @@ impl Drop for RawMode {
             DisableMouseCapture,
             ResetColor
         );
-        let _ = terminal::disable_raw_mode();
+        crate::terminal::screen_mode::restore_input(self.exiting);
     }
 }
 /// Moves the cursor between the rows of a multi-line prompt; false at the edges.
@@ -905,13 +909,14 @@ impl Screen {
                 frame.extend_from_slice(b"\r\n");
             }
         } else if self.height > height || first || self.invalidated {
-            // The frame shrank: erase the rows it no longer covers.
+            // The frame shrank: erase the rows above it that it no longer
+            // covers. Its own rows, down to the bottom, are overwritten below
+            // with their tails erased, never blanked first, so a slow link
+            // that splits this write never shows the input box missing.
             let clear_from = if first { top } else { anchor.min(top) };
-            queue!(
-                frame,
-                MoveTo(0, clear_from as u16),
-                Clear(ClearType::FromCursorDown)
-            )?;
+            for row in clear_from..top {
+                queue!(frame, MoveTo(0, row as u16), ResetColor, Clear(ClearType::UntilNewLine))?;
+            }
         }
         for (offset, (text, style)) in lines.iter().enumerate() {
             if !repaint && self.previous.get(offset) == Some(&(text.clone(), *style)) {
@@ -1125,6 +1130,12 @@ impl Screen {
             queue!(out, MoveUp(self.cursor_row as u16))?;
         }
         queue!(out, Clear(ClearType::FromCursorDown), ResetColor)?;
+        // A relative picker can reuse this Screen after leaving the alternate screen.
+        // The next draw starts at the origin with no rows to diff against.
+        self.previous.clear();
+        self.height = 0;
+        self.cursor_row = 0;
+        self.cursor_col = 0;
         Ok(())
     }
     fn finish(
@@ -1151,6 +1162,19 @@ impl Screen {
         }
         out.write_all(b"\x1b[?2026l")?;
         out.flush()
+    }
+
+    /// A panel borrows the viewport; it isn't a new turn. Keep its command out
+    /// of scrollback unless the handler actually prints a result.
+    fn open_panel(
+        &mut self,
+        text: &str,
+        history: &mut crate::terminal::scrollback::Scrollback,
+    ) -> io::Result<()> {
+        let bottom = self.transcript_end.or(self.top.map(usize::from)).unwrap_or(0);
+        self.finish("", "", history)?;
+        history.begin_panel(text, bottom as u16);
+        Ok(())
     }
 
     /// Writes the submitted prompt into the transcript while keeping a single-row
@@ -1247,15 +1271,19 @@ impl Screen {
         }
         let scroll = (transcript_end + written_rows).saturating_sub(box_top);
         let write_start = if scroll > 0 {
-            // Clear the old bottom composer before scrolling so it never enters scrollback.
-            queue!(
-                frame,
-                MoveTo(0, old_top.min(rows - 1) as u16),
-                Clear(ClearType::FromCursorDown),
-                MoveTo(0, (rows - 1) as u16)
-            )?;
+            // The old composer stays on screen while the transcript scrolls:
+            // it sits below the transcript, so it moves up by fewer rows than
+            // separate it from the top and never enters scrollback. Blanking
+            // it first would show the box missing over a slow link.
+            // Each scroll puts the box straight back on its rows, bottom row
+            // first; the rows it moved through are overwritten below.
             for _ in 0..scroll {
+                queue!(frame, MoveTo(0, (rows - 1) as u16))?;
                 frame.extend_from_slice(b"\r\n");
+                for (offset, (line, style)) in box_lines.iter().enumerate().rev() {
+                    queue!(frame, MoveTo(0, (box_top + offset) as u16))?;
+                    write_display_line(&mut frame, line, *style)?;
+                }
             }
             transcript_end.saturating_sub(scroll)
         } else {
@@ -1295,6 +1323,18 @@ impl Screen {
         self.height = 0;
         Ok(Some(new_end as u16))
     }
+}
+
+fn opens_panel(text: &str) -> bool {
+    let command = crate::command_catalog::canonical(text.trim());
+    crate::terminal::picker::is_panel_command(command) || matches!(
+        command,
+        "/config" | "/cost" | "/usage" | "/status"
+            | "/skills" | "/plugins" | "/tools" | "tools" | ".tools" | "/provider"
+            | "/agents" | "/subagents" | "/mode" | "/vault" | "/alias" | "/skill-doctor"
+            | "/experience-doctor" | "/doctor skill" | "/doctor experience"
+            | "/" | "/help" | "help" | ".help" | ":h"
+    )
 }
 
 fn should_handoff_submit(text: &str) -> bool {
@@ -1587,16 +1627,37 @@ pub(crate) fn history_position_label(index: usize, total: usize) -> Option<Strin
     (total > 0 && index < total).then(|| format!("History {}/{total}", index + 1))
 }
 
-pub(crate) fn top_border_with_label(width: usize, label: Option<&str>) -> String {
-    let Some(label) = label.filter(|s| !s.is_empty()) else {
-        return "\u{2500}".repeat(width);
-    };
-    let tag = format!("\u{2500}\u{2500} {label} ");
-    let tag_width = tag.width();
-    if tag_width >= width {
-        return clipped(&tag, width);
+pub(crate) fn top_border_with_label(
+    width: usize,
+    history: Option<&str>,
+    note: Option<&crate::terminal::status_bar::ContextNote>,
+    color: bool,
+) -> String {
+    // Lay out whole labels in display cells, before adding any style escapes.
+    let right = note.map_or(0, |note| note.text.width() + 4);
+    if right + 2 > width {
+        return "─".repeat(width);
     }
-    format!("{tag}{}", "\u{2500}".repeat(width - tag_width))
+    let mut line = match history {
+        Some(label) if !label.is_empty() && label.width() + 6 + right <= width => {
+            format!("── {label} ")
+        }
+        _ => String::new(),
+    };
+    line.push_str(&"─".repeat(width - line.width() - right));
+    if let Some(note) = note {
+        if color {
+            let tint = if note.warning {
+                crossterm::style::Color::Yellow
+            } else {
+                crate::terminal::style::muted()
+            };
+            line.push_str(&format!(" {}{}{} ──", SetForegroundColor(tint), note.text, SetForegroundColor(crate::terminal::style::border())));
+        } else {
+            line.push_str(&format!(" {} ──", note.text));
+        }
+    }
+    line
 }
 
 /// The idle prompt's footer: the permission status, the effort label, and the
@@ -1642,7 +1703,9 @@ fn observations_write_scrollback(messages: &[super::ObservationMessage]) -> bool
 fn observations_refresh_todos(messages: &[super::ObservationMessage]) -> bool {
     messages.iter().any(|message| {
         matches!(message, super::ObservationMessage::Updates(updates) if updates.iter().any(|update| {
-            matches!(update, crate::observe::Update::Tool(tool) if tool.name == "TodoWrite" && !tool.is_error)
+            matches!(update, crate::observe::Update::Tool(tool) if
+                (tool.name == "TodoWrite" && !tool.is_error)
+                    || (tool.name == "Bash" && crate::terminal::todos::from_bash(&tool.output).is_some()))
         }))
     })
 }
@@ -1839,9 +1902,6 @@ impl PromptEditor {
     pub fn set_vim(&mut self, on: bool) {
         self.vim = on;
     }
-    pub fn set_context_note(&mut self, note: Option<String>) {
-        self.context_note = note;
-    }
     pub fn set_background(&mut self, shells: usize, monitors: usize) {
         self.shells = shells;
         self.monitors = monitors;
@@ -1992,7 +2052,22 @@ impl PromptEditor {
         yielded: &std::sync::atomic::AtomicBool,
     ) -> io::Result<Option<super::PromptEvent>> {
         terminal::enable_raw_mode()?;
-        let _raw = RawMode;
+        let mut raw = RawMode { exiting: false };
+        let result = self.readline_raw(prompt, yielded);
+        raw.exiting = match &result {
+            Ok(None) => true,
+            Ok(Some(super::PromptEvent::Line(line))) => !should_handoff_submit(line),
+            Err(err) => !matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted),
+            _ => false,
+        };
+        result
+    }
+
+    fn readline_raw(
+        &mut self,
+        prompt: &str,
+        yielded: &std::sync::atomic::AtomicBool,
+    ) -> io::Result<Option<super::PromptEvent>> {
         // Capture both tool disclosure clicks and drag selection.
         execute!(crate::terminal_output::stderr(), EnableBracketedPaste, EnableMouseCapture)?;
         let mut input_reader = crate::terminal::paste_input::Reader::new()?;
@@ -2071,6 +2146,10 @@ impl PromptEditor {
         // Files may have changed since the last prompt; list them again on `@`.
         self.files = None;
         loop {
+            if crate::vault_panel::has_arguments(&buffer.chars) {
+                buffer.set(crate::vault_panel::REJECTED);
+                menu_hidden = true;
+            }
             if selection_copy.is_some()
                 && selection_copy_at
                     .is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(2))
@@ -2306,9 +2385,6 @@ impl PromptEditor {
                 {
                     parts.push("ctrl+o transcript".into());
                 }
-                if let Some(note) = &self.context_note {
-                    parts.push(note.clone());
-                }
                 if !agents.is_empty() && self.shells == 0 && self.monitors == 0 {
                     parts.insert(1, "\u{2193} to manage".into());
                 }
@@ -2367,7 +2443,7 @@ impl PromptEditor {
                 && !text.starts_with("# ")
                 && copy_feedback.is_none();
             let footer_lines: Vec<DisplayLine> = if use_status_bar {
-                if let Some(data) = status_bar_data {
+                if let Some(data) = &status_bar_data {
                     let style = if data.use_theme_colors {
                         match crate::terminal::style::mode_indicator(&self.permission_mode) {
                             Some((_, color)) => TextStyle::Colored(color),
@@ -2539,7 +2615,12 @@ impl PromptEditor {
             lines.push((String::new(), TextStyle::Plain));
             let menu_height = lines.len() - panel_height;
             lines.push((
-                top_border_with_label(width, history_hint.as_deref()),
+                top_border_with_label(
+                    width,
+                    history_hint.as_deref(),
+                    status_bar_data.as_ref().and_then(|bar| bar.context_note.as_ref()),
+                    std::env::var_os("NO_COLOR").is_none(),
+                ),
                 TextStyle::Border,
             ));
             match &ghost {
@@ -2571,7 +2652,7 @@ impl PromptEditor {
                 // Reserve the actual composer, footer and menu before sizing the
                 // list. Even in a short terminal the read-only status stays visible.
                 let budget = (rows as usize).saturating_sub(lines.len() + command_menu.len().max(1));
-                let todos = pinned_rows(&todo_list, width, budget);
+                let todos = crate::terminal::todos::above_activity(&todo_list, width, budget);
                 input_row += todos.len();
                 lines.splice(observation_row..observation_row, todos);
             }
@@ -2853,6 +2934,7 @@ impl PromptEditor {
                         )?;
                         out.flush()?;
                         screen = Screen::pinned();
+                        screen.top = Some(bottom);
                     } else {
                         // In inline mode, let the terminal reflow lines above the
                         // composer instead of repainting from row 1 (which duplicates
@@ -3033,8 +3115,9 @@ impl PromptEditor {
                         }
                         continue;
                     }
-                    let cursor_y = crate::terminal::cursor_row_or(rows.saturating_sub(1));
-                    let origin = cursor_y.saturating_sub(screen.cursor_row as u16);
+                    // The last pinned draw already placed the frame. A mouse
+                    // event must not block the input stream on another DSR.
+                    let origin = screen.top.unwrap_or_else(|| rows.saturating_sub(screen.height as u16));
                     let transcript_bottom = screen.transcript_end.unwrap_or(origin as usize) as u16;
                     let mut snapshot = above.screen(transcript_bottom, rows);
                     for (index, (text, _)) in screen.previous.iter().enumerate() {
@@ -3585,7 +3668,16 @@ impl PromptEditor {
                             // Restore the main screen before clearing its composer.
                             // Otherwise dropping HistoryView restores a stale input frame.
                             history_view.close()?;
-                            if should_handoff_submit(&text) {
+                            if crate::vault_panel::is_command(&text) {
+                                screen.finish("", "", &mut above)?;
+                                return Ok(Some(super::PromptEvent::Line(text)));
+                            }
+                            if opens_panel(&text) {
+                                screen.open_panel(&text, &mut above)?;
+                                if history_pos < self.history.len() && !draft.is_empty() {
+                                    self.pending_draft = draft;
+                                }
+                            } else if should_handoff_submit(&text) {
                                 screen.finish_handoff(
                                     &text,
                                     &prompt,
@@ -3652,7 +3744,7 @@ impl PromptEditor {
                                 .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1))
                             {
                                 let tasks = "/tasks".to_owned();
-                                screen.finish(&tasks, &prompt, &mut above)?;
+                                screen.open_panel(&tasks, &mut above)?;
                                 return Ok(Some(super::PromptEvent::Line(tasks)));
                             }
                             left_press = Some(std::time::Instant::now());
@@ -3664,7 +3756,7 @@ impl PromptEditor {
                                 && history_pos == self.history.len() =>
                         {
                             let tasks = "/tasks".to_owned();
-                            screen.finish(&tasks, &prompt, &mut above)?;
+                            screen.open_panel(&tasks, &mut above)?;
                             return Ok(Some(super::PromptEvent::Line(tasks)));
                         }
                         KeyCode::Down => {
@@ -4158,10 +4250,31 @@ mod tests {
         assert_eq!(history_position_label(0, 100).as_deref(), Some("History 1/100"));
         assert_eq!(history_position_label(83, 100).as_deref(), Some("History 84/100"));
         assert_eq!(history_position_label(99, 100).as_deref(), Some("History 100/100"));
-        assert_eq!(top_border_with_label(10, None), "\u{2500}".repeat(10));
-        let border = top_border_with_label(30, history_position_label(83, 100).as_deref());
+        assert_eq!(top_border_with_label(10, None, None, false), "─".repeat(10));
+        let border = top_border_with_label(30, history_position_label(83, 100).as_deref(), None, false);
         assert!(border.starts_with("\u{2500}\u{2500} History 84/100 "), "{border:?}");
         assert_eq!(border.width(), 30);
+    }
+
+    #[test]
+    fn context_note_takes_priority_on_the_composer_border() {
+        let mut note = crate::terminal::status_bar::ContextNote {
+            text: "12% until auto-compact".into(),
+            warning: false,
+        };
+        for width in [0, 12, 27, 40, 60, 80, 160] {
+            for history in ["History 12/100", "历史记录 12/100"] {
+                let line = top_border_with_label(width, Some(history), Some(&note), false);
+                assert_eq!(line.width(), width);
+                assert_eq!(line.ends_with(" 12% until auto-compact ──"), width >= 28);
+                assert_eq!(line.contains(history), width >= 60);
+            }
+        }
+        let muted = top_border_with_label(80, None, Some(&note), true);
+        assert!(muted.contains(&SetForegroundColor(crate::terminal::style::muted()).to_string()));
+        note.warning = true;
+        let warning = top_border_with_label(80, None, Some(&note), true);
+        assert!(warning.contains(&SetForegroundColor(crossterm::style::Color::Yellow).to_string()));
     }
 
     #[test]
@@ -4427,25 +4540,32 @@ mod tests {
     fn observed_todos_refresh_on_writes_not_on_failed_calls_or_activity_labels() {
         use super::super::ObservationMessage;
         use crate::observe::{ToolUpdate, Update};
-        let tool = |name: &str, is_error| {
+        let tool = |name: &str, is_error, output: &str| {
             Update::Tool(ToolUpdate {
                 id: "observed".into(),
                 segment: "segment".into(),
                 number: 1,
                 name: name.into(),
                 input: None,
-                output: String::new(),
+                output: output.into(),
                 is_error,
                 elapsed: None,
             })
         };
         assert!(!observations_refresh_todos(&[
             ObservationMessage::Status(Some("Running TodoWrite".into())),
-            ObservationMessage::Updates(vec![tool("TodoWrite", true), tool("TodoRead", false)]),
+            ObservationMessage::Updates(vec![
+                tool("TodoWrite", true, ""),
+                tool("TodoRead", false, ""),
+                tool("Bash", false, "No todos."),
+            ]),
         ]));
-        assert!(observations_refresh_todos(&[ObservationMessage::Updates(vec![
-            tool("Read", false), tool("TodoWrite", false),
-        ])]));
+        assert!(observations_refresh_todos(&[ObservationMessage::Updates(
+            vec![tool("Read", false, ""), tool("TodoWrite", false, "")]
+        )]));
+        assert!(observations_refresh_todos(&[ObservationMessage::Updates(
+            vec![tool("Bash", true, r#"Error: {"todo_snapshot":[]}"#)]
+        )]));
     }
 
     #[test]
@@ -4744,6 +4864,30 @@ mod tests {
     }
 
     #[test]
+    fn relative_picker_redraws_unchanged_rows_after_erase() {
+        let mut screen = Screen::default();
+        let mut lines = [
+            ("Select model".into(), TextStyle::Accent),
+            ("⌕ glm".into(), TextStyle::Plain),
+            (
+                "GLM-5.2  opencode-go:glm-5.2(high)".into(),
+                TextStyle::Selected,
+            ),
+            ("Enter to switch".into(), TextStyle::Muted),
+        ];
+        screen.draw_to(&mut Vec::new(), &lines, 1, 5).unwrap();
+        screen.erase(&mut Vec::new()).unwrap();
+        lines[2].0 = "GLM-5.2  opencode-go:glm-5.2(xhigh)".into();
+        let mut output = Vec::new();
+        screen.draw_to(&mut output, &lines, 1, 5).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(output.matches('\n').count(), lines.len() - 1);
+        for (text, _) in lines {
+            assert!(output.contains(&text), "{output:?}");
+        }
+    }
+
+    #[test]
     fn shrinking_editor_clears_removed_menu_once_without_newlines() {
         let mut screen = Screen::default();
         let lines = frame_lines();
@@ -4960,6 +5104,88 @@ mod tests {
             !after[..8].iter().any(|row| row == "Ask"),
             "old footer must not scroll into transcript: {after:?}"
         );
+    }
+
+    /// Feeds `output` one byte at a time, as a slow link may deliver it, and
+    /// fails if the input box or the footer is ever missing from the bottom.
+    fn assert_box_never_missing(terminal: &mut vt100::Parser, output: &[u8], footer: &str) {
+        let (rows, cols) = terminal.screen().size();
+        for (index, byte) in output.iter().enumerate() {
+            terminal.process(&[*byte]);
+            let shown: Vec<_> = terminal.screen().rows(0, cols).collect();
+            let bottom = &shown[(rows as usize).saturating_sub(6)..];
+            assert!(
+                bottom.iter().any(|row| row.starts_with('\u{276f}'))
+                    && bottom.iter().any(|row| row == footer),
+                "input box or footer missing after byte {index}: {shown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_idle_prompt_takes_over_a_finished_turns_box_without_blanking_it() {
+        let mut terminal = vt100::Parser::new(24, 80, 100);
+        let rule = "\u{2500}".repeat(79);
+        terminal.process("WELCOME\r\n\u{25cf} answer\r\n".as_bytes());
+        terminal.process(
+            format!("\x1b[21;1H{rule}\x1b[22;1H\u{276f} \x1b[23;1H{rule}\x1b[24;1HAsk").as_bytes(),
+        );
+        let lines = vec![
+            (String::new(), TextStyle::Plain),
+            (rule.clone(), TextStyle::Border),
+            ("\u{276f} ".to_owned(), TextStyle::Plain),
+            (rule.clone(), TextStyle::Border),
+            ("Ask".to_owned(), TextStyle::Muted),
+        ];
+        let mut screen = Screen::pinned();
+        // The row the finished turn handed off, as `take_handoff` returns it.
+        screen.top = Some(19);
+        let mut out = Vec::new();
+        screen.draw_pinned_to(&mut out, &lines, 2, 2, 24, 0).unwrap();
+        assert!(!String::from_utf8_lossy(&out).contains("\x1b[J"));
+        assert_box_never_missing(&mut terminal, &out, "Ask");
+        let after: Vec<_> = terminal.screen().rows(0, 80).collect();
+        assert_eq!(after[1], "\u{25cf} answer");
+        assert_eq!(after[23], "Ask");
+    }
+
+    #[test]
+    fn a_submit_that_scrolls_keeps_the_box_on_screen_throughout() {
+        let mut terminal = vt100::Parser::new(12, 60, 100);
+        for index in 0..8 {
+            terminal.process(format!("history {index}\r\n").as_bytes());
+        }
+        let mut history = crate::terminal::scrollback::Scrollback::default();
+        let rule = "\u{2500}".repeat(59);
+        let footer = ("Ask".to_owned(), TextStyle::Muted);
+        let idle_lines = vec![
+            (rule.clone(), TextStyle::Border),
+            ("\u{276f} a longer question".to_owned(), TextStyle::Plain),
+            (rule.clone(), TextStyle::Border),
+            footer.clone(),
+        ];
+        let mut screen = Screen::pinned();
+        let mut draw_out = Vec::new();
+        screen.draw_pinned_to(&mut draw_out, &idle_lines, 1, 10, 12, 8).unwrap();
+        terminal.process(&draw_out);
+        let mut finish_out = Vec::new();
+        screen
+            .finish_handoff_to(
+                &mut finish_out,
+                "a longer question\nover two lines",
+                "\u{276f} ",
+                std::slice::from_ref(&footer),
+                59,
+                60,
+                12,
+                &mut history,
+            )
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&finish_out).contains("\x1b[J"));
+        assert_box_never_missing(&mut terminal, &finish_out, "Ask");
+        let after: Vec<_> = terminal.screen().rows(0, 60).collect();
+        assert!(after.iter().any(|row| row.contains("over two lines")), "{after:?}");
+        assert_eq!(after[11], "Ask");
     }
 
     #[test]
@@ -5194,22 +5420,30 @@ mod tests {
     #[test]
     fn shrinking_pinned_prompt_erases_the_rows_it_leaves() {
         let mut screen = Screen::pinned();
+        let mut terminal = vt100::Parser::new(10, 40, 0);
         let mut lines = frame_lines();
-        screen
-            .draw_pinned_to(&mut Vec::new(), &lines, 1, 3, 10, 9)
-            .unwrap();
+        let mut first = Vec::new();
+        screen.draw_pinned_to(&mut first, &lines, 1, 3, 10, 9).unwrap();
+        terminal.process(&first);
+        let before: Vec<String> = terminal.screen().rows(0, 40).collect();
         lines.pop();
         let mut output = Vec::new();
         screen
             .draw_pinned_to(&mut output, &lines, 1, 3, 10, 9)
             .unwrap();
+        terminal.process(&output);
         let output = String::from_utf8(output).unwrap();
-        assert!(
-            output.starts_with("\x1b[7;1H\x1b[J"),
-            "shrinking clears the old frame without moving the transcript"
+        // Rows are cleared one at a time: an erase to the end of the screen
+        // would show the box missing until the new frame arrives.
+        assert!(!output.contains("\x1b[J"), "{output:?}");
+        assert!(!output.contains("\r\n"), "the transcript does not move");
+        let after: Vec<String> = terminal.screen().rows(0, 40).collect();
+        assert_eq!(after[..6], before[..6], "the transcript stays");
+        assert_eq!(after[6], "", "the row the frame left is erased");
+        assert_eq!(
+            after[7..].iter().map(|row| row.trim_end()).collect::<Vec<_>>(),
+            lines.iter().map(|(text, _)| text.trim_end()).collect::<Vec<_>>()
         );
-        assert_eq!(output.matches("\x1b[K").count(), 3);
-        assert!(!output.contains("\r\n"));
         assert_eq!(screen.top, Some(7));
     }
 

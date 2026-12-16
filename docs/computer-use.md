@@ -84,6 +84,45 @@ dcl cua call list_apps
 dcl cua call get_app_state --args '{"app":"Notepad","include_screenshot":false}'
 ```
 
+### macOS Helper：只升级 CLI 时如何复用旧服务
+
+CLI、QuickJS、MCP 和 Desktop 的普通会话共用 `CuaSession::dispatch_tool`。在 Unix 上，客户端连接 `DEEPSEEK_CODE_CUA_SOCKET` 指定的 socket，默认是数据目录下的 `state/cua-helper.sock`。`DEEPSEEK_CODE_CUA_FORCE_LOCAL=1`、严格本地会话、首次连接时 socket 不存在或拒绝连接，仍使用本地后端。**连上以后探测失败不会改走本地**。升级 CLI 不需要为了版本号不同而重装、重签或重启已兼容的 Helper。
+
+每次连接先发 `ping`，在同一连接上完成必要的诊断和工具分派，不跨连接缓存。旧客户端仍能直接发送 JSONL `dispatch` 和 `reset`。新 Helper 保留 `ping.value` 的 `alive/pid/platform/socket`，追加 `protocol_version: 1`、构建版本 `helper_version` 和字符串数组 `capabilities`。协议号只在破坏兼容时递增；构建版本仅用于排查。客户端忽略未知能力和附加字段。
+
+- 只有无版本的旧 `ping` 才走 `legacy`：读取同一 Helper 的 `diagnostics`，把 `supports_element_query=true` 映射为 `element_query`。协议 1 以能力列表为准。
+- 缺少 `element_query` 仍可使用完整 AX 文本。`findElements` 从 `rendered_tree` 匹配，不推断 `enabled/actions`；诊断会提示在操作前刷新 AX，旧版可用 `getAXStateAndScreenshot()` 一起观察。缺少这项可选能力并不要求重装。
+- 未知协议、畸形响应、身份不符或超时会阻止分派。探测的连接、ping 和必要诊断共用 2 秒时限，单帧最多 64 KiB，不限制正常截图大小。输入发出后丢失或损坏回执会报告 `UncertainDelivery`，绝不自动重发；先重新观察状态。
+
+`dcl cua helper status` 只读探测指定 socket，不通过普通会话查询本地权限。它校验 `via_helper=true`、`helper_pid == ping.pid`、`helper_socket == ping.socket == 指定路径`；PID 变化或路径换绑时最多重做一次只读探测。命令仍输出单份 JSON，探测失败也正常退出。`running` 表示收到了有效的存活响应，并不等于兼容或已获授权；`ping`、`diagnostics` 保留原含义，无法确认来源的诊断不返回为有效报告。`compatibility` 为 `current`、`legacy`、`incompatible` 或 `unknown`；成功时 `capabilities` 列出识别到的能力，失败看 `reason` 和 `error`。`diagnostics.ready` 只反映后端的权限与锁屏等状态。
+
+### macOS Helper：检查就绪状态与恢复服务
+
+`dcl cua helper status` 只读，不改变服务。`dcl cua helper ensure` 只恢复已经安装的当前用户 Aqua 服务，不安装、不签名、不请求权限。它在标准输出写一份 JSON，沿用 `status` 的探测字段，增加 `state`、实际尝试过的 `actions`、`missing_permissions` 和 `next_step`。只有 `state=ready` 时退出码为 0：须确认服务归属、协议兼容、Helper 自身报告就绪、辅助功能和屏幕录制均获准且未锁屏。仅 `running=true` 不够。
+
+- `ready`：兼容的无版本旧 Helper 也直接复用。连续检查健康实例时 `actions=[]`，不创建锁文件、不重启。SSH 连接本身不阻止使用；`no_gui` 表示应先登录 macOS 图形桌面。
+- `unmanaged`：自定义 `DEEPSEEK_CODE_CUA_SOCKET` 只读探测指定路径；强制本地或数据目录错配时不接管默认服务。已加载的程序路径、参数、socket 或 PID 不匹配时同样不接管。`not_installed` / `repair_required` 需检查 App、plist、签名或未完成的安装事务，按提示显式处理，`ensure` 不代为回滚。
+- `incompatible`、`diagnostics_failed`、`connection_failed` 分别表示协议不兼容、诊断未证实就绪或连接未确认。查看 `reason`、`error`（如有）和 `next_step`。身份或协议不明时不强制重启，也不用本地进程的权限代替 Helper。
+- `needs_permission`：只对列出的缺项运行 `dcl cua setup`。`screen_locked`：先解锁桌面。两者都不是服务损坏，`ensure` 不会为此启动授权、重签或重装。
+
+[服务恢复](../crates/cli/src/cua_commands/macos/ensure.rs)和 `install` / `stop` 共用用户级锁，持锁后重新核对安装、签名、服务和 IPC。未加载时执行 `bootstrap`，已加载但无 PID 时执行 `kickstart`。即使返回错误 5 也按实际进程和 IPC 复验，不重复加载。给启动中的进程留出就绪时间，确认目标持续无响应时至多一次 `kickstart -k`，并要求新 PID 与 Helper 自身的诊断一致。等待锁、系统命令和探测共用 15 秒恢复时限。`start_failed`、`restart_failed`、`timeout` 或 `cancelled` 后先查 `status`，不要循环重启。
+
+macOS 的 `setup` 只向核实过的 Helper 请求尚未授予的权限，不回退到本地。打开设置或返回 `opened=true` 不代表授权成功。交互终端可等待权限生效；已手动批准但 Helper 仍读到旧状态时，明确回答 `y` / `yes` 才允许对同一 Helper 重启一次并复验。`--no-wait` 或非交互调用不代表确认。**重启后重新读取 AX 树和控件索引**；对可能已送达的输入先观察，不重放。恢复 Helper 不重置其他会话，也不是重启 QuickJS Worker。
+
+### macOS Helper：显式安装与升级保护
+
+只有明确要安装或替换本地开发版 Helper 时才用 `dcl cua helper install`。它会复制当前 CLI 到 `~/Applications/DeepSeek Computer Use.app/Contents/MacOS/dcl-cua-helper`，Bundle ID 和当前用户 Aqua LaunchAgent 的 label 都是 `ai.deepseek.code.computer-use`。普通调用和 `status` 不会安装、签名或重启。单纯升级 CLI 不必迁移已兼容的 ad-hoc Helper。
+
+- 有固定本地身份时，用 `dcl cua helper install --signing-identity "<完整证书名称或 40 位 SHA-1>"`。必须唯一匹配有效代码签名身份，并能实际签署候选 App。身份缺失、重名、私钥不可用（例如 SSH 会话钥匙串锁定）都在停服前失败，不回退 ad-hoc，不创建证书或更改信任。
+- 无证书的首次开发安装仍可省略参数使用 ad-hoc。再次替换 ad-hoc 或显式迁移到固定身份，macOS 都可能要求重新授权。已有稳定签名时必须显式指定原身份：除严格验签和核对 Bundle ID 外，还用签名要求核对新旧 App 内嵌的叶证书，并要求候选满足旧版的指定要求（Designated Requirement，DR）。不凭显示名或 Team ID 放行换签。**验签成功不证明继承了辅助功能和屏幕录制权限。**
+- 正式分发仍依赖受控发布环境交付由同一团队 Developer ID Application 签好的完整 App、可验证的来源和固定发布身份。现有 CLI/桌面打包不能替代这一产物；本地安装不是正式分发方案，不提供下载、导入任意签名 App 或替用户保管私钥的入口。
+
+`install` 和 `stop` 共用 `~/Library/LaunchAgents/.ai.deepseek.code.computer-use.lock`，不随数据目录改变。持锁后核对磁盘 plist、已加载程序及参数、socket 和实际 PID。指定 `--data-dir` 时，请保证 `DEEPSEEK_CODE_DATA_DIR` 与之相符；强制本地、客户端 socket 与数据目录不一致或发现其他实例时拒绝接管。**换数据目录不会隔离 App 或 LaunchAgent。**
+
+[安装实现](../crates/cli/src/cua_commands/macos/mod.rs)在 App 和 plist 各自的父目录内准备候选，先验签、校验 plist 并复查目标，再记录原文件及服务的加载、运行状态。确认旧进程和 socket 已退出后才改名切换。只发一次候选 `bootstrap`，即使返回错误 5 也先查加载状态、进程、协议和来自同一 PID 的诊断。等待有时限；权限未齐或锁屏不会触发重装或回滚。
+
+激活失败或取消会回滚；原来未加载的服务不会被启动，原来运行的服务须恢复可达。首次安装失败只清理本次创建的内容。进程异常退出后，下一次在**原数据目录**执行 `install` 或 `stop` 会先处理 `.ai.deepseek.code.computer-use.transaction`，恢复后以非零退出，不接着执行新请求。先查 `status` 再决定是否重试。恢复未成功时保留记录和备份，按错误中列出的 App、plist 及各自 `.dcl-cua-…/previous` 路径检查，不要删除事务文件或覆盖冲突文件。
+
 ### 在 Codex `node_repl` 中调用 DeepSeek Code 的 Computer Use
 
 仓库内置零依赖 ESM 客户端 [integrations/codex-node-repl/cua_client.mjs](../integrations/codex-node-repl/cua_client.mjs)，可在 Codex 的 `node_repl` 中直接拉起 `dcl cua mcp` 并将返回的 PNG 字节送入 `nodeRepl.emitImage`：

@@ -106,8 +106,16 @@ impl Fixture {
 }
 
 fn answer(text: &str) -> Response {
+    stream_answer(text, None)
+}
+
+fn stream_answer(text: &str, input: Option<u32>) -> Response {
     let chunk = json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]});
-    let stop = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+    let mut stop = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+    if let Some(input) = input {
+        stop["usage"] =
+            json!({"prompt_tokens": input, "completion_tokens": 32, "total_tokens": input + 32});
+    }
     (
         [("content-type", "text/event-stream")],
         format!("data: {chunk}\n\ndata: {stop}\n\ndata: [DONE]\n\n"),
@@ -191,7 +199,7 @@ async fn overflow(fail_summary: bool) {
         assert!(stderr.contains("403"), "{stderr}");
         assert!(!messages.iter().any(|r| r["is_compact_boundary"] == true));
     } else {
-        assert!(stderr.contains("2 messages summarized"), "{stderr}");
+        assert!(stderr.contains("2 transcript records compacted"), "{stderr}");
         assert_eq!(calls[3].1, calls[1].1);
         assert_eq!(calls[3].0.matches(QUESTION).count(), 1);
         assert_eq!(calls[3].0.matches(ORIGINAL).count(), 0);
@@ -212,7 +220,30 @@ async fn overflow_summary_failure_keeps_admitted_input() {
 }
 
 async fn compressed_chat(large: bool, edited: bool) {
+    use deepseek_code_core::native_engine::request_context::ContextUsage;
+    use deepseek_code_core::services::customization::{
+        self, Customization, PromptMode, SystemPrompt, ToolLoading,
+    };
+
     let fixture = Fixture::new();
+    // The default tool schemas alone can exceed these small model windows.
+    // Keep the complete resident index and bound unrelated request overhead.
+    let off = ToolLoading {
+        enabled: false,
+        on_demand: false,
+    };
+    let settings = Customization {
+        system_prompt: SystemPrompt {
+            mode: PromptMode::Replace,
+            text: "Summarize the build.".into(),
+        },
+        tool_loading: deepseek_code_core::tools::get_tool_definitions()
+            .into_iter()
+            .map(|tool| (tool.name, off.clone()))
+            .collect(),
+        ..Default::default()
+    };
+    customization::save(&fixture.context.paths.data_dir, &settings, &[]).unwrap();
     let current = format!(
         "INDEX_CURRENT_37{}",
         if large {
@@ -228,18 +259,29 @@ async fn compressed_chat(large: bool, edited: bool) {
     fs::write(&index, if edited { "INDEX_OLD_37" } else { &current }).unwrap();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let capture = requests.clone();
-    // Leave enough room for the complete resident index and protected prompt.
-    // Older replies still put this replay above the compression threshold.
-    let window = if large && !edited { 14_000 } else { 12_800 };
+    // Reported input + final reply stays under 80% before the next turn.
+    // Only the new prompt or changed index pushes it past window - 1024.
+    let (window, reported) = match (large, edited) {
+        (false, _) => (12_800, 1_300),
+        (true, true) => (12_800, 6_000),
+        (true, false) => (14_000, 10_000),
+    };
     let server = fixture
-        .serve(window, move |body, _| {
+        .serve(window, move |body, compact| {
+            assert!(!compact, "expected local compression, not a model summary");
             assert_eq!(body["stream"], true);
             capture.lock().unwrap().push(body["messages"].to_string());
-            if large {
-                answer(&"The project build finished. ".repeat(100))
+            let usage = ContextUsage::from_body("openai-completions", &body, Some(window), 1024);
+            assert!(
+                usage.text_subtotal() + 1024 <= u64::from(window),
+                "{usage:?}"
+            );
+            let text = if large {
+                "The project build finished. ".repeat(100)
             } else {
-                answer(&"older conversation material. ".repeat(890))
-            }
+                "older conversation material. ".repeat(890)
+            };
+            stream_answer(&text, Some(reported))
         })
         .await;
     let prior = if large { 4 } else { 1 };
@@ -257,7 +299,7 @@ async fn compressed_chat(large: bool, edited: bool) {
     let prompt = if large && !edited {
         // The unchanged index produces no change reminder. Supply enough input to
         // cross the compression threshold without relying on a recalled file body.
-        format!("{QUESTION}{}", " detail".repeat(550))
+        format!("{QUESTION}{}", " detail".repeat(1_000))
     } else if large {
         "What does saffron mean?".to_owned()
     } else {
@@ -273,12 +315,22 @@ async fn compressed_chat(large: bool, edited: bool) {
     );
     let calls = requests.lock().unwrap();
     assert_eq!(calls.len(), prior + 1);
+    assert!(calls[..prior]
+        .iter()
+        .all(|call| !call.contains("[CRITICAL: Context Compressed]")));
     let last = calls.last().unwrap();
     assert!(last.contains("[CRITICAL: Context Compressed]"));
     assert_eq!(last.matches(&current).count(), 1);
     assert!(!last.contains("INDEX_OLD_37"));
     assert_eq!(last.matches(ORIGINAL).count(), 0);
     assert_eq!(last.matches(&prompt).count(), 1);
+    let rows = export(&fixture.context.paths.data_dir, &fixture.id);
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r["is_compact_boundary"] == true)
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]

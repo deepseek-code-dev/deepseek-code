@@ -28,9 +28,8 @@ fn save(db: &impl SessionAccess, session: &str, rules: &HashMap<String, Permissi
     db.select_session(session)?.set_preference(PERMISSIONS,Some(rules))
 }
 
-/// The approval prompt's session choice, published by the engine only after
-/// it accepts the reviewed call: an allow rule saved for this session,
-/// accept-edits mode or auto mode.
+/// Publish grants, including project-local rules, only when the engine
+/// accepts the reviewed call. A late or discarded answer writes nothing.
 pub async fn remember_commit(session: &Session, remember: &Remember) -> Result<Commit> {
     let (db, id, manager) = (
         session.store.db.clone(),
@@ -70,14 +69,19 @@ pub async fn remember_commit(session: &Session, remember: &Remember) -> Result<C
         }
         Remember::Rule(rule) => {
             deepseek_code_core::permissions::patterns::validate(&rule)?;
+            let workspace = session.workspace.clone();
             Box::new(move || {
                 manager.change_policy(&id, || {
                     let mut rules = load_rules(&db, &id)?;
-                    rules.insert(rule, PermissionAction::Allow);
+                    rules.insert(rule.clone(), PermissionAction::Allow);
                     save(&db, &id, &rules)?;
                     manager.set_session_rules(&id, rules);
                     Ok(())
-                })
+                })?;
+                if let Err(error) = save_local(&workspace, &rule) {
+                    command_eprintln!("Allowed for this session; saving the project rule failed: {error:#}");
+                }
+                Ok(())
             })
         }
     })
@@ -97,12 +101,12 @@ fn publish_mode(session: &str, mode: &str) {
 /// the project's `.claude/settings.local.json`, as the reference CLI does;
 /// sandbox hosts go to `.agents/settings.local.json`, where the sandbox
 /// settings live.
-pub fn save_local(session: &Session, rule: &str) -> Result<()> {
+fn save_local(workspace: &std::path::Path, rule: &str) -> Result<()> {
     use deepseek_code_core::services::permission_updates;
     if rule.starts_with("SandboxNetwork(") {
-        permission_updates::add_sandbox_host_rule(&session.workspace, &settings_rule(rule))?;
+        permission_updates::add_sandbox_host_rule(workspace, &settings_rule(rule))?;
     } else {
-        permission_updates::add_local_allow_rule(&session.workspace, &settings_rule(rule))?;
+        permission_updates::add_local_allow_rule(workspace, &settings_rule(rule))?;
     }
     Ok(())
 }
@@ -318,11 +322,9 @@ fn active_launch_snapshot(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn approval_auto_enables_only_on_commit_and_persists_mode() {
+    async fn approval_session(temp: &tempfile::TempDir) -> Session {
         use crate::{args::Cli, config::Selection};
-        use deepseek_code_core::{permissions::auto_config, runtime::RuntimePaths};
-        let temp = tempfile::tempdir().unwrap();
+        use deepseek_code_core::runtime::RuntimePaths;
         let paths = RuntimePaths::new(temp.path().join("data")).unwrap();
         let selection = Selection {
             providers: vec![serde_json::from_value(serde_json::json!({
@@ -343,8 +345,42 @@ mod tests {
             temp.path().to_str().unwrap(),
         ])
         .unwrap();
-        let session = Session::open(&cli, &paths, selection, None).await.unwrap();
-        let context = crate::services::context(&paths).unwrap();
+        Session::open(&cli, &paths, selection, None).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn approval_scope_matches_the_committed_project_rule() {
+        use crate::terminal::tool_view::approval;
+        let temp = tempfile::tempdir().unwrap();
+        let mut session = approval_session(&temp).await;
+        // The CLI normally changes cwd before Session::open. Keep this test
+        // isolated without changing process-wide cwd in the unit test runner.
+        session.workspace = temp.path().to_path_buf();
+        let file = temp.path().join(".claude/settings.local.json");
+        let menu = approval("SSH", &serde_json::json!({}), Some(temp.path()), true);
+        assert!(menu.decide("1").grant.is_none());
+        assert!(!menu.decide("n").allowed);
+        let grant = menu.decide("2").grant.unwrap();
+        assert_eq!(grant, Remember::Rule("SSH".into()));
+        assert!(menu.text().contains("2 save project rule"), "{}", menu.text());
+        assert!(menu.options[1].contains("this project"));
+        assert!(!menu.text().contains("yes for this session"));
+        drop(remember_commit(&session, &grant).await.unwrap());
+        assert!(!file.exists());
+        assert!(!load(&session).unwrap().contains_key("SSH"));
+        remember_commit(&session, &grant).await.unwrap()().unwrap();
+        assert_eq!(load(&session).unwrap()["SSH"], PermissionAction::Allow);
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        assert_eq!(saved["permissions"]["allow"], serde_json::json!(["SSH"]));
+        session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn approval_auto_enables_only_on_commit_and_persists_mode() {
+        use deepseek_code_core::permissions::auto_config;
+        let temp = tempfile::tempdir().unwrap();
+        let session = approval_session(&temp).await;
+        let context = crate::services::context(&session.paths).unwrap();
         assert!(session.approval_auto_available().await);
         let commit = remember_commit(&session, &Remember::Auto).await.unwrap();
         assert!(!auto_config::load(&context).unwrap().enabled);

@@ -18,6 +18,9 @@ mod http_fetch;
 #[cfg(test)]
 #[path = "tests/permission_denied_tests.rs"]
 mod permission_denied_tests;
+#[cfg(test)]
+#[path = "tests/bash_coaching_reminder_tests.rs"]
+mod bash_coaching_reminder_tests;
 #[path = "pinned_shell.rs"]
 mod pinned_shell;
 #[path = "plan_tool.rs"]
@@ -52,7 +55,10 @@ mod shell_cwd;
 mod streaming;
 mod todo_reminder;
 mod turn;
+mod vault;
+mod web_fetch_batch;
 mod web_page;
+mod web_search_batch;
 
 use builtins::*;
 use calls::*;
@@ -181,9 +187,17 @@ struct InFlightWindow {
     shard_users: std::collections::HashSet<String>,
     /// Installed summary and host attachments, before the retained live suffix.
     boundary_len: usize,
+    /// Standalone host reminder, never a user-authored row.
+    reminder_row: Option<usize>,
 }
 
 type MessageAdditions = (Vec<String>, Vec<String>);
+
+/// Strip the wire namespace once, before loading, hooks or permission checks.
+fn unqualified_tool_name(name: &str) -> &str {
+    name.strip_prefix("functions.").unwrap_or(name)
+}
+
 type WireRowEncoder<M> = fn(&ToolLoopExecutor, &[Value], &[MessageAdditions]) -> Result<Vec<M>>;
 
 struct RenderedHistory<M> {
@@ -205,11 +219,12 @@ pub struct ToolLoopExecutor {
     approval_origin: Option<crate::native_engine::permission_response::ToolScriptOrigin>,
     toolscript_hosts: Vec<toolscript_approval::HostTask>,
     local_goal_frontend: bool,
-    /// The active history's estimated tokens and the model window, snapshotted
-    /// by an interactive host before the turn. `None` keeps CompactContext
-    /// unavailable, as in SDK, Desktop and child sessions.
+    vault_frontend: bool,
+    /// Input tokens and window, seeded by the interactive host and refreshed
+    /// during the tool loop. `None` keeps CompactContext unavailable.
     context_usage: Option<(u64, u64)>,
-    compaction_queued: bool,
+    /// Keep instructions for the current batch only, never the next user turn.
+    requested_compaction: Option<String>,
     auto_history: Vec<Value>,
     projected_results: model_output::AppliedOverrides,
     messages: Vec<Value>,
@@ -222,30 +237,23 @@ pub struct ToolLoopExecutor {
     /// and again after compaction, so the model never loses track of it while
     /// unchanged subsequent calls stay free of repeated `cwd` lines.
     shell_cwd_needs_report: Arc<std::sync::atomic::AtomicBool>,
-    /// Cooldown (in foreground `Bash` calls) before emitting another redundant
-    /// leading-`cd` coaching note. Resets to 0 on compaction.
-    shell_redundant_cd_cooldown: Arc<std::sync::atomic::AtomicUsize>,
+    /// Shell directory of a foreground `Bash` call in the current turn that
+    /// began with a redundant `cd`; taken when the turn's reminder is built.
+    shell_redundant_cd: Arc<std::sync::Mutex<Option<String>>>,
     /// Per-category turn cooldowns for ephemeral `<system-reminder>` Bash
     /// coaching messages injected after tool results. Resets on compaction.
     bash_coaching: BashCoachingState,
     /// Tracks tool-calling turns since the last `TodoWrite` so an ephemeral
     /// `<system-reminder>` can prompt the model when saved todos go stale.
     todo_reminder: TodoReminderState,
-    /// True while executing a turn/batch containing 2+ foreground `Bash` calls
-    /// so the single call that claims the coaching-hint slot attaches the
-    /// multi-Bash batching hint.
-    shell_batch_bash_hint: Arc<std::sync::atomic::AtomicBool>,
-    /// Number of consecutive turns that emitted only a single foreground `Bash`
-    /// call. Reset on compaction or any other turn shape.
-    shell_consecutive_single_bash: Arc<std::sync::atomic::AtomicUsize>,
-    /// True while executing the 2nd+ consecutive single-`Bash` turn so the
-    /// coaching hint asks the model to chain related shell commands.
-    shell_serial_bash_hint: Arc<std::sync::atomic::AtomicBool>,
     /// Frozen starting shell `cwd` and deferred commit outcomes for a turn
     /// containing 2+ foreground `Bash` calls, preventing mid-turn `cd` writes
     /// from leaking into sibling calls emitted in the same assistant turn.
     shell_cwd_batch: Arc<std::sync::Mutex<Option<TurnShellCwdBatch>>>,
     system_prompt: Option<String>,
+    pub(super) file_editing_slot: Option<crate::prompt::file_editing::Slot>,
+    /// Snapshotted per turn, not per request: a resumed executor can use a new mode.
+    execution_policy: String,
     max_tokens: u32,
     max_tool_iterations: Option<usize>,
     response_schema: Option<Value>,
@@ -253,6 +261,8 @@ pub struct ToolLoopExecutor {
     anthropic_client: AnthropicClient,
     openai_client: OpenAIClient,
     workspace_cwd: String,
+    /// Tool default only; never a project, configuration or permission root.
+    fallback_cwd: Option<String>,
     mcp_registry: Option<Arc<McpToolRegistry>>,
     mcp_outputs: HashMap<String, McpOutput>,
     /// Files read or written in this conversation and the state seen then.
@@ -286,20 +296,27 @@ pub struct ToolLoopExecutor {
     provider_manager: Option<Arc<tokio::sync::Mutex<super::provider_manager::ProviderManager>>>,
     permission_manager: Option<Arc<PermissionManager>>,
     file_memory: Option<crate::services::memory_files::FileMemory>,
+    browser: Option<crate::tools::browser::Backend>,
+    /// Last Browser hint seen in this turn and the boundary it belongs to.
+    browser_binding: Option<(Option<String>, String)>,
     edit_tool_profile: crate::services::customization::EditToolProfile,
     prompt_profile: PromptProfile,
-    /// `<system-reminder>` blocks placed before the first user message's text
-    /// in every request; never saved to the transcript.
+    /// Model-only example, never part of a transcript, cursor or compaction cut.
+    session_prefix: Vec<Value>,
+    /// Window-specific blocks attached to the first real user or boundary.
     context_reminders: Vec<String>,
     session_system_rules: String,
     session_reminders: crate::prompt::SessionReminders,
+    pub(super) knowledge_hints: Option<crate::project_knowledge::CardHints>,
+    // None until the first binding is observed; Some(None) while suspended.
+    replay_project_index: Option<Option<std::path::PathBuf>>,
     in_flight_window: Option<InFlightWindow>,
     /// The first typed input in the active turn, including later steers.
     protected_input: Option<usize>,
     pending_inputs: Vec<String>,
     replay_tools: Vec<crate::db::message_repo::ReplayToolRow>,
     replay_request_links: crate::services::tool_history::ToolRequestLinks,
-    replay_snapshots: Vec<Value>,
+    replay_snapshots: crate::db::message_repo::PendingSnapshots,
     tool_order: i64,
     standalone_frontend: bool,
     /// Hook context and skill content recorded for earlier user messages.
@@ -342,6 +359,8 @@ pub struct ToolLoopExecutor {
         Option<std::sync::Arc<crate::services::session_messages::ExecutionLease>>,
     message_deliveries: usize,
     pending_plan_reset: Option<(String, crate::db::session_store::SessionDb)>,
+    /// Added roots admitted for this turn, even if not usable in the current step.
+    added_directories: Vec<AddedDirectory>,
     allowed_directories: Vec<std::path::PathBuf>,
     /// Built-in tools the model loaded with ToolLoad in this session, in load
     /// order.
@@ -373,8 +392,10 @@ pub struct ToolLoopExecutor {
     /// Emit a single failure warning while this turn continues uncompressed.
     auto_compaction_warned: bool,
     pub(super) compaction_gate: AutoCompactionGate,
-    /// Transient cue appended once when rendering a freshly compacted mid-turn boundary.
-    mid_turn_continuation_cue: bool,
+    /// Where host reminders pushed now would be replayed: the turn-context key
+    /// of the window's last row and the window length it was taken at. A push
+    /// is recorded only while the window still ends at that row.
+    reminder_anchor: Option<(String, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -419,6 +440,8 @@ struct PreparedCall {
     /// Present when hooks ran, for the PostToolUse step.
     pre_contexts: Option<Vec<String>>,
     step: CallStep,
+    /// Some tools run during dispatch; a rejected call has no body time.
+    inline_duration: Duration,
 }
 
 #[path = "model_tool_output.rs"]

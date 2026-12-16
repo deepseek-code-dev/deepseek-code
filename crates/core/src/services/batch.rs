@@ -102,6 +102,13 @@ fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     Ok(())
 }
 fn bounded_output(command: &mut Command) -> Result<Output> {
+    bounded_output_with_timeout(command, Duration::from_secs(10))
+}
+
+pub(crate) fn bounded_output_with_timeout(
+    command: &mut Command,
+    timeout: Duration,
+) -> Result<Output> {
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
     command
@@ -126,11 +133,11 @@ fn bounded_output(command: &mut Command) -> Result<Output> {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if started.elapsed() > Duration::from_secs(10) {
+        if started.elapsed() > timeout {
             drop(tree);
             let _ = child.kill();
             let _ = child.wait();
-            anyhow::bail!("Batch verification command timed out after 10 seconds");
+            anyhow::bail!("Command timed out after {timeout:?}");
         }
         std::thread::sleep(Duration::from_millis(25));
     };
@@ -335,7 +342,7 @@ pub fn list(root: &Path, parent: &crate::db::session_store::SessionDb) -> Result
 /// state is stripped first so the supervisor does not inherit a model snapshot
 /// or job it does not own; explicitly forwarded values are then applied.
 fn supervisor_command(executable: &Path, dir: &Path, environment: &[(String, String)]) -> Command {
-    let mut command = Command::new(executable);
+    let mut command = Command::new(crate::executable::private_for(executable));
     background_sessions::strip_internal_env(&mut command);
     command
         .env(WORKER_ENV, dir)
@@ -400,7 +407,7 @@ pub fn start(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    match crate::foreground::launch(|| command.spawn()) {
+    match crate::foreground::launch(|| command.spawn().map_err(crate::executable::start_error)) {
         Ok(mut child) => {
             std::thread::spawn(move || {
                 let _ = child.wait();

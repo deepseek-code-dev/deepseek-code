@@ -5,6 +5,10 @@ use super::*;
 
 /// A configured provider, so a turn without `-m` uses the saved default.
 pub(super) fn write_provider(root: &Path, url: &str) {
+    write_provider_with_vision(root, url, false);
+}
+
+pub(super) fn write_provider_with_vision(root: &Path, url: &str, vision: bool) {
     let paths = deepseek_code_core::runtime::RuntimePaths::new(root.join("data")).unwrap();
     std::fs::create_dir_all(&paths.data_dir).unwrap();
     let mut config = deepseek_code_core::config::AppConfig::default();
@@ -13,7 +17,7 @@ pub(super) fn write_provider(root: &Path, url: &str) {
             "id":"fixture-provider","name":"Fixture","provider_type":"openai",
             "api_key":"fixture-only","base_url":format!("{url}/v1"),"enabled":true,"is_default":true,
             "settings":{},"supports_web_search":false,
-            "models":[{"id":"fixture","name":"Fixture model","enabled":true,"supports_vision":false,"supports_tools":true,"supports_text":true,"supports_streaming":true}]
+            "models":[{"id":"fixture","name":"Fixture model","enabled":true,"supports_vision":vision,"supports_tools":true,"supports_text":true,"supports_streaming":true}]
         }))
         .unwrap(),
     );
@@ -39,7 +43,11 @@ impl Acp {
     }
 
     fn start_with(root: &Path, extra: &[&str]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_dcl"))
+        Self::start_from(root, extra, Path::new(env!("CARGO_BIN_EXE_dcl")))
+    }
+
+    fn start_from(root: &Path, extra: &[&str], exe: &Path) -> Self {
+        let mut child = Command::new(exe)
             .args(["--data-dir", root.join("data").to_str().unwrap()])
             .args(extra)
             .arg("acp")
@@ -163,6 +171,85 @@ async fn prompt(acp: &mut Acp, session: &str, text: &str) -> Value {
         json!({"sessionId":session,"prompt":[{"type":"text","text":text}]}),
     )
     .await
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn replaced_executable_before_acp_prompt() {
+    use crate::replaced_executable::install;
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start(false, Mode::Text).await;
+    write_provider(root.path(), &server.url);
+    let cwd = project(root.path());
+    let mut acp = Acp::start_from(root.path(), &[], &install(root.path()));
+    acp.initialize().await;
+    let created = acp
+        .call("session/new", json!({"cwd":cwd,"mcpServers":[]}))
+        .await;
+    install(root.path());
+    let session = created["sessionId"].as_str().unwrap();
+    let result = prompt(&mut acp, session, "after update").await;
+    assert_eq!(result["stopReason"], "end_turn");
+    assert_eq!(
+        texts(&acp.take_updates(), "agent_message_chunk").concat(),
+        "reply-1"
+    );
+    acp.close().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn replaced_executable_acp_reports_removal_and_failed_exec() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start(false, Mode::Text).await;
+    write_provider(root.path(), &server.url);
+    let cwd = project(root.path());
+    let exe = crate::replaced_executable::install(root.path());
+    let mut acp = Acp::start_from(root.path(), &[], &exe);
+    acp.initialize().await;
+    std::fs::remove_file(&exe).unwrap();
+    // Missing, non-executable, then executable but exits before SDK startup.
+    let invalid = root.path().join("invalid");
+    crate::test_executable::write(&invalid, "not executable").unwrap();
+    for replacement in [None, Some(invalid.as_path()), Some(Path::new("/bin/false"))] {
+        if let Some(source) = replacement {
+            crate::test_executable::copy(source, &exe).unwrap();
+        }
+        let created = acp
+            .call("session/new", json!({"cwd":cwd,"mcpServers":[]}))
+            .await;
+        let id = acp
+            .request(
+                "session/prompt",
+                json!({"sessionId":created["sessionId"],
+                    "prompt":[{"type":"text","text":"cannot start"}]}),
+            )
+            .await;
+        let reply = acp.message().await;
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["error"]["code"], -32603);
+        let error = reply["error"]["message"].as_str().unwrap().to_lowercase();
+        assert!(
+            error.contains("dcl was updated or removed") && error.contains("restart the host"),
+            "{error}"
+        );
+    }
+    assert!(server.fixture.requests.lock().unwrap().is_empty());
+    acp.close().await;
+}
+
+#[tokio::test]
+async fn acp_truncated_output_returns_max_tokens_instead_of_rpc_error() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start(false, Mode::Truncated).await;
+    write_provider(root.path(), &server.url);
+    let cwd = project(root.path());
+    let mut acp = Acp::start(root.path());
+    acp.initialize().await;
+    let created = acp.call("session/new", json!({"cwd":cwd,"mcpServers":[]})).await;
+    let session = created["sessionId"].as_str().unwrap();
+    assert_eq!(prompt(&mut acp, session, "truncate").await["stopReason"], "max_tokens");
+    acp.close().await;
 }
 
 #[tokio::test]

@@ -23,11 +23,15 @@ const FLAG_ONLY: &[(&[&str], &str)] = &[
         "Fetched content, resource listings and remote result bodies are opaque.",
     ),
     (
+        &["Browser"],
+        "The adapter returns failed dsb commands as errors; successful page text is opaque.",
+    ),
+    (
         &["MySQL", "Postgres", "SQLite"],
         "Rows and profile receipts are data; a failed client or statement is returned as an error.",
     ),
     (
-        &["PluginRun", "Skill", "Config", "SyntheticOutput", "brief"],
+        &["PluginRun", "Skill", "Config", "McpInstall", "SyntheticOutput", "brief"],
         "Extension output, instructions, configuration and transformed text are payloads.",
     ),
     (

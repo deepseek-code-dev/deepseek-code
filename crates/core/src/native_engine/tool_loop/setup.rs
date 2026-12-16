@@ -38,8 +38,9 @@ impl ToolLoopExecutor {
             approval_origin: None,
             toolscript_hosts: Vec::new(),
             local_goal_frontend: false,
+            vault_frontend: false,
             context_usage: None,
-            compaction_queued: false,
+            requested_compaction: None,
             suggestion: None,
             auto_history: messages.clone(),
             projected_results: Default::default(),
@@ -49,14 +50,13 @@ impl ToolLoopExecutor {
             context_boundary_id: None,
             applied_compaction: false,
             shell_cwd_needs_report: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            shell_redundant_cd_cooldown: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            shell_redundant_cd: Arc::default(),
             bash_coaching: BashCoachingState::default(),
             todo_reminder: TodoReminderState::default(),
-            shell_batch_bash_hint: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            shell_consecutive_single_bash: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            shell_serial_bash_hint: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shell_cwd_batch: Arc::new(std::sync::Mutex::new(None)),
             system_prompt,
+            file_editing_slot: None,
+            execution_policy: String::new(),
             max_tokens,
             max_tool_iterations: crate::config::OrchestrationConfig::max_tool_iterations(),
             response_schema: None,
@@ -64,6 +64,7 @@ impl ToolLoopExecutor {
             anthropic_client: AnthropicClient::new(),
             openai_client: OpenAIClient::new(),
             workspace_cwd,
+            fallback_cwd: None,
             mcp_registry: None,
             mcp_outputs: HashMap::new(),
             file_state: Default::default(),
@@ -86,17 +87,22 @@ impl ToolLoopExecutor {
             provider_manager: None,
             permission_manager: None,
             file_memory: None,
+            browser: None,
+            browser_binding: None,
             edit_tool_profile: crate::services::customization::EditToolProfile::Legacy,
             prompt_profile: PromptProfile::Desktop,
+            session_prefix: Vec::new(),
             context_reminders: Vec::new(),
             session_system_rules: String::new(),
             session_reminders: Default::default(),
+            knowledge_hints: None,
+            replay_project_index: None,
             in_flight_window: None,
             protected_input,
             pending_inputs: Vec::new(),
             replay_tools: Vec::new(),
             replay_request_links: Default::default(),
-            replay_snapshots: Vec::new(),
+            replay_snapshots: Default::default(),
             tool_order: 0,
             standalone_frontend: false,
             turn_context: Vec::new(),
@@ -129,6 +135,7 @@ impl ToolLoopExecutor {
             execution_lease: None,
             message_deliveries: 0,
             pending_plan_reset: None,
+            added_directories: Vec::new(),
             allowed_directories: Vec::new(),
             loaded_tools: Default::default(),
             exposed_tools: None,
@@ -145,7 +152,7 @@ impl ToolLoopExecutor {
             last_request_overhead_tokens: 0,
             auto_compaction_warned: false,
             compaction_gate: Default::default(),
-            mid_turn_continuation_cue: false,
+            reminder_anchor: None,
         }
     }
 
@@ -202,12 +209,8 @@ impl ToolLoopExecutor {
         if applied {
             self.shell_cwd_needs_report
                 .store(true, std::sync::atomic::Ordering::Release);
-            self.shell_redundant_cd_cooldown
-                .store(0, std::sync::atomic::Ordering::Release);
             self.bash_coaching.reset();
             self.todo_reminder.reset();
-            self.shell_consecutive_single_bash
-                .store(0, std::sync::atomic::Ordering::Release);
         }
         self
     }
@@ -242,11 +245,7 @@ impl ToolLoopExecutor {
     }
 
     pub fn with_conv_id(mut self, conv_id: String) -> Self {
-        if self
-            .executor_history
-            .as_ref()
-            .is_some_and(|h| h.id() != conv_id)
-        {
+        if self.conv_id.as_ref().is_some_and(|id| *id != conv_id) {
             self.executor_history = None;
             self.file_state = Default::default();
         }
@@ -364,13 +363,14 @@ impl ToolLoopExecutor {
 
     pub fn with_permission_manager(mut self, manager: Arc<PermissionManager>) -> Self {
         if manager.get_mode() == crate::permissions::PermissionMode::PlanMode {
-            self.system_prompt.get_or_insert_with(String::new).push_str("\nThis turn starts in plan mode. Investigate and prepare a plan before implementation. Shell commands, including builds and tests, run directly unless the shared danger filter rejects them or an explicit ask/deny rule applies. Direct project editing tools remain blocked. Write a concrete Markdown implementation and verification plan to the dedicated session plan file using Write/Edit, then call ExitPlanMode (the legacy plan text parameter is also accepted). It requests explicit user approval of the execution mode, including a return to bypass when offered. Read, Glob and Grep may inspect files outside the project. CodeGraph initialization and index refresh may generate indexes in external reference directories using Shell; use an explicit directory in the command. MCP tools default to read-only unless their readOnlyHint explicitly says otherwise. Do not claim approval without a successful ExitPlanMode result.\n");
+            self.system_prompt.get_or_insert_with(String::new).push_str("\nThis turn starts in plan mode. Investigate and prepare a plan before implementation. Shell commands, including builds and tests, run directly unless the shared danger filter rejects them or an explicit ask/deny rule applies. Direct project editing tools remain blocked. Save a concrete Markdown implementation and verification plan to the dedicated session plan file, then call ExitPlanMode (the legacy plan text parameter is also accepted). It requests explicit user approval of the execution mode, including a return to bypass when offered. Read, Glob and Grep may inspect files outside the project. CodeGraph initialization and index refresh may generate indexes in external reference directories using Shell; use an explicit directory in the command. MCP tools default to read-only unless their readOnlyHint explicitly says otherwise. Do not claim approval without a successful ExitPlanMode result.\n");
         }
         self.permission_manager = Some(manager);
         self
     }
 
     pub fn with_file_memory(mut self, memory: crate::services::memory_files::FileMemory) -> Self {
+        self.replay_project_index = Some(memory.prompt_project_index());
         self.file_memory = Some(memory);
         self
     }
@@ -433,6 +433,11 @@ impl ToolLoopExecutor {
         self
     }
 
+    pub(crate) fn with_browser(mut self, browser: Option<crate::tools::browser::Backend>) -> Self {
+        self.browser = browser;
+        self
+    }
+
     pub fn with_prefetch_engine(mut self, engine: Arc<PrefetchEngine>) -> Self {
         self.prefetch_engine = Some(engine);
         self
@@ -454,6 +459,11 @@ impl ToolLoopExecutor {
         self
     }
 
+    pub(crate) fn with_vault_frontend(mut self, enabled: bool) -> Self {
+        self.vault_frontend = enabled;
+        self
+    }
+
     pub fn with_context_usage(mut self, usage: Option<(u64, u64)>) -> Self {
         self.context_usage = usage;
         self
@@ -465,7 +475,11 @@ impl ToolLoopExecutor {
             "Executor transcript belongs to another session"
         );
         self.file_state.session = match &history {
-            ExecutorHistory::Session(s) => Some(s.clone()),
+            ExecutorHistory::Session(s) => {
+                self.file_state.views =
+                    super::super::file_state::CodegraphViews::for_session(s.address());
+                Some(s.clone())
+            }
             ExecutorHistory::Shared(..) => None,
         };
         if let Some(hooks) = self.hooks.as_mut() {

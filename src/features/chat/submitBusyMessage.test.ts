@@ -1,9 +1,68 @@
 import { beforeEach, expect, it, vi } from 'vitest';
-import { submitBusyMessage } from './submitBusyMessage';
+import { attachmentBlock, submitBusyMessage } from './submitBusyMessage';
 import { useBusySendStore } from '../../stores/useBusySendStore';
 import type { PendingFile } from '../../components/FileUploadPreview';
+import { readFile } from '@tauri-apps/plugin-fs';
+
+vi.mock('@tauri-apps/plugin-fs', () => ({ readFile: vi.fn() }));
 
 beforeEach(() => vi.restoreAllMocks());
+
+it.each(['%PDF-1.5', 'RIFF1234WAVE', '0000ftypisom', 'fLaC'])('snapshots %s bytes even with a misleading image name', async signature => {
+  const file = new File([signature], 'clip.png', { type: 'image/png' });
+  const pending = { file, fileName: file.name, fileType: 'image', size: file.size, mimeType: file.type, status: 'done' } as PendingFile;
+  expect(await attachmentBlock(pending)).toMatchObject({ type: 'attachment', source: { data: btoa(signature) } });
+  await expect(attachmentBlock({ ...pending, size: 17 * 1024 * 1024 })).rejects.toThrow('browser uploads are limited to 16 MiB');
+});
+
+function nativeFile(name: string, mimeType: string): PendingFile {
+  return { id: name, fileId: `local:${name}`, fileName: name, mimeType, file: new File([], name),
+    storedPath: `/selected/${name}`, size: 3, progress: 100, status: 'done' };
+}
+
+it('does not silently send a caption when the video signature is missing', async () => {
+  const pending = { ...nativeFile('bad.mp4', 'video/mp4'), fileId: 'upload', file: new File(['bad'], 'bad.mp4') };
+  await expect(attachmentBlock(pending)).rejects.toThrow('bad.mp4 not sent');
+});
+
+it('uses the captured local samples for immediate and queued delivery without reading a large original', async () => {
+  vi.mocked(readFile).mockClear();
+  const enqueue = vi.spyOn(useBusySendStore.getState(), 'enqueue').mockResolvedValue();
+  const file = nativeFile('clip.mp4', 'video/mp4');
+  file.size = 24 * 1024 * 1024;
+  file.mediaBlock = { type: 'attachment', fileName: file.fileName, size: file.size,
+    source: { type: 'media_ref', id: 'captured', media_type: file.mimeType } };
+  expect(await attachmentBlock(file)).toEqual(file.mediaBlock);
+  await submitBusyMessage('c', '', [file], 'queue');
+  expect(enqueue).toHaveBeenCalledWith('c', [file.mediaBlock], 'next_turn');
+  expect(readFile).not.toHaveBeenCalled();
+});
+
+it.each(['queue', 'steer'] as const)('sends selected native bytes, not placeholders, for %s', async behavior => {
+  const enqueue = vi.spyOn(useBusySendStore.getState(), 'enqueue').mockResolvedValue();
+  vi.mocked(readFile).mockImplementation(async path => {
+    if (path === '/selected/a.txt') return new Uint8Array([97, 98, 99]);
+    if (path === '/selected/b.png') return new Uint8Array([255, 216, 255]);
+    throw new Error('unexpected path');
+  });
+  const files = [nativeFile('a.txt', 'text/plain'), nativeFile('b.png', 'image/png'),
+    { ...nativeFile('c.png', 'image/png'), dataUrl: 'data:image/png;base64,YWJj' }];
+  await submitBusyMessage('c', '', files, behavior);
+  expect(enqueue).toHaveBeenCalledWith('c', [
+    { type: 'attachment', fileName: 'a.txt', size: 3, source: { type: 'base64', media_type: 'text/plain', data: 'YWJj' } },
+    { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,/9j/' }, fileName: 'b.png', size: 3 },
+    { type: 'image_url', image_url: { url: files[2].dataUrl }, fileName: 'c.png', size: 3 },
+  ], behavior === 'queue' ? 'next_turn' : 'steer');
+});
+
+it('keeps the draft out of the queue if the selected original is missing or truncated', async () => {
+  const enqueue = vi.spyOn(useBusySendStore.getState(), 'enqueue').mockResolvedValue();
+  const file = nativeFile('notes.txt', 'text/plain');
+  vi.mocked(readFile).mockRejectedValueOnce(new Error('missing')).mockResolvedValueOnce(new Uint8Array());
+  await expect(submitBusyMessage('c', 'draft', [file], 'steer')).rejects.toThrow();
+  await expect(submitBusyMessage('c', 'draft', [file], 'queue')).rejects.toThrow();
+  expect(enqueue).not.toHaveBeenCalled();
+});
 it('sends next-turn and steer as backend admission modes, never stop/resend', async () => {
   const enqueue = vi.spyOn(useBusySendStore.getState(), 'enqueue').mockResolvedValue();
   await submitBusyMessage('a', 'next', [], 'queue');

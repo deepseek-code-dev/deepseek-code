@@ -1,6 +1,8 @@
 //! Interactive `/provider` management panel with Provider, Accounts and Models
 //! pages, connection add/edit forms, live model fetching with search and
 //! multi-select, and model confirmation / connection testing.
+mod third_party;
+
 use crate::config;
 use crate::interactive_config::{self, Credential};
 use crate::session::Session;
@@ -380,6 +382,7 @@ const CONNECTION_PRESETS: &[ConnectionPreset] = &[
 struct ConnectionDraft {
     /// Existing provider ID when editing or adding models to a connected provider.
     existing_id: Option<String>,
+    catalog: Option<third_party::DraftDefaults>,
     name: String,
     protocol: Protocol,
     wire_protocol: String,
@@ -398,6 +401,7 @@ impl ConnectionDraft {
     fn blank(manual_model: bool) -> Self {
         Self {
             existing_id: None,
+            catalog: None,
             name: String::new(),
             protocol: Protocol::OpenAI,
             wire_protocol: Protocol::OpenAI.default_wire_protocol().to_owned(),
@@ -418,6 +422,7 @@ impl ConnectionDraft {
         };
         Self {
             existing_id: None,
+            catalog: None,
             name: preset.id.to_owned(),
             protocol: preset.default_protocol,
             wire_protocol: preset.default_protocol.default_wire_protocol().to_owned(),
@@ -448,6 +453,7 @@ impl ConnectionDraft {
         let wire_protocol = protocol.wire_protocol_from_provider(provider);
         Self {
             existing_id: Some(provider.id.clone()),
+            catalog: None,
             name: provider.name.clone(),
             protocol,
             wire_protocol,
@@ -475,6 +481,9 @@ impl ConnectionDraft {
     fn resolved_id(&self) -> String {
         if let Some(id) = &self.existing_id {
             return id.clone();
+        }
+        if let Some(defaults) = &self.catalog {
+            return defaults.id.clone();
         }
         slugify_provider_id(&self.name)
     }
@@ -567,7 +576,44 @@ struct ProviderModelsState {
     provider_id: String,
     filter: String,
     selected: usize,
+    edit: Option<ContextEdit>,
     error: Option<String>,
+}
+
+struct ContextEdit {
+    model_id: String,
+    input: String,
+}
+
+impl ContextEdit {
+    fn save(&self, paths: &RuntimePaths, provider_id: &str) -> Result<Option<u32>> {
+        let context_window = parse_context_budget(&self.input)?;
+        let mut manager = ConfigManager::new(paths.data_dir.clone());
+        manager.reload()?;
+        let model = manager
+            .get_provider_mut(provider_id)
+            .filter(|p| p.enabled)
+            .context("Provider not found")?
+            .models
+            .iter_mut()
+            .find(|m| m.enabled && m.id == self.model_id)
+            .context("Model not found")?;
+        model.context_window = context_window;
+        manager.save()?;
+        Ok(context_window)
+    }
+}
+
+fn parse_context_budget(input: &str) -> Result<Option<u32>> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let value: u32 = trimmed
+        .parse()
+        .context("Context budget must be a positive integer")?;
+    ensure!(value > 0, "Context budget must be positive");
+    Ok(Some(value))
 }
 
 struct FetchedModelsState {
@@ -580,12 +626,30 @@ struct FetchedModelsState {
     error: Option<String>,
 }
 
+impl FetchedModelsState {
+    // Only models offered by this endpoint can be unchecked here. Filtering
+    // changes the visible rows, not the scope of the selection.
+    fn saved_ids(&self, providers: &[ProviderConfig]) -> Vec<String> {
+        let Some(provider) = providers
+            .iter()
+            .find(|p| Some(&p.id) == self.draft.existing_id.as_ref())
+        else {
+            return Vec::new();
+        };
+        self.models
+            .iter()
+            .filter(|row| provider.models.iter().any(|m| m.enabled && m.id == row.id))
+            .map(|row| row.id.clone())
+            .collect()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConfirmField {
     Model,
     ContextBudget,
     MaxOutput,
-    SeesImages,
+    Input,
 }
 
 struct ModelConfirmState {
@@ -595,17 +659,57 @@ struct ModelConfirmState {
     extra_models: Vec<ListedModel>,
     context_input: String,
     max_output_input: String,
-    sees_images: Option<bool>,
+    catalog_input: Option<Vec<String>>,
+    input: Option<Vec<String>>,
+    input_edited: bool,
+    pdf_text_only: Option<bool>,
+    editing: bool,
     capabilities: Vec<String>,
     advanced_open: bool,
     field: ConfirmField,
     /// Previous fetched list so `Esc` can return to it.
     fetched: Option<FetchedModelsState>,
+    /// None for manual entry, even when Esc would return to the checklist.
+    selection_removals: Option<Vec<String>>,
     from_existing_provider: bool,
     error: Option<String>,
 }
 
 impl ModelConfirmState {
+    fn effective_input(&self) -> Option<Vec<String>> {
+        self.input
+            .clone()
+            .or_else(|| self.catalog_input.clone())
+            .or_else(|| {
+                deepseek_code_core::native_engine::provider_manager::catalog_input_for(
+                    &self.model_id,
+                    Some(self.draft.effective_wire_protocol()),
+                )
+            })
+    }
+
+    fn toggle(&mut self, key: char) {
+        if key == '6' {
+            self.pdf_text_only = Some(!self.pdf_text_only.unwrap_or(false));
+        } else if key == '0' {
+            self.input = None;
+            self.input_edited = true;
+        } else if ('1'..='5').contains(&key) {
+            let kind = deepseek_code_core::native_engine::provider_manager::INPUT_TYPES
+                [key as usize - '1' as usize];
+            let mut types = self
+                .effective_input()
+                .unwrap_or_else(|| vec!["text".into()]);
+            if types.iter().any(|v| v == kind) {
+                types.retain(|v| v != kind);
+            } else {
+                types.push(kind.into());
+            }
+            self.input = Some(types);
+            self.input_edited = true;
+        }
+    }
+
     fn from_selected(
         draft: ConnectionDraft,
         chosen: Vec<ListedModel>,
@@ -618,7 +722,7 @@ impl ModelConfirmState {
             name: None,
             context_window: None,
             max_tokens: None,
-            supports_vision: None,
+            input: None,
             capabilities: Vec::new(),
         });
         let extra_models: Vec<ListedModel> = iter.collect();
@@ -636,11 +740,16 @@ impl ModelConfirmState {
             extra_models,
             context_input,
             max_output_input,
-            sees_images: primary.supports_vision,
+            catalog_input: primary.input,
+            input: None,
+            input_edited: false,
+            pdf_text_only: None,
+            editing: false,
             capabilities: primary.capabilities,
             advanced_open: false,
             field: ConfirmField::Model,
             fetched,
+            selection_removals: None,
             from_existing_provider,
             error: None,
         }
@@ -658,11 +767,16 @@ impl ModelConfirmState {
             extra_models: Vec::new(),
             context_input: String::new(),
             max_output_input: String::new(),
-            sees_images: None,
+            catalog_input: None,
+            input: None,
+            input_edited: false,
+            pdf_text_only: None,
+            editing: false,
             capabilities: Vec::new(),
             advanced_open: false,
             field: ConfirmField::Model,
             fetched,
+            selection_removals: None,
             from_existing_provider,
             error,
         }
@@ -675,8 +789,8 @@ impl ModelConfirmState {
         self.field = match self.field {
             ConfirmField::Model => ConfirmField::ContextBudget,
             ConfirmField::ContextBudget => ConfirmField::MaxOutput,
-            ConfirmField::MaxOutput => ConfirmField::SeesImages,
-            ConfirmField::SeesImages => ConfirmField::Model,
+            ConfirmField::MaxOutput => ConfirmField::Input,
+            ConfirmField::Input => ConfirmField::Model,
         };
     }
 
@@ -685,23 +799,15 @@ impl ModelConfirmState {
             return;
         }
         self.field = match self.field {
-            ConfirmField::Model => ConfirmField::SeesImages,
+            ConfirmField::Model => ConfirmField::Input,
             ConfirmField::ContextBudget => ConfirmField::Model,
             ConfirmField::MaxOutput => ConfirmField::ContextBudget,
-            ConfirmField::SeesImages => ConfirmField::MaxOutput,
+            ConfirmField::Input => ConfirmField::MaxOutput,
         };
     }
 
     fn parsed_context(&self) -> Result<Option<u32>> {
-        let trimmed = self.context_input.trim();
-        if trimmed.is_empty() {
-            return Ok(None);
-        }
-        let value: u32 = trimmed
-            .parse()
-            .context("Context budget must be a positive integer")?;
-        ensure!(value > 0, "Context budget must be positive");
-        Ok(Some(value))
+        parse_context_budget(&self.context_input)
     }
 
     fn parsed_max_output(&self) -> Result<Option<u32>> {
@@ -719,7 +825,11 @@ impl ModelConfirmState {
 
 enum DeleteTarget {
     Provider { id: String, name: String },
-    Model { provider_id: String, model_id: String },
+    Models {
+        provider_id: String,
+        model_ids: Vec<String>,
+        fetched: Option<Box<FetchedModelsState>>,
+    },
 }
 
 enum View {
@@ -734,9 +844,12 @@ enum View {
 enum OverviewItem<'a> {
     Connected(&'a ProviderConfig),
     Preset(&'static ConnectionPreset),
+    CatalogHeader,
+    CatalogEntry(&'a third_party::Entry),
 }
 
 struct PanelState {
+    third_party: third_party::Section,
     tab: Tab,
     view: View,
     providers: Vec<ProviderConfig>,
@@ -751,6 +864,20 @@ struct PanelState {
 }
 
 impl PanelState {
+    fn show_fetched_models(&mut self, draft: ConnectionDraft, models: Vec<ListedModel>) {
+        let mut fetched = FetchedModelsState {
+            from_existing_provider: draft.existing_id.is_some(),
+            draft,
+            models,
+            selected_ids: Vec::new(),
+            filter: String::new(),
+            cursor: 0,
+            error: None,
+        };
+        fetched.selected_ids = fetched.saved_ids(&self.providers);
+        self.view = View::FetchedModels(fetched);
+    }
+
     fn load(paths: &RuntimePaths, session: &Session) -> Result<Self> {
         let providers = load_enabled_providers(paths)?;
         let binding = session.binding_state();
@@ -761,6 +888,7 @@ impl PanelState {
             .unwrap_or(0);
         Ok(Self {
             tab: Tab::Provider,
+            third_party: Default::default(),
             view: View::Overview,
             providers,
             active_provider_id: binding.provider_id.clone(),
@@ -776,6 +904,7 @@ impl PanelState {
 
     fn reload(&mut self, paths: &RuntimePaths, session: &Session) -> Result<()> {
         self.providers = load_enabled_providers(paths)?;
+        self.third_party = Default::default();
         let binding = session.binding_state();
         self.active_provider_id = binding.provider_id.clone();
         self.active_model_id = binding.model.clone();
@@ -824,6 +953,10 @@ impl PanelState {
         }
         for preset in presets {
             items.push(OverviewItem::Preset(preset));
+        }
+        items.push(OverviewItem::CatalogHeader);
+        if let Some(page) = self.third_party.page(&self.filter) {
+            items.extend(page.rows.into_iter().map(OverviewItem::CatalogEntry));
         }
         items
     }
@@ -911,6 +1044,10 @@ fn provider_host(provider: &ProviderConfig) -> String {
         }
         return "built-in".into();
     }
+    address_host(raw).to_owned()
+}
+
+fn address_host(raw: &str) -> &str {
     let without_scheme = raw
         .split_once("://")
         .map(|(_, rest)| rest)
@@ -921,9 +1058,9 @@ fn provider_host(provider: &ProviderConfig) -> String {
         .unwrap_or(without_scheme);
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
     if host_port.is_empty() {
-        raw.to_owned()
+        raw
     } else {
-        host_port.to_owned()
+        host_port
     }
 }
 
@@ -974,19 +1111,44 @@ fn format_k(tokens: u32) -> String {
     format!("{:.1}K", tokens as f64 / 1000.0)
 }
 
+fn input_label(key: &str) -> &'static str {
+    use std::sync::LazyLock;
+    static EN: LazyLock<serde_json::Value> = LazyLock::new(|| {
+        serde_json::from_str(include_str!("../../../src/locales/en.json")).unwrap()
+    });
+    static ZH: LazyLock<serde_json::Value> = LazyLock::new(|| {
+        serde_json::from_str(include_str!("../../../src/locales/zh.json")).unwrap()
+    });
+    let labels = if deepseek_code_core::config::ui_language::is_chinese() {
+        &ZH
+    } else {
+        &EN
+    };
+    labels["providerSettings"][key].as_str().unwrap_or("?")
+}
+
+fn input_meta(input: Option<Vec<String>>) -> String {
+    let text = input
+        .map(|types| {
+            types
+                .iter()
+                .map(|t| input_label(t))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_else(|| input_label("unknownInput").into());
+    format!("{}: {text}", input_label("inputTypes"))
+}
+
 fn listed_model_meta(model: &ListedModel) -> String {
-    match (model.context_window, model.supports_vision) {
-        (Some(ctx), Some(vision)) => format!(
-            "context budget {} \u{b7} sees images {}",
-            format_k(ctx),
-            if vision { "yes" } else { "no" }
-        ),
-        (Some(ctx), None) => format!("context budget {}", format_k(ctx)),
-        (None, Some(vision)) => {
-            format!("sees images {}", if vision { "yes" } else { "no" })
-        }
-        (None, None) => "capabilities not declared".into(),
-    }
+    let prefix = model
+        .context_window
+        .map(|ctx| format!("context budget {} · ", format_k(ctx)))
+        .unwrap_or_default();
+    prefix
+        + &input_meta(model.input.clone().or_else(|| {
+            deepseek_code_core::native_engine::provider_manager::catalog_input(&model.id)
+        }))
 }
 
 fn saved_model_meta(model: &ModelConfig) -> String {
@@ -997,9 +1159,17 @@ fn saved_model_meta(model: &ModelConfig) -> String {
     if let Some(max) = model.max_tokens {
         parts.push(format!("max output {}", format_k(max)));
     }
-    parts.push(format!(
-        "sees images {}",
-        if model.supports_vision.unwrap_or(true) { "yes" } else { "no" }
+    parts.push(input_meta(
+        model
+            .input
+            .clone()
+            .or_else(|| model.catalog_input.clone())
+            .or_else(|| {
+                deepseek_code_core::native_engine::provider_manager::catalog_input_for(
+                    &model.id,
+                    model.api.as_deref(),
+                )
+            }),
     ));
     parts.join(" \u{b7} ")
 }
@@ -1120,7 +1290,7 @@ fn render(state: &PanelState, cols: usize, rows: usize) -> (Vec<DisplayLine>, us
     let height = rows.max(12);
     match &state.view {
         View::Overview => match state.tab {
-            Tab::Provider => render_overview(state, width, height),
+            Tab::Provider => render_overview(state, cols.saturating_sub(1), rows),
             Tab::Accounts => render_accounts(state, width),
             Tab::Models => render_all_models(state, width, height),
         },
@@ -1139,20 +1309,27 @@ fn render_overview(state: &PanelState, width: usize, height: usize) -> (Vec<Disp
     lines.extend(box_lines);
 
     let (connected, presets) = state.filtered_overview();
-    let total_selectable = connected.len() + presets.len();
+    let page = state.third_party.page(&state.filter);
+    let entries = page.as_ref().map(|p| p.rows.as_slice()).unwrap_or_default();
+    let catalog_header = connected.len() + presets.len();
+    let total_selectable = catalog_header + 1 + entries.len();
     let selected = state.selected.min(total_selectable.saturating_sub(1));
 
     // Build flat display rows with a marker indicating which rows are selectable.
     enum RowKind {
         Header(String),
-        Connected(usize, String, bool),
-        Preset(usize, String, bool),
+        Item(usize, String, bool),
     }
     let mut all_rows: Vec<RowKind> = Vec::new();
     let col_width = connected
         .iter()
         .map(|p| UnicodeWidthStr::width(p.name.as_str()) + 6)
         .chain(presets.iter().map(|p| UnicodeWidthStr::width(p.name) + 6))
+        .chain(
+            entries
+                .iter()
+                .map(|e| UnicodeWidthStr::width(e.provider.name.as_str()) + 6),
+        )
         .max()
         .unwrap_or(28)
         .clamp(24, 38);
@@ -1164,12 +1341,22 @@ fn render_overview(state: &PanelState, width: usize, height: usize) -> (Vec<Disp
                 .iter()
                 .map(|p| UnicodeWidthStr::width(p.protocols_display)),
         )
+        .chain(
+            entries
+                .iter()
+                .map(|e| UnicodeWidthStr::width(e.protocol().label())),
+        )
         .max()
         .unwrap_or(0);
     let host_width = connected
         .iter()
         .map(|p| UnicodeWidthStr::width(provider_host(p).as_str()))
         .chain(presets.iter().map(|p| UnicodeWidthStr::width(p.host)))
+        .chain(
+            entries
+                .iter()
+                .map(|e| UnicodeWidthStr::width(e.host.as_str())),
+        )
         .max()
         .unwrap_or(0)
         .min(32);
@@ -1211,7 +1398,7 @@ fn render_overview(state: &PanelState, width: usize, height: usize) -> (Vec<Disp
                 &details,
                 width,
             );
-            all_rows.push(RowKind::Connected(idx, line, is_sel));
+            all_rows.push(RowKind::Item(idx, line, is_sel));
             idx += 1;
         }
     }
@@ -1231,27 +1418,37 @@ fn render_overview(state: &PanelState, width: usize, height: usize) -> (Vec<Disp
                 "",
                 width,
             );
-            all_rows.push(RowKind::Preset(idx, line, is_sel));
+            all_rows.push(RowKind::Item(idx, line, is_sel));
             idx += 1;
         }
+    }
+
+    let catalog_pos = all_rows.len();
+    let prefix = |idx| if idx == selected { ">   " } else { "    " };
+    let header = format!("{}{}", prefix(idx), state.third_party.header());
+    all_rows.push(RowKind::Item(idx, clipped(&header, width), idx == selected));
+    for entry in entries {
+        idx += 1;
+        let line = entry.line(prefix(idx), col_width, protocol_width, host_width, width);
+        all_rows.push(RowKind::Item(idx, line, idx == selected));
     }
 
     let selected_row_pos = all_rows
         .iter()
         .position(|r| match r {
-            RowKind::Connected(i, _, _) | RowKind::Preset(i, _, _) => *i == selected,
+            RowKind::Item(i, _, _) => *i == selected,
             RowKind::Header(_) => false,
         })
         .unwrap_or(0);
 
     let reserve = 4 + usize::from(state.notice.is_some());
-    let viewport = height.saturating_sub(lines.len() + reserve).max(3);
+    let viewport = height.saturating_sub(lines.len() + reserve).max(1);
     let max_start = all_rows.len().saturating_sub(viewport);
-    let start = if selected_row_pos < viewport {
-        0
-    } else {
-        (selected_row_pos + 1).saturating_sub(viewport).min(max_start)
-    };
+    let mut start = (selected_row_pos + 1).saturating_sub(viewport).min(max_start);
+    if page.is_some() && selected >= catalog_header {
+        // Keep the page in view, not a screenful of presets above its header.
+        start = start.max(catalog_pos.min(max_start));
+    }
     let end = (start + viewport).min(all_rows.len());
 
     let above = all_rows[..start]
@@ -1274,7 +1471,7 @@ fn render_overview(state: &PanelState, width: usize, height: usize) -> (Vec<Disp
         for row in &all_rows[start..end] {
             match row {
                 RowKind::Header(text) => lines.push((clipped(text, width), TextStyle::Muted)),
-                RowKind::Connected(_, text, is_sel) | RowKind::Preset(_, text, is_sel) => {
+                RowKind::Item(_, text, is_sel) => {
                     lines.push((
                         text.clone(),
                         if *is_sel {
@@ -1301,8 +1498,14 @@ fn render_overview(state: &PanelState, width: usize, height: usize) -> (Vec<Disp
     } else {
         "  [ ^a Add ] \u{b7} ^e Edit \u{b7} [ ^n Manual add ] \u{b7} ^d Delete \u{b7} up/dn select \u{b7} enter see its models \u{b7} tab change page \u{b7} esc close"
     };
-    lines.push((clipped(footer, width), TextStyle::Muted));
-    (lines, cursor_row, cursor_col)
+    let footer = page
+        .as_ref()
+        .map(third_party::Page::footer)
+        .unwrap_or_else(|| footer.into());
+    lines.push((clipped(&footer, width), TextStyle::Muted));
+    let overflow = lines.len().saturating_sub(height.max(1));
+    lines.drain(..overflow);
+    (lines, cursor_row.saturating_sub(overflow), cursor_col)
 }
 
 fn render_accounts(state: &PanelState, width: usize) -> (Vec<DisplayLine>, usize, usize) {
@@ -1577,6 +1780,28 @@ fn render_provider_models(
         .unwrap_or_else(|| format!("  models of {}", view.provider_id));
     lines.push((clipped(&title, width), TextStyle::Muted));
     lines.push((String::new(), TextStyle::Plain));
+    if let Some(edit) = &view.edit {
+        lines.push((
+            clipped(&format!("  Model: {}", edit.model_id), width),
+            TextStyle::Plain,
+        ));
+        let row = lines.len();
+        let field = format!("  Context budget: {}", edit.input);
+        let col = field.len().min(width.saturating_sub(1));
+        lines.push((clipped(&field, width), TextStyle::Selected));
+        lines.push((
+            clipped("  Tokens; leave blank for default", width),
+            TextStyle::Muted,
+        ));
+        if let Some(error) = &view.error {
+            lines.push((clipped(&format!("  {error}"), width), TextStyle::Accent));
+        }
+        lines.push((
+            clipped("  [ enter save ] · [ esc cancel ]", width),
+            TextStyle::Muted,
+        ));
+        return (lines, row, col);
+    }
     let filter_row = lines.len();
     let filter_line = format!("  filter: {}", view.filter);
     let cursor_col = UnicodeWidthStr::width(filter_line.as_str()).min(width.saturating_sub(1));
@@ -1651,7 +1876,7 @@ fn render_provider_models(
     lines.push((String::new(), TextStyle::Plain));
     lines.push((
         clipped(
-            "  [ enter use ] \u{b7} [ ^a fetch models ] \u{b7} [ ^n Manual add ] \u{b7} [ ^d Delete ] \u{b7} [ esc back ] \u{b7} type to filter",
+            "  [ ^e Edit context budget ] · [ ^o Inputs ] · [ enter use ] · [ ^a fetch models ] · [ ^n Manual add ] · [ ^d Delete ] · [ esc back ] · type to filter",
             width,
         ),
         TextStyle::Muted,
@@ -1682,10 +1907,12 @@ fn render_fetched_models(
     height: usize,
 ) -> (Vec<DisplayLine>, usize, usize) {
     let mut lines = header_lines(Tab::Provider, width);
-    lines.push((
-        clipped(&format!("  add a model to {}", fetched.draft.name), width),
-        TextStyle::Muted,
-    ));
+    let title = if fetched.from_existing_provider {
+        format!("  manage models of {}", fetched.draft.name)
+    } else {
+        format!("  add a model to {}", fetched.draft.name)
+    };
+    lines.push((clipped(&title, width), TextStyle::Muted));
     lines.push((String::new(), TextStyle::Plain));
     let filter_row = lines.len();
     let status = format!("  [x] {} \u{b7} filter: {}", fetched.selected_ids.len(), fetched.filter);
@@ -1745,13 +1972,12 @@ fn render_fetched_models(
         lines.push((clipped(&format!("  {error}"), width), TextStyle::Accent));
     }
     lines.push((String::new(), TextStyle::Plain));
-    lines.push((
-        clipped(
-            "  [ enter continue ] \u{b7} [ space select ] \u{b7} [ ^n Manual add ] \u{b7} [ esc back ] \u{b7} \u{2191}\u{2193} pick \u{b7} Space select \u{b7} Enter confirm (current first) \u{b7} Esc back \u{b7} type to filter",
-            width,
-        ),
-        TextStyle::Muted,
-    ));
+    let hint = if fetched.from_existing_provider {
+        "  [ space add/remove ] · [ enter review ] · [ esc cancel ] · [ ^n Manual add ] · type to filter"
+    } else {
+        "  [ enter continue ] \u{b7} [ space select ] \u{b7} [ ^n Manual add ] \u{b7} [ esc back ] \u{b7} \u{2191}\u{2193} pick \u{b7} Space select \u{b7} Enter confirm (current first) \u{b7} Esc back \u{b7} type to filter"
+    };
+    lines.push((clipped(hint, width), TextStyle::Muted));
     (lines, filter_row, cursor_col)
 }
 
@@ -1761,6 +1987,13 @@ fn render_model_confirm(confirm: &ModelConfirmState, width: usize) -> (Vec<Displ
         clipped(&format!("  add a model to {}", confirm.draft.name), width),
         TextStyle::Muted,
     ));
+    if let Some(ids) = confirm
+        .selection_removals
+        .as_ref()
+        .filter(|v| !v.is_empty())
+    {
+        lines.push((clipped(&removal_summary(ids), width), TextStyle::Accent));
+    }
     lines.push((String::new(), TextStyle::Plain));
 
     let label_col = 10;
@@ -1816,13 +2049,9 @@ fn render_model_confirm(confirm: &ModelConfirmState, width: usize) -> (Vec<Displ
         ),
         TextStyle::Muted,
     ));
-    let images_str = match confirm.sees_images {
-        Some(true) => "yes",
-        Some(false) => "no",
-        None => "default",
-    };
+    let input = confirm.effective_input();
     lines.push((
-        clipped(&format!("  sees images \u{b7} {images_str}"), width),
+        clipped(&format!("  {}", input_meta(input.clone())), width),
         TextStyle::Muted,
     ));
     let caps_str = if confirm.capabilities.is_empty() {
@@ -1846,9 +2075,13 @@ fn render_model_confirm(confirm: &ModelConfirmState, width: usize) -> (Vec<Displ
                 confirm.max_output_input.clone(),
             ),
             (
-                ConfirmField::SeesImages,
-                "images",
-                format!("\u{2039} {images_str} \u{203a}"),
+                ConfirmField::Input,
+                input_label("inputTypes"),
+                format!(
+                    "0 [{}] {}",
+                    if confirm.input.is_none() { "x" } else { " " },
+                    input_label("autoInput")
+                ),
             ),
         ];
         for (field, label, val) in fields {
@@ -1876,6 +2109,42 @@ fn render_model_confirm(confirm: &ModelConfirmState, width: usize) -> (Vec<Displ
         }
     }
 
+    if confirm.advanced_open {
+        let mark = |selected| if selected { "x" } else { " " };
+        let style = if confirm.field == ConfirmField::Input {
+            TextStyle::Selected
+        } else {
+            TextStyle::Muted
+        };
+        let options = deepseek_code_core::native_engine::provider_manager::INPUT_TYPES
+            .iter()
+            .enumerate()
+            .map(|(i, kind)| {
+                format!(
+                    "{} [{}] {}",
+                    i + 1,
+                    input
+                        .as_ref()
+                        .map_or("?", |v| mark(v.iter().any(|t| t == kind))),
+                    input_label(kind)
+                )
+            })
+            .collect::<Vec<_>>();
+        for chunk in options.chunks(3) {
+            lines.push((clipped(&format!("  {}", chunk.join("  ")), width), style));
+        }
+        lines.push((
+            clipped(
+                &format!(
+                    "  6 [{}] {}",
+                    mark(confirm.pdf_text_only.unwrap_or(false)),
+                    input_label("pdfTextOnly")
+                ),
+                width,
+            ),
+            style,
+        ));
+    }
     if let Some(error) = &confirm.error {
         lines.push((String::new(), TextStyle::Plain));
         lines.push((clipped(&format!("  {error}"), width), TextStyle::Accent));
@@ -1892,15 +2161,23 @@ fn render_model_confirm(confirm: &ModelConfirmState, width: usize) -> (Vec<Displ
     (lines, cursor_row, cursor_col)
 }
 
+fn removal_summary(ids: &[String]) -> String {
+    format!("  Remove ({}): {}", ids.len(), ids.join(", "))
+}
+
 fn render_confirm_delete(target: &DeleteTarget, width: usize) -> (Vec<DisplayLine>, usize, usize) {
     let mut lines = header_lines(Tab::Provider, width);
     lines.push((String::new(), TextStyle::Plain));
     let prompt = match target {
         DeleteTarget::Provider { name, .. } => format!("  Delete provider '{name}'?"),
-        DeleteTarget::Model {
+        DeleteTarget::Models {
             provider_id,
-            model_id,
-        } => format!("  Remove model '{model_id}' from '{provider_id}'?"),
+            model_ids,
+            ..
+        } if model_ids.len() == 1 => {
+            format!("  Remove model '{}' from '{provider_id}'?", model_ids[0])
+        }
+        DeleteTarget::Models { model_ids, .. } => removal_summary(model_ids),
     };
     lines.push((clipped(&prompt, width), TextStyle::Accent));
     lines.push((String::new(), TextStyle::Plain));
@@ -1930,7 +2207,7 @@ fn build_model_config(
     wire_protocol: &str,
     context_window: Option<u32>,
     max_tokens: Option<u32>,
-    supports_vision: Option<bool>,
+    catalog_input: Option<Vec<String>>,
 ) -> ModelConfig {
     let mut model = config::provider_template(id).models.remove(0);
     model.id = id.to_owned();
@@ -1946,9 +2223,7 @@ fn build_model_config(
     if let Some(max) = max_tokens {
         model.max_tokens = Some(max);
     }
-    if let Some(vision) = supports_vision {
-        model.supports_vision = Some(vision);
-    }
+    model.catalog_input = catalog_input;
     model
 }
 
@@ -2025,6 +2300,59 @@ fn save_connection_edit(paths: &RuntimePaths, draft: &ConnectionDraft) -> Result
     Ok(target_id)
 }
 
+fn save_model_changes(
+    paths: &RuntimePaths,
+    provider_id: &str,
+    removed_ids: &[String],
+    additions: Vec<ModelConfig>,
+) -> Result<()> {
+    let mut manager = ConfigManager::new(paths.data_dir.clone());
+    manager.reload()?;
+    let provider = manager
+        .get_provider_mut(provider_id)
+        .filter(|p| p.enabled)
+        .context("Provider no longer exists or is disabled")?;
+    provider
+        .models
+        .retain(|m| !m.enabled || !removed_ids.contains(&m.id));
+    for model in additions {
+        ensure!(
+            !removed_ids.contains(&model.id),
+            "Cannot add and remove the same model"
+        );
+        if let Some(saved) = provider.models.iter_mut().find(|m| m.id == model.id) {
+            saved.enabled = true;
+        } else {
+            provider.models.push(model);
+        }
+    }
+
+    // A stale qualified default prevents the next CLI session from starting.
+    let next = provider.models.iter().find(|m| m.enabled);
+    let removed_default = config::default_model(paths)
+        .filter(|(id, model)| id == provider_id && removed_ids.contains(model));
+    if removed_default.is_some() {
+        if let Some(model) = next {
+            config::save_default_model(paths, provider_id, &model.id)?;
+        } else {
+            config::clear_default_model(paths)?;
+        }
+    }
+    let empty = next.is_none();
+    if empty {
+        provider.is_default = false;
+    }
+    let result = manager.update_config(|c| {
+        if empty && c.default_provider_id.as_deref() == Some(provider_id) {
+            c.default_provider_id = None;
+        }
+    });
+    if let (Err(_), Some((_, model))) = (&result, removed_default) {
+        config::save_default_model(paths, provider_id, &model)?;
+    }
+    result
+}
+
 fn save_provider_and_models(
     paths: &RuntimePaths,
     confirm: &ModelConfirmState,
@@ -2036,13 +2364,37 @@ fn save_provider_and_models(
             && !primary_id.contains(char::is_whitespace),
         "Enter a valid model ID (no spaces or ::)"
     );
-    let name = confirm.draft.name.trim();
-    ensure!(!name.is_empty(), "Enter a provider name");
-    let url = confirm.draft.normalized_url()?;
-    let (stored_key, key_env) = confirm.draft.resolved_credential()?;
+    ensure!(
+        !confirm.input.as_ref().is_some_and(Vec::is_empty),
+        "{}",
+        input_label("inputTypeRequired")
+    );
     let context_window = confirm.parsed_context()?;
     let max_tokens = confirm.parsed_max_output()?;
-
+    let id = confirm.draft.resolved_id();
+    if confirm.editing {
+        let mut manager = ConfigManager::new(paths.data_dir.clone());
+        manager.reload()?;
+        let mut provider = manager
+            .get_provider(&id)
+            .cloned()
+            .context("Provider no longer exists")?;
+        let existing = provider
+            .models
+            .iter_mut()
+            .find(|m| m.id == primary_id)
+            .context("Model no longer exists")?;
+        existing.input = confirm.input.clone();
+        existing.pdf_text_only = confirm.pdf_text_only.unwrap_or(false);
+        existing.context_window = context_window;
+        existing.max_tokens = max_tokens;
+        manager.update_config(|c| {
+            if let Some(slot) = c.providers.iter_mut().find(|p| p.id == id) {
+                *slot = provider;
+            }
+        })?;
+        return Ok((id, primary_id.to_owned()));
+    }
     let wire_protocol = confirm.draft.effective_wire_protocol();
     let mut new_models = vec![build_model_config(
         primary_id,
@@ -2050,8 +2402,10 @@ fn save_provider_and_models(
         wire_protocol,
         context_window,
         max_tokens,
-        confirm.sees_images,
+        confirm.catalog_input.clone(),
     )];
+    new_models[0].input = confirm.input.clone();
+    new_models[0].pdf_text_only = confirm.pdf_text_only.unwrap_or(false);
     for extra in &confirm.extra_models {
         if extra.id != primary_id {
             new_models.push(build_model_config(
@@ -2060,14 +2414,22 @@ fn save_provider_and_models(
                 wire_protocol,
                 extra.context_window,
                 extra.max_tokens,
-                extra.supports_vision,
+                extra.input.clone(),
             ));
         }
     }
 
+    if let Some(removed_ids) = &confirm.selection_removals {
+        save_model_changes(paths, &id, removed_ids, new_models)?;
+        return Ok((id, primary_id.to_owned()));
+    }
+
+    let name = confirm.draft.name.trim();
+    ensure!(!name.is_empty(), "Enter a provider name");
+    let url = confirm.draft.normalized_url()?;
+    let (stored_key, key_env) = confirm.draft.resolved_credential()?;
     let mut manager = ConfigManager::new(paths.data_dir.clone());
     manager.reload()?;
-    let id = confirm.draft.resolved_id();
     let mut provider = manager
         .get_provider(&id)
         .cloned()
@@ -2086,8 +2448,18 @@ fn save_provider_and_models(
     if let Some(env_name) = key_env {
         provider.settings.insert("apiKeyEnv".into(), json!(env_name));
     }
-    for model in new_models {
+    for mut model in new_models {
         if let Some(existing) = provider.models.iter_mut().find(|m| m.id == model.id) {
+            if model.id != primary_id || !confirm.input_edited {
+                model.input = existing.input.clone();
+            }
+            if model.id != primary_id || confirm.pdf_text_only.is_none() {
+                model.pdf_text_only = existing.pdf_text_only;
+            }
+            model.image_mode = existing.image_mode.clone();
+            if model.catalog_input.is_none() {
+                model.catalog_input = existing.catalog_input.clone();
+            }
             *existing = model;
         } else {
             provider.models.push(model);
@@ -2108,6 +2480,17 @@ fn save_provider_and_models(
     Ok((id, primary_id.to_owned()))
 }
 
+/// Whether a model listing failure stops a new provider at its form: the
+/// address could not be reached, the request timed out, or the key was
+/// refused. An endpoint that answers without a model list still lets the user
+/// enter a model by hand.
+fn blocks_new_provider(error: &anyhow::Error) -> bool {
+    model_listing::connection_rejected(error).is_some()
+        || error
+            .chain()
+            .any(|cause| cause.is::<tokio::time::error::Elapsed>())
+}
+
 async fn fetch_models_for_draft(draft: &ConnectionDraft) -> Result<Vec<ListedModel>> {
     let url = draft.normalized_url()?;
     let key = draft
@@ -2121,6 +2504,10 @@ async fn fetch_models_for_draft(draft: &ConnectionDraft) -> Result<Vec<ListedMod
     .await
     .context("Listing models timed out after 20 seconds")?;
     result.map_err(|error| {
+        // A rejection is built from redacted text; keep its type for the form.
+        if model_listing::connection_rejected(&error).is_some() {
+            return error;
+        }
         anyhow::anyhow!(
             "{}",
             model_listing::redact_secrets(&format!("{error:#}"), &key)
@@ -2156,6 +2543,10 @@ pub async fn run(paths: &RuntimePaths, session: &mut Session) -> Result<()> {
         let (cols, rows) = crate::terminal::size();
         let (lines, cursor_row, cursor_col) = render(&state, cols as usize, rows as usize);
         screen.draw(&lines, cursor_row, cursor_col)?;
+
+        if state.third_party.finish_if_ready(&state.providers).await {
+            continue;
+        }
 
         let Some(event) = reader.next(Duration::from_millis(100))? else {
             continue;
@@ -2202,6 +2593,7 @@ fn handle_paste(state: &mut PanelState, text: &str) {
         View::Overview => match state.tab {
             Tab::Provider => {
                 state.filter.push_str(text);
+                state.third_party.set_page(0);
                 state.selected = 0;
             }
             Tab::Models => {
@@ -2217,15 +2609,24 @@ fn handle_paste(state: &mut PanelState, text: &str) {
             FormField::Api | FormField::Protocol => {}
         },
         View::ProviderModels(view) => {
-            view.filter.push_str(text);
-            view.selected = 0;
+            if let Some(edit) = &mut view.edit {
+                if text.bytes().all(|b| b.is_ascii_digit()) {
+                    edit.input.push_str(text);
+                    view.error = None;
+                } else {
+                    view.error = Some("Context budget must contain only digits".into());
+                }
+            } else {
+                view.filter.push_str(text);
+                view.selected = 0;
+            }
         }
         View::FetchedModels(fetched) => {
             fetched.filter.push_str(text);
             fetched.cursor = 0;
         }
         View::ModelConfirm(confirm) => match confirm.field {
-            ConfirmField::Model if confirm.extra_models.is_empty() => {
+            ConfirmField::Model if !confirm.editing && confirm.extra_models.is_empty() => {
                 confirm.model_id.push_str(text)
             }
             ConfirmField::ContextBudget => {
@@ -2393,38 +2794,37 @@ async fn handle_overview_key(
                 KeyCode::Down => {
                     state.selected = (selected + 1).min(total.saturating_sub(1));
                 }
-                KeyCode::Enter => {
-                    let action = match state.overview_items().get(selected) {
-                        Some(OverviewItem::Connected(p)) => Some(Ok(p.id.clone())),
-                        Some(OverviewItem::Preset(preset)) => Some(Err(*preset)),
-                        None => None,
-                    };
-                    match action {
-                        Some(Ok(provider_id)) => {
-                            state.view = View::ProviderModels(ProviderModelsState {
-                                provider_id,
-                                filter: String::new(),
-                                selected: 0,
-                                error: None,
-                            });
-                        }
-                        Some(Err(preset)) => {
-                            state.view = View::ConnectionForm(ConnectionFormState {
-                                draft: ConnectionDraft::from_preset(preset, false),
-                                field: FormField::Key,
-                                editing: false,
-                                error: None,
-                            });
-                        }
-                        None => {}
+                KeyCode::Left | KeyCode::Right => state.turn_catalog_page(code),
+                KeyCode::Enter => match state.overview_items().get(selected) {
+                    Some(OverviewItem::Connected(p)) => {
+                        state.view = View::ProviderModels(ProviderModelsState {
+                            provider_id: p.id.clone(),
+                            edit: None,
+                            filter: String::new(),
+                            selected: 0,
+                            error: None,
+                        });
                     }
-                }
+                    Some(OverviewItem::Preset(preset)) => {
+                        state.view = View::ConnectionForm(ConnectionFormState {
+                            draft: ConnectionDraft::from_preset(preset, false),
+                            field: FormField::Key,
+                            editing: false,
+                            error: None,
+                        });
+                    }
+                    Some(OverviewItem::CatalogEntry(entry)) => state.view = entry.form(),
+                    Some(OverviewItem::CatalogHeader) => state.third_party.toggle(paths),
+                    None => {}
+                },
                 KeyCode::Backspace => {
                     state.filter.pop();
+                    state.third_party.set_page(0);
                     state.selected = 0;
                 }
                 KeyCode::Char(ch) => {
                     state.filter.push(ch);
+                    state.third_party.set_page(0);
                     state.selected = 0;
                 }
                 _ => {}
@@ -2553,6 +2953,10 @@ async fn handle_connection_form_key(
                 }
                 return Ok(Action::Continue);
             }
+            if let Some(view) = form.draft.catalog_review() {
+                state.view = view;
+                return Ok(Action::Continue);
+            }
             let draft = form.draft.clone();
             if draft.manual_model {
                 state.view = View::ModelConfirm(ModelConfirmState::manual(draft, None, false, None));
@@ -2565,16 +2969,18 @@ async fn handle_connection_form_key(
                 &format!("Fetching models from {}…", draft.address),
             );
             match fetch_models_for_draft(&draft).await {
-                Ok(models) => {
-                    state.view = View::FetchedModels(FetchedModelsState {
-                        draft,
-                        models,
-                        selected_ids: Vec::new(),
-                        filter: String::new(),
-                        cursor: 0,
-                        from_existing_provider: false,
-                        error: None,
-                    });
+                Ok(models) => state.show_fetched_models(draft, models),
+                // The address or key is wrong: stay on the form until it works.
+                Err(error) if blocks_new_provider(&error) => {
+                    if let View::ConnectionForm(form) = &mut state.view {
+                        form.field = match model_listing::connection_rejected(&error) {
+                            Some(model_listing::ConnectionRejected::Credential(_)) => {
+                                FormField::Key
+                            }
+                            _ => FormField::Address,
+                        };
+                        form.error = Some(format!("Could not verify the connection: {error:#}"));
+                    }
                 }
                 Err(error) => {
                     state.view = View::ModelConfirm(ModelConfirmState::manual(
@@ -2620,10 +3026,46 @@ async fn handle_provider_models_key(
     code: KeyCode,
     control: bool,
 ) -> Result<Action> {
-    let provider_id = match &state.view {
-        View::ProviderModels(view) => view.provider_id.clone(),
-        _ => return Ok(Action::Continue),
+    let View::ProviderModels(view) = &mut state.view else {
+        return Ok(Action::Continue);
     };
+    let provider_id = view.provider_id.clone();
+    if let Some(edit) = &mut view.edit {
+        view.error = None;
+        match code {
+            KeyCode::Esc => view.edit = None,
+            KeyCode::Backspace => {
+                edit.input.pop();
+            }
+            KeyCode::Char(ch) if !control && ch.is_ascii_digit() => edit.input.push(ch),
+            KeyCode::Enter => match edit.save(paths, &provider_id) {
+                Ok(context_window) => {
+                    if let Some(model) = state
+                        .providers
+                        .iter_mut()
+                        .find(|p| p.id == provider_id)
+                        .and_then(|p| {
+                            p.models
+                                .iter_mut()
+                                .find(|m| m.enabled && m.id == edit.model_id)
+                        })
+                    {
+                        model.context_window = context_window;
+                    }
+                    if let Err(error) = session
+                        .refresh_model_context(&provider_id, &edit.model_id, context_window)
+                        .await
+                    {
+                        view.error = Some(format!("Saved, but session refresh failed: {error:#}"));
+                    }
+                    view.edit = None;
+                }
+                Err(error) => view.error = Some(format!("{error:#}")),
+            },
+            _ => {}
+        }
+        return Ok(Action::Continue);
+    }
     let Some(provider) = state.providers.iter().find(|p| p.id == provider_id).cloned() else {
         state.view = View::Overview;
         return Ok(Action::Continue);
@@ -2634,27 +3076,17 @@ async fn handle_provider_models_key(
         return Ok(Action::Continue);
     }
 
-    if control {
+    if control && !matches!(code, KeyCode::Char('e' | 'o')) {
         match code {
             KeyCode::Char('a') => {
                 let draft = ConnectionDraft::from_provider(&provider);
                 let _ = render_status_screen(
                     screen,
-                    &format!("add a model to {}", provider.name),
+                    &format!("manage models of {}", provider.name),
                     &format!("Fetching models from {}…", draft.address),
                 );
                 match fetch_models_for_draft(&draft).await {
-                    Ok(models) => {
-                        state.view = View::FetchedModels(FetchedModelsState {
-                            draft,
-                            models,
-                            selected_ids: Vec::new(),
-                            filter: String::new(),
-                            cursor: 0,
-                            from_existing_provider: true,
-                            error: None,
-                        });
-                    }
+                    Ok(models) => state.show_fetched_models(draft, models),
                     Err(error) => {
                         state.view = View::ModelConfirm(ModelConfirmState::manual(
                             draft,
@@ -2686,9 +3118,10 @@ async fn handle_provider_models_key(
                         })
                         .collect();
                     if let Some(model) = models.get(view.selected.min(models.len().saturating_sub(1))) {
-                        state.view = View::ConfirmDelete(DeleteTarget::Model {
+                        state.view = View::ConfirmDelete(DeleteTarget::Models {
                             provider_id: provider.id.clone(),
-                            model_id: model.id.clone(),
+                            model_ids: vec![model.id.clone()],
+                            fetched: None,
                         });
                     }
                 }
@@ -2717,6 +3150,35 @@ async fn handle_provider_models_key(
     view.selected = selected;
 
     match code {
+        KeyCode::Char('o') if control => {
+            if let Some(m) = models.get(selected) {
+                let mut confirm = ModelConfirmState::manual(
+                    ConnectionDraft::from_provider(&provider),
+                    None,
+                    true,
+                    None,
+                );
+                confirm.model_id = m.id.clone();
+                confirm.input = m.input.clone();
+                confirm.catalog_input = m.catalog_input.clone();
+                confirm.pdf_text_only = Some(m.pdf_text_only);
+                confirm.context_input = m.context_window.map(|n| n.to_string()).unwrap_or_default();
+                confirm.max_output_input = m.max_tokens.map(|n| n.to_string()).unwrap_or_default();
+                confirm.advanced_open = true;
+                confirm.editing = true;
+                confirm.field = ConfirmField::Input;
+                state.view = View::ModelConfirm(confirm);
+            }
+        }
+        KeyCode::Char('e') if control => {
+            view.edit = models.get(selected).map(|model| ContextEdit {
+                model_id: model.id.clone(),
+                input: model
+                    .context_window
+                    .map(|n| n.to_string())
+                    .unwrap_or_default(),
+            });
+        }
         KeyCode::Up => view.selected = selected.saturating_sub(1),
         KeyCode::Down => {
             view.selected = (selected + 1).min(models.len().saturating_sub(1));
@@ -2791,6 +3253,7 @@ fn handle_fetched_models_key(
                 let provider_id = fetched.draft.resolved_id();
                 state.view = View::ProviderModels(ProviderModelsState {
                     provider_id,
+                    edit: None,
                     filter: String::new(),
                     selected: 0,
                     error: None,
@@ -2823,44 +3286,53 @@ fn handle_fetched_models_key(
             }
         }
         KeyCode::Enter => {
-            let current_model = shown.get(cursor).map(|&idx| fetched.models[idx].clone());
-            let mut chosen: Vec<ListedModel> = Vec::new();
-            if fetched.selected_ids.is_empty() {
-                if let Some(model) = current_model {
-                    chosen.push(model);
-                }
-            } else {
-                // Current highlighted model comes first when it is also selected.
-                if let Some(current) = current_model
-                    .as_ref()
-                    .filter(|m| fetched.selected_ids.iter().any(|id| id == &m.id))
-                {
+            let saved = fetched.saved_ids(&state.providers);
+            let mut chosen: Vec<_> = fetched
+                .selected_ids
+                .iter()
+                .filter(|id| !saved.contains(id))
+                .filter_map(|id| fetched.models.iter().find(|m| m.id == *id).cloned())
+                .collect();
+            let removed_ids: Vec<_> = saved
+                .into_iter()
+                .filter(|id| !fetched.selected_ids.contains(id))
+                .collect();
+            if let Some(&idx) = shown.get(cursor) {
+                let current = &fetched.models[idx];
+                if !fetched.from_existing_provider && chosen.is_empty() {
                     chosen.push(current.clone());
-                }
-                for id in &fetched.selected_ids {
-                    if chosen.iter().any(|m| &m.id == id) {
-                        continue;
-                    }
-                    if let Some(model) = fetched.models.iter().find(|m| &m.id == id) {
-                        chosen.push(model.clone());
-                    }
+                } else if let Some(pos) = chosen.iter().position(|m| m.id == current.id) {
+                    chosen[..=pos].rotate_right(1);
                 }
             }
-            if chosen.is_empty() {
-                fetched.error = Some("No model selected".into());
+            if chosen.is_empty() && removed_ids.is_empty() {
+                fetched.error = Some(if fetched.from_existing_provider {
+                    "No changes. Press Space to add or remove a model.".into()
+                } else {
+                    "No model selected".into()
+                });
                 return Ok(Action::Continue);
             }
             let View::FetchedModels(fetched) = std::mem::replace(&mut state.view, View::Overview) else {
                 unreachable!()
             };
-            let draft = fetched.draft.clone();
-            let from_existing = fetched.from_existing_provider;
-            state.view = View::ModelConfirm(ModelConfirmState::from_selected(
-                draft,
-                chosen,
-                Some(fetched),
-                from_existing,
-            ));
+            if chosen.is_empty() {
+                state.view = View::ConfirmDelete(DeleteTarget::Models {
+                    provider_id: fetched.draft.resolved_id(),
+                    model_ids: removed_ids,
+                    fetched: Some(Box::new(fetched)),
+                });
+            } else {
+                let from_existing = fetched.from_existing_provider;
+                let mut confirm = ModelConfirmState::from_selected(
+                    fetched.draft.clone(),
+                    chosen,
+                    Some(fetched),
+                    from_existing,
+                );
+                confirm.selection_removals = from_existing.then_some(removed_ids);
+                state.view = View::ModelConfirm(confirm);
+            }
         }
         KeyCode::Backspace => {
             fetched.filter.pop();
@@ -2895,8 +3367,8 @@ async fn handle_model_confirm_key(
                 return Ok(Action::Continue);
             }
             KeyCode::Char('f') => {
-                let (draft, from_existing) = match &state.view {
-                    View::ModelConfirm(c) => (c.draft.clone(), c.from_existing_provider),
+                let draft = match &state.view {
+                    View::ModelConfirm(c) => c.draft.clone(),
                     _ => return Ok(Action::Continue),
                 };
                 let _ = render_status_screen(
@@ -2905,17 +3377,7 @@ async fn handle_model_confirm_key(
                     &format!("Fetching models from {}…", draft.address),
                 );
                 match fetch_models_for_draft(&draft).await {
-                    Ok(models) => {
-                        state.view = View::FetchedModels(FetchedModelsState {
-                            draft,
-                            models,
-                            selected_ids: Vec::new(),
-                            filter: String::new(),
-                            cursor: 0,
-                            from_existing_provider: from_existing,
-                            error: None,
-                        });
-                    }
+                    Ok(models) => state.show_fetched_models(draft, models),
                     Err(error) => {
                         if let View::ModelConfirm(confirm) = &mut state.view {
                             confirm.error = Some(format!("Could not fetch models: {error:#}"));
@@ -2958,6 +3420,7 @@ async fn handle_model_confirm_key(
             } else if confirm.from_existing_provider {
                 state.view = View::ProviderModels(ProviderModelsState {
                     provider_id: confirm.draft.resolved_id(),
+                    edit: None,
                     filter: String::new(),
                     selected: 0,
                     error: None,
@@ -3038,22 +3501,11 @@ async fn handle_model_confirm_key(
                 confirm.prev_field();
             }
         }
-        KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') => {
-            if let View::ModelConfirm(confirm) = &mut state.view {
-                if confirm.advanced_open && confirm.field == ConfirmField::SeesImages {
-                    confirm.sees_images = match confirm.sees_images {
-                        Some(true) => Some(false),
-                        Some(false) => Some(true),
-                        None => Some(true),
-                    };
-                }
-            }
-        }
         KeyCode::Backspace => {
             if let View::ModelConfirm(confirm) = &mut state.view {
                 confirm.error = None;
                 match confirm.field {
-                    ConfirmField::Model if confirm.extra_models.is_empty() => {
+                    ConfirmField::Model if !confirm.editing && confirm.extra_models.is_empty() => {
                         confirm.model_id.pop();
                     }
                     ConfirmField::ContextBudget => {
@@ -3070,7 +3522,8 @@ async fn handle_model_confirm_key(
             if let View::ModelConfirm(confirm) = &mut state.view {
                 confirm.error = None;
                 match confirm.field {
-                    ConfirmField::Model if confirm.extra_models.is_empty() => {
+                    ConfirmField::Input => confirm.toggle(ch),
+                    ConfirmField::Model if !confirm.editing && confirm.extra_models.is_empty() => {
                         confirm.model_id.push(ch);
                     }
                     ConfirmField::ContextBudget if ch.is_ascii_digit() => {
@@ -3097,13 +3550,22 @@ async fn handle_confirm_delete_key(
     match code {
         KeyCode::Esc => {
             let prev = std::mem::replace(&mut state.view, View::Overview);
-            if let View::ConfirmDelete(DeleteTarget::Model { provider_id, .. }) = prev {
-                state.view = View::ProviderModels(ProviderModelsState {
-                    provider_id,
-                    filter: String::new(),
-                    selected: 0,
-                    error: None,
-                });
+            if let View::ConfirmDelete(DeleteTarget::Models {
+                provider_id,
+                fetched,
+                ..
+            }) = prev
+            {
+                state.view = match fetched {
+                    Some(fetched) => View::FetchedModels(*fetched),
+                    None => View::ProviderModels(ProviderModelsState {
+                        provider_id,
+                        edit: None,
+                        filter: String::new(),
+                        selected: 0,
+                        error: None,
+                    }),
+                };
             }
         }
         KeyCode::Enter => {
@@ -3122,23 +3584,26 @@ async fn handle_confirm_delete_key(
                         state.reload(paths, session)?;
                         state.notice = Some(format!("Deleted {name}"));
                     }
-                    DeleteTarget::Model {
+                    DeleteTarget::Models {
                         provider_id,
-                        model_id,
+                        model_ids,
+                        fetched,
                     } => {
-                        let mut manager = ConfigManager::new(paths.data_dir.clone());
-                        manager.reload()?;
-                        manager.update_config(|c| {
-                            if let Some(p) = c.providers.iter_mut().find(|p| p.id == provider_id) {
-                                p.models.retain(|m| m.id != model_id);
-                            }
-                        })?;
-                        state.reload(paths, session)?;
+                        let result = save_model_changes(paths, &provider_id, &model_ids, vec![]);
+                        let error = result.err().map(|e| format!("{e:#}"));
+                        if error.is_none() {
+                            state.reload(paths, session)?;
+                        } else if let Some(mut fetched) = fetched {
+                            fetched.error = error;
+                            state.view = View::FetchedModels(*fetched);
+                            return Ok(Action::Continue);
+                        }
                         state.view = View::ProviderModels(ProviderModelsState {
                             provider_id,
+                            edit: None,
                             filter: String::new(),
                             selected: 0,
-                            error: None,
+                            error,
                         });
                     }
                 }
@@ -3161,6 +3626,113 @@ mod tests {
         p.api_key = Some("sk-test".into());
         apply_protocol_to_provider(&mut p, protocol, protocol.default_wire_protocol());
         p
+    }
+
+    #[test]
+    fn context_edit_rejects_invalid_or_missing_targets_and_clears_blank() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path().to_path_buf()).unwrap();
+        let mut provider =
+            sample_provider("target", "Target", Protocol::OpenAI, "http://127.0.0.1:1");
+        provider.models[0].context_window = Some(128_000);
+        let mut edit = ContextEdit {
+            model_id: provider.models[0].id.clone(),
+            input: String::new(),
+        };
+        ConfigManager::new(paths.data_dir.clone())
+            .add_provider(provider)
+            .unwrap();
+        let mut expected = paths.read_config().unwrap();
+        for invalid in ["0", "-1", "1.5", "4294967296"] {
+            edit.input = invalid.into();
+            assert!(edit.save(&paths, "target").is_err());
+        }
+        edit.input.clear();
+        assert!(edit.save(&paths, "missing").is_err());
+        assert_eq!(json!(paths.read_config().unwrap()), json!(expected));
+        assert_eq!(edit.save(&paths, "target").unwrap(), None);
+        expected.providers.last_mut().unwrap().models[0].context_window = None;
+        assert_eq!(json!(paths.read_config().unwrap()), json!(expected));
+    }
+
+    #[tokio::test]
+    async fn context_edit_saves_only_filtered_model_and_preserves_selection_on_cancel() {
+        use clap::Parser;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path().join("data")).unwrap();
+        let mut provider =
+            sample_provider("target", "Target", Protocol::OpenAI, "http://127.0.0.1:1");
+        let mut shared = provider.models[0].clone();
+        shared.id = "shared".into();
+        shared.name = "Match two".into();
+        shared.context_window = None;
+        let mut first = shared.clone();
+        first.id = "match-one".into();
+        first.name = "First".into();
+        first.context_window = Some(64_000);
+        provider.models.push(first);
+        provider.models.push(shared);
+        let mut other = provider.clone();
+        other.id = "other".into();
+        other.name = "Other".into();
+        ConfigManager::new(paths.data_dir.clone())
+            .update_config(|c| {
+                c.providers = vec![other, provider];
+                c.default_provider_id = Some("other".into());
+            })
+            .unwrap();
+        let selection = interactive_config::select(&paths, "other", "shared").unwrap();
+        let cli = crate::args::Cli::parse_from(["dcl", "--print"]);
+        let mut session = Session::open(&cli, &paths, selection, None).await.unwrap();
+        let mut state = PanelState::load(&paths, &session).unwrap();
+        state.view = View::ProviderModels(ProviderModelsState {
+            provider_id: "target".into(),
+            filter: "match".into(),
+            selected: 1,
+            edit: None,
+            error: None,
+        });
+        let mut screen = Screen::default();
+        macro_rules! key {
+            ($code:expr, $control:expr) => {
+                handle_provider_models_key(
+                    &paths,
+                    &mut session,
+                    &mut state,
+                    &mut screen,
+                    $code,
+                    $control,
+                )
+                .await
+                .unwrap()
+            };
+        }
+        let mut expected = paths.read_config().unwrap();
+        key!(KeyCode::Char('e'), true);
+        for ch in "1050000".chars() {
+            key!(KeyCode::Char(ch), false);
+        }
+        key!(KeyCode::Enter, false);
+        expected.providers[1].models[2].context_window = Some(1_050_000);
+        assert_eq!(json!(paths.read_config().unwrap()), json!(expected));
+        assert_eq!(session.binding_state().provider_id, "other");
+        assert_eq!(session.binding_state().model, "shared");
+
+        key!(KeyCode::Char('e'), true);
+        let (lines, row, col) = render(&state, 80, 24);
+        assert_eq!(lines[row].0, "  Context budget: 1050000");
+        assert_eq!(col, lines[row].0.len());
+        key!(KeyCode::Backspace, false);
+        handle_paste(&mut state, "2");
+        assert_eq!(render(&state, 80, 24).0[row].0, "  Context budget: 1050002");
+        key!(KeyCode::Esc, false);
+        let View::ProviderModels(view) = &state.view else {
+            panic!("expected models list");
+        };
+        assert!(view.edit.is_none());
+        assert_eq!(view.selected, 1);
+        assert_eq!(view.filter, "match");
+        assert_eq!(json!(paths.read_config().unwrap()), json!(expected));
     }
 
     #[test]
@@ -3209,7 +3781,7 @@ mod tests {
                 name: None,
                 context_window: Some(1_000_000),
                 max_tokens: Some(131_072),
-                supports_vision: None,
+                input: None,
                 capabilities: Vec::new(),
             }],
             None,
@@ -3271,6 +3843,64 @@ mod tests {
         assert_eq!(models[0].id, "GLM-5.3");
     }
 
+    /// A refused key or an unreachable address keeps a new provider on its
+    /// form; an endpoint without a model list still allows manual entry.
+    #[tokio::test]
+    async fn only_a_failed_connection_blocks_a_new_provider() {
+        use axum::{routing::get, Json, Router};
+        let router = Router::new()
+            .route(
+                "/bad/v1/models",
+                get(|| async {
+                    (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        Json(json!({"error": "invalid key"})),
+                    )
+                }),
+            )
+            .route(
+                "/nolist/v1/models",
+                get(|| async { (axum::http::StatusCode::NOT_FOUND, Json(json!({}))) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let unreachable = closed.local_addr().unwrap();
+        drop(closed);
+
+        let preset = CONNECTION_PRESETS
+            .iter()
+            .find(|preset| preset.id == "moark")
+            .expect("MoArk connection preset");
+        for (url, blocks, field) in [
+            (
+                format!("http://{address}/bad/v1"),
+                true,
+                Some(FormField::Key),
+            ),
+            (
+                format!("http://{unreachable}/v1"),
+                true,
+                Some(FormField::Address),
+            ),
+            (format!("http://{address}/nolist/v1"), false, None),
+        ] {
+            let mut draft = ConnectionDraft::from_preset(preset, false);
+            draft.address = url.clone();
+            draft.key_input = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCD".into();
+            let error = fetch_models_for_draft(&draft).await.unwrap_err();
+            assert_eq!(blocks_new_provider(&error), blocks, "{url}: {error:#}");
+            let rejected =
+                model_listing::connection_rejected(&error).map(|rejection| match rejection {
+                    model_listing::ConnectionRejected::Credential(_) => FormField::Key,
+                    model_listing::ConnectionRejected::Unreachable(_) => FormField::Address,
+                });
+            assert_eq!(rejected, field, "{url}");
+            assert!(!format!("{error:#}").contains("ABCDEFGHIJ"), "{error:#}");
+        }
+    }
+
     #[test]
     fn connection_presets_start_with_opencode_using_responses_protocol() {
         let first = &CONNECTION_PRESETS[0];
@@ -3286,6 +3916,7 @@ mod tests {
     #[test]
     fn overview_renders_connected_and_add_a_connection_sections() {
         let state = PanelState {
+            third_party: Default::default(),
             tab: Tab::Provider,
             view: View::Overview,
             providers: vec![sample_provider(
@@ -3343,6 +3974,7 @@ mod tests {
             tab: Tab::Provider,
             view: View::Overview,
             providers: vec![responses, chat],
+            third_party: Default::default(),
             active_provider_id: "fixture-responses".into(),
             active_model_id: "model-0".into(),
             filter: "fixture".into(),
@@ -3427,10 +4059,10 @@ mod tests {
         assert_eq!(draft.effective_wire_protocol(), "openai-codex-responses");
 
         let mut confirm = ModelConfirmState::manual(draft, None, false, None);
-        confirm.model_id = "gpt-6.2-astra".into();
+        confirm.model_id = "gpt-6.3-astra".into();
         let (provider_id, model_id) = save_provider_and_models(&paths, &confirm).unwrap();
         assert_eq!(provider_id, "codex-proxy");
-        assert_eq!(model_id, "gpt-6.2-astra");
+        assert_eq!(model_id, "gpt-6.3-astra");
 
         let saved = paths.read_config().unwrap();
         let provider = saved
@@ -3439,6 +4071,7 @@ mod tests {
             .find(|p| p.id == "codex-proxy")
             .unwrap();
         assert_eq!(provider.provider_type, "openai");
+        assert_eq!(provider.models[0].context_window, Some(258_000));
         assert_eq!(
             provider.models[0].api.as_deref(),
             Some("openai-codex-responses")
@@ -3452,6 +4085,139 @@ mod tests {
         );
     }
 
+    async fn open_fetched(
+        paths: &RuntimePaths,
+        provider: ProviderConfig,
+        ids: &[&str],
+    ) -> (PanelState, Session) {
+        use clap::Parser;
+        let draft = ConnectionDraft::from_provider(&provider);
+        ConfigManager::new(paths.data_dir.clone())
+            .add_provider(provider)
+            .unwrap();
+        let selection = interactive_config::select(paths, "target", "deepseek-v4-pro").unwrap();
+        let cli = crate::args::Cli::parse_from(["dcl", "--print"]);
+        let session = Session::open(&cli, paths, selection, None).await.unwrap();
+        let mut state = PanelState::load(paths, &session).unwrap();
+        let models = ids
+            .iter()
+            .map(|id| ListedModel {
+                id: id.to_string(),
+                name: None,
+                context_window: Some(123_000),
+                max_tokens: Some(4096),
+                input: Some(vec!["text".into()]),
+                capabilities: vec![],
+            })
+            .collect();
+        state.show_fetched_models(draft, models);
+        (state, session)
+    }
+
+    #[tokio::test]
+    async fn fetched_models_preselect_and_save_only_checked_changes_across_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path().join("data")).unwrap();
+        let mut provider =
+            sample_provider("target", "Target", Protocol::OpenAI, "http://127.0.0.1:1");
+        provider.models[0].context_window = Some(987_000);
+        provider.models[0].input = Some(vec!["text".into(), "pdf".into()]);
+        for id in ["old", "manual", "disabled"] {
+            let mut model = provider.models[0].clone();
+            model.id = id.into();
+            model.enabled = id != "disabled";
+            provider.models.push(model);
+        }
+        let (mut state, _) = open_fetched(
+            &paths,
+            provider.clone(),
+            &["deepseek-v4-pro", "disabled", "new", "old"],
+        )
+        .await;
+        let (lines, _, _) = render(&state, 100, 24);
+        for text in [
+            "[x] 2",
+            "[x] deepseek-v4-pro",
+            "[x] old",
+            "[ ] disabled",
+            "[ ] new",
+        ] {
+            assert!(lines.iter().any(|(line, _)| line.contains(text)), "{text}");
+        }
+        handle_fetched_models_key(&mut state, KeyCode::Enter, false).unwrap();
+        assert!(matches!(state.view, View::FetchedModels(_)));
+        handle_paste(&mut state, "old");
+        handle_fetched_models_key(&mut state, KeyCode::Char(' '), false).unwrap();
+        for _ in 0..3 {
+            handle_fetched_models_key(&mut state, KeyCode::Backspace, false).unwrap();
+        }
+        handle_paste(&mut state, "new");
+        handle_fetched_models_key(&mut state, KeyCode::Char(' '), false).unwrap();
+        handle_fetched_models_key(&mut state, KeyCode::Enter, false).unwrap();
+        let View::ModelConfirm(confirm) = &state.view else {
+            panic!("expected changes for review");
+        };
+        assert_eq!(confirm.model_id, "new");
+        assert!(confirm.extra_models.is_empty());
+        assert!(render_model_confirm(confirm, 100)
+            .0
+            .iter()
+            .any(|(line, _)| line.contains("Remove (1): old")));
+        assert_eq!(
+            json!(paths.read_config().unwrap().providers[0]),
+            json!(provider)
+        );
+        config::save_default_model(&paths, "target", "old").unwrap();
+        save_provider_and_models(&paths, confirm).unwrap();
+        let saved = paths.read_config().unwrap();
+        let models = &saved.providers[0].models;
+        provider.models.remove(1);
+        assert_eq!(json!(&models[..3]), json!(provider.models));
+        assert_eq!(models.len(), 4);
+        assert_eq!(models[3].id, "new");
+        assert_eq!(models[3].context_window, Some(123_000));
+        assert_eq!(config::default_model(&paths).unwrap().1, "deepseek-v4-pro");
+    }
+
+    #[tokio::test]
+    async fn fetched_models_uncheck_all_cancel_retry_and_remove_without_adding_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path().join("data")).unwrap();
+        let provider = sample_provider("target", "Target", Protocol::OpenAI, "http://127.0.0.1:1");
+        let (mut state, mut session) =
+            open_fetched(&paths, provider, &["deepseek-v4-pro", "new"]).await;
+        config::save_default_model(&paths, "target", "deepseek-v4-pro").unwrap();
+        let before = json!(paths.read_config().unwrap());
+        handle_fetched_models_key(&mut state, KeyCode::Char(' '), false).unwrap();
+        handle_fetched_models_key(&mut state, KeyCode::Down, false).unwrap();
+        handle_fetched_models_key(&mut state, KeyCode::Enter, false).unwrap();
+        assert!(matches!(state.view, View::ConfirmDelete(_)));
+        handle_confirm_delete_key(&paths, &mut session, &mut state, KeyCode::Esc)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&state.view, View::FetchedModels(f) if f.selected_ids.is_empty() && f.cursor == 1)
+        );
+        assert_eq!(json!(paths.read_config().unwrap()), before);
+
+        handle_fetched_models_key(&mut state, KeyCode::Enter, false).unwrap();
+        config::FAIL_PREFERENCE_COMMIT.with(|flag| flag.set(true));
+        handle_confirm_delete_key(&paths, &mut session, &mut state, KeyCode::Enter)
+            .await
+            .unwrap();
+        assert!(matches!(&state.view, View::FetchedModels(f) if f.error.is_some()));
+        assert_eq!(json!(paths.read_config().unwrap()), before);
+        assert_eq!(config::default_model(&paths).unwrap().1, "deepseek-v4-pro");
+
+        handle_fetched_models_key(&mut state, KeyCode::Enter, false).unwrap();
+        handle_confirm_delete_key(&paths, &mut session, &mut state, KeyCode::Enter)
+            .await
+            .unwrap();
+        assert!(matches!(state.view, View::ProviderModels(_)));
+        assert!(paths.read_config().unwrap().providers[0].models.is_empty());
+        assert!(config::default_model(&paths).is_none());
+    }
+
     #[test]
     fn fetched_models_filter_and_space_selection_work_together() {
         let fetched = FetchedModelsState {
@@ -3462,7 +4228,7 @@ mod tests {
                     name: None,
                     context_window: None,
                     max_tokens: None,
-                    supports_vision: None,
+                    input: None,
                     capabilities: Vec::new(),
                 },
                 ListedModel {
@@ -3470,7 +4236,7 @@ mod tests {
                     name: None,
                     context_window: Some(1_000_000),
                     max_tokens: Some(384_000),
-                    supports_vision: Some(false),
+                    input: Some(vec!["text".into()]),
                     capabilities: Vec::new(),
                 },
                 ListedModel {
@@ -3478,7 +4244,7 @@ mod tests {
                     name: None,
                     context_window: Some(1_000_000),
                     max_tokens: Some(384_000),
-                    supports_vision: Some(true),
+                    input: Some(vec!["text".into(), "image".into()]),
                     capabilities: Vec::new(),
                 },
             ],
@@ -3494,8 +4260,8 @@ mod tests {
         let text: String = lines.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>().join("\n");
         assert!(text.contains("[x] 1 \u{b7} filter: deepseek"));
         assert!(text.contains("[x] deepseek-v4-pro"));
-        assert!(text.contains("context budget 1000.0K \u{b7} sees images no"));
-        assert!(text.contains("context budget 1000.0K \u{b7} sees images yes"));
+        assert!(text.contains(&input_meta(Some(vec!["text".into()]))));
+        assert!(text.contains(&input_meta(Some(vec!["text".into(), "image".into()]))));
         assert!(!text.contains("beam-free"));
     }
 
@@ -3515,7 +4281,7 @@ mod tests {
                 name: None,
                 context_window: Some(1_000_000),
                 max_tokens: Some(384_000),
-                supports_vision: Some(false),
+                input: Some(vec!["text".into()]),
                 capabilities: Vec::new(),
             }],
             None,
@@ -3525,7 +4291,7 @@ mod tests {
         let text: String = lines.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>().join("\n");
         assert!(text.contains("> Model     deepseek-v4-pro"));
         assert!(text.contains("context budget 1000.0K \u{b7} max output 384.0K"));
-        assert!(text.contains("sees images \u{b7} no"));
+        assert!(text.contains(&input_meta(Some(vec!["text".into()]))));
         assert!(text.contains("capabilities not declared"));
         assert!(text.contains("[ enter connect and use ]"));
         assert!(text.contains("[ ^s save only ]"));
@@ -3540,12 +4306,30 @@ mod tests {
         assert_eq!(provider.models[0].api.as_deref(), Some("openai-responses"));
         assert_eq!(provider.models[0].context_window, Some(1_000_000));
         assert_eq!(provider.models[0].max_tokens, Some(384_000));
-        assert_eq!(provider.models[0].supports_vision, Some(false));
+        assert_eq!(
+            provider.models[0].catalog_input.as_ref().unwrap(),
+            &["text"]
+        );
+        let mut confirm = confirm;
+        for key in ['3', '4', '5', '6'] {
+            confirm.toggle(key);
+        }
+        save_provider_and_models(&paths, &confirm).unwrap();
+        let saved = paths.read_config().unwrap();
+        let saved = &saved.providers[0].models[0];
+        assert_eq!(
+            saved.input.as_ref().unwrap(),
+            &["text", "pdf", "audio", "video"]
+        );
+        assert!(saved.pdf_text_only);
+        confirm.toggle('0');
+        assert!(confirm.input.is_none());
     }
 
     #[test]
     fn fetched_models_key_handling_filters_selects_and_confirms() {
         let mut state = PanelState {
+            third_party: Default::default(),
             tab: Tab::Provider,
             view: View::FetchedModels(FetchedModelsState {
                 draft: ConnectionDraft::from_preset(&CONNECTION_PRESETS[0], false),
@@ -3555,7 +4339,7 @@ mod tests {
                         name: None,
                         context_window: None,
                         max_tokens: None,
-                        supports_vision: None,
+                        input: None,
                         capabilities: Vec::new(),
                     },
                     ListedModel {
@@ -3563,7 +4347,7 @@ mod tests {
                         name: None,
                         context_window: Some(1_000_000),
                         max_tokens: Some(384_000),
-                        supports_vision: Some(false),
+                        input: Some(vec!["text".into()]),
                         capabilities: Vec::new(),
                     },
                     ListedModel {
@@ -3571,7 +4355,7 @@ mod tests {
                         name: None,
                         context_window: Some(1_000_000),
                         max_tokens: Some(384_000),
-                        supports_vision: Some(true),
+                        input: Some(vec!["text".into(), "image".into()]),
                         capabilities: Vec::new(),
                     },
                 ],
@@ -3601,7 +4385,7 @@ mod tests {
                 assert_eq!(confirm.model_id, "deepseek-v4-pro");
                 assert_eq!(confirm.context_input, "1000000");
                 assert_eq!(confirm.max_output_input, "384000");
-                assert_eq!(confirm.sees_images, Some(false));
+                assert_eq!(confirm.catalog_input.as_ref().unwrap(), &["text"]);
             }
             _ => panic!("expected ModelConfirm view"),
         }

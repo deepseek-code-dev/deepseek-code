@@ -1,10 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { X } from 'lucide-react';
+import { AlertTriangle, X } from 'lucide-react';
 import { getSearchSettings, type SearchSettings } from '../api';
-
-export const WEB_SEARCH_REMINDER_LINE =
-  'Web search not configured · run /search-config to set up DeepSeek, OpenAI, or Anthropic';
+import { useI18n } from '../hooks/useI18n';
 
 export function isSearchConfigured(settings: SearchSettings): boolean {
   return Boolean(
@@ -15,6 +13,7 @@ export function isSearchConfigured(settings: SearchSettings): boolean {
 }
 
 export default function SearchStartupReminder() {
+  const { t } = useI18n();
   const location = useLocation();
   const navigate = useNavigate();
   const [missing, setMissing] = useState(false);
@@ -46,27 +45,27 @@ export default function SearchStartupReminder() {
   return (
     <div
       role="status"
-      className="mx-4 mt-2 mb-1 px-3.5 py-2 rounded-lg border border-amber-500/30 bg-amber-500/10 text-deepseek-text text-xs flex items-start justify-between gap-3 shrink-0"
+      className="mx-4 mt-3 mb-1 flex shrink-0 items-center gap-3 rounded-lg border border-warning/30 bg-warning-subtle px-3 py-2 text-[13px] text-deepseek-text"
     >
-      <div className="min-w-0">
-        <div className="font-semibold text-amber-600 dark:text-amber-400">System Reminder</div>
-        <div className="mt-0.5 text-deepseek-textSecondary">
-          - {WEB_SEARCH_REMINDER_LINE}
-        </div>
+      <AlertTriangle size={15} className="shrink-0 text-warning" />
+      <div className="min-w-0 flex-1 truncate">
+        <span className="font-medium">{t('searchReminder.title')}</span>
+        <span className="mx-1.5 text-deepseek-textTertiary">·</span>
+        <span className="text-deepseek-textSecondary">{t('searchReminder.line')}</span>
       </div>
-      <div className="flex items-center gap-1.5 shrink-0 pt-0.5">
+      <div className="flex shrink-0 items-center gap-1">
         <button
           type="button"
           onClick={() => navigate('/settings?tab=search')}
-          className="px-2.5 py-1 rounded-md bg-deepseek-input hover:bg-black/5 dark:hover:bg-white/10 border border-deepseek-border text-deepseek-text font-medium transition-colors"
+          className="btn btn-secondary h-7 px-2.5 text-[12px]"
         >
-          Configure
+          {t('searchReminder.configure')}
         </button>
         <button
           type="button"
-          aria-label="Dismiss reminder"
+          aria-label={t('searchReminder.dismiss')}
           onClick={() => setDismissed(true)}
-          className="p-1 rounded-md text-deepseek-textSecondary hover:text-deepseek-text hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+          className="btn-icon"
         >
           <X size={14} />
         </button>

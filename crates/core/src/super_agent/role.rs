@@ -188,7 +188,7 @@ mod tests {
                 TaskSpec {
                     title: "Membership".into(),
                     workspace: store.data_dir().into(),
-                    targets: vec![],
+                    targets: vec![store.data_dir().to_string_lossy().into_owned()],
                     goal: "bind an admitted Tester".into(),
                     requirements: vec![],
                     acceptance_criteria: vec![],

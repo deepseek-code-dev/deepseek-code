@@ -1,3 +1,4 @@
+pub mod accounts;
 pub mod im_runtime;
 pub mod routes;
 pub mod server_mode;
@@ -10,6 +11,7 @@ use crate::db::session_store::Stores;
 use crate::engine::EnginePool;
 use crate::fs::FileOperations;
 use crate::git::GitIntegration;
+use crate::knowledge::KnowledgeBase;
 use crate::logger::Logger;
 use crate::mcp::{McpServerManager, McpServerConfig};
 use crate::memory::{MemExClient, MemorySearchRequest, MemoryIngestRequest, MemoryItem, MemoryStats, ContextManager};
@@ -63,6 +65,16 @@ static LOCAL_ENDPOINT: std::sync::RwLock<Option<(u16, String)>> = std::sync::RwL
 
 pub fn local_endpoint() -> Option<(u16, String)> {
     LOCAL_ENDPOINT.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// A confined account's workspace, used when a request names no directory so
+/// that commands do not start in the server's own directory.
+fn confined_cwd() -> Option<String> {
+    deepseek_code_core::runtime::confined_workspace().map(|dir| dir.to_string_lossy().into_owned())
+}
+
+fn request_cwd(cwd: Option<String>) -> String {
+    cwd.or_else(confined_cwd).unwrap_or_else(|| ".".to_string())
 }
 
 pub fn set_sse_content_type(response: &mut axum::response::Response) {
@@ -211,6 +223,7 @@ pub struct BridgeServer {
     preview_engine: Arc<PreviewEngine>,
     analytics_store: Arc<AnalyticsStore>,
     context_manager: Arc<Mutex<ContextManager>>,
+    knowledge: tokio::sync::OnceCell<Arc<KnowledgeBase>>,
     data_dir: Arc<PathBuf>,
 }
 
@@ -351,6 +364,7 @@ impl BridgeServer {
             preview_engine,
             analytics_store,
             context_manager,
+            knowledge: Default::default(),
             data_dir: Arc::new(data_dir),
         }
     }
@@ -368,21 +382,26 @@ impl BridgeServer {
         self.permission_manager.clone()
     }
 
+    /// Native commands and HTTP routes must see the same in-memory nodes.
+    pub async fn knowledge_base(&self) -> Arc<KnowledgeBase> {
+        self.knowledge
+            .get_or_init(|| async {
+                let dir = crate::data_layout::DataLayout::from_root(self.data_dir.as_path()).knowledge();
+                let kb = KnowledgeBase::new(dir);
+                kb.load().await;
+                Arc::new(kb)
+            })
+            .await
+            .clone()
+    }
+
     pub async fn start(&self, port: u16) -> Result<()> {
         self.serve(server_mode::ServeOptions::local(port)).await
     }
 
-    /// Serves the Bridge with explicit network options (see `server_mode`).
-    pub async fn serve(&self, mut options: server_mode::ServeOptions) -> Result<()> {
-        options.validate()?;
-        // `ServeOptions` starts with metrics off; the environment can opt in for
-        // Desktop and `dc-server` alike without a code change.
-        options.enable_metrics |= server_mode::metrics_enabled_from_env();
-        if let Err(e) = self.mcp_server_manager.initialize().await {
-            tracing::error!(module = "Bridge", "Failed to initialize MCP server manager: {}", e);
-        }
-
-        let state: AppState = AppState {
+    /// The shared state every route handler receives.
+    fn app_state(&self) -> AppState {
+        AppState {
             engine_pool: self.engine_pool.clone(),
             mcp_manager: self.mcp_server_manager.clone(),
             stream_manager: self.stream_manager.clone(),
@@ -408,7 +427,8 @@ impl BridgeServer {
             analytics_store: self.analytics_store.clone(),
             context_manager: self.context_manager.clone(),
             git_integration: Arc::new(GitIntegration::new(
-                std::env::current_dir().unwrap_or_default(),
+                deepseek_code_core::runtime::confined_workspace()
+                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_default()),
             )),
             permission_manager: self.permission_manager.clone(),
             generation_runs: Arc::default(),
@@ -423,7 +443,44 @@ impl BridgeServer {
                 self.native_engine.clone(),
                 self.config_manager.clone(),
             ),
-        };
+        }
+    }
+
+    /// The API of one account on a multi-user server. The caller authenticates
+    /// requests, applies CORS and serves the web UI, so this router has none of
+    /// those layers and no login routes of its own.
+    pub async fn tenant_router(
+        &self,
+        https: bool,
+        mcp: Option<Arc<routes::mcp_endpoint::McpEndpoint>>,
+        enable_metrics: bool,
+    ) -> axum::Router {
+        if let Err(e) = self.mcp_server_manager.initialize().await {
+            tracing::error!(module = "Bridge", "Failed to initialize MCP server manager: {}", e);
+        }
+        let mut app = routes::build_all_routes(self.knowledge_base().await).merge(routes::github::routes(https));
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        {
+            app = app.merge(routes::tts::routes(&self.data_dir));
+        }
+        if let Some(endpoint) = mcp {
+            app = app.merge(routes::mcp_endpoint::routes(endpoint));
+        }
+        app.layer(axum::extract::Extension(MetricsEndpoint { enabled: enable_metrics }))
+            .with_state(self.app_state())
+    }
+
+    /// Serves the Bridge with explicit network options (see `server_mode`).
+    pub async fn serve(&self, mut options: server_mode::ServeOptions) -> Result<()> {
+        options.validate()?;
+        // `ServeOptions` starts with metrics off; the environment can opt in for
+        // Desktop and `dc-server` alike without a code change.
+        options.enable_metrics |= server_mode::metrics_enabled_from_env();
+        if let Err(e) = self.mcp_server_manager.initialize().await {
+            tracing::error!(module = "Bridge", "Failed to initialize MCP server manager: {}", e);
+        }
+
+        let state = self.app_state();
         tracing::info!(module = "Bridge", "Database manager ready");
 
         let allowed_origins: Vec<String> = [
@@ -495,9 +552,13 @@ impl BridgeServer {
             }
         });
 
-        let mut app = routes::build_all_routes()
+        let mut app = routes::build_all_routes(self.knowledge_base().await)
             .merge(server_mode_routes(policy.clone(), options.is_https()))
             .merge(routes::github::routes(options.is_https()));
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        {
+            app = app.merge(routes::tts::routes(&self.data_dir));
+        }
         if options.enable_mcp_server {
             let endpoint = Arc::new(routes::mcp_endpoint::McpEndpoint::new(
                 self.data_dir.as_ref(),
@@ -516,51 +577,63 @@ impl BridgeServer {
                     .layer(middleware::from_fn(server_mode::static_cache_headers)),
             );
         }
-        let mut app = app
+        let app = app
             .layer(auth_middleware)
             .layer(axum::extract::Extension(MetricsEndpoint {
                 enabled: options.enable_metrics,
             }))
             .layer(cors)
             .with_state(state);
-        if options.is_server_mode() {
-            // Remote clients may be on slow links. The default predicate skips
-            // event streams, images and tiny bodies, so chat streaming is unchanged.
-            app = app.layer(tower_http::compression::CompressionLayer::new());
-        }
+        serve_app(app, &options, Some(self.api_key.clone())).await
+    }
+}
 
-        let ports: Vec<u16> = if options.try_next_ports {
-            (0..5).filter_map(|offset| options.port.checked_add(offset)).collect()
-        } else {
-            vec![options.port]
-        };
-        let mut bound_port = None;
-        for attempt_port in ports.iter().copied() {
-            match tokio::net::TcpListener::bind((options.host, attempt_port)).await {
-                Ok(l) => {
-                    bound_port = Some((l, attempt_port));
-                    break;
-                }
-                Err(e) => {
-                    tracing::warn!(module = "Bridge", "Port {} bind failed: {}, trying next...", attempt_port, e);
-                }
+/// Binds the listener named by `options` and serves `app` until it stops.
+/// `local_key` is recorded with the bound port for in-process callers.
+pub async fn serve_app(
+    mut app: axum::Router,
+    options: &server_mode::ServeOptions,
+    local_key: Option<String>,
+) -> Result<()> {
+    if options.is_server_mode() {
+        // Remote clients may be on slow links. The default predicate skips
+        // event streams, images and tiny bodies, so chat streaming is unchanged.
+        app = app.layer(tower_http::compression::CompressionLayer::new());
+    }
+
+    let ports: Vec<u16> = if options.try_next_ports {
+        (0..5).filter_map(|offset| options.port.checked_add(offset)).collect()
+    } else {
+        vec![options.port]
+    };
+    let mut bound_port = None;
+    for attempt_port in ports.iter().copied() {
+        match tokio::net::TcpListener::bind((options.host, attempt_port)).await {
+            Ok(l) => {
+                bound_port = Some((l, attempt_port));
+                break;
+            }
+            Err(e) => {
+                tracing::warn!(module = "Bridge", "Port {} bind failed: {}, trying next...", attempt_port, e);
             }
         }
-        let (listener, actual_port) = bound_port.ok_or_else(|| {
-            anyhow::anyhow!("Failed to bind {} on port(s) {:?}", options.host, ports)
-        })?;
-        if actual_port != options.port {
-            tracing::warn!(module = "Bridge", "Original port {} unavailable, using port {} instead", options.port, actual_port);
-        }
-        let scheme = if options.tls.is_some() { "https" } else { "http" };
-        tracing::info!(module = "Bridge", "Server running on {}://{}:{}", scheme, options.host, actual_port);
-        *LOCAL_ENDPOINT.write().unwrap_or_else(|e| e.into_inner()) = Some((actual_port, self.api_key.clone()));
-        match &options.tls {
-            Some(tls) => server_mode::serve_tls(listener, app, tls).await?,
-            None => axum::serve(listener, app).await?,
-        }
-        Ok(())
     }
+    let (listener, actual_port) = bound_port.ok_or_else(|| {
+        anyhow::anyhow!("Failed to bind {} on port(s) {:?}", options.host, ports)
+    })?;
+    if actual_port != options.port {
+        tracing::warn!(module = "Bridge", "Original port {} unavailable, using port {} instead", options.port, actual_port);
+    }
+    let scheme = if options.tls.is_some() { "https" } else { "http" };
+    tracing::info!(module = "Bridge", "Server running on {}://{}:{}", scheme, options.host, actual_port);
+    if let Some(key) = local_key {
+        *LOCAL_ENDPOINT.write().unwrap_or_else(|e| e.into_inner()) = Some((actual_port, key));
+    }
+    match &options.tls {
+        Some(tls) => server_mode::serve_tls(listener, app, tls).await?,
+        None => axum::serve(listener, app).await?,
+    }
+    Ok(())
 }
 
 /// Login endpoints for browsers. The access token is exchanged for an HttpOnly
@@ -662,7 +735,7 @@ struct WorkspaceConfig {
 }
 
 async fn workspace_config_get() -> Json<WorkspaceConfig> {
-    let default_dir = dirs::home_dir()
+    let default_dir = deepseek_code_core::runtime::default_project_dir()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| ".".to_string());
     Json(WorkspaceConfig { default_dir })
@@ -876,7 +949,7 @@ async fn costs_usage_handler(State(state): State<AppState>) -> impl IntoResponse
 async fn tools_handler(
     Json(req): Json<ToolRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let cwd = req.cwd.clone().unwrap_or_else(|| ".".to_string());
+    let cwd = request_cwd(req.cwd.clone());
     let name = req.name.clone();
     let input = req.input.clone();
 
@@ -897,7 +970,7 @@ async fn tool_execute_handler(
     crate::metrics::TOOL_CALLS_TOTAL.inc();
     let _tool_timer = crate::metrics::TOOL_CALL_DURATION.start_timer();
 
-    let cwd = req.cwd.clone().unwrap_or_else(|| ".".to_string());
+    let cwd = request_cwd(req.cwd.clone());
     let name = req.name.clone();
     let name_log = name.clone();
     let input_log = serde_json::to_string(&req.input).unwrap_or_default();
@@ -937,18 +1010,22 @@ static UPLOAD_DIR: once_cell::sync::Lazy<std::sync::Mutex<Option<PathBuf>>> =
     once_cell::sync::Lazy::new(|| std::sync::Mutex::new(None));
 
 fn get_upload_dir() -> PathBuf {
-    let guard = UPLOAD_DIR.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(dir) = guard.as_ref() {
-        return dir.clone();
+    // An account scope (multi-user server) always uses its own directory; the
+    // cache below would otherwise hand every account the first one resolved.
+    if deepseek_code_core::runtime::scoped_data_dir().is_none() {
+        let guard = UPLOAD_DIR.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(dir) = guard.as_ref() {
+            return dir.clone();
+        }
     }
-    drop(guard);
     let default_dir = crate::app_data_dir()
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir().join("deepseek-code"));
     let default_dir =
         deepseek_code_core::data_layout::DataLayout::from_root(&default_dir).uploads();
-    let mut guard = UPLOAD_DIR.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some(default_dir.clone());
+    if deepseek_code_core::runtime::scoped_data_dir().is_none() {
+        *UPLOAD_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(default_dir.clone());
+    }
     default_dir
 }
 
@@ -1228,7 +1305,10 @@ async fn upload_local_ref_handler(
         "m4a" => "audio/mp4",
         _ => "application/octet-stream",
     };
-    let is_pdf = ext == "pdf";
+    let media = deepseek_code_core::media::sniff_file(&canonical)
+        .filter(|mime| !mime.starts_with("image/"));
+    let mime_type = media.unwrap_or(mime_type);
+    let is_pdf = mime_type == "application/pdf";
     let is_image = mime_type.starts_with("image/");
     let is_text = mime_type.starts_with("text/")
         || matches!(
@@ -1262,6 +1342,18 @@ async fn upload_local_ref_handler(
         "storedPath": stored_path,
     });
 
+    if media.is_some() {
+        let mut block = deepseek_code_core::media::from_path(&canonical)
+            .await
+            .map_err(|err| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error":format!("{file_name} not attached: {err}")})),
+                )
+            })?;
+        block["fileName"] = serde_json::json!(file_name);
+        body["mediaBlock"] = block;
+    }
     if is_pdf && file_size <= 100 * 1024 * 1024 {
         let path_for_read = canonical.clone();
         let name_for_manifest = file_name.clone();
@@ -1563,7 +1655,7 @@ pub struct SpawnRequest {
 async fn engine_spawn_handler(State(state): State<AppState>, Json(req): Json<SpawnRequest>) -> Result<Json<serde_json::Value>, StatusCode> {
     let pool = state.engine_pool.clone();
     let mut pool_guard: tokio::sync::MutexGuard<'_, EnginePool> = pool.lock().await;
-    match pool_guard.spawn_engine(&req.conv_id, &req.model, req.cwd).await {
+    match pool_guard.spawn_engine(&req.conv_id, &req.model, req.cwd.or_else(confined_cwd)).await {
         Ok(handle) => Ok(Json(serde_json::json!({
             "ok": true,
             "conv_id": handle.conv_id,
@@ -1727,7 +1819,7 @@ async fn terminal_create(State(state): State<AppState>, Json(req): Json<Terminal
         Ok(root) => root,
         Err(error) => return terminal_error(anyhow::anyhow!(error)),
     };
-    match manager.create_configured_session(req.cwd, req.shell, &root).await {
+    match manager.create_configured_session(req.cwd.or_else(confined_cwd), req.shell, &root).await {
         Ok(session) => (StatusCode::OK, Json(serde_json::to_value(session).unwrap_or_default())),
         Err(error) => terminal_error(error),
     }
@@ -1821,7 +1913,7 @@ async fn process_spawn(State(state): State<AppState>, Json(req): Json<ProcessSpa
     // Bug #12 fix: ProcessManager is internally thread-safe (Arc<Mutex<HashMap>>),
     // so we don't need to hold the outer MutexGuard during the async spawn.
     let manager = process_manager.lock().await;
-    match manager.spawn(&req.command, req.cwd.as_deref(), req.env_vars).await {
+    match manager.spawn(&req.command, req.cwd.or_else(confined_cwd).as_deref(), req.env_vars).await {
         Ok(info) => Json(serde_json::to_value(info).unwrap_or_default()),
         Err(e) => Json(serde_json::json!({ "error": format!("{}", e) })),
     }
@@ -2401,32 +2493,17 @@ async fn workflow_execute(
         base_url: provider_config.base_url.clone(),
         api_key: provider_config.api_key.clone().unwrap_or_default(),
         api_format,
-        models: provider_config.models.iter().map(|m| crate::native_engine::provider_manager::ModelConfig {
-            id: m.id.clone(),
-            name: m.name.clone(),
-            enabled: m.enabled,
-            max_tokens: m.max_tokens,
-            supports_vision: m.supports_vision,
-            image_mode: m.image_mode.clone(),
-                        context_window: m.context_window, supports_text: m.supports_text, api: m.api.clone(), effort: None, fast: false,
-            supports_web_search: false,
-            reasoning_replay: m.reasoning_replay,
-        }).collect(),
+        models: deepseek_code_core::runtime::provider_from_config(provider_config).models,
         enabled: provider_config.enabled,
         web_search_strategy: provider_config.web_search_strategy.clone(),
     };
 
-    let model = crate::native_engine::provider_manager::ModelConfig {
-        id: model_config.id.clone(),
-        name: model_config.name.clone(),
-        enabled: model_config.enabled,
-        max_tokens: model_config.max_tokens,
-        supports_vision: model_config.supports_vision,
-        image_mode: model_config.image_mode.clone(),
-        context_window: model_config.context_window, supports_text: model_config.supports_text, api: model_config.api.clone(), effort: None, fast: false,
-        supports_web_search: false,
-        reasoning_replay: model_config.reasoning_replay,
-    };
+    let model = provider
+        .models
+        .iter()
+        .find(|m| m.id == model_config.id)
+        .cloned()
+        .ok_or(StatusCode::BAD_REQUEST)?;
 
     let resolved_provider = crate::native_engine::provider_manager::ResolvedProvider {
         provider,
@@ -2494,32 +2571,17 @@ async fn workflow_execute_stream(
         base_url: provider_config.base_url.clone(),
         api_key: provider_config.api_key.clone().unwrap_or_default(),
         api_format,
-        models: provider_config.models.iter().map(|m| crate::native_engine::provider_manager::ModelConfig {
-            id: m.id.clone(),
-            name: m.name.clone(),
-            enabled: m.enabled,
-            max_tokens: m.max_tokens,
-            supports_vision: m.supports_vision,
-            image_mode: m.image_mode.clone(),
-                        context_window: m.context_window, supports_text: m.supports_text, api: m.api.clone(), effort: None, fast: false,
-            supports_web_search: false,
-            reasoning_replay: m.reasoning_replay,
-        }).collect(),
+        models: deepseek_code_core::runtime::provider_from_config(provider_config).models,
         enabled: provider_config.enabled,
         web_search_strategy: provider_config.web_search_strategy.clone(),
     };
 
-    let model = crate::native_engine::provider_manager::ModelConfig {
-        id: model_config.id.clone(),
-        name: model_config.name.clone(),
-        enabled: model_config.enabled,
-        max_tokens: model_config.max_tokens,
-        supports_vision: model_config.supports_vision,
-        image_mode: model_config.image_mode.clone(),
-        context_window: model_config.context_window, supports_text: model_config.supports_text, api: model_config.api.clone(), effort: None, fast: false,
-        supports_web_search: false,
-        reasoning_replay: model_config.reasoning_replay,
-    };
+    let model = provider
+        .models
+        .iter()
+        .find(|m| m.id == model_config.id)
+        .cloned()
+        .ok_or(StatusCode::BAD_REQUEST)?;
 
     let resolved_provider = crate::native_engine::provider_manager::ResolvedProvider {
         provider,
@@ -2638,14 +2700,17 @@ async fn memory_clear_handler(
 #[derive(Deserialize)]
 struct FsPathQuery {
     path: Option<String>,
-    /// `fs_tree`: number of directory levels to list (1..=10, default 10).
+    /// `fs_tree`: number of directory levels to list (1..=10, default 1).
     depth: Option<u32>,
     /// `fs_read`: read at most this many bytes as a raw preview (see `read_file_preview`).
     max_bytes: Option<u64>,
 }
 
-/// Default and maximum `depth` for `GET /api/filesystem/tree`.
+/// Maximum `depth` for `GET /api/filesystem/tree`.
 const FS_TREE_MAX_DEPTH: u32 = 10;
+/// Default `depth`: one level, so a request without `depth` (or without `path`,
+/// which lists the home directory) cannot walk a whole home tree.
+const FS_TREE_DEFAULT_DEPTH: u32 = 1;
 /// Upper bound for `max_bytes` on `GET /api/filesystem/read`.
 const FS_READ_PREVIEW_LIMIT: u64 = 16 * 1024 * 1024;
 /// Bytes inspected for NUL when classifying a preview as binary.
@@ -2706,11 +2771,12 @@ fn build_tree(dir_path: &str, max_depth: u32, visited: &mut Vec<String>) -> Resu
     Ok(serde_json::json!(children))
 }
 
-/// `GET /api/filesystem/tree?path=…&depth=…`. `depth` defaults to 10 and is clamped
-/// to 1..=10; `depth=1` lists only the direct entries of `path` (lazy loading).
+/// `GET /api/filesystem/tree?path=…&depth=…`. `depth` defaults to 1 (only the direct
+/// entries of `path`, for lazy loading) and is clamped to 1..=10. The walk runs on
+/// the blocking pool so a deep listing does not stall other requests.
 async fn fs_tree(Query(query): Query<FsPathQuery>) -> Result<Json<serde_json::Value>, StatusCode> {
     let path = query.path.unwrap_or_else(|| {
-        dirs::home_dir()
+        deepseek_code_core::runtime::default_project_dir()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| ".".to_string())
     });
@@ -2719,8 +2785,12 @@ async fn fs_tree(Query(query): Query<FsPathQuery>) -> Result<Json<serde_json::Va
         return Err(StatusCode::NOT_FOUND);
     }
 
-    let depth = query.depth.unwrap_or(FS_TREE_MAX_DEPTH).clamp(1, FS_TREE_MAX_DEPTH);
-    let tree = build_tree(&path, depth, &mut Vec::new()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let depth = query.depth.unwrap_or(FS_TREE_DEFAULT_DEPTH).clamp(1, FS_TREE_MAX_DEPTH);
+    let root = path.clone();
+    let tree = tokio::task::spawn_blocking(move || build_tree(&root, depth, &mut Vec::new()))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(serde_json::json!({ "success": true, "path": path, "tree": tree })))
 }
 

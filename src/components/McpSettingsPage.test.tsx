@@ -1,7 +1,23 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { invoke } from '@tauri-apps/api/core';
 import McpSettingsPage from './McpSettingsPage';
+
+const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
+// The page talks to mcpApi; this maps each call to a named command so the
+// assertions read as the operations the page performs.
+vi.mock('../api/mcp', () => ({ mcpApi: {
+  listServers: () => invoke('mcp_list_servers'),
+  listTools: () => invoke('mcp_list_tools'),
+  getStates: () => invoke('mcp_get_states'),
+  addServer: (config: unknown) => invoke('mcp_add_server', { config }),
+  updateServer: (id: string, config: unknown) => invoke('mcp_update_server', { id, config }),
+  removeServer: (id: string) => invoke('mcp_remove_server', { id }),
+  startServer: (id: string) => invoke('mcp_start_server', { id }),
+  stopServer: (id: string) => invoke('mcp_stop_server', { id }),
+  restartServer: (id: string) => invoke('mcp_restart_server', { id }),
+  setState: (id: string, state: string) => invoke('mcp_set_state', { id, state }),
+  importLegacy: (source: string, preview: boolean) => invoke('mcp_import_legacy', { source, preview }),
+} }));
 
 beforeEach(() => vi.resetAllMocks());
 it('preserves imported arguments, working directory and disabled state when edited', async () => {
@@ -13,7 +29,7 @@ it('preserves imported arguments, working directory and disabled state when edit
   });
   render(<McpSettingsPage />);
   fireEvent.click(await screen.findByTitle('Edit'));
-  expect(screen.getByLabelText('MCP 工作目录')).toHaveValue(server.cwd);
+  expect(screen.getByLabelText('Working directory')).toHaveValue(server.cwd);
   fireEvent.click(screen.getByRole('button', { name: 'Update' }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('mcp_update_server', { id: 'old', config: { id: 'old', name: 'old', command: 'node', args: server.args, cwd: server.cwd, env: {}, enabled: false, type: 'stdio' } }));
 });
@@ -147,7 +163,7 @@ it('sets a state through mcp_set_state and refreshes', async () => {
   const loadsBefore = stateLoads;
   fireEvent.change(select, { target: { value: 'user-only' } });
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('mcp_set_state', { id: 'a', state: 'user-only' }));
-  expect(await screen.findByText('State set to user-only')).toBeInTheDocument();
+  expect(await screen.findByText('State set to User only')).toBeInTheDocument();
   await waitFor(() => expect(stateLoads).toBeGreaterThan(loadsBefore));
   await waitFor(() => expect(screen.getByLabelText('MCP state Alpha')).toHaveValue('user-only'));
 });

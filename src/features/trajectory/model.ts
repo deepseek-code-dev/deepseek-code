@@ -68,6 +68,7 @@ export interface ResponseBlock {
   [key: string]: unknown;
 }
 export interface TraceRecord extends ProcessStep {
+  durationMs?: number;
   turn: number;
   step: number;
   role: string;
@@ -324,6 +325,9 @@ export function messageSteps(message: any): ProcessStep[] {
   return steps;
 }
 export const recordId = (messageIndex: number, stepId: string) => `message:${messageIndex}/${stepId}`;
+export function elapsedMs(timing: { durationMs?: number; startedAt?: number; endedAt?: number }) {
+  return timing.durationMs ?? (timing.startedAt != null && timing.endedAt != null ? timing.endedAt - timing.startedAt : undefined);
+}
 export function buildTrace(messages: any[], loading = false): TraceRecord[] {
   let turn = 0;
   let step = 0;
@@ -347,6 +351,7 @@ export function buildTrace(messages: any[], loading = false): TraceRecord[] {
         displayTitle: tool ? toolDisplayTitle(tool) : undefined,
         status: status ? status === 'running' && !running ? 'interrupted' : status : running && !s.endedAt ? 'running' : 'done',
         startedAt: tool?.startedAt ?? s.startedAt, endedAt: tool?.endedAt ?? s.endedAt,
+        durationMs: tool?.durationMs,
         input: tool?.input, result: tool?.result ?? tool?.output, schema: tool?.schema ?? request?.tools.find(t => t.name === tool?.name)?.input_schema,
       };
     });

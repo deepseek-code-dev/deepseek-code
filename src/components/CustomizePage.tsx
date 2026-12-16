@@ -5,7 +5,9 @@ import {
   ChevronRight, ChevronDown, Folder, File, Info, Eye, Code,
   Settings, Check, MessageSquare, ClipboardList, Upload, Github, X, FolderPlus, Server, Puzzle, Wrench } from 'lucide-react';
 import AgentCustomization from './AgentCustomization';
+import Modal from './ui/Modal';
 import MarkdownRenderer, { CodeBlock } from './MarkdownRenderer';
+import { stripFrontmatter } from '../utils/frontmatter';
 import { getSkills, getSkillDetail, getSkillFile, createSkill, updateSkill, deleteSkill, toggleSkill, getGithubStatus, getGithubAuthUrl, disconnectGithub } from '../api';
 import searchIconImg from '../assets/icons/search-icon.png';
 import skillsImg from '../assets/icons/skills.png';
@@ -63,6 +65,10 @@ const FileTreeNode: React.FC<FileTreeNodeProps> = ({
   return (
     <div className="select-none overflow-hidden">
       <div
+        role="button"
+        tabIndex={0}
+        aria-current={isSelected ? 'true' : undefined}
+        title={isEnabled ? skill.name : `${skill.name} · ${t('customize.skillOff')}`}
         onClick={(e) => {
           if (isSelected && detail?.id === skill.id) {
             onExpand(e);
@@ -70,21 +76,27 @@ const FileTreeNode: React.FC<FileTreeNodeProps> = ({
             selectSkill(skill.id);
           }
         }}
+        onKeyDown={(e) => {
+          if (e.key !== 'Enter' && e.key !== ' ') return;
+          e.preventDefault();
+          (e.currentTarget as HTMLElement).click();
+        }}
         className={`flex items-center gap-3 px-3 py-2 rounded-lg cursor-pointer transition-colors ${isSelected ? 'bg-deepseek-hover' : 'hover:bg-deepseek-hover/50'}`}
       >
         <div className="flex items-center justify-center w-[24px] h-[24px] rounded-md border border-deepseek-border bg-black/5 dark:bg-[#30302E] flex-shrink-0">
           <img
             src={skillsImg}
             className={`w-[15.5px] h-[15.5px] ${isEnabled ? 'dark:invert opacity-90' : 'dark:invert opacity-30 invert-[0.3]'}`}
-            alt="skill"
+            alt=""
           />
         </div>
 
         <div className="flex-1 min-w-0">
-          <span className={`truncate text-[14px] ${isEnabled ? 'text-deepseek-text font-medium' : 'text-[#262624] dark:text-[#6B6B68]'}`}>
+          <span className={`block truncate text-[14px] ${isEnabled ? 'text-deepseek-text font-medium' : 'text-deepseek-textSecondary'}`}>
             {skill.name}
           </span>
         </div>
+        {!isEnabled && <span className="sr-only">{t('customize.skillOff')}</span>}
 
         {isSelected && (
           <ChevronRight size={16} className={`text-deepseek-textSecondary transition-transform duration-300 ease-[cubic-bezier(0.4,0,0.2,1)] ${isExpanded && hasFiles ? 'rotate-90' : ''}`} />
@@ -224,6 +236,8 @@ const CustomizePage = ({ onCreateWithDeepSeek, onBack }: { onCreateWithDeepSeek?
 
   const [showPlusMenu, setShowPlusMenu] = useState(false);
   const [showUploadModal, setShowUploadModal] = useState(false);
+  const [uploadError, setUploadError] = useState(false);
+  const uploadRequest = useRef(0);
 
   const [creating, setCreating] = useState(false);
   const [editName, setEditName] = useState('');
@@ -370,6 +384,34 @@ const CustomizePage = ({ onCreateWithDeepSeek, onBack }: { onCreateWithDeepSeek?
     setEditName('');
     setEditDesc('');
     setEditContent('');
+  };
+
+  const previewSkill = async (file: globalThis.File) => {
+    const request = ++uploadRequest.current;
+    setUploadError(false);
+    try {
+      if (!/\.md$/i.test(file.name) || file.size > 1024 * 1024) throw new Error();
+      const text = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = reject;
+        reader.readAsText(file);
+      });
+      const header = text.match(/^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/);
+      if (!header) throw new Error();
+      const { parse } = await import('yaml');
+      const metadata = parse(header[1], { maxAliasCount: 0 });
+      if (typeof metadata?.name !== 'string' || !metadata.name.trim() ||
+          typeof metadata.description !== 'string' || !metadata.description.trim()) throw new Error();
+      if (request !== uploadRequest.current) return;
+      startCreate();
+      setEditName(metadata.name.trim());
+      setEditDesc(metadata.description.trim());
+      setEditContent(stripFrontmatter(text));
+      setShowUploadModal(false);
+    } catch {
+      if (request === uploadRequest.current) setUploadError(true);
+    }
   };
 
   const q = search.toLowerCase();
@@ -801,7 +843,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, onBack }: { onCreateWithDeepSeek?
                 <div className="p-6 min-h-[400px]">
                   {viewMode === 'preview' ? (
                     <div className="prose prose-sm max-w-none dark:prose-invert">
-                      <MarkdownRenderer content={selectedFile === 'SKILL.md' ? (detail.content || '') : (fileContent || '')} />
+                      <MarkdownRenderer content={stripFrontmatter(selectedFile === 'SKILL.md' ? (detail.content || '') : (fileContent || ''))} />
                     </div>
                   ) : (
                     <div className="mx-auto w-full">
@@ -834,44 +876,29 @@ const CustomizePage = ({ onCreateWithDeepSeek, onBack }: { onCreateWithDeepSeek?
         )}
       </div>
 
-      {showUploadModal && (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
-          <div className="bg-[#242424] w-[460px] rounded-[16px] flex flex-col shadow-[0_10px_40px_rgba(0,0,0,0.5)] relative border border-white/10 overflow-hidden">
-            {/* Header */}
-            <div className="flex items-center justify-between px-6 pt-6 pb-4">
-              <h3 className="text-[16px] font-semibold text-white tracking-wide">{t('customize.uploadSkillTitle')}</h3>
-              <button
-                onClick={() => setShowUploadModal(false)}
-                className="text-white/50 hover:text-white/80 transition-colors"
-              >
-                <X size={18} strokeWidth={2} />
-              </button>
-            </div>
-
-            {/* Dropzone */}
-            <div className="mx-6 mb-6 p-8 border border-dashed border-white/20 rounded-xl flex flex-col items-center justify-center bg-white/[0.02] cursor-pointer hover:bg-white/[0.05] transition-colors group">
-              <FolderPlus size={22} className="text-white/50 group-hover:text-white/70 transition-colors mb-3 stroke-[1.5]" />
-              <div className="text-[13px] text-white/50 group-hover:text-white/70 transition-colors">
-                {t('customize.dragDrop')}
-              </div>
-            </div>
-
-            {/* Requirements Details */}
-            <div className="px-6 pb-8">
-              <div className="text-[12px] font-medium text-white/60 mb-2.5">{t('customize.fileRequirements')}</div>
-              <ul className="list-disc pl-4 text-[12px] text-white/50 space-y-1.5 mb-5 marker:text-white/30">
-                <li>{t('customize.mdRequirement')}</li>
-                <li>{t('customize.zipRequirement')}</li>
-              </ul>
-              <div className="text-[12px] text-white/50">
-                <a href="#" className="underline hover:text-white/70 underline-offset-2 transition-colors">{t('customize.readMore')}</a>
-                <span> {t('customize.or')} </span>
-                <a href="#" className="underline hover:text-white/70 underline-offset-2 transition-colors">{t('customize.seeExample')}</a>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      {showUploadModal && <Modal isOpen title={t('customize.uploadSkillTitle')} onClose={() => {
+        ++uploadRequest.current;
+        setShowUploadModal(false);
+        setUploadError(false);
+      }}>
+        <label className="flex flex-col items-center gap-2 cursor-pointer p-8 border border-dashed rounded-xl focus-within:ring-2"
+          onDragOver={event => event.preventDefault()}
+          onDrop={event => {
+            event.preventDefault();
+            const file = event.dataTransfer.files[0];
+            if (file) void previewSkill(file);
+          }}>
+          <FolderPlus size={22} />{t('customize.dragDrop')}
+          <input className="sr-only" type="file" accept=".md" aria-label={t('customize.uploadSkillTitle')} onChange={event => {
+            const file = event.currentTarget.files?.[0];
+            if (file) void previewSkill(file);
+            event.currentTarget.value = '';
+          }} />
+        </label>
+        <p className={`mt-3 text-sm ${uploadError ? 'text-red-500' : 'text-deepseek-textSecondary'}`} role={uploadError ? 'alert' : undefined}>
+          {t('customize.mdRequirement')} · ≤ 1 MiB
+        </p>
+      </Modal>}
     </div>
   );
 };

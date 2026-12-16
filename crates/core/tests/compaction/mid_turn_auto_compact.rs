@@ -15,6 +15,7 @@ use deepseek_code_core::{
     },
     permissions::PermissionMode,
     runtime::{self, RuntimePaths, SessionStore},
+    services::compaction::microcompact::CLEARED_TOOL_RESULT,
 };
 use serde_json::{json, Value};
 use std::sync::{
@@ -23,7 +24,7 @@ use std::sync::{
 };
 use tokio::sync::Notify;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Protocol {
     OpenAIChat,
     Anthropic,
@@ -90,6 +91,12 @@ pub(super) fn responses_sse(output: Value, delta_text: Option<&str>, input_token
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Failure {
     None,
+    Requested,
+    RequestedFailure,
+    RequestedCancel,
+    ReminderAccepted,
+    ReminderAfterSteer,
+    ReminderIgnored,
     GitBoundary,
     PlainBoundary,
     RetryTwice,
@@ -123,6 +130,15 @@ async fn run_with_failure(
     std::fs::write(&big_file, &marker_line).unwrap();
 
     let boundary_test = matches!(failure, Failure::GitBoundary | Failure::PlainBoundary);
+    let reminder = matches!(
+        failure,
+        Failure::ReminderAccepted | Failure::ReminderAfterSteer | Failure::ReminderIgnored
+    );
+    let requested = matches!(
+        failure,
+        Failure::Requested | Failure::RequestedFailure | Failure::RequestedCancel
+    );
+    let cancel = matches!(failure, Failure::Cancel | Failure::RequestedCancel);
     if boundary_test {
         if failure == Failure::GitBoundary {
             assert!(std::process::Command::new("git").args(["init", "-q"])
@@ -133,6 +149,11 @@ async fn run_with_failure(
     }
     let paths = RuntimePaths::new(dir.path().join("data")).unwrap();
     let store = SessionStore::new(paths.open_database().unwrap());
+    let index = paths.data_dir.join("data/memory/global/MEMORY.md");
+    if boundary_test {
+        std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+        std::fs::write(&index, INDEX_STATES[0]).unwrap();
+    }
     if failure == Failure::None {
         std::fs::write(paths.data_dir.join("AGENTS.md"), "compact-global-rule").unwrap();
         std::fs::write(dir.path().join("AGENTS.md"), "compact-project-rule").unwrap();
@@ -161,6 +182,7 @@ async fn run_with_failure(
     let main_step = Arc::new(AtomicUsize::new(0));
     let main_step_clone = main_step.clone();
     let file_path = big_file.to_string_lossy().into_owned();
+    let steer = (failure == Failure::ReminderAfterSteer).then(|| (store.db.clone(), id.clone()));
 
     let summary_attempts = Arc::new(AtomicUsize::new(0));
     let last_attempt = Arc::new(Mutex::new(None::<std::time::Instant>));
@@ -169,6 +191,8 @@ async fn run_with_failure(
             let recorded = recorded_clone.clone();
             let main_step = main_step_clone.clone();
             let file_path = file_path.clone();
+            let index = index.clone();
+            let steer = steer.clone();
             let summary_attempts = summary_attempts.clone();
             let last_attempt = last_attempt.clone();
             async move {
@@ -179,11 +203,18 @@ async fn run_with_failure(
                     == Some("compaction")
                     || path.ends_with("/responses/compact");
                 let is_stream = body["stream"] == true;
+                // The compact endpoint echoes every user item, including earlier windows.
+                let mut users = Vec::new();
+                if path.ends_with("/responses/compact") {
+                    users.extend(body["input"].as_array().unwrap().iter()
+                        .filter(|row| row["role"] == "user").cloned());
+                }
                 recorded.lock().unwrap().push((path.clone(), headers, body));
 
                 if path.ends_with("/responses/compact") {
                     let status = match failure {
-                        Failure::None | Failure::GitBoundary | Failure::PlainBoundary => None,
+                        Failure::None | Failure::Requested | Failure::GitBoundary | Failure::PlainBoundary
+                        | Failure::ReminderAccepted | Failure::ReminderAfterSteer | Failure::ReminderIgnored => None,
                         Failure::SoftLimit if main_step.load(Ordering::SeqCst) >= 9 => None,
                         Failure::BadRequest => Some(StatusCode::BAD_REQUEST),
                         Failure::Unauthorized => Some(StatusCode::UNAUTHORIZED),
@@ -192,14 +223,12 @@ async fn run_with_failure(
                     if let Some(status) = status {
                         return (status, [("retry-after", "0")], "native failure").into_response();
                     }
+                    users.push(json!({"type":"compaction","id":"cmp-1","encrypted_content":"opaque-mid-turn-summary"}));
                     return (
                         StatusCode::OK,
                         Json(json!({
                             "object": "response.compaction",
-                            "output": [
-                                {"role":"user","content":[{"type":"input_text","text":"Inspect evidence.txt and summarize findings"}]},
-                                {"type":"compaction","id":"cmp-1","encrypted_content":"opaque-mid-turn-summary"}
-                            ],
+                            "output": users,
                             "usage": {"input_tokens": 31000, "output_tokens": 120}
                         })),
                     )
@@ -213,8 +242,11 @@ async fn run_with_failure(
                     if failure == Failure::RetryTwice && attempt == 1 {
                         assert!(now.duration_since(previous.unwrap()) >= std::time::Duration::from_secs(1));
                     }
-                    if failure == Failure::Cancel || (failure == Failure::RetryTwice && attempt < 2) {
-                        let wait = if failure == Failure::Cancel { "60" } else if attempt == 0 { "1" } else { "0" };
+                    if failure == Failure::RequestedFailure {
+                        return (StatusCode::UNAUTHORIZED, "summary refused").into_response();
+                    }
+                    if cancel || (failure == Failure::RetryTwice && attempt < 2) {
+                        let wait = if cancel { "60" } else if attempt == 0 { "1" } else { "0" };
                         return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", wait)], "summary failure").into_response();
                     }
                     if matches!(failure, Failure::SoftLimit | Failure::HardLimit | Failure::HardDuringCooldown) {
@@ -267,12 +299,64 @@ async fn run_with_failure(
                 }
 
                 let step = main_step.fetch_add(1, Ordering::SeqCst);
+                if reminder && step < 5 {
+                    if let (0, Some((db, session))) = (step, steer) {
+                        use deepseek_code_core::services::input_queue::{enqueue, QueueMode, QueueOrigin};
+                        enqueue(
+                            &db, &session, "mid-turn-steer", json!(STEER),
+                            QueueMode::Steer, QueueOrigin::User,
+                        ).unwrap();
+                    }
+                    // Cross 70% and 75% via tool growth, spending two steps in each range.
+                    let call = format!("reminder-{step}");
+                    let (name, args, tokens) = if step == 4 && failure != Failure::ReminderIgnored {
+                        ("CompactContext", json!({"keep":KEEP}), 37_500)
+                    } else {
+                        let tokens = [33_599, 34_500, 35_999, 36_800, 39_000][step];
+                        ("Read", json!({"file_path":format!("missing-{step}.txt")}), tokens)
+                    };
+                    let stream = match protocol {
+                        Protocol::OpenAIChat => openai_sse(
+                            json!({"tool_calls":[{"index":0,"id":call,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}),
+                            "tool_calls", tokens,
+                        ),
+                        Protocol::Anthropic => anthropic_tool_sse(&call, name, &args, tokens),
+                        Protocol::OpenAIResponses => responses_sse(
+                            json!([{"type":"function_call","id":format!("fc-{step}"),"call_id":call,"name":name,"arguments":args.to_string()}]),
+                            None, tokens,
+                        ),
+                    };
+                    return ([("content-type", "text/event-stream")], stream).into_response();
+                }
+                if requested && step == 0 {
+                    let args = json!({"keep": KEEP});
+                    let stream = match protocol {
+                        Protocol::OpenAIChat => openai_sse(
+                            json!({"tool_calls":[
+                                {"index":0,"id":"compact","type":"function","function":{"name":"CompactContext","arguments":args.to_string()}},
+                                {"index":1,"id":"read","type":"function","function":{"name":"Read","arguments":json!({"file_path":file_path}).to_string()}}
+                            ]}),
+                            "tool_calls",
+                            10_000,
+                        ),
+                        Protocol::Anthropic => anthropic_tool_sse("compact", "CompactContext", &args, 10_000),
+                        Protocol::OpenAIResponses => responses_sse(
+                            json!([{"type":"function_call","id":"fc-compact","call_id":"compact","name":"CompactContext","arguments":args.to_string()}]),
+                            None,
+                            10_000,
+                        ),
+                    };
+                    return ([("content-type", "text/event-stream")], stream).into_response();
+                }
                 let workspace = std::path::Path::new(&file_path).parent().unwrap();
                 // Change Git state only after recording the request, before the next iteration.
                 if boundary_test && matches!(step, 0 | 1) {
                     std::fs::rename(workspace.join(GIT_STATES[step]), workspace.join(GIT_STATES[step + 1])).unwrap();
                 }
                 let second_turn = boundary_test && step == 3;
+                if boundary_test && matches!(step, 0 | 3) {
+                    std::fs::write(&index, INDEX_STATES[1 + step / 3]).unwrap();
+                }
                 let short_read = boundary_test && matches!(step, 1 | 4);
                 let read_args = if short_read {
                     json!({"file_path": workspace.join(format!("missing-{step}.txt"))})
@@ -294,7 +378,7 @@ async fn run_with_failure(
                             });
                             (
                                 [("content-type", "text/event-stream")],
-                                openai_sse(delta, "tool_calls", 300),
+                                openai_sse(delta, "tool_calls", 10_000),
                             )
                                 .into_response()
                         } else {
@@ -310,10 +394,11 @@ async fn run_with_failure(
                         }
                     }
                     Protocol::Anthropic => {
-                        if step == 0 {
+                        if step == 0 || short_read || second_turn {
+                            let call = format!("toolu_read_{}", step + 1);
                             (
                                 [("content-type", "text/event-stream")],
-                                anthropic_tool_sse("toolu_read_1", "Read", &read_args, 300),
+                                anthropic_tool_sse(&call, "Read", &read_args, 10_000),
                             )
                                 .into_response()
                         } else {
@@ -335,7 +420,7 @@ async fn run_with_failure(
                             }]);
                             (
                                 [("content-type", "text/event-stream")],
-                                responses_sse(output, None, if failure == Failure::HardLimit || (step == 1 && failure == Failure::HardDuringCooldown) { 47_000 } else { 300 }),
+                                responses_sse(output, None, if failure == Failure::HardLimit || (step == 1 && failure == Failure::HardDuringCooldown) { 47_000 } else if failure == Failure::SoftLimit && step >= 1 { 25_000 } else { 10_000 }),
                             )
                                 .into_response()
                         } else {
@@ -407,6 +492,11 @@ async fn run_with_failure(
         Arc::new(FileCache::new()),
     );
 
+    if requested {
+        engine.set_context_usage(Some((36_000, 48_000)));
+    } else if reminder {
+        engine.set_context_usage(Some((0, 48_000)));
+    }
     let format = match protocol {
         Protocol::Anthropic => ApiFormat::Anthropic,
         _ => ApiFormat::OpenAI,
@@ -430,7 +520,7 @@ async fn run_with_failure(
     let mut events = Vec::new();
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         while let Some(event) = rx.recv().await {
-            if failure == Failure::Cancel && matches!(&event, EngineEvent::RequestAttempt(v) if v["outcome"] == "retry_wait" && v["waitMs"] == 60000) {
+            if cancel && matches!(&event, EngineEvent::RequestAttempt(v) if v["outcome"] == "retry_wait" && v["waitMs"] == 60000) {
                 events.push(event);
                 break;
             }
@@ -506,6 +596,7 @@ async fn run_with_failure(
 }
 
 const GIT_STATES: [&str; 3] = ["git-initial.fixture", "git-at-boundary.fixture", "git-after-boundary.fixture"];
+const INDEX_STATES: [&str; 3] = ["INDEX_BEFORE_CUT", "INDEX_FIRST_CUT", "INDEX_SECOND_CUT"];
 
 async fn check_git_boundary(protocol: Protocol, repo: bool) {
     let prefs = Preferences { autocompact_percent: Some(50.try_into().unwrap()), ..Default::default() };
@@ -520,10 +611,55 @@ async fn check_git_boundary(protocol: Protocol, repo: bool) {
         else { assert_eq!(calls[i].1["x-dcl-request-kind"], "compaction"); }
     }
     let mut frozen = [None, None, None];
+    let key = if native { "input" } else { "messages" };
+    let prefix_len = 2 + usize::from(protocol == Protocol::OpenAIChat);
+    let prefix = &calls[0].2[key].as_array().unwrap()[..prefix_len];
+    assert_eq!(prefix[prefix_len - 2]["role"], "user");
+    assert!(!prefix[prefix_len - 2]
+        .to_string()
+        .contains("<global_memory>"));
+    assert_eq!(prefix[prefix_len - 1]["role"], "assistant");
+    assert!(prefix[prefix_len - 1].to_string().contains("Hi! How can I help you?"));
+    for i in [1, 5] {
+        assert!(!calls[i].2.to_string().contains("Hi! How can I help you?"));
+        assert!(!calls[i].2.to_string().contains("# Working environment"));
+        assert!(
+            !calls[i].2.to_string().contains("# gitStatus"),
+            "stale Git in compact request {i}"
+        );
+        if native {
+            let users: Vec<_> = calls[i].2[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["role"] == "user")
+                .collect();
+            assert_eq!(users.len(), if i == 1 { 1 } else { 2 });
+            let replay = calls[i + 1].2[key].as_array().unwrap();
+            let opaque = replay
+                .iter()
+                .position(|row| row["type"] == "compaction")
+                .unwrap();
+            assert!(replay[opaque - users.len()..opaque].iter().eq(users));
+        }
+    }
     for (i, state) in [(0, 0), (2, 1), (3, 1), (4, 1), (6, 2), (7, 2)] {
         let body = &calls[i].2;
         let messages = body[if native { "input" } else { "messages" }].as_array().unwrap();
+        assert_eq!(&messages[..prefix_len], prefix, "request {i}");
+        assert_eq!(body["instructions"], calls[0].2["instructions"]);
+        assert_eq!(body.to_string().matches("Hi! How can I help you?").count(), 1);
         let wire = body.to_string();
+        for (j, marker) in INDEX_STATES.iter().enumerate() {
+            assert_eq!(
+                wire.matches(marker).count(),
+                usize::from(j == state),
+                "request {i}: {marker}"
+            );
+        }
+        assert!(messages[prefix_len..]
+            .iter()
+            .any(|row| row["role"] == "user" && row.to_string().contains(INDEX_STATES[state])));
         if i != 0 {
             assert!(wire.contains(if native { "opaque-mid-turn-summary" } else { "MID_TURN_SUMMARY" }), "missing boundary in request {i}");
         }
@@ -547,6 +683,11 @@ async fn check_git_boundary(protocol: Protocol, repo: bool) {
 async fn git_boundary_text_replay() { check_git_boundary(Protocol::OpenAIChat, true).await; }
 
 #[tokio::test]
+async fn git_boundary_anthropic_replay() {
+    check_git_boundary(Protocol::Anthropic, true).await;
+}
+
+#[tokio::test]
 async fn git_boundary_native_replay() { check_git_boundary(Protocol::OpenAIResponses, true).await; }
 
 #[tokio::test]
@@ -562,8 +703,8 @@ fn assert_main_request_rules(body: &Value, system: &Value, standalone: bool) {
     for (marker, expected) in [
         ("compact-global-rule", 1),
         ("compact-project-rule", 1),
-        ("Shell & tool-batching tips for this session:", 1),
-        ("Launched using the dcl command", usize::from(standalone)),
+        ("# Shell and tool batching", 1),
+        (r"# Runtime\nLaunched using the dcl command", usize::from(standalone)),
     ] {
         assert_eq!(system.matches(marker).count(), expected, "system: {marker}");
         assert_eq!(
@@ -571,6 +712,189 @@ fn assert_main_request_rules(body: &Value, system: &Value, standalone: bool) {
             expected,
             "whole request: {marker}"
         );
+    }
+}
+
+fn assert_summary_only(body: &Value) {
+    let wire = body.to_string();
+    for marker in [
+        "compact-global-rule",
+        "compact-project-rule",
+        "# Shell and tool batching",
+        "# Working environment",
+        "The current date and time is",
+        "Hi! How can I help you?",
+        "You are deepseek code",
+    ] {
+        assert!(!wire.contains(marker), "main prompt in compaction: {marker}");
+    }
+    assert!(wire.contains("Inspect evidence.txt and summarize findings"));
+    assert!(wire.contains("BULKY_EVIDENCE_MARKER"));
+}
+
+const KEEP: &str = "Preserve the verification step for evidence.txt";
+const STEER: &str = "Check the evidence a second time before reporting";
+
+#[tokio::test]
+async fn compact_context_repeats_at_the_live_tail_until_requested_or_automatic_cut() {
+    const HINT: &str = "Estimated context-window usage is now";
+    for protocol in [
+        Protocol::OpenAIChat,
+        Protocol::Anthropic,
+        Protocol::OpenAIResponses,
+    ] {
+        for failure in [
+            Failure::ReminderAccepted,
+            Failure::ReminderAfterSteer,
+            Failure::ReminderIgnored,
+        ] {
+            let requested = failure != Failure::ReminderIgnored;
+            let prefs = Preferences {
+                autocompact_off: requested,
+                ..Default::default()
+            };
+            let (_, _, _, calls, events) = run_with_failure(protocol, prefs, true, failure).await;
+            let key = if protocol == Protocol::OpenAIResponses {
+                "input"
+            } else {
+                "messages"
+            };
+            assert!(!calls[0].2.to_string().contains(HINT));
+            for step in 1..=4 {
+                let rows = calls[step].2[key].as_array().unwrap();
+                if failure == Failure::ReminderAfterSteer {
+                    assert_eq!(calls[step].2[key].to_string().matches(STEER).count(), 1);
+                }
+                let last = rows.last().unwrap();
+                let tail = last["content"].to_string();
+                assert_eq!(
+                    calls[step].2[key]
+                        .to_string()
+                        .matches("finish without compacting")
+                        .count(),
+                    1
+                );
+                if step == 2 {
+                    assert!(!tail.contains(HINT), "repeated advisory: {tail}");
+                } else {
+                    assert_eq!(last["role"], "user", "step {step}");
+                    assert_eq!(tail.matches(HINT).count(), 1, "step {step}");
+                    let (usage, _) = tail.split_once("/48000 tokens").unwrap();
+                    let used: u64 = usage.rsplit_once('(').unwrap().1.parse().unwrap();
+                    if step == 1 {
+                        assert!((33_600..36_000).contains(&used), "{used}");
+                        assert!(!tail.contains("once now"));
+                    } else {
+                        assert!((36_000..38_400).contains(&used), "{used}");
+                        assert!(tail.contains("reaching the 75% compaction threshold"));
+                        assert!(tail.contains("Call `CompactContext` once now"));
+                    }
+                }
+                let mut previous = calls[step - 1].2[key].as_array().unwrap().clone();
+                if protocol == Protocol::Anthropic {
+                    // The ephemeral breakpoint moves to the newest user block.
+                    let blocks = previous.last_mut().unwrap()["content"]
+                        .as_array_mut()
+                        .unwrap();
+                    let block = blocks.last_mut().unwrap().as_object_mut().unwrap();
+                    assert_eq!(
+                        block.remove("cache_control"),
+                        Some(json!({"type":"ephemeral"}))
+                    );
+                }
+                assert!(
+                    rows.starts_with(&previous),
+                    "{protocol:?} {failure:?}: rewrote the prefix at step {step}"
+                );
+            }
+            assert!(
+                !calls[5].2.to_string().contains(HINT),
+                "{protocol:?} {failure:?}: repeated reminder instead of compacting"
+            );
+            assert_eq!(calls.len(), 7, "expected five steps, cut, continuation");
+            assert_eq!(calls[5].2.to_string().contains(KEEP), requested);
+            assert!(!calls[6].2.to_string().contains(HINT));
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| matches!(e, EngineEvent::CompactionCompleted(_)))
+                    .count(),
+                1,
+                "{protocol:?} {failure:?}: expected one compaction"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn compact_context_runs_before_the_next_model_step_even_with_autocompact_off() {
+    for protocol in [
+        Protocol::OpenAIChat,
+        Protocol::Anthropic,
+        Protocol::OpenAIResponses,
+    ] {
+        let prefs = Preferences {
+            autocompact_off: true,
+            ..Default::default()
+        };
+        let (_dir, store, id, calls, events) =
+            run_with_failure(protocol, prefs, true, Failure::Requested).await;
+        assert_eq!(calls.len(), 3, "expected main, compaction, continuation");
+        assert!(calls[0]
+            .2
+            .to_string()
+            .contains("Call `CompactContext` once now"));
+        assert!(!calls[0].2.to_string().contains("finish without compacting"));
+        let compact = &calls[1].2;
+        let resumed = calls[2].2.to_string();
+        if protocol == Protocol::OpenAIResponses {
+            assert!(calls[1].0.ends_with("/responses/compact"));
+            assert!(compact["instructions"].to_string().contains(KEEP));
+            assert!(resumed.contains("opaque-mid-turn-summary"));
+        } else {
+            assert_eq!(calls[1].1["x-dcl-request-kind"], "compaction");
+            let focus = compact["messages"].as_array().unwrap().last().unwrap();
+            assert!(focus.to_string().contains(KEEP), "{focus}");
+            assert!(resumed.contains("MID_TURN_SUMMARY"));
+        }
+        if protocol == Protocol::OpenAIChat {
+            assert_summary_only(compact);
+            assert!(!resumed.contains("BULKY_EVIDENCE_MARKER_0123456789"));
+        }
+        assert!(resumed.contains("Continue executing the current task immediately"));
+        assert!(!resumed.contains("Call `CompactContext` once now"));
+        assert!(events.iter().any(|e| matches!(e, EngineEvent::CompactionNotice(text) if text.contains("as the model requested"))));
+        assert!(events.iter().any(|e| matches!(e, EngineEvent::MessageStop { full_text, .. } if full_text.contains("FINAL_ANSWER"))));
+        let shard = store.db.open_session(&id).unwrap();
+        assert_eq!(shard.read(|r| r.compaction_count()).unwrap(), 1);
+        let owner = shard.delivery_owner().unwrap();
+        assert!(owner.claim_compaction().unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn compact_context_failure_or_cancel_leaves_no_boundary_or_deferred_request() {
+    for failure in [Failure::RequestedFailure, Failure::RequestedCancel] {
+        let prefs = Preferences {
+            autocompact_off: true,
+            ..Default::default()
+        };
+        let (_dir, store, id, calls, events) =
+            run_with_failure(Protocol::OpenAIChat, prefs, true, failure).await;
+        assert_eq!(calls[1].1["x-dcl-request-kind"], "compaction");
+        if failure == Failure::RequestedCancel {
+            assert_eq!(calls.len(), 2);
+        } else {
+            assert_eq!(calls.len(), 3);
+            let resumed = calls[2].2.to_string();
+            assert!(resumed.contains("BULKY_EVIDENCE_MARKER_0123456789"));
+            assert!(!resumed.contains("Call `CompactContext` once now"));
+            assert!(events.iter().any(|e| matches!(e, EngineEvent::CompactionNotice(text) if text.contains("Continuing with the existing context"))));
+        }
+        let shard = store.db.open_session(&id).unwrap();
+        assert_eq!(shard.read(|r| r.compaction_count()).unwrap(), 0);
+        let owner = shard.delivery_owner().unwrap();
+        assert!(owner.claim_compaction().unwrap().is_none());
     }
 }
 
@@ -586,6 +910,7 @@ async fn openai_mid_turn_tool_loop_triggers_auto_compact_and_continues() {
     // 1) Initial main request -> 2) mid-turn compaction request -> 3) resumed main request.
     assert_eq!(calls.len(), 3, "expected main + compact + main calls");
     assert_eq!(calls[1].1["x-dcl-request-kind"], "compaction");
+    assert_summary_only(&calls[1].2);
     for body in [&calls[0].2, &calls[2].2] {
         let system = body["messages"]
             .as_array()
@@ -651,7 +976,7 @@ async fn openai_mid_turn_tool_loop_triggers_auto_compact_and_continues() {
         "{notice}"
     );
     assert!(
-        notice.contains("context ") && notice.contains("→ ~"),
+        notice.contains("compaction input ") && notice.contains("→ retained context ~"),
         "{notice}"
     );
     assert!(notice.contains("Summary saved to:"), "{notice}");
@@ -706,14 +1031,17 @@ async fn anthropic_mid_turn_tool_loop_triggers_auto_compact_and_continues() {
 
     assert_eq!(calls.len(), 3, "expected main + compact + main calls");
     assert_eq!(calls[1].1["x-dcl-request-kind"], "compaction");
+    assert_summary_only(&calls[1].2);
     for body in [&calls[0].2, &calls[2].2] {
         assert_main_request_rules(body, &body["system"], true);
     }
     let resumed_messages = calls[2].2["messages"].as_array().unwrap();
-    // Valid Anthropic alternation: single user message containing the summary + continuation cue.
-    assert_eq!(resumed_messages.len(), 1);
+    // The summary and continuation cue stay together after the fixed example.
+    assert_eq!(resumed_messages.len(), 3);
     assert_eq!(resumed_messages[0]["role"], "user");
-    let resumed_text = resumed_messages[0].to_string();
+    assert_eq!(resumed_messages[1]["role"], "assistant");
+    assert_eq!(resumed_messages[2]["role"], "user");
+    let resumed_text = resumed_messages[2].to_string();
     assert!(resumed_text.contains("MID_TURN_SUMMARY"));
     assert!(resumed_text.contains("Continue executing the current task immediately"));
     assert!(!resumed_text.contains("BULKY_EVIDENCE_MARKER_0123456789"));
@@ -742,20 +1070,29 @@ async fn native_responses_mid_turn_auto_compact_uses_responses_compact_and_conti
 
     assert_eq!(calls.len(), 4, "expected main, compact and two replay requests");
     assert!(calls[1].0.ends_with("/responses/compact"));
+    assert_summary_only(&calls[1].2);
     for body in [&calls[0].2, &calls[2].2] {
         assert_main_request_rules(body, &body["instructions"], false);
     }
     for (i, (path, _, body)) in calls.iter().enumerate() {
-        for marker in ["# Working environment", "Today's date is", "Inspect evidence.txt and summarize findings"] {
+        for marker in ["# Working environment", "The current date and time is", "Inspect evidence.txt and summarize findings"] {
             let user = body["input"].as_array().unwrap().iter().filter(|m| m["role"] == "user")
                 .map(|m| m["content"].to_string().matches(marker).count()).sum::<usize>();
             let system = body["instructions"].to_string().matches(marker).count();
             let total = body.to_string().matches(marker).count();
             eprintln!("request {i} {path} {marker:?}: user={user} instructions={system} total={total}");
-            assert_eq!((user, system, total), (1, 0, 1), "request {i}: {marker}");
+            let expected = usize::from(i != 1 || marker.starts_with("Inspect"));
+            assert_eq!(
+                (user, system, total),
+                (expected, 0, expected),
+                "request {i}: {marker}"
+            );
         }
     }
     let resumed_input = calls[2].2["input"].as_array().unwrap();
+    assert_eq!(&resumed_input[..2], &calls[0].2["input"].as_array().unwrap()[..2]);
+    assert_eq!(resumed_input[1], json!({"role":"assistant","type":"message","content":[{"type":"output_text","text":"Hi! How can I help you?"}]}));
+    assert_eq!(calls[2].2["instructions"], calls[0].2["instructions"]);
     assert!(resumed_input
         .iter()
         .any(|item| item["type"] == "compaction" && item["encrypted_content"] == "opaque-mid-turn-summary"));
@@ -990,21 +1327,19 @@ async fn autocompact_off_disables_mid_turn_auto_compact() {
 }
 
 #[tokio::test]
-async fn anthropic_mid_turn_microcompact_clears_old_tool_results_after_summary_failure() {
+async fn anthropic_summary_failure_preserves_the_entire_unseen_parallel_batch() {
     deepseek_code_core::config::OrchestrationConfig::init_global().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let big_file = dir.path().join("big.txt");
     let small_file = dir.path().join("small.txt");
-    // ~100 KB (>24,000 estimated history tokens) read in slot 0, followed by 10 tiny reads so microcompact
-    // clears slot 0 while keeping the last 10 tool_result blocks, dropping well below 24,000.
-    std::fs::write(&big_file, "OLD_LARGE_RESULT_TOKEN ".repeat(4400)).unwrap();
+    // Exceed the threshold but leave room for the full main request on failure.
+    std::fs::write(&big_file, "FRESH_LARGE_RESULT_TOKEN ".repeat(3800)).unwrap();
     std::fs::write(&small_file, "tiny").unwrap();
 
     let paths = RuntimePaths::new(dir.path().join("data")).unwrap();
     let store = SessionStore::new(paths.open_database().unwrap());
     let id = store.create(dir.path(), "fixture-model", "fixture").unwrap();
-    // 50% of 48,000 = 24,000 tokens threshold. After 11 reads, slot 0 is older than KEEP_RECENT (10),
-    // so microcompact clears slot 0 and drops total well below 24,000 after summary generation fails.
+    // Slot zero is outside the last ten results, but still part of the new batch.
     store
         .db
         .open_session(&id)
@@ -1084,7 +1419,7 @@ async fn anthropic_mid_turn_microcompact_clears_old_tool_results_after_summary_f
             "name": "fixture-model",
             "enabled": true,
             "max_tokens": 1000,
-            "context_window": 48000,
+            "context_window": 60000,
             "supports_web_search": false
         }]
     }))
@@ -1140,11 +1475,11 @@ async fn anthropic_mid_turn_microcompact_clears_old_tool_results_after_summary_f
         })
         .collect();
     assert_eq!(kinds, [Some("turn"), Some("compaction"), Some("turn")]);
-    assert!(calls[1].1.to_string().contains("OLD_LARGE_RESULT_TOKEN"));
+    assert!(calls[1].1.to_string().contains("FRESH_LARGE_RESULT_TOKEN"));
     let second_body = calls[2].1.to_string();
-    assert!(second_body.contains("[Old tool result content cleared to save context]"));
-    assert!(!second_body.contains("OLD_LARGE_RESULT_TOKEN"));
-    assert!(events.iter().any(|e| matches!(
+    assert!(!second_body.contains(CLEARED_TOOL_RESULT));
+    assert!(second_body.contains("FRESH_LARGE_RESULT_TOKEN"));
+    assert!(!events.iter().any(|e| matches!(
         e,
         EngineEvent::CompactionNotice(msg) if msg.contains("cleared older tool results as fallback")
     )));
@@ -1277,5 +1612,148 @@ async fn mid_turn_compaction_cancellation_leaves_db_unmodified() {
             .proven(),
         0,
         "cancelled mid-turn compaction must not commit a boundary"
+    );
+}
+
+#[tokio::test]
+async fn reported_input_tokens_prevent_premature_mid_turn_auto_compact() {
+    deepseek_code_core::config::OrchestrationConfig::init_global().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let small_file = dir.path().join("note.txt");
+    std::fs::write(&small_file, "small note\n").unwrap();
+
+    let paths = RuntimePaths::new(dir.path().join("data")).unwrap();
+    let store = SessionStore::new(paths.open_database().unwrap());
+    let id = store.create(dir.path(), "fixture-model", "fixture").unwrap();
+    store
+        .db
+        .open_session(&id)
+        .unwrap()
+        .write(|w| {
+            w.set_setting(
+                PREFERENCES,
+                &Preferences {
+                    autocompact_percent: Some(50.try_into().unwrap()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    // Large ASCII prompt (~90 KB -> ~30,000 bytes/3 estimated tokens, above the 24,000 threshold),
+    // while the provider reports only 12,000 real input tokens (far below 24,000).
+    store
+        .append(&id, "user", &"a".repeat(90_000))
+        .unwrap();
+    let mut turn = store.db.start_turn_timer(&id).unwrap();
+    let assistant_id = turn.ensure_segment().unwrap();
+
+    let step = Arc::new(AtomicUsize::new(0));
+    let step_clone = step.clone();
+    let compact_calls = Arc::new(AtomicUsize::new(0));
+    let compact_calls_clone = compact_calls.clone();
+    let file_path = small_file.to_string_lossy().into_owned();
+
+    let app = Router::new().fallback(post(move |headers: HeaderMap, Json(_body): Json<Value>| {
+        let step = step_clone.clone();
+        let compact_calls = compact_calls_clone.clone();
+        let file_path = file_path.clone();
+        async move {
+            if headers
+                .get("x-dcl-request-kind")
+                .and_then(|v| v.to_str().ok())
+                == Some("compaction")
+            {
+                compact_calls.fetch_add(1, Ordering::SeqCst);
+                return (
+                    [("content-type", "text/event-stream")],
+                    openai_sse(json!({"content": "UNEXPECTED_SUMMARY"}), "stop", 500),
+                )
+                    .into_response();
+            }
+            let current = step.fetch_add(1, Ordering::SeqCst);
+            if current == 0 {
+                let delta = json!({
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call-read-small",
+                        "type": "function",
+                        "function": {"name": "Read", "arguments": json!({"file_path": file_path}).to_string()}
+                    }]
+                });
+                (
+                    [("content-type", "text/event-stream")],
+                    openai_sse(delta, "tool_calls", 12_000),
+                )
+                    .into_response()
+            } else {
+                (
+                    [("content-type", "text/event-stream")],
+                    openai_sse(json!({"content": "DONE_WITHOUT_COMPACT"}), "stop", 12_100),
+                )
+                    .into_response()
+            }
+        }
+    }));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let provider: Provider = serde_json::from_value(json!({
+        "id": "fixture",
+        "name": "fixture",
+        "base_url": format!("http://{addr}/v1"),
+        "api_key": "test-key",
+        "api_format": "openai",
+        "enabled": true,
+        "models": [{
+            "id": "fixture-model",
+            "name": "fixture-model",
+            "enabled": true,
+            "max_tokens": 1000,
+            "context_window": 48_000,
+            "supports_vision": false,
+            "supports_web_search": false
+        }]
+    }))
+    .unwrap();
+    let permissions = runtime::default_permissions();
+    permissions.set_mode(PermissionMode::BypassPermissions);
+    let engine = runtime::create_engine(
+        &paths,
+        store.db.clone(),
+        Arc::new(tokio::sync::Mutex::new(ProviderManager::in_memory(
+            vec![provider],
+            paths.data_dir.join("config/providers.json"),
+        ))),
+        permissions,
+        Arc::new(FileCache::new()),
+    );
+    let request: ChatRequest = serde_json::from_value(json!({
+        "conversation_id": id,
+        "messages": store.model_history(&id, &ApiFormat::OpenAI).unwrap(),
+        "assistant_message_id": assistant_id,
+        "standalone_frontend": true,
+        "model": "fixture-model",
+        "provider_id": "fixture",
+        "workspace_path": dir.path(),
+        "max_tokens": 1000
+    }))
+    .unwrap();
+
+    let mut rx = engine
+        .send_message_with_history(request, false)
+        .await
+        .unwrap();
+    while rx.recv().await.is_some() {}
+
+    server.abort();
+    let _ = server.await;
+    assert_eq!(
+        compact_calls.load(Ordering::SeqCst),
+        0,
+        "provider-reported 12k input tokens + small tool delta must not trigger 24k auto-compact"
     );
 }

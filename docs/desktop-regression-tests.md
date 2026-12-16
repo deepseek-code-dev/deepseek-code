@@ -21,7 +21,7 @@ export DISPLAY=:19 HOME=<测试目录>/home RUSTUP_HOME=<原 rustup 目录> CARG
 npm run tauri -- dev
 ```
 
-就绪标志是 `http://127.0.0.1:30085/api/system-status` 返回 JSON。之后可以用 deepseek-browser-use 打开 `http://127.0.0.1:5200` 操作页面，开发模式的请求由同源代理转发到 Bridge。依赖 Tauri `invoke` 的功能（设置页的定时任务、原生文件操作）只能在桌面窗口验证，详见 `deepseek-code-docs` 的“浏览器调试”。
+就绪标志是 `http://127.0.0.1:30085/api/system-status` 返回 JSON。之后可以用 deepseek-browser-use 打开 `http://127.0.0.1:5200` 操作页面，开发模式的请求由同源代理转发到 Bridge。没有 Bridge 替代接口的原生文件操作仍需在桌面窗口验证，详见 `deepseek-code-docs` 的“浏览器调试”。
 
 Vite 默认只绑定 `127.0.0.1`。需要从另一台机器打开界面时，用 `TAURI_DEV_HOST=<本机局域网 IP> npm run dev`（PowerShell 先 `$env:TAURI_DEV_HOST='<IP>'`），或 `npm run dev -- --host <IP>`；也可以绑定 `0.0.0.0`，再用实际 IP 访问。HMR 跟随页面主机，远程页面应能看到热更新；绑定 `0.0.0.0` 时不要把它写成 HMR 主机。`/api` 代理会注入本机 Bridge 的密钥，守卫只接受回环地址和 IP 直连（拒绝域名 Host，防止 DNS rebinding），因此只在自己信任的网络上开放该端口。Windows 防火墙首次会询问，需放行 5200 与 5201。
 
@@ -75,24 +75,29 @@ Vite 默认只绑定 `127.0.0.1`。需要从另一台机器打开界面时，用
 
 2026-11-07 在 Windows 的真实 Tauri WebView2 中完成 B11、B12（**当时编号**：单开关工具页时代的自定义工具与提示词项，不等同于本清单现在的编号，也不构成双开关页面与加载策略的验收证据）。使用现有 `target/debug/dcd.exe`、当前 Vite 前端源码和独立数据目录，通过 dsb 鼠标点击保存、原生选择框及输入控件操作；同时核对真实后端生成的 `customization.json`。两个方向的隔离、空替换提示词不阻塞工具保存、草稿保留、提示隔离、页面重开和进程重启读回均通过。相关两个组件测试文件共 16 项通过，`npx tsc --noEmit` 通过。本轮未重新构建或替换可执行文件，也未验证模型调用或其他平台。详细记录与 dsb 脚本原位于 `dev-support/deepseek-code/customize-native-20261107/`，已在 2026-11-10 的开发支持目录清理中删除，本轮结论只保留在此处。
 
-### C. 定时任务（设置页，需要桌面窗口）
+### C. 定时任务（设置页，Desktop 或浏览器）
+
+回归 `cargo test --locked -p deepseek-code-core --lib task::cron::tests`：周五 9 点之后，周一和工作日预设都应跳过周末。另核对月初、星期日（0 或 7）、两个受限日期字段取并集、`*/2` 与另一日期条件取交集。
 
 1. 创建每分钟运行的 Send Prompt 任务：下一次时间按本地时区显示。
 2. 一分钟内任务运行，记录里是模型的真实回答，不是占位文字。
 3. 没有可用模型时显示失败和原因，不显示成功。
-4. Webhook 和 System Command 按时真实执行。
+4. 在 Desktop 或使用服务器所有者令牌时，Webhook 和 System Command 按时真实执行；受工作区限制的账号不能创建这两类任务。
 5. 关闭应用错过时间后重新打开：补运行一次，下一次时间回到时间表。
 6. 禁用的任务不运行；“立即执行”的结果与定时运行一致。
+7. 按 E 节用独立数据目录启动 `dc-server`，从浏览器登录，打开「设置 → 定时任务」。创建每分钟运行的任务，关闭网页但保持服务器运行；再次打开后应看到上次执行状态。编辑名称、禁用、刷新，确认修改仍在；立即执行应更新记录，删除后刷新应不再列出。时间表按服务器本地时区解释。账号模式下，账号的调度器在该账号的数据首次打开时启动。
 
 ### D. 基础流程
 
 1. 启动、新建会话、发送消息、流式显示回答。
 2. 工具审批、中断、恢复会话。审批时只出现一个对话框；在浏览器和手机上点击“允许”后工具照常执行。
+   `AskUserQuestion` 的 `multiSelect: true` 提问应显示复选框：先勾选 C、再勾选 A，提交后模型收到 `A, C`；只勾 A 并补充 `also D` 得到 `A, also D`。用空格和 Enter 取消所有勾选，清空补充文字，得到 `The user submitted no choices.`；普通单选题仍只提交最后点击的一项。组件回归：`npm run test:run -- src/features/chat/AskUserDialog.test.tsx`。
 3. 项目和工作区切换、文件面板。
 4. 模型设置和供应商设置保存。配置里没有写 `supports_vision`/`context_window` 时，供应商页的 Input types 与上下文按内置目录（`src/data/providerCatalog.json`、`src/data/opencodeModels.json`）显示；在页面取消 Image 并保存后，配置写入显式的 `supports_vision:false`，之后不再回退目录值。
 5. Skills、MCP、插件页面可以打开和切换。
 6. 让模型连续执行 3 条命令、写一句话、再执行 2 条命令：显示 `Ran commands · 3`、正文、`Ran commands · 2`，完成后都收起；执行中的分组展开并实时更新；展开后按顺序列出每次调用，点击行可看输出；深色主题同样清晰。
 7. 排队后续消息：回合进行中排队一条消息，回合结束后该消息自动开始执行，队列未进入暂停状态（不出现 409 或“Queued turn failed admission”）。
+8. Tauri 原生文件框选图片和文本，分别排队、插话，核对消息中名称、大小、解码后字节与原件相同。登记后删除未缓存的文件应提示失败并保留草稿，不应提交空附件。
 
 ### D2. 请求失败诊断（共享 core 路径）
 
@@ -160,7 +165,7 @@ Desktop 与 CLI 共用 `crates/core` 的监控服务。Bridge 在 `src-tauri/src
 
 ### E. 浏览器和手机（dcd-server）
 
-用独立数据目录启动：`DEEPSEEK_CODE_DATA_DIR=<测试目录>/data target/debug/dcd-server --port 30185 --web-dir dist`（先 `npm run build`）。
+用独立数据目录启动：`DEEPSEEK_CODE_DATA_DIR=<测试目录>/data target/debug/dc-server --no-accounts --port 30185 --web-dir dist`（先 `npm run build` 和 `cargo build --locked -p deepseek-code-server --bin dc-server`）。这里用令牌登录；验证多用户时去掉 `--no-accounts`。
 
 1. 用 deepseek-browser-use 打开 `http://127.0.0.1:30185`：出现令牌登录页；错误令牌提示不正确；正确令牌进入应用，刷新后仍保持登录。
 2. 发送消息，回答逐步显示；让模型调用 Bash，审批后显示结果。
@@ -177,6 +182,8 @@ Desktop 与 CLI 共用 `crates/core` 的监控服务。Bridge 在 `src-tauri/src
 13. 带 `?snapshot_parts=1` 请求会话详情，响应含 `snapshotParts`，快照中的 `systemPrompt`、`tools` 换成 `systemPromptRef`、`toolsRef`；页面的轨迹视图与不带参数时一致。
 14. 指标端点默认关闭：`curl -i http://127.0.0.1:30185/metrics` 返回 404（带令牌也只返回 404），且响应体不是 SPA 的 `index.html`；不加令牌仍返回 401。加 `--enable-metrics`（或 `DEEPSEEK_CODE_ENABLE_METRICS=1`）重启后，带令牌请求返回 200、`Content-Type: text/plain; version=0.0.4`，正文含 `# HELP http_requests_total`、`# TYPE http_requests_total counter` 与 `http_request_duration_seconds_bucket{le="+Inf"}`。Desktop 本地回环同样默认 404；`DEEPSEEK_CODE_ENABLE_METRICS=1 npm run tauri -- dev` 后返回 200。
 15. 远程 MCP 端点（`--enable-mcp-server`）：自动回归 `cargo test --locked -p deepseek-code-core --lib mcp::server`（OAuth 存储、会话协议、模式工具集合、工作区工具）、`cargo test --locked -p deepseek-code-desktop --test mcp_endpoint_bridge`（未开开关时不提供；401 带 `resource_metadata`；授权页、拒绝回跳、错误令牌、PKCE 换码、码只能用一次、令牌绑定模式、服务器访问令牌不能调用、会话 ID、Read 与 `get_project_context`、刷新轮换）、`--lib bridge::routes::mcp_endpoint` 与 `--bin dcd-server`。手工：`dcd-server --enable-mcp-server --mcp-public-url <隧道地址>` 配合 `cloudflared tunnel --url http://127.0.0.1:<端口>`，在 Gemini 网页版 Developer Mode 新建连接（URL `https://<隧道地址>/api/mcp/code/gemini`，名称不要与已有应用重名，填 `--print-mcp-client` 的 Client ID/secret），完成授权页后 Tool schemas 列出工具、只读工具有 Read-only 标记；让 Gemini 读文件、调用 `get_project_context`、`workspace_create`/`workspace_switch`；`auto` 下需要确认的 Bash 返回拒绝说明。用 Auto 或 Task 模式让 Gemini 完成“切换工作区 → Read → Edit → Bash `git diff`”，最终回复展示 diff；改过工具 schema 后在 Tool schemas 页点 Sync schema。
+
+16. 知识库：在浏览器登录 `dc-server`，打开「工具 → 知识库」并切到列表。新建笔记、填写唯一标题并保存，搜索该标题应只显示匹配项。粘贴 Markdown 导入后刷新仍能看到内容；删除测试笔记，再搜索应无匹配项。
 
 ## Shell 配置与终端
 
@@ -204,6 +211,7 @@ Desktop 与 CLI 共用 `crates/core` 的监控服务。Bridge 在 `src-tauri/src
 ## 按改动范围选择场景
 
 - `MemoryPanel`、`api/memory`、Bridge 的 memory 路由、core 的 memory 模块：A
+- `KnowledgePanel`、`kb_*` Web 适配器、Bridge 的 knowledge 路由：E16
 - `AgentCustomization`、`api/customization`、`routes/customization.rs`、`services/customization.rs`、`prompt/`：B
 - `scheduler/`、`task/cron.rs`、`TaskList`、`NewTaskModal`、Desktop 入口 `main.rs` 的调度部分：C
 - `CustomizePage`：B、D5
@@ -216,7 +224,7 @@ Desktop 与 CLI 共用 `crates/core` 的监控服务。Bridge 在 `src-tauri/src
 - `utils/networkError.ts`、`utils/chatErrors.ts`、`MainContent` 的发送失败处理：E12、D1
 - `lib.rs` 的运行时（`build_runtime`）、Desktop 和 dcd-server 入口：E10、D1、D2
 - `crates/core` 的摘要实现（`native_engine/generation.rs`、`services/compaction*`）：D3，以及 `cli-regression-tests.md` 的 L 节
-- 语音输入（`VoiceInput`、`peripheral.rs` 的 `voice_transcribe`）：Desktop 中配置音频转写后端，录音 5 秒后停止并转写，文本正确；录音以二进制传给后端（无 JSON 数字数组）。浏览器的 HTTP 页面点击麦克风弹出“需要 HTTPS”。
+- 语音输入（`VoiceInput`、`peripheral.rs` 的 `voice_transcribe`）：Desktop 中配置音频转写后端，录音 5 秒后停止并转写，文本正确；录音以二进制传给后端（无 JSON 数字数组）。浏览器的 HTTP 和 HTTPS 页面点击麦克风都提示需要桌面应用，不请求录音权限；网页的服务设置仍能保存转写配置。
 - `features/trajectory/`（工具调用分组）：D6
 - `ToolPermissionPrompt`、`ToolCallDisplay`、`ToolDiffView`、`AssistantMessage` 的 Python 分支：D1，以及下方“Python 工具审批与展示”
 - `crates/core` 的技能发现、模型技能列表和 `Skill` 工具：D4，以及 `cli-regression-tests.md` 的 N 节
@@ -274,6 +282,15 @@ npm run test:run -- src/components/ToolPermissionPrompt.test.tsx
 
 本机（macOS）只执行了 core/CLI 自动化；Desktop WebView、Windows 与真实 Tauri 窗口的上述步骤尚未在本轮验证。
 
+## models.dev 第三方供应商目录
+
+1. 在隔离数据目录启动 Desktop，打开设置 → 模型 → 加号。内置供应商选择框下方的“已知第三方供应商”默认收起，此时不请求目录。展开时检查加载提示；每行显示名称、协议、主机、模型数，不应出现与内置或已保存供应商同 ID 或同主机的条目。
+2. 每页最多 8 项。用上一页、下一页及列表获得焦点时的 ←/→ 翻页，核对页码和首尾按钮；在非首页按名称、ID 或主机搜索，检查回到第一页、无匹配提示、清空后恢复全部结果。搜索框中的左右键只移动光标。
+3. 选择一项，确认进入自定义表单，名称、URL、API/协议、上下文、最大输出和图片输入均来自目录。密钥为空，有环境变量名时只显示提示。取消不新增；重新选择、填入测试密钥并保存，重开设置确认模型参数保留，目录不再列出该供应商。
+4. 在过期缓存且无法联网时展开，检查显示缓存日期；在没有缓存且无法联网时检查错误和“重试”。恢复网络后重试应显示列表。至少验证中英文布局。
+
+自动检查：`cargo test --locked -p deepseek-code-server --test third_party_providers`（本地缓存、排除项、刷新标志）；`npm run test:run -- src/__tests__/ThirdPartyProviders.test.tsx`（组件交互与保存参数）。这些测试不代替真实 WebView 验收。
+
 ## 模型图片能力与本地 OCR（2026-11-28）
 
 自动检查：
@@ -284,12 +301,16 @@ npm run test:run -- src/__tests__/ProviderSettings.test.tsx src/utils/modelCapab
 cargo test --locked -p deepseek-code-core --lib provider_manager::
 cargo test --locked -p deepseek-code-core --lib ocr::
 cargo test --locked -p deepseek-code-ocr-worker
+cargo test --locked -p deepseek-code-desktop --test conversation_images_bridge
 cargo check --locked -p deepseek-code-desktop --all-targets
 ```
 
+`conversation_images_bridge` 用改名为 `.bin` 的 WAV 让编码后的 JSON 超过 2 MiB。普通发送应到达模拟模型，历史和忙时队列应只保存相同的 `media_ref`，不重复存储 base64。
+
 在真实 Desktop/WebView 中：
 
-1. 打开设置 → 模型设置，添加一个内置供应商：仅目录中标记为纯文本的模型显示 Text、不勾选 Image；其余模型默认勾选 Image。手动输入未知模型 ID 时默认勾选 Image。
+1. 打开设置 → 模型设置，核对自动模式按目录显示文字、图片、PDF、音频、视频；没有声明时显示“未知”，不能当作已知纯文字。显式多选和 PDF 纯文字选项保存后重开，刷新目录仍保留选择；恢复自动后再跟随目录。中英文各做一次。
+   分别用选择文件、拖入和粘贴发送 PDF、音频和视频；普通发送与忙时排队都检查请求。将 WAV 改成 `.bin` 后仍按字节识别。原生对话框选择 24 MiB 视频应返回 `media_ref`，删源后也能发送采样；浏览器无本地路径时应在上传前提示 16 MiB 限制。未知模型能收到页面图和帧；不支持音频时界面应有文件名和原因，每个附件一行。重开会话并切换纯文字模型，检查 PDF 文字和音视频说明，不应重复保存附件字节。组件回归包含 `src/features/chat/submitBusyMessage.test.ts`。
 2. 每个模型有“图片处理”：自动（纯文本模型用本地 OCR）/ 总是发送原图 / 总是发送 OCR 文字。保存后重新打开设置保持选择；旧配置中模型遗留的 `supports_vision:false` 不再阻止发图。
 3. 用纯文本模型（例如 `deepseek-v4-pro`）在自动模式下粘贴含 `Error E0425` 的截图并发送：请求只带 OCR 文字说明块，不含 base64 图片；回复能读到 `E0425`。切到视觉模型发送同一图片，请求带原图，且不启动 `dc-ocr-worker.exe`。
 4. 把模型显式设为“总是发送原图”时，纯文本模型也收到原图（由服务端报错），不做静默替换；显式“总是发送 OCR 文字”时视觉模型也只收到文字。

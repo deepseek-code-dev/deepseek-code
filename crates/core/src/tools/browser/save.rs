@@ -1,0 +1,114 @@
+use super::{binding, bound, Backend};
+use anyhow::{ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use deepseek_code_vault::{valid_name, Zeroizing};
+use ring::{aead, agreement, rand::SystemRandom};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{path::Path, time::Duration};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Destination {
+    origin: String,
+    selector: String,
+    name: String,
+    field: String,
+}
+
+// dsb's sensitive mode suppresses diagnostics, not the script result. Only
+// ciphertext crosses that boundary. Each invocation uses a fresh key pair.
+fn decrypt(private: agreement::EphemeralPrivateKey, result: &Value) -> Option<Zeroizing<String>> {
+    let decode = |field: &str, limit: usize| {
+        let text = result[field].as_str()?;
+        if text.len() > base64::encoded_len(limit, true)? {
+            return None;
+        }
+        STANDARD.decode(text).ok()
+    };
+    let peer = agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, decode("key", 65)?);
+    let nonce = aead::Nonce::try_assume_unique_for_key(&decode("nonce", 12)?).ok()?;
+    let mut data = Zeroizing::new(decode("data", 65536 + aead::AES_256_GCM.tag_len())?);
+    let key = agreement::agree_ephemeral(private, &peer, |shared| {
+        let key = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(shared)));
+        aead::UnboundKey::new(&aead::AES_256_GCM, key.as_slice())
+    })
+    .ok()?
+    .ok()?;
+    let plain = aead::LessSafeKey::new(key)
+        .open_in_place(nonce, aead::Aad::empty(), &mut data)
+        .ok()?;
+    Some(Zeroizing::new(std::str::from_utf8(plain).ok()?.to_owned()))
+}
+
+impl Backend {
+    pub(super) async fn save_to_vault(
+        &self,
+        root: &Path,
+        session: &str,
+        args: Value,
+    ) -> Result<String> {
+        let access = self.vault_access()?;
+        let Destination {
+            origin,
+            selector,
+            name,
+            field,
+        } = serde_json::from_value(args)
+            .ok()
+            .context("Expected origin, selector, name and field")?;
+        ensure!(
+            valid_name(&name) && valid_name(&field),
+            "Invalid Vault name or field"
+        );
+        ensure!(
+            reqwest::Url::parse(&origin)
+                .is_ok_and(|u| u.scheme() == "https" && u.origin().ascii_serialization() == origin)
+                && !selector.trim().is_empty()
+                && selector.len() <= 512,
+            "Expected an exact HTTPS origin and a unique CSS selector"
+        );
+        let id = binding::saved(root, session, self, None)?
+            .context("Vault save requires a bound page")?;
+        if let Some(entry) = access.vault().list()?.iter().find(|e| e.name == name) {
+            ensure!(
+                entry.enabled
+                    && !entry.fields.contains(&field)
+                    && entry
+                        .expires_at
+                        .is_none_or(|t| t > chrono::Utc::now().timestamp()),
+                "Vault field already exists or credential unavailable"
+            );
+        }
+        ensure!(
+            self.task_active(id).await?,
+            "Vault save requires an active page"
+        );
+        let private =
+            agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &SystemRandom::new())
+                .ok()
+                .context("Cannot initialize Vault transfer")?;
+        let public = private
+            .compute_public_key()
+            .ok()
+            .context("Cannot initialize Vault transfer")?;
+        let params = json!({"code":include_str!("save.js"), "state":false, "sensitive":true,
+            "args":{"origin":origin,"selector":selector,"publicKey":STANDARD.encode(public)},"timeoutMs":10000});
+        // Never send the dsb reply (including errors, state and attachments) to the renderer.
+        let value = self
+            .command(id, "run_script", params, Duration::from_secs(15))
+            .await
+            .ok()
+            .filter(|v| v["ok"] == true)
+            .and_then(|v| decrypt(private, &v["data"]["result"]))
+            .context("Vault save failed; check the HTTPS origin and unique visible token field")?;
+        self.vault_access()?
+            .vault()
+            .insert_field(&name, &field, value)
+            .map_err(|_| {
+                anyhow::anyhow!("Vault insert not confirmed; check field metadata before retrying")
+            })?;
+        Ok(format!("Saved vault://{name}/{field}\n{}", bound(id)))
+    }
+}

@@ -1193,55 +1193,44 @@ async fn builtin_chat_retry_reports_one_logical_response_and_known_attempts() {
     assert_eq!(snapshot["status"], "completed");
 }
 
-async fn builtin_failure(reply: Reply) -> (Output, usize, Value, bool) {
-    let project = Project::new();
-    let fixture = fixture(vec![reply]).await;
-    project.configure_builtin(&fixture.base);
-    let output = execute(project.builtin_command(SESSION_MARKER)).await;
-    let requests = fixture.count();
-    let marker = project.workspace().join("marker.txt").exists();
-    let snapshots = persisted_snapshots(&project.data(), SESSION_MARKER);
-    let failure = snapshots
-        .iter()
-        .find_map(|snapshot| snapshot.get("failure").filter(|failure| !failure.is_null()))
-        .cloned()
-        .unwrap_or_else(|| panic!("no structured failure: {snapshots:?}"));
-    (output, requests, failure, marker)
-}
-
 #[tokio::test]
-async fn builtin_chat_reasoning_and_tool_only_failures_report_true_content() {
+async fn builtin_chat_reasoning_and_tool_only_closes_are_replayed_once() {
+    // A clean close before the completion marker is a disconnect. With only
+    // reasoning or an unfinished tool call received, nothing was committed,
+    // so the request is sent again once, as after a reset.
     for (name, reply) in [
         ("reasoning", Reply::BuiltinReasoningThenClose),
         ("tool", Reply::BuiltinToolThenClose),
     ] {
-        let (output, requests, failure, marker) = builtin_failure(reply).await;
+        let project = Project::new();
+        let fixture = fixture(vec![reply, Reply::BuiltinComplete]).await;
+        project.configure_builtin(&fixture.base);
+        let output = execute(project.builtin_command(SESSION_MARKER)).await;
         let text = combined_output(&output);
+        assert!(output.status.success(), "{name}: {text}");
+        assert_eq!(fixture.count(), 2, "{name}: one replay: {text}");
         assert!(
-            !output.status.success(),
-            "{name}: a pre-completion EOF fails"
+            !project.workspace().join("marker.txt").exists(),
+            "{name}: the unfinished tool call must not run"
         );
-        assert_eq!(requests, 1, "{name}: content must not be replayed: {text}");
-        for expected in [
-            "content_started=true",
-            "http=200",
-            "attempts=1",
-            "retries=0",
-        ] {
-            assert!(
-                text.contains(expected),
-                "{name}: missing {expected}: {text}"
-            );
-        }
-        assert_eq!(failure["contentStarted"], true, "{name}: {failure}");
-        assert_eq!(failure["http"], 200, "{name}: {failure}");
-        assert_eq!(failure["attempts"], 1, "{name}: {failure}");
-        assert!(!marker, "{name}: no tool may be dispatched");
         let events = stream_events(&output);
         assert!(
             events.iter().all(|event| event["type"] != "tool_start"),
             "{name}: no tool may be dispatched: {text}"
         );
+        let snapshots = persisted_snapshots(&project.data(), SESSION_MARKER);
+        let failure = snapshots
+            .iter()
+            .find_map(|snapshot| snapshot.get("failure").filter(|failure| !failure.is_null()))
+            .unwrap_or_else(|| panic!("{name}: no abandoned attempt: {snapshots:?}"));
+        assert_eq!(failure["contentStarted"], true, "{name}: {failure}");
+        assert_eq!(failure["class"], "transient", "{name}: {failure}");
+        assert_eq!(failure["http"], 200, "{name}: {failure}");
+        let result = stream_frames(&output)
+            .into_iter()
+            .find(|frame| frame["type"] == "result")
+            .unwrap();
+        assert_eq!(result["result"], "fixture answer", "{name}: {result}");
     }
 }
 
@@ -1371,7 +1360,12 @@ impl Transport {
             Self::BuiltinChat => {
                 project.model_command("opencode-go", "deepseek-v4.1-flash", session)
             }
-            Self::BuiltinResponses => project.model_command("openai", "fixture-model", session),
+            Self::BuiltinResponses => {
+                // Each scripted TCP accept represents one HTTP/SSE attempt.
+                let mut cmd = project.model_command("openai", "fixture-model", session);
+                cmd.env("DEEPSEEK_CODE_RESPONSES_TRANSPORT", "http");
+                cmd
+            }
             _ => project.model_command("fixture", "fixture-model", session),
         }
     }
@@ -1446,6 +1440,95 @@ fn persisted_failure(data: &Path, session: &str) -> Value {
         .find_map(|snapshot| snapshot.get("failure").filter(|failure| !failure.is_null()))
         .cloned()
         .unwrap_or_else(|| panic!("no structured failure recorded"))
+}
+
+async fn assert_prelude_stall_retries(transport: Transport, prelude: &'static str) {
+    let project = Project::new();
+    project.with_http_policy(1, 1, 20);
+    let fixture = fixture(vec![
+        Reply::Script {
+            steps: vec![
+                Step::Write(prelude),
+                Step::Write(": keep-alive"),
+                Step::Hold,
+            ],
+        },
+        Reply::Script {
+            steps: transport.healthy(1, 0),
+        },
+    ])
+    .await;
+    transport.configure(&project, &fixture.base);
+    let output = execute(transport.command(&project, SESSION_MARKER)).await;
+    let name = transport.label();
+    assert_eq!(fixture.count(), 2, "{name}: {}", combined_output(&output));
+    assert!(
+        output.status.success(),
+        "{name}: {}",
+        combined_output(&output)
+    );
+    assert_eq!(text_deltas(&output), "tick ", "{name}");
+
+    let attempts = request_attempts(&project.data(), SESSION_MARKER);
+    let waits: Vec<_> = attempts
+        .iter()
+        .filter(|e| e["outcome"] == "retry_wait")
+        .collect();
+    assert_eq!(waits.len(), 1, "{name}: {attempts:?}");
+    assert_eq!(waits[0]["waitMs"], 20);
+    assert_eq!(waits[0]["failure"]["stage"], "stream");
+    assert_eq!(waits[0]["failure"]["contentStarted"], false);
+    assert!(attempts
+        .iter()
+        .all(|e| e["requestId"] == waits[0]["requestId"]));
+
+    let paths = deepseek_code_core::runtime::RuntimePaths::new(project.data()).unwrap();
+    let db = paths.open_database().unwrap();
+    db.shard_sql(SESSION_MARKER, |conn| -> anyhow::Result<()> {
+        let history = deepseek_code_core::db::message_repo::get_messages_by_conversation(
+            conn,
+            SESSION_MARKER,
+        )?;
+        let replies: Vec<_> = history
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .map(|m| m.content.trim_end())
+            .collect();
+        assert_eq!(replies, ["tick"], "{name}: assistant history");
+        Ok(())
+    })
+    .unwrap()
+    .unwrap();
+}
+
+#[tokio::test]
+async fn prelude_stall_chat_retries_once() {
+    for transport in [Transport::BuiltinChat, Transport::OpenAI] {
+        assert_prelude_stall_retries(transport, concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":[],\"tool_calls\":[]}}]}\n\n",
+            ": keep-alive\n\n",
+        )).await;
+    }
+}
+
+#[tokio::test]
+async fn prelude_stall_responses_retries_once() {
+    assert_prelude_stall_retries(Transport::BuiltinResponses, concat!(
+        "data: {\"type\":\"response.created\",\"response\":{\"output\":[]}}\n\n",
+        "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+        "data: {\"type\":\"response.content_part.added\",\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"\"}\n\n",
+    )).await;
+}
+
+#[tokio::test]
+async fn prelude_stall_anthropic_retries_once() {
+    assert_prelude_stall_retries(Transport::Anthropic, concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"\"}}\n\n",
+        "data: {\"type\":\"ping\"}\n\n",
+    )).await;
 }
 
 /// Keep the measured timing and request count in the test log for the record.
@@ -3112,11 +3195,8 @@ async fn post_content_disabled_matches_pre_c_snapshot_keys_and_stop_reason() {
             "{label}: the initial-leg stop reason was not preserved: {}",
             results[0]
         );
-        assert_eq!(
-            results[0]["result"], "Before \n\nAfter",
-            "{label}: {}",
-            results[0]
-        );
+        // The result is the reply after the last tool call.
+        assert_eq!(results[0]["result"], "After", "{label}: {}", results[0]);
 
         let snapshots = all_snapshots(&project.data(), SESSION_MARKER);
         assert_eq!(snapshots.len(), 2, "{label}: {snapshots:?}");

@@ -8,13 +8,7 @@ use serde_json::json;
 
 #[test]
 fn only_read_operations_are_classified_as_reads() {
-    for operation in [
-        "repo_view",
-        "issue_list",
-        "issue_view",
-        "pr_list",
-        "pr_view",
-    ] {
+    for operation in ["pr_status", "pr_prepare", "pr_review_threads"] {
         assert!(super::is_read_operation(Some(operation)), "{operation}");
     }
     for operation in [
@@ -23,6 +17,8 @@ fn only_read_operations_are_classified_as_reads() {
         "pr_create",
         "pr_comment",
         "pr_merge",
+        "pr_reply",
+        "pr_resolve_thread",
         "repo_delete",
     ] {
         assert!(!super::is_read_operation(Some(operation)), "{operation}");
@@ -47,7 +43,7 @@ fn the_schema_exposes_exactly_the_supported_operations() {
         .collect();
     assert_eq!(operations, OPERATIONS);
     for forbidden in [
-        "token", "url", "host", "confirm", "command", "args", "shell",
+        "token", "url", "host", "confirm", "command", "args", "shell", "state", "page",
     ] {
         assert!(
             schema["properties"].get(forbidden).is_none(),
@@ -61,6 +57,18 @@ fn the_schema_exposes_exactly_the_supported_operations() {
         json!(["merge", "squash", "rebase"])
     );
     assert_eq!(schema["properties"]["per_page"]["maximum"], MAX_PER_PAGE);
+}
+
+#[test]
+fn pr_detail_normalizes_comments_and_merged_state() {
+    let gh =
+        json!({"comments":[{"id":"IC_1"}], "state":"MERGED", "mergedAt":"2026-01-01T00:00:00Z"});
+    let rest = json!({"comments":1, "state":"closed", "merged_at":"2026-01-01T00:00:00Z"});
+    for value in [&gh, &rest] {
+        let pr = project_pull_request(value);
+        assert_eq!(pr["state"], "merged");
+        assert_eq!(pr["comments"], 1);
+    }
 }
 
 #[test]
@@ -150,63 +158,29 @@ fn stderr_tokens_are_redacted() {
 }
 
 #[test]
-fn pagination_links_are_read_from_the_next_entry_only() {
-    let headers = "HTTP/2.0 200 OK\nLink: <https://api.github.com/x?page=5>; rel=\"next\", <https://api.github.com/x?page=9>; rel=\"last\"";
-    assert_eq!(super::next_page(headers, 4), Some(5));
-    assert_eq!(
-        super::next_page("HTTP/2.0 200 OK\nLink: <x?page=9>; rel=\"last\"", 8),
-        None
-    );
-    assert_eq!(super::next_page("HTTP/2.0 200 OK", 1), None);
-    // A next link never goes backwards, even if a server sends a stale one.
-    assert_eq!(
-        super::next_page("Link: <x?page=1>; rel=\"next\"", 7),
-        Some(8)
-    );
+fn branch_names_cannot_change_the_api_path() {
+    assert_eq!(super::percent_encode("feat/a&b=c"), "feat%2Fa%26b%3Dc");
 }
 
-#[test]
-fn include_output_is_split_at_the_first_blank_line() {
-    let (headers, body) = super::split_include("HTTP/2.0 200 OK\nLink: x\n\n[1,2]").unwrap();
-    assert!(headers.contains("Link: x"));
-    assert_eq!(body, "[1,2]");
-    let (headers, body) = super::split_include("HTTP/2.0 200 OK\r\nLink: y\r\n\r\n[]").unwrap();
-    assert!(headers.contains("Link: y"));
-    assert_eq!(body, "[]");
-    assert!(super::split_include("[1,2]").is_none());
-}
-
-#[test]
-fn labels_cannot_change_the_query_shape() {
-    assert_eq!(super::percent_encode("help wanted"), "help%20wanted");
-    assert_eq!(super::percent_encode("a&b=c"), "a%26b%3Dc");
-}
-
-/// `GET /repos/{owner}/{repo}/pulls` has no label parameter, so a label filter
-/// there would be silently dropped by GitHub. It is refused as invalid input on
-/// every platform, and the advertised contract says so.
-#[test]
-fn the_label_filter_belongs_to_the_issue_list_only() {
-    assert!(super::ensure_labels_supported("issue_list", &["bug".to_owned()]).is_ok());
-    assert!(super::ensure_labels_supported("pr_list", &[]).is_ok());
-    let error = super::ensure_labels_supported("pr_list", &["bug".to_owned()]).unwrap_err();
-    let message = format!("{error:#}");
-    assert!(
-        message.contains("pr_list does not support labels"),
-        "{message}"
-    );
-
-    let definition = super::definition();
-    let labels = definition.input_schema["properties"]["labels"]["description"]
-        .as_str()
-        .unwrap();
-    assert!(labels.contains("issue_list"), "{labels}");
-    assert!(!labels.contains("on a list"), "{labels}");
-    assert!(
-        definition
-            .description
-            .contains("only issue_list accepts a labels filter"),
-        "{}",
-        definition.description
-    );
+#[tokio::test]
+async fn removed_reads_name_the_bash_command_even_without_gh() {
+    for (op, command) in [
+        ("repo_view", "gh repo view"),
+        ("issue_list", "gh issue list"),
+        ("issue_view", "gh issue view <n>"),
+        ("pr_list", "gh pr list"),
+        ("pr_view", "gh pr view <n>"),
+    ] {
+        assert!(!is_known_operation(op));
+        assert!(!is_read_operation(Some(op)));
+        let error = execute_with(None, json!({"operation":op}), ".")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with(&format!("{op} was removed: run \"{command} --json ")),
+            "{error}"
+        );
+        assert!(error.ends_with("\" in Bash"), "{error}");
+    }
 }

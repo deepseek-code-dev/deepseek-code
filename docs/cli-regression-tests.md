@@ -32,15 +32,27 @@ Windows 调试构建需要较大的栈：工具调用会嵌套很深的 future�
 
 在 dcl 的后台任务或 Worker 内部执行测试时，测试进程会继承 `DEEPSEEK_CODE_BACKGROUND_CONTROL` 和 `DEEPSEEK_CODE_BACKGROUND_JOB`。这两个变量会让新建的临时会话被判定为“不属于该控制通道”，大量与会话、委派、目标相关的测试因此失败并报 `Background control channel does not own this session`。只在这条测试命令的子进程中清除它们，例如 `env -u DEEPSEEK_CODE_BACKGROUND_CONTROL -u DEEPSEEK_CODE_BACKGROUND_JOB cargo test ...`，不要修改系统环境或正在运行的任务。出现这个错误时先按本段处理，再判断是否真的有回归。
 
+内置工具执行路径改动后，运行 `env -u RUST_MIN_STACK -u DEEPSEEK_CODE_SANDBOX_MODE cargo test --locked -p deepseek-code-core --lib -- coaching`。确认 `bash_coaching_is_a_separate_reminder_on_both_protocols` 在仓库默认的 16 MiB 栈上跑完两个协议，不能通过增大测试栈避开溢出。
+
+同一改动还要运行 `env -u DEEPSEEK_CODE_SANDBOX_MODE cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::`。确认子代理完成回调继承、请求字段传递和工具限制检查，ToolScript 的独立进程实际执行常驻 ApplyPatch 和获准的 Write。若子代理用例报 `CLI ended before a result`，先看 `dcl-worker` 的 stderr；若 ToolScript 已发出第一次审批却等不到后续帧，私有进程的 stderr 默认去了空设备。可仅在测试环境用 `DEEPSEEK_CODE_TOOLSCRIPT_WORKER_EXE` 指向转存 stderr 后 `exec` 同一待测 CLI 的脚本，以区别栈溢出与审批协议错误，不要放宽等待期限。
+
 同一宿主环境还会带出 `DEEPSEEK_CODE_WORKER_MODEL`、`DEEPSEEK_CODE_WORKER_AUTO_ROUTE` 和 `DEEPSEEK_CODE_CHILD_API_KEY`。`batch` 用例启动的 Worker 会继承这些变量，宿主的模型快照与用例自己指定的 `--model` 不一致，Worker 直接报 `Worker model snapshot does not match the selected model` 退出，表现为 `status: "failed"` 而不是 `cancelled`/`completed`。跑测试时连同这三个变量一起清除：`env -u DEEPSEEK_CODE_WORKER_MODEL -u DEEPSEEK_CODE_WORKER_AUTO_ROUTE -u DEEPSEEK_CODE_CHILD_API_KEY ...`。
 
+## 知识库 Markdown 引用（desktop feature）
+
+`cargo test --locked -p deepseek-code-core --lib imported_title_link_connects_only_existing_notes`：导入同时包含已有标题和缺失标题的笔记，重新加载后图谱只有指向已有笔记 ID 的边，目标笔记的反向链接指回导入笔记。另按上方命令检查 CLI 不启用 desktop feature 时仍能编译。
+
 ## 飞书 / Lark 登录和长连接收发
+
+- IM 提问（CLI 和 Desktop/server 共用转换）：`cargo test --locked -p deepseek-code-core --lib ask_user_multi_select_reaches_im_question_requested`；`cargo test --locked -p deepseek-code-im --lib question_parser_handles_single_and_multi_select`。多选时回复 `1,3` 可同时选第一项和第三项；普通单选仍只接受一个编号。
 
 - `cargo test --locked -p deepseek-code-cli --test tools_cli im_login::`：用隔离数据目录启动 `dcl`。登录成功时按配置语言提示一次 `dcl im run`；失败时保留非零退出码和具体原因，并说明该命令可监听已配置的账号。仅查看状态时没有启动提示。
 - `cargo test --locked -p deepseek-code-im --lib channels::feishu::`：本地模拟认证接口、长连接与发送接口。检查无效密钥或无效 token 响应不会写入或覆盖账号；两个渠道均用原账号将模型最终回答以无按钮的 Markdown 卡片发回原会话。检查长代码块跨卡片保留内容和语言，`/help`、错误和通知仍发纯文本。
 - 真实租户另验：启用长连接，订阅 `im.message.receive_v1` 并发布应用。运行 `dcl im run` 后，先单聊发送 `/help`（不依赖模型），再发送普通消息；不要把保存账号或仅启动进程当作收发通过。
 
 ## 已知失败
+
+压缩请求头重建：在可达的 dsb 宿主上运行 core 的 `--test compaction -- compaction_cache_prefix:: compaction_history:: cross_model_native_compaction::`。比较真实发给本地模拟提供商的请求：无快照时摘要也须使用普通轮次的 Browser 工具定义，跨模型重压缩后的 token 数须与后续请求保留的前缀一致。
 
 Windows 上，`tools::linux_env::tests::unpack_copies_hard_links_keeps_symlinks_and_skips_devices` 的 `read_link` 断言失败：根文件系统解包只在 Unix 创建符号链接，该测试却在所有平台检查链接。2026-11-06 合并检查从合并前的 `main` 提取原始模块，单独编译并重跑同一测试，复现相同的文件不存在错误。记录位于相邻开发支持目录的 `merge-desktop-main-20261106/core-baseline-test.log`。
 
@@ -136,9 +148,13 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::
 3. 完成与下一轮准入交接。`persistent_worker` 只对本宿主已准入且持久记录证明已完成的一轮等待释放事件；真正运行中的一轮立即拒绝，等待超时返回未提交且不排队、不重放。`admission_tests` 共 4 项，其中 2 项使用暂停时钟（旧实现 25 x 10 ms 窗口后仍必须继续等待；超时后不写入、不启动第二轮）；另 2 项是同步状态与身份断言。真实协议路径由 `turns_submitted_right_after_completion_are_admitted` 连续 3 轮覆盖，它不强制收尾窗口，因此不是该竞态的确定性复现。
 4. 收到前台任务发布回复后，客户端在发送启动确认前断开。令 worker 的文件描述符软限制为零，收到取消失败的回复后恢复；再用悬空的 `cancel` 符号链接覆盖持续写失败。检查任务分别以 `cancelled`、`failed` 结束，`active.json` 消失，断开的提示产生零模型请求。用新的 `dcl --resume` 终端提交普通提示并确认完成。Linux 真实进程用例为 `resume_after_ungranted_submit_with_worker_emfile` 和 `resume_after_ungranted_submit_with_unwritable_cancel_marker`。另用 `resume_after_ungranted_submit_with_unwritable_completion` 阻止写入完成记录，检查 supervisor 在旧宿主退出后记录终态，新的 Worker 可继续提交。
 
+Windows 另跑 `cargo test --locked -p deepseek-code-cli --test worker_sessions detached_shell_survives`。在真实 Worker 中用 `Bash(detach: true)` 启动服务，检查 `isolated: true`，并通过固定进程句柄确认正常关闭和超时强制取消后服务仍存活，强制取消时同一 Worker 的托管命令已退出。最后由测试显式停止服务。外层宿主自设的 Job Object 不在此保证范围内。
+
 前台停止后的出口准入另跑 `cargo test --locked -p deepseek-code-core --lib foreground::tests::`。两个用例分别在独立进程覆盖模型 HTTP 发送和作业启动，验证没有安装前台策略的 worker 可运行、停止后拒绝、重新准入后旧作用域仍拒绝且新作用域可运行。
 
 ## 真实终端的测试方法
+
+在 60、80、160 列分别输入 `/fork` 和 `/background`。前者保留原会话，后者退出到 shell；检查圆点标题、浅色续接命令，80 列下完整 UUID 不折行。非默认目录含空格或单引号时，复制命令应能打开对应目录；只有临时密钥和当前绕过权限模式才有相应提醒。带提示词时只显示运行状态和 `/tasks show ID`，没有待答问题时不提示回答。
 
 真实终端指在伪终端里启动 `dcl`，发送按键，再检查屏幕内容。Linux 上使用开发目录的工具：
 
@@ -156,6 +172,14 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::
 - `--resume` 时如果 worker 还活着，不能带 `--permission-mode`，这是有意的限制。
 
 ## 场景
+
+### 从工作区读取已保存的工具输出
+
+在 `accept-edits` 模式下，令工作区与数据目录互不包含。对长 Bash 输出提示的 `Saved tool result` 路径调用 Read 和 Grep，确认能找到预览中省略的行；Glob 也应能列出缓存目录中的文件。直接缓存和按会话保存的子目录都适用。Write 不得修改该文件，Read 不得直接或通过 `cache/tool-outputs/../../config/config.json` 读取配置。自动检查：`cargo test --locked -p deepseek-code-core --lib -- tools:: model_tool_output model_projection`。
+
+前台 Bash 另跑 `cargo test --locked -p deepseek-code-core --lib bash_spill_tests`：输出 60,000 行后用 Read 从第 59,990 行读取，并逐字节比较整个 stdout 和非 UTF-8 stderr。每个流单独保存，默认上限 64 MiB；用小上限核对超限的流只保存前缀、恰好达到上限仍报完整。未裁剪的短输出不建文件。
+
+`cargo test --locked -p deepseek-code-core --lib -- rg_max_columns multi_file_read tools::search::batch_tests`：内置 `rg -M3` 和 `--max-columns 3` 按字节省略长匹配行和上下文行，`0` 取消限制，非法值退出码为 2。Read、Grep、Glob 批次仅在部分子项失败时，在工具结果和模型预览中标记 `partial_success: true`；无匹配不算失败。
 
 ### 收藏回复与 Agent 任务中心
 
@@ -175,7 +199,17 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::
 2. 按 `PageUp` 或向上滚轮进入历史视图，样式与主屏一致，能一直翻到会话第一轮；未停在底部时最后一行居中显示 `Jump to bottom (Ctrl+End) ↓`，`Ctrl+End` 回到底部。
 3. 让模拟回复逐行延迟，提交新提示后在回复期间按 `PageUp`：新的消息到达时提示变为 `1 new message (Ctrl+End) ↓` 或 `N new messages`；该轮结束时视图停在原位置、提示仍在，而不是跳回底部；`Ctrl+End` 后看到新回复的末行和页脚。
 
-自动检查：`cargo test --locked -p deepseek-code-cli --bin dcl -- replay_tail replay_rows message_count transcript_pager`。终端回复光标位置超时的回退由 `unreadable_cursor_row_falls_back_to_the_guess` 覆盖，真实的慢终端未在 PTY 中复现。2026-12-07 的 Linux PTY 记录在开发目录 `runs/resume-tail/`；macOS 与 Windows ConPTY 未运行。
+自动检查：`cargo test --locked -p deepseek-code-cli --bin dcl -- replay_tail replay_rows message_count transcript_pager cursor_tests`。2026-12-07 的 Linux PTY 记录在开发目录 `runs/resume-tail/`；macOS 与 Windows ConPTY 未运行。
+
+### 慢终端、Page Up 和退出后的输入队列
+
+- Linux：`cargo test --locked -p deepseek-code-cli --test terminal_pty -- cursor_timeout:: terminal_hangup::`。在 inline 模式完成一轮后，改变窗口大小触发光标查询，分别在 3 秒后回复和完全不回复。不得报 stdout 错误或退出；迟到的 `CSI 2;1R` 不能进入草稿或代替下一次查询的回答。另测连续移动鼠标、Page Up 和滚轮报告，Ctrl+End 返回后提交新问题，必须收到新答复；已知行号时不发查询。退出时与 Enter 一起发送鼠标报告，后继 shell 读取 0 字节。真实输出失败和断开仍由 `terminal_output::`、`terminal_hangup::` 覆盖。
+- 手工补测 SSH、macOS、Windows Terminal / ConPTY（Windows 使用控制台 API，不等 ANSI 光标回复）：长回复结束后立刻 Page Up、移动鼠标并滚轮滚动，回到底部，调整窗口大小并继续提问。切换历史、面板和运行视图时连续输入不得丢字。分别正常退出、触发可控 I/O 错误、发送可捕获终止信号、用测试版本触发 panic 展开。确认先关闭鼠标和括号粘贴，清空待处理输入后恢复控制台模式，shell 不出现鼠标报告、位置回复或多余按键，输入、回显、粘贴正常。强杀或终端已断开时不保证能写出复位序列。
+
+### `/model` 短名和全名同一行
+
+1. 用本地模拟提供商配置有短名、没有独立短名和中文短名的模型。打开 `/model`，确认每个模型只占一行，例如 `GLM-5.2  opencode-go:glm-5.2(xhigh)`。有短名时全名列按显示宽度对齐，没有独立短名时只显示全名。缩窄窗口，先缩减列间空白，放不下两列时优先显示全名。
+2. 在内联终端分别按短名和提供商 ID 搜索，选择第二项，按 `→` 再按 `←`。每次调档后标题、搜索框、搜索词、选中项和底部提示都应仍然可见，不能只剩模型行。`Enter` 切换后重新打开，`✔` 应跟在当前模型全名后；`Esc` 不保存临时选择。
 
 ### `/effort` 跨启动记忆
 
@@ -184,6 +218,8 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::
 ### Profile 画像：写入、冻结和关闭
 
 在隔离的 `--data-dir ROOT` 中准备 `memory/profile/MEMORY.md`，正文使用测试标记，末尾链接到含不同标记的 `extra.md`。使用本地模拟提供商与 `--record-requests`，核对记录的请求正文，而不是从模型回复推断：首次请求在 Session memory 说明之后有 Profile memory 说明，首条用户消息在日期提醒正前方有画像正文，不包含 `extra.md` 正文。模型用 Read、Edit 修改画像后，同一会话的工具续请求及重启后 `--resume` 仍带旧快照，新会话带新正文。`/config memory profile off` 后下一次请求不再带画像提醒，但文件不被删除。用多字节字符验证 2000 个字符及 200 行的等号边界，两类超限都不能覆盖原文。
+
+`cargo test --locked -p deepseek-code-cli --test tools_cli memory_files::gpt_updates_empty_profile_with_apply_patch -- --exact`：在隔离数据目录用本地 OpenAI mock 核对 GPT 请求有 `ApplyPatch`、无 `Edit`/`Write`。依次读取空的 `memory/profile/MEMORY.md`、用单个 `Update File` 加入一行偏好、再次读取；同时核对工具回复和磁盘内容。`cargo test --locked -p deepseek-code-core --lib profile_patch` 检查新增不能覆盖已有文件，未读、版本冲突、超限、上下文不匹配、只读模式、删除、移动及混合补丁均不改变原文件。
 
 ### 100 条记忆和经验的整理边界
 
@@ -237,8 +273,13 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions prompt_submit_st
 2. 首轮按 `Enter` 提交后（模型响应门控延迟期间），不擦除底部输入框，不产生一行下移；工作态状态行直接出现在输入框上方，且带有初始模型标签。
 3. 首轮流式回复完成并交棒回空闲态、以及第二轮提交并在请求门控期按 `Esc` 取消期间，底部输入框边框与 footer 始终停留在同一组屏幕行，且请求期 `Esc` 可正常中断并返回空闲态。
 4. 满屏状态下提交与接管不会把旧输入框/旧 footer 滚进 transcript。
+5. 网络很差、终端又不支持同步输出（DEC 2026，例如 Xshell、FinalShell、macOS Terminal）时，SSH 会把一帧拆成多个包，终端会显示半写的帧。因此空闲输入框和运行中的帧都不能先擦除再重画。Live 只滚动输入区上方的历史，不得先滚动整屏再把输入框画回。`terminal::live` 与 `terminal::input::editor` 中名称含 `without_blanking` / `never_blank` / `keeps_the_box_on_screen` 的用例把输出逐字节送入 vt100，每个字节后都检查输入框和状态栏仍在底部。真实进程验收：用慢速 mock（响应头延迟 3 秒，块间隔 0.4 秒）跑三轮，strace 记录 dcl 的全部写入，再用 pyte 逐字节回放并忽略 `?2026h/l`，输入框或状态栏缺失的写入应为 0。2026-12-10 Linux 结果为 0（修复前回合开始、回合结束、空闲接管与空闲重绘都有缺失）；脚本在开发目录 `runs/live-flicker/`（`slow_mock.py`、`record.py`、`dcl-strace.sh`、`replay.py --no-sync`）。macOS 与 Windows ConPTY 未运行。
+6. `cargo test --locked -p deepseek-code-cli --bin dcl terminal::live`：工具结果替换、活动区增高再收缩、跨行输出、只剩一行历史和空闲交接时，逐字节检查输入框四行的位置与内容，不能只检查草稿在最后六行内。滚动结束后普通换行仍能滚动全屏。在 tmux 中用本地 mock 连续调用 6 次 Read，首次响应前输入唯一草稿，不按回车。记录工具执行期间的终端字节流，草稿重复写入次数和输入框移位次数均应为 0；检查滚出的工具标题、说明与结果不重不漏，Page Up 可查看较早的结果，Ctrl+End 回到最新结果，最后一轮能正常结束。
+7. 在 Page Up 查看历史时修改草稿，让模型在此时结束回合。检查空闲态保留阅读位置，Ctrl+End 返回后能看到最后的回复和修改后的草稿。
 
 **普通可写回合的 Todos**：运行中先用 `TodoWrite` 写入一项进行中和一项待办，再把两项都标为完成。不按键时，计数标题和 `[~]` / `[ ]` / `[x]` 编号行须紧挨活动进度行上方；`Ctrl+T` 可临时收起运行中的预览。只要有一项未完成，清单就保留已完成项。最后一项完成后，无需再写 `[]`：活动行和本回合结束页脚上方均不再显示清单，`TodoRead` 返回空数组。`--resume` 后清单仍为空，历史 `Update Todos` 调用保留原记录。恢复旧版保存的全完成清单也应得到相同结果：旧页脚不显示清单，`TodoRead` 返回空数组，不需要重新写入。
+
+**前台 Brush 更新 Todos**（进程内和沙箱子进程）：原生 `TodoWrite` 建立清单后，用 Bash 执行 `dc-todo-write --completed A --in-progress B`，活动行与本轮页脚应保留两项。下一轮执行 `true && dc-todo-write --completed A --completed B`，确认活动行与本轮页脚均不再显示清单。`--resume` 后第一轮仍显示当时的两项，第二轮不再显示。另验写入后执行 `false` 仍反映已提交的写入，而只打印 `No todos.` 或写入参数无效不能清空未完成项。
 
 ### A4. 斜杠补全菜单输入不闪烁、不残留
 
@@ -275,7 +316,7 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions prompt_submit_st
 | Color scheme | Tool display | 应看到的结果 |
 |---|---|---|
 | default | default | 对照 `0df5fabd` 检查 Todo 的清单、Edit 的 diff 预览，以及 Read 等工具最多四行的结果预览。成功发送和收到的代理消息均按第 9 项显示完整正文。 |
-| e-ink | default | 预览和消息布局相同。在 dark 和 dark-daltonized 主题下，Todo、Edit 标题和后台输出中的近白文字使用终端前景色。逐一核对六个主题的文字颜色和 diff 底色。 |
+| e-ink | default | 预览和消息布局相同。在 dark 和 dark-daltonized 主题下，Todo、Edit 标题和后台输出中的近白文字使用终端前景色。逐一核对六个主题的文字颜色；diff 的普通内容不铺底色。 |
 | default | compact | 保留主题前景色，使用下面的单行工具标题、点击展开和消息格式。 |
 | e-ink | compact | 同时启用上述白底配色和单行布局。 |
 
@@ -283,15 +324,20 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions prompt_submit_st
 
 1. 编辑文件后，修改行显示 `● #N Updated 路径 (+x -y) (click to expand)`，默认只有一行。
 2. 点击后显示完整 diff，末尾有 `(click to collapse)`；再点击回到折叠状态。
+   在 `Color scheme = e-ink` 下展开已完成的 ApplyPatch，检查未改动行的正文（包括代码关键字、数字和窄屏折行）跟随终端默认前景色；行号、增删标记和替换字符保留原配色。切回 `default`，同一段上下文恢复主题配色。
 3. Bash、Python、PowerShell 的结果默认只留带 `(click to expand)` 的标题。点击显示完整多行命令和输出，收起后恢复一行。
+   用 `searches`、`queries`、`urls` 分别提交 Grep、Glob、WebSearch 和 WebFetch 批量调用。检查标题包含模式和路径、搜索词或网址。超过三项时保留前两项和剩余数量，展开后查看全部参数。Bash 有非空描述时显示 `Bash(描述,命令)`，无描述时保留原有格式。检查运行中、完成后、Ctrl+O 和恢复后的记录。Windows 盘符和 UNC 路径在标题、错误和目录列表中使用普通写法，历史记录中的扩展路径也应正确显示。
+   自动检查用 `cargo test --locked -p deepseek-code-cli --bin dcl -- batch_arguments_show bash_description_precedes restored_tool_errors format_directories`。
 4. `--resume` 后，修改行的显示和点击效果与上面相同。
 5. 思考内容 `Thought ... (click to expand)` 和较长的用户消息也能展开、收起。
 6. 在工具返回前按 `Ctrl+O` 并保持详细记录打开。详细记录保留打开时的 `○`，调整宽度或按 `[` 打印时仍使用这份记录。调用返回后重新打开，标题应为 `●`。
 7. `cargo test --locked -p deepseek-code-cli --bin dcl running_status_tests -- --nocapture --test-threads=1`：本地模拟一段 11 行思考，然后分别启动 1、2、3 个调用，最后一个为 Bash。对比第 2 秒和第 3 秒（出现 Ctrl+B 提示）的渲染行；80×15 的两个调用和 80×24 的三个调用都应各有一个 `⎿  Running…`，紧跟自己的空心圆编号标题（如 `○ #2 Bash(ls)`），不能挂在 `Thought for …` 下。缩到 12 行时只能隐藏整个调用；逆序完成后，对应标题变为 `●`，仍在运行的调用保持 `○`。失败、拒绝、中断或命令转入后台时也要核对实心圆；两种工具布局中展开、收起和调整宽度后标记均应正确。
 
-8. 白底终端上检查编号 Todo 的复选框和文字、Edit 标题的路径与计数、Python 输出和展开的后台 Bash 日志。六种主题下均应可读，进行中的 Todo 保持粗体，已完成项仍有删除线，diff 保留自己的底色。用多行脚本分别运行 Python、Bash 和 PowerShell，点击折叠标题应先看到含空行和缩进的完整命令，再看到输出；再点标题或收起提示，标题回到一行。自动检查：`cargo test --locked -p deepseek-code-cli --bin dcl terminal::scrollback::transcript_tests`。
+8. 白底终端上检查编号 Todo 的复选框和文字、Edit 标题的路径与计数、Python 输出和展开的后台 Bash 日志。六种主题下均应可读，TodoWrite 未完成项与 Updated 的动词、路径和计数使用终端前景色。进行中的 Todo 保持粗体，已完成项仍有删除线。展开及默认预览的 diff 不铺整行底色，仍显示行号、`+` / `-` 和替换字符高亮。用 TodoRead 读取三个状态的清单，在默认预览、点击展开和历史中核对 `[ ]`、`[~]`、`[x]` 和任务文字，而不是 JSON；空清单显示 `No todos.`。用多行脚本分别运行 Python、Bash 和 PowerShell，点击折叠标题应先看到含空行和缩进的完整命令，再看到输出；再点标题或收起提示，标题回到一行。自动检查：`cargo test --locked -p deepseek-code-cli --bin dcl terminal::scrollback::transcript_tests`。
 
 9. 两种工具布局中，成功发送的消息都显示 `● #N SendMessage(收件人,queued)`，收到的通知显示 `● Message from Agent (发件人) · queued`，两者在 `⎿` 后保留全文。没有发件人名称时显示会话 ID。在 compact 布局下，普通工具默认一行；Read 显示 `(click to preview)`，缩窄窗口时长路径按终端列宽缩成 `...)` 并保留提示。点击预览应读到最后一行，再次点击恢复原样。
+
+10. 两种布局中的 `McpInstall` 默认都只显示一行，例如 `McpInstall(mobile-mcp, Mobile MCP, stdio)`。点击标题，先看到本次实际传入的完整 JSON（`env` 和 `headers` 保留键名，值隐藏），再看到安装结果或错误。再次点击收起；用 `--resume` 打开同一记录后重复检查。
 
 在同一 Linux PTY 中验证详细记录的以下边界。用本地模型夹具将第二次响应暂停，分别在回合进行中和结束后按 `Ctrl+O`。
 
@@ -337,6 +383,8 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions prompt_submit_st
 4. **worker 长时间无响应但进程还在**：`/continue` 不接回，提示用 `/tasks show ID` 查看，并给出任务 ID。
 5. **会话被占用时发送普通消息**：报错包含任务 ID 和 `/continue`，消息没有提交。已完成但仍在收尾的回合不算占用：发布完成早于 host 释放准入，所以紧跟完成之后的提交会等待真正的释放事件再准入；超过宽限仍未释放时按“未提交”返回 busy，不排队、不重叠。真正运行的回合（含空闲子代理唤醒）立即拒绝。
 - **重启后继续**：在空闲可写会话运行 `/restart --continue`，或让本地 mock 调用 `Restart({"auto_continue":true})` 后正常结束本轮。替换进程应恢复相同会话，不按键便按 `/continue` 继续一次。随后执行无参数 `/restart`，应停在输入框；`Restart({})` 也应等待输入。
+- **macOS 同路径更新**：在隔离 data-dir 和 PTY 中，用正式旧版副本向本地 mock 提交一轮，再把同版本号的不同构建原子替换到副本路径。分别由旧端发起 `/restart` 和 `Restart`。在 mock 收到下一轮时用 `lsof` 将连接来源端口对应到 engine PID，核对 engine 和 supervisor 的加载 inode 都属于新文件；旧代已停止，会话 ID 和首轮历史保留。同一新构建再复制替换一次，重启应保留原 PID。另测普通 `--resume` 不换代；有活动请求或后台 shell 时不切换、不自动续跑，原工作仍能完成。
+- **重启交接显示**：让 mock 留下一项进行中的 Todo，再传 `auto_continue: true` 和 `reason` 调用 `Restart`。运行时和恢复后，标题括号内都应显示实参，无参时没有括号。检查恢复后的最后一段答复：正文保留，与 `● Restart complete; continuing this session.` 之间恰好空一行，没有上一轮 Todos、耗时或等待输入提示。续做回合仍能读到该 Todo；另行 `--resume` 时仍显示正常页脚和等待提示。
 6. **没有活动任务**：显示 `Session restored; waiting for input`，`/continue` 正常继续，通知只在继续后才唤醒模型。
 7. 恢复后的历史里，没有结果的工具调用显示 `No result recorded`。
 
@@ -387,11 +435,14 @@ python3 dev-support/deepseek-code/super-agent-20261110/harness-fix/h1_pty_accept
 5. **goal proposal 失主**：另一个 frontend 接管 goal proposal 时，任务 view 不退出、不 detach；日志记录一次，重新 acquire 一次，失败则提示 `Goal proposal status unavailable; task output continues.`，文本和工具行继续。心跳每 2 秒续租一次（租约仍为 5 秒），两次续租之间的空闲轮询只读；数据库短暂竞争只记 debug，不写任务日志；持续 5 秒以上才在任务日志记一次 `still deferred after 5000 ms`（附错误），恢复时再记一次 `recovered after N ms`。
 6. **切换会话清理**：`/resume`、`/branch`、`/clear` 后，Remote Control 断开并提示，旧 `/loop`、草稿、`NEXT_DRAFT` 和排队提示被丢弃；新会话不会收到旧 remote 注册的消息或权限。
 7. **`/resume` 运行标识**：另一个进程执行期间，在第三个终端打开 `/resume`，运行中的会话标题以 `[running] ` 开头，详情第一项是完整 session ID（`{id} · {ago} · {branch} · {size}[ · {path}]`）。在 Picker 搜索框输入 `running` 或 session ID 前缀都能命中该行。非 TTY 的 JSON 列表为每个会话保留原有字段并增加 `"running": bool`。
+8. **工具内恢复另一会话的待办**：用 `dcl sessions send` 给 B 排入一条输入，再从 A 的默认 Bash 工具运行 `dcl -C <B 的目录> --resume <B>`，不提供新提示词。B 空闲时执行原队列项；再运行同一命令应提示无待办，不再发模型请求。B 正忙时应报告占用，让原执行者继续，待办不变。不要用真实用户会话做这个测试。
 
 自动回归：
 
 ```bash
 cargo test --locked -p deepseek-code-cli --bin dcl notifications_and_direct_input_wait
+cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::queued_resume
+cargo test --locked -p deepseek-code-core --lib embedded_shells_do_not_inherit_worker_env
 cargo test --locked -p deepseek-code-cli --bin dcl reset_for_session_change
 cargo test --locked -p deepseek-code-cli --bin dcl a_second_top_level_turn_is_rejected
 cargo test --locked -p deepseek-code-cli --bin dcl losing_the_goal_proposal_frontend
@@ -431,6 +482,16 @@ cargo test --locked -p deepseek-code-cli --bin dcl resume_tests
 `inspection_tests` 覆盖缺失工程目录、缺失绑定 worktree、未信任、现有目录路径漂移、归档会话/工程、非 Code 会话与 projectless 私有目录；`missing_workspace_tests` 覆盖有效→缺失→有效、重建目录、缺失 provider、状态/模型标签、命令白名单与只读 footer；`resume_tests` 覆盖 `[missing]` 标记。macOS 默认 soft fd limit（256）会让 core 全量测试出现 `Too many open files`，先 `ulimit -n 8192`；该全量套件另有与本次改动无关的并行 cwd/超时失败，单独重跑通过。真实交互需要隔离数据目录与 PTY：先创建一个有历史的会话并删除其目录，再在另一目录运行 `dcl --resume <id>` 或 `/resume <id>`，确认只读 banner、历史、拒绝输入、`/history`/`/status`、`/resume <有效>` 恢复；在 `--resume` 选择器中按 `Ctrl+A` 选择带 `[missing]` 的条目。Windows ConPTY、Desktop WebView 和真实 provider 未在本轮验证。
 
 ### F. /tasks
+
+#### 内联终端：关闭面板后原屏恢复（Windows Terminal / ConPTY 另验）
+
+1. 用隔离数据目录在内联模式启动 `dcl`，打开鼠标捕获，启动一个长时间运行的后台 shell。让本轮先结束，等 `done … · 1 shell still running` 和空闲状态栏稳定。分别用不足一屏和超过两屏的对话，记录整个可见窗口（包括空行、顶部提示、输入框两条边框及状态栏）。
+2. 输入 `/tasks`，依次测试列表 `Esc`、`Enter` 看 Shell details 后 `←` 返回再 `Esc`、详情直接 `Esc`。关闭后**先不要点击、拖选、滚动或按键**：逐行对照原屏，正文、完成行、输入框和状态栏必须同时可见，不得有白块、`❯ /tasks`、多余边框或空行。重复十次，检查可见窗口和原生回滚区。再用空输入 `↓` 和连续两次 `←` 打开；用 `Ctrl+S` 暂存草稿后打开，确认草稿可恢复。
+3. 在面板里缩窄、降低窗口再退出，检查正文重排、完成行、输入框、状态栏和点击位置；再放大复验。让任务在详情打开时自然完成，退出后只更新计数并正常处理一次通知。另在模型仍在响应时打开、关闭面板，确认活动行和后续输出继续显示。
+4. 用配置了本地测试服务器的 `/mcp`、`/config`、`/skills`、`/plugins`、`/tools`、`/provider`、`/agents` 各打开并取消，重复原屏对照。对照 `/tasks list` 等有持久输出的命令，保留一次输入回显和结果。Linux 自动回归：`cargo test --locked -p deepseek-code-cli --test terminal_pty background_panel:: -- --test-threads=1`；`restore::` 用连续的 vt100 屏幕比较全部行，不能替代 ConPTY 的实际绘制检查。
+5. 运行中显示未完成的 Todos，核对最后一项与 `✽ …` 活动行间只空一行；折叠或清空不增加间隔。缩小高度时先舍弃空行，不先丢任务。核对工具点击、翻页和底部光标，分别检查前台、重新连接和只读观察视图。没有活动行的空闲清单和已完成的回合记录间距不变。
+
+#### 后台任务行为
 
 后台报告回归：`cargo test --locked -p deepseek-code-core --lib runtime::background_replay::tests:: -- agent_report_is_delivered_once_as_the_notification_result completion_receipt_is_atomic_and_survives_reopen`。检查旧记录只合并到同一任务的生成通知，普通用户输入保持原样；通知缺失时保留一份用户角色报告。新任务在重新打开会话、投递及重复收集后也只保留一份报告。
 
@@ -487,6 +548,10 @@ cargo test --locked -p deepseek-code-cli --bin dcl -- monitor_events_are_queued_
 
 #### 文件记忆（独立 core 模块）
 
+- 在普通目录启动会话后，原地 `git clone` 或 `git init`。同轮工具续请求和 `--resume` 都应继续读写原目录的记忆；在同一目录另开会话则使用 Git 仓库的记忆，不复制旧条目。若 Git 公共目录位于工作区外，或已绑定 Git 的会话失去 `.git`，仍应要求显式重绑。见 core `file_memory_in_place_clone`、`file_memory_does_not_accept_a_git_directory_outside_the_bound_root` 和 CLI `tools_cli` 的 `memory_files::git_init_keeps_original_memory_on_resume_but_new_session_uses_git`。
+- **项目记忆暂停不等于会话只读。** 用 `cargo test --locked -p deepseek-code-cli --test worker_sessions prompt_submit_stability::memory_scope_resume::` 验证：原 Git 根变成含两个子仓库的普通目录后，`/resume ID` 仍能显示历史、提交新消息并在目标会话收到回复；`--print --resume ID` 只将警告写入 stderr，模型错误仍返回失败。检查实际模型请求保留历史问答，但不含旧项目、父目录或子仓库的索引。
+- 要改用某个受信任目录，先预览 `dcl memory files --session ID rebind --project-path PATH`，核对路径后在同一命令追加 `--confirm TOKEN`。运行 core 的 `services::memory_files::rebind::tests`：预览不写绑定，确认只改本会话的项目记忆，不切换工作目录、不复制笔记；错误确认码、越界目录和指向外部的 Git 元数据均不能重绑。
+
 修改 `crates/core/src/memory/files/` 后运行 `cargo test --locked -j 2 -p deepseek-code-core --lib memory::files::tests:: -- --nocapture`，并运行现有 `cargo test --locked -j 2 -p deepseek-code-core --test agent_memory -- memory_transfer:: dream::`、`cargo test --locked -j 2 -p deepseek-code-cli --test tools_cli peripheral::`。构建/测试命令使用任务指定的 run_checked.py 和共享 Cargo 队列；保留完整日志、真实退出码、实际测试名和数量。
 
 - `scope_git_common_directory_shares_worktrees_and_subdirectories`：临时 Git 元数据夹具，只读 rev-parse；同仓库 worktree/子目录同 key，不同 clone 不同 key。`scope_non_git_multi_root_private_and_trust_are_explicit` 覆盖非 Git、多根去重/排序与 trust，`default_home_and_empty_workspace_use_persistent_private_owner` 覆盖默认 Home/空工作区及 owner 隔离；Unix 另测非 UTF-8 路径无 lossy 碰撞。
@@ -504,8 +569,25 @@ cargo test --locked -p deepseek-code-cli --bin dcl -- monitor_events_are_queued_
 - 用普通文件工具保存条目，核对磁盘索引自动新增链接；下次模型请求在尾部仅提醒新增行，原首条前缀逐字节不变，再发一轮不重复。仅编辑正文时不产生索引提醒。用 CRLF、多字节字符、200/201 行和 25 KiB 临界值检查截断和路径提示。
 - 对 summary/native、自动/手动、partial、plan clear context 和 overflow recovery，各在边界前改索引并发送一次，边界后独立改另一个。比较请求与从会话库恢复的重放：当前索引各一次，不重复边界前提醒；仅边界后的改动有新提醒。退出并用同一 data-dir 恢复，比较相同历史前缀的序列化字节。另核对 fork 复制、删除清理及 home/private 项目隔离。
 - 运行 core 的 `resident_indexes` 单测、`--test compaction -- compaction_history:: native_compaction::` 及 CLI 的 `--test tools_cli -- memory_files:: memory_compaction::`；分别记录实际覆盖的边界、协议、请求层和进程层。仅重放测试不能替代真实 provider 请求或 Desktop 验收。
+- `memory_compaction::compressed_chat_*` 用小窗口和固定提示、工具配置隔离索引压力。上一轮实际输入加末步回复仍低于轮前阈值，只有新提示或变更索引才超过硬预算。核对仅产生一个本地压缩边界，不请求模型摘要，当前索引和本轮输入各一次；重建后的完整请求（含工具和输出预留）必须能装进原窗口。能装下的请求不得仅因原始历史较长而压缩。
 
 ### H. 提示词与工具配置
+
+执行策略：`cargo test --locked -p deepseek-code-core --lib -- deep_confirmation_rule execution_policy_follows` 检查六种权限模式、三种推理模式与宿主交互能力，默认、追加和替换时 `# Execution Policy` 只在系统末尾出现一次，轮内保持快照，下一轮可切换且静态缓存前缀不变。`cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::deep_confirmation_rule_reaches_print_and_sdk_hosts` 用本地 mock 核对普通、`--yolo`、`auto` 的真实请求；另跑 `--test diagnostics codex_websocket::stable_prefix::` 和 core `--test compaction compaction_cache_prefix::`，确认工具续接、恢复和压缩后不累加，摘要请求不带该段。
+
+无人回答问题：`cargo test --locked -p deepseek-code-cli --test sessions_misc -- unanswered_question sdk_question_answers`。用真实 `dcl` 和本地 mock 核对：普通 `--print`、SDK 宿主拒答（OpenAI / Anthropic）、宿主声明 `canUseTool:false` 时，工具列表仍包含 `AskUserQuestion`；后续请求收到一次无人可答的提示，不把它当作用户回答；最终输出文本并退出 0。单独的 `interrupt` 控制帧和带 `interrupt:true` 的拒答都必须取消回合，不发后续模型请求。宿主篡改题目和等待回答时 EOF 仍报错。
+
+缺失命令提醒：`cargo test --locked -p deepseek-code-core --lib missing_programs_line` 用空 PATH 检查 Brush 不缺 `rg`、外部 shell 缺 `rg`；`cargo test --locked -p deepseek-code-cli --test tools_cli missing_command_reminder` 用实际 Bash 工具核对逐次 shell 覆盖和提醒去重。
+
+回合中删除工作区：`cargo test --locked -p deepseek-code-cli --test tools_cli -- removed_workspace`。Unix 上用实际 `dcl` 和本地 mock：OpenAI 的 Bash 切到另一个目录再删除工作区，Anthropic 的 Bash 删除当前目录及其父目录。检查相对路径 Read 和 Bash pwd 使用保存的 cwd 或最近仍存在的祖先，每个后续请求只有一条工作区提醒，最终文本正常返回、退出 0。另查 resume 不能把临时 cwd 当成项目，新启动缺失的 `-C` 仍在请求 provider 前报错。
+
+回合中删除 `--add-dir`：`cargo test --locked -p deepseek-code-cli --test tools_cli -- removed_add_dir removed_workspace` 和 `cargo test --locked -p deepseek-code-core --lib -- removed_add_dir inspection_tests`。Unix 上用实际 `dcl` 和 OpenAI、Anthropic 本地 mock。Bash 删除临时附加目录后，下一请求起只保留一条点名该目录的提醒，不切换主目录；相对 Read 仍读到主目录，另一个附加目录仍可读，最终返回文本并退出 0。用 `dontAsk` 验证父目录、已删除目录、同一步或后续步骤换上的外部符号链接都不授予 Read 权限。核对数据库中目录路径、顺序及信任位不变；缺失路径的新启动和 `--print --resume` 在发请求前失败，交互恢复仍只读。核心测试另查未信任的缺失目录、上级目录重定向和原目录恢复。
+
+`namespaced_direct_read_resolves_once_and_unknown_still_fails` 和 `namespaced_nested_read_uses_normal_permissions`：直接调用和脚本内的 `functions.Read` 都按 `Read` 分发，只移除一层前缀；拒绝规则按原工具名生效。
+
+并行工具计时：`cargo test --locked -p deepseek-code-core --lib parallel_tool`。Unix 用例 `parallel_tool_durations_measure_each_body` 对 OpenAI 与 Anthropic 各发一批只读调用：`Bash` 等一秒读取管道，随后列出的 `Read` 立即读取普通文件。核对执行耗时分别大于 900 ms、小于 300 ms，下一次模型请求的结果仍按调用顺序配对。
+
+同一过滤器下的 `serial_tool_durations_exclude_earlier_calls_on_both_protocols` 让两个协议各在一条响应里请求 `Bash`、`Write`、`ToolLoad`。`Write` 不可并发，三个调用依次执行；核对 `Bash` 超过 900 ms、后两项各小于 300 ms，文件内容与回送结果的顺序不变。
 
 在数据目录写 `customization.json` 后，用 `dcl -p` 验证：
 
@@ -517,16 +599,18 @@ cargo test --locked -p deepseek-code-cli --bin dcl -- monitor_events_are_queued_
 6. 热变更：模型拿到常驻工具后，在一轮回答进行中把它改为“仅按需加载”，该轮内的后续调用要求先加载；改为两个都关则立即拒绝。已开始的调用不中止。
 7. 恢复：重开会话后，只有“模型自己发起、且结果与该调用 ID 对应的成功 `ToolLoad`”恢复加载。用户消息里的同名结构、先结果后调用、ID 不匹配、出错的结果、重复使用或已被消费的调用 ID 都不授权。已改为两个都关的工具不再出现。同一批并行调用中结果顺序不同仍应正常恢复。
 8. 真实进程重启：加载工具后退出 `dcl`，用 `--resume` 打开同一会话，首个请求就应包含该工具；在同一数据目录新建会话则不应包含。
-9. Responses 协议：使用带 Responses 适配的供应商模型，确认首请求不含按需工具、加载后的下一请求带真实参数结构、工具能实际执行，且恢复后的首个请求已带此前加载的工具。
+9. Responses 协议：使用带 Responses 适配的供应商模型，确认首请求不含按需工具、加载后的下一请求带真实参数结构、工具能实际执行，且恢复后的首个请求已带此前加载的工具。GPT-5.4 及以上的内置 Responses 模型不把加载的工具追加到 `tools`，而是在该 `ToolLoad` 结果之后插入一对 `tool_search_call` / `tool_search_output`（`execution: client`），由后者携带定义；`tools` 数组在加载前后逐字节相同。`ToolLoad` 结果已不在输入里（被压缩或由宿主标记加载）的工具仍放在 `tools`。单测 `provider_runtime::loaded_tools::tests`；真实服务对比加载后下一请求的 `cached_tokens`：追加到 `tools` 时为 0，走 `tool_search_output` 时应接近前一请求的输入量。
 10. 运行中改配置：在模型响应期间把常驻工具改成“仅按需加载”，该轮后续调用应被拒绝并提示先加载，且下一次请求不再带该工具。
 11. `tool_descriptions`：模型读到修改后的说明，`ToolLoad` 返回相同的工具说明；未设置 `tool_summaries` 时，可加载目录里的这一行也使用该说明。
 12. `system_prompt`：`replace` 和 `append` 生效，环境信息仍然存在。
 13. 文件语法错误时这一轮报错退出；删除文件后恢复默认。
 14. 按需加载后的权限：先加载一个需要审批的工具（例如 `Write`），拒绝审批时工具不执行、目标文件不产生，拒绝结果进入下一次请求；审批等待期间取消本轮，不执行工具也不再发起请求。
 15. 请求级一致性：加载后让某个请求先遇到一次可重试错误，同一次逻辑请求的各次 HTTP 尝试携带相同的工具列表；请求快照的工具条目应逐项包含实际发送的名称、说明和参数 schema，token 估算应由该请求体重算得到相同结果；只有下一逻辑请求才按最新加载集合生成新列表，且加载后 schema 字节数确实增长。覆盖 OpenAI 与 Anthropic，并确认 Responses 适配结果。
-16. 实际压缩：先成功加载一个按需工具，执行一次真实压缩后重开会话，首个请求不再带该工具（摘要不能授权），模型重新加载后下一请求恢复。
-17. Responses 真实进程重启：用隔离数据目录 `config.json` 配置 Responses 适配供应商（模型 `api` 为 `openai-responses`，内置供应商 ID 为 `openai`），真实 `dcl` 进程加载后退出，`--resume` 新进程的首个 Responses 请求应包含此前加载的工具。不要用 `--base-url` 覆盖，它会清除内置供应商 ID。
+16. 实际压缩：先成功加载一个按需工具，执行一次真实压缩后重开会话，首个请求仍带此前成功加载且当前允许的工具，模型可直接调用。摘要文本本身不能授权，新会话也不继承。
+17. Responses 真实进程重启：用隔离数据目录 `config.json` 配置 Responses 适配供应商（模型 `api` 为 `openai-responses`，内置供应商 ID 为 `openai`），真实 `dcl` 进程加载后退出，`--resume` 新进程的首个 Responses 请求应包含此前加载的工具（GPT-5.4 及以上在 `ToolLoad` 结果后的 `tool_search_output` 里，其余模型在 `tools` 里）。不要用 `--base-url` 覆盖，它会清除内置供应商 ID。
 18. 命令改开关：在隔离数据目录执行 `dcl config set tools.<name>.enabled|on_demand true|false`，`dcl config show` 的 `tools` 项与文件内容一致；下一次模型请求的工具集合按新开关变化（两个都关的工具不出现且不能加载，只开启用的工具直接出现在请求里）。同一次写入把 `disabled_tools` 里的内置名折算成开关，非内置名保留。交互终端执行 `/tools`，面板以 `Built-in / Skills / Mcp / Plugin` 四个标签打开：`Built-in` 用 `Space` 改“启用”、`Tab` 改“按需加载”，并按 `Files & workspace`、`Shell & system`、`Web & services`、`Agents & delegation`、`Tasks & plans`、`Automation`、`Context & interaction` 分组；未分类的新工具落入 `Other`，`every_builtin_tool_has_one_group` 会在新增工具未归类时失败；切换后只重绘标题行和被改的那一行，**列表其余内容必须仍然可见**（不能只剩标题和一行）；`Skills` 复用技能行；`Mcp` 复用服务器行（启动失败标记在行上，详情里给首行错误）；`Plugin` 只列插件包。关闭面板后文件与面板一致；非终端下 `/tools` 打印文本清单。`/skills` 打开同款整页面板（`Installed / Errors / Stats`，只含技能）；`/plugins` 打开同款面板但只列插件包；`/skills state`、`dcl config set tools...` 的脚本路径不变。`crates/cli/src/tool_settings.rs` 的单元测试覆盖只改一个开关、双关、迁移保留非内置名和非法输入；`plugins_panel::tests`（`cargo test --locked -p deepseek-code-cli --bin dcl plugins_panel::tests`）覆盖三种标题的标签栏、scope 过滤、插件统计和 MCP 失败标记。
+
+   在 `/tools` → `Built-in` → `MCP` 检查 `ListMcpResources`、`ReadMcpResource` 和 `McpInstall` 默认只开按需加载。在一个模式用 `McpInstall` 注册本地测试服务，确认本轮后续请求能调用它；切换模式应不可用，直到在该模式执行 `/mcp enable <id>`。
 
    在隔离的数据目录放一个无法读取的会话库（例如删掉其 `deepseek_code_manifest` 表），另用当前版本建会话。输入 `/tools` 后应立即显示 Built-in，可用上下键、Space、Tab，Esc 回到提示符。切到 Skills、Mcp 和 Plugin 时不报错：提示跳过的会话数，并保留可读会话的使用次数和最近使用时间。`usage_shard_tests::missing_manifest_retains_healthy_skill_usage` 与 `missing_manifest_retains_healthy_mcp_usage`（`cargo test --locked -p deepseek-code-core --lib usage_shard_tests`）覆盖技能和 MCP 两次扫描。
 
@@ -536,9 +620,11 @@ cargo test --locked -p deepseek-code-cli --bin dcl -- monitor_events_are_queued_
 
 21. 显示：SDK `system/init` 和模型工具列表使用 `ToolLoad`。CLI 普通模式、进度行、紧凑分组以及恢复后的滚动记录显示 `ToolLoad(Read, Grep)`。长列表截断且保留右括号。64 列的紧凑模式保留 `ToolLoad(…)`，展开和折叠两种状态均可验证。回退活动行显示带名称的调用标签。浏览器工作明细和轨迹使用相同名称格式。
 
-22. `CompactContext` 常驻与提醒：有本地终端用量快照和会话存储时，首次请求直接携带工具，不需要 `ToolLoad`；无快照、子代理及既有不可用宿主保持不携带。默认提醒阈值为 60%，59% 不提醒，60% 和 65% 提醒；`/config compact-reminder default|30..95[%]` 与 Config 面板的 `Compact reminder` 行修改同一会话设置，自定义 70% 时 60% 不提醒、70% 提醒。工具双关时不提醒，既有 30% 排队校验不变。运行 core 的 `native_engine::tool_loop::tool_loading_policy_tests`、`services::customization::tests`，CLI 的 `config_sets_and_resets_the_compact_reminder_threshold`、设置持久化/非法值测试及 `--test worker_sessions session_worker::compact_context_is_offered_in_a_worker_terminal_session`。真实终端另用本地 mock 准备约 60% 历史，打开 `/config` 面板修改阈值，核对默认与自定义提醒、首次请求工具 schema，以及模型直接调用后返回 `Compaction queued.`。
+22. `CompactContext` 常驻与提醒：有本地终端用量快照和会话存储时，首次请求直接携带工具，不需要 `ToolLoad`；无快照、子代理及既有不可用宿主保持不携带。普通窗口默认 70% 软提醒、75% 强提醒，至少 1M 的窗口仅在 40% 强提醒。258,000 窗口下，157,376 不提醒，180,600 提醒接近完成可直接收尾，同一回合压缩成功前不重复追加，193,500 要求立即压缩。`/config compact-reminder default|30..95[%]` 与 Config 面板的 `Compact reminder` 行修改同一会话设置，自定义 70% 时只发 70% 强提醒。工具双关时不提醒。运行 core 的 `native_engine::tool_loop::tool_loading_policy_tests`、`services::customization::tests`，CLI 的 `config_sets_and_resets_the_compact_reminder_threshold`、设置持久化/非法值测试及 `--test worker_sessions session_worker::compact_context_is_offered_in_a_worker_terminal_session`。真实终端另用本地 mock 准备约 71% 历史，打开 `/config` 面板修改阈值，核对默认与自定义提醒、首次请求工具 schema 和同回合压缩（见“模型请求压缩”）。
 
 自动回归：`cargo test --locked -p deepseek-code-core --lib -- tool_loading_tests tool_loading_policy_tests tool_loading_restore_tests code_prompt_tests prompt:: services::customization`，以及 `cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::`。
+另跑 `cargo test --locked -p deepseek-code-core --lib -- codegraph file_state::`：只读分析不重读 CodeGraph 已完整展示且未变化的范围，缺口用 `offset`/`limit`，编辑已有文件前仍要求 Read。核对组装后的系统提示保留批量参数、上限和后台执行方式各一份；Windows 盘符提示只适用于 brush，不再附安装脚本。工具清单和输入 schema 不随文案调整而改变。
+
 provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions、Responses：
 首请求不带按需工具，ToolLoad 成功后下一 HTTP 请求包含真实 schema 并执行 ListDir；
 在途时双关和重新启用更新后续请求、拒绝失效调用。损坏配置阻止下一 HTTP 请求。另在成功加载 `ListDir` 后，第二次 HTTP 响应期间分别切换双关、仅常驻和损坏配置，核对当次执行以及下一请求是否发送、是否携带该定义。
@@ -547,10 +633,14 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 验证首个真实请求恢复工具、当前开关及代理限制仍生效，错误/非助手/其他会话/压缩边界前记录不授予加载资格。
 这些 core 结果不能代替终端 `/tools` 同会话联动或 Desktop 原生界面验收。
 
+**Browser（dsb）**：运行 `tools::browser::tests::`，核对 `run_script` 的代码、参数、自动启动范围、绑定复用、后端重启、失败不重放及长输出落盘。`browser_branch_and_denied_call_share_normal_dispatch` 验证 QuickJS 分支和拒绝后没有 POST；`sdk::responses_offline_browser_loads_with_binding_hint` 检查后端离线时仍能发现并加载 Browser；`sdk::responses_browser_exposes_binding_and_sends_code` 核对真实 CLI 请求里的未绑定和已绑定提示；Unix 另跑 `sdk::toolscript_approval::sdk_resident_browser_reaches_toolscript_worker`。`browser_shows_description_references_and_code_without_argument_values` 核对 CLI 折叠和展开，旧调用也显示脚本。默认 SDK fixture 使用不可达的 `DSB_BASE_URL`。按 [验收步骤](browser-tool.md) 在独立端口单独运行 `tools::browser::tests::live_owned_blank_page -- --ignored --exact --nocapture`，验证本地冷启动和可见页面复用。
+
+`cargo test --locked -p deepseek-code-cli --test diagnostics stable_prefix::`：用真实 dcl、模拟 dsb 和 Responses 服务检查首次绑定及后台任务唤醒。WebSocket 后续请求只发新增输入和 `previous_response_id`；HTTP 发送完整历史，已有前缀不变。比较 `instructions`、工具定义、Deep 规则和已有输入；另查恢复及原生压缩后绑定提示在末尾，只有一次 `start`。
+
 ### H2. web-fetch 子代理
 
-1. `cargo test --locked -p deepseek-code-core --lib -- services::agents customization web_fetch` 和 `cargo test --locked -p deepseek-code-core --test agent_memory delegation::web_fetch_agent`：主会话默认请求不带 `WebFetch`；`explore`、`plan`、`guide`、`web-fetch` 的首个请求直接带有它；`web-fetch` 只有这一个工具，未传 `run_in_background` 时在同一轮返回答案，传 `true` 时仍在后台运行。
-2. 真实模型：在全新数据目录和临时工作区运行 `dcl -p`，给一个公开网址并提问。请求记录中主会话应调用 `Agent`（`subagent_type: "web-fetch"`），子会话调用 `WebFetch`，最终回答带来源网址。
+1. `cargo test --locked -p deepseek-code-core --lib -- services::agents customization web_fetch` 和 `cargo test --locked -p deepseek-code-core --test agent_memory delegation::web_fetch_agent`：主会话默认请求直接带 `WebFetch`，也可选择委派；`explore`、`plan`、`guide`、`web-fetch` 的首个请求直接带有它；`web-fetch` 只有这一个工具，未传 `run_in_background` 时在同一轮返回答案，传 `true` 时仍在后台运行。
+2. 真实模型：在全新数据目录和临时工作区运行 `dcl -p`，给一个公开网址并要求用 `web-fetch` 子代理回答。请求记录中主会话应调用 `Agent`（`subagent_type: "web-fetch"`），子会话调用 `WebFetch`，最终回答带来源网址。
 3. ask 模式的真实终端：读取未授权的新域名，审批框应出现在主会话；选择 “No” 后显示 `Rejected` 和 `Interrupted`，整轮停下，不再通过 `ToolLoad` 或另一个子代理重复询问。对应单元测试：`a_rejection_inside_a_child_interrupts_the_parent_turn`。
 4. 在 `/tools` 打开 `WebFetch` 的“启用”，下一次请求主会话应直接带有它；两个开关都关闭时，`web-fetch` 子代理不能读取网页。
 5. 首轮就启动子代理时，标题可能同时生成。`cargo test --locked -p deepseek-code-core --test session_db renaming_the_parent`：改标题不影响子会话创建，改模型仍会拒绝。
@@ -566,6 +656,22 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 1. `cargo test --locked -p deepseek-code-core --lib tools::ssh`：连接与数据库连接可以同名，列表不含密码；密码不进入 `ssh` 的参数；以 `-` 开头的主机被拒绝，以 `-` 开头的命令不会被本机 `ssh` 当成选项；非零退出、超时和超长输出都保留已有内容。
 2. 手工检查（单元测试不启动 SSH 服务）：在一次性容器里运行 `sshd`，分别用密码和密钥连接执行带引号、管道和 `exit 3` 的命令；再测密码错误。`ps` 里不应出现密码，终端里的标签应为 `SSH(连接名,命令)`。测完用 `ssh-keygen -R` 删除容器的主机记录。Windows 上还要确认密码登录可用。
 
+### H4a. Vault 凭据保管与授权
+
+1. `cargo test --locked -p deepseek-code-vault`、`cargo test --locked -p deepseek-code-core --lib vault` 和 `cargo test --locked -p deepseek-code-cli --bin dcl vault`：核对旧记录默认禁用、密文与审计、多字段编辑、内置命令与 Browser、调用范围及输入遮罩。`VaultList`、`VaultRequest`、`VaultExec` 均不再可加载，技能 `dc-vault` 不占用 `/vault`。
+2. 用隔离的 `--data-dir`、本地模拟模型和随机假凭据。打开 `/vault`，选 `M`，新增 `demo`，用 `Ctrl+A` 追加 `username` 和 `token`，`Ctrl+S` 保存。编辑时同名空值保留，验证取消删除、审计和锁定；重启后用错误和正确主密码解锁。另在 macOS、Windows 和有 Secret Service 的 Linux 用 `K` 验证系统取钥与手动锁定；密钥环不可用时不应降级为明文。
+3. 在默认沙箱和进程内 Brush 分别用 `vault://demo/token` 与 `$(dc-vault get demo token)` 给 curl 传参。核对本机模拟端点收到两次正确的值；两种写法换成不存在的字段后都不发请求，不能发送空凭据。前台转后台后，新引用应失败，已启动程序的输出仍应遮罩。普通 Shell 用 `dcl vault run --env-file refs.env -- ...`，核对退出码保留。测试禁用、过期、锁定、权限拒绝不发送；检查终端、模型请求、历史、日志和截断文件没有原值。重定向文件、接收程序主动转发或编码不属于输出遮罩保证。
+4. 本地 dsb 仅用 `--arg`，Browser 仅用 `args` 的值。检查敏感标记和回显抑制。验证 `/vault` 带参数、排队输入、共享远控、子 Agent、后台、SDK、MCP 和 ToolScript 不继承前台解锁。关闭面板后普通对话和 MCP 工具仍应可用。
+5. 在真实终端用 `↑↓` 选择保护方式，`Enter` 确认；确认 `K` / `M` 快捷键仍可用。主密码和确认框同屏，`Tab`、`↑↓` 切换；太短或不一致时留在表单，重输确认即可。检查新建、确认、解锁三处的光标都从对应标签后开始。逐键输入、粘贴中文、退格、`Ctrl+U` 时，每个输入字符对应一个圆点，光标紧跟圆点，窄屏不越界；`Esc` 取消。`Value` 输入也应跟随光标，切走后非空值及已保存的值都只显示固定 8 个圆点。检查终端原始输出没有测试密码明文。
+6. 检查标题、内容、底部操作提示之间各有一行留白。不用快捷键，在空列表按回车新建，选 `Custom`，填完第一组字段，选 `+ Add field` 按回车追加，焦点应到第二组字段名；选 `Save` 回车保存。再次编辑检查两组字段，空白行不可选，`Ctrl+D` 仅移除当前组，取消后原数据仍在。缩小窗口，选中项和光标仍应可见。
+7. `A` 新增，方向键选 GitHub，确认预填 `github` 且光标在 `token` 的值上。全空拒绝，只填令牌保存后列表只列 `token`。重新选择相同平台不能覆盖，可另取名。Cloudflare、Google、Gitee 应预填对应字段，值全部遮罩，允许追加自定义字段；取消后不留条目。`dcl vault add cloudflare` 应直接打开同一模板；编辑时只加载已保存字段。
+8. 在 `/vault` 选中已有凭据按 `E`，焦点应在 `Name`。`Ctrl+U` 清空后输入已占用的名称，保存应被拒绝，`Esc` 取消后两条记录不变。再改为未占用的名称，不重填字段，`Ctrl+S` 保存。重启后核对新引用保留原值，旧引用失效；`dcl vault update 旧名` 也应能改名。
+9. macOS/Linux 本机同一数据目录、同一 dcl 启动两个独立交互终端。A 用 `/vault` 解锁后，在已打开的 B 直接提交本地提示，模拟模型先调用 `dc-vault list demo --json` 再用 `Browser` 的 `description` 和 `args` 引用假凭据；核对脚本、引用可见，原值不进入终端、模型和历史。另开终端应可用；非交互 `dcl vault status` 仍锁定。B 按 `L` 后 A 不得再解析，重新解锁并退出持钥终端后其他终端也不可用。验证 `dc-vault list demo; true` 的实际查询错误仍失败，`exists` 未命中仍可用于条件分支。
+
+10. macOS/Linux 上用同一用户的交互式 SSH 终端重复第 9 项。设置 `DEEPSEEK_CODE_VAULT_SHARE=0` 后启动的终端既不发布也不发现共享；无 TTY、嵌套 dcl 不能共享。
+11. 在本机隔离模型中验证内置 `dc-vault`：未登录时应先在前台 Brush 实际查 `dc-vault list demo --json`，再用 Browser 引用填写并提交。令本地测试程序只输出随机假令牌，管道接 `dc-vault set demo token --stdin`。核对新增、重复拒绝、锁定拒绝、审计及同一引用再次使用。不要把假值写进模型脚本。
+12. 对已绑定 dsb 的测试 HTTPS 页，用 [Browser 固定保存操作](./browser-tool.md#save-a-newly-issued-credential) 保存新假令牌。验收唯一可见只读框或代码块、来源不符、密码框、隐藏或多个匹配、已有字段、篡改密文和未绑定任务；检查 dsb 脚本结果只有密文，模型和终端只收到引用或安全错误，历史和输出缓存没有原值。
+
 ### H5. `dc-grep` 的 grep 写法
 
 `cargo test --locked -p deepseek-code-core --lib brush_dc_builtins`：接受 `-r`、`-rn`、`-C3`、`-E`、`-F`、`-w`、`-e`、`--include`、`--exclude`、`--exclude-dir`；多个 `--glob` 同时生效；`a\|b` 没有字面匹配时按“或”再查一次。不支持的选项（如 `-v`）仍然报错。
@@ -580,19 +686,33 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 `cargo test --locked -p deepseek-code-core --lib -- modes:: customization a_mode_decides` 与 `cargo test --locked -p deepseek-code-cli --bins -- mode_panel plugins_panel tool_settings`。覆盖：旧 `modes.json` 没有工具列表时跟随全局；内置 `code`、`bash`、`pi` 总是存在且不能删除；`bash` 只发 `Bash`，`pi` 只发 `Bash`、`Read`、`Edit`、`Write`，调用其他工具被拒绝；OpenAI 模型的编辑工具档案只在两种编辑方式都被勾选时生效；未勾选的自定义工具被隐藏并拒绝；session worktree 沿用原仓库的模式。手工在真实终端里确认：`/mode use bash` 后发一条需要读文件的任务，模型用 Bash 完成，请求记录里只有 `Bash` 一个工具定义且系统提示词末尾有 `# Tools in this mode`；`/tools` 在 `pi` 模式下按 `Space` 只改该模式列表；`/mode` 编辑页的 `Tools` 标签页能搜索、勾选并保存。
 ### H8. ACP 服务（`dcl acp`）
 
-`cargo test --locked -p deepseek-code-cli --bin dcl acp::` 检查提示词拼接、工具类别、模型列表（只列启用的文本模型，临时 provider `cli-runtime` 不出现在 ID 里）、会话分页与按目录过滤，以及历史回放的顺序和工具 ID 与实时流一致。`cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::acp::` 用本地模型服务启动真实 `dcl acp` 进程：新建会话后两轮对话，第二轮请求带上第一轮历史；`session/list` 按目录返回该会话；重启进程后 `session/load` 先回放两轮用户与助手文本再响应，之后继续对话；未知会话返回 -32602。`--permission-mode ask` 下拒绝的 Write 不执行、允许的执行一次；审批等待中 `session/cancel` 返回 `cancelled`，该轮在存储中记为 Cancelled，会话随后仍可继续。
+`cargo test --locked -p deepseek-code-acp` 检查内存流示例、断开时取消、提示词拼接、工具类别、当前模型、会话分页与按目录过滤，以及历史回放的顺序和工具 ID 与实时流一致。`cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::acp::` 用本地模型服务启动真实 `dcl acp` 进程：新建会话后两轮对话，第二轮请求带上第一轮历史；`session/list` 按目录返回该会话；重启进程后 `session/load` 先回放两轮用户与助手文本再响应，之后继续对话；未知会话返回 -32602。`--permission-mode ask` 下拒绝的 Write 不执行、允许的执行一次；审批等待中 `session/cancel` 返回 `cancelled`，该轮在存储中记为 Cancelled，会话随后仍可继续。
 
 真实模型冒烟：`DEEPSEEK_CODE_DATA_DIR=<临时目录> python3 -u scripts/acp_smoke.py target/debug/dcl <目录> "用Bash工具执行 echo hi" "上一条执行了什么？"`，确认工具调用与结果、第二轮记得上一轮、列表与重启后的回放；加 `ACP_CANCEL=6` 并让模型执行 `sleep 30`，确认几秒内返回 `cancelled`，回放中该工具显示未完成。
 
-`dcl acp` 与 `dcl app-server` 共用 `crates/cli/src/headless.rs` 执行回合：每个会话保留一个 `dcl -p` 子进程跨轮复用，模型、思考强度、权限模式或目录变了才换新进程，空闲 10 分钟后关闭。改动它时两节都要跑；`cargo test --locked -p deepseek-code-cli --bin dcl headless::` 检查 Bash 结果转终端输出、临时 provider 不进模型 ID，以及审批回复：拒绝、单次允许不带规则；本会话允许为 WebFetch 加该域名的会话规则、为简单 Bash 命令加完全相同命令的规则、为其他工具加工具规则；含管道、重定向、`*`、`\` 等的命令以及 Python、文件修改工具只允许一次；本地/内网 WebFetch 回复 `http_once`/`http_session`。ACP 的 `allow_always` 与 app-server 的 `acceptForSession` 都走这条路径。
+`dcl acp` 与 `dcl app-server` 共用 [Engine](../crates/headless/README.md)。`cargo test --locked -p deepseek-code-headless` 检查 Bash 输出、历史文本、引导和中断。`crates/cli/src/headless.rs` 的适配器每个会话保留一个 `dcl -p` 子进程跨轮复用，启动参数变化时换新进程，空闲 10 分钟后关闭。改动它时两节都要跑；`cargo test --locked -p deepseek-code-cli --bin dcl headless::` 检查只列启用的文本模型、临时 provider 不进模型 ID，以及审批回复：拒绝、单次允许不带规则；本会话允许为 WebFetch 加该域名的会话规则、为简单 Bash 命令加完全相同命令的规则、为其他工具加工具规则；含管道、重定向、`*`、`\` 等的命令以及 Python、文件修改工具只允许一次；本地/内网 WebFetch 回复 `http_once`/`http_session`。ACP 的 `allow_always` 与 app-server 的 `acceptForSession` 都走这条路径。
+
+`cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::protocol_golden::` 逐行对比拆分前录制的双向 JSONL（`crates/cli/tests/sessions_misc/sdk/golden/`），关闭输入后检查进程退出。覆盖初始化、工具与审批、引导、中断、历史回放、图片和错误；ACP 不支持引导与纯图片输入，核对原始错误。只归一化路径、平台、版本、时间、动态 ID 和中断时一个并发审批结束通知的位置。若需排查，可将 `DCL_PROTOCOL_CAPTURE_DIR` 设为单独的已有临时目录，保留原始和归一化记录，不覆盖基线。
 
 ### H9. Codex 协议服务（`dcl app-server`）
 
-`cargo test --locked -p deepseek-code-cli --bin dcl app_server::` 检查实时事件转 Codex 条目的顺序（reasoning、agentMessage 增量、commandExecution、fileChange，拒绝的为 declined，未完成的在回合结束时记为 failed）、MCP 与其他工具的条目类型、apply_patch 分段、审批请求方法（文件工具走 fileChange，其余走 commandExecution）、历史按用户消息分回合（中断的回合为 interrupted）、图片输入转 SDK `image_url`、审批策略到权限模式的映射（`on-request` 或未设置为 auto，`never` 为 bypass，只读沙箱配 `never` 为 dont-ask，`untrusted` 等其余为 ask）和模型列表。
+`cargo test --locked -p deepseek-code-app-server-protocol -p deepseek-code-app-server` 编译并运行纯协议客户端和内存审批示例，检查断开时取消、实时事件转 Codex 条目的顺序（reasoning、agentMessage 增量、commandExecution、fileChange，拒绝的为 declined，未完成的在回合结束时记为 failed）、MCP 与其他工具的条目类型、apply_patch 分段、审批请求方法（文件工具走 fileChange，其余走 commandExecution）、历史按用户消息分回合（中断的回合为 interrupted）、图片输入转 SDK `image_url`、审批策略到权限模式的映射（`on-request` 或未设置为 auto，`never` 为 bypass，只读沙箱配 `never` 为 dont-ask，`untrusted` 等其余为 ask）和模型列表。
+
+依赖边界：对 `deepseek-code-app-server-protocol`、`deepseek-code-app-server`、`deepseek-code-acp`、`deepseek-code-headless` 分别运行 `cargo tree --locked -p <包名>`，均不得引入 CLI 或 core；协议包也不得引入 Tokio。
 
 `cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::app_server::` 用本地模型服务启动真实 `dcl app-server` 进程：`account/read` 不要求登录；`model/list` 默认模型在首位；`thread/start` 后首轮前 `thread/read` 为空线程；两轮 `turn/start` 都有 userMessage、agentMessage 增量与完成、`active`→`idle` 状态，第二轮请求带上第一轮历史；`thread/list` 与 `project/list` 列出该目录；`thread/turns/list` 返回两轮完整条目；重启后线程为 `notLoaded`，`thread/resume` 后继续对话；未知线程报 not found。拒绝的 Write 不执行且条目为 declined，等待审批时状态带 `waitingOnApproval`，并发送 `serverRequest/resolved`；接受的 Bash 执行一次、退出码 0。审批等待中 `turn/interrupt` 使该轮为 `interrupted`，存储中为 Cancelled，线程随后仍可继续，空闲时再中断报 no active turn。另一用例在 Linux 上查 `/proc` 确认两轮共用同一子进程、改 `effort` 后换新进程；轮次开始前就中断时，用户消息仍记入该 `interrupted` 轮，之后继续对话仍用同一子进程。另一用例在 `untrusted` 下对同一条简单 Bash 命令回复 `acceptForSession` 后，下一轮同一命令不再请求审批并执行；对 Write 回复 `acceptForSession` 后下一轮仍请求审批；`on-request` 线程的普通 Write 不请求审批直接执行。
 
 真实模型冒烟：`DCL_APP_ARGS="--data-dir <临时目录>" python3 -u scripts/app_server_smoke.py target/debug/dcl <目录> "用Write工具创建 hello.txt，内容为 hi；然后用Bash工具执行 cat hello.txt，最后简短回复" "上一轮你创建了哪个文件？一句话回答"`，确认 fileChange 审批、命令条目、流式回复、第二轮记得上一轮，以及重启后 `thread/turns/list` 的条目；加 `APP_APPROVAL=never APP_INTERRUPT=8` 并让模型执行 `sleep 30`，确认几秒内该轮为 `interrupted`、命令条目为 failed。
+
+### H10. 运行中替换或移除 dcl
+
+Linux：`cargo test --locked --no-fail-fast -p deepseek-code-cli --test sessions_misc --test worker_sessions replaced_executable -- --test-threads=2`。使用临时目录中的真实 `dcl` 副本和本地模型，不替换安装目录或 Cargo 的二进制。
+
+1. `thread/start` 或 ACP `session/new` 后将另一份副本 rename 到原路径，首轮必须成功。检查 app-server 新建的 `dcl -p` 使用新文件的 inode。移除且不补回时，新线程和 ACP 的错误要提示 dcl 可能已更新或移除，需要恢复安装并重启宿主；其他已热身的线程仍能继续。ACP 还覆盖文件不可执行和进程提前退出。
+2. Bash 等待审批时替换文件，执行 `turn/steer` 并批准。核对模型收到引导，`thread/resume` 包含上一轮回答；改变 `effort` 强制换进程，历史中的原提问、引导、回答与新提问各一次。
+3. PTY 首次出现输入框后再替换文件，分别发普通提问和 `/background`。检查 supervisor 和实际执行进程均使用原 inode，回答与任务状态正确，持久化的可执行路径为安装路径，不带 ` (deleted)`，也不是 `/proc` 链接。
+
+macOS 和 Windows 另用隔离安装目录按上述步骤验收：macOS 覆盖原路径，Windows 先将旧 `dcl.exe` 移到旁边再放入新副本。新进程应来自启动时记住的安装路径，不能使用备份路径。移走且不补回时检查重启提示。Linux 专用测试在这些平台上不会运行。
 
 ### P. 外部代理（Codex / Claude Code / dcl）
 
@@ -666,6 +786,10 @@ cargo test --locked -p deepseek-code-cli --bin dcl -- --ignored --exact terminal
 
 ### E. 基础流程
 
+交互状态行：`cargo test --locked -p deepseek-code-cli --bin dcl activity_phase`，Linux 另跑 `--test terminal_pty activity_phases`。分别在进程内、worker 和重新附加时检查同一行末尾：发请求和重试 `sending`，推理 `thinking`，前台工具 `executing`（并行时等最后一个结束），正文、等待用户授权或回答时不显示阶段。窄窗口不增加行，重试通知照常显示。
+
+调度器边界：Desktop/服务器的五字段日期规则见 `desktop-regression-tests.md` C；CLI 的 `tools::cron_jobs` 和 `tools::scheduled` 使用独立的 `cron::Schedule`，不能用 CLI 测试代替 `task::cron::tests`。
+
 1. 启动到输入框，发送消息，收到回答。
 2. 工具审批：`ask` 模式下出现菜单，允许和拒绝都生效；`Shift+Tab` 能切换模式。
 3. `Esc` 中断当前一轮，已有对话保留。
@@ -692,9 +816,17 @@ OpenCode Go 用四种协议提供模型，模型地址和协议都来自内置�
 
 自动回归：`cargo test --locked -p deepseek-code-cli opencode`、`cargo test --locked -p deepseek-code-cli presets_use_catalog_models`、`cargo test --locked -p deepseek-code-cli wizard_keeps_a_provider_saved_when_the_connection_test_fails`、`cargo test --locked -p deepseek-code-core model_listing`、`cargo test --locked -p deepseek-code-core request_identity`、`cargo test --locked -p deepseek-code-core provider_runtime`、`cargo test --locked -p deepseek-code-core --lib performance::tests::region_and_session`、`npm run test:run -- modelCapabilities`。单元测试覆盖 URL 纠正、预设字段、目录 baseUrl 推导、网页错误、只发 OpenCode 的会话头与会话外回退、非 OpenCode 不发送会话头，以及地区拒绝时只输出固定词表（不回显上游正文）；真实终端步骤仍要按第 2 到第 7 条执行。
 
-10. 模型缺省值：`src/data/opencodeModels.json` 保存全量目录（`https://opencode.ai/inference/v1/models` 110 个）与 Go 端点独有模型（36 个，合并 124 个）的上下文窗口、输出上限、价格、输入类型（text/image/video/audio/pdf）和能力标记。配置里 `context_window`、`max_tokens` 为 `null`，或模型未写 `supports_vision` 时，解析使用该表；显式配置优先。`supports_vision` 未配置时回退表内 `image` 输入，`/provider add` 新建的模型也按此预填。请求校验：目录收录该模型且 `inputTypes` 不含 `video`/`audio`/`pdf` 时，用户消息里的对应内容块（含 `input_audio`、`video`、`document`/`input_file`/`file`，以及 Gemini 式 `inlineData`/`file_data` 按 `media_type` 判断）在发送前被拒绝并提示 `Selected model does not accept <Kind> input`；目录没有该模型时不拦截，交给端点判断。图片保持原有行为，不因 `supports_vision` 被本地拒绝。自动用例：`cargo test --locked -p deepseek-code-core --lib opencode_catalog`、`cargo test --locked -p deepseek-code-core --lib provider_manager`、`cargo test --locked -p deepseek-code-core --lib token_counter`、`cargo test --locked -p deepseek-code-core --lib provider_input_tests`。刷新目录用 `OPENCODE_API_KEY=... node scripts/sync-opencode-models.mjs` 重新生成该文件，密钥不落盘；重新运行后先确认模型数和 Go 端点数量符合预期再提交。
+10. 模型缺省值：`src/data/opencodeModels.json` 保存全量目录（`https://opencode.ai/inference/v1/models` 110 个）与 Go 端点独有模型（36 个，合并 124 个）的上下文窗口、输出上限、价格、输入类型（text/image/video/audio/pdf）和能力标记。配置里 `context_window`、`max_tokens` 为 `null` 时使用该表。模型未写 `input` 时按目录确定输入类型；显式列表优先，未知不当成不支持。切换模型后，PDF 不可直送时保留文字和 OCR，音视频按协议和支持的类型采样或发送说明，不得中断整轮。自动用例：`cargo test --locked -p deepseek-code-core --lib opencode_catalog`、`cargo test --locked -p deepseek-code-core --lib provider_manager`、`cargo test --locked -p deepseek-code-core --lib token_counter`、`cargo test --locked -p deepseek-code-core --lib provider_input_tests`。刷新目录用 `OPENCODE_API_KEY=... node scripts/sync-opencode-models.mjs` 重新生成该文件，密钥不落盘；重新运行后先确认模型数和 Go 端点数量符合预期再提交。
 
 ### N. 模型列表刷新
+
+`/provider` → 已连接的提供商 → `Ctrl+A`：让本地 `/v1/models` 返回两个已启用模型、一个已停用模型和一个新模型，另存一个接口未返回的手工模型。检查只有两个已启用模型打勾，筛选后用空格取消一个并勾选新模型，回车核对待删除项。`Esc` 返回应保留勾选，退出不写盘；`Ctrl+S` 保存后重新拉取应反映增删，保留项的自定义预算和输入类型、手工模型、未勾选的停用模型均不变。再取消全部勾选，回车应仅确认删除，不自动添加光标行；确认后重启，默认选择不能指向已删除模型。自动检查：`cargo test --locked -p deepseek-code-cli --bin dcl provider_panel`。
+
+`/provider` 模型预算：用隔离配置手动添加未指定窗口的 `gpt-6.3-astra`，确认显示 `context budget 258.0K`。筛选并选中该行，按 `Ctrl+E`，输入 `0` 应拒绝保存，`Esc` 应保留原值、筛选和选中行。再次编辑，输入正整数并回车，确认当前会话和重启后都使用新值，其他模型和 `max output` 不变。清空后保存应移除显式窗口。
+
+默认模型：在隔离数据目录中配置启用的本地 mock 提供商，执行 `dcl --data-dir <临时目录> config set model '提供商ID::模型ID'`，核对输出和 `cli.json`，确认 `config.json` 字节不变；再用同一目录执行 `--print`，不传 `--model`，检查该端点收到不带提供商前缀的模型 ID。缺失或停用的提供商、模型必须报错且两个文件均不变。另查 `[1m]`、裸名、`cli::` 和四个 CLI 提供商设置。自动检查：`cargo test --locked -p deepseek-code-cli --bin dcl config::set_model_tests` 和 `cargo test --locked -p deepseek-code-cli --test tools_cli standalone::config_set_model_routes_print_to_the_saved_provider`。
+
+`provider_panel.rs` 第三方目录手动检查：在隔离数据目录的 `cache/models-dev/catalog-v1.json` 放入 24 小时内的目录（至少 17 家非预设、未连接的提供商），用 `drive_dcl.py --mock-provider` 打开 `/provider`。在 Google Gemini 下方的 `Known third-party providers` 按回车，检查每页最多 8 行、左右翻页（包括末页和返回）、按名称/ID/主机筛选后的页数及小终端底栏。回车进入条目，核对协议、地址和密钥环境变量提示；输入测试凭据后核对目录模型的上下文、输出上限与识图能力。退出不保存，再用 `Ctrl+S` 检查仅保存所选模型。自动检查：`cargo test --locked -p deepseek-code-cli --bin dcl provider_panel`。
 
 `/model refresh` 刷新当前提供商的模型列表，`/provider refresh [ID]` 刷新指定提供商（省略 ID 时刷新当前提供商）。刷新以上游返回的模型 ID 为准：新增上游新出现的模型，移除上游不再返回的模型（包括手工添加的）。同一 ID 保留本地名称、启用状态、上下文窗口和协议等设置；新模型使用现有模板并默认启用。
 
@@ -705,6 +837,8 @@ cargo test --locked -p deepseek-code-cli --bin dcl interactive_config::tests
 cargo test --locked -p deepseek-code-cli --bin dcl refresh_subcommands
 cargo test --locked -p deepseek-code-core --lib model_listing
 ```
+
+`/provider` 面板添加供应商时，回车后先列模型来验证连接。地址连不上、20 秒超时，或端点以 400/401/403 拒绝密钥时，停在表单上，光标回到地址（连不上、超时）或密钥（被拒绝），显示 `Could not verify the connection: ...`，不进入下一步。端点能访问但没有模型列表（例如 404）时，仍进入手动填写模型的界面。自动检查：`cargo test --locked -p deepseek-code-cli --bin dcl only_a_failed_connection_blocks_a_new_provider` 和 `cargo test --locked -p deepseek-code-core --lib model_listing`。手动检查：在 `/provider` 选添加，填一个错误密钥回车，应停在 key 行并显示 401；改成正确密钥回车，应进入模型列表。
 
 覆盖命令解析、增删同步、同 ID 设置保留、重复 ID、当前模型被移除后切换并保留历史、刷新其他提供商不切换会话、默认模型失效（含刷新前就已失效）与无效默认不写、取消不保存、会话切换失败和默认偏好写入失败后的回滚，以及刷新期间配置被并发修改：`refresh_aborts_when_the_provider_is_removed_meanwhile`（目标提供商被删除时中止，删除结果保留且不写入）、`refresh_aborts_when_the_provider_changes_meanwhile`（目标提供商被修改时中止，并发编辑保留且不写入刷新结果）、`refresh_keeps_a_concurrent_change_to_another_provider`（其他提供商的并发修改与本次刷新结果都保留），以及 `/model r`、`/provider r` 的子命令补全与 provider ID 补全。
 
@@ -741,7 +875,20 @@ Windows ConPTY 使用独立数据目录重跑第 1、2、3、5、8 条。当前�
 - `cargo test --locked -p deepseek-code-cli --test diagnostics deepseek_harness_headers::`：两个 api_format 的真实 CLI 子进程，用 builtin_id=deepseek + 本地 base_url；普通轮次只带 x-deepseek-harness-session-id，逐字等于 SQLite 会话 ID；超限触发实际压缩后摘要同时带 x-deepseek-harness-compact: 1，恢复的普通请求不带 compact，摘要及边界已持久化。
 - 分段、合并、截断后的恢复及重试都走 Summarizer::attempt 的同一显式请求选项；回归 `compaction_truncation`、`compaction_overflow`。标题、权限分类、Hook、WebFetch 回答及会话辅助生成带其所属会话 ID，连接测试/模型列表不带。真实 DeepSeek 服务端及跨平台终端接受情况需单独验收，不能从 mock 推断。
 
+### 输入类型与媒体回放
+
+1. 在 `/provider` 的模型确认页用 Ctrl+O 展开高级设置，切到输入类型。检查未知目录用 `?`，已知但不支持的类型不勾选。用 1–5 多选、6 切换 PDF 纯文字、Ctrl+S 保存，重启后确认，再用 0 恢复自动。刷新目录不能覆盖显式选择。核对 app-server 的 `inputModalities`。
+2. `cargo test --locked -p deepseek-code-core --lib -- media:: media_read media_compaction media_cost` 检查四种协议、按内容识别、页数/大小限制、历史切换和视频采样。`cargo test --locked -p deepseek-code-cli --test diagnostics media_mention` 用真实进程核对附件及 Read，第二个请求只能发送增量。
+3. 在隔离目录用含图表的 PDF、WAV、带声视频各做 `@文件` 和 Read，再恢复会话追问先前未回答的细节。确认 Codex 有页面图、时间戳、声音；用 `start_seconds`、`end_seconds`、`fps` 重读片段。换纯文本模型后检查原始字节不出现在请求中；移除 PATH 中的 ffmpeg 后重试，确认有安装提示、会话可继续。
+
+4. 自定义 provider 不设 `builtinId`、`input`，用 `openai-codex-responses` 的 `gpt-6.3-astra` 核对图表 PDF、MP3、普通和超过 16 MiB 的带声视频、PNG。检查 WebSocket 请求的 `input_image` 和 `input_audio`；改用未知模型后图像照发，音频不发，终端只提示一行如何启用。删除视频后恢复会话应保留采样；再 Read 新片段应提示原文件已删除或改变。`media::tests::defaults` 另测 2 小时视频、长音频定位和 PDF 超预算回退。
+5. 视频细看：`cargo test --locked -p deepseek-code-core --lib -- media::tests::video media::scan::tests`。用 418 秒、1080p、20 fps 的打字、滚动、鼠标移动录屏，随机插入仅出现 1 帧或 2 帧的 480×270 黑窗；另测白屏、无事件、剪辑和变帧率。对照源 PTS 和实际预览像素，记录误报/漏报、耗时、进度和中止后子进程退出。只用自然语言追问 `@` 视频的闪窗和 12 px 小字；在请求中检查 `scan`、`resolution`、帧时间紧邻图片、无原视频。验证 `output`、预算和续读起点；用本机转写 mock 核对仅所选声音被发送、绝对时间和缓存，未配置时不发。
+
 ### K. 模型请求失败的诊断与重试
+
+Codex WebSocket 续传：`proxy_loss_delivery_matrix` 覆盖首发、增量以及各个响应阶段的 `websocket_connection_limit_reached` 和 `previous_response_not_found`。未交付时同一次尝试只换连接全量重发一次，不计入代理掉线；已交付时不重放原请求。`connection_age_rotates_even_when_the_socket_stays_active` 用暂停时钟核对第 54 分钟仍复用、第 55 分钟改用新连接并记录 `connection_age`。`print_continues_after_incremental_connection_expiry_without_replaying_output` 核对真实进程在正文或工具开始后保留已显示文字、丢弃未提交的调用，并用新的上下文继续，不重复此前的工具结果。
+
+Responses 的内容前断流：`cargo test --locked -p deepseek-code-core --lib responses_retry_only_undelivered` 用本地 HTTP 和 WebSocket 对 main、subagent 分别模拟仅 created、仅加密推理、正文开始、工具开始和耗尽预算。只有前两种应在普通预算内恢复；新请求不含前一次的推理或续传 ID。`cargo test --locked -p deepseek-code-cli --test diagnostics codex_websocket::print_retries` 检查 Codex 的真实 `--print` 结果：正文或工具开始后，外层也不再替换请求。普通 Responses 已完成的工具调用同样不重放；参数未收齐时的独立恢复用例 `uncommitted_tool_call_disconnect_recovers_automatically` 保持不变。另以同一故障脚本启动交互终端，确认回答只出现一次、仍能输入 `/exit`。
 
 全部使用本机可控的 HTTP/TCP 故障服务，不使用真实密钥或计费接口。自动化分三层：
 
@@ -750,18 +897,25 @@ Windows ConPTY 使用独立数据目录重跑第 1、2、3、5、8 条。当前�
 - `cargo test --locked -p deepseek-code-core --test engine_failure api_failure_reaudit_probe::`：二次审计的输入（带空白的 JSON 键、短纯文本回显、多种嵌套与转义形式），以及“可识别类别仍保留”的反向用例。
 - `cargo test --locked -p deepseek-code-core --test engine_failure api_failure_review3_probe::`：三次审计的输入（`message`、`detail`、`error_description`、`code` 四个字段中的纯自由文本）。
 - `cargo test --locked -p deepseek-code-cli --test diagnostics api_failure_diagnostics::`：真实 CLI 进程对本地故障服务，核对最终输出、服务端实际请求数与 SQLite 中的请求快照。
+- `cargo test --locked -p deepseek-code-core --lib codex_websocket:: -- --nocapture`：同一 URL 接收 Upgrade 和 POST。普通和 Codex Responses 主会话及子代理均用 WebSocket。拒绝、首事件前关闭、静默或 `websocket_not_supported` 只回落一次，完整 POST 不扣重试次数。检查同一进程并发探测去重、按地址和模型隔离、过期重试、续传中途失效、401/403/429、Retry-After、内容后不重放、取消、凭据切换、保活和回收。拒绝耗时小于 1 秒，静默约 5 秒；遥测不延长等待。
+- `cargo test --locked -p deepseek-code-cli --bin dcl responses_transport_defaults`：`/config responses-transport auto|http` 和配置面板共用 `config/settings.json` 的 `responsesTransport`，环境变量 `DEEPSEEK_CODE_RESPONSES_TRANSPORT` 优先。见 [Responses transport](responses-transport.md)。
+- 上述 core `codex_websocket::` 还检查 `permessage-deflate` 默认提议、拒绝扩展后保留普通连接、显式关闭时更换连接、拒绝未提议或重复参数，以及压缩请求的 RSV1、工具定义、续传 ID、Ping/Pong 和压缩回复。跨语言复验用本地 tio-boot 回环，交替启停 `responsesWebSocketCompression`，复用连接预热后分别记录两端进程 CPU 时间和完整帧字节数，不用 `.meta.json` 代替线上帧计数。
+- `cargo test --locked -p deepseek-code-cli --test diagnostics codex_websocket:: -- --nocapture`：真实 `dcl` 对同一脚本执行五次 Read，比较自动、强制 HTTP、HTTP 代理三种模式的消息、工具调用、结果和用量。首个请求完整，后五次按上次输入加服务端原生输出截取新增项（包含工具结果后的提醒），逐项对照 `.request.json`，检查 `.meta.json` 的发送字节数、`dcl requests` 的传输方式及鉴权头过滤。不得使用真实账号或远端服务。
 - `cargo test --locked -p deepseek-code-core --lib builtin_chat_`：内置 Chat Completions 的发送重试与“内容前正文重试”共用一个预算，核对真实回环 HTTP 的次数、请求 ID、重试头、可取消等待、已开始内容不重放、原始帧/终端标记/未知内容边界、提供方错误脱敏、损坏配置在开请求前失败与本地请求记录。
 - `cargo test --locked -p deepseek-code-cli --test diagnostics api_failure_diagnostics::builtin_chat_`：真实 CLI 使用 `config.json` 中的内置 OpenCode Go，内容前断流后重连成功，覆盖只有思考或未完成工具调用的失败，并核对提供方错误回显不会进入最终输出、尝试事件/日志与 SQLite 快照。
 - `cargo test --locked -p deepseek-code-core --lib native_engine::model_http::tests::`：流式客户端的空闲读取超时按每个线上分块重置（注释、跨分块的 SSE 帧与跨分块的 UTF-8 字符），并区分“等待响应头”和“正文静默”两种超时；取消挂起的读取会关闭正文，`request_timeout_secs = 0` 与 `pool_idle_timeout_secs = 0` 都在开请求前报错且 0 次连接；进程级共享连接池在顺序请求及并发后复用同一回环 TCP 连接，`Redirect::Default` / `Redirect::None` / `single_post` 各自保持独立策略。
 - `cargo test --locked -p deepseek-code-core --lib config::tests`：`[http].pool_idle_timeout_secs` 默认 300、显式值解析及缺省旧文件兼容。
 - `cargo test --locked -p deepseek-code-core --lib buffered_model_requests_keep_the_total_deadline`：直连 OpenAI 与直连 Anthropic 的缓冲请求仍受各自总超时约束，缓慢正文超时后只发送一次且不含 `stream:true`。
 - `cargo test --locked -p deepseek-code-cli --test diagnostics api_failure_diagnostics::stream_timeout_uses_idle_configuration_for_all_model_transports`：真实 CLI 在本地正值空闲配置下覆盖四种模型传输的健康流、内容后静默、只有响应头、两次 POST 恢复、内置 Responses 单次与退避取消，以及内置 Chat 的原始边界。
+- `cargo test --locked -p deepseek-code-cli --test diagnostics api_failure_diagnostics::prelude_stall_`：Chat（内置与直连）、Responses 和 Anthropic 各自在角色握手或空增量后停在保活注释中。核对仅两次 POST、一次配置的退避、请求 ID 不变；CLI 输出一次回答，SQLite 会话历史恰有一条助手消息。
 - `cargo test --locked -p deepseek-code-core --lib typed_stream_body_timeout_survives_the_retry_layer`：正文读取超时、终端标记、提前 EOF、提供方超时形状的 SSE 错误与响应头前超时在共享重试层后的类型化事实（见下方第 18 条）。
+- `cargo test --locked -p deepseek-code-core --lib native_engine::stream_retry::idle_tests::`：Responses 和 Chat 各用 20 毫秒间隔发送工具参数，再分块发送一条保活注释；两段各自超过测试的 1 秒空闲期限。确认 Read 成功执行一次、第二次请求返回最终答复。若正文开始后连接保持打开但不再发字节，两种协议都应报空闲超时，不重放、不执行工具。生产期限仍为 90 秒。
 - `cargo test --locked -p deepseek-code-core --lib single_attempt_chat_stream_never_spends_a_second_post`：内置与直连 Chat 传输在单次预算下，503、响应头停顿、空握手正文超时与 307 重定向都只产生一次物理 POST（见下方第 18 条）。
 - `cargo test --locked -p deepseek-code-core --lib post_content_timeout_recovery_defaults_to_false`：可选项的内置默认、缺省该键的旧文件、显式 `false` 与显式 `true` 的解析结果。
 - `cargo test --locked -p deepseek-code-core --lib openai_counted_stream_invalid_orchestration_fails_before_open`：内置 OpenCode Go 与直连 Chat 都在各自的全新进程中，经 `send_message_stream_counted` 使用损坏的 cwd `orchestration.toml`：返回真实 TOML 错误且本地服务收到 0 次 POST（`builtin_chat_invalid_orchestration_fails_before_open` 保持为对照）。
 - `cargo test --locked -p deepseek-code-cli --test diagnostics api_failure_diagnostics::post_content_`：第 19 条的开启/关闭、可重放边界与取消（见下方“第十三轮”）。
 - `cargo test --locked -p deepseek-code-core --test engine_failure post_content_recovery::post_content_recovery_receiver_close_cancels_backoff_open_and_read`：真实执行器在退避、替换开打与替换读取三个阶段遇到消费端关闭时立即返回 `interrupted`（见下方第 19 条）。
+- `cargo test --locked -p deepseek-code-core --test engine_failure post_content_recovery::a_stream_closed_`：内置 Chat 适配器在完成标记前被干净关闭时，按可恢复断流处理（`transient`）。只收到推理时重放一次并返回替换请求的回答；已输出正文时不重放，保留部分文本并以 `stream_error` 结束。CLI 侧 `--test diagnostics api_failure_diagnostics::builtin_chat_reasoning_and_tool_only_closes_are_replayed_once` 用真实进程覆盖只有推理和只有未完成工具调用两种情况：各发两次请求，工具不执行，最终 `result` 是第二次请求的回答。
 - `cargo test --locked -p deepseek-code-cli --test diagnostics background_failure_diagnostics::`：真实 supervisor 启动真实 CLI Worker，核对服务端请求数、任务输出（`/tasks show` 展示的内容）与会话快照三者一致；同一目标覆盖后台任务的认证错误与取消。
 
 以下终端步骤需要在真实 ConPTY 中手工执行，使用本次构建的 `dcl.exe`。原有的 `terminal_acceptance.py` 自动化脚本已在 2026-11-10 的开发支持目录清理中随证据删除，步骤本身仍然适用。
@@ -819,19 +973,23 @@ cargo test --locked -p deepseek-code-core --lib performance::tests::typed_tls_ca
 
 全部使用本地模拟接口和临时数据库，不发真实请求。
 
+- 轮前自动压缩：`cargo test --locked -p deepseek-code-cli --bin dcl --test sessions_misc -- pre_turn_context_uses_cached_input pre_turn_and_native_compaction_keep_the_taskget_preview`。最近同模型、同提供方、同边界的主请求输入（含缓存）为 133,591 时，状态栏和轮前判断都只加之后的增量，不因历史原文超过 206,400 就压缩。续接包含长 TaskGet 的历史，先发两次主请求，再手动 `/compact`，核对三次请求中同一工具的预览完全一致且数据库原文未变。`cargo test --locked -p deepseek-code-core --lib active_history` 验证同一消息内多步工具、缺少用量、切换配置及微压缩后的计数。
+- 首次请求和超限恢复：`cargo test --locked -p deepseek-code-cli --test sessions_misc -- first_replay_respects_the_cli_threshold partial_wire_counts_use_reported_input compact_replays_cleared_results overflow_reports_compact_usage`。已通过轮前检查的历史不因旧的 63% 回放门槛再次压缩。历史含不可估算分项时，以服务端实测输入加可计量的文本增量判断。手动压缩不得重新展开已清理的工具结果；关闭自动阈值后，真实超预算的工具历史仍在本地拦截，先压缩再发送当前输入，核对旧结果恢复文件和最近 10 条输出。另模拟主接口返回 400、压缩接口报告 312,554 输入，确保显示的是压缩请求的用量，不加主请求开销，也不截到主窗口上限。
 - `cargo test --locked -p deepseek-code-core --test compaction -- mid_turn_auto_compact:: native_compaction::`：本地 Responses 网关模拟 429、503、400 和 401，逐次统计原生、文本摘要及主请求。核对 Retry-After 与退避时取消、单次边界提交、仍能装下时仅提示一次。连续 8 个工具迭代只在第 1、5 步用尽两条路径的预算，第 9 步恢复并提交一次。冷却中的每一步仍校验硬上限，超限立即报告状态码、/compact 恢复方法并保留工具结果。
 - `native_compaction::pressure_fallback_summarizes_only_the_cut_and_preserves_explicit_input`：核对两段文本摘要、合并、最终摘要和三次主请求的顺序。大 steer 到达后，若可压缩的前缀只有上次摘要及其提醒且整段仍能装下，网关收到零次额外压缩请求；后续切点包含第一次 Read 的完整结果和 steer，第二次 Read 保留在主请求。
 - `protected_exchange_must_fit_with_the_host_boundary_and_request_overhead` 用 96,000-token 的 Responses 网关检查同一跳过条件。最近一次 Read 与 steer 的消息行能装下，但指令、工具定义、输出 schema 及 1,000-token 输出预留使整次请求超限时，引擎在本地返回容量错误，网关只收到压缩后的第一次主请求。
 - `cargo test --locked -p deepseek-code-cli --test sessions_misc compaction_summary_stream::sdk_manual_compact`：续接已有会话，检查 stream-json 的 /compact focus 只发送压缩请求。直接成功、429 后成功和回退成功都只产生一个边界，持续失败保留全部历史。核对通知、边界 ID 和唯一终态。用 `cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::steering::` 验证未知命令仍进入模型，以及提交前后中断后的结果。 同一组测试验证 SDK 拒绝登出和导出，并验证 SDK 与 print 都能调用与内置命令同名的项目技能。用 `cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::embedded_images_reach_both_providers` 检查含图片的 /compact 文本仍作为普通回合发送。
-- `cargo test --locked -p deepseek-code-cli --test sessions_misc compaction_summary_stream::manual_`：用临时会话实际执行 `/compact`。429 后成功只新增一个边界；两条路径持续 429 时命令返回错误，历史保持原样。12 条 Read 结果跨过微压缩阈值时，逐项对比原生请求与摘要请求追加指令前的全部输入。
-- `cargo test --locked -p deepseek-code-cli --test worker_sessions idle_compaction::`：真实 PTY 完成一轮后，把请求开始时间改到缓存到期前。核对只发送一次摘要请求、说明行和设置路径，压缩期间输入的文字留在输入框。`idleCompaction` 为 `false` 或缓存已过期时没有摘要请求。真实提供商的缓存命中需另行核对。
+- `cargo test --locked -p deepseek-code-cli --test sessions_misc compaction_summary_stream::manual_`：用临时会话实际执行 `/compact`。429 后成功只新增一个边界；两条路径持续 429 时命令返回错误，历史保持原样。12 条 Read 结果用例中，历史本身须超过半窗的微压缩阈值，加入工具定义、系统提示和摘要指令后仍须能整窗重放。逐项对比原生请求与摘要请求追加指令前的全部输入，不能用单条 `Conversation JSON` 恢复请求代替。
+- `cargo test --locked -p deepseek-code-cli --bin dcl --test worker_sessions idle_compaction::`：不设置 `DEEPSEEK_CODE_IDLE_COMPACT_MIN_TOKENS`，单测核对空闲门槛为窗口的 65%，最低 64,000、最高 200,000（258,000 → 167,700，1M 或窗口未知 → 200,000）。真实 PTY 用例覆盖门槛以缩小样本，完成一轮后把请求开始时间改到缓存到期前。核对只发送一次摘要请求、说明行和设置路径，压缩期间输入的文字留在输入框。`idleCompaction` 为 `false` 或缓存已过期时没有摘要请求。真实提供商的缓存命中需另行核对。
 - `cargo test --locked -p deepseek-code-cli --bin dcl attached_worker_shows_compaction_notice_and_keeps_recovery_footer`：附着终端只显示一次软限制提示；最终错误保留原生和摘要的 HTTP 状态码及恢复操作，不输出原始响应正文。
-- `cargo test --locked -p deepseek-code-core --test compaction compaction_cache_prefix::`：主回合完成后重开引擎，通过本地 Chat、Anthropic Messages 和非 GPT Responses 接口比较完整请求体。摘要须保留主回合的系统指令、工具定义、首条消息的提醒和后续回答，末尾只追加一条含 keep 的用户指令。即使回复同时含正文与写文件调用，也只能提交正文；历史只增加摘要边界。按请求 ID 核对 SQLite 的输入和缓存读取 token 数，包括截断后的各次恢复请求。
-- 同一目标中的 `tool_loop_prefix` 用例实际执行 Read，捕获第二次主请求。分别在重启并移除 MCP 注册表后，以及 ToolLoad 成功触发轮内自动压缩时，对比三个协议的完整工具数组与调用、结果两侧的 provider ID。主请求使用无交互宿主，恢复压缩后系统提示仍包含原有的禁止提问说明。旧快照缺少系统提示或引用的内容已丢失时，保留工具快照并重建提示；显式 null 仍表示不发送系统提示。Anthropic 摘要沿用主请求的系统和对话缓存断点，两条压缩路径均须保留已标记的工具结果，断点总数最多四个。Responses 逐项比较主请求 input、原生 reasoning/message、工具结果与末尾摘要指令；助手消息和工具调用的 ID、状态、标注及参数字符串格式均应保留，最终回复只出现一次。切换提供商后，发送给目标模型的分段摘要只含规范化历史，不含原生消息 ID、引用标注或密文。服务端缓存命中数需另连真实提供方核验。
+- `cargo test --locked -p deepseek-code-core --test compaction compaction_cache_prefix::`：本地 Chat、Anthropic Messages、Responses 主请求依次为原系统指令、仅含固定宿主资料的 user、仅含 `Hi! How can I help you?` 的 assistant、带回合提醒的真实 user。重开引擎和压缩后比较前三段，普通摘要仍是 user。摘要及截断恢复不带前三段；保留工具定义、首任务及其钩子、后续回答，整窗末尾追加含 keep 的用户指令。即使回复同时含正文与写文件调用，也只能提交正文；历史只增加摘要边界。按请求 ID 核对 SQLite 的输入和缓存读取 token 数，包括截断后的各次恢复请求。
+- 同一目标中的 `tool_loop_prefix` 用例实际执行 Read，捕获第二次主请求。分别在重启并移除 MCP 注册表后，以及 ToolLoad 成功触发轮内自动压缩时，对比三个协议的完整工具数组与调用、结果两侧的 provider ID。无交互宿主压缩后的主请求仍须禁止提问。摘要只复用工具快照，不恢复主提示（含旧快照缺失、引用丢失及显式 null）。Anthropic 比较工具结果正文，主请求保留标记，摘要不照搬已改变位置的断点，断点总数最多四个。Responses 逐项比较真实任务起的 input、原生 reasoning/message、工具结果与末尾摘要指令；助手消息和工具调用的 ID、状态、标注及参数字符串格式均应保留，最终回复只出现一次。切换提供商后，发送给目标模型的分段摘要只含规范化历史，不含原生消息 ID、引用标注或密文。服务端缓存命中数需另连真实提供方核验。
+- `cargo test --locked -p deepseek-code-cli --test diagnostics binding_and_deep_rule_survive_restart_and_native_compaction`：本地 mock 捕获 `--resume`、`/compact`、再次续接的请求。开发者指令、固定 user、示例 assistant 在每个完整主请求仅出现一次，原生压缩保留首任务但不带这三段；续接保留不透明项和当前绑定。
+- `cargo test --locked -p deepseek-code-cli --test tools_cli turn_reminder_replay::`：Chat 与 Anthropic 各跑一次真实进程。首轮一次回复发两个 Bash 调用，得到“多个 Bash 调用”提醒；`--resume` 后的首个请求必须逐行重复上一轮最后一次请求的消息（忽略 Anthropic 移动的 `cache_control`），提醒留在原位。工具结果后、回合开始时的宿主提醒（Bash 提示、待办、cwd、资源告警、ToolLoad、MCP 变化、异步 hook）以及轮内压缩后的继续提示都记入 `tasks/turn-context/<session>.jsonl`，按 `after-call:`、`after-message:`、`after-boundary:` 锚点重放；去掉这些锚点时该用例在 Chat 第 4 行失败。
 - `cargo test --locked -p deepseek-code-core --test compaction compaction_history::`：检查本地压缩和首轮收件箱投递后的历史完整性、Responses 不透明窗口的分段回退、结构化输出约束、Claude 推理模式下的前缀复用，以及原生网关的路由和鉴权。核对每日缓存分项、跨分支的物理请求数和 Bedrock 缓存读写。
 - `cargo test --locked -p deepseek-code-core --test compaction native_compaction::`：同一 GPT Responses 会话的主请求与原生压缩请求使用相同的 `prompt_cache_key`；分支使用自身会话的键。核对压缩请求可用字段和会话请求指标。真实服务端的命中率需用已启用记录的代理另行测量。
 - `cargo test --locked -p deepseek-code-cli --test sessions_misc compaction_summary_stream::`：通过本地 OpenCode Go Chat 接口续接超阈值会话。角色帧和正文帧被合并为一个流元素时，摘要按 SSE 帧顺序解码，正文中的 JSON 字面文本原样写入边界，续接主请求只发送一次。若单个提供方帧内含两个 JSON 值，首个分段请求失败，保留原历史和解析位置，不重发、不写入边界。下一请求仍能装下时带原上下文继续，装不下时不发送主请求。如果本地估算可发送而提供方返回 413，错误中保留压缩失败原因和恢复方法。
-- `cargo test --locked -p deepseek-code-cli --test sessions_misc compaction_summary_stream::completion::`：先用 `--json-schema` 完成一轮，再执行 `dcl -p "/compact"`。本地 Chat 接口分别按 DeepSeek 的提示词和 API 的 `response_format` 回答；摘要请求应取得自由文本，续接时仍可指定原 schema。同组的 `compaction_accounting_matrix` 用本地提供方捕获 Chat、Responses 文本摘要和原生压缩的实际请求，分别提供和省略输入用量。覆盖无头、独立子命令、SDK 与终端手动压缩、阈值、超限重试、SDK 与终端 worker 回合中压缩（终端用例在 Linux PTY 运行）。逐项核对边界的原始计数：压缩前优先用提供方用量，其次按压缩请求体估算；压缩后按下一请求估算，扣除新提交的用户消息。SDK 成功时还要核对唯一完成报告和对应边界的 `context_reset`。独立子命令 `dcl sessions compact` 无法得知下一轮由哪个终端继续，边界不保存压缩后的数值，通知也不显示 `context`。`standalone_compaction_uses_its_provider_and_leaves_the_session_settings` 用两个本地网关检查：摘要只发给 `--provider`/`--model` 指定的提供方；成功和 401 失败都不改会话保存的权限模式、提供方与模型；下一轮仍走原提供方。
+- `cargo test --locked -p deepseek-code-cli --test sessions_misc compaction_summary_stream::completion::`：先用 `--json-schema` 完成一轮，再执行 `dcl -p "/compact"`。本地 Chat 接口分别按 DeepSeek 的提示词和 API 的 `response_format` 回答；摘要请求应取得自由文本，续接时仍可指定原 schema。同组的 `compaction_accounting_matrix` 用本地提供方捕获 Chat、Responses 文本摘要和原生压缩的实际请求，分别提供和省略输入用量。覆盖无头、独立子命令、SDK 与终端手动压缩、阈值、超限重试、SDK 与终端 worker 回合中压缩（终端用例在 Linux PTY 运行）。`compaction input` 一律优先用压缩接口报告的输入，缺失时按实际请求体估算并标 `~`；`retained context` 按续接请求估算，不计下一条新输入。SDK 成功时还要核对唯一完成报告和对应边界的 `context_reset`。独立子命令 `dcl sessions compact` 无法得知下一轮由哪个终端继续，边界不保存压缩后的数值，通知也不显示 `context`。`standalone_compaction_uses_its_provider_and_leaves_the_session_settings` 用两个本地网关检查：摘要只发给 `--provider`/`--model` 指定的提供方；成功和 401 失败都不改会话保存的权限模式、提供方与模型；下一轮仍走原提供方。
 
 - 同组 `standalone_compaction_requires_the_execution_lease` 检查已有执行者时零摘要请求与零边界；在运行中的 worker 上配置 PreCompact、SessionStart(compact)、PostCompact，三者均不应执行。`standalone_interrupt_reports_only_a_committed_boundary` 分别在 PreCompact、PostCompact 中断，核对退出状态和边界 ID，并检查钩子期间仍持有执行租约。
 
@@ -845,7 +1003,7 @@ cargo test --locked -p deepseek-code-core --lib performance::tests::typed_tls_ca
 8. 每个初始分段有独立恢复额度（通常 8 次），成功分段的剩余额度转入合并池；合并池初始 16 次，每个中间合并或最终摘要节点最多使用 8 次。某段额度、拆分深度或输入预算耗尽时，错误列出失败分段的数量与索引、该段拟请求与最后实际发送的预算、已用次数与原因；其中因“无法发出下一个请求”而结束的恢复，还会保留触发它的那次响应（分段、结束原因、字符数与字符上限、实际预算、已报告或未知用量），不会退化成只说明额度用尽。其它分段继续完成并写入缓存，`/history` 中的原始记录不变，缓存中没有截断文本。
 9. 合并按时间顺序分层，每组最多 8 份摘要且不超过单次输入上限；单剩余项直接进入下一层；摘要数量无法减少、或连两份摘要都放不进合并输入预算时明确失败，不发送超限请求、不循环。
 10. 恢复过程中关闭并重新打开数据库与引擎后重试，或中途取消后重试，已完成的分段与子摘要都直接复用；恢复期间历史发生变化时拒绝提交，原有记录与新增记录都保留。
-11. 手动 `/compact` 与自动压缩显示同一套逐段进度。
+11. 手动 `/compact` 与自动压缩显示同一套逐段进度。阈值触发时显示 `● Auto-compacting conversation`。完成块按历史记录条数计数（包含已有压缩边界，一条助手记录可含多个工具结果），不是聊天轮数；上下文估算带 `~`。摘要或原生加密压缩说明后有一条结束横线，期间到达的后台通知在横线后按到达顺序显示。
 12. 真实 ConPTY：相邻开发支持目录的 `compaction-recovery-20261107/compaction_truncation_acceptance.py` 用隔离数据目录和本地模拟接口。每次运行写入独立目录（`--out`，或 `runs/<时间>-<随机>`），目录内保存 `run.json`（二进制路径、SHA256、运行时源码 revision 与是否有未提交改动、相关源码与验收脚本的 SHA256、场景参数、起止时间）和 `results.json`；非空目录直接拒绝，不会覆盖旧证据。运行时 revision 只说明当前检出，不能当作二进制的构建来源。每个场景声明必须产生的检查项；缺少必需项、任一项为假或场景报错都判为失败，重启未就绪与取消被忽略都不能跳过。场景：
     - `auto`、`manual`（窗口 14,000）：超大历史、两段摘要、首段截断。断言原始分段恰为 2、恢复子段恰为 2、合并在子段之后，核对终端 `fragment 1/2` 与 `fragment 2/2`；自动场景还检查 `Auto-compacting conversation`、压缩后原请求继续且只执行一次并携带摘要。完成时，TUI 先显示 `●`、消息数、耗时和原始记录仍在 `/history` 的提示，下一行 `⎿` 给出摘要导出路径，再显示 `Conversation compacted` 分隔行和摘要。没有导出文件时使用 `/history`；原生加密压缩只显示可读说明，不展示密文。
     - `large`、`large-manual`（窗口 100,000）：历史约 86k tokens，整段能放进 90% 安全线但超过 64K 单次上限，因此仍拆成两段；摘要请求使用配置的输出上限，截断请求按同一预算拆分出的子段正常完成。断言所有摘要请求不超过 64K、至少两次截断被恢复且后续请求预算不变、进度可见；自动场景还验证原请求只继续一次并携带摘要。
@@ -885,6 +1043,9 @@ cargo test --locked -p deepseek-code-core --lib performance::tests::typed_tls_ca
 6. `--data-dir` 与 `DEEPSEEK_CODE_DATA_DIR`：两者选中的非默认数据目录都生效，模型列表和工具使用同一位置，不回退到 `~/.deepseek-code` 或 `~/.claude`。
 7. 内置工作流不得被意外覆盖：在 `<数据目录>/skills/bundled` 放与内置同名的技能，确认仍执行内置定义；直接放在 `<数据目录>/skills/<同名>` 的用户技能按既有规则覆盖内置。插件命名空间技能的行为不变。
 8. 名称兼容：把 frontmatter `name` 写成 `My Skill` 或含 `(`、`&`、`'` 的名称，确认斜杠命令分别为 `/my-skill`、保留标点的旧名称，模型列表和 `Skill` 工具使用同一个名称，不存在大小写不同的第二个别名。再放两个同名的数据目录技能，确认两者都按 `skill_<hash>` 列出，重复运行结果相同。
+9. 批量 `Skill`：`{"skills":["first","missing",{"skill":"model-check","args":"target"},"last"]}` 按序返回各项结果，未知或禁止模型调用的技能不影响其他项，全部失败则工具报错。一次允许 1–20 项，不与顶层 `skill`、`args` 混用；格式错误和重复调用在执行前拒绝。`cargo test --locked -p deepseek-code-core --lib -- skill_tool:: skill_usage::` 覆盖参数、审批中断和逐项统计。`cargo test --locked -p deepseek-code-cli --test tools_cli skills::` 核对真实进程的一次调用、隔离子会话、shell 只执行一次和压缩后的内联技能记录。终端展开调用应按序显示技能名及各自结果，标题不显示参数。
+
+10. 压缩后按需恢复：`cargo test --locked -p deepseek-code-core --lib -- turn_context:: recall_uses_only_compacted_inline_snapshots memory_live_replay_bytes_after_clear_compression_and_steering`。已离开窗口的内联技能只列名称，按最近调用去重，不附路径、正文或参数。`Skill {"skill":"check","mode":"recall"}` 只能读取同名同路径、当前允许模型调用的旧快照；不能带参数或批量执行，不得重新运行 shell、fork 或在同一窗口重复恢复。斜杠技能正文不应被 Responses 原样封进用户消息，其他 hook 保留。
 
 ### N0. 项目 alias
 
@@ -928,11 +1089,35 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::
 
 ### N3. 原生 Rust Computer Use（`cua_js` / `dcl cua mcp`）与 `computer_control`
 
+- Unix Helper 协议（仅临时 Unix socket、假服务和 `MockBackend`，不需要桌面）：`cargo test --locked -p deepseek-code-computer-use --lib -- ipc:: unix_socket_ipc`。核对旧客户端无握手分派、新客户端到新服务与两代无版本服务、版本差异和未知能力、缺 `element_query` 的 AX 文本回退、截图和错误类型。检查假服务收到的帧：同连接先 `ping`，畸形帧、未知协议、超时或错误身份不发输入、不回退本地；丢失点击回执只发一次。另核对无 socket 时仍允许本地模式。
+- `cargo test --locked -p deepseek-code-cli --bin dcl -- cua_commands`：可在该测试进程设置 `DEEPSEEK_CODE_CUA_FORCE_LOCAL=1`，确认 `status` 仍只向指定测试 socket 发 `ping` 和 `diagnostics`。核对原 JSON 字段和 `compatibility/capabilities/reason`；区分缺失、拒连和不兼容，拒绝本地或异路径诊断，PID 改变只重探一次，锁屏不改变协议判定。以上过滤器都要核对实际运行数，不能以编译成功代替测试。
+- 只升级 CLI 的真机验收需另行批准，在可回滚测试机核对替换前后 Helper 的 PID、App 二进制摘要、签名要求、两项权限和 `via_helper`，确认没有安装、重签、重启或弹窗。临时 socket 只验证协议和请求序列，不能证明真实授权继承；单改 `--data-dir` 不隔离 App 或 LaunchAgent。
+- macOS 本地安装的离线回归：上面的 `cua_commands` 还须命中 `install_accepts_a_signing_identity_only_on_explicit_install`。串行运行 `cargo test --locked -p deepseek-code-cli --test cua_helper_install` 和 `cargo build --locked -p deepseek-code-cli`。集成夹具只接入模拟签名、进程和 LaunchAgent，使用临时 App、plist 与真实测试 Unix socket，不执行真实管理命令。非 macOS 过滤为 0 条不能算通过。
+  - 核对命令次序和次数：身份无效、歧义、私钥不可用、旧/新签名损坏、换签、降级、DR 不匹配、plist 无效或目标变化时零停服、零启动。覆盖 ad-hoc 首装与显式迁移、同身份不同内容升级、证书与旧 DR 独立校验、XML 特殊字符及跨数据目录互斥。未授权或锁屏但诊断可信时成功；错误 5 结合实际 PID 和 IPC 判断，不能重复启动候选。
+  - 核对未退出的进程阻止切换；启动失败、PID 或协议错误、非 Helper 诊断、取消、两次改名之间中断时恢复 App、plist 和原先加载/运行状态。首次安装失败和崩溃重入不能误删外来文件或接管其他 socket；恢复失败应保留可读的原件备份和事务路径，下次持锁先恢复，不重放请求。
+- 稳定签名真机 A/B 升级须另行批准，在可回滚测试账户上用内容不同且同一固定身份签名的两个构建。A 手动授权一次，记录二进制摘要、叶证书及 DR；升级 B 后确认摘要不同、B 满足旧 DR、身份一致。核对两项权限、`via_helper`、PID 和只读 `list_apps`，记录是否再次提示授权，不留应用列表等隐私内容。没有可信证书或真实授权环境则标为未验证，不能用模拟验签代替；正式发布另需可信的预签名 Helper App 和固定发布身份。
+- macOS `ensure` / `setup` 离线检查：串行执行 `cargo test --locked -p deepseek-code-cli --bin dcl -- cua_commands`、`cargo test --locked -p deepseek-code-cli --test cua_helper_install`、`cargo test --locked -p deepseek-code-cli --test cua_helper_cli` 和 `cargo build --locked -p deepseek-code-cli`。核对主测试进程的实际命中，双进程夹具的子进程不能重复计数。不要直接在真实账户运行管理或授权命令。
+  - `cua_helper_cli` 仅用工作区二进制检查帮助和明确拒绝管理的隔离路径（自定义模拟 socket、强制本地、目录错配）。检查 `--output-format json` 非零退出仍只有一份 JSON，未接管默认服务。恢复成功、授权交互和并发分支在 `cua_helper_install` 的 `ensure::` 模拟层验证，不当成真实 CLI 启停。
+  - 记录模拟命令和 IPC 顺序、次数：健康和 legacy 连续两次 `ready` 无变更且不创建锁；缺文件、异常签名、参数/进程不符、无 GUI、协议和诊断失败、待恢复事务均拒绝变更。两个独立测试进程竞争同一锁，锁后复查，只加载一次。覆盖未加载、无 PID、延迟就绪、错误 5 成败、挂死及无响应外来 socket、新 PID 核实、取消、锁与命令超时。整个恢复不超过 15 秒，不重复 `bootstrap` 或 `kickstart -k`。
+  - `cua_helper_install` 的 `managed_peer_` 用例：让 ping、diagnostics 和模拟 launchd 的 PID 一致，但与原握手连接的内核对端 PID 不同。普通 `status` 仍展示诊断；受管 `ensure` / `setup` 必须非零、`unmanaged`，不另连核验、不请求权限、不启停。请求后由另一测试进程换绑并冒认原 PID，确认也不得重启。核对刷新后不采信冒认的新进程，`install` / `stop` 拒绝冒认的旧目标，激活核验失败恢复旧版。正例使用真实对端 PID，连续两次健康探测只接受两次连接。
+  - 仅模拟 `request_permission`：分别缺辅助功能、屏幕录制、两项均缺、已授权和锁屏。检查只请求缺项且同连接确认 PID；`opened=true` 不能当作已授权。`--no-wait`、非交互、拒绝确认、权限已刷新或服务已换 PID 都不重启；明确确认且仍未生效时只重启一次，复验新进程，提示刷新 AX 树及索引，绝不发送输入或 `reset`。
+- `cargo test --locked -p deepseek-code-core --lib -- tools::cua_repl cua_js_model_output computer_use_screenshot`：模拟同窗截图后继续点击、跨窗拒绝复用索引、禁用控件拒绝点击和写入、查询不泄露密码值、截图路径与图片同时提供。重置后报告新 JS 环境，未定义变量提示重新绑定而不是重新加载工具。
+- `cargo test --locked -p deepseek-code-toolscript --lib comma_separated_bindings`：`var r1 = null, r2 = null;` 后两者在下次调用中均可用，函数、数组内部的逗号不导致错误提升。`cargo test --locked -p deepseek-code-computer-control --lib failed_capture`：模拟已发送点击后截图失败，提示先观察，显式截图失败仍报错。
+- macOS 真机：仅在有权限的测试桌面，核对禁用控件的 AX 树与 `findElements` 均提示禁用；在可丢弃的窗口中查看 `delivered` 后另读 AX 验证状态。Worker 空闲退出后恢复原会话，直接调用 `cua_js`，验证提示新运行环境，不重放旧输入。
 - `cargo test --locked -p deepseek-code-computer-use`：验证密码管理器拒绝列表、PNG 尺寸门槛、选择性观测（`include_ax` / `include_screenshot`）及索引作废、`set_value` 写后校验、MCP JSON-RPC 协议与当前平台 `list_apps`。
 - `cargo test --locked -p deepseek-code-computer-control`：验证旧版全局控制 crate 的键鼠映射回归。
 - `cargo test --locked -p deepseek-code-toolscript`：验证 QuickJS 单次执行与 `ReplSession` 跨调用变量保留、`reset`、超时中断后 VM 重建。
 - `cargo test --locked -p deepseek-code-core --lib tools::cua_repl` 与 `cargo test --locked -p deepseek-code-core --test mcp_tools tool_runtime`：验证 `cua_js` / `cua_js_reset` 默认按需加载、应用绑定与状态重置。
 - `dcl cua call list_apps` 与 `integrations/codex-node-repl/cua_client.mjs`（连接 `dcl cua mcp`）：验证外部 MCP 与 Codex `node_repl` 调用链路；Linux / macOS 真机 GUI 行为须在对应桌面系统实测，详见 [docs/computer-use.md](computer-use.md)。
+
+### N4. 内置 `brush` 中的 MCP 工具命令（`<server>__<tool>`）
+
+- `cargo test --locked -p deepseek-code-core --lib brush_shell` 和 `cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::brush_exec`：嵌入式 shell 不得替换宿主进程。Unix 下前台和后台的 `exec` 分别返回目标的 stderr 与退出码，后台任务进入终态；同一 PID 的 worker 随后能执行下一条 Bash。`exec` 前的操作只发生一次，后续脚本不执行，纯重定向不退出 shell；同时覆盖参数、空环境和超时。
+
+- `cargo test --locked -p deepseek-code-core --lib brush_mcp`：验证 `mcp__` 前缀剥离、按 JSON Schema 类型的 `--key value`/`--flag`/`--no-flag`/重复数组转换、单位置参数绑定、`--json`/`--stdin` 与 flag 覆盖、必填与未知参数报错、图片附件上限（最近 2 张）及文本/错误/图片输出格式化。
+- `cargo test --locked -p deepseek-code-core --lib brush_shell`：验证进程内 `brush`（含 `$(...)` 命令替换与管道子任务 `CarryTaskSpawner`）串行调用多个 `<server>__<tool>` 命令、`--help`、图片自动落盘并作为多模态附件附着到 `Bash` 结果、`isError` 退出码 `1` 短路 `&&`、`PlanMode` 下放行只读 MCP 并拒绝非只读 MCP（退出码 `126`）、沙箱子进程回环 MCP 桥转发，以及 `adb` 不被前台 `BrushJob` 误杀。
+- `cargo test --locked -p deepseek-code-core --lib shell_tool_description`：验证默认 `brush` 的工具说明包含 `<server>__<tool>` 串行调用、图片自动附着与优先使用 `--ref` 的引导。
+- 真机/实服务手工补充：启用某个 stdio MCP（如 `mobile-mcp`）后，在单次 `Bash`（默认 `brush`）调用中串行组合多个 `<server>__<tool>` 命令（含 `--help`、`--key val`、`--stdin` 和返回图片的命令），核对仅消耗 1 次 tool call、图片既落盘又自动以多模态块回传给模型，且首次 `adb connect` 启动的 `adb` daemon 跨轮存活。
 
 ### O. 内置 skill-creator
 
@@ -1017,7 +1202,25 @@ stream-json 宿主在一轮进行中发送的普通用户消息不再只等这�
 
 未覆盖：Desktop 运行时、真实外部提供商、Windows/ConPTY，以及启用期间的实时增量（开启时该步骤的文本与思考在步骤完成时才出现）。
 
+## WebFetch 摘要的推理强度
+
+`cargo test --locked -p deepseek-code-core --lib web_fetch`：对本地 Responses 端点核对长页面摘要的首个请求：`gpt-6.2-astra` 使用 `low`，`gpt-5.4` 使用 `none`，`gpt-5.4-pro` 使用 `medium`，`gpt-4.1` 不发送 `reasoning`。已知模型不依赖进程内重试记录；未知模型仍覆盖拒绝 `none` 后降级、下一页不再探测的路径。
+
+`prompt::tests::missing_programs_line_uses_injected_path_and_omits_installed_tools` 用隔离的 PATH 验证环境提示；Linux 的 `tools_cli bash_missing_command_reminder_survives_resume_and_ignores_other_failures` 检查 brush/bash 的真实错误输出，同一会话恢复后不再重复提示，普通非零退出不提示安装。
+
+`prompt::tests::parallel_call_rule_lives_with_shell_batching_outside_static_cache_blocks` 检查独立调用在同一响应并行发出、依赖调用分开发出的规则只出现一次，和 shell 串联指引同处会话尾段，不改变四个静态缓存断点。
+
 ## ApplyPatch 补丁工具
+
+`only_full_access_can_patch_an_external_file_after_reading_it` 使用临时工作区外的配置文件。用绝对路径执行同一补丁，`--yolo` 下未读拒绝、读后成功，普通 bypass 在读后仍拒绝。检查 Windows 诊断文本和发送给模型的补丁摘要使用普通路径，结构化工具记录保留规范路径。`full_access_allows_absolute_targets_but_keeps_link_and_traversal_checks` 另测移动目标、`..` 和指向外部的目录链接，Windows 使用目录联接。
+
+`both_full_replacement_forms_require_a_read_and_apply_as_one_update` 覆盖 Add 覆盖已有文件和相邻 Delete + Add：未读时整补丁拒绝，Read 仍读到原内容，重试只报告一次 update。
+
+`tools_cli apply_patch_tool::` 的非交互用例：先 `Read` 再修改 `.agents/skills/x/SKILL.md`。`--print --yolo` 写入成功且没有 `permission_denials`；`ask` / `accept-edits` 拒绝，指出具体路径与无人审批，文件不变。同一命令用 `ask --allowed-tools Read` 写普通文件时，才提示补丁调用不在本次免审批授权内。`--allowed-tools` 不是工具白名单。
+
+`unread_patch_tells_the_model_to_read_the_file_before_retrying` 检查发给模型的工具说明、未读文件被拒时的路径与 `Read` 提示，以及读过文件后同一补丁能否成功。
+
+`parent_paths_resolve_within_workspace_and_additional_roots` 检查 `src/../a.txt`、跨授权根移动到新目录和别名冲突。`..` 不能消去缺失目录、普通文件或符号链接。`full_access_patches_a_sibling_via_parent_components_after_read` 用 `--yolo` 验证同级项目先读后改和新增文件；普通 bypass 对未授权的同级项目仍须拒绝整份补丁。
 
 `ApplyPatch` 是模型可见的写工具，解析、只读预检和写盘回滚三个内部模块位于 `crates/core/src/tools/apply_patch*.rs`。改动它们或改动 `tools/mod.rs` 的注册/分发时，至少运行：
 
@@ -1162,6 +1365,8 @@ cargo test --locked -j 2 -p deepseek-code-cli --test super_agent toolscript_hist
 
 ### ToolScript 与 TaskGet 的按需加载回归
 
+- `sdk::responses_toolscript_can_call_resident_apply_patch_without_loading_it`：真实 CLI 与本地 Responses mock，只加载 ToolScript，不加载会话已常驻的 ApplyPatch。检查首请求的工具列表及独立 worker 实际写出的文件。
+
 - 保持 `services::customization::tests::only_core_tools_load_by_default_and_every_tool_stays_discoverable` 和 SDK `sdk_cli_requests_default_core_tools_and_loads_an_on_demand_one` 的默认列表断言；ToolScript 不在 CORE_TOOLS 中，仍可被 ToolLoad 发现。J3a 用例直接验证默认配置的加载与真实执行。
 - ToolScript 后台启动、前台等待超时和工具说明都提示先通过 ToolLoad 加载 TaskGet，再读取输出；TaskStop 仍可直接使用。
 - `task_input` 的普通、逐次记录和 PreToolUse 拒绝三个 fixture 先调用 `ToolLoad({"names":["TaskInput","TaskGet"]})`，然后保留真实 stdin/EOF、Hook、拒绝无写入和历史断言。
@@ -1189,6 +1394,7 @@ SDK 用例通过真实 CLI、本地 OpenAI mock、ToolLoad 与私有 worker 验�
 
 ## 按改动范围选择场景
 
+- `crates/vault`、`vault_panel.rs`、`tools/vault.rs` 和 `native_engine/tool_loop/vault.rs`：H4a
 - `tools/sandbox.rs`、`tools/pty_bash.rs` 的沙箱分支、`services/permission_updates.rs` 的沙箱主机与模式写入、`native_engine/tool_approval.rs` 的 read-only 拦截：见“沙箱模式与设置位置”，并跑 `cargo test --locked -p deepseek-code-cli --test sandbox` 与 `cargo test --locked -p deepseek-code-core --test mcp_tools -- sandbox full_access`
 - `terminal/editor.rs`、`terminal/live.rs` 的按键处理：A、A3、A4、B、E1、E2、E3
 - `terminal/live.rs`、`terminal/scrollback.rs`、`terminal/change_view.rs`、`terminal/tool_view.rs` 的显示：B、C、E1
@@ -1253,8 +1459,12 @@ SDK 用例通过真实 CLI、本地 OpenAI mock、ToolLoad 与私有 worker 验�
   **输出与终止**：拥有者持续把 PTY 合并输出原样追加到 `stdout.log`，`stderr.log` 留空并在任务元数据标记 `merged_output:true`（不声称分离流）；UTF-8 边界与分页由既有 `output_page` 处理，`TaskGet` 光标/代际/去重尾部规则不变，查询超时不会影响拥有者或子进程。`TaskStop` 写 `cancel` 标记、IPC `stop` 先回 `cancellation_requested:true, confirmed:false`；只有 `transport.stop()` 完成会话清理、最终排空结束后才写 `terminal-state.json` 并更新任务记录一次。**四类事实分开记录**：子进程清理结果、输出捕获（写与 flush 错误、最终排空是否完整）、`terminal-state.json` 写入、`TaskUpdate` 持久化。任一输出失败只算输出失败（`cleanup_complete` 仍可为 true，状态 `failed`），不冒充清理失败；`terminal-state.json` 或 `TaskUpdate` 任一路径失败时 `OwnerGuard::stop_and_join` 返回错误（两者都失败时错误同时指明），保存的元数据在可能时刷新为 `task_record_updated:false` 与错误信息，绝不以 `Ok`/`completed` 加标志位的样子返回成功。最终排空用真实排队字节验证（暂停拥有者、让子进程填满输出队列、再清理并核对日志增长与分页仅出现一次），注入的“尾部”仅用于故障注入用例，不作为“真实读取排队字节”的证据。清理失败时任务状态一律为 `failed`（绝不 `cancelled`/`completed`），并记录 `cleanup_complete:false`、`final_drain_complete`、`cleanup_error`；重复 stop 幂等。写入/刷新完成只表示文件系统接受了字节，**未做 fsync**，不作持久性承诺。
   **明确未完成**：`request_id` 只是关联 id，没有持久去重记录，丢回复一律 `outcome:"unknown"` 且不自动重试；拥有者被 SIGKILL 时不执行 `Drop`。Linux 上由在子进程之前独立 exec 的 supervisor 通过启动握手取得已发布的 session 身份，owner 退出后按 pidfd + start tick 验证并清理该 session 的成员（含 job-control 子进程组）。`tools::pty_owner::tests::owner_sigkill_cleans_the_whole_terminal_session` 用忽略 HUP 的受控夹具使只有 supervisor 能结束成员，独立按 PID+start tick 验证 leader、后台作业和 sub shell 均已退出、无关 sentinel 仍存活、延迟写入没有发生；`supervisor-state.json` 分开记录 `owner_lost:true`、`os_cleanup_complete`、`output_finalized:false`、`task_record_updated:false`；重开任务时 `TaskGet` 依该经 pidfd 验证的 owner 死亡记录**幂等 reconcile** 持久任务为 `failed`（`owner_loss.reason:"owner_lost"`），并分开返回 `os_cleanup_complete`、`output_finalized`（恒为 false，清理进程不等于日志读到 EOF）、`session_published`、`persistence_complete`、`task_record_updated`，绝不写入 `success:true`/`exit_code:0`；已有 `completed`/`cancelled`/`failed` 终态不会被较旧的监督记录覆盖，重复查询不改写记录，输入不重放。`cleaned_pids` 只记录实际接受信号的成员，自行先退出的成员不强制列入，但每个被声明的 PID 必须存在于清理前观测到的 session 中且该实例已退出。owner 在 gate spawn 之后、session 发布之前的 SIGKILL 窗口由 `tools::pty_owner::tests::owner_sigkill_before_publication_never_runs_the_user_program` 覆盖：测试构建在真实 gate 子进程创建之后、`accept_specification`/`session.json` 之前进入受控屏障，记录 owner 与 gate 的 PID+start tick 后阻塞；父测试确认屏障到达、用户命令标记与后代标记从未出现后，只 SIGKILL 确切的 owner。supervisor 如实记录未发布 session（`session_published:false`、`os_cleanup_complete:false`、`status:"failed"`、无 `success`），gate 实例按 PID+start tick 证明退出，无关 sentinel 存活；`TaskGet` 依据同一条 owner 死亡记录把持久任务从 `pending` reconcile 为 `failed`（`session_published:false`），不再永远停留 `pending`，且没有 `terminal-state.json`。该屏障只在 `cfg(test)` 编译，生产构建和模型输入都不可达。正常 owner 结束时监督记录反映 `terminal-state.json` 的真实终态（`tools::pty_supervisor::tests::a_normal_finish_reflects_the_owner_terminal_status`；`tools::pty_owner::tests::a_normal_owner_finish_is_not_recorded_as_a_supervisor_failure` 用自行退出的子进程验证 `completed` 不被写成 `failed`）；缺失或损坏的 `terminal-state.json` 记录为显式 `failed` 加错误（`a_missing_or_damaged_terminal_state_is_never_success`），缺失的监督记录不改变历史表现、损坏的监督记录使查询有界报错且不改写任务（`a_missing_or_damaged_supervisor_record_never_fabricates_a_terminal_state`）。gate 的同 uid 认证与 stale socket 清理仍未验证/未完成；Windows ConPTY、macOS、跨进程 owner 语义扩展、持久 TaskGet 集成与 TaskStop 注册均未完成。
 - 内置 `GitHub` 薄封装（第 31 轮）：`cargo test --locked -p deepseek-code-core --lib tools::github`、`cargo test --locked -p deepseek-code-core --lib permissions::manager`、`cargo test --locked -p deepseek-code-cli --test tools_cli github_tool::`。
-  契约：单个按需加载的内置工具 `GitHub`（不在核心工具集，只能由 ToolLoad 暴露），操作仅有 `repo_view`、`issue_list/view/create/comment`、`pr_list/view/create/comment/merge`；未知操作在启动任何进程之前拒绝。所有调用以参数向量交给已安装的 `gh`，从不拼接 shell 命令；schema 不暴露 token、host、URL、`confirm` 或任意命令字段，`additionalProperties:false`。`repo` 只接受 `owner/name`（字母数字与 `.`、`-`、`_`，且不以 `.`/`-` 开头），省略时由当前目录解析。
-  读操作返回规范化 JSON（蛇形字段；REST 与 `--json` 两种命名都归一），列表用 `gh api --include` 并输出 `page`、`per_page`、`count`、`items`、`has_more`、`next_page`（来自 `Link: rel="next"`），`issue_list` 会剔除 REST 混合返回的 PR 并计入 `filtered_pull_requests`。`labels` 过滤器只属于 `issue_list`（`labels=help%20wanted,bug` 编码保持不变）；`GET /repos/{owner}/{repo}/pulls` 本身没有 `labels` 参数，所以 `pr_list` 带非空 `labels` 会在启动 `gh` 之前被拒绝（`pr_list_refuses_a_label_filter_without_running_gh`，假 `gh` 调用计数为 0；纯校验函数由平台无关的 `the_label_filter_belongs_to_the_issue_list_only` 覆盖），不会静默返回未过滤的 PR。`issue_create`/`pr_create` 的 `--label` 行为不变。原始响应有 1 MiB 硬上限：超过时返回 `error_kind:"output_limit"`，绝不把截断缓冲当作 JSON 解析；完整页面内再按字段裁剪正文（8 KiB，`body_truncated`），因此大于工具展示上限（100 KiB）的合法页面仍能完整解析。其他错误分别报 `gh_missing`、`auth_required`（gh 退出码 4）、`cancelled`（2）、`invalid_json`、`empty_response`、`timeout`，stderr 有上限并去掉 `gho_`/`ghp_`/`github_pat_` 等令牌。
+  手工核对（使用假 `gh`）：在 plan 模式让 Bash 执行 `gh pr create`，应提示改用 `GitHub` 的 `pr_create`，且不启动 `gh`；`gh pr view` 仍走 Bash。切到 auto 或 bypass 后，同一写命令不应再出现分流提示。
+  契约：按需加载的 `GitHub` 只提供三个只读工作流（`pr_prepare`、`pr_status`、`pr_review_threads`）和七项写入（`pr_create`、`pr_reply`、`pr_resolve_thread`、`pr_comment`、`pr_merge`、`issue_create`、`issue_comment`）。普通查询用 Bash 中的 `gh`：仓库详情、PR 或 issue 的列表和详情、diff、API 查询和 workflow runs。传入已移除的操作时，错误必须给出对应的 Bash 命令；未知操作在启动任何进程之前拒绝。所有调用以参数向量交给已安装的 `gh`，从不拼接 shell 命令；schema 不暴露 token、host、URL、`confirm` 或任意命令字段，`additionalProperties:false`。`repo` 只接受 `owner/name`，省略时由当前目录解析。
+  `pr_review_threads` 用游标翻页，默认只返回未解决的讨论；`pr_reply` 和 `pr_resolve_thread`（包括重新打开）按写操作审批。`tools::github::tests::review_threads` 用假 `gh` 核对 GraphQL 请求的 stdin 变量、分页和裁剪、返回的评论 URL 或讨论状态，以及传输失败不重试。
+  `tools::github::tests::prepare` 覆盖普通仓库、fork 父仓库和显式目标、分支祖先关系、比较与模板裁剪和部分失败。`tools::github::tests::create` 用假 `gh` 和本地裸库检查：将 SSH/HTTPS 地址仅在夹具内映射到裸库，`origin` 指向无效地址；在创建瞬间核对远端 SHA，并核对非快进被拒、不同步时不创建、同源同目标复用和断线只提交一次。手工检查审批时，省略 `head` 并传 `push:true`，应看到 `push <当前分支> to <源仓库>` 而不是父仓库；拒绝后远端引用不变。
+  `tools::github::tests::status` 用假 `gh` 核对 `pr_status` 的当前分支与编号查询、检查分类、跨页未解决讨论总数、失败日志的行数与字节限制，以及外部 CI 不取日志、最多取三份、查询失败保留其余结果。真实 GitHub Actions 日志格式的手工核对：选有失败任务的 PR，比较 `checks.failing[].log_tail` 与该任务失败步骤的最后几行，敏感内容不要复制到验收记录。
+  schema 不含 `state`、`page`；`labels` 用于创建，`per_page` 用于审查讨论分页。用 `removed_reads_name_the_bash_command_even_without_gh` 核对五个旧名称的迁移提示。读取完整 JSON 的上限为 1 MiB，超过时返回 `output_limit` 而不解析残缺数据；正文单独裁剪。
   写操作把正文以 UTF-8 临时文件经 stdin 传入（`--body-file -`），从不进入参数；返回 `created`/`commented`/`url`/`number` 或合并结果。写操作绝不自动重试：超时或疑似传输失败返回 `outcome:"unknown"` 并要求先核对 GitHub；`create` 成功而随后的详情读取失败只记为 `detail_error`，仍报 `created:true`。`pr_merge` 必须给出 `merge_method`（`merge|squash|rebase`），可选 `match_head_commit` 头部守卫，永不生成 `--admin`/`--auto`/`--delete-branch`；gh 退出 0 只代表请求被接受，只有后续读取显示已合并才报 `outcome:"merged"`，否则报 `"accepted"` 并说明可能排队。
   权限：同一工具按操作分类，读操作在 Plan 模式允许、写操作被拒绝；Ask/AcceptEdits 需确认，Bypass 允许；`--disallowed-tools GitHub` 等 deny 规则仍然生效，且"已加载"不构成授权。真实 CLI 用例 `crates/cli/tests/tools_cli/github_tool.rs` 用 PATH 上的假 `gh` 验证：ToolLoad 前请求中没有该工具、加载后 schema 正确、一次读经由正常执行器返回规范化 JSON、Pre/PostToolUse 各触发一次且 `tool_use_id` 与持久的 `tool_calls` 行一致（相互独立的 occurrence id，不是模型给的 id）、Plan 模式与 deny 规则下写操作被拒绝且假 `gh` 从未被启动。
   **明确限制**：全部验证使用本地假 `gh`，未对真实 GitHub 执行任何创建/评论/合并；Windows 与 macOS 上的 `gh` 探测和 CLI 用例未运行（假 `gh` fixture 是 Unix shell 脚本，CLI 用例整体 `#![cfg(unix)]`）；取消/超时只证明自有进程被终止，不证明远端请求是否已被接受，因此写操作一律报 `unknown` 而不是推测结果。
@@ -1311,6 +1521,7 @@ cargo check --locked -p deepseek-code-desktop --all-targets
 - 用同一后台命令的快照和页验证：`seq -f 'row-%04.0f-diagnostic' 0 599` 的 600 行在快照的 `output`、`result`、`stdout` 中有多份，合并可见区间后没有省略项。重复内容跨多个片段时按源坐标去重；字节按原始宽度，整行数只计完全不可见的行。
 - 用 `printf '%012000d' 0; kill -TERM "$$"` 验证 TaskGet 保留信号 15；直接用 `exit 143` 验证正常非零退出。前台失败状态只出现一次。完全可见的流、头尾、已显示的标记行及小于 10 秒的耗时不添加说明。
 - `Omitted output:` 最多附五条带行号的隐藏标记行。生成双流、转义文本和无效 UTF-8，测试 9,999/10,000 毫秒边界、跨截断的源行、已有 spill 路径、无省略时逐字节保持原消息，以及 16,000 字节预算。
+- `bash_git_diff`：在 `git status` 后输出多文件长补丁。模型预览优先保留各文件和 hunk 头，文件头放不下时注明省略数量；关闭摘要后仍使用普通预览。通过 `Saved tool result` 读取完整输出，核对原始字节与省略统计。
 - 回放跨捕获缺口或 stdout/stderr 的真实 libtest 输出、相互矛盾的 pytest/Jest footer。摘要只引用来源可核对的原文，不计算任何测试计数或推断结果。固定种子生成双流、伪 footer、随机内容、无效 UTF-8 和随机截断边界；逐一校验行号、引文、原始字节数、行数和 16,000 字节消息预算。
 - 本地 OpenAI 和 Anthropic mock 覆盖普通调用、后台 TaskGet、恢复/分叉、手动压缩与关闭设置。核对原始事件、SQLite 记录、分页文本和游标；摘要仅出现在模型副本。
 
@@ -1344,7 +1555,7 @@ cargo test --locked -p deepseek-code-cli --test terminal_pty taskget_background:
 - `cargo test --locked -p deepseek-code-core --lib tools::sandbox`：模式解析（`--sandbox` > `mode` > `enabled` > 默认，未知值按 read-only）、read-only 只写临时目录且默认断网、workspace-write 的包管理器缓存、`.agents/` 设置合并且 `.claude` 的 `sandbox` 段不生效、经符号链接的可写目录按真实路径挂载；有 bwrap 时另跑 read-only 下 Bash 写工作区失败、写临时目录成功。
 - `cargo test --locked -p deepseek-code-core --lib tools::sandbox::tests::protected`：受保护路径的名单计算（`.git` 只保护 `hooks` 与 `config`，`allowWriteProtected` 放开、`protect` 追加、read-only 只留绝对路径）与失败提示；有 bwrap 时用真实 git 仓库验证写钩子、`git config`、经符号链接写钩子均失败，`git commit` 与切换分支成功，缺失的 `.agents` 不能新建且不留占位目录，worktree 的 `.git` 文件和主仓库的钩子、配置同样只读。macOS 上同一用例需在 Mac 测试机手工验证 `sandbox-exec` 的 deny 规则。后台命令运行期间工作区不能出现空的 `.git` 占位（`taskget_background`、`super_agent` 组会因记忆作用域报 `Git common directory could not be resolved`）。
 - `cargo test --locked -p deepseek-code-core --lib tools::sandbox_seccomp tools::sandbox::tests::sandboxed_commands_get_a_new_session`：seccomp 过滤器在三种网络情况下允许和拒绝的套接字族、`ptrace`/`io_uring`/`process_vm_readv` 返回 `EPERM`；有 bwrap 时验证沙箱内没有控制终端（`--new-session`）、`ptrace` 与 IP 套接字被拒、超时后后台子进程全部结束。改 bwrap 参数后还要跑 `taskget_background`、`task_input`、`super_agent` 组：它们经默认沙箱运行真实命令，覆盖进程树清理。
-- `cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::app_server`：app-server 的 `sandbox: "read-only"` 让子进程以 `--sandbox read-only` 启动且写文件被拒；`workspace-write` 不传参数（Windows 上命令照常运行），见 `app_server::tests::sandbox_policies_map_to_dcl_sandbox_modes`。
+- `cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::app_server`：app-server 的 `sandbox: "read-only"` 让子进程以 `--sandbox read-only` 启动且写文件被拒；`workspace-write` 不传参数（Windows 上命令照常运行），见 `cargo test --locked -p deepseek-code-app-server sandbox_policies_map_to_dcl_sandbox_modes`。
 - `cargo test --locked -p deepseek-code-core --lib permission_updates`：“不再询问此主机”写入 `.agents/settings.local.json` 并被沙箱读回；`/config` 保存 `sandbox.mode` 时去掉旧的 `enabled`、保留其他设置。
 - `cargo test --locked -p deepseek-code-core --lib sandbox_mode_tests`：read-only 下 `Write`、`Edit` 被拒且文件不变，`Read` 照常；切到 workspace-write 后下一次调用即可写。
 - `cargo test --locked -p deepseek-code-core --lib tools::pty_bash`：默认开启时 PTY 不进沙箱，显式开启时拒绝。
@@ -1419,6 +1630,8 @@ cargo test --locked -p deepseek-code-cli --test terminal_pty taskget_background:
 
 ### 第十轮：SDK interrupt 统一收尾
 
+- `sdk::interrupt_usage::interrupt_waiting_for_responses_websocket_preserves_completed_requests`：本地 WebSocket 收到工具后的下一次主请求，不回任何帧，SDK 此时中断。查询临时会话分片：回合为 `cancelled`，活动请求为 `interrupted` 且有结束时间，未知用量仍为 NULL；同轮已完成请求和前轮请求保留原结果。
+- Linux `sdk::interrupt_usage::interrupt_after_task_stop_preserves_both_outcomes`：本地 Responses 驱动 CLI 创建三级后台进程，在 `TaskStop` 后用 `TaskGet` 确认 `cancelled`，在中断下一次请求和退出 CLI **之前**核实三级进程均已停止。中断后 SQLite 中前三次请求仍为 `completed`，第四次为 `interrupted` 且有结束时间。允许沙箱包装进程；内嵌 brush 的进程树隔离由 core 测试单独覆盖。
 - `cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::interrupt_usage::`：本地真实 HTTP/CLI，OpenAI/Anthropic × 已知/未知四组合。流保持打开，已知用量更新 11/1 → 11/2 → 重复/null 后 interrupt；结果保留 11/2，OpenAI total=13，未知保持空对象；受控 120ms 等待纳入真实耗时，终态计时、result、request_turn_end 各一次，SQLite 状态/消息关联有效，下一轮仅统计 7/1。
 - `cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::recovery_interrupt::`：同一轮先报告 11/2 和一次工具拒绝再超限，在 PreCompact/PostCompact SDK 回调挂起时 interrupt；两协议提交前不保存摘要、提交后恰好一份摘要/边界/计数，不发送重试主请求，保留统计并允许下一轮。
 - SDK 全套覆盖审批、Hook、MCP 等待取消及迟到回复；同时保留 `usage_accounting`、`recovery_result_contract`、`request_usage_tests`、ContextReset、初始 Hook/hook wake 回归。
@@ -1620,17 +1833,21 @@ ToolScript 保持按需加载。Router 可以加载它来组合允许的工具�
 
 ### 模型请求压缩（CompactContext）
 
-模型在任务完成后可以请求在下一条用户消息前压缩；当前回合继续用完整历史，请求不会立即执行。历史不足窗口 30% 或刚压缩过时拒绝。
+模型调用 `CompactContext` 后，当前批次的工具结果全部保存就立即压缩，在同一回合从摘要继续，不等待下一条用户消息。最低用量默认 10%，独立于 `/autocompact`。新版调用不写入下一轮队列，旧版已保存的请求仍可取用。
 
-1. `cargo test --locked -p deepseek-code-core --lib compaction_requests`：低于 30% 拒绝且不留请求；达到 30% 保存并只取用一次；刚压缩后只有一条用户消息时拒绝、两条后允许；后一次请求覆盖前一次。
-2. `cargo test --locked -p deepseek-code-core --lib tool_loading`：没有上下文用量快照时工具不在内置目录；`Some((50,100))` 时在目录中且默认按需加载；`delegation_depth = 1` 的子代理不提供；`tool_load_loads_compact_context_by_exact_name` 验证 `{"names":["CompactContext"]}` 在下一请求加入工具定义。
+1. `cargo test --locked -p deepseek-code-core --test compaction mid_turn_auto_compact::compact_context_`：关闭自动压缩，核对 OpenAI Chat、Anthropic、原生 Responses 的主请求 → 带 `keep` 的压缩请求 → 摘要续答顺序。同批 `Read` 的结果进入摘要输入。成功只提交一次且不重复提醒；生成失败保留已有历史，取消不续答，两者都不提交边界、不留待处理请求。
+2. `cargo test --locked -p deepseek-code-core --lib -- tool_loading compaction_requests`：没有上下文用量快照及子代理不提供工具；交互终端直接提供，`ToolLoad` 返回 `already_available`。低于默认或自定义最低用量时返回具体原因。兼测旧队列覆盖与一次性消费。
 3. `cargo test --locked -p deepseek-code-core --lib tool_load_reports_unknown_and_unavailable_names_without_loading_a_partial_list`：大小写错误、关键词、带 `select:` 前缀和逗号拼接的名称均被拒绝。返回具体的未知和不可用名称，混合请求不产生部分加载。
-4. `cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::compact_context_is_offered_in_a_worker_terminal_session`：真实会话 Worker（`worker_frontend` 提交、`persistent_worker` 以 `&mut None` 运行回合）中，ToolLoad 后下一请求包含 `CompactContext`。只看 `input.is_some()` 会把真实终端判为无主会话，去掉 Worker 目录判定时该用例失败。
+4. `cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::compact_context_is_offered_in_a_worker_terminal_session`：真实会话 Worker（`worker_frontend` 提交、`persistent_worker` 以 `&mut None` 运行回合）首次请求包含 `CompactContext`，0% 用量时直接调用返回最低用量提示。只看 `input.is_some()` 会把真实终端判为无主会话，去掉 Worker 目录判定时该用例失败。
 5. `cargo test --locked -p deepseek-code-cli --test tools_cli standalone::a_queued_request_compacts_before_the_next_prompt_with_the_keep_text`：真实 CLI + 本地 mock，排队的请求在下一提示前发送摘要请求并带上 `keep` 文本，之后的历史从新边界开始且请求行已被删除。
 6. `cargo test --locked -p deepseek-code-cli --test tools_cli standalone::manual_compact_clears_a_queued_request`：手动 `/compact` 成功后清除排队请求。
-7. 真实终端：在历史超过窗口 30% 的会话里，让模型完成任务并请求压缩；下一条提示时确认显示 `Compacting the conversation as the model requested…`，且摘要保留 `keep` 中列出的待办、决定和路径。工具默认按需加载，先经 ToolLoad 加载 `CompactContext`；SDK、`--print` 和子代理中不应出现该工具。回合实际在会话 Worker 里执行（`input` 为 `None`），有主判定必须同时接受 Worker 控制目录；远端/SDK 宿主不得据此启用。
+7. 真实终端：历史超过最低用量后，让模型直接调用 `CompactContext`，不再输入消息。确认当前回合显示压缩完成，后续主请求使用摘要并正常回复。再发一条消息，不能重复压缩。SDK、普通 `--print` 和子代理中不应出现该工具。
+8. `mid_turn_auto_compact::compact_context_repeats_at_the_live_tail_until_requested_or_automatic_cut`：三个协议均从 0% 开始，窗口为 48,000，服务端依次报告 33,599、34,500、35,999、36,800，加上工具结果后先跨过 70% 再跨过 75%。第二次请求追加软提醒，第三次不再追加，第四、五次各在末尾 `user` 追加强提醒，已发前缀不变。关闭自动压缩时第五步模型调用 `CompactContext`（37,500）；开启时忽略提醒直到 39,000 超过 80% 由引擎压缩。两条路径都只压缩一次，摘要请求和续答不带旧提醒。
+9. 同一测试的 `ReminderAfterSteer`：第一次请求期间通过队列追加用户指令，后四次主请求均只包含一份该指令。模型先执行 `Read` 再调用 `CompactContext`，紧接着必须用首次调用的 `keep` 压缩一次，不能因已送达的指令仍标为待发送而再次提醒。`queued_images_replay_after_file_removal_without_becoming_approval_notes` 同时验证待确认列表只含用户指令，不含任务通知。
 
 ### 压缩后检索当前会话（ContextSearch）
+
+`context_search_compiles_bounded_unicode_wildcards_and_distinguishes_errors`：跨行搜索 `(?s).{0,180}model-tool.{0,250}`，核对中文摘录和消息 ID。`[` 应报告正则语法错误，`(?s).{0,100000}` 应报告 1 MiB 编译上限并提示使用字面量搜索；查询仍限制为 512 字节。
 
 默认通过 `ToolLoad` 加载，从下一次模型请求起可调用。工具目录在新会话中也可供发现，续接说明只在应用了持久压缩边界后出现。搜索只读当前会话已保存的用户及助手文本和工具结果。允许使用该工具的子代理和队友读取各自的会话。可用 `role`、`tool_name`、`range`（`all`、`before`、`after`）和本会话的 `boundary_id` 过滤。省略边界时，第一次请求选择最近一次压缩边界并随游标保留。结果按时间线从新到旧排列，提供消息 ID、已记录的回合 ID、时间戳以及工具调用 ID。
 
@@ -1998,6 +2215,7 @@ cargo test --locked -p deepseek-code-core --lib tools::external_agents
 ```
 
 - slash skill fork 的系统提示词、追加提示词、shell 展开在实际请求中各出现一次，预算一致；子 ID 独立且不带父历史。模型调用 Skill 和 TeamSpawn 在进程内执行，核对子会话与父会话存储、真实请求和工具限制。
+- `cargo test --locked -p deepseek-code-core --lib team_spawn_tests`：分别让第二个队员的准备失败，以及让两个请求均抵达本地提供商后取消 leader。核对已登记队员的持久状态为 `cancelled`、不再被注册为运行中、整个团队可删除。
 - `workflow_agents_use_the_snapshot_only_for_the_selected_model` 与 `workflow_with_a_virtual_context_keeps_only_matching_snapshots` 分别从普通模型和 `[1m]` 启动。实际请求中，默认 agent 继承 211 token；裸名和 `provider::model` 与父选择相同时也继承 211。检查大小写不同的虚拟上下文后缀，切换上下文或模型时使用配置的 4096。
 - `external_dcl_from_a_background_worker_starts_and_resumes_its_own_session` 由真实 background supervisor 启动工具调用，验证嵌套 dcl 的首轮和恢复轮落在同一个新会话。父 Worker 的控制目录、模型快照和私有凭据不能变成外部工具的启动绑定。
 - 持久 Worker 的 `persistent_engine_reuses_mcp_refreshes_settings_and_recovers_after_crash_without_replay` 对首次打开及复用的两轮发送不同的 [1m] 模型快照，确认实际模型、预算以及同一个 engine PID。另核对取消和冷重建不会重放。
@@ -2035,8 +2253,10 @@ For unstamped worker submissions, run `unstamped_worker_adopts_the_authoritative
 
 ### I38 压缩时合并任务通知与同伴消息
 
+- `cargo test --locked -p deepseek-code-core --test compaction -- native_compaction::sampled_reports native_compaction::task_notices_follow_delivery`。模拟 Responses 原样返回所有用户消息。Agent 报告、Bash 终态和 Peer 消息在压缩输入中是有来源标记的引用，用户粘贴的相同文本仍是用户消息。已送达且回合正常结束的成功报告和 Peer 消息可以摘要；未送达、取消回合及未核实失败保留投递 ID，重开窗口后只出现一次。收到成功报告不能当作确认失败已解决。
+- `cargo test --locked -p deepseek-code-core --test compaction native_compaction::pruning::`。仅合计可裁剪的真实输入正文，少于两条或估算不足 2,000 token 不请求辅助模型；跨边界保留输入分组。检查支持的模型使用独立 `medium`，45 秒超时，超时后同一组输入冷却 5 分钟；已验证空计划在重开后复用，新输入重新判断。超时、错序、非法计划或传输错误不得删除用户输入，取消或历史改变不得提交。
 - `cargo test --locked -p deepseek-code-core --test compaction native_compaction::compaction_consolidates_only_archived_rows`。用临时会话和本地 Responses 服务逐项比较原生请求与文本回退。核对旧通知、独立任务、用户引用、未完成回合、失败命令与原始行数/字节数；提交边界后用 ContextSearch 搜索原工具结果。
-- `cargo test --locked -p deepseek-code-core --test compaction -- compaction_history::first_iteration_peer_delivery compaction_history::anthropic_compaction_clears`。对照普通请求与压缩输入中通知的数量，核对 peer 引文标记、Anthropic 调用与结果配对、多行命令的单行占位，以及阈值边界。
+- `cargo test --locked -p deepseek-code-core --test compaction -- compaction_history::first_iteration_peer_delivery compaction_history::anthropic_compaction_clears`。对照普通请求与压缩输入中通知的数量，核对 peer 引文标记、Anthropic 调用与结果配对及阈值边界。旧结果的首行提示可用 Read 读取，多行命令转义后仍在首行；第二行 `output_file:` 指向的文件应与原始输出一致。
 - 模拟提供商可验证两条路径收到的指令。验证模型实际生成的摘要时，使用包含失败后重试、尚未验证的修复和同伴报告的会话执行 `/compact`，检查 Completed / Verified / Remaining / Not done 四栏、未完成项与逐字诊断、同伴报告的来源。
 
 ### I60 本地压力摘要保留失败证据
@@ -2050,8 +2270,8 @@ For unstamped worker submissions, run `unstamped_worker_adopts_the_authoritative
 
 ### I39 提示建议与主会话缓存
 
-- `cargo test --locked -p deepseek-code-core --lib suggestion::` 验证五分钟时限、缓存未命中、各协议追加消息的格式，以及独立文件的替换、接受、历史校验和删除。`prompt::tests::prune_removes_old_files_and_keeps_recent_ones` 同时检查 30 天清理。
-- `cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::prompt_suggestion` 使用本机 HTTP mock。对比 Chat、Anthropic Messages 和 Responses 两次 POST 的原始字节，只去掉新追加的一条用户消息。检查建议的工具调用被丢弃、设置关闭后跳过、恢复只发一条事件且无 HTTP 请求、其他进程续聊后旧建议失效。
+- `cargo test --locked -p deepseek-code-core --lib suggestion::` 验证五分钟时限、缓存未命中、各协议追加的最终回复和指令的格式与顺序，以及独立文件的替换、接受、历史校验和删除。`prompt::tests::prune_removes_old_files_and_keeps_recent_ones` 同时检查 30 天清理。
+- `cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::prompt_suggestion` 使用本机 HTTP mock。对比 Chat、Anthropic Messages 和 Responses 两次 POST 的原始字节，只去掉新追加的两条消息：上轮最终回复（assistant）和建议指令（user）。检查建议的工具调用被丢弃、设置关闭后跳过、恢复只发一条事件且无 HTTP 请求、其他进程续聊后旧建议失效。
 - 用交互终端连接本机 mock，主回复报告缓存命中。确认输入框出现灰字，退出并恢复同一会话，再次出现同一条灰字且请求计数不变。按 Tab 接受后退出，再次恢复应无灰字。检查会话消息只含用户实际提交的内容和主回复。
 
 I39 第二轮：在本地 HTTP 服务上挂起上轮建议，再从同一 SDK 或另一进程提交新回合。下一回合可立即进入；返回 503 后不得重发旧前缀。Linux 单回合前台 Worker 在建议应答前应完成前台任务并释放租约。以目录内置 ID 指向自定义 Responses/Gemini 地址时，零缓存读取只发主请求。用 `cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::prompt_suggestion` 和 `cargo test --locked -p deepseek-code-core --lib suggestion::` 检查。记录目录的 Round 2 脚本另覆盖首发前等待录制锁、域名映射与跨进程切换绑定。
@@ -2094,6 +2314,7 @@ cargo test --locked -p deepseek-code-cli --bin dcl shell_configuration_is_shared
   - `prompt::tests::first_message_reminders_keep_the_stable_order` 断言宿主的全局/项目规则、独立 CLI 运行说明（如适用）和 `session_tips` 只进 system。首条 user 的资料保持 `experience → loadable_tools → available_skills → inline_skills → environment → resident_indexes → date → git → skills` 顺序；`experience_*` 断言首请求冻结、内部草稿工作区与关闭开关都冻结 `None`；`changes_reminder_reports_*` 断言新增/删除各只提醒一次。
   - `forget_*` 与 `prune_*` 断言 `.experience.json` 和 `<session>.experience.names.json` 纳入会话删除与 30 天清理。
 - `cargo test --locked -p deepseek-code-cli --test hooks_security experience::`：OpenAI 与 Anthropic 各跑一遍。断言首条用户消息只有一个 `# Experience`，根与 `docs/.agents/experience/` 条目在、`docs/sub/.agents/experience/` 不在、行以相对路径开头、正文与无效文件标记不在；恢复后首条消息逐字一致；新增 `gamma` 只出现一次 `New experience:`，删除 `beta` 只出现一次 `Removed experience: beta`；关闭开关的新会话没有块，重新打开恢复。
+- 项目知识：`cargo test --locked -p deepseek-code-core --lib -- project_knowledge prompt::knowledge tools::search::tests` 覆盖默认关闭、关闭后不发送已冻结的知识块，以及开启后的概览行差异、搜索结果分页、三条上限及读取后不再提示。`cargo test --locked -p deepseek-code-cli --test hooks_security covered_read_hint` 核对实际请求：默认配置下即使 Read 命中卡片也没有知识块、变更提醒或区域提示；显式开启后，OpenAI 与 Anthropic 都应在第一次 Read 结果末行提示，恢复后首条消息不变、新卡片另行提醒，第二次 Read 不再提示。`--test tools_cli project_knowledge` 验证默认的 `config show` 为 false，doctor 仍能报告卡片并执行严格检查。
 - `cargo test --locked -p deepseek-code-cli --test tools_cli peripheral::config_memory_switch`：断言 `config show` 的 `experience.enabled` 默认 true，`config set experience.enabled false|true` 可读回；`/config` 的 Experience 行读取同一设置。
 - 手工终端：在含 `.agents/experience/` 的临时工作区连本地 mock，确认首条消息顺序、`/config` 开关、恢复同一会话和压缩后只有一份块。Windows 与 Desktop WebView 未在本机验证。
 
@@ -2149,6 +2370,7 @@ cargo check --locked -p deepseek-code-desktop --all-targets
 2. 跨用户轮次重建历史（`replay_rows` / `SessionStore::model_history`）以及会话 fork 后，工具调用步、最终回复步和 0 工具调用回合均按各自步骤恢复 `provider_content`，`apply_persisted_boundary` 保留当前会话库已验证的原生输出，并继续支持旧版 `reasoning_only: true` 记录及剥离伪造状态；同源（`provider` 与 `model` 一致）请求原样回放该 item（密文或明文）。切换模型/提供商时按目标 `reasoning_replay` 处理：`plaintext` / `both` 发送剥掉 `encrypted_content` 和 `id` 的明文部分，`encrypted` / `none` 省略，异源且只有密文时始终省略；不产生空 `output_text` assistant 包装。异源保留 ID 会让 Codex 类上游以 `Item with id ... not found` 返回 404。
 3. 引擎在 `flush_replay_segment`（例如轮内中途 steer / 排队消息、peer 消息或自动压缩触发 `reload_session_history`）前，统一将当轮已完成请求快照（合并宿主已写入快照，不覆盖）同步刷新进 `session.db`，使 CLI/Desktop/Subagent/SDK 均不丢失当轮已完成步的 `encrypted_content` 与前缀缓存。
 4. 目标能力 `reasoning_replay` 未配置时按模型名推断：OpenAI 家族（`gpt-4.1` / `gpt-4o` / `gpt-5` / `gpt-6` / `o1` / `o3` / `o4` / `codex` / `chatgpt`）为 `both`，其余（`deepseek`、`kimi`、`qwen`、`glm`、`llama`、`mistral` 及未知模型）为 `plaintext`；provider 配置中的显式值优先，`none` 可完全关闭回放。
+5. DeepSeek Responses 返回同时带 `summary` 和 `content` 的推理项时，保存并重载会话后两者都应保留。切换到 `gpt-6.3-astra` 或 Codex，普通请求和原生压缩请求的异源推理只能带非空 `summary`，不能带 `content`、`id` 或 `encrypted_content`；仅有原始推理文本时省略整项，避免 `input[N].content` 返回 `array_above_max_length`。普通消息、工具配对、同源回放和其他模型的明文回放不变。
 
 自动回归：
 
@@ -2159,6 +2381,7 @@ cargo test --locked -p deepseek-code-core --lib native_engine::provider_runtime:
 cargo test --locked -p deepseek-code-core --lib runtime::model_history_step_replay_tests
 cargo test --locked -p deepseek-code-core --test compaction responses_cross_turn_reasoning::
 cargo test --locked -p deepseek-code-core --test session_db -- session_db_delivery::round2_partial_and_full_forks_preserve_snapshot_shapes
+cargo test --locked -p deepseek-code-cli --test diagnostics codex_websocket::switching_to_astra_and_back_preserves_websocket_reasoning_at_its_source
 cargo check --locked -p deepseek-code-cli --all-targets
 cargo check --locked -p deepseek-code-desktop --all-targets
 ```
@@ -2215,6 +2438,8 @@ cargo test --locked -p deepseek-code-cli --bin dcl -- repl:: prompt_history set_
 
 ### I49. 后台任务完成唤醒与前台 `sleep` 轮询守卫
 
+- Linux 受管 brush：并行启动两棵未脱离进程组的三层进程树，只对其中一棵调用 `TaskStop`。`TaskGet` 报 `cancelled` 后放行夹具，目标树各层均不得写入，另一棵须正常完成；另查组首领先退出、管道后的内建命令和启动前取消。核心用例：`task_stop_only_stops_the_selected_embedded_brush_tree`。
+
 改动范围：`crates/core/src/tools/managed_work.rs`、`crates/core/src/tools/sleep_guard.rs`、`crates/core/src/tools/mod.rs`、`crates/core/src/tools/background_shell.rs`、`crates/core/src/tools/shell_tool_description.rs`、`crates/core/src/tools/shell_notifications.rs`、`crates/core/src/services/background_sessions.rs`、`crates/cli/src/background_commands.rs`、`crates/cli/src/main.rs`、`crates/cli/src/sdk.rs`、`crates/cli/tests/worker_sessions/background_wakeup.rs`。
 
 1. `-p`/`--print` 与 SDK `stream-json` 在任何托管后台工作（managed shell、Monitor、后台 Agent）结束前不退出：每轮正常结束后以约 150 ms 的零模型请求轮询收集完成通知，收到通知后继续下一轮；SDK 在首轮 `result` 后上游关闭 stdin（`steer_run.py` 行为）时仍保持流打开，直到通知轮完成且没有托管工作。非托管的 `Bash(detach: true)` 服务不阻塞退出。
@@ -2238,9 +2463,9 @@ cargo test --locked -p deepseek-code-cli --test sessions_misc sdk:: -- --test-th
 
 改动范围：`crates/core/src/native_engine/provider_manager.rs`、`crates/core/src/config/mod.rs`、`crates/core/src/native_engine/tool_loop.rs`、`crates/core/src/ocr/`、`crates/ocr-protocol/`、`crates/ocr-worker/`、`crates/cli/src/config.rs`、`src-tauri/src/bridge/routes/providers.rs`。
 
-1. 所有模型默认接受图片；只有已知纯文本家族（`deepseek`、`qwen3`、`gpt-3.5`、`gpt-4` 原始预览版等，且不带 `-vl`/`vision` 标记）在新建时为 `supports_vision:false`。未知模型保持 `true`，由服务端拒绝不支持的输入。
-2. 旧 `providers.json` / `config.json` 中未知模型遗留的 `false` 在加载时修正为 `true`；已知纯文本家族保持 `false`。`supports_vision:false` 本身不再改变请求：元数据为 `false` 的未知 fixture 仍发送原图。
-3. 图片处理模式存为 `imageMode`：`preserve` 发原图；`ocr_text` 只发本地 OCR 文字；未设置时仅“已知纯文本家族 + `supports_vision:false`”使用 OCR。OCR 只替换本次请求副本，保存的消息、工具输出和 `Read` 图片字节不变；缺失 OCR 包时返回明确失败说明，不偷偷改发原图。
+1. `input` 显式列表优先；未设置时使用目录。列表包含 `image` 表示支持图片，已知列表不含 `image` 表示不支持，没有列表且目录未声明则显示未知。
+2. 不把旧 `providers.json` / `config.json` 的 `supports_vision`、`supports_text` 迁移为显式选择。即使旧值为 `false`，未知模型在自动模式下仍发送原图。
+3. 图片处理模式 `image_mode` 独立于输入类型：`preserve` 发原图；`ocr_text` 只发本地 OCR 文字；未设置时仅已知不支持图片的模型使用 OCR。OCR 只替换本次请求副本，保存的消息、工具输出和 `Read` 图片字节不变；缺失 OCR 包时返回明确失败说明，不偷偷改发原图。
 4. `dcl` 不依赖 Desktop/Bridge：OCR worker 通过 stdin/stdout 调用，模型或 DLL 缺失时报告 `unavailable`，正常文字/图片会话继续。
 
 自动回归：
@@ -2250,7 +2475,7 @@ cargo test --locked -p deepseek-code-core --lib provider_manager::
 cargo test --locked -p deepseek-code-core --lib ocr::
 cargo test --locked -p deepseek-code-core --lib multimodal_tests
 cargo test --locked -p deepseek-code-core --lib parallel_tool_tests
-cargo test --locked -p deepseek-code-cli project_templates_default_to_known_vision_capabilities
+cargo test --locked -p deepseek-code-cli --bin dcl provider_templates_follow_known_vision_capabilities
 cargo test --locked -p deepseek-code-ocr-worker
 DC_OCR_TEST_WORKER=<dc-ocr-worker.exe> DC_OCR_TEST_MODEL_DIR=<models> \
 DC_OCR_TEST_ORT_DLL=<onnxruntime.dll> \
@@ -2261,11 +2486,13 @@ cargo check --locked -p deepseek-code-desktop --all-targets
 
 手工检查：
 
-1. 用一份写有 `supports_vision:false` 的旧 `providers.json` 启动 `dcl`，在 `/config` 中确认未知模型显示支持图片；`deepseek-*` 等仍显示纯文本。
-2. 选一个 `supports_vision:false` 的已知纯文本模型并在设置中保持“自动”，粘贴一张含 `Error E0425` 的截图；请求体只含 OCR 文字块，不含 base64 图片。切到 `preserve` 后恢复原图；切到视觉模型不启动 worker。
+1. 用一份写有 `supports_vision:false` 的旧 `providers.json` 启动 `dcl`，在 `/provider` 中确认目录未收录的模型显示未知，目录声明仅支持文字的模型显示纯文本。
+2. 选一个 `"input":["text"]` 的模型并将图片处理保持为“自动”，粘贴一张含 `Error E0425` 的截图；请求体只含 OCR 文字块，不含 base64 图片。切到 `preserve` 后恢复原图；切到视觉模型不启动 worker。
 3. 删除 `dc-ocr-worker.exe` 或模型目录后再试：回答说明本机 OCR 不可用，原图未被发送，`dcl` 不崩溃；恢复文件后同一会话可继续识别。
 
 ### I50a. 请求中的图片：只带最近的工具图片，看图的模型收到缩小的副本
+
+压缩回归：`cargo test --locked -p deepseek-code-core --test compaction -- compacted_tool_images compacted_credentials a_compacted_session_calls`。本地模拟网关检查 Chat 与 Anthropic 压缩请求和普通请求均保留用户图片及最近三张工具图；用虚构凭据检查压缩输入、生成的文本摘要和下一轮请求。Responses 压缩后首轮可直调先前成功加载的工具，待加载目录不再列出它，仍保留未加载项。`cargo test --locked -p deepseek-code-core --lib -- nested_tool_images quoted_credentials` 另查分段恢复不把图片编码当文本、工具参数脱敏后仍是合法 JSON。
 
 改动范围：`crates/core/src/native_engine/image_context.rs`，以及 `tool_loop/anthropic.rs`、`tool_loop/openai.rs` 中调用它的地方。
 
@@ -2390,6 +2617,8 @@ npx tsc --noEmit
 
 ### I55. 扫描 PDF 混合 OCR（步骤 2 / M3）
 
+`cargo test --locked -p deepseek-code-core --lib -- tools::read::tests media::tests`：无 OCR 包时，同一混合 PDF 的 Read 结果向支持图片、原始 PDF、纯文本的模型重放；已交付的页不报 OCR 缺失，纯文本路径保留未交付页提示。检查 Read 说明建议先省略时间和帧率；视频全片、指定片段和音频片段结果提供总时长、实际采样范围与后续读取方式。
+
 改动范围：`crates/ocr-protocol/src/lib.rs`、`crates/ocr-worker/src/{main,pdf}.rs`、`crates/ocr-worker/tests/fixtures/pdfium_shim.rs`、`crates/ocr-worker/Cargo.toml`、`crates/core/src/ocr/{mod,pdf}.rs`、`crates/core/src/tools/read.rs`、`crates/core/src/db/session_store/state.rs`、`crates/core/src/native_engine/tool_loop.rs`、`scripts/prepare-ocr-package.mjs`、`Cargo.lock`。
 
 1. 协议兼容与 capability 标记：旧图片请求不出现 `pdf_path`/`page`/`dpi` 键；旧版错误 JSON 可解码（`capability: None`）；仅 `PdfRuntime` 初始库获取失败（含缓存复发与不支持的 32 位/未钉扎目标）附加 `capability: "pdfium"`；宿主仅对 `ocr_pdf_page` + 完整响应 + `unavailable` + `capability == "pdfium"` 复用 worker，普通图片/未标记 `unavailable`/EOF/超时/错 ID 仍销毁 worker。
@@ -2492,3 +2721,42 @@ cargo test --offline -p deepseek-code-ocr-protocol -p deepseek-code-ocr-worker
 cargo test --offline -p deepseek-code-core --lib -- ocr::
 node --check scripts/prepare-ocr-package.mjs
 ```
+
+### I60. 轮次中自动压缩优先采用服务端真实 `input_tokens` 与去重本地估算
+
+改动范围：`crates/core/src/native_engine/token_counter.rs`、`crates/core/src/native_engine/history_replay.rs`、`crates/core/src/native_engine/tool_loop/{turn,openai,anthropic}.rs`、`crates/core/src/native_engine/request_recording.rs`、`crates/core/tests/compaction/mid_turn_auto_compact.rs`。
+
+1. **`estimated_input_tokens` 信任服务端真实用量**：存在正值 `last_reported_input_tokens` 时直接采用 `reported + delta`，不再与粗略 `utf8_bytes / 3` 估算取 `.max(...)`，避免英文/代码在真实分词器下被高估 30%–80% 而提前触发自动压缩。
+2. **统一增量估算口径并去除 `provider_content` 重复计费**：`record_request_usage` 按同一 `TokenCounter::estimate(&conversation_messages)` 口径记录 `last_request_message_tokens`；`TokenCounter::estimate` 在 `provider_content` 已由 `opaque_tokens` 或规范字段（`content`/`tool_calls`/`reasoning_content`）覆盖时将其剔除，不再双倍统计 assistant 轮次。
+3. **压缩记录 `before_estimated_tokens` 排除 base64 图片**：`CompactionRecord::start` 对消息数组改用 `TokenCounter::estimate`，不再将多模态图片 base64 按纯文本除以 3 计入。
+
+验证命令：
+
+```bash
+cargo test --locked -p deepseek-code-core --lib native_engine::token_counter::tests::
+cargo test --locked -p deepseek-code-core --lib native_engine::request_context::
+cargo test --locked --no-fail-fast -p deepseek-code-core --test compaction mid_turn_auto_compact::
+cargo check --locked -p deepseek-code-cli --all-targets
+```
+
+### I61. idle 压缩完成后刷新状态栏与 `ensure_request_fits` 硬容量校验恢复
+
+输入框上边线：用小窗口模型，`/autocompact 80`，分别在剩余 21%、20%、5%、0% 时检查空闲和运行中右侧提示（5% 及以下为警告色）。关闭自动压缩改看整个窗口，未知窗口不提示。40、60、80、160 列按上箭头；空间不足先去掉左侧 History，再去掉右侧提示，不能截断。检查 `/continue` 接入、`--resume`、压缩、`/clear` 和换大窗口后与状态栏用量一致。
+
+改动范围：`crates/cli/src/main.rs`、`crates/core/src/native_engine/history_replay.rs`。
+
+1. **idle 压缩完成后刷新状态栏**：`crates/cli/src/main.rs` 在 `idle_compaction.deliver_finished(...)` 后重新计算 `session_commands::status_bar(&session).await` 并调用 `reader.set_status_bar(bar)`，使状态栏立即更新为压缩后的 `context_tokens_after` 而非停留在压缩前主请求用量。
+2. **`ensure_request_fits` 保留完整 wire 校验**：硬容量检查继续保留 `.max(usage.text_subtotal())`，确保大额 `steer` 叠加 `instructions`/`tools`/`output_schema` 时仍能在本地及时拦截。
+
+验证命令：
+
+```bash
+cargo test --locked --no-fail-fast -p deepseek-code-core --test compaction -- native_compaction::protected_exchange_must_fit_with_the_host_boundary_and_request_overhead mid_turn_auto_compact::reported_input_tokens_prevent_premature_mid_turn_auto_compact
+cargo test --locked -p deepseek-code-cli --bin dcl -- idle_compaction::
+cargo check --locked -p deepseek-code-cli --all-targets
+```
+
+### I62. Linux 长回合 `--print` 内存
+
+`cargo build --locked --release -p deepseek-code-cli --bin dcl` 后执行
+`python3 -I scripts/test-print-memory.py target/release/dcl`。使用隔离数据目录和本地 Responses 模拟服务，开启请求记录，连续 300 次请求，返回大段 Read 结果和加密推理，确认自动压缩成功、记录落盘、输出完成。每 10 次请求从 `/proc` 记录 RSS 和请求大小，第 300 次相对第 50 次增长须小于 64 MiB。另运行 `cargo test --locked -p deepseek-code-core --lib pending_snapshots` 验证不同工具定义、空提示词与逐请求推理数据可完整恢复。

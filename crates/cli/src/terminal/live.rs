@@ -89,6 +89,7 @@ enum Update {
     StatusBar(super::status_bar::StatusBarData),
     ContextUsage(u64),
     Activity(String),
+    Phase(Phase),
     HookActivity(Option<String>),
     Usage(Value),
     Question(String, oneshot::Sender<String>),
@@ -118,7 +119,10 @@ enum Update {
     McpMenu(crate::mcp_menu::McpMenuUpdate),
     /// The worker still owns these calls after the frontend detaches.
     DetachPending,
-    Stop(Option<String>),
+    Stop {
+        error: Option<String>,
+        restart_continue: bool,
+    },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GroupStep {
@@ -198,15 +202,22 @@ impl LiveTurn {
         let (ready, initialized) = mpsc::sync_channel(1);
         let mode = mode.to_owned();
         let worker = thread::spawn(move || {
-            let result = terminal::enable_raw_mode()
-                // Capture tool disclosure clicks and drag selection.
-                .and_then(|_| execute!(crate::terminal_output::stderr(), EnableBracketedPaste, EnableMouseCapture));
-            if result.is_err() {
-                let _ = terminal::disable_raw_mode();
+            if terminal::enable_raw_mode().is_err() {
                 let _ = ready.send(false);
                 return;
             }
             let _guard = RawGuard;
+            // Arm cleanup before either enable can partially succeed.
+            if execute!(
+                crate::terminal_output::stderr(),
+                EnableBracketedPaste,
+                EnableMouseCapture
+            )
+            .is_err()
+            {
+                let _ = ready.send(false);
+                return;
+            }
             let _ = ready.send(true);
             let mut state = State::new(mode);
             state.bindings = bindings;
@@ -247,7 +258,7 @@ impl LiveTurn {
                 let lost = false;
                 if !lost {
                     if let Some(publish) = &on_cancel {
-                        publish("terminal input");
+                        publish("terminal I/O error");
                     }
                 }
             }
@@ -352,8 +363,11 @@ impl LiveControls {
 }
 
 impl LiveTurn {
-    pub fn finish(mut self, error: Option<&str>) -> Vec<Action> {
-        let _ = self.updates.send(Update::Stop(error.map(str::to_owned)));
+    pub fn finish(mut self, error: Option<&str>, restart_continue: bool) -> Vec<Action> {
+        let _ = self.updates.send(Update::Stop {
+            error: error.map(str::to_owned),
+            restart_continue,
+        });
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -367,7 +381,10 @@ impl LiveTurn {
 impl Drop for LiveTurn {
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
-            let _ = self.updates.send(Update::Stop(Some("Interrupted".into())));
+            let _ = self.updates.send(Update::Stop {
+                error: Some("Interrupted".into()),
+                restart_continue: false,
+            });
             let _ = worker.join();
         }
     }
@@ -376,7 +393,7 @@ struct RawGuard;
 impl Drop for RawGuard {
     fn drop(&mut self) {
         let _ = execute!(crate::terminal_output::stderr(), DisableBracketedPaste, DisableMouseCapture);
-        let _ = terminal::disable_raw_mode();
+        super::screen_mode::restore_input(false);
     }
 }
 #[derive(Default, Clone)]
@@ -557,6 +574,34 @@ impl Choice {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Idle,
+    Sending,
+    Thinking,
+    Executing,
+    Cancelled,
+}
+
+impl Phase {
+    fn detail(self) -> Option<&'static str> {
+        match self {
+            Self::Sending => Some("sending"),
+            Self::Thinking => Some("thinking"),
+            Self::Executing => Some("executing"),
+            Self::Idle | Self::Cancelled => None,
+        }
+    }
+
+    fn attempt(event: &Value) -> Option<Self> {
+        match event["outcome"].as_str()? {
+            "retry_wait" | "post_content_retry" => Some(Self::Sending),
+            "response_received" | "failed" | "stream_failed" => Some(Self::Idle),
+            _ => None,
+        }
+    }
+}
+
 struct State {
     goal_proposal: Option<(String, String)>,
     mode: String,
@@ -571,6 +616,7 @@ struct State {
     menu_selected: usize,
     menu_hidden: bool,
     activity: String,
+    phase: Phase,
     hook_activity: Option<String>,
     draft: Draft,
     saved_draft: Option<Draft>,
@@ -739,6 +785,7 @@ impl State {
             menu_selected: 0,
             menu_hidden: false,
             activity: "Waiting for response".into(),
+            phase: Phase::Idle,
             hook_activity: None,
             draft: Draft::default(),
             saved_draft: None,
@@ -836,6 +883,25 @@ impl State {
         true
     }
     /// The activity line: `✢ Brewing… (4m 13s · ↓ 13.7k tokens · thinking)`.
+    fn set_phase(&mut self, phase: Phase) {
+        if self.phase == Phase::Cancelled {
+            return;
+        }
+        self.phase = if !self.running.is_empty() && phase != Phase::Cancelled {
+            Phase::Executing
+        } else {
+            phase
+        };
+    }
+
+    fn end_call(&mut self, id: &str) {
+        let count = self.running.len();
+        self.running.retain(|call| call.id != id);
+        if self.running.len() != count && self.running.is_empty() {
+            self.set_phase(Phase::Sending);
+        }
+    }
+
     fn status_line(&self) -> String {
         let label = if self.answer.is_some() {
             "Waiting for your answer".to_owned()
@@ -858,8 +924,10 @@ impl State {
         if tokens > 0 {
             details.push(format!("\u{2193} {} tokens", short_count(tokens)));
         }
-        if self.activity.contains("thinking") {
-            details.push("thinking".into());
+        if self.answer.is_none() {
+            if let Some(detail) = self.phase.detail() {
+                details.push(detail.into());
+            }
         }
         format!("{} {label}\u{2026} ({})", spinner_glyph(self.frame), details.join(" \u{b7} "))
     }
@@ -1236,6 +1304,10 @@ impl State {
         }
         let text = self.draft.take();
         self.undo.clear();
+        if crate::vault_panel::is_command(&text) {
+            self.notices.push(crate::vault_panel::LOCAL_ONLY.into());
+            return false;
+        }
         self.remember(&text);
         self.queued.push(text.clone());
         let _ = actions.send(Action::Queue(text));
@@ -1275,6 +1347,9 @@ impl State {
     fn submit(&mut self, actions: &async_mpsc::UnboundedSender<Action>) -> Option<String> {
         let text = self.draft.take();
         self.undo.clear();
+        if crate::vault_panel::is_command(&text) {
+            return Some(crate::vault_panel::LOCAL_ONLY.into());
+        }
         if self.answer.is_none() {
             // A stashed draft comes back at the next prompt.
             let mut stash = crate::terminal::stash();
@@ -1313,8 +1388,8 @@ impl State {
             let _ = actions.send(Action::Submit(text));
             return None;
         }
-        if text.trim().starts_with("/mcp ") {
-            return Some("While working, use /mcp or /mcp list|state|enable|disable|reconnect; other /mcp commands run after completion.".into());
+        if text.split_whitespace().next() == Some("/mcp") {
+            return Some("This /mcp command was not queued; try again after this turn. While working, use /mcp or /mcp list|state|enable|disable|reconnect.".into());
         }
         if text.trim() == "/background" {
             let _ = actions.send(Action::Detach);
@@ -1668,7 +1743,8 @@ fn stream_text(state: &mut State, screen: &mut Frame, text: &str) {
     if state.block_start && state.partial.is_empty() && !text.is_empty() { screen.separate_block(); }
     state.generated_characters = state.generated_characters.saturating_add(text.chars().count());
     state.estimate_pending = true;
-    if state.activity.contains("thinking") || state.activity == "Waiting for response" {
+    if matches!(state.phase, Phase::Thinking | Phase::Sending) {
+        state.set_phase(Phase::Idle);
         state.activity = "Composing".into();
         state.activity_started = Instant::now();
     }
@@ -2065,23 +2141,66 @@ impl Frame {
         Ok(handled)
     }
 
-    /// Writes the queued transcript lines from the frame's first row, after
-    /// clearing the old frame, and moves the frame below them.
-    fn write_logs(&mut self, out: &mut String, rows: usize) {
-        let Some(top) = self.top else { return; };
-        if self.logs.is_empty() {
+    /// Scroll only the transcript, even on terminals that ignore synchronized
+    /// output. Keep the upper margin at row one and use LF for native history.
+    /// Reset the margins before drawing the live frame or returning to idle.
+    fn write_logs(&mut self, out: &mut String, rows: usize, reserve: usize) {
+        let Some(top) = self.top else { return };
+        let mut row = usize::from(top).min(rows);
+        let limit = rows.saturating_sub(reserve);
+        let bottom = row + self.logs.iter().map(|(_, height)| height).sum::<usize>();
+        if bottom > limit && self.pinned.height > 0 && !self.scrollback.has_welcome() {
+            // The scrollback already includes the queued lines. Restore what
+            // was under the overlay *before* those lines enter the viewport.
+            let height = self.pinned.height.min(row);
+            let bg = self
+                .scrollback
+                .screen(bottom.min(u16::MAX as usize) as u16, height as u16);
+            for (index, text) in bg.iter().enumerate() {
+                out.push_str(&format!("\x1b[{};1H\x1b[0m{text}\x1b[K", index + 1));
+            }
+        }
+        // A growing live frame first needs room below the old transcript.
+        if row > limit {
+            if row > 1 {
+                out.push_str(&format!("\x1b[1;{row}r\x1b[{row};1H"));
+                out.push_str(&"\r\n".repeat(row - limit));
+                out.push_str("\x1b[r");
+            }
+            row = limit;
+        }
+        self.top = Some(bottom.min(limit) as u16);
+        if limit <= 1 {
+            // A one-row DECSTBM region is invalid and would scroll the whole
+            // screen. Show the last row; history retains the complete log.
+            if let (1, Some((text, _))) = (limit, self.logs.last()) {
+                let last = text.rsplit("\r\n").next().unwrap_or_default();
+                let width = crate::terminal::size().0.max(1) as usize;
+                let line = super::markdown::wrap_styled(last, "", "", width)
+                    .pop()
+                    .unwrap_or_default();
+                out.push_str(&format!("\x1b[1;1H{line}\x1b[K"));
+            }
+            self.logs.clear();
             return;
         }
-        out.push_str(&format!("\x1b[{};1H\x1b[J", top + 1));
-        let mut row = top as usize;
-        for (text, height) in self.logs.drain(..) {
-            out.push_str(&text);
-            out.push_str("\r\n");
-            row += height;
+        let scroll = bottom > limit && !self.logs.is_empty() && reserve > 0;
+        if scroll {
+            out.push_str(&format!("\x1b[1;{limit}r"));
         }
-        // Lines written past the bottom row scrolled the screen.
-        self.top = Some(row.min(rows.saturating_sub(1)) as u16);
-        self.lines.clear();
+        for (text, height) in self.logs.drain(..) {
+            if row == limit {
+                out.push_str(&format!("\x1b[{limit};1H\r\n"));
+            } else {
+                out.push_str(&format!("\x1b[{};1H", row + 1));
+            }
+            out.push_str(&text.replace("\r\n", "\x1b[K\r\n"));
+            out.push_str("\x1b[K");
+            row = (row + height).min(limit);
+        }
+        if scroll {
+            out.push_str("\x1b[r");
+        }
     }
     /// Writes anything queued and removes the frame from the screen.
     fn clear(&mut self) -> io::Result<()> {
@@ -2091,8 +2210,11 @@ impl Frame {
         if self.top.is_none() && !self.logs.is_empty() {
             self.top = Some(crate::terminal::cursor_position().map_or(0, |(_, row)| row));
         }
-        self.write_logs(&mut out, rows);
-        if let (Some(top), false) = (self.top, self.lines.is_empty()) {
+        self.write_logs(&mut out, rows, 0);
+        if let (Some(top), false) = (
+            self.top.filter(|&top| usize::from(top) < rows),
+            self.lines.is_empty(),
+        ) {
             out.push_str(&format!("\x1b[{};1H\x1b[J", top + 1));
         }
         self.lines.clear();
@@ -2106,9 +2228,10 @@ impl Frame {
     /// follows takes over without the box moving or blinking.
     fn hand_off(&mut self) -> io::Result<()> {
         // A reader scrolled up keeps the place; the next prompt reopens it.
+        let restore_box = self.history_view.active();
         self.history_view.park()?;
         let rows = (crate::terminal::size().1 as usize).max(1);
-        match self.hand_off_output(rows) {
+        match self.hand_off_output(rows, restore_box) {
             Some((out, row)) => {
                 write(&out)?;
                 crate::terminal::hand_off(row);
@@ -2118,7 +2241,7 @@ impl Frame {
         }
     }
     /// The hand-off output and the row the prompt continues on.
-    fn hand_off_output(&mut self, rows: usize) -> Option<(String, u16)> {
+    fn hand_off_output(&mut self, rows: usize, restore_box: bool) -> Option<(String, u16)> {
         let box_height = self
             .box_height
             .max(super::prompt_display::SINGLE_LINE_BOX_ROWS);
@@ -2129,25 +2252,20 @@ impl Frame {
         {
             return None;
         }
-        let input_box = self.lines[self.lines.len() - box_height..].to_vec();
         let mut out = std::mem::take(&mut self.pending);
-        self.write_logs(&mut out, rows);
-        let mut top = self.top.unwrap_or(0) as usize;
         // The prompt writes a separator row only when the transcript does not
         // already end with a blank row, plus its own reserved blank row above the box.
-        let height = usize::from(self.scrollback.needs_separator()) + 1 + input_box.len();
-        if top + height > rows {
-            out.push_str(&format!("\x1b[{rows};1H"));
-            for _ in 0..top + height - rows {
-                out.push_str("\r\n");
+        let height = usize::from(self.scrollback.needs_separator()) + 1 + box_height;
+        self.write_logs(&mut out, rows, height);
+        let top = self.top.unwrap_or(0) as usize;
+        if restore_box {
+            // The composer was last drawn on the alternate screen.
+            for (offset, line) in self.lines.iter().rev().take(box_height).enumerate() {
+                out.push_str(&format!("\x1b[{};1H{line}\x1b[K", rows - offset));
             }
-            top = rows - height;
         }
-        for row in top..rows - input_box.len() {
+        for row in top..rows - box_height {
             out.push_str(&format!("\x1b[{};1H\x1b[K", row + 1));
-        }
-        for (index, line) in input_box.iter().enumerate() {
-            out.push_str(&format!("\x1b[{};1H{line}\x1b[K", rows - input_box.len() + index + 1));
         }
         out.push_str(&format!("\x1b[{};1H\x1b[?25h", top + 1));
         self.lines.clear();
@@ -2216,6 +2334,7 @@ impl Frame {
             self.tool_blocks.insert(id.clone(), block);
         }
         state.running.push(Running { id, header, started: Instant::now(), shell });
+        state.set_phase(Phase::Executing);
     }
 
     fn finish_call(
@@ -2228,7 +2347,7 @@ impl Frame {
         full: Option<Vec<change_view::Line>>,
     ) -> io::Result<()> {
         self.completed_calls.insert(id.to_owned());
-        state.running.retain(|call| call.id != id);
+        state.end_call(id);
         flush_notices(state, self)?;
         finish_text(state, self);
         if !short.is_empty() {
@@ -2284,8 +2403,6 @@ impl Frame {
                     return block;
                 }
                 self.logs.clear();
-                self.pending = format!("\x1b[{};1H\x1b[J", start + 1);
-                self.lines.clear();
                 self.top = Some(start);
                 self.logs.extend(lines);
                 return block;
@@ -2300,8 +2417,6 @@ impl Frame {
             return false;
         };
         self.logs.clear();
-        self.pending = format!("\x1b[{};1H\x1b[J", start + 1);
-        self.lines.clear();
         self.top = Some(start);
         for line in lines {
             let text = line.text.clone();
@@ -2334,13 +2449,7 @@ impl Frame {
             }
             if handed_off && self.size == (0, 0) {
                 let top = self.top.unwrap_or(0).min(rows.saturating_sub(1) as u16) as usize;
-                let log_rows: usize = self.logs.iter().map(|(_, height)| height).sum();
-                let lift = (top + log_rows + lines.len()).saturating_sub(rows).min(top);
-                // Clear the retained idle box only before scrolling up so it
-                // never enters scrollback; otherwise overwrite in place.
-                if lift > 0 {
-                    out.push_str(&format!("\x1b[{};1H\x1b[J", top + 1));
-                }
+                // The retained idle box stays below the scrolling region.
                 self.top = Some(top as u16);
                 self.lines.clear();
             } else {
@@ -2352,41 +2461,9 @@ impl Frame {
                 self.lines.clear();
             }
         }
-        // Scroll before writing the new rows. ConPTY paints what is pending
-        // right before each scroll, so the first scroll comes before any
-        // change and every later one after putting the status line and input
-        // box back on their final rows: no flush shows them moved or missing.
-        let log_rows: usize = self.logs.iter().map(|(_, height)| height).sum();
-        if let Some(top) = self.top.map(usize::from) {
-            let lift = (top + log_rows + lines.len()).saturating_sub(rows).min(top);
-            let anchored = &lines[content_rows.min(lines.len())..];
-            let anchored = &anchored[anchored.len().saturating_sub(rows)..];
-            for step in 0..lift {
-                // Only over rows the transcript has already scrolled out of.
-                if step > 0 && rows - anchored.len() >= top - step {
-                    for (index, line) in anchored.iter().enumerate() {
-                        out.push_str(&format!("\x1b[{};1H{line}\x1b[K", rows - anchored.len() + index + 1));
-                    }
-                }
-                out.push_str(&format!("\x1b[{rows};1H\r\n"));
-            }
-            if lift > 0 {
-                self.top = Some((top - lift) as u16);
-                self.lines.clear();
-            }
-        }
-        self.write_logs(&mut out, rows);
+        self.write_logs(&mut out, rows, lines.len());
         let mut top = self.top.unwrap_or(0) as usize;
         let mut repaint = self.lines.is_empty();
-        if top + lines.len() > rows {
-            // The frame grew past the bottom: the transcript scrolls up.
-            out.push_str(&format!("\x1b[{rows};1H"));
-            for _ in 0..top + lines.len() - rows {
-                out.push_str("\r\n");
-            }
-            top = rows.saturating_sub(lines.len());
-            repaint = true;
-        }
         let mut padding = rows - top - lines.len().min(rows - top);
         if !std::mem::replace(&mut self.aligned, true) {
             // The turn's first frame: a short transcript moves down onto it,
@@ -2403,8 +2480,11 @@ impl Frame {
         input_row += padding;
         self.content_bottom =
             (padding > 0).then_some((top + content_rows + padding - 1) as u16);
-        for (index, line) in lines.iter().enumerate() {
-            if !repaint && self.lines.get(index) == Some(line) {
+        // Both frames end at the bottom of the screen. Compare physical rows,
+        // not offsets from a transcript that may have grown or shrunk.
+        let mut previous = self.lines.iter().rev();
+        for (index, line) in lines.iter().enumerate().rev() {
+            if !repaint && previous.next() == Some(line) {
                 continue;
             }
             out.push_str(&format!("\x1b[{};1H{line}\x1b[K", top + index + 1));
@@ -2510,6 +2590,8 @@ impl Frame {
         let top_rule = crate::terminal::input::editor::top_border_with_label(
             width,
             history_extra.as_deref(),
+            state.status_bar.as_ref().and_then(|bar| bar.context_note.as_ref()),
+            color,
         );
         let mut lines = vec![
             String::new(),
@@ -2565,7 +2647,7 @@ impl Frame {
             }
         }
         let styled_status = lines[1].clone();
-        let styled_rule = lines[3].clone();
+        let styled_rule = lines[closing_rule].clone();
         let styled_footer = lines[footer_row].clone();
         // A blank row above the input box, as at the idle prompt, so the
         // finished turn hands over without moving the box.
@@ -2611,7 +2693,7 @@ impl Frame {
             // for the input and at least one complete running call on short screens.
             let reserved = 1 + lines.len() + notices.len() + if running_start.is_some() { 2 } else { 0 };
             let room = (size.1 as usize).saturating_sub(reserved);
-            let todos = super::todos::pinned_rows(&state.todos, width, room);
+            let todos = super::todos::above_activity(&state.todos, width, room);
             lines.splice(1..1, todos.iter().map(|row| super::picker::render_display_line(row, color)));
         }
         let mut content_limit = budget;
@@ -2745,23 +2827,6 @@ impl Frame {
             Some((_, column)) => column,
             None => draft_column.min(width),
         };
-        // Before the primary screen scrolls up, restore any rows overlaid by the
-        // pinned prompt so real transcript rows (never stale `❯ <prompt>` copies)
-        // enter the terminal scrollback buffer.
-        if self.pinned.height > 0 && !self.scrollback.has_welcome() {
-            let cur_top = self.top.unwrap_or(0) as usize;
-            let log_rows: usize = self.logs.iter().map(|(_, h)| *h).sum();
-            let will_scroll = cur_top + log_rows + lines.len() > rows;
-            if will_scroll {
-                let bg = self.scrollback.screen(self.top.unwrap_or(0), size.1);
-                let mut restore = String::new();
-                for row in 0..self.pinned.height.min(size.1 as usize) {
-                    let text = bg.get(row).map(String::as_str).unwrap_or_default();
-                    restore.push_str(&format!("\x1b[{};1H\x1b[0m{text}\x1b[K", row + 1));
-                }
-                self.pending.insert_str(0, &restore);
-            }
-        }
         let Some(out) = self.place(lines, content_rows, input_row, cursor_column, size, &mut || {
             crate::terminal::cursor_position().map_or(0, |(_, row)| row as usize)
         }) else {
@@ -3021,7 +3086,7 @@ fn run(
                 Ok(Update::BackgroundFinished(id, name, failed, short, full, task)) => {
                     state.shell_commands.remove(&id);
                     screen.completed_calls.insert(id.clone());
-                    state.running.retain(|call| call.id != id);
+                    state.end_call(&id);
                     flush_notices(state, screen)?;
                     finish_text(state, screen);
                     let block = screen.finish_tool_block(&id, short, full);
@@ -3075,6 +3140,10 @@ fn run(
                     state.hook_activity = activity;
                     dirty = true;
                 }
+                Ok(Update::Phase(phase)) => {
+                    state.set_phase(phase);
+                    dirty = true;
+                }
                 Ok(Update::Activity(activity)) => {
                     if state.activity != activity {
                         state.activity_started = Instant::now();
@@ -3095,6 +3164,7 @@ fn run(
                     dirty = true;
                 }
                 Ok(Update::Thinking(text)) => {
+                    state.set_phase(Phase::Thinking);
                     let now = Instant::now();
                     if state.thinking_span.is_none() {
                         finish_group(state, screen);
@@ -3216,7 +3286,7 @@ fn run(
                         }
                     }
                 }
-                Ok(Update::Stop(error)) => {
+                Ok(Update::Stop { error, restart_continue }) => {
                     drop(subagents.take());
                     state.agent_center_command = None;
                     state.mcp_menu = None;
@@ -3229,8 +3299,6 @@ fn run(
                         )?;
                     }
                     state.agent_detail = None;
-                    // A reader scrolled up keeps the place; the next prompt reopens it.
-                    screen.history_view.park()?;
                     finish_text(state, screen);
                     for notice in std::mem::take(&mut state.notices) {
                         screen.separate_block();
@@ -3288,6 +3356,11 @@ fn run(
                         screen.log("")?;
                         return screen.hand_off();
                     }
+                    // Retain measured history even if the replacement will show a restart notice instead.
+                    *crate::terminal::TURN_COMPLETION.lock().unwrap_or_else(|e| e.into_inner()) = Some(footer.clone());
+                    if restart_continue {
+                        return screen.hand_off();
+                    }
                     screen.log("")?;
                     let width = crate::terminal::size().0.saturating_sub(1) as usize;
                     let color = std::env::var_os("NO_COLOR").is_none();
@@ -3307,7 +3380,6 @@ fn run(
                             std::env::var_os("NO_COLOR").is_none(),
                         ));
                     }
-                    *crate::terminal::TURN_COMPLETION.lock().unwrap_or_else(|e| e.into_inner()) = Some(footer);
                     return screen.hand_off();
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -3558,7 +3630,7 @@ fn run(
                         && state.draft.characters.is_empty()
                     {
                         let _ = actions.send(Action::Submit("/exit".into()));
-                        cancel("terminal input");
+                        cancel("Ctrl+D");
                     } else if state.details.expanded
                         && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
                     {
@@ -3612,7 +3684,12 @@ fn run(
                         && key.modifiers.contains(KeyModifiers::CONTROL))
                         || key.code == KeyCode::Esc
                     {
-                        cancel(if key.code == KeyCode::Char('c') { "Ctrl+C" } else { "terminal input" });
+                        cancel(if key.code == KeyCode::Char('c') {
+                            "Ctrl+C"
+                        } else {
+                            input_reader.esc_cancel_cause()
+                        });
+                        state.set_phase(Phase::Cancelled);
                         state.activity = "Cancelling".into();
                     } else if state.answer.is_none() && edit_draft(state, screen, key)? {
                         // The prompt's editing shortcuts, during the turn too.
@@ -4106,6 +4183,9 @@ fn run(
                 dirty = true;
             }
         }
+        if crate::vault_panel::has_arguments(&state.draft.characters) {
+            state.draft.set(crate::vault_panel::REJECTED);
+        }
         if last_tick.elapsed() >= Duration::from_millis(120) {
             last_tick = Instant::now();
             state.frame = state.frame.wrapping_add(1);
@@ -4446,6 +4526,40 @@ mod tests {
     }
 
     #[test]
+    fn activity_phase_handles_parallel_calls_dialogs_retries_and_cancellation() {
+        let mut frame = Frame::default();
+        let mut state = State::new("ask".into());
+        state.activity = "not a thinking event".into();
+        assert!(!state.status_line().contains("thinking"));
+        state.set_phase(Phase::Sending);
+        assert!(state.status_line().ends_with("· sending)"));
+        state.set_phase(Phase::attempt(&serde_json::json!({"outcome":"response_received"})).unwrap());
+        assert_eq!(state.phase, Phase::Idle);
+        state.set_phase(Phase::attempt(&serde_json::json!({"outcome":"retry_wait"})).unwrap());
+        assert!(state.status_line().ends_with("· sending)"));
+        state.set_phase(Phase::Thinking);
+        assert!(state.status_line().ends_with("· thinking)"));
+        stream_text(&mut state, &mut frame, "answer");
+        assert_eq!(state.phase, Phase::Idle);
+        assert_eq!(state.activity, "Composing");
+        for id in ["one", "two"] {
+            frame.start_call(&mut state, id.into(), change_view::running_tool_call(id, None), false);
+            assert!(state.status_line().ends_with("· executing)"));
+        }
+        state.end_call("two");
+        assert!(state.status_line().ends_with("· executing)"));
+        state.answer = Some(oneshot::channel().0);
+        assert!(!state.status_line().contains("executing"));
+        state.answer = None;
+        assert!(state.status_line().ends_with("· executing)"));
+        state.end_call("one");
+        assert!(state.status_line().ends_with("· sending)"));
+        state.set_phase(Phase::Cancelled);
+        state.set_phase(Phase::Sending);
+        assert!(!state.status_line().contains("sending"));
+    }
+
+    #[test]
     fn compact_pending_calls_finishing_before_paint_keep_earlier_rows() {
         let _settings = super::super::presentation::scoped(false, true);
         let mut frame = Frame::default();
@@ -4777,7 +4891,7 @@ mod tests {
             frame.log_rendered("");
             frame.log_rendered("\u{273b} Worked for 2s");
             frame.input_box = true;
-            let (output, row) = frame.hand_off_output(rows).unwrap();
+            let (output, row) = frame.hand_off_output(rows, false).unwrap();
             terminal.process(output.as_bytes());
             let done = screen(&terminal);
             assert_eq!(row as usize, rows - 6);
@@ -4807,7 +4921,7 @@ mod tests {
         frame.log_rendered("Interrupted");
         frame.log_rendered("");
         frame.input_box = true;
-        let (output, row) = frame.hand_off_output(rows).unwrap();
+        let (output, row) = frame.hand_off_output(rows, false).unwrap();
         terminal.process(output.as_bytes());
         let done = screen(&terminal);
         // Scrollback already ends with a blank separator, so only the idle
@@ -4900,6 +5014,184 @@ mod tests {
             !after[..6].iter().any(|row| row.contains("OLD_FOOTER")),
             "old handoff footer must not leak into transcript: {after:?}"
         );
+    }
+
+    /// Feeds `output` one byte at a time, as a slow link may deliver it,
+    /// and checks the exact rows, not just visibility near the bottom.
+    fn assert_box_never_missing(terminal: &mut vt100::Parser, output: &str) {
+        let rows = terminal.screen().size().0 as usize;
+        for (index, byte) in output.as_bytes().iter().enumerate() {
+            terminal.process(&[*byte]);
+            let shown = screen(terminal);
+            assert_eq!(
+                &shown[rows - 4..],
+                ["rule", "> draft", "rule", "footer"],
+                "input moved after byte {index} of {output:?}: {shown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn logged_lines_never_blank_the_input_box() {
+        let mut terminal = vt100::Parser::new(20, 80, 200);
+        let mut frame = Frame::default();
+        place(&mut frame, &mut terminal, &["", "live"], "working", 0);
+        // A short screen, then one that scrolls the transcript.
+        for count in [1, 3, 25] {
+            for index in 0..count {
+                frame.log_rendered(&format!("line {count}-{index}"));
+            }
+            let mut lines = vec![String::new(), "live".to_owned()];
+            lines.extend(composer("working"));
+            let input_row = lines.len() - 3;
+            let output = frame.place(lines, 2, input_row, 2, (80, 20), &mut || 0).unwrap();
+            assert!(!output.contains("\x1b[J"), "{output:?}");
+            assert!(!output.contains("> draft"), "{output:?}");
+            assert_box_never_missing(&mut terminal, &output);
+        }
+        assert!(screen(&terminal).iter().any(|row| row == "line 25-24"));
+    }
+
+    #[test]
+    fn live_growth_and_wrapped_logs_keep_the_input_fixed_and_reset_margins() {
+        let mut terminal = vt100::Parser::new(20, 80, 200);
+        let mut frame = Frame::default();
+        for index in 0..12 {
+            frame.log_rendered(&format!("line {index}"));
+        }
+        place(&mut frame, &mut terminal, &[], "working", 0);
+        for (count, log) in [(2, false), (2, true), (0, false)] {
+            if log {
+                frame
+                    .logs
+                    .push((format!("{}wrapped\r\nlast", "x".repeat(80)), 3));
+            }
+            let mut lines = vec!["live".to_owned(); count];
+            lines.extend(composer("working"));
+            let input = lines.len() - 3;
+            let output = frame
+                .place(lines, count, input, 2, (80, 20), &mut || 0)
+                .unwrap();
+            assert!(!output.contains("> draft"), "{output:?}");
+            assert_box_never_missing(&mut terminal, &output);
+        }
+        let shown = screen(&terminal);
+        assert_eq!(shown[0], "line 5");
+        assert_eq!(&shown[8..12], ["wrapped", "last", "", ""]);
+        // A subsequent ordinary LF at the bottom scrolls the entire terminal.
+        terminal.process(b"\x1b[20;1H\r\n");
+        assert_eq!(screen(&terminal)[18], "footer");
+    }
+
+    #[test]
+    fn a_single_transcript_row_never_scrolls_the_box() {
+        let mut terminal = vt100::Parser::new(9, 80, 0);
+        let mut frame = Frame::default();
+        place(&mut frame, &mut terminal, &[], "working", 0);
+        frame.log_rendered("first");
+        frame.log_rendered("last");
+        let output = frame
+            .place(composer("working"), 0, 5, 2, (80, 9), &mut || 0)
+            .unwrap();
+        assert!(!output.contains("\x1b[1;1r"));
+        assert_box_never_missing(&mut terminal, &output);
+        assert_eq!(screen(&terminal)[0], "last");
+    }
+
+    #[test]
+    fn pinned_prompt_restores_the_row_before_queued_logs_scroll_it_out() {
+        let mut terminal = vt100::Parser::new(12, 80, 0);
+        let mut frame = Frame::default();
+        for line in ["original", "second", "third", "fourth"] {
+            frame.log_rendered(line);
+        }
+        place(&mut frame, &mut terminal, &[], "working", 0);
+        terminal.process(b"\x1b[1;1Hpinned\x1b[K");
+        frame.pinned.height = 1;
+        frame.log_rendered("fifth");
+        let output = frame
+            .place(composer("working"), 0, 5, 2, (80, 12), &mut || 0)
+            .unwrap();
+        assert!(output.split_once("\r\n").unwrap().0.contains("original"));
+        assert_box_never_missing(&mut terminal, &output);
+        assert_eq!(
+            &screen(&terminal)[..4],
+            ["second", "third", "fourth", "fifth"]
+        );
+    }
+
+    #[test]
+    fn hand_off_from_history_restores_the_box_on_the_primary_screen() {
+        let mut terminal = vt100::Parser::new(20, 80, 0);
+        let mut frame = Frame {
+            top: Some(10),
+            input_box: true,
+            lines: composer("working"),
+            ..Frame::default()
+        };
+        let (output, _) = frame.hand_off_output(20, true).unwrap();
+        terminal.process(output.as_bytes());
+        assert_eq!(
+            &screen(&terminal)[16..],
+            ["rule", "> draft", "rule", "footer"]
+        );
+    }
+
+    #[test]
+    fn a_finished_turn_hands_off_without_blanking_the_input_box() {
+        let rows = 20usize;
+        let mut terminal = vt100::Parser::new(rows as u16, 80, 200);
+        let mut frame = Frame::default();
+        place(&mut frame, &mut terminal, &["", "streaming reply"], "working", 0);
+        frame.log_rendered("\u{25cf} The final reply");
+        frame.log_rendered("");
+        frame.log_rendered("\u{273b} Worked for 2s");
+        frame.input_box = true;
+        let (output, _) = frame.hand_off_output(rows, false).unwrap();
+        assert!(!output.contains("\x1b[J"), "{output:?}");
+        assert!(!output.contains("> draft"), "{output:?}");
+        assert_box_never_missing(&mut terminal, &output);
+        assert!(screen(&terminal).iter().any(|row| row == "\u{273b} Worked for 2s"));
+    }
+
+    #[test]
+    fn a_replaced_tool_result_redraws_without_blanking_the_input_box() {
+        let mut terminal = vt100::Parser::new(20, 80, 200);
+        let mut frame = Frame::default();
+        place(&mut frame, &mut terminal, &[], "working", 0);
+        let header = change_view::muted("Read(a.rs)");
+        let block = frame.log_block(vec![header.clone()], vec![header.clone()]);
+        frame.tool_blocks.insert("call".into(), block);
+        place(&mut frame, &mut terminal, &[], "working", 0);
+        let done = change_view::muted("Read 3 lines");
+        frame.finish_tool_block("call", vec![done.clone()], vec![done]);
+        let lines = composer("working");
+        let input_row = lines.len() - 3;
+        let output = frame.place(lines, 0, input_row, 2, (80, 20), &mut || 0).unwrap();
+        assert!(!output.contains("\x1b[J"), "{output:?}");
+        assert!(!output.contains("> draft"), "{output:?}");
+        assert_box_never_missing(&mut terminal, &output);
+    }
+
+    #[test]
+    fn a_full_screen_takeover_scrolls_without_blanking_the_input_box() {
+        let mut terminal = vt100::Parser::new(14, 80, 200);
+        for index in 0..10 {
+            terminal.process(format!("transcript {index}\r\n").as_bytes());
+        }
+        // The idle prompt left its box on the bottom rows.
+        terminal.process(b"\x1b[11;1Hrule\x1b[12;1H> draft\x1b[13;1Hrule\x1b[14;1Hfooter");
+        let mut frame = Frame { top: Some(10), handed_off: true, aligned: true, ..Frame::default() };
+        let lines = composer("working");
+        let input_row = lines.len() - 3;
+        let output = frame
+            .place(lines, 0, input_row, 2, (80, 14), &mut || panic!("no cursor query on takeover"))
+            .unwrap();
+        assert!(!output.contains("\x1b[J"), "{output:?}");
+        assert_box_never_missing(&mut terminal, &output);
+        let after = screen(&terminal);
+        assert_eq!(after[5], "transcript 9");
+        assert_eq!(after[13], "footer");
     }
 
     #[test]
@@ -5080,6 +5372,18 @@ mod tests {
         assert!(!state.queue_alias_key(enter, "/config", &send));
         assert!(state.submit(&send).unwrap().contains("While working"));
         assert!(receive.try_recv().is_err());
+    }
+
+    #[test]
+    fn vault_commands_never_steer_queue_or_enter_history() {
+        let mut state = State::new("mode".into());
+        let (send, mut receive) = async_mpsc::unbounded_channel();
+        state.draft.insert("/vault add private-value");
+        assert!(!state.queue_message(&send));
+        state.draft.insert("/vault private-value");
+        assert!(!state.submit(&send).unwrap().contains("private-value"));
+        assert!(receive.try_recv().is_err());
+        assert!(state.history.is_empty());
     }
 
     #[test]
@@ -5831,7 +6135,7 @@ pub struct TurnDisplay {
     fallback: super::progress::TurnProgress,
     tools: std::collections::HashMap<String, (Instant, String)>,
     tool_titles: std::collections::HashMap<String, String>,
-    finished: std::collections::HashMap<String, (String, Value, String, bool)>,
+    finished: std::collections::HashMap<String, (String, Value, [u8; 32], bool)>,
     /// The input seen when each call started, kept for the whole turn so a
     /// legacy/mirrored completion without input never erases the richer start.
     started_inputs: std::collections::HashMap<String, Value>,
@@ -5843,6 +6147,8 @@ pub struct TurnDisplay {
     /// Notices recorded so tests can assert rendering without a terminal.
     #[cfg(test)]
     notices: Vec<String>,
+    /// Keep background output outside a running compaction's report.
+    deferred_background: Option<Vec<String>>,
 }
 impl TurnDisplay {
     pub fn new(
@@ -5943,6 +6249,7 @@ impl TurnDisplay {
             numbers: Default::default(),
             #[cfg(test)]
             notices: Vec::new(),
+            deferred_background: None,
         })
     }
     pub fn restore_numbers(&mut self, session: &crate::session::Session) -> anyhow::Result<()> {
@@ -6069,6 +6376,26 @@ impl TurnDisplay {
         if let Some(live) = &self.live { let _ = live.updates.send(Update::HookActivity(message)); }
         else { self.fallback.hook_activity(message); }
     }
+    fn phase(&self, phase: Phase) {
+        if let Some(live) = &self.live {
+            let _ = live.updates.send(Update::Phase(phase));
+        }
+    }
+    pub fn sending(&self) {
+        self.phase(Phase::Sending);
+    }
+    pub fn response_started(&mut self) {
+        self.phase(Phase::Idle);
+        self.set_activity("Composing");
+    }
+    pub fn request_attempt(&mut self, event: &Value) {
+        if let Some(phase) = Phase::attempt(event) {
+            self.phase(phase);
+        }
+        if let Some(message) = event["message"].as_str() {
+            self.notice(message);
+        }
+    }
     pub fn record_thinking(&self, text: &str) {
         if let Some(live) = &self.live {
             live.thinking(text);
@@ -6156,6 +6483,18 @@ impl TurnDisplay {
         output: &str,
         failed: bool,
     ) {
+        self.tool_finished_with_duration(id, name, input, output, failed, None);
+    }
+
+    pub fn tool_finished_with_duration(
+        &mut self,
+        id: &str,
+        name: &str,
+        input: &Value,
+        output: &str,
+        failed: bool,
+        body_duration: Option<Duration>,
+    ) {
         // A mirrored/legacy completion may omit the input; use the start input
         // for deduplication and the final label so it never prints twice or bare.
         let effective_input = if input.as_object().is_none_or(|fields| fields.is_empty()) {
@@ -6163,17 +6502,18 @@ impl TurnDisplay {
         } else {
             input.clone()
         };
+        let digest = super::progress::output_digest(output);
         if self.finished.get(id).is_some_and(|previous| {
             previous.0 == name
                 && previous.1 == effective_input
-                && previous.2 == output
+                && previous.2 == digest
                 && previous.3 == failed
         }) {
             return;
         }
         self.finished.insert(
             id.to_owned(),
-            (name.into(), effective_input.clone(), output.into(), failed),
+            (name.into(), effective_input.clone(), digest, failed),
         );
         let next = self.numbers.values().copied().max().unwrap_or(0) + 1;
         self.numbers.entry(id.to_owned()).or_insert(next);
@@ -6194,14 +6534,12 @@ impl TurnDisplay {
                 }
             }
         }
-        if let (Some(live), false, true) = (&self.live, failed, name == "TodoWrite") {
-            if let Some(todos) = super::todos::from_write(&effective_input, output) {
+        if let Some(live) = &self.live {
+            if let Some(todos) = super::todos::from_tool(name, &effective_input, output, failed) {
                 let _ = live.updates.send(Update::Todos(todos));
             }
-        }
-        if let Some(live) = &self.live {
             let previous = self.tools.remove(id);
-            let elapsed = previous.as_ref().map(|(start, _)| start.elapsed());
+            let elapsed = body_duration.or_else(|| previous.map(|(start, _)| start.elapsed()));
             if super::presentation::current().compact || name == "SendMessage" {
                 self.compact_finished(live, id, name, &effective_input, output, failed, elapsed);
             } else {
@@ -6215,7 +6553,7 @@ impl TurnDisplay {
             live.activity("Working");
         } else {
             self.fallback
-                .tool_finished(id, name, &effective_input, output, failed);
+                .tool_finished_with_duration(id, name, &effective_input, output, failed, body_duration);
         }
     }
     pub(crate) fn has_pending_calls(&self) -> bool {
@@ -6269,7 +6607,7 @@ impl TurnDisplay {
         failed: bool,
         elapsed: Option<Duration>,
     ) {
-        let body = format!("Input:\n{}\n\nOutput:\n{}", effective_input, output);
+        let body = super::tool_view::detail_body(name, effective_input, output);
         live.detail(
             id,
             &format!("{name} - {}", if failed { "error" } else { "completed" }),
@@ -6372,7 +6710,7 @@ impl TurnDisplay {
         elapsed: Option<Duration>,
     ) {
         use super::tool_view;
-        let mut body = format!("Input:\n{}\n\nOutput:\n{}", effective_input, output);
+        let mut body = super::tool_view::detail_body(name, effective_input, output);
         if let Some(diff) = change_view::details(name, output, failed) {
             body = format!("{diff}\n\n{body}");
         }
@@ -6506,6 +6844,31 @@ impl TurnDisplay {
             self.notice(text);
         }
     }
+    pub(crate) fn compaction_notice(&mut self, text: &str) {
+        if crate::compaction::is_threshold_start(text) {
+            self.deferred_background.get_or_insert_with(Vec::new);
+            self.notice(&format!("● {text}"));
+        } else {
+            self.notice(text);
+        }
+    }
+
+    pub(crate) fn background_notice(&mut self, text: String) {
+        if let Some(pending) = &mut self.deferred_background {
+            pending.push(text);
+        } else {
+            self.notice(&text);
+        }
+    }
+
+    pub(crate) fn flush_background_notices(&mut self) {
+        if let Some(pending) = self.deferred_background.take() {
+            for notice in pending {
+                self.notice(&notice);
+            }
+        }
+    }
+
     pub fn notice(&mut self, text: &str) {
         #[cfg(test)]
         self.notices.push(text.to_owned());
@@ -6568,7 +6931,17 @@ impl TurnDisplay {
     }
 
     pub fn finish(&mut self, error: Option<&str>) -> Vec<Action> {
+        self.flush_background_notices();
         self.running_title.take();
+        // Consult the queued request, not a tool's proposed arguments. Only the REPL consumes it.
+        let restart_continue = error.is_none()
+            && self.finished.values().any(|(name, _, _, failed)| name == "Restart" && !failed)
+            && self.viewer.as_ref().is_some_and(|owner| {
+                matches!(
+                    owner.repository().preference(deepseek_code_core::db::session_store::settings::RESTART_REQUEST),
+                    Ok(Some(deepseek_code_core::services::restart_requests::Request::Continue { .. }))
+                )
+            });
         if let Some(live) = self.live.take() {
             let summary = self.change_summary();
             if !summary.is_empty() {
@@ -6579,9 +6952,13 @@ impl TurnDisplay {
                 }).collect();
                 let _ = live.updates.send(Update::FileSummary(summary, files));
             }
-            live.finish(error)
+            live.finish(error, restart_continue)
         } else {
-            self.fallback.finish(error);
+            if restart_continue {
+                self.fallback.clear();
+            } else {
+                self.fallback.finish(error);
+            }
             Vec::new()
         }
     }
@@ -6693,7 +7070,7 @@ mod completion_tests {
         .unwrap();
         live.notice("Live history acceptance");
         std::thread::sleep(Duration::from_secs(12));
-        live.finish(None);
+        live.finish(None, false);
     }
 
     #[test]
@@ -6716,7 +7093,7 @@ mod completion_tests {
         let live = LiveTurn::start("ask", crate::keybindings::load(&temp.path().join("keys.json")).unwrap(), vec![], None).unwrap();
         live.notice("Next turn: previous file changes remain clickable");
         std::thread::sleep(Duration::from_secs(20));
-        live.finish(None);
+        live.finish(None, false);
     }
     #[test]
     fn changed_files_are_summarised_per_turn() {
@@ -7024,7 +7401,7 @@ mod mcp_started_tests {
         assert!(state.mcp_menu.is_none());
         assert!(receive.try_recv().is_err());
 
-        // Safe subcommands submit immediately; mutating subcommands are deferred.
+        // Live subcommands submit immediately; others must be re-entered.
         state.draft.set("/mcp disable foo");
         assert!(state.submit(&send).is_none());
         assert!(matches!(
@@ -7035,6 +7412,9 @@ mod mcp_started_tests {
         state.draft.set("/mcp remove foo");
         let refusal = state.submit(&send).expect("remove should be refused while working");
         assert!(refusal.contains("/mcp"), "{refusal}");
+        assert!(refusal.contains("not queued") && refusal.contains("try again"), "{refusal}");
+        assert!(receive.try_recv().is_err());
+        assert!(state.queued.is_empty());
 
         // Choice prompts take precedence over an open `/mcp` panel.
         state.draft.set("/mcp");

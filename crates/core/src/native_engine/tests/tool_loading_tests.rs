@@ -137,24 +137,259 @@ fn the_request_carries_only_the_core_tools_by_default() {
 }
 
 #[test]
-fn a_non_interactive_executor_is_not_offered_ask_user_question() {
+fn file_editing_guidance_tracks_the_request_tools_and_cache_boundaries() {
+    use crate::services::customization::{EditToolProfile, PromptMode, SystemPrompt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut executor = executor(dir.path());
+    let custom = "Keep this literal {file_editing}.";
+    let template = |mode| {
+        crate::prompt::compose_request_template(
+            None,
+            &SystemPrompt {
+                mode,
+                text: custom.into(),
+            },
+            &Default::default(),
+            "星河 Assistant",
+        )
+    };
+    let (system, slot) = template(PromptMode::Append);
+    executor.system_prompt = Some(system);
+    executor.file_editing_slot = slot;
+    for (profile, allowed, expected) in [
+        (
+            EditToolProfile::ApplyPatch,
+            None,
+            "ApplyPatch (Add File) to create and ApplyPatch (Update File)",
+        ),
+        (
+            EditToolProfile::EditWrite,
+            None,
+            "Write to create and Read, then Edit",
+        ),
+        (
+            EditToolProfile::EditWrite,
+            Some(vec!["Write".into()]),
+            "use Write to create a file",
+        ),
+        (
+            EditToolProfile::EditWrite,
+            Some(vec!["Edit".into()]),
+            "Read, then Edit to update",
+        ),
+        (
+            EditToolProfile::ApplyPatch,
+            Some(vec!["Read".into()]),
+            "report the needed change",
+        ),
+    ] {
+        executor = executor
+            .with_edit_tool_profile(profile)
+            .with_allowed_tools(allowed);
+        let request = executor.prepare_request().unwrap();
+        let system = request.system_prompt.unwrap();
+        let blocks = crate::prompt::cache_blocks(&system).unwrap();
+        assert_eq!(
+            blocks.iter().map(|b| b.1).collect::<Vec<_>>(),
+            [true, true, true, true, false]
+        );
+        assert!(blocks[1].0.contains(expected), "{expected}");
+        assert_eq!(blocks[4].0, custom);
+        assert_eq!(
+            blocks
+                .iter()
+                .map(|b| b.0.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+            system
+        );
+        for name in ["ApplyPatch", "Edit", "Write"] {
+            let mentioned = system
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| word == name);
+            assert_eq!(
+                mentioned,
+                request.tools.iter().any(|t| t.name == name),
+                "{profile:?} {name}"
+            );
+        }
+        assert_eq!(
+            executor.prepare_request().unwrap().system_prompt.as_deref(),
+            Some(system.as_str())
+        );
+    }
+    let (system, slot) = template(PromptMode::Replace);
+    assert!(slot.is_none());
+    assert_eq!(system, custom);
+}
+
+#[test]
+fn a_non_interactive_executor_keeps_the_question_tool_and_reports_no_user() {
     let temp = tempfile::tempdir().unwrap();
+    let interactive = executor(temp.path());
     let executor = executor(temp.path()).with_permission_host(false);
-    let names = names(&executor);
-    assert!(
-        !names.contains(&"AskUserQuestion".to_owned()),
-        "the tool can only time out here: {names:?}"
+    assert!(names(&executor).contains(&"AskUserQuestion".to_owned()));
+    assert_eq!(
+        serde_json::to_value(executor.tool_definitions().unwrap()).unwrap(),
+        serde_json::to_value(interactive.tool_definitions().unwrap()).unwrap()
     );
-    assert!(
-        !names.contains(&"ToolLoad".to_owned())
-            || loadable_reminder(&executor)
-                .is_none_or(|reminder| !reminder.contains("AskUserQuestion")),
-        "ToolLoad must not offer the question tool: {:?}",
-        loadable_reminder(&executor)
-    );
-    let prompt = executor.request_system_prompt().unwrap();
+    let prompt = executor.prepare_request().unwrap().system_prompt.unwrap();
     assert!(prompt.contains("# Interactive user"));
     assert!(prompt.contains("- Interactive user: no (do not call AskUserQuestion)"));
+}
+
+#[test]
+fn deep_confirmation_rule_matches_each_permission_mode_and_host() {
+    use crate::permissions::PermissionMode::*;
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut executor = executor(temp.path());
+    for (mode, asks_with_host) in [
+        (AskPermissions, true),
+        (AcceptEdits, true),
+        (PlanMode, true),
+        (Auto, false),
+        (BypassPermissions, false),
+        (DontAsk, false),
+    ] {
+        executor.permission_manager.as_ref().unwrap().set_mode(mode);
+        for host in [true, false] {
+            executor.permission_host_available = host;
+            for reasoning in [
+                ReasoningMode::Quick,
+                ReasoningMode::Standard,
+                ReasoningMode::Deep,
+            ] {
+                let deep = reasoning == ReasoningMode::Deep;
+                let autonomous = matches!(mode, Auto | BypassPermissions);
+                let ask = deep && host && asks_with_host;
+                executor.reasoning_mode = reasoning;
+                executor.apply_reasoning_prompt();
+                let prompt = executor.prepare_request().unwrap().system_prompt.unwrap();
+                let (_, policy) = prompt.split_once("# Execution Policy\n").unwrap();
+                assert_eq!(prompt.matches("# Execution Policy").count(), 1);
+                assert!(policy.contains("confirmation dialogs"));
+                assert!(policy.contains("Never bypass permissions or denials"));
+                for (marker, expected) in [
+                    ("You are in deep reasoning mode.", deep),
+                    ("MUST ask for user confirmation", ask),
+                    ("existing confirmation requirements", host && asks_with_host),
+                    (
+                        "without requesting confirmation",
+                        deep && mode == DontAsk && host,
+                    ),
+                    ("Avoid unnecessary destructive operations", deep && !ask),
+                    ("Work autonomously", autonomous),
+                    ("reasonable defaults", autonomous),
+                    ("Ask only", host && autonomous),
+                    ("do not call AskUserQuestion", !host),
+                    ("Do not ask for confirmation or assume authorization", !host),
+                    ("continue independent work", !host),
+                ] {
+                    assert_eq!(
+                        prompt.matches(marker).count(),
+                        usize::from(expected),
+                        "{mode:?} host={host} deep={deep}: {marker}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn execution_policy_follows_customization_session_rules_and_host_notice_once() {
+    use crate::services::customization::{PromptMode, SystemPrompt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut executor = executor(temp.path())
+        .with_permission_host(false)
+        .with_session_reminders(crate::prompt::SessionReminders {
+            user_instructions: Some("global-rule".into()),
+            project_instructions: Some("project-rule".into()),
+            ..Default::default()
+        });
+    executor.reasoning_mode = ReasoningMode::Deep;
+    for mode in [PromptMode::Default, PromptMode::Append, PromptMode::Replace] {
+        let (base, slot) = crate::prompt::compose_request_template(
+            Some("turn-rule"),
+            &SystemPrompt {
+                mode,
+                text: "user-edit".into(),
+            },
+            &Default::default(),
+            "builtin-name",
+        );
+        executor.system_prompt = Some(base.clone());
+        executor.file_editing_slot = slot;
+        executor.apply_reasoning_prompt();
+        let prompt = executor.prepare_request().unwrap().system_prompt.unwrap();
+        assert_eq!(prompt.contains("builtin-name"), mode != PromptMode::Replace);
+        assert_eq!(prompt.contains("user-edit"), mode != PromptMode::Default);
+        let (before, policy) = prompt.split_once("# Execution Policy\n").unwrap();
+        assert!(before.ends_with(&format!(
+            "<additional_instructions>\nturn-rule\n</additional_instructions>\n\n{}\n\n# Interactive user\n- Interactive user: no (do not call AskUserQuestion)\n\n",
+            executor.session_system_rules
+        )));
+        assert!(before.contains("global-rule\n\nproject-rule"));
+        assert!(policy.contains("You are in deep reasoning mode."));
+        assert!(!policy.contains("\n# "));
+        assert_eq!(prompt.matches("# Execution Policy").count(), 1);
+        assert_eq!(
+            executor.prepare_request().unwrap().system_prompt.unwrap(),
+            prompt
+        );
+        assert_eq!(executor.system_prompt.as_deref(), Some(base.as_str()));
+        assert!(executor.messages.is_empty());
+    }
+}
+
+#[test]
+fn deep_confirmation_rule_changes_only_the_next_turn_tail() {
+    use crate::permissions::PermissionMode::{AskPermissions, Auto, DontAsk};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut executor = executor(temp.path());
+    let manager = executor.permission_manager.clone().unwrap();
+    let base = crate::prompt::compose_system_prompt_in(None, PromptProfile::Code);
+    executor.system_prompt = Some(base.clone());
+    executor.reasoning_mode = ReasoningMode::Deep;
+    manager.set_mode(AskPermissions);
+    executor.apply_reasoning_prompt();
+    let asking = executor.prepare_request().unwrap().system_prompt.unwrap();
+    manager.set_mode(DontAsk);
+    assert_eq!(
+        executor.prepare_request().unwrap().system_prompt.unwrap(),
+        asking
+    );
+
+    executor.apply_reasoning_prompt();
+    let unattended = executor.prepare_request().unwrap().system_prompt.unwrap();
+    let (old_prefix, old_tail) = crate::prompt::split_tail(&asking).unwrap();
+    let (new_prefix, new_tail) = crate::prompt::split_tail(&unattended).unwrap();
+    assert_eq!(old_prefix, base);
+    assert_eq!(new_prefix, base);
+    assert!(old_tail.contains("MUST ask for user confirmation"));
+    assert!(new_tail.contains("Avoid unnecessary destructive operations"));
+    assert!(!new_tail.contains("Work autonomously"));
+    assert!(!new_tail.contains(&old_tail));
+    executor.apply_reasoning_prompt();
+    assert_eq!(
+        executor.prepare_request().unwrap().system_prompt.unwrap(),
+        unattended
+    );
+
+    manager.set_mode(Auto);
+    for mode in [ReasoningMode::Quick, ReasoningMode::Standard] {
+        executor.reasoning_mode = mode;
+        executor.apply_reasoning_prompt();
+        let prompt = executor.prepare_request().unwrap().system_prompt.unwrap();
+        let (prefix, tail) = crate::prompt::split_tail(&prompt).unwrap();
+        assert_eq!(prefix, base);
+        assert!(tail.contains("Work autonomously"));
+        assert!(!tail.contains("deep reasoning mode"));
+    }
 }
 
 #[tokio::test]
@@ -1495,8 +1730,21 @@ fn write_directory_switches(root: &std::path::Path, websearch_on_demand: bool) {
     crate::services::customization::save(root, &customization, &[]).unwrap();
 }
 
-fn request_tool_names(body: &Value, format: &str) -> Vec<String> {    body["tools"]
-        .as_array()
+/// Every tool definition a request offers: the `tools` array, plus on
+/// Responses the definitions a client tool search output carries in the input
+/// (where a loaded tool goes, so the `tools` prefix stays cached).
+fn offered_tools(body: &Value) -> Vec<Value> {
+    let mut tools: Vec<Value> = body["tools"].as_array().cloned().unwrap_or_default();
+    for item in body["input"].as_array().into_iter().flatten() {
+        if item["type"] == "tool_search_output" {
+            tools.extend(item["tools"].as_array().cloned().unwrap_or_default());
+        }
+    }
+    tools
+}
+
+fn request_tool_names(body: &Value, format: &str) -> Vec<String> {
+    Some(offered_tools(body))
         .map(|tools| {
             tools
                 .iter()
@@ -1545,8 +1793,7 @@ fn request_tool_outputs(body: &Value, format: &str) -> Vec<String> {
 /// The tools in a sent body, normalized to the `{name, description,
 /// input_schema}` shape the request snapshot stores.
 fn canonical_tools(body: &Value, format: &str) -> Vec<Value> {
-    body["tools"]
-        .as_array()
+    Some(offered_tools(body))
         .map(|tools| {
             tools
                 .iter()
@@ -1880,9 +2127,14 @@ async fn every_transport_adds_loaded_tools_to_the_next_request() {
             "{format}: {second:?}"
         );
         assert!(
-            requests[1]["tools"].to_string().contains("\"path\""),
+            json!(offered_tools(&requests[1])).to_string().contains("\"path\""),
             "{format}"
         );
+        // Responses delivers the loaded definitions after the ToolLoad result,
+        // so the tools array the provider caches first does not change.
+        if format == "responses" {
+            assert_eq!(requests[1]["tools"], requests[0]["tools"], "{format}");
+        }
         // The model-visible result is only the content line: the next request
         // already carries both definitions in its tools array.
         let outputs = request_tool_outputs(&requests[1], format);
@@ -2151,7 +2403,7 @@ async fn every_transport_moves_the_loadable_tool_list_to_the_first_message() {
         assert!(request_tool_names(&requests[1], format).contains(&"ListDir".to_owned()));
         // The loaded schema carries the same override the listing used.
         assert!(
-            requests[1]["tools"]
+            json!(offered_tools(&requests[1]))
                 .to_string()
                 .contains("Directory listing from the shared snapshot"),
             "{format}: {second}"
@@ -2688,6 +2940,17 @@ async fn cancelling_an_approval_stops_the_turn_without_running_the_tool() {
 /// model loop does not start another request.
 #[tokio::test]
 async fn cancelling_a_running_loaded_tool_terminates_it_and_stops_the_turn() {
+    cancel_running_loaded_bash(false).await;
+}
+
+/// The same in a saved session, where foreground Bash runs as a managed task
+/// that can be promoted to the background.
+#[tokio::test]
+async fn cancelling_a_managed_loaded_bash_terminates_it_and_stops_the_turn() {
+    cancel_running_loaded_bash(true).await;
+}
+
+async fn cancel_running_loaded_bash(managed: bool) {
     use axum::{http::header, routing::post, Json, Router};
     let _ = crate::config::OrchestrationConfig::init_global();
     let root = tempfile::tempdir().unwrap();
@@ -2696,10 +2959,18 @@ async fn cancelling_a_running_loaded_tool_terminates_it_and_stops_the_turn() {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
     let requests = captured.clone();
+    let mut bash = json!({"command":"echo ready > ready.txt; sleep 2; echo leaked > leaked.txt"});
+    if managed {
+        // The test binary has no brush subprocess role, which a managed
+        // foreground brush needs; an external bash still exercises the
+        // managed lifecycle.
+        bash["shell"] = json!("bash");
+    }
     let app = Router::new().route(
         "/v1/chat/completions",
         post(move |Json(body): Json<Value>| {
             let requests = requests.clone();
+            let bash = bash.clone();
             async move {
                 let step = {
                     let mut seen = requests.lock().await;
@@ -2713,12 +2984,7 @@ async fn cancelling_a_running_loaded_tool_terminates_it_and_stops_the_turn() {
                         "ToolLoad",
                         json!({"names":["Bash"]}),
                     ),
-                    1 => tool_call_events(
-                        "openai",
-                        "bash-1",
-                        "Bash",
-                        json!({"command":"echo ready > ready.txt; sleep 2; echo leaked > leaked.txt"}),
-                    ),
+                    1 => tool_call_events("openai", "bash-1", "Bash", bash),
                     _ => text_events("openai", "done"),
                 };
                 (
@@ -2747,6 +3013,14 @@ async fn cancelling_a_running_loaded_tool_terminates_it_and_stops_the_turn() {
         manager.set_mode(crate::permissions::PermissionMode::BypassPermissions);
         manager
     });
+    if managed {
+        let context =
+            crate::services::session_messages::context(&root.path().join("data")).unwrap();
+        let session = crate::runtime::SessionStore::new(context.db.clone())
+            .create(root.path(), "fixture", "fixture")
+            .unwrap();
+        executor = executor.with_conv_id(session);
+    }
     let ready = root.path().join("ready.txt");
     let leaked = root.path().join("leaked.txt");
     let task = tokio::spawn(async move { executor.execute().await });
@@ -2963,10 +3237,18 @@ async fn every_attempt_of_a_request_shares_one_tool_schema_and_estimation() {
                 .as_u64()
                 .unwrap_or_default()
         };
-        assert!(
-            bytes(after) > bytes(before),
-            "{format}: loading a tool did not grow the measured schema bytes"
-        );
+        if format == "responses" {
+            // The loaded definitions travel in the input after the ToolLoad
+            // result, so the tools part stays the same size and the estimate
+            // above (recomputed from the sent body) counts them as history.
+            assert_eq!(bytes(after), bytes(before), "{format}");
+            assert!(requests[1]["input"].to_string().contains("tool_search_output"));
+        } else {
+            assert!(
+                bytes(after) > bytes(before),
+                "{format}: loading a tool did not grow the measured schema bytes"
+            );
+        }
         drop(requests);
     }
 }

@@ -11,6 +11,8 @@ const DIGEST_BUDGET: usize = 2048;
 
 #[path = "command_output_summary.rs"]
 mod command_output_summary;
+#[path = "git_diff_preview.rs"]
+mod git_diff_preview;
 
 /// Only actual overrides bypass a later light cut, including when a
 /// provider reuses a call ID. Keep fingerprints instead of copying image blocks.
@@ -141,8 +143,8 @@ impl super::ToolLoopExecutor {
     pub(super) fn render_history(&self, messages: &mut [Value]) -> anyhow::Result<()> {
         visit_history_outputs(
             messages,
-            |name, _, occurrence, content, openai, collapsed| {
-                if !collapsed {
+            |name, id, occurrence, content, openai, collapsed| {
+                if !collapsed && !self.projected_results.contains(id, content) {
                     if let Some(text) = content.as_str() {
                         *content =
                             Value::String(self.ordinary_preview(name, text, Some(occurrence)));
@@ -212,7 +214,7 @@ pub(crate) fn ordinary_preview(
 ) -> String {
     if is_shell_result(tool_name) {
         let enabled = crate::config::command_output::enabled(root, cwd);
-        let metadata = if enabled {
+        let metadata = if enabled || tool_name == "Bash" {
             root.zip(id)
                 .and_then(|(root, id)| std::fs::read(metadata_path(root, id)).ok())
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -272,9 +274,15 @@ pub(crate) fn seal_native_window(window: &mut Value, root: Option<&Path>, sessio
     if window["compaction"] != true || window["model_projected"] == true {
         return;
     }
-    let original = window["items"].clone();
+    // Apply the usual result/Monitor projections to the pruned copy, but keep
+    // the gateway items and their reported usage together, unchanged.
+    let original = match window.as_object_mut().and_then(|o| o.remove("model_items")) {
+        Some(projected) => std::mem::replace(&mut window["items"], projected),
+        None => window["items"].clone(),
+    };
     prepare_native_window(window, root, session);
     if window["items"] != original {
+        window["model_projected"] = Value::Bool(true);
         window["model_items"] = window["items"].take();
         window["items"] = original;
     }
@@ -380,18 +388,20 @@ fn visit_history_outputs(
 }
 
 pub(super) fn render(name: &str, output: &str, body_budget: Option<usize>) -> String {
-    render_with_spans(name, output, body_budget, &mut [None, None])
+    render_with_spans(name, output, body_budget, false, None, &mut [None, None])
 }
 
 struct BodySpan {
     start: usize,
-    ranges: PreviewRanges,
+    ranges: command_output_summary::SourceSpans,
 }
 
 fn render_with_spans(
     name: &str,
     output: &str,
     body_budget: Option<usize>,
+    build: bool,
+    mut diff: Option<(String, command_output_summary::SourceSpans)>,
     spans: &mut [Option<BodySpan>; 2],
 ) -> String {
     // ToolLoad's structured result (loaded names, schemas) is kept for the
@@ -493,6 +503,7 @@ fn render_with_spans(
             return output.into();
         }
         fields.remove("content");
+        crate::media::defer_missing_ocr(&content, &mut fields);
         if let Some(lines) = fields.remove("lines") {
             if fields.get("truncated") == Some(&Value::Bool(true)) {
                 parts.push(format!(
@@ -596,8 +607,12 @@ fn render_with_spans(
                 parts.push(format!("cwd: {cwd}"));
             }
         }
-        if let Some(duration_ms) = fields.remove("duration_ms").and_then(|v| v.as_u64()) {
-            parts.push(format!("duration_ms: {duration_ms}"));
+        // The host's timing is not news to the model; long runs still get a
+        // duration in the output summary.
+        fields.remove("duration_ms");
+        // The checklist is for live and replayed terminal footers, not model metadata.
+        if name == "Bash" {
+            fields.remove("todo_snapshot");
         }
         for (key, label) in [
             ("timed_out", "Command timed out"),
@@ -628,6 +643,11 @@ fn render_with_spans(
                     parts.push(format!("Shell: {path} (requested {requested})"));
                 }
             }
+        }
+        // A note from the shell itself (e.g. its directory was reset) is a
+        // sentence for the model, not metadata.
+        if let Some(Value::String(note)) = fields.remove("note") {
+            parts.push(note);
         }
         if let Some(error) = fields.remove("error") {
             parts.push(format!(
@@ -660,7 +680,14 @@ fn render_with_spans(
             if let Some(Value::String(text)) = fields.remove(key) {
                 if !text.is_empty() {
                     let budget = body_budget.map_or(text.len(), |budget| budget / streams);
-                    let (text, ranges) = preview_with_ranges(&text, budget);
+                    let (text, ranges) = if let Some(preview) = diff.take().filter(|_| index == 0) {
+                        preview
+                    } else if build {
+                        command_output_summary::build_body(&text, budget)
+                    } else {
+                        let (view, ranges) = preview_with_ranges(&text, budget);
+                        (view, ranges.parts().into())
+                    };
                     span_parts.push((index, label.len() + 2, ranges));
                     bodies.push(format!("{label}:\n{text}"));
                 }
@@ -716,7 +743,7 @@ fn tool_load_content(output: &str) -> Option<String> {
 }
 
 /// `cua_js` / `cua_js_reset` model-visible text: plain text without wrapper JSON
-/// or null/metadata fields (`fresh_vm`, `mime_type`, `screenshot_path`, `tool_calls`).
+/// or null/metadata fields (`fresh_vm`, `mime_type`, `tool_calls`).
 fn cua_js_model_content(output: &str) -> Option<String> {
     let (prefix, json) = output
         .strip_prefix("Error: ")
@@ -726,7 +753,7 @@ fn cua_js_model_content(output: &str) -> Option<String> {
         return None;
     };
     let suffix = &json[stream.byte_offset()..];
-    let formatted = crate::tools::cua_repl::format_cua_result_text(&value, false)?;
+    let formatted = crate::tools::cua_repl::format_cua_result_text(&value, true)?;
     let body = if formatted.is_empty() {
         "(ok)".to_owned()
     } else {
@@ -750,7 +777,7 @@ fn computer_control_model_content(output: &str) -> Option<String> {
     };
     let suffix = &json[stream.byte_offset()..];
     let formatted =
-        crate::tools::cua_repl::format_computer_control_result_text(&value, false)?;
+        crate::tools::cua_repl::format_computer_control_result_text(&value, true)?;
     let body = if formatted.is_empty() {
         "(ok)".to_owned()
     } else {
@@ -766,21 +793,37 @@ fn computer_control_model_content(output: &str) -> Option<String> {
 /// `WebSearch` model-visible plain text: keep query and result titles/URLs/snippets,
 /// dropping provider, model, response ID and usage metadata.
 fn web_search_model_content(output: &str) -> Option<String> {
-    let (prefix, json) = output
-        .strip_prefix("Error: ")
-        .map_or(("", output), |rest| ("Error: ", rest));
-    let mut stream = serde_json::Deserializer::from_str(json).into_iter::<Value>();
-    let Some(Ok(Value::Object(fields))) = stream.next() else {
-        return None;
-    };
-    let suffix = &json[stream.byte_offset()..];
+    let (prefix, fields, suffix) = split_json_object_output(output)?;
+    if let Some(groups) = fields.get("groups").and_then(Value::as_array) {
+        let mut sections = Vec::new();
+        for group in groups {
+            let query = group["query"].as_str()?;
+            let body = if let Some(error) = group["error"].as_str() {
+                format!("Error: {error}")
+            } else {
+                search_results_text(group["results"].as_array()?, None)
+            };
+            sections.push(format!("Query: {query}\n{body}"));
+        }
+        let dropped = fields.get("duplicates_dropped")?.as_u64()?;
+        sections.push(format!("Duplicate URLs dropped: {dropped}"));
+        return Some(finish_model_text(prefix, sections.join("\n\n"), suffix));
+    }
     let results = fields.get("results").and_then(Value::as_array)?;
     let query = fields
         .get("query")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let body = if results.is_empty() {
+    Some(finish_model_text(
+        prefix,
+        search_results_text(results, query),
+        suffix,
+    ))
+}
+
+fn search_results_text(results: &[Value], query: Option<&str>) -> String {
+    if results.is_empty() {
         match query {
             Some(q) => format!("No results found for \"{q}\"."),
             None => "No results found.".to_owned(),
@@ -824,11 +867,6 @@ fn web_search_model_content(output: &str) -> Option<String> {
         } else {
             lines.join("\n")
         }
-    };
-    if !prefix.is_empty() && !body.starts_with("Error") {
-        Some(format!("{prefix}{body}{suffix}"))
-    } else {
-        Some(format!("{body}{suffix}"))
     }
 }
 
@@ -996,6 +1034,17 @@ fn file_edit_model_content(output: &str) -> Option<String> {
             .map(str::to_owned)
             .unwrap_or_else(|| error.to_string());
         lines.push(format!("Error: {msg}"));
+    } else if let Some(success) = fields.get("success").and_then(Value::as_bool) {
+        // A result with only a status still drops its diff payload.
+        lines.push(if success { "Succeeded" } else { "Failed" }.to_owned());
+    } else if fields.contains_key("file_change") {
+        // Any other shape keeps its remaining fields, never the diff.
+        let rest: serde_json::Map<String, Value> = fields
+            .iter()
+            .filter(|(key, _)| key.as_str() != "file_change")
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        lines.push(Value::Object(rest).to_string());
     } else {
         return None;
     }
@@ -1111,7 +1160,12 @@ fn apply_patch_model_content(output: &str) -> Option<String> {
     if fields.get("changes_truncated") == Some(&Value::Bool(true)) {
         lines.push("(Diff details truncated)".to_owned());
     }
-    Some(finish_model_text(prefix, lines.join("\n"), suffix))
+    let text = lines.join("\n");
+    Some(finish_model_text(
+        prefix,
+        crate::fs::display_paths(&text).into_owned(),
+        suffix,
+    ))
 }
 
 /// `MySQL` / `Postgres` / `SQLite` model-visible plain text: emit raw TSV/query
@@ -1271,6 +1325,52 @@ pub(super) fn command_preview(
     command_preview_with_room(name, raw, root, metadata, enabled, 0, &mut None)
 }
 
+pub(super) fn bash_needs_spill(result: &Value) -> bool {
+    if result["backgrounded"] == true {
+        return false;
+    }
+    let streams = ["stdout", "stderr"].map(|key| result[key].as_str().unwrap_or(""));
+    let count = streams.iter().filter(|s| !s.is_empty()).count();
+    if count == 0 {
+        return false;
+    }
+    if result["stdout_truncated"] == true
+        || result["stderr_truncated"] == true
+        || streams
+            .iter()
+            .any(|s| s.len() > LONG_COMMAND_OUTPUT_BYTES / count)
+    {
+        return true;
+    }
+    let raw = result.to_string();
+    (raw.len() >= MODEL_TOOL_OUTPUT_BYTES
+        && render("Bash", &raw, None).len() > MODEL_TOOL_OUTPUT_BYTES)
+        || super::model_projection::has_qualifying_result("Bash", &raw)
+}
+
+fn saved_bash_note(root: Option<&Path>, metadata: Option<&CommandMetadata>) -> Option<String> {
+    let CommandMetadata::SavedBash { streams, .. } = metadata? else {
+        return None;
+    };
+    let directory = root?.join("cache/tool-outputs");
+    let mut note = String::new();
+    for (label, stream) in ["stdout", "stderr"].into_iter().zip(streams) {
+        if let Some(stream) = stream {
+            let state = if stream.capped {
+                ", file stops at the disk cap"
+            } else {
+                ", complete"
+            };
+            let path = super::model_projection::recovery_path(&directory.join(&stream.file));
+            note.push_str(&format!(
+                "\nSaved tool result ({label}, {} bytes{state}): {path}",
+                stream.bytes
+            ));
+        }
+    }
+    Some(note)
+}
+
 pub(crate) fn projected_command_notes(
     name: &str,
     raw: &str,
@@ -1281,12 +1381,16 @@ pub(crate) fn projected_command_notes(
     let Some(root) = root else {
         return String::new();
     };
-    if !is_shell_result(name) || raw.len() < LONG_COMMAND_OUTPUT_BYTES {
+    if !is_shell_result(name) || (name != "Bash" && raw.len() < LONG_COMMAND_OUTPUT_BYTES) {
         return String::new();
     }
     let metadata = id
         .and_then(|id| std::fs::read(metadata_path(root, id)).ok())
         .and_then(|v| serde_json::from_slice(&v).ok());
+    let mut notes = saved_bash_note(Some(root), metadata.as_ref()).unwrap_or_default();
+    if raw.len() < LONG_COMMAND_OUTPUT_BYTES {
+        return notes;
+    }
     let mut digest = None;
     command_preview_with_room(
         name,
@@ -1297,9 +1401,8 @@ pub(crate) fn projected_command_notes(
         0,
         &mut digest,
     );
-    let mut notes = String::new();
     let cleaned = render(name, raw, None);
-    if cleaned.len() > MODEL_TOOL_OUTPUT_BYTES {
+    if notes.is_empty() && cleaned.len() > MODEL_TOOL_OUTPUT_BYTES {
         if let Ok(path) =
             crate::performance::save_output_in(&root.join("cache/tool-outputs"), cleaned.as_bytes())
         {
@@ -1329,7 +1432,12 @@ fn command_preview_with_room(
     use command_output_summary::Stream;
     let shell_like = matches!(name, "Bash" | "Python");
     let capture = match metadata {
-        Some(CommandMetadata::Shell(s)) => Some(s),
+        Some(
+            CommandMetadata::Shell(s)
+            | CommandMetadata::SavedBash {
+                capture: Some(s), ..
+            },
+        ) => Some(s),
         _ => None,
     };
     let page_bytes = match metadata {
@@ -1337,34 +1445,46 @@ fn command_preview_with_room(
         _ => None,
     };
     let cleaned = render(name, raw, None);
-    let mut spans = [None, None];
-    let draft = if shell_like && root.is_some() {
-        render_with_spans(name, raw, Some(LONG_COMMAND_OUTPUT_BYTES), &mut spans)
-    } else {
-        if shell_like {
-            render_with_spans(name, raw, None, &mut spans);
-        }
-        cleaned.clone()
+    let saved_note = saved_bash_note(root, metadata);
+    let retain = |build: bool, diff| {
+        let limit = MODEL_TOOL_OUTPUT_BYTES - reserved;
+        let mut spans = [None, None];
+        let draft = if shell_like {
+            render_with_spans(
+                name,
+                raw,
+                root.map(|_| LONG_COMMAND_OUTPUT_BYTES),
+                build,
+                diff,
+                &mut spans,
+            )
+        } else {
+            cleaned.clone()
+        };
+        let (view, retained) = match (root, &saved_note) {
+            (_, Some(note)) => {
+                let (text, ranges) = preview_with_ranges(&draft, limit.saturating_sub(note.len()));
+                (format!("{text}{note}"), Some(ranges))
+            }
+            (Some(root), None) => retain_tool_output_with_ranges(root, &cleaned, &draft, limit),
+            (None, None) => (draft.clone(), Some(PreviewRanges::whole(draft.len()))),
+        };
+        (view, retained, spans)
     };
-    let retain = |limit| match root {
-        Some(root) => retain_tool_output_with_ranges(root, &cleaned, &draft, limit),
-        None => (draft.clone(), Some(PreviewRanges::whole(draft.len()))),
-    };
-    let (mut base, retained) = retain(MODEL_TOOL_OUTPUT_BYTES - reserved);
     if !enabled {
-        return base;
+        return retain(false, None).0;
     }
     let task = matches!(name, "TaskGet" | "TaskOutput");
     let json = raw.strip_prefix("Error: ").unwrap_or(raw);
     let mut input = serde_json::Deserializer::from_str(json).into_iter::<Value>();
     let Some(Ok(value @ Value::Object(_))) = input.next() else {
-        return base;
+        return retain(false, None).0;
     };
     if task && value["metadata"]["interaction"] == "pty" {
-        return base;
+        return retain(false, None).0;
     }
     if !shell_like && value.get("model_output_summary").is_some() {
-        return base;
+        return retain(false, None).0;
     }
     let json_end = raw.len() - json.len() + input.byte_offset();
     // TaskGet renders managed-shell result strings as stdout, which can itself
@@ -1508,14 +1628,27 @@ fn command_preview_with_room(
         })
     });
     if !crate::performance::command_output::qualifies(bytes) {
-        return base;
+        return retain(false, None).0;
     }
 
+    use crate::performance::command_lines::build_progress::{kind, records};
+    let build = name == "Bash"
+        && root.is_some()
+        && streams
+            .iter()
+            .any(|(_, s)| records(s.text).any(|r| kind(r).is_some()));
+    let diff = if name == "Bash" && root.is_some() && value["stdout_truncated"] != true {
+        let budget = LONG_COMMAND_OUTPUT_BYTES / if stderr.is_empty() { 1 } else { 2 };
+        git_diff_preview::preview(stdout, budget)
+    } else {
+        None
+    };
+    let (mut base, retained, mut spans) = retain(build, diff);
     let json_result = !shell_like && base == raw && base.len() <= MODEL_TOOL_OUTPUT_BYTES;
     let outer = retained.unwrap_or_else(|| {
         if shell_like {
             // Without a spill, the retained result is the full cleaned output.
-            render_with_spans(name, raw, None, &mut spans);
+            render_with_spans(name, raw, None, false, None, &mut spans);
         }
         PreviewRanges::whole(cleaned.len())
     });
@@ -1598,7 +1731,7 @@ fn command_preview_with_room(
             && !base.contains(&format!(r#""duration_ms":{ms}"#))
             && !base.contains(&format!("duration_ms: {ms}"))
     });
-    let summary = command_output_summary::summarize(&streams, duration_ms, &base);
+    let summary = command_output_summary::summarize(&streams, duration_ms, &base, build);
     if summary.is_empty() {
         return base;
     }
@@ -1748,7 +1881,7 @@ fn visible_ranges(
     outer: &PreviewRanges,
 ) -> Vec<Range<usize>> {
     let mut visible = Vec::new();
-    for (inner, offset) in span.ranges.parts() {
+    for (inner, offset) in &span.ranges {
         let start = span.start + offset;
         for (kept, _) in outer.parts() {
             for source in sources {
@@ -1810,6 +1943,10 @@ fn shell_matches(requested: &str, shell_path: &str) -> bool {
 #[cfg(test)]
 #[path = "tests/model_projection_tests.rs"]
 mod projection_tests;
+
+#[cfg(all(test, unix))]
+#[path = "tests/bash_spill_tests.rs"]
+mod bash_spill_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1909,7 +2046,7 @@ mod tests {
         let rendered = render("Bash", &switched, None);
         assert_eq!(
             rendered,
-            "cwd changed to: /repo/HuLa\nduration_ms: 19\nstdout:\na\n"
+            "cwd changed to: /repo/HuLa\nstdout:\na\n"
         );
         assert!(!rendered.contains("Metadata:"), "{rendered}");
     }
@@ -2447,11 +2584,21 @@ mod tests {
     }
 
     #[test]
+    fn bash_todo_snapshot_is_not_repeated_in_model_output() {
+        let raw = json!({"stdout":"No todos.","exit_code":0,"todo_snapshot":[]}).to_string();
+        assert_eq!(render("Bash", &raw, None), "No todos.");
+    }
+
+    #[test]
     fn model_tool_output_keeps_unknown_fields_in_metadata() {
-        let raw = json!({"stdout":"ok\n","stderr":"","exit_code":0,"success":true,"shell":"bash","shell_path":"/bin/bash","task_id":"task-1","note":"kept"}).to_string();
+        let raw = json!({"stdout":"ok\n","stderr":"","exit_code":0,"success":true,"shell":"bash","shell_path":"/bin/bash","task_id":"task-1","note":"Shell cwd was reset to /repo","duration_ms":1459}).to_string();
         let rendered = render("Bash", &raw, None);
-        assert!(rendered.starts_with("Metadata: {"), "{rendered}");
-        assert!(rendered.contains("\"note\":\"kept\""), "{rendered}");
+        assert!(
+            rendered.starts_with("Shell cwd was reset to /repo\nMetadata: {"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("\"note\""), "{rendered}");
+        assert!(!rendered.contains("duration_ms"), "{rendered}");
         assert!(rendered.contains("\"task_id\":\"task-1\""), "{rendered}");
         assert!(rendered.ends_with("stdout:\nok\n"), "{rendered}");
         assert!(!rendered.contains("shell_path"), "{rendered}");
@@ -2810,7 +2957,7 @@ mod tests {
         let rendered = render("cua_js", &raw, None);
         assert_eq!(
             rendered,
-            "{\"apiKeys\":[\"listApps\",\"createDesktop\"]}\nline two"
+            "[New JS runtime: no variables from earlier calls.]\n{\"apiKeys\":[\"listApps\",\"createDesktop\"]}\nline two"
         );
         assert!(!rendered.contains("fresh_vm"));
         assert!(!rendered.contains("mime_type"));
@@ -2847,10 +2994,9 @@ mod tests {
             "error": "ReferenceError: x is not defined"
         })
         .to_string();
-        assert_eq!(
-            render("cua_js", &format!("Error: {err}"), None),
-            "Error: ReferenceError: x is not defined"
-        );
+        let rendered = render("cua_js", &format!("Error: {err}"), None);
+        assert!(rendered.starts_with("Error: ReferenceError: x is not defined\n"));
+        assert!(rendered.contains("ToolLoad does not restore JS variables"));
 
         let reset = serde_json::json!({
             "success": true,

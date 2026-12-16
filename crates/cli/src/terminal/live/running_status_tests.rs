@@ -145,15 +145,30 @@ fn todos_are_pinned_to_the_running_status_not_appended_to_scrollback() {
     frame.draw_at(&mut state, size).unwrap();
     let rows = rendered(&frame);
     let status = rows.iter().position(|line| line.contains("… (")).unwrap();
-    assert_eq!(rows[status - 3..status], ["Todos (0 completed, 1 in progress, 1 to do)", "[~]  #1  first", "[ ]  #2  second"]);
+    assert_eq!(
+        rows[status - 4..status],
+        ["Todos (0 completed, 1 in progress, 1 to do)", "[~]  #1  first", "[ ]  #2  second", ""]
+    );
+    let expanded = frame.composer_height;
     assert!(frame.scrollback.all().is_empty());
 
     state.todos_collapsed = true;
     frame.draw_at(&mut state, size).unwrap();
     assert!(!rendered(&frame).iter().any(|line| line.starts_with("Todos (")));
+    assert_eq!(frame.composer_height + 4, expanded);
     state.todos_collapsed = false;
+    // One physical row is reserved for the cursor. Remove the spacer before an item.
+    let short = (size.0, expanded as u16);
+    frame.size = short;
+    frame.draw_at(&mut state, short).unwrap();
+    let rows = rendered(&frame);
+    let status = rows.iter().position(|line| line.contains("… (")).unwrap();
+    assert_eq!(rows[status - 1], "[ ]  #2  second");
+    assert_eq!(frame.composer_height, expanded - 1);
     state.todos.clear();
+    frame.size = size;
     frame.draw_at(&mut state, size).unwrap();
+    assert_eq!(frame.composer_height + 4, expanded);
     assert!(!rendered(&frame).iter().any(|line| line.contains("#2  second")));
 }
 

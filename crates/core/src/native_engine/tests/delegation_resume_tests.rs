@@ -89,6 +89,50 @@ fn fixture() -> (
     let parent = store.create(&cwd, "fixture", "fixture").unwrap();
     (temp, context, store, parent, cwd)
 }
+
+#[tokio::test]
+async fn paused_project_memory_blocks_delegation_but_not_an_independent_session() {
+    use crate::services::memory_files::suspension_warning;
+
+    let (temp, context, store, parent, cwd) = fixture();
+    let (url, api, server) = endpoint().await;
+    let bound = crate::services::memory_files::FileMemory::session(&context, &parent).unwrap();
+    let host = owner(&context, &parent, &cwd, &url, Default::default());
+    let original = host.execute_delegated(&json!({"prompt":"original"})).await.unwrap();
+    let before = context.db.conversations().unwrap().len();
+    let git = std::process::Command::new("git")
+        .args(["init", "--separate-git-dir"])
+        .arg(temp.path().join("separate.git"))
+        .arg(&cwd)
+        .output().unwrap();
+    assert!(git.status.success(), "{}", String::from_utf8_lossy(&git.stderr));
+    let warning = suspension_warning(&context, &parent).unwrap().unwrap();
+
+    for input in [
+        json!({"prompt":"foreground"}),
+        json!({"prompt":"background", "run_in_background":true}),
+        json!({"prompt":"fork", "agent_type":"fork"}),
+        json!({"prompt":"worktree", "isolation":"worktree"}),
+        json!({"prompt":"resume", "resume":original["session_id"]}),
+    ] {
+        let error = host.execute_delegated(&input).await.unwrap_err();
+        assert!(error.to_string().contains(&warning), "{input}: {error:#}");
+    }
+    let script = json!({"script":"export const meta = {name:'test'}; await agent('inspect')"});
+    let error = host.execute_script_workflow(&script).await.unwrap_err();
+    assert!(error.to_string().contains(&warning), "{error:#}");
+    let error = host.run_builtin_inner("DeepSeekCode", &json!({"prompt":"inspect"}), cwd.to_str().unwrap(), true).await.unwrap_err();
+    assert!(error.to_string().contains(&warning), "{error:#}");
+
+    assert_eq!(api.requests.lock().unwrap().len(), 1);
+    assert_eq!(context.db.conversations().unwrap().len(), before);
+    let independent = store.create(&cwd, "fixture", "fixture").unwrap();
+    assert_ne!(crate::services::memory_files::FileMemory::session(&context, &independent).unwrap().scope, bound.scope);
+    assert!(suspension_warning(&context, &independent).unwrap().is_none());
+    assert_eq!(suspension_warning(&context, &parent).unwrap(), Some(warning));
+    server.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn foreground_agent_executes_from_parent_on_default_worker_stack() {
     let (_temp, context, store, parent, cwd) = fixture();
@@ -551,6 +595,61 @@ async fn memory_maintenance_child_obeys_agent_denial_and_has_no_tools() {
     assert_eq!(requests.len(), 1);
     assert!(requests[0]["tools"].as_array().is_none_or(Vec::is_empty));
     assert!(registry.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn maintain_memory_runs_in_background_without_blocking_or_foreground_events() {
+    use crate::permissions::PermissionMode;
+    use crate::services::memory_files::FileMemory;
+    use crate::services::memory_maintenance::LIMIT;
+    use std::time::Duration;
+
+    let (_temp, context, _store, parent, cwd) = fixture();
+    let (url, api, server) = endpoint().await;
+    api.block.store(true, Ordering::SeqCst);
+    let registry: OwnedChildren = Default::default();
+    let permissions = crate::runtime::default_permissions();
+    permissions.set_mode(PermissionMode::BypassPermissions);
+
+    let memory = FileMemory::session(&context, &parent).unwrap();
+    std::fs::create_dir_all(&memory.directory).unwrap();
+    for index in 0..=LIMIT {
+        let filename = format!("entry-{index:03}.md");
+        std::fs::write(
+            memory.directory.join(&filename),
+            format!("---\nname: entry-{index:03}\ndescription: desc {index}\nmetadata:\n  type: user\n---\nbody {index}\n"),
+        )
+        .unwrap();
+    }
+    assert_eq!(memory.overflow_scopes().unwrap().len(), 1);
+    let lease = context.db.executor_history(&parent).unwrap().execution_lease().unwrap().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let mut executor = owner(&context, &parent, &cwd, &url, registry)
+        .with_permission_manager(permissions)
+        .with_file_memory(memory);
+    executor.execution_lease = Some(Arc::new(lease));
+    executor.event_tx = tx;
+
+    // Even while the mock LLM endpoint is blocked, maintain_memory returns immediately.
+    tokio::time::timeout(Duration::from_secs(2), executor.maintain_memory())
+        .await
+        .expect("maintain_memory must not block on the model request")
+        .unwrap();
+
+    // The background review must reach the mock endpoint without emitting any
+    // foreground AgentProgress event on the parent turn's channel.
+    tokio::time::timeout(Duration::from_secs(5), api.started.notified())
+        .await
+        .expect("background memory-review request did not start");
+    while let Ok(event) = rx.try_recv() {
+        assert!(
+            !matches!(event, EngineEvent::AgentProgress { .. }),
+            "background memory-review must not emit foreground AgentProgress: {event:?}"
+        );
+    }
+
+    api.release.notify_one();
     server.abort();
 }
 

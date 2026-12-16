@@ -1,8 +1,7 @@
 import { render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-import ToolCallDisplay from './ToolCallDisplay';
 import ToolDiffView, { shouldUseDiffView } from './ToolDiffView';
-import AssistantMessage from './chat/AssistantMessage';
+import AssistantResponse from '../features/trajectory/AssistantResponse';
 
 vi.mock('./MarkdownRenderer', () => ({ default: () => null }));
 
@@ -74,22 +73,10 @@ describe('Node tool display', () => {
     expect(shouldUseDiffView('NodeRepl', { code })).toBe(false);
   });
 
-  it('shows Run Node in the grouped tool summary and opens the interpreter view', () => {
-    const tool = { id: 'n1', name: 'Node', input, result: structured, status: 'done', isExpanded: true };
-    render(<ToolCallDisplay toolCalls={[{ isToolCallsExpanded: true, toolCalls: [tool] }]} msgIdx={0} messagesLength={1} loading={false}
-      visibleToolCalls={[tool]} isToolCallsExpanded onSetMessages={vi.fn()} />);
-    expect(screen.getByText('Run Node')).toBeInTheDocument();
-    expect(screen.getByText('javascript')).toBeInTheDocument();
-    expect(screen.getByText((_text, element) => element?.tagName === 'PRE' && element.textContent === code)).toBeInTheDocument();
-    expect(screen.getByLabelText('stdout')).toHaveTextContent('true');
-  });
-
-  it('shows Run Node in the assistant tool-call summary with the bounded title', () => {
-    const tool = { id: 'n2', name: 'Node', input, result: structured, status: 'done', isExpanded: true };
-    render(<AssistantMessage msg={{ content: '', toolCalls: [tool], isToolCallsExpanded: true }} idx={0} messagesLength={1}
-      loading={false} isExpanded={false} compactStatus={{ state: 'idle' }} onSetMessages={vi.fn()} onToggleExpand={vi.fn()} />);
-    expect(screen.getByText('Run Node')).toBeInTheDocument();
-    expect(screen.getAllByText('Inspect package | node/demo.cjs').length).toBeGreaterThan(0);
-    expect(screen.getByText('javascript')).toBeInTheDocument();
+  it('shows the bounded Node title and full code in the assistant response', () => {
+    const view = render(<AssistantResponse blocks={[{ type: 'tool_call', id: 'n2', name: 'Node', input }]} />);
+    expect(screen.getByText('Node(Inspect package | node/demo.cjs)')).toBeInTheDocument();
+    expect(screen.getByText('Tool call · n2')).toBeInTheDocument();
+    expect(view.container.textContent).toContain('console.log(fs.existsSync');
   });
 });

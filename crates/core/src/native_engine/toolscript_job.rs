@@ -108,6 +108,8 @@ pub struct JobSpec {
     pub data_dir: String,
     pub settings_path: String,
     pub loaded_tools: Vec<String>,
+    #[serde(default)]
+    pub edit_tool_profile: crate::services::customization::EditToolProfile,
     pub reasoning: ReasoningMode,
     pub permission_mode: String,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -387,11 +389,11 @@ pub(super) async fn start_bound_job(
 
     let executable = match std::env::var_os(WORKER_EXE_ENV)
         .map(PathBuf::from)
-        .or_else(|| std::env::current_exe().ok())
+        .map_or_else(crate::executable::private, Ok)
     {
-        Some(executable) => executable,
-        None => {
-            let message = "Cannot locate the host executable for the ToolScript owner".to_owned();
+        Ok(executable) => executable,
+        Err(error) => {
+            let message = error.to_string();
             return Err(
                 record_start_failure(root, &spec.session, &id, &directory, &message, true).await,
             );
@@ -418,7 +420,9 @@ pub(super) async fn start_bound_job(
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000 | 0x00000200);
     }
-    let mut child = match crate::foreground::launch(|| command.spawn()) {
+    let mut child = match crate::foreground::launch(|| {
+        command.spawn().map_err(crate::executable::start_error)
+    }) {
         Ok(child) => child,
         Err(error) => {
             let message = format!("Starting the ToolScript owner: {error}");
@@ -997,6 +1001,11 @@ async fn run_script(directory: &Path, spec: &JobSpec, state: &mut JobState) -> R
         spec.reasoning.clone(),
     )
     .with_conv_id(spec.session.clone())
+    .with_browser(if spec.exposed_tools.as_ref().is_some_and(|tools| tools.iter().any(|t| t == "Browser")) {
+        crate::tools::browser::Backend::probe().await
+    } else {
+        None
+    })
     .with_executor_history(history.clone())?
     .with_parent_message_id_option(spec.assistant_id.clone())
     .with_durable_super_agent(crate::super_agent::crp::ToolRuntime {
@@ -1005,6 +1014,7 @@ async fn run_script(directory: &Path, spec: &JobSpec, state: &mut JobState) -> R
         session_id: spec.session.clone(),
     })?
     .with_search_config_path(PathBuf::from(&spec.settings_path))
+    .with_edit_tool_profile(spec.edit_tool_profile)
     .with_permission_manager(permissions)
     .with_loaded_tools(spec.loaded_tools.iter().cloned());
     if let Some(allowed) = &spec.allowed_tools {
@@ -1662,6 +1672,7 @@ mod j1_tests {
             data_dir: directory.to_string_lossy().into_owned(),
             settings_path: directory.join("config.json").to_string_lossy().into_owned(),
             loaded_tools: Vec::new(),
+            edit_tool_profile: Default::default(),
             reasoning: ReasoningMode::Standard,
             permission_mode: "ask".into(),
             member_launch_rules: Default::default(),

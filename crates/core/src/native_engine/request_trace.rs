@@ -165,12 +165,12 @@ impl RequestTrace {
     /// A provider error event is remote data: it is reduced here, before the
     /// snapshot, the emitted event or the stored session can see it.
     fn observe_error(&mut self, event: &Value) {
-        let Some(error) = event.get("error").filter(|error| !error.is_null()) else {
+        if event["error"].is_null() {
             return;
-        };
+        }
         let content_started = !self.blocks.is_empty();
         self.remote_failure = Some(crate::performance::RequestFailure::remote_event(
-            error,
+            event,
             None,
             None,
             content_started,

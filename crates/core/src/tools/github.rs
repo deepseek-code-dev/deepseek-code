@@ -18,35 +18,181 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
 
+mod create;
+mod pr_context;
+mod pr_reads;
+mod prepare;
+mod review_threads;
+mod status;
+
+pub(crate) use create::push_approval_input;
+
 /// The operations this tool exposes. Anything else is refused before running.
 const OPERATIONS: &[&str] = &[
-    "repo_view",
-    "issue_list",
-    "issue_view",
     "issue_create",
     "issue_comment",
-    "pr_list",
-    "pr_view",
+    "pr_status",
+    "pr_prepare",
     "pr_create",
     "pr_comment",
     "pr_merge",
+    "pr_review_threads",
+    "pr_reply",
+    "pr_resolve_thread",
 ];
 
-const READ_OPERATIONS: &[&str] = &[
-    "repo_view",
-    "issue_list",
-    "issue_view",
-    "pr_list",
-    "pr_view",
+const READ_OPERATIONS: &[&str] = &["pr_status", "pr_prepare", "pr_review_threads"];
+
+/// Literal shell command and its typed replacement. Reads and unsupported gh
+/// commands deliberately do not appear in this table.
+pub(crate) const COVERED_GH_WRITES: &[(&str, &str)] = &[
+    ("gh issue create", "issue_create"),
+    ("gh issue comment", "issue_comment"),
+    ("gh pr create", "pr_create"),
+    ("gh pr comment", "pr_comment"),
+    ("gh pr merge", "pr_merge"),
 ];
 
-const WRITE_OPERATIONS: &[&str] = &[
-    "issue_create",
-    "issue_comment",
-    "pr_create",
-    "pr_comment",
-    "pr_merge",
-];
+pub(crate) fn canonical_gh_command(operation: &str) -> Option<&'static str> {
+    COVERED_GH_WRITES
+        .iter()
+        .find_map(|&(command, op)| (op == operation).then_some(command))
+}
+
+pub(crate) fn covered_gh_write(command: &str) -> Option<&'static str> {
+    inspect_gh_script(command, false, 0)
+}
+
+pub(crate) fn covered_gh_write_powershell(command: &str) -> Option<&'static str> {
+    inspect_gh_script(command, true, 0)
+}
+
+/// Syntactic recognition, not evaluation: never resolve aliases, variables, or
+/// arbitrary programs. Reuse the danger filter's tokenizer so that arguments
+/// stay data and command substitutions can be checked as separate scripts.
+fn inspect_gh_script(command: &str, powershell: bool, depth: usize) -> Option<&'static str> {
+    use super::dangerous_command::{tokenize, Token};
+    if depth > 32 {
+        return None;
+    }
+    let (tokens, nested) = tokenize(command, Some(powershell));
+    let mut words = Vec::new();
+    let mut redirect = false;
+    for token in &tokens {
+        match token {
+            Token::Redirect => redirect = true,
+            Token::Word(_, _) if redirect => redirect = false,
+            Token::Word(word, true)
+                if !powershell
+                    && words.is_empty()
+                    && (assignment(word)
+                        || matches!(
+                            word.as_str(),
+                            "{" | "if" | "then" | "elif" | "else" | "while" | "until" | "do" | "!"
+                        )) =>
+            {
+                ()
+            }
+            Token::Word(word, _) => words.push(word.as_str()),
+            Token::Separator(_) => {
+                if let Some(op) = inspect_gh_words(&words, depth) {
+                    return Some(op);
+                }
+                words.clear();
+                redirect = false;
+            }
+        }
+    }
+    inspect_gh_words(&words, depth).or_else(|| {
+        nested
+            .iter()
+            .find_map(|s| inspect_gh_script(s, powershell, depth + 1))
+    })
+}
+
+fn assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .enumerate()
+                .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || i != 0 && b.is_ascii_digit())
+    })
+}
+
+fn inspect_gh_words(mut words: &[&str], depth: usize) -> Option<&'static str> {
+    while let Some((&word, args)) = words.split_first() {
+        let exe = word.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+        match exe.strip_suffix(".exe").unwrap_or(&exe) {
+            "env" => {
+                words = args;
+                loop {
+                    words = match words {
+                        ["-i" | "--ignore-environment" | "-", rest @ ..] => rest,
+                        ["-u" | "--unset" | "-C" | "--chdir", _, rest @ ..] => rest,
+                        [opt, rest @ ..]
+                            if opt.starts_with("--unset=")
+                                || opt.starts_with("--chdir=")
+                                || opt.starts_with("-u")
+                                || opt.starts_with("-C") =>
+                        {
+                            rest
+                        }
+                        ["--", rest @ ..] => {
+                            words = rest;
+                            break;
+                        }
+                        _ => break,
+                    };
+                }
+                while let [var, rest @ ..] = words {
+                    if !var.contains('=') {
+                        break;
+                    }
+                    words = rest;
+                }
+            }
+            "command" | "time" | "exec" => {
+                words = match (word, args) {
+                    ("command", ["-p", rest @ ..])
+                    | ("time", ["-p", rest @ ..])
+                    | (_, ["--", rest @ ..]) => rest,
+                    _ => args,
+                };
+            }
+            "bash" | "sh" | "zsh" | "brush" => {
+                let flag = args
+                    .iter()
+                    .take_while(|a| a.starts_with('-'))
+                    .position(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'))?;
+                return inspect_gh_script(args.get(flag + 1)?, false, depth + 1);
+            }
+            "pwsh" | "powershell" => {
+                let flag = args.iter().position(|a| {
+                    a.eq_ignore_ascii_case("-command") || a.eq_ignore_ascii_case("-c")
+                })?;
+                return inspect_gh_script(&args[flag + 1..].join(" "), true, depth + 1);
+            }
+            "gh" => {
+                let mut args = args.iter().copied();
+                let mut next = || loop {
+                    let arg = args.next()?;
+                    if matches!(arg, "-R" | "--repo") {
+                        args.next()?;
+                    } else if !arg.starts_with("--repo=") && !arg.starts_with("-R") {
+                        return Some(arg);
+                    }
+                };
+                let (group, action) = (next()?, next()?);
+                return COVERED_GH_WRITES.iter().find_map(|&(command, op)| {
+                    command.split(' ').skip(1).eq([group, action]).then_some(op)
+                });
+            }
+            _ => return None,
+        }
+    }
+    None
+}
 
 /// Whether an operation only reads. The permission layer treats a read here like
 /// any other read-only tool and a write like any other mutation.
@@ -73,35 +219,55 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_STDERR: usize = 4 * 1024;
 const DEFAULT_PER_PAGE: u32 = 30;
 const MAX_PER_PAGE: u32 = 100;
-const MAX_PAGE: u32 = 10_000;
 
 pub(super) fn definition() -> super::ToolDefinition {
     super::ToolDefinition {
-        summary: Some("Read and write GitHub issues, pull requests and repository details through the gh CLI".into()),
+        summary: Some("GitHub workflows and writes; use gh in Bash for plain reads".into()),
         name: "GitHub".into(),
-        description: "Read and write GitHub issues, pull requests and repository details through the `gh` CLI already installed and signed in on this machine. Supported operations: repo_view; issue_list, issue_view, issue_create, issue_comment; pr_list, pr_view, pr_create, pr_comment, pr_merge. Reads return normalized JSON; issue_list and pr_list are paginated with page/per_page and report next_page when GitHub has more; only issue_list accepts a labels filter. Writes pass the body literally on stdin, report a URL and identifier, and are never retried: a timeout or transport failure after submission returns outcome:\"unknown\" because repeating it could create a duplicate. Use repo:\"owner/name\" for another repository; omitting it uses the session's current directory. merge always names a method, accepts match_head_commit as a safety guard, and reports \"accepted\" unless a follow-up read shows the merge completed. Every mutation needs the normal approval; loading this tool does not authorize a write.".into(),
+        description: "Use GitHub for workflows and writes through the signed-in gh CLI; use gh in Bash for other reads. Prepare and open PRs (pr_prepare, pr_create), check state, checks and failed logs (pr_status), work through review threads (pr_review_threads, pr_reply, pr_resolve_thread), comment or merge (pr_comment, pr_merge), and create or comment on issues (issue_create, issue_comment). For repository details, issue and PR lists or views, diffs, gh api reads and workflow runs, use Bash. Each write needs normal approval and is never retried. A timeout or transport failure after submission can leave the outcome unknown; check GitHub before trying again.".into(),
         input_schema: json!({
             "type":"object",
             "properties":{
-                "operation":{"type":"string","enum":OPERATIONS,"description":"Which GitHub operation to run."},
+                "operation":{"type":"string","enum":OPERATIONS,"description":"Use pr_prepare before opening a PR to inspect auth, fork/target, local and remote head, comparison, existing PRs and templates. pr_create reuses an existing open PR to the same base; otherwise the head must already match or push must be true."},
                 "repo":{"type":"string","pattern":"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$","description":"Repository as owner/name. Omit to use the repository of the current directory."},
-                "number":{"type":"integer","minimum":1,"description":"Issue or pull request number. Required by issue_view, issue_comment, pr_view, pr_comment and pr_merge."},
+                "number":{"type":"integer","minimum":1,"description":"Issue or pull request number. Required by issue_comment, pr_comment, pr_merge and pr_review_threads. Omit for pr_status to use the current branch."},
+                "log_lines":{"type":"integer","minimum":0,"maximum":status::MAX_LOG_LINES,"default":status::DEFAULT_LOG_LINES,"description":"For pr_status, last lines per failed Actions log (also byte-limited). Use 0 to skip fetching logs."},
+                "thread_id":{"type":"string","description":"Review thread node ID returned by pr_review_threads (not a comment ID). Required for pr_reply and pr_resolve_thread."},
+                "include_resolved":{"type":"boolean","default":false,"description":"For pr_review_threads, also return resolved threads. By default only unresolved threads are shown, including outdated ones."},
+                "cursor":{"type":"string","description":"For pr_review_threads, pass next_cursor from the previous page. Omit for the first page."},
+                "resolve":{"type":"boolean","default":true,"description":"For pr_resolve_thread, true marks the thread resolved; false reopens it."},
                 "title":{"type":"string","description":"Title for issue_create or pr_create."},
-                "body":{"type":"string","description":format!("Body text for create or comment. Sent literally on stdin; at most {MAX_WRITE_BODY} bytes. pr_merge does not take a body.")},
-                "labels":{"type":"array","items":{"type":"string"},"maxItems":20,"description":"Labels to add on create, or to filter issue_list by. pr_list does not accept labels: the GitHub REST pull request list has no label parameter, so passing labels with pr_list is refused before gh runs."},
-                "state":{"type":"string","enum":["open","closed","all"],"default":"open","description":"State filter for issue_list and pr_list."},
-                "base":{"type":"string","description":"Base branch for pr_create."},
-                "head":{"type":"string","description":"Head branch for pr_create."},
+                "body":{"type":"string","description":format!("Body text for create, comment or pr_reply. Replies require non-blank text. Sent on stdin; at most {MAX_WRITE_BODY} bytes. pr_merge does not take a body.")},
+                "labels":{"type":"array","items":{"type":"string"},"maxItems":20,"description":"Labels to add with issue_create or pr_create."},
+                "base":{"type":"string","description":"Base branch for pr_prepare/pr_create. Defaults to the target's default branch; target defaults to the fork parent or current repository."},
+                "head":{"type":"string","description":"Local head branch for pr_prepare/pr_create; defaults to the current branch. Fork heads are qualified automatically."},
+                "push":{"type":"boolean","default":false,"description":"For pr_create, push the local branch to the head repository before creating, with gh's git protocol and without force."},
+                "draft":{"type":"boolean","default":false,"description":"For pr_create, open the PR as a draft."},
+                "approval_summary":{"type":"string","description":"Filled by the approval host for pr_create with push. Omit on tool calls. If supplied it must match the resolved push destination."},
                 "merge_method":{"type":"string","enum":["merge","squash","rebase"],"default":"merge","description":"How pr_merge combines the commits. There is no force, admin or branch-deletion option."},
                 "match_head_commit":{"type":"string","description":"Commit SHA the pull request head must still match for pr_merge to proceed."},
-                "page":{"type":"integer","minimum":1,"maximum":MAX_PAGE,"default":1,"description":"Page number for issue_list and pr_list."},
-                "per_page":{"type":"integer","minimum":1,"maximum":MAX_PER_PAGE,"default":DEFAULT_PER_PAGE,"description":format!("Items per page for list operations, 1..={MAX_PER_PAGE}.")},
+                "per_page":{"type":"integer","minimum":1,"maximum":MAX_PER_PAGE,"default":DEFAULT_PER_PAGE,"description":"Review threads per page for pr_review_threads."},
                 "timeout_secs":{"type":"integer","minimum":1,"maximum":MAX_TIMEOUT_SECS,"default":DEFAULT_TIMEOUT_SECS,"description":"How long gh may run before it is stopped."}
             },
             "required":["operation"],
             "additionalProperties":false
         }),
     }
+}
+
+/// Migration guidance for old tool calls. Never execute these commands here.
+pub(crate) fn removed_read_message(operation: &str) -> Option<String> {
+    let command = match operation {
+        "repo_view" => "gh repo view --json nameWithOwner,url,defaultBranchRef",
+        "issue_list" => "gh issue list --json number,title,state",
+        "issue_view" => "gh issue view <n> --json number,title,state,body",
+        "pr_list" => "gh pr list --json number,title,state",
+        "pr_view" => "gh pr view <n> --json number,title,state,body",
+        _ => return None,
+    };
+    Some(format!(
+        "{operation} was removed: run \"{command}\" in Bash"
+    ))
 }
 
 /// Runs one operation with the `gh` found on PATH.
@@ -115,11 +281,14 @@ pub(super) async fn execute(input: Value, cwd: &str) -> Result<Value> {
 pub(super) async fn execute_with(program: Option<&Path>, input: Value, cwd: &str) -> Result<Value> {
     let operation = input["operation"]
         .as_str()
-        .context("operation is required")?
+        .with_context(|| format!("operation is required; one of: {}", OPERATIONS.join(", ")))?
         .to_owned();
+    if let Some(message) = removed_read_message(&operation) {
+        bail!(message);
+    }
     ensure!(
         is_known_operation(&operation),
-        "Unsupported GitHub operation {operation}; supported operations are {}",
+        "Unsupported GitHub operation {operation}; one of: {}",
         OPERATIONS.join(", ")
     );
     let program = match program {
@@ -133,11 +302,14 @@ pub(super) async fn execute_with(program: Option<&Path>, input: Value, cwd: &str
             .unwrap_or(DEFAULT_TIMEOUT_SECS)
             .clamp(1, MAX_TIMEOUT_SECS),
     );
-    if READ_OPERATIONS.contains(&operation.as_str()) {
-        return read(&program, cwd, &operation, repo.as_deref(), &input, timeout).await;
+    let repo = repo.as_deref();
+    match operation.as_str() {
+        "pr_prepare" => Box::pin(prepare::read(&program, cwd, repo, &input, timeout)).await,
+        "pr_status" => status::read(&program, cwd, repo, &input, timeout).await,
+        "pr_review_threads" => review_threads::list(&program, cwd, repo, &input, timeout).await,
+        "pr_create" => Box::pin(create::execute(&program, cwd, repo, &input, timeout)).await,
+        _ => write(&program, cwd, &operation, repo, &input, timeout).await,
     }
-    debug_assert!(WRITE_OPERATIONS.contains(&operation.as_str()));
-    write(&program, cwd, &operation, repo.as_deref(), &input, timeout).await
 }
 
 /// A structured, actionable result instead of a panic when `gh` is absent.
@@ -226,26 +398,6 @@ fn labels(input: &Value) -> Result<Vec<String>> {
         .collect()
 }
 
-/// `labels` is a valid filter only for the issue list. The REST pull request
-/// list (`GET /repos/{owner}/{repo}/pulls`) accepts state, head, base, sort,
-/// direction, per_page and page but no label parameter, so forwarding one would
-/// silently return unfiltered pull requests. Refuse it here, before any process
-/// starts, instead of pretending the filter was applied.
-fn ensure_labels_supported(operation: &str, labels: &[String]) -> Result<()> {
-    ensure!(
-        operation != "pr_list" || labels.is_empty(),
-        "pr_list does not support labels: the GitHub REST pull request list has no label filter, so the query would return unfiltered results. This tool cannot filter pull requests by label; issue_list labels apply only to issues."
-    );
-    Ok(())
-}
-
-fn page(input: &Value) -> u32 {
-    input["page"]
-        .as_u64()
-        .unwrap_or(1)
-        .clamp(1, MAX_PAGE as u64) as u32
-}
-
 fn per_page(input: &Value) -> u32 {
     input["per_page"]
         .as_u64()
@@ -271,6 +423,7 @@ async fn run_gh(
         .env("GH_NO_UPDATE_NOTIFIER", "1")
         .env("GH_PAGER", "cat")
         .env("PAGER", "cat")
+        .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0");
     super::bash_process::run_raw(&mut command, timeout, MAX_RESPONSE_BYTES, stdin).await
 }
@@ -306,75 +459,6 @@ impl Run {
     /// complete JSON document.
     fn truncated(&self) -> bool {
         self.value["stdout_truncated"] == true || self.value["stderr_truncated"] == true
-    }
-}
-
-async fn read(
-    program: &Path,
-    cwd: &str,
-    operation: &str,
-    repo: Option<&str>,
-    input: &Value,
-    timeout: Duration,
-) -> Result<Value> {
-    match operation {
-        "repo_view" => {
-            let mut args = vec!["repo".to_owned(), "view".to_owned()];
-            if let Some(repo) = repo {
-                args.push(repo.to_owned());
-            }
-            args.extend(
-                [
-                    "--json",
-                    "nameWithOwner,name,owner,description,url,defaultBranchRef,isPrivate,isFork,stargazerCount,visibility,pushedAt,hasIssuesEnabled",
-                ]
-                .map(str::to_owned),
-            );
-            let run = Run {
-                value: run_gh(program, cwd, &args, None, timeout).await?,
-            };
-            finish_read(
-                operation,
-                run,
-                |value| json!({"repository": project_repository(value)}),
-            )
-        }
-        "issue_view" | "pr_view" => {
-            let view = if operation == "issue_view" {
-                "issue"
-            } else {
-                "pr"
-            };
-            let number = number(input)?;
-            let mut args = vec![
-                view.to_owned(),
-                "view".to_owned(),
-                number.to_string(),
-                "--json".to_owned(),
-            ];
-            args.push(
-                if operation == "issue_view" {
-                    "number,title,state,url,body,author,labels,assignees,createdAt,updatedAt,comments"
-                } else {
-                    "number,title,state,url,body,author,labels,isDraft,headRefName,baseRefName,createdAt,updatedAt,mergedAt,comments"
-                }
-                .to_owned(),
-            );
-            if let Some(repo) = repo {
-                args.extend(["--repo".to_owned(), repo.to_owned()]);
-            }
-            let run = Run {
-                value: run_gh(program, cwd, &args, None, timeout).await?,
-            };
-            finish_read(operation, run, |value| {
-                if operation == "issue_view" {
-                    json!({"issue": project_issue(value)})
-                } else {
-                    json!({"pull_request": project_pull_request(value)})
-                }
-            })
-        }
-        _ => list(program, cwd, operation, repo, input, timeout).await,
     }
 }
 
@@ -430,151 +514,13 @@ fn finish_read(operation: &str, run: Run, project: impl FnOnce(&Value) -> Value)
     }
     let mut result = project(&value);
     if let Some(object) = result.as_object_mut() {
-        object.insert("is_error".into(), json!(false));
+        object.entry("is_error").or_insert(json!(false));
         object.insert("operation".into(), json!(operation));
     }
     Ok(result)
 }
 
-async fn list(
-    program: &Path,
-    cwd: &str,
-    operation: &str,
-    repo: Option<&str>,
-    input: &Value,
-    timeout: Duration,
-) -> Result<Value> {
-    let collection = if operation == "issue_list" {
-        "issues"
-    } else {
-        "pulls"
-    };
-    let mut query = vec![
-        format!("state={}", state(input)?),
-        format!("per_page={}", per_page(input)),
-        format!("page={}", page(input)),
-    ];
-    let labels = labels(input)?;
-    ensure_labels_supported(operation, &labels)?;
-    if !labels.is_empty() {
-        query.push(format!(
-            "labels={}",
-            labels
-                .iter()
-                .map(|label| percent_encode(label))
-                .collect::<Vec<_>>()
-                .join(",")
-        ));
-    }
-    // The REST issue list also returns pull requests. Filtering them here keeps
-    // `issue_list` meaning issues, which is what `gh issue list` does too.
-    let path = match repo {
-        Some(repo) => format!("repos/{repo}/{collection}?{}", query.join("&")),
-        None => format!("repos/{{owner}}/{{repo}}/{collection}?{}", query.join("&")),
-    };
-    let args: Vec<String> = ["api", "--include", "-X", "GET"]
-        .into_iter()
-        .map(str::to_owned)
-        .chain(std::iter::once(path))
-        .collect();
-    let run = Run {
-        value: run_gh(program, cwd, &args, None, timeout).await?,
-    };
-    if run.timed_out() {
-        return Ok(failure(
-            operation,
-            "timeout",
-            "gh did not finish before the timeout and was stopped",
-            json!({"outcome":"not_applied"}),
-        ));
-    }
-    if !run.success() {
-        return Ok(exit_failure(operation, &run));
-    }
-    if run.truncated() {
-        return Ok(truncation_failure(operation));
-    }
-    let Some((headers, body)) = split_include(run.stdout()) else {
-        return Ok(failure(
-            operation,
-            "invalid_response",
-            "gh did not include HTTP headers in its output, so the page cannot be parsed",
-            json!({}),
-        ));
-    };
-    let body = body.trim();
-    if body.is_empty() {
-        return Ok(failure(
-            operation,
-            "empty_response",
-            "gh returned no items",
-            json!({}),
-        ));
-    }
-    let items: Vec<Value> = match serde_json::from_str(body) {
-        Ok(Value::Array(items)) => items,
-        Ok(_) => {
-            return Ok(failure(
-                operation,
-                "invalid_json",
-                "gh returned a JSON value that is not a list",
-                json!({"stdout_excerpt": excerpt(body)}),
-            ))
-        }
-        Err(error) => {
-            let mut result = failure(
-                operation,
-                "invalid_json",
-                format!("gh returned output that is not valid JSON: {error}"),
-                json!({}),
-            );
-            if let Some(object) = result.as_object_mut() {
-                object.insert("stdout_excerpt".into(), json!(excerpt(body)));
-            }
-            return Ok(result);
-        }
-    };
-    let mut filtered_pull_requests = 0_u64;
-    let projected: Vec<Value> = items
-        .iter()
-        .filter(|item| {
-            let is_pull_request = operation == "issue_list" && !item["pull_request"].is_null();
-            if is_pull_request {
-                filtered_pull_requests += 1;
-            }
-            !is_pull_request
-        })
-        .map(|item| {
-            if operation == "issue_list" {
-                project_issue(item)
-            } else {
-                project_pull_request(item)
-            }
-        })
-        .collect();
-    let next = next_page(&headers, page(input));
-    Ok(json!({
-        "is_error": false,
-        "operation": operation,
-        "page": page(input),
-        "per_page": per_page(input),
-        "count": projected.len(),
-        "items": projected,
-        "has_more": next.is_some(),
-        "next_page": next,
-        "filtered_pull_requests": filtered_pull_requests,
-    }))
-}
-
-fn state(input: &Value) -> Result<String> {
-    match input.get("state").and_then(Value::as_str) {
-        None | Some("open") => Ok("open".into()),
-        Some(value @ ("closed" | "all")) => Ok(value.into()),
-        Some(other) => bail!("state must be open, closed or all, not {other}"),
-    }
-}
-
-/// Percent-encodes a query value so a label can never change the query shape.
+/// Encodes a branch name as a single API path component.
 fn percent_encode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
@@ -585,57 +531,6 @@ fn percent_encode(text: &str) -> String {
         }
     }
     out
-}
-
-/// Splits `gh api --include` output into its headers and body. The first blank
-/// line ends the headers; everything after it is the body.
-fn split_include(text: &str) -> Option<(String, String)> {
-    for separator in ["\r\n\r\n", "\n\n"] {
-        if let Some(index) = text.find(separator) {
-            return Some((
-                text[..index].to_owned(),
-                text[index + separator.len()..].to_owned(),
-            ));
-        }
-    }
-    None
-}
-
-/// The `page` of the `rel="next"` link, when GitHub sent one.
-fn next_page(headers: &str, current: u32) -> Option<u32> {
-    for line in headers.lines() {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        if !name.eq_ignore_ascii_case("link") {
-            continue;
-        }
-        for part in value.split(',') {
-            if !part.contains("rel=\"next\"") {
-                continue;
-            }
-            let Some(start) = part.find('<').map(|index| index + 1) else {
-                return Some(current + 1);
-            };
-            let Some(end) = part[start..].find('>').map(|index| index + start) else {
-                return Some(current + 1);
-            };
-            let url = &part[start..end];
-            if let Some(query) = url.split_once('?').map(|(_, query)| query) {
-                for pair in query.split('&') {
-                    let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-                    if key == "page" {
-                        if let Ok(page) = value.parse::<u32>() {
-                            return Some(page.max(current + 1));
-                        }
-                    }
-                }
-            }
-            // A next link without an explicit page still means there is more.
-            return Some(current + 1);
-        }
-    }
-    None
 }
 
 // ---- projection ----
@@ -657,60 +552,34 @@ fn pointer_any(value: &Value, paths: &[&str]) -> String {
         .to_owned()
 }
 
-fn project_repository(value: &Value) -> Value {
-    json!({
-        "name_with_owner": field_any(value, &["nameWithOwner", "full_name"]),
-        "name": field_any(value, &["name"]),
-        "owner": pointer_any(value, &["/owner/login"]),
-        "description": field_any(value, &["description"]),
-        "url": field_any(value, &["url", "html_url"]),
-        "default_branch": pointer_any(value, &["/defaultBranchRef/name", "/default_branch"]),
-        "private": value["isPrivate"] == true || value["private"] == true,
-        "fork": value["isFork"] == true || value["fork"] == true,
-        "stars": value["stargazerCount"].as_u64().unwrap_or(0),
-        "visibility": field_any(value, &["visibility"]),
-        "pushed_at": field_any(value, &["pushedAt", "pushed_at"]),
-        "issues_enabled": value["hasIssuesEnabled"] != false,
-    })
-}
-
-fn project_issue(value: &Value) -> Value {
-    let (body, body_truncated) = clip_body(value);
-    json!({
-        "number": value["number"].as_u64().unwrap_or(0),
-        "title": field_any(value, &["title"]),
-        "state": field_any(value, &["state"]).to_ascii_lowercase(),
-        "url": field_any(value, &["html_url", "url"]),
-        "body": body,
-        "body_truncated": body_truncated,
-        "author": pointer_any(value, &["/author/login", "/user/login"]),
-        "labels": label_names(value),
-        "assignees": login_names(value, "assignees"),
-        "created_at": field_any(value, &["createdAt", "created_at"]),
-        "updated_at": field_any(value, &["updatedAt", "updated_at"]),
-        "comments": value["comments"].as_u64().unwrap_or(0),
-    })
+/// REST supplies a count; `gh ... view --json comments` supplies the comments themselves.
+fn comment_count(value: &Value) -> u64 {
+    let comments = &value["comments"];
+    comments
+        .as_u64()
+        .unwrap_or_else(|| comments.as_array().map_or(0, Vec::len) as u64)
 }
 
 fn project_pull_request(value: &Value) -> Value {
     let (body, body_truncated) = clip_body(value);
+    let merged_at = field_any(value, &["mergedAt", "merged_at"]);
     json!({
         "number": value["number"].as_u64().unwrap_or(0),
         "title": field_any(value, &["title"]),
-        "state": field_any(value, &["state"]).to_ascii_lowercase(),
+        "state": if merged_at.is_empty() { field_any(value, &["state"]).to_ascii_lowercase() } else { "merged".to_owned() },
         "url": field_any(value, &["html_url", "url"]),
         "body": body,
         "body_truncated": body_truncated,
         "author": pointer_any(value, &["/author/login", "/user/login"]),
         "labels": label_names(value),
         "draft": value["draft"] == true || value["isDraft"] == true,
-        "head": pointer_any(value, &["/head/ref"]),
-        "head_sha": pointer_any(value, &["/head/sha", "/headRefOid"]),
-        "base": pointer_any(value, &["/base/ref"]),
+        "head": pointer_any(value, &["/headRefName", "/head/ref"]),
+        "head_sha": pointer_any(value, &["/headRefOid", "/head/sha"]),
+        "base": pointer_any(value, &["/baseRefName", "/base/ref"]),
         "created_at": field_any(value, &["createdAt", "created_at"]),
         "updated_at": field_any(value, &["updatedAt", "updated_at"]),
-        "merged_at": field_any(value, &["mergedAt", "merged_at"]),
-        "comments": value["comments"].as_u64().unwrap_or(0),
+        "merged_at": merged_at,
+        "comments": comment_count(value),
     })
 }
 
@@ -726,23 +595,6 @@ fn label_names(value: &Value) -> Vec<String> {
                         .as_str()
                         .map(str::to_owned)
                         .or_else(|| label.get("name").and_then(Value::as_str).map(str::to_owned))
-                        .unwrap_or_default()
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn login_names(value: &Value, key: &str) -> Vec<String> {
-    value[key]
-        .as_array()
-        .map(|users| {
-            users
-                .iter()
-                .map(|user| {
-                    user.as_str()
-                        .map(str::to_owned)
-                        .or_else(|| user.get("login").and_then(Value::as_str).map(str::to_owned))
                         .unwrap_or_default()
                 })
                 .collect()
@@ -797,6 +649,15 @@ fn excerpt(text: &str) -> String {
 
 // ---- writes ----
 
+fn stdin_file(text: &str) -> Result<std::fs::File> {
+    use std::io::{Seek, Write};
+    let mut file = tempfile::tempfile().context("Creating the body file")?;
+    file.write_all(text.as_bytes())
+        .context("Writing the body file")?;
+    file.rewind().context("Rewinding the body file")?;
+    Ok(file)
+}
+
 async fn write(
     program: &Path,
     cwd: &str,
@@ -808,32 +669,7 @@ async fn write(
     let (args, body) = write_arguments(operation, repo, input)?;
     // The body is handed to gh on stdin from a temp file, so newlines, quotes
     // and leading dashes are data and never options.
-    let body_file = match &body {
-        Some(text) => {
-            let file = tempfile::tempfile().context("Creating the body file")?;
-            {
-                use std::io::Write;
-                let mut writer = &file;
-                writer
-                    .write_all(text.as_bytes())
-                    .context("Writing the body file")?;
-            }
-            // Writing advanced the offset, and a duplicated descriptor shares
-            // it, so rewind before gh reads: otherwise gh starts at EOF.
-            {
-                use std::io::{Seek, SeekFrom};
-                (&file)
-                    .seek(SeekFrom::Start(0))
-                    .context("Rewinding the body file")?;
-            }
-            Some(file)
-        }
-        None => None,
-    };
-    let stdin = match &body_file {
-        Some(file) => Some(file.try_clone().context("Duplicating the body file")?),
-        None => None,
-    };
+    let stdin = body.as_deref().map(stdin_file).transpose()?;
     let run = Run {
         value: run_gh(program, cwd, &args, stdin, timeout).await?,
     };
@@ -846,37 +682,35 @@ async fn write(
     if !run.success() {
         return Ok(write_failure(operation, &run));
     }
+    if matches!(operation, "pr_reply" | "pr_resolve_thread") {
+        return review_threads::mutation_result(operation, input, run);
+    }
     let stdout = run.stdout().trim().to_owned();
     let url = first_url(&stdout);
     let created_number = url.as_deref().and_then(trailing_number);
     match operation {
         "issue_create" | "pr_create" => {
             let mut result = json!({
-                "is_error": false,
-                "operation": operation,
                 "outcome": "succeeded",
-                "created": true,
                 "url": url,
                 "number": created_number,
             });
             // A follow-up read that fails must not turn a completed create into
             // a failure: the issue exists either way.
             if let Some(number) = created_number {
-                let view = if operation.starts_with("issue") {
-                    "issue_view"
-                } else {
-                    "pr_view"
-                };
-                match detail_read(program, cwd, view, number, repo, timeout).await {
-                    Ok(detail) => {
-                        if let Some(object) = result.as_object_mut() {
-                            object.insert("detail".into(), detail);
+                match detail_read(program, cwd, operation, number, repo, timeout).await {
+                    Ok(detail) if operation == "pr_create" => {
+                        let pr = &detail["pull_request"];
+                        for key in ["head", "base", "head_sha", "draft", "state"] {
+                            result[key] = pr[key].clone();
                         }
                     }
+                    Ok(detail) => result["state"] = detail["issue"]["state"].clone(),
                     Err(error) => {
-                        if let Some(object) = result.as_object_mut() {
-                            object.insert("detail_error".into(), json!(format!("{error:#}")));
-                        }
+                        result["created"] = json!(true);
+                        result["is_error"] = json!(false);
+                        result["operation"] = json!(operation);
+                        result["detail_error"] = json!(format!("{error:#}"));
                     }
                 }
             }
@@ -905,7 +739,7 @@ async fn write(
                 "head_guard": input["match_head_commit"].as_str(),
                 "url": url,
             });
-            match detail_read(program, cwd, "pr_view", number, repo, timeout).await {
+            match detail_read(program, cwd, operation, number, repo, timeout).await {
                 Ok(detail) => {
                     let merged_now = detail["pull_request"]["merged_at"]
                         .as_str()
@@ -948,6 +782,9 @@ fn write_arguments(
     repo: Option<&str>,
     input: &Value,
 ) -> Result<(Vec<String>, Option<String>)> {
+    if matches!(operation, "pr_reply" | "pr_resolve_thread") {
+        return review_threads::mutation_arguments(operation, input);
+    }
     let mut args: Vec<String> = Vec::new();
     let (command, subcommand) = match operation {
         "issue_create" => ("issue", "create"),
@@ -993,6 +830,9 @@ fn write_arguments(
     if let Some(head) = optional_text(input, "head")? {
         args.extend(["--head".to_owned(), head]);
     }
+    if operation == "pr_create" && input["draft"] == true {
+        args.push("--draft".into());
+    }
     for label in labels(input)? {
         args.extend(["--label".to_owned(), label]);
     }
@@ -1030,17 +870,41 @@ fn merge_method(input: &Value) -> Result<String> {
     }
 }
 
-/// Reads an object back through the same typed read path.
+/// Verify a successful write without exposing a standalone view operation.
 async fn detail_read(
     program: &Path,
     cwd: &str,
-    view: &str,
+    operation: &str,
     number: u64,
     repo: Option<&str>,
     timeout: Duration,
 ) -> Result<Value> {
-    let input = json!({"operation": view, "number": number, "repo": repo});
-    let value = Box::pin(read(program, cwd, view, repo, &input, timeout)).await?;
+    let (group, fields) = match operation {
+        "issue_create" => ("issue", "state"),
+        "pr_create" => ("pr", "state,isDraft,headRefName,baseRefName,headRefOid"),
+        "pr_merge" => ("pr", "number,title,state,url,body,author,labels,isDraft,headRefName,baseRefName,headRefOid,createdAt,updatedAt,mergedAt,comments"),
+        _ => bail!("No follow-up read for {operation}"),
+    };
+    let mut args = vec![
+        group.to_owned(),
+        "view".to_owned(),
+        number.to_string(),
+        "--json".to_owned(),
+        fields.to_owned(),
+    ];
+    if let Some(repo) = repo {
+        args.extend(["--repo".to_owned(), repo.to_owned()]);
+    }
+    let run = Run {
+        value: run_gh(program, cwd, &args, None, timeout).await?,
+    };
+    let value = finish_read(operation, run, |detail| {
+        if group == "issue" {
+            json!({"issue":{"state":field_any(detail, &["state"]).to_ascii_lowercase()}})
+        } else {
+            json!({"pull_request":project_pull_request(detail)})
+        }
+    })?;
     if value["is_error"] != false {
         let error = value["error"].as_str().unwrap_or("unknown error");
         let stderr = value["stderr"].as_str().unwrap_or_default();
@@ -1146,7 +1010,7 @@ fn truncation_failure(operation: &str) -> Value {
         operation,
         "output_limit",
         format!(
-            "gh returned more than {MAX_RESPONSE_BYTES} bytes in one response, so the JSON cannot be read completely. Use a smaller per_page or a later page."
+            "gh returned more than {MAX_RESPONSE_BYTES} bytes in one response, so the JSON cannot be read completely."
         ),
         json!({"truncated": true, "output_limit": MAX_RESPONSE_BYTES}),
     )
@@ -1200,3 +1064,97 @@ mod tests;
 
 #[cfg(test)]
 mod platform_tests;
+
+#[cfg(test)]
+mod covered_write_tests {
+    use super::*;
+
+    #[test]
+    fn covered_gh_write_recognizes_commands_not_mentions() {
+        for &(command, operation) in COVERED_GH_WRITES {
+            assert!(is_known_operation(operation));
+            assert!(!is_read_operation(Some(operation)));
+            assert_eq!(covered_gh_write(command), Some(operation));
+            assert_eq!(canonical_gh_command(operation), Some(command));
+        }
+        for (command, expected) in [
+            ("set -euo pipefail\ncd repo && gh pr create", "pr_create"),
+            (
+                "false || VAR=val env X=x command time gh -R org/r pr merge 3",
+                "pr_merge",
+            ),
+            ("echo hello | gh --repo=org/r issue create", "issue_create"),
+            ("gh pr view; (gh --repo org/r pr comment 1)", "pr_comment"),
+            ("sleep 1 & gh issue comment 2", "issue_comment"),
+            ("echo \"$(gh pr merge)\"", "pr_merge"),
+            ("r=`gh issue create`", "issue_create"),
+            ("if gh pr merge; then echo yes; fi", "pr_merge"),
+            ("sh -c 'gh pr comment'", "pr_comment"),
+            ("# gh pr create\n gh issue create", "issue_create"),
+            ("GH_HOST=github.com '/opt/bin/gh' pr create", "pr_create"),
+            (
+                "{ X='some value' env -i -u PATH -- 'Y=z' gh pr merge; }",
+                "pr_merge",
+            ),
+            (
+                "cat <<'END' # example\ngh pr create\nEND\ngh issue comment",
+                "issue_comment",
+            ),
+            (
+                "cat <<A <<-B\ngh pr create\nA\n\t'$(gh pr merge)'\n\tB",
+                "pr_merge",
+            ),
+            ("cat <<EOF\n`gh issue create`\nEOF", "issue_create"),
+        ] {
+            assert_eq!(covered_gh_write(command), Some(expected), "{command}");
+        }
+        for command in [
+            "echo \"gh pr create\"",
+            "# gh pr merge",
+            "grep 'gh issue create' f",
+            "printf '%s' gh issue comment",
+            "echo '$(gh pr merge)'",
+            "echo '\n; gh pr merge'",
+            "gh pr view",
+            "gh pr checks",
+            "gh pr diff",
+            "gh issue list",
+            "gh api /issues",
+            "command -v gh pr create",
+            "bash -c 'echo ok' gh pr merge",
+            "gh '' pr merge",
+            "gh --repo 'pr' view",
+            "gh issue create-not",
+            "notgh issue create",
+            "'X=y' gh pr create",
+            "'if' gh pr create",
+            "echo foo{gh pr create}",
+            "env -u gh pr create",
+            "cat <<EOF\ngh pr create\n\\$(gh pr merge)\nEOF",
+            "cat <<E'OF'\n$(gh pr create)\nEOF",
+        ] {
+            assert_eq!(covered_gh_write(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn covered_gh_write_powershell_handles_calls_and_backtick_escapes() {
+        for (command, expected) in [
+            (r"& 'C:\Program Files\gh.exe' pr merge", Some("pr_merge")),
+            ("gh `\r\npr create", Some("pr_create")),
+            ("Write-Output \"$(gh pr comment)\"", Some("pr_comment")),
+            ("Write-Output \"`$(gh pr comment)\"", None),
+            ("Write-Output \"`gh pr merge`\"!\"", None),
+            ("<# disabled\ngh issue create\n#> gh issue view", None),
+            ("@'\n'\ngh pr create\n$(gh pr merge)\n'@", None),
+            ("@\"\n\"\ngh pr create\n`$(gh pr merge)\n\"@", None),
+            (
+                "@'\ngh pr create\n'@\ngh issue create",
+                Some("issue_create"),
+            ),
+            ("@\"\n$(gh issue comment)\n\"@", Some("issue_comment")),
+        ] {
+            assert_eq!(covered_gh_write_powershell(command), expected, "{command}");
+        }
+    }
+}

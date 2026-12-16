@@ -20,8 +20,11 @@ export function useModelCatalog(viewingIdRef: React.MutableRefObject<string | nu
   const resolveConversationModel = useCallback((id: string) => {
     // Polling can retain this resolver across asynchronous catalog loads.
     const available = (useChatStore.getState().modelCatalog?.all || []).filter(model => Number(model.enabled) === 1);
-    return available.find(model => model.id === id)?.id
-      || available.find(model => splitModelKey(model.id).modelId === splitModelKey(id).modelId)?.id;
+    if (available.some(model => model.id === id)) return id;
+    const { providerId, modelId } = splitModelKey(id);
+    if (providerId) return undefined;
+    const matches = available.filter(model => splitModelKey(model.id).modelId === modelId);
+    return matches.length === 1 ? matches[0].id : undefined;
   }, [modelCatalog]);
   const resolveModelForNewChat = useCallback((preferred?: string | null, mode = useWorkspaceModeStore.getState().mode) => {
     const configured = isSelfHostedMode ? modeDefault(mode) : '';

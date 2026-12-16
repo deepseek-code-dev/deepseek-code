@@ -37,11 +37,22 @@ pub fn definition() -> super::ToolDefinition {
     super::ToolDefinition {
         summary: Some("Read one or more workspace files and return text with 1-based line numbers".into()),
         name: "Read".into(),
-        description: "Read one or more files and return text with 1-based line numbers. For one file, pass file_path (with optional offset, limit, pages, allow_large, raw). To read multiple text files in one call, pass files as an array of {file_path, offset?, limit?, allow_large?, raw?} entries (up to 20 files, do not combine with top-level file_path), e.g. {\"files\":[{\"file_path\":\"src/a.ts\"},{\"file_path\":\"src/b.ts\",\"offset\":1,\"limit\":120}]}. Text reads 2000 lines from line 1 by default; offset and limit select another range, and rendered output over 256 KiB is refused unless allow_large is true. Prefer Read over shell cat/sed/head/tail, batch related files in one Read call or in parallel in one turn, and read whole files or 200-400-line blocks at once instead of slicing 60-100-line chunks. PNG, JPEG, GIF and WebP images up to 5 MiB return as image content when read individually via file_path; PDFs return page text for the pages range, with scanned pages recognized locally by OCR (marked (OCR from <image_path>); layout analysis is enabled by default and automatically recognizes detected seals, tables, and formulas when those optional models are installed; a batch limit defers extra scanned pages, so continue with the next pages range); .ipynb files return cells with outputs. Long base64 runs in text are replaced with a short placeholder; pass raw=true to read them unchanged. A missing path or directory is an error, and an empty file returns only a warning.".into(),
+        description: concat!(
+            "Read one or more files and return text with 1-based line numbers. For one file, pass file_path. ",
+            "For an audio and video overview, omit start_seconds, end_seconds and fps; set them for a closer look at a range. ",
+            "For exact video text use Read with resolution=original, not shell or Python. For a brief flash or vanishing window use scan=true to check every frame locally. ",
+            "To read multiple text files in one call, pass files as an array of {file_path, offset?, limit?, allow_large?, raw?} entries (up to 20 files, do not combine with top-level file_path), e.g. {\"files\":[{\"file_path\":\"src/a.ts\"},{\"file_path\":\"src/b.ts\",\"offset\":1,\"limit\":120}]}. Text reads 2000 lines from line 1 by default; offset and limit select another range, and rendered output over 256 KiB is refused unless allow_large is true. Prefer Read over shell cat/sed/head/tail, batch related files in one Read call or in parallel in one turn, and read whole files or 200-400-line blocks at once instead of slicing 60-100-line chunks. PNG, JPEG, GIF and WebP images up to 5 MiB return as image content when read individually via file_path; PDFs return page text for the pages range, with scanned pages recognized locally by OCR (marked (OCR from <image_path>); layout analysis is enabled by default and automatically recognizes detected seals, tables, and formulas when those optional models are installed; a batch limit defers extra scanned pages, so continue with the next pages range); .ipynb files return cells with outputs. Long base64 runs in text are replaced with a short placeholder; pass raw=true to read them unchanged. A missing path or directory is an error, and an empty file returns only a warning."
+        ).into(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "file_path": {"description": "Path to a single file; relative paths resolve against the working directory.", "type": "string"},
+                "start_seconds": {"type":"number", "minimum":0},
+                "end_seconds": {"description":"Up to 60s except scans.","type":"number", "exclusiveMinimum":0},
+                "fps": {"description":"Up to 12 frames per page.","type":"number", "exclusiveMinimum":0, "maximum":5},
+                "resolution": {"type":"string","enum":["standard","original"]},
+                "output": {"type":"string","enum":["both","frames","audio"],"default":"both"},
+                "scan": {"type":"boolean","description":"Timed changes and before/during/after frames; no audio."},
                 "offset": {"description": "First line to return, 1-based (0 is treated as 1); defaults to 1.", "type": "integer", "minimum": 0},
                 "limit": {"description": "Maximum lines to return; defaults to 2000 and must be greater than 0.", "type": "integer", "exclusiveMinimum": 0},
                 "pages": {"description": "PDF page range such as \"2\" or \"3-7\", at most 20 pages, required when the PDF has more than 10 pages. Scanned pages are recognized locally with layout analysis (auto seal/table/formula when installed) and marked (OCR from <image_path>).", "type": "string"},
@@ -136,10 +147,11 @@ fn execute_multi(
                 }
                 succeeded += 1;
                 sections.push(format!("=== {display_path} ===\n{content}"));
+                // The text is already in the combined `content`; a copy here
+                // would reach the model a second time as metadata.
                 let mut row = json!({
                     "file_path": display_path,
                     "ok": true,
-                    "content": content,
                 });
                 if let Some(lines) = val.get("lines") {
                     row["lines"] = lines.clone();
@@ -157,11 +169,15 @@ fn execute_multi(
         }
     }
 
-    Ok(json!({
+    let mut result = json!({
         "content": sections.join("\n\n"),
         "files": results,
         "is_error": succeeded == 0,
-    }))
+    });
+    if succeeded > 0 && succeeded < entries.len() {
+        result["partial_success"] = json!(true);
+    }
+    Ok(result)
 }
 
 fn execute_single_sync(
@@ -171,6 +187,7 @@ fn execute_single_sync(
 ) -> Result<Value> {
     match prepare_read_single(input, cwd, session)? {
         PreparedRead::Done(value) => Ok(value),
+        PreparedRead::Media(path, args) => crate::media::read_path_sync(&path, &args),
         PreparedRead::Pdf(prepared) => {
             let value = pdf(
                 &prepared.display_path,
@@ -311,6 +328,7 @@ fn extension_of(path: &Path) -> String {
 enum PreparedRead {
     Done(Value),
     Pdf(PreparedPdf),
+    Media(PathBuf, Value),
 }
 
 struct PreparedPdf {
@@ -351,7 +369,16 @@ fn prepare_read_single(input: Value, cwd: &str, session: Option<&SessionDb>) -> 
         return Ok(PreparedRead::Done(problem));
     }
     let extension = extension_of(&path);
-    if extension == "pdf" {
+    let detected = crate::media::sniff_file(&path);
+    if detected.is_some_and(|m| m.starts_with("audio/") || m.starts_with("video/")) {
+        return Ok(PreparedRead::Media(path, input));
+    }
+    if detected == Some("application/pdf") || (detected.is_none() && extension == "pdf") {
+        anyhow::ensure!(
+            std::fs::metadata(&path)?.len() <= crate::media::MAX_PDF_BYTES as u64,
+            "{}: PDF exceeds 128 MiB",
+            path.display()
+        );
         // Validate the optional argument before the expensive read.
         let pages = optional_pages(&input)?.map(str::to_owned);
         let (bytes, stamp) = match session {
@@ -385,11 +412,27 @@ async fn prepare_read_async(
     cwd: &str,
     session: Option<&SessionDb>,
 ) -> Result<PreparedRead> {
+    if let Some(file) = input["file_path"].as_str() {
+        let path = Path::new(cwd).join(file);
+        if let Err(error) = crate::media::validate_segment(&path, &input) {
+            crate::media::warn(
+                &path.to_string_lossy(),
+                "Segment not sent: original media is gone or changed.",
+            )
+            .await;
+            return Err(error);
+        }
+    }
     let session = session.cloned();
     let cwd = cwd.to_owned();
     // The path scope is captured before crossing to the blocking thread.
+    let account = crate::runtime::account_scope();
     tokio::task::spawn_blocking(crate::tools::path_scope::carry(move || {
-        prepare_read(input, &cwd, session.as_ref())
+        let prepare = || prepare_read(input, &cwd, session.as_ref());
+        match account {
+            Some(account) => crate::runtime::with_scope_sync(account, prepare),
+            None => prepare(),
+        }
     }))
     .await
     .map_err(|error| anyhow!("Read preparation was cancelled: {error}"))?
@@ -406,6 +449,7 @@ pub(crate) async fn execute_bound_async(
     let prepared = prepare_read_async(input, cwd, session).await?;
     match prepared {
         PreparedRead::Done(value) => Ok(value),
+        PreparedRead::Media(path, args) => crate::media::read_path(&path, &args).await,
         PreparedRead::Pdf(prepared) => {
             // OCR discovery runs only after an authorized PDF target exists.
             #[cfg(test)]
@@ -427,6 +471,7 @@ pub(crate) async fn execute_bound_async_with(
     let prepared = prepare_read_async(input, cwd, session).await?;
     match prepared {
         PreparedRead::Done(value) => Ok(value),
+        PreparedRead::Media(path, args) => crate::media::read_path(&path, &args).await,
         PreparedRead::Pdf(prepared) => finish_pdf(prepared, session, service, events).await,
     }
 }
@@ -444,6 +489,7 @@ pub(crate) async fn execute_bound_async_with_exchange(
     let prepared = prepare_read_async(input, cwd, session).await?;
     match prepared {
         PreparedRead::Done(value) => Ok(value),
+        PreparedRead::Media(path, args) => crate::media::read_path(&path, &args).await,
         PreparedRead::Pdf(prepared) => {
             let value = crate::ocr::pdf::read_pdf(crate::ocr::pdf::PdfReadRequest {
                 display_path: prepared.display_path,
@@ -476,7 +522,12 @@ async fn finish_pdf(
     service: Option<&crate::ocr::OcrService>,
     events: mpsc::Sender<EngineEvent>,
 ) -> Result<Value> {
-    let value = crate::ocr::pdf::read_pdf(crate::ocr::pdf::PdfReadRequest {
+    let make_marker = crate::media::pdf_marker(
+        &prepared.display_path,
+        &prepared.bytes,
+        prepared.pages.as_deref(),
+    );
+    let mut value = crate::ocr::pdf::read_pdf(crate::ocr::pdf::PdfReadRequest {
         display_path: prepared.display_path,
         bytes: prepared.bytes,
         pages: prepared.pages.as_deref(),
@@ -494,6 +545,10 @@ async fn finish_pdf(
     })
     .await?;
     commit_read(session, prepared.stamp).await?;
+    let marker = make_marker(&value);
+    if let Some(text) = value["content"].as_str() {
+        value["content"] = json!(format!("{marker}\n{text}"));
+    }
     Ok(value)
 }
 
@@ -513,6 +568,7 @@ async fn commit_read(session: Option<&SessionDb>, stamp: Option<FileReadStamp>) 
 pub(crate) fn execute_bound(input: Value, cwd: &str, session: Option<&SessionDb>) -> Result<Value> {
     match prepare_read(input, cwd, session)? {
         PreparedRead::Done(value) => Ok(value),
+        PreparedRead::Media(path, args) => crate::media::read_path_sync(&path, &args),
         PreparedRead::Pdf(prepared) => {
             // Sync callers never launch OCR; render the text layer only.
             let value = pdf(
@@ -529,7 +585,12 @@ pub(crate) fn execute_bound(input: Value, cwd: &str, session: Option<&SessionDb>
 }
 
 fn render_ordinary(path: &Path, extension: &str, input: &Value, bytes: Vec<u8>) -> Result<Value> {
-    if image_media_type(extension).is_some() {
+    if crate::media::detect(&bytes).is_some() {
+        return Ok(json!({"content":crate::media::read_marker(path, &bytes, input)}));
+    }
+    if image_media_type(extension).is_some()
+        || crate::runtime::image_media_type_from_bytes(&bytes).is_some()
+    {
         return image(path, extension, &bytes);
     }
     let pages = optional_pages(input)?;
@@ -663,6 +724,7 @@ fn pdf(path: &Path, pages: Option<&str>, bytes: &[u8]) -> Result<Value> {
         bail!("The PDF has no pages");
     }
     let (first, last) = crate::ocr::pdf::selected_pages(pages, total)?;
+    let mut missing_text = false;
     let content = (first..=last)
         .map(|page| {
             let extracted = if structure.decrypted {
@@ -673,7 +735,8 @@ fn pdf(path: &Path, pages: Option<&str>, bytes: &[u8]) -> Result<Value> {
                     failed: true,
                 }
             };
-            if extracted.failed {
+            if extracted.failed || extracted.text.trim().is_empty() {
+                missing_text = true;
                 format!(
                     "--- Page {page} (text layer unreadable) ---\n[Page {page}: the PDF text layer could not be extracted]"
                 )
@@ -683,7 +746,12 @@ fn pdf(path: &Path, pages: Option<&str>, bytes: &[u8]) -> Result<Value> {
         })
         .collect::<Vec<_>>()
         .join("\n\n");
-    Ok(json!({"content": content, "pages": total}))
+    let marker = crate::media::read_marker(
+        path,
+        bytes,
+        &json!({"pages":pages, "missing_text":missing_text}),
+    );
+    Ok(json!({"content": format!("{marker}\n{content}"), "pages": total}))
 }
 
 fn source(value: &Value) -> String {
@@ -924,6 +992,52 @@ mod tests {
         assert!(optional_pages(&json!({"pages":3})).is_err());
     }
 
+    #[test]
+    fn read_schema_recommends_whole_file_media_before_segments() {
+        let description = definition().description;
+        assert!(description.contains("audio and video"));
+        let mut text = description.as_str();
+        for hint in [
+            "overview",
+            "omit start_seconds, end_seconds and fps",
+            "closer look",
+            "resolution=original",
+            "scan=true",
+        ] {
+            text = text.split_once(hint).unwrap().1;
+        }
+    }
+
+    #[tokio::test]
+    async fn scanned_read_reports_missing_ocr_only_without_page_delivery() {
+        use crate::runtime::{with_account_scope, AccountScope};
+        let dir = tempfile::tempdir().unwrap();
+        let scope = AccountScope {
+            data_dir: dir.path().join("data"),
+            confined: false,
+        };
+        with_account_scope(scope, async {
+            let path = dir.path().join("mixed.pdf");
+            std::fs::write(&path, build_pdf(&[("Keep the real text layer on this page", false), ("", true)])).unwrap();
+            let (sender, _) = mpsc::channel(8);
+            let read = execute_bound_async_with(json!({"file_path":"mixed.pdf"}), dir.path().to_str().unwrap(), None, sender, None).await.unwrap();
+            let output = crate::native_engine::tool_loop::model_tool_output("Read", &read.to_string());
+            let body = json!({"input":[{"type":"function_call_output","output":output}]});
+            for input in [vec!["text"], vec!["text", "pdf"], vec!["text", "image"]] {
+                let model = serde_json::from_value(json!({"id":"fixture","name":"fixture","enabled":true,"supports_web_search":false,"input":input})).unwrap();
+                let result = crate::media::expand(body.clone(), &model, "openai-responses").await.to_string();
+                assert!(result.contains("Keep the real text layer"));
+                let delivered = result.contains("input_image") || result.contains("input_file");
+                if input.contains(&"pdf") || (input.contains(&"image") && cfg!(unix) && std::process::Command::new("pdftoppm").arg("-v").output().is_ok()) {
+                    assert!(delivered);
+                }
+                assert_eq!(result.contains("OCR package is not installed"), !delivered, "{input:?}");
+                assert_eq!(result.contains("partial"), !delivered, "{input:?}");
+                assert_eq!(result.contains("OCR failed"), !delivered, "{input:?}");
+            }
+        }).await;
+    }
+
     /// Builds a small valid PDF with one content stream per page and an image
     /// XObject on pages marked `true`.
     fn build_pdf(pages: &[(&str, bool)]) -> Vec<u8> {
@@ -1064,6 +1178,75 @@ mod tests {
                 })
             })
         }
+    }
+
+    #[tokio::test]
+    async fn media_read_scan_has_page_image_or_explains_ocr_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scan.pdf");
+        std::fs::write(&path, build_pdf(&[("", true)])).unwrap();
+        let account = crate::runtime::AccountScope {
+            data_dir: dir.path().join("account"),
+            confined: false,
+        };
+        crate::runtime::with_account_scope(account, async {
+            let args = json!({"file_path":"scan.pdf"});
+            let (tx, _rx) = mpsc::channel(16);
+            let read = execute_bound_async_with(args, dir.path().to_str().unwrap(), None, tx, None).await.unwrap();
+            let body = json!({"input":[{"type":"function_call_output","output":read["content"]}]});
+            let mut model: crate::native_engine::provider_manager::ModelConfig = serde_json::from_value(json!({"id":"unknown-scan","name":"fixture","enabled":true,"supports_web_search":false})).unwrap();
+            let projected = crate::media::expand(body.clone(), &model, "openai-codex-responses").await.to_string();
+            assert!(projected.contains("input_image") || projected.contains("Page 1 image not sent"));
+            if projected.contains("input_image") {
+                assert!(!projected.contains("OCR failed") && !projected.contains("not installed"));
+            }
+            model.pdf_text_only = true;
+            let text = crate::media::expand(body, &model, "openai-codex-responses").await.to_string();
+            assert!(!text.contains("input_image") && text.contains("no text layer") && text.contains("OCR"), "{text}");
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn media_read_respects_account_and_page_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let mut pages = vec![
+            (
+                "Text of another page which should not reach the model.",
+                false
+            );
+            21
+        ];
+        pages[13] = (
+            "Only the fourteenth page was requested by the reader.",
+            false,
+        );
+        std::fs::write(dir.path().join("report.bin"), build_pdf(&pages)).unwrap();
+        std::fs::write(dir.path().join("sound.bin"), b"RIFF1234WAVEabcd").unwrap();
+        let model = serde_json::from_value(json!({"id":"fixture","name":"fixture","enabled":true,"supports_web_search":false,"input":["text","pdf","image","audio"]})).unwrap();
+        crate::runtime::with_account_scope(crate::runtime::AccountScope {data_dir:dir.path().join("account"), confined:false}, async {
+            for file in ["report.bin", "sound.bin"] {
+                let (tx, _rx) = mpsc::channel(16);
+                let mut args = json!({"file_path":file});
+                if file=="report.bin" { args["pages"]=json!("14"); }
+                let result = execute_bound_async_with(args,cwd,None,tx,None).await.unwrap();
+                let body = json!({"input":[{"type":"function_call_output","output":result["content"]}]});
+                let projected=crate::media::expand(body,&model,"openai-codex-responses").await.to_string();
+                assert!(!projected.contains("dc-media:"));
+                if file=="report.bin" {
+                    assert!(projected.contains("fourteenth page") && !projected.contains("another page"));
+                    assert!(!projected.contains("input_file"));
+                    if projected.contains("input_image") {
+                        assert_eq!(projected.matches("input_image").count(), 1);
+                        assert!(projected.contains("Page 14:"));
+                    } else {
+                        assert!(projected.contains("Page 14 image not sent"));
+                    }
+                } else {
+                    assert!(projected.contains("data:audio/wav;base64,"));
+                }
+            }
+        }).await;
     }
 
     #[tokio::test]
@@ -1694,6 +1877,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(res["is_error"], false);
+        assert_eq!(res["partial_success"], true);
+        let view = crate::native_engine::tool_loop::model_tool_output("Read", &res.to_string());
+        assert!(view.contains("\"partial_success\":true"));
         let content = res["content"].as_str().unwrap();
         assert!(content.contains("=== a.txt ==="));
         assert!(content.contains("     2\tbeta"));
@@ -1705,6 +1891,12 @@ mod tests {
         assert_eq!(files[0]["ok"], true);
         assert_eq!(files[1]["ok"], false);
         assert_eq!(files[2]["ok"], true);
+        // Each file's text appears once, in the combined content.
+        assert!(files.iter().all(|file| file.get("content").is_none()));
+        assert_eq!(
+            serde_json::to_string(&res).unwrap().matches("beta").count(),
+            1
+        );
 
         // Reject combining file_path and files.
         assert!(execute(
@@ -1714,6 +1906,22 @@ mod tests {
         .is_err());
         // Reject empty files array.
         assert!(execute(json!({"files": []}), cwd).is_err());
+    }
+
+    #[test]
+    fn multi_file_read_omits_partial_success_for_uniform_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let input = json!({"files":[{"file_path":"a"},{"file_path":"b"}]});
+        let failed = execute(input.clone(), cwd).unwrap();
+        assert_eq!(failed["is_error"], true);
+        assert!(failed.get("partial_success").is_none());
+        for name in ["a", "b"] {
+            std::fs::write(dir.path().join(name), name).unwrap();
+        }
+        let passed = execute(input, cwd).unwrap();
+        assert_eq!(passed["is_error"], false);
+        assert!(passed.get("partial_success").is_none());
     }
 
     #[test]

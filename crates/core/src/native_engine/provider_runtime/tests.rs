@@ -293,11 +293,12 @@ fn responses_replays_only_self_contained_native_reasoning_verbatim() {
 
 #[test]
 fn responses_replays_same_issuer_plaintext_summary_and_content_reasoning_verbatim() {
-    let p = provider("openai", "openai-responses", "http://localhost/v1");
+    let mut p = provider("openai", "openai-responses", "http://localhost/v1");
+    p.model.id = "gpt-6.3-astra".into();
     let mut assistant = user();
     assistant.role = "assistant".into();
     assistant.provider_content = Some(json!({
-        "api":"openai-responses","provider":"test","model":"fixture-model",
+        "api":"openai-responses","provider":"test","model":p.model.id,
         "items":[
             {"type":"reasoning","id":"rs_empty","summary":[]},
             {"type":"reasoning","id":"rs_blank","summary":[{"type":"summary_text","text":"   "}]},
@@ -357,6 +358,52 @@ fn responses_replays_foreign_plaintext_summary_reasoning_on_model_switch() {
             {"type":"message","role":"assistant","content":[{"type":"output_text","text":"normalized answer"}]}
         ])
     );
+}
+
+#[test]
+fn responses_and_compact_limit_foreign_reasoning_to_summaries_for_openai_models() {
+    let mut p = provider("openai", "openai-responses", "http://localhost/v1");
+    let summary = json!([{"type":"summary_text","text":"plan"}]);
+    let content = json!([{"type":"reasoning_text","text":"raw trace"}]);
+    let mut assistant = user();
+    assistant.role = "assistant".into();
+    assistant.provider_content = Some(json!({
+        "api":"openai-responses","provider":"test","model":"opencode-go/deepseek-v4.1-flash",
+        "items":[
+            {"type":"reasoning","id":"rs_1","encrypted_content":"opaque","summary":summary,"content":content},
+            {"type":"reasoning","content":content},
+            {"type":"reasoning","summary":[{"type":"summary_text","text":" "}],"content":content}
+        ]
+    }));
+    let answer = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]});
+    let summary_only = json!([{"type":"reasoning","summary":summary}, answer]);
+    let plaintext = json!([
+        {"type":"reasoning","summary":summary,"content":content},
+        {"type":"reasoning","content":content},
+        {"type":"reasoning","summary":[],"content":content},
+        answer
+    ]);
+    for (model, expected) in [
+        ("gpt-6.3-astra", &summary_only),
+        ("gateway/codex-mini", &summary_only),
+        ("kimi-k3.1-pro", &plaintext),
+    ] {
+        p.model.id = model.into();
+        let history = vec![assistant.clone()];
+        let body = messages::request(
+            "openai-responses",
+            &p,
+            &Value::Null,
+            history.clone(),
+            None,
+            vec![],
+            100,
+        )
+        .unwrap();
+        let compact = compaction_request(&p, history, "compact", None).unwrap();
+        assert_eq!(&body["input"], expected, "{model}");
+        assert_eq!(&compact["input"], expected, "{model}");
+    }
 }
 
 #[test]

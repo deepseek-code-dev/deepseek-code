@@ -1,0 +1,955 @@
+//! Local-only vault management. Credential fields never pass through the REPL editor.
+use crate::provider_panel::PanelScreen;
+use crate::terminal::input::editor::{clipped, DisplayLine, Screen, TextStyle};
+use crate::terminal::paste_input::Reader;
+use crate::terminal::picker::wrap_actions;
+use anyhow::{ensure, Result};
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use deepseek_code_core::runtime::RuntimePaths;
+use deepseek_code_vault::{valid_name, Entry, Fields, State, Vault, Zeroizing};
+use std::io::{self, IsTerminal, Write};
+use std::path::PathBuf;
+use std::time::Duration;
+use unicode_width::UnicodeWidthStr;
+
+pub const LOCAL_ONLY: &str =
+    "Type /vault alone at an idle local terminal. Never send credentials in chat.";
+pub const REJECTED: &str = "/vault [arguments rejected]";
+
+pub fn is_command(text: &str) -> bool {
+    text.split_whitespace().next() == Some("/vault")
+}
+
+// Discard arguments before rendering, saving a draft or taking an undo snapshot.
+pub fn has_arguments(chars: &[char]) -> bool {
+    let chars = &chars[chars.iter().take_while(|ch| ch.is_whitespace()).count()..];
+    matches!(chars, ['/', 'v', 'a', 'u', 'l', 't', separator, tail @ ..]
+        if separator.is_whitespace() && tail.iter().any(|c| !c.is_whitespace()))
+}
+
+fn public_name(name: &str) -> Result<String, &'static str> {
+    if valid_name(name) {
+        Ok(name.into())
+    } else {
+        Err("Use a public name of 1–64 ASCII letters, digits, . _ -")
+    }
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum Command {
+    /// Print public entry metadata only.
+    List {
+        #[arg(value_parser = public_name)]
+        name: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Look up a named field.
+    Get {
+        #[arg(value_parser = public_name)]
+        name: String,
+        #[arg(value_parser = public_name)]
+        field: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check for an entry or field.
+    Exists {
+        #[arg(value_parser = public_name)]
+        name: String,
+        #[arg(value_parser = public_name)]
+        field: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show vault state without prompting for a password.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the vault's redacted access log.
+    Audit {
+        #[arg(value_parser = public_name)]
+        name: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a trusted program with vault references. It can read resolved values.
+    Run {
+        #[arg(long, value_name = "PATH")]
+        env_file: Option<PathBuf>,
+        #[arg(last = true, required = true, num_args = 1..)]
+        command: Vec<String>,
+    },
+    /// Read credentials privately in the terminal.
+    Add {
+        #[arg(value_parser = public_name)]
+        name: Option<String>,
+    },
+    /// Leave a value blank to keep the existing value for that field name.
+    Update {
+        #[arg(value_parser = public_name)]
+        name: String,
+    },
+    /// Confirm removal in the terminal.
+    Delete {
+        #[arg(value_parser = public_name)]
+        name: String,
+    },
+}
+
+impl Command {
+    fn query(&self) -> Option<Vec<String>> {
+        let (verb, name, field, json) = match self {
+            Self::List { name, json } => ("list", name.as_ref(), None, json),
+            Self::Get { name, field, json } => ("get", Some(name), Some(field), json),
+            Self::Exists { name, field, json } => ("exists", Some(name), field.as_ref(), json),
+            Self::Status { json } => ("status", None, None, json),
+            Self::Audit { name, json } => ("audit", name.as_ref(), None, json),
+            _ => return None,
+        };
+        let mut args = vec![verb.to_owned()];
+        args.extend(name.cloned());
+        args.extend(field.cloned());
+        if *json {
+            args.push("--json".into());
+        }
+        Some(args)
+    }
+}
+
+pub fn run(paths: &RuntimePaths, command: Option<&Command>) -> Result<i32> {
+    run_inner(paths, command, false)
+}
+
+pub fn run_interactive(paths: &RuntimePaths) -> Result<i32> {
+    ensure!(
+        std::env::var_os(deepseek_code_core::services::background_sessions::CONTROL_ENV).is_none(),
+        "{LOCAL_ONLY}"
+    );
+    run_inner(paths, None, true)
+}
+
+fn run_inner(paths: &RuntimePaths, command: Option<&Command>, repl: bool) -> Result<i32> {
+    ensure!(
+        std::env::var_os(crate::remote_host::HOST_ENV).is_none(),
+        "{LOCAL_ONLY}"
+    );
+    let interactive = crate::terminal::picker::available()
+        && io::stdout().is_terminal()
+        && std::env::var("TERM").as_deref() != Ok("dumb");
+    let query = command.and_then(Command::query);
+    let management = query.is_none() && !matches!(command, Some(Command::Run { .. }));
+    if management {
+        ensure!(interactive, "{LOCAL_ONLY}");
+    }
+    if !paths.data_dir.try_exists()? {
+        ensure!(
+            !management || matches!(command, None | Some(Command::Add { .. })),
+            "Entry not found."
+        );
+        std::fs::create_dir_all(&paths.data_dir)?;
+    }
+    let vault = if repl {
+        Vault::frontend(&paths.data_dir)
+    } else {
+        Vault::open(&paths.data_dir)
+    }
+    .map_err(|_| anyhow::anyhow!("Cannot open the vault."))?;
+    let state = vault
+        .state()
+        .map_err(|_| anyhow::anyhow!("Cannot read vault state."))?;
+    if !management
+        && state == State::Locked
+        && interactive
+        && !matches!(command, Some(Command::Status { .. }))
+        && !Panel::open()?.unlock(&vault, state)?
+    {
+        return Ok(1);
+    }
+    if let Some(Command::Run { env_file, command }) = command {
+        return deepseek_code_vault::run(&vault, env_file.as_deref(), command);
+    }
+    if let Some(args) = query {
+        let (output, code) = deepseek_code_vault::command(&vault, &args)?;
+        let mut stdout = crate::terminal_output::stdout_locked();
+        stdout.write_all(output.as_bytes())?;
+        stdout.flush()?;
+        return Ok(code);
+    }
+
+    ensure!(
+        !matches!(state, State::New) || matches!(command, None | Some(Command::Add { .. })),
+        "Entry not found."
+    );
+    let mut panel = Panel::open()?;
+    if !panel.unlock(&vault, state)? {
+        return Ok(0);
+    }
+    if repl && state != State::Unlocked {
+        vault.share_frontend()?;
+    }
+    match command {
+        Some(Command::Add { name }) => panel.add(&vault, name.as_deref()),
+        Some(Command::Update { name } | Command::Delete { name }) => {
+            let entry = vault
+                .list()?
+                .into_iter()
+                .find(|e| &e.name == name)
+                .ok_or_else(|| anyhow::anyhow!("Entry not found."))?;
+            if matches!(command, Some(Command::Delete { .. })) {
+                panel.delete(&vault, &entry)
+            } else {
+                panel.edit(&vault, Form::update(entry))
+            }
+        }
+        None => panel.list(&vault),
+        _ => unreachable!(),
+    }?;
+    Ok(0)
+}
+
+fn summary(entry: &Entry) -> String {
+    let state = if entry.enabled { "enabled" } else { "disabled" };
+    let mut text = format!("{}  ·  {state}  ·  {}", entry.name, entry.fields.join(", "));
+    if let Some(expires) = entry.expires_at {
+        text.push_str(&format!("  ·  expires: {expires}"));
+    }
+    if !entry.description.is_empty() {
+        text.push_str(&format!("  ·  {}", printable(&entry.description)));
+    }
+    text
+}
+
+fn printable(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
+struct Panel {
+    reader: Reader,
+    screen: Screen,
+    _guard: PanelScreen,
+}
+
+fn cancelled(event: &Event) -> bool {
+    matches!(event, Event::Key(key) if key.code == KeyCode::Esc ||
+        (key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'C'))))
+}
+
+fn confirmed(event: &Event) -> bool {
+    matches!(event, Event::Key(key) if key.kind == KeyEventKind::Press && matches!(key.code, KeyCode::Char('y' | 'Y')) && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT))
+}
+
+const WARNING: &str = "Warning: Any program can use enabled values.";
+const CODE_HOST: &[&str] = &["token", "username", "password", "apikey"];
+const API_SERVICE: &[&str] = &["apikey", "username", "password"];
+const PLATFORMS: &[(&str, &[&str])] = &[
+    ("GitHub", CODE_HOST),
+    (
+        "Cloudflare",
+        &["token", "apikey", "account_id", "username", "password"],
+    ),
+    ("Google", &["apikey", "username", "password", "token"]),
+    ("Gitee", CODE_HOST),
+    ("GitLab", CODE_HOST),
+    ("DeepSeek", API_SERVICE),
+    ("OpenAI", API_SERVICE),
+    ("Anthropic", API_SERVICE),
+    ("OpenCode", API_SERVICE),
+];
+
+fn render(
+    title: &str,
+    rows: &[String],
+    (index, column): (usize, usize),
+    footer: &[&str],
+    (cols, height): (u16, u16),
+) -> (Vec<DisplayLine>, usize, usize) {
+    let width = cols.saturating_sub(1) as usize;
+    let height = height as usize;
+    let gap = height >= 6;
+    let mut lines = vec![(
+        clipped(&format!("  Vault · {title}"), width),
+        TextStyle::Accent,
+    )];
+    if gap {
+        lines.push((String::new(), TextStyle::Plain));
+    }
+    let available = height.saturating_sub(lines.len() + usize::from(gap));
+    let hints: Vec<_> = footer
+        .iter()
+        .flat_map(|text| wrap_actions(text, width.saturating_sub(2)))
+        .take(available.saturating_sub(rows.len().min(2)))
+        .collect();
+    let visible = available.saturating_sub(hints.len()).max(1);
+    let start = index
+        .saturating_sub(visible / 2)
+        .min(rows.len().saturating_sub(visible));
+    let row = lines.len() + index - start;
+    for (i, text) in rows.iter().enumerate().skip(start).take(visible) {
+        let (prefix, style) = if i == index {
+            ("› ", TextStyle::Selected)
+        } else {
+            ("  ", TextStyle::Plain)
+        };
+        lines.push((clipped(&format!("{prefix}{text}"), width), style));
+    }
+    if gap {
+        lines.push((String::new(), TextStyle::Plain));
+    }
+    for hint in hints {
+        lines.push((clipped(&format!("  {hint}"), width), TextStyle::Muted));
+    }
+    let col = if column == 0 { 1 } else { column + 2 };
+    let col = col.min(lines[row].0.width());
+    (lines, row, col)
+}
+
+impl Panel {
+    fn open() -> Result<Self> {
+        ensure!(
+            crate::terminal::picker::available() && std::env::var("TERM").as_deref() != Ok("dumb"),
+            "{LOCAL_ONLY}"
+        );
+        let guard = PanelScreen::enter()?;
+        Ok(Self {
+            reader: Reader::new()?,
+            screen: Screen::default(),
+            _guard: guard,
+        })
+    }
+
+    fn next(
+        &mut self,
+        title: &str,
+        rows: &[String],
+        focus: (usize, usize),
+        footer: &[&str],
+    ) -> Result<Option<Event>> {
+        loop {
+            let (lines, row, col) = render(title, rows, focus, footer, crate::terminal::size());
+            self.screen.draw(&lines, row, col)?;
+            loop {
+                if crate::signals::terminating() {
+                    return Ok(None);
+                }
+                let Some(event) = self.reader.next(Duration::from_millis(100))? else {
+                    continue;
+                };
+                match event {
+                    Event::Resize(_, h) => {
+                        self.screen.resized(h)?;
+                        self.screen.reflow();
+                        break;
+                    }
+                    Event::Key(key) if key.kind == KeyEventKind::Release => continue,
+                    _ if cancelled(&event) => return Ok(None),
+                    Event::Key(_) | Event::Paste(_) => return Ok(Some(event)),
+                    _ => continue,
+                }
+            }
+        }
+    }
+
+    fn password(&mut self, creating: bool) -> Result<Option<Zeroizing<String>>> {
+        let mut password = Zeroizing::new(String::new());
+        let mut confirm = Zeroizing::new(String::new());
+        let mut index = 0;
+        let mut error = None;
+        loop {
+            let (title, help, actions) = if creating {
+                let actions = if index == 0 {
+                    "Enter next · ↑↓ switch · Ctrl+U clear · Esc cancel"
+                } else {
+                    "Enter create · ↑↓ switch · Ctrl+U clear · Esc cancel"
+                };
+                (
+                    "New master password",
+                    "Use at least 12 characters.",
+                    actions,
+                )
+            } else {
+                (
+                    "Unlock",
+                    "Leave blank to use the OS keyring.",
+                    "Enter unlock · Ctrl+U clear · Esc cancel",
+                )
+            };
+            let mut rows = vec![masked_input("Master password:  ", &password, index == 0)];
+            if creating {
+                rows.push(masked_input("Confirm password: ", &confirm, index == 1));
+            }
+            let focus = (index, rows[index].width());
+            let Some(event) = self.next(
+                title,
+                &rows,
+                focus,
+                &[error.take().unwrap_or(help), actions],
+            )?
+            else {
+                return Ok(None);
+            };
+            if let Event::Key(key) = event {
+                match key.code {
+                    KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab if creating => {
+                        index = 1 - index;
+                        continue;
+                    }
+                    KeyCode::Enter if !creating => return Ok(Some(password)),
+                    KeyCode::Enter => {
+                        if password.trim().chars().count() < 12 {
+                            index = 0;
+                            error = Some("Password too short. Use at least 12 characters.");
+                        } else if index == 0 {
+                            index = 1;
+                        } else if password.as_str() != confirm.as_str() {
+                            confirm = Zeroizing::new(String::new());
+                            error = Some("Passwords do not match. Confirm again.");
+                        } else {
+                            return Ok(Some(password));
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            let value = if index == 0 {
+                &mut password
+            } else {
+                &mut confirm
+            };
+            input(value, event, false);
+        }
+    }
+
+    fn unlock(&mut self, vault: &Vault, state: State) -> Result<bool> {
+        match state {
+            State::New => {
+                let choices = [
+                    "OS keyring        [K]".into(),
+                    "Master password   [M]".into(),
+                ];
+                let help = [
+                    "Keep the key in your system keyring.",
+                    "Choose a password to unlock the vault.",
+                ];
+                let mut index = 0;
+                let use_keyring = loop {
+                    let Some(event) = self.next(
+                        "Choose protection",
+                        &choices,
+                        (index, 0),
+                        &[help[index], "↑↓ select · Enter confirm · Esc cancel"],
+                    )?
+                    else {
+                        return Ok(false);
+                    };
+                    let Event::Key(key) = event else { continue };
+                    match key.code {
+                        KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab => {
+                            index = 1 - index;
+                        }
+                        KeyCode::Char('k' | 'K') => break true,
+                        KeyCode::Char('m' | 'M') => break false,
+                        KeyCode::Enter => break index == 0,
+                        _ => {}
+                    }
+                };
+                if use_keyring {
+                    vault.initialize(None).map_err(|_| anyhow::anyhow!("Cannot create vault. Check OS keyring access or use a master password."))?;
+                } else {
+                    let Some(password) = self.password(true)? else {
+                        return Ok(false);
+                    };
+                    vault.initialize(Some(&password)).map_err(|_| anyhow::anyhow!("Cannot create vault. Check password requirements and file permissions."))?;
+                }
+            }
+            State::Locked => {
+                let Some(password) = self.password(false)? else {
+                    return Ok(false);
+                };
+                vault
+                    .unlock(&password)
+                    .map_err(|_| anyhow::anyhow!("Cannot unlock the vault."))?;
+            }
+            State::Unlocked => {}
+        }
+        Ok(true)
+    }
+
+    fn list(&mut self, vault: &Vault) -> Result<()> {
+        let mut index = 0;
+        loop {
+            let entries = vault.list()?;
+            let mut rows: Vec<_> = entries.iter().map(summary).collect();
+            let actions = if vault.is_peer() {
+                if rows.is_empty() {
+                    rows.push("No credentials".into());
+                }
+                "↑↓ select · H audit · L lock all · Edit in the unlocking terminal · Esc close"
+            } else if rows.is_empty() {
+                rows.push("+ Add credential".into());
+                "Enter add · H audit · L lock · Esc close"
+            } else {
+                "↑↓ select · Enter edit · A add · D delete · H audit · L lock · Esc close"
+            };
+            index = index.min(rows.len() - 1);
+            loop {
+                let title = if vault.is_peer() {
+                    "Credentials · Shared"
+                } else {
+                    "Credentials"
+                };
+                let Some(event) = self.next(title, &rows, (index, 0), &[WARNING, actions])? else {
+                    return Ok(());
+                };
+                let Event::Key(key) = event else { continue };
+                match key.code {
+                    KeyCode::Up => index = index.saturating_sub(1),
+                    KeyCode::Down => index = (index + 1).min(rows.len() - 1),
+                    KeyCode::Char('a' | 'A' | 'd' | 'D' | 'e' | 'E') | KeyCode::Enter
+                        if vault.is_peer() =>
+                    {
+                        continue
+                    }
+                    KeyCode::Char('e' | 'E') | KeyCode::Enter if !entries.is_empty() => {
+                        self.edit(vault, Form::update(entries[index].clone()))?;
+                        break;
+                    }
+                    KeyCode::Char('a' | 'A') | KeyCode::Enter => {
+                        self.add(vault, None)?;
+                        break;
+                    }
+                    KeyCode::Char('d' | 'D') if !entries.is_empty() => {
+                        self.delete(vault, &entries[index])?;
+                        break;
+                    }
+                    KeyCode::Char('h' | 'H') => {
+                        let mut audit = vault.audit()?;
+                        if audit.is_empty() {
+                            audit.push("No events".into());
+                        }
+                        let mut offset = 0;
+                        while let Some(event) =
+                            self.next("Audit", &audit, (offset, 0), &["↑↓ scroll · Esc back"])?
+                        {
+                            if let Event::Key(key) = event {
+                                match key.code {
+                                    KeyCode::Up => offset = offset.saturating_sub(1),
+                                    KeyCode::Down => offset = (offset + 1).min(audit.len() - 1),
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Char('l' | 'L') => {
+                        vault.lock_frontend()?;
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn add(&mut self, vault: &Vault, name: Option<&str>) -> Result<()> {
+        if name.is_some() {
+            return self.edit(vault, Form::new(name));
+        }
+        let mut rows = vec!["Custom       Choose your own fields".into()];
+        for (label, fields) in PLATFORMS {
+            rows.push(format!("{label:<13}{}", fields.join(", ")));
+        }
+        let mut index = 0;
+        while let Some(event) = self.next(
+            "Choose platform",
+            &rows,
+            (index, 0),
+            &["↑↓ select · Enter continue · Esc cancel"],
+        )? {
+            let Event::Key(key) = event else { continue };
+            match key.code {
+                KeyCode::Up | KeyCode::BackTab => index = (index + rows.len() - 1) % rows.len(),
+                KeyCode::Down | KeyCode::Tab => index = (index + 1) % rows.len(),
+                KeyCode::Enter => {
+                    let name = (index > 0).then(|| PLATFORMS[index - 1].0.to_ascii_lowercase());
+                    return self.edit(vault, Form::new(name.as_deref()));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn edit(&mut self, vault: &Vault, mut form: Form) -> Result<()> {
+        let mut error = None;
+        loop {
+            let title = if form.original_name.is_some() {
+                "Edit credential"
+            } else {
+                "Add credential"
+            };
+            let (rows, focus) = form.rows();
+            let Some(event) = self.next(
+                title,
+                &rows,
+                focus,
+                &[
+                    error.take().unwrap_or_else(|| form.hint()),
+                    WARNING,
+                    "↑↓/Tab move · Ctrl+S save · Esc cancel",
+                ],
+            )?
+            else {
+                return Ok(());
+            };
+            if form.change(event) {
+                match form.save(vault) {
+                    Ok(()) => return Ok(()),
+                    Err(message) => error = Some(message),
+                }
+            }
+        }
+    }
+
+    fn delete(&mut self, vault: &Vault, entry: &Entry) -> Result<()> {
+        if self
+            .next(
+                "Confirm deletion",
+                &[summary(entry)],
+                (0, 0),
+                &["Y delete permanently · any other key cancels"],
+            )?
+            .as_ref()
+            .is_some_and(confirmed)
+        {
+            vault.delete(&entry.name)?;
+        }
+        Ok(())
+    }
+}
+
+fn masked_input(label: &str, text: &str, focused: bool) -> String {
+    let count = if focused {
+        text.chars().count()
+    } else if text.is_empty() {
+        0
+    } else {
+        8
+    };
+    format!("{label}{}", "•".repeat(count))
+}
+
+fn input(value: &mut String, event: Event, multiline: bool) {
+    match event {
+        Event::Paste(text) => {
+            let text = Zeroizing::new(text);
+            value.extend(
+                text.chars()
+                    .filter(|c| !c.is_control() || (multiline && matches!(c, '\n' | '\t'))),
+            );
+        }
+        Event::Key(key) => match key.code {
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => value.clear(),
+            KeyCode::Backspace => {
+                value.pop();
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && !c.is_control() =>
+            {
+                value.push(c)
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+#[derive(Default)]
+struct Field {
+    name: String,
+    value: Zeroizing<String>,
+}
+
+const FIRST_FIELD: usize = 4;
+
+struct Form {
+    original_name: Option<String>,
+    index: usize,
+    entry: Entry,
+    expires: String,
+    presets: Vec<Field>,
+    fields: Vec<Field>,
+}
+
+impl Form {
+    fn new(name: Option<&str>) -> Self {
+        let mut presets = Vec::new();
+        if let Some((_, names)) = PLATFORMS
+            .iter()
+            .find(|(label, _)| label.eq_ignore_ascii_case(name.unwrap_or_default()))
+        {
+            for field in *names {
+                presets.push(Field {
+                    name: field.to_string(),
+                    ..Field::default()
+                });
+            }
+        }
+        let custom = presets.is_empty();
+        Self {
+            original_name: None,
+            index: if custom {
+                usize::from(name.is_some())
+            } else {
+                FIRST_FIELD
+            },
+            entry: Entry {
+                name: name.unwrap_or_default().into(),
+                ..Entry::default()
+            },
+            expires: String::new(),
+            presets,
+            fields: if custom {
+                vec![Field::default()]
+            } else {
+                vec![]
+            },
+        }
+    }
+
+    fn update(entry: Entry) -> Self {
+        Self {
+            original_name: Some(entry.name.clone()),
+            index: 0,
+            presets: Vec::new(),
+            fields: entry
+                .fields
+                .iter()
+                .map(|name| Field {
+                    name: name.clone(),
+                    ..Field::default()
+                })
+                .collect(),
+            expires: entry.expires_at.map(|s| s.to_string()).unwrap_or_default(),
+            entry,
+        }
+    }
+
+    fn first_custom(&self) -> usize {
+        FIRST_FIELD + self.presets.len()
+    }
+
+    fn add_index(&self) -> usize {
+        self.first_custom() + self.fields.len() * 2
+    }
+
+    fn rows(&self) -> (Vec<String>, (usize, usize)) {
+        let expires = if self.expires.is_empty() && self.index != 3 {
+            "Never"
+        } else {
+            &self.expires
+        };
+        let enabled = if self.entry.enabled { "Yes" } else { "No" };
+        let mut rows = vec![
+            format!("Name         {}", self.entry.name),
+            format!("Description  {}", printable(&self.entry.description)),
+            format!("Enabled      ‹ {enabled} ›"),
+            format!("Expires      {expires}"),
+        ];
+        let mut selected = self.index;
+        let mut column = None;
+        if !self.presets.is_empty() {
+            rows.push(String::new());
+            selected += usize::from(self.index >= FIRST_FIELD);
+            for (i, field) in self.presets.iter().enumerate() {
+                rows.push(masked_input(
+                    &format!("{:<13}", field.name),
+                    &field.value,
+                    self.index == FIRST_FIELD + i,
+                ));
+            }
+        }
+        for (i, field) in self.fields.iter().enumerate() {
+            let name_index = self.first_custom() + 2 * i;
+            rows.push(String::new());
+            selected += usize::from(self.index >= name_index);
+            rows.push(format!("Field {:<7}{}", i + 1, field.name));
+            let focused = self.index == name_index + 1;
+            let mut row = masked_input("  Value      ", &field.value, focused);
+            if focused {
+                column = Some(row.width());
+            }
+            if field.value.is_empty() && self.entry.fields.contains(&field.name) {
+                row.push_str("•••••••• (blank keeps existing value)");
+            }
+            rows.push(row);
+        }
+        rows.push(String::new());
+        selected += usize::from(self.index >= self.add_index());
+        rows.push("+ Add field  Ctrl+A".into());
+        rows.push("Save         Ctrl+S".into());
+        let column = match self.index {
+            2 => 0,
+            i if i >= self.add_index() => 0,
+            _ => column.unwrap_or_else(|| rows[selected].width()),
+        };
+        (rows, (selected, column))
+    }
+
+    fn hint(&self) -> &'static str {
+        match self.index {
+            0 if self.original_name.is_some() => {
+                "Ctrl+U clear name · Renaming invalidates old vault:// references"
+            }
+            0 => "Public name, e.g. github · Enter next",
+            1 => "Public description (optional) · Ctrl+U clear",
+            2 => "←→ toggle access to all fields",
+            3 => "Unix seconds or blank for never · Ctrl+U clear",
+            i if i == self.add_index() => "Enter to add another field",
+            i if i > self.add_index() => "Enter to save this credential",
+            i if i < self.first_custom() => {
+                "Blank fields are skipped · Ctrl+U clear · Ctrl+A add field"
+            }
+            i if (i - self.first_custom()) % 2 == 0 => {
+                "Public field name, e.g. username, password, token · Ctrl+D remove"
+            }
+            _ => "Ctrl+A add field · Ctrl+D remove field · Ctrl+U clear value",
+        }
+    }
+
+    fn change(&mut self, event: Event) -> bool {
+        if let Event::Key(key) = &event {
+            let custom = self.first_custom();
+            let add = self.add_index();
+            let save = add + 1;
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            let enter = key.code == KeyCode::Enter && key.kind == KeyEventKind::Press;
+            if (enter && self.index == save) || (ctrl && key.code == KeyCode::Char('s')) {
+                return true;
+            }
+            if (enter && self.index == add) || (ctrl && key.code == KeyCode::Char('a')) {
+                self.index = add;
+                self.fields.push(Field::default());
+                return false;
+            }
+            match key.code {
+                KeyCode::Up | KeyCode::BackTab => {
+                    self.index = self.index.checked_sub(1).unwrap_or(save);
+                }
+                KeyCode::Down | KeyCode::Tab | KeyCode::Enter => {
+                    self.index = (self.index + 1) % (save + 1);
+                }
+                KeyCode::Char('d') if ctrl && (FIRST_FIELD..custom).contains(&self.index) => {
+                    self.presets.remove(self.index - FIRST_FIELD);
+                }
+                KeyCode::Char('d') if ctrl && (custom..add).contains(&self.index) => {
+                    let field = (self.index - custom) / 2;
+                    self.fields.remove(field);
+                    if self.fields.is_empty() && self.presets.is_empty() {
+                        self.fields.push(Field::default());
+                    }
+                    self.index = custom + field.min(self.fields.len().saturating_sub(1)) * 2;
+                }
+                KeyCode::Left | KeyCode::Right if self.index == 2 => {
+                    self.entry.enabled = !self.entry.enabled;
+                }
+                _ => self.type_field(event),
+            }
+        } else {
+            self.type_field(event);
+        }
+        false
+    }
+
+    fn type_field(&mut self, event: Event) {
+        let custom = self.first_custom();
+        let value: &mut String = match self.index {
+            0 => &mut self.entry.name,
+            1 => &mut self.entry.description,
+            3 => &mut self.expires,
+            i if (FIRST_FIELD..custom).contains(&i) => {
+                return input(&mut self.presets[i - FIRST_FIELD].value, event, true);
+            }
+            i if (custom..self.add_index()).contains(&i) => {
+                let field = &mut self.fields[(i - custom) / 2];
+                if (i - custom) % 2 == 0 {
+                    &mut field.name
+                } else {
+                    return input(&mut field.value, event, true);
+                }
+            }
+            _ => return,
+        };
+        input(value, event, false);
+    }
+
+    fn save(&mut self, vault: &Vault) -> Result<(), &'static str> {
+        if let Err(message) = public_name(&self.entry.name) {
+            self.index = 0;
+            return Err(message);
+        }
+        if self.entry.description.chars().count() > 256 {
+            self.index = 1;
+            return Err("Limit description to 256 characters.");
+        }
+        let entries = vault.list().map_err(|_| "Cannot check existing entries.")?;
+        let original = self.original_name.as_deref();
+        if original.is_some_and(|name| !entries.iter().any(|e| e.name == name)) {
+            return Err("Entry removed. Reopen the list.");
+        }
+        if original != Some(self.entry.name.as_str())
+            && entries.iter().any(|e| e.name == self.entry.name)
+        {
+            self.index = 0;
+            return Err("Name already used. Choose another name.");
+        }
+        let mut entry = self.entry.clone();
+        entry.fields.clear();
+        let mut values = Fields::new();
+        for field in &self.presets {
+            if !field.value.is_empty() {
+                entry.fields.push(field.name.clone());
+                values.insert(field.name.clone(), field.value.clone());
+            }
+        }
+        for (i, field) in self.fields.iter().enumerate() {
+            if let Err(message) = public_name(&field.name) {
+                self.index = self.first_custom() + i * 2;
+                return Err(message);
+            }
+            if entry.fields.contains(&field.name) {
+                self.index = self.first_custom() + i * 2;
+                return Err("Use distinct field names.");
+            }
+            if !field.value.is_empty() {
+                values.insert(field.name.clone(), field.value.clone());
+            } else if !self.entry.fields.contains(&field.name) {
+                self.index = self.first_custom() + i * 2 + 1;
+                return Err("Enter a value for each new or renamed field.");
+            }
+            entry.fields.push(field.name.clone());
+        }
+        if entry.fields.is_empty() {
+            self.index = FIRST_FIELD;
+            return Err("Fill at least one field.");
+        }
+        entry.expires_at = if self.expires.is_empty() {
+            None
+        } else {
+            Some(self.expires.parse().map_err(|_| {
+                self.index = 3;
+                "Use Unix seconds or leave expiration blank."
+            })?)
+        };
+        vault
+            .save_from(original, &entry, &values)
+            .map_err(|_| "Save failed. Check fields, description and expiration.")
+    }
+}
+
+#[cfg(test)]
+mod tests;

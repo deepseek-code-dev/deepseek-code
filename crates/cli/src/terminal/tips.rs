@@ -33,10 +33,10 @@ fn missing_language_server() -> bool {
 
 const TIPS: &[Tip] = &[
     Tip { id: "btw", text: "Use /btw to ask a quick side question without interrupting the current task", cooldown: 3, relevant: always },
-    Tip { id: "plan", text: "Use /plan for larger changes: the model investigates read-only and asks before editing", cooldown: 5, relevant: always },
+    Tip { id: "plan", text: "Use /plan to investigate a change and review the plan before implementation", cooldown: 5, relevant: always },
     Tip { id: "ctrl-o", text: "Press Ctrl+O after a turn to expand every tool call with its full output", cooldown: 4, relevant: always },
     Tip { id: "shift-tab", text: "Shift+Tab cycles permission modes: ask, accept edits, plan and more", cooldown: 6, relevant: always },
-    Tip { id: "queue", text: "Type while the model works: your prompt runs as soon as this turn ends", cooldown: 6, relevant: always },
+    Tip { id: "queue", text: "While the model works, press Enter to steer this turn or Tab to queue a follow-up", cooldown: 6, relevant: always },
     Tip { id: "esc", text: "Esc interrupts the current turn; the conversation so far is kept", cooldown: 10, relevant: always },
     Tip { id: "lsp", text: "Run /lsp to see language servers; /lsp install java adds code navigation for Java", cooldown: 8, relevant: missing_language_server },
     Tip { id: "compact", text: "Use /compact when a long conversation slows down; the full history stays archived", cooldown: 10, relevant: always },
@@ -47,12 +47,12 @@ const TIPS: &[Tip] = &[
     Tip { id: "ctrl-r", text: "Ctrl+R searches your earlier prompts", cooldown: 12, relevant: always },
     Tip { id: "newline", text: "Ctrl+J adds a new line to your prompt", cooldown: 12, relevant: always },
     Tip { id: "background", text: "/background detaches this task so you can keep using the terminal", cooldown: 15, relevant: always },
-    Tip { id: "max-tokens", text: "If long files get cut off, start dcl with a higher --max-tokens", cooldown: 20, relevant: always },
+    Tip { id: "max-tokens", text: "If a model reply hits the output limit, try a higher --max-tokens within the model's limits", cooldown: 20, relevant: always },
     Tip { id: "json-schema", text: "dcl -p --json-schema returns validated JSON, handy for scripts", cooldown: 20, relevant: always },
     Tip { id: "remote", text: "/remote-control continues this session from another device", cooldown: 25, relevant: always },
     Tip { id: "team-sync", text: "dcl team-sync shares team memories through a self-hosted server", cooldown: 25, relevant: always },
     Tip { id: "status", text: "/status shows the session, model, permission mode and servers in use", cooldown: 15, relevant: always },
-    Tip { id: "windows-shell", text: "On Windows the Bash tool runs PowerShell; ask for PowerShell syntax when it matters", cooldown: 15, relevant: windows },
+    Tip { id: "windows-shell", text: "The Bash tool defaults to built-in brush on Windows. Check shell.toolDefault for your configured shell", cooldown: 15, relevant: windows },
     Tip { id: "tmux-mouse", text: "In tmux, run `tmux set -g mouse on` to use drag selection and right-click copy", cooldown: 8, relevant: tmux },
 ];
 
@@ -124,6 +124,20 @@ pub fn next(data_dir: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tips_distinguish_steering_and_model_output_limits() {
+        let tip = |id: &str| TIPS.iter().find(|t| t.id == id).unwrap().text;
+        assert!(tip("queue").contains("Tab") && tip("queue").contains("Enter"));
+        assert!(tip("max-tokens").contains("reply"));
+        assert!(!tip("plan").contains("read-only"));
+    }
+
+    #[test]
+    fn windows_shell_tip_respects_the_configured_shell() {
+        let tip = TIPS.iter().find(|tip| tip.id == "windows-shell").unwrap();
+        assert!(tip.text.contains("brush") && tip.text.contains("shell.toolDefault"));
+    }
 
     #[test]
     fn tips_rotate_by_cooldown_and_can_be_disabled() {

@@ -18,7 +18,7 @@ impl Environment {
             user_config: std::env::var_os("CLAUDE_CONFIG_DIR")
                 .map(PathBuf::from)
                 .or_else(|| dirs::home_dir().map(|home| home.join(".claude"))),
-            executable: std::env::current_exe().ok(),
+            executable: crate::executable::installed().ok(),
             search_path: std::env::var_os("PATH")
                 .map(|value| std::env::split_paths(&value).take(128).collect())
                 .unwrap_or_default(),

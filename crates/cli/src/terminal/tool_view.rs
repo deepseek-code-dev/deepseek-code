@@ -105,12 +105,13 @@ pub(super) fn is_shell_header(line: &Line) -> bool {
         && line.0.iter().any(|span| {
             matches!(
                 span.text.as_str(),
-                "Bash" | "PowerShell" | "Python" | "SSH" | "cua_js"
+                "Bash" | "PowerShell" | "Python" | "SSH" | "cua_js" | "Browser"
             ) || span.text.starts_with("Bash(")
                 || span.text.starts_with("PowerShell(")
                 || span.text.starts_with("Python(")
                 || span.text.starts_with("SSH(")
                 || span.text.starts_with("cua_js(")
+                || span.text.starts_with("Browser(")
         })
 }
 
@@ -158,12 +159,93 @@ pub(super) fn wrap_call(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
+fn summarize_items(items: &[String], separator: &str, expanded: bool) -> String {
+    if !expanded && items.len() > 3 {
+        format!(
+            "{}{separator}+{} more",
+            items[..2].join(separator),
+            items.len() - 2
+        )
+    } else {
+        items.join(separator)
+    }
+}
+
+fn search_argument(input: &Value, workspace: Option<&std::path::Path>, expanded: bool) -> String {
+    let pattern = if let Some(patterns) = input["patterns"].as_array() {
+        let items: Vec<_> = patterns
+            .iter()
+            .filter_map(Value::as_str)
+            .map(printable)
+            .collect();
+        summarize_items(&items, ", ", expanded)
+    } else {
+        printable(input["pattern"].as_str().unwrap_or_default())
+    };
+    match input["path"].as_str() {
+        Some(path) => {
+            let path = super::display_path::label(path, workspace);
+            format!("pattern: {pattern}, path: {}", printable(&path))
+        }
+        None => pattern,
+    }
+}
+
+pub(super) fn batch_label(
+    name: &str,
+    input: &Value,
+    workspace: Option<&std::path::Path>,
+    expanded: bool,
+) -> Option<String> {
+    let (key, separator) = match name {
+        "Grep" | "Glob" => ("searches", "; "),
+        "WebSearch" => ("queries", ", "),
+        "WebFetch" => ("urls", ", "),
+        "Skill" => ("skills", ", "),
+        _ => return None,
+    };
+    let items: Vec<_> = input[key]
+        .as_array()?
+        .iter()
+        .filter_map(|entry| match name {
+            "WebSearch" => Some(format!(
+                "{:?}",
+                super::progress::single_line(entry.as_str()?)
+            )),
+            "WebFetch" => entry.as_str().map(super::progress::single_line),
+            "Skill" => entry
+                .as_str()
+                .or_else(|| entry["skill"].as_str())
+                .map(printable),
+            _ => Some(search_argument(entry, workspace, expanded)),
+        })
+        .filter(|item| !item.is_empty())
+        .collect();
+    let name = super::progress::display_name(name);
+    let args = summarize_items(&items, separator, expanded);
+    Some(if args.is_empty() {
+        name.into()
+    } else {
+        format!("{name}({args})")
+    })
+}
+
 /// `Bash(ls -la)` for previewable inputs, otherwise the tool name.
 pub fn label(name: &str, input: &Value, workspace: Option<&std::path::Path>) -> String {
     if name == deepseek_code_core::tools::TOOL_LOAD_NAME {
         return super::progress::tool_load_label(input, 80);
     }
+    if name == "McpInstall" {
+        let id = input["id"].as_str().unwrap_or("?");
+        let server = input["name"].as_str().unwrap_or(id);
+        let transport = input["transport"].as_str().unwrap_or("stdio");
+        let field = |s: &str| super::progress::single_line(&plain_terminal_text(s));
+        return format!("McpInstall({}, {}, {})", field(id), field(server), field(transport));
+    }
     if name == "Skill" {
+        if let Some(label) = batch_label(name, input, workspace, false) {
+            return label;
+        }
         if let Some(skill) = input["skill"].as_str().or_else(|| input["name"].as_str()) {
             return format!("Skill({})", printable(skill));
         }
@@ -205,29 +287,8 @@ pub fn label(name: &str, input: &Value, workspace: Option<&std::path::Path>) -> 
     }
     if let Some(label) = mcp_call(name, input) { return label; }
     if matches!(name, "Grep" | "Glob") {
-        let pattern = if name == "Glob" {
-            if let Some(patterns) = input.get("patterns").and_then(Value::as_array) {
-                let items: Vec<String> = patterns
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(printable)
-                    .collect();
-                if items.len() <= 3 {
-                    items.join(", ")
-                } else {
-                    format!("{}, {}, +{} more", items[0], items[1], items.len() - 2)
-                }
-            } else {
-                printable(input["pattern"].as_str().unwrap_or_default())
-            }
-        } else {
-            printable(input["pattern"].as_str().unwrap_or_default())
-        };
-        let path = input["path"].as_str().map(|path| super::display_path::label(path, workspace));
-        return match path {
-            Some(path) => format!("{name}(pattern: {pattern}, path: {})", printable(&path)),
-            None => format!("{name}({pattern})"),
-        };
+        return batch_label(name, input, workspace, false)
+            .unwrap_or_else(|| format!("{name}({})", search_argument(input, workspace, false)));
     }
     if name == "Read" {
         if let Some(files) = input.get("files").and_then(Value::as_array) {
@@ -244,11 +305,7 @@ pub fn label(name: &str, input: &Value, workspace: Option<&std::path::Path>) -> 
                 })
                 .collect();
             if !names.is_empty() {
-                let summary = if names.len() <= 3 {
-                    names.join(", ")
-                } else {
-                    format!("{}, {}, +{} more", names[0], names[1], names.len() - 2)
-                };
+                let summary = summarize_items(&names, ", ", false);
                 return format!("Read({summary})");
             }
         }
@@ -277,7 +334,26 @@ pub fn label(name: &str, input: &Value, workspace: Option<&std::path::Path>) -> 
     }
 }
 
+pub(super) fn restart_label(input: &Value) -> String {
+    let mut args = Vec::new();
+    if let Some(value) = input["auto_continue"].as_bool() {
+        args.push(format!("auto_continue: {value}"));
+    }
+    if let Some(reason) = input["reason"].as_str() {
+        let reason = super::progress::single_line(&plain_terminal_text(reason));
+        args.push(format!("reason: {reason}"));
+    }
+    if args.is_empty() {
+        "Restart".into()
+    } else {
+        format!("Restart({})", args.join(", "))
+    }
+}
+
 pub(crate) fn compact_label(name: &str, input: &Value) -> String {
+    if name == "Restart" {
+        return restart_label(input);
+    }
     if name == deepseek_code_core::tools::TOOL_LOAD_NAME {
         return super::progress::tool_load_label(input, 36);
     }
@@ -371,6 +447,25 @@ pub fn result_text(output: &str) -> String {
 
 /// Tool-specific presentation; stored history and model results stay structured.
 pub fn named_result_text(name: &str, output: &str) -> String {
+    if name == "TodoRead" {
+        if let Some(items) = super::todos::from_write(&Value::Null, output) {
+            if items.is_empty() {
+                return "No todos.".into();
+            }
+            let rows: Vec<_> = items
+                .into_iter()
+                .map(|(text, status)| {
+                    let mark = match status.as_str() {
+                        "completed" => "[x]",
+                        "in_progress" => "[~]",
+                        _ => "[ ]",
+                    };
+                    format!("{mark} {text}")
+                })
+                .collect();
+            return plain_terminal_text(&rows.join("\n"));
+        }
+    }
     if matches!(name, "cua_js" | "cua_js_reset") {
         let json = output.strip_prefix("Error: ").unwrap_or(output);
         if let Ok(value) = serde_json::from_str::<Value>(json) {
@@ -430,6 +525,14 @@ pub fn named_result_text(name: &str, output: &str) -> String {
     result_text(output)
 }
 
+pub(super) fn detail_body(name: &str, input: &Value, output: &str) -> String {
+    if name == "TodoRead" {
+        named_result_text(name, output)
+    } else {
+        format!("Input:\n{input}\n\nOutput:\n{output}")
+    }
+}
+
 pub(crate) fn copy_command(name: &str, input: &Value) -> String {
     input["command"]
         .as_str()
@@ -453,6 +556,7 @@ pub fn plain_terminal_text(text: &str) -> String {
             }
         }
     }
+    let text = deepseek_code_core::fs::display_paths(text);
     let mut plain = PlainOutput(String::with_capacity(text.len()));
     vte::Parser::new().advance(&mut plain, text.as_bytes());
     plain.0
@@ -619,6 +723,26 @@ fn raw_result_text(output: &str) -> String {
     if let Some(agents) = fields.get("agents").and_then(Value::as_array) {
         return agents.iter().map(|agent| format!("- {} · {} · {}", agent["name"].as_str().unwrap_or("Agent").lines().next().unwrap_or("Agent"), agent["kind"].as_str().unwrap_or("agent"), agent["status"].as_str().unwrap_or("unknown"))).collect::<Vec<_>>().join("\n");
     }
+    if fields.get("execution").and_then(Value::as_str) == Some("batch") {
+        if let Some(results) = fields.get("results").and_then(Value::as_array) {
+            return results
+                .iter()
+                .map(|item| {
+                    let skill = item["skill"].as_str().unwrap_or("?");
+                    let text = if let Some(error) = item["error"].as_str() {
+                        format!("Error: {error}")
+                    } else {
+                        item["instructions"]
+                            .as_str()
+                            .or_else(|| item["result"].as_str())
+                            .map_or_else(|| item.to_string(), |text| text.trim_end().to_owned())
+                    };
+                    format!("Skill({skill})\n{text}")
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+        }
+    }
     if let Some(instructions) = fields.get("instructions").and_then(Value::as_str) {
         return instructions.trim_end().into();
     }
@@ -765,10 +889,60 @@ fn printable(line: &str) -> String {
         .collect()
 }
 
-/// What precedes the command in a shell call's label: `detach,` or the SSH connection.
+// Only copy validated reference tokens, never keys or surrounding argument text.
+fn browser_references(value: &Value, prefix: &mut String) {
+    match value {
+        Value::Array(items) => items.iter().for_each(|v| browser_references(v, prefix)),
+        Value::Object(obj) => obj.values().for_each(|v| browser_references(v, prefix)),
+        Value::String(text) => {
+            for token in text.split("vault://").skip(1) {
+                let Some((name, rest)) = token.split_once('/') else {
+                    continue;
+                };
+                let end = rest
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
+                    .count();
+                let (field, after) = rest.split_at(end);
+                if deepseek_code_vault::valid_name(name)
+                    && deepseek_code_vault::valid_name(field)
+                    && !after.starts_with('/')
+                {
+                    prefix.push_str(&format!("vault://{name}/{field},"));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Shared by the one-line preview and the expanded multiline command.
 pub(super) fn command_prefix(name: &str, input: &Value) -> String {
     match name {
-        "Bash" if input["detach"] == true => "detach,".into(),
+        "Bash" | "Browser" => {
+            let mut prefix = input["description"]
+                .as_str()
+                .map(|text| super::progress::single_line(&plain_terminal_text(text)))
+                .unwrap_or_default();
+            if !prefix.is_empty() {
+                prefix.push(',');
+            }
+            if name == "Browser" {
+                let args = &input["args"];
+                if input["code"].as_str().map(str::trim) == Some("browserUse.saveToVault()") {
+                    if let (Some(name), Some(field)) = (args["name"].as_str(), args["field"].as_str()) {
+                        if deepseek_code_vault::valid_name(name) && deepseek_code_vault::valid_name(field) {
+                            prefix.push_str(&format!("save vault://{name}/{field},"));
+                        }
+                    }
+                } else {
+                    browser_references(args, &mut prefix);
+                }
+            } else if input["detach"] == true {
+                prefix.push_str("detach,");
+            }
+            prefix
+        }
         "SSH" => input["name"]
             .as_str()
             .map(|connection| format!("{},", super::progress::single_line(&plain_terminal_text(connection))))
@@ -968,7 +1142,7 @@ pub fn finished(
     if let Some(lines) = sent_message(name, input, output, failed) {
         return lines;
     }
-    if super::presentation::current().compact {
+    if name == "McpInstall" || super::presentation::current().compact {
         compact::finished(name, input, output, failed, _elapsed, workspace)
     } else {
         default::finished(name, input, output, failed, _elapsed, workspace)
@@ -1009,6 +1183,44 @@ pub const COLLAPSE_HINT: &str = "     (click to collapse)";
 /// visually from a multi-line command or header.
 pub(super) const OUTPUT_DIVIDER: &str = "  ────────────────────────────────────────";
 
+fn expanded_header(
+    name: &str,
+    input: &Value,
+    output: &str,
+    failed: bool,
+    workspace: Option<&std::path::Path>,
+) -> Vec<Line> {
+    if let Some(lines) = compact::expanded_shell_header(name, input, failed) {
+        return lines;
+    }
+    let label = batch_label(name, input, workspace, true)
+        .unwrap_or_else(|| result_label(name, input, output, workspace));
+    let mut lines = vec![change_view::tool_call(
+        &label,
+        if failed { "error" } else { "" },
+        failed,
+    )];
+    if name == "McpInstall" {
+        let mut shown = input.clone();
+        for key in ["env", "headers"] {
+            if let Some(field) = shown.get_mut(key) {
+                if let Some(map) = field.as_object_mut() {
+                    for value in map.values_mut() {
+                        *value = Value::from("[redacted]");
+                    }
+                } else {
+                    *field = Value::from("[redacted]");
+                }
+            }
+        }
+        lines.push(change_view::muted("  Input:"));
+        lines.extend(format!("{shown:#}").lines().map(|row| {
+            change_view::styled(&format!("  {row}"), change_view::Style::CommandContinuation)
+        }));
+    }
+    lines
+}
+
 pub(super) fn elapsed_collapse_line(elapsed: Option<Duration>) -> Line {
     match elapsed {
         Some(elapsed) => change_view::muted(&format!(
@@ -1034,14 +1246,14 @@ pub fn expanded_block(
     }
 }
 
-/// What the second approval choice grants for the rest of the session.
+/// Scope of an approval beyond the current call.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Remember {
     /// Switch the session to accept-edits mode.
     AcceptEdits,
     BashSession,
     EditsSession,
-    /// Add a session allow rule such as `Bash(npm test)`.
+    /// Allow in this session and save a project-local rule for future sessions.
     Rule(String),
     /// Switch the session to auto mode.
     Auto,
@@ -1099,12 +1311,11 @@ impl Approval {
             return text;
         }
         let mut hints = vec!["1/y yes".to_owned()];
-        if self.remember.is_some() {
-            if self.remember == Some(Remember::AcceptEdits) {
-                hints.push("2 switch to accept-edits, 3 allow edits for this session".into());
-            } else {
-                hints.push("2 yes for this session".into());
-            }
+        match &self.remember {
+            Some(Remember::AcceptEdits) => hints.push("2 switch to accept-edits, 3 allow edits for this session".into()),
+            Some(Remember::Rule(_)) => hints.push("2 save project rule for this and future sessions".into()),
+            Some(Remember::BashSession | Remember::EditsSession) => hints.push("2 yes for this session".into()),
+            Some(Remember::Auto) | None => {}
         }
         if self.auto {
             hints.push(format!("{} switch to auto mode", self.options.len() - 1));
@@ -1159,16 +1370,9 @@ fn fetch_host(input: &Value) -> Option<String> {
     deepseek_code_core::permissions::web_fetch::host(input["url"].as_str()?).filter(|host| deepseek_code_core::permissions::patterns::validate(&format!("WebFetch(domain:{host})")).is_ok())
 }
 
-/// `Yes, and don’t ask again for: npm run *`, as in the reference CLI.
+/// Name the scope in the option itself: live menus don't show the text hints.
 fn remember_option(rule: &str) -> String {
-    if let Some(host) = rule.strip_prefix("WebFetch(domain:").or_else(|| rule.strip_prefix("SandboxNetwork(domain:")).and_then(|rest| rest.strip_suffix(')')) {
-        return format!("Yes, and don\u{2019}t ask again for {host}");
-    }
-    let subject = rule
-        .strip_prefix("Bash(")
-        .and_then(|rest| rest.strip_suffix(')'))
-        .unwrap_or(rule);
-    format!("Yes, and don\u{2019}t ask again for: {subject}")
+    format!("Always allow in this project: {rule}")
 }
 
 /// The approval prompt for one tool call. File edits preview the diff they
@@ -1265,6 +1469,9 @@ pub fn approval(
                     }
                     lines.push(rule);
                     lines.push(change_view::body("This command requires approval"));
+                }
+                ("Browser", _) => {
+                    lines.extend(expanded_header(name, input, "", false, workspace));
                 }
                 ("Python", _) => {
                     let width = crate::terminal::size().0.saturating_sub(1).max(20) as usize;
@@ -1490,9 +1697,110 @@ mod tests {
     }
 
     #[test]
+    fn restart_title_shows_supplied_arguments_in_progress_and_history() {
+        let _presentation = crate::terminal::presentation::scoped(false, false);
+        for (input, expected) in [
+            (json!({}), "Restart"),
+            (json!({"auto_continue": true}), "Restart(auto_continue: true)"),
+            (json!({"auto_continue": false}), "Restart(auto_continue: false)"),
+            (json!({"reason": "更新\n完成"}), "Restart(reason: 更新 完成)"),
+            (
+                json!({"reason": "新版本已安装，重启后继续验证", "auto_continue": true}),
+                "Restart(auto_continue: true, reason: 新版本已安装，重启后继续验证)",
+            ),
+        ] {
+            assert_eq!(crate::terminal::progress::tool_preview("Restart", &input), expected);
+            assert_eq!(display_label("Restart", &input, None, None), expected);
+            assert_eq!(compact_label("Restart", &input), expected);
+            let rows = text(&finished("Restart", &input, "queued", false, None, None));
+            assert_eq!(rows[0], format!("● {expected}"));
+        }
+    }
+
+    #[test]
     fn web_tools_use_the_reference_names() {
         assert_eq!(label("WebFetch", &json!({"url":"https://example.com/","prompt":"title?"}), None), "Fetch(https://example.com/)");
         assert_eq!(label("WebSearch", &json!({"query":"rust 1.85"}), None), "Web Search(\"rust 1.85\")");
+    }
+
+    #[test]
+    fn restored_tool_errors_display_drive_and_unc_paths() {
+        let message = r"cannot use '\\?\C:\x': resolves to '\\?\UNC\host\share\x'";
+        let output = format!("Error: {}", json!({"content":message}));
+        let expected = r"cannot use 'C:\x': resolves to '\\host\share\x'";
+        assert_eq!(result_text(&output), expected);
+        let rows = expanded("ApplyPatch", &Value::Null, &output, true, None);
+        assert!(change_view::plain(&rows).contains(expected));
+        assert_eq!(plain_terminal_text(message), expected);
+    }
+
+    #[test]
+    fn batch_arguments_show_in_running_finished_and_expanded_headers() {
+        let workspace = std::env::temp_dir().join("workspace");
+        for (name, input, expected) in [
+            (
+                "Grep",
+                json!({"searches":[{"pattern":"fn test","path":workspace.join("src")},{"pattern":"中文"}]}),
+                "Grep(pattern: fn test, path: src; 中文)",
+            ),
+            (
+                "Glob",
+                json!({"searches":[{"patterns":["*.rs","*.md"]},{"pattern":"*.js"}]}),
+                "Glob(*.rs, *.md; *.js)",
+            ),
+            (
+                "WebSearch",
+                json!({"queries":["a\nb","中文"]}),
+                "Web Search(\"a b\", \"中文\")",
+            ),
+            (
+                "WebFetch",
+                json!({"urls":["https://a.test/","https://b.test/"],"prompt":"title?"}),
+                "Fetch(https://a.test/, https://b.test/)",
+            ),
+        ] {
+            let cwd = Some(workspace.as_path());
+            assert_eq!(display_label(name, &input, cwd, None), expected);
+            assert_eq!(
+                super::super::progress::tool_preview_in_workspace(name, &input, cwd),
+                expected
+            );
+            for compact in [false, true] {
+                let _presentation = crate::terminal::presentation::scoped(false, compact);
+                for rows in [
+                    finished(name, &input, "ok", false, None, cwd),
+                    expanded_block(name, &input, "ok", false, None, cwd),
+                ] {
+                    assert!(text(&rows)[0].starts_with(&format!("● {expected}")));
+                }
+            }
+        }
+        let many = json!({"queries":["aa","bb","cc","dd"]});
+        assert_eq!(
+            label("WebSearch", &many, None),
+            r#"Web Search("aa", "bb", +2 more)"#
+        );
+        assert!(text(&expanded("WebSearch", &many, "ok", false, None))[0].contains(r#""cc", "dd""#));
+    }
+
+    #[test]
+    fn bash_description_precedes_the_command_in_both_layouts() {
+        let input = json!({"description":"\u{1b}[31m查看\n分支\u{1b}[0m","command":"git branch\ngit status"});
+        let expected = "Bash(查看 分支,git branch git status)";
+        assert_eq!(label("Bash", &input, None), expected);
+        for compact in [false, true] {
+            let _presentation = crate::terminal::presentation::scoped(false, compact);
+            let rows = text(&finished("Bash", &input, "ok", false, None, None));
+            assert!(rows[0].starts_with(&format!("● {expected}")), "{rows:?}");
+            let rows = text(&expanded_block("Bash", &input, "ok", false, None, None));
+            assert_eq!(&rows[..2], ["● Bash(查看 分支,git branch", "git status)"]);
+        }
+        assert_eq!(
+            label("Bash", &json!({"command":"ls","description":"  "}), None),
+            "Bash(ls)"
+        );
+        let detached = json!({"description":"启动","detach":true,"command":"run"});
+        assert_eq!(label("Bash", &detached, None), "Bash(启动,detach,run)");
     }
 
     #[test]
@@ -1500,7 +1808,7 @@ mod tests {
         let approval = approval("WebFetch", &json!({"url":"https://Example.com/a?b=1","prompt":"p"}), None, false);
         assert_eq!(approval.question, "Do you want to allow DeepSeek Code to fetch this content?");
         assert!(text(&approval.lines).iter().any(|line| line.contains("wants to fetch content from example.com")));
-        assert_eq!(approval.options, ["Yes", "Yes, and don\u{2019}t ask again for example.com", "No"]);
+        assert_eq!(approval.options, ["Yes", "Always allow in this project: WebFetch(domain:example.com)", "No"]);
         assert!(matches!(&approval.remember, Some(Remember::Rule(rule)) if rule == "WebFetch(domain:example.com)"));
     }
 
@@ -1509,7 +1817,7 @@ mod tests {
         let approval = approval("SandboxNetwork", &json!({"host":"pypi.org","url":"https://pypi.org/"}), None, false);
         assert_eq!(approval.question, "Do you want to allow this connection?");
         assert_eq!(text(&approval.lines), ["Network request outside of sandbox", "  Host: pypi.org"]);
-        assert_eq!(approval.options, ["Yes", "Yes, and don\u{2019}t ask again for pypi.org", "No"]);
+        assert_eq!(approval.options, ["Yes", "Always allow in this project: SandboxNetwork(domain:pypi.org)", "No"]);
         assert!(matches!(&approval.remember, Some(Remember::Rule(rule)) if rule == "SandboxNetwork(domain:pypi.org)"));
     }
 
@@ -1531,6 +1839,24 @@ mod tests {
         let save = json!({"action":"save","name":"test","host":"h","username":"u","password":"s3cret"});
         assert_eq!(label("SSH", &save, None), "SSH(save test)");
         assert_eq!(label("SSH", &json!({"action":"list"}), None), "SSH(list)");
+
+        let ctx_search = json!({"query":"192.168.31.1","scope":"global","limit":10});
+        assert_eq!(
+            label("ContextSearch", &ctx_search, None),
+            "ContextSearch(192.168.31.1,global,10)"
+        );
+        assert_eq!(
+            text(&finished("ContextSearch", &ctx_search, "{}", false, None, None)),
+            ["● ContextSearch(192.168.31.1,global,10) (click to expand)"]
+        );
+        assert_eq!(
+            label("ContextSearch", &json!({"query":"192.168.31.1"}), None),
+            "ContextSearch(192.168.31.1)"
+        );
+        assert_eq!(
+            label("ContextSearch", &json!({"query":"192.168.31.1","scope":"project"}), None),
+            "ContextSearch(192.168.31.1,project)"
+        );
 
         let read = json!({"content":"1\tx\n2\ty","lines":2,"truncated":false}).to_string();
         let lines = text(&finished("Read", &json!({"file_path":"README.md"}), &read, false, None, None));
@@ -2038,6 +2364,21 @@ mod result_regressions {
     }
 
     #[test]
+    fn batch_skill_labels_and_results_keep_order_without_showing_args_in_the_label() {
+        let input = serde_json::json!({"skills":["a", {"skill":"b", "args":"target"}, "c"]});
+        assert_eq!(label("Skill", &input, None), "Skill(a, b, c)");
+        let output = serde_json::json!({"execution":"batch", "results":[
+            {"skill":"a", "instructions":"Body"},
+            {"skill":"b", "error":"Unknown skill"},
+            {"skill":"c", "result":"Child answer"}
+        ]});
+        assert_eq!(
+            result_text(&output.to_string()),
+            "Skill(a)\nBody\n\nSkill(b)\nError: Unknown skill\n\nSkill(c)\nChild answer"
+        );
+    }
+
+    #[test]
     fn structured_tools_are_readable_and_tasks_are_named() {
         assert_eq!(result_text(r#"{"files":[{"file":"new.txt","status":"??"},{"file":"old.txt","status":"M"}]}"#), "- Untracked: new.txt\n- Modified: old.txt");
         assert_eq!(result_text(r#"{"diff":"--- a\n+++ b\n+hello"}"#), "--- a\n+++ b\n+hello");
@@ -2075,6 +2416,41 @@ mod result_regressions {
             ]
         });
         assert_eq!(label("Read", &four, None), "Read(a.rs, b.rs, +2 more)");
+    }
+
+    #[test]
+    fn browser_shows_description_references_and_code_without_argument_values() {
+        use serde_json::json;
+
+        let save = json!({"code":"browserUse.saveToVault()", "args":{
+            "name":"demo", "field":"token", "origin":"https://example.com", "selector":"#private"}});
+        assert_eq!(label("Browser", &save, None), "Browser(save vault://demo/token,browserUse.saveToVault())");
+        let code = "await page.goto(browserUse.args.url);\nreturn await page.title()";
+        let mut input = json!({"code":code, "args":{"url":"private-value"}});
+        assert_eq!(
+            label("Browser", &input, None),
+            "Browser(await page.goto(browserUse.args.url); return await page.title())"
+        );
+        input["description"] = json!("Check\nlogin");
+        input["args"]["nested"] = json!([
+            {"header":"private-prefix vault://login/token?private-suffix"},
+            "vault://site/user", "vault://invalid/path/private", "vault://../private"
+        ]);
+        let header = format!("Browser(Check login,vault://login/token,vault://site/user,{code})");
+        for sensitive in [false, true] {
+            input["sensitive"] = json!(sensitive);
+            assert_eq!(label("Browser", &input, None), header.replace('\n', " "));
+            let approval = approval("Browser", &input, None, false).text();
+            assert!(approval.contains(&header), "{approval}");
+            assert!(!approval.contains("private"));
+            for compact in [false, true] {
+                let _presentation = crate::terminal::presentation::scoped(false, compact);
+                let rows = expanded_block("Browser", &input, "ok", false, None, None);
+                let expanded = change_view::plain(&rows);
+                assert!(expanded.contains(&header), "{expanded}");
+                assert!(!expanded.contains("private"));
+            }
+        }
     }
 
     #[test]

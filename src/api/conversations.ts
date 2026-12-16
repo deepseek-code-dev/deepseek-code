@@ -1,6 +1,6 @@
 import { expandSnapshotParts, SNAPSHOT_PARTS_QUERY } from '../utils/snapshotParts';
 import { shareInFlight } from '../utils/inflight';
-import { handleUnauthorized } from '../utils/login';
+import { authExpiredError, handleUnauthorized } from '../utils/login';
 import { formatChatStreamError } from '../utils/chatErrors';
 import { processMetadata, restoreProcessMetadata } from '../features/trajectory/model';
 import { useWorkspaceModeStore, conversationWorkspaceMode } from '../stores/useWorkspaceModeStore';
@@ -367,7 +367,7 @@ export async function exportConversation(id: string): Promise<void> {
   });
   if (res.status === 401) {
     handleUnauthorized();
-    throw new Error('认证失效');
+    throw authExpiredError();
   }
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
@@ -537,7 +537,7 @@ export async function reconnectStream(
   onError: (err: string) => void,
   onThinking?: (thinking: string, full: string) => void,
   onSystem?: (event: string, message: string, data: any) => void,
-  onToolUse?: (event: { type: 'start' | 'input' | 'done'; tool_use_id: string; tool_name?: string; tool_input?: any; content?: string; is_error?: boolean; textBefore?: string }) => void,
+  onToolUse?: (event: { type: 'start' | 'input' | 'done'; tool_use_id: string; tool_name?: string; tool_input?: any; content?: string; is_error?: boolean; duration_ms?: number; textBefore?: string }) => void,
   signal?: AbortSignal
 ): Promise<void> {
   if (!isTauriApp) {
@@ -586,7 +586,7 @@ export async function reconnectStream(
               onToolUse({ type: 'input', tool_use_id: parsed.tool_use_id, tool_input: parsed.tool_input });
             }
             if (parsed.type === 'tool_use_done' && onToolUse) {
-              onToolUse({ type: 'done', tool_use_id: parsed.tool_use_id, tool_name: parsed.tool_name, tool_input: parsed.tool_input, content: parsed.content, is_error: parsed.is_error });
+              onToolUse({ type: 'done', tool_use_id: parsed.tool_use_id, tool_name: parsed.tool_name, tool_input: parsed.tool_input, content: parsed.content, duration_ms: parsed.duration_ms, is_error: parsed.is_error });
             }
             if (parsed.type === 'ask_user' && onSystem) {
               onSystem('ask_user', '', parsed);
@@ -599,8 +599,8 @@ export async function reconnectStream(
               onSystem(parsed.type, '', parsed);
             }
             if ((parsed.type === 'request_snapshot' || parsed.type === 'turn_timing') && onSystem) onSystem(parsed.type, '', parsed);
-            if (parsed.type === 'compaction_notice') {
-              onSystem?.('compaction_notice', parsed.message || '', parsed);
+            if (parsed.type === 'compaction_notice' || parsed.type === 'media_notice') {
+              onSystem?.(parsed.type, parsed.message || '', parsed);
             } else if (parsed.type === 'ocr_progress') {
               onSystem?.('ocr_progress', parsed.message || '', parsed);
             } else if (parsed.type === 'resource_alert' && onSystem) {

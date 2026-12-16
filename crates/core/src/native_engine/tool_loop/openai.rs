@@ -6,6 +6,7 @@ impl ToolLoopExecutor {
         &mut self,
         gate: &AutoCompactionGate,
     ) -> Result<(String, Option<String>)> {
+        self.apply_reasoning_prompt();
         let messages = self.build_openai_messages()?;
         self.continue_openai(
             gate,
@@ -25,9 +26,6 @@ impl ToolLoopExecutor {
         cursor: Continuation<OpenAIMessage>,
     ) -> Result<(String, Option<String>)> {
         let mut conversation_messages = cursor.messages;
-        if cursor.iteration == 0 {
-            self.apply_reasoning_prompt();
-        }
 
         let mut full_text = cursor.text;
         let mut stop_reason = None;
@@ -78,7 +76,12 @@ impl ToolLoopExecutor {
             let api_key_len = self.provider.provider.api_key.len();
             self.ensure_permission_continuation()?;
             self.resume_pending_owned_children().await;
+            let cwd_notices = self.recover_removed_workspace(iteration)?;
             self.retain_in_flight_additions(&conversation_messages)?;
+            if iteration == 0 {
+                let anchor = self.turn_start_anchor();
+                self.anchor_reminders(anchor, conversation_messages.len());
+            }
             let queued = self
                 .deliver_queued_inputs(std::mem::take(&mut after_tool_results))
                 .await?;
@@ -90,6 +93,9 @@ impl ToolLoopExecutor {
             if memory_changed || (iteration > 0 && self.boundary_changed()?) {
                 self.reload_session_history()?;
                 conversation_messages = self.build_openai_messages()?;
+                // The rebuilt window ends at the saved history's last row.
+                let anchor = (iteration == 0).then(|| self.turn_start_anchor()).flatten();
+                self.anchor_reminders(anchor, conversation_messages.len());
             } else if !queued.is_empty() || !peers.is_empty() {
                 // Append queued/background notifications and peer messages in place
                 // so native Responses items and prompt cache prefixes stay intact.
@@ -116,7 +122,12 @@ impl ToolLoopExecutor {
                 }
             }
             let durable_len = conversation_messages.len();
+            for notice in cwd_notices {
+                self.push_openai_reminder(&mut conversation_messages, notice);
+            }
             for context in self.drain_async_hook_messages() {
+                // Async hook output is delivered once: it stays out of the
+                // recorded reminders, so a resumed history does not repeat it.
                 conversation_messages.push(OpenAIMessage {
                     role: "user".into(),
                     content: OpenAIContent::Text(format!(
@@ -129,14 +140,7 @@ impl ToolLoopExecutor {
                 });
             }
             for alert in self.drain_resource_alerts().await {
-                conversation_messages.push(OpenAIMessage {
-                    role: "user".into(),
-                    content: OpenAIContent::Text(alert.notification()),
-                    tool_calls: None,
-                    tool_call_id: None,
-                    reasoning_content: None,
-                    provider_content: None,
-                });
+                self.push_openai_reminder(&mut conversation_messages, alert.notification());
             }
             for content in self.drain_approval_notes().into_iter().map(Value::String) {
                 let content = multimodal::openai_content(&content)?;
@@ -150,24 +154,10 @@ impl ToolLoopExecutor {
                 });
             }
             for reminder in std::mem::take(&mut self.pending_tool_load_reminders) {
-                conversation_messages.push(OpenAIMessage {
-                    role: "user".into(),
-                    content: OpenAIContent::Text(reminder),
-                    tool_calls: None,
-                    tool_call_id: None,
-                    reasoning_content: None,
-                    provider_content: None,
-                });
+                self.push_openai_reminder(&mut conversation_messages, reminder);
             }
             if let Some(reminder) = self.sync_mcp_tools_if_changed().await? {
-                conversation_messages.push(OpenAIMessage {
-                    role: "user".into(),
-                    content: OpenAIContent::Text(reminder),
-                    tool_calls: None,
-                    tool_call_id: None,
-                    reasoning_content: None,
-                    provider_content: None,
-                });
+                self.push_openai_reminder(&mut conversation_messages, reminder);
             }
             if iteration == 0 {
                 let last_called_todo =
@@ -176,14 +166,7 @@ impl ToolLoopExecutor {
                     .build_turn_start_todo_reminder(last_called_todo)
                     .await
                 {
-                    conversation_messages.push(OpenAIMessage {
-                        role: "user".into(),
-                        content: OpenAIContent::Text(reminder),
-                        tool_calls: None,
-                        tool_call_id: None,
-                        reasoning_content: None,
-                        provider_content: None,
-                    });
+                    self.push_openai_reminder(&mut conversation_messages, reminder);
                 }
             }
 
@@ -208,7 +191,7 @@ impl ToolLoopExecutor {
             let mut active_durable_len = durable_len;
             let mut mid_turn_managed = false;
             if iteration > 0 {
-                match Box::pin(self.maybe_mid_turn_auto_compact(
+                match Box::pin(self.maybe_compact_mid_turn(
                     gate,
                     &full_text,
                     &mut request_messages,
@@ -274,6 +257,17 @@ impl ToolLoopExecutor {
                 system_prompt,
                 ..
             } = prepared;
+            if let Some(reminder) = self.browser_binding_reminder(&tools) {
+                self.push_openai_reminder(&mut conversation_messages, reminder.clone());
+                request_messages.push(rendering::openai_user_text(reminder));
+            }
+            // Keep the sent prefix in this loop, but never replay stale usage after a cut.
+            if let Some(reminder) = self.context_usage_reminder(&tools) {
+                let message = rendering::openai_user_text(reminder);
+                conversation_messages.push(message.clone());
+                request_messages.push(message);
+            }
+            self.prepend_session_prefix(&mut request_messages)?;
             self.exposed_tools = Some(tools.iter().map(|tool| tool.name.clone()).collect());
             // One attempt of this model step. A stalled attempt that is replaced
             // must leave nothing behind, so the parser state belongs to the
@@ -289,6 +283,9 @@ impl ToolLoopExecutor {
             let mut staged: Vec<(bool, String)> = Vec::new();
             // Set when this attempt is the single authorized replacement.
             let mut replaces_request_id: Option<String> = None;
+            let mut connection_interrupted = false;
+            let can_continue = output_recoveries < MAX_OUTPUT_RECOVERIES
+                && self.max_tool_iterations.is_none_or(|limit| iteration + 1 < limit);
             let step_request_id: Option<String>;
             'attempt: loop {
                 // A pending replacement never opens for a consumer that has
@@ -350,6 +347,7 @@ impl ToolLoopExecutor {
                     .cloned()
                     .map(Arc::new);
                 context_capture.suggestion = self.suggestion.clone();
+                context_capture.session_prefix_len = self.session_prefix.len();
 
                 // The replacement is one authorized POST through a client without
                 // redirects or internal retries; the first leg keeps the ordinary
@@ -485,10 +483,25 @@ impl ToolLoopExecutor {
                             //   emitted yet.
                             let effective_recovery_limit = recovery_limit
                                 .unwrap_or_else(|| crate::performance::AttemptBudget::configured().max());
-                            let safe_uncommitted_stall = assistant_content.is_none()
+                            // Only completed Responses calls reach tool_calls.
+                            let transport =
+                                self.provider.provider.builtin_id.as_ref().and_then(|_| {
+                                    super::super::provider_runtime::resolved_transport(
+                                        &self.provider,
+                                    )
+                                    .ok()
+                                });
+                            let codex = matches!(transport, Some(("openai-codex-responses", _)));
+                            let responses_committed = has_tool_calls
+                                && matches!(transport, Some((_, "openai-responses")));
+                            let safe_uncommitted_stall = !responses_committed
+                                && assistant_content.is_none()
                                 && (request_trace.openai_recovery_content_observed()
                                     || request_trace.first_content_observed());
                             let recoverable = !recovery_used
+                                // Socket streams and Codex retry only inside the shared
+                                // pre-delivery budget. Never replay a summary or tool.
+                                && !codex && !http_attempts.websocket()
                                 && !self.event_tx.is_closed()
                                 && failure.class() == crate::performance::ErrorClass::Transient
                                 && ((failure.is_stream_body_timeout()
@@ -564,10 +577,23 @@ impl ToolLoopExecutor {
                             }
                             let mut snapshot = request_trace.finish("error", Some(&diagnostic));
                             snapshot["failure"] = failure.as_json();
+                            step_request_id = snapshot["id"].as_str().map(str::to_owned);
                             let _ = self
                                 .event_tx
                                 .send(EngineEvent::RequestSnapshot(snapshot))
                                 .await;
+                            // Never replay an exposed step. Like a cut-off answer,
+                            // continue with the delivered text and no uncommitted calls.
+                            if failure.is_continuation_reset()
+                                && failure.content_started() == Some(true)
+                                && failure.terminal_marker_observed() != Some(true)
+                                && can_continue
+                                && !self.event_tx.is_closed()
+                            {
+                                self.acknowledge_model_inputs()?;
+                                connection_interrupted = true;
+                                break 'attempt;
+                            }
                             let _ = self.event_tx.send(EngineEvent::Error(diagnostic)).await;
                             let _ = self
                                 .event_tx
@@ -785,7 +811,7 @@ impl ToolLoopExecutor {
                     .unwrap_or("Model response ended before completion")
                     .to_string();
                 if response_status == "completed" {
-                    self.record_request_usage(&snapshot);
+                    self.record_request_usage(&mut snapshot, &conversation_messages);
                     self.retain_replay_snapshot(&snapshot);
                 }
                 step_request_id = snapshot["id"].as_str().map(str::to_owned);
@@ -797,10 +823,7 @@ impl ToolLoopExecutor {
                 // trace; continue it below instead of ending the turn.
                 let continue_cut_off = response_status == "incomplete"
                     && stop_reason.as_deref() == Some("length")
-                    && output_recoveries < MAX_OUTPUT_RECOVERIES
-                    && self
-                        .max_tool_iterations
-                        .is_none_or(|limit| iteration + 1 < limit);
+                    && can_continue;
                 if response_status != "completed" && !continue_cut_off {
                     let _ = self.event_tx.send(EngineEvent::Error(response_error)).await;
                     return Ok((full_text, Some(response_status)));
@@ -808,12 +831,7 @@ impl ToolLoopExecutor {
                 self.acknowledge_model_inputs()?;
                 break 'attempt;
             }
-            if stop_reason.as_deref() == Some("length")
-                && output_recoveries < MAX_OUTPUT_RECOVERIES
-                && self
-                    .max_tool_iterations
-                    .is_none_or(|limit| iteration + 1 < limit)
-            {
+            if connection_interrupted || (stop_reason.as_deref() == Some("length") && can_continue) {
                 output_recoveries += 1;
                 // Cut-off tool arguments are dropped unrun; keep the visible text.
                 if assistant_content.as_ref().is_some_and(
@@ -828,18 +846,22 @@ impl ToolLoopExecutor {
                         provider_content: assistant_provider_content,
                     });
                 }
+                let resume = if connection_interrupted {
+                    "The connection expired mid-response. Continue from where you stopped without repeating delivered text. Tool calls in the interrupted response did not run.".to_owned()
+                } else {
+                    let _ = self.event_tx
+                        .send(output_limit_notice(self.max_tokens, output_recoveries))
+                        .await;
+                    output_limit_resume(self.max_tokens)
+                };
                 conversation_messages.push(OpenAIMessage {
                     role: "user".into(),
-                    content: OpenAIContent::Text(output_limit_resume(self.max_tokens)),
+                    content: OpenAIContent::Text(resume),
                     tool_calls: None,
                     tool_call_id: None,
                     reasoning_content: None,
                     provider_content: None,
                 });
-                let _ = self
-                    .event_tx
-                    .send(output_limit_notice(self.max_tokens, output_recoveries))
-                    .await;
                 stop_reason = None;
                 continue;
             }
@@ -853,6 +875,7 @@ impl ToolLoopExecutor {
 
                 for idx in &indices {
                     let (raw_id, name, args_str) = &openai_tool_args[idx];
+                    let name = unqualified_tool_name(name);
                     let provider_id = canonical_provider_id(
                         raw_id,
                         &mut response_tool_ids,
@@ -868,7 +891,7 @@ impl ToolLoopExecutor {
                         .event_tx
                         .send(EngineEvent::ToolUseStart {
                             tool_use_id: invocation.clone(),
-                            tool_name: name.clone(),
+                            tool_name: name.to_owned(),
                             tool_input: input.clone(),
                             text_before: full_text.clone(),
                             display_title: self.task_display_title(name, &input).await,
@@ -892,7 +915,7 @@ impl ToolLoopExecutor {
                             id: provider_id.clone(),
                             call_type: "function".to_string(),
                             function: crate::native_engine::openai_client::FunctionCall {
-                                name: name.clone(),
+                                name: name.to_owned(),
                                 arguments: args_str.clone(),
                             },
                         },
@@ -901,7 +924,7 @@ impl ToolLoopExecutor {
                     pending_tool_calls.push(PendingToolCall {
                         provider_id,
                         id: invocation,
-                        name: name.clone(),
+                        name: name.to_owned(),
                         input,
                         concurrent,
                     });
@@ -914,7 +937,6 @@ impl ToolLoopExecutor {
 
                 let mut tool_results: Vec<OpenAIMessage> = Vec::new();
                 let mut tool_images = Vec::new();
-                let mut redundant_cd_cwd: Option<String> = None;
                 let mut switched_cwd: Option<String> = None;
                 let mut foreground_sleep_detected = false;
                 let mut inline_python_calls = 0usize;
@@ -933,17 +955,12 @@ impl ToolLoopExecutor {
                     }
                 }
 
-                let _batch_bash_guard = BatchBashHintGuard::set(
-                    &self.shell_batch_bash_hint,
-                    count_foreground_bash_calls(&pending_tool_calls) >= 2,
-                );
-                let _serial_bash_guard = BatchBashHintGuard::set(
-                    &self.shell_serial_bash_hint,
-                    update_consecutive_single_bash_turns(
-                        &self.shell_consecutive_single_bash,
-                        &pending_tool_calls,
-                    ),
-                );
+                let shell_turn = ShellTurn::of(&pending_tool_calls, || self.read_alternatives());
+                let mut missing_playwright_urls: Vec<String> = Vec::new();
+                self.bash_coaching.observe_grep_turn(&pending_tool_calls);
+                if let Ok(mut slot) = self.shell_redundant_cd.lock() {
+                    *slot = None;
+                }
                 let turn_cwd_guard = self.begin_turn_shell_cwd_batch(&pending_tool_calls);
                 for batch in tool_batches(&pending_tool_calls) {
                     let results = self.execute_tool_batch(batch).await;
@@ -962,7 +979,7 @@ impl ToolLoopExecutor {
                         );
                         let mcp = self.mcp_outputs.remove(&tc.id);
                         let mcp =
-                            self.finish_mcp_output(&tc.id, &tc.name, &output_str, is_error, mcp)?;
+                            self.finish_mcp_output(&tc.id, &tc.name, &actual_input, &output_str, is_error, mcp)?;
                         if !is_error {
                             if let Some(manager) = &self.permission_manager {
                                 manager.record_tool_success(self.conv_id.as_deref().unwrap_or(""));
@@ -981,7 +998,7 @@ impl ToolLoopExecutor {
                                 self.completed_model_text(tc, &actual_input, &output_str, is_error)?
                             }
                         };
-                        if !is_error && tc.name == "TodoWrite" {
+                        if !is_error && is_todo_write_call(&tc.name, &actual_input) {
                             called_todo_write = true;
                         }
                         if is_single_file_read_call(&tc.name, &actual_input) {
@@ -991,9 +1008,6 @@ impl ToolLoopExecutor {
                             single_hunk_edit_targets.push(target);
                         }
                         if is_foreground_bash_call(&tc.name, &actual_input) {
-                            if let Some(cwd) = extract_redundant_cd_cwd(&output_str) {
-                                redundant_cd_cwd = Some(cwd);
-                            }
                             if !is_error {
                                 if let Some(cwd) = extract_switched_cwd(&output_str) {
                                     switched_cwd = Some(cwd);
@@ -1021,6 +1035,21 @@ impl ToolLoopExecutor {
                                 if db_cli_tool.is_none() {
                                     db_cli_tool = detect_standalone_db_cli_tool(command);
                                 }
+                            }
+                        }
+                        if tc.name == "WebFetch"
+                            && is_error
+                            && output_str
+                                .contains(crate::tools::web_playwright::MISSING_PLAYWRIGHT_MARKER)
+                        {
+                            let url = actual_input["url"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|u| !u.is_empty())
+                                .unwrap_or_default();
+                            if !url.is_empty() && !missing_playwright_urls.iter().any(|u| u == url)
+                            {
+                                missing_playwright_urls.push(url.to_owned());
                             }
                         }
                         let _ = self
@@ -1057,9 +1086,14 @@ impl ToolLoopExecutor {
                     provider_content: assistant_provider_content,
                 });
 
+                let batch_anchor = tool_results
+                    .last()
+                    .and_then(|message| message.tool_call_id.as_deref())
+                    .map(|id| format!("{}{id}", crate::services::turn_context::AFTER_CALL));
                 for tool_result_msg in tool_results {
                     conversation_messages.push(tool_result_msg);
                 }
+                self.anchor_reminders(batch_anchor, conversation_messages.len());
                 if !tool_images.is_empty() {
                     conversation_messages.push(OpenAIMessage {
                         role: "user".into(),
@@ -1076,6 +1110,12 @@ impl ToolLoopExecutor {
                     standalone_grep_calls > 0 && self.grep_tool_available_or_loadable();
                 let db_cli_tool =
                     db_cli_tool.filter(|tool| self.tool_available_or_loadable(tool));
+                let redundant_cd_cwd = self
+                    .shell_redundant_cd
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.take());
+                self.bash_coaching.observe_shell_turn(shell_turn);
                 if let Some(reminder) = self.bash_coaching.build_turn_reminder(
                     redundant_cd_cwd.as_deref(),
                     foreground_sleep_detected,
@@ -1088,41 +1128,42 @@ impl ToolLoopExecutor {
                     &single_hunk_edit_targets,
                     db_cli_tool,
                 ) {
-                    conversation_messages.push(OpenAIMessage {
-                        role: "user".into(),
-                        content: OpenAIContent::Text(reminder),
-                        tool_calls: None,
-                        tool_call_id: None,
-                        reasoning_content: None,
-                        provider_content: None,
-                    });
+                    self.push_openai_reminder(&mut conversation_messages, reminder);
                 }
                 if let Some(reminder) = self
                     .build_stale_todo_turn_reminder(called_todo_write)
                     .await
                 {
-                    conversation_messages.push(OpenAIMessage {
-                        role: "user".into(),
-                        content: OpenAIContent::Text(reminder),
-                        tool_calls: None,
-                        tool_call_id: None,
-                        reasoning_content: None,
-                        provider_content: None,
-                    });
+                    self.push_openai_reminder(&mut conversation_messages, reminder);
+                }
+                if !missing_playwright_urls.is_empty() {
+                    self.push_openai_reminder(
+                        &mut conversation_messages,
+                        crate::tools::web_playwright::missing_playwright_reminder(
+                            &missing_playwright_urls,
+                        ),
+                    );
                 }
                 if let Some(cwd) = switched_cwd.as_deref() {
                     if is_deepseek_v4_1_model(&self.provider.model.id) {
-                        conversation_messages.push(OpenAIMessage {
-                            role: "user".into(),
-                            content: OpenAIContent::Text(build_cwd_switch_reminder(cwd)),
-                            tool_calls: None,
-                            tool_call_id: None,
-                            reasoning_content: None,
-                            provider_content: None,
-                        });
+                        self.push_openai_reminder(
+                            &mut conversation_messages,
+                            build_cwd_switch_reminder(cwd),
+                        );
                     }
                 }
                 after_tool_results = true;
+                if self.requested_compaction.is_some()
+                    && Box::pin(self.compact_after_tools(
+                        gate,
+                        &mut full_text,
+                        &mut conversation_messages,
+                        Self::render_openai_rows,
+                    ))
+                    .await?
+                {
+                    return Ok((full_text, Some("interrupted".into())));
+                }
                 if self.pending_plan_reset.is_some() {
                     self.retain_in_flight_additions(&conversation_messages)?;
                 }

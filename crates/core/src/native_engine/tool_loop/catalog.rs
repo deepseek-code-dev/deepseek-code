@@ -1,5 +1,6 @@
 //! Which tools a request offers, and how the model loads the others.
 use super::*;
+use crate::mcp::tool_executor::is_resource_tool;
 
 /// Tools the model loaded with ToolLoad, in the order they were first loaded.
 /// Membership is a set so a repeated load neither moves a tool nor advertises
@@ -97,6 +98,21 @@ pub(super) fn agent_type_listing(
 /// Every built-in tool as the Code profile presents it, for the tool settings.
 pub fn builtin_tool_catalog() -> Vec<crate::tools::ToolDefinition> {
     let mut tools = get_tool_definitions();
+    tools.extend(
+        crate::mcp::McpToolRegistry::resource_definitions()
+            .into_iter()
+            .map(crate::tools::ToolDefinition::from)
+            .map(|mut tool| {
+                tool.summary = Some(
+                    match tool.name.as_str() {
+                        "ListMcpResources" => "List an MCP server's resources",
+                        _ => "Read an MCP resource",
+                    }
+                    .to_owned(),
+                );
+                tool
+            }),
+    );
     tools.extend(delegation::definitions());
     tools.push(script_workflow::definition());
     tools = adapt_tools(tools, crate::prompt::PromptProfile::Code);
@@ -115,12 +131,8 @@ pub(crate) fn builtin_catalog_for_session(
     compaction_requests: bool,
     delegation: bool,
     workflow: bool,
-    interactive_user: bool,
 ) -> Vec<crate::tools::ToolDefinition> {
     let mut tools = get_tool_definitions();
-    if !interactive_user {
-        tools.retain(|tool| tool.name != "AskUserQuestion");
-    }
     if !session_search {
         tools.retain(|tool| tool.name != crate::tools::context_search::NAME);
     }
@@ -172,12 +184,7 @@ pub(crate) async fn discover_mcp_tools(
                 "MCP tool conflicts with native tool: {}",
                 tool.name
             );
-            Ok(crate::tools::ToolDefinition {
-                summary: None,
-                name: tool.name,
-                description: tool.description,
-                input_schema: tool.input_schema,
-            })
+            Ok(tool.into())
         })
         .collect::<Result<Vec<_>>>()?;
     Ok((tools, read_only))
@@ -365,11 +372,38 @@ impl ToolLoopExecutor {
         let results = history.loaded_tool_results().map_err(|error| {
             crate::db::write_boundary_context("restore loaded tools", history.id(), started, error)
         })?;
-        let mut loaded = LoadedTools::default();
-        for output in results {
-            Self::absorb_loaded(&output, &mut loaded);
+        let mut archived = LoadedTools::default();
+        for (output, before_cut) in results {
+            Self::absorb_loaded(&output, &mut self.loaded_tools);
+            if before_cut {
+                Self::absorb_loaded(&output, &mut archived);
+            }
         }
-        self.loaded_tools.extend(loaded.order);
+        // The session catalog describes startup, not a grant. After a cut the
+        // actual definitions still decide what the model can call directly.
+        if !archived.is_empty() {
+            if !self.session_prefix.is_empty() {
+                self.session_reminders.loadable_tools = Some(format!(
+                    "<system-reminder>\nPreviously loaded before compaction: {}. Use tools present in the current request directly, without another ToolLoad. The startup catalog does not grant access.\n</system-reminder>",
+                    archived.order.join(", ")
+                ));
+            } else if let Some(list) = &mut self.session_reminders.loadable_tools {
+                let filtered = list
+                    .lines()
+                    .filter(|line| {
+                        !line
+                            .strip_prefix("- ")
+                            .and_then(|s| s.split_once(':'))
+                            .is_some_and(|(name, _)| archived.contains(name))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.session_reminders.loadable_tools =
+                    filtered.contains("\n- ").then_some(filtered);
+            }
+            self.context_reminders =
+                crate::prompt::first_message_reminders(self.session_reminders.clone());
+        }
         Ok(())
     }
 
@@ -570,8 +604,14 @@ impl ToolLoopExecutor {
 
     /// The system prompt sent with this request. The loadable-tool and skill
     /// lists travel in the first user message, not here.
-    pub(super) fn request_system_prompt(&self) -> Option<String> {
+    pub(super) fn request_system_prompt(
+        &self,
+        tools: &[crate::tools::ToolDefinition],
+    ) -> Option<String> {
         let mut prompt = self.system_prompt.clone().unwrap_or_default();
+        if let Some(slot) = self.file_editing_slot {
+            slot.render(&mut prompt, tools);
+        }
         if !self.session_system_rules.is_empty() {
             if !prompt.is_empty() {
                 prompt.push_str("\n\n");
@@ -582,6 +622,12 @@ impl ToolLoopExecutor {
             prompt.push_str(
                 "\n\n# Interactive user\n- Interactive user: no (do not call AskUserQuestion)",
             );
+        }
+        if !self.execution_policy.is_empty() {
+            if !prompt.is_empty() {
+                prompt.push_str("\n\n");
+            }
+            prompt.push_str(&self.execution_policy);
         }
         (!prompt.trim().is_empty()).then_some(prompt)
     }
@@ -603,7 +649,7 @@ impl ToolLoopExecutor {
             }
         };
         let mut catalog = self.builtin_catalog();
-        catalog.extend(self.mcp_tools.iter().cloned());
+        catalog.extend(self.mcp_tools.iter().filter(|tool| !is_resource_tool(&tool.name)).cloned());
         let catalog = customization.described(catalog);
         let exposed = self.exposed_tools.clone().unwrap_or_default();
         let mut loaded = Vec::new();
@@ -618,6 +664,18 @@ impl ToolLoopExecutor {
             } else {
                 expanded_names.push(name);
             }
+        }
+        // `cua_js_reset` is only useful with `cua_js`. Loading it later changes
+        // the tool list a second time, which invalidates the provider's prompt
+        // cache, so it rides along whenever it can be loaded.
+        if expanded_names.contains(&crate::tools::cua_repl::CUA_JS_NAME)
+            && !expanded_names.contains(&crate::tools::cua_repl::CUA_JS_RESET_NAME)
+            && catalog.iter().any(|tool| {
+                tool.name == crate::tools::cua_repl::CUA_JS_RESET_NAME
+                    && self.tool_is_loadable(tool, &customization, &exposed)
+            })
+        {
+            expanded_names.push(crate::tools::cua_repl::CUA_JS_RESET_NAME);
         }
         let mut seen = std::collections::HashSet::new();
         for name in expanded_names.into_iter().filter(|name| seen.insert(*name)) {
@@ -670,8 +728,14 @@ impl ToolLoopExecutor {
                 already_available.join(", ")
             ));
         }
-        if names.contains(&crate::tools::cua_repl::CUA_JS_NAME) {
-            content.push(
+        // Sent as its own user reminder, like OcrImage's, so the model reads it
+        // as an instruction for the next step rather than as tool output.
+        // Only when the skill can be loaded: a disabled skill would send the
+        // model to a call that fails with "Unknown skill".
+        if names.contains(&crate::tools::cua_repl::CUA_JS_NAME)
+            && self.model_can_load_skill("computer-use")
+        {
+            self.pending_tool_load_reminders.push(
                 "<system-reminder>Before writing `cua_js` code, call `Skill({\"skill\": \"computer-use\"})` to load the `computer-use` skill for exact API return shapes, AX-first workflows, and confirmation boundaries.</system-reminder>".to_owned(),
             );
         }
@@ -708,17 +772,17 @@ impl ToolLoopExecutor {
             },
             None => Default::default(),
         };
-        Ok(base.with_edit_profile(self.edit_tool_profile))
+        Ok(base.with_browser_available(self.browser.is_some())
+            .with_edit_profile(self.edit_tool_profile))
     }
 
     /// Every built-in tool this environment can offer, before the loading
     /// policy and before MCP or the user's own tools are added.
     pub(super) fn builtin_catalog(&self) -> Vec<crate::tools::ToolDefinition> {
         let mut tools = get_tool_definitions();
-        if !self.permission_host_available {
-            // Asking the user needs a host that can answer. A non-interactive
-            // run must not be offered a tool that can only time out.
-            tools.retain(|tool| tool.name != "AskUserQuestion");
+        tools.extend(self.mcp_tools.iter().filter(|tool| is_resource_tool(&tool.name)).cloned());
+        if self.mcp_registry.is_none() || self.delegation_depth != 0 || self.mode_override.is_some() {
+            tools.retain(|tool| tool.name != "McpInstall");
         }
         if self.session_search_storage().is_none() {
             tools.retain(|tool| tool.name != crate::tools::context_search::NAME);
@@ -823,6 +887,16 @@ impl ToolLoopExecutor {
         self.tool_available_or_loadable("Grep")
     }
 
+    /// Which file read/search alternatives the shell coaching notices may name.
+    pub(super) fn read_alternatives(&self) -> ReadAlternatives {
+        ReadAlternatives {
+            tools: ["Read", "Grep", "Glob"]
+                .iter()
+                .all(|name| self.tool_available_or_loadable(name)),
+            shell: crate::tools::brush_shell::internal_role_enabled(),
+        }
+    }
+
     /// Whether `TodoWrite` is currently enabled or loadable via `ToolLoad`.
     pub(super) fn todo_write_available_or_loadable(&self) -> bool {
         if !self.builtin_names().contains("TodoWrite") || !self.tool_is_allowed("TodoWrite") {
@@ -851,7 +925,7 @@ impl ToolLoopExecutor {
         let customization = self.customization()?;
         let catalog = customization.described(self.builtin_catalog());
         let tools = self.prepare_tool_definitions(&customization, catalog)?;
-        let system_prompt = self.request_system_prompt();
+        let system_prompt = self.request_system_prompt(&tools);
         Ok(PreparedRequest {
             anthropic_cache_breakpoints: None,
             tools,
@@ -891,6 +965,7 @@ impl ToolLoopExecutor {
         tools.extend(
             self.mcp_tools
                 .iter()
+                .filter(|tool| !is_resource_tool(&tool.name))
                 .filter(|tool| !customization.is_disabled(&tool.name))
                 .filter(|tool| match crate::mcp::states::server_of(&tool.name) {
                     None => true,
@@ -1085,6 +1160,7 @@ impl ToolLoopExecutor {
             .as_ref()
             .map_or(0, |registry| registry.generation());
         self.mcp_tools.clear();
+        self.builtin_names.take();
         self.mcp_read_only_tools.clear();
         if let Some(registry) = &self.mcp_registry {
             let (tools, read_only) = discover_mcp_tools(registry).await?;

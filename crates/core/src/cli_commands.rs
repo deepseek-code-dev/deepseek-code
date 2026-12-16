@@ -16,9 +16,9 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/role", "Show or set this session's Super Agent role: agent|router"),
     ("/recap", "Generate a one-sentence summary of this session"),
     ("/goal", "Set, inspect, or clear a goal checked after each turn"),
-    ("/fork", "Copy to a background session; optionally run a prompt"),
+    ("/fork", "Copy this session; optionally run a prompt in the copy"),
     ("/subtask", "Run a background subtask with a copy of this context: PROMPT"),
-    ("/background", "Background this session and free the terminal; optional task prompt"),
+    ("/background", "Save and return to the shell, or run a prompt in a background copy"),
     ("/btw", "Ask a side question without adding to conversation history: QUESTION"),
     ("/workflows", "Browse running and completed workflows; list|run NAME|show NAME for saved ones"),
     ("/theme", "Choose a dark, light, accessible, or ANSI color theme"),
@@ -46,7 +46,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "/branch",
         "Branch this conversation and switch to it: [TITLE]",
     ),
-    ("/config", "Show settings and commands to change them"),
+    ("/config", "Show settings or set responses-transport auto|http for all Responses models"),
     ("/search-config", "Configure web search provider, API key, base URL and model"),
     ("/copy", "Copy the latest assistant response: [N]"),
     ("/favorite", "Save the latest assistant response as Markdown with an AI-generated title"),
@@ -82,13 +82,14 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/rename", "Rename this session: /rename TITLE"),
     ("/sessions", "List saved sessions; resume with --resume ID"),
     ("/tools", "Built-in tools, skills, MCP servers and plugins: opens the Tools panel in a terminal"),
-    ("/skills", "Installed skills: Installed, Errors and Stats; state NAME [off|user|name-only|user-only]"),
+    ("/skills", "Installed skills: Installed, Errors and Stats; state NAME [off|user|name-only|user-only|always]"),
     ("/plugins", "Installed plugins: Installed, Errors and Stats"),
     ("/skill-doctor", "Skill usage and context costs (Stats tab of /skills; alias: /doctor skill)"),
     ("/experience-doctor", "Project experience index costs, reads and skipped files (alias: /doctor experience)"),
     ("/mcp", "Configured MCP servers"),
     ("/mode", "Inspect, create, configure, or switch modes (MCP & skill profiles): [ID|list|use ID|delete ID]"),
     ("/provider", "Inspect/configure providers: [ID|list|refresh [ID]|add|edit ID]"),
+    ("/vault", "Manage credentials locally in a private terminal panel"),
     ("/model", "Inspect/switch models: [ID|list|refresh]"),
     ("/test", "Test provider with an isolated request"),
     (
@@ -126,12 +127,16 @@ pub fn canonical(command: &str) -> &str {
 /// Native dispatch roots that are not standalone entries in the help catalog.
 pub const DOCTOR_COMMAND: &str = "/doctor";
 pub const MCP_PROMPT_PREFIX: &str = "/mcp__";
+/// Settings commands that `/config` dispatches by name. They are no longer
+/// listed for discovery, but a project alias must not take their spelling.
+pub const CONFIG_COMMANDS: &[&str] = &["/autocompact", "/compact-reminder", "/compact-min"];
 
 /// A project alias must leave all built-in command spellings available.
 pub fn is_reserved(name: &str) -> bool {
     let command = format!("/{name}");
     command == DOCTOR_COMMAND
         || command.starts_with(MCP_PROMPT_PREFIX)
+        || CONFIG_COMMANDS.contains(&command.as_str())
         || canonical(&command) != command
         || COMMANDS
             .iter()

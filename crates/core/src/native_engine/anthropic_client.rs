@@ -268,6 +268,7 @@ impl AnthropicClient {
         }
         Self::apply_options(&mut body, provider, self.response_schema.as_ref())?;
         crate::performance::apply_prompt_cache(&mut body);
+        let body = crate::media::expand(body, &provider.model, "anthropic-messages").await;
         let harness_headers = self.request_options.headers(provider)?;
         let identity = super::request_identity::RequestIdentity::from_options(None, provider, &self.request_options);
         let request = || async {
@@ -352,6 +353,7 @@ impl AnthropicClient {
         if let Some(effort) = provider.model.effort.as_deref() { apply_effort(&mut body, effort, &provider.model.id, max_tokens)?; }
         Self::apply_options(&mut body, provider, self.response_schema.as_ref())?;
         crate::performance::apply_prompt_cache(&mut body);
+        let body = crate::media::expand(body, &provider.model, "anthropic-messages").await;
         let harness_headers = self.request_options.headers(provider)?;
         let identity = super::request_identity::RequestIdentity::from_options(None, provider, &self.request_options);
         let client = self.streaming_client()?;
@@ -504,6 +506,7 @@ impl AnthropicClient {
             format!("{}/v1/messages", base_url)
         };
 
+        let body = crate::media::expand(body, &provider.model, "anthropic-messages").await;
         if let Some(capture) = context_capture {
             capture
                 .record_transport(

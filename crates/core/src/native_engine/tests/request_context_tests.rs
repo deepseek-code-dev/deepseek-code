@@ -59,6 +59,18 @@ fn native_usage_covers_only_the_exact_returned_window() {
 }
 
 #[test]
+fn media_cost_is_counted_without_tokenizing_base64() {
+    let body = json!({"input":[
+        {"role":"user","content":[{"type":"input_audio","audio_url":format!("data:audio/wav;base64,{}", "A".repeat(256000))}]},
+        {"type":"function_call_output","output":[{"type":"input_image","image_url":"data:image/jpeg;base64,AAEC"}]},
+        {"role":"user","content":[{"type":"input_file","file_data":"data:application/pdf;base64,AAEC"}]}
+    ]});
+    let usage = ContextUsage::from_body("openai-responses", &body, None, 100);
+    assert!(usage.history.estimated_tokens >= 128 + 765 + 1500);
+    assert!(usage.history.serialized_utf8_bytes < 500);
+}
+
+#[test]
 fn categories_cover_messages_calls_results_schema_and_unknown_media() {
     let body = json!({"messages":[{"role":"system","content":"system"},{"role":"developer","content":"developer"},{"role":"assistant","content":null,"tool_calls":[{"function":{"arguments":"LONG_TOOL_ARGUMENTS","name":"Read"}}]},{"role":"tool","content":"LONG_TOOL_RESULT"}],"tools":[{"name":"Read","parameters":{"type":"object"}}],"response_format":{"type":"json_schema","schema":{"type":"object"}},"max_completion_tokens":123});
     let usage = ContextUsage::from_body("openai-completions", &body, Some(1000), 200);

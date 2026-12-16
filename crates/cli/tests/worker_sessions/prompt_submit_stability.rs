@@ -26,6 +26,10 @@ use tokio::sync::Notify;
 
 #[path = "prompt_submit_stability/idle_compaction.rs"]
 mod idle_compaction;
+#[path = "prompt_submit_stability/memory_scope_resume.rs"]
+mod memory_scope_resume;
+#[cfg(target_os = "linux")]
+mod replaced_executable;
 #[path = "../support/web_fetch_http_prompt.rs"]
 mod web_fetch_http_prompt;
 
@@ -103,6 +107,15 @@ struct PtySession {
 
 impl PtySession {
     fn spawn(workspace: &Path, data: &Path, extra_env: &[(&str, &str)]) -> Self {
+        Self::spawn_from(
+            Path::new(env!("CARGO_BIN_EXE_dcl")),
+            workspace,
+            data,
+            extra_env,
+        )
+    }
+
+    fn spawn_from(exe: &Path, workspace: &Path, data: &Path, extra_env: &[(&str, &str)]) -> Self {
         let pty = native_pty_system()
             .openpty(PtySize {
                 rows: ROWS,
@@ -111,7 +124,7 @@ impl PtySession {
                 pixel_height: 0,
             })
             .expect("open PTY");
-        let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_dcl"));
+        let mut cmd = CommandBuilder::new(exe);
         cmd.cwd(workspace);
         cmd.args([
             "--provider",

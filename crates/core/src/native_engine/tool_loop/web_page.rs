@@ -44,23 +44,43 @@ fn is_effort_rejection(error: &anyhow::Error) -> bool {
     .any(|needle| text.contains(needle))
 }
 
+/// Models (by endpoint and model id) that refused a summary without
+/// reasoning during this process.
+static OFF_REFUSED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+> = std::sync::LazyLock::new(Default::default);
+
 pub(super) fn is_http_fetch_input(input: &Value) -> bool {
-    input["url"]
-        .as_str()
-        .and_then(|s| reqwest::Url::parse(s).ok())
-        .is_some_and(|url| url.scheme() == "http")
+    let http = |value: &Value| {
+        value
+            .as_str()
+            .and_then(|s| reqwest::Url::parse(s).ok())
+            .is_some_and(|url| url.scheme() == "http")
+    };
+    http(&input["url"])
+        || input["urls"]
+            .as_array()
+            .is_some_and(|urls| urls.iter().any(http))
 }
 
 pub(super) async fn fetch_web_page(
     input: Value,
     proxy: Option<&str>,
+    settings: &crate::config::WebFetchSettings,
+    data_root: Option<&std::path::Path>,
+    event_tx: Option<mpsc::Sender<EngineEvent>>,
     approved: Option<(&str, bool)>,
 ) -> Result<Value> {
     match approved {
         Some((scope, exact)) => {
             crate::tools::execute_approved_http_fetch_async(input, proxy, scope, exact).await
         }
-        None => crate::tools::execute_web_fetch_async(input, proxy).await,
+        None => {
+            crate::tools::execute_web_fetch_async_with_settings(
+                input, proxy, settings, data_root, event_tx,
+            )
+            .await
+        }
     }
 }
 
@@ -72,13 +92,18 @@ pub(super) async fn web_fetch_with_prompt(
     mut input: Value,
     provider: &ResolvedProvider,
     proxy: Option<&str>,
+    settings: &crate::config::WebFetchSettings,
+    data_root: Option<&std::path::Path>,
+    event_tx: Option<mpsc::Sender<EngineEvent>>,
     approved: Option<(&str, bool)>,
     options: super::super::request_options::RequestOptions,
+    answer_short_pages: bool,
 ) -> Result<Value> {
     let prompt = input["prompt"].as_str().unwrap_or_default().to_owned();
     input["max_chars"] = json!(50_000);
-    let page = fetch_web_page(input, proxy, approved).await?;
-    let mut result = deliver_web_page(&page, &prompt, provider, options).await?;
+    let page = fetch_web_page(input, proxy, settings, data_root, event_tx, approved).await?;
+    let mut result =
+        deliver_web_page(&page, &prompt, provider, options, answer_short_pages).await?;
     for key in ["transport", "warning"] {
         if let Some(value) = page.get(key) {
             result[key] = value.clone();
@@ -92,6 +117,7 @@ async fn deliver_web_page(
     prompt: &str,
     provider: &ResolvedProvider,
     options: super::super::request_options::RequestOptions,
+    answer_short_pages: bool,
 ) -> Result<Value> {
     // A redirect result carries no page body; let the model follow it.
     if page["redirect_url"].is_string() {
@@ -123,7 +149,9 @@ async fn deliver_web_page(
         }
         return Ok(result);
     }
-    if content.chars().count() <= WEB_FETCH_LLM_THRESHOLD_CHARS {
+    if content.is_empty()
+        || (!answer_short_pages && content.chars().count() <= WEB_FETCH_LLM_THRESHOLD_CHARS)
+    {
         let mut result = json!({
             "url": page["url"],
             "title": page["title"],
@@ -146,34 +174,49 @@ async fn deliver_web_page(
         "Web page {} (title: {})\n\n<page>\n{}\n</page>\n\n{}",
         page["url"], page["title"], content, prompt
     );
-    // Deep reasoning would spend the output budget on reasoning tokens.
-    let mut summary_provider = provider.clone();
-    summary_provider.model.effort = Some("off".into());
-    let summary = match crate::native_engine::generation::generate_with_budget(
-        summary_provider,
-        system,
-        &request,
-        WEB_FETCH_SUMMARY_MAX_TOKENS,
-        options.clone().with_purpose("web_fetch"),
-    )
-    .await
-    {
-        // A provider that rejects the no-reasoning parameters still deserves
-        // one summary attempt with the session's configured effort.
-        Err(error)
-            if provider.model.effort.as_deref() != Some("off") && is_effort_rejection(&error) =>
-        {
-            crate::native_engine::generation::generate_with_budget(
-                provider.clone(),
-                system,
-                &request,
-                WEB_FETCH_SUMMARY_MAX_TOKENS,
-                options.with_purpose("web_fetch"),
-            )
-            .await
+    // Only probe an unknown model. A catalogued model gets one request at its
+    // lowest declared effort (or no parameter when no floor is declared).
+    let key = (
+        provider.provider.base_url.clone(),
+        provider.model.id.clone(),
+    );
+    let off_refused = || OFF_REFUSED.lock().map_or(false, |set| set.contains(&key));
+    let mut efforts = Vec::new();
+    if let Some(floor) = crate::native_engine::provider_runtime::auxiliary_effort(provider) {
+        efforts.push(floor);
+    } else {
+        if !off_refused() {
+            efforts.push(Some("off"));
         }
-        result => result,
-    };
+        efforts.push(Some("low"));
+        let configured = provider.model.effort.as_deref();
+        if !efforts.contains(&configured) {
+            efforts.push(configured);
+        }
+    }
+    let mut summary = Err(anyhow::anyhow!("No summary attempt was made"));
+    for (index, effort) in efforts.iter().enumerate() {
+        let mut summary_provider = provider.clone();
+        summary_provider.model.effort = effort.map(str::to_owned);
+        summary = crate::native_engine::generation::generate_with_budget(
+            summary_provider,
+            system,
+            &request,
+            WEB_FETCH_SUMMARY_MAX_TOKENS,
+            options.clone().with_purpose("web_fetch"),
+        )
+        .await;
+        match &summary {
+            Err(error) if index + 1 < efforts.len() && is_effort_rejection(error) => {
+                if *effort == Some("off") {
+                    if let Ok(mut set) = OFF_REFUSED.lock() {
+                        set.insert(key.clone());
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
     match summary {
         Ok(answer) => {
             let mut result = json!({
@@ -226,6 +269,16 @@ pub(super) fn configured_web_fetch_proxy(path: Option<&std::path::Path>) -> Opti
     let config: crate::config::AppConfig =
         serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
     config.web_fetch.normalized_proxy().map(str::to_owned)
+}
+
+/// The configured WebFetch settings from `<DATA_DIR>/config/settings.json`,
+/// re-read on every call so `/config` toggles take effect immediately.
+pub(super) fn configured_web_fetch_settings(
+    path: Option<&std::path::Path>,
+) -> crate::config::WebFetchSettings {
+    path.and_then(crate::data_layout::data_root_of)
+        .and_then(|root| crate::config::web_fetch::load_settings(root).ok())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -291,12 +344,17 @@ mod web_fetch_with_prompt_tests {
         proxy: Option<&str>,
     ) -> Result<Value> {
         let input = json!({"url": url, "prompt": "What is on the page?"});
+        let settings = crate::config::WebFetchSettings::default();
         let future = web_fetch_with_prompt(
             input.clone(),
             provider,
             proxy,
+            &settings,
+            None,
+            None,
             url.starts_with("http://").then_some((url, true)),
             crate::native_engine::request_options::RequestOptions::for_session(None),
+            false,
         );
         crate::tools::path_scope::approved_auto_call("WebFetch", &input, ".", true, future).await
     }
@@ -457,7 +515,62 @@ mod web_fetch_with_prompt_tests {
     }
 
     #[tokio::test]
-    async fn a_rejected_reasoning_parameter_is_retried_with_the_configured_effort() {
+    async fn first_astra_summary_uses_low_on_responses() {
+        assert_first_summary_effort("gpt-6.2-astra", Some("low")).await;
+    }
+
+    #[tokio::test]
+    async fn first_summary_keeps_none_when_supported() {
+        assert_first_summary_effort("gpt-5.4", Some("none")).await;
+    }
+
+    #[tokio::test]
+    async fn summary_respects_a_higher_floor_or_no_effort_parameter() {
+        assert_first_summary_effort("gpt-5.4-pro", Some("medium")).await;
+        assert_first_summary_effort("gpt-4.1", None).await;
+    }
+
+    async fn assert_first_summary_effort(model: &str, expected: Option<&str>) {
+        let requests = llm_requests();
+        let recorded = requests.clone();
+        let base = serve(Router::new().route(
+            "/responses",
+            post(move |Json(body): Json<Value>| {
+                recorded.lock().unwrap().push(body);
+                async {
+                    ([("content-type", "text/event-stream")], concat!(
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"summary\"}\n\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n"
+                    ))
+                }
+            }),
+        ))
+        .await;
+        let mut provider = provider(&base);
+        provider.provider.id = "java-llm-proxy".into();
+        provider.provider.builtin_id = Some("openai".into());
+        provider.model.id = model.into();
+        provider.model.api = Some("openai-responses".into());
+        provider.model.effort = Some("high".into());
+        let result = deliver_web_page(
+            &json!({"content": "a".repeat(20_001)}),
+            "summarize",
+            &provider,
+            crate::native_engine::request_options::RequestOptions::for_session(None),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["result"], "summary");
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["model"], model);
+        assert_eq!(requests[0]["reasoning"]["effort"].as_str(), expected);
+        assert_eq!(requests[0].get("reasoning").is_some(), expected.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_refused_no_reasoning_summary_retries_low_and_remembers_it() {
         let body = "a".repeat(20_001);
         let calls = Arc::new(AtomicUsize::new(0));
         let requests = llm_requests();
@@ -503,12 +616,65 @@ mod web_fetch_with_prompt_tests {
         assert_eq!(result["result"], "page summary");
         assert_eq!(result["summarized"], true);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // The next page goes straight to the effort that was accepted.
+        fetch_page(&format!("{base}/page"), &provider(&base), None)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
         let requests = requests.lock().unwrap();
         assert_eq!(requests[0]["reasoning_effort"], "none");
+        assert_eq!(requests[1]["reasoning_effort"], "low", "{}", requests[1]);
+        assert_eq!(requests[2]["reasoning_effort"], "low", "{}", requests[2]);
+    }
+
+    #[tokio::test]
+    async fn a_model_that_refuses_low_effort_gets_the_configured_effort() {
+        let body = "a".repeat(20_001);
+        let requests = llm_requests();
+        let server_requests = requests.clone();
+        let base = serve(
+            Router::new()
+                .route(
+                    "/page",
+                    get({
+                        let body = body.clone();
+                        move || {
+                            let body = body.clone();
+                            async move { body }
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/chat/completions",
+                    post(move |Json(request): Json<Value>| {
+                        server_requests.lock().unwrap().push(request.clone());
+                        async move {
+                            if request.get("reasoning_effort").is_some() {
+                                (
+                                    axum::http::StatusCode::BAD_REQUEST,
+                                    Json(json!({"error":{"message":"reasoning_effort is not supported"}})),
+                                )
+                            } else {
+                                (
+                                    axum::http::StatusCode::OK,
+                                    completion("page summary", "stop"),
+                                )
+                            }
+                        }
+                    }),
+                ),
+        )
+        .await;
+        let result = fetch_page(&format!("{base}/page"), &provider(&base), None)
+            .await
+            .expect("the configured effort is the last attempt");
+        assert_eq!(result["result"], "page summary");
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
         assert!(
-            requests[1].get("reasoning_effort").is_none(),
-            "the retry must use the configured effort, which is unset: {}",
-            requests[1]
+            requests[2].get("reasoning_effort").is_none(),
+            "{}",
+            requests[2]
         );
     }
 

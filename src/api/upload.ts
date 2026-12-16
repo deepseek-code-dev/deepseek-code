@@ -1,4 +1,4 @@
-import { handleUnauthorized } from '../utils/login';
+import { authExpiredError, handleUnauthorized } from '../utils/login';
 import { API_BASE, getToken, detectBridgePort, request } from './client';
 import { bridgeOrigin } from '../services/bridgeConnection';
 
@@ -14,6 +14,13 @@ export interface PdfUploadManifest {
   summary: string;
 }
 
+export interface MediaBlock {
+  type: 'attachment';
+  fileName: string;
+  size: number;
+  source: { type: 'media_ref'; id: string; media_type: string };
+}
+
 export interface UploadResult {
   fileId: string;
   fileName: string;
@@ -22,6 +29,7 @@ export interface UploadResult {
   size: number;
   storedPath?: string;
   pdfManifest?: PdfUploadManifest;
+  mediaBlock?: MediaBlock;
   dataUrl?: string;
   lineCount?: number;
 }
@@ -61,7 +69,7 @@ export async function uploadFile(
     xhr.addEventListener('load', () => {
       if (xhr.status === 401) {
         handleUnauthorized();
-        reject(new Error('认证失效'));
+        reject(authExpiredError());
         return;
       }
       const raw = xhr.responseText || '';
