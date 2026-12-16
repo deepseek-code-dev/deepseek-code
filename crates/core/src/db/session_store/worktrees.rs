@@ -207,6 +207,32 @@ mod tests {
     use crate::db::session_store::{SessionAccess, Stores};
 
     #[test]
+    fn workspace_files_retry_reads_the_engine_private_directory() -> Result<()> {
+        use crate::services::workspace_files::{tree, FileRef, Scope};
+
+        let root = tempfile::tempdir()?;
+        let stores = Stores::open(root.path())?;
+        stores.create("chat", Default::default())?;
+        let (cwd, _, _) = stores.engine_workspace(&stores.layout().workspaces(), "chat", None)?;
+        std::fs::write(cwd.join("answer.txt"), "response")?;
+        let scope = Scope {
+            conversation_id: Some("chat".into()),
+            project_id: None,
+        };
+        let file = FileRef {
+            root_id: "root-0".into(),
+            relative_path: String::new(),
+        };
+        for _ in 0..2 {
+            let roots = stores.workspace_roots(&scope)?;
+            assert_eq!(roots.len(), 1);
+            assert_eq!(roots[0].path, cwd);
+            assert_eq!(tree(&roots, &file)?["entries"][0]["name"], "answer.txt");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn workspace_edits_and_delayed_worktree_binding_follow_the_selected_incarnation() -> Result<()>
     {
         let root = tempfile::tempdir()?;
@@ -253,6 +279,18 @@ mod tests {
 }
 
 impl super::Stores {
+    pub(crate) fn private_workspace_in_snapshot(
+        conn: &Connection,
+        root: &Path,
+        id: &str,
+    ) -> Result<std::path::PathBuf> {
+        ensure!(
+            root.is_absolute(),
+            "Application workspace directory must be absolute"
+        );
+        super::lifecycle::workspace(conn, root, id)
+    }
+
     pub fn workspace_roots(
         &self,
         scope: &crate::services::workspace_files::Scope,

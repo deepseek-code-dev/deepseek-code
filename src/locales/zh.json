@@ -1260,6 +1260,7 @@
     "dismiss": "关闭提醒"
   },
   "chatChrome": {
+    "jumpToLatest": "跳到最新消息",
     "local": "本地",
     "selectProject": "选择项目",
     "noProjects": "暂无项目",

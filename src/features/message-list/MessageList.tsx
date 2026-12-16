@@ -109,9 +109,9 @@ const MessageList = React.memo<MessageListProps>(({
         const readingDivider = readingMode && visibleIndex > 0 && visibleMessages[visibleIndex - 1].msg.role !== msg.role;
         const isCurrentlyStreaming = loading && idx === messages.length - 1;
         const timingLabel = msg.role === 'assistant' && (msg.turn?.status !== 'running' || loading) && !messages.slice(0, idx).some(previous => previous.role === 'assistant' && previous.turn?.turnId === msg.turn?.turnId) ? turnLabel(msg.turn, i18n.t) : null;
-        const isPairStart = msg.role === 'user' && (idx === 0 || messages[idx - 1]?.role === 'assistant');
+        const beforeReply = !readingMode && msg.role === 'user' && visibleMessages[visibleIndex + 1]?.msg.role === 'assistant';
         return (
-        <div key={msg.id || idx} data-message-index={idx} className="group" style={{ marginBottom: isPairStart && idx > 0 ? '28px' : 'var(--msg-gap)' }}>
+        <div key={msg.id || idx} data-message-index={idx} className="group" style={{ marginBottom: beforeReply ? 'calc(var(--msg-gap) / 2)' : 'var(--msg-gap)' }}>
           {readingDivider && <hr className="mb-5 border-0 border-t border-deepseek-border" />}
           {(msg.is_summary === 1 || msg.is_compact_boundary) && (
             <div className="flex items-center gap-3 mb-5 mt-2">
@@ -226,9 +226,9 @@ const MessageList = React.memo<MessageListProps>(({
                   </div>
                 )}
                 {!contentBlocks(msg.content) && hasUnavailableImages(msg.content) && <div role="note" className="text-sm text-deepseek-textSecondary">Image unavailable: this historical message contains only a placeholder.</div>}
-                {!readingMode && <div className="flex items-center gap-1.5 mt-1.5 pr-1">
+                {!readingMode && <div className="flex items-center gap-1.5 pr-1">
                   {msg.created_at && (
-                    <span className="text-[12px] tabular-nums text-deepseek-textSecondary mr-1">{formatMessageTime(msg.created_at)}</span>
+                    <span className="order-last text-[12px] tabular-nums text-deepseek-textSecondary">{formatMessageTime(msg.created_at)}</span>
                   )}
                   <div className="message-actions flex items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
                     {!readOnly && <button onClick={() => onResend?.(msg.content, idx)} className="p-1 text-deepseek-textSecondary hover:text-deepseek-text hover:bg-deepseek-hover rounded transition-colors" title={i18n.t('chatChrome.resend')} aria-label={i18n.t('chatChrome.resend')}><RotateCcw size={14} /></button>}
@@ -239,8 +239,8 @@ const MessageList = React.memo<MessageListProps>(({
               </div>
             )
           ) : (
-            <div className="text-deepseek-text text-[16.5px] leading-normal mt-2">
-              {!readingMode && timingLabel && <div className="mb-4 text-sm tabular-nums text-deepseek-textSecondary" aria-label={i18n.t('chatChrome.turnDuration')}>{timingLabel}<div className="mt-3 h-px w-full bg-deepseek-border" /></div>}
+            <div className="text-deepseek-text text-[16.5px] leading-normal">
+              {!readingMode && timingLabel && <div className="mb-2 flex items-center gap-3 text-[13px] tabular-nums text-deepseek-textSecondary" aria-label={i18n.t('chatChrome.turnDuration')}>{timingLabel}<div className="h-px flex-1 bg-deepseek-border" /></div>}
               {/* Research badge */}
               {!readingMode && msg.research && (
                 <button

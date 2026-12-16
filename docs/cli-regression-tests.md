@@ -633,6 +633,8 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 验证首个真实请求恢复工具、当前开关及代理限制仍生效，错误/非助手/其他会话/压缩边界前记录不授予加载资格。
 这些 core 结果不能代替终端 `/tools` 同会话联动或 Desktop 原生界面验收。
 
+`only_task_discovery_retries_a_transient_server_error`：仅任务列表 GET 在 5xx 后再读一次，持续失败或 403 不启动浏览器；`run_script` 的 POST 即使返回 500 也只发送一次。
+
 **Browser（dsb）**：运行 `tools::browser::tests::`，核对 `run_script` 的代码、参数、自动启动范围、绑定复用、后端重启、失败不重放及长输出落盘。`browser_branch_and_denied_call_share_normal_dispatch` 验证 QuickJS 分支和拒绝后没有 POST；`sdk::responses_offline_browser_loads_with_binding_hint` 检查后端离线时仍能发现并加载 Browser；`sdk::responses_browser_exposes_binding_and_sends_code` 核对真实 CLI 请求里的未绑定和已绑定提示；Unix 另跑 `sdk::toolscript_approval::sdk_resident_browser_reaches_toolscript_worker`。`browser_shows_description_references_and_code_without_argument_values` 核对 CLI 折叠和展开，旧调用也显示脚本。默认 SDK fixture 使用不可达的 `DSB_BASE_URL`。按 [验收步骤](browser-tool.md) 在独立端口单独运行 `tools::browser::tests::live_owned_blank_page -- --ignored --exact --nocapture`，验证本地冷启动和可见页面复用。
 
 `cargo test --locked -p deepseek-code-cli --test diagnostics stable_prefix::`：用真实 dcl、模拟 dsb 和 Responses 服务检查首次绑定及后台任务唤醒。WebSocket 后续请求只发新增输入和 `previous_response_id`；HTTP 发送完整历史，已有前缀不变。比较 `instructions`、工具定义、Deep 规则和已有输入；另查恢复及原生压缩后绑定提示在末尾，只有一次 `start`。
@@ -666,9 +668,9 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 6. 检查标题、内容、底部操作提示之间各有一行留白。不用快捷键，在空列表按回车新建，选 `Custom`，填完第一组字段，选 `+ Add field` 按回车追加，焦点应到第二组字段名；选 `Save` 回车保存。再次编辑检查两组字段，空白行不可选，`Ctrl+D` 仅移除当前组，取消后原数据仍在。缩小窗口，选中项和光标仍应可见。
 7. `A` 新增，方向键选 GitHub，确认预填 `github` 且光标在 `token` 的值上。全空拒绝，只填令牌保存后列表只列 `token`。重新选择相同平台不能覆盖，可另取名。Cloudflare、Google、Gitee 应预填对应字段，值全部遮罩，允许追加自定义字段；取消后不留条目。`dcl vault add cloudflare` 应直接打开同一模板；编辑时只加载已保存字段。
 8. 在 `/vault` 选中已有凭据按 `E`，焦点应在 `Name`。`Ctrl+U` 清空后输入已占用的名称，保存应被拒绝，`Esc` 取消后两条记录不变。再改为未占用的名称，不重填字段，`Ctrl+S` 保存。重启后核对新引用保留原值，旧引用失效；`dcl vault update 旧名` 也应能改名。
-9. macOS/Linux 本机同一数据目录、同一 dcl 启动两个独立交互终端。A 用 `/vault` 解锁后，在已打开的 B 直接提交本地提示，模拟模型先调用 `dc-vault list demo --json` 再用 `Browser` 的 `description` 和 `args` 引用假凭据；核对脚本、引用可见，原值不进入终端、模型和历史。另开终端应可用；非交互 `dcl vault status` 仍锁定。B 按 `L` 后 A 不得再解析，重新解锁并退出持钥终端后其他终端也不可用。验证 `dc-vault list demo; true` 的实际查询错误仍失败，`exists` 未命中仍可用于条件分支。
+9. macOS/Linux 本机同一数据目录、同一 dcl 启动两个独立交互终端。A 用 `/vault` 解锁后，在已打开的 B 直接提交本地提示，模拟模型先调用 `dc-vault list demo --json` 再用 `Browser` 的 `description` 和 `args` 引用假凭据；核对脚本、引用可见，原值不进入终端、模型和历史。A 仍可编辑，B 不可直接编辑或删除。另开终端应可用；非交互 `dcl vault status` 仍锁定。B 按 `L` 后 A 不得再解析。验证 `dc-vault list demo; true` 的实际查询错误仍失败，`exists` 未命中仍可用于条件分支。
 
-10. macOS/Linux 上用同一用户的交互式 SSH 终端重复第 9 项。设置 `DEEPSEEK_CODE_VAULT_SHARE=0` 后启动的终端既不发布也不发现共享；无 TTY、嵌套 dcl 不能共享。
+10. macOS/Linux 上用同一用户的交互式 SSH 终端重复第 9 项。重新解锁后退出所有交互终端，再连接并启动 dcl，不打开 `/vault` 也应能在前台执行第 9 项的查询和模拟登录。用 `/vault` 的 `L` 锁定，确认 Agent 退出、旧引用失效，新终端需重新解锁。用隔离数据目录模拟 Agent 异常退出，遗留的定位文件不能恢复密钥；主密码再次解锁应可用。检查进程参数、环境和文件没有主密码、解密密钥或凭据。设置 `DEEPSEEK_CODE_VAULT_SHARE=0` 后启动的终端既不发布也不发现共享；无 TTY、嵌套 dcl 不能共享。系统密钥环模式不得启动 Agent。
 11. 在本机隔离模型中验证内置 `dc-vault`：未登录时应先在前台 Brush 实际查 `dc-vault list demo --json`，再用 Browser 引用填写并提交。令本地测试程序只输出随机假令牌，管道接 `dc-vault set demo token --stdin`。核对新增、重复拒绝、锁定拒绝、审计及同一引用再次使用。不要把假值写进模型脚本。
 12. 对已绑定 dsb 的测试 HTTPS 页，用 [Browser 固定保存操作](./browser-tool.md#save-a-newly-issued-credential) 保存新假令牌。验收唯一可见只读框或代码块、来源不符、密码框、隐藏或多个匹配、已有字段、篡改密文和未绑定任务；检查 dsb 脚本结果只有密文，模型和终端只收到引用或安全错误，历史和输出缓存没有原值。
 
@@ -1089,6 +1091,8 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::
 
 ### N3. 原生 Rust Computer Use（`cua_js` / `dcl cua mcp`）与 `computer_control`
 
+- macOS：Finder 双击可丢弃的测试文件，核对只打开一次；`AXOpen` 返回 `-25205` 时应提示结果不确定并作废索引，先观察，不能自动补点。双栏窗口分别按元素和窗口内坐标滚动，只有目标栏移动。退出后 `listWindows` 返回空列表，不能重启应用。
+- macOS 真机：在非零原点的测试窗口双击选词，激活后拖动选中指定文本；按关闭按钮触发应用退出，若 `AXPress` 返回 `-25204`，核对提示先检查结果，不补点、不报缺少坐标，并用 `listWindows` 确认窗口已关闭。
 - Unix Helper 协议（仅临时 Unix socket、假服务和 `MockBackend`，不需要桌面）：`cargo test --locked -p deepseek-code-computer-use --lib -- ipc:: unix_socket_ipc`。核对旧客户端无握手分派、新客户端到新服务与两代无版本服务、版本差异和未知能力、缺 `element_query` 的 AX 文本回退、截图和错误类型。检查假服务收到的帧：同连接先 `ping`，畸形帧、未知协议、超时或错误身份不发输入、不回退本地；丢失点击回执只发一次。另核对无 socket 时仍允许本地模式。
 - `cargo test --locked -p deepseek-code-cli --bin dcl -- cua_commands`：可在该测试进程设置 `DEEPSEEK_CODE_CUA_FORCE_LOCAL=1`，确认 `status` 仍只向指定测试 socket 发 `ping` 和 `diagnostics`。核对原 JSON 字段和 `compatibility/capabilities/reason`；区分缺失、拒连和不兼容，拒绝本地或异路径诊断，PID 改变只重探一次，锁屏不改变协议判定。以上过滤器都要核对实际运行数，不能以编译成功代替测试。
 - 只升级 CLI 的真机验收需另行批准，在可回滚测试机核对替换前后 Helper 的 PID、App 二进制摘要、签名要求、两项权限和 `via_helper`，确认没有安装、重签、重启或弹窗。临时 socket 只验证协议和请求序列，不能证明真实授权继承；单改 `--data-dir` 不隔离 App 或 LaunchAgent。
@@ -2762,7 +2766,7 @@ cargo check --locked -p deepseek-code-cli --all-targets
 
 ### I61. idle 压缩完成后刷新状态栏与 `ensure_request_fits` 硬容量校验恢复
 
-输入框上边线：用小窗口模型，`/autocompact 80`，分别在剩余 21%、20%、5%、0% 时检查空闲和运行中右侧提示（5% 及以下为警告色）。关闭自动压缩改看整个窗口，未知窗口不提示。40、60、80、160 列按上箭头；空间不足先去掉左侧 History，再去掉右侧提示，不能截断。检查 `/continue` 接入、`--resume`、压缩、`/clear` 和换大窗口后与状态栏用量一致。
+输入框上边线：用普通窗口、`/autocompact 80`，检查空闲和运行中右侧先显示 `x% until reminder compact`，70% 软提醒不切换，达到 75% 强提醒但未压缩时切换为 `x% until auto-compact`。至少 1M 的窗口默认按 40% → 45% 切换。两阶段分别按当前目标的剩余比例检查 21% 隐藏、20% 显示、5% 及以下为警告色。自定义自动阈值不高于提醒时只看自动压缩；关闭自动压缩时提醒仍有效，提醒后改看整个窗口，未知窗口不提示。40、60、80、160 列按上箭头；空间不足先去掉左侧 History，再去掉右侧提示，不能截断。检查 `/continue` 接入、`--resume`、压缩、`/clear` 和换大窗口后与状态栏用量一致。
 
 改动范围：`crates/cli/src/main.rs`、`crates/core/src/native_engine/history_replay.rs`。
 

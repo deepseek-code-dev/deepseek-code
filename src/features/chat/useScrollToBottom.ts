@@ -5,6 +5,7 @@ export function useScrollToBottom(messages: any[], loading: boolean, inputHeight
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const isAtBottomRef = useRef(true);
   const [scrollbarWidth, setScrollbarWidth] = useState(0);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const frameRef = useRef<number | null>(null);
   const attachedRef = useRef<HTMLDivElement | null>(null);
   const detachRef = useRef<(() => void) | null>(null);
@@ -15,44 +16,50 @@ export function useScrollToBottom(messages: any[], loading: boolean, inputHeight
     frameRef.current = null;
   }, []);
 
-  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
+  const jumpToLatest = useCallback(() => {
     cancelScroll();
+    isAtBottomRef.current = true;
+    setShowJumpToLatest(false);
+    const el = scrollContainerRef.current;
+    if (!el || el !== attachedRef.current) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: 'auto' });
+    positionRef.current = { top: el.scrollTop, max: Math.max(0, el.scrollHeight - el.clientHeight) };
+  }, [cancelScroll]);
+
+  const scheduleScrollToBottomAfterRender = useCallback(() => {
+    if (frameRef.current !== null || !isAtBottomRef.current) return;
     if (!attachedRef.current) return;
     frameRef.current = requestAnimationFrame(() => {
       frameRef.current = null;
-      const el = scrollContainerRef.current;
-      if (el && el === attachedRef.current && isAtBottomRef.current) {
-        el.scrollTo({ top: el.scrollHeight, behavior });
-        positionRef.current = { top: el.scrollTop, max: Math.max(0, el.scrollHeight - el.clientHeight) };
-      }
+      if (isAtBottomRef.current) jumpToLatest();
     });
-  }, [cancelScroll]);
-
-  // Keep the legacy argument for callers; content observation replaces retries.
-  const scheduleScrollToBottomAfterRender = useCallback((_attempts = 6) => {
-    if (frameRef.current === null && isAtBottomRef.current) scrollToBottom();
-  }, [scrollToBottom]);
+  }, [jumpToLatest]);
 
   const handleScroll = useCallback(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
     const max = Math.max(0, el.scrollHeight - el.clientHeight);
     const previous = positionRef.current;
-    const movedUp = el.scrollTop < previous.top;
-    const clampedByShrink = max < previous.max && el.scrollTop >= max - 1;
-    if (movedUp && !clampedByShrink) {
+    // WebKit can round fractional positions or bounce past the scroll limits.
+    const top = Math.max(0, Math.min(el.scrollTop, max));
+    const movedUp = top < previous.top - 1;
+    // WebKit can move the viewport up during reflow, before ResizeObserver runs.
+    // Wheel, touch and keyboard input pause follow separately, even during growth.
+    if (movedUp && max === previous.max) {
       isAtBottomRef.current = false;
       cancelScroll();
-    } else if (el.scrollTop > previous.top && max - el.scrollTop < 50) {
+    } else if (top > previous.top && max - top < 50) {
       isAtBottomRef.current = true;
     }
     // Growth and browser clamping are not user intent; an upward gesture stays paused.
-    positionRef.current = { top: el.scrollTop, max };
+    setShowJumpToLatest(!isAtBottomRef.current && max - top > 1);
+    positionRef.current = { top, max };
   }, [cancelScroll]);
 
   useLayoutEffect(() => {
     cancelScroll();
     isAtBottomRef.current = true;
+    setShowJumpToLatest(false);
     const el = scrollContainerRef.current;
     if (el) positionRef.current = { top: el.scrollTop, max: Math.max(0, el.scrollHeight - el.clientHeight) };
     scheduleScrollToBottomAfterRender();
@@ -69,6 +76,7 @@ export function useScrollToBottom(messages: any[], loading: boolean, inputHeight
     let touchY: number | undefined;
     positionRef.current = { top: el.scrollTop, max: Math.max(0, el.scrollHeight - el.clientHeight) };
     const stopFollowing = () => {
+      if (el.scrollHeight <= el.clientHeight) return;
       isAtBottomRef.current = false;
       cancelScroll();
       el.scrollTo({ top: el.scrollTop, behavior: 'instant' });
@@ -98,7 +106,11 @@ export function useScrollToBottom(messages: any[], loading: boolean, inputHeight
     const scroll = handleScroll;
     const update = () => {
       setScrollbarWidth(el.offsetWidth - el.clientWidth);
-      scheduleScrollToBottomAfterRender();
+      const distance = el.scrollHeight - el.clientHeight - el.scrollTop;
+      // ResizeObserver runs after layout. Don't wait for a second frame to reveal a reply.
+      if (!isAtBottomRef.current) setShowJumpToLatest(distance > 1);
+      else if (distance > 1) jumpToLatest();
+      else scheduleScrollToBottomAfterRender();
     };
     const observer = new ResizeObserver(update);
     const observeContent = () => {
@@ -138,5 +150,5 @@ export function useScrollToBottom(messages: any[], loading: boolean, inputHeight
     cancelScroll();
   }, [cancelScroll]);
 
-  return { scrollContainerRef, isAtBottomRef, scrollbarWidth, scrollToBottom, scheduleScrollToBottomAfterRender, handleScroll };
+  return { scrollContainerRef, isAtBottomRef, scrollbarWidth, showJumpToLatest, jumpToLatest, scheduleScrollToBottomAfterRender, handleScroll };
 }

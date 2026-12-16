@@ -1260,6 +1260,7 @@
     "dismiss": "關閉提醒"
   },
   "chatChrome": {
+    "jumpToLatest": "跳至最新訊息",
     "local": "本機",
     "selectProject": "選擇專案",
     "noProjects": "尚無專案",

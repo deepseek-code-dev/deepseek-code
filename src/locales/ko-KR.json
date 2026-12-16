@@ -1260,6 +1260,7 @@
     "dismiss": "알림 닫기"
   },
   "chatChrome": {
+    "jumpToLatest": "최신 메시지로 이동",
     "local": "현지의",
     "selectProject": "프로젝트 선택",
     "noProjects": "아직 프로젝트가 없습니다.",

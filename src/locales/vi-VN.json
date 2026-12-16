@@ -1260,6 +1260,7 @@
     "dismiss": "Loại bỏ lời nhắc"
   },
   "chatChrome": {
+    "jumpToLatest": "Chuyển đến tin nhắn mới nhất",
     "local": "Địa phương",
     "selectProject": "Chọn dự án",
     "noProjects": "Chưa có dự án nào",

@@ -1260,6 +1260,7 @@
     "dismiss": "Mahnung verwerfen"
   },
   "chatChrome": {
+    "jumpToLatest": "Zur neuesten Nachricht",
     "local": "Lokal",
     "selectProject": "Projekt auswählen",
     "noProjects": "Noch keine Projekte",

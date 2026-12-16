@@ -14,7 +14,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-type Key = Zeroizing<[u8; 32]>;
+pub(super) type Key = Zeroizing<[u8; 32]>;
 // None means explicitly locked. Never hand keys to a worker or persist an unlock.
 static KEYS: LazyLock<Mutex<HashMap<PathBuf, Option<Key>>>> = LazyLock::new(Default::default);
 const CHECK: &[u8] = b"deepseek-code-vault/v1";
@@ -49,7 +49,7 @@ pub(super) fn now() -> i64 {
         .as_secs() as i64
 }
 
-fn random<const N: usize>() -> Result<[u8; N]> {
+pub(super) fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0; N];
     OsRng
         .try_fill_bytes(&mut bytes)
@@ -254,8 +254,17 @@ impl Vault {
         false
     }
 
-    /// A passphrase stays in its owning REPL. Never export an OS keyring unlock.
-    pub fn share_frontend(&self) -> Result<()> {
+    pub fn can_manage(&self) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(peer) = &self.peer {
+            return peer.can_manage;
+        }
+        true
+    }
+
+    /// Hand off only a passphrase-derived key. Even the original REPL must go
+    /// through the agent so locking it revokes every shared frontend at once.
+    pub fn share_frontend(&mut self) -> Result<()> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if !self.is_peer()
             && self.state()? == State::Unlocked
@@ -265,12 +274,39 @@ impl Vault {
                 self.db()?
                     .query_row("SELECT system FROM header WHERE id=1", [], |r| r.get(0))?;
             if !system {
-                if let Err(error) = crate::shared::serve(&self.path, self.clone(), random()?) {
-                    self.lock();
-                    return Err(error);
-                }
+                self.start_agent()?;
             }
         }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) fn start_agent(&mut self) -> Result<()> {
+        let key = {
+            let mut keys = KEYS.lock().unwrap();
+            let cached = keys.get_mut(&self.path).context("Vault locked")?;
+            let key = cached.clone().context("Vault locked")?;
+            *cached = None; // Drop and zeroize the REPL's cached copy in place.
+            key
+        };
+        // Two terminals may both have been at the password prompt. Join the
+        // winner rather than retaining an independent unlock in the loser.
+        self.peer = Some(
+            crate::shared::agent::start(&self.path, key)
+                .or_else(|err| crate::shared::Peer::discover(&self.path).ok_or(err))?,
+        );
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) fn accept_agent_key(&self, key: Key) -> Result<()> {
+        let (salt, verifier): (Vec<u8>, Vec<u8>) = self.db()?.query_row(
+            "SELECT salt,verifier FROM header WHERE id=1 AND system=0",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        ensure!(salt.len() == 16 && *unseal(&key, CHECK, &verifier)? == salt);
+        KEYS.lock().unwrap().insert(self.path.clone(), Some(key));
         Ok(())
     }
 
@@ -427,6 +463,7 @@ impl Vault {
     }
 
     pub fn unlock(&self, passphrase: &str) -> Result<()> {
+        ensure!(!self.is_peer(), "Reopen /vault to unlock locally");
         let key = self.load_key(&self.db()?, Some(passphrase))?;
         KEYS.lock().unwrap().insert(self.path.clone(), Some(key));
         Ok(())
@@ -504,6 +541,10 @@ impl Vault {
         entry: &Entry,
         values: &Fields,
     ) -> Result<()> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(peer) = &self.peer {
+            return peer.save(original_name, entry, values);
+        }
         let mut db = self.db()?;
         let key = self.key(&db)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -587,6 +628,10 @@ impl Vault {
     }
 
     pub fn delete(&self, name: &str) -> Result<()> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(peer) = &self.peer {
+            return peer.delete(name);
+        }
         let mut db = self.db()?;
         let key = self.key(&db)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;

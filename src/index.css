@@ -895,7 +895,7 @@ html.dark .glass-panel {
 .chat-composer.chat-composer:focus-within {
   outline: none;
   border-color: var(--bg-deepseek-accent);
-  box-shadow: 0 0 0 3px var(--focus-ring), var(--shadow-sm);
+  box-shadow: 0 0 0 1px var(--focus-ring), var(--shadow-sm);
 }
 .chat-composer textarea:focus { outline: none; box-shadow: none; }
 
@@ -909,6 +909,16 @@ html.dark .glass-panel {
   .composer-model-selector [role="dialog"] { max-width: calc(100vw - 112px); max-height: 60dvh; overflow-y: auto; }
   .settings-navigation > button { min-height: 44px; }
   .terminal-toolbar button { min-height: 44px; min-width: 36px; }
+}
+/* The Files pane can narrow the chat without changing the window width. */
+@container (max-width: 560px) {
+  .composer-toolbar { position: relative; padding: 4px 6px 8px; gap: 2px; }
+  .composer-actions { flex: 1 1 156px; min-width: 0; gap: 2px; }
+  .composer-actions > button { flex-shrink: 0; }
+  .composer-model-selector { position: static; flex: 0 1 auto; max-width: calc(100% - 88px); }
+  .composer-model-selector > button { max-width: 100%; padding-inline: 5px; }
+  .composer-model-selector > button > svg { flex-shrink: 0; }
+  .composer-model-selector [role="dialog"] { right: 0; max-width: 100%; max-height: 55dvh; overflow-y: auto; }
 }
 :is(.chat-surface, .conversation-content) :is(button, a, input, select, textarea, [tabindex]):focus-visible {
   outline: none;

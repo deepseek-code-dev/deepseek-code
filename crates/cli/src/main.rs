@@ -289,6 +289,10 @@ fn forward_exit(code: i32) -> Result<()> {
 }
 
 fn main() -> std::process::ExitCode {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(code) = deepseek_code_vault::run_agent_from_args() {
+        return code;
+    }
     // Large request buffers migrate between Tokio threads. On many-core hosts
     // glibc otherwise strands a separate high-water heap on each worker.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]

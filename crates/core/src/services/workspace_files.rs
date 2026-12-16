@@ -46,8 +46,18 @@ pub fn roots(conn: &Connection, private_root: &Path, scope: &Scope) -> Result<Ve
                 "Conversation does not belong to this project"
             );
         }
-        let (path, project) =
-            crate::native_engine::workspace::resolve_workspace(conn, private_root, id, None)?;
+        let (path, project) = if let Some(project_id) = conversation.project_id {
+            ensure!(!project_id.is_empty(), "Invalid project ID");
+            crate::native_engine::workspace::resolve_workspace(conn, private_root, id, None)?
+        } else {
+            // The engine keys Home directories by owner incarnation, not the saved workspace_path.
+            let path = crate::db::session_store::Stores::private_workspace_in_snapshot(
+                conn,
+                private_root,
+                id,
+            )?;
+            (path, None)
+        };
         (Some(path), project)
     } else if let Some(id) = &scope.project_id {
         let project = crate::db::project_repo::require_trusted(conn, id)?;
@@ -444,10 +454,25 @@ mod tests {
             conversation_id: Some("session".into()),
             project_id: None,
         };
-        assert_eq!(
-            roots(&conn, dir.path(), &scope).unwrap()[0].path,
-            dir.path().canonicalize().unwrap().join("session")
-        );
+        // Match the session directory schema rather than the legacy single DB.
+        conn.execute_batch(
+            "ALTER TABLE deepseek_code_conversation_private_workspace_bindings ADD COLUMN parent_incarnation TEXT;",
+        )
+        .unwrap();
+        let incarnation = uuid::Uuid::new_v4().to_string();
+        conn.execute(
+            "UPDATE deepseek_code_conversations SET incarnation=?1 WHERE id='session'",
+            [&incarnation],
+        )
+        .unwrap();
+        conn.pragma_update(None, "query_only", true).unwrap();
+        for _ in 0..2 {
+            let snapshot = conn.unchecked_transaction().unwrap();
+            assert_eq!(
+                roots(&snapshot, dir.path(), &scope).unwrap()[0].path,
+                dir.path().canonicalize().unwrap().join(&incarnation)
+            );
+        }
         assert!(roots(
             &conn,
             dir.path(),

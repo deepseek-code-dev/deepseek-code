@@ -1260,6 +1260,7 @@
     "dismiss": "تجاهل التذكير"
   },
   "chatChrome": {
+    "jumpToLatest": "الانتقال إلى أحدث رسالة",
     "local": "محلي",
     "selectProject": "حدد المشروع",
     "noProjects": "لا يوجد مشاريع حتى الآن",

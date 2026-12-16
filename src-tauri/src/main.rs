@@ -8,12 +8,33 @@ use native_engine::provider_manager::ProviderManager;
 use mcp::McpServerManager;
 use permissions::PermissionManager;
 use tauri::Manager;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Notify;
 use tokio::sync::Mutex;
 
-fn init_tracing() {
+fn desktop_appender(log_dir: &Path) -> Option<tracing_appender::rolling::RollingFileAppender> {
+    use tracing_appender::rolling::{RollingFileAppender, Rotation};
+
+    RollingFileAppender::builder()
+        .rotation(Rotation::DAILY)
+        .filename_prefix("app.log")
+        .build(log_dir)
+        .map_err(|error| eprintln!("Cannot write logs to {}: {error}", log_dir.display()))
+        .ok()
+}
+
+#[test]
+fn desktop_logging_is_optional_when_directory_is_blocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path().join("logs");
+    std::fs::write(&logs, b"existing file").unwrap();
+    assert!(desktop_appender(&logs).is_none());
+    assert_eq!(std::fs::read(logs).unwrap(), b"existing file");
+    assert!(desktop_appender(&dir.path().join("diagnostics/logs")).is_some());
+}
+
+fn init_tracing(log_dir: &Path) {
     use tracing_subscriber::{fmt, EnvFilter, layer::SubscriberExt, Registry};
 
     let filter = EnvFilter::try_from_default_env()
@@ -25,16 +46,8 @@ fn init_tracing() {
         .with_file(false)
         .with_line_number(false);
 
-    let log_dir = std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("logs");
-    let _ = std::fs::create_dir_all(&log_dir);
-
-    let file_appender = tracing_appender::rolling::daily(log_dir, "app.log");
-    let file_layer = fmt::layer()
-        .with_writer(file_appender)
-        .with_ansi(false)
-        .json();
+    let file_layer = desktop_appender(log_dir)
+        .map(|writer| fmt::layer().with_writer(writer).with_ansi(false).json());
 
     let subscriber = Registry::default()
         .with(filter)
@@ -83,6 +96,14 @@ async fn cleanup_all_processes(app_handle: &tauri::AppHandle) {
     tracing::info!(module = "Shutdown", "All processes cleaned up.");
 }
 
+fn desktop_paths() -> anyhow::Result<deepseek_code_core::runtime::RuntimePaths> {
+    let data_dir = commands::app_data_dir().map_err(anyhow::Error::msg)?;
+    let paths = deepseek_code_core::runtime::RuntimePaths::new(std::path::absolute(data_dir)?)?;
+    // Migrate legacy logs before opening a file in the destination directory.
+    paths.layout().migrate_if_needed()?;
+    Ok(paths)
+}
+
 fn main() {
     // Internal managed-PTY roles are separate execs of this executable and must
     // run before Tauri, a runtime or any database handle is initialised.
@@ -120,10 +141,15 @@ fn main() {
     }
     let launch_permissions = launch_permissions::LaunchPermissions::parse(args)
         .unwrap_or_else(|error| { eprintln!("{error}. Use dcd --help for supported options."); std::process::exit(2) });
-    init_tracing();
+    let paths = desktop_paths().unwrap_or_else(|error| {
+        eprintln!("Cannot initialize Desktop data directory: {error:#}");
+        std::process::exit(1);
+    });
+    let log_dir = paths.layout().logs();
+    init_tracing(&log_dir);
     use_large_stack_runtime();
 
-    std::panic::set_hook(Box::new(|info| {
+    std::panic::set_hook(Box::new(move |info| {
         let location = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())).unwrap_or_else(|| "unknown".to_string());
         let message = if let Some(s) = info.payload().downcast_ref::<&str>() {
             s.to_string()
@@ -145,8 +171,7 @@ fn main() {
         );
 
         // 写入崩溃日志到文件
-        if let Ok(log_dir) = std::env::current_dir().map(|d| d.join("logs")) {
-            let _ = std::fs::create_dir_all(&log_dir);
+        if std::fs::create_dir_all(&log_dir).is_ok() {
             let crash_log_path = log_dir.join("crash.log");
             let timestamp = chrono::Utc::now().to_rfc3339();
             let crash_info = format!(
@@ -178,17 +203,12 @@ fn main() {
         .manage(Arc::new(Mutex::new(None::<Arc<PermissionManager>>)))
         .setup(move |app| {
             app.manage(commands::peripheral::PeripheralHost::default());
-            let data_dir = commands::app_data_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let data_dir = paths.data_dir.clone();
             tracing::info!(module = "App", "Data dir: {:?}", data_dir);
 
             // Initialise global orchestration config from config/orchestration.toml
             if let Err(e) = crate::config::OrchestrationConfig::init_global() {
                 tracing::warn!("Failed to load orchestration.toml, using defaults: {}", e);
-            }
-            let paths = deepseek_code_core::runtime::RuntimePaths::new(std::path::absolute(&data_dir)?)?;
-            if let Err(error) = paths.layout().migrate_if_needed() {
-                tracing::error!(module = "DataLayout", error = %error);
-                return Err(error.into());
             }
             let db_manager = paths.open_database()?;
             app.manage(db_manager.clone());

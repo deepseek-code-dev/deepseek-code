@@ -1260,6 +1260,7 @@
     "dismiss": "Ignora promemoria"
   },
   "chatChrome": {
+    "jumpToLatest": "Vai all’ultimo messaggio",
     "local": "Locale",
     "selectProject": "Seleziona progetto",
     "noProjects": "Ancora nessun progetto",

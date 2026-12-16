@@ -1260,6 +1260,7 @@
     "dismiss": "Tutup pengingat"
   },
   "chatChrome": {
+    "jumpToLatest": "Ke pesan terbaru",
     "local": "Lokal",
     "selectProject": "Pilih proyek",
     "noProjects": "Belum ada proyek",

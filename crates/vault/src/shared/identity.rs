@@ -65,10 +65,15 @@ fn executable(pid: i32) -> Result<PathBuf> {
     Ok(format!("/proc/{pid}/exe").into())
 }
 
-pub(super) fn verify(socket: &UnixStream) -> Result<()> {
+pub(super) fn verify(socket: &UnixStream) -> Result<i32> {
     let (uid, pid) = credentials(socket)?;
     // SAFETY: geteuid takes no arguments and cannot fail.
     ensure!(uid == unsafe { libc::geteuid() } && pid > 0);
+    verify_executable(pid)?;
+    Ok(pid)
+}
+
+pub(super) fn verify_executable(pid: i32) -> Result<()> {
     let peer = fs::metadata(executable(pid)?)?;
     let this = fs::metadata(std::env::current_exe()?)?;
     ensure!(peer.dev() == this.dev() && peer.ino() == this.ino());

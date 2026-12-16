@@ -1260,6 +1260,7 @@
     "dismiss": "リマインダーを閉じる"
   },
   "chatChrome": {
+    "jumpToLatest": "最新のメッセージに移動",
     "local": "地元",
     "selectProject": "プロジェクトの選択",
     "noProjects": "まだプロジェクトがありません",

@@ -1260,6 +1260,7 @@
     "dismiss": "Hatırlatıcıyı kapat"
   },
   "chatChrome": {
+    "jumpToLatest": "Son mesaja git",
     "local": "Yerel",
     "selectProject": "Proje seçin",
     "noProjects": "Henüz proje yok",

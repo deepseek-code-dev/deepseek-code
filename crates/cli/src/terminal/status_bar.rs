@@ -15,6 +15,7 @@ pub struct StatusBarData {
     pub thread_name: Option<String>,
     pub context_usage: Option<String>,
     pub context_window: Option<u64>,
+    pub compact_reminder_tokens: Option<u64>,
     pub autocompact_tokens: Option<u64>,
     pub context_note: Option<ContextNote>,
     pub cost: Option<String>,
@@ -29,11 +30,19 @@ pub struct ContextNote {
     pub warning: bool,
 }
 
-fn context_note(used: u64, window: u64, threshold: Option<u64>) -> Option<ContextNote> {
-    let budget = threshold.unwrap_or(window);
+fn context_note(
+    used: u64,
+    window: u64,
+    reminder: Option<u64>,
+    auto: Option<u64>,
+) -> Option<ContextNote> {
+    let reminder = reminder.filter(|&tokens| used < tokens && tokens < auto.unwrap_or(window));
+    let budget = reminder.or(auto).unwrap_or(window);
     let left = budget.saturating_sub(used) * 100 / budget.max(1);
     (left <= 20).then(|| ContextNote {
-        text: if threshold.is_some() {
+        text: if reminder.is_some() {
+            format!("{left}% until reminder compact")
+        } else if auto.is_some() {
             format!("{left}% until auto-compact")
         } else {
             format!("Context low ({left}% remaining)")
@@ -170,7 +179,12 @@ impl StatusBarData {
         };
         let next = format_context_usage(used, window);
         // A rounded token counter can stay unchanged across a warning boundary.
-        let note = context_note(used, window, self.autocompact_tokens);
+        let note = context_note(
+            used,
+            window,
+            self.compact_reminder_tokens,
+            self.autocompact_tokens,
+        );
         if self.context_usage == next && self.context_note == note {
             return false;
         }
@@ -424,6 +438,7 @@ mod tests {
             thread_name: Some("CLI session".into()),
             context_usage: Some("70.2K/512K (14%)".into()),
             context_window: Some(512_000),
+            compact_reminder_tokens: None,
             autocompact_tokens: None,
             context_note: None,
             cost: Some("$0.12".into()),
@@ -584,11 +599,45 @@ mod tests {
     }
 
     #[test]
+    fn context_note_counts_down_to_the_reminder_then_auto_compact() {
+        let mut data = StatusBarData {
+            context_window: Some(100_000),
+            compact_reminder_tokens: Some(75_000),
+            autocompact_tokens: Some(80_000),
+            ..Default::default()
+        };
+        data.update_context_usage(59_250);
+        assert_eq!(data.context_note, None);
+        for (used, text, warning) in [
+            (60_000, "20% until reminder compact", false),
+            (71_250, "5% until reminder compact", true),
+            (74_999, "0% until reminder compact", true),
+            (75_000, "6% until auto-compact", false),
+            (76_000, "5% until auto-compact", true),
+            (80_000, "0% until auto-compact", true),
+        ] {
+            assert!(data.update_context_usage(used));
+            let note = data.context_note.as_ref().unwrap();
+            assert_eq!(note.text, text);
+            assert_eq!(note.warning, warning);
+        }
+        data.update_context_usage(10_000);
+        assert_eq!(data.context_note, None);
+        data.autocompact_tokens = None;
+        data.update_context_usage(60_000);
+        assert_eq!(
+            data.context_note.unwrap().text,
+            "20% until reminder compact"
+        );
+    }
+
+    #[test]
     fn context_note_tracks_live_usage_custom_budget_and_window_changes() {
         let mut data = StatusBarData::default();
         assert!(!data.update_context_usage(100_000));
         assert_eq!(data.context_note, None);
         data.context_window = Some(100_000);
+        data.compact_reminder_tokens = Some(75_000);
         data.autocompact_tokens = Some(60_000);
         for left in [21, 20, 12, 6, 5, 0] {
             assert!(data.update_context_usage(600 * (100 - left)));

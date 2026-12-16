@@ -1260,6 +1260,7 @@
     "dismiss": "Herinnering negeren"
   },
   "chatChrome": {
+    "jumpToLatest": "Naar het nieuwste bericht",
     "local": "Lokaal",
     "selectProject": "Selecteer project",
     "noProjects": "Nog geen projecten",

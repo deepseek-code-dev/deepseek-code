@@ -173,8 +173,9 @@ pub(crate) fn session_effort(session: &Session) -> Result<Option<String>> {
 /// Structured status bar snapshot shared by the idle prompt and live turn footer.
 pub(crate) async fn status_bar(session: &Session) -> crate::terminal::status_bar::StatusBarData {
     let missing_workspace = session.is_missing_workspace();
-    let effort = match session_effort(session) {
-        Ok(Some(effort)) => Some(effort),
+    let preferences = load(&session.store.db, &session.id).ok();
+    let effort = match preferences.as_ref().and_then(|prefs| prefs.effort.clone()) {
+        Some(effort) => Some(effort),
         _ if missing_workspace => None,
         _ => session
             .selected_provider()
@@ -220,9 +221,15 @@ pub(crate) async fn status_bar(session: &Session) -> crate::terminal::status_bar
             .filter(|window| *window > 0)
             .map(u64::from)
     };
-    let autocompact_tokens = context_window.and_then(|window| {
-        load(&session.store.db, &session.id).ok()?.autocompact_tokens(window)
-    });
+    let (compact_reminder_tokens, autocompact_tokens) = match (context_window, preferences) {
+        (Some(window), Some(settings)) => {
+            // The engine compares the whole usage percentage with the reminder threshold.
+            let percent = settings.compact_reminder_percent(Some(window));
+            let reminder = (window * u64::from(percent)).div_ceil(100);
+            (Some(reminder), settings.autocompact_tokens(window))
+        }
+        _ => (None, None),
+    };
     let cost = if missing_workspace {
         None
     } else {
@@ -263,6 +270,7 @@ pub(crate) async fn status_bar(session: &Session) -> crate::terminal::status_bar
         thread_name,
         context_usage: None,
         context_note: None,
+        compact_reminder_tokens,
         autocompact_tokens,
         context_window,
         cost,
