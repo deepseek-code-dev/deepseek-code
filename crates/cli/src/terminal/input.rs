@@ -179,8 +179,8 @@ enum Message {
     Draft(String),
     Keybindings(crate::keybindings::Keybindings),
     Workspace(std::path::PathBuf),
-    Background(usize, usize),
-    BackgroundCounter(Box<dyn Fn() -> (usize, usize) + Send>),
+    Background(usize, usize, usize),
+    BackgroundCounter(Box<dyn Fn() -> (usize, usize, usize) + Send>),
     Subagents(deepseek_code_core::services::ServiceContext, String),
     AgentDetails(Box<dyn Fn(&crate::background_commands::HistoryAddress) -> String + Send>),
     AgentRows(Box<dyn Fn() -> (usize, Vec<crate::background_commands::Agent>) + Send>),
@@ -302,8 +302,8 @@ impl TerminalInput {
                         editor.set_workspace(workspace);
                         continue;
                     }
-                    Message::Background(shells, monitors) => {
-                        editor.set_background(shells, monitors);
+                    Message::Background(shells, monitors, crons) => {
+                        editor.set_background(shells, monitors, crons);
                         continue;
                     }
                     Message::BackgroundCounter(counter) => {
@@ -455,10 +455,10 @@ impl TerminalInput {
         let _ = self.requests.send(Message::Vim(on));
     }
 
-    /// Background shells and monitors still running, for
-    /// "1 shell, 1 monitor · ↓ to manage".
-    pub fn set_background(&self, shells: usize, monitors: usize) {
-        let _ = self.requests.send(Message::Background(shells, monitors));
+    /// Background shells and monitors still running plus scheduled cron jobs,
+    /// for "1 shell, 1 monitor, 1 cron · ↓ to manage".
+    pub fn set_background(&self, shells: usize, monitors: usize, crons: usize) {
+        let _ = self.requests.send(Message::Background(shells, monitors, crons));
     }
 
     /// The model and reasoning effort at the right of the footer, as
@@ -504,9 +504,12 @@ impl TerminalInput {
         let _ = self.requests.send(Message::Todos(todos));
     }
 
-    /// Recounts running shells and monitors while the prompt waits, so the
-    /// footer drops one once it finishes.
-    pub fn set_background_counter(&self, counter: Box<dyn Fn() -> (usize, usize) + Send>) {
+    /// Recounts running shells and monitors plus scheduled cron jobs while the
+    /// prompt waits, so the footer drops one once it finishes.
+    pub fn set_background_counter(
+        &self,
+        counter: Box<dyn Fn() -> (usize, usize, usize) + Send>,
+    ) {
         let _ = self.requests.send(Message::BackgroundCounter(counter));
     }
 

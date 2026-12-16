@@ -527,11 +527,7 @@ fn manual_scroll_stops_the_compact_follow_until_ctrl_end() {
     let tail = turn.frame.history_view.top();
     turn.frame
         .history_view
-        .navigate(
-            KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
-            turn.page(),
-        )
-        .unwrap();
+        .navigate(KeyEvent::from(KeyCode::PageUp), turn.page());
     let scrolled = turn.frame.history_view.top();
     assert!(
         scrolled < tail,
@@ -549,13 +545,10 @@ fn manual_scroll_stops_the_compact_follow_until_ctrl_end() {
         !visible.iter().any(|row| row.contains("○ #3")),
         "the newest call stays below a manual scroll: {visible:#?}"
     );
-    turn.frame
-        .history_view
-        .navigate(
-            KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL),
-            turn.page(),
-        )
-        .unwrap();
+    turn.frame.history_view.navigate(
+        KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL),
+        turn.page(),
+    );
     turn.draw();
     assert!(
         turn.frame.history_view.top() > scrolled,

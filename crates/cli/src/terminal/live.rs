@@ -634,6 +634,7 @@ struct State {
     task_panel: Option<tasks_panel::Panel>,
     panel_client: Option<tasks_panel::Client>,
     monitors: usize,
+    crons: usize,
     partial: String,
     usage: super::progress::ReportedUsage,
     generated_characters: usize,
@@ -798,6 +799,7 @@ impl State {
             task_panel: None,
             panel_client: None,
             monitors: 0,
+            crons: 0,
             partial: String::new(),
             usage: Default::default(),
             generated_characters: 0,
@@ -2133,8 +2135,15 @@ impl Frame {
         self.history_view.clamp_top();
     }
 
-    fn history_key(&mut self, state: &State, key: crossterm::event::KeyEvent) -> io::Result<bool> {
-        if (state.details.expanded || !state.menu().is_empty()) && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+    fn history_key(
+        &mut self,
+        state: &State,
+        key: crossterm::event::KeyEvent,
+        reader: &mut super::paste_input::Reader,
+    ) -> io::Result<bool> {
+        if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+            && (state.details.expanded || !state.menu().is_empty())
+        {
             return Ok(false);
         }
         if !super::transcript_pager::HistoryView::is_navigation(key) {
@@ -2143,13 +2152,18 @@ impl Frame {
         let size = crate::terminal::size();
         let was_active = self.history_view.active();
         self.refresh_history(state, size.0.saturating_sub(1) as usize, size.1);
-        let handled = self.history_view.navigate(key, (size.1 as usize).saturating_sub(self.composer_height))?;
+        self.history_view.navigate_buffered(
+            key,
+            (size.1 as usize).saturating_sub(self.composer_height),
+            reader,
+            &state.bindings,
+        )?;
         if was_active && !self.history_view.active() {
             let top = self.top.unwrap_or(0);
             self.pending = self.scrollback.repaint(top, size.1, size.0);
             self.lines.clear();
         }
-        Ok(handled)
+        Ok(true)
     }
 
     /// Scroll only the transcript, even on terminals that ignore synchronized
@@ -2533,7 +2547,7 @@ impl Frame {
         let status = clip(&state.status_line(), width);
         let indicator = crate::terminal::style::mode_indicator(&state.mode);
         let compact_extra = super::scrollback::compact().then_some("Compact · Alt+M");
-        let bg = super::input::editor::background_label(state.shells, state.monitors);
+        let bg = super::input::editor::background_label(state.shells, state.monitors, state.crons);
         let history_extra = crate::terminal::input::editor::history_position_label(
             state.history_index,
             state.history.len(),
@@ -2984,6 +2998,8 @@ fn run(
     let mut selection = super::mouse_selection::Selection::default();
     let mut last_tick = Instant::now();
     let mut last_agents = Instant::now() - Duration::from_secs(1);
+    // A stale footer poll can arrive between the handoff snapshot and Stop.
+    let mut closing_shells = None;
     let mut subagents: Option<super::subagents::Panel> = None;
     let mut agent_context = None;
     let mut agent_preview = String::new();
@@ -3204,7 +3220,7 @@ fn run(
                 }
                 Ok(Update::Transcript(lines)) => state.transcript = lines,
                 Ok(Update::PinnedPrompt(text)) => { screen.pinned.text = text; dirty = true; },
-                Ok(Update::Shells(count)) => state.shells = count,
+                Ok(Update::Shells(count)) => closing_shells = Some(count),
                 Ok(Update::Agents(count)) => state.agents = count,
                 Ok(Update::AgentProgress(address, id, kind, status)) => {
                     if matches!(status.as_str(), "completed" | "failed" | "cancelled") {
@@ -3347,8 +3363,9 @@ fn run(
                         footer = format!("\u{273b} {} background agent{} running · ready for input; completion will notify", state.agents, if state.agents == 1 { "" } else { "s" });
                     }
                     // As in the reference CLI: "· 1 shell still running".
-                    if state.shells > 0 {
-                        footer.push_str(&format!(" \u{b7} {} shell{} still running", state.shells, if state.shells == 1 { "" } else { "s" }));
+                    let shells = closing_shells.unwrap_or(state.shells);
+                    if shells > 0 {
+                        footer.push_str(&format!(" \u{b7} {shells} shell{} still running", if shells == 1 { "" } else { "s" }));
                     }
                     // An interrupted turn ends as in the reference CLI, inviting the
                     // next instruction instead of reporting a duration.
@@ -3546,7 +3563,7 @@ fn run(
                         screen.draw(state)?;
                         continue;
                     }
-                    if screen.history_key(state, key)? {
+                    if screen.history_key(state, key, &mut input_reader)? {
                         screen.draw(state)?;
                         continue;
                     }
@@ -3605,7 +3622,11 @@ fn run(
                         let width = crate::terminal::size().0.saturating_sub(1) as usize;
                         let color = std::env::var_os("NO_COLOR").is_none();
                         let logged = screen.detailed_log(state, width, color);
-                        let outcome = super::transcript_pager::run_with_logged(&state.transcript, &logged, &mut || input_reader.next(Duration::from_millis(100)))?;
+                        let outcome = super::transcript_pager::run_with_logged(
+                            &state.transcript,
+                            &logged,
+                            &mut |timeout| input_reader.next(timeout),
+                        )?;
                         if matches!(outcome, super::transcript_pager::Outcome::PrintToScrollback) {
                             for row in super::transcript_pager::printed_rows(
                                 &state.transcript,
@@ -3688,7 +3709,7 @@ fn run(
                         && state.answer.is_none()
                         && state.draft.characters.is_empty()
                         && state.history_index == state.history.len()
-                        && state.shells + state.monitors > 0
+                        && state.shells + state.monitors + state.crons > 0
                     {
                         state.open_tasks();
                     } else if (key.code == KeyCode::Char('c')
@@ -4174,8 +4195,8 @@ fn run(
         }
         if let Some(counts) = &state.background_counts {
             let latest = counts.current();
-            if (state.shells, state.monitors) != latest {
-                (state.shells, state.monitors) = latest;
+            if (state.shells, state.monitors, state.crons) != latest {
+                (state.shells, state.monitors, state.crons) = latest;
                 dirty = true;
             }
         }

@@ -662,6 +662,18 @@ impl<S: Source> Reader<S> {
             Ok(Some(first))
         }
     }
+
+    /// Apply queued events until the first unrelated input. Put it back before
+    /// any paste lookahead, including its original Esc cancellation metadata.
+    pub fn drain_buffered(&mut self, mut accept: impl FnMut(&Event) -> bool) -> io::Result<()> {
+        while let Some(event) = self.next(Duration::ZERO)? {
+            if !accept(&event) {
+                self.pending.push_front((event, self.last_esc_origin.take()));
+                break;
+            }
+        }
+        Ok(())
+    }
 }
 const BURST_START: Duration = Duration::from_millis(8);
 const BURST_CONTINUE: Duration = Duration::from_millis(30);
@@ -871,6 +883,56 @@ mod burst_tests {
             Some(Event::Key(k)) if k.code == KeyCode::Esc
         ));
         assert_eq!(reader.esc_cancel_cause(), "VT Esc timeout");
+    }
+
+    #[test]
+    fn drain_buffered_coalesces_scroll_keys_and_keeps_the_next_key() {
+        let mut reader = script_with_origins(vec![
+            Some((key(KeyCode::PageUp).unwrap(), None)),
+            Some((key(KeyCode::PageUp).unwrap(), None)),
+            Some((key(KeyCode::Esc).unwrap(), Some(EscOrigin::VtSequence))),
+            Some((key(KeyCode::PageDown).unwrap(), None)),
+        ]);
+        let mut pages = 0;
+        reader
+            .drain_buffered(|event| {
+                let accept = matches!(event, Event::Key(k) if k.code == KeyCode::PageUp);
+                pages += usize::from(accept);
+                accept
+            })
+            .unwrap();
+        assert_eq!(pages, 2);
+        assert_eq!(reader.next(Duration::ZERO).unwrap(), key(KeyCode::Esc));
+        assert_eq!(reader.esc_cancel_cause(), "VT Esc sequence");
+        assert!(matches!(
+            reader.next(Duration::ZERO).unwrap(),
+            Some(Event::Key(k)) if k.code == KeyCode::PageDown
+        ));
+        assert!(reader.next(Duration::ZERO).unwrap().is_none());
+    }
+
+    #[test]
+    fn history_burst_stops_before_a_custom_binding_and_preserves_typing() {
+        let bindings = crate::keybindings::Keybindings::parse(
+            r#"{"bindings":[{"context":"Chat","bindings":{"pagedown":"chat:newline"}}]}"#,
+        )
+        .unwrap();
+        let mut reader = script(vec![
+            key(KeyCode::PageUp),
+            key(KeyCode::PageDown),
+            key(KeyCode::Char('a')),
+            key(KeyCode::Char('b')),
+        ]);
+        let mut view = crate::terminal::transcript_pager::HistoryView::default();
+        view.refresh(&[], &vec!["row".into(); 60], 80, 10);
+        view.navigate(KeyEvent::from(KeyCode::PageUp), 10);
+        let start = view.top();
+        view.navigate_buffered(KeyEvent::from(KeyCode::PageUp), 10, &mut reader, &bindings)
+            .unwrap();
+        assert_eq!(view.top(), start - 2 * crate::terminal::page_step(10));
+        assert_eq!(reader.next(Duration::ZERO).unwrap(), key(KeyCode::PageDown));
+        assert_eq!(reader.next(Duration::ZERO).unwrap(), key(KeyCode::Char('a')));
+        assert_eq!(reader.next(Duration::ZERO).unwrap(), key(KeyCode::Char('b')));
     }
 
     #[test]

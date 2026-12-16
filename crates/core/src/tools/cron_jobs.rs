@@ -196,11 +196,65 @@ fn describe(job: &Job) -> Value {
     json!({"id":job.id,"cron":job.cron,"prompt":job.prompt,"recurring":job.recurring,"durable":job.durable,"next_run":local(job.next_run)})
 }
 
+fn load_store(path: &Path, durable: bool) -> Result<Vec<Job>> {
+    let mut jobs = load(path)?;
+    // The file, not a flag in project-controlled JSON, determines ownership.
+    for job in &mut jobs {
+        job.durable = durable;
+    }
+    Ok(jobs)
+}
+
+fn stores(scope: &Scope) -> [Result<Vec<Job>>; 2] {
+    [
+        load_store(&scope.session_file(), false),
+        load_store(&scope.durable_file(), true),
+    ]
+}
+
+/// The background panel and footer must still show other work if one file is
+/// unreadable. Explicit cron tools report the error instead.
+pub fn available(scope: &Scope) -> Vec<Job> {
+    stores(scope).into_iter().flatten().flatten().collect()
+}
+
+pub fn list(scope: &Scope) -> Result<Vec<Job>> {
+    let [session, project] = stores(scope);
+    Ok(session?.into_iter().chain(project?).collect())
+}
+
+/// Delete only the selected job, rechecking it under the same lock as take_due.
+pub fn delete_if(scope: &Scope, selected: &Job, authorize: impl FnOnce() -> bool) -> Result<()> {
+    let path = if selected.durable {
+        scope.durable_file()
+    } else {
+        scope.session_file()
+    };
+    let _lock = claim(scope.root, &path)?.context("Scheduled jobs busy; try again")?;
+    let mut jobs = load_store(&path, selected.durable)?;
+    let mut matches = jobs.iter().enumerate().filter(|(_, j)| j.id == selected.id);
+    let (index, current) = matches.next().context("Scheduled job no longer exists")?;
+    anyhow::ensure!(
+        matches.next().is_none() && current == selected,
+        "Scheduled job changed; refresh and try again"
+    );
+    anyhow::ensure!(authorize(), "Scheduled job deletion cancelled");
+    jobs.remove(index);
+    save(&path, &jobs)
+}
+
 pub fn execute(name: &str, input: &Value, scope: &Scope) -> Result<Value> {
-    let mut session_jobs = load(&scope.session_file())?;
-    let mut durable_jobs = load(&scope.durable_file())?;
     match name {
         "CronCreate" => {
+            let durable = input["durable"].as_bool().unwrap_or(false);
+            let path = if durable {
+                scope.durable_file()
+            } else {
+                scope.session_file()
+            };
+            let _lock = claim(scope.root, &path)?.context("Scheduled jobs busy; try again")?;
+            let [session, project] = stores(scope);
+            let (session_jobs, durable_jobs) = (session?, project?);
             let cron = input["cron"]
                 .as_str()
                 .context("cron is required")?
@@ -223,39 +277,29 @@ pub fn execute(name: &str, input: &Value, scope: &Scope) -> Result<Value> {
                 cron,
                 prompt,
                 recurring: input["recurring"].as_bool().unwrap_or(true),
-                durable: input["durable"].as_bool().unwrap_or(false),
+                durable,
                 created_at: now.timestamp(),
             };
             let result = describe(&job);
-            if job.durable {
-                durable_jobs.push(job);
-                save(&scope.durable_file(), &durable_jobs)?;
-            } else {
-                session_jobs.push(job);
-                save(&scope.session_file(), &session_jobs)?;
-            }
+            let mut jobs = if durable { durable_jobs } else { session_jobs };
+            jobs.push(job);
+            save(&path, &jobs)?;
             Ok(
                 json!({"job":result,"content":format!("Scheduled job {} — next run {}{}", result["id"].as_str().unwrap_or_default(), result["next_run"].as_str().unwrap_or_default(), if input["recurring"].as_bool().unwrap_or(true) { ". Recurring jobs expire after 7 days." } else { "" })}),
             )
         }
         "CronDelete" => {
             let id = input["id"].as_str().context("id is required")?;
-            let (before_session, before_durable) = (session_jobs.len(), durable_jobs.len());
-            session_jobs.retain(|job| job.id != id);
-            durable_jobs.retain(|job| job.id != id);
-            if session_jobs.len() == before_session && durable_jobs.len() == before_durable {
-                bail!("No scheduled job with id {id}");
-            }
-            save(&scope.session_file(), &session_jobs)?;
-            save(&scope.durable_file(), &durable_jobs)?;
+            let mut matches = list(scope)?.into_iter().filter(|job| job.id == id);
+            let job = matches
+                .next()
+                .with_context(|| format!("No scheduled job with id {id}"))?;
+            anyhow::ensure!(matches.next().is_none(), "Ambiguous scheduled job id {id}");
+            delete_if(scope, &job, || true)?;
             Ok(json!({"deleted":id}))
         }
         "CronList" => {
-            let jobs: Vec<Value> = session_jobs
-                .iter()
-                .chain(&durable_jobs)
-                .map(describe)
-                .collect();
+            let jobs: Vec<Value> = list(scope)?.iter().map(describe).collect();
             Ok(json!({"jobs":jobs,"count":jobs.len()}))
         }
         _ => bail!("Unknown cron tool {name}"),
@@ -300,7 +344,7 @@ pub fn take_due(scope: &Scope, now: DateTime<Local>) -> Result<Vec<String>> {
                 continue;
             }
             prompts.push((job.next_run, job.prompt.clone()));
-            let expired = now.timestamp() - job.created_at >= RECURRING_LIFETIME_SECS;
+            let expired = now.timestamp().saturating_sub(job.created_at) >= RECURRING_LIFETIME_SECS;
             if job.recurring && !expired {
                 job.next_run = next_after(&job.cron, now)?;
                 kept.push(job);
@@ -449,6 +493,56 @@ mod tests {
             project: project.path(),
         };
         assert_eq!(execute("CronList", &json!({}), &other).unwrap()["count"], 0);
+    }
+
+    #[test]
+    fn list_returns_session_then_project_jobs_with_raw_next_run() {
+        let root = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let scope = Scope {
+            root: root.path(),
+            session: "s1",
+            project: project.path(),
+        };
+        execute(
+            "CronCreate",
+            &json!({"cron":"0 9 * * *","prompt":"session job","recurring":false}),
+            &scope,
+        )
+        .unwrap();
+        execute(
+            "CronCreate",
+            &json!({"cron":"0 10 * * *","prompt":"project job","durable":true}),
+            &scope,
+        )
+        .unwrap();
+        let jobs = list(&scope).unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].prompt, "session job");
+        assert!(!jobs[0].durable);
+        assert_eq!(jobs[1].prompt, "project job");
+        assert!(jobs[1].durable);
+        assert!(jobs.iter().all(|job| job.next_run > job.created_at));
+    }
+
+    #[test]
+    fn cron_writes_respect_due_lock_and_cancelled_delete() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let scope = Scope {
+            root: root.path(),
+            session: "s1",
+            project: root.path(),
+        };
+        let input = json!({"cron":"* * * * *","prompt":"shared","durable":true});
+        execute("CronCreate", &input, &scope)?;
+        let jobs = list(&scope)?;
+        let held = claim(scope.root, &scope.durable_file())?.unwrap();
+        assert!(execute("CronCreate", &input, &scope).is_err());
+        assert!(execute("CronDelete", &json!({"id": jobs[0].id}), &scope).is_err());
+        drop(held);
+        assert!(delete_if(&scope, &jobs[0], || false).is_err());
+        assert_eq!(list(&scope)?, jobs);
+        Ok(())
     }
 
     #[cfg(unix)]

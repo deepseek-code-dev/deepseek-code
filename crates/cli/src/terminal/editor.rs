@@ -227,7 +227,9 @@ pub struct PromptEditor {
     shells: usize,
     /// Background monitors still running, shown next to the shells.
     monitors: usize,
-    background_counter: Option<Box<dyn Fn() -> (usize, usize) + Send>>,
+    /// Scheduled cron jobs visible to this session, shown next to monitors.
+    crons: usize,
+    background_counter: Option<Box<dyn Fn() -> (usize, usize, usize) + Send>>,
     /// Rows for running background agents at a width, shown above the editor.
     subagent_context: Option<(deepseek_code_core::services::ServiceContext, String)>,
     agent_details: Option<Box<dyn Fn(&crate::background_commands::HistoryAddress) -> String + Send>>,
@@ -272,6 +274,7 @@ impl Default for PromptEditor {
             files: None,
             shells: 0,
             monitors: 0,
+            crons: 0,
             background_counter: None,
             agent_rows: None,
             agent_details: None,
@@ -1593,8 +1596,15 @@ fn editor_mouse_event(kind: MouseEventKind) -> bool {
 fn read_editor_event(
     reader: &mut crate::terminal::paste_input::Reader,
 ) -> io::Result<Option<Event>> {
+    read_editor_event_with_timeout(reader, std::time::Duration::from_millis(100))
+}
+
+fn read_editor_event_with_timeout(
+    reader: &mut crate::terminal::paste_input::Reader,
+    timeout: std::time::Duration,
+) -> io::Result<Option<Event>> {
     loop {
-        let Some(event) = reader.next(std::time::Duration::from_millis(100))? else {
+        let Some(event) = reader.next(timeout)? else {
             return Ok(None);
         };
         if let Event::Mouse(mouse) = &event {
@@ -1606,15 +1616,19 @@ fn read_editor_event(
     }
 }
 
-/// The footer's background hint: running shells and monitors, such as
-/// "4 shells, 2 monitors · ↓ to manage"; nothing when both counts are zero.
-pub(crate) fn background_label(shells: usize, monitors: usize) -> Option<String> {
+/// The footer's background hint: running shells and monitors plus scheduled
+/// cron jobs, such as "4 shells, 2 monitors, 1 cron · ↓ to manage"; nothing
+/// when all counts are zero.
+pub(crate) fn background_label(shells: usize, monitors: usize, crons: usize) -> Option<String> {
     let mut parts = Vec::new();
     if shells > 0 {
         parts.push(format!("{shells} shell{}", if shells == 1 { "" } else { "s" }));
     }
     if monitors > 0 {
         parts.push(format!("{monitors} monitor{}", if monitors == 1 { "" } else { "s" }));
+    }
+    if crons > 0 {
+        parts.push(format!("{crons} cron{}", if crons == 1 { "" } else { "s" }));
     }
     if parts.is_empty() {
         None
@@ -1902,11 +1916,15 @@ impl PromptEditor {
     pub fn set_vim(&mut self, on: bool) {
         self.vim = on;
     }
-    pub fn set_background(&mut self, shells: usize, monitors: usize) {
+    pub fn set_background(&mut self, shells: usize, monitors: usize, crons: usize) {
         self.shells = shells;
         self.monitors = monitors;
+        self.crons = crons;
     }
-    pub fn set_background_counter(&mut self, counter: Box<dyn Fn() -> (usize, usize) + Send>) {
+    pub fn set_background_counter(
+        &mut self,
+        counter: Box<dyn Fn() -> (usize, usize, usize) + Send>,
+    ) {
         self.background_counter = Some(counter);
     }
     /// Refresh the footer's background counts once a second, also when none are
@@ -1925,10 +1943,11 @@ impl PromptEditor {
         let Some(counter) = &self.background_counter else {
             return false;
         };
-        let (shells, monitors) = counter();
-        let changed = (shells, monitors) != (self.shells, self.monitors);
+        let (shells, monitors, crons) = counter();
+        let changed = (shells, monitors, crons) != (self.shells, self.monitors, self.crons);
         self.shells = shells;
         self.monitors = monitors;
+        self.crons = crons;
         changed
     }
     pub fn set_subagents(
@@ -2362,7 +2381,7 @@ impl PromptEditor {
                     .map_or(0, |status| status.footer.lines().count());
             let first = cursor_row.saturating_sub(max_input - 1);
             let input_height = input_lines.len().saturating_sub(first).min(max_input);
-            let background = background_label(self.shells, self.monitors);
+            let background = background_label(self.shells, self.monitors, self.crons);
             let history_hint = history_position_label(history_pos, self.history.len());
             let footer = if let Some(query) = search.as_ref() {
                 format!("Search history: {query}  (Ctrl+R next · Enter accept · Esc close)")
@@ -2385,7 +2404,7 @@ impl PromptEditor {
                 {
                     parts.push("ctrl+o transcript".into());
                 }
-                if !agents.is_empty() && self.shells == 0 && self.monitors == 0 {
+                if !agents.is_empty() && self.shells == 0 && self.monitors == 0 && self.crons == 0 {
                     parts.insert(1, "\u{2193} to manage".into());
                 }
                 parts.push("\u{2190} for agents".into());
@@ -3302,15 +3321,20 @@ impl PromptEditor {
                         && crate::terminal::transcript_pager::HistoryView::is_navigation(key)
                     {
                         let was_active = history_view.active();
-                        let ctrl_end = key.modifiers.contains(KeyModifiers::CONTROL)
-                            && key.code == KeyCode::End;
+                        let ctrl_end = key.code == KeyCode::End;
+                        let page = (rows as usize).saturating_sub(lines.len());
                         history_view.refresh(
                             &[],
                             &self.observation_history_rows(&above, width),
                             width,
-                            (rows as usize).saturating_sub(lines.len()),
+                            page,
                         );
-                        history_view.navigate(key, (rows as usize).saturating_sub(lines.len()))?;
+                        history_view.navigate_buffered(
+                            key,
+                            page,
+                            &mut input_reader,
+                            &self.keybindings,
+                        )?;
                         if !history_view.active() && (was_active || ctrl_end) {
                             repaint_main_viewport(&above, &mut screen, lines.len(), cols, rows)?;
                             screen.invalidated = true;
@@ -3531,7 +3555,9 @@ impl PromptEditor {
                             // whole conversation; `[` prints it into scrollback.
                             let outcome = crate::terminal::transcript_pager::run(
                                 &self.transcript,
-                                &mut || read_editor_event(&mut input_reader),
+                                &mut |timeout| {
+                                    read_editor_event_with_timeout(&mut input_reader, timeout)
+                                },
                             )?;
                             screen.invalidated = true;
                             self.transcript_printed = true;
@@ -3751,7 +3777,7 @@ impl PromptEditor {
                         }
                         KeyCode::Down
                             if key.modifiers.is_empty()
-                                && (self.shells + self.monitors > 0 || !agents.is_empty())
+                                && (self.shells + self.monitors + self.crons > 0 || !agents.is_empty())
                                 && buffer.chars.is_empty()
                                 && history_pos == self.history.len() =>
                         {
@@ -4166,11 +4192,17 @@ mod tests {
     use super::*;
     #[test]
     fn background_label_counts_shells_and_monitors() {
-        assert_eq!(background_label(0, 0), None);
-        assert_eq!(background_label(1, 0).as_deref(), Some("1 shell \u{b7} \u{2193} to manage"));
-        assert_eq!(background_label(3, 0).as_deref(), Some("3 shells \u{b7} \u{2193} to manage"));
-        assert_eq!(background_label(0, 1).as_deref(), Some("1 monitor \u{b7} \u{2193} to manage"));
-        assert_eq!(background_label(4, 2).as_deref(), Some("4 shells, 2 monitors \u{b7} \u{2193} to manage"));
+        assert_eq!(background_label(0, 0, 0), None);
+        assert_eq!(background_label(1, 0, 0).as_deref(), Some("1 shell \u{b7} \u{2193} to manage"));
+        assert_eq!(background_label(3, 0, 0).as_deref(), Some("3 shells \u{b7} \u{2193} to manage"));
+        assert_eq!(background_label(0, 1, 0).as_deref(), Some("1 monitor \u{b7} \u{2193} to manage"));
+        assert_eq!(background_label(4, 2, 0).as_deref(), Some("4 shells, 2 monitors \u{b7} \u{2193} to manage"));
+        assert_eq!(
+            background_label(1, 2, 1).as_deref(),
+            Some("1 shell, 2 monitors, 1 cron \u{b7} \u{2193} to manage")
+        );
+        assert_eq!(background_label(0, 0, 1).as_deref(), Some("1 cron \u{b7} \u{2193} to manage"));
+        assert_eq!(background_label(0, 0, 2).as_deref(), Some("2 crons \u{b7} \u{2193} to manage"));
     }
 
     #[test]
@@ -4223,13 +4255,13 @@ mod tests {
                 "/project | Session | bypass | 4 shells, 2 monitors · ↓ to manage",
             ),
         ] {
-            let hint = background_label(shells, monitors);
+            let hint = background_label(shells, monitors, 0);
             assert_eq!(
                 status.render_lines("bypass", hint.as_deref(), None, 100),
                 [expected]
             );
         }
-        let hint = background_label(1, 1);
+        let hint = background_label(1, 1, 0);
         assert_eq!(
             status.render_lines("bypass", hint.as_deref(), None, 52),
             [
@@ -4240,6 +4272,11 @@ mod tests {
         assert_eq!(
             status.render_lines("bypass", hint.as_deref(), None, 9),
             ["/project", "bypass | "]
+        );
+        let hint = background_label(1, 2, 1);
+        assert_eq!(
+            status.render_lines("bypass", hint.as_deref(), None, 100),
+            ["/project | Session | bypass | 1 shell, 2 monitors, 1 cron · ↓ to manage"]
         );
     }
 
@@ -4280,12 +4317,12 @@ mod tests {
     #[test]
     fn footer_picks_up_a_monitor_started_after_the_prompt_opened() {
         let mut editor = PromptEditor::default();
-        assert_eq!((editor.shells, editor.monitors), (0, 0));
+        assert_eq!((editor.shells, editor.monitors, editor.crons), (0, 0, 0));
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = std::sync::Arc::clone(&calls);
         editor.set_background_counter(Box::new(move || {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            (0, 1)
+            (0, 1, 0)
         }));
         // The monitor starts after the prompt opened; the first poll catches it.
         let mut last = std::time::Instant::now();
@@ -4293,7 +4330,7 @@ mod tests {
         assert!(editor.poll_background(&mut last, polled));
         assert_eq!(editor.monitors, 1);
         assert_eq!(
-            background_label(editor.shells, editor.monitors).as_deref(),
+            background_label(editor.shells, editor.monitors, editor.crons).as_deref(),
             Some("1 monitor \u{b7} \u{2193} to manage")
         );
         // Within the poll interval the counter is not called again.

@@ -75,6 +75,50 @@ impl Display {
     }
 }
 
+#[tokio::test]
+async fn cron_only_footer_opens_project_job_and_x_removes_it() {
+    use deepseek_code_core::tools::cron_jobs;
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let work = temp.path().join("workspace");
+    std::fs::create_dir(&work).unwrap();
+    write_provider(&data, "http://127.0.0.1:1");
+    let scope = cron_jobs::Scope {
+        root: &data,
+        session: "creator",
+        project: &work,
+    };
+    cron_jobs::execute(
+        "CronCreate",
+        &json!({"cron":"0 0 1 1 *","prompt":"fixture check","durable":true,"recurring":false}),
+        &scope,
+    )
+    .unwrap();
+    let mut d = Display {
+        tty: launch(&temp, &work, &data, 120),
+        vt: vt100::Parser::new(40, 120, 0),
+        consumed: 0,
+    };
+    d.see("1 cron · ↓ to manage").await;
+    d.tty.send(b"\x1b[B");
+    d.see("Cron Jobs (1)").await;
+    d.see("Scope: Project").await;
+    d.tty.send(b"\r");
+    d.see("Cron job details").await;
+    d.see("fixture check").await;
+    d.tty.send(b"x");
+    d.wait("idle after deleting the last cron", |rows| {
+        rows.iter().rev().take(5).any(|r| r.trim() == "❯")
+            && !rows
+                .iter()
+                .any(|r| r.contains("1 cron") || r.contains("Cron job details"))
+    })
+    .await;
+    assert!(cron_jobs::list(&scope).unwrap().is_empty());
+    d.submit("exit").await;
+    d.tty.wait_success().await;
+}
+
 async fn round_trip(long: bool, rounds: usize) {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("data");
@@ -92,6 +136,14 @@ async fn round_trip(long: bool, rounds: usize) {
     providers[0]["settings"] = json!({});
     providers[0]["models"][0]["supports_streaming"] = json!(true);
     providers[0]["models"][0]["supports_tools"] = json!(true);
+    if long {
+        let models = providers[0]["models"].as_array_mut().unwrap();
+        for n in 1..50 {
+            let mut model = models[0].clone();
+            model["id"] = json!(format!("example-{n:02}"));
+            models.push(model);
+        }
+    }
     deepseek_code_core::data_layout::write_config_file(
         data.join("config/config.json"),
         json!({"providers": providers}).to_string(),
@@ -169,6 +221,29 @@ async fn round_trip(long: bool, rounds: usize) {
         ] {
             d.submit(cmd).await;
             d.see(heading).await;
+            if cmd == "/model" {
+                let full = d
+                    .wait("models down to last row", |rows| {
+                        rows[39].contains("adjust effort")
+                    })
+                    .await;
+                assert_eq!(full.iter().filter(|r| r.contains("fixture:")).count(), 33);
+                d.tty.send(b"\x1b[200~example-49\x1b[201~");
+                let short = d
+                    .wait("filtered models", |rows| {
+                        rows[5].contains("fixture:example-49") && rows[7].contains("adjust effort")
+                    })
+                    .await;
+                assert!(short[8..].iter().all(|row| row.trim().is_empty()));
+                d.tty.send(b"\x1b[C");
+                d.wait("effort change keeps the filter and hint", |rows| {
+                    rows[2].contains("example-49")
+                        && rows[5].contains("fixture:example-49")
+                        && rows[5] != short[5]
+                        && rows[7].contains("adjust effort")
+                })
+                .await;
+            }
             d.tty.send(b"\x1b");
             assert_eq!(d.idle().await, before, "return from {cmd}");
         }

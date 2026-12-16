@@ -218,11 +218,13 @@ Windows 另跑 `cargo test --locked -p deepseek-code-cli --test worker_sessions 
 
 - Linux：`cargo test --locked -p deepseek-code-cli --test terminal_pty -- cursor_timeout:: terminal_hangup::`。在 inline 模式完成一轮后，改变窗口大小触发光标查询，分别在 3 秒后回复和完全不回复。不得报 stdout 错误或退出；迟到的 `CSI 2;1R` 不能进入草稿或代替下一次查询的回答。另测连续移动鼠标、Page Up 和滚轮报告，Ctrl+End 返回后提交新问题，必须收到新答复；已知行号时不发查询。退出时与 Enter 一起发送鼠标报告，后继 shell 读取 0 字节。真实输出失败和断开仍由 `terminal_output::`、`terminal_hangup::` 覆盖。
 - 手工补测 SSH、macOS、Windows Terminal / ConPTY（Windows 使用控制台 API，不等 ANSI 光标回复）：长回复结束后立刻 Page Up、移动鼠标并滚轮滚动，回到底部，调整窗口大小并继续提问。切换历史、面板和运行视图时连续输入不得丢字。分别正常退出、触发可控 I/O 错误、发送可捕获终止信号、用测试版本触发 panic 展开。确认先关闭鼠标和括号粘贴，清空待处理输入后恢复控制台模式，shell 不出现鼠标报告、位置回复或多余按键，输入、回显、粘贴正常。强杀或终端已断开时不保证能写出复位序列。
+- 弱网翻页：从客户端用 `ssh -C -o ControlPath=none 用户@主机` 新建压缩连接，避免复用未压缩的连接。已建立的 SSH 连接不能由远端 CLI 开启压缩。分别在空闲、运行中历史视图和 `Ctrl+O` 查看器连续按 `PageUp`，翻到顶后马上按 `PageDown`，检查只重绘缓冲按键的最终位置，反向翻页立即生效。紧接着输入文字、按自定义快捷键或 `Esc`，检查按键不丢失、不错序。自动检查：`cargo test --locked -p deepseek-code-cli --bin dcl -- terminal::paste_input:: terminal::transcript_pager:: terminal::live::`。Linux PTY 的 `cursor_timeout::` 还检查翻页、退出查看器后能正常提交；真实弱网延迟需另测。
 
 ### `/model` 短名和全名同一行
 
 1. 用本地模拟提供商配置有短名、没有独立短名和中文短名的模型。打开 `/model`，确认每个模型只占一行，例如 `GLM-5.2  opencode-go:glm-5.2(xhigh)`。有短名时全名列按显示宽度对齐，没有独立短名时只显示全名。缩窄窗口，先缩减列间空白，放不下两列时优先显示全名。
 2. 在内联终端分别按短名和提供商 ID 搜索，选择第二项，按 `→` 再按 `←`。每次调档后标题、搜索框、搜索词、选中项和底部提示都应仍然可见，不能只剩模型行。`Enter` 切换后重新打开，`✔` 应跟在当前模型全名后；`Esc` 不保存临时选择。
+3. 配置 50 个模型，在 120×40 终端打开应显示 33 个模型而非固定 8 个；缩窄窗口后按实际换行留出底部提示的空间。过滤到一条或零条时不补空行，取消后原屏不变。自动检查：`cargo test --locked -p deepseek-code-cli --bin dcl model_picker` 和 `cargo test --locked -p deepseek-code-cli --test terminal_pty background_panel::restore:: -- --test-threads=1`。
 
 ### `/effort` 跨启动记忆
 
@@ -521,6 +523,18 @@ cargo test --locked -p deepseek-code-cli --bin dcl resume_tests
 7. 在空闲列表刷新时保持任务库的排他事务，确认方向键移动选中项、Esc 清除面板后再回滚。让托管 shell 的 stdout 和 stderr 都超过 64 KiB，在 1 MiB 以内检查 `/tasks show ID` 和 `/tasks logs ID` 均保留两个流的首尾标记。在 28×40、15×40 的真实终端检查长命令详情的完整标题、相邻两页脚本和底部按键；在紧凑视图也检查首末物理行。对已完成的 shell 和 monitor 用 `TaskUpdate` 改名，重新打开详情后耗时须保持一致。
 
 8. 运行 `cargo test --locked -p deepseek-code-cli --bin dcl closed_panels_release_guards`。持有子会话生命周期锁时连续四次关闭面板，检查一个运行请求、一个等待请求的上限、第三个停止请求的 busy 提示，以及父会话锁可独占。停用面板不能取消子任务。矩阵中的 `held_child_transcript_cancels_foreground_on_sigterm` 和 `held_stop_scan_cancels_only_foreground_on_sigterm` 在真实终端中等到一次取锁重试再发 SIGTERM，核对前台任务取消且无后续模型请求。 慢存储再运行 `cargo test --locked -p deepseek-code-core --lib slow_panel_scan_skips_finished_foreground_state_and_renews_on_progress`，检查 240 条前台历史不会打开状态文件，有进展的扫描可超过两秒。
+
+#### 后台面板中的 Cron
+
+1. 用 `CronCreate` 创建一次性会话任务和持久项目任务，检查空闲与运行中的状态栏按类型显示计数，如 `1 shell, 2 monitors, 1 cron · ↓ to manage`。只有 Cron 时空草稿按 `↓` 也能打开 `/tasks`。另一会话只计入共享的项目任务。
+2. `Cron Jobs (N)` 每项显示 ID、提示词首行、`Next` 本地时间与剩余时间、`Type: One-shot|Recurring`、`Scope: Session|Project`、`Status: Scheduled`。`Enter` 进入详情可看完整计划和提示词。在列表或详情按 `x` 只删除选中范围内的任务，最后一项删除后面板关闭、计数归零。Linux PTY 用 `cron_only_footer_opens_project_job_and_x_removes_it` 检查跨会话显示和删除。
+3. 会话与项目的任务 ID 相同时，面板按选择删除，`CronDelete` 不得按歧义 ID 误删。一个范围的文件损坏时，面板仍显示另一范围和其他后台任务，显式 `CronList` 报错。创建、删除与到期调度必须互斥，取消删除时文件不变。
+
+```bash
+cargo test --locked -p deepseek-code-core --lib tools::cron_jobs::tests:: -- --test-threads=1
+cargo test --locked -p deepseek-code-cli --bin dcl -- --test-threads=1 background_ status_footer footer_picks
+cargo test --locked -p deepseek-code-cli --test terminal_pty background_panel:: -- --test-threads=1
+```
 
 #### I7. Monitor 自动续期
 

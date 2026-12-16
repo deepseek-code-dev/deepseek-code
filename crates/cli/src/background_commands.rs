@@ -468,6 +468,7 @@ pub(crate) enum Task {
     Monitor(serde_json::Value),
     Job(background_sessions::Job),
     Super(deepseek_code_core::super_agent::status::TaskStatus),
+    Cron(deepseek_code_core::tools::cron_jobs::Job),
 }
 
 /// Both explicit output commands accept exactly one task ID.
@@ -536,6 +537,7 @@ fn tasks_menu(session: &Session) -> Result<()> {
 fn session_tasks(
     paths: &RuntimePaths,
     owner: &deepseek_code_core::db::session_store::SessionDb,
+    workspace: &std::path::Path,
 ) -> Result<Vec<Task>> {
     let mut tasks = managed_tasks(paths, owner.id())?;
     tasks.extend(
@@ -548,7 +550,20 @@ fn session_tasks(
             .into_iter()
             .map(Task::Super),
     );
-    tasks.sort_by_key(|task| (!task.active(), std::cmp::Reverse(task.started_ms())));
+    tasks.extend(
+        deepseek_code_core::tools::cron_jobs::available(&cron_scope(paths, owner.id(), workspace))
+            .into_iter()
+            .map(Task::Cron),
+    );
+    // Active work stays above history; scheduled cron jobs follow live shells,
+    // monitors and jobs, then completed work keeps its newest-first order.
+    tasks.sort_by_key(|task| {
+        (
+            !task.active(),
+            matches!(task, Task::Cron(_)),
+            std::cmp::Reverse(task.started_ms()),
+        )
+    });
     Ok(tasks)
 }
 
@@ -562,6 +577,7 @@ fn task_rows(tasks: &[Task], width: usize) -> (String, Vec<crate::terminal::pick
     let count = |wanted: fn(&Task) -> bool| tasks.iter().filter(|task| wanted(task) && task.status() == "running").count();
     let shells = count(|task| matches!(task, Task::Shell(_) | Task::Monitor(_)));
     let jobs = count(|task| matches!(task, Task::Job(_)));
+    let crons = tasks.iter().filter(|task| matches!(task, Task::Cron(_))).count();
     let mut parts = Vec::new();
     let routed = tasks
         .iter()
@@ -575,6 +591,7 @@ fn task_rows(tasks: &[Task], width: usize) -> (String, Vec<crate::terminal::pick
     }
     if shells > 0 { parts.push(format!("{} active {}", shells, if shells == 1 { "shell" } else { "shells" })); }
     if jobs > 0 { parts.push(format!("{} active {}", jobs, if jobs == 1 { "task" } else { "tasks" })); }
+    if crons > 0 { parts.push(format!("{crons} scheduled cron{}", if crons == 1 { "" } else { "s" })); }
     let subtitle = if parts.is_empty() {
         "No active tasks".to_owned()
     } else {
@@ -584,6 +601,7 @@ fn task_rows(tasks: &[Task], width: usize) -> (String, Vec<crate::terminal::pick
     // even when one title is much wider than every other one.
     let status_width = tasks
         .iter()
+        .filter(|task| !matches!(task, Task::Cron(_)))
         .map(|task| task.status().width())
         .max()
         .unwrap_or(0);
@@ -594,7 +612,7 @@ fn task_rows(tasks: &[Task], width: usize) -> (String, Vec<crate::terminal::pick
         .iter()
         .map(|task| {
             let title = task.title().replace(['\n', '\t'], " ");
-            if title.width() <= title_budget {
+            if matches!(task, Task::Cron(_)) || title.width() <= title_budget {
                 title
             } else if title_budget == 0 {
                 String::new()
@@ -606,14 +624,25 @@ fn task_rows(tasks: &[Task], width: usize) -> (String, Vec<crate::terminal::pick
             }
         })
         .collect();
-    let column = titles.iter().map(|title| title.width()).max().unwrap_or(0);
+    let column = tasks
+        .iter()
+        .zip(&titles)
+        .filter(|(task, _)| !matches!(task, Task::Cron(_)))
+        .map(|(_, title)| title.width())
+        .max()
+        .unwrap_or(0);
     let entries = tasks
         .iter()
         .zip(titles)
         .map(|(task, title)| {
-            let padding = " ".repeat(column - title.width());
+            let title = if matches!(task, Task::Cron(_)) {
+                title
+            } else {
+                let padding = " ".repeat(column - title.width());
+                format!("● {title}{padding}   {}", task.status())
+            };
             crate::terminal::picker::Entry {
-                title: format!("● {title}{padding}   {}", task.status()),
+                title,
                 detail: String::new(),
             }
         })
@@ -622,14 +651,18 @@ fn task_rows(tasks: &[Task], width: usize) -> (String, Vec<crate::terminal::pick
 }
 
 impl Task {
-    fn id(&self) -> &str {
-        match self {
+    fn id(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Borrowed(match self {
             Task::Shell(record) | Task::Monitor(record) => {
                 record["id"].as_str().unwrap_or_default()
             }
             Task::Job(job) => &job.id,
             Task::Super(task) => &task.task_id,
-        }
+            // Scope the internal picker key, not the displayed eight-character ID.
+            Task::Cron(job) => {
+                return format!("cron:{}:{}:{}", job.durable, job.created_at, job.id).into()
+            }
+        })
     }
 
     fn active(&self) -> bool {
@@ -638,6 +671,7 @@ impl Task {
                 matches!(job.status.as_str(), "starting" | "running" | "unresponsive")
             }
             Task::Super(task) => !task.status.is_terminal(),
+            Task::Cron(_) => true,
             _ => self.status() == "running",
         }
     }
@@ -651,6 +685,7 @@ impl Task {
             Task::Shell(shell) | Task::Monitor(shell) => shell["metadata"]["started_ms"].as_u64().unwrap_or(0),
             Task::Job(job) => job.started_ms,
             Task::Super(_) => u64::MAX,
+            Task::Cron(job) => (job.created_at.max(0) as u64).saturating_mul(1000),
         }
     }
     fn status(&self) -> &str {
@@ -658,6 +693,7 @@ impl Task {
             Task::Shell(shell) | Task::Monitor(shell) => shell["status"].as_str().unwrap_or("unknown"),
             Task::Job(job) => &job.status,
             Task::Super(task) => task.tester.state,
+            Task::Cron(_) => "scheduled",
         }
     }
     fn title(&self) -> String {
@@ -669,6 +705,15 @@ impl Task {
                 "{} · Tester {} · {}",
                 task.task_id, task.tester.stage, task.title
             )),
+            Task::Cron(job) => {
+                let title = job
+                    .prompt
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .unwrap_or("Cron job");
+                safe_output(&format!("{}  {title}", job.id))
+            }
         }
     }
 }
@@ -716,6 +761,46 @@ fn task_rows_include_monitors() {
     assert_eq!(subtitle, "2 active shells");
     let titles: Vec<&str> = rows.iter().map(|row| row.title.as_str()).collect();
     assert!(titles.iter().any(|title| title.contains("watch the log") && title.contains("running")), "{titles:?}");
+}
+
+#[cfg(test)]
+#[test]
+fn background_counts_include_visible_cron_jobs() {
+    use deepseek_code_core::runtime::RuntimePaths;
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let paths = RuntimePaths::new(temp.path().join("data")).unwrap();
+    let session = uuid::Uuid::new_v4().to_string();
+    let scope = deepseek_code_core::tools::cron_jobs::Scope {
+        root: &paths.data_dir,
+        session: &session,
+        project: &project,
+    };
+    deepseek_code_core::tools::cron_jobs::execute(
+        "CronCreate",
+        &serde_json::json!({"cron":"0 9 * * *","prompt":"daily","recurring":false}),
+        &scope,
+    )
+    .unwrap();
+    assert_eq!(background_counts(&paths, &session, &project).unwrap(), (0, 0, 1));
+    // Another session does not see this session's job.
+    assert_eq!(
+        background_counts(&paths, &uuid::Uuid::new_v4().to_string(), &project).unwrap(),
+        (0, 0, 0)
+    );
+    // Durable jobs are visible from every session of the project.
+    deepseek_code_core::tools::cron_jobs::execute(
+        "CronCreate",
+        &serde_json::json!({"cron":"0 10 * * *","prompt":"shared","durable":true}),
+        &scope,
+    )
+    .unwrap();
+    assert_eq!(
+        background_counts(&paths, &uuid::Uuid::new_v4().to_string(), &project).unwrap(),
+        (0, 0, 1)
+    );
+    assert_eq!(background_counts(&paths, &session, &project).unwrap(), (0, 0, 2));
 }
 
 /// The session's todo list as (content, status), for ctrl+t.
@@ -973,8 +1058,12 @@ fn managed_tasks(paths: &RuntimePaths, session: &str) -> Result<Vec<Task>> {
     Ok(tasks)
 }
 
-pub(crate) fn background_counts(paths: &RuntimePaths, session: &str) -> Result<(usize, usize)> {
-    let mut counts = (0, 0);
+pub(crate) fn background_counts(
+    paths: &RuntimePaths,
+    session: &str,
+    workspace: &std::path::Path,
+) -> Result<(usize, usize, usize)> {
+    let mut counts = (0, 0, 0);
     for task in managed_tasks(paths, session)?
         .into_iter()
         .filter(Task::active)
@@ -982,26 +1071,40 @@ pub(crate) fn background_counts(paths: &RuntimePaths, session: &str) -> Result<(
         match task {
             Task::Shell(_) => counts.0 += 1,
             Task::Monitor(_) => counts.1 += 1,
-            Task::Job(_) | Task::Super(_) => {}
+            Task::Job(_) | Task::Super(_) | Task::Cron(_) => {}
         }
     }
+    counts.2 =
+        deepseek_code_core::tools::cron_jobs::available(&cron_scope(paths, session, workspace)).len();
     Ok(counts)
+}
+
+fn cron_scope<'a>(
+    paths: &'a RuntimePaths,
+    session: &'a str,
+    project: &'a std::path::Path,
+) -> deepseek_code_core::tools::cron_jobs::Scope<'a> {
+    deepseek_code_core::tools::cron_jobs::Scope {
+        root: &paths.data_dir,
+        session,
+        project,
+    }
 }
 
 /// A session's idle and live terminal readers share the latest successful
 /// snapshot. A busy database can delay this worker without delaying a key.
 #[derive(Clone)]
 pub(crate) struct BackgroundCounts {
-    latest: tokio::sync::watch::Receiver<(usize, usize)>,
+    latest: tokio::sync::watch::Receiver<(usize, usize, usize)>,
     _lifetime: std::sync::mpsc::Sender<()>,
 }
 
 impl BackgroundCounts {
-    pub(crate) fn start(paths: RuntimePaths, session: String) -> Self {
-        let (updates, latest) = tokio::sync::watch::channel((0, 0));
+    pub(crate) fn start(paths: RuntimePaths, session: String, workspace: std::path::PathBuf) -> Self {
+        let (updates, latest) = tokio::sync::watch::channel((0, 0, 0));
         let (lifetime, closed) = std::sync::mpsc::channel();
         std::thread::spawn(move || loop {
-            if let Ok(counts) = background_counts(&paths, &session) {
+            if let Ok(counts) = background_counts(&paths, &session, &workspace) {
                 if updates.send(counts).is_err() {
                     break;
                 }
@@ -1019,7 +1122,7 @@ impl BackgroundCounts {
         }
     }
 
-    pub(crate) fn current(&self) -> (usize, usize) {
+    pub(crate) fn current(&self) -> (usize, usize, usize) {
         *self.latest.borrow()
     }
 }
