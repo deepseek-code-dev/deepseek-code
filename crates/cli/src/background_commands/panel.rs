@@ -1,7 +1,7 @@
 //! Shared interactive /tasks list and details for the idle and running prompts.
 use super::{
-    background_sessions, job_runtime, runtime, safe_output, session_tasks, task_rows,
-    Session, Task,
+    background_sessions, cron_scope, job_runtime, runtime, safe_output, session_tasks,
+    task_rows, Session, Task,
 };
 use crate::terminal::{
     change_view,
@@ -29,9 +29,9 @@ pub(crate) enum View {
 }
 
 impl View {
-    fn read(self, paths: &RuntimePaths, owner: &SessionDb) -> Result<Response> {
+    fn read(self, paths: &RuntimePaths, owner: &SessionDb, workspace: &std::path::Path) -> Result<Response> {
         let _parent = owner.hold_incarnation()?;
-        let tasks = session_tasks(paths, owner)?;
+        let tasks = session_tasks(paths, owner, workspace)?;
         match self {
             Self::List => Ok(Response::List(tasks)),
             Self::Detail(id) => read_detail(paths, owner.id(), tasks, &id),
@@ -71,12 +71,12 @@ impl Request {
         claimed: &std::cell::Cell<bool>,
     ) -> Result<Response> {
         match self {
-            Self::View(view) => view.read(paths, owner),
+            Self::View(view) => view.read(paths, owner, &workspace),
             Self::Stop { id, from_detail } => {
                 // The last paint may predate a natural exit. Check the same
                 // session and ID again before issuing any cancellation.
                 let _parent = owner.hold_incarnation()?;
-                let tasks = session_tasks(paths, owner)?;
+                let tasks = session_tasks(paths, owner, &workspace)?;
                 anyhow::ensure!(authorize(), "Task panel closed");
                 if let Some(task) = tasks.iter().find(|t| t.id() == id && t.stoppable()) {
                     let claim = || {
@@ -100,6 +100,13 @@ impl Request {
                                 &claim,
                             )?;
                         }
+                        Task::Cron(job) => {
+                            deepseek_code_core::tools::cron_jobs::delete_if(
+                                &cron_scope(paths, owner.id(), &workspace),
+                                job,
+                                claim,
+                            )?;
+                        }
                     }
                     drop(_parent);
                     // Allow the owner to publish terminal status before repainting.
@@ -111,7 +118,7 @@ impl Request {
                             return Ok(Response::Stopped(latest));
                         }
                         anyhow::ensure!(authorize(), "Task panel closed");
-                        let tasks = match session_tasks(paths, owner) {
+                        let tasks = match session_tasks(paths, owner, &workspace) {
                             Err(error)
                                 if panel_access::busy(&error) && Instant::now() < deadline =>
                             {
@@ -199,7 +206,7 @@ fn read_detail(
             });
             Ok(Response::Detail(task.clone(), serde_json::json!(status)))
         }
-        Task::Super(_) => Ok(Response::Detail(task.clone(), Value::Null)),
+        Task::Super(_) | Task::Cron(_) => Ok(Response::Detail(task.clone(), Value::Null)),
     }
 }
 
@@ -464,7 +471,7 @@ impl Panel {
         }
         self.next_refresh = Some(now + Duration::from_millis(500));
         Some(match &self.detail {
-            Some((task, _)) => View::Detail(task.id().to_owned()),
+            Some((task, _)) => View::Detail(task.id().into_owned()),
             None => View::List,
         })
     }
@@ -476,7 +483,10 @@ impl Panel {
     }
 
     fn selected_task(&self) -> Option<&Task> {
-        let i = self.picker.selected;
+        self.task_at(self.picker.selected)
+    }
+
+    fn task_at(&self, i: usize) -> Option<&Task> {
         if i < self.active {
             self.tasks.get(i)
         } else if self.earlier_open && i > self.active {
@@ -574,11 +584,28 @@ impl Panel {
         let mut rows = Vec::new();
         let mut cursor = 0;
         let mut selected_end = 0;
+        let cron_count = self
+            .tasks
+            .iter()
+            .filter(|task| matches!(task, Task::Cron(_)))
+            .count();
+        let mut cron_heading = false;
         for (i, entry) in entries.iter().enumerate() {
             let selected = i == self.picker.selected;
             let marker = if selected { "  ❯ " } else { "    " };
             if i == self.active && i > 0 {
                 rows.push(plain(String::new()));
+            }
+            let task = self.task_at(i);
+            if !cron_heading && matches!(task, Some(Task::Cron(_))) {
+                if !rows.is_empty() {
+                    rows.push(plain(String::new()));
+                }
+                rows.push(plain(crate::terminal::input::editor::clipped(
+                    &format!("  Cron Jobs ({cron_count})"),
+                    width,
+                )));
+                cron_heading = true;
             }
             if selected {
                 cursor = rows.len();
@@ -599,6 +626,14 @@ impl Panel {
                     &format!("{marker}{}", entry.title),
                     width,
                 )));
+                if let Some(Task::Cron(job)) = task {
+                    for row in cron_job_rows(job, 0) {
+                        rows.push(plain(crate::terminal::input::editor::clipped(
+                            &format!("      {row}"),
+                            width,
+                        )));
+                    }
+                }
             }
             if selected {
                 selected_end = rows.len();
@@ -627,7 +662,7 @@ impl Panel {
                 KeyCode::Left => Step::Request(Request::View(View::List)),
                 KeyCode::Char('x') => match &self.detail {
                     Some((task, _)) if task.stoppable() => Step::Request(Request::Stop {
-                        id: task.id().to_owned(),
+                        id: task.id().into_owned(),
                         from_detail: true,
                     }),
                     _ => Step::Stay,
@@ -664,7 +699,7 @@ impl Panel {
                 .filter(|t| t.stoppable())
                 .map_or(Step::Stay, |t| {
                     Step::Request(Request::Stop {
-                        id: t.id().to_owned(),
+                        id: t.id().into_owned(),
                         from_detail: false,
                     })
                 });
@@ -676,7 +711,7 @@ impl Panel {
         {
             PickerStep::Cancel => Step::Close,
             PickerStep::Chosen(_) => match self.selected_task() {
-                Some(task) => Step::Request(Request::View(View::Detail(task.id().to_owned()))),
+                Some(task) => Step::Request(Request::View(View::Detail(task.id().into_owned()))),
                 None => {
                     self.earlier_open = !self.earlier_open;
                     Step::Stay
@@ -830,6 +865,10 @@ fn detail_rows(task: &Task, output: &Value, width: usize) -> (&'static str, Vec<
                 .collect();
             "Super Agent task"
         }
+        Task::Cron(job) => {
+            rows = cron_detail_rows(job, width.max(2));
+            "Cron job details"
+        }
         Task::Job(job) => {
             rows.push(format!("Runtime:  {}", job_runtime(job)));
             rows.extend(wrap_detail(
@@ -860,6 +899,78 @@ fn detail_rows(task: &Task, output: &Value, width: usize) -> (&'static str, Vec<
             .collect();
     }
     (heading, rows, hint)
+}
+
+fn cron_job_rows(job: &deepseek_code_core::tools::cron_jobs::Job, pad: usize) -> Vec<String> {
+    let field = |label: &str, text: &str| format!("{label:<pad$} {text}");
+    vec![
+        field("Next:", &cron_next_at(job, chrono::Local::now())),
+        field("Type:", if job.recurring { "Recurring" } else { "One-shot" }),
+        field("Scope:", if job.durable { "Project" } else { "Session" }),
+        field("Status:", "Scheduled"),
+    ]
+}
+
+fn cron_detail_rows(job: &deepseek_code_core::tools::cron_jobs::Job, width: usize) -> Vec<String> {
+    let mut rows = vec![format!(
+        "ID:       {}",
+        safe_output(&job.id).replace(['\n', '\t'], " ")
+    )];
+    rows.extend(cron_job_rows(job, 9));
+    rows.push(format!(
+        "Schedule: {}",
+        safe_output(&job.cron).replace(['\n', '\t'], " ")
+    ));
+    let label = "Prompt:   ";
+    if width < label.len() + 2 {
+        rows.push("Prompt:".into());
+        rows.extend(wrap_detail(&job.prompt, width));
+    } else {
+        let mut lines = wrap_detail(&job.prompt, width - label.len()).into_iter();
+        rows.push(format!("{label}{}", lines.next().unwrap_or_default()));
+        rows.extend(lines.map(|line| format!("          {line}")));
+    }
+    rows
+}
+
+fn cron_next_at(
+    job: &deepseek_code_core::tools::cron_jobs::Job,
+    now: chrono::DateTime<chrono::Local>,
+) -> String {
+    use chrono::TimeZone;
+    let Some(next) = chrono::Local.timestamp_opt(job.next_run, 0).single() else {
+        return "unknown".to_owned();
+    };
+    let remaining = job.next_run - now.timestamp();
+    let wait = if remaining <= 0 {
+        "due now".to_owned()
+    } else if remaining < 60 {
+        format!("in {remaining}s")
+    } else if remaining < 3600 {
+        format!("in {}m", remaining / 60)
+    } else if remaining < 86_400 {
+        let hours = remaining / 3600;
+        let minutes = remaining % 3600 / 60;
+        if minutes == 0 {
+            format!("in {hours}h")
+        } else {
+            format!("in {hours}h {minutes}m")
+        }
+    } else {
+        let days = remaining / 86_400;
+        let hours = remaining % 86_400 / 3600;
+        if hours == 0 {
+            format!("in {days}d")
+        } else {
+            format!("in {days}d {hours}h")
+        }
+    };
+    let time = if next.date_naive() == now.date_naive() {
+        next.format("%H:%M:%S").to_string()
+    } else {
+        next.format("%m-%d %H:%M:%S").to_string()
+    };
+    format!("{time} ({wait})")
 }
 
 #[cfg(test)]
@@ -963,6 +1074,136 @@ mod tests {
             assert!(!dir.join("cancel").exists());
         }
         Ok(())
+    }
+
+    fn cron_job() -> deepseek_code_core::tools::cron_jobs::Job {
+        deepseek_code_core::tools::cron_jobs::Job {
+            id: "a1b2c3d4".into(),
+            cron: "30 20 * * *".into(),
+            prompt: "Fixture 每日检查".into(),
+            recurring: false,
+            durable: false,
+            created_at: 0,
+            next_run: 0,
+        }
+    }
+
+    #[test]
+    fn cron_next_text_formats_local_time_and_relative_wait() {
+        use chrono::TimeZone;
+        let now = chrono::Local.with_ymd_and_hms(2026, 12, 16, 20, 21, 0).unwrap();
+        let mut job = cron_job();
+        job.next_run = now.timestamp() + 25 * 60;
+        assert_eq!(cron_next_at(&job, now), "20:46:00 (in 25m)");
+        job.next_run = now.timestamp() + 2 * 3600 + 5 * 60;
+        assert_eq!(cron_next_at(&job, now), "22:26:00 (in 2h 5m)");
+        job.next_run = now.timestamp();
+        assert_eq!(cron_next_at(&job, now), "20:21:00 (due now)");
+        job.next_run = i64::MAX;
+        assert_eq!(cron_next_at(&job, now), "unknown");
+    }
+
+    #[test]
+    fn background_panel_cron_x_deletes_only_selected_store() -> Result<()> {
+        use deepseek_code_core::tools::cron_jobs;
+        let temp = tempfile::tempdir()?;
+        let paths = RuntimePaths::new(temp.path().join("data"))?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let owner = paths.open_database()?.create(&id, Default::default())?;
+        let scope = cron_scope(&paths, owner.id(), temp.path());
+        let session = paths.layout().session_cron().join(format!("{id}.json"));
+        let project = temp.path().join(".claude/scheduled_tasks.json");
+        std::fs::create_dir_all(session.parent().unwrap())?;
+        std::fs::create_dir_all(project.parent().unwrap())?;
+        let mut job = cron_job();
+        let bytes = serde_json::to_vec(&[&job])?;
+        std::fs::write(&session, &bytes)?;
+        job.prompt = "project\nsecond line".into();
+        job.durable = true;
+        std::fs::write(&project, serde_json::to_vec(&[&job])?)?;
+        let run = |request: Request| {
+            request.run(
+                &paths,
+                &owner,
+                temp.path().to_owned(),
+                String::new(),
+                || true,
+                &std::cell::Cell::new(false),
+            )
+        };
+        let mut panel = Panel::default();
+        assert!(panel.apply(run(Request::View(View::List))?));
+        panel.key(KeyCode::Down.into(), 40);
+        let (lines, cursor) = panel.render(40, 12);
+        assert!(lines[cursor].0.starts_with("  ❯ a1b2c3d4  project"));
+        let Step::Request(detail) = panel.key(KeyCode::Enter.into(), 40) else {
+            panic!("Enter should open the project job")
+        };
+        assert!(panel.apply(run(detail)?));
+        let (lines, _) = panel.render(40, 24);
+        assert!(lines.iter().any(|(s, _)| s == "            second line"));
+        let Step::Request(stop) = panel.key(KeyCode::Char('x').into(), 40) else {
+            panic!("x should delete the project job from detail")
+        };
+        assert!(panel.apply(run(stop)?));
+        assert_eq!(std::fs::read(&session)?, bytes);
+        assert_eq!(cron_jobs::list(&scope)?, [cron_job()]);
+
+        std::fs::write(&project, b"broken")?;
+        assert!(cron_jobs::list(&scope).is_err());
+        assert_eq!(
+            super::super::background_counts(&paths, owner.id(), temp.path())?,
+            (0, 0, 1)
+        );
+        let mut panel = Panel::default();
+        assert!(panel.apply(run(Request::View(View::List))?));
+        let Step::Request(stop) = panel.key(KeyCode::Char('x').into(), 40) else {
+            panic!("x should delete the session job from the list")
+        };
+        assert!(!panel.apply(run(stop)?));
+        assert!(cron_jobs::available(&scope).is_empty());
+        assert_eq!(std::fs::read(project)?, b"broken");
+        Ok(())
+    }
+
+    #[test]
+    fn background_panel_cron_does_not_shift_shell_columns() {
+        let mut job = cron_job();
+        job.prompt = "long prompt".repeat(10);
+        job.created_at = i64::MAX;
+        let tasks = [shell("ls", "running"), Task::Cron(job)];
+        assert_eq!(tasks[1].started_ms(), u64::MAX);
+        assert_eq!(task_rows(&tasks, 40).1[0].title, "● ls   running");
+    }
+
+    #[test]
+    fn background_panel_lists_cron_jobs_with_schedule_details() {
+        let mut panel = Panel::default();
+        assert!(panel.apply(Response::List(vec![Task::Cron(cron_job())])));
+        let (lines, selected) = panel.render(80, 24);
+        let rows: Vec<&str> = lines.iter().map(|(text, _)| text.as_str()).collect();
+        assert!(rows.contains(&"  1 scheduled cron"), "{rows:#?}");
+        assert!(rows.contains(&"  Cron Jobs (1)"), "{rows:#?}");
+        assert!(rows[selected].contains("a1b2c3d4") && rows[selected].contains("Fixture 每日检查"), "{rows:#?}");
+        for expected in [
+            "      Next: ",
+            "      Type: One-shot",
+            "      Scope: Session",
+            "      Status: Scheduled",
+        ] {
+            assert!(rows.iter().any(|row| row.starts_with(expected)), "missing {expected}: {rows:#?}");
+        }
+        assert!(matches!(
+            panel.key(KeyCode::Char('x').into(), 80),
+            Step::Request(Request::Stop { id, from_detail: false }) if id == Task::Cron(cron_job()).id()
+        ));
+        panel.apply(Response::Detail(Task::Cron(cron_job()), Value::Null));
+        let (lines, _) = panel.render(80, 24);
+        let rows: Vec<&str> = lines.iter().map(|(text, _)| text.as_str()).collect();
+        assert!(rows.iter().any(|row| row.contains("Cron job details")), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.contains("Schedule: 30 20 * * *")), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.contains("Prompt:   Fixture 每日检查")), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.contains("x to stop")), "{rows:#?}");
     }
 
     #[test]

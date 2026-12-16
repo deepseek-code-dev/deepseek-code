@@ -487,6 +487,7 @@ impl Session {
         let counts = crate::background_commands::BackgroundCounts::start(
             self.paths.clone(),
             self.id.clone(),
+            self.workspace.clone(),
         );
         *cached = Some((self.id.clone(), counts.clone()));
         counts
@@ -494,9 +495,9 @@ impl Session {
 
     /// At handoff, include a shell that started after the last footer poll.
     pub(crate) async fn closing_shell_count(&self) -> usize {
-        let (paths, id) = (self.paths.clone(), self.id.clone());
+        let (paths, id, workspace) = (self.paths.clone(), self.id.clone(), self.workspace.clone());
         tokio::task::spawn_blocking(move || {
-            crate::background_commands::background_counts(&paths, &id)
+            crate::background_commands::background_counts(&paths, &id, &workspace)
         })
         .await
         .ok()

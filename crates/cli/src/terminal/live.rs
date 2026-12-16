@@ -634,6 +634,7 @@ struct State {
     task_panel: Option<tasks_panel::Panel>,
     panel_client: Option<tasks_panel::Client>,
     monitors: usize,
+    crons: usize,
     partial: String,
     usage: super::progress::ReportedUsage,
     generated_characters: usize,
@@ -798,6 +799,7 @@ impl State {
             task_panel: None,
             panel_client: None,
             monitors: 0,
+            crons: 0,
             partial: String::new(),
             usage: Default::default(),
             generated_characters: 0,
@@ -2533,7 +2535,7 @@ impl Frame {
         let status = clip(&state.status_line(), width);
         let indicator = crate::terminal::style::mode_indicator(&state.mode);
         let compact_extra = super::scrollback::compact().then_some("Compact · Alt+M");
-        let bg = super::input::editor::background_label(state.shells, state.monitors);
+        let bg = super::input::editor::background_label(state.shells, state.monitors, state.crons);
         let history_extra = crate::terminal::input::editor::history_position_label(
             state.history_index,
             state.history.len(),
@@ -3691,7 +3693,7 @@ fn run(
                         && state.answer.is_none()
                         && state.draft.characters.is_empty()
                         && state.history_index == state.history.len()
-                        && state.shells + state.monitors > 0
+                        && state.shells + state.monitors + state.crons > 0
                     {
                         state.open_tasks();
                     } else if (key.code == KeyCode::Char('c')
@@ -4177,8 +4179,8 @@ fn run(
         }
         if let Some(counts) = &state.background_counts {
             let latest = counts.current();
-            if (state.shells, state.monitors) != latest {
-                (state.shells, state.monitors) = latest;
+            if (state.shells, state.monitors, state.crons) != latest {
+                (state.shells, state.monitors, state.crons) = latest;
                 dirty = true;
             }
         }

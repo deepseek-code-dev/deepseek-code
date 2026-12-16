@@ -75,6 +75,50 @@ impl Display {
     }
 }
 
+#[tokio::test]
+async fn cron_only_footer_opens_project_job_and_x_removes_it() {
+    use deepseek_code_core::tools::cron_jobs;
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let work = temp.path().join("workspace");
+    std::fs::create_dir(&work).unwrap();
+    write_provider(&data, "http://127.0.0.1:1");
+    let scope = cron_jobs::Scope {
+        root: &data,
+        session: "creator",
+        project: &work,
+    };
+    cron_jobs::execute(
+        "CronCreate",
+        &json!({"cron":"0 0 1 1 *","prompt":"fixture check","durable":true,"recurring":false}),
+        &scope,
+    )
+    .unwrap();
+    let mut d = Display {
+        tty: launch(&temp, &work, &data, 120),
+        vt: vt100::Parser::new(40, 120, 0),
+        consumed: 0,
+    };
+    d.see("1 cron · ↓ to manage").await;
+    d.tty.send(b"\x1b[B");
+    d.see("Cron Jobs (1)").await;
+    d.see("Scope: Project").await;
+    d.tty.send(b"\r");
+    d.see("Cron job details").await;
+    d.see("fixture check").await;
+    d.tty.send(b"x");
+    d.wait("idle after deleting the last cron", |rows| {
+        rows.iter().rev().take(5).any(|r| r.trim() == "❯")
+            && !rows
+                .iter()
+                .any(|r| r.contains("1 cron") || r.contains("Cron job details"))
+    })
+    .await;
+    assert!(cron_jobs::list(&scope).unwrap().is_empty());
+    d.submit("exit").await;
+    d.tty.wait_success().await;
+}
+
 async fn round_trip(long: bool, rounds: usize) {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("data");

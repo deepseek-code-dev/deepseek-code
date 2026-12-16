@@ -2038,8 +2038,8 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 .set_provider_ids(interactive_config::provider_ids(&paths));
             input.as_ref().unwrap().set_workspace(&session.workspace);
             let counts = session.background_counts();
-            let (shells, monitors) = counts.current();
-            input.as_ref().unwrap().set_background(shells, monitors);
+            let (shells, monitors, crons) = counts.current();
+            input.as_ref().unwrap().set_background(shells, monitors, crons);
             input.as_ref().unwrap().set_background_counter(Box::new(move || counts.current()));
             input
                 .as_ref()

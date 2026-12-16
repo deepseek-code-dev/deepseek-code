@@ -522,6 +522,18 @@ cargo test --locked -p deepseek-code-cli --bin dcl resume_tests
 
 8. 运行 `cargo test --locked -p deepseek-code-cli --bin dcl closed_panels_release_guards`。持有子会话生命周期锁时连续四次关闭面板，检查一个运行请求、一个等待请求的上限、第三个停止请求的 busy 提示，以及父会话锁可独占。停用面板不能取消子任务。矩阵中的 `held_child_transcript_cancels_foreground_on_sigterm` 和 `held_stop_scan_cancels_only_foreground_on_sigterm` 在真实终端中等到一次取锁重试再发 SIGTERM，核对前台任务取消且无后续模型请求。 慢存储再运行 `cargo test --locked -p deepseek-code-core --lib slow_panel_scan_skips_finished_foreground_state_and_renews_on_progress`，检查 240 条前台历史不会打开状态文件，有进展的扫描可超过两秒。
 
+#### 后台面板中的 Cron
+
+1. 用 `CronCreate` 创建一次性会话任务和持久项目任务，检查空闲与运行中的状态栏按类型显示计数，如 `1 shell, 2 monitors, 1 cron · ↓ to manage`。只有 Cron 时空草稿按 `↓` 也能打开 `/tasks`。另一会话只计入共享的项目任务。
+2. `Cron Jobs (N)` 每项显示 ID、提示词首行、`Next` 本地时间与剩余时间、`Type: One-shot|Recurring`、`Scope: Session|Project`、`Status: Scheduled`。`Enter` 进入详情可看完整计划和提示词。在列表或详情按 `x` 只删除选中范围内的任务，最后一项删除后面板关闭、计数归零。Linux PTY 用 `cron_only_footer_opens_project_job_and_x_removes_it` 检查跨会话显示和删除。
+3. 会话与项目的任务 ID 相同时，面板按选择删除，`CronDelete` 不得按歧义 ID 误删。一个范围的文件损坏时，面板仍显示另一范围和其他后台任务，显式 `CronList` 报错。创建、删除与到期调度必须互斥，取消删除时文件不变。
+
+```bash
+cargo test --locked -p deepseek-code-core --lib tools::cron_jobs::tests:: -- --test-threads=1
+cargo test --locked -p deepseek-code-cli --bin dcl -- --test-threads=1 background_ status_footer footer_picks
+cargo test --locked -p deepseek-code-cli --test terminal_pty background_panel:: -- --test-threads=1
+```
+
 #### I7. Monitor 自动续期
 
 ```bash
