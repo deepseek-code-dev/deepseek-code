@@ -904,8 +904,13 @@ impl State {
 
     fn running_command(&self) -> bool {
         self.activity.starts_with("Running Bash")
-            || self.activity.starts_with("Running Node(")
-            || self.activity == "Running Node"
+            // Answering an approval resets the activity text to "Working".
+            // Keep command controls bound to the call, not its display label.
+            || self.running.last().is_some_and(|call| {
+                call.shell && self.detail_entries.iter().rev().any(|(id, name, _)| {
+                    id == &call.id && name == "Node"
+                })
+            })
     }
 
     fn status_line(&self) -> String {
@@ -5726,10 +5731,16 @@ mod tests {
     #[test]
     fn node_ui_only_the_node_tool_gets_command_controls() {
         let mut state = State::new("ask".into());
-        state.activity = "Running Node(console.log(42))".into();
+        let mut frame = Frame::default();
+        state.detail("one".into(), "Node".into(), "console.log(42)".into());
+        frame.start_call(&mut state, "one".into(), change_view::running_tool_call("Node", None), true);
+        state.activity = "Working".into();
         assert!(state.running_command());
         assert!(!state.status_line().contains("console.log"));
-        state.activity = "Running NodeInfo(query)".into();
+        state.end_call("one");
+        assert!(!state.running_command());
+        state.detail("two".into(), "NodeInfo".into(), "query".into());
+        frame.start_call(&mut state, "two".into(), change_view::running_tool_call("Node", None), false);
         assert!(!state.running_command());
     }
 
