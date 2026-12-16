@@ -100,5 +100,8 @@ pub mod engine;
 pub mod project;
 
 #[cfg(test)]
+#[path = "../tests/support/test_env.rs"]
+mod test_env;
+#[cfg(test)]
 #[path = "../tests/support/executable.rs"]
 mod test_executable;

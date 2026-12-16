@@ -57,6 +57,53 @@ fn definition(log: &Path, id: &str, enabled: bool) -> Value {
         fixtures.join("mcp-owner-stdio.cjs"), log, id, "survive-eof"], "enabled": enabled})
 }
 
+#[test]
+fn mcp_owner_witness_distinguishes_live_zombie_and_reaped_pids() {
+    use std::process::Command;
+
+    let temp = tempfile::tempdir().unwrap();
+    let log = temp.path().join("children.jsonl");
+    let overlap = |pid: u32| {
+        let prior = json!({"id": "w", "pid": pid});
+        fs::write(&log, format!("{prior}\n")).unwrap();
+        let output = Command::new("node")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp-owner-stdio.cjs"))
+            .arg(&log)
+            .arg("w")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let rows = fs::read_to_string(&log).unwrap();
+        let start: Value = serde_json::from_str(rows.lines().nth(1).unwrap()).unwrap();
+        start["overlap"].as_bool().unwrap()
+    };
+    assert!(
+        overlap(std::process::id()),
+        "live predecessor went unnoticed"
+    );
+
+    // WNOWAIT makes the zombie window deterministic, independent of PID 1.
+    let mut child = Command::new("/bin/true").spawn().unwrap();
+    let pid = child.id();
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            info.as_mut_ptr(),
+            libc::WEXITED | libc::WNOWAIT,
+        )
+    };
+    let zombie_overlap = overlap(pid);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(rc, 0);
+    assert!(
+        !zombie_overlap,
+        "an exited server cannot own an MCP session"
+    );
+    assert!(!overlap(pid), "a reaped server cannot own an MCP session");
+}
+
 #[tokio::test]
 async fn prompt_picker_panels_and_focus_share_one_owner() {
     let temp = tempfile::tempdir().unwrap();

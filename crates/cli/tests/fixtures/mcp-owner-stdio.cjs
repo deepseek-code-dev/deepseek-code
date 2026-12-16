@@ -7,6 +7,17 @@ if (process.argv[4] === "survive-eof") setInterval(() => {}, 60000);
 const history = fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse) : [];
 const overlap = history.some(row => {
   if (row.id !== id) return false;
+  if (process.platform === "linux") {
+    // kill(pid, 0) also succeeds for a dead server awaiting its parent's wait().
+    // Only exclude a confirmed zombie; stopped servers can still resume.
+    try {
+      const status = fs.readFileSync(`/proc/${row.pid}/status`, "utf8");
+      return !/^State:\s+Z\b/m.test(status);
+    } catch (error) {
+      // If procfs is absent or the PID disappeared, retain the original probe.
+      if (error.code !== "ENOENT" && error.code !== "ESRCH") throw error;
+    }
+  }
   try {
     process.kill(row.pid, 0);
     return true;

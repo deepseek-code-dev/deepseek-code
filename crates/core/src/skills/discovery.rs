@@ -1527,17 +1527,14 @@ mod tests {
     fn bundled_model_tool_follows_path_and_respects_explicit_off() {
         use crate::skills::states::{self, SkillState};
 
-        let _lock = states::PATH_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let Some(bin) = crate::test_env::temp_dir("PATH") else {
+            return;
+        };
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("data");
         crate::skills::SkillsManager::with_path(data.join("skills"))
             .ensure_installed()
             .unwrap();
-        let bin = temp.path().join("bin");
-        std::fs::create_dir(&bin).unwrap();
-        let _path = TestPathGuard::set(&bin);
         let discover = || discover_runtime_from(&data, temp.path()).0;
         assert!(installed_bundled_skills(&data).contains_key("model-tool"));
         assert!(!discover().contains_key("model-tool"));
@@ -1570,9 +1567,9 @@ mod tests {
 
     #[test]
     fn fresh_install_lists_only_default_builtins_for_the_model() {
-        let _lock = crate::skills::states::PATH_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let Some(empty_path) = crate::test_env::temp_dir("PATH") else {
+            return;
+        };
         let temp = tempfile::tempdir().unwrap();
         let workspace = temp.path().join("project");
         std::fs::create_dir_all(&workspace).unwrap();
@@ -1581,9 +1578,6 @@ mod tests {
             .ensure_installed()
             .unwrap();
 
-        let empty_path = temp.path().join("empty-path");
-        std::fs::create_dir_all(&empty_path).unwrap();
-        let _path = TestPathGuard::set(&empty_path);
         let (found, invalid) = discover_runtime_from(&data, &workspace);
         assert!(invalid.is_empty(), "{invalid:?}");
         assert!(found.contains_key("skill-creator"));
@@ -1659,25 +1653,6 @@ mod tests {
         assert!(data
             .join("skills/bundled/skill-creator/SKILL.md")
             .is_file());
-    }
-
-    struct TestPathGuard(Option<std::ffi::OsString>);
-
-    impl TestPathGuard {
-        fn set(value: &Path) -> Self {
-            let previous = std::env::var_os("PATH");
-            std::env::set_var("PATH", value);
-            Self(previous)
-        }
-    }
-
-    impl Drop for TestPathGuard {
-        fn drop(&mut self) {
-            match &self.0 {
-                Some(value) => std::env::set_var("PATH", value),
-                None => std::env::remove_var("PATH"),
-            }
-        }
     }
 
     #[test]

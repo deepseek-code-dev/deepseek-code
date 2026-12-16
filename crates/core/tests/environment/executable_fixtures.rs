@@ -1,6 +1,4 @@
-#[path = "../support/executable.rs"]
-mod executable;
-
+use super::test_executable as executable;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 

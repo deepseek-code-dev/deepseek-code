@@ -258,9 +258,6 @@ pub fn apply_in_for_mode(
 }
 
 #[cfg(test)]
-pub(crate) static PATH_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
@@ -397,30 +394,11 @@ mod tests {
         }
     }
 
-    struct PathGuard(Option<std::ffi::OsString>);
-
-    impl PathGuard {
-        fn set(value: &Path) -> Self {
-            let previous = std::env::var_os("PATH");
-            std::env::set_var("PATH", value);
-            Self(previous)
-        }
-    }
-
-    impl Drop for PathGuard {
-        fn drop(&mut self) {
-            match &self.0 {
-                Some(value) => std::env::set_var("PATH", value),
-                None => std::env::remove_var("PATH"),
-            }
-        }
-    }
-
     #[test]
     fn bundled_defaults_enable_the_always_available_toolkit() {
-        let _lock = PATH_ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        let empty = tempfile::tempdir().unwrap();
-        let _path = PathGuard::set(empty.path());
+        let Some(empty) = crate::test_env::temp_dir("PATH") else {
+            return;
+        };
 
         for name in [
             "skill-creator",
@@ -439,9 +417,11 @@ mod tests {
         assert_eq!(default_state("translate-zh-en"), SkillState::UserOnly);
 
         // A non-executable file on PATH is not an installed CodeGraph.
-        let codegraph = empty
-            .path()
-            .join(if cfg!(windows) { "codegraph.cmd" } else { "codegraph" });
+        let codegraph = empty.join(if cfg!(windows) {
+            "codegraph.cmd"
+        } else {
+            "codegraph"
+        });
         std::fs::write(&codegraph, b"fixture").unwrap();
         #[cfg(unix)]
         {

@@ -119,6 +119,19 @@ cargo test --locked --no-fail-fast -p deepseek-code-cli --test super_agent teams
 
 若出现 `Pass its exact name in the ToolLoad names array`，先确认场景是否需要显式加载工具或增加模型加载步骤；不要把未执行工具导致的后续空结果误判为 Worker 或消息传递失效。
 
+## 并发测试的环境隔离与 MCP 存活检查
+
+```bash
+cargo test --locked -p deepseek-code-core --lib -- --test-threads=4 --nocapture real_git_scopes_staged_unstaged_branch_and_literal_paths python_scripts_create_and_validate_skills_without_site_packages bundled_model_tool_follows_path_and_respects_explicit_off fresh_install_lists_only_default_builtins_for_the_model bundled_defaults_enable_the_always_available_toolkit
+cargo test --locked -p deepseek-code-core --test environment -- --test-threads=4 --nocapture
+# Linux，使用普通测试宿主，不额外套子进程回收器
+cargo test --locked -p deepseek-code-cli --test worker_sessions -- mcp_owner_witness_distinguishes_live_zombie_and_reaped_pids refused_drain_survives_exit_and_same_session_resume
+```
+
+1. 三个技能测试仅在各自子进程设置空目录 PATH。同批的 Git 评审和 Python 技能脚本必须真正执行，检查没有 `skipping: python3 is not available`。`tests/support/test_env.rs` 通过完整测试名精确重入，子进程运行零项不能算成功。
+2. 让 Node、Python 和 worker 测试并发运行，不得因缺少解释器跳过。显式 Node 解释器优先于 PATH 的另一个可执行文件；Python 的无效 `python.path` 必须报错，不能读到另一个测试的数据目录后回退。
+3. MCP 见证脚本应把存活的同名旧进程判为重叠，但不能把等待回收的 `Z` 状态或已回收的 PID 算成存活。真实 PTY 恢复仍须核对旧实例、持久化围栏、两次启动及新实例的归属。
+
 ## 测试中要执行的脚本与复制的二进制
 
 测试进程是多线程的：一个线程用 `std::fs::write`/`std::fs::copy` 写可执行文件时，另一个线程恰好 fork 出的子进程会继承这个写句柄，随后 exec 该文件报 `Text file busy`（ETXTBSY），关闭或改名都无效。凡是测试里写出后会被直接执行的脚本或复制后启动的 `dcl`，都改用 `crates/core/tests/support/executable.rs` 的 `write`/`copy`：由一个专用的短命子进程写目标文件，等它退出也就等到写句柄关闭（非 Unix 仍用标准库）。只作为 `/bin/sh` 输入读取的普通数据文件不需要。core 单测用 `crate::test_executable`，CLI 的 `--bin dcl` 与 `worker_sessions`、`terminal_pty`、`tools_cli` 分组在各自根模块声明同一文件。
@@ -2324,7 +2337,7 @@ cargo test --locked -p deepseek-code-cli --bin dcl shell_configuration_is_shared
 
 ```bash
 cargo test --locked -p deepseek-code-core --lib -- tools::node::tests node_policy inline_node inline_python node_output node_outcome
-cargo test --locked -p deepseek-code-core --test environment node_tool:: -- --test-threads=1
+cargo test --locked -p deepseek-code-core --test environment node_tool:: -- --nocapture
 cargo test --locked -p deepseek-code-cli --bin dcl node_ui
 cargo test --locked -p deepseek-code-cli --test tools_cli node_tool:: -- --nocapture
 # Linux：真实交互终端及 bubblewrap 代理问答（核对未输出 skipping）

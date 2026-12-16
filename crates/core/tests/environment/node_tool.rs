@@ -1,19 +1,8 @@
 use deepseek_code_core::tools::{execute_tool, execute_tool_async};
 use serde_json::json;
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 const SESSION: &str = "00000000-0000-0000-0000-0000000000ab";
-
-struct DataDirRestore(Option<OsString>);
-impl Drop for DataDirRestore {
-    fn drop(&mut self) {
-        match self.0.take() {
-            Some(value) => std::env::set_var(deepseek_code_core::runtime::DATA_DIR_ENV, value),
-            None => std::env::remove_var(deepseek_code_core::runtime::DATA_DIR_ENV),
-        }
-    }
-}
 
 fn node_available() -> bool {
     std::process::Command::new(if cfg!(windows) { "node.exe" } else { "node" })
@@ -71,13 +60,13 @@ async fn wait_for_removal(path: &Path) {
 
 #[tokio::test]
 async fn node_tool_runs_files_env_saves_and_times_out() {
+    if super::isolated_data_dir().is_none() {
+        return;
+    }
     if !node_available() {
         eprintln!("skipping Node integration checks: no node executable found");
         return;
     }
-    let data = tempfile::tempdir().unwrap();
-    let _restore = DataDirRestore(std::env::var_os(deepseek_code_core::runtime::DATA_DIR_ENV));
-    std::env::set_var(deepseek_code_core::runtime::DATA_DIR_ENV, data.path());
     let workspace = tempfile::tempdir().unwrap();
     let cwd = workspace.path().to_str().unwrap();
 
@@ -230,13 +219,13 @@ async fn node_tool_runs_files_env_saves_and_times_out() {
 
 #[tokio::test]
 async fn node_tool_file_package_and_module_semantics() {
+    if super::isolated_data_dir().is_none() {
+        return;
+    }
     if !node_available() {
         eprintln!("skipping Node module checks: no node executable found");
         return;
     }
-    let data = tempfile::tempdir().unwrap();
-    let _restore = DataDirRestore(std::env::var_os(deepseek_code_core::runtime::DATA_DIR_ENV));
-    std::env::set_var(deepseek_code_core::runtime::DATA_DIR_ENV, data.path());
     let workspace = tempfile::tempdir().unwrap();
     let cwd = workspace.path().to_str().unwrap();
 
@@ -396,13 +385,13 @@ async fn node_tool_file_package_and_module_semantics() {
 
 #[tokio::test]
 async fn node_tool_save_paths_and_competing_writers() {
+    let Some(data) = super::isolated_data_dir() else {
+        return;
+    };
     if !node_available() {
         eprintln!("skipping Node save checks: no node executable found");
         return;
     }
-    let data = tempfile::tempdir().unwrap();
-    let _restore = DataDirRestore(std::env::var_os(deepseek_code_core::runtime::DATA_DIR_ENV));
-    std::env::set_var(deepseek_code_core::runtime::DATA_DIR_ENV, data.path());
     let workspace = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     let cwd = workspace.path().to_str().unwrap();
@@ -472,7 +461,7 @@ async fn node_tool_save_paths_and_competing_writers() {
     // result and the approved source stays in place.
     deepseek_code_core::config::OrchestrationConfig::init_global().unwrap();
     let first = deepseek_code_core::tools::background_shell::scope(
-        Some((data.path().to_path_buf(), SESSION.to_owned())),
+        Some((data.clone(), SESSION.to_owned())),
         execute_tool_async(
             "Node",
             json!({
@@ -501,7 +490,7 @@ async fn node_tool_save_paths_and_competing_writers() {
     assert_eq!(std::fs::read_to_string(&target).unwrap(), approved);
 
     let id = first["task_id"].as_str().unwrap().to_owned();
-    let value = tool_get_blocking(data.path(), &id).await;
+    let value = tool_get_blocking(&data, &id).await;
     assert_eq!(value["status"], "completed", "{value}");
 
     // Once the first run has finished, a later save may replace the file.
@@ -535,20 +524,20 @@ async fn node_tool_save_paths_and_competing_writers() {
 
 #[tokio::test]
 async fn node_tool_background_tasks_and_ephemeral_lifetime() {
+    let Some(data) = super::isolated_data_dir() else {
+        return;
+    };
     if !node_available() {
         eprintln!("skipping Node task checks: no node executable found");
         return;
     }
-    let data = tempfile::tempdir().unwrap();
-    let _restore = DataDirRestore(std::env::var_os(deepseek_code_core::runtime::DATA_DIR_ENV));
-    std::env::set_var(deepseek_code_core::runtime::DATA_DIR_ENV, data.path());
     let workspace = tempfile::tempdir().unwrap();
     let cwd = workspace.path().to_str().unwrap();
     deepseek_code_core::config::OrchestrationConfig::init_global().unwrap();
 
     // The ephemeral entry file stays alive until its background process ends.
     let result = deepseek_code_core::tools::background_shell::scope(
-        Some((data.path().to_path_buf(), SESSION.to_owned())),
+        Some((data.clone(), SESSION.to_owned())),
         execute_tool_async(
             "Node",
             json!({
@@ -564,12 +553,12 @@ async fn node_tool_background_tasks_and_ephemeral_lifetime() {
     .unwrap();
     assert_eq!(result["status"], "running", "{result}");
     let id = result["task_id"].as_str().unwrap().to_owned();
-    let snapshot = tool_get(data.path(), &id);
+    let snapshot = tool_get(&data, &id);
     let metadata = serde_json::to_string(&snapshot["metadata"]).unwrap();
     assert!(metadata.contains("Lifetime probe"), "{metadata}");
     assert!(!metadata.contains("self-read-marker"), "{metadata}");
     assert!(!metadata.contains("hidden-env-value"), "{metadata}");
-    let value = tool_get_blocking(data.path(), &id).await;
+    let value = tool_get_blocking(&data, &id).await;
     assert_eq!(value["status"], "completed", "{value}");
     let stdout = value["stdout"].as_str().unwrap_or_default();
     let mut lines = stdout.lines();
@@ -584,7 +573,7 @@ async fn node_tool_background_tasks_and_ephemeral_lifetime() {
 
     // Cancellation is distinct from completion and removes the ephemeral file.
     let result = deepseek_code_core::tools::background_shell::scope(
-        Some((data.path().to_path_buf(), SESSION.to_owned())),
+        Some((data.clone(), SESSION.to_owned())),
         execute_tool_async(
             "Node",
             json!({
@@ -613,18 +602,18 @@ async fn node_tool_background_tasks_and_ephemeral_lifetime() {
     let stopped = deepseek_code_core::tools::tasks::execute_for_session(
         "TaskStop",
         json!({"task_id": id}),
-        data.path(),
+        &data,
         SESSION,
     )
     .unwrap();
     assert_eq!(stopped["cancellation_requested"], true, "{stopped}");
-    let value = tool_get_blocking(data.path(), &id).await;
+    let value = tool_get_blocking(&data, &id).await;
     assert_eq!(value["status"], "cancelled", "{value}");
     wait_for_removal(temporary.parent().unwrap()).await;
 
     // A foreground wait limit promotes the run and keeps its entry file.
     let result = deepseek_code_core::tools::background_shell::scope(
-        Some((data.path().to_path_buf(), SESSION.to_owned())),
+        Some((data.clone(), SESSION.to_owned())),
         execute_tool_async(
             "Node",
             json!({
@@ -639,7 +628,7 @@ async fn node_tool_background_tasks_and_ephemeral_lifetime() {
     assert_eq!(result["status"], "running", "{result}");
     assert_eq!(result["timed_out_to_background"], true, "{result}");
     let id = result["task_id"].as_str().unwrap().to_owned();
-    let value = tool_get_blocking(data.path(), &id).await;
+    let value = tool_get_blocking(&data, &id).await;
     assert_eq!(value["status"], "completed", "{value}");
     let stdout = value["stdout"].as_str().unwrap_or_default();
     let mut lines = stdout.lines();
@@ -654,37 +643,45 @@ async fn node_tool_background_tasks_and_ephemeral_lifetime() {
 }
 
 #[cfg(unix)]
-struct PathRestore(Option<OsString>);
-#[cfg(unix)]
-impl Drop for PathRestore {
-    fn drop(&mut self) {
-        match self.0.take() {
-            Some(value) => std::env::set_var("PATH", value),
-            None => std::env::remove_var("PATH"),
-        }
-    }
-}
-
-#[cfg(unix)]
 #[tokio::test]
 async fn node_tool_explicit_interpreter_and_activated_path() {
+    use deepseek_code_core::runtime::DATA_DIR_ENV;
+    use std::os::unix::fs::PermissionsExt;
+
     if !node_available() {
         eprintln!("skipping Node interpreter checks: no node executable found");
         return;
     }
-    let real = real_node().unwrap();
-    let directory = tempfile::tempdir().unwrap();
-    let spaced = directory.path().join("node path");
-    std::fs::create_dir_all(&spaced).unwrap();
-    let wrapper = spaced.join("node");
-    let quoted = real.display().to_string().replace('\'', "'\\''");
-    std::fs::write(
-        &wrapper,
-        format!("#!/bin/sh\nDCL_NODE_WRAPPER=1 exec '{quoted}' \"$@\"\n"),
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if !super::test_env::in_child(|command, dir| {
+        let spaced = dir.join("node path");
+        std::fs::create_dir(&spaced).unwrap();
+        let quoted = real_node()
+            .unwrap()
+            .display()
+            .to_string()
+            .replace('\'', "'\\''");
+        // The explicit interpreter must win even with another node on PATH.
+        for name in ["explicit", "node"] {
+            let wrapper = spaced.join(name);
+            super::test_executable::write(
+                &wrapper,
+                format!("#!/bin/sh\nDCL_NODE_WRAPPER={name} exec '{quoted}' \"$@\"\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut paths = vec![spaced];
+        paths.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        command
+            .env(DATA_DIR_ENV, dir)
+            .env("PATH", std::env::join_paths(paths).unwrap());
+    }) {
+        return;
+    }
+    let spaced = PathBuf::from(std::env::var_os(DATA_DIR_ENV).unwrap()).join("node path");
+    let wrapper = spaced.join("explicit");
     let workspace = tempfile::tempdir().unwrap();
     let cwd = workspace.path().to_str().unwrap();
     let code = "console.log(process.env.DCL_NODE_WRAPPER)";
@@ -696,7 +693,7 @@ async fn node_tool_explicit_interpreter_and_activated_path() {
     )
     .await
     .unwrap();
-    assert_eq!(output["stdout"], "1\n", "{output}");
+    assert_eq!(output["stdout"], "explicit\n", "{output}");
     assert_eq!(output["interpreter_source"], "parameter", "{output}");
     assert_eq!(
         output["interpreter_requested"],
@@ -723,23 +720,16 @@ async fn node_tool_explicit_interpreter_and_activated_path() {
         "{output}"
     );
 
-    let restore = PathRestore(std::env::var_os("PATH"));
-    let mut paths = vec![spaced.clone()];
-    paths.extend(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    ));
-    std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
     let output = execute_tool_async("Node", json!({"code": code}), cwd)
         .await
         .unwrap();
-    assert_eq!(output["stdout"], "1\n", "{output}");
+    assert_eq!(output["stdout"], "node\n", "{output}");
     assert_eq!(output["interpreter_source"], "PATH", "{output}");
     assert_eq!(
         PathBuf::from(output["interpreter"].as_str().unwrap())
             .canonicalize()
             .unwrap(),
-        wrapper.canonicalize().unwrap()
+        spaced.join("node").canonicalize().unwrap()
     );
     assert!(output.get("interpreter_requested").is_none(), "{output}");
-    drop(restore);
 }

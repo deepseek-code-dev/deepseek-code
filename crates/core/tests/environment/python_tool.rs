@@ -1,16 +1,6 @@
 use deepseek_code_core::tools::{execute_tool, execute_tool_async};
 use serde_json::json;
 
-struct DataDirRestore(Option<std::ffi::OsString>);
-impl Drop for DataDirRestore {
-    fn drop(&mut self) {
-        match self.0.take() {
-            Some(value) => std::env::set_var(deepseek_code_core::runtime::DATA_DIR_ENV, value),
-            None => std::env::remove_var(deepseek_code_core::runtime::DATA_DIR_ENV),
-        }
-    }
-}
-
 #[tokio::test]
 async fn python_tool_runs_files_env_saves_and_times_out() {
     fn interpreter_available() -> bool {
@@ -33,14 +23,14 @@ async fn python_tool_runs_files_env_saves_and_times_out() {
                 .is_ok_and(|status| status.success())
         })
     }
+    let Some(data) = super::isolated_data_dir() else {
+        return;
+    };
     if !interpreter_available() {
         eprintln!("skipping Python integration checks: no interpreter found");
         return;
     }
 
-    let data = tempfile::tempdir().unwrap();
-    let _restore = DataDirRestore(std::env::var_os(deepseek_code_core::runtime::DATA_DIR_ENV));
-    std::env::set_var(deepseek_code_core::runtime::DATA_DIR_ENV, data.path());
     let workspace = tempfile::tempdir().unwrap();
     let cwd = workspace.path().to_str().unwrap();
 
@@ -182,7 +172,7 @@ async fn python_tool_runs_files_env_saves_and_times_out() {
     // settings.python.path is authoritative: a stale path errors instead of
     // silently falling back to PATH.
     deepseek_code_core::data_layout::write_config_file(
-        data.path().join("config/settings.json"),
+        data.join("config/settings.json"),
         json!({"python": {"path": "/definitely/missing/python"}}).to_string(),
     )
     .unwrap();
@@ -192,5 +182,5 @@ async fn python_tool_runs_files_env_saves_and_times_out() {
     let error = format!("{error:#}");
     assert!(error.contains("python.path"), "{error}");
     assert!(error.contains("/definitely/missing/python"), "{error}");
-    std::fs::remove_file(data.path().join("config/settings.json")).unwrap();
+    std::fs::remove_file(data.join("config/settings.json")).unwrap();
 }
