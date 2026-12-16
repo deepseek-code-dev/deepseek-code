@@ -35,6 +35,8 @@ type AXUIElementRef = *const c_void;
 type AXError = i32;
 
 const K_AX_ERROR_SUCCESS: AXError = 0;
+const K_AX_ERROR_CANNOT_COMPLETE: AXError = -25204;
+const K_AX_ERROR_ATTRIBUTE_UNSUPPORTED: AXError = -25205;
 const K_AX_VALUE_CGPOINT_TYPE: i32 = 1;
 const K_AX_VALUE_CGSIZE_TYPE: i32 = 2;
 
@@ -68,6 +70,9 @@ extern "C" {
     fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGRequestScreenCaptureAccess() -> bool;
+    fn CGEventSetWindowLocation(event: core_graphics::sys::CGEventRef, point: CGPoint);
+    #[cfg(test)]
+    fn CGEventGetWindowLocation(event: core_graphics::sys::CGEventRef) -> CGPoint;
 }
 
 #[link(name = "IOKit", kind = "framework")]
@@ -169,6 +174,22 @@ struct MacWindow {
     app_name: String,
     title: String,
     bounds: Rect,
+}
+
+// Direct PID delivery skips WindowServer's hit test. AppKit reads the window
+// number from Quartz field 51 and the point relative to its top-left corner.
+const WINDOW_NUMBER: u32 = 51;
+
+impl MacWindow {
+    fn target_pointer(&self, event: &CGEvent) {
+        let point = event.location();
+        let local = CGPoint::new(
+            point.x - self.bounds.x as f64,
+            point.y - self.bounds.y as f64,
+        );
+        event.set_integer_value_field(WINDOW_NUMBER, i64::from(self.window_id));
+        unsafe { CGEventSetWindowLocation(event.as_ptr(), local) };
+    }
 }
 
 fn is_macos_screen_locked() -> bool {
@@ -612,6 +633,25 @@ fn ax_copy_actions(elem: AXUIElementRef) -> Vec<String> {
     out
 }
 
+fn check_secondary_action(action: &str, index: usize, err: AXError) -> CuaResult<()> {
+    match err {
+        K_AX_ERROR_SUCCESS => Ok(()),
+        // A closing app may exit after performing the action but before replying.
+        K_AX_ERROR_CANNOT_COMPLETE => Err(CuaError::UncertainDelivery(format!(
+            "{action} on element_index {index} returned AXError {err}; check the target state before retrying"
+        ))),
+        // Finder can launch the app yet return attribute (not action) unsupported.
+        K_AX_ERROR_ATTRIBUTE_UNSUPPORTED if action == "AXOpen" => {
+            Err(CuaError::UncertainDelivery(format!(
+                "AXOpen on element_index {index} returned AXError {err} but may have opened the target; check the target state before retrying"
+            )))
+        }
+        _ => Err(CuaError::InvalidArgument(format!(
+            "'{action}' failed or is not a valid secondary action for element_index {index} (AXError {err})"
+        ))),
+    }
+}
+
 fn ax_copy_frame(elem: AXUIElementRef) -> Rect {
     let mut pos_ref: CFTypeRef = std::ptr::null();
     let mut size_ref: CFTypeRef = std::ptr::null();
@@ -901,6 +941,71 @@ fn find_ax_element_by_path(pid: u32, path_id: &str) -> CuaResult<AXUIElementRef>
     Ok(current)
 }
 
+fn scroll_location(
+    window: Rect,
+    frame: Option<Rect>,
+    x: Option<i32>,
+    y: Option<i32>,
+) -> CuaResult<CGPoint> {
+    if let Some(frame) = frame {
+        if !frame.is_valid() {
+            return Err(CuaError::StaleElement(
+                "scroll target has no valid AX frame".into(),
+            ));
+        }
+        // AXPosition is already in screen coordinates.
+        let (cx, cy) = frame.center();
+        return Ok(CGPoint::new(cx as f64, cy as f64));
+    }
+    match (x, y) {
+        (Some(x), Some(y)) => Ok(CGPoint::new(
+            window.x as f64 + x as f64,
+            window.y as f64 + y as f64,
+        )),
+        (None, None) => {
+            let (cx, cy) = window.center();
+            Ok(CGPoint::new(cx as f64, cy as f64))
+        }
+        _ => Err(CuaError::InvalidArgument(
+            "coordinate scroll requires both x and y".into(),
+        )),
+    }
+}
+
+fn click_events(button: MouseButton, pt: CGPoint, double: bool) -> CuaResult<Vec<CGEvent>> {
+    let src = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+        .map_err(|_| CuaError::Platform("CGEventSource::new failed".into()))?;
+    let (down, up, btn) = match button {
+        MouseButton::Left => (
+            CGEventType::LeftMouseDown,
+            CGEventType::LeftMouseUp,
+            CGMouseButton::Left,
+        ),
+        MouseButton::Right => (
+            CGEventType::RightMouseDown,
+            CGEventType::RightMouseUp,
+            CGMouseButton::Right,
+        ),
+        MouseButton::Middle => (
+            CGEventType::OtherMouseDown,
+            CGEventType::OtherMouseUp,
+            CGMouseButton::Center,
+        ),
+    };
+    // Build the whole sequence before posting so a creation error can't leave a partial click.
+    let count = if double { 2 } else { 1 };
+    let mut events = Vec::with_capacity(count * 2);
+    for state in 1..=count {
+        for ty in [down, up] {
+            let event = CGEvent::new_mouse_event(src.clone(), ty, pt, btn)
+                .map_err(|_| CuaError::Platform("new_mouse_event failed".into()))?;
+            event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, state as i64);
+            events.push(event);
+        }
+    }
+    Ok(events)
+}
+
 #[async_trait]
 impl PlatformBackend for MacOsBackend {
     fn platform_name(&self) -> &'static str {
@@ -930,8 +1035,12 @@ impl PlatformBackend for MacOsBackend {
     async fn list_windows(&self, app: &str) -> CuaResult<Vec<WindowSummary>> {
         let app_owned = app.to_string();
         tokio::task::spawn_blocking(move || {
-            let target = resolve_mac_window(&app_owned, None)?;
-            let windows = enumerate_mac_windows()
+            // Enumeration must not reopen an application that just quit.
+            let visible = enumerate_mac_windows();
+            let Some(target) = find_mac_window_in_list(&visible, &app_owned) else {
+                return Ok(Vec::new());
+            };
+            let windows = visible
                 .into_iter()
                 .filter(|w| w.pid == target.pid)
                 .map(|w| WindowSummary {
@@ -1020,6 +1129,7 @@ impl PlatformBackend for MacOsBackend {
         let target = target.cloned();
         tokio::task::spawn_blocking(move || {
             let win = resolve_mac_window(&req.app, req.window_id.as_deref())?;
+            let double = req.click_count == 2;
             let mut fallback_pt: Option<CGPoint> = None;
             let mut fallback_label: Option<String> = None;
             if let Some(ident) = target {
@@ -1032,12 +1142,19 @@ impl PlatformBackend for MacOsBackend {
                         "element_index {} is disabled; refresh the AX tree before acting", ident.index
                     )));
                 }
-                for act in ["AXPress", "AXConfirm", "AXOpen"] {
+                // A double-click needs two numbered mouse pairs, not AX actions.
+                let actions: &[&str] = if double {
+                    &[]
+                } else {
+                    &["AXPress", "AXConfirm", "AXOpen"]
+                };
+                for &act in actions {
                     let k = CFString::new(act);
-                    if unsafe { AXUIElementPerformAction(elem, k.as_concrete_TypeRef()) }
-                        == K_AX_ERROR_SUCCESS
-                    {
+                    let err = unsafe { AXUIElementPerformAction(elem, k.as_concrete_TypeRef()) };
+                    let result = check_secondary_action(act, ident.index, err);
+                    if !matches!(result, Err(CuaError::InvalidArgument(_))) {
                         unsafe { CFRelease(elem) };
+                        result?;
                         return Ok(ActionOutcome {
                             delivered: true,
                             summary: format!("performed {act} on element_index {}", ident.index),
@@ -1070,22 +1187,17 @@ impl PlatformBackend for MacOsBackend {
                     format!("({rx},{ry})"),
                 )
             };
-            let src = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-                .map_err(|_| CuaError::Platform("CGEventSource::new failed".into()))?;
-            let (down_ty, up_ty, btn) = match req.button {
-                MouseButton::Left => (CGEventType::LeftMouseDown, CGEventType::LeftMouseUp, CGMouseButton::Left),
-                MouseButton::Right => (CGEventType::RightMouseDown, CGEventType::RightMouseUp, CGMouseButton::Right),
-                MouseButton::Middle => (CGEventType::OtherMouseDown, CGEventType::OtherMouseUp, CGMouseButton::Center),
-            };
-            let down = CGEvent::new_mouse_event(src.clone(), down_ty, pt, btn)
-                .map_err(|_| CuaError::Platform("new_mouse_event(down) failed".into()))?;
-            let up = CGEvent::new_mouse_event(src, up_ty, pt, btn)
-                .map_err(|_| CuaError::Platform("new_mouse_event(up) failed".into()))?;
-            down.post_to_pid(win.pid as i32);
-            up.post_to_pid(win.pid as i32);
+            for event in click_events(req.button, pt, double)? {
+                win.target_pointer(&event);
+                event.post_to_pid(win.pid as i32);
+            }
+            let action = if double { "double-click" } else { "click" };
             Ok(ActionOutcome {
                 delivered: true,
-                summary: format!("posted {:?} click to PID {} at {summary_loc}", req.button, win.pid),
+                summary: format!(
+                    "posted {:?} {action} to PID {} at {summary_loc}",
+                    req.button, win.pid
+                ),
                 note: None,
                 snapshot: None,
             })
@@ -1107,12 +1219,7 @@ impl PlatformBackend for MacOsBackend {
             let k = CFString::new(&req.action);
             let err = unsafe { AXUIElementPerformAction(elem, k.as_concrete_TypeRef()) };
             unsafe { CFRelease(elem) };
-            if err != K_AX_ERROR_SUCCESS {
-                return Err(CuaError::InvalidArgument(format!(
-                    "'{}' failed or is not a valid secondary action for element_index {} (AXError {err})",
-                    req.action, target.index
-                )));
-            }
+            check_secondary_action(&req.action, target.index, err)?;
             Ok(ActionOutcome {
                 delivered: true,
                 summary: format!("performed {} on element_index {}", req.action, target.index),
@@ -1127,12 +1234,22 @@ impl PlatformBackend for MacOsBackend {
     async fn scroll(
         &self,
         req: &ScrollRequest,
-        _target: Option<&ElementIdentity>,
+        target: Option<&ElementIdentity>,
         _window_bounds: Option<Rect>,
     ) -> CuaResult<ActionOutcome> {
         let req = req.clone();
+        let target = target.cloned();
         tokio::task::spawn_blocking(move || {
             let win = resolve_mac_window(&req.app, req.window_id.as_deref())?;
+            let frame = if let Some(ident) = target {
+                let elem = find_ax_element_by_path(win.pid, &ident.runtime_id)?;
+                let frame = ax_copy_frame(elem);
+                unsafe { CFRelease(elem) };
+                Some(frame)
+            } else {
+                None
+            };
+            let location = scroll_location(win.bounds, frame, req.x, req.y)?;
             let src = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
                 .map_err(|_| CuaError::Platform("CGEventSource::new failed".into()))?;
             let lines = (req.pages * 10.0).round().max(1.0) as i32;
@@ -1144,6 +1261,8 @@ impl PlatformBackend for MacOsBackend {
             };
             let ev = CGEvent::new_scroll_event(src, ScrollEventUnit::LINE, 2, dy, dx, 0)
                 .map_err(|_| CuaError::Platform("new_scroll_event failed".into()))?;
+            ev.set_location(location);
+            win.target_pointer(&ev);
             ev.post_to_pid(win.pid as i32);
             Ok(ActionOutcome {
                 delivered: true,
@@ -1170,9 +1289,10 @@ impl PlatformBackend for MacOsBackend {
                 .map_err(|_| CuaError::Platform("drag move failed".into()))?;
             let up = CGEvent::new_mouse_event(src, CGEventType::LeftMouseUp, end, CGMouseButton::Left)
                 .map_err(|_| CuaError::Platform("drag up failed".into()))?;
-            down.post_to_pid(win.pid as i32);
-            dragged.post_to_pid(win.pid as i32);
-            up.post_to_pid(win.pid as i32);
+            for event in [down, dragged, up] {
+                win.target_pointer(&event);
+                event.post_to_pid(win.pid as i32);
+            }
             Ok(ActionOutcome {
                 delivered: true,
                 summary: format!("posted drag to PID {}", win.pid),
@@ -1519,6 +1639,122 @@ impl PlatformBackend for MacOsBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn listing_absent_windows_returns_an_empty_snapshot() {
+        let windows = MacOsBackend::new()
+            .list_windows("com.deepseek.nonexistent-window-list-fixture")
+            .await
+            .unwrap();
+        assert!(windows.is_empty());
+    }
+
+    #[test]
+    fn scroll_targets_window_point_or_absolute_ax_center() {
+        let window = Rect {
+            x: -800,
+            y: 30,
+            width: 800,
+            height: 600,
+        };
+        let frame = Rect {
+            x: -310,
+            y: 100,
+            width: 100,
+            height: 80,
+        };
+        let pt = scroll_location(window, None, Some(600), Some(300)).unwrap();
+        assert_eq!((pt.x, pt.y), (-200.0, 330.0));
+        let pt = scroll_location(window, Some(frame), None, None).unwrap();
+        assert_eq!((pt.x, pt.y), (-260.0, 140.0));
+        let pt = scroll_location(window, None, None, None).unwrap();
+        assert_eq!((pt.x, pt.y), (-400.0, 330.0));
+        assert!(scroll_location(window, None, Some(1), None).is_err());
+        assert!(scroll_location(window, Some(Rect { width: 0, ..frame }), None, None).is_err());
+    }
+
+    #[test]
+    fn pid_pointer_events_keep_screen_and_window_locations() {
+        let window = MacWindow {
+            window_id: 292,
+            pid: 1,
+            app_name: String::new(),
+            title: String::new(),
+            bounds: Rect {
+                x: -500,
+                y: 468,
+                width: 520,
+                height: 292,
+            },
+        };
+        let point = CGPoint::new(-482.0, 547.0);
+        let mut events = click_events(MouseButton::Left, point, true).unwrap();
+        let src = CGEventSource::new(CGEventSourceStateID::HIDSystemState).unwrap();
+        let scroll = CGEvent::new_scroll_event(src, ScrollEventUnit::LINE, 2, -10, 0, 0).unwrap();
+        scroll.set_location(point);
+        events.push(scroll);
+        for event in events {
+            window.target_pointer(&event);
+            assert_eq!(event.get_integer_value_field(WINDOW_NUMBER), 292);
+            let screen = event.location();
+            assert_eq!((screen.x, screen.y), (point.x, point.y));
+            let local = unsafe { CGEventGetWindowLocation(event.as_ptr()) };
+            assert_eq!((local.x, local.y), (18.0, 79.0));
+        }
+    }
+
+    #[test]
+    fn double_click_numbers_both_down_and_up_without_posting() {
+        let point = CGPoint::new(100.0, 120.0);
+        for double in [false, true] {
+            let events = click_events(MouseButton::Left, point, double).unwrap();
+            assert_eq!(events.len(), if double { 4 } else { 2 });
+            for (i, event) in events.iter().enumerate() {
+                let ty = if i % 2 == 0 {
+                    CGEventType::LeftMouseDown
+                } else {
+                    CGEventType::LeftMouseUp
+                };
+                assert_eq!(event.get_type() as u32, ty as u32);
+                assert_eq!(
+                    event.get_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE),
+                    1 + i as i64 / 2
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn secondary_action_open_attribute_error_is_uncertain() {
+        let err = check_secondary_action("AXOpen", 96, -25205).unwrap_err();
+        let CuaError::UncertainDelivery(detail) = err else {
+            panic!("expected uncertain delivery, got {err}");
+        };
+        assert!(detail.contains("AXOpen on element_index 96"));
+        assert!(detail.contains("AXError -25205"));
+        assert!(detail.contains("check the target state before retrying"));
+    }
+
+    #[test]
+    fn missing_ax_reply_stops_click_fallback() {
+        for action in ["AXPress", "AXConfirm", "AXOpen"] {
+            assert!(matches!(
+                check_secondary_action(action, 17, -25204),
+                Err(CuaError::UncertainDelivery(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn secondary_action_preserves_success_and_other_failures() {
+        check_secondary_action("AXOpen", 96, 0).unwrap();
+        for (action, code) in [("AXOpen", -25206), ("AXOther", -25205)] {
+            assert!(matches!(
+                check_secondary_action(action, 96, code),
+                Err(CuaError::InvalidArgument(_))
+            ));
+        }
+    }
 
     #[test]
     fn uniform_black_detector_identifies_blank_and_non_blank_frames() {

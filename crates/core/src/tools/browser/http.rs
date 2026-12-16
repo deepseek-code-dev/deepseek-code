@@ -98,10 +98,19 @@ impl Backend {
     }
 
     pub(super) async fn task_active(&self, id: i64) -> Result<bool> {
-        let reply = self
-            .request("tasks", None, Duration::from_secs(10))
-            .await
-            .context("Cannot verify dsb task; no script sent")?;
+        // A transient server error during discovery must not cause a second start or script.
+        let tasks = || self.request("tasks", None, Duration::from_secs(10));
+        let mut reply = tasks().await;
+        if reply.as_ref().is_err_and(|error| {
+            error
+                .downcast_ref::<reqwest::Error>()
+                .and_then(reqwest::Error::status)
+                .is_some_and(|status| status.is_server_error())
+        }) {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            reply = tasks().await;
+        }
+        let reply = reply.context("Cannot verify dsb task; no script sent")?;
         let data = &reply["data"];
         let tasks = data["tasks"]
             .as_array()

@@ -295,7 +295,11 @@ impl CuaSession {
         if req.window_id.is_none() {
             req.window_id = Some(wid);
         }
-        self.backend.perform_secondary_action(&req, &target).await
+        let res = self.backend.perform_secondary_action(&req, &target).await;
+        if matches!(res, Err(CuaError::UncertainDelivery(_))) {
+            self.invalidate_app(&req.app).await;
+        }
+        res
     }
 
     pub async fn scroll(&self, mut req: ScrollRequest) -> CuaResult<ActionOutcome> {

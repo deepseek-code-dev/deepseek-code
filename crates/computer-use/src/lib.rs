@@ -34,11 +34,13 @@ mod tests {
     use crate::contract::{encode_rgba_to_png, is_denied_password_manager, validate_png_dimensions};
     use async_trait::async_trait;
     use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     struct MockBackend {
         value_state: Mutex<String>,
         fail_verify: bool,
+        secondary_calls: AtomicUsize,
     }
 
     impl MockBackend {
@@ -46,6 +48,7 @@ mod tests {
             Self {
                 value_state: Mutex::new(initial.to_string()),
                 fail_verify: false,
+                secondary_calls: AtomicUsize::new(0),
             }
         }
 
@@ -174,6 +177,10 @@ mod tests {
             req: &SecondaryActionRequest,
             target: &ElementIdentity,
         ) -> CuaResult<ActionOutcome> {
+            self.secondary_calls.fetch_add(1, Ordering::Relaxed);
+            if req.action == "AXOpen" {
+                return Err(CuaError::UncertainDelivery("AXError -25205".into()));
+            }
             Ok(ActionOutcome {
                 delivered: true,
                 summary: format!("performed {} on {}", req.action, target.index),
@@ -342,6 +349,31 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(stale, CuaError::StaleElement(_)));
+    }
+
+    #[tokio::test]
+    async fn uncertain_secondary_action_requires_fresh_observation_without_replay() {
+        let backend = Arc::new(MockBackend::new(""));
+        let session = CuaSession::new(backend.clone());
+        let observe = json!({"app": "Finder", "include_ax": true, "include_screenshot": false});
+        let open = json!({"app": "Finder", "element_index": 0, "action": "AXOpen"});
+        session
+            .dispatch_tool("get_app_state", &observe)
+            .await
+            .unwrap();
+        assert!(matches!(
+            session
+                .dispatch_tool("perform_secondary_action", &open)
+                .await,
+            Err(CuaError::UncertainDelivery(_))
+        ));
+        assert!(matches!(
+            session
+                .dispatch_tool("perform_secondary_action", &open)
+                .await,
+            Err(CuaError::StaleElement(_))
+        ));
+        assert_eq!(backend.secondary_calls.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

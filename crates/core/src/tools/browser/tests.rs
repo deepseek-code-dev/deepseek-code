@@ -100,6 +100,55 @@ pub(crate) async fn mock() -> (Backend, Calls) {
 }
 
 #[tokio::test]
+async fn only_task_discovery_retries_a_transient_server_error() -> Result<()> {
+    use axum::http::StatusCode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route(
+            "/playwright/tasks",
+            get({
+                let reads = reads.clone();
+                move || async move {
+                    match reads.fetch_add(1, Ordering::SeqCst) {
+                        1 => Ok(Json(json!({"ok":true,"data":{"tasks":[{"id":72}]}}))),
+                        4 => Err(StatusCode::FORBIDDEN),
+                        _ => Err(StatusCode::INTERNAL_SERVER_ERROR),
+                    }
+                }
+            }),
+        )
+        .route(
+            "/playwright/command",
+            post({
+                let writes = writes.clone();
+                move || async move {
+                    writes.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            }),
+        );
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let backend = Backend::new(&format!("http://{}", socket.local_addr()?), None)?;
+    tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+
+    assert!(backend.task_active(72).await?);
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    assert!(backend.task_active(72).await.is_err());
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
+    assert!(backend.task_active(72).await.is_err());
+    assert_eq!(reads.load(Ordering::SeqCst), 5);
+    assert!(backend
+        .command(72, "run_script", json!({}), Duration::from_secs(2))
+        .await
+        .is_err());
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn vault_only_expands_script_args_and_withholds_echoes_and_artifacts() -> Result<()> {
     use deepseek_code_vault::{Entry, Fields, Vault, Zeroizing};
 
