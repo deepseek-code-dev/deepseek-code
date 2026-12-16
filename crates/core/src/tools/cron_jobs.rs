@@ -130,8 +130,8 @@ pub struct Scope<'a> {
 
 impl Scope<'_> {
     fn session_file(&self) -> PathBuf {
-        self.root
-            .join("cron")
+        crate::data_layout::DataLayout::from_root(self.root)
+            .session_cron()
             .join(format!("{}.json", self.session))
     }
     fn durable_file(&self) -> PathBuf {
@@ -315,6 +315,39 @@ pub fn take_due(scope: &Scope, now: DateTime<Local>) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_cron_survives_layout_checks_without_hiding_unknown_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let layout = crate::data_layout::DataLayout::from_root(root.path());
+        layout.migrate_if_needed().unwrap();
+        let scope = Scope {
+            root: root.path(),
+            session: "s1",
+            project: project.path(),
+        };
+        execute(
+            "CronCreate",
+            &json!({"cron":"* * * * *","prompt":"once","recurring":false}),
+            &scope,
+        )
+        .unwrap();
+        let path = root.path().join("cron/s1.json");
+        let before = std::fs::read(&path).unwrap();
+        assert!(layout.migrate_if_needed().unwrap().warnings.is_empty());
+        std::fs::create_dir(root.path().join("cron-other")).unwrap();
+        assert_eq!(
+            layout.diagnostics().unwrap().unexpected_entries,
+            ["cron-other"]
+        );
+        assert_eq!(layout.migrate_if_needed().unwrap().warnings, ["cron-other"]);
+        assert_eq!(std::fs::read(path).unwrap(), before);
+
+        let later = Local::now() + chrono::Duration::minutes(2);
+        assert_eq!(take_due(&scope, later).unwrap(), ["once"]);
+        assert!(take_due(&scope, later).unwrap().is_empty());
+    }
 
     #[test]
     fn a_durable_job_fires_in_only_one_session() {

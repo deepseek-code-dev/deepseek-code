@@ -23,6 +23,7 @@ const LEGACY_VERSION: u32 = 1;
 pub const LAYOUT_FILE: &str = "layout.json";
 pub const LAYOUT_LOCK: &str = ".layout.lock";
 pub const README_FILE: &str = "README.md";
+const SESSION_CRON_DIR: &str = "cron";
 
 pub const CONFIG_DIR: &str = "config";
 pub const DATA_DIR: &str = "data";
@@ -64,6 +65,7 @@ pub const ROOT_ALLOWLIST: &[&str] = &[
     "mcp", // mcp/server: the remote MCP endpoint's client, settings and grants.
     "accounts", // A multi-user dc-server: accounts/users.db and one data root per account.
     "vault", // Encrypted credentials and their audit log, never the master key.
+    SESSION_CRON_DIR, // Session jobs shared with already-running CLI processes.
     // Transient while a migration is running.
     LAYOUT_LOCK,
     // Category directories.
@@ -166,6 +168,10 @@ impl DataLayout {
 
     pub fn global_db(&self) -> PathBuf {
         self.root.join("global.db")
+    }
+
+    pub fn session_cron(&self) -> PathBuf {
+        self.root.join(SESSION_CRON_DIR)
     }
 
     pub fn sessions(&self) -> PathBuf {
@@ -1090,7 +1096,7 @@ fn readme() -> String {
          | `diagnostics/` | Request records, logs, debug traces | Yes | As needed |\n\
          | `resources/` | Managed language-server installs | Yes, reinstall | No |\n\n\
          Root anchors: `global.db` (+ SQLite sidecars), `layout.json`, `AGENTS.md`, \
-         `CLAUDE.md`, `skills/`, `alias/`, `memory/profile/`, `knowledge/favorites/`, `mcp-servers.json`, `mcp-servers.lock`.\n\n\
+         `CLAUDE.md`, `skills/`, `alias/`, `memory/profile/`, `knowledge/favorites/`, `cron/` (session jobs), `mcp-servers.json`, `mcp-servers.lock`.\n\n\
          New entries belong in one of the seven categories and must be registered in \
          `crates/core/src/data_layout.rs`.\n\n\
          To back up, stop every CLI and Desktop instance and copy this whole directory. \

@@ -70,6 +70,7 @@ pub struct MemoryConfig {
     pub team_enabled: bool,
     pub session_enabled: bool,
     pub profile_enabled: bool,
+    pub deploy_enabled: bool,
     pub search_top_k: usize,
     pub compression_threshold_tokens: usize,
     pub min_importance_threshold: f64,
@@ -95,6 +96,7 @@ impl Default for MemoryConfig {
             team_enabled: false,
             session_enabled: true,
             profile_enabled: true,
+            deploy_enabled: true,
             search_top_k: 5,
             compression_threshold_tokens: 2_500_000,
             min_importance_threshold: 0.3,
@@ -826,6 +828,7 @@ mod tests {
         ).unwrap();
         assert!(config.enabled);
         assert!(config.profile_enabled);
+        assert!(config.deploy_enabled);
         assert_eq!(config.search_top_k, 3);
     }
 

@@ -4673,9 +4673,12 @@ mod tests {
         handle("/config", &paths, &mut session, &mut input).await.unwrap();
         handle("/config memory profile off", &paths, &mut session, &mut input).await.unwrap();
         assert_eq!(memory_status(&paths, &session.id, Some("profile")).unwrap(), "profile: false");
+        assert_eq!(memory_status(&paths, &session.id, Some("deploy")).unwrap(), "deploy: true");
+        handle("/config memory deploy off", &paths, &mut session, &mut input).await.unwrap();
+        assert_eq!(memory_status(&paths, &session.id, Some("deploy")).unwrap(), "deploy: false");
         assert!(handle("/config memory team invalid", &paths, &mut session, &mut input).await.is_err());
         assert_eq!(config::memory_switches(&paths).unwrap(), serde_json::json!({
-            "global_enabled": false, "project_enabled": true, "team_enabled": true, "session_enabled": true, "profile_enabled": false,
+            "global_enabled": false, "project_enabled": true, "team_enabled": true, "session_enabled": true, "profile_enabled": false, "deploy_enabled": false,
         }));
         assert!(memory_status(&paths, &session.id, None).unwrap().contains("no bound team"));
         session.close().await.unwrap();
@@ -4857,7 +4860,7 @@ async fn settings_menu(
                 "Responses transport: {} · responses-transport [auto|http]",
                 deepseek_code_core::config::responses_transport::load(&paths.data_dir)?
             );
-            command_eprintln!("Memory prompt switches: {}\nmemory [global|project|team|session|profile [on|off]]", memory_status(paths, &session.id, None)?);
+            command_eprintln!("Memory prompt switches: {}\nmemory [global|project|team|session|profile|deploy [on|off]]", memory_status(paths, &session.id, None)?);
             ask(input, "Setting").await?
         };
         if matches!(choice.as_str(), "" | "done" | "exit") {
@@ -4955,13 +4958,13 @@ async fn settings_menu(
             let words = value.split_whitespace().collect::<Vec<_>>();
             match words.as_slice() {
                 [] => command_eprintln!("{}", memory_status(paths, &session.id, None)?),
-                [scope] | [scope, "on" | "off"] if matches!(*scope, "global" | "project" | "team" | "session" | "profile") => {
+                [scope] | [scope, "on" | "off"] if matches!(*scope, "global" | "project" | "team" | "session" | "profile" | "deploy") => {
                     if let Some(state) = words.get(1) {
                         config::set_memory_switch(paths, scope, *state == "on")?;
                     }
                     command_eprintln!("{}", memory_status(paths, &session.id, Some(scope))?);
                 }
-                _ => bail!("Usage: /config memory [global|project|team|session|profile [on|off]]"),
+                _ => bail!("Usage: /config memory [global|project|team|session|profile|deploy [on|off]]"),
             }
         } else if setting == assistant_name::KEY {
             let argument = (!interactive || !value.is_empty()).then_some(value.as_str());

@@ -543,8 +543,9 @@ cargo test --locked -p deepseek-code-cli --bin dcl -- monitor_events_are_queued_
 3. 详情里 `e` 编辑后列表立即更新并保留重要性，`x` 删除，`←` 返回，`Esc` 关闭。
 4. `/memory` 的说明文件选项和 `/memory show` 不受影响。
 5. 使用隔离 data-dir 检查 `/config`：Global、Project、Session 默认开启，Team 默认关闭；分别修改并重启，确认四个选择独立持久化。关闭只停止对应提示词和索引注入，不删除文件或改变受管文件权限。Global 开启时首次启动创建 `data/memory/global/MEMORY.md`，再次启动不覆盖原文。
+6. Deployment memory 默认开启。用 `/config memory deploy off` 关闭并重启，检查 `/config` 面板和 `dcl config memory` 状态一致，已存文件不变，部署提示词、路径和受管读写权限均关闭。重新开启后，在同一 data-dir 的项目 A 创建、更新一条 `metadata.type: reference` 部署记录；项目 B 应能先读 `data/memory/deploy/MEMORY.md` 再读取对应文件，普通请求只提示绝对路径，不含索引行和正文。检查 Plan 只读、版本冲突、含凭据的记录、混合补丁及手改索引被拒绝。自动回归：core `services::memory_files::tests::deploy_memory_`、CLI `--test tools_cli -- memory_files::gpt_deployment_memory_is_shared_across_projects_only_on_explicit_read peripheral::config_memory_switches_persist_independently`。
 
-提示词分段运行 `cargo test --locked -p deepseek-code-core --lib prompt::`：共有 `memory.md` 始终存在；逐项启用 Global、Team、Project、Session 时，只增加对应模板和开启状态说明。检查 Code、Desktop 的共享组装，以及 Anthropic 缓存块拼接后是否保留原文。
+提示词分段运行 `cargo test --locked -p deepseek-code-core --lib prompt::`：共有 `memory.md` 始终存在；逐项启用 Global、Team、Project、Session、Profile、Deploy 时，只增加对应模板和开启状态说明。检查 Code、Desktop 的共享组装，以及 Anthropic 缓存块拼接后是否保留原文。
 
 #### 文件记忆（独立 core 模块）
 
@@ -565,7 +566,7 @@ cargo test --locked -p deepseek-code-cli --bin dcl -- monitor_events_are_queued_
 
 #### M3 常驻索引（替代逐消息正文召回）
 
-- 用隔离 data-dir 和本地模型端点，给四类索引及正文写不同标记。首条用户消息在日期前按 global、team、project 放独立索引块，只含开启且已绑定的作用域；空索引仍显示路径。首次请求不含 session 索引或条目正文；启用 session 后，仅在压缩边界的摘要前看到本会话的索引。另测已开启但未绑定团队，不注入其他团队的索引。
+- 用隔离 data-dir 和本地模型端点，给四类索引及正文写不同标记。CLI 固定环境消息含日期，不含索引；示例回复后的首条实际任务消息按 global、team、project 放索引，只含开启且已绑定的作用域；空索引仍显示路径。首次请求不含 session 索引或条目正文；启用 session 后，仅在压缩边界的摘要前看到本会话的索引。另测已开启但未绑定团队，不注入其他团队的索引。
 - 用普通文件工具保存条目，核对磁盘索引自动新增链接；下次模型请求在尾部仅提醒新增行，原首条前缀逐字节不变，再发一轮不重复。仅编辑正文时不产生索引提醒。用 CRLF、多字节字符、200/201 行和 25 KiB 临界值检查截断和路径提示。
 - 对 summary/native、自动/手动、partial、plan clear context 和 overflow recovery，各在边界前改索引并发送一次，边界后独立改另一个。比较请求与从会话库恢复的重放：当前索引各一次，不重复边界前提醒；仅边界后的改动有新提醒。退出并用同一 data-dir 恢复，比较相同历史前缀的序列化字节。另核对 fork 复制、删除清理及 home/private 项目隔离。
 - 运行 core 的 `resident_indexes` 单测、`--test compaction -- compaction_history:: native_compaction::` 及 CLI 的 `--test tools_cli -- memory_files:: memory_compaction::`；分别记录实际覆盖的边界、协议、请求层和进程层。仅重放测试不能替代真实 provider 请求或 Desktop 验收。
@@ -785,6 +786,7 @@ cargo test --locked -p deepseek-code-cli --bin dcl -- --ignored --exact terminal
 3. 恢复的会话在 `/continue` 或发送新消息前不触发。
 4. 同一项目开两个会话时，持久任务只在一个会话触发。
 5. `/loop 1m 提示词`、`/loop stop`、`ScheduleWakeup` 可用。
+6. `CronCreate` 创建会话级一次性任务后，用同一数据目录启动另一个 CLI：启动和 `/doctor` 都不应把 `cron/` 报为未知项，`cron/<会话 ID>.json` 不变，原会话到期只执行一次。另建 `cron-other/` 仍应告警。自动回归：`cargo test --locked -p deepseek-code-core --lib tools::cron_jobs::tests::session_cron_survives_layout_checks_without_hiding_unknown_entries`。
 
 ### E. 基础流程
 

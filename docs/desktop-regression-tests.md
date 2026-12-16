@@ -96,6 +96,9 @@ Vite 默认只绑定 `127.0.0.1`。需要从另一台机器打开界面时，用
 2. 工具审批、中断、恢复会话。审批时只出现一个对话框；在浏览器和手机上点击“允许”后工具照常执行。
    `AskUserQuestion` 的 `multiSelect: true` 提问应显示复选框：先勾选 C、再勾选 A，提交后模型收到 `A, C`；只勾 A 并补充 `also D` 得到 `A, also D`。用空格和 Enter 取消所有勾选，清空补充文字，得到 `The user submitted no choices.`；普通单选题仍只提交最后点击的一项。组件回归：`npm run test:run -- src/features/chat/AskUserDialog.test.tsx`。
 3. 项目和工作区切换、文件面板。
+   - 桌面窗口：侧栏通顶，Recents 在 Projects 上方；展开、折叠和同时收起两组，标题不应被挤到窗口底部。切到 Code 再返回 Home，从 Recents 重开刚有回复的会话，标题和项目应跟随选中的会话。
+   - macOS 原生窗口：红黄绿按钮与侧栏开关垂直居中，展开和收起时都不遮挡；Windows 保留右上角窗口控制。窗口宽 800px 时会话标题、视图切换、终端、文件、浏览器在一行，拖动空白处可移动窗口，点击按钮不拖动。
+   - 侧栏收起后仍能打开 Tools → Agent worktrees；账户菜单可打开用量和帮助。设置里能打开自定义、IM 集成和 Computer Use。桌面会话标题菜单中的 H5 远程访问直接打开当前会话的对话框，关闭再切换会话不保留旧链接。
 4. 模型设置和供应商设置保存。配置里没有写 `supports_vision`/`context_window` 时，供应商页的 Input types 与上下文按内置目录（`src/data/providerCatalog.json`、`src/data/opencodeModels.json`）显示；在页面取消 Image 并保存后，配置写入显式的 `supports_vision:false`，之后不再回退目录值。
 5. Skills、MCP、插件页面可以打开和切换。
 6. 让模型连续执行 3 条命令、写一句话、再执行 2 条命令：显示 `Ran commands · 3`、正文、`Ran commands · 2`，完成后都收起；执行中的分组展开并实时更新；展开后按顺序列出每次调用，点击行可看输出；深色主题同样清晰。

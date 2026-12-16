@@ -1267,14 +1267,19 @@ impl ToolLoopExecutor {
         }
         let (knowledge, hints) = knowledge.finish(|| self.tool_definitions())?;
         self.knowledge_hints = hints;
+        let memory = crate::services::memory_files::config(context)?;
         self.set_session_reminders(crate::prompt::SessionReminders {
             user_instructions,
             project_instructions,
             resident_indexes,
             profile_memory: crate::services::memory_files::prompt::profile_reminder(
                 &shard,
-                crate::services::memory_files::config(context)?.profile_enabled,
+                memory.profile_enabled,
             )?,
+            deploy_memory_location: crate::services::memory_files::deploy_location(
+                root,
+                memory.deploy_enabled,
+            ),
             experience: crate::prompt::experience_for_session(
                 root,
                 id,

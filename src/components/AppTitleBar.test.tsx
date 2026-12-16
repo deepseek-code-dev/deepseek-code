@@ -66,8 +66,17 @@ describe('AppTitleBar', () => {
     const { container } = render(<AppTitleBar><button>Menu</button></AppTitleBar>);
     expect(screen.getByText('Menu')).toBeInTheDocument();
     expect(screen.queryByRole('group', { name: '窗口控制' })).not.toBeInTheDocument();
-    expect(container.querySelector('[data-tauri-drag-region]')).toBeNull();
+    expect(!!container.querySelector('[data-tauri-drag-region]')).toBe(platform === 'macOS');
+    expect(screen.getByText('Menu').closest('[data-tauri-drag-region]')).toBeNull();
     expect(native.onResized).not.toHaveBeenCalled();
+  });
+
+  it('uses the workspace header instead of stacking a second toolbar on macOS', () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Macintosh');
+    const { container } = render(<AppTitleBar workspace={<button>Session</button>} trailing={<button>Panel</button>} />);
+    const bar = container.querySelector('[data-app-titlebar]')!;
+    expect([...bar.children].map(child => child.textContent)).toEqual(['Session', 'Panel']);
+    expect(bar).not.toHaveClass('border-b');
   });
 
   it('places trailing actions after the drag region and before window controls', async () => {

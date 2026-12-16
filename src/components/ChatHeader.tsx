@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { FileText, ChevronDown, Trash, Pencil, Laptop, Copy, Download, Terminal, Files, Globe, GitBranch } from 'lucide-react';
+import { FileText, ChevronDown, Trash, Pencil, Smartphone, Copy, Download, Terminal, Files, Globe, GitBranch, MessageSquare, BookOpen, Activity } from 'lucide-react';
+import { WindowDragRegion } from './AppTitleBar';
 import { splitBranchTitle } from '../features/project/sidebarModel';
 import { updateConversation, deleteConversation, exportConversation, getConversation } from '../api';
 import { tauriAPI } from '../utils/tauriAPI';
@@ -106,8 +107,8 @@ export default function ChatHeader({
   };
 
   return (
-    <div data-session-header className="relative flex min-w-0 flex-wrap items-center gap-x-2 px-3 md:flex-nowrap md:gap-3 md:px-5 py-1 md:py-2 bg-deepseek-bg flex-shrink-0 md:h-[54px] z-40">
-      <div className="flex min-w-0 w-full md:w-auto flex-1 basis-full md:basis-auto items-center gap-3">
+    <div data-session-header className="relative flex min-w-0 flex-1 flex-wrap items-center gap-x-2 md:h-11 md:flex-nowrap md:pl-2 [container-type:inline-size]">
+      <div className="flex h-11 min-w-0 flex-1 basis-full items-center md:basis-auto">
       {isEditing ? (
         <input
           type="text" value={editTitle}
@@ -119,15 +120,14 @@ export default function ChatHeader({
           style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
         />
       ) : (
-        <div className="relative flex min-w-0 flex-1 items-center gap-1" style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}>
-          <Laptop size={18} className="mr-1 shrink-0" />
-          <button onClick={startEditing} title={shownTitle.branch ? `${shownTitle.title} · ${t('sidebar.branchChat')}` : shownTitle.title} className="block min-w-0 px-2 py-1.5 hover:bg-deepseek-btn-hover rounded-md transition-colors text-[14px] font-medium text-deepseek-text max-w-[280px] truncate">
+        <div className="relative flex min-w-0 items-center">
+          <button onClick={startEditing} title={shownTitle.branch ? `${shownTitle.title} · ${t('sidebar.branchChat')}` : shownTitle.title} className="block min-w-0 px-2 py-1.5 hover:bg-deepseek-hover rounded-md transition-colors text-[13px] font-semibold text-deepseek-text max-w-[320px] truncate">
             {shownTitle.branch && <GitBranch size={13} className="mr-1 inline-block align-[-2px] text-deepseek-textSecondary" aria-label={t('sidebar.branchChat')} />}{shownTitle.title}
           </button>
           <button ref={buttonRef} type="button" aria-label={t('chat.sessionMenu')} aria-expanded={showMenu} onClick={() => setShowMenu(!showMenu)} className={`shrink-0 p-1 hover:bg-deepseek-btn-hover rounded-md transition-colors text-deepseek-textSecondary hover:text-deepseek-text ${showMenu ? 'bg-deepseek-btn-hover text-deepseek-text' : ''}`}>
             <ChevronDown size={14} />
           </button>
-          {workspaceLabel && <button type="button" title={workspacePath} onClick={() => { if (workspacePath && tauriAPI.isTauri) void tauriAPI.openFolder(workspacePath); }} className="ml-3 hidden truncate rounded-lg bg-deepseek-hover px-2 py-1 text-xs text-deepseek-textSecondary max-w-[220px] md:block">{workspaceLabel}</button>}
+          {workspaceLabel && <button type="button" title={workspacePath} onClick={() => { if (workspacePath && tauriAPI.isTauri) void tauriAPI.openFolder(workspacePath); }} className="ml-1 hidden truncate rounded-md px-2 py-1 text-xs text-deepseek-textSecondary hover:bg-deepseek-hover max-w-[160px] [@container_(min-width:_44rem)]:block">{workspaceLabel}</button>}
           {showMenu && (
             <div ref={menuRef} className="absolute top-full left-0 mt-1 z-50 bg-deepseek-input border border-deepseek-border rounded-xl shadow-[0_4px_12px_rgba(0,0,0,0.08)] py-1.5 flex flex-col w-[200px]">
               <button onClick={(e) => { e.stopPropagation(); startEditing(); }} className="flex items-center gap-3 px-3 py-2 hover:bg-deepseek-hover text-left w-full transition-colors group">
@@ -141,6 +141,10 @@ export default function ChatHeader({
                 setCopyResult({ id: copiedId, success });
                 setShowMenu(false);
               }} className="flex items-center gap-3 px-3 py-2 hover:bg-deepseek-hover text-left w-full text-[13px] disabled:opacity-50"><Copy size={16} />{t('chat.copySessionId')}</button>
+              {id && tauriAPI.isTauri && <button type="button" onClick={() => {
+                setShowMenu(false);
+                window.dispatchEvent(new CustomEvent('chat-header-action', { detail: 'h5' }));
+              }} className="flex items-center gap-3 px-3 py-2 hover:bg-deepseek-hover text-left w-full text-[13px]"><Smartphone size={16} />{t('sidebar.h5Access')}</button>}
               <div className="h-[1px] bg-deepseek-border my-1 mx-3" />
               <button disabled={isExporting} onClick={async () => { if (!id) return; setIsExporting(true); try { await exportConversation(id); } catch (error) { window.alert(String(error)); } finally { setIsExporting(false); setShowMenu(false); } }} className="flex items-center gap-3 px-3 py-2 hover:bg-deepseek-hover text-left w-full text-[13px]"><Download size={16} />{isExporting ? '导出中…' : '导出会话'}</button>
               <button onClick={(e) => { e.stopPropagation(); handleDelete(); }} className="flex items-center gap-3 px-3 py-2 hover:bg-deepseek-hover text-left w-full transition-colors group">
@@ -151,9 +155,17 @@ export default function ChatHeader({
           )}
         </div>
       )}
+        <WindowDragRegion />
       </div>
-      <div className="flex min-w-0 w-full md:w-auto shrink-0 md:max-w-[50%] gap-4 overflow-x-auto text-sm" role="tablist" aria-label={t('chat.sessionView')}>
-        {(['chat', 'reading', ...(showCodingView ? ['trajectory' as const] : [])] as const).map(tab => <button type="button" key={tab} role="tab" aria-selected={view === tab} onClick={() => setView(tab)} className={`shrink-0 border-b-2 py-2 transition-colors ${view === tab ? 'border-accent font-medium text-deepseek-text' : 'border-transparent text-deepseek-textSecondary hover:text-deepseek-text'}`}>{tab === 'chat' ? t('chatChrome.chatTab') : tab === 'reading' ? t('chat.readingMode') : t('chatChrome.trajectoryTab')}</button>)}
+      <div className="flex min-w-0 w-full md:w-auto shrink-0 md:max-w-[50%] gap-0.5 overflow-x-auto text-[13px]" role="tablist" aria-label={t('chat.sessionView')}>
+        {(['chat', 'reading', ...(showCodingView ? ['trajectory' as const] : [])] as const).map(tab => {
+          const label = tab === 'chat' ? t('chatChrome.chatTab') : tab === 'reading' ? t('chat.readingMode') : t('chatChrome.trajectoryTab');
+          const Icon = tab === 'chat' ? MessageSquare : tab === 'reading' ? BookOpen : Activity;
+          return <button type="button" key={tab} role="tab" aria-label={label} title={label} aria-selected={view === tab} onClick={() => setView(tab)} className={`shrink-0 rounded-md px-2 py-1.5 transition-colors ${view === tab ? 'bg-deepseek-hover font-medium text-deepseek-text' : 'text-deepseek-textSecondary hover:bg-deepseek-hover hover:text-deepseek-text'}`}>
+            <Icon size={16} className="hidden md:[@container_(max-width:_38rem)]:block" />
+            <span className="md:[@container_(max-width:_38rem)]:hidden">{label}</span>
+          </button>;
+        })}
       </div>
       {copyResult && copyResult.id === id && <div role={copyResult.success ? 'status' : 'alert'} className="absolute right-4 top-full rounded-md border border-deepseek-border bg-deepseek-input px-3 py-2 text-xs">{t(copyResult.success ? 'chat.sessionIdCopied' : 'chat.sessionIdCopyFailed')}</div>}
       {/* Phones reach these panels from the right sidebar toggle in the title bar. */}

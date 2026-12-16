@@ -3,13 +3,15 @@ import ServerAccountPanel from '../features/accounts/ServerAccountPanel';
 import { serverAccount } from '../services/bridgeConnection';
 import { loginEnabled } from '../utils/login';
 import React, { useState, useEffect } from 'react';
-import { ArrowLeft, ChevronRight, Smartphone, MonitorIcon, LogOut, MoreHorizontal, Check, X, Puzzle, Globe, Clock, Settings, Cpu, UserRound, Info, BarChart3, Users } from 'lucide-react';
+import { ArrowLeft, ChevronRight, Smartphone, MonitorIcon, LogOut, MoreHorizontal, Check, X, Puzzle, Globe, Clock, Settings, Cpu, UserRound, Info, BarChart3, Users, Network } from 'lucide-react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { getUserProfile, updateUserProfile, getUserUsage, getGatewayUsage, getSessions, deleteSession, logoutOtherSessions, changePassword, deleteAccount, logout, getProviderModels } from '../api';
 import ProviderSettings from './ProviderSettings';
 import SearchSettings from './SearchSettings';
 import ServicesSettings from './ServicesSettings';
 import CustomizePage from './CustomizePage';
+import IMIntegrationPanel from './IMIntegrationPanel';
+import { ComputerUsePermissionCard } from './ComputerUsePermissionCard';
 import TaskList from './TaskList';
 import TaskRunHistory, { type HistoryState } from './TaskRunHistory';
 import NewTaskModal from './NewTaskModal';
@@ -31,9 +33,9 @@ const WORK_OPTIONS = [
   { value: '其他', key: 'other' },
 ];
 
-type Tab = 'about' | 'general' | 'account' | 'usage' | 'models' | 'search' | 'customize' | 'tasks' | 'services';
+type Tab = 'about' | 'general' | 'account' | 'usage' | 'models' | 'search' | 'customize' | 'tasks' | 'services' | 'im' | 'computerUse';
 
-const VALID_TABS: Tab[] = ['about', 'general', 'account', 'usage', 'models', 'search', 'customize', 'tasks', 'services'];
+const VALID_TABS: Tab[] = ['about', 'general', 'account', 'usage', 'models', 'search', 'customize', 'tasks', 'services', 'im', 'computerUse'];
 
 const SettingsPage = ({ onCreateWithDeepSeek }: { onCreateWithDeepSeek?: () => void }) => {
   const { t, locale } = useI18n();
@@ -282,6 +284,8 @@ const SettingsPage = ({ onCreateWithDeepSeek }: { onCreateWithDeepSeek?: () => v
     { id: 'customize' as const, label: t('customize.title'), icon: Puzzle, visible: true },
     { id: 'tasks' as const, label: t('tasks.title'), icon: Clock, visible: true },
     { id: 'services' as const, label: t('services.nav'), icon: Users, visible: true },
+    { id: 'im' as const, label: t('sidebar.imIntegration'), icon: Network, visible: true },
+    { id: 'computerUse' as const, label: t('sidebar.computerUse'), icon: MonitorIcon, visible: true },
     { id: 'about' as const, label: t('settings.about'), icon: Info, visible: true },
   ];
   const activeNav = navItems.find(item => item.id === tab);
@@ -311,7 +315,9 @@ const SettingsPage = ({ onCreateWithDeepSeek }: { onCreateWithDeepSeek?: () => v
         {/* Right Content Area */}
         <div className={`flex-1 min-w-0 ${tab === 'customize' ? 'overflow-hidden' : 'overflow-y-auto'}`}>
           {tab === 'customize' ? <CustomizePage onBack={() => setTab('general')} onCreateWithDeepSeek={onCreateWithDeepSeek} /> : <div className="mx-auto max-w-[800px] px-4 pt-6 pb-24 md:px-8 md:pt-8">
-            {activeNav && tab !== 'tasks' && <div className="mb-6"><h2 className="page-title">{activeNav.label}</h2></div>}
+            {activeNav && tab !== 'tasks' && tab !== 'im' && <div className="mb-6"><h2 className="page-title">{activeNav.label}</h2></div>}
+            {tab === 'im' && <IMIntegrationPanel onClose={() => setTab('general')} />}
+            {tab === 'computerUse' && <ComputerUsePermissionCard />}
             {tab === 'general' && renderGeneral()}
             {tab === 'about' && renderAbout()}
             {tab === 'models' && <ProviderSettings />}

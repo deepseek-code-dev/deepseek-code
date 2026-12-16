@@ -139,6 +139,7 @@ enum ConfigOutcome {
 fn setting_description(key: &str) -> &'static str {
     match key {
         "knowledge" => "Repository overview and area cards in .agents/knowledge/",
+        "memory.deploy" => "Share deployment records across projects; read them on demand",
         "responses-transport" => {
             "auto tries WebSocket first · http forces HTTP for all Responses models"
         }
@@ -254,6 +255,7 @@ async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut Termina
         ("memory.team", team_label, on_off(memory.team_enabled)),
         ("memory.session", "Session memory", on_off(memory.session_enabled)),
         ("memory.profile", "Profile memory", on_off(memory.profile_enabled)),
+        ("memory.deploy", "Deployment memory", on_off(memory.deploy_enabled)),
         ("experience", "Experience", on_off(experience)),
         ("knowledge", "Project knowledge", on_off(knowledge)),
         ("theme", "Theme", display.theme.clone()),
@@ -469,7 +471,7 @@ mod tests {
     #[test]
     fn boolean_rows_cycle_both_ways() {
         for key in ["focus", "editor", "idle-compaction", "experience", "knowledge", "fetch-playwright",
-            "memory.global", "memory.project", "memory.team", "memory.session", "memory.profile", "superAgent.agents.tester.enabled"] {
+            "memory.global", "memory.project", "memory.team", "memory.session", "memory.profile", "memory.deploy", "superAgent.agents.tester.enabled"] {
             let choices = boolean_choices(key);
             for enabled in [true, false] {
                 let value = boolean_value(key, enabled);

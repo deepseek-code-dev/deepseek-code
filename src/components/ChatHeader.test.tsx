@@ -6,6 +6,7 @@ import { useChatStore } from '../stores/useChatStore';
 import { useConversationViewStore } from '../stores/useConversationViewStore';
 import { useGeneralSettingsStore } from '../stores/useGeneralSettingsStore';
 import { copyToClipboard } from '../utils/clipboard';
+import { tauriAPI } from '../utils/tauriAPI';
 
 vi.mock('../api', () => ({ getConversation: vi.fn().mockResolvedValue({}), updateConversation: vi.fn(), deleteConversation: vi.fn(), exportConversation: vi.fn() }));
 vi.mock('../utils/clipboard', () => ({ copyToClipboard: vi.fn() }));
@@ -27,6 +28,23 @@ beforeEach(() => {
   useConversationViewStore.setState({ view: 'chat' });
 });
 describe('session header', () => {
+  it('opens remote access from the current desktop session menu, not the global toolbar', async () => {
+    const listener = vi.fn();
+    window.addEventListener('chat-header-action', listener);
+    try {
+      Object.assign(tauriAPI, { isTauri: true });
+      setup();
+      expect(screen.queryByRole('button', { name: 'H5 Remote Access' })).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: 'Session options' }));
+      fireEvent.click(screen.getByRole('button', { name: 'H5 Remote Access' }));
+      expect(listener.mock.calls[0][0].detail).toBe('h5');
+      expect(screen.getByRole('button', { name: 'Session options' })).toHaveAttribute('aria-expanded', 'false');
+      await act(async () => {});
+    } finally {
+      Object.assign(tauriAPI, { isTauri: false });
+      window.removeEventListener('chat-header-action', listener);
+    }
+  });
   it('offers reading mode next to Chat even when Coding View is off', async () => {
     useGeneralSettingsStore.setState({ showCodingView: false });
     setup();
