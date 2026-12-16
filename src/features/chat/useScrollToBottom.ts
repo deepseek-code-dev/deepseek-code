@@ -43,18 +43,17 @@ export function useScrollToBottom(messages: any[], loading: boolean, inputHeight
     // WebKit can round fractional positions or bounce past the scroll limits.
     const top = Math.max(0, Math.min(el.scrollTop, max));
     const movedUp = top < previous.top - 1;
-    // WebKit can move the viewport up during reflow, before ResizeObserver runs.
-    // Wheel, touch and keyboard input pause follow separately, even during growth.
-    if (movedUp && max === previous.max) {
+    // Replacing a pending row can clamp WebKit's scrollTop even when the final
+    // height is unchanged. Explicit upward input cancels the queued follow frame.
+    if (movedUp && max === previous.max && frameRef.current === null) {
       isAtBottomRef.current = false;
-      cancelScroll();
     } else if (top > previous.top && max - top < 50) {
       isAtBottomRef.current = true;
     }
     // Growth and browser clamping are not user intent; an upward gesture stays paused.
     setShowJumpToLatest(!isAtBottomRef.current && max - top > 1);
     positionRef.current = { top, max };
-  }, [cancelScroll]);
+  }, []);
 
   useLayoutEffect(() => {
     cancelScroll();

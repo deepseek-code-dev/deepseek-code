@@ -118,6 +118,27 @@ describe('useScrollToBottom', () => {
     expect(frames.size).toBe(0);
   });
 
+  it('keeps following when WebKit replaces a pending reply with an equally tall row', () => {
+    const view = render(<Harness text="pending" />);
+    const element = view.getByTestId('scroll'); geometry(element); flush();
+    vi.mocked(element.scrollTo).mockClear();
+    // Removing the old row clamps scrollTop. Its replacement restores the height before scroll fires.
+    element.scrollTop = 740;
+    view.rerender(<Harness text="assigned ID" />);
+    fireEvent.scroll(element);
+    flush();
+    expect(api.showJumpToLatest).toBe(false);
+    expect(element.scrollTo).toHaveBeenCalledWith({ top: 1000, behavior: 'auto' });
+
+    view.rerender(<Harness text="response" />);
+    fireEvent.wheel(element, { deltaY: -20 });
+    element.scrollTop = 700;
+    fireEvent.scroll(element);
+    flush();
+    expect(api.showJumpToLatest).toBe(true);
+    expect(element.scrollTo).toHaveBeenLastCalledWith({ top: 740, behavior: 'instant' });
+  });
+
   it('keeps following when WebKit shifts the scroll anchor before reporting reply growth', () => {
     const view = render(<Harness />);
     const element = view.getByTestId('scroll'); geometry(element); flush();
