@@ -435,6 +435,10 @@ impl Picker<'_> {
             screen.draw(&lines, cursor_row, cursor_col)?;
             let key = match next_event()? {
                 Some(Event::Key(key)) => key,
+                Some(Event::Resize(..)) if self.heading == "Select model" => {
+                    screen.reflow();
+                    continue;
+                }
                 Some(Event::Paste(text)) if self.search => {
                     let clean: String = text
                         .chars()
@@ -578,6 +582,7 @@ impl Picker<'_> {
         }
         let spaced = self.heading == "Resume session";
         let model_picker = self.heading == "Select model";
+        let mut hints = wrap_hint(self.hint, width);
         let mut search_cursor: Option<(usize, usize)> = None;
         if self.search {
             let active = !query.is_empty();
@@ -613,7 +618,7 @@ impl Picker<'_> {
             };
             search_cursor = Some((content_row, cursor_col));
             lines.push((format!("  ╰{rule}╯"), border_style));
-            if spaced || model_picker {
+            if spaced || (model_picker && height > lines.len() + hints.len() + 1) {
                 lines.push((String::new(), TextStyle::Plain));
             }
         }
@@ -632,9 +637,17 @@ impl Picker<'_> {
                 .iter()
                 .any(|index| !self.entries[*index].detail.is_empty());
         let per_entry = 1 + usize::from(detail_row) + usize::from(spaced);
-        let page = height.saturating_sub(lines.len() + 3) / per_entry;
-        // Other menus keep their short page; the Installed tab fills the screen.
-        let page = if fill { page.max(1) } else { page.clamp(1, 8) };
+        // Model rows share one line with their short name. Reserve the actual
+        // wrapped hint and drop spacing before hiding the selected model.
+        let room = height.saturating_sub(lines.len());
+        let hint_gap = model_picker && !self.hint.is_empty() && room > hints.len() + 1;
+        let page = if model_picker {
+            hints.truncate(room.saturating_sub(1));
+            room.saturating_sub(hints.len() + usize::from(hint_gap)).max(1)
+        } else {
+            let page = room.saturating_sub(3) / per_entry;
+            if fill { page.max(1) } else { page.clamp(1, 8) }
+        };
         let start = selected.saturating_sub(page - 1).min(shown.len().saturating_sub(page));
         let mut list_cursor = lines.len();
         if shown.is_empty() {
@@ -679,10 +692,10 @@ impl Picker<'_> {
                 ));
             }
         }
-        if model_picker && !self.hint.is_empty() {
+        if hint_gap {
             lines.push((String::new(), TextStyle::Plain));
         }
-        for row in wrap_hint(self.hint, width) {
+        for row in hints {
             lines.push((row, TextStyle::Muted));
         }
         let (cursor_row, cursor_col) = search_cursor.unwrap_or((list_cursor, 3));
@@ -1728,6 +1741,38 @@ mod tests {
         assert_eq!(compact[5].0, " ❯ GLM-5.2  opencode-go:glm-5.2(xhigh)");
         let (narrow, _) = picker.render_lines(0, "glm", 35, 11, false);
         assert_eq!(narrow[5].0, " ❯ opencode-go:glm-5.2(xhigh)");
+    }
+
+    #[test]
+    fn model_picker_fills_available_rows_and_keeps_wrapped_hints() {
+        let entries: Vec<_> = (0..80)
+            .map(|i| Entry {
+                title: format!("fixture:model-{i:02}"),
+                detail: String::new(),
+            })
+            .collect();
+        let picker = Picker {
+            heading: "Select model",
+            subtitle: None,
+            entries: &entries,
+            search: true,
+            hint: "Enter to switch · Esc to cancel · ←/→ to adjust effort",
+            selected: 0,
+        };
+        for (width, height) in [(120, 40), (80, 24), (35, 14), (25, 8)] {
+            let (lines, _) = picker.render_lines(79, "", width, height, false);
+            assert_eq!(lines.len(), height, "{lines:?}");
+            assert!(lines.iter().any(|(s, _)| s == " ❯ fixture:model-79"));
+            assert!(lines.last().unwrap().0.ends_with("adjust effort"));
+            if width == 120 {
+                assert_eq!(lines[5].0.trim(), "fixture:model-47");
+            }
+        }
+        let (short, _) = picker.render_lines(0, "model-03", 120, 40, false);
+        assert_eq!(short.len(), 8);
+        assert!(short[5].0.contains("model-03"));
+        let (empty, _) = picker.render_lines(0, "missing", 120, 40, false);
+        assert_eq!(empty[5].0.trim(), "No matches");
     }
 
     #[test]

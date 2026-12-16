@@ -224,6 +224,7 @@ Windows 另跑 `cargo test --locked -p deepseek-code-cli --test worker_sessions 
 
 1. 用本地模拟提供商配置有短名、没有独立短名和中文短名的模型。打开 `/model`，确认每个模型只占一行，例如 `GLM-5.2  opencode-go:glm-5.2(xhigh)`。有短名时全名列按显示宽度对齐，没有独立短名时只显示全名。缩窄窗口，先缩减列间空白，放不下两列时优先显示全名。
 2. 在内联终端分别按短名和提供商 ID 搜索，选择第二项，按 `→` 再按 `←`。每次调档后标题、搜索框、搜索词、选中项和底部提示都应仍然可见，不能只剩模型行。`Enter` 切换后重新打开，`✔` 应跟在当前模型全名后；`Esc` 不保存临时选择。
+3. 配置 50 个模型，在 120×40 终端打开应显示 33 个模型而非固定 8 个；缩窄窗口后按实际换行留出底部提示的空间。过滤到一条或零条时不补空行，取消后原屏不变。自动检查：`cargo test --locked -p deepseek-code-cli --bin dcl model_picker` 和 `cargo test --locked -p deepseek-code-cli --test terminal_pty background_panel::restore:: -- --test-threads=1`。
 
 ### `/effort` 跨启动记忆
 

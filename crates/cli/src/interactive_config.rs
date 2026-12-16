@@ -2539,7 +2539,7 @@ pub async fn handle(
                 .position(|(p, m)| p.id == current_provider_id && m.id == current_model_id)
                 .unwrap_or(0);
             let mut query = String::new();
-            let mut screen = Screen::default();
+            let mut screen = Screen::top_anchored();
             loop {
                 let level = efforts[effort];
                 let entries: Vec<_> = candidates
