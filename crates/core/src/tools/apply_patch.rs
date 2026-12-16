@@ -565,18 +565,24 @@ fn apply_update(path: &str, contents: &[u8], hunks: &[UpdateHunk]) -> Result<Vec
         None => (false, text),
     };
     let mut lines = split_lines(body);
+    let original_len = lines.len();
     let preferred_terminator = lines.iter().find_map(|line| line.term).unwrap_or("\n");
     let preserve_no_final_newline = !body.is_empty() && !body.ends_with('\n');
     let mut search_start = 0;
 
     for (hunk_index, hunk) in hunks.iter().enumerate() {
         let hunk_number = hunk_index + 1;
-        let mut first_possible = search_start;
-        if let Some(context) = hunk.context.as_deref() {
-            // The hunk may include the anchor line itself as a context line, so
-            // start searching at the anchor rather than after it.
-            first_possible = find_context_anchor(&lines, context, search_start, path, hunk_number)?;
-        }
+        // Earlier hunks only change the prefix. Report positions in the original
+        // file that Read showed, not in the partially edited buffer.
+        let remaining = &lines[search_start..];
+        let original_start = original_len - remaining.len();
+        let anchor = hunk
+            .context
+            .as_deref()
+            .map(|context| {
+                find_context_anchor(remaining, context, original_start, path, hunk_number)
+            })
+            .transpose()?;
 
         let old_pattern: Vec<&str> = hunk
             .lines
@@ -589,8 +595,8 @@ fn apply_update(path: &str, contents: &[u8], hunks: &[UpdateHunk]) -> Result<Vec
         if old_pattern.is_empty() {
             // Insertion-only hunk: an empty file needs no location, a unique
             // `@@ context` inserts after that line, and End of File appends.
-            let insert_at = if let Some(context) = hunk.context.as_deref() {
-                find_context_anchor(&lines, context, search_start, path, hunk_number)? + 1
+            let insert_at = if let Some(at) = anchor {
+                search_start + at + 1
             } else if lines.is_empty() {
                 0
             } else if hunk.end_of_file {
@@ -619,14 +625,17 @@ fn apply_update(path: &str, contents: &[u8], hunks: &[UpdateHunk]) -> Result<Vec
             continue;
         }
 
-        let match_start = find_unique_match(
-            &lines,
+        // Unlike a pure insertion, a context/removal pattern may include the anchor.
+        let offset = anchor.unwrap_or(0);
+        let at = find_unique_match(
+            &remaining[offset..],
             &old_pattern,
-            first_possible,
+            original_start + offset,
             hunk.end_of_file,
             path,
             hunk_number,
         )?;
+        let match_start = search_start + offset + at;
 
         let mut replacement = Vec::with_capacity(hunk.lines.len());
         let mut old_offset = 0;
@@ -711,11 +720,11 @@ fn split_lines(body: &str) -> Vec<SourceLine> {
 fn find_context_anchor(
     lines: &[SourceLine],
     context: &str,
-    start: usize,
+    original_start: usize,
     path: &str,
     hunk: usize,
 ) -> Result<usize, PatchError> {
-    let matches: Vec<usize> = (start..lines.len())
+    let matches: Vec<usize> = (0..lines.len())
         .filter(|&index| lines[index].text == context)
         .collect();
     match matches.as_slice() {
@@ -724,7 +733,7 @@ fn find_context_anchor(
             hunk,
             message: format!(
                 "context line {context:?} was not found at or after line {}",
-                start + 1
+                original_start + 1
             ),
         }),
         [index] => Ok(*index),
@@ -732,9 +741,9 @@ fn find_context_anchor(
             path: path.to_string(),
             hunk,
             message: format!(
-                "context line {context:?} matches {} locations (lines {}); add more context to make the hunk unique",
+                "context line {context:?} matches {} locations (lines {}); use a unique `@@` anchor or include adjacent lines as context instead",
                 matches.len(),
-                line_list(&matches)
+                line_list(&matches, original_start)
             ),
         }),
     }
@@ -743,23 +752,22 @@ fn find_context_anchor(
 fn find_unique_match(
     lines: &[SourceLine],
     pattern: &[&str],
-    start: usize,
+    original_start: usize,
     end_of_file: bool,
     path: &str,
     hunk: usize,
 ) -> Result<usize, PatchError> {
-    let mut matches = Vec::new();
-    if pattern.len() <= lines.len() && start <= lines.len() - pattern.len() {
-        for at in start..=lines.len() - pattern.len() {
-            if pattern
+    let mut matches: Vec<usize> = lines
+        .windows(pattern.len())
+        .enumerate()
+        .filter(|(_, window)| {
+            window
                 .iter()
-                .enumerate()
-                .all(|(offset, expected)| lines[at + offset].text == *expected)
-            {
-                matches.push(at);
-            }
-        }
-    }
+                .zip(pattern)
+                .all(|(line, text)| line.text == *text)
+        })
+        .map(|(at, _)| at)
+        .collect();
 
     if end_of_file {
         matches.retain(|at| at + pattern.len() == lines.len());
@@ -770,7 +778,7 @@ fn find_unique_match(
                 message: format!(
                     "end-of-file hunk did not match the last {} line(s); searched from line {}",
                     pattern.len(),
-                    start + 1
+                    original_start + 1
                 ),
             });
         }
@@ -782,7 +790,7 @@ fn find_unique_match(
             hunk,
             message: format!(
                 "context/removal lines were not found (searched from line {}); first expected line: {:?}",
-                start + 1,
+                original_start + 1,
                 pattern[0]
             ),
         }),
@@ -791,19 +799,19 @@ fn find_unique_match(
             path: path.to_string(),
             hunk,
             message: format!(
-                "context/removal lines match {} locations (lines {}); add more context to make the hunk unique",
+                "context/removal lines match {} locations (lines {}); include distinctive adjacent lines from the original file as space-prefixed context, then retry the whole patch",
                 matches.len(),
-                line_list(&matches)
+                line_list(&matches, original_start)
             ),
         }),
     }
 }
 
-fn line_list(matches: &[usize]) -> String {
+fn line_list(matches: &[usize], original_start: usize) -> String {
     let shown: Vec<String> = matches
         .iter()
         .take(8)
-        .map(|index| (index + 1).to_string())
+        .map(|index| (original_start + index + 1).to_string())
         .collect();
     if matches.len() > shown.len() {
         format!("{}, ...", shown.join(", "))
@@ -1241,6 +1249,34 @@ mod tests {
             planned_update(&plan, "f.txt"),
             b"fn a()\nsame\nfn b()\nchanged\n"
         );
+    }
+
+    #[test]
+    fn multi_hunk_errors_use_original_line_numbers_and_require_unique_context() {
+        let source = "fn a() {\nold\n}\n\nfn b() {\n}\nfn c() {\n}\n";
+        let files = &[("f", source)];
+        let patch = "*** Begin Patch\n*** Update File: f\n@@\n-fn a() {\n+fn a(x) {\n@@\n-old\n+one\n+two\n+three\n@@\n }\n+new\n*** End Patch";
+        let (_, hunk, message) = update_error(patch, files);
+        assert_eq!(hunk, 3);
+        assert!(message.contains("3 locations (lines 3, 6, 8)"), "{message}");
+        assert!(message.contains("space-prefixed context"), "{message}");
+
+        let retry = patch.replace(" }\n+new", " }\n+new\n \n fn b() {");
+        let plan = plan_text(&retry, files).unwrap();
+        assert_eq!(
+            planned_update(&plan, "f"),
+            b"fn a(x) {\none\ntwo\nthree\n}\nnew\n\nfn b() {\n}\nfn c() {\n}\n"
+        );
+
+        let deletion = "*** Begin Patch\n*** Update File: f\n@@\n-old\n@@ }\n+new\n*** End Patch";
+        let (_, _, message) = update_error(deletion, files);
+        assert!(message.contains("lines 3, 6, 8"), "{message}");
+        let anchored = deletion.replace("@@ }\n+new", "@@ fn b() {\n }\n+new");
+        let (_, _, message) = update_error(&anchored, files);
+        assert!(message.contains("lines 6, 8"), "{message}");
+        let missing = anchored.replace(" }\n+new", " missing\n+new");
+        let (_, _, message) = update_error(&missing, files);
+        assert!(message.contains("searched from line 5"), "{message}");
     }
 
     #[test]

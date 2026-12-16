@@ -347,6 +347,59 @@ async fn unread_patch_tells_the_model_to_read_the_file_before_retrying() {
 }
 
 #[tokio::test]
+async fn ambiguous_hunk_reports_read_positions_and_allows_a_whole_patch_retry() {
+    let mut lines = vec![""; 293];
+    lines[261..265].copy_from_slice(&["function a() {", "old", "}", "function b() {"]);
+    lines[280..282].copy_from_slice(&["}", "function c() {"]);
+    lines[292] = "}";
+    let source = lines.join("\n");
+    // The second hunk adds five lines before the three identical closing braces.
+    let patch = "\
+*** Begin Patch
+*** Add File: marker.txt
++ready
+*** Update File: app.mjs
+@@
+-function a() {
++function a(x) {
+@@
+-old
++a
++b
++c
++d
++e
++f
+@@
+ }
++inserted
+*** End Patch";
+    let retry = patch.replace("+inserted\n", "+inserted\n function b() {\n");
+    let env = start(vec![
+        ("Read", json!({"file_path":"app.mjs"})),
+        ("ApplyPatch", json!({"patch":patch})),
+        ("ApplyPatch", json!({"patch":retry})),
+    ])
+    .await;
+    let path = env.workspace.join("app.mjs");
+    std::fs::write(&path, &source).unwrap();
+    tool_loading::enable(&env.data, &["ApplyPatch"]);
+    let output = run(&env, "update both files", &["accept-edits"]).await;
+    assert!(output.status.success());
+    let requests = env.fixture.requests.lock().unwrap();
+    let error = last_tool_output(&requests[2]).unwrap();
+    assert!(error.contains("hunk 3"), "{error}");
+    assert!(error.contains("lines 264, 281, 293"), "{error}");
+    assert!(error.contains("retry the whole patch"), "{error}");
+    assert_eq!(
+        std::fs::read(env.workspace.join("marker.txt")).unwrap(),
+        b"ready\n"
+    );
+    let expected = source.replace("a() {\nold\n}", "a(x) {\na\nb\nc\nd\ne\nf\n}\ninserted");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), expected);
+}
+
+#[tokio::test]
 async fn both_full_replacement_forms_require_a_read_and_apply_as_one_update() {
     for delete in ["", "*** Delete File: edit.txt\n"] {
         let patch = json!({"patch":format!("*** Begin Patch\n{delete}*** Add File: edit.txt\n+replacement\n*** End Patch")});

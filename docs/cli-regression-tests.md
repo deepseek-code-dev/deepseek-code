@@ -1218,6 +1218,10 @@ stream-json 宿主在一轮进行中发送的普通用户消息不再只等这�
 
 ## ApplyPatch 补丁工具
 
+`multi_hunk_errors_use_original_line_numbers_and_require_unique_context`：前段增删行后，后段仅凭 `}` 匹配三处时拒绝整份补丁，候选行号必须和 `Read` 看到的原文件一致。补上唯一相邻行再提交，只改目标位置；重复锚点和找不到正文也按原文定位。
+
+`apply_patch_tool::ambiguous_hunk_reports_read_positions_and_allows_a_whole_patch_retry`：真实 CLI 对本地 mock 返回第 3 段匹配原文 264、281、293 行，而非前两段预演后偏移的行号；用相邻函数签名消歧后重试，核对两个文件的最终字节。
+
 `only_full_access_can_patch_an_external_file_after_reading_it` 使用临时工作区外的配置文件。用绝对路径执行同一补丁，`--yolo` 下未读拒绝、读后成功，普通 bypass 在读后仍拒绝。检查 Windows 诊断文本和发送给模型的补丁摘要使用普通路径，结构化工具记录保留规范路径。`full_access_allows_absolute_targets_but_keeps_link_and_traversal_checks` 另测移动目标、`..` 和指向外部的目录链接，Windows 使用目录联接。
 
 `both_full_replacement_forms_require_a_read_and_apply_as_one_update` 覆盖 Add 覆盖已有文件和相邻 Delete + Add：未读时整补丁拒绝，Read 仍读到原内容，重试只报告一次 update。
