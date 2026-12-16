@@ -471,6 +471,8 @@ fn split_in_half<'a>(system: &str, input: &'a str) -> Option<(&'a str, &'a str)>
 enum BudgetSource {
     /// The selected provider/model carries an explicit positive `max_tokens`.
     Configured,
+    /// The output ceiling would crowd out the summary input.
+    WindowLimited,
     /// The configured cap was absent, zero or invalid, so the named fixed
     /// fallback was used. This is not a claim about the model's real maximum.
     Fallback,
@@ -482,23 +484,29 @@ impl BudgetSource {
     fn as_str(self) -> &'static str {
         match self {
             Self::Configured => "configured",
+            Self::WindowLimited => "window_limited",
             Self::Fallback => "fallback",
             Self::Fixed => "fixed",
         }
     }
 }
 
-/// The generation budget of a stage and where it came from. The selected
-/// provider/model's positive `max_tokens` always wins, including a documented
-/// provider/model default already resolved into it. Only an absent, zero or
-/// invalid cap uses [`FALLBACK_OUTPUT`]; a cap too large for the context window
-/// is rejected by the safe-line check before a request, never silently replaced
-/// by an invented limit.
+/// Keep a fitting cap intact. When the model shares its entire window with
+/// output, leave at least half the usable space for history and avoid reserving
+/// more than the normal fallback for a concise summary.
 fn output_budget(provider: &ResolvedProvider) -> (u32, BudgetSource) {
-    match provider.model.max_tokens {
+    let (cap, source) = match provider.model.max_tokens {
         Some(cap) if cap > 0 => (cap, BudgetSource::Configured),
         _ => (FALLBACK_OUTPUT, BudgetSource::Fallback),
+    };
+    if let Some(window) = provider.model.context_window.map(u64::from) {
+        let usable = input_budget_for(window, 0);
+        if usable >= 2 * MIN_INPUT_TOKENS && input_budget_for(window, cap) < MIN_INPUT_TOKENS {
+            let output = FALLBACK_OUTPUT.min((usable / 2) as u32);
+            return (output, BudgetSource::WindowLimited);
+        }
     }
+    (cap, source)
 }
 
 /// Logging of one request. Stage, budgets, finish reason, elapsed time and
@@ -1142,12 +1150,7 @@ async fn summarize_history(
         super::token_counter::TokenCounter::get_model_context_limit(&provider.model.id) as u32
     });
     provider.model.context_window = Some(window);
-    // The selected model's configured output cap is the generation budget of
-    // every compaction stage from the first request. It is never reduced to
-    // 4096/8192 to leave room for a staircase, and never assumed to be 32k for
-    // a model that configured something else. A missing, zero or invalid cap
-    // uses the named fixed fallback (32,768) instead of blocking compaction; a
-    // cap too large for this window is rejected below before any request.
+    // Keep one budget across the original request, recovery fragments and merges.
     let (fragment_output, budget_source) = output_budget(&provider);
     let final_output = fragment_output;
     ensure!(
@@ -1180,6 +1183,7 @@ async fn summarize_history(
             format!("{system}\n\n{prompt}Summary focus requested by the user:\n{focus}")
         };
         wire.append_instruction(&instruction)?;
+        wire.set_output_budget(final_output);
         let estimate = super::request_context::ContextUsage::from_body(
             &wire.api,
             &wire.body,
@@ -2098,10 +2102,22 @@ mod tests {
             zero.planning_limit(FALLBACK_OUTPUT),
             zero.input_budget(FALLBACK_OUTPUT)
         );
-        // The same fallback in a 16k window is rejected by context validation,
-        // not turned into an unsafe request.
+        // The 32k fallback cannot fit a 16k window; split the usable room instead.
         let small_absent = summarizer(16_000, None);
-        assert_eq!(small_absent.planning_limit(FALLBACK_OUTPUT), 0);
+        assert_eq!(small_absent.last_budget, 6688);
+        assert_eq!(small_absent.planning_limit(small_absent.last_budget), 6688);
+    }
+
+    #[test]
+    fn shared_window_leaves_room_for_summary_input_and_output() {
+        for window in [8192, 4_194_304] {
+            for cap in [window - 1, window, window + 1] {
+                let (output, source) = output_budget(&provider(window, Some(cap)));
+                assert_eq!(source, BudgetSource::WindowLimited);
+                assert!(output > 0 && output <= cap);
+                assert!(input_budget_for(u64::from(window), output) >= MIN_INPUT_TOKENS);
+            }
+        }
     }
 
     #[test]

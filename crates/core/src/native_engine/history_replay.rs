@@ -520,7 +520,27 @@ impl ToolLoopExecutor {
             .saturating_add(TokenCounter::estimate(&self.session_prefix) as u64)
     }
 
-    fn ensure_request_fits(&self, rows: &[Value], cause: &str) -> Result<()> {
+    // Durable CLI turns can trade output space for new input on every step,
+    // down to the same minimum useful answer as on the first request.
+    fn output_reserve(&self) -> u32 {
+        if self.standalone_frontend
+            && self.parent_message_id.is_some()
+            && self.provider.model.context_window.is_some()
+        {
+            self.output_limit.min(4096)
+        } else {
+            self.output_limit
+        }
+    }
+
+    fn step_output_budget(&self, input: u64, window: u64) -> u32 {
+        window.saturating_sub(input).clamp(
+            u64::from(self.output_reserve()),
+            u64::from(self.output_limit),
+        ) as u32
+    }
+
+    fn ensure_request_fits(&mut self, rows: &[Value], cause: &str) -> Result<()> {
         let wire = self.build_history_wire(
             rows,
             self.prepare_request()?,
@@ -541,6 +561,7 @@ impl ToolLoopExecutor {
             .context_window
             .map(u64::from)
             .unwrap_or_else(|| TokenCounter::get_model_context_limit(&model.id) as u64);
+        self.max_tokens = self.step_output_budget(estimated, limit);
         let capacity = limit.saturating_sub(u64::from(self.max_tokens));
         if estimated > capacity {
             anyhow::bail!("Automatic compaction failed. The next request needs about {estimated} input tokens and only {capacity} fit. Resume and run /compact or select a model with a larger context window. Cause: {cause}");
@@ -648,8 +669,8 @@ impl ToolLoopExecutor {
             let Some(threshold) = prefs.autocompact_tokens(context_window) else {
                 return Ok(MidTurnCompact::Unmanaged);
             };
-            // A high configured threshold can leave less than the output reserve.
-            let capacity = context_window.saturating_sub(u64::from(self.max_tokens));
+            // The previous request's output allowance is not a reservation for this one.
+            let capacity = context_window.saturating_sub(u64::from(self.output_reserve()));
             let threshold = threshold.min(capacity + 1);
             let rows = values(window)?;
             let estimated = self.estimated_input_tokens(TokenCounter::estimate(&rows) as u64);
@@ -1390,10 +1411,10 @@ impl ToolLoopExecutor {
     }
 
     fn cli_output_budget(&self, estimated: u64, context: u32) -> Result<u32> {
-        let remaining = u64::from(context).saturating_sub(estimated);
-        anyhow::ensure!(remaining >= u64::from(self.max_tokens.min(4096)),
-            "Estimated input ({estimated}) plus output budget ({}) exceeds the configured context window ({context}); compact the conversation or lower max output tokens", self.max_tokens);
-        Ok(self.max_tokens.min(remaining as u32))
+        let output = self.step_output_budget(estimated, u64::from(context));
+        anyhow::ensure!(estimated <= u64::from(context.saturating_sub(output)),
+            "Estimated input ({estimated}) plus output budget ({output}) exceeds the configured context window ({context}); compact the conversation or lower max output tokens");
+        Ok(output)
     }
 
     // A live window can refresh its durable prefix. A summary already owns
@@ -1460,11 +1481,10 @@ impl ToolLoopExecutor {
         let mut rows = values(window)?;
         let threshold =
             crate::config::OrchestrationConfig::token_threshold().saturating_sub(prefix_tokens);
-        let capacity = model
+        let context = model
             .context_window
             .map(|n| n as usize)
-            .unwrap_or_else(|| TokenCounter::get_model_context_limit(&model.id))
-            .saturating_sub(self.max_tokens as usize);
+            .unwrap_or_else(|| TokenCounter::get_model_context_limit(&model.id));
         let autocompact_off = match &self.executor_history {
             Some(ExecutorHistory::Session(shard)) => shard
                 .read(|r| r.setting(crate::db::session_store::settings::PREFERENCES))?
@@ -1475,6 +1495,8 @@ impl ToolLoopExecutor {
         // The first request uses the host's history snapshot. For continuations
         // use the auto-compact estimate even when /autocompact is off.
         let input_tokens = self.estimated_input_tokens(estimated as u64);
+        self.max_tokens = self.step_output_budget(input_tokens, context as u64);
+        let capacity = context.saturating_sub(self.output_reserve() as usize);
         if !gate.first_iteration() {
             self.update_context_usage(input_tokens);
         }
@@ -1578,7 +1600,7 @@ impl ToolLoopExecutor {
             compressor.determine_compression_level(&ContextWindow {
                 model_id: self.provider.model.id.clone(),
                 total_tokens: estimated as u64,
-                reserved_for_completion: (self.max_tokens as u64) * 2,
+                reserved_for_completion: u64::from(self.output_reserve()) * 2,
                 context_window: limit as u64,
             })
         };

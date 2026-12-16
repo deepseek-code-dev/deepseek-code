@@ -158,6 +158,16 @@ struct Gateway {
 
 impl Gateway {
     async fn open(protocol: Protocol, base_path: &str, measured: bool) -> Self {
+        Self::with_limits(protocol, base_path, measured, 128_000, 2048).await
+    }
+
+    async fn with_limits(
+        protocol: Protocol,
+        base_path: &str,
+        measured: bool,
+        window: u32,
+        cap: u32,
+    ) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}{base_path}", listener.local_addr().unwrap());
         let requests = Requests::default();
@@ -182,7 +192,7 @@ impl Gateway {
         .unwrap();
         let provider = json!([{"id":"local","name":"Local","builtin_id":"openai","api_format":"openai",
         "enabled":true,"base_url":url,"api_key":"fixture","models":[
-            {"id":model,"name":model,"api":api,"enabled":true,"context_window":128000,"max_tokens":2048,"supports_web_search":false}
+            {"id":model,"name":model,"api":api,"enabled":true,"context_window":window,"max_tokens":cap,"supports_web_search":false}
         ]}]);
         deepseek_code_core::data_layout::write_config_file(
             paths.data_dir.join("config/providers.json"),
@@ -308,6 +318,63 @@ async fn pre_turn_and_native_compaction_keep_the_taskget_preview() {
         .unwrap()
         .unwrap();
     assert_eq!(stored[0].output.as_deref(), Some(raw.as_str()));
+}
+
+#[tokio::test]
+async fn shared_window_keeps_tool_results_without_premature_compaction() {
+    let window = 4_194_304;
+    let g = Gateway::with_limits(Protocol::Chat, "/v1", true, window, window).await;
+    g.print(READ, false).await;
+    let calls = g.requests.lock().unwrap();
+    assert_eq!(
+        calls.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        ["turn", "turn"]
+    );
+    // The mock reports 110k input on step one, before the Read result arrives.
+    let next = &calls[1].1;
+    assert!(next.to_string().contains("evidence line"));
+    let output = next["max_tokens"].as_u64().unwrap();
+    assert!(output > 0 && output + 110_000 < u64::from(window));
+    assert!(output < calls[0].1["max_tokens"].as_u64().unwrap());
+}
+
+#[tokio::test]
+async fn shared_window_still_compacts_at_the_real_threshold() {
+    // The same reported 110k now exceeds the default 80% threshold.
+    let g = Gateway::with_limits(Protocol::Chat, "/v1", true, 128_000, 128_000).await;
+    g.print(READ, false).await;
+    g.boundary();
+    let calls = g.requests.lock().unwrap();
+    assert_eq!(
+        calls.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        ["turn", "compaction", "turn"]
+    );
+    assert_eq!(calls[1].1["max_tokens"], 32_768);
+    assert!(calls[1].1.to_string().contains("evidence line"));
+    assert!(calls[2].1.to_string().contains(SUMMARY_TEXT));
+}
+
+#[tokio::test]
+async fn shared_window_compacts_and_resumes_with_the_saved_summary() {
+    let window = 4_194_304;
+    let g = Gateway::with_limits(Protocol::Chat, "/v1", true, window, window).await;
+    g.store
+        .append(&g.id, "user", "Review the findings.")
+        .unwrap();
+    g.store.append(&g.id, "assistant", "Reviewed.").unwrap();
+    g.print("/compact", false).await;
+    g.boundary();
+    g.print(FOLLOW, false).await;
+    let calls = g.requests.lock().unwrap();
+    assert_eq!(
+        calls.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        ["compaction", "turn"]
+    );
+    let body = &calls[0].1;
+    let output = body["max_tokens"].as_u64().unwrap();
+    let input = ContextUsage::from_body(Protocol::Chat.api(), body, None, 0).text_subtotal();
+    assert!(output > 0 && input + output + 1024 <= u64::from(window) * 9 / 10);
+    assert!(calls[1].1.to_string().contains(SUMMARY_TEXT));
 }
 
 #[tokio::test]

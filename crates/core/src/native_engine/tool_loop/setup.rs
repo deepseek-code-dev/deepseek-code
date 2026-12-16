@@ -57,6 +57,7 @@ impl ToolLoopExecutor {
             system_prompt,
             file_editing_slot: None,
             execution_policy: String::new(),
+            output_limit: max_tokens,
             max_tokens,
             max_tool_iterations: crate::config::OrchestrationConfig::max_tool_iterations(),
             response_schema: None,

@@ -254,6 +254,8 @@ pub struct ToolLoopExecutor {
     pub(super) file_editing_slot: Option<crate::prompt::file_editing::Slot>,
     /// Snapshotted per turn, not per request: a resumed executor can use a new mode.
     execution_policy: String,
+    /// Turn ceiling (including --max-tokens) and the budget for the current request.
+    output_limit: u32,
     max_tokens: u32,
     max_tool_iterations: Option<usize>,
     response_schema: Option<Value>,
