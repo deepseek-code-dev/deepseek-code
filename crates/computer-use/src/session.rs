@@ -20,6 +20,7 @@ const SET_VALUE_VERIFY_POLL: Duration = Duration::from_millis(60);
 #[derive(Debug, Clone)]
 struct CachedSnapshot {
     window_id: String,
+    explicit_window: bool,
     window_bounds: Rect,
     has_ax: bool,
     elements: HashMap<usize, (ElementIdentity, bool)>,
@@ -170,6 +171,7 @@ impl CuaSession {
                 key,
                 CachedSnapshot {
                     window_id: snapshot.window_id.clone(),
+                    explicit_window: req.window_id.is_some(),
                     window_bounds: snapshot.window_bounds,
                     has_ax: true,
                     elements,
@@ -191,6 +193,7 @@ impl CuaSession {
                     key,
                     CachedSnapshot {
                         window_id: snapshot.window_id.clone(),
+                        explicit_window: req.window_id.is_some(),
                         window_bounds: snapshot.window_bounds,
                         has_ax: false,
                         elements: HashMap::new(),
@@ -220,6 +223,11 @@ impl CuaSession {
                 "only a screenshot is cached for '{app}' window {}; call getAXState() or get_app_state with include_ax=true", entry.window_id
             )));
         }
+        if self.platform_name() == "linux" && entry.explicit_window && window_id.is_none() {
+            return Err(CuaError::StaleElement(
+                "specify the observed windowId for this element".into(),
+            ));
+        }
         if let Some(id) = window_id.filter(|id| *id != entry.window_id) {
             return Err(CuaError::StaleElement(format!(
                 "indexes for '{app}' belong to window {}, not {id}; refresh the target window's AX tree", entry.window_id
@@ -245,6 +253,29 @@ impl CuaSession {
             .map(|c| (c.window_id.clone(), c.window_bounds))
     }
 
+    async fn pointer_window(
+        &self,
+        app: &str,
+        id: Option<&str>,
+    ) -> CuaResult<Option<(String, Rect)>> {
+        if self.platform_name() != "linux" {
+            return Ok(self.cached_window(app).await);
+        }
+        let cache = self.cache.lock().await;
+        let Some(entry) = cache.get(&Self::cache_key(app)) else {
+            return Ok(None);
+        };
+        if entry.explicit_window && id.is_none() {
+            return Err(CuaError::StaleElement(
+                "specify the observed windowId for pointer input".into(),
+            ));
+        }
+        // Never pair an explicit XID with another window's cached geometry.
+        Ok(id
+            .is_none_or(|id| id == entry.window_id)
+            .then(|| (entry.window_id.clone(), entry.window_bounds)))
+    }
+
     async fn invalidate_app(&self, app: &str) {
         self.cache.lock().await.remove(&Self::cache_key(app));
     }
@@ -263,8 +294,14 @@ impl CuaSession {
                 .await?;
             (Some(id), Some(wid), Some(bounds))
         } else {
-            let cached = self.cached_window(&req.app).await;
-            (None, cached.as_ref().map(|c| c.0.clone()), cached.map(|c| c.1))
+            let cached = self
+                .pointer_window(&req.app, req.window_id.as_deref())
+                .await?;
+            (
+                None,
+                cached.as_ref().map(|c| c.0.clone()),
+                cached.map(|c| c.1),
+            )
         };
 
         if req.window_id.is_none() {
@@ -315,8 +352,14 @@ impl CuaSession {
                 .await?;
             (Some(id), Some(wid), Some(bounds))
         } else {
-            let cached = self.cached_window(&req.app).await;
-            (None, cached.as_ref().map(|c| c.0.clone()), cached.map(|c| c.1))
+            let cached = self
+                .pointer_window(&req.app, req.window_id.as_deref())
+                .await?;
+            (
+                None,
+                cached.as_ref().map(|c| c.0.clone()),
+                cached.map(|c| c.1),
+            )
         };
         if req.window_id.is_none() {
             req.window_id = cached_win_id;
@@ -328,7 +371,10 @@ impl CuaSession {
 
     pub async fn drag(&self, mut req: DragRequest) -> CuaResult<ActionOutcome> {
         Self::check_safety(&req.app)?;
-        let (wid, bounds) = match self.cached_window(&req.app).await {
+        let (wid, bounds) = match self
+            .pointer_window(&req.app, req.window_id.as_deref())
+            .await?
+        {
             Some(pair) => pair,
             None => {
                 let snap = self
@@ -483,6 +529,15 @@ impl CuaSession {
         name: &str,
         args: &Value,
     ) -> CuaResult<ToolDispatchResult> {
+        if self.platform_name() == "linux"
+            && args
+                .get("window_id")
+                .is_some_and(|v| v.as_str().is_none_or(|id| id.trim().is_empty()))
+        {
+            return Err(CuaError::InvalidArgument(
+                "window_id must be a non-empty string".into(),
+            ));
+        }
         match name {
             "list_apps" => {
                 let apps = self.list_apps().await?;

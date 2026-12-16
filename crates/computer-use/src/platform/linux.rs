@@ -1,24 +1,104 @@
-//! Pure Rust Linux Computer Use backend using AT-SPI2 (via `zbus`) and X11 (via `x11rb`).
+//! Linux Computer Use: one local X11 display per backend, AT-SPI2 per process/window.
+
+mod ax;
+mod x11;
 
 use crate::contract::{
-    encode_bgra_to_png, render_ax_tree, validate_png_dimensions, ActionOutcome, AppSnapshot,
-    AppSummary, ClickRequest, CuaError, CuaResult, DragRequest, ElementIdentity, ElementNode,
-    MouseButton, ObserveRequest, PlatformBackend, PressKeyRequest, Rect, ScreenshotPayload,
-    ScrollDirection, ScrollRequest, SecondaryActionRequest, SetValueRequest, TypeTextRequest,
+    render_ax_tree, ActionOutcome, AppSnapshot, AppSummary, ClickRequest, CuaError, CuaResult,
+    DragRequest, ElementIdentity, MouseButton, ObserveRequest, PlatformBackend, PressKeyRequest,
+    Rect, ScrollDirection, ScrollRequest, SecondaryActionRequest, SetValueRequest, TypeTextRequest,
     WindowSummary,
 };
 use async_trait::async_trait;
-use std::collections::HashMap;
-use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, ImageFormat, Window};
-use x11rb::protocol::xtest::ConnectionExt as XTestExt;
-use zbus::zvariant::OwnedObjectPath;
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::time::Duration;
+use x11::{PointerAction, X11WindowInfo, X11};
 
-pub struct LinuxBackend;
+#[derive(Clone)]
+pub struct LinuxBackend {
+    display: Option<String>,
+}
 
 impl LinuxBackend {
     pub fn new() -> Self {
-        Self
+        Self {
+            display: std::env::var("DISPLAY").ok(),
+        }
+    }
+
+    pub fn for_display(display: &str) -> CuaResult<Self> {
+        validate_display(display)?;
+        Ok(Self {
+            display: Some(display.to_owned()),
+        })
+    }
+
+    pub fn display(&self) -> Option<&str> {
+        self.display.as_deref()
+    }
+
+    async fn x11<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&X11) -> CuaResult<T> + Send + 'static,
+    ) -> CuaResult<T> {
+        let display = self.display.clone().ok_or_else(|| {
+            CuaError::Platform(
+                "DISPLAY is unset; pass a trusted local X11 display such as :77 to cua_js".into(),
+            )
+        })?;
+        validate_display(&display)?;
+        tokio::task::spawn_blocking(move || f(&X11::connect(display)?))
+            .await
+            .map_err(|e| CuaError::Platform(format!("X11 task failed: {e}")))?
+    }
+
+    async fn resolve(&self, app: &str, id: Option<&str>) -> CuaResult<X11WindowInfo> {
+        let app = app.to_owned();
+        let id = id.map(str::to_owned);
+        self.x11(move |x| x.resolve_x11_window(&app, id.as_deref()))
+            .await
+    }
+
+    async fn element(
+        &self,
+        app: &str,
+        id: Option<&str>,
+        target: &ElementIdentity,
+    ) -> CuaResult<ax::Target> {
+        let win = self.resolve(app, id).await?;
+        ax::verify(&win, target).await
+    }
+
+    async fn pointer(
+        &self,
+        app: &str,
+        id: Option<&str>,
+        bounds: Option<Rect>,
+        action: PointerAction,
+    ) -> CuaResult<ActionOutcome> {
+        let app = app.to_owned();
+        let id = id.map(str::to_owned);
+        self.x11(move |x| x.pointer(&app, id.as_deref(), bounds, action))
+            .await?;
+        Ok(delivered("sent guarded X11 XTEST pointer input"))
+    }
+}
+
+fn validate_display(value: &str) -> CuaResult<()> {
+    let valid_number = |s: &str| s.bytes().all(|c| c.is_ascii_digit()) && s.parse::<u16>().is_ok();
+    if value
+        .strip_prefix(':')
+        .is_some_and(|s| match s.split_once('.') {
+            None => valid_number(s),
+            Some((display, screen)) => valid_number(display) && valid_number(screen),
+        })
+    {
+        Ok(())
+    } else {
+        Err(CuaError::InvalidArgument(
+            "expected a local X11 display :N[.screen], e.g. :77".into(),
+        ))
     }
 }
 
@@ -28,279 +108,13 @@ impl Default for LinuxBackend {
     }
 }
 
-#[derive(Debug, Clone)]
-struct X11WindowInfo {
-    window: Window,
-    pid: u32,
-    title: String,
-    wm_class: String,
-    bounds: Rect,
-}
-
-fn atom(conn: &impl Connection, name: &[u8]) -> CuaResult<u32> {
-    conn.intern_atom(false, name)
-        .map_err(|e| CuaError::Platform(format!("intern_atom failed: {e}")))?
-        .reply()
-        .map(|r| r.atom)
-        .map_err(|e| CuaError::Platform(format!("intern_atom reply failed: {e}")))
-}
-
-fn get_string_prop(conn: &impl Connection, win: Window, prop: u32) -> String {
-    let Ok(cookie) = conn.get_property(false, win, prop, AtomEnum::ANY, 0, 1024) else {
-        return String::new();
-    };
-    let Ok(reply) = cookie.reply() else {
-        return String::new();
-    };
-    String::from_utf8_lossy(&reply.value)
-        .trim_matches('\0')
-        .to_string()
-}
-
-fn get_u32_prop(conn: &impl Connection, win: Window, prop: u32) -> Option<u32> {
-    let reply = conn
-        .get_property(false, win, prop, AtomEnum::CARDINAL, 0, 1)
-        .ok()?
-        .reply()
-        .ok()?;
-    // Bind the value first: the iterator borrows `reply`, and a temporary in
-    // the tail expression would outlive it.
-    let value = reply.value32()?.next();
-    value
-}
-
-fn list_x11_windows() -> CuaResult<Vec<X11WindowInfo>> {
-    let (conn, screen_num) = x11rb::connect(None)
-        .map_err(|e| CuaError::Platform(format!("X11 connect failed (is DISPLAY set?): {e}")))?;
-    let root = conn.setup().roots[screen_num].root;
-    let client_list_atom = atom(&conn, b"_NET_CLIENT_LIST")?;
-    let net_wm_name = atom(&conn, b"_NET_WM_NAME")?;
-    let net_wm_pid = atom(&conn, b"_NET_WM_PID")?;
-    let wm_class_atom = atom(&conn, b"WM_CLASS")?;
-
-    let reply = conn
-        .get_property(false, root, client_list_atom, AtomEnum::WINDOW, 0, 4096)
-        .map_err(|e| CuaError::Platform(format!("get _NET_CLIENT_LIST failed: {e}")))?
-        .reply()
-        .map_err(|e| CuaError::Platform(format!("_NET_CLIENT_LIST reply failed: {e}")))?;
-
-    let mut out = Vec::new();
-    let Some(ids) = reply.value32() else {
-        return Ok(out);
-    };
-    for win in ids {
-        let Ok(geom) = conn.get_geometry(win).and_then(|c| Ok(c.reply())) else {
-            continue;
-        };
-        let Ok(geom) = geom else { continue };
-        let Ok(trans) = conn
-            .translate_coordinates(win, root, 0, 0)
-            .and_then(|c| Ok(c.reply()))
-        else {
-            continue;
-        };
-        let Ok(trans) = trans else { continue };
-        let bounds = Rect {
-            x: trans.dst_x as i32,
-            y: trans.dst_y as i32,
-            width: geom.width as i32,
-            height: geom.height as i32,
-        };
-        if !bounds.meets_screenshot_threshold() {
-            continue;
-        }
-        let mut title = get_string_prop(&conn, win, net_wm_name);
-        if title.is_empty() {
-            title = get_string_prop(&conn, win, AtomEnum::WM_NAME.into());
-        }
-        let wm_class = get_string_prop(&conn, win, wm_class_atom);
-        let pid = get_u32_prop(&conn, win, net_wm_pid).unwrap_or(0);
-        out.push(X11WindowInfo {
-            window: win,
-            pid,
-            title,
-            wm_class,
-            bounds,
-        });
+fn delivered(summary: &str) -> ActionOutcome {
+    ActionOutcome {
+        delivered: true,
+        summary: summary.into(),
+        note: None,
+        snapshot: None,
     }
-    Ok(out)
-}
-
-fn resolve_x11_window(app: &str) -> CuaResult<X11WindowInfo> {
-    let windows = list_x11_windows()?;
-    let q = app.trim().to_ascii_lowercase();
-    if let Ok(pid) = q.parse::<u32>() {
-        if let Some(w) = windows.iter().find(|w| w.pid == pid) {
-            return Ok(w.clone());
-        }
-    }
-    for w in &windows {
-        if w.wm_class.to_ascii_lowercase().contains(&q) || w.title.to_ascii_lowercase().contains(&q)
-        {
-            return Ok(w.clone());
-        }
-    }
-    Err(CuaError::NotFound(format!(
-        "no X11 window matching '{app}'"
-    )))
-}
-
-fn capture_x11_window_png(win: Window, bounds: Rect) -> CuaResult<ScreenshotPayload> {
-    let (conn, _) = x11rb::connect(None)
-        .map_err(|e| CuaError::Platform(format!("X11 connect failed: {e}")))?;
-    let w = u16::try_from(bounds.width)
-        .map_err(|_| CuaError::Platform("window width out of u16 range".into()))?;
-    let h = u16::try_from(bounds.height)
-        .map_err(|_| CuaError::Platform("window height out of u16 range".into()))?;
-    let img = conn
-        .get_image(ImageFormat::Z_PIXMAP, win, 0, 0, w, h, u32::MAX)
-        .map_err(|e| CuaError::Platform(format!("X11 GetImage failed: {e}")))?
-        .reply()
-        .map_err(|e| CuaError::Platform(format!("X11 GetImage reply failed: {e}")))?;
-    let png_bytes = encode_bgra_to_png(w as u32, h as u32, &img.data)?;
-    let (pw, ph) = validate_png_dimensions(&png_bytes)?;
-    Ok(ScreenshotPayload {
-        png_bytes,
-        width: pw,
-        height: ph,
-        mime_type: "image/png".to_string(),
-    })
-}
-
-async fn connect_atspi_bus() -> CuaResult<zbus::Connection> {
-    let session = zbus::Connection::session()
-        .await
-        .map_err(|e| CuaError::Platform(format!("D-Bus session connect failed: {e}")))?;
-    let proxy = zbus::Proxy::new(
-        &session,
-        "org.a11y.Bus",
-        "/org/a11y/bus",
-        "org.a11y.Bus",
-    )
-    .await
-    .map_err(|e| CuaError::Platform(format!("org.a11y.Bus proxy failed: {e}")))?;
-    let addr: String = proxy
-        .call("GetAddress", &())
-        .await
-        .map_err(|e| CuaError::Platform(format!("AT-SPI2 GetAddress failed: {e}")))?;
-    zbus::connection::Builder::address(addr.as_str())
-        .map_err(|e| CuaError::Platform(format!("invalid AT-SPI2 bus address: {e}")))?
-        .build()
-        .await
-        .map_err(|e| CuaError::Platform(format!("AT-SPI2 bus connect failed: {e}")))
-}
-
-async fn walk_atspi_app(
-    app_name: &str,
-    win_bounds: Rect,
-    max_nodes: usize,
-    max_depth: usize,
-) -> CuaResult<(Vec<ElementNode>, bool)> {
-    let conn = connect_atspi_bus().await?;
-    let root = zbus::Proxy::new(
-        &conn,
-        "org.a11y.atspi.Registry",
-        "/org/a11y/atspi/accessible/root",
-        "org.a11y.atspi.Accessible",
-    )
-    .await
-    .map_err(|e| CuaError::Platform(format!("AT-SPI2 root proxy failed: {e}")))?;
-
-    let child_count: i32 = root.get_property("ChildCount").await.unwrap_or(0);
-    let target_lower = app_name.to_ascii_lowercase();
-    let mut matched: Option<(String, OwnedObjectPath)> = None;
-
-    for idx in 0..child_count {
-        let Ok((bus, path)): Result<(String, OwnedObjectPath), _> =
-            root.call("GetChildAtIndex", &(idx,)).await
-        else {
-            continue;
-        };
-        let Ok(p) = zbus::Proxy::new(&conn, bus.as_str(), path.as_str(), "org.a11y.atspi.Accessible").await else {
-            continue;
-        };
-        let name: String = p.get_property("Name").await.unwrap_or_default();
-        if name.to_ascii_lowercase().contains(&target_lower) {
-            matched = Some((bus, path));
-            break;
-        }
-    }
-
-    let Some((bus_name, root_path)) = matched else {
-        return Ok((Vec::new(), false));
-    };
-
-    let mut nodes = Vec::new();
-    let mut truncated = false;
-    let mut stack: Vec<(String, OwnedObjectPath, usize)> = vec![(bus_name, root_path, 0)];
-
-    while let Some((bus, path, depth)) = stack.pop() {
-        if nodes.len() >= max_nodes {
-            truncated = true;
-            break;
-        }
-        if depth > max_depth {
-            truncated = true;
-            continue;
-        }
-        let Ok(acc) =
-            zbus::Proxy::new(&conn, bus.as_str(), path.as_str(), "org.a11y.atspi.Accessible").await
-        else {
-            continue;
-        };
-        let name: String = acc.get_property("Name").await.unwrap_or_default();
-        let role: String = acc.call("GetRoleName", &()).await.unwrap_or_else(|_| "element".into());
-        let is_password = role.eq_ignore_ascii_case("password text");
-        let count: i32 = acc.get_property("ChildCount").await.unwrap_or(0);
-
-        let frame = if let Ok(comp) =
-            zbus::Proxy::new(&conn, bus.as_str(), path.as_str(), "org.a11y.atspi.Component").await
-        {
-            if let Ok((x, y, w, h)) = comp.call::<_, _, (i32, i32, i32, i32)>("GetExtents", &(0u32,)).await {
-                Rect {
-                    x: x - win_bounds.x,
-                    y: y - win_bounds.y,
-                    width: w,
-                    height: h,
-                }
-            } else {
-                Rect::default()
-            }
-        } else {
-            Rect::default()
-        };
-
-        let index = nodes.len();
-        nodes.push(ElementNode {
-            index,
-            depth,
-            role: role.clone(),
-            name,
-            value: None,
-            automation_id: String::new(),
-            runtime_id: format!("{bus}:{path}"),
-            frame,
-            actions: Vec::new(),
-            focused: false,
-            enabled: true,
-            editable: role.contains("text") || role.contains("entry"),
-            is_password,
-        });
-
-        if depth < max_depth {
-            let mut children = Vec::new();
-            for i in 0..count.min(256) {
-                if let Ok((cbus, cpath)) = acc.call::<_, _, (String, OwnedObjectPath)>("GetChildAtIndex", &(i,)).await {
-                    children.push((cbus, cpath));
-                }
-            }
-            for (cbus, cpath) in children.into_iter().rev() {
-                stack.push((cbus, cpath, depth + 1));
-            }
-        }
-    }
-
-    Ok((nodes, truncated))
 }
 
 #[async_trait]
@@ -309,92 +123,116 @@ impl PlatformBackend for LinuxBackend {
         "linux"
     }
 
-    async fn list_apps(&self) -> CuaResult<Vec<AppSummary>> {
-        tokio::task::spawn_blocking(|| {
-            let windows = list_x11_windows()?;
-            let mut by_pid: HashMap<u32, AppSummary> = HashMap::new();
-            for w in windows {
-                let name = if !w.wm_class.is_empty() {
-                    w.wm_class.clone()
-                } else {
-                    w.title.clone()
-                };
-                let entry = by_pid.entry(w.pid).or_insert_with(|| AppSummary {
-                    name: name.clone(),
-                    pid: w.pid,
-                    bundle_id: None,
-                    process_name: Some(name),
-                    window_count: 0,
-                });
-                entry.window_count += 1;
+    async fn diagnostics(&self) -> CuaResult<serde_json::Value> {
+        let mut hints = Vec::new();
+        let windows = self.x11(X11::list_x11_windows).await;
+        let mut ax_available = None;
+        let mut matching_process = None;
+        match &windows {
+            Err(err) => hints.push(format!(
+                "{err}. Check local display, Xauthority and EWMH window manager."
+            )),
+            Ok(wins) => {
+                match tokio::time::timeout(Duration::from_secs(3), ax::registered(wins)).await {
+                    Ok(Ok(registered)) => {
+                        ax_available = Some(true);
+                        matching_process = Some(registered);
+                        if !registered {
+                            hints.push("No matching AT-SPI2 process; enable the application's accessibility bridge. Screenshots may still work.".into());
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        ax_available = Some(false);
+                        hints.push(format!(
+                            "{err}; check the session D-Bus. Screenshots may still work."
+                        ));
+                    }
+                    Err(_) => {
+                        ax_available = Some(false);
+                        hints.push("AT-SPI2 registry timed out; check the session D-Bus.".into());
+                    }
+                }
             }
-            Ok(by_pid.into_values().collect())
-        })
-        .await
-        .map_err(|e| CuaError::Platform(format!("list_apps failed: {e}")))?
+        }
+        Ok(
+            json!({"platform":"linux", "display":self.display, "ready":windows.is_ok(),
+            "x11_ready":windows.is_ok(), "atspi_bus":ax_available, "atspi_matching_process":matching_process, "hints":hints}),
+        )
     }
 
-    async fn list_windows(&self, _app: &str) -> CuaResult<Vec<WindowSummary>> {
-        Err(CuaError::Unsupported(
-            "list_windows is not supported on Linux; pass app directly to get_app_state".into(),
-        ))
+    async fn list_apps(&self) -> CuaResult<Vec<AppSummary>> {
+        let mut by_pid = BTreeMap::new();
+        for w in self.x11(X11::list_x11_windows).await? {
+            let s = w.summary;
+            let entry = by_pid.entry(s.pid).or_insert_with(|| AppSummary {
+                name: s.app_name.clone(),
+                pid: s.pid,
+                bundle_id: None,
+                process_name: Some(s.app_name),
+                window_count: 0,
+            });
+            entry.window_count += 1;
+        }
+        Ok(by_pid.into_values().collect())
+    }
+
+    async fn list_windows(&self, app: &str) -> CuaResult<Vec<WindowSummary>> {
+        Ok(self
+            .x11(X11::list_x11_windows)
+            .await?
+            .into_iter()
+            .filter(|w| w.matches(app))
+            .map(|w| w.summary)
+            .collect())
     }
 
     async fn get_app_state(&self, req: &ObserveRequest) -> CuaResult<AppSnapshot> {
-        if req.window_id.is_some() {
-            return Err(CuaError::Unsupported(
-                "window_id targeting is not supported on Linux".into(),
-            ));
-        }
-        let app_query = req.app.clone();
-        let win = tokio::task::spawn_blocking(move || resolve_x11_window(&app_query))
-            .await
-            .map_err(|e| CuaError::Platform(format!("resolve_x11_window failed: {e}")))??;
-
+        let win = self.resolve(&req.app, req.window_id.as_deref()).await?;
         let mut notes = Vec::new();
-        let (elements, tree_truncated, rendered_tree) = if req.include_ax {
-            match walk_atspi_app(&req.app, win.bounds, req.effective_max_nodes(), req.max_tree_depth).await {
-                Ok((els, trunc)) => {
-                    let rendered = render_ax_tree(&els, req.text_limit, trunc);
-                    (els, trunc, rendered)
-                }
-                Err(err) => {
-                    notes.push(format!("AT-SPI2 tree unavailable: {err}"));
-                    (Vec::new(), false, String::new())
-                }
-            }
-        } else {
-            (Vec::new(), false, String::new())
-        };
-
-        let screenshot = if req.include_screenshot {
-            let w_id = win.window;
-            let bounds = win.bounds;
-            match tokio::task::spawn_blocking(move || capture_x11_window_png(w_id, bounds)).await {
-                Ok(Ok(shot)) => Some(shot),
-                Ok(Err(err)) => {
-                    notes.push(format!("screenshot unavailable: {err}"));
-                    None
-                }
-                Err(err) => {
-                    notes.push(format!("screenshot task failed: {err}"));
-                    None
+        let (elements, tree_truncated) = if req.include_ax {
+            match tokio::time::timeout(
+                Duration::from_secs(10),
+                ax::walk_atspi_app(&win, req.effective_max_nodes(), req.max_tree_depth),
+            )
+            .await
+            {
+                Ok(Ok(tree)) => tree,
+                result => {
+                    let reason = match result {
+                        Ok(Err(err)) => err.to_string(),
+                        _ => "timed out".into(),
+                    };
+                    notes.push(format!("AT-SPI2 tree unavailable: {reason}. Check the session bus and application accessibility bridge."));
+                    (Vec::new(), false)
                 }
             }
         } else {
-            None
+            (Vec::new(), false)
         };
-
+        let rendered_tree = render_ax_tree(&elements, req.text_limit, tree_truncated);
+        let expected = win.clone();
+        let capture = req.include_screenshot;
+        let shot = self
+            .x11(move |x| {
+                x.recheck(&expected)?;
+                Ok(capture.then(|| x.capture(&expected)))
+            })
+            .await?;
+        let screenshot = match shot {
+            Some(Err(err)) => {
+                notes.push(format!("screenshot unavailable: {err}"));
+                None
+            }
+            Some(Ok(image)) => Some(image),
+            None => None,
+        };
+        let s = win.summary;
         Ok(AppSnapshot {
-            app: if !win.wm_class.is_empty() {
-                win.wm_class
-            } else {
-                win.title.clone()
-            },
-            pid: win.pid,
-            window_id: format!("0x{:x}", win.window),
-            window_title: win.title,
-            window_bounds: win.bounds,
+            app: s.app_name,
+            pid: s.pid,
+            window_id: s.window_id,
+            window_title: s.title,
+            window_bounds: s.bounds,
             include_ax: req.include_ax,
             include_screenshot: req.include_screenshot,
             tree_truncated,
@@ -409,76 +247,36 @@ impl PlatformBackend for LinuxBackend {
         &self,
         req: &ClickRequest,
         target: Option<&ElementIdentity>,
-        window_bounds: Option<Rect>,
+        bounds: Option<Rect>,
     ) -> CuaResult<ActionOutcome> {
-        if let Some(ident) = target {
-            if let Some((bus, path)) = ident.runtime_id.split_once(':') {
-                if let Ok(conn) = connect_atspi_bus().await {
-                    if let Ok(act) =
-                        zbus::Proxy::new(&conn, bus, path, "org.a11y.atspi.Action").await
-                    {
-                        if act.call::<_, _, bool>("DoAction", &(0i32,)).await.is_ok() {
-                            return Ok(ActionOutcome {
-                                delivered: true,
-                                summary: format!("invoked AT-SPI2 action 0 on element_index {}", ident.index),
-                                note: None,
-                                snapshot: None,
-                            });
-                        }
-                    }
-                }
+        if let Some(target) = target {
+            if !matches!(req.button, MouseButton::Left) || req.click_count != 1 {
+                return Err(CuaError::Unsupported(
+                    "AT-SPI2 supports single primary clicks only".into(),
+                ));
             }
+            return self
+                .element(&req.app, req.window_id.as_deref(), target)
+                .await?
+                .invoke(None)
+                .await;
         }
-
-        let bounds = match window_bounds {
-            Some(b) => b,
-            None => {
-                let app_q = req.app.clone();
-                tokio::task::spawn_blocking(move || resolve_x11_window(&app_q).map(|w| w.bounds))
-                    .await
-                    .map_err(|e| CuaError::Platform(e.to_string()))??
-            }
+        let button = match req.button {
+            MouseButton::Left => 1,
+            MouseButton::Middle => 2,
+            MouseButton::Right => 3,
         };
-        let (rx, ry) = if let Some(ident) = target {
-            ident.bounds.center()
-        } else {
-            (
-                req.x.ok_or_else(|| CuaError::InvalidArgument("x required".into()))?,
-                req.y.ok_or_else(|| CuaError::InvalidArgument("y required".into()))?,
-            )
-        };
-        let abs_x = (bounds.x + rx) as i16;
-        let abs_y = (bounds.y + ry) as i16;
-        let detail = match req.button {
-            MouseButton::Left => 1u8,
-            MouseButton::Middle => 2u8,
-            MouseButton::Right => 3u8,
-        };
-        let clicks = req.click_count.max(1);
-        tokio::task::spawn_blocking(move || {
-            let (conn, screen_num) = x11rb::connect(None)
-                .map_err(|e| CuaError::Platform(format!("X11 connect failed: {e}")))?;
-            let root = conn.setup().roots[screen_num].root;
-            conn.xtest_fake_input(6, 0, 0, root, abs_x, abs_y, 0)
-                .map_err(|e| CuaError::Platform(format!("XTEST MotionNotify failed: {e}")))?;
-            for _ in 0..clicks {
-                conn.xtest_fake_input(4, detail, 0, root, abs_x, abs_y, 0)
-                    .map_err(|e| CuaError::Platform(format!("XTEST ButtonPress failed: {e}")))?;
-                conn.xtest_fake_input(5, detail, 0, root, abs_x, abs_y, 0)
-                    .map_err(|e| CuaError::Platform(format!("XTEST ButtonRelease failed: {e}")))?;
-            }
-            let _ = conn.flush();
-            Ok::<_, CuaError>(())
-        })
+        let point = req
+            .x
+            .zip(req.y)
+            .ok_or_else(|| CuaError::InvalidArgument("x and y required".into()))?;
+        self.pointer(
+            &req.app,
+            req.window_id.as_deref(),
+            bounds,
+            PointerAction::Buttons(Some(point), button, req.click_count),
+        )
         .await
-        .map_err(|e| CuaError::Platform(e.to_string()))??;
-
-        Ok(ActionOutcome {
-            delivered: true,
-            summary: format!("clicked ({rx},{ry}) via X11 XTEST"),
-            note: None,
-            snapshot: None,
-        })
     }
 
     async fn perform_secondary_action(
@@ -486,135 +284,66 @@ impl PlatformBackend for LinuxBackend {
         req: &SecondaryActionRequest,
         target: &ElementIdentity,
     ) -> CuaResult<ActionOutcome> {
-        let (bus, path) = target.runtime_id.split_once(':').ok_or_else(|| {
-            CuaError::StaleElement("missing AT-SPI2 runtime_id for secondary action".into())
-        })?;
-        let conn = connect_atspi_bus().await?;
-        let act = zbus::Proxy::new(&conn, bus, path, "org.a11y.atspi.Action")
+        self.element(&req.app, req.window_id.as_deref(), target)
+            .await?
+            .invoke(Some(&req.action))
             .await
-            .map_err(|e| CuaError::Platform(format!("AT-SPI2 Action proxy failed: {e}")))?;
-        let count: i32 = act.get_property("NActions").await.unwrap_or(0);
-        for i in 0..count {
-            let name: String = act.call("GetName", &(i,)).await.unwrap_or_default();
-            if name.eq_ignore_ascii_case(&req.action) {
-                let _: bool = act
-                    .call("DoAction", &(i,))
-                    .await
-                    .map_err(|e| CuaError::Platform(format!("AT-SPI2 DoAction failed: {e}")))?;
-                return Ok(ActionOutcome {
-                    delivered: true,
-                    summary: format!("invoked AT-SPI2 action '{}' on element_index {}", req.action, target.index),
-                    note: None,
-                    snapshot: None,
-                });
-            }
-        }
-        Err(CuaError::InvalidArgument(format!(
-            "'{}' is not a valid secondary action for element_index {}",
-            req.action, target.index
-        )))
     }
 
     async fn scroll(
         &self,
         req: &ScrollRequest,
         target: Option<&ElementIdentity>,
-        window_bounds: Option<Rect>,
+        bounds: Option<Rect>,
     ) -> CuaResult<ActionOutcome> {
-        let bounds = match window_bounds {
-            Some(b) => b,
-            None => {
-                let app_q = req.app.clone();
-                tokio::task::spawn_blocking(move || resolve_x11_window(&app_q).map(|w| w.bounds))
-                    .await
-                    .map_err(|e| CuaError::Platform(e.to_string()))??
+        let point = if let Some(target) = target {
+            self.element(&req.app, req.window_id.as_deref(), target)
+                .await?;
+            if !target.bounds.is_valid() {
+                return Err(CuaError::StaleElement("missing element bounds".into()));
             }
-        };
-        let (rx, ry) = if let Some(ident) = target {
-            ident.bounds.center()
+            Some(target.bounds.center())
         } else {
-            (
-                req.x.unwrap_or(bounds.width / 2),
-                req.y.unwrap_or(bounds.height / 2),
-            )
-        };
-        let abs_x = (bounds.x + rx) as i16;
-        let abs_y = (bounds.y + ry) as i16;
-        let button = match req.direction {
-            ScrollDirection::Up => 4u8,
-            ScrollDirection::Down => 5u8,
-            ScrollDirection::Left => 6u8,
-            ScrollDirection::Right => 7u8,
-        };
-        let steps = (req.pages * 3.0).round().max(1.0) as usize;
-        tokio::task::spawn_blocking(move || {
-            let (conn, screen_num) = x11rb::connect(None)
-                .map_err(|e| CuaError::Platform(format!("X11 connect failed: {e}")))?;
-            let root = conn.setup().roots[screen_num].root;
-            let _ = conn.xtest_fake_input(6, 0, 0, root, abs_x, abs_y, 0);
-            for _ in 0..steps {
-                conn.xtest_fake_input(4, button, 0, root, abs_x, abs_y, 0)
-                    .map_err(|e| CuaError::Platform(format!("XTEST scroll press failed: {e}")))?;
-                conn.xtest_fake_input(5, button, 0, root, abs_x, abs_y, 0)
-                    .map_err(|e| CuaError::Platform(format!("XTEST scroll release failed: {e}")))?;
+            match (req.x, req.y) {
+                (None, None) => None,
+                (Some(x), Some(y)) => Some((x, y)),
+                _ => return Err(CuaError::InvalidArgument("provide both x and y".into())),
             }
-            let _ = conn.flush();
-            Ok::<_, CuaError>(())
-        })
+        };
+        let button = match req.direction {
+            ScrollDirection::Up => 4,
+            ScrollDirection::Down => 5,
+            ScrollDirection::Left => 6,
+            ScrollDirection::Right => 7,
+        };
+        self.pointer(
+            &req.app,
+            req.window_id.as_deref(),
+            bounds,
+            PointerAction::Buttons(point, button, (req.pages * 3.).round().max(1.) as u32),
+        )
         .await
-        .map_err(|e| CuaError::Platform(e.to_string()))??;
-
-        Ok(ActionOutcome {
-            delivered: true,
-            summary: format!("scrolled {:?} ({} steps) via X11 XTEST", req.direction, steps),
-            note: None,
-            snapshot: None,
-        })
     }
 
-    async fn drag(&self, req: &DragRequest, window_bounds: Rect) -> CuaResult<ActionOutcome> {
-        let sx = (window_bounds.x + req.from_x) as i16;
-        let sy = (window_bounds.y + req.from_y) as i16;
-        let ex = (window_bounds.x + req.to_x) as i16;
-        let ey = (window_bounds.y + req.to_y) as i16;
-        tokio::task::spawn_blocking(move || {
-            let (conn, screen_num) = x11rb::connect(None)
-                .map_err(|e| CuaError::Platform(format!("X11 connect failed: {e}")))?;
-            let root = conn.setup().roots[screen_num].root;
-            conn.xtest_fake_input(6, 0, 0, root, sx, sy, 0)
-                .map_err(|e| CuaError::Platform(e.to_string()))?;
-            conn.xtest_fake_input(4, 1, 0, root, sx, sy, 0)
-                .map_err(|e| CuaError::Platform(e.to_string()))?;
-            conn.xtest_fake_input(6, 0, 0, root, ex, ey, 0)
-                .map_err(|e| CuaError::Platform(e.to_string()))?;
-            conn.xtest_fake_input(5, 1, 0, root, ex, ey, 0)
-                .map_err(|e| CuaError::Platform(e.to_string()))?;
-            let _ = conn.flush();
-            Ok::<_, CuaError>(())
-        })
+    async fn drag(&self, req: &DragRequest, bounds: Rect) -> CuaResult<ActionOutcome> {
+        self.pointer(
+            &req.app,
+            req.window_id.as_deref(),
+            Some(bounds),
+            PointerAction::Drag((req.from_x, req.from_y), (req.to_x, req.to_y)),
+        )
         .await
-        .map_err(|e| CuaError::Platform(e.to_string()))??;
-
-        Ok(ActionOutcome {
-            delivered: true,
-            summary: format!(
-                "dragged from ({},{}) to ({},{}) via X11 XTEST",
-                req.from_x, req.from_y, req.to_x, req.to_y
-            ),
-            note: None,
-            snapshot: None,
-        })
     }
 
-    async fn type_text(&self, _req: &TypeTextRequest) -> CuaResult<ActionOutcome> {
+    async fn type_text(&self, _: &TypeTextRequest) -> CuaResult<ActionOutcome> {
         Err(CuaError::Unsupported(
-            "Linux type_text requires an editable element via set_value or X11 keymap mapping".into(),
+            "Use setValue on a verified AT-SPI2 editable element".into(),
         ))
     }
 
-    async fn press_key(&self, _req: &PressKeyRequest) -> CuaResult<ActionOutcome> {
+    async fn press_key(&self, _: &PressKeyRequest) -> CuaResult<ActionOutcome> {
         Err(CuaError::Unsupported(
-            "Linux press_key requires X11 keysym-to-keycode mapping (not yet bound)".into(),
+            "Linux global keyboard input is not window-directed".into(),
         ))
     }
 
@@ -623,49 +352,59 @@ impl PlatformBackend for LinuxBackend {
         req: &SetValueRequest,
         target: &ElementIdentity,
     ) -> CuaResult<ActionOutcome> {
-        let (bus, path) = target.runtime_id.split_once(':').ok_or_else(|| {
-            CuaError::StaleElement("missing AT-SPI2 runtime_id for set_value".into())
-        })?;
-        let conn = connect_atspi_bus().await?;
-        let editable = zbus::Proxy::new(&conn, bus, path, "org.a11y.atspi.EditableText")
+        self.element(&req.app, req.window_id.as_deref(), target)
+            .await?
+            .set_value(&req.value)
             .await
-            .map_err(|e| CuaError::Platform(format!("AT-SPI2 EditableText proxy failed: {e}")))?;
-        let ok: bool = editable
-            .call("SetTextContents", &(req.value.as_str(),))
-            .await
-            .map_err(|e| CuaError::Platform(format!("AT-SPI2 SetTextContents failed: {e}")))?;
-        if !ok {
-            return Err(CuaError::Platform("AT-SPI2 SetTextContents returned false".into()));
-        }
-        Ok(ActionOutcome {
-            delivered: true,
-            summary: format!("set value on element_index {} via AT-SPI2 EditableText", target.index),
-            note: None,
-            snapshot: None,
-        })
     }
 
     async fn read_element_value(
         &self,
-        _app: &str,
-        _window_id: Option<&str>,
+        app: &str,
+        id: Option<&str>,
         target: &ElementIdentity,
     ) -> CuaResult<Option<String>> {
         if target.is_password {
             return Ok(None);
         }
-        let Some((bus, path)) = target.runtime_id.split_once(':') else {
-            return Ok(None);
-        };
-        let conn = connect_atspi_bus().await?;
-        let text = zbus::Proxy::new(&conn, bus, path, "org.a11y.atspi.Text")
-            .await
-            .map_err(|e| CuaError::Platform(e.to_string()))?;
-        let count: i32 = text.get_property("CharacterCount").await.unwrap_or(0);
-        let content: String = text
-            .call("GetText", &(0i32, count))
-            .await
-            .map_err(|e| CuaError::Platform(e.to_string()))?;
-        Ok(Some(content))
+        self.element(app, id, target).await?.read().await.map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_displays_only() {
+        for bad in [
+            "",
+            ":",
+            ":.1",
+            ":77.",
+            ":+7",
+            ":7.0.0",
+            " :77",
+            ":77\n",
+            ":65536",
+            "host:77",
+            "localhost:77",
+            "unix/:77",
+        ] {
+            assert!(LinuxBackend::for_display(bad).is_err(), "{bad}");
+        }
+        for good in [":77", ":77.1"] {
+            assert_eq!(
+                LinuxBackend::for_display(good).unwrap().display(),
+                Some(good)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unset_display_is_not_ready() {
+        let backend = LinuxBackend { display: None };
+        assert_eq!(backend.diagnostics().await.unwrap()["ready"], false);
+        assert!(backend.list_apps().await.is_err());
     }
 }

@@ -14,7 +14,7 @@ DeepSeek Code 内置两套职责分明的桌面自动化 crate，均默认作为
 | 平台 | 实现技术 | 核心能力 | 当前验证状态 |
 | --- | --- | --- | --- |
 | **Windows** | Win32 + COM `IUIAutomation` + `PrintWindow(PW_RENDERFULLCONTENT)` + UIPI 完整性检查 + `CreateDesktopW` 独立后台桌面 | `list_apps`、`list_windows`、`get_app_state`（含 `include_ax` / `include_screenshot`）、`click`、`perform_secondary_action`、`scroll`、`drag`、`type_text`、`press_key`（支持单键与 `Ctrl+S`/`Ctrl+Shift+Z`/`Alt+F4`/`Win+R` 等组合键）、`set_value`（写后 600ms 校验）、`create_desktop`/`launch_in_desktop`/`close_desktop` | 已在本机 Windows 编译并通过跨平台契约单测 + 独立后台桌面真机实测。 |
-| **Linux** | `zbus`（AT-SPI2 D-Bus）+ `x11rb`（X11 窗口几何、`GetImage` 截图、XTEST 输入） | 核心 9 工具（`list_windows` / `window_id` 明确返回 `Unsupported`） | 跨平台契约与会话逻辑已验证；**未在原生 Linux X11/AT-SPI2 桌面真机实测**。 |
+| **Linux** | `zbus`（AT-SPI2 D-Bus）+ `x11rb`（本地 X11、EWMH、Composite、XTEST） | 支持按 PID、`list_windows` 和 `window_id` 选窗、AX、窗口截图、控件操作与受限指针输入。不支持 `press_key`、`type_text` 或原生 Wayland。 | 隔离桌面验收见 `crates/core/tests/cua_linux_x11.rs`。 |
 | **macOS** | `ApplicationServices`（`AXUIElement` FFI）+ `CoreGraphics`（`CGWindowListCopyWindowInfo`、`CGWindowListCreateImage`、`CGEvent::post_to_pid`）+ `CGVirtualDisplay` Objective-C shim | 核心 10 工具（`press_key` 支持 `Cmd+C`/`Ctrl+Shift+Z` 等组合键）+ 虚拟显示器独立后台桌面 | 跨平台契约与会话逻辑已验证；**未在 macOS 14+ 真机实测**。 |
 
 ---
@@ -46,6 +46,16 @@ await app.getScreenshot();
 如需清空 JS 变量和已缓存的 `element_index` 快照，调用 `cua_js_reset` 即可。
 
 > **TUI 与模型输出格式**：`dcl` 终端中 `cua_js` 折叠标题会预览执行代码（`● #N cua_js(code…) (click to expand)`），点击展开后完整显示多行代码与格式化后的纯文本输出；发送给大模型的 `function_call_output` 也自动转换为干净纯文本（去除 `fresh_vm`、`mime_type: null`、`screenshot_path: null`、`tool_calls` 等冗余元数据字段）。
+
+### Linux：选择可信的本机 X11
+
+`display` 是 `cua_js` 顶层参数，不是 `getApp` 选项。首次省略时使用进程的 `DISPLAY`，之后省略沿用当前选择。仅接受本机 `:N` 或 `:N.screen`，只走 Unix socket，不搜索或回退。切换会丢弃 JS 变量、截图缓存、AX 索引和 diff；`cua_js_reset` 恢复初始选择。不会设置环境变量或代办授权，进程仍需有该显示的 Xauthority 和对应的会话 D-Bus 访问权。
+
+```json
+{"display":":77","code":"return await cua.diagnostics()"}
+```
+
+`ready` 表示可连接并枚举 X11，`atspi_bus` 表示能否读取 AX 注册表（未探测为 `null`），不保证某窗口暴露控件。先用 `cua.listApps()` 找 PID，再用 `cua.listWindows(String(pid))` 核对标题与边界。多个候选不会自动选择。将返回的 `window_id` 原样传给 `cua.getApp(String(pid), {windowId: chosen.window_id})`；它包含显示、PID 与 XID，切换后重新枚举。AX 需要进程及顶层标题、几何唯一对应，否则看 `notes`，可尝试 `getScreenshot()`。坐标相对客户区；XTEST 会移动鼠标，只允许目标已获焦且操作点未被遮挡。元素动作失败不会自动补点。
 
 ### 独立后台桌面（不打扰主桌面：Windows & macOS）
 

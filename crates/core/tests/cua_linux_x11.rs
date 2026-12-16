@@ -1,0 +1,345 @@
+//! Exercise the actual tool, not an installed CLI or a mock PlatformBackend.
+#![cfg(target_os = "linux")]
+
+use deepseek_code_core::tools::cua_repl::{definitions, execute_cua_js, execute_cua_js_reset};
+use serde_json::{json, Value};
+use std::env;
+
+async fn call(display: Option<&str>, code: &str) -> Value {
+    let mut input = json!({"code":code,"timeout_ms":30000});
+    if let Some(display) = display {
+        input["display"] = display.into();
+    }
+    execute_cua_js(input).await.unwrap()
+}
+
+async fn run(code: &str) -> Value {
+    let result = call(None, code).await;
+    assert_eq!(result["success"], true, "{code}: {result}");
+    result["value"].clone()
+}
+
+async fn rejected(code: &str, reason: &str) {
+    let result = call(None, code).await;
+    assert_eq!(result["is_error"], true, "{code}: {result}");
+    assert!(
+        result["error"].as_str().unwrap().contains(reason),
+        "{code}: {result}"
+    );
+    println!("refused {code}: {}", result["error"]);
+}
+
+#[tokio::test]
+async fn display_is_sticky_local_and_replaces_the_vm_without_mutating_display() {
+    let before = env::var_os("DISPLAY");
+    assert_eq!(
+        definitions()[0].input_schema["properties"]["display"]["type"],
+        "string"
+    );
+    for bad in [
+        json!(null),
+        json!(77),
+        json!("tcp/host:77"),
+        json!(":77.1x"),
+    ] {
+        assert!(execute_cua_js(json!({"code":"return 1", "display":bad}))
+            .await
+            .is_err());
+    }
+    assert_eq!(
+        call(Some(":77"), "var selected = 42; return selected;").await["value"],
+        42
+    );
+    assert_eq!(run("return selected").await, 42);
+    assert_eq!(call(Some(":77"), "return selected").await["value"], 42);
+    assert_eq!(
+        call(Some(":78"), "var next = 1; return typeof selected").await["value"],
+        "undefined"
+    );
+    execute_cua_js_reset(json!({})).await.unwrap();
+    assert_eq!(run("return typeof next").await, "undefined");
+    assert_eq!(env::var_os("DISPLAY"), before);
+}
+
+async fn screenshot(code: &str, marker: &str) {
+    let result = call(None, code).await;
+    let snap = &result["value"];
+    assert_eq!(snap["has_screenshot"], true, "{result}");
+    assert_eq!(snap["window_title"], marker);
+    if marker == "Other" {
+        assert_eq!(snap["element_count"], 0);
+        assert!(snap["notes"]
+            .to_string()
+            .contains("AT-SPI2 tree unavailable"));
+    }
+    let bytes = std::fs::read(result["screenshot_path"].as_str().unwrap()).unwrap();
+    let (w, h) = deepseek_code_computer_use::contract::validate_png_dimensions(&bytes).unwrap();
+    assert_eq!(snap["window_bounds"]["width"], w);
+    assert_eq!(snap["window_bounds"]["height"], h);
+    println!(
+        "PNG {marker}: {} {}x{} {} bytes; notes {}",
+        snap["window_id"],
+        w,
+        h,
+        bytes.len(),
+        snap["notes"]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable X11 session and private D-Bus; never use a live desktop"]
+async fn isolated_linux_x11() {
+    assert_eq!(env::var("CUA_ISOLATED").as_deref(), Ok("1"));
+    assert!(env::var_os("DISPLAY").is_none());
+    let display = env::var("CUA_TEST_DISPLAY").unwrap();
+    assert!(display.strip_prefix(':').unwrap().parse::<u16>().unwrap() >= 200);
+    let pid = env::var("CUA_PAIR").unwrap().parse::<u32>().unwrap();
+    let other = env::var("CUA_OTHER").unwrap().parse::<u32>().unwrap();
+    let noax = env::var("CUA_NOAX").unwrap().parse::<u32>().unwrap();
+    let diag = run("return await cua.diagnostics()").await;
+    assert_eq!(diag["ready"], false);
+    println!("unset: {diag}");
+    rejected("await cua.listApps()", "DISPLAY").await;
+    let diag = call(Some(&display), "return await cua.diagnostics()").await;
+    println!("selected: {diag}");
+    assert_eq!(diag["value"]["display"], display);
+    assert_eq!(diag["value"]["ready"], true);
+    if env::var_os("CUA_MISSING_BUS").is_some() {
+        assert_eq!(diag["value"]["atspi_bus"], false);
+        screenshot(
+            &format!("return await (await cua.getApp('{other}')).getState()"),
+            "Other",
+        )
+        .await;
+        return;
+    }
+    assert_eq!(diag["value"]["atspi_bus"], true);
+    let apps = run("return (await cua.listApps()).apps").await;
+    assert!(apps
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["pid"] == pid && a["name"] == "CuaFixture" && a["window_count"] == 2));
+    let wins = run(&format!(
+        "var pair = await cua.getApp('{pid}'); var wins = (await pair.listWindows()).windows; return wins"
+    )).await;
+    assert_eq!(wins.as_array().unwrap().len(), 2);
+    println!("pair windows: {wins}");
+    assert_eq!(
+        run("return (await cua.listWindows('cua-instance')).windows.length").await,
+        4
+    );
+    rejected(
+        "await (await cua.getApp('CuaFixture')).getAXState()",
+        "multiple",
+    )
+    .await;
+    rejected("await pair.getAXState()", "multiple").await;
+    rejected("await pair.getAXState({windowId:'lost'})", "windowId").await;
+    rejected("await pair.getAXState({windowId:''})", "windowId").await;
+    rejected(
+        &format!("await (await cua.getApp('{other}',{{windowId:wins[0].window_id}})).getAXState()"),
+        "windowId",
+    )
+    .await;
+    let missing = run(&format!(
+        "var missing = await cua.getApp('{noax}'); return await missing.getAXState()"
+    ))
+    .await;
+    assert_eq!(missing["element_count"], 0);
+    assert!(
+        missing["notes"].to_string().contains("not registered"),
+        "{missing}"
+    );
+    println!("missing AX: {}", missing["notes"]);
+    screenshot("return await missing.getScreenshot()", "NoAX").await;
+    let mismatch = run(&format!(
+        "return await (await cua.getApp('{other}')).getAXState()"
+    ))
+    .await;
+    assert_eq!(mismatch["element_count"], 0);
+    assert!(
+        mismatch["notes"].to_string().contains("no unique"),
+        "{mismatch}"
+    );
+    println!("mismatched AX: {}", mismatch["notes"]);
+
+    let chrome = env::var("CUA_CHROME").unwrap_or_default();
+    let chrome_edit = env::var("CUA_CHROME_EDIT").as_deref() == Ok("1");
+    if !chrome.is_empty() {
+        let pids: Vec<u32> = chrome.split(',').map(|p| p.parse().unwrap()).collect();
+        assert_eq!(pids.len(), 2);
+        let list = run("return (await cua.listWindows('Google Chrome')).windows").await;
+        assert_eq!(list.as_array().unwrap().len(), 2);
+        println!("Chrome windows: {list}");
+        rejected(
+            "await (await cua.getApp('Google Chrome')).getAXState()",
+            "multiple",
+        )
+        .await;
+        for (i, marker) in ["Red", "Blue"].iter().enumerate() {
+            let started = std::time::Instant::now();
+            let snap = run(&format!(
+                "var chromePid = '{}'; var cw = (await cua.listWindows(chromePid)).windows[0];
+                 var browser = await cua.getApp(chromePid,{{windowId:cw.window_id}});
+                 return await browser.getAXState()",
+                pids[i]
+            ))
+            .await;
+            println!(
+                "Chrome {marker}: PID {} id {} controls {} notes {} AX {:?}",
+                snap["pid"],
+                snap["window_id"],
+                snap["element_count"],
+                snap["notes"],
+                started.elapsed()
+            );
+            assert_eq!(snap["pid"], pids[i]);
+            let tree = snap["rendered_tree"].as_str().unwrap();
+            assert!(
+                tree.contains(&format!("Offline{marker}")),
+                "missing Offline{marker}"
+            );
+            assert!(!tree.contains(if i == 0 { "OfflineBlue" } else { "OfflineRed" }));
+            screenshot(
+                "return await browser.getScreenshot()",
+                "LocalFixture - Google Chrome",
+            )
+            .await;
+        }
+        let found = run("var hit = (await browser.findElements('OfflineBlue')).find(x=>x.role.includes('button')); return hit").await;
+        println!("Chrome action target {found}");
+        let expected = env::var("CUA_BLUE_ACTIONS").unwrap();
+        let names: Vec<_> = expected.lines().collect();
+        assert!(!names.is_empty());
+        assert_eq!(found["actions"], json!(names));
+        assert!(found["line"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("actions=[{}]", names.join(","))));
+        rejected(
+            "await browser.setValue(hit.index,'NotEditable')",
+            "not editable",
+        )
+        .await;
+        rejected(
+            "await browser.performSecondaryAction(hit.index,'missingAction')",
+            "no pointer fallback",
+        )
+        .await;
+        let clicked = run("return await browser.click(hit.index)").await;
+        println!("Chrome click: {clicked}");
+        assert_eq!(clicked["delivered"], true);
+        assert_eq!(
+            clicked["summary"],
+            format!("invoked AT-SPI2 action {}", names[0])
+        );
+        let after =
+            run("await cua.sleep(250); return await browser.findElements('ClickedBlue')").await;
+        assert!(!after.as_array().unwrap().is_empty());
+        println!("Chrome readback: {after}");
+        let field = run("var fields = (await browser.findElements('FixtureTextBlue')).filter(x=>x.editable && x.enabled); return fields").await;
+        println!("Chrome text target: {field}");
+        assert_eq!(field.as_array().unwrap().len(), 1);
+        assert!(matches!(field[0]["role"].as_str(), Some("entry" | "text")));
+        let write = "return await browser.setValue(fields[0].index,'BlueTest42')";
+        if chrome_edit {
+            let written = run(write).await;
+            println!("Chrome setValue: {written}");
+            assert_eq!(written["delivered"], true);
+        } else {
+            rejected(write, "lacks EditableText").await;
+        }
+    }
+    let home = std::path::PathBuf::from(env::var_os("HOME").unwrap());
+    std::fs::write(home.join("present"), b"").unwrap();
+    let focused = run("await cua.sleep(350); return (await pair.listWindows()).windows.filter(w=>w.focused).map(w=>w.title)").await;
+    assert_eq!(focused, json!(["Beta"]));
+    let alpha = run("var alpha = await cua.getApp(pair.app,{windowId:wins.find(w=>w.title==='Alpha').window_id}); return await alpha.getAXState()").await;
+    let beta = run("var beta = await cua.getApp(pair.app,{windowId:wins.find(w=>w.title==='Beta').window_id}); return await beta.getAXState()").await;
+    for (snap, yes, no) in [
+        (&alpha, "Press-Alpha", "Press-Beta"),
+        (&beta, "Press-Beta", "Press-Alpha"),
+    ] {
+        assert_eq!(snap["pid"], pid);
+        assert!(
+            snap["rendered_tree"].as_str().unwrap().contains(yes),
+            "{snap}"
+        );
+        assert!(!snap["rendered_tree"].as_str().unwrap().contains(no));
+        assert!(!snap["notes"].to_string().contains("diffed"));
+        println!("AX {yes}: {}", snap["rendered_tree"]);
+    }
+    screenshot("return await beta.getScreenshot()", "Beta").await;
+    let filler = run("return (await beta.findElements('filler')).find(x=>x.role==='filler')").await;
+    assert_eq!(filler["actions"], json!([]));
+    println!("GTK no Action: {filler}");
+    rejected("await alpha.click(0)", "not ").await;
+    rejected("await pair.click(0)", "windowId").await;
+    rejected("await alpha.click([30,30])", "focused").await;
+    rejected("await beta.click([-1,30])", "outside").await;
+    rejected("await beta.pressKey('Enter')", "keyboard").await;
+    if !chrome_edit {
+        let field = run("var entries = (await beta.findElements('FixtureTextBeta')).filter(x=>x.enabled && x.editable); return entries").await;
+        println!("GTK text target: {field}");
+        assert_eq!(field.as_array().unwrap().len(), 1);
+        assert_eq!(field[0]["role"], "text");
+        let written = run("return await beta.setValue(entries[0].index,'BlueTest42')").await;
+        println!("GTK setValue: {written}");
+        assert_eq!(written["delivered"], true);
+    }
+    assert_eq!(
+        run("return (await beta.click([40,40])).delivered").await,
+        true
+    );
+    let after = run("await cua.sleep(180); return await beta.findElements('Confirmed-Beta')").await;
+    assert_eq!(after.as_array().unwrap().len(), 1);
+    println!("GTK readback: {after}");
+    std::fs::write(home.join("overlay"), b"").unwrap();
+    run("await cua.sleep(200)").await;
+    assert!(home.join("covered").exists());
+    rejected("await beta.click([40,40])", "covered").await;
+    rejected("await beta.scroll('down',{x:40,y:40})", "covered").await;
+    rejected("await beta.drag(40,40,42,42)", "covered").await;
+    let second = env::var("CUA_SECOND").unwrap();
+    assert!(second.strip_prefix(':').unwrap().parse::<u16>().unwrap() >= 200);
+    let switched = call(Some(&second), "var secondScreen = 1; return [typeof beta, (await cua.listWindows('CuaFixture')).windows.map(w=>w.title)]").await;
+    println!("second display {second}: {switched}");
+    assert_eq!(switched["value"], json!(["undefined", ["Second"]]));
+    rejected(
+        &format!(
+            "await (await cua.getApp('CuaFixture',{{windowId:'{}'}})).getScreenshot()",
+            beta["window_id"].as_str().unwrap()
+        ),
+        "windowId",
+    )
+    .await;
+    let wrong = call(
+        Some(&format!("{display}.99")),
+        "return [typeof secondScreen,await cua.diagnostics()]",
+    )
+    .await;
+    println!("invalid screen: {wrong}");
+    assert_eq!(wrong["value"][0], "undefined");
+    assert_eq!(wrong["value"][1]["ready"], false);
+    rejected("await cua.listApps()", "X11 connect failed").await;
+    let rebound = call(
+        Some(&display),
+        &format!(
+            "var rebound = await cua.getApp('{pid}',{{windowId:'{}'}}); return typeof beta",
+            beta["window_id"].as_str().unwrap()
+        ),
+    )
+    .await;
+    assert_eq!(rebound["value"], "undefined");
+    rejected("await rebound.click(0)", "no active snapshot").await;
+    let fresh = run("return await rebound.getAXState()").await;
+    assert!(!fresh["notes"].to_string().contains("diffed"));
+    assert!(fresh["rendered_tree"]
+        .as_str()
+        .unwrap()
+        .contains("Confirmed-Beta"));
+    execute_cua_js_reset(json!({})).await.unwrap();
+    assert_eq!(run("return (await cua.diagnostics()).ready").await, false);
+    assert!(env::var_os("DISPLAY").is_none());
+}

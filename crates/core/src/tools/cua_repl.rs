@@ -12,6 +12,7 @@ use deepseek_code_computer_use::{CuaSession, ScreenshotPayload};
 use deepseek_code_toolscript::{
     Cancellation, ReplSession, ToolCallError, ToolCallHandler, ToolCallRequest, ToolScriptLimits,
 };
+#[cfg(not(target_os = "linux"))]
 use once_cell::sync::OnceCell;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -47,8 +48,15 @@ const CUA_PRELUDE_JS: &str = r#"
     return out;
   }
 
+  function windowId(opts, fallback) {
+    const id = opts?.windowId !== undefined ? opts.windowId : opts?.window_id;
+    if (id === undefined) return fallback;
+    if (typeof id !== 'string' || !id.trim()) throw new TypeError('windowId must be a non-empty string');
+    return id;
+  }
+
   function bindApp(appName, defaultWindowId) {
-    const resolveWid = (opts) => (opts && opts.windowId) || defaultWindowId || undefined;
+    const resolveWid = (opts) => windowId(opts, defaultWindowId);
     return Object.freeze({
       app: appName,
       windowId: defaultWindowId || null,
@@ -218,7 +226,7 @@ const CUA_PRELUDE_JS: &str = r#"
         throw new TypeError('cua.getApp(name, opts?) requires a non-empty app name string');
       }
       await call('__assert_app_allowed', { app: appName });
-      const handle = bindApp(appName, mergedOpts.windowId || mergedOpts.window_id);
+      const handle = bindApp(appName, windowId(mergedOpts));
       if (mergedOpts.initialState === true) {
         await handle.getAXState(mergedOpts);
       }
@@ -227,7 +235,7 @@ const CUA_PRELUDE_JS: &str = r#"
     async waitForSettledState(app, opts = {}) {
       return await call('wait_for_settled_state', compact({
         app,
-        window_id: opts.windowId || opts.window_id,
+        window_id: windowId(opts),
         settle_ms: opts.settleMs || opts.settle_ms || 150,
         timeout_ms: opts.timeoutMs || opts.timeout_ms || 2000,
       }));
@@ -412,8 +420,16 @@ impl CuaReplRuntime {
     }
 }
 
+// Serialize selection, evaluation and screenshot collection. XIDs and AX indexes
+// are display-local; never rebind a live VM or delegate it to another desktop.
+#[cfg(target_os = "linux")]
+static LINUX_REPL: tokio::sync::Mutex<Option<(Option<String>, CuaReplRuntime)>> =
+    tokio::sync::Mutex::const_new(None);
+
+#[cfg(not(target_os = "linux"))]
 static GLOBAL_CUA_REPL: OnceCell<CuaReplRuntime> = OnceCell::new();
 
+#[cfg(not(target_os = "linux"))]
 fn global_runtime() -> Result<&'static CuaReplRuntime> {
     GLOBAL_CUA_REPL.get_or_try_init(|| {
         let session = Arc::new(deepseek_code_computer_use::new_session());
@@ -429,6 +445,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
             description: "Run stateful JavaScript inside an embedded QuickJS REPL bound to native cross-platform Computer Use (`cua.*`).\n\
 Plain JavaScript (ES2020+, top-level await, JSON/Math/RegExp/data processing) also runs directly inside this isolated sandbox (no filesystem, network, or process access).\n\
 Use `cua.diagnostics()` (check OS permissions & screen lock), `cua.listApps()` (returns `{ apps: [...] }`), `cua.listWindows(app)` (returns `{ windows: [...] }`), `cua.sleep(ms)` (or `setTimeout`), `var app = await cua.getApp(name, { windowId? })`, `await app.listWindows()`, `await app.getAXState(opts?)` (fast, no screenshot; returns `rendered_tree`; options `disableDiffing: true` for the full tree instead of a diff against the last snapshot, `textLimit: <chars>|'max'` to keep long element text such as a terminal's contents, `maxTreeNodes`, `maxTreeDepth`), `await app.findElements(query)` (check enabled and actions), `await app.getScreenshot()` (preserves indexes for the same window; returns `window_id`, `window_bounds`, `screenshot_size`, `notes`), `await app.click(elementIndex)`, `await app.setValue(elementIndex, text)`, `await app.typeText(text)`, `await app.pressKey(key)`, `await app.scroll(dir)`, `await app.drag(...)`, and `await app.waitForSettledState()`.\n\
+On Linux, pass top-level display (trusted local X11 only, e.g. ':77'). Omit to reuse the selection (initially DISPLAY); changing it clears JS and AX state. Check diagnostics, listWindows(String(pid)), then getApp(String(pid), {windowId: chosen.window_id}). XTEST requires a focused, unobscured target point; no global keyboard fallback.\n\
 On Windows, you can isolate GUI work off-screen without disturbing the user's primary desktop via `await cua.createDesktop()`, `await cua.launchInDesktop('mspaint.exe')`, and `await cua.closeDesktop()`.\n\
 Top-level `var` bindings live in this worker only. After restart, reset or timeout, rebind app variables with `cua.getApp` and refresh AX indexes. For stale targets list windows again. `delivered` means input was sent, not that the UI changed: observe before retrying, and stop on disabled controls. Use `nodeRepl.write(value)` for concise output. The latest screenshot is attached with its saved path.".to_string(),
             input_schema: json!({
@@ -437,6 +454,11 @@ Top-level `var` bindings live in this worker only. After restart, reset or timeo
                     "code": {
                         "type": "string",
                         "description": "JavaScript code to evaluate in the persistent CUA QuickJS REPL (top-level await supported)."
+                    },
+                    "display": {
+                        "type": "string",
+                        "pattern": "^:[0-9]+(\\.[0-9]+)?$",
+                        "description": "Linux only: trusted local X11 :N[.screen]. Sticky until changed or cua_js_reset; no display discovery."
                     },
                     "timeout_ms": {
                         "type": "integer",
@@ -451,7 +473,7 @@ Top-level `var` bindings live in this worker only. After restart, reset or timeo
         ToolDefinition {
             summary: Some("Reset the persistent Computer Use JS REPL and clear cached UI element snapshots".into()),
             name: CUA_JS_RESET_NAME.to_string(),
-            description: "Discard all JavaScript bindings in `cua_js` and clear cached Accessibility element snapshots.".to_string(),
+            description: "Discard all JavaScript bindings in `cua_js`, clear cached Accessibility snapshots and restore the initial Linux DISPLAY selection.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {},
@@ -466,10 +488,43 @@ pub async fn execute_cua_js(input: Value) -> Result<Value> {
         .as_str()
         .ok_or_else(|| anyhow!("code is required"))?;
     let timeout_ms = input.get("timeout_ms").and_then(Value::as_u64);
-    global_runtime()?.eval(code, timeout_ms).await
+    #[cfg(target_os = "linux")]
+    {
+        use deepseek_code_computer_use::platform::linux::LinuxBackend;
+        let requested = match input.get("display") {
+            Some(Value::String(d)) => Some(LinuxBackend::for_display(d)?),
+            Some(_) => return Err(anyhow!("display must be a local X11 string like :77")),
+            None => None,
+        };
+        let mut current = LINUX_REPL.lock().await;
+        let selected = current.as_ref().and_then(|(old, _)| old.as_deref());
+        if current.is_none() || requested.as_ref().is_some_and(|d| d.display() != selected) {
+            let backend = requested.unwrap_or_default();
+            let selection = backend.display().map(str::to_owned);
+            let session = CuaSession::new(Arc::new(backend));
+            *current = Some((selection, CuaReplRuntime::new(Arc::new(session))?));
+        }
+        current.as_ref().unwrap().1.eval(code, timeout_ms).await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if input.get("display").is_some() {
+            return Err(anyhow!("display is only supported on Linux X11"));
+        }
+        global_runtime()?.eval(code, timeout_ms).await
+    }
 }
 
 pub async fn execute_cua_js_reset(_input: Value) -> Result<Value> {
+    #[cfg(target_os = "linux")]
+    {
+        *LINUX_REPL.lock().await = None;
+        Ok(json!({
+            "success": true,
+            "message": "CUA QuickJS REPL, Accessibility snapshot cache and Linux display selection reset."
+        }))
+    }
+    #[cfg(not(target_os = "linux"))]
     global_runtime()?.reset().await
 }
 

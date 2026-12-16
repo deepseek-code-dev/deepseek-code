@@ -1122,6 +1122,8 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::
 
 ### N3. 原生 Rust Computer Use（`cua_js` / `dcl cua mcp`）与 `computer_control`
 
+- Linux X11：`cargo test --locked -p deepseek-code-core --test cua_linux_x11` 后，用输出中的测试二进制运行 `/usr/bin/python3 -I crates/core/tests/fixtures/cua_linux_x11.py target/debug/deps/cua_linux_x11-<hash> --chrome`（无 Chrome 可去掉最后一个参数，仅验证 GTK）。不要直接在用户桌面跑 ignored 测试。夹具需要 user namespace、Xtigervnc、xfwm4、xauth、xprop、dbus-run-session 和 Python GTK3/dbus。核对无 DISPLAY、两块私有显示切换、错配和失效窗口、无总线截图、同 PID 双窗、遮挡拒绝与 GTK 单次事件。双 Chrome 另核对独立 PID、同标题窗口的 AX 标记、红蓝截图像素和按钮回读。
+  - 对照私有总线 `Action.GetName` 与 `findElements('OfflineBlue')` 的动作顺序。拒绝按钮写入和未知动作，不补点；仅蓝窗变为 `ClickedBlue`。普通文本框只写一次 `BlueTest42`：若 Chrome 没有 `EditableText`，须在交付前拒绝，改在独立 GTK 用例写 `FixtureTextBeta`。用进程内 `Gtk.Entry.get_text()` 和独立 Chrome `Text.GetText` 核对目标与未改动的同名实例，不使用键盘回退。
 - macOS：Finder 双击可丢弃的测试文件，核对只打开一次；`AXOpen` 返回 `-25205` 时应提示结果不确定并作废索引，先观察，不能自动补点。双栏窗口分别按元素和窗口内坐标滚动，只有目标栏移动。退出后 `listWindows` 返回空列表，不能重启应用。
 - macOS 真机：在非零原点的测试窗口双击选词，激活后拖动选中指定文本；按关闭按钮触发应用退出，若 `AXPress` 返回 `-25204`，核对提示先检查结果，不补点、不报缺少坐标，并用 `listWindows` 确认窗口已关闭。
 - Unix Helper 协议（仅临时 Unix socket、假服务和 `MockBackend`，不需要桌面）：`cargo test --locked -p deepseek-code-computer-use --lib -- ipc:: unix_socket_ipc`。核对旧客户端无握手分派、新客户端到新服务与两代无版本服务、版本差异和未知能力、缺 `element_query` 的 AX 文本回退、截图和错误类型。检查假服务收到的帧：同连接先 `ping`，畸形帧、未知协议、超时或错误身份不发输入、不回退本地；丢失点击回执只发一次。另核对无 socket 时仍允许本地模式。

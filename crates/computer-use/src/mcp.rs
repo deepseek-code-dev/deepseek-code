@@ -32,7 +32,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "list_windows",
-            "description": "List visible windows and window_id values for an application (Windows and macOS).",
+            "description": "List windows and window_id values for an application (Windows, macOS and Linux X11).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
