@@ -2984,6 +2984,8 @@ fn run(
     let mut selection = super::mouse_selection::Selection::default();
     let mut last_tick = Instant::now();
     let mut last_agents = Instant::now() - Duration::from_secs(1);
+    // A stale footer poll can arrive between the handoff snapshot and Stop.
+    let mut closing_shells = None;
     let mut subagents: Option<super::subagents::Panel> = None;
     let mut agent_context = None;
     let mut agent_preview = String::new();
@@ -3204,7 +3206,7 @@ fn run(
                 }
                 Ok(Update::Transcript(lines)) => state.transcript = lines,
                 Ok(Update::PinnedPrompt(text)) => { screen.pinned.text = text; dirty = true; },
-                Ok(Update::Shells(count)) => state.shells = count,
+                Ok(Update::Shells(count)) => closing_shells = Some(count),
                 Ok(Update::Agents(count)) => state.agents = count,
                 Ok(Update::AgentProgress(address, id, kind, status)) => {
                     if matches!(status.as_str(), "completed" | "failed" | "cancelled") {
@@ -3347,8 +3349,9 @@ fn run(
                         footer = format!("\u{273b} {} background agent{} running · ready for input; completion will notify", state.agents, if state.agents == 1 { "" } else { "s" });
                     }
                     // As in the reference CLI: "· 1 shell still running".
-                    if state.shells > 0 {
-                        footer.push_str(&format!(" \u{b7} {} shell{} still running", state.shells, if state.shells == 1 { "" } else { "s" }));
+                    let shells = closing_shells.unwrap_or(state.shells);
+                    if shells > 0 {
+                        footer.push_str(&format!(" \u{b7} {shells} shell{} still running", if shells == 1 { "" } else { "s" }));
                     }
                     // An interrupted turn ends as in the reference CLI, inviting the
                     // next instruction instead of reporting a duration.
