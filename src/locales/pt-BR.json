@@ -848,6 +848,8 @@
     "toggle": "Alternar barra lateral direita",
     "show": "Mostrar barra lateral direita",
     "hide": "Ocultar barra lateral direita",
+    "enterFullView": "Entrar na visualização completa",
+    "exitFullView": "Sair da visualização completa",
     "panel": "Barra lateral direita",
     "tabs": "Abas da barra lateral direita",
     "close": "Fechar barra lateral direita",

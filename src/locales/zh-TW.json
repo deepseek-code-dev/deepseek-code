@@ -848,6 +848,8 @@
     "toggle": "切換右側邊欄",
     "show": "顯示右側邊欄",
     "hide": "隱藏右側邊欄",
+    "enterFullView": "進入全檢視",
+    "exitFullView": "退出全檢視",
     "panel": "右側邊欄",
     "tabs": "右側邊欄分頁",
     "close": "關閉右側邊欄",

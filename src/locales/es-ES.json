@@ -848,6 +848,8 @@
     "toggle": "Alternar barra lateral derecha",
     "show": "Mostrar barra lateral derecha",
     "hide": "Ocultar barra lateral derecha",
+    "enterFullView": "Entrar en la vista completa",
+    "exitFullView": "Salir de la vista completa",
     "panel": "Barra lateral derecha",
     "tabs": "Pestañas de la barra lateral derecha",
     "close": "Cerrar barra lateral derecha",

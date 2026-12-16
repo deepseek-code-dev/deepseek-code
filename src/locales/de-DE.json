@@ -848,6 +848,8 @@
     "toggle": "Rechte Seitenleiste umschalten",
     "show": "Rechte Seitenleiste anzeigen",
     "hide": "Rechte Seitenleiste ausblenden",
+    "enterFullView": "Zur Vollansicht wechseln",
+    "exitFullView": "Vollansicht verlassen",
     "panel": "Rechte Seitenleiste",
     "tabs": "Tabs der rechten Seitenleiste",
     "close": "Rechte Seitenleiste schließen",

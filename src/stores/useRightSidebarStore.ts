@@ -23,7 +23,7 @@ export interface SidebarFileTab {
   navigation: number;
 }
 export type SidebarSubagentTab = { id: string; kind: 'subagent'; invocation: SubagentInvocation };
-export type AuxiliaryTab = SidebarSubagentTab | { id: RightSidebarTab; kind: RightSidebarTab } | SidebarFileTab;
+export type AuxiliaryTab = SidebarSubagentTab | { id: string; kind: RightSidebarTab } | SidebarFileTab;
 export const workspaceScopeKey = (scope: WorkspaceScope) => scope.conversationId ? `conversation:${scope.conversationId}` : `project:${scope.projectId ?? ''}`;
 
 function isStorableBrowserUrl(url: unknown): url is string {
@@ -51,6 +51,7 @@ interface RightSidebarState {
   toggle: () => void;
   setTab: (tab: string) => void;
   openTab: (tab: RightSidebarTab) => void;
+  addTerminal: () => void;
   closeTab: (id: string) => void;
   openSubagent: (invocation: SubagentInvocation) => void;
   openFile: (file: Omit<SidebarFileTab, 'id' | 'kind' | 'navigation'>) => void;
@@ -63,7 +64,7 @@ interface RightSidebarState {
 export const useRightSidebarStore = create<RightSidebarState>()(persist((set) => ({
   open: false,
   tab: 'files',
-  tabs: [{ id: 'files', kind: 'files' }, { id: 'browser', kind: 'browser' }],
+  tabs: [{ id: 'files', kind: 'files' }, { id: 'browser', kind: 'browser' }, { id: 'terminal', kind: 'terminal' }],
   width: RIGHT_SIDEBAR_DEFAULT_WIDTH,
   treeVisible: true,
   browserUrl: '',
@@ -72,7 +73,15 @@ export const useRightSidebarStore = create<RightSidebarState>()(persist((set) =>
   toggle: () => set(state => ({ open: !state.open })),
   setTab: (tab) => set(state => state.tabs.some(item => item.id === tab) ? { tab } :
     RIGHT_SIDEBAR_TABS.includes(tab as RightSidebarTab) ? { tab, tabs: [...state.tabs, { id: tab as RightSidebarTab, kind: tab as RightSidebarTab }] } : {}),
-  openTab: (tab) => set(state => ({ open: true, tab, tabs: state.tabs.some(item => item.id === tab) ? state.tabs : [...state.tabs, { id: tab, kind: tab }] })),
+  openTab: (tab) => set(state => {
+    const existing = state.tabs.find(item => item.kind === tab);
+    return existing ? { open: true, tab: existing.id } : { open: true, tab, tabs: [...state.tabs, { id: tab, kind: tab }] };
+  }),
+  addTerminal: () => set(state => {
+    let id = 'terminal';
+    for (let n = 2; state.tabs.some(item => item.id === id); n++) id = `terminal:${n}`;
+    return { open: true, tab: id, tabs: [...state.tabs, { id, kind: 'terminal' }] };
+  }),
   closeTab: (id) => set(state => {
     const index = state.tabs.findIndex(item => item.id === id);
     if (index < 0) return {};

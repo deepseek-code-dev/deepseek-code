@@ -848,6 +848,8 @@
     "toggle": "Rechterzijbalk in-/uitschakelen",
     "show": "Rechterzijbalk tonen",
     "hide": "Rechterzijbalk verbergen",
+    "enterFullView": "Overschakelen naar volledige weergave",
+    "exitFullView": "Volledige weergave verlaten",
     "panel": "Rechterzijbalk",
     "tabs": "Tabbladen van rechterzijbalk",
     "close": "Rechterzijbalk sluiten",

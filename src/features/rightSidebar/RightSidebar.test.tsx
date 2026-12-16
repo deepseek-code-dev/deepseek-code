@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DocumentInfo } from '../../components/DocumentCard';
+import AppTitleBar from '../../components/AppTitleBar';
 import { useUIStore } from '../../stores/useUIStore';
 import { useGeneralSettingsStore } from '../../stores/useGeneralSettingsStore';
 import { openChatLink } from '../../utils/chatLinks';
@@ -32,20 +33,24 @@ vi.mock('../../components/TerminalPanel', () => ({ default: React.forwardRef((_p
 const doc = { id: 'doc-1', title: 'Report', filename: 'report.md', url: '/report.md' } as unknown as DocumentInfo;
 
 // Mirrors the composition in App.tsx: title-bar toggle, controller and the shared right-panel slot.
-function Harness({ pathname = '/' }: { pathname?: string }) {
+function Harness({ pathname = '/', narrowScreen = false }: { pathname?: string; narrowScreen?: boolean }) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const [tabHost, setTabHost] = useState<HTMLDivElement | null>(null);
   const [documentPanelDoc, setDocumentPanelDoc] = useState<DocumentInfo | null>(null);
   const [showArtifacts, setShowArtifacts] = useState(false);
   const allowed = isRightSidebarRoute(pathname);
   const sidebar = useRightSidebarController({
-    allowed,
+    allowed, pathname, narrowScreen,
     otherPanelOpen: !!documentPanelDoc || showArtifacts,
     closeOtherPanels: () => { setDocumentPanelDoc(null); setShowArtifacts(false); },
   });
   return (
     <MemoryRouter>
       <div ref={containerRef}>
-        {allowed && <RightSidebarToggle expanded={sidebar.visible} onToggle={sidebar.toggle} />}
+        <AppTitleBar trailing={allowed && <>
+          {sidebar.visible && !narrowScreen && <div ref={setTabHost} />}
+          <RightSidebarToggle expanded={sidebar.visible} onToggle={sidebar.toggle} />
+        </>} />
         <button type="button" onClick={() => setDocumentPanelDoc(doc)}>Open preview</button>
         <button type="button" onClick={() => setShowArtifacts(true)}>Open artifacts</button>
         <RightPanelSlot
@@ -59,6 +64,10 @@ function Harness({ pathname = '/' }: { pathname?: string }) {
           onCloseArtifacts={() => setShowArtifacts(false)}
           onOpenDocument={setDocumentPanelDoc}
           sidebarVisible={sidebar.visible}
+          sidebarWidth={sidebar.width}
+          tabHost={tabHost}
+          fullView={sidebar.fullView}
+          onToggleFullView={sidebar.toggleFullView}
           onCloseSidebar={sidebar.close}
         />
       </div>
@@ -99,7 +108,7 @@ describe('right sidebar', () => {
     expect(screen.getByRole('tab', { name: 'Browser' })).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByTestId('right-panel-slot')).toHaveStyle({ width: '420px' });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Close right sidebar' }));
+    fireEvent.click(toggleButton());
     expect(sidebar()).toBeNull();
     expect(persisted().open).toBe(false);
 
@@ -216,8 +225,58 @@ describe('right sidebar', () => {
     expect(screen.getByRole('tablist', { name: 'Right sidebar tabs' })).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: 'Files' })).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: 'Browser' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Close right sidebar' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Enter full view' })).toBeInTheDocument();
     expect(screen.getByRole('separator', { name: 'Resize right sidebar' })).toBeInTheDocument();
+  });
+
+  it('expands the tab in place and restores the split on exit, Escape, hiding or navigation', () => {
+    useRightSidebarStore.setState({ open: true, width: 415 });
+    const view = render(<Harness />);
+    const slot = screen.getByTestId('right-panel-slot');
+    const enter = () => fireEvent.click(screen.getByRole('button', { name: 'Enter full view' }));
+    expect(screen.getByRole('tab', { name: 'Files' }).closest('[data-app-titlebar]')).not.toBeNull();
+    enter();
+    expect(slot).toHaveStyle({ width: '100%' });
+    expect(screen.queryByRole('separator')).toBeNull();
+    expect(persisted().width).toBe(415);
+    fireEvent.click(screen.getByRole('button', { name: 'Exit full view' }));
+    expect(slot).toHaveStyle({ width: '415px' });
+    enter();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(slot).toHaveStyle({ width: '415px' });
+    enter();
+    fireEvent.click(toggleButton());
+    expect(screen.queryByRole('tablist')).toBeNull();
+    fireEvent.click(toggleButton());
+    expect(slot).toHaveStyle({ width: '415px' });
+    enter();
+    view.rerender(<Harness pathname="/chat/next" />);
+    expect(slot).toHaveStyle({ width: '415px' });
+    view.rerender(<Harness narrowScreen />);
+    expect(screen.queryByRole('button', { name: 'Enter full view' })).toBeNull();
+    expect(slot).toContainElement(screen.getByRole('tablist'));
+    fireEvent.click(screen.getByRole('button', { name: 'Close right sidebar' }));
+    expect(sidebar()).toBeNull();
+  });
+
+  it('starts shells only on selection and keeps independent terminal tabs through full view', async () => {
+    useRightSidebarStore.setState({ open: true, tabs: useRightSidebarStore.getInitialState().tabs });
+    render(<Harness />);
+    const first = screen.getByRole('tab', { name: 'Terminal' });
+    expect(terminalMock.mounts).toBe(0);
+    fireEvent.click(first);
+    const output = await screen.findByText('Terminal output retained');
+    fireEvent.click(screen.getByRole('button', { name: 'Open panel tab' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Terminal' }));
+    await waitFor(() => expect(terminalMock.mounts).toBe(2));
+    expect(output).not.toBeVisible();
+    fireEvent.click(first);
+    fireEvent.click(screen.getByRole('button', { name: 'Enter full view' }));
+    expect(output).toBeVisible();
+    expect(terminalMock.unmounts).toBe(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Close Terminal 2' }));
+    await waitFor(() => expect(terminalMock.unmounts).toBe(1));
+    expect(output).toBeVisible();
   });
 
   it('keeps browser and terminal mounted when switching and hiding, but awaits confirmed close', async () => {
@@ -228,7 +287,7 @@ describe('right sidebar', () => {
     expect(await screen.findByText('Terminal output retained')).toBeVisible();
     fireEvent.click(screen.getByRole('tab', { name: 'Browser' }));
     expect(screen.getByTitle('Web page: https://example.com/')).toBe(frame);
-    fireEvent.click(screen.getByRole('button', { name: 'Close right sidebar' }));
+    fireEvent.click(toggleButton());
     fireEvent.click(toggleButton());
     expect(terminalMock.mounts).toBe(1); expect(terminalMock.unmounts).toBe(0);
     terminalMock.close.mockResolvedValueOnce(false);

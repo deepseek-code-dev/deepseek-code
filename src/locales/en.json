@@ -848,6 +848,8 @@
     "toggle": "Toggle right sidebar",
     "show": "Show right sidebar",
     "hide": "Hide right sidebar",
+    "enterFullView": "Enter full view",
+    "exitFullView": "Exit full view",
     "panel": "Right sidebar",
     "tabs": "Right sidebar tabs",
     "close": "Close right sidebar",

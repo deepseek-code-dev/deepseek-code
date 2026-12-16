@@ -4,7 +4,7 @@ import { HashRouter, Routes, Route, Navigate, useLocation, useNavigate } from 'r
 import { BellRing, ArrowLeft, ArrowRight, ZoomIn } from 'lucide-react';
 import Modal from './components/ui/Modal';
 import Sidebar, { SIDEBAR_COLLAPSED_WIDTH } from './components/Sidebar';
-import AppTitleBar, { hasMacTitleBar, WindowDragRegion, WindowFrame } from './components/AppTitleBar';
+import AppTitleBar, { hasCustomTitleBar, hasMacTitleBar, WindowDragRegion, WindowFrame } from './components/AppTitleBar';
 import MainContent from './components/MainContent';
 import { IconSidebarToggle } from './components/Icons';
 import { updateConversation, deleteConversation, exportConversation, getUnreadAnnouncements, markAnnouncementRead, getSystemStatus, detectBridgePort } from './api';
@@ -315,8 +315,11 @@ const Layout = () => {
   }, [setIsSidebarCollapsed]);
 
   const rightSidebarAllowed = !showUpgrade && isRightSidebarRoute(location.pathname);
+  const [tabHost, setTabHost] = useState<HTMLDivElement | null>(null);
   const rightSidebar = useRightSidebarController({
     allowed: rightSidebarAllowed,
+    pathname: location.pathname,
+    narrowScreen,
     otherPanelOpen: !!documentPanelDoc || showArtifacts,
     closeOtherPanels: closeDocumentAndArtifacts,
   });
@@ -386,6 +389,8 @@ const Layout = () => {
   }
 
   const sidebarHeader = !narrowScreen && !isSidebarCollapsed;
+  const showTabs = rightSidebar.visible && !narrowScreen;
+  const windowControls = hasCustomTitleBar() ? 3 * 46 : 0;
   // Native traffic lights don't scale with CSS zoom. The collapsed rail covers part of their inset.
   const railWidth = !narrowScreen && isSidebarCollapsed ? SIDEBAR_COLLAPSED_WIDTH : 0;
   const navigation = (
@@ -415,19 +420,23 @@ const Layout = () => {
           <div className="fixed inset-0 z-50 bg-black/30" aria-hidden="true" onClick={() => setIsSidebarCollapsed(true)} />
         )}
         <Sidebar header={sidebarHeader ? navigation : null} overlay={narrowScreen} isCollapsed={isSidebarCollapsed} toggleSidebar={() => setIsSidebarCollapsed(!isSidebarCollapsed)} refreshTrigger={refreshTrigger} onNewChatClick={handleNewChat} onOpenSettings={() => { navigate('/settings'); setShowUpgrade(false); }} onCloseOverlays={() => setShowUpgrade(false)} />
-        <div className="flex-1 flex flex-col h-full min-w-0 overflow-hidden relative">
+        <div className="flex-1 flex flex-col h-full min-w-0 overflow-hidden relative [--right-panel-limit:max(280px,100%_-_300px)]">
           <AppTitleBar
-            workspace={isChatMode && rightSidebarAllowed ? (
+            workspace={rightSidebar.fullView ? false : isChatMode && rightSidebarAllowed ? (
               <ChatHeader title={currentChatTitle} showArtifacts={showArtifacts} documentPanelDoc={documentPanelDoc} onOpenArtifacts={handleOpenArtifacts} hasArtifacts={artifacts.length > 0} onTitleRename={handleTitleChange} />
             ) : null}
-            trailing={rightSidebarAllowed && <div className="flex h-11 shrink-0 items-center pr-2">
+            trailing={rightSidebarAllowed && <div
+              className={`flex h-11 min-w-0 items-center pr-2 ${rightSidebar.fullView ? 'flex-1' : 'shrink-0'} ${showTabs && !rightSidebar.fullView ? 'border-l border-deepseek-border' : ''}`}
+              style={showTabs && !rightSidebar.fullView ? { width: rightSidebar.width - windowControls, maxWidth: `calc(var(--right-panel-limit) - ${windowControls}px)` } : undefined}
+            >
+              {showTabs && <div ref={setTabHost} className="min-w-0 flex-1" />}
               <RightSidebarToggle expanded={rightSidebar.visible} onToggle={rightSidebar.toggle} shortcutLabel={isMac ? '⌘⌥B' : 'Ctrl+Alt+B'} />
             </div>}
           >
             {!sidebarHeader && navigation}
           </AppTitleBar>
           <div className="flex-1 flex overflow-hidden relative" ref={contentContainerRef}>
-            <div className="flex-1 flex flex-col h-full min-w-0">
+            <div className={`flex-1 flex-col h-full min-w-0 ${rightSidebar.fullView ? 'hidden' : 'flex'}`}>
               <SearchStartupReminder />
               {showUpgrade ? (
                 <UpgradePlan onClose={() => setShowUpgrade(false)} />
@@ -467,6 +476,10 @@ const Layout = () => {
               onCloseArtifacts={handleCloseArtifacts}
               onOpenDocument={handleOpenDocument}
               sidebarVisible={rightSidebar.visible}
+              sidebarWidth={rightSidebar.width}
+              tabHost={showTabs ? tabHost : null}
+              fullView={rightSidebar.fullView}
+              onToggleFullView={rightSidebar.toggleFullView}
               onCloseSidebar={rightSidebar.close}
             />
           </div>

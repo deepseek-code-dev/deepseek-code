@@ -7,6 +7,17 @@ vi.mock('../../components/MarkdownRenderer', () => ({ default: ({ content }: { c
 vi.mock('../../components/ToolDiffView', () => ({ default: () => null, shouldUseDiffView: () => false }));
 
 describe('message branch controls', () => {
+  it('inherits the conversation font for user text and keeps both footer times compact', () => {
+    const created_at = '2026-11-05T00:00:00Z';
+    const { container } = render(<MessageList messages={[
+      { role: 'user', content: 'Question', created_at }, { role: 'assistant', content: 'Answer', created_at },
+    ]} loading={false} expandedMessages={new Set()} editingMessageIdx={null} editingContent="" compactStatus={{ state: 'idle' }} onToggleExpand={vi.fn()} messageContentRefs={{ current: new Map() }} t={key => key} />);
+    expect(screen.getByText('Question')).not.toHaveClass('font-sans');
+    const times = container.querySelectorAll('time');
+    expect(times).toHaveLength(2);
+    times.forEach(time => expect(time).toHaveClass('text-[11px]', 'tabular-nums'));
+  });
+
   it('keeps the duration separator while removing answer-footer and inter-turn lines', () => {
     const { container } = render(<MessageList messages={[
       { role: 'user', content: 'First question' },

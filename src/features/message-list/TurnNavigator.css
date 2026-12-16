@@ -15,6 +15,12 @@
   max-width: calc(var(--chat-reading-width) + 64px);
 }
 
+/* Inset both sides of a turn (including its actions) from the composer edges. */
+.chat-root .chat-transcript {
+  --chat-reading-width: var(--chat-custom-width, clamp(680px, 64cqw, 760px));
+  padding-inline: clamp(16px, 10cqw - 16px, 28px);
+}
+
 .turn-navigator {
   position: absolute;
   right: 12px;

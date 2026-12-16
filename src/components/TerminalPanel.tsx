@@ -16,10 +16,22 @@ export interface TerminalPanelProps {
   onClose: () => void;
   cwd?: string;
   active?: boolean;
+  /** In the right sidebar each shell owns a workspace tab instead of a nested toolbar. */
+  onWorkspaceSession?: (session: TerminalSession) => void;
 }
 
 interface TerminalTab extends TerminalSession {
   exited: boolean;
+}
+
+function terminalTheme() {
+  const style = getComputedStyle(document.documentElement);
+  const background = style.getPropertyValue('--bg-deepseek-main').trim();
+  const foreground = style.getPropertyValue('--text-deepseek-main').trim();
+  return {
+    background, foreground, cursor: foreground, cursorAccent: background,
+    selectionBackground: style.getPropertyValue('--focus-ring').trim(),
+  };
 }
 
 function TerminalBody({ tab, active, onExit, onError }: {
@@ -44,11 +56,14 @@ function TerminalBody({ tab, active, onExit, onError }: {
       cursorBlink: true,
       fontSize: 13,
       fontFamily: '"JetBrains Mono", "Fira Code", "Cascadia Code", Menlo, Monaco, monospace',
-      theme: { background: '#1e1e2e', foreground: '#cdd6f4', cursor: '#f5e0dc', selectionBackground: '#585b7066' },
+      theme: terminalTheme(),
+      minimumContrastRatio: 4.5,
     });
     const fit = new FitAddon();
     xterm.loadAddon(fit);
     xterm.open(element);
+    const themeObserver = new MutationObserver(() => { xterm.options.theme = terminalTheme(); });
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
     terminal.current = { xterm, fit };
     const input = xterm.onData(data => { if (!exited) void writeTerminal(tab.id, data).catch(reportActiveError); });
     const resize = xterm.onResize(({ cols, rows }) => {
@@ -68,6 +83,7 @@ function TerminalBody({ tab, active, onExit, onError }: {
     fitVisible();
     return () => {
       disposed = true;
+      themeObserver.disconnect();
       observer.disconnect();
       stop();
       input.dispose();
@@ -88,7 +104,7 @@ function TerminalBody({ tab, active, onExit, onError }: {
     aria-label={`Terminal ${tab.cwd}`} onClick={() => terminal.current?.xterm.focus()} />;
 }
 
-const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>(({ onClose, cwd, active = true }, ref) => {
+const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>(({ onClose, cwd, active = true, onWorkspaceSession }, ref) => {
   const [tabs, setTabs] = useState<TerminalTab[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -100,6 +116,8 @@ const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>(({ onC
   const closingRef = useRef(false);
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
+  const sessionCallback = useRef(onWorkspaceSession);
+  sessionCallback.current = onWorkspaceSession;
 
   const reportError = useCallback((message: string) => {
     if (mounted.current) setError(message);
@@ -125,6 +143,7 @@ const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>(({ onC
       }
       updateTabs([...tabsRef.current, { ...session, exited: false }]);
       setActiveId(session.id);
+      sessionCallback.current?.(session);
     } catch (reason) {
       reportError(String(reason));
     } finally {
@@ -181,39 +200,39 @@ const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>(({ onC
   useImperativeHandle(ref, () => ({ requestClose }), [requestClose]);
 
   return (
-    <div className="flex flex-col h-full min-h-0 bg-[#1e1e2e]">
-      <div className="terminal-toolbar flex items-center bg-[#181825] border-b border-[#313244] px-2 min-h-[36px] shrink-0">
+    <div className="flex flex-col h-full min-h-0 bg-deepseek-bg text-deepseek-text">
+      {!onWorkspaceSession && <div className="terminal-toolbar flex items-center bg-deepseek-sidebar border-b border-deepseek-border px-2 min-h-[36px] shrink-0">
         <div className="flex items-center gap-1 flex-1 overflow-x-auto">
           {tabs.map((tab, index) => (
-            <div key={tab.id} className={`flex items-center shrink-0 rounded-md ${tab.id === activeId ? 'bg-[#313244]' : ''}`}>
+            <div key={tab.id} className={`flex items-center shrink-0 rounded-md ${tab.id === activeId ? 'bg-deepseek-btn-hover' : ''}`}>
               <button onClick={() => setActiveId(tab.id)} title={`${tab.shell} · ${tab.cwd}`}
-                className="flex items-center gap-1.5 px-2 py-1 text-xs text-[#cdd6f4]">
+                className="flex items-center gap-1.5 px-2 py-1 text-xs">
                 <Terminal size={12} />Terminal {index + 1}{tab.exited ? ' (exited)' : ''}
               </button>
               <button aria-label={`关闭终端 ${index + 1}`} disabled={closing || creating}
-                onClick={() => void closeTabs([tab.id])} className="p-1 text-[#a6adc8]"><X size={12} /></button>
+                onClick={() => void closeTabs([tab.id])} className="p-1 text-deepseek-textSecondary"><X size={12} /></button>
             </div>
           ))}
           <button onClick={() => void createNewTerminal()} disabled={creating || closing}
-            aria-label="新建终端" title="新建终端" className="p-1 text-[#a6adc8] disabled:opacity-50 shrink-0">
+            aria-label="新建终端" title="新建终端" className="p-1 text-deepseek-textSecondary disabled:opacity-50 shrink-0">
             {creating ? <RefreshCw size={14} className="animate-spin" /> : <Plus size={14} />}
           </button>
         </div>
         <button onClick={async () => { if (await requestClose()) onClose(); }} disabled={creating || closing}
-          aria-label="关闭终端面板" title="关闭终端面板" className="p-1.5 text-[#a6adc8] shrink-0 ml-2"><X size={14} /></button>
-      </div>
-      {error && <div role="alert" className="text-xs text-red-300 px-2 py-1 break-words">{error}</div>}
-      {tabs.length === 0 && !creating && <div className="text-xs text-[#a6adc8] p-4">点击 + 新建终端</div>}
-      <div className="flex-1 min-h-0 overflow-hidden relative">
+          aria-label="关闭终端面板" title="关闭终端面板" className="p-1.5 text-deepseek-textSecondary shrink-0 ml-2"><X size={14} /></button>
+      </div>}
+      {error && <div role="alert" className="text-xs text-danger px-2 py-1 break-words">{error}</div>}
+      {tabs.length === 0 && !creating && <button type="button" onClick={() => void createNewTerminal()} className="text-xs text-deepseek-textSecondary p-4">点击 + 新建终端</button>}
+      <div className={`flex-1 min-h-0 overflow-hidden relative ${onWorkspaceSession ? 'ml-3 mt-2' : ''}`}>
         {tabs.map(tab => <TerminalBody key={tab.id} tab={tab} active={active && tab.id === activeId}
           onExit={markExited} onError={reportError} />)}
       </div>
-      <div role="toolbar" aria-label="Terminal keys" className="flex md:hidden shrink-0 gap-1 overflow-x-auto border-t border-[#313244] bg-[#181825] p-1">
+      <div role="toolbar" aria-label="Terminal keys" className="flex md:hidden shrink-0 gap-1 overflow-x-auto border-t border-deepseek-border bg-deepseek-sidebar p-1">
         {([['Esc', '\u001b'], ['Tab', '\t'], ['Ctrl+C', '\u0003'], ['↑', '\u001b[A'], ['↓', '\u001b[B'], ['←', '\u001b[D'], ['→', '\u001b[C']] as const).map(([label, data]) => (
           <button key={label} type="button" disabled={!tabs.some(tab => tab.id === activeId && !tab.exited)}
             onMouseDown={event => event.preventDefault()}
             onClick={() => { if (activeId) void writeTerminal(activeId, data).catch(reason => reportError(String(reason))); }}
-            className="min-h-11 min-w-10 flex-1 shrink-0 rounded text-xs text-[#cdd6f4] hover:bg-[#313244] disabled:opacity-40">{label}</button>
+            className="min-h-11 min-w-10 flex-1 shrink-0 rounded text-xs hover:bg-deepseek-btn-hover disabled:opacity-40">{label}</button>
         ))}
       </div>
     </div>

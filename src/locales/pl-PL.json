@@ -848,6 +848,8 @@
     "toggle": "Przełącz prawy panel boczny",
     "show": "Pokaż prawy panel boczny",
     "hide": "Ukryj prawy panel boczny",
+    "enterFullView": "Przejdź do pełnego widoku",
+    "exitFullView": "Wyjdź z pełnego widoku",
     "panel": "Prawy panel boczny",
     "tabs": "Karty prawego panelu bocznego",
     "close": "Zamknij prawy panel boczny",

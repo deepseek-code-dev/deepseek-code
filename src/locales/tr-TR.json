@@ -848,6 +848,8 @@
     "toggle": "Sağ kenar çubuğunu aç/kapat",
     "show": "Sağ kenar çubuğunu göster",
     "hide": "Sağ kenar çubuğunu gizle",
+    "enterFullView": "Tam görünüme geç",
+    "exitFullView": "Tam görünümden çık",
     "panel": "Sağ kenar çubuğu",
     "tabs": "Sağ kenar çubuğu sekmeleri",
     "close": "Sağ kenar çubuğunu kapat",

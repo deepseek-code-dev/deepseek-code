@@ -1,6 +1,6 @@
 import type { SubagentInvocation } from '../../api/subagents';
-import { useCallback, useEffect, useRef } from 'react';
-import { useRightSidebarStore } from '../../stores/useRightSidebarStore';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { clampRightSidebarWidth, useRightSidebarStore } from '../../stores/useRightSidebarStore';
 import { normalizeBrowserUrl } from './browser/browserUrl';
 
 /** Window event that asks for a panel; chat links send `{ panel: 'browser', url }`. */
@@ -15,16 +15,40 @@ export function isRightSidebarShortcut(event: KeyboardEvent): boolean {
   return (event.ctrlKey || event.metaKey) && event.altKey && !event.shiftKey && event.key.toLowerCase() === 'b';
 }
 
-export function useRightSidebarController({ allowed, otherPanelOpen, closeOtherPanels }: {
+export function useRightSidebarController({ allowed, otherPanelOpen, closeOtherPanels, pathname, narrowScreen }: {
   /** Whether the current route shows the sidebar (chat views only). */
   allowed: boolean;
   /** A document preview or the artifacts list currently owns the right-panel slot. */
   otherPanelOpen: boolean;
   closeOtherPanels: () => void;
+  pathname: string;
+  narrowScreen: boolean;
 }) {
   const open = useRightSidebarStore(s => s.open);
   const setOpen = useRightSidebarStore(s => s.setOpen);
+  const storedWidth = useRightSidebarStore(s => s.width);
   const visible = allowed && open && !otherPanelOpen;
+  const [expanded, setExpanded] = useState(false);
+  const fullView = visible && !narrowScreen && expanded;
+  const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
+  useEffect(() => {
+    if (!visible) return;
+    const resize = () => setViewportWidth(window.innerWidth);
+    resize();
+    window.addEventListener('resize', resize);
+    return () => window.removeEventListener('resize', resize);
+  }, [visible]);
+  useEffect(() => { setExpanded(false); }, [pathname, visible, narrowScreen]);
+  useEffect(() => {
+    if (!fullView) return;
+    const exit = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (event.target instanceof Element && event.target.closest('.xterm, [role="dialog"], [role="menu"]')) return;
+      setExpanded(false);
+    };
+    window.addEventListener('keydown', exit);
+    return () => window.removeEventListener('keydown', exit);
+  }, [fullView]);
 
   // One right panel at a time. A document preview or the artifacts list takes the
   // slot while it is shown and the sidebar's `open` preference is kept, so closing
@@ -84,5 +108,6 @@ export function useRightSidebarController({ allowed, otherPanelOpen, closeOtherP
   }, []);
 
   const close = useCallback(() => setOpen(false), [setOpen]);
-  return { visible, toggle, close };
+  const width = clampRightSidebarWidth(storedWidth, viewportWidth);
+  return { visible, toggle, close, width, fullView, toggleFullView: () => setExpanded(value => !value) };
 }

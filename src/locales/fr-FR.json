@@ -848,6 +848,8 @@
     "toggle": "Afficher/masquer la barre latérale droite",
     "show": "Afficher la barre latérale droite",
     "hide": "Masquer la barre latérale droite",
+    "enterFullView": "Passer en vue agrandie",
+    "exitFullView": "Quitter la vue agrandie",
     "panel": "Barre latérale droite",
     "tabs": "Onglets de la barre latérale droite",
     "close": "Fermer la barre latérale droite",
