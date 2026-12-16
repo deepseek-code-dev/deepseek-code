@@ -1596,8 +1596,15 @@ fn editor_mouse_event(kind: MouseEventKind) -> bool {
 fn read_editor_event(
     reader: &mut crate::terminal::paste_input::Reader,
 ) -> io::Result<Option<Event>> {
+    read_editor_event_with_timeout(reader, std::time::Duration::from_millis(100))
+}
+
+fn read_editor_event_with_timeout(
+    reader: &mut crate::terminal::paste_input::Reader,
+    timeout: std::time::Duration,
+) -> io::Result<Option<Event>> {
     loop {
-        let Some(event) = reader.next(std::time::Duration::from_millis(100))? else {
+        let Some(event) = reader.next(timeout)? else {
             return Ok(None);
         };
         if let Event::Mouse(mouse) = &event {
@@ -3314,15 +3321,20 @@ impl PromptEditor {
                         && crate::terminal::transcript_pager::HistoryView::is_navigation(key)
                     {
                         let was_active = history_view.active();
-                        let ctrl_end = key.modifiers.contains(KeyModifiers::CONTROL)
-                            && key.code == KeyCode::End;
+                        let ctrl_end = key.code == KeyCode::End;
+                        let page = (rows as usize).saturating_sub(lines.len());
                         history_view.refresh(
                             &[],
                             &self.observation_history_rows(&above, width),
                             width,
-                            (rows as usize).saturating_sub(lines.len()),
+                            page,
                         );
-                        history_view.navigate(key, (rows as usize).saturating_sub(lines.len()))?;
+                        history_view.navigate_buffered(
+                            key,
+                            page,
+                            &mut input_reader,
+                            &self.keybindings,
+                        )?;
                         if !history_view.active() && (was_active || ctrl_end) {
                             repaint_main_viewport(&above, &mut screen, lines.len(), cols, rows)?;
                             screen.invalidated = true;
@@ -3543,7 +3555,9 @@ impl PromptEditor {
                             // whole conversation; `[` prints it into scrollback.
                             let outcome = crate::terminal::transcript_pager::run(
                                 &self.transcript,
-                                &mut || read_editor_event(&mut input_reader),
+                                &mut |timeout| {
+                                    read_editor_event_with_timeout(&mut input_reader, timeout)
+                                },
                             )?;
                             screen.invalidated = true;
                             self.transcript_printed = true;

@@ -109,12 +109,17 @@ async fn session(case: Scenario) {
     tty.clear_output();
     match case {
         Scenario::Mouse => {
-            let mut flood = b"\x1b[<35;50;7M\x1b[5~".to_vec();
+            let mut flood = b"\x1b[<35;50;7M\x1b[5~\x1b[5~\x1b[5~".to_vec();
             flood.extend(b"\x1b[<35;50;7M\x1b[<35;50;7M\x1b[<35;50;7M\x1b[<64;32;13M".repeat(60));
             tty.send(&flood);
             wait(&mut tty, b"\x1b[?1049h", false).await;
             tty.send(b"\x1b[1;5F");
             wait(&mut tty, b"\x1b[?1049l", false).await;
+            tty.send(b"\x0f");
+            wait(&mut tty, b"Showing detailed transcript", false).await;
+            let start = tty.transcript.len();
+            tty.send(b"\x1b[5~\x1b[5~\x1b[6~\x1b");
+            tty.wait_output_since(start, b"\x1b[?1049l", false).await;
             tty.send(b"\x1b[<0;12;38M\x1b[<0;12;38m");
         }
         Scenario::Exit => {}

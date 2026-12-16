@@ -2135,8 +2135,15 @@ impl Frame {
         self.history_view.clamp_top();
     }
 
-    fn history_key(&mut self, state: &State, key: crossterm::event::KeyEvent) -> io::Result<bool> {
-        if (state.details.expanded || !state.menu().is_empty()) && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+    fn history_key(
+        &mut self,
+        state: &State,
+        key: crossterm::event::KeyEvent,
+        reader: &mut super::paste_input::Reader,
+    ) -> io::Result<bool> {
+        if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+            && (state.details.expanded || !state.menu().is_empty())
+        {
             return Ok(false);
         }
         if !super::transcript_pager::HistoryView::is_navigation(key) {
@@ -2145,13 +2152,18 @@ impl Frame {
         let size = crate::terminal::size();
         let was_active = self.history_view.active();
         self.refresh_history(state, size.0.saturating_sub(1) as usize, size.1);
-        let handled = self.history_view.navigate(key, (size.1 as usize).saturating_sub(self.composer_height))?;
+        self.history_view.navigate_buffered(
+            key,
+            (size.1 as usize).saturating_sub(self.composer_height),
+            reader,
+            &state.bindings,
+        )?;
         if was_active && !self.history_view.active() {
             let top = self.top.unwrap_or(0);
             self.pending = self.scrollback.repaint(top, size.1, size.0);
             self.lines.clear();
         }
-        Ok(handled)
+        Ok(true)
     }
 
     /// Scroll only the transcript, even on terminals that ignore synchronized
@@ -3551,7 +3563,7 @@ fn run(
                         screen.draw(state)?;
                         continue;
                     }
-                    if screen.history_key(state, key)? {
+                    if screen.history_key(state, key, &mut input_reader)? {
                         screen.draw(state)?;
                         continue;
                     }
@@ -3610,7 +3622,11 @@ fn run(
                         let width = crate::terminal::size().0.saturating_sub(1) as usize;
                         let color = std::env::var_os("NO_COLOR").is_none();
                         let logged = screen.detailed_log(state, width, color);
-                        let outcome = super::transcript_pager::run_with_logged(&state.transcript, &logged, &mut || input_reader.next(Duration::from_millis(100)))?;
+                        let outcome = super::transcript_pager::run_with_logged(
+                            &state.transcript,
+                            &logged,
+                            &mut |timeout| input_reader.next(timeout),
+                        )?;
                         if matches!(outcome, super::transcript_pager::Outcome::PrintToScrollback) {
                             for row in super::transcript_pager::printed_rows(
                                 &state.transcript,

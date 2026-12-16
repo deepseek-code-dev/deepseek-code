@@ -218,6 +218,7 @@ Windows 另跑 `cargo test --locked -p deepseek-code-cli --test worker_sessions 
 
 - Linux：`cargo test --locked -p deepseek-code-cli --test terminal_pty -- cursor_timeout:: terminal_hangup::`。在 inline 模式完成一轮后，改变窗口大小触发光标查询，分别在 3 秒后回复和完全不回复。不得报 stdout 错误或退出；迟到的 `CSI 2;1R` 不能进入草稿或代替下一次查询的回答。另测连续移动鼠标、Page Up 和滚轮报告，Ctrl+End 返回后提交新问题，必须收到新答复；已知行号时不发查询。退出时与 Enter 一起发送鼠标报告，后继 shell 读取 0 字节。真实输出失败和断开仍由 `terminal_output::`、`terminal_hangup::` 覆盖。
 - 手工补测 SSH、macOS、Windows Terminal / ConPTY（Windows 使用控制台 API，不等 ANSI 光标回复）：长回复结束后立刻 Page Up、移动鼠标并滚轮滚动，回到底部，调整窗口大小并继续提问。切换历史、面板和运行视图时连续输入不得丢字。分别正常退出、触发可控 I/O 错误、发送可捕获终止信号、用测试版本触发 panic 展开。确认先关闭鼠标和括号粘贴，清空待处理输入后恢复控制台模式，shell 不出现鼠标报告、位置回复或多余按键，输入、回显、粘贴正常。强杀或终端已断开时不保证能写出复位序列。
+- 弱网翻页：从客户端用 `ssh -C -o ControlPath=none 用户@主机` 新建压缩连接，避免复用未压缩的连接。已建立的 SSH 连接不能由远端 CLI 开启压缩。分别在空闲、运行中历史视图和 `Ctrl+O` 查看器连续按 `PageUp`，翻到顶后马上按 `PageDown`，检查只重绘缓冲按键的最终位置，反向翻页立即生效。紧接着输入文字、按自定义快捷键或 `Esc`，检查按键不丢失、不错序。自动检查：`cargo test --locked -p deepseek-code-cli --bin dcl -- terminal::paste_input:: terminal::transcript_pager:: terminal::live::`。Linux PTY 的 `cursor_timeout::` 还检查翻页、退出查看器后能正常提交；真实弱网延迟需另测。
 
 ### `/model` 短名和全名同一行
 

@@ -444,23 +444,47 @@ impl HistoryView {
                 && matches!(key.code, KeyCode::Home | KeyCode::End))
     }
 
-    pub(super) fn navigate(&mut self, key: KeyEvent, page: usize) -> io::Result<bool> {
-        if !Self::is_navigation(key) {
-            return Ok(false);
-        }
+    /// Refresh once per burst, and only switch screens for the final viewport.
+    pub(super) fn navigate_buffered<S: super::paste_input::Source>(
+        &mut self,
+        key: KeyEvent,
+        page: usize,
+        reader: &mut super::paste_input::Reader<S>,
+        bindings: &crate::keybindings::Keybindings,
+    ) -> io::Result<()> {
         let was_active = self.active();
-        // ctrl+end returns to the automatic tail; every other navigation key is
-        // a manual scroll that stops following new rows.
-        self.follow_tail = key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::End;
-        self.move_page(key.code, page.max(1));
+        self.navigate(key, page);
+        // Home/End are separate actions: in particular, a following PageUp
+        // may belong to a details panel rather than to the transcript.
+        if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+            reader.drain_buffered(|event| {
+                let Event::Key(next) = event else {
+                    return false;
+                };
+                if next.kind == KeyEventKind::Release
+                    || !matches!(next.code, KeyCode::PageUp | KeyCode::PageDown)
+                    || bindings.resolve(*next, &mut Default::default())
+                        != crate::keybindings::Resolution::Key(*next)
+                {
+                    return false;
+                }
+                self.navigate(*next, page);
+                true
+            })?;
+        }
         if !was_active && self.active() {
             self.previous.clear();
-            // Keep the main screen's scrollback intact without capturing the mouse.
             enter_pager_screen()?;
         } else if was_active && !self.active() {
             leave_pager_screen()?;
         }
-        Ok(true)
+        Ok(())
+    }
+
+    pub(super) fn navigate(&mut self, key: KeyEvent, page: usize) {
+        debug_assert!(Self::is_navigation(key));
+        self.follow_tail = key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::End;
+        self.move_page(key.code, page.max(1));
     }
 
     fn move_page(&mut self, key: KeyCode, page: usize) {
@@ -626,7 +650,7 @@ fn view_page(lines: &[Line], from_start: bool, footer: &str) -> io::Result<Outco
         terminal::enable_raw_mode()?;
     }
     let mut reader = super::paste_input::Reader::new()?;
-    let result = run_page(lines, &[], &mut || reader.next(std::time::Duration::from_millis(100)), from_start, footer);
+    let result = run_page(lines, &[], &mut |timeout| reader.next(timeout), from_start, footer);
     drop(reader);
     if !raw {
         execute!(crate::terminal_output::stderr(), DisableMouseCapture)?;
@@ -635,17 +659,16 @@ fn view_page(lines: &[Line], from_start: bool, footer: &str) -> io::Result<Outco
     result
 }
 
-pub fn run(
-    lines: &[Line],
-    next_event: &mut dyn FnMut() -> io::Result<Option<Event>>,
-) -> io::Result<Outcome> {
+type NextEvent<'a> = &'a mut dyn FnMut(std::time::Duration) -> io::Result<Option<Event>>;
+
+pub fn run(lines: &[Line], next_event: NextEvent<'_>) -> io::Result<Outcome> {
     run_with_logged(lines, &[], next_event)
 }
 
 pub(super) fn run_with_logged(
     lines: &[Line],
     logged: &[String],
-    next_event: &mut dyn FnMut() -> io::Result<Option<Event>>,
+    next_event: NextEvent<'_>,
 ) -> io::Result<Outcome> {
     run_page(lines, logged, next_event, false, FOOTER)
 }
@@ -653,7 +676,7 @@ pub(super) fn run_with_logged(
 fn run_page(
     lines: &[Line],
     logged: &[String],
-    next_event: &mut dyn FnMut() -> io::Result<Option<Event>>,
+    next_event: NextEvent<'_>,
     from_start: bool,
     footer: &str,
 ) -> io::Result<Outcome> {
@@ -670,7 +693,7 @@ fn run_page(
 fn pager(
     lines: &[Line],
     logged: &[String],
-    next_event: &mut dyn FnMut() -> io::Result<Option<Event>>,
+    next_event: NextEvent<'_>,
     out: &mut impl Write,
     from_start: bool,
     footer: &str,
@@ -686,6 +709,7 @@ fn pager(
     let mut redraw = true;
     let mut copy_feedback: Option<String> = None;
     let mut selection = super::mouse_selection::Selection::default();
+    let mut pending = None;
     loop {
         let footer_rows = if help { HELP.len() + 1 } else { 2 };
         let page = (size.1 as usize).saturating_sub(footer_rows).max(1);
@@ -704,7 +728,11 @@ fn pager(
             )?;
         }
         // Only an event changes the page; idle polls draw nothing.
-        let Some(event) = next_event()? else {
+        let event = match pending.take() {
+            Some(event) => Some(event),
+            None => next_event(std::time::Duration::from_millis(100))?,
+        };
+        let Some(event) = event else {
             redraw = false;
             continue;
         };
@@ -713,7 +741,11 @@ fn pager(
             selection.clear()?;
             let mut background = vec![String::new(); size.1 as usize];
             for (index, row) in all.iter().skip(top).take(page).enumerate() { background[index] = row.styled.clone(); }
-            super::shortcuts::show(super::shortcuts::Context::Pager, &background, next_event)?;
+            super::shortcuts::show(
+                super::shortcuts::Context::Pager,
+                &background,
+                &mut || next_event(std::time::Duration::from_millis(100)),
+            )?;
             redraw = true;
             continue;
         }
@@ -783,6 +815,23 @@ fn pager(
             }
             continue;
         }
+        let end = all.len().saturating_sub(page);
+        if let Some(position) = pager_scroll(top, key, page, end) {
+            top = position;
+            // While writing to a slow PTY, multiple keys may already have
+            // arrived. Only send the final frame, preserving the next action.
+            while let Some(event) = next_event(std::time::Duration::ZERO)? {
+                if let Event::Key(next) = event {
+                    if let Some(position) = pager_scroll(top, next, page, end) {
+                        top = position;
+                        continue;
+                    }
+                }
+                pending = Some(event);
+                break;
+            }
+            continue;
+        }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match (key.code, control) {
             (KeyCode::Char('o' | 'c'), true) | (KeyCode::Char('q') | KeyCode::Esc, false) => {
@@ -792,14 +841,6 @@ fn pager(
                 }
                 return Ok(Outcome::Closed);
             }
-            (KeyCode::Up | KeyCode::Char('k'), false) => top = top.saturating_sub(1),
-            (KeyCode::Down | KeyCode::Char('j'), false) => top = top.saturating_add(1),
-            (KeyCode::Char('u'), true) => top = top.saturating_sub(page / 2),
-            (KeyCode::Char('d'), true) => top = top.saturating_add(page / 2),
-            (KeyCode::PageDown, false) => top = top.saturating_add(super::page_step(page)),
-            (KeyCode::PageUp, false) => top = top.saturating_sub(super::page_step(page)),
-            (KeyCode::Char(' '), false) => top = top.saturating_add(page),
-            (KeyCode::Char('b'), false) => top = top.saturating_sub(page),
             (KeyCode::Char('g'), false) | (KeyCode::Home, _) => top = 0,
             (KeyCode::Char('G'), false) | (KeyCode::End, _) => top = usize::MAX,
             (KeyCode::Char('{'), false) => {
@@ -827,6 +868,26 @@ fn pager(
             _ => {}
         }
     }
+}
+
+fn pager_scroll(top: usize, key: KeyEvent, page: usize, end: usize) -> Option<usize> {
+    if key.kind == KeyEventKind::Release {
+        return None;
+    }
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    let next = match (key.code, control) {
+        (KeyCode::Up | KeyCode::Char('k'), false) => top.saturating_sub(1),
+        (KeyCode::Down | KeyCode::Char('j'), false) => top.saturating_add(1),
+        (KeyCode::Char('u'), true) => top.saturating_sub(page / 2),
+        (KeyCode::Char('d'), true) => top.saturating_add(page / 2),
+        (KeyCode::PageDown, false) => top.saturating_add(super::page_step(page)),
+        (KeyCode::PageUp, false) => top.saturating_sub(super::page_step(page)),
+        (KeyCode::Char(' '), false) => top.saturating_add(page),
+        (KeyCode::Char('b'), false) => top.saturating_sub(page),
+        _ => return None,
+    };
+    // Clamp each step, not just the final position: a burst can reverse direction.
+    Some(next.min(end))
 }
 
 fn is_prompt(row: &Row) -> bool {
@@ -1365,7 +1426,7 @@ mod tests {
     #[test]
     fn help_opens_at_first_command_and_closes() {
         let lines: Vec<Line> = (0..100).map(|row| change_view::body(&format!("command {row}"))).collect();
-        let mut next = || Ok(Some(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))));
+        let mut next = |_| Ok(Some(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))));
         let mut screen = Vec::new();
         let outcome = pager(&lines, &[], &mut next, &mut screen, true, "Help · Esc to close").unwrap();
         assert!(matches!(outcome, Outcome::Closed));
@@ -1373,6 +1434,42 @@ mod tests {
         assert!(screen.contains("command 0"));
         assert!(!screen.contains("command 99"));
         assert!(screen.contains("Help · Esc to close"));
+    }
+
+    #[test]
+    fn pager_coalesces_a_buffered_page_up_burst_into_one_repaint() {
+        let lines: Vec<Line> = (0..100)
+            .map(|row| change_view::body(&format!("line {row}")))
+            .collect();
+        let mut events = [
+            Event::Resize(100, 24),
+            Event::Key(KeyCode::PageUp.into()),
+            Event::Key(KeyCode::PageUp.into()),
+            Event::Key(KeyCode::PageUp.into()),
+            Event::Key(KeyCode::Esc.into()),
+        ]
+        .into_iter();
+        let mut next = |timeout: std::time::Duration| {
+            let event = events.next().expect("the buffered Esc must close the pager");
+            assert_eq!(timeout.is_zero(), events.len() < 3);
+            Ok(Some(event))
+        };
+        let mut screen = Vec::new();
+        let outcome = pager(&lines, &[], &mut next, &mut screen, false, FOOTER).unwrap();
+        assert!(matches!(outcome, Outcome::Closed));
+        let screen = String::from_utf8(screen).unwrap();
+        let frames: Vec<&str> = screen.split("\x1b[?2026h").skip(1).collect();
+        assert_eq!(frames.len(), 3, "initial, resize and one scroll repaint");
+        assert!(frames[2].contains("line 27"), "final viewport was not drawn");
+        assert!(!frames[2].contains("line 78"), "intermediate viewport was still sent");
+    }
+
+    #[test]
+    fn pager_reverses_immediately_after_hitting_the_bottom_in_a_burst() {
+        let down = KeyEvent::from(KeyCode::PageDown);
+        let up = KeyEvent::from(KeyCode::PageUp);
+        let bottom = pager_scroll(77, down, 22, 78).unwrap();
+        assert_eq!(pager_scroll(bottom, up, 22, 78), Some(61));
     }
 
     #[test]
@@ -1389,7 +1486,7 @@ mod tests {
         .into_iter()
         .rev()
         .collect::<Vec<_>>();
-        let mut next = || Ok(keys.pop().map(Event::Key));
+        let mut next = |_| Ok(keys.pop().map(Event::Key));
         let mut screen = Vec::new();
         let outcome = pager(&lines, &[], &mut next, &mut screen, false, FOOTER).unwrap();
         assert!(matches!(outcome, Outcome::PrintToScrollback));
