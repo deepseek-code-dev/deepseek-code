@@ -261,14 +261,14 @@ async fn finish(mut command: tokio::process::Command) -> std::process::Output {
     );
     output
 }
-fn first_user_text(request: &Value) -> String {
-    let user = request["messages"]
+// The stable environment precedes the greeting; memory accompanies the first task.
+fn initial_users(request: &Value) -> [String; 2] {
+    let mut users = request["messages"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|m| m["role"] == "user")
-        .unwrap();
-    match &user["content"] {
+        .filter(|m| m["role"] == "user");
+    std::array::from_fn(|_| match &users.next().unwrap()["content"] {
         Value::String(s) => s.clone(),
         Value::Array(blocks) => blocks
             .iter()
@@ -276,7 +276,7 @@ fn first_user_text(request: &Value) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
         other => panic!("unexpected user content: {other}"),
-    }
+    })
 }
 
 async fn scenario(protocol: &'static str, plan: bool) {
@@ -353,25 +353,29 @@ async fn scenario(protocol: &'static str, plan: bool) {
             } else {
                 request["messages"][0]["content"].to_string()
             };
-            let first = first_user_text(request);
+            let users = initial_users(request);
+            let [fixed, first] = &users;
             assert!(
                 !system.contains("<project_memory>")
                     && !system.contains("unique-body-recall-marker")
             );
             assert_eq!(system.matches("project-layout-marker").count(), 1);
-            assert!(!first.contains("project-layout-marker"));
+            assert!(fixed.contains("The current date and time is"));
+            assert!(!fixed.contains("<global_memory>") && !fixed.contains("<project_memory>"));
+            assert!(!fixed.contains("<deploy_memory_location>"));
+            assert!(users.iter().all(|s| !s.contains("project-layout-marker")));
             let global = first.find("<global_memory>").unwrap();
             let index = first.find("<project_memory>").unwrap();
-            let date = first.find("The current date and time is").unwrap();
-            assert!(global < index && index < date);
+            let deploy = first.find("<deploy_memory_location>").unwrap();
+            assert!(global < index && index < deploy);
             assert!(first[global..index].contains("global-index-row"));
-            assert!(first[index..date].contains(PROJECT_ROW));
+            assert!(first[index..deploy].contains(PROJECT_ROW));
             assert!(!first.contains("<session_memory>"));
             assert_eq!(first.matches("Relevant project memory files:").count(), 0);
             assert_eq!(
-                first,
-                first_user_text(&requests[0]),
-                "a tool round changed the first message"
+                users,
+                initial_users(&requests[0]),
+                "a tool round changed the initial context or task"
             );
             for message in request["messages"]
                 .as_array()
@@ -462,8 +466,8 @@ async fn scenario(protocol: &'static str, plan: bool) {
     .await;
     let requests = mock.requests.lock().unwrap();
     let last = requests.last().unwrap();
-    assert_eq!(first_user_text(last), first_user_text(&requests[0]));
-    assert!(!first_user_text(last).contains("manual-index-edit-on-resume"));
+    assert_eq!(initial_users(last), initial_users(&requests[0]));
+    assert!(!initial_users(last)[1].contains("manual-index-edit-on-resume"));
     let text = last["messages"].to_string();
     assert_eq!(text.matches("manual-index-edit-on-resume").count(), 1);
     assert!(text.contains("[MEMORY.md truncated") && !text.contains("hidden-tail"));
@@ -516,17 +520,7 @@ async fn gpt_updates_empty_profile_with_apply_patch() {
     assert!(!["Edit", "Write", "MultiEdit"]
         .iter()
         .any(|name| names.contains(name)));
-    let result = |step: usize| {
-        let id = format!("memory-call-{step}");
-        requests[step + 1]["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
-            .unwrap()["content"]
-            .as_str()
-            .unwrap()
-    };
+    let result = |step| tool_result(&requests, step);
     let empty_version = deepseek_code_core::memory::files::content_hash(b"");
     assert!(result(0).contains(&empty_version), "{}", result(0));
     let patched = result(1);
@@ -539,6 +533,111 @@ async fn gpt_updates_empty_profile_with_apply_patch() {
         std::fs::read_to_string(profile).unwrap(),
         format!("{PREFERENCE}\n")
     );
+}
+
+fn tool_result(requests: &[Value], step: usize) -> &str {
+    let id = format!("memory-call-{step}");
+    requests[step + 1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn gpt_deployment_memory_is_shared_across_projects_only_on_explicit_read() {
+    use std::fs;
+
+    const ROW: &str = "[Canary registry](canary.md)";
+    const ORIGINAL: &str = "registry-one.invalid";
+    const UPDATED: &str = "registry-two.invalid";
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    let deploy = data.join("data/memory/deploy");
+    let index = deploy.join("MEMORY.md");
+    let file = deploy.join("canary.md");
+    let read_index = ("Read", json!({"file_path":index}));
+    let read_file = ("Read", json!({"file_path":file}));
+    let add = format!(
+        "*** Begin Patch\n*** Add File: {}\n+---\n+name: Canary registry\n+description: Canary deployment endpoint\n+metadata:\n+  type: reference\n+---\n+{ORIGINAL}\n*** End Patch",
+        file.display()
+    );
+    let update = format!(
+        "*** Begin Patch\n*** Update File: {}\n@@\n-{ORIGINAL}\n+{UPDATED}\n*** End Patch",
+        file.display()
+    );
+    let (writer, base, _writer_server) = serve(
+        "openai",
+        vec![
+            read_index.clone(),
+            ("ApplyPatch", json!({"patch":add})),
+            read_file.clone(),
+            ("ApplyPatch", json!({"patch":update})),
+        ],
+    )
+    .await;
+    let mut command = cli_command(&data, &first, &base, "openai", "dontAsk", "gpt-5");
+    command.args(["--", "Save and update the canary deployment endpoint."]);
+    finish(command).await;
+    {
+        let requests = writer.requests.lock().unwrap();
+        assert_eq!(requests.len(), 5);
+        let empty = deepseek_code_core::memory::files::content_hash(b"");
+        assert!(tool_result(&requests, 0).contains(&empty));
+        assert!(tool_result(&requests, 2).contains(ORIGINAL));
+    }
+    assert!(fs::read_to_string(&index).unwrap().contains(ROW));
+    assert!(fs::read_to_string(&file).unwrap().contains(UPDATED));
+
+    let (reader, base, _reader_server) = serve("openai", vec![read_index, read_file]).await;
+    let query = || {
+        let mut command = cli_command(&data, &second, &base, "openai", "dontAsk", "gpt-5");
+        command.args(["--", "What is the canary deployment endpoint?"]);
+        finish(command)
+    };
+    query().await;
+    let index_path = index.to_string_lossy().replace('\\', "/");
+    let has_location = |request: &Value| {
+        let [fixed, task] = initial_users(request);
+        assert!(!fixed.contains("<deploy_memory_location>"));
+        task.contains("<deploy_memory_location>") && task.replace('\\', "/").contains(&index_path)
+    };
+    {
+        let requests = reader.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("Deployment memory"));
+        assert!(system.replace('\\', "/").contains("data/memory/deploy"));
+        assert!(has_location(&requests[0]));
+        let initial = requests[0].to_string();
+        assert!(!initial.contains("canary.md") && !initial.contains(UPDATED));
+        assert!(tool_result(&requests, 0).contains(ROW));
+        assert!(!requests[1].to_string().contains(UPDATED));
+        assert!(tool_result(&requests, 1).contains(UPDATED));
+    }
+
+    let mut disable = tokio::process::Command::new(env!("CARGO_BIN_EXE_dcl"));
+    disable
+        .current_dir(&second)
+        .arg("--data-dir")
+        .arg(&data)
+        .args(["config", "set", "memory.deploy_enabled", "false"]);
+    finish(disable).await;
+    query().await;
+    let requests = reader.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    let system = requests[3]["messages"][0]["content"].as_str().unwrap();
+    assert!(!system.contains("Deployment memory"));
+    assert!(!system.replace('\\', "/").contains("data/memory/deploy"));
+    assert!(!has_location(&requests[3]));
+    assert!(fs::read_to_string(file).unwrap().contains(UPDATED));
 }
 
 #[tokio::test]
@@ -620,7 +719,7 @@ async fn git_init_keeps_original_memory_on_resume_but_new_session_uses_git() {
             2,
             "expected the worker to continue after Bash"
         );
-        assert!(first_user_text(&requests[0]).contains("plain-before-init"));
+        assert!(initial_users(&requests[0])[1].contains("plain-before-init"));
         assert!(requests[1]["messages"]
             .as_array()
             .unwrap()
@@ -642,7 +741,7 @@ async fn git_init_keeps_original_memory_on_resume_but_new_session_uses_git() {
     let resumed = requests[2]["messages"].to_string();
     assert!(resumed.contains("plain-before-init") && resumed.contains("plain-after-init"));
     assert!(!resumed.contains("git-only-index"));
-    let fresh = first_user_text(&requests[3]);
+    let [_, fresh] = initial_users(&requests[3]);
     assert!(fresh.contains("git-only-index"));
     assert!(!fresh.contains("plain-after-init") && !fresh.contains("plain-before-init"));
 }

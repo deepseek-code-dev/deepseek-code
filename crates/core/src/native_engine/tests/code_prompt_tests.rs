@@ -681,6 +681,7 @@ async fn host_rules_are_system_only_and_tagged_user_text_stays_user() {
         "git-marker",
         "session-origin-marker",
         "invoked-skills-marker",
+        "deploy-location-marker",
     ];
     let reminders = SessionReminders {
         standalone_frontend: true,
@@ -694,6 +695,7 @@ async fn host_rules_are_system_only_and_tagged_user_text_stays_user() {
         environment: Some(user_fields[4].into()),
         resident_indexes: vec![user_fields[5].into()],
         profile_memory: Some(user_fields[6].into()),
+        deploy_memory_location: Some(user_fields[11].into()),
         date: Some(user_fields[7].into()),
         git: Some(user_fields[8].into()),
         session_origin: Some(user_fields[9].into()),
@@ -752,7 +754,7 @@ async fn host_rules_are_system_only_and_tagged_user_text_stays_user() {
                 .join("\n"),
         };
         let fixed = [0, 1, 2, 3, 4, 7, 9].map(|i| user_fields[i]);
-        let variable = [5, 6, 8, 10].map(|i| user_fields[i]);
+        let variable = [5, 6, 11, 8, 10].map(|i| user_fields[i]);
         assert_eq!(messages.len(), at + 3);
         assert_eq!(messages[at + 1]["role"], "assistant");
         assert_eq!(text(&messages[at + 1]["content"]), "Hi! How can I help you?");

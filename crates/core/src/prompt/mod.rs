@@ -35,12 +35,13 @@ pub fn runtime_assistant_name(root: &Path) -> String {
 
 const BEHAVIOR: &str = include_str!("behavior.md");
 const MEMORY_GUIDANCE: &str = include_str!("memory.md");
-const SCOPE_GUIDANCE: [&str; 5] = [
+const SCOPE_GUIDANCE: [&str; 6] = [
     include_str!("global-memory.md"),
     include_str!("project-memory.md"),
     include_str!("team-memory.md"),
     include_str!("session-memory.md"),
     include_str!("profile-memory.md"),
+    include_str!("deploy-memory.md"),
 ];
 const SUBAGENT_GUIDANCE: &str = include_str!("subagent.md");
 
@@ -713,6 +714,8 @@ pub struct SessionReminders {
     pub inline_skills: Option<String>,
     pub environment: Option<String>,
     pub profile_memory: Option<String>,
+    /// Only the host-selected path, never a snapshot of deployed services.
+    pub deploy_memory_location: Option<String>,
     pub date: Option<String>,
     pub git: Option<String>,
     /// Session provenance (surface/channel/initiator), frozen on the first request.
@@ -760,10 +763,15 @@ pub(crate) fn unwrap_system_reminder(block: &str) -> Option<&str> {
 fn merge_memory_reminders(
     resident_indexes: Vec<String>,
     profile_memory: Option<String>,
+    deploy_memory_location: Option<String>,
 ) -> Vec<String> {
     let mut merged = Vec::new();
     let mut extras = Vec::new();
-    for block in resident_indexes.into_iter().chain(profile_memory) {
+    for block in resident_indexes
+        .into_iter()
+        .chain(profile_memory)
+        .chain(deploy_memory_location)
+    {
         if let Some(inner) = unwrap_system_reminder(&block) {
             if !inner.is_empty() {
                 merged.push(inner.to_owned());
@@ -795,6 +803,7 @@ pub fn first_message_reminders(parts: SessionReminders) -> Vec<String> {
     blocks.extend(merge_memory_reminders(
         parts.resident_indexes,
         parts.profile_memory,
+        parts.deploy_memory_location,
     ));
     blocks.extend(parts.date);
     blocks.extend(parts.git);
@@ -860,6 +869,7 @@ fn static_sections(memory: &MemoryConfig, name: &str) -> Vec<String> {
         memory.team_enabled,
         memory.session_enabled,
         memory.profile_enabled,
+        memory.deploy_enabled,
     ];
     for (template, enabled) in SCOPE_GUIDANCE.iter().zip(enabled) {
         if enabled {
@@ -1882,8 +1892,7 @@ mod tests {
         assert!(blocks[1].1 && blocks[1].0.contains("# Harness"));
         assert!(blocks[2].1 && blocks[2].0.contains("<behavior>"));
         assert!(blocks[3].1 && blocks[3].0.contains("<memory_guidance>"));
-        let session_then_profile = format!("{}\n\n{}", include_str!("session-memory.md").trim(), include_str!("profile-memory.md").trim());
-        assert!(blocks[3].0.ends_with(&session_then_profile));
+        assert!(blocks[3].0.ends_with(include_str!("deploy-memory.md").trim()));
         assert!(!blocks[4].1 && blocks[4].0.starts_with("<additional_instructions>"));
         assert!(blocks[4].0.contains("custom rule") && blocks[4].0.ends_with("Project instructions follow\n"));
         // A prompt without request-specific text has no dynamic tail at all.
@@ -1935,7 +1944,7 @@ mod tests {
 
     #[test]
     fn scoped_memory_guidance_and_cache_match_for_every_combination() {
-        for mask in 0..32 {
+        for mask in 0..(1 << SCOPE_GUIDANCE.len()) {
             let memory = MemoryConfig {
                 enabled: false, // The legacy archive does not gate file scopes.
                 global_enabled: mask & 1 != 0,
@@ -1943,6 +1952,7 @@ mod tests {
                 team_enabled: mask & 4 != 0,
                 session_enabled: mask & 8 != 0,
                 profile_enabled: mask & 16 != 0,
+                deploy_enabled: mask & 32 != 0,
                 ..MemoryConfig::default()
             };
             for profile in [PromptProfile::Desktop, PromptProfile::Code] {
@@ -1985,6 +1995,7 @@ mod tests {
             ),
             environment: Some(environment),
             profile_memory: Some("<system-reminder>\nprofile marker\n</system-reminder>".into()),
+            deploy_memory_location: Some("<system-reminder>\ndeploy location\n</system-reminder>".into()),
             date: Some(date_reminder("2026-11-19")),
             git: Some("<system-reminder>\n# gitStatus\n</system-reminder>".into()),
             session_origin: session_origin_reminder(&SessionOrigin {
@@ -2022,6 +2033,7 @@ mod tests {
         assert!(blocks[5].starts_with("<system-reminder>\n"));
         assert!(blocks[5].contains("MEMORY.md index marker"));
         assert!(blocks[5].contains("profile marker"));
+        assert!(blocks[5].contains("deploy location"));
         assert_eq!(blocks[6], date_reminder("2026-11-19"));
         assert_eq!(blocks[7], "<system-reminder>\n# gitStatus\n</system-reminder>");
         assert!(blocks[8].starts_with("<system-reminder>\n# Session origin\n- Surface: im\n- Channel: wechat\n"));

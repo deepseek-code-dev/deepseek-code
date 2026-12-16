@@ -77,7 +77,23 @@ pub fn initialize_global_index(context: &ServiceContext) -> Result<()> {
     Ok(())
 }
 
-/// Bootstrap only the resident files; opening a writable catalog would also run recovery.
+fn deploy_directory(root: &Path) -> PathBuf {
+    crate::data_layout::DataLayout::from_root(root)
+        .memory_files()
+        .join("deploy")
+}
+
+/// Deployment records are shared across projects, but never loaded into a prompt by default.
+pub(crate) fn deploy_location(root: &Path, enabled: bool) -> Option<String> {
+    enabled.then(|| {
+        let canonical = root.canonicalize();
+        let path = deploy_directory(canonical.as_deref().unwrap_or(root)).join("MEMORY.md");
+        let path = xml(&dunce::simplified(&path).to_string_lossy());
+        format!("<system-reminder>\n<deploy_memory_location>\nIndex: {path}\n</deploy_memory_location>\n</system-reminder>")
+    })
+}
+
+/// Bootstrap only the index files; opening a writable catalog would also run recovery.
 pub fn initialize_startup_indexes(context: &ServiceContext, shard: &SessionDb) -> Result<()> {
     let root = context.paths.data_dir.canonicalize()?;
     if super::session_messages::execution_active(&root, shard.incarnation())?
@@ -89,6 +105,13 @@ pub fn initialize_startup_indexes(context: &ServiceContext, shard: &SessionDb) -
     }
     initialize_global_index(context)?;
     let config = config(context)?;
+    if config.deploy_enabled {
+        if let Err(error) =
+            crate::memory::files::ensure_empty_index(&root, &deploy_directory(&root))
+        {
+            tracing::warn!(%error, "Could not initialize deployment memory");
+        }
+    }
     if config.profile_enabled {
         let path = profile_path(&root);
         if let Err(error) = crate::memory::files::ensure_empty_index(&root, path.parent().unwrap())
@@ -376,16 +399,19 @@ impl FileMemory {
         Ok(dirs)
     }
 
-    fn session_directories(&self) -> Result<Vec<(&'static str, PathBuf)>> {
+    fn session_directories(&self, root: &Path) -> Result<Vec<(&'static str, PathBuf)>> {
         let Some(session) = &self.session else {
             return Ok(vec![("project", self.directory.clone())]);
         };
         let agent = session.read(|r| r.setting(settings::MEMORY_AGENT))?;
-        self.directories(
+        let mut directories = self.directories(
             team_directory(&self.context.paths.data_dir, session.id())?.as_deref(),
             agent.as_deref(),
             &session.memory_directory(),
-        )
+        )?;
+        // Tool access only: no resident index, change reminders or automatic archiving.
+        directories.push(("deploy", deploy_directory(root)));
+        Ok(directories)
     }
 
     fn maintenance_directories(&self) -> Result<Vec<(&'static str, PathBuf)>> {
@@ -594,7 +620,10 @@ impl FileMemory {
     /// Any attempt into the memory tree outside the current root fails closed.
     pub fn target(&self, tool: &str, input: &Value, cwd: &str) -> Result<Option<String>> {
         let mut paths = Vec::new();
-        if tool == "ApplyPatch" {
+        let batch_read = tool == "Read" && input["files"].is_array();
+        if batch_read {
+            paths = crate::tools::read::requested_paths(input);
+        } else if tool == "ApplyPatch" {
             let patch = input["patch"].as_str().unwrap_or_default();
             for line in patch.lines() {
                 for prefix in [
@@ -619,6 +648,9 @@ impl FileMemory {
                 paths.push(p);
             }
         }
+        if paths.is_empty() {
+            return Ok(None);
+        }
         let base = self
             .directory
             .parent()
@@ -627,13 +659,17 @@ impl FileMemory {
             .unwrap()
             .parent()
             .unwrap();
-        let directories = self.session_directories()?;
         let root = self.context.paths.data_dir.canonicalize()?;
+        let directories = self.session_directories(&root)?;
+        let deploy = deploy_directory(&root);
         let profile = profile_path(&root);
         let profile_dir = profile.parent().unwrap();
         let sessions = self.context.paths.data_dir.join("data/sessions");
+        let under_deploy =
+            |path: &Path| dunce::simplified(path).starts_with(dunce::simplified(&deploy));
         let protected = |path: &Path| {
             path.starts_with(base)
+                || under_deploy(path)
                 || directories.iter().any(|(_, dir)| path.starts_with(dir))
                 || path
                     .strip_prefix(&sessions)
@@ -664,6 +700,16 @@ impl FileMemory {
             let real_parent = absolute
                 .parent()
                 .and_then(|parent| parent.canonicalize().ok());
+            if batch_read {
+                // A batched Read uses the workspace reader, not managed version receipts.
+                ensure!(
+                    !under_deploy(&normalized)
+                        && !under_deploy(&resolved)
+                        && !real_parent.as_deref().is_some_and(under_deploy),
+                    "Read deployment memory one file at a time with file_path"
+                );
+                continue;
+            }
             let profile_tail = profile_relative(&root, &absolute);
             if profile_tail.is_some()
                 || profile_relative(&root, &normalized).is_some()
@@ -681,7 +727,7 @@ impl FileMemory {
                     "Profile memory operations must target exactly one file"
                 );
                 if tool == "ApplyPatch" {
-                    profile_patch(input)?;
+                    single_file_patch(input)?;
                 } else {
                     ensure!(
                         matches!(tool, "Read" | "Write" | "Edit" | "MultiEdit"),
@@ -727,7 +773,7 @@ impl FileMemory {
                     .any(|c| matches!(c, Component::ParentDir)),
                 "Memory path traversal is forbidden"
             );
-            let (_, directory) = directories
+            let (scope, directory) = directories
                 .iter()
                 .find(|(_, dir)| {
                     normalized.parent().is_some_and(|parent| {
@@ -756,6 +802,20 @@ impl FileMemory {
                 name == "MEMORY.md" || super::super::memory::files::valid_filename(name),
                 "Invalid memory filename"
             );
+            if *scope == "deploy" {
+                ensure!(paths.len() == 1, "Deployment memory requires one file");
+                self.check_deploy_access(tool, name)?;
+                if tool == "ApplyPatch" {
+                    single_file_patch(input)?;
+                }
+                return Ok(Some(
+                    directory
+                        .join(name)
+                        .to_str()
+                        .context("Invalid memory path")?
+                        .to_owned(),
+                ));
+            }
             managed = Some(
                 if directory
                     .canonicalize()
@@ -807,6 +867,22 @@ impl FileMemory {
         Ok(managed)
     }
 
+    fn check_deploy_access(&self, tool: &str, name: &str) -> Result<()> {
+        ensure!(
+            config(&self.context)?.deploy_enabled,
+            "Deployment memory is disabled"
+        );
+        ensure!(
+            matches!(tool, "Read" | "Write" | "Edit" | "ApplyPatch"),
+            "Unsupported deployment memory tool"
+        );
+        ensure!(
+            name != "MEMORY.md" || tool == "Read",
+            "The deployment index is generated automatically; update the entry instead"
+        );
+        Ok(())
+    }
+
     pub fn tool(
         &self,
         tool: &str,
@@ -834,7 +910,7 @@ impl FileMemory {
             "Invalid memory filename"
         );
         let data = self.context.paths.data_dir.canonicalize()?;
-        let mut directories = self.session_directories()?;
+        let mut directories = self.session_directories(&data)?;
         let profile = profile_path(&data);
         directories.insert(0, ("profile", profile.parent().unwrap().to_owned()));
         let (scope, directory) = directories
@@ -855,6 +931,10 @@ impl FileMemory {
             .context("Memory scope changed")?;
         let root = &data;
         let is_profile = *scope == "profile";
+        let is_deploy = *scope == "deploy";
+        if is_deploy {
+            self.check_deploy_access(tool, filename)?;
+        }
         if is_profile {
             ensure!(
                 config(&self.context)?.profile_enabled,
@@ -880,6 +960,16 @@ impl FileMemory {
         };
         let before = if is_profile {
             profile::read(root, filename)?
+        } else if is_deploy && is_index {
+            // No startup writes in Plan mode, or when enabled mid-session.
+            match FileMemoryStore::read_resident_file(root, directory, filename) {
+                Err(crate::memory::files::MemoryFileError::Io(e))
+                    if e.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    Some(Vec::new())
+                }
+                other => Some(other?.unwrap_or_default()),
+            }
         } else {
             FileMemoryStore::read_resident_file(root, directory, filename)?
         };
@@ -929,18 +1019,18 @@ impl FileMemory {
             }
         };
         let text = if tool == "ApplyPatch" {
-            if !is_profile {
+            if !is_profile && !is_deploy {
                 store
                     .context("Missing writable memory store")?
                     .delete(filename, expected)?;
                 return Ok(json!({"success":true,"deleted":filename}));
             }
-            let (patch, path) = profile_patch(input)?;
+            let (patch, path) = single_file_patch(input)?;
             let mut inputs = PatchInputs::new();
             if let Some(bytes) = before {
                 ensure!(
                     !matches!(patch.operations.as_slice(), [PatchOperation::Add { .. }]),
-                    "Profile file already exists; use Update File"
+                    "Memory file already exists; use Update File"
                 );
                 inputs.insert(path, bytes);
             }
@@ -950,7 +1040,7 @@ impl FileMemory {
                     new_contents: contents,
                     ..
                 }) => String::from_utf8(contents)?,
-                _ => unreachable!("profile_patch accepts only a single add or update"),
+                _ => unreachable!("single_file_patch accepts only a single add or update"),
             }
         } else if tool == "Write" {
             input["content"]
@@ -1022,18 +1112,18 @@ impl FileMemory {
             return Ok(json!({"success":true,"saved":filename,"version":version}));
         }
         let snapshot = store.context("Missing writable memory store")?.snapshot()?;
-        let index = snapshot.index_context(&self.directory.join("MEMORY.md").to_string_lossy());
+        let index = snapshot.index_context(&directory.join("MEMORY.md").to_string_lossy());
         Ok(
             json!({"success":true,"saved":filename,"version":version,"index_over_budget":index.truncated,"omitted":index.omitted}),
         )
     }
 }
 
-fn profile_patch(input: &Value) -> Result<(ParsedPatch, String)> {
+fn single_file_patch(input: &Value) -> Result<(ParsedPatch, String)> {
     let patch = parse_patch(input["patch"].as_str().context("patch required")?)?;
     let path = match patch.operations.as_slice() {
         [PatchOperation::Add { path, .. } | PatchOperation::Update { path, .. }] => path.clone(),
-        _ => anyhow::bail!("Profile memory patches support a single Add File or Update File only"),
+        _ => anyhow::bail!("This memory scope supports a single Add File or Update File only"),
     };
     Ok((patch, path))
 }
@@ -1657,6 +1747,113 @@ mod tests {
         assert!(memory
             .tool("Write", &json!({"content":"no"}), &target, false)
             .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn deploy_memory_is_on_demand_and_rechecks_the_switch() -> Result<()> {
+        let (_tmp, memory) = fixture();
+        let context = &memory.context;
+        let session = memory.session.as_ref().unwrap();
+        let dir = context.paths.data_dir.join("data/memory/deploy");
+        let index = dir.join("MEMORY.md");
+        let read = json!({"file_path": index});
+        let mut cfg = config(context)?;
+        assert!(cfg.deploy_enabled);
+        cfg.deploy_enabled = false;
+        save_config(context, &cfg)?;
+        initialize_startup_indexes(context, session)?;
+        assert!(!dir.exists());
+        assert!(memory.target("Read", &read, "").is_err());
+        cfg.deploy_enabled = true;
+        cfg.global_enabled = false;
+        cfg.project_enabled = false;
+        save_config(context, &cfg)?;
+        let target = memory.target("Read", &read, "")?.unwrap();
+        assert_eq!(memory.tool("Read", &read, &target, true)?["content"], "");
+        assert!(!dir.exists(), "Plan reads must not create the index");
+        initialize_startup_indexes(context, session)?;
+        assert_eq!(std::fs::read(&index)?, b"");
+        let path = dir.join("api-local.md");
+        let input = json!({"file_path":path,"content":note("api-v1").replace("type: user", "type: reference")});
+        let entry = memory.target("Write", &input, "")?.unwrap();
+        assert!(memory.tool("Write", &input, &entry, true).is_err());
+        assert!(!path.exists());
+        memory.tool("Write", &input, &entry, false)?;
+        let edit = json!({"file_path":path,"old_string":"api-v1","new_string":"api-v2"});
+        memory.tool("Edit", &edit, &entry, false)?;
+        let saved = std::fs::read_to_string(&index)?;
+        assert_eq!(saved.matches("api-local.md").count(), 1);
+        let frozen = prompt::Admission::session(session)?
+            .frozen_index()?
+            .render();
+        assert!(!frozen.join("").contains("api-local.md"));
+        initialize_startup_indexes(context, session)?;
+        assert_eq!(std::fs::read_to_string(&index)?, saved);
+        cfg.deploy_enabled = false;
+        save_config(context, &cfg)?;
+        assert!(memory.target("Write", &input, "").is_err());
+        assert!(memory.tool("Read", &read, &target, false).is_err());
+        assert!(memory.tool("Write", &input, &entry, false).is_err());
+        assert!(std::fs::read_to_string(path)?.contains("api-v2"));
+        Ok(())
+    }
+
+    #[test]
+    fn deploy_memory_rejects_unsafe_writes_and_stale_patches() -> Result<()> {
+        let (_tmp, memory) = fixture();
+        let dir = deploy_directory(&memory.context.paths.data_dir);
+        let file = dir.join("service.md");
+        let index = dir.join("MEMORY.md");
+        let read = json!({"file_path":file});
+        let target = memory.target("Read", &read, "")?.unwrap();
+        let patch = |body: &str| {
+            let input = json!({"patch":format!("*** Begin Patch\n{body}\n*** End Patch")});
+            let entry = memory.target("ApplyPatch", &input, "")?.unwrap();
+            memory.tool("ApplyPatch", &input, &entry, false)
+        };
+        let bad = json!({"file_path":file,"content":note("password: not-a-real-secret")});
+        assert!(memory.tool("Write", &bad, &target, false).is_err());
+        assert!(!file.exists());
+        let p = file.display();
+        let add = format!("*** Add File: {p}\n+---\n+name: Service\n+description: Local service\n+metadata:\n+  type: reference\n+---\n+v1");
+        patch(&add)?;
+        let original = std::fs::read_to_string(&file)?;
+        let original_index = std::fs::read(&index)?;
+        for body in [
+            add,
+            format!("*** Delete File: {p}"),
+            format!("*** Update File: {p}\n*** Move to: outside.md\n@@\n-v1\n+v2"),
+            format!("*** Update File: {p}\n@@\n-v1\n+v2\n*** Add File: outside.md\n+new"),
+            format!("*** Update File: {}\n@@\n+forged", index.display()),
+        ] {
+            assert!(patch(&body).is_err());
+        }
+        assert!(memory
+            .target("Edit", &json!({"file_path":index}), "")
+            .is_err());
+        assert!(memory.target("Read", &json!({"files":[read]}), "").is_err());
+        for path in [dir.join("../deploy/service.md"), dir.join("nested/x.md")] {
+            assert!(memory
+                .target("Read", &json!({"file_path":path}), "")
+                .is_err());
+        }
+        #[cfg(unix)]
+        {
+            let alias = memory.context.paths.data_dir.join("alias");
+            std::os::unix::fs::symlink(&dir, &alias)?;
+            let linked = json!({"file_path":alias.join("service.md")});
+            assert!(memory.target("Read", &linked, "").is_err());
+            assert!(memory
+                .target("Read", &json!({"files":[linked]}), "")
+                .is_err());
+        }
+        assert_eq!(std::fs::read_to_string(&file)?, original);
+        std::fs::write(&file, original.replace("v1", "v3"))?;
+        let error = patch(&format!("*** Update File: {p}\n@@\n-v3\n+v2")).unwrap_err();
+        assert!(error.to_string().contains("Conflict"));
+        assert!(std::fs::read_to_string(&file)?.contains("v3"));
+        assert_eq!(std::fs::read(index)?, original_index);
         Ok(())
     }
 
