@@ -137,6 +137,28 @@ mod tests {
     use std::{fs as disk, os::unix::fs::symlink, path::Path};
 
     #[test]
+    fn replacement_keeps_the_previous_source_intact_for_open_readers() {
+        use std::io::Read;
+
+        let work = tempfile::tempdir().unwrap();
+        let plan = super::super::plan_saved_target(work.path(), Path::new("run.cjs")).unwrap();
+        let path = plan.root.join(&plan.relative);
+        let old = "// old source\n".repeat(8192);
+        let new = "console.log('new')\n";
+        let lock = SavedLock::acquire(&plan).unwrap();
+        lock.write_script(&plan, &old).unwrap();
+        let mut reader = File::open(&path).unwrap();
+        let mut seen = String::new();
+        (&mut reader).take(100).read_to_string(&mut seen).unwrap();
+        lock.write_script(&plan, new).unwrap();
+        drop(lock);
+        reader.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, old);
+        assert_eq!(disk::read_to_string(path).unwrap(), new);
+        assert_eq!(disk::read_dir(plan.root).unwrap().count(), 1);
+    }
+
+    #[test]
     fn swapped_parent_cannot_redirect_the_save_or_lock_cleanup() {
         let work = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();

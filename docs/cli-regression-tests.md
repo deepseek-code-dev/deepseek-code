@@ -2329,6 +2329,7 @@ cargo test --locked -p deepseek-code-cli --test sandbox node_policy_sandbox -- -
 3. 真实 PTY 检查 `/tools` 的 Shell & system 分组。ask 模式检查完整源码、环境、目录、解释器、超时、后台意图与覆盖路径；拒绝不写文件，允许一次后下次仍询问。分别在默认、紧凑布局下检查运行中输出、窄窗口多行展开收起、恢复历史、转后台后的任务 ID、`TaskGet` 和 `TaskStop`。
 4. 临时 `.cjs` 读 stdin 为 EOF，退出后删除；保存的 `.mjs` 支持顶层 await，`.js` 按包作用域解析。相对导入基于入口文件而非 `cwd`，ESM 不搜索 `NODE_PATH`。重复保存原子覆盖，穿越、链接、只读或受保护目标必须拒绝。非零退出（包括 141）、超时和取消不能显示为成功。
 5. 原生 Linux/macOS 在系统临时目录外检查工作区可写、越界写失败、代理主机审批和只读临时执行。Windows 分开核对显式要求沙箱时先报错且不落盘，以及无沙箱时的 `.exe` 执行。
+6. `node_policy_nested_` 用真实 QuickJS 调用 Node：先加载，再按 Plan、ask 和只读策略检查；显式后台和 PreToolUse 改写为后台都不能启动。Linux 在有会话 UUID 的上下文中分别触发超时、取消父脚本，检查 Node 和子进程的 PID 与启动时间、临时入口清理，以及没有独立后台任务。
 
 ### I42. Experience 索引与变更提醒
 

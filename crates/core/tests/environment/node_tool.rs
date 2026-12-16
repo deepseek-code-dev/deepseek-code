@@ -135,6 +135,20 @@ async fn node_tool_runs_files_env_saves_and_times_out() {
         .unwrap();
     assert_eq!(output["exit_code"], 141, "{output}");
     assert_eq!(output["success"], false, "{output}");
+    assert_eq!(output["pipeline_sigpipe"], false, "{output}");
+    #[cfg(unix)]
+    {
+        let output = execute_tool_async(
+            "Node",
+            json!({"code": "process.kill(process.pid, 'SIGKILL')"}),
+            cwd,
+        )
+        .await
+        .unwrap();
+        assert_eq!(output["signal"], 9, "{output}");
+        assert!(output["exit_code"].is_null(), "{output}");
+        assert_eq!(output["success"], false, "{output}");
+    }
     let output = execute_tool_async("Node", json!({"code": "const value = 1;"}), cwd)
         .await
         .unwrap();
@@ -538,7 +552,7 @@ async fn node_tool_background_tasks_and_ephemeral_lifetime() {
         execute_tool_async(
             "Node",
             json!({
-                "code": "const fs=require('fs'); const file=__filename; console.log(file); setTimeout(() => console.log(fs.readFileSync(file, 'utf8').includes('self-read-marker')), 400); // self-read-marker",
+                "code": "const fs=require('fs'); const file=__filename; console.log(file); console.log(fs.readFileSync(0).length); setTimeout(() => console.log(fs.readFileSync(file, 'utf8').includes('self-read-marker')), 400); // self-read-marker",
                 "run_in_background": true,
                 "description": "Lifetime probe",
                 "env": {"DCL_NODE_SECRET": "hidden-env-value"}
@@ -564,10 +578,8 @@ async fn node_tool_background_tasks_and_ephemeral_lifetime() {
         temporary.file_name().unwrap().to_string_lossy(),
         "snippet.cjs"
     );
-    assert!(
-        lines.any(|line| line == "true"),
-        "the process must read its own entry file: {stdout}"
-    );
+    assert_eq!(lines.next(), Some("0"), "background stdin: {stdout}");
+    assert_eq!(lines.next(), Some("true"), "entry file: {stdout}");
     wait_for_removal(temporary.parent().unwrap()).await;
 
     // Cancellation is distinct from completion and removes the ephemeral file.
@@ -576,7 +588,7 @@ async fn node_tool_background_tasks_and_ephemeral_lifetime() {
         execute_tool_async(
             "Node",
             json!({
-                "code": "console.log(__filename); setInterval(() => {}, 1000);",
+                "code": "require('fs').writeFileSync('started', __filename); setInterval(() => {}, 1000);",
                 "run_in_background": true,
                 "description": "Cancel probe"
             }),
@@ -586,6 +598,18 @@ async fn node_tool_background_tasks_and_ephemeral_lifetime() {
     .await
     .unwrap();
     let id = result["task_id"].as_str().unwrap().to_owned();
+    let temporary = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Ok(file) = std::fs::read_to_string(workspace.path().join("started")) {
+                if Path::new(&file).is_file() {
+                    break PathBuf::from(file);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the task must have a live entry file before cancellation");
     let stopped = deepseek_code_core::tools::tasks::execute_for_session(
         "TaskStop",
         json!({"task_id": id}),
@@ -596,6 +620,7 @@ async fn node_tool_background_tasks_and_ephemeral_lifetime() {
     assert_eq!(stopped["cancellation_requested"], true, "{stopped}");
     let value = tool_get_blocking(data.path(), &id).await;
     assert_eq!(value["status"], "cancelled", "{value}");
+    wait_for_removal(temporary.parent().unwrap()).await;
 
     // A foreground wait limit promotes the run and keeps its entry file.
     let result = deepseek_code_core::tools::background_shell::scope(
@@ -603,7 +628,7 @@ async fn node_tool_background_tasks_and_ephemeral_lifetime() {
         execute_tool_async(
             "Node",
             json!({
-                "code": "const fs=require('fs'); const file=__filename; console.log(file); setTimeout(() => console.log(fs.existsSync(file)), 700);",
+                "code": "const fs=require('fs'); const file=__filename; console.log(file); setTimeout(() => { console.log(fs.readFileSync(0).length); console.log(fs.existsSync(file)); }, 700);",
                 "timeout": 100
             }),
             cwd,
@@ -623,7 +648,8 @@ async fn node_tool_background_tasks_and_ephemeral_lifetime() {
         temporary.file_name().unwrap().to_string_lossy(),
         "snippet.cjs"
     );
-    assert!(lines.any(|line| line == "true"), "{stdout}");
+    assert_eq!(lines.next(), Some("0"), "promoted stdin: {stdout}");
+    assert_eq!(lines.next(), Some("true"), "{stdout}");
     wait_for_removal(temporary.parent().unwrap()).await;
 }
 

@@ -668,7 +668,16 @@ impl ToolLoopExecutor {
             queue.push((
                 index,
                 Box::pin(async move {
-                    let run = self.run_builtin_inner(&name, &input, &cwd, approved);
+                    let run = async {
+                        let body = self.run_builtin_inner(&name, &input, &cwd, approved);
+                        if name == "Node" {
+                            // A UUID turn normally promotes a timed-out foreground
+                            // process. Here the parent script owns it until exit.
+                            crate::tools::background_shell::scope(None, body).await
+                        } else {
+                            body.await
+                        }
+                    };
                     tokio::select! {
                         // Abandonment is polled first: a body that would finish
                         // synchronously must observe a gone caller before it
