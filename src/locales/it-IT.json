@@ -848,6 +848,8 @@
     "toggle": "Attiva/disattiva barra laterale destra",
     "show": "Mostra barra laterale destra",
     "hide": "Nascondi barra laterale destra",
+    "enterFullView": "Passa alla vista estesa",
+    "exitFullView": "Esci dalla vista estesa",
     "panel": "Barra laterale destra",
     "tabs": "Schede della barra laterale destra",
     "close": "Chiudi barra laterale destra",

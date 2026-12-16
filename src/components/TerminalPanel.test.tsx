@@ -5,13 +5,14 @@ import TerminalPanel, { TerminalPanelHandle } from './TerminalPanel';
 import * as api from '../api/terminal';
 import { isTauri } from '@tauri-apps/api/core';
 import { confirm } from '@tauri-apps/plugin-dialog';
+import type { ITerminalOptions } from 'xterm';
 
 vi.mock('@tauri-apps/api/core', () => ({ isTauri: vi.fn() }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ confirm: vi.fn() }));
 
 const terminalMocks = vi.hoisted(() => ({ dispose: vi.fn(), open: vi.fn(), fit: vi.fn(), streamStop: vi.fn(), onResize: vi.fn() }));
 vi.mock('xterm', () => ({ Terminal: class {
-  options = {};
+  constructor(public options: ITerminalOptions) {}
   loadAddon() {}
   open = terminalMocks.open;
   dispose = terminalMocks.dispose;
@@ -44,6 +45,50 @@ afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 async function ready() { await waitFor(() => expect(api.streamTerminalOutput).toHaveBeenCalled()); }
 
 describe('TerminalPanel lifecycle', () => {
+  it('reports the actual working folder without a nested toolbar in workspace tabs', async () => {
+    const onWorkspaceSession = vi.fn();
+    const { container } = render(<TerminalPanel onClose={vi.fn()} onWorkspaceSession={onWorkspaceSession} />);
+    await ready();
+    expect(onWorkspaceSession).toHaveBeenCalledWith(expect.objectContaining({ cwd: '/first' }));
+    expect(container.querySelector('.terminal-toolbar')).toBeNull();
+    expect(screen.getByLabelText('Terminal /first')).toBeInTheDocument();
+  });
+
+  it('retints active and hidden terminals without restarting either session', async ({ onTestFinished }) => {
+    const root = document.documentElement;
+    const wasDark = root.classList.contains('dark');
+    const style = document.createElement('style');
+    style.textContent = `
+      :root { --bg-deepseek-main: #fff; --text-deepseek-main: #111; --focus-ring: #3455; }
+      html.dark { --bg-deepseek-main: #222; --text-deepseek-main: #eee; --focus-ring: #abc5; }
+    `;
+    document.head.append(style);
+    root.classList.remove('dark');
+    onTestFinished(() => { style.remove(); root.classList.toggle('dark', wasDark); });
+    render(<TerminalPanel onClose={vi.fn()} />);
+    await ready();
+    vi.mocked(api.createTerminal).mockResolvedValueOnce({ id: 't2', pid: 124, shell: 'fixture-shell', cwd: '/second' });
+    fireEvent.click(screen.getByRole('button', { name: '新建终端' }));
+    await waitFor(() => expect(api.streamTerminalOutput).toHaveBeenCalledTimes(2));
+    const terminals = terminalMocks.open.mock.contexts as { options: ITerminalOptions }[];
+    const light = { background: '#fff', foreground: '#111', cursor: '#111', cursorAccent: '#fff', selectionBackground: '#3455' };
+    const dark = { background: '#222', foreground: '#eee', cursor: '#eee', cursorAccent: '#222', selectionBackground: '#abc5' };
+    const themes = () => terminals.map(term => term.options.theme);
+    expect(themes()).toEqual([light, light]);
+    root.classList.add('dark');
+    await waitFor(() => expect(themes()).toEqual([dark, dark]));
+    root.classList.remove('dark');
+    await waitFor(() => expect(themes()).toEqual([light, light]));
+    fireEvent.click(screen.getByText('Terminal 1'));
+    fireEvent.click(screen.getByRole('button', { name: 'Tab' }));
+    expect(api.writeTerminal).toHaveBeenCalledWith('t1', '\t');
+    expect(api.createTerminal).toHaveBeenCalledTimes(2);
+    expect(api.streamTerminalOutput).toHaveBeenCalledTimes(2);
+    expect(api.closeTerminal).not.toHaveBeenCalled();
+    expect(terminalMocks.dispose).not.toHaveBeenCalled();
+    expect(terminalMocks.streamStop).not.toHaveBeenCalled();
+  });
+
   it('ignores late resize failures after a terminal exits and is closed', async () => {
     render(<TerminalPanel onClose={vi.fn()} />);
     await ready();

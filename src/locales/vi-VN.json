@@ -848,6 +848,8 @@
     "toggle": "Bật/tắt thanh bên phải",
     "show": "Hiện thanh bên phải",
     "hide": "Ẩn thanh bên phải",
+    "enterFullView": "Mở rộng ra toàn bộ vùng làm việc",
+    "exitFullView": "Trở về chế độ xem ban đầu",
     "panel": "Thanh bên phải",
     "tabs": "Các thẻ của thanh bên phải",
     "close": "Đóng thanh bên phải",

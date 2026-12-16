@@ -848,6 +848,8 @@
     "toggle": "切换右侧边栏",
     "show": "显示右侧边栏",
     "hide": "隐藏右侧边栏",
+    "enterFullView": "进入全视图",
+    "exitFullView": "退出全视图",
     "panel": "右侧边栏",
     "tabs": "右侧边栏标签页",
     "close": "关闭右侧边栏",

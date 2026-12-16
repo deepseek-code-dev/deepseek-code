@@ -184,7 +184,7 @@ const MessageList = React.memo<MessageListProps>(({
                 {contentBlocks(msg.content) ? <UserContentBlocks content={msg.content} attachments={msg.attachments} /> : !!extractTextContent(msg.content).trim() && (
                   <div className="max-w-[85%] w-fit">
                     <div
-                      className="conversation-text bg-[var(--msg-user-bg)] text-deepseek-text px-4 py-[10px] text-[15px] leading-relaxed font-sans font-[400] whitespace-pre-wrap break-words relative overflow-hidden"
+                      className="conversation-text bg-[var(--msg-user-bg)] text-deepseek-text px-4 py-[10px] leading-relaxed font-[400] whitespace-pre-wrap break-words relative overflow-hidden"
                       style={{ borderRadius: 'var(--msg-user-radius)', maxHeight: expandedMessages.has(idx) ? 'none' : '300px' }}
                       ref={(el) => { if (el) messageContentRefs.current.set(idx, el); }}
                     >
@@ -226,9 +226,9 @@ const MessageList = React.memo<MessageListProps>(({
                   </div>
                 )}
                 {!contentBlocks(msg.content) && hasUnavailableImages(msg.content) && <div role="note" className="text-sm text-deepseek-textSecondary">Image unavailable: this historical message contains only a placeholder.</div>}
-                {!readingMode && <div className="flex items-center gap-1.5 pr-1">
+                {!readingMode && <div className="flex items-center gap-1">
                   {msg.created_at && (
-                    <span className="order-last text-[12px] tabular-nums text-deepseek-textSecondary">{formatMessageTime(msg.created_at)}</span>
+                    <time dateTime={msg.created_at} className="order-last text-[11px] tabular-nums text-deepseek-textSecondary">{formatMessageTime(msg.created_at)}</time>
                   )}
                   <div className="message-actions flex items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
                     {!readOnly && <button onClick={() => onResend?.(msg.content, idx)} className="p-1 text-deepseek-textSecondary hover:text-deepseek-text hover:bg-deepseek-hover rounded transition-colors" title={i18n.t('chatChrome.resend')} aria-label={i18n.t('chatChrome.resend')}><RotateCcw size={14} /></button>}

@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { FileText, ChevronDown, Trash, Pencil, Smartphone, Copy, Download, Terminal, Files, Globe, GitBranch, MessageSquare, BookOpen, Activity } from 'lucide-react';
+import { FileText, ChevronDown, Trash, Pencil, Smartphone, Copy, Download, GitBranch, MessageSquare, BookOpen, Activity } from 'lucide-react';
 import { WindowDragRegion } from './AppTitleBar';
 import { splitBranchTitle } from '../features/project/sidebarModel';
 import { updateConversation, deleteConversation, exportConversation, getConversation } from '../api';
@@ -168,17 +168,11 @@ export default function ChatHeader({
         })}
       </div>
       {copyResult && copyResult.id === id && <div role={copyResult.success ? 'status' : 'alert'} className="absolute right-4 top-full rounded-md border border-deepseek-border bg-deepseek-input px-3 py-2 text-xs">{t(copyResult.success ? 'chat.sessionIdCopied' : 'chat.sessionIdCopyFailed')}</div>}
-      {/* Phones reach these panels from the right sidebar toggle in the title bar. */}
-      <div className="hidden shrink-0 items-center gap-1 md:flex">
-        {([{ panel: 'terminal', label: t('chatChrome.terminal'), Icon: Terminal }, { panel: 'files', label: t('chatChrome.files'), Icon: Files }, { panel: 'browser', label: t('chatChrome.browser'), Icon: Globe }] as const).map(({ panel, label, Icon }) => (
-          <button key={panel} type="button" aria-label={label} title={label} onClick={() => window.dispatchEvent(new CustomEvent('request-open-panel', { detail: { panel } }))} className="flex h-8 w-8 items-center justify-center rounded-md text-deepseek-textSecondary hover:bg-deepseek-hover"><Icon size={18} /></button>
-        ))}
-        {hasArtifacts && (
-          <button onClick={onOpenArtifacts} className={`w-8 h-8 flex items-center justify-center text-deepseek-textSecondary hover:bg-deepseek-btn-hover rounded-md transition-colors ${showArtifacts ? 'bg-deepseek-btn-hover text-deepseek-text' : ''}`} title="View Artifacts">
-            <FileText size={18} strokeWidth={1.5} />
-          </button>
-        )}
-      </div>
+      {hasArtifacts && (
+        <button onClick={onOpenArtifacts} className={`hidden md:flex shrink-0 w-8 h-8 items-center justify-center text-deepseek-textSecondary hover:bg-deepseek-btn-hover rounded-md transition-colors ${showArtifacts ? 'bg-deepseek-btn-hover text-deepseek-text' : ''}`} title="View Artifacts">
+          <FileText size={18} strokeWidth={1.5} />
+        </button>
+      )}
     </div>
   );
 }

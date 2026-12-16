@@ -87,15 +87,10 @@ describe('session header', () => {
     expect(useConversationViewStore.getState().view).toBe('chat');
     expect(screen.queryByRole('button', { name: 'H5' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '更多操作' })).not.toBeInTheDocument();
-    const listener = vi.fn();
-    window.addEventListener('request-open-panel', listener);
     for (const label of ['Terminal', 'Files', 'Browser']) {
-      fireEvent.click(screen.getByRole('button', { name: label }));
-      expect(listener.mock.calls[listener.mock.calls.length - 1][0].detail).toEqual({ panel: label.toLowerCase() });
+      expect(screen.queryByRole('button', { name: label })).toBeNull();
     }
-    window.removeEventListener('request-open-panel', listener);
-    const actions = screen.getByTitle('View Artifacts').parentElement!;
-    expect([...actions.querySelectorAll('button')].map(button => button.title)).toEqual(['Terminal', 'Files', 'Browser', 'View Artifacts']);
+    expect(header).toContainElement(screen.getByTitle('View Artifacts'));
     fireEvent.click(screen.getByRole('button', { name: 'Session options' }));
     expect(screen.getByRole('button', { name: 'Rename' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Delete' })).toBeInTheDocument();

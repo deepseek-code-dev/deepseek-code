@@ -848,6 +848,8 @@
     "toggle": "Alihkan bilah sisi kanan",
     "show": "Tampilkan bilah sisi kanan",
     "hide": "Sembunyikan bilah sisi kanan",
+    "enterFullView": "Beralih ke tampilan penuh",
+    "exitFullView": "Keluar dari tampilan penuh",
     "panel": "Bilah sisi kanan",
     "tabs": "Tab bilah sisi kanan",
     "close": "Tutup bilah sisi kanan",
