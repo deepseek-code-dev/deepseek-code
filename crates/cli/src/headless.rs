@@ -429,7 +429,7 @@ fn permission_response(request: &Value, verdict: Verdict) -> Value {
 
 /// The rule a session-wide allow adds: the site for WebFetch, the exact
 /// command for shells, otherwise the tool. Calls that a rule cannot describe
-/// exactly, Python and file edits are allowed once.
+/// exactly, Python, Node and file edits are allowed once.
 fn session_rule(tool: &str, input: &Value) -> Option<Value> {
     match tool {
         "WebFetch" => {
@@ -455,11 +455,11 @@ fn session_rule(tool: &str, input: &Value) -> Option<Value> {
             (!command.is_empty() && !complex)
                 .then(|| json!({"toolName":tool,"ruleContent":command}))
         }
-        // Allowing Python for the session would allow any code. An allow
-        // rule for a file tool would also cover protected paths (`.git`,
+        // Allowing Python or Node for the session would allow any code. An
+        // allow rule for a file tool would also cover protected paths (`.git`,
         // shell profiles), which must keep asking; ordinary edits do not ask
         // in auto mode anyway.
-        "Python" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "ApplyPatch" | "" => None,
+        "Python" | "Node" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "ApplyPatch" | "" => None,
         _ if tool.contains(['(', ')']) => None,
         _ => Some(json!({"toolName":tool})),
     }
@@ -649,6 +649,7 @@ mod tests {
             request("Bash", json!({"command":"echo ran >> log.txt"})),
             request("Bash", json!({"command":"ls | wc -l"})),
             request("Python", json!({"code":"print(1)"})),
+            request("Node", json!({"code":"console.log(1)"})),
         ] {
             let response = permission_response(&input, Verdict::Session);
             assert_eq!(response["behavior"], "allow");

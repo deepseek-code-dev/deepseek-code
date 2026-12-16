@@ -51,8 +51,11 @@ impl Rule {
                 return Ok(Self { tool: tool.into(), content: Some(content.to_ascii_lowercase()) });
             }
             ensure!(
-                matches!(tool, "Bash" | "Python" | "Read" | "Edit" | "Write" | "MultiEdit"),
-                "Patterns are supported for Bash, Python, Read, Edit, Write, MultiEdit and WebFetch(domain:...) only"
+                matches!(
+                    tool,
+                    "Bash" | "Python" | "Node" | "Read" | "Edit" | "Write" | "MultiEdit"
+                ),
+                "Patterns are supported for Bash, Python, Node, Read, Edit, Write, MultiEdit and WebFetch(domain:...) only"
             );
             let mut decoded = String::new();
             let mut chars = content.chars().peekable();
@@ -67,7 +70,7 @@ impl Rule {
                     decoded.push(ch);
                 }
             }
-            if !matches!(tool, "Bash" | "Python") {
+            if !matches!(tool, "Bash" | "Python" | "Node") {
                 glob::Pattern::new(&decoded.replace('\\', "/"))?;
                 ensure!(
                     !decoded.replace('\\', "/").split('/').any(|p| p == ".."),
@@ -137,9 +140,10 @@ impl Rule {
             }
             return shell_matches(pattern, command.trim());
         }
-        if self.tool == "Python" {
+        if matches!(self.tool.as_str(), "Python" | "Node") {
             // Code is not a shell command: a narrow prefix cannot audit it, but
-            // `Python(*)` must still match ordinary code containing parentheses.
+            // `Python(*)` and `Node(*)` must still match ordinary code
+            // containing parentheses.
             let Some(code) = context.tool_input["code"].as_str() else {
                 return false;
             };
@@ -465,6 +469,39 @@ mod tests {
         let context = context("Write", json!({"file_path":"link/new.txt"}), root.path());
         assert!(!rule.matches(&context, &PermissionAction::Allow));
         assert!(rule.matches(&context, &PermissionAction::Deny));
+    }
+
+    #[test]
+    fn node_policy_node_rules_match_code_and_bare_node_grants_the_tool() {
+        let root = tempfile::tempdir().unwrap();
+        let call = context("Node", json!({"code":"console.log(1)"}), root.path());
+        let all = Rule::parse("Node(*)").unwrap();
+        assert!(all.matches(&call, &PermissionAction::Allow));
+        let bare = Rule::parse("Node").unwrap();
+        assert!(bare.matches(&call, &PermissionAction::Allow));
+        // Leading whitespace is trimmed before matching, as for Python.
+        let code = context(
+            "Node",
+            json!({"code":"  const answer = 42;\nconsole.log(answer)"}),
+            root.path(),
+        );
+        let prefix = Rule::parse("Node(const *)").unwrap();
+        assert!(prefix.matches(&code, &PermissionAction::Allow));
+        let other = Rule::parse("Node(let *)").unwrap();
+        assert!(!other.matches(&code, &PermissionAction::Allow));
+        // Families never bleed into one another.
+        assert!(!Rule::parse("Bash(node:*)")
+            .unwrap()
+            .matches(&call, &PermissionAction::Allow));
+        assert!(!all.matches(
+            &context("Bash", json!({"command":"node -e 1"}), root.path()),
+            &PermissionAction::Allow
+        ));
+        // Parentheses are escaped in the rule, never treated as a path glob.
+        let escaped = Rule::parse(r"Node(console.log\(1\))").unwrap();
+        assert!(escaped.matches(&call, &PermissionAction::Allow));
+        assert!(Rule::parse("Node(console.log(1))").is_err());
+        assert!(Rule::parse("Node(print(1))").is_err());
     }
 
     #[test]

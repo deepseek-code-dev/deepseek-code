@@ -109,12 +109,21 @@ pub(super) async fn execute_builtin_tool(
             json!({"stdout":crate::skills::invocation::execute(permit,std::path::Path::new(cwd)).await?,"success":true,"exit_code":0}),
         );
     }
-    if let Some(tool) = search_config_path
+    if let Some(customization) = search_config_path
         .and_then(crate::data_layout::data_root_of)
         .and_then(|root| crate::services::customization::load(root).ok())
-        .and_then(|customization| customization.custom_tool(name).cloned())
     {
-        return crate::services::customization::run_custom_tool(&tool, &input, cwd).await;
+        // A saved tool that kept a name that later became built-in never runs
+        // its command under that name. Node refuses the call with a rename
+        // diagnostic, so the built-in approval never executes the old command.
+        if name == "Node" && customization.custom_tool("Node").is_some() {
+            return Err(anyhow!(
+                crate::services::customization::custom_tool_collision_message("Node")
+            ));
+        }
+        if let Some(tool) = customization.custom_tool(name).cloned() {
+            return crate::services::customization::run_custom_tool(&tool, &input, cwd).await;
+        }
     }
     if name == "PluginRun" {
         let root = search_config_path
@@ -308,7 +317,7 @@ impl ToolLoopExecutor {
         approved: bool,
     ) -> Result<Value> {
         let run = self.run_builtin_inner_with_id(tool_name, tool_input, Some(id), cwd, approved);
-        if matches!(tool_name, "Bash" | "PowerShell" | "Python") {
+        if matches!(tool_name, "Bash" | "PowerShell" | "Python" | "Node") {
             crate::tools::background_shell::FOREGROUND_CALL
                 .scope(
                     id.to_owned(),

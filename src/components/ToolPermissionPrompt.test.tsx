@@ -75,6 +75,45 @@ describe('tool permission prompt', () => {
     expect(screen.getByText('/repo/temp/python/script/001.py')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Allow for Session' })).toBeNull();
   });
+  it('shows Node code, environment, interpreter, save target, timeout and background intent', () => {
+    const node = {
+      request_id: 'r', tool_use_id: 't', tool_name: 'Node',
+      input: {
+        code: 'const fs = require("fs");\nconsole.log(process.cwd())',
+        description: 'Inspect cwd',
+        env: { DCL_TEST: 'visible' },
+        cwd: 'src',
+        interpreter: '/opt/node',
+        save_name: 'node/script/001.mjs',
+        timeout: 30000,
+        run_in_background: true,
+      },
+      allow_session: true,
+    };
+    render(<ToolPermissionPrompt request={node} workspace="/repo" onRespond={vi.fn()} />);
+    expect(screen.getByText('Node code')).toBeInTheDocument();
+    expect(screen.getByText(/const fs = require/)).toBeInTheDocument();
+    expect(screen.getByText('Interpreter:')).toBeInTheDocument();
+    expect(screen.getByText('/opt/node')).toBeInTheDocument();
+    expect(screen.getByText('Working directory:')).toBeInTheDocument();
+    expect(screen.getByText('src')).toBeInTheDocument();
+    expect(screen.getByText('DCL_TEST=visible')).toBeInTheDocument();
+    expect(screen.getByText('/repo/temp/node/script/001.mjs')).toBeInTheDocument();
+    expect(screen.getByText('Timeout:')).toBeInTheDocument();
+    expect(screen.getByText('30000 ms')).toBeInTheDocument();
+    expect(screen.getByText('Run in background:')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Allow for Session' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Deny' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Allow' })).toBeInTheDocument();
+  });
+  it('does not treat an unrelated node-named tool as the Node interpreter', () => {
+    const node = { request_id: 'r', tool_use_id: 't', tool_name: 'NodeRepl', input: { code: 'console.log(1)' }, allow_session: true };
+    render(<ToolPermissionPrompt request={node} onRespond={vi.fn()} />);
+    expect(screen.queryByText('Node code')).toBeNull();
+    expect(screen.getByText('NodeRepl')).toBeInTheDocument();
+    expect(screen.getByText((_text, element) => element?.tagName === 'PRE' && element.textContent === JSON.stringify(node.input, null, 2))).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Allow for Session' })).toBeNull();
+  });
   it('keeps the prompt with an error after a rejected response', async () => {
     render(<ToolPermissionPrompt request={request} onRespond={vi.fn().mockRejectedValue(new Error('Request expired'))} />);
     fireEvent.click(screen.getByRole('button', { name: 'Allow' }));

@@ -1,4 +1,5 @@
 import { extractTextContent } from '../../utils/messageHelpers';
+import { interpreterCallPreview } from '../../components/interpreterDisplay';
 
 export interface ProcessStep {
   id: string;
@@ -122,6 +123,11 @@ export function toolDisplayTitle(tool: any): string {
       .filter(Boolean) : [];
     return `ToolLoad(${toolLoadPreview(exactNames)})`;
   }
+  // Exact name: an unrelated tool containing "node" keeps its own title.
+  if (tool.name === 'Node') {
+    const preview = interpreterCallPreview(toolInput(tool));
+    return preview ? `Node(${preview})` : 'Node';
+  }
   if (!['TaskOutput', 'TaskGet', 'TaskStop'].includes(tool.name)) return tool.name || '';
   let result = tool.result ?? tool.output;
   if (typeof result === 'string') { try { result = JSON.parse(result); } catch { result = null; } }
@@ -134,7 +140,7 @@ export function commandStreams(value: unknown): { stdout: string; stderr: string
     try { result = JSON.parse(result); } catch { return null; }
   }
   if (!result || typeof result !== 'object' || Array.isArray(result)
-    || !['stdout', 'stderr', 'exit_code', 'exitCode', 'shell', 'error'].some(key => key in result)) return null;
+    || !['stdout', 'stderr', 'exit_code', 'exitCode', 'shell', 'error', 'task_id'].some(key => key in result)) return null;
   const format = (stream: unknown) => rawText(stream).replace(/\r\n?/g, '\n');
   return { stdout: format(result.stdout), stderr: format(result.stderr || result.error) };
 }
@@ -194,7 +200,31 @@ export function toolStatus(tool: any): string {
   }
   return tool.status || 'done';
 }
+export interface CommandRunState {
+  exitCode: number | null;
+  signal: string;
+  taskId: string;
+  taskStatus: string;
+}
+/** Exit, signal and managed-task facts kept separately from stdout/stderr. */
+export function commandRunState(value: unknown): CommandRunState | null {
+  let result: any = value;
+  if (typeof result === 'string') {
+    try { result = JSON.parse(result); } catch { return null; }
+  }
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return null;
+  const exit = result.exit_code ?? result.exitCode;
+  const exitCode = exit != null && exit !== '' && Number.isFinite(Number(exit)) ? Number(exit) : null;
+  const signal = result.signal != null && result.signal !== '' ? String(result.signal) : '';
+  const taskId = typeof result.task_id === 'string' ? result.task_id : '';
+  const taskStatus = typeof result.status === 'string' ? result.status : '';
+  if (exitCode == null && !signal && !taskId) return null;
+  return { exitCode, signal, taskId, taskStatus };
+}
 export function toolCategory(name: string): string {
+  // Node runs a process and returns shell-shaped output, so show and group it
+  // like other commands. Match the exact name only.
+  if (name === 'Node') return 'Ran commands';
   if (/bash|pwsh|powershell|shell|exec_command|terminal/i.test(name)) return 'Ran commands';
   if (/glob|list|find/i.test(name)) return 'Found files';
   if (/grep|search/i.test(name)) return 'Searched';

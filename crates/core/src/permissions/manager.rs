@@ -1907,6 +1907,58 @@ mod policy_tests {
             }
         }
     }
+
+    #[test]
+    fn node_policy_plan_mode_denies_node_even_with_an_explicit_allow() {
+        let manager = manager(PermissionMode::PlanMode);
+        manager.set_session_rules(
+            "session",
+            HashMap::from([("Node(*)".into(), PermissionAction::Allow)]),
+        );
+        let mut call = context("Node");
+        call.tool_input = serde_json::json!({"code":"console.log(1)"});
+        assert!(matches!(
+            manager.check_permission(&call),
+            PermissionResult::Denied(_)
+        ));
+    }
+
+    #[test]
+    fn node_policy_node_is_not_read_only_and_gets_no_automatic_edit_grant() {
+        assert!(!PermissionManager::is_read_only_tool("Node"));
+        assert!(!PermissionManager::is_file_edit_tool("Node"));
+        let mut call = context("Node");
+        call.tool_input = serde_json::json!({"code":"console.log(1)"});
+        for mode in [PermissionMode::AskPermissions, PermissionMode::AcceptEdits] {
+            let manager = manager(mode);
+            manager.set_always_allow_checker(Box::new(|_, _| false));
+            assert!(
+                matches!(
+                    manager.check_permission(&call),
+                    PermissionResult::RequiresConfirmation(_)
+                ),
+                "{mode:?}"
+            );
+        }
+        assert!(matches!(
+            manager(PermissionMode::DontAsk).check_permission(&call),
+            PermissionResult::Denied(_)
+        ));
+        assert_eq!(
+            manager(PermissionMode::BypassPermissions).check_permission(&call),
+            PermissionResult::Granted
+        );
+        let ask = manager(PermissionMode::AskPermissions);
+        ask.set_session_rules(
+            "session",
+            HashMap::from([("Node".into(), PermissionAction::Deny)]),
+        );
+        assert!(matches!(
+            ask.check_permission(&call),
+            PermissionResult::Denied(_)
+        ));
+    }
+
     #[test]
     fn workspace_reads_in_the_shell_run_without_asking_in_default_modes() {
         let shell = |command: &str| PermissionContext {

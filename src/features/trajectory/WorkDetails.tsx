@@ -10,7 +10,8 @@ import RequestErrorCard from '../../components/chat/RequestErrorCard';
 import ToolDiffView, { shouldUseDiffView } from '../../components/ToolDiffView';
 import CopyButton from './CopyButton';
 import ToolOutput from './ToolOutput';
-import { commandStreams, groupWorkSteps, messageSteps, recordId, toolCategory, toolCommand, toolInput, toolOutput, toolStatus, toolDisplayTitle, rawText, type ProcessStep, type ToolCallGroup, type ToolCallGroupItem, type ToolCallStatus } from './model';
+import { interpreterDetailLines, interpreterOutput, isInterpreterTool } from '../../components/interpreterDisplay';
+import { commandRunState, commandStreams, groupWorkSteps, messageSteps, recordId, toolCategory, toolCommand, toolInput, toolOutput, toolStatus, toolDisplayTitle, rawText, type ProcessStep, type ToolCallGroup, type ToolCallGroupItem, type ToolCallStatus } from './model';
 
 export function InspectButton({ id, onInspect }: { id: string; onInspect?: (id: string) => void }) {
   if (!onInspect) return null;
@@ -40,6 +41,9 @@ function ToolBlock({ conversationId, messageId, tool, level, live, id, onInspect
   const result = tool.result ?? tool.output ?? tool.error;
   const isCommand = toolCategory(tool.name) === 'Ran commands';
   const streams = isCommand ? commandStreams(result) : null;
+  const runState = commandRunState(result);
+  const interpreter = isInterpreterTool(tool.name);
+  const detailLines = interpreter ? interpreterDetailLines(input, interpreterOutput(result)) : [];
   const hasStdout = !!streams?.stdout;
   const hasStderr = !!streams?.stderr;
   const outputLabel = isCommand ? hasStdout && hasStderr ? 'output' : hasStderr ? 'stderr' : 'stdout' : 'Result';
@@ -59,8 +63,16 @@ function ToolBlock({ conversationId, messageId, tool, level, live, id, onInspect
         <pre className="max-h-48 flex-1 overflow-auto whitespace-pre-wrap break-words font-mono">{command || '(无参数)'}</pre>
         {level !== 'compact' && <CopyButton text={command} label="复制命令" />}
       </div>
+      {detailLines.length > 0 && <div className="space-y-0.5 border-b border-deepseek-border p-3 font-mono text-[11px] text-deepseek-textSecondary">
+        {detailLines.map((line, i) => <div key={`${i}:${line}`} className="break-all">{line}</div>)}
+      </div>}
       {level === 'verbose' && command !== rawText(tool.input) && <div className="border-b border-deepseek-border p-3"><CopyButton text={rawText(tool.input)} label="复制参数" /><pre className="max-h-64 overflow-auto whitespace-pre-wrap">{rawText(tool.input)}</pre></div>}
       <div className="p-3"><div className="mb-2 flex items-center justify-between"><span className={outputColor}>{outputLabel}</span>{level !== 'compact' && <CopyButton text={output} label="复制输出" />}</div>
+        {(runState?.signal || runState?.taskId || (runState?.exitCode != null && runState.exitCode !== 0)) && <div className="mb-2 flex flex-wrap gap-x-3 font-mono text-[11px] text-deepseek-textSecondary">
+          {runState?.exitCode != null && runState.exitCode !== 0 && <span>exit code: {runState.exitCode}</span>}
+          {runState?.signal && <span>signal: {runState.signal}</span>}
+          {runState?.taskId && <span>task: {runState.taskId}{runState.taskStatus ? ` (${runState.taskStatus})` : ''}</span>}
+        </div>}
         <TypedToolAttachments result={tool.mcp_result} />
         <ToolOutput name={tool.name} result={result} showLabels={hasStdout && hasStderr} empty={running ? '等待输出…' : '(无输出)'} />
       </div>

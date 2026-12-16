@@ -113,8 +113,12 @@ impl ToolLoopExecutor {
 
     /// In the `read-only` sandbox mode dcl's own file tools may not change
     /// files either, or the mode would mean nothing. The session's plan
-    /// document is dcl's own state and stays writable.
+    /// document is dcl's own state and stays writable. A Node snippet with
+    /// `save_name` is a host-side write too; an unsaved snippet is not.
     pub(super) fn sandbox_file_change_denial(&self, tool: &str, input: &Value) -> Option<String> {
+        if tool == "Node" {
+            return self.node_save_file_change_denial(input);
+        }
         if !matches!(
             tool,
             "Write"
@@ -149,6 +153,56 @@ impl ToolLoopExecutor {
                  Ask the user to switch the sandbox to workspace-write (/config or --sandbox)."
             )
         })
+    }
+
+    /// The Node save path is always `<workspace>/temp/<save_name>`. Refuse it
+    /// when the effective sandbox keeps that destination read-only, while an
+    /// unsaved snippet stays available in read-only mode.
+    fn node_save_file_change_denial(&self, input: &Value) -> Option<String> {
+        let save_name = input["save_name"].as_str()?.trim();
+        if save_name.is_empty() {
+            return None;
+        }
+        let workspace = std::path::Path::new(&self.workspace_cwd);
+        let target = node_save_target(workspace, save_name)?;
+        let root = self
+            .search_config_path
+            .as_deref()
+            .and_then(crate::data_layout::data_root_of)?;
+        let mode = self
+            .permission_manager
+            .as_ref()
+            .map(|manager| manager.get_mode())
+            .unwrap_or_default();
+        if crate::tools::sandbox::forbids_file_changes(root, workspace, mode) {
+            return Some(node_save_read_only_message(&target, false));
+        }
+        let settings = crate::tools::sandbox::settings(root, workspace);
+        let policy = crate::tools::sandbox::effective_policy(&settings, workspace, root, &[], mode)?;
+        let scoped = canonical_scope(&target);
+        let writable: Vec<std::path::PathBuf> = policy["writable"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter_map(|path| std::fs::canonicalize(path).ok())
+            .collect();
+        if !writable.iter().any(|root| scoped.starts_with(root)) {
+            return Some(node_save_read_only_message(&target, false));
+        }
+        for protected in policy["protected"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if let Ok(protected) = std::fs::canonicalize(protected) {
+                if scoped.starts_with(&protected) {
+                    return Some(node_save_read_only_message(&target, true));
+                }
+            }
+        }
+        None
     }
 
     pub(super) fn permission_hard_denial_for(
@@ -789,6 +843,72 @@ impl ToolLoopExecutor {
         let result = Box::pin(self.execute_tool_call_inner(tool, &actual, id, provider_id)).await;
         self.approved_call = None;
         result
+    }
+}
+
+/// The Node save path for a valid `save_name`: always under `temp/` in the
+/// workspace. An invalid name returns `None` so Node's own validation reports
+/// it, rather than this gate inventing a different path.
+fn node_save_target(workspace: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    if name.is_empty() || name.len() > 200 {
+        return None;
+    }
+    let parts: Vec<&str> = name.split(['/', '\\']).collect();
+    if parts.is_empty() || parts.len() > 9 {
+        return None;
+    }
+    if parts.iter().any(|part| {
+        part.is_empty()
+            || matches!(*part, "." | "..")
+            || part
+                .chars()
+                .any(|ch| ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    }) {
+        return None;
+    }
+    let (stem, extension) = parts.last()?.rsplit_once('.')?;
+    if stem.is_empty() || !matches!(extension, "cjs" | "mjs" | "js") {
+        return None;
+    }
+    let mut target = workspace.join("temp");
+    for part in parts {
+        target.push(part);
+    }
+    Some(target)
+}
+
+/// The existing prefix of `path`, resolved through symlinks, plus the missing
+/// suffix. Mirrors the Node tool's own check so both refuse the same target.
+fn canonical_scope(path: &std::path::Path) -> std::path::PathBuf {
+    let mut current = path.to_path_buf();
+    let mut suffix = std::path::PathBuf::new();
+    loop {
+        if let Ok(canonical) = current.canonicalize() {
+            return canonical.join(suffix);
+        }
+        let Some(name) = current.file_name() else {
+            return path.to_path_buf();
+        };
+        suffix = std::path::PathBuf::from(name).join(suffix);
+        let Some(parent) = current.parent() else {
+            return path.to_path_buf();
+        };
+        current = parent.to_path_buf();
+    }
+}
+
+fn node_save_read_only_message(target: &std::path::Path, protected: bool) -> String {
+    if protected {
+        format!(
+            "The sandbox keeps {} read-only (protected path): Node cannot save a script there with save_name. \
+             Omit save_name to run a temporary snippet, or allow writes in the sandbox settings.",
+            target.display()
+        )
+    } else {
+        format!(
+            "The sandbox is read-only (sandbox.mode = read-only): Node cannot save a script with save_name. \
+             Omit save_name to run a temporary snippet, or ask the user to switch the sandbox to workspace-write (/config or --sandbox)."
+        )
     }
 }
 

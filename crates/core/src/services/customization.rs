@@ -181,6 +181,14 @@ pub fn default_loading(name: &str) -> ToolLoading {
     ToolLoading { enabled: is_core_tool(name), on_demand: true }
 }
 
+/// Why a saved user tool cannot run under a name that is now also a built-in.
+/// The definition stays saved; only publishing and execution are refused.
+pub fn custom_tool_collision_message(name: &str) -> String {
+    format!(
+        "Custom tool `{name}` conflicts with the built-in `{name}` tool. Rename the custom tool in the tool settings; its saved definition was kept and will not run under the built-in name."
+    )
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Customization {
@@ -392,6 +400,17 @@ impl Customization {
         self.custom_tools.iter().find(|tool| tool.enabled && tool.name == name)
     }
 
+    /// Enabled user tools whose name is also a built-in. Their saved
+    /// definitions stay untouched, but they are never published or run under
+    /// that name.
+    pub fn colliding_custom_tool_names(&self, mut is_builtin: impl FnMut(&str) -> bool) -> Vec<String> {
+        self.custom_tools
+            .iter()
+            .filter(|tool| tool.enabled && is_builtin(&tool.name))
+            .map(|tool| tool.name.clone())
+            .collect()
+    }
+
     /// Writes each built-in's effective switches explicitly and drops their
     /// legacy names, so one file no longer mixes the two representations.
     /// Unknown or non-built-in names are left exactly as they were.
@@ -487,15 +506,25 @@ impl Customization {
         self
     }
 
-    /// The advertised tools, then the user's own enabled ones.
+    /// The advertised tools, then the user's own enabled ones. A user tool
+    /// whose name is now a built-in is kept on disk but never published twice.
     pub fn apply(&self, tools: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
         let mut tools = self.described(tools);
-        tools.extend(self.custom_tools.iter().filter(|tool| tool.enabled).map(|tool| ToolDefinition {
-            summary: None,
-            name: tool.name.clone(),
-            description: tool.description.clone(),
-            input_schema: tool.input_schema.clone(),
-        }));
+        let builtin: BTreeSet<String> = tools.iter().map(|tool| tool.name.clone()).collect();
+        for name in self.colliding_custom_tool_names(|name| builtin.contains(name)) {
+            tracing::warn!("{}", custom_tool_collision_message(&name));
+        }
+        tools.extend(
+            self.custom_tools
+                .iter()
+                .filter(|tool| tool.enabled && !builtin.contains(&tool.name))
+                .map(|tool| ToolDefinition {
+                    summary: None,
+                    name: tool.name.clone(),
+                    description: tool.description.clone(),
+                    input_schema: tool.input_schema.clone(),
+                }),
+        );
         tools
     }
 }
@@ -579,6 +608,29 @@ mod tests {
     }
 
     #[test]
+    fn node_policy_legacy_custom_node_is_kept_but_never_published_twice() {
+        let mut customization = Customization::default();
+        customization.custom_tools.push(tool("Node", "printf legacy"));
+        let tools = customization.apply(vec![definition("Node")]);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].description, "original");
+        // The saved definition survives, so the user can rename it.
+        assert_eq!(customization.custom_tools.len(), 1);
+        assert_eq!(customization.custom_tools[0].name, "Node");
+        assert_eq!(
+            customization.colliding_custom_tool_names(|name| name == "Node"),
+            ["Node"]
+        );
+        assert!(customization
+            .colliding_custom_tool_names(|_| false)
+            .is_empty());
+        let message = custom_tool_collision_message("Node");
+        assert!(message.contains("Rename"));
+        assert!(message.contains("saved definition was kept"));
+        assert!(message.contains("built-in"));
+    }
+
+    #[test]
     fn listing_text_prefers_the_user_summary_then_the_tool_summary_then_the_description() {
         let mut customization = Customization::default();
         let mut written = definition("Read");
@@ -627,7 +679,7 @@ mod tests {
         for name in CORE_TOOLS {
             assert_eq!(default_loading(name), ToolLoading { enabled: true, on_demand: true }, "{name}");
         }
-        for name in ["Monitor", "NotebookEdit", "Workflow", "cua_js", "cua_js_reset", "ProposeGoal"] {
+        for name in ["Monitor", "NotebookEdit", "Workflow", "cua_js", "cua_js_reset", "ProposeGoal", "Node"] {
             assert!(!is_core_tool(name), "{name}");
             assert_eq!(default_loading(name), ToolLoading { enabled: false, on_demand: true }, "{name}");
         }

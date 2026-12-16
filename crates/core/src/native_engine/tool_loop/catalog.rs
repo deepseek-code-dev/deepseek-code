@@ -805,6 +805,18 @@ impl ToolLoopExecutor {
         self.tool_available_or_loadable("Python")
     }
 
+    /// Whether the dedicated `Node` tool is currently enabled or loadable via
+    /// `ToolLoad` in this executor.
+    pub(super) fn node_tool_available_or_loadable(&self) -> bool {
+        self.tool_available_or_loadable("Node")
+    }
+
+    /// Whether `ToolLoad` itself can be called, so a tool that is only on
+    /// demand can actually be reached in this session.
+    pub(super) fn tool_load_available_or_loadable(&self) -> bool {
+        self.tool_available_or_loadable("ToolLoad")
+    }
+
     /// Whether the dedicated `Grep` tool is currently enabled or loadable
     /// via `ToolLoad` in this executor.
     pub(super) fn grep_tool_available_or_loadable(&self) -> bool {
@@ -891,11 +903,21 @@ impl ToolLoopExecutor {
                 .cloned(),
         );
         let mut tools = customization.described(tools);
+        let builtin_names = self.builtin_names();
+        // A legacy user tool may keep a name that later became built-in. Its
+        // saved definition stays, but publishing it would send two schemas
+        // for one name and execution would run the wrong command.
+        for name in customization.colliding_custom_tool_names(|name| builtin_names.contains(name)) {
+            tracing::warn!(
+                "{}",
+                crate::services::customization::custom_tool_collision_message(&name)
+            );
+        }
         tools.extend(
             customization
                 .custom_tools
                 .iter()
-                .filter(|tool| tool.enabled)
+                .filter(|tool| tool.enabled && !builtin_names.contains(&tool.name))
                 .map(|tool| crate::tools::ToolDefinition {
                     summary: None,
                     name: tool.name.clone(),
@@ -1163,5 +1185,180 @@ impl ToolLoopExecutor {
         }
         lines.push("</system-reminder>".to_owned());
         Ok(Some(lines.join("\n")))
+    }
+}
+
+#[cfg(test)]
+mod node_policy_tests {
+    use super::*;
+    use crate::native_engine::engine_core::ReasoningMode;
+    use crate::native_engine::provider_manager::ResolvedProvider;
+    use crate::services::customization::{self, CustomTool, Customization, ToolLoading};
+    use serde_json::json;
+
+    fn provider() -> ResolvedProvider {
+        ResolvedProvider {
+            provider: serde_json::from_value(json!({"id":"fixture","name":"fixture","base_url":"http://127.0.0.1:1","api_key":"unused","api_format":"openai","models":[],"enabled":true})).unwrap(),
+            model: serde_json::from_value(json!({"id":"fixture","name":"fixture","enabled":true,"supports_vision":false,"supports_web_search":false})).unwrap(),
+        }
+    }
+
+    fn executor(root: &std::path::Path) -> ToolLoopExecutor {
+        let _ = crate::config::OrchestrationConfig::init_global();
+        let (tx, _rx) = mpsc::channel(16);
+        let manager = crate::runtime::default_permissions();
+        manager.set_mode(crate::permissions::PermissionMode::BypassPermissions);
+        ToolLoopExecutor::new(
+            provider(),
+            vec![],
+            None,
+            128,
+            tx,
+            root.to_string_lossy().into_owned(),
+            ReasoningMode::Standard,
+        )
+        .with_conv_id("node-policy-fixture".into())
+        .with_permission_manager(manager)
+        .with_search_config_path(
+            crate::data_layout::DataLayout::from_root(&root).config_file("config.json"),
+        )
+    }
+
+    fn write_node_switches(root: &std::path::Path, enabled: bool, on_demand: bool) {
+        customization::save(
+            root,
+            &Customization {
+                tool_loading: std::collections::BTreeMap::from([(
+                    "Node".to_owned(),
+                    ToolLoading { enabled, on_demand },
+                )]),
+                ..Default::default()
+            },
+            &[],
+        )
+        .unwrap();
+    }
+
+    fn nodes(definitions: &[crate::tools::ToolDefinition]) -> Vec<&crate::tools::ToolDefinition> {
+        definitions.iter().filter(|tool| tool.name == "Node").collect()
+    }
+
+    #[test]
+    fn node_policy_default_catalog_offers_one_on_demand_node() {
+        let temp = tempfile::tempdir().unwrap();
+        let executor = executor(temp.path());
+        let catalog = super::builtin_tool_catalog();
+        let catalog_nodes = nodes(&catalog);
+        assert_eq!(catalog_nodes.len(), 1);
+        assert!(catalog_nodes[0].input_schema["properties"]["code"].is_object());
+        assert!(executor.node_tool_available_or_loadable());
+        assert!(executor.tool_load_available_or_loadable());
+        // On demand means absent from the first request until ToolLoad runs.
+        assert!(nodes(&executor.tool_definitions().unwrap()).is_empty());
+        let violation = executor
+            .loading_violation("Node")
+            .expect("Node must require ToolLoad");
+        assert!(violation.contains("not loaded"), "{violation}");
+    }
+
+    #[tokio::test]
+    async fn node_policy_tool_load_makes_node_callable_only_next_request() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut executor = executor(temp.path());
+        executor.exposed_tools = Some(std::collections::HashSet::new());
+        let (_, output, failed) = executor
+            .execute_tool_load(&json!({"names":["Node"]}))
+            .await;
+        assert!(!failed, "{output}");
+        assert!(output.contains("loaded_tools"), "{output}");
+        assert!(executor.loaded_tools.contains("Node"));
+        // The current request was built before the load, so it still may not call Node.
+        let violation = executor
+            .loading_violation("Node")
+            .expect("a same-batch Node call must wait");
+        assert!(violation.contains("next model request"), "{violation}");
+        // The next request carries exactly one Node definition, with the
+        // built-in schema rather than any saved custom one.
+        let definitions = executor.tool_definitions().unwrap();
+        let node_definitions = nodes(&definitions);
+        assert_eq!(node_definitions.len(), 1);
+        assert!(node_definitions[0].input_schema["properties"]["code"].is_object());
+        executor.exposed_tools = Some(definitions.iter().map(|tool| tool.name.clone()).collect());
+        assert!(executor.loading_violation("Node").is_none());
+    }
+
+    #[tokio::test]
+    async fn node_policy_both_switches_off_remove_node_and_refuse_a_load() {
+        let temp = tempfile::tempdir().unwrap();
+        write_node_switches(temp.path(), false, false);
+        let mut executor = executor(temp.path());
+        assert!(!executor.node_tool_available_or_loadable());
+        assert!(nodes(&executor.tool_definitions().unwrap()).is_empty());
+        executor.exposed_tools = Some(std::collections::HashSet::new());
+        let (_, output, failed) = executor
+            .execute_tool_load(&json!({"names":["Node"]}))
+            .await;
+        assert!(failed, "{output}");
+        assert!(output.contains("disabled by tool settings"), "{output}");
+        assert!(!executor.loaded_tools.contains("Node"));
+    }
+
+    #[test]
+    fn node_policy_agent_allowlist_excludes_node_and_tool_load() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut executor = executor(temp.path());
+        executor.allowed_tools = Some(vec!["Read".into()]);
+        assert!(!executor.node_tool_available_or_loadable());
+        assert!(!executor.tool_load_available_or_loadable());
+        assert!(nodes(&executor.tool_definitions().unwrap()).is_empty());
+        let violation = executor
+            .loading_violation("Node")
+            .expect("an allowlist must exclude Node");
+        assert!(violation.contains("not allowed"), "{violation}");
+    }
+
+    #[tokio::test]
+    async fn node_policy_legacy_custom_node_is_not_run_or_published_twice() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut executor = executor(temp.path());
+        customization::save(
+            temp.path(),
+            &Customization {
+                custom_tools: vec![CustomTool {
+                    name: "Node".into(),
+                    description: "legacy command".into(),
+                    input_schema: json!({"type":"object","properties":{"payload":{"type":"string"}}}),
+                    command: "printf legacy > legacy-node-ran.txt".into(),
+                    enabled: true,
+                    timeout_secs: None,
+                }],
+                tool_loading: std::collections::BTreeMap::from([(
+                    "Node".to_owned(),
+                    ToolLoading { enabled: true, on_demand: true },
+                )]),
+                ..Default::default()
+            },
+            &[],
+        )
+        .unwrap();
+        let definitions = executor.tool_definitions().unwrap();
+        let node_definitions = nodes(&definitions);
+        assert_eq!(node_definitions.len(), 1);
+        assert!(node_definitions[0].input_schema["properties"]["code"].is_object());
+        assert!(node_definitions[0].input_schema["properties"].get("payload").is_none());
+        let saved = executor.customization().unwrap();
+        assert_eq!(saved.custom_tools.len(), 1);
+        assert_eq!(
+            saved.colliding_custom_tool_names(|name| executor.builtin_names().contains(name)),
+            ["Node"]
+        );
+        let (_, output, failed) = executor
+            .execute_tool_call("Node", &json!({"code":"console.log(1)"}), "node-collision")
+            .await;
+        assert!(failed, "{output}");
+        assert!(output.contains("Rename"), "{output}");
+        assert!(output.contains("saved definition was kept"), "{output}");
+        assert!(!temp.path().join("legacy-node-ran.txt").exists());
+        assert_eq!(executor.customization().unwrap().custom_tools.len(), 1);
     }
 }

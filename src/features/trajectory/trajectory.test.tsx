@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { buildTrace, finishProcess, messageSteps, recordText, recordTool, restoreProcessMetadata, toolDisplayTitle, toolOutput } from './model';
+import { buildTrace, commandRunState, commandStreams, finishProcess, messageSteps, recordText, recordTool, restoreProcessMetadata, toolCategory, toolDisplayTitle, toolOutput } from './model';
 import AssistantResponse from './AssistantResponse';
 import ToolOutput from './ToolOutput';
 import WorkDetails from './WorkDetails';
@@ -533,5 +533,93 @@ describe('work details and inspect', () => {
     useTabStore.getState().openTab({ conversationId: 'one', title: 'One' });
     useTabStore.getState().openTab({ conversationId: 'two', title: 'Two' });
     expect(useTabStore.getState().openTabs.map(t => t.conversationId)).toEqual(['two']);
+  });
+});
+
+describe('Node interpreter tool', () => {
+  const code = 'const fs = require("fs");\nconsole.log(fs.existsSync("package.json"));';
+
+  it('builds a bounded exact-name title from the description and save name or first source line', () => {
+    expect(toolDisplayTitle({ name: 'Node', input: { description: 'Inspect package', code: '\n  console.log("hi")' } }))
+      .toBe('Node(Inspect package | console.log("hi"))');
+    expect(toolDisplayTitle({ name: 'Node', input: { save_name: 'node/a.cjs', code } })).toBe('Node(node/a.cjs)');
+    expect(toolDisplayTitle({ name: 'Node', input: { description: 'd'.repeat(200), code: 'x'.repeat(200) } }))
+      .toBe(`Node(${'d'.repeat(80)} | ${'x'.repeat(80)})`);
+    expect(toolDisplayTitle({ name: 'NodeRepl', input: { code } })).toBe('NodeRepl');
+  });
+
+  it('classifies only the exact Node name as a command and keeps exit, signal and task facts', () => {
+    expect(toolCategory('Node')).toBe('Ran commands');
+    expect(toolCategory('NodeRepl')).toBe('NodeRepl');
+    expect(commandStreams(JSON.stringify({ stdout: 'out', stderr: 'err', exit_code: 0 }))).toEqual({ stdout: 'out', stderr: 'err' });
+    expect(commandRunState(JSON.stringify({ exit_code: 1, signal: 'SIGTERM', task_id: 'task-1', status: 'running' })))
+      .toEqual({ exitCode: 1, signal: 'SIGTERM', taskId: 'task-1', taskStatus: 'running' });
+  });
+
+  it('opens the Node row with full code, run details, separate streams and the failed exit', () => {
+    const input = {
+      code, description: 'Inspect package', interpreter: '/usr/bin/node', cwd: 'src',
+      env: { DCL_TEST: 'visible' }, save_name: 'node/demo.cjs', timeout: 30000, run_in_background: true,
+    };
+    const tool = {
+      id: 'node-1', name: 'Node', status: 'error', input,
+      result: JSON.stringify({ stdout: 'true\n', stderr: 'deprecated api\n', exit_code: 1, interpreter: '/usr/bin/node', script_saved: true, script_path: '/repo/temp/node/demo.cjs', success: false }),
+    };
+    const message = { role: 'assistant', content: '', toolCalls: [tool] };
+    render(<WorkDetails message={message} index={0} live={false} />);
+    openGroups();
+    expect(screen.getByRole('button', { name: /^Ran commands/ })).toHaveAttribute('aria-expanded', 'true');
+    const row = screen.getByRole('button', { name: /Node\(Inspect package \| node\/demo\.cjs\)/ });
+    expect(within(row).getByRole('img', { name: '运行失败' })).toBeInTheDocument();
+    fireEvent.click(row);
+    expect(screen.getByText((_text, element) => element?.tagName === 'PRE' && element.textContent === code)).toBeInTheDocument();
+    for (const line of ['interpreter: /usr/bin/node', 'cwd: src', 'DCL_TEST=visible', 'saved: /repo/temp/node/demo.cjs', 'timeout: 30000 ms', 'background: yes']) {
+      expect(screen.getByText(line)).toBeInTheDocument();
+    }
+    expect(screen.getByLabelText('stdout')).toHaveTextContent('true');
+    expect(screen.getByLabelText('stderr')).toHaveTextContent('deprecated api');
+    expect(screen.getByText('exit code: 1')).toBeInTheDocument();
+    expect(buildTrace([message]).find(r => r.role === 'tool')).toMatchObject({
+      title: 'Node', displayTitle: 'Node(Inspect package | node/demo.cjs)', status: 'error', input,
+    });
+  });
+
+  it('shows a Node background task without dumping its JSON handle', () => {
+    const tool = {
+      id: 'node-bg', name: 'Node', status: 'done',
+      input: { code: 'setInterval(() => {}, 1000);', description: 'Keep alive', run_in_background: true },
+      result: JSON.stringify({ task_id: 'task-42', status: 'running', subject: 'Keep alive', interpreter: '/usr/bin/node' }),
+    };
+    render(<WorkDetails message={{ role: 'assistant', content: '', toolCalls: [tool] }} index={0} live={false} />);
+    openGroups();
+    fireEvent.click(screen.getByRole('button', { name: /Node\(Keep alive \| setInterval/ }));
+    expect(screen.getByText('task: task-42 (running)')).toBeInTheDocument();
+    expect(screen.getByText('background: yes')).toBeInTheDocument();
+    expect(screen.queryByText(/"task_id"/)).not.toBeInTheDocument();
+  });
+
+  it('keeps the full Node source in the assistant response call details and leaves similar names alone', () => {
+    const input = { code, description: 'Inspect package' };
+    const view = render(<AssistantResponse blocks={[{ type: 'tool_call', id: 'n1', name: 'Node', input }]} />);
+    expect(screen.getByText('Node(Inspect package | const fs = require("fs");)')).toBeInTheDocument();
+    expect(view.container.textContent).toContain('console.log(fs.existsSync');
+    expect(screen.getByText('Tool call · n1')).toBeInTheDocument();
+    view.unmount();
+    const unrelated = render(<AssistantResponse blocks={[{ type: 'tool_call', id: 'u1', name: 'NodeRepl', input }]} />);
+    expect(unrelated.getByText('NodeRepl')).toBeInTheDocument();
+    expect(unrelated.queryByText(/^Node\(/)).not.toBeInTheDocument();
+  });
+
+  it('shows Node as Ran commands in the trajectory and exposes its result stream', () => {
+    const tool = {
+      id: 'node-trace', name: 'Node', status: 'done',
+      input: { code: 'console.log("ok")', description: 'Run check' },
+      result: JSON.stringify({ stdout: 'ok\n', stderr: '', exit_code: 0 }),
+    };
+    const message = { role: 'assistant', content: '', toolCalls: [tool] };
+    render(<TrajectoryView messages={[{ role: 'user', content: 'Run node' }, message]} loading={false} focusId="message:1/tool:node-trace" />);
+    const panel = screen.getByRole('tabpanel');
+    expect(within(panel).getByText('Node(Run check | console.log("ok"))')).toBeInTheDocument();
+    expect(within(panel).getByLabelText('stdout')).toHaveTextContent('ok');
   });
 });

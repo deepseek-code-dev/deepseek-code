@@ -12,16 +12,7 @@ import DocumentCard, { DocumentInfo } from '../DocumentCard';
 import MessageAttachments from '../MessageAttachments';
 import { extractTextContent, normalizeMessageDocuments, normalizeDocumentDrafts, withAuthToken } from '../../utils/messageHelpers';
 import { invokeDesktop as invoke } from '../../platform/native';
-
-function pythonCallPreview(input: any): string {
-  const description = typeof input?.description === 'string' ? input.description.trim() : '';
-  const saved = typeof input?.save_name === 'string' ? input.save_name.trim() : '';
-  const code = typeof input?.code === 'string'
-    ? (input.code.split(/\r?\n/).map((line: string) => line.trim()).find((line: string) => line.length > 0) || '')
-    : '';
-  const detail = (saved || code).slice(0, 80);
-  return [description, detail].filter(Boolean).join(' | ');
-}
+import { interpreterCallPreview, isInterpreterTool } from '../interpreterDisplay';
 
 export interface AssistantMessageProps {
   msg: any;
@@ -204,7 +195,7 @@ const AssistantMessage: React.FC<AssistantMessageProps> = ({
     const toolNames = visibleToolCalls.map((tc: any) => {
       const nameMap: Record<string, string> = {
         'Read': 'Read file', 'Write': 'Write file', 'Edit': 'Edit file',
-        'Bash': 'Run command', 'Python': 'Run Python', 'ListDir': 'List directory',
+        'Bash': 'Run command', 'Python': 'Run Python', 'Node': 'Run Node', 'ListDir': 'List directory',
         'MultiEdit': 'Edit files', 'Search': 'Search',
       };
       return nameMap[tc.name] || tc.name;
@@ -252,11 +243,11 @@ const AssistantMessage: React.FC<AssistantMessageProps> = ({
               const shortPath = rawPath ? rawPath.split(/[/\\]/).pop() || rawPath : '';
               const actionLabel: Record<string, string> = {
                 'Read': 'Read', 'Write': 'Write', 'Edit': 'Edit',
-                'MultiEdit': 'Edit', 'Bash': '', 'Python': '', 'Grep': 'Search',
+                'MultiEdit': 'Edit', 'Bash': '', 'Python': '', 'Node': '', 'Grep': 'Search',
                 'Glob': 'Find', 'ListDir': 'List', 'Skill': 'Skill',
               };
               const prefix = actionLabel[tc.name] ?? tc.name;
-              const fileOrCmd = shortPath || tc.input?.command || (tc.name === 'Python' ? pythonCallPreview(tc.input) : (inputStr.length > 80 ? inputStr.slice(0, 80) + '...' : inputStr));
+              const fileOrCmd = shortPath || tc.input?.command || (isInterpreterTool(tc.name) ? interpreterCallPreview(tc.input) : (inputStr.length > 80 ? inputStr.slice(0, 80) + '...' : inputStr));
               const inputPreview = (prefix && fileOrCmd) ? `${prefix} ${fileOrCmd}` : (fileOrCmd || prefix || tc.name);
               const realStatus = (tc.status === 'running' && isStale) ? 'canceled' : tc.status;
               const expandable = hasExpandableContent(tc.name, tc.input, tc.result);
@@ -278,7 +269,7 @@ const AssistantMessage: React.FC<AssistantMessageProps> = ({
                       }}
                     >
                       <div className="flex items-center gap-2 overflow-hidden">
-                        {tc.name === 'Bash' || tc.name === 'Python' ? (
+                        {tc.name === 'Bash' || isInterpreterTool(tc.name) ? (
                           <span className="text-deepseek-textSecondary font-mono font-bold">&gt;_</span>
                         ) : (
                           <FileText size={14} className="text-deepseek-textSecondary flex-shrink-0" />

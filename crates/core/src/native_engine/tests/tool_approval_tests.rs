@@ -1826,3 +1826,70 @@ fn a_rejection_inside_a_child_interrupts_the_parent_turn() {
     let error = parent.ensure_permission_continuation().unwrap_err().to_string();
     assert_eq!(error, format!("{PERMISSION_INTERRUPTED}The user said no"));
 }
+
+fn node_gate_executor(
+    root: &std::path::Path,
+    sandbox: Value,
+) -> ToolLoopExecutor {
+    let (executor, _events, _manager) = hook_executor(root, "PreToolUse", vec![]);
+    crate::data_layout::write_config_file(
+        crate::data_layout::DataLayout::from_root(&root.join("data")).config_file("settings.json"),
+        json!({"sandbox": sandbox}).to_string(),
+    )
+    .unwrap();
+    executor
+}
+
+#[test]
+fn node_policy_sandbox_gate_refuses_a_saved_script_in_read_only() {
+    let root = tempfile::tempdir().unwrap();
+    let executor = node_gate_executor(root.path(), json!({"mode":"read-only"}));
+    let saved = json!({"code":"console.log(1)","save_name":"nested/a.cjs"});
+    let denial = executor
+        .sandbox_file_change_denial("Node", &saved)
+        .expect("read-only must refuse the host-side write");
+    assert!(denial.contains("sandbox.mode = read-only"), "{denial}");
+    assert!(denial.contains("Node"), "{denial}");
+    assert!(denial.contains("save_name"), "{denial}");
+    // An unsaved snippet writes only to its private temp directory.
+    assert!(executor
+        .sandbox_file_change_denial("Node", &json!({"code":"console.log(1)"}))
+        .is_none());
+    // An invalid name is left to Node's own validation instead of this gate.
+    assert!(executor
+        .sandbox_file_change_denial(
+            "Node",
+            &json!({"code":"console.log(1)","save_name":"../a.cjs"})
+        )
+        .is_none());
+    // The existing file-tool denial is unchanged.
+    assert!(executor
+        .sandbox_file_change_denial("Write", &json!({"file_path":"a.txt","content":"x"}))
+        .is_some());
+}
+
+#[test]
+fn node_policy_sandbox_gate_allows_workspace_temp_and_honors_protected_paths() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("temp")).unwrap();
+    let executor = node_gate_executor(root.path(), json!({"mode":"workspace-write"}));
+    let saved = json!({"code":"console.log(1)","save_name":"nested/a.cjs"});
+    assert!(executor
+        .sandbox_file_change_denial("Node", &saved)
+        .is_none());
+
+    crate::data_layout::write_config_file(
+        crate::data_layout::DataLayout::from_root(&root.path().join("data"))
+            .config_file("settings.json"),
+        json!({"sandbox":{"mode":"workspace-write","filesystem":{"protect":["temp"]}}})
+            .to_string(),
+    )
+    .unwrap();
+    let denial = executor
+        .sandbox_file_change_denial("Node", &saved)
+        .expect("a protected temp directory must refuse the save");
+    let target = root.path().join("temp").join("nested").join("a.cjs");
+    assert!(denial.contains("protected path"), "{denial}");
+    assert!(denial.contains(&target.display().to_string()), "{denial}");
+    assert!(denial.contains("save_name"), "{denial}");
+}

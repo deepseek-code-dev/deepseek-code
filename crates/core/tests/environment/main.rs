@@ -4,5 +4,6 @@
 
 #[cfg(unix)]
 mod executable_fixtures;
+mod node_tool;
 mod python_tool;
 mod worker_environment;

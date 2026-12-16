@@ -377,8 +377,10 @@ pub(crate) mod shell_cwd_faults {
 }
 
 /// Bash keeps its working directory per session in a file the tool reads and
-/// updates, and gets the sandbox policy when settings enable one. Added only
-/// at execution, so the model never sees these fields.
+/// updates, and gets the sandbox policy when settings enable one. Node has its
+/// own runner and gets the same policy, but neither consumes nor commits the
+/// Bash cwd state. Added only at execution, so the model never sees these
+/// fields.
 pub(super) fn shell_state_input(
     name: &str,
     input: &Value,
@@ -388,27 +390,30 @@ pub(super) fn shell_state_input(
     mode: crate::permissions::PermissionMode,
 ) -> Value {
     let mut input = input.clone();
+    let Some(root) = search_config_path.and_then(crate::data_layout::data_root_of) else {
+        return input;
+    };
+    let Some(session) = conv_id else {
+        return input;
+    };
     // Monitor runs through the same shell path and Python has its own
-    // interpreter, so both get the same sandbox policy. Python ignores the
-    // shell cwd state below.
+    // interpreter, so both keep a Bash-style sandbox launch. Python ignores
+    // the shell cwd state below. Node gets only the policy.
     if matches!(name, "Bash" | "Monitor" | "Python") {
-        if let (Some(root), Some(session)) = (
-            search_config_path.and_then(crate::data_layout::data_root_of),
-            conv_id,
+        input["__cwd_state"] =
+            json!(root.join("state/shell-cwd").join(session).to_string_lossy());
+        let _ = std::fs::create_dir_all(root.join("state/shell-cwd"));
+    }
+    if matches!(name, "Bash" | "Monitor" | "Python" | "Node") {
+        let settings = crate::tools::sandbox::settings(root, std::path::Path::new(cwd));
+        if let Some(policy) = crate::tools::sandbox::effective_policy(
+            &settings,
+            std::path::Path::new(cwd),
+            root,
+            &[root.join("state/shell-cwd")],
+            mode,
         ) {
-            input["__cwd_state"] =
-                json!(root.join("state/shell-cwd").join(session).to_string_lossy());
-            let _ = std::fs::create_dir_all(root.join("state/shell-cwd"));
-            let settings = crate::tools::sandbox::settings(root, std::path::Path::new(cwd));
-            if let Some(policy) = crate::tools::sandbox::effective_policy(
-                &settings,
-                std::path::Path::new(cwd),
-                root,
-                &[root.join("state/shell-cwd")],
-                mode,
-            ) {
-                input["__sandbox"] = policy;
-            }
+            input["__sandbox"] = policy;
         }
     }
     input
@@ -1257,5 +1262,41 @@ mod shell_state_input_tests {
             assert!(value["__sandbox"].is_object(), "{name}");
         }
         assert!(input("Read").get("__sandbox").is_none());
+    }
+
+    #[test]
+    fn node_policy_node_gets_the_sandbox_policy_without_shell_cwd_state() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        crate::data_layout::write_config_file(
+            crate::data_layout::DataLayout::from_root(&root.path()).config_file("settings.json"),
+            json!({"sandbox": {"enabled": true}}).to_string(),
+        )
+        .unwrap();
+        let search =
+            crate::data_layout::DataLayout::from_root(&root.path()).config_file("config.json");
+        let cwd = workspace.path().to_str().unwrap();
+        let node = shell_state_input(
+            "Node",
+            &json!({"code": "console.log(1)"}),
+            cwd,
+            Some(&search),
+            Some("session"),
+            PermissionMode::AskPermissions,
+        );
+        assert!(node["__sandbox"].is_object());
+        assert!(node.get("__cwd_state").is_none());
+        for name in ["Bash", "Python"] {
+            let value = shell_state_input(
+                name,
+                &json!({"code": "print(1)", "command": "echo ok"}),
+                cwd,
+                Some(&search),
+                Some("session"),
+                PermissionMode::AskPermissions,
+            );
+            assert!(value["__sandbox"].is_object(), "{name}");
+            assert!(value["__cwd_state"].is_string(), "{name}");
+        }
     }
 }

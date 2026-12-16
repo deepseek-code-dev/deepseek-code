@@ -75,6 +75,7 @@ mod monitor_completion;
 pub(crate) mod output_page;
 pub(crate) mod path_scope;
 pub(crate) mod provider_search;
+pub(crate) mod node;
 pub mod python;
 mod pty_bash;
 #[cfg(target_os = "linux")]
@@ -298,6 +299,7 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
             }),
         },
         python::definition(),
+        node::definition(),
         database::mysql_definition(),
         database::postgres_definition(),
         database::sqlite_definition(),
@@ -563,6 +565,9 @@ pub fn execute_tool(name: &str, input: serde_json::Value, cwd: &str) -> Result<s
     if name == "Python" {
         return python::execute_blocking(input, cwd);
     }
+    if name == "Node" {
+        return node::execute_blocking(input, cwd);
+    }
     if name == ssh::SSH_NAME {
         return ssh::execute_blocking(input, cwd);
     }
@@ -596,6 +601,9 @@ pub async fn execute_tool_async(
     }
     if name == "Python" {
         return python::execute(input, cwd).await;
+    }
+    if name == "Node" {
+        return node::execute(input, cwd).await;
     }
     if name == ssh::SSH_NAME {
         return ssh::execute(input, cwd).await;

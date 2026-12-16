@@ -17,12 +17,13 @@ export default function AssistantResponse({ blocks, raw = false, streaming = fal
       if (block.type === 'text') return <MarkdownRenderer key={index} content={text} isStreaming={streaming} />;
       if (block.type === 'tool_call') {
         const input = block.input ?? block.arguments;
-        const toolLoad = block.name === 'ToolLoad';
+        const title = toolDisplayTitle({ name: block.name, input });
+        const titled = title !== block.name;
         return <details key={index} className="min-w-0 text-deepseek-textSecondary">
           <summary className="flex cursor-pointer items-center gap-2 text-xs">
             <Wrench size={14} className="shrink-0" />
-            {toolLoad
-              ? <span className="min-w-0 [overflow-wrap:anywhere]">{toolDisplayTitle({ name: block.name, input })}</span>
+            {titled
+              ? <span className="min-w-0 [overflow-wrap:anywhere]">{title}</span>
               : <><span className="shrink-0">{block.name}</span><span className="truncate font-mono">{rawText(input)}</span></>}
           </summary>
           <div className="mt-2 rounded-lg border border-deepseek-border p-3"><div className="mb-2 flex items-center justify-between text-xs"><span className="break-all">Tool call · {block.id || '未记录 ID'}</span><CopyButton text={rawText(input)} label="复制工具调用参数" /></div><pre className="overflow-auto whitespace-pre-wrap break-words font-mono text-xs leading-relaxed">{rawText(input)}</pre></div>

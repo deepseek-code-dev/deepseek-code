@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Copy, Check } from 'lucide-react';
 import { copyToClipboard } from '../utils/clipboard';
+import { interpreterCallPreview, interpreterDetailLines, interpreterLanguage, interpreterOutput, isInterpreterTool } from './interpreterDisplay';
 
 // Simple line-level diff algorithm (Myers-like LCS)
 function computeDiff(oldLines: string[], newLines: string[]): DiffLine[] {
@@ -100,8 +101,8 @@ const ToolDiffView: React.FC<ToolDiffViewProps> = ({ toolName, input, result }) 
     return renderBashView(input, result, isDark);
   }
 
-  if (toolName === 'Python') {
-    return renderPythonView(input, result, isDark);
+  if (isInterpreterTool(toolName)) {
+    return renderInterpreterView(toolName, input, result, isDark);
   }
 
   if (toolName === 'Read') {
@@ -324,19 +325,22 @@ function renderBashView(input: any, result: string | any, isDark: boolean) {
   );
 }
 
-// ── Python tool: show code, run details + output ──
-function renderPythonView(input: any, result: string | any, isDark: boolean) {
-  const code = input?.code || '';
-  const output = typeof result === 'string' ? result : (result != null ? JSON.stringify(result) : '');
-  const env = input?.env && typeof input.env === 'object' ? Object.entries(input.env as Record<string, string>) : [];
-  const description = typeof input?.description === 'string' ? input.description.trim() : '';
-  const firstCodeLine = typeof input?.code === 'string'
-    ? (input.code.split(/\r?\n/).map((line: string) => line.trim()).find((line: string) => line.length > 0) || '')
-    : '';
-  const detail = (typeof input?.save_name === 'string' && input.save_name.trim()) || firstCodeLine;
-  const label = [description, detail.slice(0, 80)].filter(Boolean).join(' | ') || 'Python';
+// ── Interpreter tools: show code, run details + separate streams ──
+function renderInterpreterView(toolName: string, input: any, result: string | any, isDark: boolean) {
+  const code = typeof input?.code === 'string' ? input.code : '';
+  const parsed = interpreterOutput(result);
+  const details = interpreterDetailLines(input, parsed);
+  const label = interpreterCallPreview(input) || toolName;
+  const bound = (value: string) => value.length > 3000 ? value.slice(0, 3000) + '\n...(truncated)' : value;
+  const hasOutput = parsed.structured
+    ? !!(parsed.stdout || parsed.stderr || parsed.error || parsed.exitCode != null || parsed.signal || parsed.taskId)
+    : !!parsed.raw;
 
-  if (!code && !output) return null;
+  if (!code && !hasOutput) return null;
+
+  const muted = isDark ? 'text-[#888]' : 'text-[#777]';
+  const border = isDark ? 'border-[#383836]' : 'border-[#E5E5E5]';
+  const body = isDark ? 'text-[#aaa]' : 'text-[#555]';
 
   return (
     <div className={`rounded-md overflow-hidden border text-[12px] font-mono ${
@@ -345,31 +349,53 @@ function renderPythonView(input: any, result: string | any, isDark: boolean) {
       <div className={`flex items-center gap-2 px-3 py-1.5 ${
         isDark ? 'bg-[#2d2d2d] border-b border-[#383836]' : 'bg-[#f5f5f0] border-b border-[#E5E5E5]'
       }`}>
-        <span className={isDark ? 'text-[#7ee787]' : 'text-[#1a7f37]'}>python</span>
-        <span className={isDark ? 'text-[#888]' : 'text-[#777]'}>{label}</span>
+        <span className={isDark ? 'text-[#7ee787]' : 'text-[#1a7f37]'}>{interpreterLanguage(toolName)}</span>
+        <span className={muted}>{label}</span>
       </div>
       {code && (
         <pre className={`px-3 py-2 max-h-[300px] overflow-auto whitespace-pre-wrap break-words ${
-          isDark ? 'text-[#ccc] border-b border-[#383836]' : 'text-[#333] border-b border-[#E5E5E5]'
+          isDark ? 'text-[#ccc]' : 'text-[#333]'
         }`}>{code}</pre>
       )}
-      {(input?.interpreter || input?.conda || input?.cwd || env.length > 0) && (
-        <div className={`px-3 py-2 space-y-0.5 ${
-          isDark ? 'text-[#888] border-b border-[#383836]' : 'text-[#777] border-b border-[#E5E5E5]'
-        }`}>
-          {input?.conda && <div>conda: {input.conda}</div>}
-          {input?.interpreter && <div>interpreter: {input.interpreter}</div>}
-          {input?.cwd && <div>cwd: {input.cwd}</div>}
-          {env.map(([key, value]) => <div key={key}>{key}={String(value)}</div>)}
+      {details.length > 0 && (
+        <div className={`px-3 py-2 space-y-0.5 border-t ${border} ${muted}`}>
+          {details.map((line, index) => <div key={`${index}:${line}`} className="break-all">{line}</div>)}
         </div>
       )}
-      {output && (
-        <div className={`px-3 py-2 max-h-[400px] overflow-y-auto overflow-x-auto whitespace-pre-wrap break-all ${
-          isDark ? 'text-[#aaa]' : 'text-[#555]'
-        }`}>
-          {output.length > 3000 ? output.slice(0, 3000) + '\n...(truncated)' : output}
+      {parsed.structured ? (
+        <div className={`border-t ${border}`}>
+          {(parsed.exitCode != null || parsed.signal || parsed.taskId) && (
+            <div className={`flex flex-wrap gap-x-3 px-3 py-1.5 text-[11px] ${muted}`}>
+              {parsed.exitCode != null && <span className={parsed.exitCode !== 0 ? 'text-red-500' : undefined}>exit code: {parsed.exitCode}</span>}
+              {parsed.signal && <span className="text-red-500">signal: {parsed.signal}</span>}
+              {parsed.taskId && <span>task: {parsed.taskId}{parsed.taskStatus ? ` (${parsed.taskStatus})` : ''}</span>}
+            </div>
+          )}
+          {parsed.stdout && (
+            <section aria-label="stdout" className={`px-3 py-2 ${body}`}>
+              <div className={`mb-1 text-[11px] ${muted}`}>stdout</div>
+              <div className="whitespace-pre-wrap break-all">{bound(parsed.stdout)}</div>
+            </section>
+          )}
+          {parsed.stderr && (
+            <section aria-label="stderr" className="px-3 py-2 text-red-500">
+              <div className={`mb-1 text-[11px] ${muted}`}>stderr</div>
+              <div className="whitespace-pre-wrap break-all">{bound(parsed.stderr)}</div>
+            </section>
+          )}
+          {parsed.error && (
+            <section aria-label="error" className="px-3 py-2 text-red-500">
+              <div className={`mb-1 text-[11px] ${muted}`}>error</div>
+              <div className="whitespace-pre-wrap break-all">{bound(parsed.error)}</div>
+            </section>
+          )}
+          {!parsed.stdout && !parsed.stderr && !parsed.error && <div className={`px-3 py-2 ${muted}`}>(No output)</div>}
         </div>
-      )}
+      ) : parsed.raw ? (
+        <div className={`px-3 py-2 max-h-[400px] overflow-y-auto overflow-x-auto whitespace-pre-wrap break-all border-t ${border} ${body}`}>
+          {bound(parsed.raw)}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -440,7 +466,7 @@ export function shouldUseDiffView(toolName: string, input: any): boolean {
   if (toolName === 'Bash') {
     return !!input?.command;
   }
-  if (toolName === 'Python') {
+  if (isInterpreterTool(toolName)) {
     return !!input?.code;
   }
   if (toolName === 'Read') {

@@ -135,11 +135,10 @@ fn unsupported_nested_tool(name: &str, input: &Value) -> Option<String> {
                 .to_owned(),
         );
     }
-    if name == "Bash" && input["run_in_background"] == true {
-        return Some(
-            "Bash run_in_background is not supported inside a ToolScript; the managed shell would outlive the script."
-                .to_owned(),
-        );
+    if matches!(name, "Bash" | "Node") && input["run_in_background"] == true {
+        return Some(format!(
+            "{name} run_in_background is not supported inside a ToolScript; the managed shell would outlive the script."
+        ));
     }
     let delegation = super::delegation::definitions()
         .iter()
@@ -838,6 +837,25 @@ mod abandoned_body_tests {
         )
         .with_conv_id("alive-fixture".into())
         .with_permission_manager(manager)
+    }
+
+    #[test]
+    fn node_policy_nested_node_foreground_is_allowed_background_is_refused() {
+        assert!(unsupported_nested_tool("Node", &json!({"code":"console.log(1)"})).is_none());
+        let refused = unsupported_nested_tool(
+            "Node",
+            &json!({"code":"console.log(1)","run_in_background":true}),
+        )
+        .expect("a managed Node shell must not outlive the script");
+        assert!(refused.contains("Node run_in_background"), "{refused}");
+        assert!(refused.contains("outlive"), "{refused}");
+        // Bash keeps the same boundary.
+        let bash = unsupported_nested_tool(
+            "Bash",
+            &json!({"command":"sleep 1","run_in_background":true}),
+        )
+        .expect("Bash background stays refused");
+        assert!(bash.contains("Bash run_in_background"), "{bash}");
     }
 
     #[tokio::test]

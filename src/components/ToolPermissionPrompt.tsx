@@ -38,21 +38,24 @@ export default function ToolPermissionPrompt({ request, workspace, onRespond, on
   const http = request.tool_name === 'WebFetchHttp';
   const shell = request.tool_name === 'Bash';
   const python = request.tool_name === 'Python';
-  const env = python && request.input?.env && typeof request.input.env === 'object'
+  const node = request.tool_name === 'Node';
+  const interpreter = python || node;
+  const env = interpreter && request.input?.env && typeof request.input.env === 'object'
     ? Object.entries(request.input.env as Record<string, string>)
     : [];
-  const saveTarget = python && request.input?.save_name
+  const saveTarget = interpreter && request.input?.save_name
     ? (() => {
         const separator = workspace?.includes('\\') ? '\\' : '/';
         const base = workspace ? `${workspace.replace(/[\\/]+$/, '')}${separator}temp` : '<workspace>/temp';
         return `${base}${separator}${request.input.save_name.replace(/[\\/]/g, separator)}`;
       })()
     : '';
+  const showInterpreterDetails = interpreter && (env.length > 0 || request.input?.cwd || request.input?.interpreter || request.input?.conda || request.input?.save_name || request.input?.timeout != null || request.input?.run_in_background === true);
   return <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/40">
     <div role="dialog" aria-modal="true" aria-label="Tool Permission Request" className="w-[640px] max-w-[90vw] max-h-[80vh] overflow-auto rounded-2xl border border-deepseek-border bg-deepseek-bg p-5 shadow-xl">
-      <h3 className="mb-2 text-[15px] font-semibold text-deepseek-text">{shell ? 'Bash command' : python ? 'Python code' : http ? 'Allow unencrypted HTTP?' : request.tool_name}</h3>
+      <h3 className="mb-2 text-[15px] font-semibold text-deepseek-text">{shell ? 'Bash command' : python ? 'Python code' : node ? 'Node code' : http ? 'Allow unencrypted HTTP?' : request.tool_name}</h3>
       {request.toolscript && <p className="mb-2 text-sm text-deepseek-textSecondary">From ToolScript (parent {request.toolscript.parent_tool_use_id})</p>}
-      {(shell || python) && request.input?.description && <p className="mb-2 text-sm text-deepseek-textSecondary">{request.input.description}</p>}
+      {(shell || interpreter) && request.input?.description && <p className="mb-2 text-sm text-deepseek-textSecondary">{request.input.description}</p>}
       {http && <div className="mb-3 space-y-2 break-words text-sm text-deepseek-text">
         <p>Traffic to this origin can be read or changed in transit. Saved approvals apply to this origin, not just this URL.</p>
         <p>Origin: <strong>{request.input?.origin}</strong></p>
@@ -60,13 +63,15 @@ export default function ToolPermissionPrompt({ request, workspace, onRespond, on
         {request.input?.local === true && <p>Approving this origin also permits local or private network access within the scope you choose.</p>}
         {typeof request.input?.reason === 'string' && request.input.reason && <p>HTTPS upgrade failed: {request.input.reason}</p>}
       </div>}
-      {!http && <pre className="mb-3 max-h-[40vh] overflow-auto whitespace-pre-wrap break-words rounded-lg border border-deepseek-border bg-deepseek-input p-3 text-xs text-deepseek-text">{python ? request.input?.code : shell ? request.input?.command : JSON.stringify(request.input, null, 2)}</pre>}
-      {python && (env.length > 0 || request.input?.cwd || request.input?.interpreter || request.input?.conda || request.input?.save_name) && <dl className="mb-3 space-y-1 text-xs text-deepseek-textSecondary" aria-label="Python execution details">
+      {!http && <pre className="mb-3 max-h-[40vh] overflow-auto whitespace-pre-wrap break-words rounded-lg border border-deepseek-border bg-deepseek-input p-3 text-xs text-deepseek-text">{interpreter ? request.input?.code : shell ? request.input?.command : JSON.stringify(request.input, null, 2)}</pre>}
+      {showInterpreterDetails && <dl className="mb-3 space-y-1 text-xs text-deepseek-textSecondary" aria-label={`${request.tool_name} execution details`}>
         {request.input?.interpreter && <div><dt className="inline font-semibold">Interpreter: </dt><dd className="inline font-mono">{request.input.interpreter}</dd></div>}
         {request.input?.conda && <div><dt className="inline font-semibold">Conda environment: </dt><dd className="inline font-mono">{request.input.conda}</dd></div>}
         {request.input?.cwd && <div><dt className="inline font-semibold">Working directory: </dt><dd className="inline font-mono">{request.input.cwd}</dd></div>}
         {request.input?.save_name && <div><dt className="inline font-semibold">Will write: </dt><dd className="inline font-mono">{saveTarget}</dd></div>}
         {env.length > 0 && <div><dt className="font-semibold">Environment:</dt><dd><ul className="font-mono">{env.map(([key, value]) => <li key={key}>{key}={String(value)}</li>)}</ul></dd></div>}
+        {request.input?.timeout != null && <div><dt className="inline font-semibold">Timeout: </dt><dd className="inline font-mono">{String(request.input.timeout)} ms</dd></div>}
+        {request.input?.run_in_background === true && <div><dt className="inline font-semibold">Run in background: </dt><dd className="inline">yes</dd></div>}
       </dl>}
       {error && <p role="alert" className="mb-3 text-sm text-red-500">{error}</p>}
       <div className="flex flex-wrap justify-end gap-2">
