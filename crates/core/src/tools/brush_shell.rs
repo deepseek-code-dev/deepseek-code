@@ -292,6 +292,30 @@ pub(crate) struct BrushJob {
     linux: linux_job::Job,
     #[cfg(not(any(windows, target_os = "linux")))]
     pids: std::sync::Mutex<Vec<i32>>,
+    /// Set once by `terminate`. The script and its tasks run in this process,
+    /// so they watch this to end themselves.
+    stopped: tokio::sync::watch::Sender<bool>,
+}
+
+impl BrushJob {
+    /// Runs `run` until it finishes or the job is stopped (`None`).
+    fn until_stopped<F: std::future::Future>(
+        self: &Arc<Self>,
+        run: F,
+    ) -> impl std::future::Future<Output = Option<F::Output>> + use<F> {
+        let job = self.clone();
+        async move {
+            let mut stopped = job.stopped.subscribe();
+            let stop = async move {
+                let _ = stopped.wait_for(|stopped| *stopped).await;
+            };
+            tokio::select! {
+                biased;
+                _ = stop => None,
+                result = run => Some(result),
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -318,6 +342,7 @@ impl BrushJob {
             );
             Some(Arc::new(Self {
                 handle: handle.0 as isize,
+                stopped: Default::default(),
             }))
         }
     }
@@ -347,6 +372,7 @@ impl BrushJob {
     pub(crate) fn terminate(&self) {
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::System::JobObjects::TerminateJobObject;
+        self.stopped.send_replace(true);
         unsafe {
             let _ = TerminateJobObject(HANDLE(self.handle as *mut std::ffi::c_void), 1);
         }
@@ -368,6 +394,7 @@ impl BrushJob {
     pub(crate) fn new() -> Option<Arc<Self>> {
         Some(Arc::new(Self {
             pids: std::sync::Mutex::new(Vec::new()),
+            stopped: Default::default(),
         }))
     }
 
@@ -378,6 +405,7 @@ impl BrushJob {
     }
 
     pub(crate) fn terminate(&self) {
+        self.stopped.send_replace(true);
         #[cfg(unix)]
         if let Ok(pids) = self.pids.lock() {
             for &pid in pids.iter() {
@@ -432,7 +460,7 @@ impl ProcessLauncher for JobProcessLauncher {
         let keep_daemon_alive = is_persistent_daemon_client(&request.program);
         #[cfg(target_os = "linux")]
         if let LaunchMode::Embedded(Some(job)) = &self.mode {
-            return job.linux.spawn(request, keep_daemon_alive);
+            return job.spawn(request, keep_daemon_alive);
         }
         let child = DefaultProcessLauncher.spawn(request)?;
         #[cfg(not(target_os = "linux"))]
@@ -460,8 +488,36 @@ impl ProcessLauncher for JobProcessLauncher {
     }
 }
 
+/// Starts pipeline stages, substitutions and `&` lists with the caller's
+/// permissions. Dropping the script does not end them, so they also watch the
+/// job themselves.
 #[derive(Clone, Default)]
-struct CarryTaskSpawner;
+struct CarryTaskSpawner {
+    job: Option<Arc<BrushJob>>,
+}
+
+impl CarryTaskSpawner {
+    fn prepare<F: std::future::Future>(
+        &self,
+        future: F,
+    ) -> impl std::future::Future<Output = Option<F::Output>> + use<F> {
+        let future = super::path_scope::carry_future(future);
+        let job = self.job.clone();
+        async move {
+            match job {
+                Some(job) => job.until_stopped(future).await,
+                None => Some(future.await),
+            }
+        }
+    }
+}
+
+fn stoppable<T: Send + 'static>(task: TaskHandle<Option<T>>) -> TaskHandle<T> {
+    TaskHandle::from_future(async move {
+        task.await?
+            .ok_or_else(|| brush_core::ErrorKind::Interrupted.into())
+    })
+}
 
 impl TaskSpawner for CarryTaskSpawner {
     fn spawn<F>(&self, future: F) -> TaskHandle<F::Output>
@@ -469,7 +525,7 @@ impl TaskSpawner for CarryTaskSpawner {
         F: std::future::Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        DefaultTaskSpawner.spawn(super::path_scope::carry_future(future))
+        stoppable(DefaultTaskSpawner.spawn(self.prepare(future)))
     }
 
     fn spawn_blocking<F>(
@@ -480,7 +536,8 @@ impl TaskSpawner for CarryTaskSpawner {
         F: std::future::Future + Send + 'static,
         F::Output: Send + Sync + 'static,
     {
-        DefaultTaskSpawner.spawn_blocking(super::path_scope::carry_future(future))
+        let task = DefaultTaskSpawner.spawn_blocking(self.prepare(future));
+        async move { stoppable(task.await) }
     }
 }
 
@@ -1238,7 +1295,12 @@ async fn build_brush_shell(
     pipefail: bool,
 ) -> Result<Shell<BrushExtensions>> {
     let standalone = matches!(mode, LaunchMode::Standalone);
+    let job = match &mode {
+        LaunchMode::Embedded(job) => job.clone(),
+        _ => None,
+    };
     let mut builder = Shell::builder_with_extensions::<BrushExtensions>()
+        .task_spawner(CarryTaskSpawner { job })
         .shell_name("brush".to_string())
         .process_launcher(JobProcessLauncher {
             mode,
@@ -1325,7 +1387,7 @@ pub(crate) fn spawn_background_thread(
     stdin_file: Option<std::fs::File>,
 ) -> Result<BackgroundBrush> {
     let job = BrushJob::new();
-    let job_for_thread = job.clone();
+    let script_job = job.clone();
     let mcp_ctx = super::brush_mcp::current();
     let todo_ctx = super::brush_todo::task_context();
     let permissions = super::path_scope::permission_manager();
@@ -1333,21 +1395,17 @@ pub(crate) fn spawn_background_thread(
     let (tx, rx) = tokio::sync::oneshot::channel();
     let writers = super::bash_spill::writers();
     let run = super::vault::carry(async move {
-        let run = execute_inner(
+        execute_inner(
             &command,
             &cwd,
             timeout,
             env_script.as_deref(),
             Some(logs),
             stdin_file,
-            job_for_thread.clone(),
+            script_job,
             writers,
-        );
-        #[cfg(target_os = "linux")]
-        if let Some(job) = &job_for_thread {
-            return job.run_until_stopped(run).await;
-        }
-        run.await
+        )
+        .await
     });
     std::thread::Builder::new()
         .name("dcl-brush-bg".into())
@@ -1526,12 +1584,23 @@ async fn execute_inner(
     ];
     shell.open_files_mut().update_from(files.into_iter());
 
+    // Only the script watches for a stop: a timeout stops the job too, and its
+    // output must still be collected below.
+    let run = async {
+        let run = shell.run_dash_c_command(script);
+        match &job {
+            Some(job) => job.until_stopped(run).await,
+            None => Some(run.await),
+        }
+    };
     let run_result = match timeout {
-        Some(limit) => tokio::time::timeout(limit, shell.run_dash_c_command(script))
-            .await
-            .map(Some)
-            .unwrap_or(None),
-        None => Some(shell.run_dash_c_command(script).await),
+        Some(limit) => tokio::time::timeout(limit, run).await.ok(),
+        None => Some(run.await),
+    };
+    let run_result = match run_result {
+        Some(None) => return Err(anyhow!("brush job stopped")),
+        Some(finished) => finished,
+        None => None,
     };
     // `exit` (or `exec`) ends the shell before an external shell's trailing
     // `pwd` would run, so the caller keeps the directory it started in.
@@ -1680,14 +1749,13 @@ mod tests {
             .unwrap();
         job.stop().unwrap();
         let result = job
-            .run_until_stopped(async {
+            .until_stopped(async {
                 shell
                     .run_dash_c_command("printf ran > early".to_owned())
-                    .await?;
-                Ok(())
+                    .await
             })
             .await;
-        assert!(result.is_err());
+        assert!(result.is_none());
         assert!(!dir.path().join("early").exists());
 
         let params = shell.default_exec_params();
@@ -1701,6 +1769,73 @@ mod tests {
         );
         assert!(matches!(ctx.shell.process_launcher().spawn(request),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted));
+    }
+
+    /// Scripts that never wait for anything outside the shell.
+    const BUSY_SCRIPTS: [&str; 8] = [
+        "while true; do :; done",
+        "until false; do :; done",
+        "for ((;;)); do :; done",
+        "while true; do x=$((x+1)); done",
+        "f() { while true; do :; done; }; f",
+        "while true; do echo x; done | while read -r line; do :; done",
+        "while true; do :; done | cat",
+        "x=$(while true; do :; done)",
+    ];
+
+    // Both run on their own thread, so a script that cannot be stopped fails
+    // the test instead of hanging it.
+    #[tokio::test]
+    async fn a_busy_script_stops_when_it_is_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut stuck = Vec::new();
+        for script in BUSY_SCRIPTS {
+            let mon = spawn_monitor_thread(script.into(), dir.path().into(), None).unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            mon.cancel.send(()).expect(script);
+            mon.job.unwrap().terminate();
+            match tokio::time::timeout(Duration::from_secs(5), mon.exit_rx).await {
+                Ok(code) => assert_eq!(code.unwrap(), 143, "{script}"),
+                Err(_) => stuck.push(script),
+            }
+        }
+        assert!(stuck.is_empty(), "still running: {stuck:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_busy_script_stops_at_its_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut stuck = Vec::new();
+        for (n, script) in BUSY_SCRIPTS.into_iter().enumerate() {
+            let logs = (
+                dir.path().join(format!("{n}.out")),
+                dir.path().join(format!("{n}.err")),
+            );
+            let limit = Some(Duration::from_millis(300));
+            let bg =
+                spawn_background_thread(script.into(), dir.path().into(), limit, None, logs, None)
+                    .unwrap();
+            match tokio::time::timeout(Duration::from_secs(5), bg.rx).await {
+                Ok(out) => assert!(out.unwrap().unwrap().timed_out, "{script}"),
+                Err(_) => stuck.push(script),
+            }
+        }
+        assert!(stuck.is_empty(), "still running: {stuck:#?}");
+    }
+
+    /// Prints the cost of shell loops; run by hand before and after a change.
+    #[tokio::test]
+    #[ignore = "timing only"]
+    async fn shell_loop_speed() {
+        let dir = tempfile::tempdir().unwrap();
+        for _ in 0..5 {
+            let script = "i=0; while ((i < 200000)); do ((i++)); done; echo $i";
+            let out = execute(script, dir.path(), Duration::from_secs(120), None)
+                .await
+                .unwrap();
+            assert_eq!(out.stdout.trim(), "200000");
+            println!("200000 iterations: {} ms", out.duration_ms);
+        }
     }
 
     #[tokio::test]

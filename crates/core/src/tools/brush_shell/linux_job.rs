@@ -3,7 +3,6 @@ use brush_core::processes::ProcessGroup;
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::sync::Mutex;
-use tokio::sync::watch;
 
 /// Linux retains a `struct pid` (not just its number) as the process-group
 /// owner of a pipe. This also works before Linux 6.9's group pidfd signals.
@@ -41,7 +40,6 @@ impl Group {
 
 pub(super) struct Job {
     groups: Mutex<Vec<Group>>,
-    stopped: watch::Sender<bool>,
 }
 
 impl BrushJob {
@@ -49,14 +47,14 @@ impl BrushJob {
         Some(Arc::new(Self {
             linux: Job {
                 groups: Mutex::default(),
-                stopped: watch::channel(false).0,
             },
+            stopped: Default::default(),
         }))
     }
 
     pub(crate) fn stop(&self) -> io::Result<()> {
         let mut groups = self.linux.groups.lock().unwrap_or_else(|e| e.into_inner());
-        self.linux.stopped.send_replace(true);
+        self.stopped.send_replace(true);
         let mut result = Ok(());
         for group in groups.drain(..) {
             if let Err(error) = group.terminate() {
@@ -71,27 +69,15 @@ impl BrushJob {
             tracing::warn!(%error, "Could not stop brush process group");
         }
     }
-
-    pub(super) async fn run_until_stopped<T>(
-        &self,
-        run: impl std::future::Future<Output = anyhow::Result<T>>,
-    ) -> anyhow::Result<T> {
-        let mut rx = self.linux.stopped.subscribe();
-        tokio::select! {
-            biased;
-            _ = rx.wait_for(|stopped| *stopped) => anyhow::bail!("brush job stopped"),
-            result = run => result,
-        }
-    }
 }
 
-impl Job {
+impl BrushJob {
     pub(super) fn spawn(
         &self,
         mut request: LaunchRequest,
         exempt: bool,
     ) -> io::Result<ChildProcess> {
-        let mut groups = self.groups.lock().unwrap_or_else(|e| e.into_inner());
+        let mut groups = self.linux.groups.lock().unwrap_or_else(|e| e.into_inner());
         if *self.stopped.borrow() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
