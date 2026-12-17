@@ -5,7 +5,8 @@ use crate::contract::{
 use x11rb::connection::Connection;
 use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
 use x11rb::protocol::xproto::{
-    AtomEnum, ConnectionExt as _, EventMask, GrabMode, GrabStatus, ImageFormat, MapState, Window,
+    AtomEnum, ConnectionExt as _, EventMask, GetPropertyReply, GrabMode, GrabStatus, ImageFormat,
+    MapState, Window,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
@@ -69,6 +70,46 @@ fn xerr(e: impl std::fmt::Display) -> CuaError {
     CuaError::Platform(format!("X11: {e}"))
 }
 
+fn client_ids(
+    root: Window,
+    client_list: u32,
+    list: &GetPropertyReply,
+    property: impl Fn(Window, &[u8], AtomEnum) -> CuaResult<GetPropertyReply>,
+) -> CuaResult<impl Iterator<Item = Window> + '_> {
+    let ids = list.value32().into_iter().flatten();
+    if list.type_ == u32::from(AtomEnum::WINDOW) && list.format == 32 {
+        return Ok(ids);
+    }
+    if list.type_ != x11rb::NONE || list.format != 0 {
+        return Err(xerr("invalid EWMH _NET_CLIENT_LIST; expected WINDOW/32"));
+    }
+
+    // xfwm4 deletes the list when its last client closes. Verify the WM is still live.
+    let check = |window| -> CuaResult<Option<Window>> {
+        let reply = property(window, b"_NET_SUPPORTING_WM_CHECK", AtomEnum::WINDOW)?;
+        if reply.type_ != u32::from(AtomEnum::WINDOW) || reply.value_len != 1 {
+            return Ok(None);
+        }
+        Ok(reply.value32().and_then(|mut ids| ids.next()))
+    };
+    let missing = || xerr("missing EWMH _NET_CLIENT_LIST");
+    let wm = check(root)?
+        .filter(|&id| id != 0 && id != root)
+        .ok_or_else(missing)?;
+    if check(wm)? != Some(wm) {
+        return Err(missing());
+    }
+    let supported = property(root, b"_NET_SUPPORTED", AtomEnum::ATOM)?;
+    if supported.type_ != u32::from(AtomEnum::ATOM)
+        || !supported
+            .value32()
+            .is_some_and(|mut atoms| atoms.any(|a| a == client_list))
+    {
+        return Err(missing());
+    }
+    Ok(ids)
+}
+
 impl X11 {
     pub fn connect(display: String) -> CuaResult<Self> {
         // A bare :N makes x11rb try localhost TCP after the Unix socket.
@@ -92,12 +133,7 @@ impl X11 {
             .atom)
     }
 
-    fn property(
-        &self,
-        window: Window,
-        atom: u32,
-        kind: AtomEnum,
-    ) -> CuaResult<x11rb::protocol::xproto::GetPropertyReply> {
+    fn property(&self, window: Window, atom: u32, kind: AtomEnum) -> CuaResult<GetPropertyReply> {
         let reply = self
             .conn
             .get_property(false, window, atom, kind, 0, 16384)
@@ -214,10 +250,11 @@ impl X11 {
     }
 
     pub fn list_x11_windows(&self) -> CuaResult<Vec<X11WindowInfo>> {
-        let list = self.property(self.root, self.atom(b"_NET_CLIENT_LIST")?, AtomEnum::WINDOW)?;
-        let ids = list
-            .value32()
-            .ok_or_else(|| xerr("missing EWMH _NET_CLIENT_LIST"))?;
+        let client_list = self.atom(b"_NET_CLIENT_LIST")?;
+        let list = self.property(self.root, client_list, AtomEnum::WINDOW)?;
+        let ids = client_ids(self.root, client_list, &list, |win, name, kind| {
+            self.property(win, self.atom(name)?, kind)
+        })?;
         let active = self.active()?;
         let mut windows = Vec::new();
         for win in ids {
@@ -480,6 +517,54 @@ impl X11 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn property32(kind: AtomEnum, values: &[u32]) -> GetPropertyReply {
+        GetPropertyReply {
+            type_: kind.into(),
+            format: 32,
+            value_len: values.len() as u32,
+            value: values.iter().flat_map(|v| v.to_ne_bytes()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn missing_client_list_requires_live_wm_and_advertised_support() {
+        let absent = GetPropertyReply::default();
+        let wm = property32(AtomEnum::WINDOW, &[20]);
+        let supported = property32(AtomEnum::ATOM, &[41, 42]);
+        let read = |root: &GetPropertyReply, child: &GetPropertyReply, atoms: &GetPropertyReply| {
+            client_ids(10, 42, &absent, |win, name, kind| match (win, name, kind) {
+                (10, b"_NET_SUPPORTING_WM_CHECK", AtomEnum::WINDOW) => Ok(root.clone()),
+                (20, b"_NET_SUPPORTING_WM_CHECK", AtomEnum::WINDOW) => Ok(child.clone()),
+                (10, b"_NET_SUPPORTED", AtomEnum::ATOM) => Ok(atoms.clone()),
+                _ => panic!("unexpected property request"),
+            })
+            .map(|ids| ids.count())
+        };
+        assert_eq!(read(&wm, &wm, &supported).unwrap(), 0);
+        assert!(read(&absent, &absent, &supported).is_err());
+        assert!(read(&wm, &absent, &supported).is_err());
+        let other = property32(AtomEnum::WINDOW, &[21]);
+        assert!(read(&wm, &other, &supported).is_err());
+        assert!(read(&wm, &wm, &property32(AtomEnum::ATOM, &[41])).is_err());
+        assert!(read(&wm, &wm, &property32(AtomEnum::WINDOW, &[42])).is_err());
+        assert!(read(&property32(AtomEnum::CARDINAL, &[20]), &wm, &supported).is_err());
+    }
+
+    #[test]
+    fn present_client_list_never_uses_wm_fallback() {
+        let read = |list: &GetPropertyReply| {
+            client_ids(10, 42, list, |_, _, _| panic!("unexpected WM check"))
+                .map(|ids| ids.collect::<Vec<_>>())
+        };
+        let list = property32(AtomEnum::WINDOW, &[7, 8]);
+        assert_eq!(read(&list).unwrap(), [7, 8]);
+        assert!(read(&property32(AtomEnum::WINDOW, &[])).unwrap().is_empty());
+        assert!(read(&property32(AtomEnum::CARDINAL, &[])).is_err());
+        assert!(read(&GetPropertyReply { format: 8, ..list }).is_err());
+    }
+
     fn window(pid: u32, id: &str) -> X11WindowInfo {
         X11WindowInfo {
             window: 5,
