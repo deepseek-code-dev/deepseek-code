@@ -13755,7 +13755,7 @@
             "text",
             "image"
           ],
-          "api": "openai-completions",
+          "api": "openai-responses",
           "reasoning": true,
           "baseUrl": "https://opencode.ai/inference/go/openai/v1",
           "thinkingLevelMap": {
@@ -13784,7 +13784,7 @@
           "inputTypes": [
             "text"
           ],
-          "api": "openai-completions",
+          "api": "openai-responses",
           "reasoning": true,
           "baseUrl": "https://opencode.ai/inference/go/openai/v1",
           "thinkingLevelMap": {
@@ -13813,7 +13813,7 @@
           "inputTypes": [
             "text"
           ],
-          "api": "openai-completions",
+          "api": "openai-responses",
           "reasoning": true,
           "baseUrl": "https://opencode.ai/inference/go/openai/v1",
           "thinkingLevelMap": {
@@ -13867,7 +13867,7 @@
             "text",
             "image"
           ],
-          "api": "openai-completions",
+          "api": "openai-responses",
           "reasoning": true,
           "baseUrl": "https://opencode.ai/inference/go/openai/v1",
           "thinkingLevelMap": {
@@ -13970,7 +13970,7 @@
             "text",
             "image"
           ],
-          "api": "openai-completions",
+          "api": "openai-responses",
           "reasoning": true,
           "baseUrl": "https://opencode.ai/inference/go/openai/v1",
           "thinkingLevelMap": {
@@ -13998,7 +13998,7 @@
             "text",
             "image"
           ],
-          "api": "openai-completions",
+          "api": "openai-responses",
           "reasoning": true,
           "baseUrl": "https://opencode.ai/inference/go/openai/v1",
           "compat": {
@@ -14017,7 +14017,7 @@
             "text",
             "image"
           ],
-          "api": "openai-completions",
+          "api": "openai-responses",
           "reasoning": true,
           "baseUrl": "https://opencode.ai/inference/go/openai/v1",
           "compat": {
@@ -14050,7 +14050,7 @@
             "text",
             "image"
           ],
-          "api": "openai-completions",
+          "api": "openai-responses",
           "reasoning": true,
           "baseUrl": "https://opencode.ai/inference/go/openai/v1",
           "thinkingLevelMap": {
@@ -14138,7 +14138,7 @@
             "text",
             "image"
           ],
-          "api": "openai-completions",
+          "api": "openai-responses",
           "reasoning": true,
           "baseUrl": "https://opencode.ai/inference/go/openai/v1",
           "thinkingLevelMap": {
@@ -14165,7 +14165,7 @@
           "inputTypes": [
             "text"
           ],
-          "api": "openai-completions",
+          "api": "openai-responses",
           "reasoning": true,
           "baseUrl": "https://opencode.ai/inference/go/openai/v1",
           "compat": {
@@ -14207,7 +14207,7 @@
             "text",
             "image"
           ],
-          "api": "openai-completions",
+          "api": "openai-responses",
           "reasoning": true,
           "baseUrl": "https://opencode.ai/inference/go/openai/v1",
           "thinkingLevelMap": {
@@ -14258,7 +14258,7 @@
             "text",
             "image"
           ],
-          "api": "openai-completions",
+          "api": "openai-responses",
           "reasoning": true,
           "baseUrl": "https://opencode.ai/inference/go/openai/v1",
           "compat": {
@@ -14277,7 +14277,7 @@
             "text",
             "image"
           ],
-          "api": "openai-completions",
+          "api": "openai-responses",
           "reasoning": true,
           "baseUrl": "https://opencode.ai/inference/go/openai/v1",
           "thinkingLevelMap": {
@@ -14305,7 +14305,7 @@
             "text",
             "image"
           ],
-          "api": "openai-completions",
+          "api": "openai-responses",
           "reasoning": true,
           "baseUrl": "https://opencode.ai/inference/go/openai/v1",
           "thinkingLevelMap": {
@@ -14332,7 +14332,7 @@
           "inputTypes": [
             "text"
           ],
-          "api": "openai-completions",
+          "api": "openai-responses",
           "reasoning": true,
           "baseUrl": "https://opencode.ai/inference/go/openai/v1",
           "thinkingLevelMap": {
@@ -14360,7 +14360,7 @@
             "text",
             "image"
           ],
-          "api": "openai-completions",
+          "api": "openai-responses",
           "reasoning": true,
           "baseUrl": "https://opencode.ai/inference/go/openai/v1",
           "thinkingLevelMap": {
@@ -14388,7 +14388,7 @@
             "text",
             "image"
           ],
-          "api": "openai-completions",
+          "api": "openai-responses",
           "reasoning": true,
           "baseUrl": "https://opencode.ai/inference/go/openai/v1",
           "thinkingLevelMap": {
@@ -14468,7 +14468,7 @@
             "text",
             "image"
           ],
-          "api": "openai-completions",
+          "api": "openai-responses",
           "reasoning": true,
           "baseUrl": "https://opencode.ai/inference/go/openai/v1",
           "thinkingLevelMap": {

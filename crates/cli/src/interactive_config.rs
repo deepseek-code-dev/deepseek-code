@@ -2745,7 +2745,6 @@ mod tests {
             [
                 "anthropic-messages",
                 "google-generative-ai",
-                "openai-completions",
                 "openai-responses",
             ]
             .into_iter()
@@ -2754,7 +2753,7 @@ mod tests {
         // One representative model per protocol must be selectable from the
         // preset, not only the chat models listed in Preset.models.
         for (id, api) in [
-            ("deepseek-v4.1-flash", "openai-completions"),
+            ("deepseek-v4.1-flash", "openai-responses"),
             ("grok-4.7", "openai-responses"),
             ("minimax-m3", "anthropic-messages"),
             ("gemini-4-argon", "google-generative-ai"),

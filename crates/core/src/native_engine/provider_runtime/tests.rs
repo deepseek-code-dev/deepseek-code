@@ -1158,18 +1158,14 @@ fn opencode_go_models_take_their_base_url_and_protocol_from_the_catalog() {
             .find(|model| model["id"] == id)
             .unwrap_or_else(|| panic!("{id} is missing from the opencode-go catalog"))
     };
-    let chat = model("deepseek-v4.1-flash");
-    assert_eq!(chat["api"], "openai-completions");
-    assert_eq!(
-        format!("{}/chat/completions", resolved_base("", entry, chat)),
-        "https://opencode.ai/inference/go/openai/v1/chat/completions"
-    );
-    let responses = model("gpt-6-luna");
-    assert_eq!(responses["api"], "openai-responses");
-    assert_eq!(
-        resolved_base("", entry, responses),
-        "https://opencode.ai/inference/go/openai/v1"
-    );
+    for id in ["deepseek-v4.1-flash", "gpt-6-luna"] {
+        let responses = model(id);
+        assert_eq!(responses["api"], "openai-responses");
+        assert_eq!(
+            resolved_base("", entry, responses),
+            "https://opencode.ai/inference/go/openai/v1"
+        );
+    }
     let messages = model("claude-haiku-5-5");
     assert_eq!(messages["api"], "anthropic-messages");
     assert_eq!(
@@ -1184,7 +1180,7 @@ fn opencode_go_models_take_their_base_url_and_protocol_from_the_catalog() {
     );
     // An explicit gateway or mock address still wins.
     assert_eq!(
-        resolved_base("http://127.0.0.1:9/v1", entry, chat),
+        resolved_base("http://127.0.0.1:9/v1", entry, messages),
         "http://127.0.0.1:9/v1"
     );
 }
