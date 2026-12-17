@@ -241,7 +241,7 @@ pub fn has_pending_wake(root: &std::path::Path, session: &str) -> bool {
 }
 
 /// A retiring worker's close would cancel hooks shared with this session.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn has_live_owner(root: &std::path::Path, session: &str) -> Result<bool> {
     let path = directory(root, session);
     if !path.try_exists()? {

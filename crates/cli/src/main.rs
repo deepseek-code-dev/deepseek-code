@@ -1589,7 +1589,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
     let resume_queue = single && !sdk_stream && normal_frontend && cli.resume.is_some()
         && !cli.fork_session && cli.command.is_none() && prompt.trim().is_empty();
     let result = async {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if !single && !sdk_stream && normal_frontend && !session.is_missing_workspace()
             && restart::is_worker_restart(cli, std::env::var_os(remote_host::HANDOFF_ENV).is_some())
         {

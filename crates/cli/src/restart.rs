@@ -12,7 +12,7 @@ pub struct Launch {
     pub resume_terminal: bool,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn is_worker_restart(cli: &Cli, remote_handoff: bool) -> bool {
     // Both the released and current /restart transfer the binding generation.
     // Remote-control uses the same argv, but identifies its own relay child.
@@ -289,7 +289,7 @@ mod tests {
 
         let kept = inspect(resume(&cli, &session).unwrap());
         assert!(!kept.restart_continue);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             // The released CLI already sends this pair; plain --resume doesn't.
             assert!(is_worker_restart(&kept, false));

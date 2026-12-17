@@ -1,14 +1,18 @@
-//! macOS replacement frontend: compare both loaded images, not the install path.
+//! Replacement frontend: compare both loaded images, not the install path.
 use super::*;
 use crate::{
     db::session_store::SessionDb, executable::loaded_build,
     native_engine::session_binding::BindingSnapshot,
 };
 
-fn matches_build(worker: &Worker, build: [u8; 16]) -> Result<bool> {
+fn matches_build(worker: &Worker) -> Result<bool> {
+    let build = loaded_build(std::process::id())?;
     let supervisor = loaded_build(worker.supervisor_pid.context("Missing supervisor PID")?)?;
     let engine = loaded_build(worker.child_pid.context("Missing engine PID")?)?;
-    Ok(supervisor == build && engine == build)
+    #[cfg(target_os = "macos")]
+    return Ok(supervisor == build && engine == build);
+    #[cfg(target_os = "linux")]
+    Ok(build.matches(&supervisor)? && build.matches(&engine)?)
 }
 
 pub(super) fn reserve_idle(
@@ -56,8 +60,7 @@ pub async fn refresh_after_restart(owner: &SessionDb, binding: &BindingSnapshot)
         worker_session(&worker)?.address() == owner.address(),
         "Worker incarnation changed"
     );
-    let build = loaded_build(std::process::id())?;
-    if matches_build(&worker, build)? {
+    if matches_build(&worker)? {
         return Ok(());
     }
 
@@ -117,7 +120,7 @@ pub async fn refresh_after_restart(owner: &SessionDb, binding: &BindingSnapshot)
     shutdown_worker(&worker).await?;
     let next = start_worker(root, &executable, session, &worker.workspace, Some(owner)).await?;
     ensure!(
-        matches_build(&next, build)?,
+        matches_build(&next)?,
         "Installation changed again while starting the worker"
     );
     call(

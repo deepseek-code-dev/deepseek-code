@@ -36,6 +36,45 @@ pub(crate) fn loaded_build(pid: u32) -> io::Result<[u8; 16]> {
     Ok(uuid)
 }
 
+/// Pin the actual image, even when an atomic update unlinked the old file.
+#[cfg(target_os = "linux")]
+pub(crate) struct LoadedBuild(std::fs::File);
+
+#[cfg(target_os = "linux")]
+pub(crate) fn loaded_build(pid: u32) -> io::Result<LoadedBuild> {
+    std::fs::File::open(format!("/proc/{pid}/exe")).map(LoadedBuild)
+}
+
+#[cfg(target_os = "linux")]
+impl LoadedBuild {
+    pub(crate) fn matches(&self, other: &Self) -> io::Result<bool> {
+        use std::os::unix::fs::{FileExt, MetadataExt};
+
+        let a = self.0.metadata()?;
+        let b = other.0.metadata()?;
+        if (a.dev(), a.ino()) == (b.dev(), b.ino()) {
+            return Ok(true);
+        }
+        if a.len() != b.len() {
+            return Ok(false);
+        }
+        // Reinstalling identical bytes must not discard a healthy worker.
+        let mut left = vec![0; 64 * 1024];
+        let mut right = vec![0; left.len()];
+        let mut offset = 0;
+        while offset < a.len() {
+            let n = (a.len() - offset).min(left.len() as u64) as usize;
+            self.0.read_exact_at(&mut left[..n], offset)?;
+            other.0.read_exact_at(&mut right[..n], offset)?;
+            if left[..n] != right[..n] {
+                return Ok(false);
+            }
+            offset += n as u64;
+        }
+        Ok(true)
+    }
+}
+
 /// Capture the OS launch path before the CLI starts serving requests. On
 /// macOS and Windows use that name even if the updater moves the old image
 /// aside. Never search PATH or guess a backup filename on a failed exec.
@@ -110,7 +149,7 @@ mod tests {
         assert_eq!(private_for(&installed().unwrap()), private().unwrap());
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn loaded_build_is_the_process_image_not_the_install_name() {
         let mut child = std::process::Command::new("/bin/cat")
@@ -121,8 +160,17 @@ mod tests {
         drop(child.stdin.take());
         child.wait().unwrap();
         let own_image = loaded_build(std::process::id()).unwrap();
-        assert_ne!(child_image.unwrap(), own_image);
-        assert_eq!(loaded_build(std::process::id()).unwrap(), own_image);
+        let again = loaded_build(std::process::id()).unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            assert_ne!(child_image.unwrap(), own_image);
+            assert_eq!(again, own_image);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert!(!own_image.matches(&child_image.unwrap()).unwrap());
+            assert!(own_image.matches(&again).unwrap());
+        }
         assert!(loaded_build(0).is_err());
     }
 

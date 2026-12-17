@@ -3,9 +3,9 @@
 pub(crate) mod mcp_operations;
 pub use mcp_operations::{McpClient, McpReceipts};
 mod recovery;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod restart;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use restart::refresh_after_restart;
 #[cfg(target_os = "linux")]
 pub use crate::mcp::process::init_worker_mcp;
@@ -2088,7 +2088,7 @@ mod active_marker_tests {
         serde_json::from_slice(&fs::read(directory(worker).join("active.json")).unwrap()).unwrap()
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn restart_does_not_take_execution_from_a_concurrent_submit() -> Result<()> {
         let root = tempfile::tempdir()?;
