@@ -713,7 +713,8 @@ mod windows_tests {
             )],
         )
         .await;
-        let deadline = Instant::now() + Duration::from_secs(15);
+        // A cold PowerShell start took up to 22 s on a busy CI runner.
+        let deadline = Instant::now() + Duration::from_secs(100);
         let managed = loop {
             let pid = std::fs::read_to_string(h.workspace.join("managed.pid")).unwrap_or_default();
             if let Ok(pid) = pid.parse::<u32>() {
