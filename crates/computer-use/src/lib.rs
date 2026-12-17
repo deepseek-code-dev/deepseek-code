@@ -544,17 +544,28 @@ mod tests {
             .unwrap();
         assert!(launched.value["pid"].as_u64().unwrap_or(0) > 0);
 
-        tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
-        let apps = session
-            .dispatch_tool("list_apps", &json!({}))
-            .await
-            .unwrap();
-        let found = apps.value["apps"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|a| a["name"].as_str().unwrap_or("").eq_ignore_ascii_case("mspaint"));
-        assert!(found, "expected mspaint on isolated desktop: {}", apps.value);
+        // A busy machine can take several seconds to show the first window.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let apps = session
+                .dispatch_tool("list_apps", &json!({}))
+                .await
+                .unwrap();
+            let found = apps.value["apps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["name"].as_str().unwrap_or("").eq_ignore_ascii_case("mspaint"));
+            if found {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected mspaint on isolated desktop: {}",
+                apps.value
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
 
         let closed = session
             .dispatch_tool("close_desktop", &json!({ "terminate_processes": true }))
