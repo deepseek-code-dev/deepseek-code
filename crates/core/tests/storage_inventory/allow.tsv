@@ -24,6 +24,7 @@ crates/cli/tests/worker_sessions/session_trust.rs	with_conn	1	9949d5a7ae8a5785b8
 crates/cli/tests/worker_sessions/worktree_startup.rs	Connection::open	1	0934b9b4a8ba9437c5b2cdfe9617b48d27d792e825e26c96dbda2773a4641df4	worktree_startup integration or repository fixture
 crates/computer-use/src/ipc.rs	Connection::open	3	bdf06d42dfa67323ca689a9c301eb7d43d96fc63acb251e1226e5cd987153392	Helper dispatch, permission check and reset use a Unix socket, not SQLite
 crates/computer-use/src/ipc/probe.rs	Connection::open	2	0049be7a41d81e94b6c55ecf6f70ccd3a04bb0b3827ea34753c1803ff9b8ea70	Helper liveness and identity probes connect to a Unix socket
+crates/computer-use/src/ipc/secure.rs	Connection::open	2	3204f58a44ca07cdd5f553feed4a3e5e8c915b5edf8349246654b928410b4cce	Native password fill connects to the helper's Unix socket
 crates/core/src/db/activity_tests.rs	Connection::open	2	fb05ce67c179e1af6f114383d9b2114fefd94f5409de7b4652059ba3187e9b85	activity_tests integration or repository fixture
 crates/core/src/db/activity_tests.rs	peripheral_settings	2	952cea3bdc30bf08a5b5fea13146f2b79a94f7a8e4e3bda20964d8fbbeb4c00d	activity_tests integration or repository fixture
 crates/core/src/db/activity_tests.rs	with_conn	3	0e22da1bfdf66327d4e1bca716cd9d86f85e28591ac36682bee35f418de32d65	activity_tests integration or repository fixture
