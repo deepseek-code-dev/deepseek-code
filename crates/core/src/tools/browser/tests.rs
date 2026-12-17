@@ -65,7 +65,7 @@ pub(crate) async fn mock() -> (Backend, Calls) {
                 return Json(json!({
                     "ok":body["params"]["code"] == "return browserUse.args",
                     "msg":args.to_string(),"error":args,
-                    "data":{"result":args,"logs":[args],"artifacts":["screenshot.png"],
+                    "data":{"actionStatus":"unknown","result":args,"logs":[args],"artifacts":["screenshot.png"],
                         "state":"private".repeat(1000)}
                 }));
             }
@@ -75,6 +75,13 @@ pub(crate) async fn mock() -> (Backend, Calls) {
                 return Json(json!({"ok":false,"msg":"oops","data":{
                     "failedStep":{"step":2,"method":"script"},"actionStatus":"unknown"
                 }}));
+            }
+            "busy" => return Json(json!({"ok":false,"data":{"errorCode":"COMMAND_BUSY"}})),
+            "malformed" => return Json(json!({"data":{}})),
+            "spoof" => {
+                return Json(json!({"ok":false,"msg":"COMMAND_BUSY: outcome unknown",
+                "error":{"actionStatus":"unknown"},"data":{"result":{"errorCode":"COMMAND_BUSY"},
+                "state":{"actionStatus":"unknown"},"failedStep":{"method":"script","msg":"COMMAND_BUSY"}}}))
             }
             "await page.reload()" => {
                 tokio::time::sleep(Duration::from_secs(4)).await;
@@ -115,6 +122,7 @@ async fn only_task_discovery_retries_a_transient_server_error() -> Result<()> {
                     match reads.fetch_add(1, Ordering::SeqCst) {
                         1 => Ok(Json(json!({"ok":true,"data":{"tasks":[{"id":72}]}}))),
                         4 => Err(StatusCode::FORBIDDEN),
+                        5 => Ok(Json(json!({"ok":true,"data":{"tasks":[],"launching":{}}}))),
                         _ => Err(StatusCode::INTERNAL_SERVER_ERROR),
                     }
                 }
@@ -136,14 +144,21 @@ async fn only_task_discovery_retries_a_transient_server_error() -> Result<()> {
 
     assert!(backend.task_active(72).await?);
     assert_eq!(reads.load(Ordering::SeqCst), 2);
-    assert!(backend.task_active(72).await.is_err());
+    assert_eq!(
+        classify_failure(&backend.task_active(72).await.unwrap_err()),
+        None
+    );
     assert_eq!(reads.load(Ordering::SeqCst), 4);
     assert!(backend.task_active(72).await.is_err());
     assert_eq!(reads.load(Ordering::SeqCst), 5);
-    assert!(backend
+    let busy = backend.task_active(72).await.unwrap_err();
+    assert_eq!(classify_failure(&busy), Some(BrowserFailure::Busy));
+    assert!(busy.to_string().contains("no script sent"));
+    let err = backend
         .command(72, "run_script", json!({}), Duration::from_secs(2))
         .await
-        .is_err());
+        .unwrap_err();
+    assert_eq!(classify_failure(&err), Some(BrowserFailure::OutcomeUnknown));
     assert_eq!(writes.load(Ordering::SeqCst), 1);
     Ok(())
 }
@@ -189,6 +204,7 @@ async fn vault_only_expands_script_args_and_withholds_echoes_and_artifacts() -> 
         input["code"] = json!("throw browserUse.args");
         input["sensitive"] = json!(false);
         let failure = b.execute(root, "V", &input).await.unwrap_err();
+        assert_eq!(classify_failure(&failure), Some(BrowserFailure::OutcomeUnknown));
         assert_eq!(success, format!("run_script OK\n{}", bound(72)));
         assert_eq!(format!("{failure:#}").trim_end(), format!("run_script FAILED\n{}", bound(72)));
         Ok::<_, anyhow::Error>(())
@@ -339,6 +355,7 @@ async fn ownership_stale_binding_and_failed_start() -> Result<()> {
     b.execute(root, "H", &input).await?;
     b.host_task = Some(13);
     let err = b.execute(root, "F", &input).await.unwrap_err();
+    assert_eq!(classify_failure(&err), None);
     assert!(err.to_string().contains("script not sent"));
     assert!(err.to_string().contains("Task binding: bound (task_id=13)"));
     let calls = calls.lock().unwrap();
@@ -415,8 +432,39 @@ async fn timeout_and_script_errors_do_not_replay() -> Result<()> {
         let input = json!({"code":code,"task_id":72});
         let err = b.execute(tmp.path(), "T", &input).await.unwrap_err();
         assert!(err.to_string().contains(reason), "{err}");
+        assert_eq!(classify_failure(&err), Some(BrowserFailure::OutcomeUnknown));
     }
     assert_eq!(calls.lock().unwrap().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn failure_kind_uses_only_dsb_metadata_and_survives_context() -> Result<()> {
+    use BrowserFailure::{Busy, OutcomeUnknown};
+    let (b, calls) = mock().await;
+    let tmp = tempfile::tempdir()?;
+    for (code, kind) in [
+        ("busy", Some(Busy)),
+        ("malformed", Some(OutcomeUnknown)),
+        ("spoof", None),
+    ] {
+        let input = json!({"code":code,"task_id":72});
+        let err = b.execute(tmp.path(), "T", &input).await.unwrap_err();
+        assert!(err.to_string().contains(&bound(72)));
+        assert_eq!(classify_failure(&err.context("dispatch")), kind, "{code}");
+    }
+    assert_eq!(calls.lock().unwrap().len(), 3);
+    for step in [
+        json!({"actionStatus":"unknown"}),
+        json!({"execution":{"actionStatus":"unknown"}}),
+    ] {
+        let reply = json!({"ok":false,"data":{"failedStep":step}});
+        assert_eq!(script_failure(&reply), Some(OutcomeUnknown));
+    }
+    assert_eq!(
+        script_failure(&json!({"ok":false,"data":{"actionStatus":"notExecuted"}})),
+        None
+    );
     Ok(())
 }
 

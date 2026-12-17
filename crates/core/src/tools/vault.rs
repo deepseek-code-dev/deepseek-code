@@ -21,6 +21,21 @@ pub(super) fn carry<F: Future>(future: F) -> impl Future<Output = F::Output> {
     ACTIVE.scope(ACTIVE.try_with(Clone::clone).unwrap_or_default(), future)
 }
 
+/// Keep status executable even when the Vault is locked. Only a failed direct
+/// Brush query without a capability needs recovery; never classify stderr.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct StatusWithoutAccess(pub String);
+
+pub(crate) fn is_unscoped_status(command: &str) -> bool {
+    let command = command.trim_matches([' ', '\t', '\n']);
+    let mut words = command.split([' ', '\t']).filter(|s| !s.is_empty());
+    words.next() == Some("dc-vault")
+        && !command.contains('\n')
+        && words.filter(|s| *s != "--json").eq(["status"])
+        && current().is_none()
+}
+
 pub(super) fn current() -> Option<References> {
     ACTIVE
         .try_with(Weak::upgrade)

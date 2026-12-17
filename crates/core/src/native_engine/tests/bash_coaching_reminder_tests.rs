@@ -111,6 +111,15 @@ async fn run_turn(
     prompt: &str,
     respond: fn(&str, usize) -> String,
 ) -> Vec<Value> {
+    run_turn_with(format, prompt, respond, |_| {}).await
+}
+
+async fn run_turn_with(
+    format: &'static str,
+    prompt: &str,
+    respond: fn(&str, usize) -> String,
+    configure: fn(&mut ToolLoopExecutor),
+) -> Vec<Value> {
     let root = tempfile::tempdir().unwrap();
     let context = crate::services::session_messages::context(&root.path().join("data")).unwrap();
     let sessions = crate::runtime::SessionStore::new(context.db.clone());
@@ -152,7 +161,7 @@ async fn run_turn(
     let drain = tokio::spawn(async move { while events.recv().await.is_some() {} });
     let mut executor = ToolLoopExecutor::new(
         provider,
-        vec![json!({"role":"user","content":prompt})],
+        vec![json!({"role":"user","origin":"typed","content":prompt})],
         None,
         512,
         tx,
@@ -162,6 +171,7 @@ async fn run_turn(
     .with_conv_id(session)
     .with_search_config_path(root.path().join("data/config.json"))
     .with_permission_manager(manager);
+    configure(&mut executor);
     let output = tokio::time::timeout(Duration::from_secs(60), executor.execute())
         .await
         .unwrap()
@@ -209,6 +219,108 @@ async fn bash_coaching_is_a_separate_reminder_on_both_protocols() {
             "{format}: {reminders:?}"
         );
         assert!(!last.contains("ALREADY"), "{format}: {last}");
+    }
+}
+
+#[tokio::test]
+async fn recovery_advises_before_ssh_and_redirects_after_compound_shell_failure() {
+    crate::config::OrchestrationConfig::init_global().unwrap();
+    fn respond(format: &str, index: usize) -> String {
+        let call = match index {
+            0 => Some((
+                "ssh-shell".into(),
+                "Bash",
+                json!({"shell":"bash", "command":"pwd; /nonexistent/ssh fixture uptime"})
+                    .to_string(),
+            )),
+            1 => Some((
+                "load".into(),
+                "ToolLoad",
+                json!({"names":["SSH"]}).to_string(),
+            )),
+            2 => Some((
+                "profiles".into(),
+                "SSH",
+                json!({"action":"list"}).to_string(),
+            )),
+            _ => None,
+        };
+        scripted(format, call)
+    }
+    for format in ["openai", "anthropic"] {
+        let requests = run_turn(format, "用 SSH 连接已有服务器并执行 uptime", respond).await;
+        assert_eq!(requests.len(), 4);
+        let first = tool_results_and_reminders(format, &requests[0]).1;
+        assert!(
+            first.iter().any(|s| s.contains("Task-specific tool: SSH")
+                && s.contains("ToolLoad")
+                && s.contains("list")),
+            "{format}: {first:?}"
+        );
+        let (results, notices) = tool_results_and_reminders(format, &requests[1]);
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].contains("saved profiles"));
+        assert_eq!(notices.len(), first.len() + 1);
+        assert!(notices
+            .last()
+            .unwrap()
+            .contains("shell command using ssh failed"));
+        let (results, notices) = tool_results_and_reminders(format, &requests[3]);
+        assert!(results.last().unwrap().contains("connections"));
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|n| n.contains("saved profiles"))
+                .count(),
+            2
+        );
+    }
+}
+
+#[tokio::test]
+async fn vault_status_without_access_reminds_once_after_the_real_brush_failure() {
+    crate::config::OrchestrationConfig::init_global().unwrap();
+    fn respond(format: &str, index: usize) -> String {
+        let commands = [
+            "echo 'No Vault access in this call; lock state unknown.' >&2; false",
+            "dc-vault status --json",
+            "dc-vault --json status",
+        ];
+        let call = commands.get(index).map(|command| {
+            (
+                format!("status-{index}"),
+                "Bash",
+                json!({"command":command,"shell":"brush"}).to_string(),
+            )
+        });
+        scripted(format, call)
+    }
+    for format in ["openai", "anthropic"] {
+        // Use the embedded Brush host: the test binary has no `dcl brush` role.
+        let requests = run_turn_with(format, "Check status", respond, |executor| {
+            executor.search_config_path = None;
+        })
+        .await;
+        assert_eq!(requests.len(), 4);
+        for (step, request) in requests.iter().enumerate().skip(1) {
+            let (results, reminders) = tool_results_and_reminders(format, request);
+            let last = results.last().unwrap();
+            assert!(last.contains("lock state unknown"), "{format}: {last}");
+            assert!(!last.contains("Stop Vault-dependent operations"));
+            let notices = reminders
+                .iter()
+                .filter(|text| text.contains("Stop Vault-dependent operations"))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                notices.len(),
+                usize::from(step > 1),
+                "{format}: {reminders:?}"
+            );
+            if let Some(hint) = notices.first() {
+                assert!(hint.contains("/vault") && hint.contains("wait for the user"));
+                assert!(!hint.contains("Vault is locked"));
+            }
+        }
     }
 }
 

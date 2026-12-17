@@ -471,7 +471,7 @@ pub(super) fn has_nested_powershell_command(input: &Value, command: &str) -> boo
     command_has_powershell_wrapper(command)
 }
 
-/// Detects a foreground `mysql`, `psql`, `sqlite3` or `ssh` CLI call in `Bash` with 0 or 1 top-level
+/// Detects a foreground `mysql`, `psql` or `sqlite3` CLI call in `Bash` with 0 or 1 top-level
 /// pipe (e.g. `mysql ... 2>&1 | grep -v Warning`). Multi-pipe commands (`>= 2` pipes) return `None`.
 pub(super) fn detect_standalone_db_cli_tool(command: &str) -> Option<&'static str> {
     let trimmed = command.trim();
@@ -664,9 +664,22 @@ pub(super) fn detect_standalone_db_cli_tool(command: &str) -> Option<&'static st
         "mysql" => Some("MySQL"),
         "psql" => Some("Postgres"),
         "sqlite3" | "sqlite" => Some("SQLite"),
-        "ssh" if ssh_runs_a_command(iter) => Some("SSH"),
         _ => None,
     }
+}
+
+/// For coaching only: look at command positions, not quoted text or comments.
+/// Unlike database coaching, a remote command in a compound script also counts.
+pub(super) fn has_ssh_command(command: &str) -> bool {
+    command.contains("ssh") && split_shell_segments(command).iter().any(|words| {
+        let mut args = words.iter().skip_while(|word| {
+            is_shell_env_assignment(word)
+                || matches!(word.as_str(), "env" | "command" | "exec" | "then" | "do")
+        });
+        args.next().is_some_and(|cmd| {
+            matches!(cmd.rsplit(['/', '\\']).next(), Some("ssh" | "ssh.exe"))
+        }) && ssh_runs_a_command(args)
+    })
 }
 
 /// Whether `ssh` arguments name a host and a command. Tunnels, terminals and
@@ -764,7 +777,7 @@ pub(super) fn codegraph_explore_project(
     project
 }
 
-fn split_shell_segments(command: &str) -> Vec<Vec<String>> {
+pub(super) fn split_shell_segments(command: &str) -> Vec<Vec<String>> {
     let mut segments: Vec<Vec<String>> = Vec::new();
     let mut current_segment: Vec<String> = Vec::new();
     let mut current_word = String::new();

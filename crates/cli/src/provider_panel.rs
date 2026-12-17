@@ -227,14 +227,24 @@ struct ConnectionPreset {
 
 const CONNECTION_PRESETS: &[ConnectionPreset] = &[
     ConnectionPreset {
-        id: "opencode",
-        name: "OpenCode",
+        id: "opencode-go",
+        name: "OpenCode Go",
         protocols_display: "OpenAI Responses",
         host: "opencode.ai",
         default_protocol: Protocol::OpenAIResponses,
         default_url: "https://opencode.ai/inference/go/openai/v1",
         key_env: "OPENCODE_API_KEY",
-        key_prompt: "Create an OpenAI API key for OpenCode at https://opencode.ai/auth",
+        key_prompt: "Get an API key at https://opencode.ai/auth",
+    },
+    ConnectionPreset {
+        id: "opencode-zen",
+        name: "OpenCode Zen",
+        protocols_display: "OpenAI Responses",
+        host: "opencode.ai",
+        default_protocol: Protocol::OpenAIResponses,
+        default_url: "https://opencode.ai/inference/openai/v1",
+        key_env: "OPENCODE_API_KEY",
+        key_prompt: "Get an API key at https://opencode.ai/auth",
     },
     ConnectionPreset {
         id: "deepseek",
@@ -2245,11 +2255,7 @@ fn apply_protocol_to_provider(
     provider.settings.remove("builtinId");
     match protocol {
         Protocol::OpenAIResponses => {
-            let builtin = if interactive_config::is_opencode_url(&provider.base_url) {
-                "opencode-go"
-            } else {
-                "openai"
-            };
+            let builtin = interactive_config::responses_builtin(&provider.base_url);
             provider.settings.insert("builtinId".into(), json!(builtin));
         }
         Protocol::Gemini => {
@@ -3004,12 +3010,7 @@ fn step_protocol(draft: &mut ConnectionDraft, next: Protocol) {
     if is_default_protocol_url(&draft.address) {
         draft.address = next.default_url().to_owned();
     } else if interactive_config::is_opencode_url(&draft.address) {
-        let suffix = match next {
-            Protocol::Anthropic => "/inference/go/anthropic/v1",
-            Protocol::Gemini => "/inference/go/google/v1beta",
-            Protocol::OpenAI | Protocol::OpenAIResponses => "/inference/go/openai/v1",
-        };
-        draft.address = format!("https://opencode.ai{suffix}");
+        draft.address = interactive_config::opencode_protocol_url(next.code(), &draft.address);
     }
 }
 
@@ -3904,13 +3905,19 @@ mod tests {
     #[test]
     fn connection_presets_start_with_opencode_using_responses_protocol() {
         let first = &CONNECTION_PRESETS[0];
-        assert_eq!(first.id, "opencode");
-        assert_eq!(first.name, "OpenCode");
+        assert_eq!(first.id, "opencode-go");
+        assert_eq!(first.name, "OpenCode Go");
         assert_eq!(first.default_protocol, Protocol::OpenAIResponses);
         assert_eq!(first.default_url, "https://opencode.ai/inference/go/openai/v1");
         assert_eq!(first.key_env, "OPENCODE_API_KEY");
         assert!(first.key_prompt.contains("https://opencode.ai/auth"));
-        assert_eq!(CONNECTION_PRESETS[1].id, "deepseek");
+        let zen = &CONNECTION_PRESETS[1];
+        assert_eq!(zen.id, "opencode-zen");
+        assert_eq!(
+            ConnectionDraft::from_preset(zen, false).normalized_url().unwrap(),
+            "https://opencode.ai/inference/openai/v1"
+        );
+        assert_eq!(CONNECTION_PRESETS[2].id, "deepseek");
     }
 
     #[test]
@@ -4044,6 +4051,33 @@ mod tests {
         let text: String = lines.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>().join("\n");
         assert!(text.contains("  api       OpenAI Responses"));
         assert!(text.contains("> protocol  \u{2039} openai-codex-responses \u{203a}"));
+    }
+
+    #[test]
+    fn an_opencode_zen_address_survives_saving_editing_and_protocol_changes() {
+        const ZEN: &str = "https://opencode.ai/inference/openai/v1";
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(tmp.path().to_path_buf()).unwrap();
+        let mut draft = ConnectionDraft::blank(true);
+        draft.name = "opencode-zen".into();
+        step_protocol(&mut draft, Protocol::OpenAIResponses);
+        draft.address = ZEN.into();
+        draft.key_input = "sk-zen-key".into();
+        let mut confirm = ModelConfirmState::manual(draft, None, false, None);
+        confirm.model_id = "subq-savant-1.4-free".into();
+        save_provider_and_models(&paths, &confirm).unwrap();
+
+        let saved = paths.read_config().unwrap();
+        let provider = saved.providers.iter().find(|p| p.id == "opencode-zen").unwrap();
+        assert_eq!(provider.base_url, ZEN);
+        assert_eq!(provider.settings["builtinId"], "opencode");
+
+        let mut draft = ConnectionDraft::from_provider(provider);
+        assert_eq!(draft.normalized_url().unwrap(), ZEN);
+        step_protocol(&mut draft, Protocol::Anthropic);
+        assert_eq!(draft.address, "https://opencode.ai/inference/anthropic/v1");
+        step_protocol(&mut draft, Protocol::OpenAIResponses);
+        assert_eq!(draft.address, ZEN);
     }
 
     #[test]

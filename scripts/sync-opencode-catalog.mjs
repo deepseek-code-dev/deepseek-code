@@ -1,15 +1,24 @@
-// Refresh the built-in `opencode-go` catalog entry from OpenCode's public model
-// list. The API key is read from the environment and never written to a file.
+// Refresh the built-in OpenCode Go (`opencode-go`) or OpenCode Zen (`opencode`)
+// catalog entry from OpenCode's model list. The API key is read from the
+// environment and never written to a file.
 //
-//   OPENCODE_API_KEY=... node scripts/sync-opencode-go-catalog.mjs
+//   OPENCODE_API_KEY=... node scripts/sync-opencode-catalog.mjs go|zen
 import fs from 'node:fs';
 
 const key = process.env.OPENCODE_API_KEY;
-if (!key) throw new Error('Set OPENCODE_API_KEY to list the OpenCode Go models');
+if (!key) throw new Error('Set OPENCODE_API_KEY to list the OpenCode models');
+const SERVICES = {
+  go: { id: 'opencode-go', name: 'OpenCode Go', url: 'https://opencode.ai/inference/go/openai/v1/models' },
+  zen: { id: 'opencode', name: 'OpenCode Zen', url: 'https://opencode.ai/inference/openai/v1/models' },
+};
+const service = SERVICES[process.argv[2]];
+if (!service) throw new Error('Choose the service to sync: go or zen');
 
-const MODELS_URL = 'https://opencode.ai/inference/go/openai/v1/models';
+const MODELS_URL = service.url;
 const CATALOG = 'src/data/providerCatalog.json';
-const PROVIDER_ID = 'opencode-go';
+const PROVIDER_ID = service.id;
+// The first entry is the default model of the preset.
+const DEFAULT_MODEL = 'deepseek-v4.1-flash';
 
 // OpenCode's transport name -> the protocol name used by the catalog.
 const PROTOCOLS = {
@@ -49,9 +58,14 @@ function compatFor(id, family, api) {
   return undefined;
 }
 
+// Image, video, speech and embedding models have no conversation transport.
+// Zen serves its free chat models only to the OpenCode client (opencode.ai/docs/zen).
+const isFree = ({ cost }) => cost?.text?.input?.price === 0 && cost?.text?.output?.price === 0;
+const usable = model => service.id !== 'opencode' || !isFree(model);
+const transportOf = model => Object.entries(model.api || {}).find(([name]) => PROTOCOLS[name]);
+
 function convert(model, previous) {
-  const entry = Object.entries(model.api || {}).find(([name]) => PROTOCOLS[name]);
-  if (!entry) throw new Error(`${model.id}: no supported API transport in ${JSON.stringify(model.api)}`);
+  const entry = transportOf(model);
   const [transport, api] = entry;
   const converted = {
     id: model.id,
@@ -64,6 +78,8 @@ function convert(model, previous) {
     reasoning: model.capabilities?.reasoning?.supported === true,
     baseUrl: api.base_url,
   };
+  // Keep a deliberately lower context limit (GPT-6 Astra 256K, GPT-5.4 272K).
+  if (previous?.contextWindow < converted.contextWindow) converted.contextWindow = previous.contextWindow;
   if (converted.contextWindow == null) delete converted.contextWindow;
   if (converted.maxTokens == null) delete converted.maxTokens;
   const levels = thinkingLevelMap(model);
@@ -91,12 +107,15 @@ const catalog = JSON.parse(fs.readFileSync(CATALOG, 'utf8'));
 const index = catalog.providers.findIndex(provider => provider.id === PROVIDER_ID);
 const previous = index === -1 ? null : catalog.providers[index];
 const previousModels = new Map((previous?.models || []).map(model => [model.id, model]));
-const models = payload.data.map(model => convert(model, previousModels.get(model.id)));
+const models = payload.data
+  .filter(model => usable(model) && transportOf(model))
+  .map(model => convert(model, previousModels.get(model.id)))
+  .sort((a, b) => (b.id === DEFAULT_MODEL) - (a.id === DEFAULT_MODEL));
 const diff = models.filter(model => {
   const before = previousModels.get(model.id);
   return !before || JSON.stringify(before) !== JSON.stringify(model);
 });
-const entry = { id: PROVIDER_ID, name: 'OpenCode Go', baseUrl: '', models };
+const entry = { id: PROVIDER_ID, name: service.name, baseUrl: '', models };
 if (index === -1) {
   const zen = catalog.providers.findIndex(provider => provider.id === 'opencode');
   catalog.providers.splice(zen === -1 ? catalog.providers.length : zen, 0, entry);

@@ -309,7 +309,11 @@ fn parse_provider(v: Value, old: Option<&ProviderConfig>) -> Result<ProviderConf
             }
             match protocol.as_str() {
                 "openai-responses" | "openai-codex-responses" | "azure-openai-responses" => {
-                    let builtin = if p.base_url.contains("opencode.ai") {
+                    let builtin = if p.base_url.contains("opencode.ai/inference/")
+                        && !p.base_url.contains("opencode.ai/inference/go/")
+                    {
+                        "opencode"
+                    } else if p.base_url.contains("opencode.ai") {
                         "opencode-go"
                     } else {
                         "openai"

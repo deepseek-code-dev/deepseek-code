@@ -267,6 +267,10 @@ impl ToolLoopExecutor {
                 conversation_messages.push(message.clone());
                 request_messages.push(message);
             }
+            if let Some(reminder) = self.recovery_reminder(iteration, &queued, &tools)? {
+                self.push_openai_reminder(&mut conversation_messages, reminder.clone());
+                request_messages.push(rendering::openai_user_text(reminder));
+            }
             self.prepend_session_prefix(&mut request_messages)?;
             self.exposed_tools = Some(tools.iter().map(|tool| tool.name.clone()).collect());
             let transport = self.provider.provider.builtin_id.as_ref().and_then(|_| {
@@ -1148,7 +1152,7 @@ impl ToolLoopExecutor {
                     single_file_read_calls,
                     &single_hunk_edit_targets,
                     db_cli_tool,
-                ) {
+                ).filter(|_| !self.recovery.has_feedback()) {
                     self.push_openai_reminder(&mut conversation_messages, reminder);
                 }
                 if let Some(reminder) = self

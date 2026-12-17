@@ -573,9 +573,6 @@ fn format_db_cli_coaching(tool_name: &str) -> String {
         "SQLite" => "\
 Prefer the dedicated `SQLite` tool over invoking `sqlite3` in `Bash`: load it with `ToolLoad({\"names\":[\"SQLite\"]})`, then run queries directly with `SQLite({\"path\":\"...\",\"sql\":\"...\"})` (or save a reusable profile with `action: \"save\"` and query by `name`). Supports `skip_column_names` and `filter`."
             .to_owned(),
-        "SSH" => "\
-Prefer the dedicated `SSH` tool over invoking `ssh` in `Bash`: load it with `ToolLoad({\"names\":[\"SSH\"]})`, save the connection once with `SSH({\"action\":\"save\",\"name\":\"<profile>\",\"host\":\"...\",\"username\":\"...\"})` (add `password` only when key login is not set up), then run `SSH({\"name\":\"<profile>\",\"command\":\"...\"})`. The command needs no local quoting."
-            .to_owned(),
         _ => format!(
             "Prefer the dedicated `{tool_name}` tool over invoking the database CLI in `Bash`: load it with `ToolLoad({{\"names\":[\"{tool_name}\"]}})`, save the connection profile once with `action: \"save\"` (avoids repeating host/user/password and CLI warning noise), then query with `{tool_name}({{\"name\":\"<profile>\",\"sql\":\"...\"}})`. Supports `filter` for line filtering."
         ),
@@ -1411,12 +1408,13 @@ mod bash_coaching_tests {
             "ssh -o BatchMode=yes root@10.0.0.1 'docker ps | head -3; echo ---; id' 2>&1",
             "ssh -p2222 -i ~/.ssh/id host uptime | head",
         ] {
-            assert_eq!(detect_standalone_db_cli_tool(command), Some("SSH"), "{command}");
+            assert!(super::has_ssh_command(command), "{command}");
         }
         for command in ["ssh host", "ssh -N -L 1:h:2 host", "ssh -fN host x", "ssh -t host top", "ssh -V"] {
-            assert_eq!(detect_standalone_db_cli_tool(command), None, "{command}");
+            assert!(!super::has_ssh_command(command), "{command}");
         }
-        assert!(format_db_cli_coaching("SSH").contains("ToolLoad({\"names\":[\"SSH\"]})"));
+        assert!(super::has_ssh_command("pwd; echo x; /usr/bin/ssh host uptime"));
+        assert!(!super::has_ssh_command("echo 'ssh host uptime' # ssh host id"));
 
         // Cooldown enforcement
         let mut state = BashCoachingState::default();

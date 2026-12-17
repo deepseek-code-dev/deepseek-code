@@ -355,6 +355,25 @@ impl Vault {
             .unwrap_or(false)
     }
 
+    fn local_lock(&self, db: &Connection) -> Result<bool> {
+        let system: bool =
+            db.query_row("SELECT system FROM header WHERE id=1", [], |r| r.get(0))?;
+        Ok(match KEYS.lock().unwrap().get(&self.path) {
+            Some(key) => key.is_none(),
+            None => !system,
+        })
+    }
+
+    /// Positive evidence only: never fetch a system key, read entries, or
+    /// interpret an unavailable peer or database as a locked local Vault.
+    pub fn is_locally_locked(&self) -> bool {
+        !self.is_peer()
+            && self
+                .db()
+                .and_then(|db| self.local_lock(&db))
+                .unwrap_or(false)
+    }
+
     pub fn state(&self) -> Result<State> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(peer) = &self.peer {
@@ -368,12 +387,8 @@ impl Vault {
             return Ok(State::New);
         }
         let db = self.db()?;
-        let system: bool =
-            db.query_row("SELECT system FROM header WHERE id=1", [], |r| r.get(0))?;
-        match KEYS.lock().unwrap().get(&self.path) {
-            Some(None) => return Ok(State::Locked),
-            None if !system => return Ok(State::Locked),
-            _ => {}
+        if self.local_lock(&db)? {
+            return Ok(State::Locked);
         }
         self.key(&db)?;
         Ok(State::Unlocked)

@@ -11,11 +11,15 @@ Another open REPL can keep dispatching to its worker after the first REPL unlock
 
 Even a direct prompt on an interactive SSH TTY could get “Vault requires a local foreground Brush call” from `dc-vault status` before unlocking. This was not evidence of an unsupported terminal or of a locked Vault.
 
+A failed direct `dc-vault status --json` could say the lock state was unknown but send no separate recovery reminder to the model. It could keep investigating instead of asking the user to open `/vault`.
+
 ## Cause
 
 The key cache in `crates/vault/src/storage.rs` is deliberately process-local: a socket locator cannot restore a key after its owner exits. `Session::uses_worker` selects the persistent worker when the session has no local MCP manager. Even a local engine can launch a fresh `dcl brush` under the OS sandbox; a Tokio task-local cannot cross that process boundary.
 
 When `available_to_frontend()` is false, an interactive request can take the worker path. A Brush call without a Vault capability fails before it can query lock state. An authorized call against a locked Vault is a separate case.
+
+The tool loop deliberately skips `status` in the credential precheck so an authorized caller can still see `locked`. A generic shell failure did not carry the missing capability through to recovery.
 
 ## Fix
 
@@ -25,7 +29,11 @@ Use a local engine for Vault-enabled interactive turns. When unlocking an alread
 
 On macOS and Linux, the interactive `/vault` transfers only the derived key through a private socketpair to a detached same-executable agent. Remove the REPL's cached key so all shared frontends, including the original, lose access on lock. Only `Vault::frontend` discovers the agent; `Vault::open` stays process-local. Recheck the user, executable and canonical database per connection and enabled/expiry per use. Require the original live parent for edits. Lock even if the database becomes unreadable, and retire the old agent on the first connection after binary replacement. Never unlock a stale peer into the local cache. Track actual Vault errors per Brush script instead of parsing stderr or relying on the final command's exit status. An `exists` miss remains a normal condition.
 
+For a direct foreground status query without a capability, tag the failed Brush result with `StatusWithoutAccess` before converting it to text. Reuse `Fault::VaultContext` for the next user reminder without rewriting the shell result. Do not match stderr or treat an authorized `locked` result as an execution error.
+
 ## Verification
+
+`vault_status_without_access_reminds_once_after_the_real_brush_failure` and `vault_status_with_access_reports_locked_without_a_recovery_notice` passed with embedded Brush. The core test runner has no `dcl brush` subprocess role; use an isolated in-process executor for these tests. Local OpenAI Chat and Anthropic mocks saw one reminder after the failed query, none for simulated error text, and no duplicate for the next failed status query.
 
 `vault_status_distinguishes_missing_access_from_a_locked_vault` checks both cases. With an isolated passphrase Vault, a mock model and an SSH-like tmux terminal, H4a item 13 reproduced the ambiguous error on the old release. The fixed release denied status and list without disclosing metadata, returned unlocked status and demo field names after `/vault`, then denied again after locking. Neither terminal nor model captured the fixture secrets.
 

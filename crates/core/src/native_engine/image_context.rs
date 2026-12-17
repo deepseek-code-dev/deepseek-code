@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 const MAX_EDGE: u32 = 1568;
 const MAX_PIXELS: u64 = 1_150_000;
 /// Tool images kept in each request, counted from the newest.
-pub(crate) const KEPT_TOOL_IMAGES: usize = 3;
+pub(crate) const KEPT_TOOL_IMAGES: usize = 6;
 pub(crate) const OMITTED_TOOL_IMAGE: &str = "[An earlier tool image was left out of this request to save context. Read the file or run the tool again to see it.]";
 /// The text that opens the user message carrying a tool's images on the
 /// OpenAI protocols (see `McpOutput::openai_images`).
@@ -490,11 +490,14 @@ mod tests {
             content: AnthropicContent::Blocks(
                 vec![user_image]
                     .into_iter()
-                    .chain((0..5).map(result))
+                    .chain((0..7).map(result))
                     .collect(),
             ),
         }];
-        assert_eq!(trim_anthropic_tool_images(&mut messages, 3), 2);
+        assert_eq!(
+            trim_anthropic_tool_images(&mut messages, KEPT_TOOL_IMAGES),
+            1
+        );
         let AnthropicContent::Blocks(blocks) = &messages[0].content else {
             panic!()
         };
@@ -511,9 +514,15 @@ mod tests {
                 _ => panic!(),
             })
             .collect();
-        assert_eq!(kept, ["text", "text", "image", "image", "image"]);
+        assert_eq!(
+            kept,
+            ["text", "image", "image", "image", "image", "image", "image"]
+        );
         // Trimming again changes nothing, so the request prefix stays stable.
-        assert_eq!(trim_anthropic_tool_images(&mut messages, 3), 0);
+        assert_eq!(
+            trim_anthropic_tool_images(&mut messages, KEPT_TOOL_IMAGES),
+            0
+        );
 
         let part = |url: &str| OpenAIContentPart::Image {
             image_url: ImageUrl { url: url.into() },
@@ -537,9 +546,16 @@ mod tests {
                 part("pasted"),
             ]),
             message(vec![header("a"), part("a1"), part("a2")]),
-            message(vec![header("b"), part("b1")]),
+            message(vec![
+                header("b"),
+                part("b1"),
+                part("b2"),
+                part("b3"),
+                part("b4"),
+                part("b5"),
+            ]),
         ];
-        assert_eq!(trim_openai_tool_images(&mut messages, 2), 1);
+        assert_eq!(trim_openai_tool_images(&mut messages, KEPT_TOOL_IMAGES), 1);
         let urls: Vec<_> = messages
             .iter()
             .flat_map(|message| match &message.content {
@@ -551,7 +567,8 @@ mod tests {
                 OpenAIContentPart::Text { .. } => None,
             })
             .collect();
-        assert_eq!(urls, ["pasted", "a2", "b1"]);
+        assert_eq!(urls, ["pasted", "a2", "b1", "b2", "b3", "b4", "b5"]);
+        assert_eq!(trim_openai_tool_images(&mut messages, KEPT_TOOL_IMAGES), 0);
     }
 
     #[test]

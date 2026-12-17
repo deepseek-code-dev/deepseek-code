@@ -234,6 +234,10 @@ impl ToolLoopExecutor {
                 append_anthropic_user_reminder(&mut conversation_messages, reminder.clone());
                 append_anthropic_user_reminder(&mut request_messages, reminder);
             }
+            if let Some(reminder) = self.recovery_reminder(iteration, &queued, &tools)? {
+                self.push_anthropic_reminder(&mut conversation_messages, reminder.clone());
+                append_anthropic_user_reminder(&mut request_messages, reminder);
+            }
             self.prepend_session_prefix(&mut request_messages)?;
             self.exposed_tools = Some(tools.iter().map(|tool| tool.name.clone()).collect());
             self.streaming_tool_args.clear();
@@ -875,7 +879,7 @@ impl ToolLoopExecutor {
                     single_file_read_calls,
                     &single_hunk_edit_targets,
                     db_cli_tool,
-                ) {
+                ).filter(|_| !self.recovery.has_feedback()) {
                     reminders.push(reminder);
                 }
                 if let Some(reminder) = self

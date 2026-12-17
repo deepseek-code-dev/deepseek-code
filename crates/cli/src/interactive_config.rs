@@ -165,23 +165,54 @@ pub(crate) fn is_opencode_url(url: &str) -> bool {
     host == "opencode.ai" || host.ends_with(".opencode.ai")
 }
 
-/// OpenCode Go serves each protocol under `/inference/go/...`; the bare host
-/// is a web page. Returns the URL to use when the entered one is not an API base.
-pub(crate) fn opencode_base_url(protocol: &str, url: &str) -> Option<String> {
-    let trimmed = url.trim_end_matches('/');
-    let rest = trimmed.split_once("://")?.1;
+fn opencode_path(url: &str) -> Option<String> {
+    let rest = url.trim().trim_end_matches('/').split_once("://")?.1;
     let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
     let host = authority.split(':').next()?.to_ascii_lowercase();
-    let path = format!("/{path}");
-    if host != "opencode.ai" || path.starts_with("/inference/go/") || path.starts_with("/zen") {
-        return None;
+    (host == "opencode.ai").then(|| format!("/{path}"))
+}
+
+fn is_opencode_zen_url(url: &str) -> bool {
+    opencode_path(url).is_some_and(|path| {
+        (path.starts_with("/inference/") && !path.starts_with("/inference/go/"))
+            || (path.starts_with("/zen") && !path.starts_with("/zen/go"))
+    })
+}
+
+/// The catalog entry behind a manually entered OpenAI Responses endpoint.
+pub(crate) fn responses_builtin(url: &str) -> &'static str {
+    if is_opencode_zen_url(url) {
+        "opencode"
+    } else if is_opencode_url(url) {
+        "opencode-go"
+    } else {
+        "openai"
     }
-    let suffix = match protocol {
-        "anthropic" | "claude" => "/inference/go/anthropic/v1",
-        "gemini" => "/inference/go/google/v1beta",
-        _ => "/inference/go/openai/v1",
+}
+
+/// The base URL of a protocol on the same OpenCode service as `url`: Zen serves
+/// `/inference/...`, the Go subscription `/inference/go/...`. They have separate
+/// models, keys and billing, so one never replaces the other.
+pub(crate) fn opencode_protocol_url(protocol: &str, url: &str) -> String {
+    let service = if is_opencode_zen_url(url) {
+        "/inference"
+    } else {
+        "/inference/go"
     };
-    Some(format!("https://opencode.ai{suffix}"))
+    let suffix = match protocol {
+        "anthropic" | "claude" => "/anthropic/v1",
+        "gemini" => "/google/v1beta",
+        _ => "/openai/v1",
+    };
+    format!("https://opencode.ai{service}{suffix}")
+}
+
+/// The bare OpenCode host is a web page. Returns the Go URL to use when the
+/// entered one is not an API base; Zen and Go API bases are kept as entered.
+pub(crate) fn opencode_base_url(protocol: &str, url: &str) -> Option<String> {
+    let path = opencode_path(url)?;
+    (!path.starts_with("/inference/") && !path.starts_with("/zen"))
+        .then(|| opencode_protocol_url(protocol, url))
 }
 
 /// The transport APIs the wizard offers, in prompt order (default: openai-responses).
@@ -530,7 +561,7 @@ pub async fn wizard(
         Some(corrected) => {
             command_eprintln!("  OpenCode Go serves this protocol at {corrected}; using that URL.");
             command_eprintln!(
-                "  For every OpenCode model and protocol, choose the OpenCode Go preset (/provider add opencode-go)."
+                "  For every OpenCode model and protocol, choose a preset: /provider add opencode-go or /provider add opencode-zen."
             );
             corrected
         }
@@ -612,11 +643,7 @@ pub async fn wizard(
         })
         .collect();
     if api == "openai-responses" {
-        let builtin = if is_opencode_url(&provider.base_url) {
-            "opencode-go"
-        } else {
-            "openai"
-        };
+        let builtin = responses_builtin(&provider.base_url);
         provider.settings.insert("builtinId".into(), json!(builtin));
     } else if api == "google-generative-ai" {
         provider
@@ -1201,14 +1228,25 @@ struct Preset {
     key_url: &'static str,
 }
 
-const OPENCODE_RESPONSES_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
-
 const PRESETS: &[Preset] = &[
-    // Default OpenCode preset: uses OpenAI Responses protocol out of the box.
+    // Both OpenCode presets save every catalog model over its own protocol, not
+    // just these four; the first entry seeds the template and is the default.
     Preset {
-        id: "opencode",
-        name: "OpenCode (recommended)",
+        id: "opencode-go",
+        name: "OpenCode Go (recommended)",
         builtin: Some("opencode-go"),
+        models: &[
+            "deepseek-v4.1-flash",
+            "deepseek-v4-pro",
+            "glm-5.3",
+            "kimi-k3",
+        ],
+        key_url: "https://opencode.ai/auth",
+    },
+    Preset {
+        id: "opencode-zen",
+        name: "OpenCode Zen",
+        builtin: Some("opencode"),
         models: &[
             "deepseek-v4.1-flash",
             "deepseek-v4-pro",
@@ -1273,20 +1311,6 @@ const PRESETS: &[Preset] = &[
         models: &["qwen3.6-flash", "deepseek-v4-flash", "glm-5.1"],
         key_url: "https://bailian.console.aliyun.com/",
     },
-    // Saves every catalog model over four protocols, not just these four; the
-    // first entry seeds the template and becomes the default model.
-    Preset {
-        id: "opencode-go",
-        name: "OpenCode Go",
-        builtin: Some("opencode-go"),
-        models: &[
-            "deepseek-v4.1-flash",
-            "deepseek-v4-pro",
-            "glm-5.3",
-            "kimi-k3",
-        ],
-        key_url: "https://opencode.ai/auth",
-    },
     Preset {
         id: "openrouter",
         name: "OpenRouter",
@@ -1300,15 +1324,10 @@ fn preset_by_id(id: &str) -> Option<&'static Preset> {
     PRESETS.iter().find(|preset| preset.id == id)
 }
 
-/// OpenCode and OpenCode Go advertise dozens of models, so their presets keep
-/// the whole catalog instead of a hand-picked subset.
+/// OpenCode Go and Zen advertise dozens of models, so their presets keep the
+/// whole catalog instead of a hand-picked subset.
 fn preset_uses_entire_catalog(preset: &Preset) -> bool {
-    matches!(preset.id, "opencode" | "opencode-go")
-}
-
-/// The default OpenCode preset routes models over OpenAI Responses.
-fn preset_uses_responses(preset: &Preset) -> bool {
-    preset.id == "opencode"
+    matches!(preset.id, "opencode-go" | "opencode-zen")
 }
 
 fn preset_key_env(preset: &Preset) -> String {
@@ -1354,11 +1373,7 @@ fn preset_provider(
             let entry = deepseek_code_core::native_engine::provider_runtime::catalog_entry(builtin)
                 .with_context(|| format!("The built-in catalog has no {builtin} entry"))?;
             provider.provider_type = "openai".into();
-            provider.base_url = if preset_uses_responses(preset) {
-                OPENCODE_RESPONSES_BASE_URL.into()
-            } else {
-                entry["baseUrl"].as_str().unwrap_or_default().into()
-            };
+            provider.base_url = entry["baseUrl"].as_str().unwrap_or_default().into();
             provider.settings.insert("builtinId".into(), json!(builtin));
             let catalog = entry["models"].as_array().cloned().unwrap_or_default();
             let wanted: Vec<&str> = if preset_uses_entire_catalog(preset) {
@@ -1388,11 +1403,7 @@ fn preset_provider(
                     let mut config = config::provider_template(id).models.remove(0);
                     config.id = id.into();
                     config.name = model["name"].as_str().unwrap_or(id).into();
-                    config.api = if preset_uses_responses(preset) {
-                        Some("openai-responses".into())
-                    } else {
-                        model["api"].as_str().map(String::from)
-                    };
+                    config.api = model["api"].as_str().map(String::from);
                     config.context_window =
                         model["contextWindow"].as_u64().map(|value| value as u32);
                     config.max_tokens = model["maxTokens"]
@@ -1448,14 +1459,7 @@ async fn configure_preset(
             command_eprintln!("Using the API key from {key_env}.");
             None
         } else {
-            if preset.id == "opencode" {
-                command_eprintln!(
-                    "Create an OpenAI API key for OpenCode at {} (defaults to OpenAI Responses protocol)",
-                    preset.key_url
-                );
-            } else {
-                command_eprintln!("Get an API key at {}", preset.key_url);
-            }
+            command_eprintln!("Get an API key at {}", preset.key_url);
             let prompt =
                 format!("Paste the API key (hidden), or press Enter to set {key_env} yourself: ");
             let key = input
@@ -2678,25 +2682,15 @@ mod tests {
         for preset in PRESETS {
             let provider = preset_provider(preset, None).unwrap();
             assert!(!provider.models.is_empty(), "{}", preset.id);
-            // OpenCode Go routes each model to its own base URL through the catalog.
-            if preset.id != "opencode-go" {
+            // OpenCode routes each model to its own base URL through the catalog.
+            if !preset_uses_entire_catalog(preset) {
                 assert!(provider.base_url.starts_with("https://"), "{}", preset.id);
             }
         }
-        assert_eq!(PRESETS[0].id, "opencode");
+        assert_eq!(PRESETS[0].id, "opencode-go");
         assert!(PRESETS[0].name.contains("recommended"));
-        let opencode = preset_provider(&PRESETS[0], Some("oc-test".into())).unwrap();
-        assert_eq!(
-            opencode.base_url,
-            "https://opencode.ai/inference/go/openai/v1"
-        );
-        assert_eq!(opencode.settings["builtinId"], "opencode-go");
-        assert_eq!(opencode.api_key.as_deref(), Some("oc-test"));
-        assert_eq!(preset_key_env(&PRESETS[0]), "OPENCODE_API_KEY");
-        assert!(opencode
-            .models
-            .iter()
-            .all(|model| model.api.as_deref() == Some("openai-responses")));
+        assert_eq!(PRESETS[1].id, "opencode-zen");
+        assert!(preset_by_id("opencode").is_none());
 
         let deepseek =
             preset_provider(preset_by_id("deepseek").unwrap(), Some("sk-test".into())).unwrap();
@@ -2778,6 +2772,28 @@ mod tests {
     }
 
     #[test]
+    fn opencode_zen_preset_keeps_every_model_on_the_zen_service() {
+        let preset = preset_by_id("opencode-zen").expect("OpenCode Zen preset");
+        let provider = preset_provider(preset, Some("oc-zen".into())).unwrap();
+        assert_eq!(provider.id, "opencode-zen");
+        assert_eq!(provider.name, "OpenCode Zen");
+        assert_eq!(provider.base_url, "");
+        assert_eq!(provider.settings["builtinId"], "opencode");
+        assert_eq!(provider.models[0].id, "deepseek-v4.1-flash");
+        assert_eq!(preset_key_env(preset), "OPENCODE_API_KEY");
+        let entry = deepseek_code_core::native_engine::provider_runtime::catalog_entry("opencode");
+        let catalog = entry.unwrap()["models"].as_array().unwrap();
+        assert_eq!(provider.models.len(), catalog.len());
+        for model in catalog {
+            let url = model["baseUrl"].as_str().unwrap();
+            assert!(is_opencode_zen_url(url), "{} uses {url}", model["id"]);
+            // Zen rejects free chat models from clients other than OpenCode.
+            let id = model["id"].as_str().unwrap();
+            assert!(!id.ends_with("-free") && id != "big-pickle", "{id}");
+        }
+    }
+
+    #[test]
     fn opencode_base_urls_are_corrected_for_each_protocol() {
         assert_eq!(
             opencode_base_url("openai", "https://opencode.ai/v1").as_deref(),
@@ -2804,6 +2820,27 @@ mod tests {
             None
         );
         assert_eq!(opencode_base_url("openai", "https://example.com/v1"), None);
+        for zen in [
+            "https://opencode.ai/inference/openai/v1",
+            "https://opencode.ai/inference/openai/v1/",
+            "https://opencode.ai/inference/anthropic/v1",
+            "https://opencode.ai/zen/v1",
+        ] {
+            assert_eq!(opencode_base_url("openai", zen), None, "{zen}");
+            assert_eq!(
+                opencode_protocol_url("anthropic", zen),
+                "https://opencode.ai/inference/anthropic/v1"
+            );
+            assert_eq!(responses_builtin(zen), "opencode");
+        }
+        for go in ["https://opencode.ai/inference/go/openai/v1", "https://opencode.ai/zen/go/v1"] {
+            assert_eq!(
+                opencode_protocol_url("gemini", go),
+                "https://opencode.ai/inference/go/google/v1beta"
+            );
+            assert_eq!(responses_builtin(go), "opencode-go");
+        }
+        assert_eq!(responses_builtin("https://example.com/v1"), "openai");
     }
 
     #[test]
