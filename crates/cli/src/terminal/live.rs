@@ -637,8 +637,8 @@ struct State {
     crons: usize,
     partial: String,
     usage: super::progress::ReportedUsage,
+    /// Characters received since the last reported output count.
     generated_characters: usize,
-    estimate_pending: bool,
     started: Instant,
     activity_started: Instant,
     bindings: crate::keybindings::Keybindings,
@@ -748,8 +748,10 @@ fn short_duration(seconds: u64) -> String {
 fn short_count(count: u64) -> String {
     if count < 1000 {
         count.to_string()
-    } else {
+    } else if count < 1_000_000 {
         format!("{:.1}k", count as f64 / 1000.0)
+    } else {
+        format!("{:.1}m", count as f64 / 1_000_000.0)
     }
 }
 
@@ -803,7 +805,6 @@ impl State {
             partial: String::new(),
             usage: Default::default(),
             generated_characters: 0,
-            estimate_pending: false,
             started: Instant::now(),
             activity_started: Instant::now(),
             bindings: Default::default(),
@@ -884,7 +885,7 @@ impl State {
         }
         true
     }
-    /// The activity line: `✢ Brewing… (4m 13s · ↓ 13.7k tokens · thinking)`.
+    /// The activity line: `✢ Brewing… (4m 13s · ↑ 1.2m ↓ 13.7k tokens · thinking)`.
     fn set_phase(&mut self, phase: Phase) {
         if self.phase == Phase::Cancelled {
             return;
@@ -933,9 +934,16 @@ impl State {
             self.verb.to_owned()
         };
         let mut details = vec![short_duration(self.started.elapsed().as_secs())];
-        let tokens = (self.generated_characters as u64).div_ceil(4).max(self.usage.output().unwrap_or(0));
-        if tokens > 0 {
-            details.push(format!("\u{2193} {} tokens", short_count(tokens)));
+        // Both add up the requests of this turn.
+        let input = self.usage.total_input();
+        let output = self.usage.total_output() + (self.generated_characters as u64).div_ceil(4);
+        let counts: Vec<_> = [("\u{2191}", input), ("\u{2193}", output)]
+            .into_iter()
+            .filter(|(_, count)| *count > 0)
+            .map(|(arrow, count)| format!("{arrow} {}", short_count(count)))
+            .collect();
+        if !counts.is_empty() {
+            details.push(format!("{} tokens", counts.join(" ")));
         }
         if self.answer.is_none() {
             if let Some(detail) = self.phase.detail() {
@@ -960,7 +968,6 @@ impl State {
     fn append_thinking(&mut self, text: &str) {
         let characters = text.chars().count();
         self.generated_characters = self.generated_characters.saturating_add(characters);
-        self.estimate_pending = true;
         let index = match self.thinking_entry {
             Some(index) => index,
             None => {
@@ -1755,7 +1762,6 @@ fn stream_text(state: &mut State, screen: &mut Frame, text: &str) {
     }
     if state.block_start && state.partial.is_empty() && !text.is_empty() { screen.separate_block(); }
     state.generated_characters = state.generated_characters.saturating_add(text.chars().count());
-    state.estimate_pending = true;
     if matches!(state.phase, Phase::Thinking | Phase::Sending) {
         state.set_phase(Phase::Idle);
         state.activity = "Composing".into();
@@ -3182,7 +3188,7 @@ fn run(
                 Ok(Update::Usage(value)) => {
                     state.usage.update(&value);
                     if value["output"].as_u64().is_some_and(|value| value > 0) {
-                        state.estimate_pending = false;
+                        state.generated_characters = 0;
                     }
                     dirty = true;
                 }
@@ -4788,6 +4794,21 @@ mod tests {
     }
 
     #[test]
+    fn the_activity_line_adds_up_the_tokens_of_the_turn() {
+        let mut state = State::new("ask".into());
+        assert!(!state.status_line().contains("tokens"));
+        state.generated_characters = 40;
+        assert!(state.status_line().contains(" \u{b7} \u{2193} 10 tokens"));
+        for (request, input, output) in [("a", 900_000, 20), ("b", 950_000, 1_500)] {
+            state.usage.update(&serde_json::json!({
+                "request_id": request, "input_including_cache": input, "output": output,
+            }));
+        }
+        state.generated_characters = 0;
+        assert!(state.status_line().contains(" \u{b7} \u{2191} 1.9m \u{2193} 1.5k tokens"));
+    }
+
+    #[test]
     fn foreground_wait_is_explicit_and_unknown_usage_is_not_zero() {
         let mut state = State::new("ask".into());
         state.foreground_agents.push((crate::background_commands::HistoryAddress {session:"child".into(),store:String::new(),incarnation:String::new()}, "general".into()));
@@ -5622,7 +5643,6 @@ mod tests {
         }
         assert_eq!(state.generated_characters, complete.chars().count());
         assert_eq!(state.thinking_characters, 65536);
-        assert!(state.estimate_pending);
         assert_eq!(state.detail_entries.len(), 3);
         assert_eq!(state.detail_entries[0].2, "unchanged tool output");
         assert_eq!(state.detail_entries[2].2, "second output");

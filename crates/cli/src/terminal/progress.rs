@@ -478,6 +478,7 @@ fn activity_frame(
 
 #[derive(Default)]
 pub(crate) struct ReportedUsage {
+    request: Option<String>,
     input: Option<u64>,
     output: Option<u64>,
     cache_read: Option<u64>,
@@ -502,7 +503,11 @@ impl ReportedUsage {
 
     pub(crate) fn update(&mut self, value: &Value) {
         // Anthropic sends partial usage updates; OpenAI sends prompt/completion.
-        // Flush the previous request when a new request's counters reset.
+        // Add up requests by their id, or where it is missing, when counters reset.
+        let request = value["request_id"].as_str();
+        if request.is_none() && self.request.is_some() {
+            return; // Not one request's report, such as the totals of the turn.
+        }
         let next_input = value["input_including_cache"].as_u64();
         let next_output = value["output"].as_u64();
         let next_cache_read = value["cache_read"]
@@ -514,9 +519,10 @@ impl ReportedUsage {
             (Some(prev), None) => prev > 0 && next_input.is_some(),
             _ => false,
         };
-        if output_reset {
+        if output_reset || self.request.as_deref() != request {
             self.flush_current();
         }
+        self.request = request.map(str::to_owned);
         if let Some(input) = next_input {
             self.input = Some(input);
         }
@@ -529,10 +535,6 @@ impl ReportedUsage {
         } else if next_input.is_some() && value["input_uncached"].as_u64().is_some() {
             self.has_cache_metric = true;
         }
-    }
-
-    pub(crate) fn output(&self) -> Option<u64> {
-        self.output
     }
 
     pub(crate) fn total_output(&self) -> u64 {
@@ -1410,6 +1412,19 @@ mod tests {
         assert_eq!(progress.numbers["inv-scope-2"], 2);
         assert_eq!(progress.numbers["inv-scope-3"], 3);
         assert_eq!(progress.finished_tools.len(), 3);
+    }
+
+    #[test]
+    fn requests_add_up_even_when_the_next_one_reports_more() {
+        let mut usage = ReportedUsage::default();
+        for (request, input, output) in [("a", 100, 1), ("a", 100, 20), ("b", 150, 70)] {
+            usage.update(&serde_json::json!({
+                "request_id": request, "input_including_cache": input, "output": output,
+            }));
+        }
+        // The result's totals are not another request.
+        usage.update(&serde_json::json!({"input_including_cache": 250, "output": 90}));
+        assert_eq!((usage.total_input(), usage.total_output()), (250, 90));
     }
 
     #[test]

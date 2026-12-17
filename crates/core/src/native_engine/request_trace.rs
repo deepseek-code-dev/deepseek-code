@@ -105,6 +105,8 @@ impl RequestTrace {
             if let Value::Object(normalized) = json!(tokens) {
                 fields.extend(normalized);
             }
+            // Reports repeat within a request; the id tells when the next one starts.
+            fields.insert("request_id".into(), self.snapshot["id"].clone());
         }
         event
     }
