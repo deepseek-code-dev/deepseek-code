@@ -395,7 +395,7 @@ fn sample_cpu_counters() -> Option<CpuCounters> {
 
 #[cfg(target_os = "macos")]
 #[allow(deprecated)]
-fn sample_memory() -> Option<MemorySample> {
+pub(crate) fn sample_memory() -> Option<MemorySample> {
     use std::mem::zeroed;
     let total = macos_total_memory()?;
     unsafe {
@@ -447,7 +447,7 @@ fn macos_total_memory() -> Option<u64> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn sample_memory() -> Option<MemorySample> {
+pub(crate) fn sample_memory() -> Option<MemorySample> {
     parse_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?)
 }
 
@@ -481,7 +481,7 @@ fn parse_meminfo(text: &str) -> Option<MemorySample> {
 }
 
 #[cfg(windows)]
-fn sample_memory() -> Option<MemorySample> {
+pub(crate) fn sample_memory() -> Option<MemorySample> {
     use std::mem::{size_of, zeroed};
     #[repr(C)]
     #[allow(dead_code)] // Fields required by the FFI layout, not all read here.
@@ -518,7 +518,7 @@ fn sample_memory() -> Option<MemorySample> {
     target_os = "android",
     windows
 )))]
-fn sample_memory() -> Option<MemorySample> {
+pub(crate) fn sample_memory() -> Option<MemorySample> {
     None
 }
 

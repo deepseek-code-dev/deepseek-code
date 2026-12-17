@@ -178,9 +178,33 @@ pub struct TrapHandler {
 pub struct TrapHandlerConfig {
     /// Registered handlers for traps; maps signal type to command.
     handlers: HashMap<TrapSignal, TrapHandler>,
+    /// The shell the signals are sent to.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    process: std::sync::Weak<crate::scripts::ScriptProcess>,
 }
 
 impl TrapHandlerConfig {
+    /// Returns a copy for a subshell. Handlers for system signals stay listed,
+    /// but as in bash they don't run there.
+    pub(crate) fn for_process(
+        &self,
+        process: &std::sync::Arc<crate::scripts::ScriptProcess>,
+    ) -> Self {
+        Self {
+            handlers: self.handlers.clone(),
+            process: std::sync::Arc::downgrade(process),
+        }
+    }
+
+    fn note(&self, signal: TrapSignal, ignored: Option<bool>) {
+        if let TrapSignal::Signal(_) = signal
+            && let Ok(number) = i32::try_from(signal)
+            && let Some(process) = self.process.upgrade()
+        {
+            process.set_trapped(number, ignored);
+        }
+    }
+
     /// Iterates over the registered handlers for trap signals.
     pub fn iter_handlers(&self) -> impl Iterator<Item = (TrapSignal, &TrapHandler)> {
         self.handlers
@@ -215,6 +239,7 @@ impl TrapHandlerConfig {
         command: String,
         source_info: crate::SourceInfo,
     ) {
+        self.note(signal_type, Some(command.is_empty()));
         let _ = self.handlers.insert(
             signal_type,
             TrapHandler {
@@ -230,6 +255,7 @@ impl TrapHandlerConfig {
     ///
     /// * `signal_type` - The type of signal to remove handlers for.
     pub fn remove_handlers(&mut self, signal_type: TrapSignal) {
+        self.note(signal_type, None);
         self.handlers.remove(&signal_type);
     }
 }

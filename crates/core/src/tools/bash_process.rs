@@ -409,10 +409,11 @@ pub(super) async fn run_logged_with_capture(
             command.arg(super::vault::bridge::FLAG);
             (Some(super::vault::bridge::channel()?), Some(refs))
         }
-        (_, stdin, _) => (stdin, None),
+        // A system shell's commands use the bridge; its output is masked all the same.
+        (_, stdin, refs) => (stdin, refs),
     };
     #[cfg(not(unix))]
-    let vault = None;
+    let vault = super::vault::current();
     let run = run_captured(command, timeout, logs, stdin, OUTPUT_LIMIT, true, vault).await?;
     let duration_ms = started.elapsed().as_millis() as u64;
     let (stdout, stdout_truncated, stdout_stats) = run.stdout.present();

@@ -2434,32 +2434,41 @@ pub(crate) async fn tool_bash_async(
 
     // Expose `dc-glob`, `dc-read`, and `rg` to non-`brush` host shells via
     // lightweight PATH shims forwarding to `dcl tool <name>`.
-    let _brush_mcp_bridge = if brush_needs_subprocess && !detach {
-        match brush_mcp::current() {
-            Some(ctx) => match brush_mcp::start_bridge(ctx).await {
-                Ok(bridge) => {
-                    cmd.env(brush_mcp::BRUSH_MCP_ADDR_ENV, &bridge.addr);
-                    cmd.env(brush_mcp::BRUSH_MCP_TOKEN_ENV, &bridge.token);
-                    Some(bridge)
-                }
-                Err(err) => {
-                    tracing::debug!(%err, "Could not start brush MCP loopback bridge");
-                    None
-                }
-            },
-            None => None,
+    // The other commands need the host: an MCP connection, the session, the Vault.
+    for name in [
+        brush_mcp::BRUSH_MCP_ADDR_ENV,
+        brush_mcp::BRUSH_MCP_TOKEN_ENV,
+        brush_todo::ROOT_ENV,
+        brush_todo::SESSION_ENV,
+        brush_todo::RECEIPT_ENV,
+    ] {
+        // A dcl started from another one's shell must not pass on that one's.
+        cmd.env_remove(name);
+    }
+    let bridged = !detach && resolved.wsl.is_none();
+    let mcp = brush_mcp::current().filter(|_| bridged);
+    let mcp_commands = mcp.as_ref().map(|ctx| ctx.command_names());
+    let vault_access = (bridged && !background && !brush_needs_subprocess)
+        .then(|| vault::ShellAccess::for_command(&command))
+        .flatten();
+    let mut bridge = None;
+    if mcp.is_some() || vault_access.is_some() {
+        match brush_mcp::start_bridge(mcp, vault_access).await {
+            Ok(started) => {
+                cmd.env(brush_mcp::BRUSH_MCP_ADDR_ENV, &started.addr);
+                cmd.env(brush_mcp::BRUSH_MCP_TOKEN_ENV, &started.token);
+                bridge = Some(started);
+            }
+            Err(err) => tracing::debug!(%err, "Could not start the shell command bridge"),
         }
-    } else {
-        None
-    };
-    // A `dcl brush` child cannot see this task's session, so it is passed on
+    }
+    // A child process cannot see this task's session, so it is passed on
     // for `dc-todo-read`/`dc-todo-write`.
     let mut todo_receipt = None;
-    if brush_needs_subprocess && !detach {
+    if bridged {
         if let Some(todo) = brush_todo::task_context() {
             cmd.env(brush_todo::ROOT_ENV, &todo.root);
             cmd.env(brush_todo::SESSION_ENV, &todo.session);
-            cmd.env_remove(brush_todo::RECEIPT_ENV);
             if !background {
                 todo_receipt = todo.child_receipt();
                 if let Some(file) = &todo_receipt {
@@ -2473,7 +2482,11 @@ pub(crate) async fn tool_bash_async(
             .ok()
             .and_then(|data_dir| brush_shell::ensure_non_brush_tool_shims(&data_dir))
         {
+            let mcp_shims = mcp_commands
+                .filter(|_| !brush_needs_subprocess)
+                .and_then(|names| brush_shell::ensure_mcp_shims(&shim_dir, &names));
             let mut paths = vec![shim_dir];
+            paths.extend(mcp_shims);
             if let Some(existing) = std::env::var_os("PATH") {
                 paths.extend(std::env::split_paths(&existing));
             }
@@ -2647,8 +2660,9 @@ pub(crate) async fn tool_bash_async(
     }
     // WSL and the sandbox never combine (refused above), so one slot keeps
     // whichever must outlive the process.
-    let mut wsl_guard = (!placeholders.is_empty())
-        .then(|| crate::services::wsl::Guard::holding(std::mem::take(&mut placeholders)));
+    let mut wsl_guard = (!placeholders.is_empty() || bridge.is_some()).then(|| {
+        crate::services::wsl::Guard::holding((std::mem::take(&mut placeholders), bridge))
+    });
     if let Some(settings) = &resolved.wsl {
         let (launched, guard) =
             crate::services::wsl::launch(settings, Path::new(&safe_cwd), Some(&command))

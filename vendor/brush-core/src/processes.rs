@@ -59,6 +59,26 @@ impl ChildProcess {
         self
     }
 
+    /// Lets signals sent to the shell end the process too, until it exits.
+    #[must_use]
+    pub(crate) fn started_by(
+        mut self,
+        shell: &std::sync::Arc<crate::scripts::ScriptProcess>,
+    ) -> Self {
+        if let Some(pid) = self.pid {
+            let started = shell.started(pid);
+            let exit = self
+                .exec_future
+                .into_inner()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.exec_future = std::sync::Mutex::new(Box::pin(async move {
+                let exit = exit.await;
+                started.exited(exit)
+            }));
+        }
+        self
+    }
+
     /// Returns the process's ID, if it's a native process of the shell's.
     pub const fn pid(&self) -> Option<sys::process::ProcessId> {
         self.pid

@@ -256,6 +256,18 @@ pub enum ErrorKind {
     #[error("interrupted")]
     Interrupted,
 
+    /// The script has too many subshells alive.
+    #[error("too many subshells running at once")]
+    TooManySubshells,
+
+    /// A value is too large to keep in memory.
+    #[error("value too large")]
+    ValueTooLarge,
+
+    /// The script's text nests too deeply to parse.
+    #[error("commands nested too deeply")]
+    NestedTooDeeply,
+
     /// Maximum function call depth was exceeded.
     #[error("maximum function call depth exceeded")]
     MaxFunctionCallDepthExceeded,

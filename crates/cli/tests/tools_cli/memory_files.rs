@@ -4,6 +4,9 @@
 mod removed_add_dir;
 #[path = "removed_workspace.rs"]
 mod removed_workspace;
+#[cfg(unix)]
+#[path = "system_shell_commands.rs"]
+mod system_shell_commands;
 #[path = "../support/tool_loading.rs"]
 mod tool_loading;
 use axum::{extract::State, routing::post, Json, Router};

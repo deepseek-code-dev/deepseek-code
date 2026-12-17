@@ -1,6 +1,33 @@
 use brush_parser::word;
 use itertools::Itertools;
 
+/// Returns how many words an expansion makes, without making them.
+pub(crate) fn count(pieces: &[word::BraceExpressionOrText]) -> usize {
+    let members = |members: &[word::BraceExpressionMember]| {
+        members.iter().fold(0usize, |sum, member| {
+            sum.saturating_add(match member {
+                word::BraceExpressionMember::NumberSequence {
+                    start,
+                    end,
+                    increment,
+                    ..
+                } => {
+                    let steps = start.abs_diff(*end) / increment.unsigned_abs().max(1);
+                    usize::try_from(steps).unwrap_or(usize::MAX).saturating_add(1)
+                }
+                word::BraceExpressionMember::CharSequence { start, end, .. } => {
+                    (*start as usize).abs_diff(*end as usize) + 1
+                }
+                word::BraceExpressionMember::Child(pieces) => count(pieces),
+            })
+        })
+    };
+    pieces.iter().fold(1, |product, piece| match piece {
+        word::BraceExpressionOrText::Expr(expr) => product.saturating_mul(members(expr)),
+        word::BraceExpressionOrText::Text(_) => product,
+    })
+}
+
 pub(crate) fn generate_and_combine_brace_expansions(
     pieces: Vec<brush_parser::word::BraceExpressionOrText>,
 ) -> impl IntoIterator<Item = String> {

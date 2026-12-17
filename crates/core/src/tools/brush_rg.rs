@@ -442,9 +442,10 @@ pub fn run(
     args: &[String],
     cwd: &str,
     stdin_is_piped: bool,
+    stop: &dyn Fn() -> bool,
     read_stdin: impl FnOnce() -> Result<Vec<u8>>,
 ) -> (String, String, i32) {
-    match run_inner(args, cwd, stdin_is_piped, read_stdin) {
+    match run_inner(args, cwd, stdin_is_piped, stop, read_stdin) {
         Ok((stdout, stderr, code)) => (stdout, stderr, code),
         Err(err) => (String::new(), format!("rg: {err:#}\n"), 2),
     }
@@ -454,6 +455,7 @@ fn run_inner(
     args: &[String],
     cwd: &str,
     stdin_is_piped: bool,
+    stop: &dyn Fn() -> bool,
     read_stdin: impl FnOnce() -> Result<Vec<u8>>,
 ) -> Result<(String, String, i32)> {
     let opts = parse_args(args)?;
@@ -484,7 +486,7 @@ fn run_inner(
             let resolved = super::resolve_read_path(raw, cwd)?;
             let path = Path::new(&resolved);
             anyhow::ensure!(path.exists(), "Path does not exist: {raw}");
-            for entry in build_walker(path, &opts)?.build().filter_map(|e| e.ok()) {
+            for entry in build_walker(path, &opts)?.build().take_while(|_| !stop()).filter_map(|e| e.ok()) {
                 if entry.file_type().is_some_and(|t| t.is_file()) {
                     files.push(format_display_path(entry.path(), cwd_path));
                 }
@@ -567,7 +569,7 @@ fn run_inner(
                 targets.push((Some(path), display));
             } else {
                 let mut walked = Vec::new();
-                for entry in build_walker(&path, &opts)?.build().filter_map(|e| e.ok()) {
+                for entry in build_walker(&path, &opts)?.build().take_while(|_| !stop()).filter_map(|e| e.ok()) {
                     if entry.file_type().is_some_and(|t| t.is_file()) {
                         let p = entry.path().to_path_buf();
                         let display = format_display_path(&p, cwd_path);
@@ -637,6 +639,9 @@ fn run_inner(
     }
 
     for (fs_path, display_path) in &targets {
+        if stop() {
+            break;
+        }
         if opts.output_mode == OutputMode::Quiet && matched_any {
             break;
         }
@@ -759,7 +764,7 @@ mod tests {
         let cwd = root.to_str().unwrap();
 
         // Respects .gitignore and skips hidden by default (standard rg behavior).
-        let (out, err, code) = run(&args(&["alpha"]), cwd, false, || Ok(Vec::new()));
+        let (out, err, code) = run(&args(&["alpha"]), cwd, false, &|| false, || Ok(Vec::new()));
         assert_eq!((code, err.as_str()), (0, ""));
         assert!(out.contains("a.rs:1:fn alpha() {}"), "{out}");
         assert!(out.contains("b.py:1:def alpha():"), "{out}");
@@ -767,27 +772,27 @@ mod tests {
         assert!(!out.contains(".hidden.rs"), "{out}");
 
         // --hidden includes hidden files; --no-ignore includes ignored files.
-        let (out, _, code) = run(&args(&["--hidden", "alpha"]), cwd, false, || Ok(Vec::new()));
+        let (out, _, code) = run(&args(&["--hidden", "alpha"]), cwd, false, &|| false, || Ok(Vec::new()));
         assert_eq!(code, 0);
         assert!(out.contains(".hidden.rs"), "{out}");
-        let (out, _, code) = run(&args(&["-uu", "alpha"]), cwd, false, || Ok(Vec::new()));
+        let (out, _, code) = run(&args(&["-uu", "alpha"]), cwd, false, &|| false, || Ok(Vec::new()));
         assert_eq!(code, 0);
         assert!(out.contains("ignored.rs") && out.contains(".hidden.rs"), "{out}");
 
         // -l, -c, -v, -i, -F, -w, -C, --glob, --type, --files.
-        let (out, _, code) = run(&args(&["-l", "--type", "py", "alpha"]), cwd, false, || Ok(Vec::new()));
+        let (out, _, code) = run(&args(&["-l", "--type", "py", "alpha"]), cwd, false, &|| false, || Ok(Vec::new()));
         assert_eq!((code, out.trim()), (0, "b.py"));
-        let (out, _, code) = run(&args(&["-c", "fn", "a.rs"]), cwd, false, || Ok(Vec::new()));
+        let (out, _, code) = run(&args(&["-c", "fn", "a.rs"]), cwd, false, &|| false, || Ok(Vec::new()));
         assert_eq!((code, out.trim()), (0, "2"));
-        let (out, _, code) = run(&args(&["-v", "fn", "a.rs"]), cwd, false, || Ok(Vec::new()));
+        let (out, _, code) = run(&args(&["-v", "fn", "a.rs"]), cwd, false, &|| false, || Ok(Vec::new()));
         assert_eq!(code, 0);
         assert_eq!(out.trim(), "2:let marker = 42;");
-        let (out, _, code) = run(&args(&["-i", "MARKER", "-g", "*.rs"]), cwd, false, || Ok(Vec::new()));
+        let (out, _, code) = run(&args(&["-i", "MARKER", "-g", "*.rs"]), cwd, false, &|| false, || Ok(Vec::new()));
         assert_eq!(code, 0);
         assert!(out.contains("a.rs:2:let marker = 42;"), "{out}");
-        let (out, _, code) = run(&args(&["-w", "mark", "a.rs"]), cwd, false, || Ok(Vec::new()));
+        let (out, _, code) = run(&args(&["-w", "mark", "a.rs"]), cwd, false, &|| false, || Ok(Vec::new()));
         assert_eq!((code, out.as_str()), (1, ""));
-        let (out, _, code) = run(&args(&["--files", "-g", "*.py"]), cwd, false, || Ok(Vec::new()));
+        let (out, _, code) = run(&args(&["--files", "-g", "*.py"]), cwd, false, &|| false, || Ok(Vec::new()));
         assert_eq!((code, out.trim()), (0, "b.py"));
     }
 
@@ -803,7 +808,7 @@ mod tests {
         ] {
             let mut argv = args(flags);
             argv.extend(args(&["-C1", "x"]));
-            let (out, err, code) = run(&argv, ".", true, || {
+            let (out, err, code) = run(&argv, ".", true, &|| false, || {
                 Ok("before\nxx\nx中\nxxabc\nafter\n".as_bytes().to_vec())
             });
             assert_eq!((code, err.as_str()), (0, ""), "{flags:?}");
@@ -822,7 +827,7 @@ mod tests {
             (["-N", "-M0", "x"], "long x\n"),
             (["-c", "-M1", "x"], "1\n"),
         ] {
-            let (out, err, code) = run(&args(&flags), ".", true, || Ok(b"long x\n".to_vec()));
+            let (out, err, code) = run(&args(&flags), ".", true, &|| false, || Ok(b"long x\n".to_vec()));
             assert_eq!((code, err.as_str(), out.as_str()), (0, "", expected));
         }
     }
@@ -836,7 +841,7 @@ mod tests {
             &["-M-1", "x"],
             &["-M18446744073709551616", "x"],
         ] {
-            let (out, err, code) = run(&args(flags), ".", true, || panic!("unexpected stdin read"));
+            let (out, err, code) = run(&args(flags), ".", true, &|| false, || panic!("unexpected stdin read"));
             assert_eq!((code, out.as_str()), (2, ""), "{flags:?}");
             assert!(err.contains("--max-columns"), "{err}");
         }
@@ -846,7 +851,7 @@ mod tests {
     fn rg_searches_piped_stdin() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().to_str().unwrap();
-        let (out, err, code) = run(&args(&["needle"]), cwd, true, || {
+        let (out, err, code) = run(&args(&["needle"]), cwd, true, &|| false, || {
             Ok(b"first line\nfound needle here\nlast line\n".to_vec())
         });
         assert_eq!((code, err.as_str()), (0, ""));

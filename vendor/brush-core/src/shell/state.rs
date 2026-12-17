@@ -40,6 +40,9 @@ pub trait ShellState {
     /// Returns a mutable reference to the shell's aliases.
     fn aliases_mut(&mut self) -> &mut HashMap<String, String>;
 
+    /// Returns the ID `$BASHPID` gives.
+    fn process_id(&self) -> i32;
+
     /// Returns the shell's job manager.
     fn jobs(&self) -> &jobs::JobManager;
 

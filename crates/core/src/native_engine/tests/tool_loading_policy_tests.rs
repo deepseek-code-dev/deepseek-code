@@ -582,7 +582,7 @@ fn native_fill() -> Value {
 }
 
 #[test]
-fn vault_requires_a_direct_foreground_brush_browser_or_native_fill_call() {
+fn vault_requires_a_direct_foreground_shell_browser_or_native_fill_call() {
     use crate::permissions::PermissionMode;
     let (root, mut executor) = setup();
     let (tx, rx) = mpsc::channel(8);
@@ -621,6 +621,9 @@ fn vault_requires_a_direct_foreground_brush_browser_or_native_fill_call() {
         .vault_for_call("Bash", &default_shell, id)
         .is_none());
     assert!(executor.vault_for_call("Bash", &brush, id).is_some());
+    // A system shell only reaches the Vault by running `dc-vault`.
+    let in_bash = json!({"command":"dc-vault run -- client vault://demo/token"});
+    assert!(executor.vault_for_call("Bash", &in_bash, id).is_some());
     let mut sandboxed = brush.clone();
     sandboxed["__sandbox"] = json!({"mode":"workspace-write"});
     assert!(executor.vault_for_call("Bash", &sandboxed, id).is_some());
@@ -631,7 +634,9 @@ fn vault_requires_a_direct_foreground_brush_browser_or_native_fill_call() {
         assert!(executor.vault_for_call(name, &brush, id).is_none());
     }
     for mut input in [
-        json!({"shell":"bash"}),
+        json!({"shell":"wsl"}),
+        json!({"shell":"bash","run_in_background":true}),
+        json!({"shell":"bash","detach":true}),
         json!({"shell":"brush","run_in_background":true}),
         json!({"shell":"brush","detach":true}),
         json!({"shell":"brush","interaction":"pipe"}),

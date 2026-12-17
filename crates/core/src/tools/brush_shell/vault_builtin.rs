@@ -41,7 +41,6 @@ pub(super) fn prepare(
 }
 
 fn resolve(mode: &LaunchMode, request: &mut LaunchRequest) -> std::io::Result<()> {
-    #[cfg(unix)]
     if let LaunchMode::Sandboxed(client) = mode {
         return client.prepare(request).map_err(std::io::Error::other);
     }
@@ -124,7 +123,6 @@ impl DcVault {
         let launcher = &context.shell.process_launcher().mode;
         if verb != "run" && verb != "set" {
             let (text, status) = match launcher {
-                #[cfg(unix)]
                 LaunchMode::Sandboxed(client) => client.query(&self.0)?,
                 LaunchMode::Embedded(_) => {
                     deepseek_code_vault::command(vault::current().context(LOCAL)?.vault(), &self.0)?
@@ -150,17 +148,23 @@ impl DcVault {
             {
                 bail!(SET_FAILED);
             }
-            let Some(pipe @ OpenFile::PipeReader(_)) = context.try_fd(OpenFiles::STDIN_FD) else {
-                bail!(SET_FAILED);
+            let pipe = match context.try_fd(OpenFiles::STDIN_FD) {
+                Some(pipe @ OpenFile::PipeReader(_)) => pipe.clone(),
+                // Run from a system shell, the pipe is this process's own input.
+                Some(stdin @ OpenFile::Stdin(_))
+                    if matches!(launcher, LaunchMode::Sandboxed(vault::Client::Host { .. }))
+                        && super::process_stdin_is_piped() =>
+                {
+                    stdin.clone()
+                }
+                _ => bail!(SET_FAILED),
             };
-            let pipe = pipe.clone();
             let value = tokio::task::spawn_blocking(move || read_value(pipe))
                 .await
                 .map_err(|_| anyhow!(SET_FAILED))?
                 .map_err(|_| anyhow!(SET_FAILED))?;
             // A pending pipe read must not keep a foreground capability alive.
             match launcher {
-                #[cfg(unix)]
                 LaunchMode::Sandboxed(client) => client.insert_field(name, field, value),
                 LaunchMode::Embedded(_) => vault::current()
                     .context(LOCAL)?
@@ -284,7 +288,7 @@ mod tests {
         vault.initialize(Some("mock passphrase"))?;
         std::fs::write(dir.path().join("input"), "fixture-\"sandbox\"\n")?;
         vault::scope(Some(vault), async {
-            let mode = LaunchMode::Sandboxed(vault::bridge::Client::for_test()?);
+            let mode = LaunchMode::Sandboxed(vault::Client::Channel(vault::bridge::Client::for_test()?));
             let mut shell = build_brush_shell(dir.path().into(), mode, false).await?;
             let cmd = "/bin/cat input | dc-vault set demo token --stdin >out 2>err";
             let result = shell.run_dash_c_command(cmd).await?;
@@ -305,6 +309,58 @@ mod tests {
             Ok(())
         })
         .await
+    }
+
+    /// What `dc-vault` does when a system shell runs it as a process of its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_system_shell_gets_only_the_entries_its_command_names() -> Result<()> {
+        use crate::tools::brush_mcp::start_bridge;
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path())?;
+        vault.initialize(Some("mock passphrase"))?;
+        for name in ["demo", "other"] {
+            let secret = Zeroizing::new(format!("fixture-{name}"));
+            let entry = Entry {
+                name: name.into(),
+                fields: vec!["token".into()],
+                ..Default::default()
+            };
+            vault.save(&entry, &Fields::from([("token".into(), secret)]))?;
+        }
+        assert!(vault::ShellAccess::for_command("dc-vault list").is_none());
+        let run = async |bridge: &crate::tools::brush_mcp::BrushMcpBridge, script: &str| {
+            let mode = LaunchMode::Sandboxed(vault::Client::Host {
+                addr: bridge.addr.clone(),
+                token: bridge.token.clone(),
+            });
+            let mut shell = build_brush_shell(dir.path().into(), mode, false).await?;
+            let script = format!("{{ {script}; }} >out 2>err");
+            let result = shell.run_dash_c_command(script).await?;
+            let code = exit_code(&shell, result);
+            let read = |name| std::fs::read_to_string(dir.path().join(name));
+            Ok::<_, anyhow::Error>((code, read("out")?, read("err")?))
+        };
+        let use_demo = "dc-vault run -- /bin/echo vault://demo/token";
+        let bridge = vault::scope(Some(vault.clone()), async {
+            let access = vault::ShellAccess::for_command(use_demo);
+            let bridge = start_bridge(None, access).await?;
+            let (code, out, _) = run(&bridge, "dc-vault get demo token").await?;
+            assert_eq!((code, out.as_str()), (0, "vault://demo/token\n"));
+            let (code, out, err) = run(&bridge, use_demo).await?;
+            assert_eq!((code, out.as_str()), (0, "fixture-demo\n"), "{err}");
+            // Another program that asks for an entry the command doesn't name.
+            let (code, out, err) =
+                run(&bridge, "dc-vault run -- /bin/echo vault://other/token").await?;
+            assert_ne!(code, 0);
+            assert!(!out.contains("fixture-") && !err.contains("fixture-"));
+            Ok::<_, anyhow::Error>(bridge)
+        })
+        .await?;
+        // The access ends with the call, even if the bridge is still there.
+        let (code, out, _) = run(&bridge, use_demo).await?;
+        assert_ne!(code, 0);
+        assert!(!out.contains("fixture-"));
+        Ok(())
     }
 
     #[tokio::test]
@@ -375,7 +431,7 @@ mod tests {
         let vault = Vault::open(dir.path())?;
         vault.initialize(Some("mock passphrase"))?;
         vault::scope(Some(vault), async {
-            let mode = LaunchMode::Sandboxed(vault::bridge::Client::for_test()?);
+            let mode = LaunchMode::Sandboxed(vault::Client::Channel(vault::bridge::Client::for_test()?));
             let mut shell = build_brush_shell(dir.path().into(), mode, false).await?;
             let result = shell
                 .run_dash_c_command("dc-vault list missing | /bin/cat".to_owned())

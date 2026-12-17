@@ -68,12 +68,18 @@
 - **Token 更省**：无需额外常驻 Tool schema（仅在 `Bash` 说明里加一行），模型在所有 Shell 中统一使用简短命令 `dc-glob` / `dc-grep` / `dc-read`，且输出可直接通过管道 `|` / `head` / `awk` 过滤后再进上下文。
 - **性能更优**：`brush` 会话通过 `brush_core::builtins::Builtin` 在 Rust 进程内直接调用 `search::glob` / `search::grep` / `read::execute`（零子进程开销）；非 `brush` 宿主 Shell（bash、zsh、Git Bash、PowerShell、cmd）由 `<DATA_DIR>/state/tool-shims/` 下的轻量 PATH shim 转发至公开子命令 `dcl tool <glob|grep|read>`，并在 `cli_main` 入口早分支执行（不初始化 Tokio 多线程与 DB），同时通过 `DEEPSEEK_CODE_TOOL_ALLOWED_ROOTS` 透传 `path_scope::allowed_roots()`。
 - **公开 `dcl brush` 替代隐藏自重入 `--exec-brush`**：`detach: true` 与 OS 沙箱独立子进程直接调用正式公开的 `dcl brush [-o pipefail] -c "<script>"`，移除隐藏的 `--exec-brush` 内部标志，用户也可在终端直接运行内置 `brush` Shell。
+- **其余命令经桥接转发**（`brush_mcp.rs`、`vault.rs`、`brush_shell.rs` 的 `SHIMS` 与 `ensure_mcp_shims`）：`dc-todo-*`、`dc-vault` 和 `<server>__<tool>` 的 shim 执行 `dcl brush --command NAME "$@"`，由同一份内置命令实现处理。待办的会话通过环境变量传入；MCP 和 Vault 通过每次调用独立的本地回环桥回到宿主，桥随命令结束关闭。
+- **Vault 的放行条件**：前台命令必须写明 `dc-vault`，引用的凭据名和字段名必须出现在命令中（或使用 `--env-file`）。桥的地址和令牌在环境变量里，脚本启动的其他程序也能看到，这条规则防止它们读取命令没有提到的凭据。
 - **安全边界清晰**：只暴露纯只读三件套（命名避开 POSIX `read` 与 GNU `grep`）；写文件（`Edit`/`Write`/`ApplyPatch`）和引擎控制工具保留原生路径以维持文件级审批、Diff 预览与变更统计；图片文件仍提示改用原生 `Read` 工具。
+
+### 内置 `brush` 的线程与限制
+
+脚本、子 Shell、后台任务和进程替换各占一个线程（`brush_shell/script_thread.rs`），I/O 由一个共用的 Tokio 运行时驱动。内置命令会同步读写管道，如果和对端共用线程就会互相等待。虚拟进程号、信号和资源上限在 `vendor/brush-core` 的补丁中，见其 `LOCAL-PATCH.md`。
 
 ## 7. 回归验证命令
 
 ```bash
-cargo test --locked -p deepseek-code-core --lib -- brush_shell::tests shell_tool_description model_tool_output first_message_reminders deepseek_v4_1_cwd_switch_helpers changed_shell_directory_is_reported_above_stdout
+cargo test --locked -p deepseek-code-core --lib -- brush_shell:: shell_tool_description model_tool_output first_message_reminders deepseek_v4_1_cwd_switch_helpers changed_shell_directory_is_reported_above_stdout
 cargo test --locked -p deepseek-code-cli --bin dcl -- background_commands::tests wake_header_formats_task_notification_summaries_with_arrow_prefix status_bar
 git diff --check
 ```

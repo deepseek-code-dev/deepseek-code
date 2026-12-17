@@ -16,8 +16,10 @@ impl AsyncPipeReader {
 
     pub(crate) async fn read_to_string(&mut self) -> io::Result<String> {
         use tokio::io::AsyncReadExt;
-        let mut s = String::new();
-        self.0.read_to_string(&mut s).await?;
-        Ok(s)
+        let limit = crate::limits::Limits::get().value as u64 + 1;
+        let mut bytes = Vec::new();
+        (&mut self.0).take(limit).read_to_end(&mut bytes).await?;
+        Ok(String::from_utf8(bytes)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
     }
 }

@@ -36,6 +36,7 @@ In the Bash tool's default Brush shell, use the `dc-vault` builtin. These querie
 Only inject into a trusted program or verified destination authorized for this task. A child process receiving a secret can read and forward its real value. Output masking does not isolate malicious commands. Prefer a command-scoped environment variable; arguments may be visible in local process listings. Never print, log, persist or return secrets, even for debugging.
 
 - **Brush:** Brush resolves references in arguments and environment values just before launching an external program. For example, `GH_TOKEN="$(dc-vault get github token)" gh auth status` and `GH_TOKEN=vault://github/token gh auth status` use the same reference. Use plain `get`, not JSON, in command substitution.
+- **Other shells:** The `dc-vault` command also works in Bash, Zsh and PowerShell (not WSL), in the foreground. References resolve only through it: `GH_TOKEN=vault://github/token dc-vault run -- gh auth status`. The command must name the entry and field.
 - **Other shells:** Use `dcl vault run [--env-file path] -- command ...`. For example, with `GH_TOKEN=vault://github/token` in a reference-only file, run `dcl vault run --env-file refs.env -- gh auth status`. Ordinary `curl` cannot resolve the output of `dcl vault get` by itself.
 
 ## Save a newly issued credential

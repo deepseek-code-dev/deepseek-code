@@ -181,6 +181,15 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         Ok(result)
     }
 
+    /// Refuses text whose parsing would overflow the stack.
+    pub(crate) fn check_nesting(&self, command: &str) -> Result<(), error::Error> {
+        crate::limits::check_stack()?;
+        if crate::limits::nests_too_deeply(command) {
+            return Err(error::Error::from(error::ErrorKind::NestedTooDeeply).into_fatal());
+        }
+        Ok(())
+    }
+
     /// Executes the given string as a shell program, returning the resulting exit status.
     ///
     /// # Arguments
@@ -194,6 +203,8 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         source_info: &crate::SourceInfo,
         params: &ExecutionParameters,
     ) -> Result<ExecutionResult, error::Error> {
+        let command = command.into();
+        self.check_nesting(&command)?;
         let parse_result = self.parse_string(command);
         self.run_parsed_result(parse_result, source_info, params)
             .await
@@ -218,7 +229,26 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         // Execute the command string.
         let params = self.default_exec_params();
         let source_info = SourceInfo::from("-c");
-        let mut result = self.run_string(command, &source_info, &params).await?;
+        let process = self.process().clone();
+        let result = process
+            .run(self.run_string(command, &source_info, &params))
+            .await;
+        if let Some(signal) = process.ended_by() {
+            // Like bash, leave through the `EXIT` handler unless killed outright.
+            let mut result = crate::scripts::killed_by(signal);
+            self.set_last_exit_status(result.exit_code.into());
+            if signal != crate::scripts::SIGKILL {
+                process.revive();
+                if let Ok(Some(status)) = self.run_exit_trap().await {
+                    result.exit_code = status.into();
+                }
+            }
+            return Ok(result);
+        }
+        let mut result = match result {
+            Ok(result) => result?,
+            Err(signal) => crate::scripts::killed_by(signal),
+        };
 
         self.end_command_string_mode()?;
 

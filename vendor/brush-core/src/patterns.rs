@@ -36,6 +36,8 @@ type PatternWord = Vec<PatternPiece>;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FilenameExpansionOptions {
     pub require_dot_in_pattern_to_match_dot_files: bool,
+    /// Whether a `**` component matches any number of directories (`globstar`).
+    pub match_directories_recursively: bool,
 }
 
 /// Result of a pattern expansion, distinguishing "no glob metacharacters" from
@@ -118,6 +120,30 @@ impl From<String> for Pattern {
             ..Default::default()
         }
     }
+}
+
+/// Adds `path` and everything below it, or only its directories. As in bash, links to
+/// directories are listed but not followed.
+fn list_recursively(
+    path: std::path::PathBuf,
+    files: bool,
+    hidden: bool,
+    found: &mut Vec<std::path::PathBuf>,
+) -> Result<(), error::Error> {
+    crate::limits::check_elements(found.len())?;
+    let entries = path.read_dir();
+    found.push(path);
+    for entry in entries.into_iter().flatten().flatten() {
+        if !hidden && entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            list_recursively(entry.path(), files, hidden, found)?;
+        } else if files {
+            found.push(entry.path());
+        }
+    }
+    Ok(())
 }
 
 impl Pattern {
@@ -265,7 +291,36 @@ impl Pattern {
             vec![working_dir.to_path_buf()]
         };
 
-        for component in components {
+        let mut recursed = false;
+        let component_count = components.len();
+        for (index, component) in components.into_iter().enumerate() {
+            if options.match_directories_recursively
+                && matches!(component.as_slice(), [PatternPiece::Pattern(s)] if s == "**")
+            {
+                // A last `**` matches files too; before a `/` it matches directories.
+                let last = index + 1 == component_count;
+                let hidden = !options.require_dot_in_pattern_to_match_dot_files;
+                let mut found = vec![];
+                for path in std::mem::take(&mut paths_so_far) {
+                    let start = found.len();
+                    list_recursively(path, last, hidden, &mut found)?;
+                    // The directory itself is listed as `dir/`, what's in it without.
+                    if last && let Some(directory) = found.get_mut(start) {
+                        directory.push("");
+                    }
+                }
+                // `**/**` reaches the same path more than once.
+                found.sort();
+                found.dedup();
+                // Nothing names the starting directory itself when the pattern is only `**`.
+                if last && index == 0 && prefix_to_remove.is_some() {
+                    found.retain(|path| path.as_path() != working_dir);
+                }
+                paths_so_far = found;
+                recursed = true;
+                continue;
+            }
+
             if !component.iter().any(|piece| {
                 matches!(piece, PatternPiece::Pattern(_))
                     && requires_expansion(piece.as_str(), self.enable_extended_globbing)
@@ -331,6 +386,10 @@ impl Pattern {
 
                 paths_so_far.append(&mut matching_paths_in_dir);
             }
+        }
+
+        if recursed {
+            paths_so_far.sort();
         }
 
         let results: Vec<_> = paths_so_far
