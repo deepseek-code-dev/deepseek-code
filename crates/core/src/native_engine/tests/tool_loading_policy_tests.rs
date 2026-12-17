@@ -1019,6 +1019,26 @@ fn tool_load_cua_js_skips_the_skill_reminder_only_when_the_user_disabled_it() {
     assert!(executor.pending_tool_load_reminders.is_empty());
 }
 
+#[tokio::test]
+async fn tool_load_lsp_names_its_guide_unless_the_user_disabled_it() {
+    let (_root, mut executor) = setup();
+    let load = json!({"names":["LSP"]});
+    let (_, output, failed) = executor.execute_tool_load(&load).await;
+    assert!(!failed, "{output}");
+    assert!(!output.contains("dc-lsp-docs"), "{output}");
+    let reminder = executor.pending_tool_load_reminders.pop().unwrap();
+    assert!(executor.pending_tool_load_reminders.is_empty());
+    assert!(reminder.starts_with("<system-reminder>") && reminder.ends_with("</system-reminder>"));
+    assert!(reminder.contains(r#"Skill({"skill": "dc-lsp-docs"})"#));
+
+    let (root, mut executor) = setup();
+    let off = crate::skills::states::SkillState::Off;
+    crate::skills::states::set(root.path(), "dc-lsp-docs", off).unwrap();
+    let (_, output, failed) = executor.execute_tool_load(&load).await;
+    assert!(!failed, "{output}");
+    assert!(executor.pending_tool_load_reminders.is_empty());
+}
+
 #[test]
 fn tool_load_ocr_image_queues_user_system_reminder() {
     let (_root, mut executor) = setup();

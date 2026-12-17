@@ -399,18 +399,9 @@ python "$SKILL_DIR/scripts/drive_dcl.py" --bin "$DCL" --cwd "$PROJECT" --mock-pr
 - 依赖要求：本机需安装 Node.js、Chrome 以及 `playwright-core`（如 `npm i -g playwright-core`）；自定义 Chrome 路径可用 `webFetch.chromePath` 或 `DEEPSEEK_CODE_WEBFETCH_CHROME_PATH`，空闲时长可用 `DEEPSEEK_CODE_WEBFETCH_PLAYWRIGHT_IDLE_MS`。
 - `<DATA_DIR>/config/settings.json` 可配置有序 `webFetch.readers` 链（支持 `jina`、`firecrawl`、`prefix`）。`WebFetch` 同时支持抓取 `application/pdf`（20 MiB 上限，自动提字并对扫描版复用本地 OCR）。
 
-### 安装语言服务器（LSP）
+### 语言服务器（LSP）
 
-`LSP` 工具按文件扩展名启动本机的语言服务器。缺少时由 dcl 安装到数据目录的 `resources/lsp/`，无需管理员权限，也不用重启会话：
-
-```bash
-"$DCL" lsp                        # 各语言的安装状态和路径
-"$DCL" lsp install python --yes   # rust、python、typescript、html、css、vue、go、java、csharp
-```
-
-- C/C++ 的 `clangd` 需用系统包管理器安装，命令见 `lsp` 的输出。插件也可以提供服务器，列在 `From plugins`。
-- 安装后用 `LSP` 对一个源文件执行 `documentSymbol`，返回符号才算可用；工具未加载时先 `ToolLoad({"names":["LSP"]})`。
-- Python 自动使用项目的虚拟环境：已激活的 `VIRTUAL_ENV`，或文件所在目录逐级向上的 `.venv`、`venv` 及其他含 `pyvenv.cfg` 的目录。有多个时结果会列出路径，用 `pythonEnv` 指定一个。第三方库查不到定义时先检查这一项。
+要使用 `LSP` 工具、安装语言服务器或排查其结果，先加载 `dc-lsp-docs` 技能：`Skill({"skill":"dc-lsp-docs"})`。
 
 ### 配置 MCP 服务
 

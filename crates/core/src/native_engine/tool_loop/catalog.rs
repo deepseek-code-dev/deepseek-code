@@ -745,6 +745,11 @@ impl ToolLoopExecutor {
                 "<system-reminder>Before writing `cua_js` code, call `Skill({\"skill\": \"computer-use\"})` to load the `computer-use` skill for exact API return shapes, AX-first workflows, and confirmation boundaries.</system-reminder>".to_owned(),
             );
         }
+        if names.contains(&"LSP") && self.model_can_load_skill("dc-lsp-docs") {
+            self.pending_tool_load_reminders.push(
+                "<system-reminder>Before using `LSP` or installing a language server, call `Skill({\"skill\": \"dc-lsp-docs\"})` to load the `dc-lsp-docs` skill for install commands, Python environments and troubleshooting.</system-reminder>".to_owned(),
+            );
+        }
         if names.contains(&"OcrImage") {
             self.pending_tool_load_reminders
                 .push(crate::tools::ocr::build_ocr_tool_load_reminder());
