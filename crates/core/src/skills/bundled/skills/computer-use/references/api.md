@@ -44,7 +44,7 @@ type AppSnapshot = {
   include_ax: boolean;
   include_screenshot: boolean;
   has_screenshot: boolean;
-  screenshot_size?: { width: number; height: number };
+  screenshot_size?: { width: number; height: number }; // of the attached image; the saved file can be larger
   settled?: boolean; // only with settle: false means still changing at timeoutMs
   tree_truncated: boolean;
   element_count: number;

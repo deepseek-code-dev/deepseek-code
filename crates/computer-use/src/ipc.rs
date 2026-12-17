@@ -154,12 +154,18 @@ async fn dispatch(
         });
     }
 
+    if tool == crate::GLOBAL_CONTROL && !info.global_control {
+        return Err(CuaError::Unsupported(
+            "the installed Computer Use helper is too old for full-screen capture and global input; run 'dcl cua helper install' in a terminal on the Mac to update it (add --signing-identity if it is signed with a certificate)".into(),
+        ));
+    }
     let mut args = args.clone();
     if tool == "get_app_state" && !info.element_query && args["element_query"].is_string() {
         // findElements can still search a complete rendered AX tree.
         args.as_object_mut().unwrap().remove("element_query");
         args["disable_diffing"] = json!(true);
     }
+    let screenshot_only = args["action_type"] == "Screenshot";
     let request = IpcRequest {
         method: "dispatch".to_string(),
         tool: Some(tool.to_string()),
@@ -169,7 +175,7 @@ async fn dispatch(
     let read_only = matches!(
         tool,
         "list_apps" | "list_windows" | "get_app_state" | "wait_for_settled_state"
-    );
+    ) || (tool == crate::GLOBAL_CONTROL && screenshot_only);
     send_request(&mut connection.stream, request)
         .await
         .map_err(|err| {
@@ -436,7 +442,7 @@ async fn handle_request(
                 "socket": socket_display,
                 "protocol_version": PROTOCOL_VERSION,
                 "helper_version": env!("CARGO_PKG_VERSION"),
-                "capabilities": ["element_query"],
+                "capabilities": ["element_query", crate::GLOBAL_CONTROL],
             }),
             screenshot: None,
             error: None,

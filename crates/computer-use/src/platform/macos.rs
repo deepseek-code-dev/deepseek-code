@@ -4,7 +4,7 @@
 use crate::contract::{
     encode_bgra_to_png, parse_key_chord, render_ax_tree, validate_png_dimensions, ActionOutcome,
     AppSnapshot, AppSummary, ClickRequest, CuaError, CuaResult, DesktopCloseOutcome, DesktopInfo,
-    DragRequest, ElementIdentity, ElementNode, LaunchedProcess, MouseButton, ObserveRequest,
+    DragRequest, ElementIdentity, ElementNode, GlobalAction, KeyChord, LaunchedProcess, MouseButton, ObserveRequest,
     PlatformBackend, PressKeyRequest, Rect, ScreenshotPayload, ScrollDirection, ScrollRequest,
     SecondaryActionRequest, SetValueRequest, TypeTextRequest, WindowSummary,
 };
@@ -31,6 +31,7 @@ use foreign_types_shared::ForeignType;
 use std::collections::HashMap;
 use std::ffi::c_void;
 
+mod global;
 pub(crate) mod secure;
 
 type AXUIElementRef = *const c_void;
@@ -176,6 +177,7 @@ struct MacWindow {
     app_name: String,
     title: String,
     bounds: Rect,
+    layer: i64,
 }
 
 // Direct PID delivery skips WindowServer's hit test. AppKit reads the window
@@ -247,6 +249,15 @@ fn dict_i64(dict: CFDictionaryRef, key: &str) -> Option<i64> {
     num.to_i64()
 }
 
+fn dict_f64(dict: CFDictionaryRef, key: &str) -> Option<f64> {
+    let k = CFString::new(key);
+    let val = unsafe { CFDictionaryGetValue(dict, k.as_concrete_TypeRef() as *const c_void) };
+    if val.is_null() {
+        return None;
+    }
+    unsafe { CFNumber::wrap_under_get_rule(val as _) }.to_f64()
+}
+
 fn dict_bounds(dict: CFDictionaryRef) -> Rect {
     let k = CFString::new("kCGWindowBounds");
     let val = unsafe { CFDictionaryGetValue(dict, k.as_concrete_TypeRef() as *const c_void) };
@@ -262,7 +273,15 @@ fn dict_bounds(dict: CFDictionaryRef) -> Rect {
     }
 }
 
+/// Normal windows first, then system dialogs and panels, so a name still
+/// resolves to an application's main window when it has one.
 fn enumerate_mac_windows() -> Vec<MacWindow> {
+    let mut windows = mac_windows_front_to_back();
+    windows.sort_by_key(|w| w.layer != 0);
+    windows
+}
+
+fn mac_windows_front_to_back() -> Vec<MacWindow> {
     let mut out = Vec::new();
     let opts = kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements;
     let list_ref = unsafe { CGWindowListCopyWindowInfo(opts, kCGNullWindowID) };
@@ -276,7 +295,12 @@ fn enumerate_mac_windows() -> Vec<MacWindow> {
             continue;
         }
         let layer = dict_i64(dict, "kCGWindowLayer").unwrap_or(-1);
-        if layer != 0 {
+        let app_name = dict_string(dict, "kCGWindowOwnerName").unwrap_or_default();
+        // The Dock and WindowServer own invisible full-screen layers.
+        if layer < 0 || (layer != 0 && matches!(app_name.as_str(), "Dock" | "Window Server")) {
+            continue;
+        }
+        if dict_f64(dict, "kCGWindowAlpha") == Some(0.0) {
             continue;
         }
         let bounds = dict_bounds(dict);
@@ -289,7 +313,6 @@ fn enumerate_mac_windows() -> Vec<MacWindow> {
         let Some(pid) = dict_i64(dict, "kCGWindowOwnerPID") else {
             continue;
         };
-        let app_name = dict_string(dict, "kCGWindowOwnerName").unwrap_or_default();
         let title = dict_string(dict, "kCGWindowName").unwrap_or_default();
         out.push(MacWindow {
             window_id: wid as u32,
@@ -297,6 +320,7 @@ fn enumerate_mac_windows() -> Vec<MacWindow> {
             app_name,
             title,
             bounds,
+            layer,
         });
     }
     unsafe { CFRelease(list_ref as CFTypeRef) };
@@ -1026,6 +1050,48 @@ fn click_events(button: MouseButton, pt: CGPoint, double: bool) -> CuaResult<Vec
     Ok(events)
 }
 
+fn mac_keycode(key: &str) -> CuaResult<u16> {
+    Ok(match key.trim().to_ascii_lowercase().as_str() {
+        "a" => 0, "s" => 1, "d" => 2, "f" => 3, "h" => 4, "g" => 5, "z" => 6,
+        "x" => 7, "c" => 8, "v" => 9, "b" => 11, "q" => 12, "w" => 13, "e" => 14,
+        "r" => 15, "y" => 16, "t" => 17, "1" => 18, "2" => 19, "3" => 20, "4" => 21,
+        "6" => 22, "5" => 23, "=" | "+" | "plus" | "equal" => 24, "9" => 25,
+        "7" => 26, "-" | "minus" => 27, "8" => 28, "0" => 29, "]" => 30, "o" => 31,
+        "u" => 32, "[" => 33, "i" => 34, "p" => 35, "return" | "enter" => 36,
+        "l" => 37, "j" => 38, "'" => 39, "k" => 40, ";" => 41, "\\" => 42,
+        "," => 43, "/" => 44, "n" => 45, "m" => 46, "." => 47, "tab" => 48,
+        "space" => 49, "`" => 50, "backspace" | "back" => 51, "escape" | "esc" => 53,
+        "f5" => 96, "f6" => 97, "f7" => 98, "f3" => 99, "f8" => 100, "f9" => 101,
+        "f11" => 103, "f10" => 109, "f12" => 111, "home" => 115,
+        "pageup" | "page_up" => 116, "delete" | "del" | "forwarddelete" => 117,
+        "f4" => 118, "end" => 119, "f2" => 120, "pagedown" | "page_down" => 121,
+        "f1" => 122, "left" | "arrowleft" => 123, "right" | "arrowright" => 124,
+        "down" | "arrowdown" => 125, "up" | "arrowup" => 126,
+        other => {
+            return Err(CuaError::InvalidArgument(format!(
+                "unsupported macOS key '{other}'"
+            )))
+        }
+    })
+}
+
+fn chord_flags(chord: &KeyChord) -> CGEventFlags {
+    let mut flags = CGEventFlags::CGEventFlagNull;
+    if chord.ctrl {
+        flags |= CGEventFlags::CGEventFlagControl;
+    }
+    if chord.shift {
+        flags |= CGEventFlags::CGEventFlagShift;
+    }
+    if chord.alt {
+        flags |= CGEventFlags::CGEventFlagAlternate;
+    }
+    if chord.meta {
+        flags |= CGEventFlags::CGEventFlagCommand;
+    }
+    flags
+}
+
 #[async_trait]
 impl PlatformBackend for MacOsBackend {
     fn platform_name(&self) -> &'static str {
@@ -1071,6 +1137,7 @@ impl PlatformBackend for MacOsBackend {
                     bounds: w.bounds,
                     minimized: false,
                     focused: false,
+                    layer: (w.layer != 0).then_some(w.layer),
                 })
                 .collect();
             Ok(windows)
@@ -1351,41 +1418,8 @@ impl PlatformBackend for MacOsBackend {
         tokio::task::spawn_blocking(move || {
             let win = resolve_mac_window(&req.app, req.window_id.as_deref())?;
             let chord = parse_key_chord(&req.key)?;
-            let keycode: u16 = match chord.key.trim().to_ascii_lowercase().as_str() {
-                "a" => 0, "s" => 1, "d" => 2, "f" => 3, "h" => 4, "g" => 5, "z" => 6,
-                "x" => 7, "c" => 8, "v" => 9, "b" => 11, "q" => 12, "w" => 13, "e" => 14,
-                "r" => 15, "y" => 16, "t" => 17, "1" => 18, "2" => 19, "3" => 20, "4" => 21,
-                "6" => 22, "5" => 23, "=" | "+" | "plus" | "equal" => 24, "9" => 25,
-                "7" => 26, "-" | "minus" => 27, "8" => 28, "0" => 29, "]" => 30, "o" => 31,
-                "u" => 32, "[" => 33, "i" => 34, "p" => 35, "return" | "enter" => 36,
-                "l" => 37, "j" => 38, "'" => 39, "k" => 40, ";" => 41, "\\" => 42,
-                "," => 43, "/" => 44, "n" => 45, "m" => 46, "." => 47, "tab" => 48,
-                "space" => 49, "`" => 50, "backspace" | "back" => 51, "escape" | "esc" => 53,
-                "f5" => 96, "f6" => 97, "f7" => 98, "f3" => 99, "f8" => 100, "f9" => 101,
-                "f11" => 103, "f10" => 109, "f12" => 111, "home" => 115,
-                "pageup" | "page_up" => 116, "delete" | "del" | "forwarddelete" => 117,
-                "f4" => 118, "end" => 119, "f2" => 120, "pagedown" | "page_down" => 121,
-                "f1" => 122, "left" | "arrowleft" => 123, "right" | "arrowright" => 124,
-                "down" | "arrowdown" => 125, "up" | "arrowup" => 126,
-                other => {
-                    return Err(CuaError::InvalidArgument(format!(
-                        "unsupported macOS key '{other}'"
-                    )))
-                }
-            };
-            let mut flags = CGEventFlags::CGEventFlagNull;
-            if chord.ctrl {
-                flags |= CGEventFlags::CGEventFlagControl;
-            }
-            if chord.shift {
-                flags |= CGEventFlags::CGEventFlagShift;
-            }
-            if chord.alt {
-                flags |= CGEventFlags::CGEventFlagAlternate;
-            }
-            if chord.meta {
-                flags |= CGEventFlags::CGEventFlagCommand;
-            }
+            let keycode = mac_keycode(&chord.key)?;
+            let flags = chord_flags(&chord);
             let src = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
                 .map_err(|_| CuaError::Platform("CGEventSource::new failed".into()))?;
             let down = CGEvent::new_keyboard_event(src.clone(), keycode, true)
@@ -1647,6 +1681,13 @@ impl PlatformBackend for MacOsBackend {
         .map_err(|e| CuaError::Platform(e.to_string()))?
     }
 
+    async fn global_control(&self, action: &GlobalAction) -> CuaResult<Option<ScreenshotPayload>> {
+        let action = action.clone();
+        tokio::task::spawn_blocking(move || global::run(&action))
+            .await
+            .map_err(|e| CuaError::Platform(e.to_string()))?
+    }
+
     async fn request_permission(&self, kind: &str) -> CuaResult<serde_json::Value> {
         let kind_owned = kind.trim().to_ascii_lowercase();
         let opened = tokio::task::spawn_blocking(move || match kind_owned.as_str() {
@@ -1736,6 +1777,7 @@ mod tests {
                 width: 520,
                 height: 292,
             },
+            layer: 0,
         };
         let point = CGPoint::new(-482.0, 547.0);
         let mut events = click_events(MouseButton::Left, point, true).unwrap();

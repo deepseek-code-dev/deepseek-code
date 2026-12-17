@@ -5,7 +5,7 @@ DeepSeek Code 内置两套职责分明的桌面自动化 crate，均默认作为
 | 组件 | Crate | 模型可见工具 | 定位与特点 |
 | --- | --- | --- | --- |
 | **Computer Use（推荐）** | `crates/computer-use` + `crates/toolscript` | `cua_js`、`cua_js_reset` | 纯 Rust 跨平台 **Accessibility 优先、非抢占式** 桌面自动化，内嵌 QuickJS 持久 REPL 编排多步操作，零 Node.js 依赖、天然沙箱。 |
-| **Computer Control（旧版保留）** | `crates/computer-control` | `computer_control` | 基于全局坐标 `enigo` 键鼠输入与全屏截图的传统桌面控制，供明确需要全局屏幕级输入时使用。 |
+| **Computer Control（旧版保留）** | `crates/computer-control` | `computer_control` | 基于全局坐标 `enigo` 键鼠输入与全屏截图的传统桌面控制，供明确需要全局屏幕级输入时使用。macOS 上 Helper 在线时（含 SSH 会话）由它执行，见第 1.1 节。 |
 
 ---
 
@@ -18,6 +18,17 @@ DeepSeek Code 内置两套职责分明的桌面自动化 crate，均默认作为
 | **macOS** | `ApplicationServices`（`AXUIElement` FFI）+ `CoreGraphics`（`CGWindowListCopyWindowInfo`、`CGWindowListCreateImage`、`CGEvent::post_to_pid`）+ `CGVirtualDisplay` Objective-C shim | 核心 10 工具（`press_key` 支持 `Cmd+C`/`Ctrl+Shift+Z` 等组合键）+ 虚拟显示器独立后台桌面 | 跨平台契约与会话逻辑已验证；**未在 macOS 14+ 真机实测**。 |
 
 ---
+
+### 1.1 macOS：通过 Helper 执行全局操作
+
+`computer_control` 的截图和键鼠操作转给 Helper 的 `global_control`，权限归 Helper，所以 SSH 会话也能用。
+
+- 只有 Helper 未运行时才在本进程执行。旧版 Helper 不支持时报错并提示更新，不会退回本机执行。
+- Helper 按逻辑分辨率截图，截图像素就是鼠标坐标。大图发给模型前会缩小，所以 `computer_control` 的坐标以模型看到的最近一张全屏图为准，由工具换算；没有截过图时拒绝带坐标的操作。
+- `cua_js` 的 `screenshot_size` 同样是模型看到的尺寸，`clickScreenshot` 默认按它换算。
+- 锁屏时拒绝。输入需要辅助功能权限，截图需要屏幕录制权限。点击位置最前面的窗口或当前应用是密码管理器时拒绝输入。
+- 输入只发送一次。结果不明时返回 `uncertain_delivery`，先看画面再决定是否重试。
+- `listApps()` / `listWindows()` 也列出系统授权弹窗等非普通窗口，带 `layer` 字段；同名时优先匹配普通窗口。
 
 ## 2. 在 `dcl` 中通过按需内部工具使用（`cua_js` / `cua_js_reset`）
 

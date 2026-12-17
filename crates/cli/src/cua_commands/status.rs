@@ -1,4 +1,5 @@
 use deepseek_code_core::computer_use::ipc::{probe_helper, HelperProbe, ProbeError};
+use deepseek_code_core::computer_use::GLOBAL_CONTROL;
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -15,11 +16,14 @@ pub(super) fn status_from_probe(path: &Path, probe: HelperProbe) -> Value {
     match probe.result {
         Ok(info) => {
             out["compatibility"] = json!(if info.legacy { "legacy" } else { "current" });
-            out["capabilities"] = if info.element_query {
-                json!(["element_query"])
-            } else {
-                json!([])
-            };
+            let capabilities = [
+                ("element_query", info.element_query),
+                (GLOBAL_CONTROL, info.global_control),
+            ];
+            out["capabilities"] = capabilities
+                .into_iter()
+                .filter_map(|(name, supported)| supported.then_some(name))
+                .collect();
             out["diagnostics"] = json!(info.diagnostics);
         }
         Err(err) => {

@@ -62,6 +62,7 @@ impl From<ProbeError> for CuaError {
 pub struct HelperInfo {
     pub legacy: bool,
     pub element_query: bool,
+    pub global_control: bool,
     pub diagnostics: Option<Value>,
 }
 
@@ -150,6 +151,9 @@ impl Connection {
         let mut info = HelperInfo {
             legacy: advertised.is_none(),
             element_query: advertised.unwrap_or(false),
+            global_control: self.ping["capabilities"]
+                .as_array()
+                .is_some_and(|caps| caps.iter().any(|cap| cap == crate::GLOBAL_CONTROL)),
             diagnostics: None,
         };
         if diagnostics || info.legacy {

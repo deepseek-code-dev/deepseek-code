@@ -447,7 +447,7 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
                         "x": { "type": "integer", "description": "X coordinate (pixels)" },
                         "y": { "type": "integer", "description": "Y coordinate (pixels)" }
                     },
-                    "description": "Screen coordinate for mouse actions"
+                    "description": "Point for mouse actions, in pixels of the latest attached full-screen screenshot. Take a Screenshot first."
                 },
                 "button": {
                     "type": "string",
@@ -1745,11 +1745,52 @@ fn tool_ask_user_question(input: serde_json::Value) -> Result<serde_json::Value>
     }))
 }
 
+/// The size at which the model saw the last full-screen capture, and the size
+/// of the capture itself, the unit of mouse coordinates.
+static SCREEN_VIEW: std::sync::Mutex<Option<[(u32, u32); 2]>> = std::sync::Mutex::new(None);
+
+fn remember_screen_view(encoded: &str) {
+    use base64::Engine as _;
+    let size = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .ok()
+        .and_then(|bytes| {
+            image::ImageReader::new(std::io::Cursor::new(bytes))
+                .with_guessed_format()
+                .ok()?
+                .into_dimensions()
+                .ok()
+        });
+    if let Some((width, height)) = size {
+        let seen = crate::native_engine::image_context::seen_size(width, height);
+        *SCREEN_VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some([seen, (width, height)]);
+    }
+}
+
+/// Maps a point in the image the model saw to the screen.
+fn screen_point([seen, screen]: [(u32, u32); 2], x: i64, y: i64) -> Result<(i32, i32)> {
+    let axis = |value: i64, seen: u32, screen: u32| {
+        (0..i64::from(seen))
+            .contains(&value)
+            // The centre of the seen pixel.
+            .then(|| ((2 * value + 1) * i64::from(screen) / (2 * i64::from(seen))) as i32)
+    };
+    axis(x, seen.0, screen.0)
+        .zip(axis(y, seen.1, screen.1))
+        .ok_or_else(|| {
+            anyhow!(
+                "Point ({x}, {y}) is outside the {}x{} screenshot",
+                seen.0,
+                seen.1
+            )
+        })
+}
+
 fn tool_computer_control(input: serde_json::Value) -> Result<serde_json::Value> {
     sync_runtime::run(tool_computer_control_async(input))
 }
 
-async fn tool_computer_control_async(input: serde_json::Value) -> Result<serde_json::Value> {
+async fn tool_computer_control_async(mut input: serde_json::Value) -> Result<serde_json::Value> {
     use crate::computer_control::{
         ComputerAction, ComputerActionType, ComputerUseConfig, ComputerUseManager, MouseButton,
         ScreenCoordinate,
@@ -1757,7 +1798,9 @@ async fn tool_computer_control_async(input: serde_json::Value) -> Result<serde_j
 
     let action_type_str = input["action_type"]
         .as_str()
-        .ok_or_else(|| anyhow!("action_type required"))?;
+        .ok_or_else(|| anyhow!("action_type required"))?
+        .to_owned();
+    let action_type_str = action_type_str.as_str();
 
     let action_type = match action_type_str {
         "MouseMove" => ComputerActionType::MouseMove,
@@ -1779,12 +1822,21 @@ async fn tool_computer_control_async(input: serde_json::Value) -> Result<serde_j
         }
     };
 
-    let coordinate = input.get("coordinate").and_then(|c| {
-        Some(ScreenCoordinate {
-            x: c.get("x")?.as_i64()? as i32,
-            y: c.get("y")?.as_i64()? as i32,
-        })
-    });
+    let point = input
+        .get("coordinate")
+        .and_then(|c| Some((c.get("x")?.as_i64()?, c.get("y")?.as_i64()?)));
+    let coordinate = match point {
+        Some((x, y)) => {
+            let view = *SCREEN_VIEW.lock().unwrap_or_else(|e| e.into_inner());
+            let view = view.ok_or_else(|| {
+                anyhow!("Take a Screenshot first: coordinates are pixels in the latest screenshot")
+            })?;
+            let (x, y) = screen_point(view, x, y)?;
+            input["coordinate"] = serde_json::json!({ "x": x, "y": y });
+            Some(ScreenCoordinate { x, y })
+        }
+        None => None,
+    };
 
     let button = input["button"].as_str().and_then(|b| match b {
         "Left" => Some(MouseButton::Left),
@@ -1806,8 +1858,19 @@ async fn tool_computer_control_async(input: serde_json::Value) -> Result<serde_j
         duration_ms: input["duration_ms"].as_u64(),
     };
 
-    let manager = ComputerUseManager::new(ComputerUseConfig::default());
-    let result = manager.execute_action(action).await?;
+    // Over SSH only the signed helper holds the desktop permissions.
+    #[cfg(target_os = "macos")]
+    let delegated = cua_repl::global_control_via_helper(&action, &input).await?;
+    #[cfg(not(target_os = "macos"))]
+    let delegated = None;
+    let result = match delegated {
+        Some(result) => result,
+        None => {
+            ComputerUseManager::new(ComputerUseConfig::default())
+                .execute_action(action)
+                .await?
+        }
+    };
     let mut warning = None;
     let error = if result.success {
         warning = result.error;
@@ -1820,6 +1883,7 @@ async fn tool_computer_control_async(input: serde_json::Value) -> Result<serde_j
         .as_deref()
         .filter(|data| !data.is_empty())
         .map(|data| {
+            remember_screen_view(data);
             let directory = crate::data_layout::DataLayout::from_root(
                 &crate::runtime::resolve_default_data_dir()?,
             )
@@ -3281,6 +3345,26 @@ mod directory_edit_regressions {
         .unwrap();
         assert_eq!(passed["success"], true, "{passed}");
         assert_eq!(passed["stdout"].as_str().unwrap().trim(), "a");
+    }
+}
+
+#[cfg(test)]
+mod screen_point_tests {
+    use super::screen_point;
+    use crate::native_engine::image_context::seen_size;
+
+    #[test]
+    fn points_in_a_reduced_screenshot_reach_the_same_spot_on_screen() {
+        assert_eq!(seen_size(1440, 900), (1356, 847));
+        let view = [seen_size(1440, 900), (1440, 900)];
+        assert_eq!(screen_point(view, 0, 0).unwrap(), (0, 0));
+        assert_eq!(screen_point(view, 853, 328).unwrap(), (906, 349));
+        assert_eq!(screen_point(view, 1355, 846).unwrap(), (1439, 899));
+        for (x, y) in [(1356, 0), (0, 847), (-1, 0)] {
+            assert!(screen_point(view, x, y).is_err());
+        }
+        let same = [seen_size(1024, 768), (1024, 768)];
+        assert_eq!(screen_point(same, 500, 767).unwrap(), (500, 767));
     }
 }
 

@@ -118,6 +118,34 @@ pub struct WindowSummary {
     pub minimized: bool,
     #[serde(default)]
     pub focused: bool,
+    /// macOS window level when it is not a normal window (0), such as a system
+    /// permission dialog or a panel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+pub struct ScreenPoint {
+    pub x: i32,
+    pub y: i32,
+}
+
+/// One `computer_control` action on the whole screen instead of one window.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GlobalAction {
+    pub action_type: String,
+    #[serde(default)]
+    pub coordinate: Option<ScreenPoint>,
+    #[serde(default)]
+    pub button: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub scroll_x: Option<i32>,
+    #[serde(default)]
+    pub scroll_y: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -655,6 +683,14 @@ pub trait PlatformBackend: Send + Sync {
             "ready": true,
             "hints": []
         }))
+    }
+
+    /// Full-screen capture and global mouse or keyboard input.
+    async fn global_control(&self, _action: &GlobalAction) -> CuaResult<Option<ScreenshotPayload>> {
+        Err(CuaError::Unsupported(format!(
+            "global control is not available on {}",
+            self.platform_name()
+        )))
     }
 
     /// Triggers an OS-native permission prompt or opens the corresponding System Settings pane.

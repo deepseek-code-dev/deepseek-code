@@ -201,6 +201,7 @@ impl X11 {
                 pid,
                 bounds,
                 focused,
+                layer: None,
                 minimized: attrs.map_state != MapState::VIEWABLE,
                 app_name: if class.is_empty() {
                     title.clone()
@@ -491,6 +492,7 @@ mod tests {
                 app_name: "Google-chrome".into(),
                 window_id: id.into(),
                 focused: false,
+                layer: None,
                 minimized: false,
                 bounds: Rect::default(),
             },

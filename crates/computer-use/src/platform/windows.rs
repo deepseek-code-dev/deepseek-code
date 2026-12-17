@@ -945,6 +945,7 @@ impl PlatformBackend for WindowsBackend {
                     bounds: w.bounds,
                     minimized: false,
                     focused: w.focused,
+                    layer: None,
                 })
                 .collect();
             Ok(windows)

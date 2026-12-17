@@ -40,6 +40,11 @@ fn target_size(width: u32, height: u32) -> Option<(u32, u32)> {
     })
 }
 
+/// The size at which a model sees an image, the space of any point it reports.
+pub(crate) fn seen_size(width: u32, height: u32) -> (u32, u32) {
+    target_size(width, height).unwrap_or((width, height))
+}
+
 /// Scales a PNG, JPEG or WebP image down to the size providers use. A GIF is
 /// left alone because scaling would drop its animation; an image that cannot
 /// be decoded is left for the caller to send unchanged.

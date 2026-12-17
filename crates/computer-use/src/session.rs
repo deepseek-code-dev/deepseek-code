@@ -27,6 +27,9 @@ struct CachedSnapshot {
     last_rendered_tree: Option<String>,
 }
 
+/// The dispatch name of `computer_control` actions, also a helper capability.
+pub const GLOBAL_CONTROL: &str = "global_control";
+
 #[derive(Debug, Clone)]
 pub struct ToolDispatchResult {
     pub value: Value,
@@ -765,6 +768,15 @@ impl CuaSession {
                 Ok(ToolDispatchResult {
                     value: report,
                     screenshot: None,
+                })
+            }
+            GLOBAL_CONTROL => {
+                let action = serde_json::from_value(args.clone())
+                    .map_err(|e| CuaError::InvalidArgument(e.to_string()))?;
+                let screenshot = self.backend.global_control(&action).await?;
+                Ok(ToolDispatchResult {
+                    value: json!({ "success": true }),
+                    screenshot,
                 })
             }
             "request_permission" => {

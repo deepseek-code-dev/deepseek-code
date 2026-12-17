@@ -142,7 +142,7 @@ const CUA_PRELUDE_JS: &str = r#"
         const { width, height } = opts.width === undefined && opts.height === undefined ? size : opts;
         // A resized full-window preview may differ by one pixel due to rounding.
         if (![width, height].every(v => Number.isSafeInteger(v) && v > 0) ||
-            Math.abs(width * size.height - height * size.width) > Math.max(size.width, size.height)) {
+            Math.abs(width * size.height - height * size.width) > Math.max(size.width, size.height, width, height)) {
           throw new RangeError('Use the width and height of the full, uncropped screenshot');
         }
         if (![x, y].every(Number.isSafeInteger) || x < 0 || y < 0 || x >= width || y >= height) {
@@ -371,6 +371,9 @@ impl CuaToolHandler {
             value["settled"] = json!(still);
         }
         if let Some(shot) = res.screenshot {
+            // Points come from the image the model sees, not the saved original.
+            let (width, height) = crate::native_engine::image_context::seen_size(shot.width, shot.height);
+            value["screenshot_size"] = json!({ "width": width, "height": height });
             let mut shots = self.screenshots.lock().unwrap();
             shots.last_frame = Some((value["window_id"].clone(), shot.png_bytes.clone()));
             shots.attach(shot, keep);
@@ -607,6 +610,49 @@ fn global_runtime() -> Result<&'static CuaReplRuntime> {
     })
 }
 
+/// Runs a `computer_control` action in the macOS desktop helper. `None` means
+/// no helper is running, so this process may act itself.
+#[cfg(target_os = "macos")]
+pub(super) async fn global_control_via_helper(
+    action: &crate::computer_control::ComputerAction,
+    input: &Value,
+) -> Result<Option<crate::computer_control::ComputerActionResult>> {
+    use crate::computer_control::{ComputerActionResult, ComputerActionType, ComputerUseConfig};
+    use deepseek_code_computer_use::{ipc, GLOBAL_CONTROL};
+
+    if action.action_type == ComputerActionType::Wait {
+        return Ok(None);
+    }
+    let started = std::time::Instant::now();
+    let socket = ipc::default_socket_path();
+    let Some(done) = ipc::try_dispatch_via_helper(&socket, GLOBAL_CONTROL, input).await else {
+        return Ok(None);
+    };
+    let mut shot = done?.screenshot;
+    let mut warning = None;
+    let wants_screenshot = ComputerUseConfig::default()
+        .require_screenshot_after
+        .contains(&action.action_type);
+    if shot.is_none() && wants_screenshot {
+        let capture = json!({ "action_type": "Screenshot" });
+        match ipc::try_dispatch_via_helper(&socket, GLOBAL_CONTROL, &capture).await {
+            Some(Ok(res)) => shot = res.screenshot,
+            Some(Err(error)) => warning = Some(error.to_string()),
+            None => warning = Some("the Computer Use helper stopped".to_owned()),
+        }
+    }
+    Ok(Some(ComputerActionResult {
+        success: true,
+        action: action.clone(),
+        screenshot: shot
+            .map(|shot| base64::engine::general_purpose::STANDARD.encode(shot.png_bytes)),
+        error: warning.map(|error| {
+            format!("Post-action screenshot failed: {error}. Verify the UI before retrying input.")
+        }),
+        duration_ms: started.elapsed().as_millis() as u64,
+    }))
+}
+
 pub fn definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
@@ -617,7 +663,7 @@ Plain JavaScript (ES2020+, top-level await, JSON/Math/RegExp/data processing) al
 Every call is a model round trip of several seconds, while one UI step takes well under a second. Put all steps you can already predict in one call, such as known clicks, typing and the check at the end; stop to look only when the next step depends on what appears.\n\
 After an action use `await app.getScreenshot({settle:true})`: it waits until the window reacts and stops changing, so do not guess `cua.sleep` times. Raise `changeMs` (default 300) for slow actions and `timeoutMs` (default 2000) for long animations. Add `keep:true` to also attach an intermediate screenshot; otherwise only the last one is attached.\n\
 Use `cua.diagnostics()` (check OS permissions & screen lock), `cua.listApps()` (returns `{ apps: [...] }`), `cua.listWindows(app)` (returns `{ windows: [...] }`), `cua.sleep(ms)` (or `setTimeout`), `var app = await cua.getApp(name, { windowId? })`, `await app.listWindows()`, `await app.getAXState(opts?)` (fast, no screenshot; returns `rendered_tree`; options `disableDiffing: true` for the full tree instead of a diff against the last snapshot, `textLimit: <chars>|'max'` to keep long element text such as a terminal's contents, `maxTreeNodes`, `maxTreeDepth`), `await app.findElements(query)` (check enabled and actions), `await app.getScreenshot()` (preserves indexes for the same window; returns `window_id`, `window_bounds`, `screenshot_size`, `notes`), `await app.click(elementIndex)`, `await app.setValue(elementIndex, text)`, `await app.typeText(text)`, `await app.pressKey(key)`, `await app.scroll(dir)`, `await app.drag(...)`, and `await app.waitForSettledState()`.\n\
-If AX cannot target a control, take `await app.getScreenshot()` then `await app.clickScreenshot([x,y], {width,height})` using the full preview's pixel dimensions (omit both for original PNG pixels). One screenshot serves several clicks while the window keeps its size and position. `click([x,y])` uses window units, not Retina pixels.\n\
+If AX cannot target a control, take `await app.getScreenshot()` then `await app.clickScreenshot([x,y])` with pixels of the attached image (`screenshot_size`; pass `{width,height}` only if you read the point at another size). One screenshot serves several clicks while the window keeps its size and position. `click([x,y])` uses window units, not Retina pixels.\n\
 For authorized macOS native passwords only, use exactly `cua.fillFromVault()` with top-level vault and target (see dc-vault). This is a fixed host action, not JavaScript. Never type or paste a secret.\n\
 On Linux, pass top-level display (trusted local X11 only, e.g. ':77'). Omit to reuse the selection (initially DISPLAY); changing it clears JS and AX state. Check diagnostics, listWindows(String(pid)), then getApp(String(pid), {windowId: chosen.window_id}). XTEST requires a focused, unobscured target point; no global keyboard fallback.\n\
 On Windows, you can isolate GUI work off-screen without disturbing the user's primary desktop via `await cua.createDesktop()`, `await cua.launchInDesktop('mspaint.exe')`, and `await cua.closeDesktop()`.\n\
@@ -1071,6 +1117,7 @@ mod tests {
                 bounds: Rect { x: 0, y: 0, width: 800, height: 600 },
                 minimized: false,
                 focused: true,
+                layer: None,
             }])
         }
         async fn get_app_state(&self, req: &ObserveRequest) -> CuaResult<AppSnapshot> {

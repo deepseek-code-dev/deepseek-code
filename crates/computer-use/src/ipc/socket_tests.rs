@@ -425,3 +425,33 @@ async fn status_detects_rebinding_while_old_connection_can_still_reply() {
     assert_eq!(probe.ping.unwrap()["pid"], 43);
     assert_eq!(probe.result.unwrap().diagnostics.unwrap()["helper_pid"], 43);
 }
+
+#[tokio::test]
+async fn global_control_needs_a_current_helper_and_is_sent_once() {
+    let peer = Peer::bind();
+    let click = json!({"action_type":"MouseClick","coordinate":{"x":1,"y":2}});
+
+    let (result, requests) = peer
+        .dispatch(crate::GLOBAL_CONTROL, click.clone(), vec![ok(peer.current())])
+        .await;
+    assert_eq!(requests.len(), 1, "an old helper must not receive the input");
+    let error = result.unwrap_err();
+    assert!(matches!(error, CuaError::Unsupported(_)), "{error}");
+    assert!(error.to_string().contains("dcl cua helper install"));
+
+    let mut ping = peer.current();
+    ping["capabilities"] = json!(["element_query", crate::GLOBAL_CONTROL]);
+    // A lost reply leaves it unknown whether the click happened.
+    let (result, requests) = peer
+        .dispatch(crate::GLOBAL_CONTROL, click.clone(), vec![ok(ping.clone())])
+        .await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1]["args"], click);
+    assert!(matches!(result, Err(CuaError::UncertainDelivery(_))));
+
+    let capture = json!({"action_type":"Screenshot"});
+    let (result, _) = peer
+        .dispatch(crate::GLOBAL_CONTROL, capture, vec![ok(ping)])
+        .await;
+    assert!(!matches!(result, Err(CuaError::UncertainDelivery(_))));
+}

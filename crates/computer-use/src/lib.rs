@@ -15,7 +15,7 @@ pub use contract::{
     DEFAULT_MAX_TREE_NODES, DEFAULT_TEXT_LIMIT,
 };
 pub use platform::default_backend;
-pub use session::{CuaSession, ToolDispatchResult};
+pub use session::{CuaSession, ToolDispatchResult, GLOBAL_CONTROL};
 
 /// Creates a new Computer Use session backed by the current platform's native implementation,
 /// transparently delegating over the Unix socket to `DeepSeek Computer Use.app` when running.
@@ -99,6 +99,7 @@ mod tests {
                 },
                 minimized: false,
                 focused: true,
+                layer: None,
             }])
         }
 
@@ -483,7 +484,7 @@ mod tests {
         assert_eq!(ping["socket"], json!(sock));
         assert_eq!(ping["protocol_version"], 1);
         assert_eq!(ping["helper_version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(ping["capabilities"], json!(["element_query"]));
+        assert_eq!(ping["capabilities"], json!(["element_query", GLOBAL_CONTROL]));
 
         // An old client dispatches directly without any handshake.
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
