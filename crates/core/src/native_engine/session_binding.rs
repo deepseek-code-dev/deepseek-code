@@ -1,5 +1,7 @@
 //! The live provider selection of a CLI session. The snapshot crosses only the
 //! authenticated worker socket. Durable state contains the generation, never keys.
+mod recovery;
+pub use recovery::adapter_variables;
 pub mod store;
 use super::provider_manager::{resolve_model_selection, Provider, ResolvedProvider};
 use anyhow::{ensure, Context, Result};
@@ -211,15 +213,20 @@ impl SessionBinding {
     }
 
     fn check_generation(&self, expected: u64) -> Result<()> {
-        ensure!(
-            !self.read().is_some_and(|s| s.observation_only),
-            "Session credentials are unavailable; explicitly select a provider before submitting"
-        );
         let authority = self
             .authority
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        if let Some(state) = self.read().filter(|s| s.observation_only) {
+            let reason = match &authority {
+                Some(BindingAuthority::Session(shard)) => {
+                    shard.observe_provider()?.unavailable_reason(&state)
+                }
+                _ => "Session credentials are unavailable",
+            };
+            anyhow::bail!("{reason}; explicitly select a provider before submitting");
+        }
         if let Some(authority) = authority {
             let (generation,pending) = authority.version()?;
             ensure!(

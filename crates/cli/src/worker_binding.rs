@@ -3,6 +3,7 @@
 use crate::binding_store::{Observed, Write};
 use anyhow::{ensure, Context, Result};
 use deepseek_code_core::native_engine::provider_manager::ResolvedProvider;
+use deepseek_code_core::native_engine::session_binding::adapter_variables as variables;
 use deepseek_code_core::services::session_worker::{self, Request};
 use deepseek_code_core::{
     db::session_store::Stores, native_engine::session_binding::BindingSnapshot, runtime::RuntimePaths,
@@ -27,38 +28,6 @@ const CLI_ENV: &[&str] = &[
     "DASHSCOPE_API_KEY",
 ];
 type Environment = BTreeMap<String, OsString>;
-
-fn variables(builtin: Option<&str>) -> &'static [&'static str] {
-    match builtin {
-        Some("amazon-bedrock") => &[
-            "AWS_ACCESS_KEY_ID",
-            "AWS_SECRET_ACCESS_KEY",
-            "AWS_SESSION_TOKEN",
-            "AWS_SHARED_CREDENTIALS_FILE",
-            "AWS_PROFILE",
-            "AWS_REGION",
-            "AWS_DEFAULT_REGION",
-            "AWS_BEARER_TOKEN_BEDROCK",
-        ],
-        Some("google-vertex") => &[
-            "GOOGLE_CLOUD_PROJECT",
-            "GCLOUD_PROJECT",
-            "GOOGLE_CLOUD_LOCATION",
-            "GOOGLE_OAUTH_ACCESS_TOKEN",
-            "GOOGLE_APPLICATION_CREDENTIALS",
-            "GOOGLE_CLOUD_API_KEY",
-        ],
-        Some("azure-openai-responses") => &[
-            "AZURE_OPENAI_BASE_URL",
-            "AZURE_OPENAI_RESOURCE_NAME",
-            "AZURE_OPENAI_API_VERSION",
-        ],
-        Some("cloudflare-ai-gateway" | "cloudflare-workers-ai") => {
-            &["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID"]
-        }
-        _ => &[],
-    }
-}
 
 // A new submission has the same provider environment a newly spawned worker
 // would inherit. Preserve still-exported adapter variables used by other tools,
@@ -200,35 +169,38 @@ pub fn snapshot(
     Ok(state)
 }
 
-/// Observe never publishes. First try the local inputs against the durable
-/// fingerprint, then the live worker. If neither has the private launch inputs,
-/// the terminal can still observe the session but cannot use another account.
+/// Observation never publishes a selection. Prefer a verified live snapshot,
+/// then reconstruct only the grants that still match the saved revision.
 pub async fn observe(
     paths: &RuntimePaths,
     db: &Stores,
     id: &str,
     local: BindingSnapshot,
 ) -> Result<BindingSnapshot> {
-    observe_row(paths, id, db.observed_binding(id)?, local).await
+    observe_row(paths, &db.open_session(id)?, local).await
 }
 
 pub(super) async fn observe_row(
     paths: &RuntimePaths,
-    id: &str,
-    row: Observed,
+    shard: &deepseek_code_core::db::session_store::SessionDb,
     mut local: BindingSnapshot,
 ) -> Result<BindingSnapshot> {
+    let row = shard.observe_provider()?;
     if row.pending.is_some() {
         eprintln!("Provider switch pending: the legacy worker continues its current job. Use /continue to observe.");
     }
-    if row.provider.is_empty() || row.model.is_empty() {
+    if row.generation == 0 && (row.provider.is_empty() || row.model.is_empty()) {
         local.generation = row.generation;
         return Ok(local);
     }
-    if let Some(state) = resident(paths, id, &row).await? {
-        return Ok(state);
+    let state = match resident(paths, shard.id(), &row).await? {
+        Some(state) => state,
+        None => restore_observed(paths, &row, local)?,
+    };
+    if !state.observation_only && row.needs_upgrade() {
+        shard.upgrade_binding(&row, &state)?;
     }
-    restore_observed(paths, row, local)
+    Ok(state)
 }
 
 /// An unstamped job observes the latest revision without publishing. Sessions
@@ -252,7 +224,7 @@ pub(crate) async fn observe_worker(
     }
     if let Some(host) = host {
         if let Some(state) = host.read() {
-            if !state.observation_only && matches_revision(&row, &state)? {
+            if row.accepts_snapshot(&state)? {
                 return Ok((*state).clone());
             }
         }
@@ -264,33 +236,28 @@ pub(crate) async fn observe_worker(
             .map_err(|_| error)?;
         snapshot(paths, saved, false)
     })?;
-    restore_observed(paths, row, local)
+    restore_observed(paths, &row, local)
 }
 
-fn restore_observed(
+pub(crate) fn restore_observed(
     paths: &RuntimePaths,
-    row: Observed,
+    row: &Observed,
     mut local: BindingSnapshot,
 ) -> Result<BindingSnapshot> {
     local.generation = row.generation;
-    if local.provider_id == row.provider
-        && local.model == row.model
-        && row.restore_options(&mut local).is_ok()
-        && matches_revision(&row, &local)?
-    {
-        local.observation_only = false;
+    if row.recover(&mut local)? {
         return Ok(local);
     }
     if let Ok(selection) = crate::interactive_config::select(paths, &row.provider, &row.model) {
         let mut saved = snapshot(paths, selection, false)?;
         saved.generation = row.generation;
-        if row.restore_options(&mut saved).is_ok() && matches_revision(&row, &saved)? {
+        if row.recover(&mut saved)? {
             return Ok(saved);
         }
         local = saved;
     } else {
-        local.provider_id = row.provider;
-        local.model = row.model;
+        local.provider_id.clone_from(&row.provider);
+        local.model.clone_from(&row.model);
         local
             .active()
             .context("Saved session provider unavailable")?;
@@ -320,7 +287,7 @@ pub(crate) async fn resident(
         .await
         {
             if let Some(state) = reply.snapshot {
-                if matches_revision(row, &state)? {
+                if row.accepts_snapshot(&state)? {
                     return Ok(Some(state));
                 }
             }
@@ -329,19 +296,12 @@ pub(crate) async fn resident(
     Ok(None)
 }
 
-fn matches_revision(row: &Observed, state: &BindingSnapshot) -> Result<bool> {
-    Ok(state.generation == row.generation
-        && state.provider_id == row.provider
-        && state.model == row.model
-        && row.matches(state)?)
-}
-
 /// Keep a launch-only snapshot reachable across exec through the user's worker
 /// socket. A stale frontend transfers only its identity and observed generation.
 pub async fn retain_for_transfer(session: &crate::session::Session) -> Result<()> {
     let state = session.binding_state();
     let row = session.store.db.observed_binding(&session.id)?;
-    if row.pending.is_some() || state.observation_only || !matches_revision(&row, &state)? {
+    if row.pending.is_some() || !row.accepts_snapshot(&state)? {
         return Ok(());
     }
     if resident(&session.paths, &session.id, &row).await?.is_some() {
@@ -565,7 +525,7 @@ pub fn validate_worker_snapshot(
     let observed = db.observed_binding(session)?;
     ensure!(observed.pending.is_none(), "Provider switch pending");
     ensure!(
-        matches_revision(&observed, state)?,
+        observed.accepts_snapshot(state)?,
         "Worker snapshot does not match the committed binding"
     );
     state.active()?;

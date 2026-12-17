@@ -163,8 +163,12 @@ pub fn configured(
         Some(state) => config.resolve(&state.providers, &current)?,
         None => config.resolve(&context.paths.providers()?, &current)?,
     };
-    if selected.provider.lease.is_none() {
-        if let Some(pinned) = current.pinned(&selected.provider.id, &selected.model.id) { selected = pinned; }
+    if current.provider.lease.is_some() && selected.provider.lease.is_none() {
+        selected = current
+            .pinned(&selected.provider.id, &selected.model.id)
+            .ok_or_else(|| {
+                anyhow::anyhow!("Classifier unavailable in the current session binding")
+            })?;
     }
     Ok((config, selected))
 }

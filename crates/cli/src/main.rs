@@ -1514,6 +1514,11 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 model,
             }
         }
+        Err(error) if cli.binding_generation.is_some() => {
+            return Err(error.context(
+                "Saved provider unavailable after relaunch; explicitly select a provider to resume",
+            ));
+        }
         Err(error) if !single => {
             // A first start has nothing configured: the onboarding explains
             // itself. Otherwise show what is wrong with the saved setup.
@@ -1680,6 +1685,12 @@ async fn run(cli: &mut Cli) -> Result<()> {
                     let mut history = terminal::scrollback::Scrollback::take();
                     history.set_welcome(format!("{welcome}\n"));
                     history.save();
+                }
+            }
+            if cli.restart_continue && !session.is_missing_workspace() {
+                if let Err(error) = restart::check_continuation(cli, &session).await {
+                    command_eprintln!("Restart paused: {error:#}. No automatic continuation was submitted.");
+                    cli.restart_continue = false;
                 }
             }
             // --resume and --continue show the conversation so far, as in the reference CLI.
@@ -1908,9 +1919,13 @@ async fn run(cli: &mut Cli) -> Result<()> {
             } else if let Ok(Some(request)) =
                 deepseek_code_core::services::restart_requests::take(&session.store.db, &session.id)
             {
-                if deepseek_code_core::foreground::check().is_err() { continue; }
-                restart_launch = Some((restart::resume(cli, &session)?, request));
-                break 'repl;
+                match restart::prepare(cli, &session).await {
+                    Ok(launch) => {
+                        restart_launch = Some((launch, request));
+                        break 'repl;
+                    }
+                    Err(error) => command_eprintln!("Relaunch did not apply: {error:#}"),
+                }
             }
             if observing && !observe_announced {
                 observe_announced = true;
@@ -2885,11 +2900,10 @@ async fn run(cli: &mut Cli) -> Result<()> {
             if matches!(command, "/remote-control" | "/rc") {
                 if let Err(error) = remote.command(argument, &paths, &session, &mut input).await { command_eprintln!("Error: {error:#}"); }
                 if let Some(listening) = remote.take_handoff() {
-                    if let Err(error) = worker_binding::retain_for_transfer(&session).await {
-                        command_eprintln!("Handoff did not apply: {error:#}");
-                        continue;
-                    }
-                    let launch = restart::resume(cli, &session)?;
+                    let launch = match restart::prepare(cli, &session).await {
+                        Ok(launch) => launch,
+                        Err(error) => { command_eprintln!("Handoff did not apply: {error:#}"); continue; }
+                    };
                     // The session continues in a child dcl that local and remote terminals share.
                     drop(presence.take());
                     // The old OS input reader must be gone before the host owns stdin.
@@ -2978,9 +2992,11 @@ async fn run(cli: &mut Cli) -> Result<()> {
                     command_eprintln!("Usage: /restart [--continue]");
                     continue;
                 }
-                if let Err(error) = worker_binding::retain_for_transfer(&session).await { command_eprintln!("Relaunch did not apply: {error:#}"); continue; }
+                let launch = match restart::prepare(cli, &session).await {
+                    Ok(launch) => launch,
+                    Err(error) => { command_eprintln!("Relaunch did not apply: {error:#}"); continue; }
+                };
                 observing_exit |= leaving_observing_session(&session, observe_announced, observe_state);
-                let launch = restart::resume(cli, &session)?;
                 use deepseek_code_core::services::restart_requests::Request;
                 let request = if argument == "--continue" {
                     Request::Continue { reason: String::new() }

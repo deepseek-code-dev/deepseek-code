@@ -677,28 +677,24 @@ impl Session {
     }
 
     pub(crate) async fn sdk_set_model(&mut self, name: &str) -> Result<()> {
+        self.ensure_writable_workspace("switching providers")?;
         let state = self.binding_state();
         let (provider, model) = name.split_once("::").unwrap_or((&state.provider_id, name));
-        if provider != self.binding_state().provider_id && self.has_saved_providers {
-            let paths = self.paths.clone();
-            let selection = crate::interactive_config::select(&paths, provider, model)?;
-            return self.switch(&paths, selection).await;
-        }
-        let providers = self.providers.lock().await;
-        let resolved = providers
-            .resolve_selected(provider, model)
+        // SDK initialization may select an agent implicitly. Do not reload a
+        // changed account or recapture the host environment behind its back.
+        state
+            .resolve(provider, model)
             .context("SDK model is not configured")?;
-        let selection = Selection {
-            providers: providers.list_providers().to_vec(),
-            provider_id: resolved.provider.id,
-            model: model.to_owned(),
-        };
-        drop(providers);
-        let paths = self.paths.clone();
-        // This selection reuses the manager's provider entries.
-        let startup_provider = self.startup_provider.clone();
-        self.switch(&paths, selection).await?;
-        self.startup_provider = startup_provider;
+        let mut next = (*state).clone();
+        next.provider_id = provider.to_owned();
+        next.model = model.to_owned();
+        if provider != state.provider_id {
+            next.environment.insert("API_BASE_URL".into(), None);
+        }
+        self.apply_selection(next, None).await?;
+        if provider != state.provider_id {
+            self.startup_provider = None;
+        }
         Ok(())
     }
     pub fn runtime_status_source(
@@ -1296,6 +1292,11 @@ impl Session {
                                 && admitted.model == snapshot.model,
                             "One-shot admission no longer owns this binding"
                         );
+                        if admitted.generation != 0 || admitted.digest.is_some() {
+                            snapshot = crate::worker_binding::restore_observed(
+                                paths, &admitted, snapshot,
+                            )?;
+                        }
                     } else if internal_worker || mode == crate::local_coordination::RegistrationMode::HostOwned {
                         snapshot = crate::worker_binding::observe_worker(paths, &store.db, &id, None, || Ok(snapshot)).await?;
                     } else {
@@ -1445,7 +1446,19 @@ impl Session {
         let Some(selection) = selection else {
             return self.publish_selection((*self.binding_state()).clone(), effort).await;
         };
-        let mut state = crate::worker_binding::snapshot(paths, selection, false)?;
+        let state = crate::worker_binding::snapshot(paths, selection, false)?;
+        self.apply_selection(state, effort).await?;
+        self.has_saved_providers |= paths.layout().config_file("config.json").is_file()
+            || paths.layout().config_file("providers.json").is_file();
+        self.startup_provider = None;
+        Ok(())
+    }
+
+    async fn apply_selection(
+        &mut self,
+        mut state: deepseek_code_core::native_engine::session_binding::BindingSnapshot,
+        effort: Option<Option<&str>>,
+    ) -> Result<()> {
         let frontend = self.coordination_mode == crate::local_coordination::RegistrationMode::Automatic;
         if frontend {
             self.publish_selection(state, effort).await?;
@@ -1453,10 +1466,7 @@ impl Session {
             state.generation = self.binding.read().map_or(0, |s| s.generation);
             self.binding.install(state)?;
         }
-        self.has_saved_providers |= paths.layout().config_file("config.json").is_file()
-            || paths.layout().config_file("providers.json").is_file();
         self.real_providers = Some(self.binding_state().providers.clone());
-        self.startup_provider = None;
         self.auto_route = false;
         Ok(())
     }
@@ -1739,9 +1749,7 @@ impl Session {
             } else {
                 prepared
             };
-            let state =
-                crate::worker_binding::observe_row(paths, id, shard.observe_provider()?, candidate)
-                    .await?;
+            let state = crate::worker_binding::observe_row(paths, &shard, candidate).await?;
             if mode != PermissionMode::PlanMode && !state.observation_only {
                 deepseek_code_core::services::memory_files::initialize_startup_indexes(
                     &self.hook_service_context(), &shard,
@@ -2541,7 +2549,7 @@ impl Session {
         // Verify session credentials before opening a turn timer or persisting
         // the user prompt into session.db so a rejected launch leaves no orphan
         // user row behind.
-        if !self.auto_route {
+        if !self.auto_route || self.binding_state().observation_only {
             self.selected_provider().await?.ensure_current()?;
         }
         // A new user prompt owns a new `--max-turns` budget; queued notification
@@ -2870,7 +2878,7 @@ impl Session {
         // Verify session credentials before opening a turn timer or persisting
         // the user prompt into session.db so a rejected launch leaves no orphan
         // user row behind.
-        if !self.auto_route {
+        if !self.auto_route || self.binding_state().observation_only {
             self.selected_provider().await?.ensure_current()?;
         }
         // Own the session before the turn becomes visible, and keep that

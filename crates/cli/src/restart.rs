@@ -62,6 +62,27 @@ pub fn fresh(cli: &Cli, data_dir: &Path, workspace: &Path) -> Result<Launch> {
     })
 }
 
+/// Both the Restart tool and /restart must hand off the live snapshot before
+/// dropping the frontend. Launch-only credentials never travel in argv.
+pub async fn prepare(cli: &Cli, session: &Session) -> Result<Launch> {
+    let launch = resume(cli, session)?;
+    crate::worker_binding::retain_for_transfer(session).await?;
+    Ok(launch)
+}
+
+/// A replacement may observe a newer selection, but the old session did not
+/// authorize sending an automatic continuation to that selection.
+pub async fn check_continuation(cli: &Cli, session: &Session) -> Result<()> {
+    if let Some(expected) = cli.binding_generation {
+        anyhow::ensure!(
+            session.binding_state().generation == expected,
+            "Provider binding changed during restart; review the current selection"
+        );
+    }
+    session.launch_provider().await?;
+    Ok(())
+}
+
 pub fn resume(cli: &Cli, session: &Session) -> Result<Launch> {
     deepseek_code_core::foreground::check()?;
     let scope = deepseek_code_core::foreground::scope();

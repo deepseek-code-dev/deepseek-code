@@ -1,5 +1,6 @@
 //! The database is the serialization point for frontend binding mutations.
 //! Only a digest and public model options are durable. Runtime credentials stay in memory.
+use super::recovery::Recovery;
 use crate::{db::DbManager, native_engine::session_binding::BindingSnapshot};
 use anyhow::{Context, Result};
 use rusqlite::Connection;
@@ -121,7 +122,7 @@ pub fn release_requester(c: &Connection, requester: &str) -> Result<()> {
     Ok(())
 }
 
-fn digest(value: &serde_json::Value) -> Result<String> {
+pub(super) fn digest(value: &impl serde::Serialize) -> Result<String> {
     let bytes = serde_json::to_vec(value)?;
     Ok(ring::digest::digest(&ring::digest::SHA256, &bytes)
         .as_ref()
@@ -155,30 +156,134 @@ pub fn fingerprint(state: &BindingSnapshot) -> Result<String> {
     Ok(format!("v2:{}", digest(&value)?))
 }
 
+// Keep the V2 digest and the (model, effort) tuple readable by already running
+// workers. Older ModelConfig readers ignore the additional V3 recovery grants.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedModel {
+    #[serde(flatten)]
+    model: crate::native_engine::provider_manager::ModelConfig,
+    #[serde(default)]
+    binding_v3: Option<Recovery>,
+}
+
+pub(crate) fn saved_options(state: &BindingSnapshot) -> Result<String> {
+    let active = state.active()?;
+    let model = active
+        .provider
+        .models
+        .iter()
+        .find(|m| m.enabled && m.id == active.model.id)
+        .context("Missing selected model")?;
+    let saved = SavedModel {
+        model: model.clone(),
+        binding_v3: Some(Recovery::new(state)?),
+    };
+    Ok(serde_json::to_string(&(saved, &model.effort))?)
+}
+
 impl Observed {
     pub fn matches(&self, state: &BindingSnapshot) -> Result<bool> {
         Ok(match self.digest.as_deref() {
-            None => true,
+            None => self.generation == 0,
             Some(saved) if saved.starts_with("v2:") => saved == fingerprint(state)?,
             Some(saved) => saved == digest(&binding_value(state)?)?,
         })
     }
 
-    pub fn restore_options(&self, state: &mut BindingSnapshot) -> Result<()> {
-        if let Some(options) = &self.options {
-            let (saved, effort): (
-                crate::native_engine::provider_manager::ModelConfig,
-                Option<String>,
-            ) = serde_json::from_str(options)?;
-            let model = state
-                .providers
-                .iter_mut()
-                .find(|p| p.id == self.provider)
-                .and_then(|p| p.models.iter_mut().find(|m| m.id == saved.id))
-                .context("Saved model unavailable")?;
-            *model = saved;
-            model.effort = effort;
+    fn saved(&self) -> Result<Option<SavedModel>> {
+        let Some(options) = self.options.as_deref() else {
+            return Ok(None);
+        };
+        let (mut saved, effort): (SavedModel, Option<String>) = serde_json::from_str(options)?;
+        saved.model.effort = effort;
+        Ok(Some(saved))
+    }
+
+    fn same_revision(&self, state: &BindingSnapshot) -> bool {
+        !state.observation_only
+            && self.generation == state.generation
+            && self.provider == state.provider_id
+            && self.model == state.model
+    }
+
+    /// A revision can be recovered from a subset, but explicit publications
+    /// must still compare the entire snapshot in `matches` above.
+    pub fn recover(&self, state: &mut BindingSnapshot) -> Result<bool> {
+        if !self.same_revision(state) {
+            return Ok(false);
         }
+        let Some(saved) = self.saved()? else {
+            return self.matches(state);
+        };
+        // Never use the stored options to re-enable a model or mask a change
+        // of protocol, including an exact ID shadowing a virtual [1m] selector.
+        let Ok(active) = state.active() else {
+            return Ok(false);
+        };
+        if active.model.id != saved.model.id || active.model.api != saved.model.api {
+            return Ok(false);
+        }
+        let model = state
+            .providers
+            .iter_mut()
+            .find(|p| p.enabled && p.id == self.provider)
+            .and_then(|p| {
+                p.models
+                    .iter_mut()
+                    .find(|m| m.enabled && m.id == saved.model.id)
+            })
+            .context("Saved model unavailable")?;
+        *model = saved.model;
+        if self.matches(state)? {
+            return Ok(true);
+        }
+        match saved.binding_v3 {
+            Some(grants) if self.pending.is_none() && self.digest.is_some() => {
+                grants.restrict(state)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Do not sanitize untrusted IPC input and then install the original. It
+    /// must already be exactly the authorized projection, including options.
+    pub fn accepts_snapshot(&self, state: &BindingSnapshot) -> Result<bool> {
+        if !self.same_revision(state) {
+            return Ok(false);
+        }
+        if self.matches(state)? {
+            return Ok(true);
+        }
+        let mut projected = state.clone();
+        Ok(self.recover(&mut projected)? && fingerprint(&projected)? == fingerprint(state)?)
+    }
+
+    pub fn unavailable_reason(&self, state: &BindingSnapshot) -> &'static str {
+        match self.saved().ok().flatten().and_then(|s| s.binding_v3) {
+            None => "The legacy session snapshot no longer matches the provider configuration",
+            Some(grants) => grants
+                .mismatch(state)
+                .unwrap_or("The saved model configuration is unavailable"),
+        }
+    }
+
+    pub fn needs_upgrade(&self) -> bool {
+        self.digest.is_some()
+            && self.pending.is_none()
+            && self
+                .saved()
+                .is_ok_and(|saved| saved.is_some_and(|s| s.binding_v3.is_none()))
+    }
+
+    pub(crate) fn upgrade(&self, tx: &Connection, id: &str, state: &BindingSnapshot) -> Result<()> {
+        anyhow::ensure!(
+            self.needs_upgrade() && self.same_revision(state) && self.matches(state)?,
+            "Cannot upgrade an unverified session binding"
+        );
+        tx.execute("UPDATE deepseek_code_cli_binding_revisions SET options=?1
+            WHERE session_id=?2 AND generation=?3 AND digest=?4 AND options=?5 AND EXISTS (
+            SELECT 1 FROM deepseek_code_cli_binding_generations WHERE session_id=?2 AND generation=?3 AND pending IS NULL)",
+            (saved_options(state)?, id, self.generation, &self.digest, &self.options))?;
         Ok(())
     }
 }
@@ -332,6 +437,11 @@ fn publish_in(
         && current.provider == state.provider_id
         && current.model == state.model
     {
+        if current.needs_upgrade() {
+            let mut verified = state.clone();
+            verified.generation = expected;
+            current.upgrade(tx, id, &verified)?;
+        }
         return Ok(Write::Unchanged);
     }
     if current.pending.is_some() {
@@ -363,14 +473,7 @@ fn publish_in(
         .max(latest)
         .checked_add(1)
         .context("Binding generation exhausted")?;
-    let active = state.active()?;
-    let model = active
-        .provider
-        .models
-        .iter()
-        .find(|m| m.id == active.model.id)
-        .context("Missing selected model")?;
-    let options = serde_json::to_string(&(model, &model.effort))?;
+    let options = saved_options(state)?;
     tx.execute("INSERT INTO deepseek_code_cli_binding_revisions(session_id,generation,previous,digest,options) VALUES(?1,?2,?3,?4,?5)",(id,next,expected,&digest,options))?;
     tx.execute("INSERT INTO deepseek_code_cli_binding_generations(session_id,generation,pending,legacy_pid,target_provider,target_model)
         VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(session_id) DO UPDATE SET generation=excluded.generation,
@@ -523,6 +626,140 @@ mod tests {
                 "models":[{"id":"m","name":"m","enabled":true,"supports_web_search":false}]
             }))
             .unwrap()],
+        }
+    }
+
+    #[test]
+    fn recovery_never_extends_worker_authority_or_reuses_it_for_publication() {
+        let c = database();
+        let mut state = snapshot("a");
+        state.providers.extend(snapshot("b").providers);
+        state
+            .environment
+            .insert("AWS_PROFILE".into(), Some("initial".into()));
+        publish(&c, "session", 0, &state, None).unwrap();
+        state.generation = 1;
+        let row = read(&c, "session").unwrap();
+        let options = row.options.as_deref().unwrap();
+        assert!(!options.contains("fixture") && !options.contains("initial"));
+        // The saved tuple is still readable by a V2 worker.
+        let _: (
+            crate::native_engine::provider_manager::ModelConfig,
+            Option<String>,
+        ) = serde_json::from_str(options).unwrap();
+
+        state.providers.pop();
+        state.providers.extend(snapshot("new").providers);
+        state
+            .environment
+            .insert("AWS_PROFILE".into(), Some("changed".into()));
+        assert!(!row.accepts_snapshot(&state).unwrap());
+        let mut restricted = state.clone();
+        assert!(row.recover(&mut restricted).unwrap());
+        assert_eq!(restricted.providers.len(), 1);
+        assert!(restricted.environment["AWS_PROFILE"].is_none());
+        assert!(!row.matches(&restricted).unwrap());
+        assert!(row.accepts_snapshot(&restricted).unwrap());
+        restricted.generation += 1;
+        assert!(!row.accepts_snapshot(&restricted).unwrap());
+        restricted.generation -= 1;
+        restricted.providers[0].models[0].effort = Some("high".into());
+        assert!(!row.accepts_snapshot(&restricted).unwrap());
+        assert_eq!(
+            publish(&c, "session", 1, &state, None).unwrap(),
+            Write::Published(2)
+        );
+    }
+
+    #[test]
+    fn recovery_checks_account_route_and_raw_model_before_applying_options() {
+        use crate::native_engine::provider_manager::ApiFormat;
+        let c = database();
+        let mut state = snapshot("a");
+        state.model = "m[1m]".into();
+        state.providers[0].builtin_id = Some("amazon-bedrock".into());
+        state
+            .environment
+            .insert("AWS_PROFILE".into(), Some("initial".into()));
+        publish(&c, "session", 0, &state, None).unwrap();
+        state.generation = 1;
+        let row = read(&c, "session").unwrap();
+        let reject = |change: fn(&mut BindingSnapshot), reason: &str| {
+            let mut other = state.clone();
+            change(&mut other);
+            assert!(!row.accepts_snapshot(&other).unwrap());
+            assert!(!row.recover(&mut other).unwrap());
+            assert!(row.unavailable_reason(&other).contains(reason));
+        };
+        reject(
+            |s| s.providers[0].api_key.push_str("-rotated"),
+            "credentials",
+        );
+        reject(|s| s.environment.clear(), "cloud account");
+        reject(|s| s.providers[0].base_url.push_str("/new"), "endpoint");
+        reject(
+            |s| s.providers[0].api_format = ApiFormat::Anthropic,
+            "protocol",
+        );
+        reject(
+            |s| s.providers[0].models[0].api = Some("different".into()),
+            "protocol",
+        );
+        reject(|s| s.providers[0].models[0].enabled = false, "disabled");
+        reject(|s| s.providers.clear(), "missing");
+        reject(
+            |s| {
+                let mut exact = s.providers[0].models[0].clone();
+                exact.id.clone_from(&s.model);
+                s.providers[0].models.push(exact);
+            },
+            "model",
+        );
+    }
+
+    #[test]
+    fn legacy_proofs_upgrade_only_after_exact_match_without_republishing() {
+        for version in [1, 2] {
+            let c = database();
+            let mut state = snapshot("a");
+            publish(&c, "session", 0, &state, None).unwrap();
+            state.generation = 1;
+            let old_digest = if version == 1 {
+                digest(&binding_value(&state).unwrap()).unwrap()
+            } else {
+                fingerprint(&state).unwrap()
+            };
+            let model = &state.providers[0].models[0];
+            let options = serde_json::to_string(&(model, &model.effort)).unwrap();
+            c.execute(
+                "UPDATE deepseek_code_cli_binding_revisions SET digest=?1,options=?2",
+                (&old_digest, options),
+            )
+            .unwrap();
+            let row = read(&c, "session").unwrap();
+            assert!(row.needs_upgrade());
+            let mut changed = state.clone();
+            changed.providers.extend(snapshot("b").providers);
+            assert!(!row.recover(&mut changed).unwrap());
+            assert!(row.upgrade(&c, "session", &changed).is_err());
+            assert!(row.recover(&mut state).unwrap());
+            if version == 1 {
+                row.upgrade(&c, "session", &state).unwrap();
+            } else {
+                assert_eq!(
+                    publish(&c, "session", 1, &state, None).unwrap(),
+                    Write::Unchanged
+                );
+            }
+            let upgraded = read(&c, "session").unwrap();
+            assert!(!upgraded.needs_upgrade());
+            assert_eq!(upgraded.generation, 1);
+            assert_eq!(upgraded.digest.as_ref(), Some(&old_digest));
+            assert!(upgraded.recover(&mut changed).unwrap());
+            assert_eq!(changed.providers.len(), 1);
+            publish(&c, "session", 1, &snapshot("b"), None).unwrap();
+            row.upgrade(&c, "session", &state).unwrap();
+            assert_eq!(read(&c, "session").unwrap().provider, "b");
         }
     }
 

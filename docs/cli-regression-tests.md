@@ -2296,6 +2296,12 @@ For a rejected launch selector, verify the launch prompt reaches neither topic n
 
 For unstamped worker submissions, run `unstamped_worker_adopts_the_authoritative_revision_without_publishing`, `session_worker::added_directory_survives_worker_resume_without_granting_other_sessions`, and `registry_worker_survives_frontend_exit` and `registry_real_frontend_and_worker_share_group` in `local_coordination_registry`. Exercise retained-child routing with `session_messages::resident_owner_resumes_same_child_with_original_provider_after_switch`. Verify the original child’s endpoint and key across the switch and the new child’s endpoint and key after it.
 
+#### I4. 模型目录变化后的冷恢复与重启
+
+- 运行 `cargo test --locked -p deepseek-code-core --lib session_binding::store::tests` 和 `cargo test --locked -p deepseek-code-cli --bin dcl -- session::binding_tests worker_binding::tests restart::tests`。仅在能验证完整快照时为 V1/V2 补充恢复信息，不推进代际。恢复的会话保留原模型选项，SDK 和 Worker 不得采用新增模型、替换账号或改动后的环境值。
+- 用独立数据目录和两个回环 Provider 在 A 建会话，退出 Worker，仅给 B 添加两个模型。普通 `--resume` 应向 A 发一次主请求，保留历史和原代际。分别改变 A 的密钥、地址和协议，验证冷恢复指出变化且没有 HTTP 请求；显式 `--model A::原模型` 后应能再次普通恢复。
+- 在 PTY 里分别测试 `/restart --continue` 和工具重启，覆盖仅启动时指定的地址与密钥。等编辑器显示命令后单独发送回车。模拟模型先用 `ToolLoad` 加载 `Restart`，下一次请求再调用 `Restart(auto_continue: true)`，检查工具回执为 `Restart queued`。核对交接参数不含凭据、恢复后只续接一次；不带自动续接的重启应等待输入。若交接期间切换到另一代绑定或无法验证身份，不得显示正在续接或自动提交。
+
 ### I38 压缩时合并任务通知与同伴消息
 
 - `cargo test --locked -p deepseek-code-core --test compaction -- native_compaction::sampled_reports native_compaction::task_notices_follow_delivery`。模拟 Responses 原样返回所有用户消息。Agent 报告、Bash 终态和 Peer 消息在压缩输入中是有来源标记的引用，用户粘贴的相同文本仍是用户消息。已送达且回合正常结束的成功报告和 Peer 消息可以摘要；未送达、取消回合及未核实失败保留投递 ID，重开窗口后只出现一次。收到成功报告不能当作确认失败已解决。

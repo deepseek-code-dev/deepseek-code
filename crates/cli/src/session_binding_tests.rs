@@ -23,6 +23,88 @@ fn cli(args: &[&str]) -> Cli {
 }
 
 #[tokio::test]
+async fn cold_resume_survives_unrelated_catalog_changes_without_authorizing_new_accounts() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::new(dir.path().into()).unwrap();
+    let mut original = selection(137);
+    for id in ["other", "rotating"] {
+        let mut provider = original.providers[0].clone();
+        provider.id = id.into();
+        original.providers.push(provider);
+    }
+    let mut changed = original.providers.clone();
+    let owner = Session::open(&cli(&[]), &paths, original, None)
+        .await
+        .unwrap();
+    let id = owner.id.clone();
+    owner.close().await.unwrap();
+    changed[0].models[0].max_tokens = Some(4096);
+    let mut extra = changed[1].models[0].clone();
+    extra.id = "added".into();
+    changed[1].models.push(extra);
+    changed[2].api_key = "different-account".into();
+    let mut fresh = changed[0].clone();
+    fresh.id = "new".into();
+    changed.push(fresh);
+    let mut candidate = selection(4096);
+    candidate.providers = changed;
+    let mut resumed = Session::open(&cli(&["--resume", &id]), &paths, candidate, Some(&id))
+        .await
+        .unwrap();
+    let active = resumed.launch_provider().await.unwrap();
+    assert_eq!(active.model.max_tokens, Some(137));
+    assert_eq!(resumed.binding_state().generation, 1);
+    assert!(resumed.sdk_resolve_model("other::test-model").await.is_ok());
+    for selector in ["other::added", "rotating::test-model", "new::test-model"] {
+        assert!(
+            resumed.sdk_resolve_model(selector).await.is_err(),
+            "{selector}"
+        );
+        assert!(resumed.sdk_set_model(selector).await.is_err(), "{selector}");
+    }
+    crate::worker_binding::validate_worker_snapshot(&paths, &id, &resumed.binding_state()).unwrap();
+    resumed.sdk_set_model("other::test-model").await.unwrap();
+    assert_eq!(
+        resumed.launch_provider().await.unwrap().provider.id,
+        "other"
+    );
+    assert!(resumed
+        .sdk_resolve_model("rotating::test-model")
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn restart_continuation_requires_the_original_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::new(dir.path().into()).unwrap();
+    let owner = Session::open(&cli(&[]), &paths, selection(137), None)
+        .await
+        .unwrap();
+    let id = owner.id.clone();
+    owner.close().await.unwrap();
+    let args = cli(&[
+        "--resume",
+        &id,
+        "--binding-generation",
+        "1",
+        "--restart-continue",
+    ]);
+    let mut rotated = selection(137);
+    rotated.providers[0].api_key.push_str("-rotated");
+    let observer = Session::open(&args, &paths, rotated, Some(&id))
+        .await
+        .unwrap();
+    let error = crate::restart::check_continuation(&args, &observer)
+        .await
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("credentials or cloud account changed"));
+    assert!(observer.binding_state().observation_only);
+}
+
+#[tokio::test]
 async fn restart_handoff_and_plain_observation_never_publish() {
     let dir = tempfile::tempdir().unwrap();
     let paths = RuntimePaths::new(dir.path().into()).unwrap();
@@ -97,6 +179,9 @@ async fn rejected_relaunch_keeps_only_the_winning_token_cap() {
         .unwrap();
     let active = session.launch_provider().await.unwrap();
     assert_eq!(active.model.max_tokens, Some(4096));
+    assert!(crate::restart::check_continuation(&stale, &session)
+        .await
+        .is_err());
     let turn = crate::background_commands::turn_arguments(
         &stale,
         &paths,

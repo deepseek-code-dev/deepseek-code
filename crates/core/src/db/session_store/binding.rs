@@ -18,6 +18,17 @@ impl SessionDb {
         self.stores.global().read(|c| store::read(c, self.id()))
     }
 
+    /// Add recovery proofs only to a verified, still-current revision. This
+    /// never publishes a selector or changes the generation of a live worker.
+    pub fn upgrade_binding(&self, row: &store::Observed, state: &BindingSnapshot) -> Result<()> {
+        let _guard = self.hold_incarnation()?;
+        self.stores
+            .global()
+            .write("upgrade binding proof", self.id(), false, |tx| {
+                row.upgrade(tx, self.id(), state)
+            })
+    }
+
     pub fn publish_provider(
         &self,
         expected: u64,
@@ -147,18 +158,11 @@ impl ClearBinding {
             !snapshot.observation_only,
             "Cannot clear with unavailable session credentials"
         );
-        let active = snapshot.active()?;
-        let model = active
-            .provider
-            .models
-            .iter()
-            .find(|m| m.id == active.model.id)
-            .context("Selected model unavailable")?;
         Ok(Self {
             generation: snapshot.generation,
             provider: snapshot.provider_id.clone(),
             model: snapshot.model.clone(),
-            options: serde_json::to_string(&(model, &model.effort))?,
+            options: store::saved_options(snapshot)?,
             digest: store::fingerprint(snapshot)?,
         })
     }

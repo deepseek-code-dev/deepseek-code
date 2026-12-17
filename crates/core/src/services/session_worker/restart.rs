@@ -72,9 +72,7 @@ pub async fn refresh_after_restart(owner: &SessionDb, binding: &BindingSnapshot)
     let _lease = reserve_idle(&worker, owner)?;
     let selected = owner.observe_provider()?;
     ensure!(
-        selected.pending.is_none()
-            && selected.generation == binding.generation
-            && selected.matches(binding)?,
+        selected.pending.is_none() && selected.accepts_snapshot(binding)?,
         "Provider binding changed"
     );
     let ping = call(&worker, &Request::Ping).await?;
