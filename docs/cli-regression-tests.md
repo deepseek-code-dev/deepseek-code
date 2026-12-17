@@ -845,10 +845,10 @@ cargo test --locked -p deepseek-code-cli --bin dcl -- --ignored --exact terminal
 
 OpenCode Go 用四种协议提供模型，模型地址和协议都来自内置目录的 `opencode-go` 条目：`chat-completions` 对应 `openai-completions`，`responses` 对应 `openai-responses`，`messages` 对应 `anthropic-messages`，`generate-content` 对应 `google-generative-ai`。预设供应商的 `baseUrl` 留空，运行时按模型自己的 `baseUrl` 取地址。
 
-1. 目录同步：`node scripts/sync-opencode-go-catalog.mjs` 只改 `opencode-go`。确认条目包含 `deepseek-v4.1-flash`、`gpt-6-luna`、`claude-haiku-5-5`、`gemini-4-argon`，且 `baseUrl` 是 `https://opencode.ai/inference/go/...`。重新运行 `scripts/import-provider-catalog.mjs` 会覆盖这个条目，之后必须再跑同步脚本。
-2. 首次启动选择 `OpenCode Go`：输入密钥后列出目录里的全部模型（带协议，数量随上游目录变化），用方向键或输入关键字选择一个；随后显示 `Checking the connection with <所选模型>…`，成功时显示 `Connected. OpenCode Go is saved as the default provider.`。`/model` 里应能看到全部模型，四种协议的模型都在。
+1. 目录同步：`node scripts/sync-opencode-catalog.mjs go` 只改 `opencode-go`，`zen` 只改 `opencode`（OpenCode Zen，地址都在 `https://opencode.ai/inference/...` 且不含 `/go/`）。确认条目包含 `deepseek-v4.1-flash`、`gpt-6-luna`、`claude-haiku-5-5`、`gemini-4-argon`，且 `baseUrl` 是 `https://opencode.ai/inference/go/...`。重新运行 `scripts/import-provider-catalog.mjs` 会覆盖这个条目，之后必须再跑同步脚本。
+2. 首次启动第 1、2 项是 `OpenCode Go (recommended)` 和 `OpenCode Zen`，不再有单独的 `OpenCode`。选择 `OpenCode Go`：输入密钥后列出目录里的全部模型（带协议，数量随上游目录变化），用方向键或输入关键字选择一个；随后显示 `Checking the connection with <所选模型>…`，成功时显示 `Connected. OpenCode Go is saved as the default provider.`。`/model` 里应能看到全部模型，四种协议的模型都在。
 3. 真实对话：按 chat、responses、messages、Gemini 四种协议各问一句 `say hi`，都要有回答。可用 `deepseek-v4.1-flash`、`grok-4.7`、`minimax-m3`、`gemini-4-argon`。`gpt-6-luna`、`gpt-5.6-luna` 和 `claude-haiku-5-5` 在部分网络或地区会被上游拒绝（`unsupported_country_region_territory` 或 `Endpoint is unavailable`），这属于上游可用性，不是本地协议错误；先用上面可用的模型确认链路。
-4. `/provider add` 输入 `https://opencode.ai/v1`：应提示 `OpenCode Go serves this protocol at https://opencode.ai/inference/go/openai/v1; using that URL.` 和 `For every OpenCode model and protocol, choose the OpenCode Go preset (/provider add opencode-go).`，密钥默认值变为 `OPENCODE_API_KEY`，并列出模型；保存后显示 `Connected with ...`。
+4. `/provider add` 输入 `https://opencode.ai/v1`：应提示 `OpenCode Go serves this protocol at https://opencode.ai/inference/go/openai/v1; using that URL.` 和 `For every OpenCode model and protocol, choose a preset: /provider add opencode-go or /provider add opencode-zen.`，密钥默认值变为 `OPENCODE_API_KEY`，并列出模型；保存后显示 `Connected with ...`。Zen 地址 `https://opencode.ai/inference/openai/v1` 必须原样保存，切换协议仍留在 `/inference/...`，不得改成 Go 的 `/inference/go/...`（两者模型、密钥和计费不同）；自动回归：`cargo test --locked -p deepseek-code-cli --bin dcl opencode`。
 5. 错误地址：`/provider add` 输入 `https://example.com/v1` 这类返回网页的地址，应看到 `The endpoint answered 404 Not Found with a web page, not an API response; check that the Base URL is the API base (it usually ends in /v1).` 和 `Check the Base URL and key, or /cancel and run /provider add again.`；保存后连接测试失败仍保留供应商，并提示 `... is saved; fix it with /provider edit ...`。
 6. 上游按地区拒绝模型：`/provider add` 列出模型后直接回车用第 1 项（`beam-free`），连接测试应显示 `service reported an error: model unavailable in this region (regionerror)`，再补一行 `beam-free is not available in this region; pick another model with /provider edit ...`，而不是 `no recognized error classification`。用 `/provider edit` 换成 `deepseek-v4.1-flash` 应显示 `Connected with deepseek-v4.1-flash.`。
 7. `/provider add opencode-go` 直接进入预设流程，不经过通用向导；同样先列出全部模型，选择后只测试所选模型。
@@ -1544,7 +1544,7 @@ SDK 用例通过真实 CLI、本地 OpenAI mock、ToolLoad 与私有 worker 验�
 - `cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::http_scopes::`：分别核对仅本次、同会话、同项目新会话和跨项目的提示次数与服务端实际收到的路径。SDK `WebFetchHttp` 请求列出 `request.httpScopes`；允许需回 `behavior: allow` 并指定 `httpScope`。检查缺失或非法范围、修改输入、附带权限更新、拒绝、EOF、中断后的迟到回复均不发送明文请求。
 - `cargo test --locked -p deepseek-code-cli --test hooks_security http_grants::`：从 `dcl config http-grants list` 的 JSON 核对项目授权的 origin、scope、数字 id；用 `dcl config http-grants revoke ID` 撤销后不再匹配，重复撤销同一 ID 应失败。`cargo test --locked -p deepseek-code-core --lib permissions::http_grants` 另查端口、子域、会话身份和数据目录隔离；如有重叠授权，撤销一条不应删除其他范围。
 - Provider、模型请求：E1、E6、M（OpenCode Go 的预设、URL 纠正、失败提示与会话头）
-- `scripts/sync-opencode-go-catalog.mjs`、`src/data/providerCatalog.json`：M，以及 `npm run test:run -- modelCapabilities`
+- `scripts/sync-opencode-catalog.mjs`、`src/data/providerCatalog.json`：M，以及 `npm run test:run -- modelCapabilities`
 - `interactive_config.rs`：M 的预设、URL 纠正、保存后连接测试和失败提示，以及 N 的刷新命令解析、增删同步、替代模型、默认模型失效、取消不保存和保存失败回滚
 - `config.rs`：M 的默认模型读取，以及 N 的偏好文件原子写入、提交失败保持旧文件和文件权限
 - `native_engine/model_listing.rs`：M 的网页响应提示，以及 N 的严格列表校验、分页类型校验、原始模型 ID、空列表、失败分页，以及错误中 Key 的多种编码形式和路径凭据都不外泄
