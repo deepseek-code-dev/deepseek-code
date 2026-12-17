@@ -92,6 +92,8 @@ pub(crate) struct SkillRow {
     pub name: String,
     pub source: String,
     pub state: SkillState,
+    /// Explains a built-in tool: turning it off needs a stored state.
+    pub guide: bool,
     pub listing_tokens: u64,
     pub usage: Usage,
 }
@@ -219,8 +221,10 @@ impl PanelCache {
                     &name,
                     is_bundled,
                 );
+                let guide = states::is_tool_guide(&name, is_bundled);
                 let listing_tokens = match state {
                     SkillState::Off => 0,
+                    _ if guide && !states.contains_key(&name) => 0,
                     SkillState::Always => {
                         command.map_or(0, |command| skill_usage::estimate_tokens(&command.content))
                     }
@@ -231,6 +235,7 @@ impl PanelCache {
                     |command| command.path.as_path(),
                 );
                 SkillRow {
+                    guide,
                     source: source_label(&name, path, &session.workspace, &paths.data_dir),
                     state,
                     listing_tokens,
@@ -1781,6 +1786,11 @@ pub(crate) async fn run(
                     .iter()
                     .find(|skill| skill.name == name)
                     .map_or(SkillState::User, |skill| skill.state);
+                let guide = cache
+                    .model
+                    .skills
+                    .iter()
+                    .any(|skill| skill.name == name && skill.guide);
                 let currently_enabled: Vec<String> = cache
                     .model
                     .skills
@@ -1798,7 +1808,7 @@ pub(crate) async fn run(
                             next != SkillState::Off,
                             &currently_enabled,
                         )?;
-                        if next != SkillState::Off {
+                        if next != SkillState::Off || guide {
                             states::set(&paths.data_dir, &name, next)?;
                         }
                         changed = true;
@@ -1820,7 +1830,7 @@ pub(crate) async fn run(
                                 state != SkillState::Off,
                                 &currently_enabled,
                             )?;
-                            if state != SkillState::Off {
+                            if state != SkillState::Off || guide {
                                 states::set(&paths.data_dir, &name, state)?;
                             }
                             changed = true;
@@ -1981,6 +1991,7 @@ mod tests {
         usage: Usage,
     ) -> SkillRow {
         SkillRow {
+            guide: false,
             name: name.to_owned(),
             source: source.to_owned(),
             state,

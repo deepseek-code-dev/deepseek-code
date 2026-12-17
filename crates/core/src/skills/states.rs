@@ -107,6 +107,12 @@ const USER_ONLY_BY_DEFAULT: [&str; 2] = ["translate-zh-en", "translate-en-zh"];
 /// and a mode that leaves them out still lets the model load them.
 const TOOL_GUIDES: [&str; 3] = ["computer-use", "dc-vault", "paddle-ocr-docs"];
 
+/// Whether `name` is a tool guide. A mode cannot turn one off, only its stored
+/// state can.
+pub fn is_tool_guide(name: &str, bundled: bool) -> bool {
+    bundled && TOOL_GUIDES.contains(&name)
+}
+
 /// The state a skill outside the built-in tree has when the states file does
 /// not mention it.
 pub fn default_state(name: &str) -> SkillState {
@@ -247,13 +253,9 @@ pub fn apply_in_for_mode(
 ) {
     commands.retain(|name, command| {
         let bundled = bundled_root.is_some_and(|root| command.path.starts_with(root));
-        let state = if bundled && TOOL_GUIDES.contains(&name.as_str()) {
-            // Only a state the user chose lists or disables one.
-            command.unlisted = !states.contains_key(name);
-            effective_in(states, name, bundled)
-        } else {
-            crate::modes::effective_skill_state(mode, states, name, bundled)
-        };
+        // Only a state the user chose puts a tool guide in the list.
+        command.unlisted = is_tool_guide(name, bundled) && !states.contains_key(name);
+        let state = crate::modes::effective_skill_state(mode, states, name, bundled);
         match state {
             SkillState::User | SkillState::Off => {}
             SkillState::NameOnly => command.listing_name_only = true,

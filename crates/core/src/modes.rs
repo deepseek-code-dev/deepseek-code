@@ -629,6 +629,8 @@ pub fn effective_skill_state(
                     SkillState::Off => SkillState::User,
                     state => state,
                 }
+            } else if skill_states::is_tool_guide(name, bundled) {
+                skill_states::effective_in(stored, name, bundled)
             } else {
                 SkillState::Off
             }
