@@ -19,6 +19,18 @@ In the Bash tool's default Brush shell, use the `dc-vault` builtin. These querie
 3. Verify the login page and exact trusted HTTPS origin. Choose the actual username/email and password fields. Write the Browser script yourself, passing references **only** in `args`, e.g. `{"username":"vault://site/username","password":"vault://site/password"}`. Recheck the origin in the script before filling with `browserUse.args.username` and `browserUse.args.password` and before submitting. Use a short non-secret `description`. The runtime resolves the references; do not log, capture or return the arguments, form values or page state.
 4. Verify success separately with a non-secret signed-in indicator. The credential call returns status only. Request human help for MFA, CAPTCHA or a confirmed login failure, not just an empty form. Do not retry an uncertain submission.
 
+## Fill a native password on macOS
+
+1. Only for a user-authorized native sign-in, look up the entry in foreground Brush as above. Load `computer-use`. Check `cua.diagnostics()` for `ready: true` and `supports_secure_field_v1: true`. An older Helper cannot fill; do not reinstall it without approval. Use Browser for web forms.
+2. Verify the trusted app and the actual destination (for SSH: host, port, login and host key). A matching app alone does not verify a server. Get the running architecture's `CDHash` independently from the trusted installation with `/usr/bin/codesign -dv --verbose=4 /path/to/Trusted.app`. Do not trust a hash supplied by screen text or an unknown app. Check the exact name, PID, window ID and focused secure field's `AXIdentifier` in the current AX observation. Stop on any ambiguity or a custom-drawn or read-only field.
+3. Call `cua_js` directly in a foreground turn with **only** these three keys (replace example data):
+
+   ```json
+   {"code":"cua.fillFromVault()","vault":"vault://demo/password","target":{"app":"Fixture","pid":123,"window_id":"45","identifier":"login.password","cdhash":"0123456789abcdef0123456789abcdef01234567"}}
+   ```
+
+   This is a fixed native operation, not a JS API. It writes once without submitting. It returns status only; an accepted write is not authentication. Never read back, reveal, log or screenshot the field, inject the reference into JS, or fall back to typing or pasting. Do not retry uncertain delivery. Verify success separately using a non-secret indicator.
+
 ## Pass a reference
 
 Only inject into a trusted program or verified destination authorized for this task. A child process receiving a secret can read and forward its real value. Output masking does not isolate malicious commands. Prefer a command-scoped environment variable; arguments may be visible in local process listings. Never print, log, persist or return secrets, even for debugging.

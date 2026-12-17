@@ -18,6 +18,10 @@ use tokio::net::{UnixListener, UnixStream};
 
 mod probe;
 #[cfg(target_os = "macos")]
+mod secure;
+#[cfg(target_os = "macos")]
+pub use secure::{fill_secure_field, SecureTarget};
+#[cfg(target_os = "macos")]
 pub use probe::probe_helper_with_peer_pid;
 pub use probe::{ping_helper, probe_helper, HelperInfo, HelperProbe, ProbeError};
 use probe::{Connection, PROTOCOL_VERSION};
@@ -379,6 +383,19 @@ async fn handle_connection(
             continue;
         }
         let resp = match serde_json::from_str::<IpcRequest>(trimmed) {
+            #[cfg(target_os = "macos")]
+            Ok(req) if req.method == secure::METHOD => {
+                // Switch this connection to one bounded binary exchange. Never
+                // let the password reach the JSON decoder or error renderer.
+                if !reader.buffer().is_empty() {
+                    return Err(CuaError::InvalidArgument("unexpected pipelined data".into()));
+                }
+                let socket = reader
+                    .into_inner()
+                    .reunite(write_half)
+                    .map_err(|_| CuaError::Platform("invalid helper stream".into()))?;
+                return secure::receive(socket, req.args).await;
+            }
             Ok(req) => handle_request(&session, req, socket_display).await,
             Err(err) => IpcResponse {
                 ok: false,

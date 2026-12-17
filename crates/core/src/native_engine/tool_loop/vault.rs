@@ -29,7 +29,11 @@ impl ToolLoopExecutor {
             return None;
         }
         let root = self.goal_db.as_ref()?.data_dir();
-        if name != "Browser" {
+        if name == "cua_js" {
+            if !cfg!(target_os = "macos") || !crate::tools::cua_repl::is_vault_fill(input) {
+                return None;
+            }
+        } else if name != "Browser" {
             // Do not let the output of a file read or another command silently
             // request secrets from a tool call that never mentioned the Vault.
             let command = input["command"].as_str()?;

@@ -575,8 +575,14 @@ async fn vault_tools_are_absent_even_with_a_local_frontend() {
     }
 }
 
+fn native_fill() -> Value {
+    json!({"code":"cua.fillFromVault()", "vault":"vault://demo/password", "target":{
+        "app":"Fixture", "pid":42, "window_id":"1", "identifier":"password", "cdhash":"a".repeat(40)
+    }})
+}
+
 #[test]
-fn vault_requires_a_direct_foreground_brush_or_browser_call() {
+fn vault_requires_a_direct_foreground_brush_browser_or_native_fill_call() {
     use crate::permissions::PermissionMode;
     let (root, mut executor) = setup();
     let (tx, rx) = mpsc::channel(8);
@@ -592,6 +598,13 @@ fn vault_requires_a_direct_foreground_brush_or_browser_call() {
     assert!(!browser(&executor));
     executor.vault_frontend = true;
     assert!(browser(&executor));
+    let fill = native_fill();
+    let native = |e: &ToolLoopExecutor| e.vault_for_call("cua_js", &fill, id).is_some();
+    assert_eq!(native(&executor), cfg!(target_os = "macos"));
+    assert!(executor.vault_for_call("cua_js", &fill, None).is_none());
+    let mut script = fill.clone();
+    script["code"] = json!("cua.fillFromVault(); nodeRepl.write(1)");
+    assert!(executor.vault_for_call("cua_js", &script, id).is_none());
     let brush = json!({"shell":"brush", "command":"dc-vault list"});
     assert!(executor.vault_for_call("Bash", &brush, id).is_some());
     let default_shell = json!({"command":"KEY=vault://demo/token client"});
@@ -629,9 +642,11 @@ fn vault_requires_a_direct_foreground_brush_or_browser_call() {
     let manager = executor.permission_manager.clone().unwrap();
     manager.set_mode(PermissionMode::PlanMode);
     assert!(!browser(&executor));
+    assert!(!native(&executor));
     manager.set_mode(PermissionMode::BypassPermissions);
     executor.delegation_depth = 1;
     assert!(!browser(&executor));
+    assert!(!native(&executor));
     executor.delegation_depth = 0;
     executor.subagent_hook_context = Some(("agent".into(), "test".into()));
     assert!(!browser(&executor));
@@ -659,6 +674,7 @@ async fn vault_frontend_does_not_override_live_tool_denials() {
     manager.set_mode(PermissionMode::AskPermissions);
     for (name, input) in [
         ("Browser", json!({"code":"return 1"})),
+        ("cua_js", native_fill()),
         ("Bash", json!({"command":"echo ok", "shell":"brush"})),
     ] {
         manager.set_session_rules(

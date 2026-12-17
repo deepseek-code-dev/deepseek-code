@@ -2555,6 +2555,7 @@ dependencies = [
  "windows 0.58.0",
  "x11rb",
  "zbus 5.16.0",
+ "zeroize",
 ]
 
 [[package]]

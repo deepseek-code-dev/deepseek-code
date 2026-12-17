@@ -22,6 +22,35 @@ fn values() -> Fields {
 }
 
 #[test]
+fn exact_reference_never_interpolates_or_caches_authorization() -> Result<()> {
+    let root = tempdir()?;
+    let vault = Vault::open(root.path())?;
+    vault.initialize(Some(PASSWORD))?;
+    let mut entry = example();
+    vault.save(&entry, &values())?;
+    let refs = References::new(vault.clone());
+    let reference = "vault://test-alias/password";
+    for bad in [
+        "password",
+        "prefix vault://test-alias/password",
+        "vault://test-alias/password/extra",
+        "vault://test-alias/password ",
+    ] {
+        assert!(refs.resolve_exact(bad).is_err());
+    }
+    assert!(refs.resolve_exact(reference)?.as_str() == SECRET);
+    entry.enabled = false;
+    vault.save(&entry, &Fields::new())?;
+    assert!(refs.resolve_exact(reference).is_err());
+    entry.enabled = true;
+    vault.save(&entry, &Fields::new())?;
+    assert!(refs.resolve_exact(reference).is_ok());
+    vault.lock();
+    assert!(refs.resolve_exact(reference).is_err());
+    Ok(())
+}
+
+#[test]
 fn encrypted_persistence_lock_wrong_password_and_audit() -> Result<()> {
     let root = tempdir()?;
     let path = root.path().join("vault/credentials.db");

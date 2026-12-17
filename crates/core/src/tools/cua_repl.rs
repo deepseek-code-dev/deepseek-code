@@ -477,6 +477,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
 Plain JavaScript (ES2020+, top-level await, JSON/Math/RegExp/data processing) also runs directly inside this isolated sandbox (no filesystem, network, or process access).\n\
 Use `cua.diagnostics()` (check OS permissions & screen lock), `cua.listApps()` (returns `{ apps: [...] }`), `cua.listWindows(app)` (returns `{ windows: [...] }`), `cua.sleep(ms)` (or `setTimeout`), `var app = await cua.getApp(name, { windowId? })`, `await app.listWindows()`, `await app.getAXState(opts?)` (fast, no screenshot; returns `rendered_tree`; options `disableDiffing: true` for the full tree instead of a diff against the last snapshot, `textLimit: <chars>|'max'` to keep long element text such as a terminal's contents, `maxTreeNodes`, `maxTreeDepth`), `await app.findElements(query)` (check enabled and actions), `await app.getScreenshot()` (preserves indexes for the same window; returns `window_id`, `window_bounds`, `screenshot_size`, `notes`), `await app.click(elementIndex)`, `await app.setValue(elementIndex, text)`, `await app.typeText(text)`, `await app.pressKey(key)`, `await app.scroll(dir)`, `await app.drag(...)`, and `await app.waitForSettledState()`.\n\
 If AX cannot target a control, take `await app.getScreenshot()` then `await app.clickScreenshot([x,y], {width,height})` using the full preview's pixel dimensions (omit both for original PNG pixels). `click([x,y])` uses window units, not Retina pixels. Observe again after clicking.\n\
+For authorized macOS native passwords only, use exactly `cua.fillFromVault()` with top-level vault and target (see dc-vault). This is a fixed host action, not JavaScript. Never type or paste a secret.\n\
 On Linux, pass top-level display (trusted local X11 only, e.g. ':77'). Omit to reuse the selection (initially DISPLAY); changing it clears JS and AX state. Check diagnostics, listWindows(String(pid)), then getApp(String(pid), {windowId: chosen.window_id}). XTEST requires a focused, unobscured target point; no global keyboard fallback.\n\
 On Windows, you can isolate GUI work off-screen without disturbing the user's primary desktop via `await cua.createDesktop()`, `await cua.launchInDesktop('mspaint.exe')`, and `await cua.closeDesktop()`.\n\
 Top-level `var` bindings live in this worker only. After restart, reset or timeout, rebind app variables with `cua.getApp` and refresh AX indexes. For stale targets list windows again. `delivered` means input was sent, not that the UI changed: observe before retrying, and stop on disabled controls. Use `nodeRepl.write(value)` for concise output. The latest screenshot is attached with its saved path.".to_string(),
@@ -486,6 +487,21 @@ Top-level `var` bindings live in this worker only. After restart, reset or timeo
                     "code": {
                         "type": "string",
                         "description": "JavaScript code to evaluate in the persistent CUA QuickJS REPL (top-level await supported)."
+                    },
+                    "vault": {
+                        "type": "string",
+                        "description": "One vault://name/field reference for cua.fillFromVault() only."
+                    },
+                    "target": {
+                        "type": "object",
+                        "description": "Only for cua.fillFromVault(). Verify app, remote destination and installed code hash independently; use the focused native secure field's AXIdentifier.",
+                        "properties": {
+                            "app": {"type":"string"}, "pid": {"type":"integer","minimum":1},
+                            "window_id": {"type":"string"}, "identifier": {"type":"string"},
+                            "cdhash": {"type":"string","pattern":"^[0-9a-f]{40}$"}
+                        },
+                        "required": ["app", "pid", "window_id", "identifier", "cdhash"],
+                        "additionalProperties": false
                     },
                     "display": {
                         "type": "string",
@@ -515,10 +531,67 @@ Top-level `var` bindings live in this worker only. After restart, reset or timeo
     ]
 }
 
+const FILL_FROM_VAULT: &str = "cua.fillFromVault()";
+
+pub(crate) fn is_vault_fill(input: &Value) -> bool {
+    #[cfg(target_os = "macos")]
+    let valid_target = || {
+        serde_json::from_value::<deepseek_code_computer_use::ipc::SecureTarget>(
+            input["target"].clone(),
+        )
+        .is_ok_and(|target| target.valid())
+    };
+    #[cfg(not(target_os = "macos"))]
+    let valid_target = || input["target"].is_object();
+    input["code"] == FILL_FROM_VAULT
+        && input.as_object().is_some_and(|obj| obj.len() == 3)
+        && valid_target()
+        && input["vault"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("vault://"))
+            .and_then(|s| s.split_once('/'))
+            .is_some_and(|(name, field)| {
+                deepseek_code_vault::valid_name(name) && deepseek_code_vault::valid_name(field)
+            })
+}
+
+// Do not pass credentials or a resolver to the persistent VM, even temporarily.
+#[cfg(target_os = "macos")]
+async fn fill_from_vault(input: &Value) -> Result<Value> {
+    let target = serde_json::from_value(input["target"].clone())
+        .map_err(|_| anyhow!("Invalid native password target"))?;
+    let reference = input["vault"]
+        .as_str()
+        .ok_or_else(|| anyhow!("Missing Vault reference"))?;
+    let refs = super::vault::current().ok_or_else(|| anyhow!("No foreground Vault access"))?;
+    deepseek_code_computer_use::ipc::fill_secure_field(target, || {
+        refs.resolve_exact(reference).ok()
+    })
+    .await?;
+    Ok(json!({
+        "success":true,
+        "message":"Password field write accepted. Verify sign-in separately."
+    }))
+}
+
 pub async fn execute_cua_js(input: Value) -> Result<Value> {
     let code = input["code"]
         .as_str()
         .ok_or_else(|| anyhow!("code is required"))?;
+    if input.get("vault").is_some() || input.get("target").is_some() || code == FILL_FROM_VAULT {
+        anyhow::ensure!(
+            is_vault_fill(&input),
+            "Expected only cua.fillFromVault(), vault and target"
+        );
+        #[cfg(target_os = "macos")]
+        return Box::pin(fill_from_vault(&input)).await;
+        #[cfg(not(target_os = "macos"))]
+        anyhow::bail!("Native Vault fill requires macOS");
+    }
+    anyhow::ensure!(
+        !code.contains("vault://"),
+        "Do not put Vault references in JavaScript"
+    );
     let timeout_ms = input.get("timeout_ms").and_then(Value::as_u64);
     #[cfg(target_os = "linux")]
     {
@@ -545,6 +618,31 @@ pub async fn execute_cua_js(input: Value) -> Result<Value> {
         }
         global_runtime()?.eval(code, timeout_ms).await
     }
+}
+
+#[tokio::test]
+async fn cua_vault_rejects_script_mixing_and_missing_foreground_access() {
+    let input = json!({"code":FILL_FROM_VAULT, "vault":"vault://demo/password", "target":{
+        "app":"Test", "pid":123, "window_id":"1", "identifier":"password", "cdhash":"0".repeat(40)
+    }});
+    assert!(is_vault_fill(&input));
+    assert!(execute_cua_js(input.clone()).await.is_err());
+    for (key, value) in [
+        ("code", json!("nodeRepl.write('should not run')")),
+        ("vault", json!("vault://demo/password vault://demo/other")),
+        ("vault", json!("vault://demo/password/extra")),
+        ("vault", json!("not-a-reference")),
+        #[cfg(target_os = "macos")]
+        ("target", json!({})),
+        ("timeout_ms", json!(100)),
+    ] {
+        let mut bad = input.clone();
+        bad[key] = value;
+        assert!(!is_vault_fill(&bad));
+        assert!(execute_cua_js(bad).await.is_err());
+    }
+    let code = json!({"code":"nodeRepl.write('vault://demo/password')"});
+    assert!(execute_cua_js(code).await.is_err());
 }
 
 pub async fn execute_cua_js_reset(_input: Value) -> Result<Value> {

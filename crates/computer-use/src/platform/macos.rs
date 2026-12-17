@@ -31,6 +31,8 @@ use foreign_types_shared::ForeignType;
 use std::collections::HashMap;
 use std::ffi::c_void;
 
+pub(crate) mod secure;
+
 type AXUIElementRef = *const c_void;
 type AXError = i32;
 
@@ -193,17 +195,23 @@ impl MacWindow {
 }
 
 fn is_macos_screen_locked() -> bool {
+    macos_screen_lock_state().unwrap_or(false)
+}
+
+fn macos_screen_lock_state() -> Option<bool> {
     let dict = unsafe { CGSessionCopyCurrentDictionary() };
     if dict.is_null() {
-        return false;
+        return None;
     }
     let key = CFString::new("CGSSessionScreenIsLocked");
     let val = unsafe { CFDictionaryGetValue(dict, key.as_concrete_TypeRef() as *const c_void) };
-    let locked = if !val.is_null() && unsafe { CFGetTypeID(val) == CFBoolean::type_id() } {
+    let locked = if val.is_null() {
+        Some(false) // The lock key is normally absent when unlocked.
+    } else if unsafe { CFGetTypeID(val) == CFBoolean::type_id() } {
         let b = unsafe { CFBoolean::wrap_under_get_rule(val as _) };
-        bool::from(b)
+        Some(bool::from(b))
     } else {
-        false
+        None
     };
     unsafe { CFRelease(dict as CFTypeRef) };
     locked
@@ -813,6 +821,14 @@ fn walk_ax_tree(
         let frame = ax_copy_frame(elem);
         let enabled = ax_copy_bool(elem, "AXEnabled").unwrap_or(true);
         let focused = ax_copy_bool(elem, "AXFocused").unwrap_or(false);
+        if is_password && focused && enabled {
+            if let Some(id) = ax_copy_string(elem, "AXIdentifier").filter(|s| !s.is_empty()) {
+                notes.push(format!(
+                    "Focused secure field [{}] AXIdentifier={id:?}",
+                    nodes.len()
+                ));
+            }
+        }
         let actions = ax_copy_actions(elem);
         let editable = role == "AXTextField" || role == "AXTextArea";
 
@@ -1618,6 +1634,7 @@ impl PlatformBackend for MacOsBackend {
             let ready = accessibility_trusted && screen_recording_granted && !screen_locked;
             Ok(serde_json::json!({
                 "platform": "macos",
+                "supports_secure_field_v1": true,
                 "accessibility_trusted": accessibility_trusted,
                 "screen_recording_granted": screen_recording_granted,
                 "screen_locked": screen_locked,

@@ -32,6 +32,10 @@ Control native desktop apps on macOS, Windows, and Linux using DeepSeek Code's n
    - Use `await app.getScreenshot()` or `await app.getAXStateAndScreenshot()` for visual confirmation. Reuse the attached screenshot's saved path instead of recapturing or changing settings just to obtain an image.
 4. **Verify end-to-end**: never treat sending a click or keystroke as completion. Confirm the requested outcome is visibly present in the latest AX state or screenshot.
 
+## Native password fields (macOS only)
+
+For an authorized sign-in, load `dc-vault` and follow its native password instructions. Use `cua.diagnostics()` to check `ready` and `supports_secure_field_v1`. Before filling, check the app, destination and focused secure field's `AXIdentifier` in `getAXState().notes`. Only a standalone `cua.fillFromVault()` host action can consume the reference, not a JS expression. Never substitute a screenshot click, keyboard input, clipboard or `setValue` for a missing secure field. Do not reveal, capture or read back passwords.
+
 ## Reference Guides
 
 - Complete TypeScript API & exact return shapes: [references/api.md](references/api.md)

@@ -27,6 +27,15 @@ impl References {
         &self.vault
     }
 
+    /// A fixed native operation needs one field, never interpolation or a mask cache.
+    pub fn resolve_exact(&self, reference: &str) -> Result<Zeroizing<String>> {
+        let (name, field) = reference
+            .strip_prefix(PREFIX)
+            .and_then(|s| s.split_once('/'))
+            .context("Expected vault://name/field")?;
+        self.vault.resolve_field(name, field)
+    }
+
     fn protect(&self, value: String) -> Result<()> {
         let value = Zeroizing::new(value);
         let mut masks = self.masks.lock().unwrap();
