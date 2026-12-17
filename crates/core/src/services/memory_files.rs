@@ -727,7 +727,7 @@ impl FileMemory {
                     "Profile memory operations must target exactly one file"
                 );
                 if tool == "ApplyPatch" {
-                    single_file_patch(input)?;
+                    single_file_patch(input, false)?;
                 } else {
                     ensure!(
                         matches!(tool, "Read" | "Write" | "Edit" | "MultiEdit"),
@@ -806,7 +806,7 @@ impl FileMemory {
                 ensure!(paths.len() == 1, "Deployment memory requires one file");
                 self.check_deploy_access(tool, name)?;
                 if tool == "ApplyPatch" {
-                    single_file_patch(input)?;
+                    single_file_patch(input, false)?;
                 }
                 return Ok(Some(
                     directory
@@ -833,35 +833,21 @@ impl FileMemory {
                 },
             );
         }
-        if managed.is_some() {
+        if let Some(target) = &managed {
             ensure!(
                 paths.len() == 1,
                 "Memory patches must affect exactly one file; mixed patches are refused"
             );
             ensure!(
                 matches!(tool, "Read" | "Write" | "Edit" | "ApplyPatch"),
-                "Indexed memory accepts only single-file reads, whole-file writes, text replacements or exact deletion patches"
+                "Indexed memory accepts only single-file reads, whole-file writes, text replacements or single-entry patches"
             );
             if tool == "ApplyPatch" {
-                let lines = input["patch"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .lines()
-                    .collect::<Vec<_>>();
                 ensure!(
-                    lines.len() == 3
-                        && lines[0] == "*** Begin Patch"
-                        && lines[1].starts_with("*** Delete File: ")
-                        && lines[2] == "*** End Patch",
-                    "Memory ApplyPatch supports one exact Delete File only"
+                    !Path::new(target).ends_with("MEMORY.md"),
+                    "Patch a memory entry, not its index"
                 );
-                ensure!(
-                    managed
-                        .as_deref()
-                        .and_then(|name| Path::new(name).file_name())
-                        .is_none_or(|name| name != "MEMORY.md"),
-                    "Delete a memory file, not its index"
-                );
+                single_file_patch(input, true)?;
             }
         }
         Ok(managed)
@@ -1019,13 +1005,11 @@ impl FileMemory {
             }
         };
         let text = if tool == "ApplyPatch" {
-            if !is_profile && !is_deploy {
-                store
-                    .context("Missing writable memory store")?
-                    .delete(filename, expected)?;
-                return Ok(json!({"success":true,"deleted":filename}));
-            }
-            let (patch, path) = single_file_patch(input)?;
+            ensure!(
+                is_profile || !is_index,
+                "Patch a memory entry, not its index"
+            );
+            let (patch, path) = single_file_patch(input, !is_profile && !is_deploy)?;
             let mut inputs = PatchInputs::new();
             if let Some(bytes) = before {
                 ensure!(
@@ -1040,7 +1024,13 @@ impl FileMemory {
                     new_contents: contents,
                     ..
                 }) => String::from_utf8(contents)?,
-                _ => unreachable!("single_file_patch accepts only a single add or update"),
+                Some(PlannedChange::Delete { .. }) => {
+                    store
+                        .context("Missing writable memory store")?
+                        .delete(filename, expected)?;
+                    return Ok(json!({"success":true,"deleted":filename}));
+                }
+                _ => unreachable!("single_file_patch requires one add, update or delete"),
             }
         } else if tool == "Write" {
             input["content"]
@@ -1119,10 +1109,14 @@ impl FileMemory {
     }
 }
 
-fn single_file_patch(input: &Value) -> Result<(ParsedPatch, String)> {
+fn single_file_patch(input: &Value, allow_delete: bool) -> Result<(ParsedPatch, String)> {
     let patch = parse_patch(input["patch"].as_str().context("patch required")?)?;
     let path = match patch.operations.as_slice() {
         [PatchOperation::Add { path, .. } | PatchOperation::Update { path, .. }] => path.clone(),
+        [PatchOperation::Delete { path }] if allow_delete => path.clone(),
+        _ if allow_delete => {
+            anyhow::bail!("Patch one memory entry with Add File, Update File or Delete File")
+        }
         _ => anyhow::bail!("This memory scope supports a single Add File or Update File only"),
     };
     Ok((patch, path))
@@ -1291,14 +1285,95 @@ mod tests {
             .document
             .body
             .contains("Current session"));
-        memory
+        assert!(memory
             .tool("ApplyPatch", &json!({}), "test.md", false)
+            .is_err());
+        let delete = format!(
+            "*** Begin Patch\n*** Delete File: {}\n*** End Patch",
+            path.display()
+        );
+        memory
+            .tool("ApplyPatch", &json!({"patch":delete}), "test.md", false)
             .unwrap();
         assert!(memory.listing("").unwrap()["items"]
             .as_array()
             .unwrap()
             .is_empty());
     }
+    #[test]
+    fn indexed_memory_patches_keep_receipts_and_the_generated_index() -> Result<()> {
+        let (_root, memory) = fixture();
+        let dir = memory.session.as_ref().unwrap().memory_directory();
+        let file = dir.join("progress.md");
+        let index = dir.join("MEMORY.md");
+        let patch = |body: &str, plan| {
+            let input = json!({"patch":format!("*** Begin Patch\n{body}\n*** End Patch")});
+            let target = memory
+                .target("ApplyPatch", &input, "")?
+                .expect("managed entry");
+            memory.tool("ApplyPatch", &input, &target, plan)
+        };
+        let p = file.display();
+        let add = format!("*** Add File: {p}\n+---\n+name: Progress\n+description: First stage\n+metadata:\n+  type: reference\n+---\n+one");
+        let update = format!(
+            "*** Update File: {p}\n@@\n-description: First stage\n+description: Next stage"
+        );
+        let delete = format!("*** Delete File: {p}");
+        assert!(patch(&add, true).is_err());
+        assert!(!file.exists());
+        assert!(patch(&update, false).is_err());
+        assert_eq!(patch(&add, false)?["saved"], "progress.md");
+        let original = std::fs::read_to_string(&file)?;
+        let rows = std::fs::read_to_string(&index)?;
+        assert!(rows.contains("First stage"));
+        // Neither the session's receipt nor a partial read covers the project entry.
+        memory.put("progress.md", &note("project"), None)?;
+        let project = memory.directory.join("progress.md");
+        let edit = format!(
+            "*** Update File: {}\n@@\n-project\n+edited",
+            project.display()
+        );
+        memory.tool("Read", &json!({"limit":1}), "progress.md", true)?;
+        assert!(patch(&edit, false)
+            .unwrap_err()
+            .to_string()
+            .contains("Read the complete memory file"));
+        memory.tool("Read", &json!({}), "progress.md", true)?;
+        patch(&edit, false)?;
+        assert!(std::fs::read_to_string(project)?.contains("edited"));
+        for invalid in [
+            add.clone(),
+            format!("{delete}\n{add}"),
+            format!("{update}\n*** Add File: outside.md\n+new"),
+            format!("*** Update File: {p}\n*** Move to: other.md\n@@\n-one\n+two"),
+            format!("*** Update File: {p}\n@@\n-absent\n+two"),
+            format!("*** Update File: {p}\n@@\n-  type: reference\n+  type: invalid"),
+            format!("*** Update File: {}\n@@\n+forged", index.display()),
+            format!("*** Delete File: {}", index.display()),
+        ] {
+            assert!(patch(&invalid, false).is_err(), "{invalid}");
+        }
+        assert_eq!(std::fs::read_to_string(&file)?, original);
+        assert_eq!(std::fs::read_to_string(&index)?, rows);
+        std::fs::write(&file, original.replace("one", "other writer"))?;
+        for op in [&update, &delete] {
+            assert!(patch(op, false)
+                .unwrap_err()
+                .to_string()
+                .contains("Conflict"));
+        }
+        memory.tool("Read", &json!({}), file.to_str().unwrap(), true)?;
+        patch(&update, false)?;
+        assert!(std::fs::read_to_string(&file)?.contains("other writer"));
+        let rows = std::fs::read_to_string(&index)?;
+        assert!(rows.contains("Next stage") && !rows.contains("First stage"));
+        assert_eq!(rows.matches("progress.md").count(), 1);
+        assert_eq!(patch(&delete, false)?["deleted"], "progress.md");
+        assert!(!file.exists());
+        assert!(!std::fs::read_to_string(index)?.contains("progress.md"));
+        Ok(())
+    }
+
     #[test]
     fn memory_oversized_disk_index_truncates_before_escaping_and_hashes_tail() {
         let (_root, memory) = fixture();

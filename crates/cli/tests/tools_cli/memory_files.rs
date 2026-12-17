@@ -548,6 +548,77 @@ fn tool_result(requests: &[Value], step: usize) -> &str {
 }
 
 #[tokio::test]
+async fn gpt_adds_and_updates_session_memory_with_only_apply_patch() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("project");
+    std::fs::create_dir(&workspace).unwrap();
+    let data = root.path().join("data");
+    let id = uuid::Uuid::new_v4().to_string();
+    let dir = data.join("data/sessions").join(&id).join("memory");
+    let file = dir.join("progress.md");
+    let index = dir.join("MEMORY.md");
+    let read = ("Read", json!({"file_path":file}));
+    let add = format!(
+        "*** Begin Patch\n*** Add File: {}\n+---\n+name: Progress\n+description: Session checkpoint\n+metadata:\n+  type: reference\n+---\n+first fact\n*** End Patch",
+        file.display()
+    );
+    let update = format!(
+        "*** Begin Patch\n*** Update File: {}\n@@\n-first fact\n+second fact\n*** End Patch",
+        file.display()
+    );
+    let (mock, base, _server) = serve(
+        "openai",
+        vec![
+            ("Read", json!({"file_path":index})),
+            ("ApplyPatch", json!({"patch":add})),
+            read.clone(),
+            ("ApplyPatch", json!({"patch":update})),
+            read,
+        ],
+    )
+    .await;
+    let mut command = cli_command(
+        &data,
+        &workspace,
+        &base,
+        "openai",
+        "dontAsk",
+        "gpt-6.3-astra",
+    );
+    command.args(["--session-id", &id, "--", "Save progress in this session."]);
+    finish(command).await;
+
+    let requests = mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 6);
+    let first = &requests[0];
+    let tools = first["tools"].as_array().unwrap();
+    let has = |name: &str| tools.iter().any(|t| t["function"]["name"] == name);
+    assert!(has("ApplyPatch") && has("Read"));
+    assert!(!has("Edit") && !has("Write") && !has("MultiEdit"));
+    let prompt = initial_users(first).join("\n").replace('\\', "/");
+    assert!(prompt.contains("<session_memory_location>"));
+    assert!(prompt.contains(&index.to_string_lossy().replace('\\', "/")));
+    assert!(first["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("single-entry patch"));
+    for step in [1, 3] {
+        let result = tool_result(&requests, step);
+        assert!(
+            result.contains("progress.md") && result.contains("version"),
+            "{result}"
+        );
+    }
+    assert!(tool_result(&requests, 2).contains("first fact"));
+    assert!(tool_result(&requests, 4).contains("second fact"));
+    assert!(std::fs::read_to_string(file)
+        .unwrap()
+        .ends_with("second fact\n"));
+    let rows = std::fs::read_to_string(index).unwrap();
+    assert_eq!(rows.matches("[Progress](progress.md)").count(), 1);
+}
+
+#[tokio::test]
 async fn gpt_deployment_memory_is_shared_across_projects_only_on_explicit_read() {
     use std::fs;
 
