@@ -1,7 +1,7 @@
 ---
 name: dc-docs
-description: "DeepSeek Code（dc，包括 CLI dcl 与 Desktop dcd）的使用与排障指南：选择本机 dcl 入口、执行和监督委派的编码回合、运行中引导、续接或分叉会话、审查执行步骤、DEEPSEEK_CODE_DATA_DIR 布局、大模型请求分析、测试分层、REPL 面板，以及 CLI 配置、技能与 MCP 排障。"
-whenToUse: "当需要使用 dc（deepseek-code，含 CLI dcl 与 Desktop dcd）执行任务、在运行中向 dcl 发送消息或审查其执行过程、定位 DEEPSEEK_CODE_DATA_DIR 数据目录、分析 dc 发往大模型的 HTTP 请求、驱动 REPL 面板、验证 CLI/core 改动，或配置排障 MCP 服务器时使用。用户询问 dcl 命令用法、指定本机 dcl 或 dclN、要求监督编码回合、恢复会话或排查 CLI 配置与技能时也使用。仅编辑源码且不涉及上述操作时无需加载。"
+description: "DeepSeek Code（dc，包括 CLI dcl 与 Desktop dcd）的使用与排障指南：选择本机 dcl 入口、执行和监督委派的编码回合、运行中引导、续接或分叉会话、审查执行步骤、DEEPSEEK_CODE_DATA_DIR 布局、大模型请求分析、测试分层、REPL 面板，以及 CLI 配置、技能、MCP 与语言服务器（LSP）排障。"
+whenToUse: "当需要使用 dc（deepseek-code，含 CLI dcl 与 Desktop dcd）执行任务、在运行中向 dcl 发送消息或审查其执行过程、定位 DEEPSEEK_CODE_DATA_DIR 数据目录、分析 dc 发往大模型的 HTTP 请求、驱动 REPL 面板、验证 CLI/core 改动，或配置排障 MCP 服务器、安装语言服务器（LSP）时使用。用户询问 dcl 命令用法、指定本机 dcl 或 dclN、要求监督编码回合、恢复会话或排查 CLI 配置与技能时也使用。仅编辑源码且不涉及上述操作时无需加载。"
 user-invocable: true
 disable-model-invocation: false
 ---
@@ -387,7 +387,7 @@ python "$SKILL_DIR/scripts/drive_dcl.py" --bin "$DCL" --cwd "$PROJECT" --mock-pr
 仅在用户要求修改持久配置时使用 `config set`，先查看其 `--help`。`config reset` 会移除 CLI 管理的 provider 和偏好设置，不作为常规排查步骤。
 
 - dcl 自身的技能：通过 `skills --help` 发现 `list`、`search`、`help`、`execute`。这是 dcl 的技能系统，与宿主 Codex／Claude Code 的技能目录不同；不要混淆三者。
-- 其他功能（如 `auth`、`lsp`、`plugin`、`remote-control`、`update`）按需查看相应 `--help`，不要照搬其他 CLI 的参数。`update` 的顶层帮助说明它只检查更新清单，不安装或执行下载。
+- 其他功能（如 `auth`、`plugin`、`remote-control`、`update`）按需查看相应 `--help`，不要照搬其他 CLI 的参数。`update` 的顶层帮助说明它只检查更新清单，不安装或执行下载。
 - 需要诊断日志时，顶层支持 `--debug`（如 `api,mcp,permissions,cli`）和 `--debug-file PATH`；选取相关类别，分享前检查日志内容。
 - 宿主的工具名不能直接当作 dcl 的工具名。以目标版本实际提供的 CLI 帮助、注册表或工具定义为准；不要把尚在开发的工具能力写成已安装版本的能力。
 
@@ -398,6 +398,19 @@ python "$SKILL_DIR/scripts/drive_dcl.py" --bin "$DCL" --cwd "$PROJECT" --mock-pr
 - 开关切换：REPL 内 `/config fetch-playwright on|off`，或在 `/config` 面板中切换 `Web fetch Playwright`；环境变量 `DEEPSEEK_CODE_WEBFETCH_PLAYWRIGHT=0|1` 可临时覆盖。
 - 依赖要求：本机需安装 Node.js、Chrome 以及 `playwright-core`（如 `npm i -g playwright-core`）；自定义 Chrome 路径可用 `webFetch.chromePath` 或 `DEEPSEEK_CODE_WEBFETCH_CHROME_PATH`，空闲时长可用 `DEEPSEEK_CODE_WEBFETCH_PLAYWRIGHT_IDLE_MS`。
 - `<DATA_DIR>/config/settings.json` 可配置有序 `webFetch.readers` 链（支持 `jina`、`firecrawl`、`prefix`）。`WebFetch` 同时支持抓取 `application/pdf`（20 MiB 上限，自动提字并对扫描版复用本地 OCR）。
+
+### 安装语言服务器（LSP）
+
+`LSP` 工具按文件扩展名启动本机的语言服务器。缺少时由 dcl 安装到数据目录的 `resources/lsp/`，无需管理员权限，也不用重启会话：
+
+```bash
+"$DCL" lsp                        # 各语言的安装状态和路径
+"$DCL" lsp install python --yes   # rust、python、typescript、html、css、vue、go、java、csharp
+```
+
+- C/C++ 的 `clangd` 需用系统包管理器安装，命令见 `lsp` 的输出。插件也可以提供服务器，列在 `From plugins`。
+- 安装后用 `LSP` 对一个源文件执行 `documentSymbol`，返回符号才算可用；工具未加载时先 `ToolLoad({"names":["LSP"]})`。
+- Python 自动使用项目的虚拟环境：已激活的 `VIRTUAL_ENV`，或文件所在目录逐级向上的 `.venv`、`venv` 及其他含 `pyvenv.cfg` 的目录。有多个时结果会列出路径，用 `pythonEnv` 指定一个。第三方库查不到定义时先检查这一项。
 
 ### 配置 MCP 服务
 

@@ -43,6 +43,7 @@ pub fn lsp_config_is_valid(server: &serde_json::Value) -> bool {
 pub mod external_agents;
 pub mod lsp_servers;
 pub(crate) use lsp::passive_feedback as lsp_passive_feedback;
+pub(crate) use lsp::project_summary as lsp_project_summary;
 pub(crate) use lsp::validate_configuration as validate_lsp_configuration;
 pub use lsp::{
     configure as configure_lsp_servers, shutdown_all as shutdown_lsp_servers, status as lsp_status,

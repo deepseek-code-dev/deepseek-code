@@ -383,19 +383,130 @@ pub fn can_install(language: &Language) -> bool {
 
 /// Explains a missing server with the commands that fix it.
 pub fn missing_message(language: &Language) -> String {
-    let mut message = format!(
-        "The {} language server ({}) is not installed, so LSP features are unavailable for these files. Install it with: {}",
-        language.name,
-        language.command,
-        install_hint(language)
+    let missing = format!(
+        "The {} language server ({}) is not installed, so LSP features are unavailable for these files.",
+        language.name, language.command
     );
+    let hint = install_hint(language);
     if can_install(language) {
-        message.push_str(&format!(
-            ". Or ask the user to run `/lsp install {}` in dcl (or `dcl lsp install {}`), which installs it under the dcl data directory without administrator rights.",
-            language.id, language.id
-        ));
+        format!(
+            "{missing} Install it by running `{}` in Bash, which needs no administrator rights, then repeat this call; no restart is needed. Without the dcl command, use: {hint}",
+            install_command(language)
+        )
+    } else {
+        format!("{missing} Install it with: {hint}")
     }
-    message
+}
+
+/// The non-interactive command for a managed install.
+fn install_command(language: &Language) -> String {
+    format!("dcl lsp install {} --yes", language.id)
+}
+
+/// Which of the languages used in `workspace` have a server, for a model that
+/// just loaded the LSP tool. `configured` are the plugin servers.
+pub fn project_summary(workspace: &Path, configured: &[Value]) -> Option<String> {
+    const MAX_ENTRIES: usize = 3000;
+    const MAX_LANGUAGES: usize = 4;
+    let mut counts: Vec<(&'static Language, usize)> = Vec::new();
+    for entry in ignore::WalkBuilder::new(workspace)
+        .max_depth(Some(6))
+        .build()
+        .take(MAX_ENTRIES)
+        .flatten()
+    {
+        let language = entry
+            .path()
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .and_then(for_extension);
+        let Some((language, _)) = language else {
+            continue;
+        };
+        match counts.iter_mut().find(|(known, _)| known.id == language.id) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((language, 1)),
+        }
+    }
+    counts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    let rows: Vec<String> = counts
+        .into_iter()
+        .take(MAX_LANGUAGES)
+        .map(|(language, _)| {
+            // A plugin server replaces the default one for its extensions.
+            let plugin = configured.iter().find_map(|server| {
+                language
+                    .extensions
+                    .iter()
+                    .any(|(extension, _)| {
+                        server["extensionToLanguage"][format!(".{extension}")].is_string()
+                    })
+                    .then(|| server["command"].as_str())
+                    .flatten()
+            });
+            let ready = match plugin {
+                Some(command) => {
+                    Path::new(command).is_file() || resolve_command(command, workspace).is_some()
+                }
+                None => locate(language, workspace).is_some(),
+            };
+            let command = plugin.unwrap_or(language.command);
+            if ready {
+                format!("{} ready ({command})", language.name)
+            } else if plugin.is_none() && can_install(language) {
+                format!(
+                    "{} missing, install with `{}`",
+                    language.name,
+                    install_command(language)
+                )
+            } else {
+                format!(
+                    "{} missing, install {command}: {}",
+                    language.name,
+                    install_hint(language)
+                )
+            }
+        })
+        .collect();
+    (!rows.is_empty()).then(|| format!("Language servers for files here: {}.", rows.join("; ")))
+}
+
+/// Virtual environments a Python file may belong to, nearest directory first:
+/// one that contains the file, `.venv`, `venv`, then any other one beside it.
+/// More than one result means the choice is not clear.
+pub fn python_environments(file: &Path, workspace: &Path) -> Vec<PathBuf> {
+    const MAX_LEVELS: usize = 12;
+    let inside = file.starts_with(workspace);
+    for dir in file.ancestors().skip(1).take(MAX_LEVELS) {
+        if let Some(found) = [dir.to_path_buf(), dir.join(".venv"), dir.join("venv")]
+            .into_iter()
+            .find(|path| is_python_environment(path))
+        {
+            return vec![found];
+        }
+        let mut others: Vec<PathBuf> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| is_python_environment(path))
+            .collect();
+        if !others.is_empty() {
+            others.sort();
+            return others;
+        }
+        let project = ["pyproject.toml", "setup.py", ".git"]
+            .iter()
+            .any(|marker| dir.join(marker).exists());
+        if dir == workspace || (!inside && project) {
+            break;
+        }
+    }
+    Vec::new()
+}
+
+pub fn is_python_environment(dir: &Path) -> bool {
+    dir.join("pyvenv.cfg").is_file()
 }
 
 /// One row per known language for `/lsp`.
@@ -746,10 +857,66 @@ mod tests {
         let java = by_id("java").unwrap();
         let message = missing_message(java);
         assert!(
-            message.contains("jdtls") && message.contains("/lsp install java"),
+            message.contains("jdtls") && message.contains("`dcl lsp install java --yes`"),
             "{message}"
         );
         let cpp = by_id("cpp").unwrap();
-        assert!(!missing_message(cpp).contains("/lsp install"));
+        assert!(!missing_message(cpp).contains("lsp install"));
+    }
+
+    fn environment(path: PathBuf) -> PathBuf {
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("pyvenv.cfg"), "").unwrap();
+        path
+    }
+
+    #[test]
+    fn python_environment_is_the_nearest_and_never_guessed() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let project = root.join("app");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        let file = project.join("src/main.py");
+        assert!(python_environments(&file, &root).is_empty());
+        // Above the workspace is another project's business.
+        environment(root.join(".venv"));
+        assert!(python_environments(&file, &project).is_empty());
+        assert_eq!(python_environments(&file, &root), [root.join(".venv")]);
+        let named = environment(project.join("moomoo-test-venv"));
+        assert_eq!(python_environments(&file, &root), [named.clone()]);
+        let library = named.join("lib/python3/site-packages/pkg/mod.py");
+        assert_eq!(python_environments(&library, &root), [named.clone()]);
+        let second = environment(project.join("other-venv"));
+        assert_eq!(python_environments(&file, &root), [named, second]);
+        let conventional = environment(project.join(".venv"));
+        assert_eq!(python_environments(&file, &root), [conventional.clone()]);
+        // Outside the workspace the file's own project decides.
+        std::fs::write(project.join("pyproject.toml"), "").unwrap();
+        let elsewhere = root.join("elsewhere");
+        assert_eq!(
+            python_environments(&file, &elsewhere),
+            [conventional.clone()]
+        );
+        std::fs::remove_dir_all(&conventional).unwrap();
+        assert_eq!(python_environments(&file, &elsewhere).len(), 2);
+    }
+
+    #[test]
+    fn project_summary_names_only_languages_in_use_and_respects_plugins() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(project_summary(root.path(), &[]).is_none());
+        for file in ["a.py", "b.py", "main.cs", "notes.md"] {
+            std::fs::write(root.path().join(file), "").unwrap();
+        }
+        let plugin =
+            json!({"command":"no-such-csharp-server", "extensionToLanguage":{".cs":"csharp"}});
+        let text = project_summary(root.path(), &[plugin]).unwrap();
+        assert!(text.contains("Python"), "{text}");
+        assert!(
+            text.contains("missing, install no-such-csharp-server"),
+            "{text}"
+        );
+        assert!(text.find("Python") < text.find("C#"), "{text}");
+        assert!(!text.contains("Go ") && !text.contains("Rust"), "{text}");
     }
 }

@@ -728,6 +728,12 @@ impl ToolLoopExecutor {
                 already_available.join(", ")
             ));
         }
+        if names.contains(&"LSP") {
+            let cwd = self.workspace_cwd.clone();
+            let summary =
+                tokio::task::spawn_blocking(move || crate::tools::lsp_project_summary(&cwd)).await;
+            content.extend(summary.ok().flatten());
+        }
         // Sent as its own user reminder, like OcrImage's, so the model reads it
         // as an instruction for the next step rather than as tool output.
         // Only when the skill can be loaded: a disabled skill would send the

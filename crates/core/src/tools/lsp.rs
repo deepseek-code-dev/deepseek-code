@@ -472,12 +472,13 @@ async fn recycle(runtime: Arc<Runtime>, key: String, server: Server) {
 /// The reference CLI's schema. Execution still accepts this runtime's legacy
 /// fields (path, server, args, settings, …) from older transcripts and agents.
 pub(super) fn definition() -> super::ToolDefinition {
-    super::ToolDefinition { summary: Some("Ask a language server for definitions, references or diagnostics about a file".into()), name:"LSP".into(), description:"Ask a language server about `filePath`. `goToDefinition` finds a declaration, `findReferences` lists uses, `hover` returns documentation or types, `documentSymbol` lists the file's symbols, and `workspaceSymbol` searches the workspace by `query`. `goToImplementation` finds implementations, `prepareCallHierarchy` returns the call-hierarchy item at the position, and `incomingCalls`/`outgoingCalls` list its callers or callees. The server is inferred from the file extension, so it must be installed and configured; starting one needs execution approval, and the default timeout is 30 seconds.".into(), input_schema:json!({"type":"object","properties":{
+    super::ToolDefinition { summary: Some("Ask a language server for definitions, references or diagnostics about a file".into()), name:"LSP".into(), description:"Ask a language server about `filePath`. `goToDefinition` finds a declaration, `findReferences` lists uses, `hover` returns documentation or types, `documentSymbol` lists the file's symbols, and `workspaceSymbol` searches the workspace by `query`. `goToImplementation` finds implementations, `prepareCallHierarchy` returns the call-hierarchy item at the position, and `incomingCalls`/`outgoingCalls` list its callers or callees. The server is inferred from the file extension. `dcl lsp` in Bash shows which servers are installed, and `dcl lsp install LANGUAGE --yes` installs a missing one; no restart is needed. Starting a server needs execution approval, and the default timeout is 30 seconds.".into(), input_schema:json!({"type":"object","properties":{
         "operation":{"description":"LSP operation to perform, using the names listed in the description.","type":"string","enum":["goToDefinition","findReferences","hover","documentSymbol","workspaceSymbol","goToImplementation","prepareCallHierarchy","incomingCalls","outgoingCalls"]},
         "filePath":{"description":"Path to the file to query; relative paths resolve against the working directory.","type":"string"},
         "line":{"description":"Line number, counted from 1.","type":"integer","exclusiveMinimum":0},
         "character":{"description":"Character offset on the line, counted from 1.","type":"integer","exclusiveMinimum":0},
-        "query":{"description":"Text to match in `workspaceSymbol`; an empty query usually finds nothing.","type":"string"}
+        "query":{"description":"Text to match in `workspaceSymbol`; an empty query usually finds nothing.","type":"string"},
+        "pythonEnv":{"description":"Python only: virtual environment directory with the project's packages. Found automatically; set it when a result says the choice is unclear.","type":"string"}
     },"required":["operation","filePath","line","character"],"additionalProperties":false}) }
 }
 
@@ -685,6 +686,11 @@ async fn execute_in(runtime: &Arc<Runtime>, mut input: Value, cwd: &str) -> Resu
             input["language_id"] = json!(language_id);
         }
     }
+    let note = if input["language_id"] == "python" {
+        select_python_environment(&mut input, cwd)?
+    } else {
+        None
+    };
     for field in ["line", "character"] {
         let value = input
             .get(field)
@@ -703,12 +709,71 @@ async fn execute_in(runtime: &Arc<Runtime>, mut input: Value, cwd: &str) -> Resu
     if !(1..=120).contains(&seconds) {
         bail!("LSP timeout must be 1–120 seconds");
     }
-    tokio::time::timeout(
+    let mut result = tokio::time::timeout(
         std::time::Duration::from_secs(seconds),
         session(runtime, input, cwd),
     )
     .await
-    .context("Language server request timed out (total timeout_secs deadline)")?
+    .context("Language server request timed out (total timeout_secs deadline)")??;
+    if let Some(note) = note {
+        result["note"] = json!(note);
+    }
+    Ok(result)
+}
+
+/// Point the server at the project's virtual environment. Without it a server
+/// installed elsewhere cannot see the project's packages. Returns a note when
+/// several environments fit.
+fn select_python_environment(input: &mut Value, cwd: &str) -> Result<Option<String>> {
+    use super::lsp_servers::{is_python_environment, python_environments};
+    const VARIABLE: &str = "VIRTUAL_ENV";
+    let chosen = if let Some(path) = input.get("pythonEnv").and_then(Value::as_str) {
+        let path = std::path::PathBuf::from(super::resolve_path(path, cwd)?);
+        if !is_python_environment(&path) {
+            bail!(
+                "pythonEnv is not a virtual environment (no pyvenv.cfg): {}",
+                path.display()
+            );
+        }
+        path
+    } else {
+        let active = std::env::var_os(VARIABLE)
+            .is_some_and(|path| is_python_environment(std::path::Path::new(&path)));
+        if active || input["env"][VARIABLE].is_string() {
+            return Ok(None);
+        }
+        let file = super::resolve_path(input["path"].as_str().unwrap_or_default(), cwd)?;
+        // A missing file is reported by the request itself.
+        let (Ok(file), Ok(root)) = (
+            std::path::Path::new(&file).canonicalize(),
+            std::path::Path::new(cwd).canonicalize(),
+        ) else {
+            return Ok(None);
+        };
+        let mut found = python_environments(&file, &root);
+        if found.len() > 1 {
+            let paths: Vec<_> = found.iter().map(|path| path.display().to_string()).collect();
+            return Ok(Some(format!(
+                "Several virtual environments fit this file, so installed packages were not resolved. Pass one as pythonEnv: {}",
+                paths.join(", ")
+            )));
+        }
+        let Some(path) = found.pop() else {
+            return Ok(None);
+        };
+        path
+    };
+    if !input["env"].is_object() {
+        input["env"] = json!({});
+    }
+    input["env"][VARIABLE] = json!(chosen.to_string_lossy());
+    Ok(None)
+}
+
+/// Status of the servers this project needs, shown when the tool is loaded.
+pub(crate) fn project_summary(cwd: &str) -> Option<String> {
+    let configured = configured(cwd).unwrap_or_default();
+    super::lsp_servers::project_summary(std::path::Path::new(cwd), &configured)
 }
 
 async fn session(runtime: &Arc<Runtime>, input: Value, cwd: &str) -> Result<Value> {
@@ -1088,6 +1153,45 @@ mod tests {
             1
         );
         assert!(protocol.contains("changed 中文😀"));
+    }
+
+    #[tokio::test]
+    async fn python_server_gets_the_project_environment_or_a_choice() {
+        // The test itself may run inside an activated environment.
+        if std::env::var_os("VIRTUAL_ENV").is_some() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let cwd = root.to_str().unwrap();
+        std::fs::write(root.join("main.py"), "x = 1").unwrap();
+        let select = |extra: Value| {
+            let mut input = json!({"path":"main.py"});
+            input
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let note = select_python_environment(&mut input, cwd);
+            (input["env"]["VIRTUAL_ENV"].clone(), note)
+        };
+        assert_eq!(select(json!({})).0, Value::Null);
+        for name in ["one", "two"] {
+            std::fs::create_dir(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("pyvenv.cfg"), "").unwrap();
+            let (found, note) = select(json!({}));
+            if name == "one" {
+                assert_eq!(found, json!(root.join("one")));
+                assert!(note.unwrap().is_none());
+            } else {
+                assert_eq!(found, Value::Null);
+                let note = note.unwrap().unwrap();
+                assert!(note.contains("pythonEnv") && note.contains("two"), "{note}");
+            }
+        }
+        assert_eq!(select(json!({"pythonEnv":"two"})).0, json!(root.join("two")));
+        assert!(select(json!({"pythonEnv":"missing"})).1.is_err());
+        let configured = json!({"env":{"VIRTUAL_ENV":"/configured", "OTHER":"1"}});
+        assert_eq!(select(configured).0, "/configured");
     }
 
     #[tokio::test]
