@@ -68,6 +68,11 @@ async fn switching_to_astra_and_back_preserves_websocket_reasoning_at_its_source
     let log = server.log.lock().unwrap();
     assert_eq!(log.sends.len(), 4);
     assert!(log.sends.iter().all(|send| send.socket.is_some()));
+    let attempts = data
+        .join("diagnostics/logs/request-attempts")
+        .join(format!("{session}.jsonl"));
+    let attempts = fs::read_to_string(attempts).unwrap();
+    assert_eq!(attempts.matches(r#""transport":"websocket""#).count(), 4);
     for (index, model, expected) in [
         (2, target, json!({"type":"reasoning","summary":summary})),
         (3, source, original),

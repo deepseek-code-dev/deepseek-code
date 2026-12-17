@@ -272,6 +272,17 @@ pub async fn text(session: &Session, argument: &str) -> Result<String> {
                 "API endpoint",
                 runtime_status::origin(&provider.provider.base_url),
             ),
+            (
+                "Transport",
+                match crate::request_attempts::last_transport(&session.paths.data_dir, &session.id)
+                    .as_deref()
+                {
+                    Some("websocket") => "WebSocket (last request)",
+                    Some(_) => "HTTP (last request)",
+                    None => "known after the next request",
+                }
+                .to_owned(),
+            ),
             ("API key", account.to_owned()),
             ("Reachability", reachability),
             (

@@ -975,6 +975,8 @@ pub struct AttemptBudget {
     /// This budget authorizes a replacement POST: the transport must not add a
     /// hidden request through redirects or reqwest's internal retries.
     single_post: bool,
+    /// How the conversation's request reached the provider. Unset for side requests.
+    transport: std::sync::Mutex<Option<&'static str>>,
 }
 
 impl AttemptBudget {
@@ -989,7 +991,16 @@ impl AttemptBudget {
             events: super::retry_events::sender(),
             used: AtomicU32::new(0),
             single_post: false,
+            transport: Default::default(),
         }
+    }
+
+    pub(crate) fn set_transport(&self, transport: &'static str) {
+        *self.transport.lock().unwrap() = Some(transport);
+    }
+
+    pub(super) fn transport(&self) -> Option<&'static str> {
+        *self.transport.lock().unwrap()
     }
 
     /// One replacement POST, and no physical request the budget did not

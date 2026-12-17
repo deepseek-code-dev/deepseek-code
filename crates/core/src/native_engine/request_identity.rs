@@ -110,6 +110,13 @@ impl RequestIdentity {
             .expect("generated request ID")
     }
 
+    /// Whether the request is a step of a conversation, not a side request.
+    pub(super) fn is_turn(&self) -> bool {
+        self.headers
+            .get("x-dcl-request-kind")
+            .is_some_and(|kind| kind == "turn")
+    }
+
     /// Identity for a normal model request. The session in the options is a
     /// fallback for auxiliary requests that run outside a turn scope.
     pub(super) fn from_options(

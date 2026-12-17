@@ -1169,6 +1169,7 @@ async fn builtin_chat_retry_reports_one_logical_response_and_known_attempts() {
         .filter(|event| event["outcome"] == "response_received")
         .collect();
     assert_eq!(received.len(), 2, "{attempts:?}");
+    assert!(received.iter().all(|event| event["transport"] == "http"));
     let waits: Vec<_> = attempts
         .iter()
         .filter(|event| event["outcome"] == "retry_wait")

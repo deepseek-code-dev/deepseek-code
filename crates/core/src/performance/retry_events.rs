@@ -129,12 +129,15 @@ pub async fn emit(
         .as_ref()
         .and_then(|value| value["proxyUrl"].as_str())
         .map(str::to_owned);
-    let event = json!({"type":"request_attempt", "requestId":budget.id,
+    let mut event = json!({"type":"request_attempt", "requestId":budget.id,
         "timestampMs":chrono::Utc::now().timestamp_millis(), "attempts":attempts,
         "retries":attempts.saturating_sub(1), "maxAttempts":budget.max(),
         "outcome":outcome, "failure":failure, "elapsedMs":elapsed_ms,
         "waitMs":wait.map(|d| d.as_millis() as u64), "retryAfter":server,
         "message":wait.map(|d| notice_for(attempts, d, server, target_url.as_deref(), proxy_url.as_deref()))});
+    if let Some(transport) = budget.transport().filter(|_| outcome == "response_received") {
+        event["transport"] = json!(transport);
+    }
     tracing::info!(event = %event, "Model request attempt");
     if let Some(sender) = &budget.events {
         let _ = sender.send(EngineEvent::RequestAttempt(event)).await;
