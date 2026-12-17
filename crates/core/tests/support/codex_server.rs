@@ -236,6 +236,14 @@ async fn http(
         .take_while(|event| !event.is_string())
         .map(|e| format!("data: {e}\n\n"))
         .collect::<String>();
+    if step
+        .last()
+        .is_some_and(|event| event == "chunked_disconnect")
+    {
+        // Drop after the last complete event, without the terminating zero chunk.
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{sse}\r\n", sse.len());
+        return tcp.write_all(response.as_bytes()).await;
+    }
     let length = sse.len() + usize::from(disconnect);
     let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{sse}");
     tokio::time::timeout(Duration::from_secs(10), tcp.write_all(response.as_bytes())).await?

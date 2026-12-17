@@ -481,7 +481,13 @@ async fn read(socket: &mut Socket) -> std::io::Result<Frame> {
     let Some(frame) = socket.next().await else {
         return Ok(Frame::Closed);
     };
-    match frame.map_err(Error::other)? {
+    match frame.map_err(|error| match error {
+        responses_codec::Error::Io(io) => io,
+        responses_codec::Error::Protocol(
+            responses_codec::error::ProtocolError::ResetWithoutClosingHandshake,
+        ) => Error::new(std::io::ErrorKind::UnexpectedEof, error),
+        _ => Error::other(error),
+    })? {
         Message::Ping(_) => {
             // Tungstenite queued the matching Pong on read.
             socket.flush().await.map_err(Error::other)?;

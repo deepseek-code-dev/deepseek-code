@@ -16,6 +16,7 @@ pub(super) struct State {
     finish: Option<String>,
     tool_index: usize,
     tool_ids: BTreeSet<String>,
+    responses_tool_started: bool,
 }
 
 fn chunk(delta: Value) -> Value {
@@ -208,7 +209,17 @@ impl State {
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                 out.push(chunk(json!({"reasoning_content":event["delta"]})))
             }
-            "response.output_item.added" if event["item"]["type"] == "function_call" => {
+            // Some proxies omit the added item and start with argument deltas.
+            "response.output_item.added"
+            | "response.function_call_arguments.delta"
+            | "response.function_call_arguments.done"
+                if !self.responses_tool_started
+                    && (event["type"] != "response.output_item.added"
+                        || event["item"]["type"]
+                            .as_str()
+                            .is_some_and(|t| t.ends_with("_call"))) =>
+            {
+                self.responses_tool_started = true;
                 let mut c = chunk(json!({}));
                 c["response_content_started"] = json!(true);
                 out.push(c);

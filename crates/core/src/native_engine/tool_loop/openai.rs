@@ -269,6 +269,10 @@ impl ToolLoopExecutor {
             }
             self.prepend_session_prefix(&mut request_messages)?;
             self.exposed_tools = Some(tools.iter().map(|tool| tool.name.clone()).collect());
+            let transport = self.provider.provider.builtin_id.as_ref().and_then(|_| {
+                super::super::provider_runtime::resolved_transport(&self.provider).ok()
+            });
+            let codex = matches!(transport, Some(("openai-codex-responses", _)));
             // One attempt of this model step. A stalled attempt that is replaced
             // must leave nothing behind, so the parser state belongs to the
             // attempt and is only committed here once it succeeds.
@@ -281,8 +285,8 @@ impl ToolLoopExecutor {
             let mut openai_tool_args: HashMap<usize, (String, String, String)> = HashMap::new();
             // Ordered text/thinking of this attempt, held while staging is on.
             let mut staged: Vec<(bool, String)> = Vec::new();
-            // Set when this attempt is the single authorized replacement.
-            let mut replaces_request_id: Option<String> = None;
+            // A replacement shares the step's remaining connection attempts.
+            let mut replacement: Option<(String, u32)> = None;
             let mut connection_interrupted = false;
             let can_continue = output_recoveries < MAX_OUTPUT_RECOVERIES
                 && self.max_tool_iterations.is_none_or(|limit| iteration + 1 < limit);
@@ -290,12 +294,13 @@ impl ToolLoopExecutor {
             'attempt: loop {
                 // A pending replacement never opens for a consumer that has
                 // already gone away.
-                if replaces_request_id.is_some() && self.event_tx.is_closed() {
+                if replacement.is_some() && self.event_tx.is_closed() {
                     staged.clear();
                     openai_tool_args.clear();
                     return Ok((full_text, Some("interrupted".to_string())));
                 }
                 has_tool_calls = false;
+                let mut tool_started = false;
                 assistant_content = None;
                 assistant_reasoning = None;
                 assistant_provider_content = None;
@@ -328,7 +333,7 @@ impl ToolLoopExecutor {
                 });
                 // Only a replacement names the attempt it replaces, so an
                 // initial request keeps the pre-C snapshot shape exactly.
-                if let Some(replaced) = &replaces_request_id {
+                if let Some((replaced, _)) = &replacement {
                     snapshot["replacesRequestId"] = json!(replaced);
                 }
                 let mut request_trace = RequestTrace::new(snapshot);
@@ -349,11 +354,8 @@ impl ToolLoopExecutor {
                 context_capture.suggestion = self.suggestion.clone();
                 context_capture.session_prefix_len = self.session_prefix.len();
 
-                // The replacement is one authorized POST through a client without
-                // redirects or internal retries; the first leg keeps the ordinary
-                // budgeted entry point.
-                let stream = match replaces_request_id.is_some() {
-                    false => {
+                let stream = match &replacement {
+                    None => {
                         self.openai_client
                             .send_message_stream_counted(
                                 &self.provider,
@@ -366,7 +368,14 @@ impl ToolLoopExecutor {
                             .await
                     }
                     // An already closed receiver must not poll the opener at all.
-                    true => {
+                    Some((_, remaining)) => {
+                        // A proxy may still be restarting on the first reconnect.
+                        // The opt-in Chat replay still authorizes only one POST.
+                        let budget = if codex {
+                            crate::performance::AttemptBudget::new(*remaining)
+                        } else {
+                            crate::performance::AttemptBudget::single_attempt()
+                        };
                         tokio::select! {
                             biased;
                             _ = self.event_tx.closed() => {
@@ -381,7 +390,7 @@ impl ToolLoopExecutor {
                                 tools.clone(),
                                 self.max_tokens,
                                 Some(&context_capture),
-                                crate::performance::AttemptBudget::single_attempt(),
+                                budget,
                             ) => opened,
                         }
                     }
@@ -421,7 +430,7 @@ impl ToolLoopExecutor {
                 // response. A request that fails before any response is not a
                 // round, and send-layer retries do not create a second start. A
                 // recovered step keeps the start its abandoned attempt announced.
-                if replaces_request_id.is_none() {
+                if replacement.is_none() {
                     let _ = self
                         .event_tx
                         .send(EngineEvent::MessageStart {
@@ -430,7 +439,7 @@ impl ToolLoopExecutor {
                         .await;
                 }
                 let mut sse_buffer = String::new();
-                let replacing = replaces_request_id.is_some();
+                let replacing = replacement.is_some();
 
                 loop {
                     // The replacement is abandoned the moment its consumer goes
@@ -472,58 +481,51 @@ impl ToolLoopExecutor {
                                 request_trace.first_content_observed(),
                             );
                             let diagnostic = failure.diagnostic();
-                            // A replay needs a real mid-body interruption: transient,
-                            // no terminal signal, an unspent application budget and a
-                            // live consumer.
-                            // - A body timeout is safe when staged post-content recovery
-                            //   is enabled OR when no answer text has been emitted yet
-                            //   (only thinking / uncommitted tool calls).
-                            // - A recoverable body disconnect (e.g. proxy switch / TCP
-                            //   reset) is also safe while no answer text has been
-                            //   emitted yet.
-                            let effective_recovery_limit = recovery_limit
-                                .unwrap_or_else(|| crate::performance::AttemptBudget::configured().max());
-                            // Only completed Responses calls reach tool_calls.
-                            let transport =
-                                self.provider.provider.builtin_id.as_ref().and_then(|_| {
-                                    super::super::provider_runtime::resolved_transport(
-                                        &self.provider,
-                                    )
-                                    .ok()
-                                });
-                            let codex = matches!(transport, Some(("openai-codex-responses", _)));
-                            let responses_committed = has_tool_calls
-                                && matches!(transport, Some((_, "openai-responses")));
-                            let safe_uncommitted_stall = !responses_committed
-                                && assistant_content.is_none()
-                                && (request_trace.openai_recovery_content_observed()
-                                    || request_trace.first_content_observed());
-                            let recoverable = !recovery_used
-                                // Socket streams and Codex retry only inside the shared
-                                // pre-delivery budget. Never replay a summary or tool.
-                                && !codex && !http_attempts.websocket()
+                            // Only a transport interruption before a terminal signal
+                            // is recoverable, never a provider error or invalid event.
+                            let attempts = http_attempts.attempts().unwrap_or(1);
+                            let remaining = replacement
+                                .as_ref()
+                                .map(|(_, limit)| *limit)
+                                .or(recovery_limit)
+                                .unwrap_or_else(|| {
+                                    crate::performance::AttemptBudget::configured().max()
+                                })
+                                .saturating_sub(attempts);
+                            let can_recover = remaining > 0
                                 && !self.event_tx.is_closed()
                                 && failure.class() == crate::performance::ErrorClass::Transient
-                                && ((failure.is_stream_body_timeout()
-                                    && ((post_content_recovery
-                                        && request_trace.openai_recovery_content_observed())
-                                        || safe_uncommitted_stall))
-                                    || (failure.is_stream_body_disconnect()
-                                        && safe_uncommitted_stall))
+                                && (failure.is_stream_body_timeout()
+                                    || failure.is_stream_body_disconnect())
                                 && failure.terminal_marker_observed() != Some(true)
-                                && !request_trace.post_content_recovery_blocked()
-                                && http_attempts.attempts().unwrap_or(1) < effective_recovery_limit;
+                                && !request_trace.post_content_recovery_blocked();
+                            // Responses marks a tool start before it has a complete call.
+                            let codex_interrupted =
+                                codex && can_recover && !tool_started && !has_tool_calls;
+                            let replay = if codex {
+                                codex_interrupted
+                                    && assistant_content.is_none()
+                                    && assistant_reasoning.is_some()
+                            } else {
+                                let responses_committed = has_tool_calls
+                                    && matches!(transport, Some((_, "openai-responses")));
+                                can_recover
+                                    && !http_attempts.websocket()
+                                    && request_trace.openai_recovery_content_observed()
+                                    && ((!responses_committed && assistant_content.is_none())
+                                        || (failure.is_stream_body_timeout()
+                                            && post_content_recovery))
+                            };
                             tracing::error!(
                                 module = "OpenAILoop",
                                 "Stream chunk error: {}",
                                 diagnostic
                             );
-                            if recoverable {
+                            if replay && !recovery_used {
                                 let request_id = request_trace.started()["id"]
                                     .as_str()
                                     .unwrap_or_default()
                                     .to_owned();
-                                let attempts = http_attempts.attempts().unwrap_or(1);
                                 // The abandoned attempt keeps its own diagnostic
                                 // blocks but owns no terminal result.
                                 let mut abandoned =
@@ -565,7 +567,7 @@ impl ToolLoopExecutor {
                                     return Ok((full_text, Some("interrupted".to_string())));
                                 }
                                 recovery_used = true;
-                                replaces_request_id = Some(request_id);
+                                replacement = Some((request_id, remaining));
                                 continue 'attempt;
                             }
                             // Final failure: commit only this attempt's staged output.
@@ -575,8 +577,19 @@ impl ToolLoopExecutor {
                             } else {
                                 staged.clear();
                             }
+                            let resume = can_continue
+                                && !self.event_tx.is_closed()
+                                && ((codex_interrupted
+                                    && assistant_content.is_some()
+                                    && self.response_schema.is_none())
+                                    || (failure.is_continuation_reset()
+                                        && failure.content_started() == Some(true)
+                                        && failure.terminal_marker_observed() != Some(true)));
                             let mut snapshot = request_trace.finish("error", Some(&diagnostic));
                             snapshot["failure"] = failure.as_json();
+                            if resume {
+                                snapshot["abandonedForRecovery"] = json!(true);
+                            }
                             step_request_id = snapshot["id"].as_str().map(str::to_owned);
                             let _ = self
                                 .event_tx
@@ -584,12 +597,7 @@ impl ToolLoopExecutor {
                                 .await;
                             // Never replay an exposed step. Like a cut-off answer,
                             // continue with the delivered text and no uncommitted calls.
-                            if failure.is_continuation_reset()
-                                && failure.content_started() == Some(true)
-                                && failure.terminal_marker_observed() != Some(true)
-                                && can_continue
-                                && !self.event_tx.is_closed()
-                            {
+                            if resume && !self.event_tx.is_closed() {
                                 self.acknowledge_model_inputs()?;
                                 connection_interrupted = true;
                                 break 'attempt;
@@ -623,6 +631,7 @@ impl ToolLoopExecutor {
                         };
 
                         request_trace.observe_openai(&event);
+                        tool_started |= event["response_content_started"] == true;
                         if let Some(content) = event.get("provider_content") {
                             // Opaque provider state belongs to the account and model that issued
                             // it; record both so a later turn can decide whether to replay it.
@@ -673,7 +682,10 @@ impl ToolLoopExecutor {
                                         &mut staged,
                                         true,
                                         reasoning,
-                                        post_content_recovery,
+                                        post_content_recovery
+                                            || (codex
+                                                && !recovery_used
+                                                && assistant_content.is_none()),
                                     )
                                     .await;
                                 }
@@ -684,6 +696,10 @@ impl ToolLoopExecutor {
                                     // Staged output is committed only when the step
                                     // succeeds, so an abandoned attempt leaves no text.
                                     if !post_content_recovery {
+                                        // Publish any held Codex summary before the first text.
+                                        if !staged.is_empty() {
+                                            flush_staged(&self.event_tx, &mut staged).await;
+                                        }
                                         full_text.push_str(content);
                                     }
                                     emit_or_stage(

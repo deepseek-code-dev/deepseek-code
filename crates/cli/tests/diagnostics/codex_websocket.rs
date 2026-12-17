@@ -352,23 +352,42 @@ async fn print_proxy_loss_retries_only_before_delivery() {
 }
 
 #[tokio::test]
-async fn print_retries_encrypted_reasoning_but_not_started_responses_tools_or_text() {
+async fn print_retries_reasoning_continues_codex_text_and_protects_tools() {
     for (api, mode) in [
         ("openai-codex-responses", "http"),
         ("openai-codex-responses", "auto"),
         ("openai-responses", "auto"),
     ] {
-        for kind in ["reasoning", "tool", "completed_tool", "text"] {
+        let codex = api == "openai-codex-responses";
+        for kind in [
+            "reasoning",
+            "summary",
+            "text",
+            "tool",
+            "completed_tool",
+            "arguments",
+            "text_tool",
+        ] {
             let root = tempfile::tempdir().unwrap();
             let data = root.path().join("data");
             let mut first = mock::tool(0)[..2].to_vec();
+            if kind != "reasoning" {
+                first.push(json!({"type":"response.reasoning_summary_text.delta","delta":"DROPPED_SUMMARY"}));
+            }
+            if matches!(kind, "text" | "text_tool") {
+                first.push(json!({"type":"response.output_text.delta","delta":"VISIBLE_ONCE"}));
+            }
             match kind {
                 "completed_tool" => first.push(mock::tool(0)[2].clone()),
-                "tool" => first.push(json!({"type":"response.output_item.added","item":{"type":"function_call","name":"Read","arguments":""}})),
-                "text" => first.push(json!({"type":"response.output_text.delta","delta":"VISIBLE_ONCE"})),
+                "tool" | "text_tool" => first.push(json!({"type":"response.output_item.added","item":{"type":"function_call","name":"Read","arguments":""}})),
+                "arguments" => first.push(json!({"type":"response.function_call_arguments.delta","delta":"{"})),
                 _ => {}
             }
-            first.push(json!("disconnect"));
+            first.push(if mode == "http" {
+                json!("chunked_disconnect")
+            } else {
+                json!("disconnect")
+            });
             let server = mock::Server::start(None, vec![first, mock::answer()]).await;
             deepseek_code_core::data_layout::write_config_file(data.join("config/providers.json"), json!([{
                 "id":"fixture","name":"Fixture","base_url":server.base,"api_key":"fixture","api_format":"openai","builtin_id":"openai","enabled":true,
@@ -398,7 +417,8 @@ async fn print_retries_encrypted_reasoning_but_not_started_responses_tools_or_te
                 .filter_map(|s| serde_json::from_str::<Value>(s).ok())
                 .filter(|v| v["type"] == "result")
                 .collect();
-            let success = kind == "reasoning";
+            let resume = codex && kind == "text";
+            let success = kind == "reasoning" || (codex && kind == "summary") || resume;
             let log = server.log.lock().unwrap();
             assert_eq!(
                 log.sends.len(),
@@ -412,12 +432,70 @@ async fn print_retries_encrypted_reasoning_but_not_started_responses_tools_or_te
             assert_eq!(out.status.success(), success, "{mode} {kind}: {results:?}");
             assert_eq!(results.len(), 1);
             if success {
-                assert_eq!(results[0]["result"], "FINAL_ANSWER");
-                assert_eq!(log.sends[0].body, log.sends[1].body);
+                let next = &log.sends[1].body;
+                assert!(next.get("previous_response_id").is_none());
+                if resume {
+                    assert_eq!(results[0]["result"], "VISIBLE_ONCEFINAL_ANSWER");
+                    let input = next["input"].as_array().unwrap();
+                    assert_eq!(input[input.len() - 2]["role"], "assistant");
+                    assert_eq!(next["input"].to_string().matches("VISIBLE_ONCE").count(), 1);
+                    assert!(input
+                        .last()
+                        .unwrap()
+                        .to_string()
+                        .contains("without repeating"));
+                } else {
+                    assert_eq!(results[0]["result"], "FINAL_ANSWER");
+                    assert_eq!(&log.sends[0].body, next);
+                }
             } else {
                 assert_eq!(results[0]["stop_reason"], "stream_error");
                 assert!(!stdout.contains("FINAL_ANSWER"));
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn codex_summary_replacement_uses_only_remaining_connection_attempts() {
+    for retries in 0..=2 {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        fs::create_dir(root.path().join("config")).unwrap();
+        fs::write(
+            root.path().join("config/orchestration.toml"),
+            include_str!("../../../../config/orchestration.toml")
+                .replace("max_retries = 7", &format!("max_retries = {retries}"))
+                .replace("retry_base_backoff_ms = 2000", "retry_base_backoff_ms = 10"),
+        )
+        .unwrap();
+        let summary = vec![
+            json!({"type":"response.reasoning_summary_text.delta","delta":"ABANDONED"}),
+            json!("chunked_disconnect"),
+        ];
+        let prelude = vec![mock::tool(0)[0].clone(), json!("disconnect")];
+        let server = mock::Server::start(None, vec![summary, prelude, mock::answer()]).await;
+        deepseek_code_core::data_layout::write_config_file(data.join("config/providers.json"), json!([{
+            "id":"fixture","name":"Fixture","base_url":server.base,"api_key":"fixture","api_format":"openai","builtin_id":"openai","enabled":true,
+            "models":[{"id":"gpt-5.4","name":"Fixture","api":"openai-codex-responses","enabled":true,"context_window":128000,"max_tokens":4096,"supports_web_search":false}]
+        }]).to_string()).unwrap();
+        let mut cmd = cli(&data);
+        cmd.current_dir(root.path())
+            .env("DEEPSEEK_CODE_RESPONSES_TRANSPORT", "http")
+            .args(["--print", "--model", "fixture::gpt-5.4", "hello"]);
+        let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+            .await
+            .unwrap()
+            .unwrap();
+        let log = server.log.lock().unwrap();
+        assert_eq!(log.sends.len(), retries + 1, "retries={retries}");
+        assert!(log.sends.iter().all(|s| s.body == log.sends[0].body));
+        assert_eq!(out.status.success(), retries == 2);
+        if retries == 2 {
+            assert_eq!(
+                String::from_utf8(out.stdout).unwrap().trim(),
+                "FINAL_ANSWER"
+            );
         }
     }
 }

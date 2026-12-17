@@ -13,7 +13,7 @@ The raw event closed the decoder's replay window, yet Responses conversion emitt
 
 ## Fix
 
-Recognize private reasoning and codex.response.metadata only in the Responses decoder. Classify the entire error event before it can count as content. Keep raw stream consumers conservative. A fresh attempt discards decoder state and uses the existing budget and backoff. Keep Codex out of the outer replacement path. Do not park failed sockets; a second loss on the session endpoint selects HTTP.
+Recognize private reasoning and codex.response.metadata only in the Responses decoder. Classify the entire error event before it can count as content. Keep raw stream consumers conservative. A fresh attempt discards decoder state and uses the existing budget and backoff. Encrypted-only reasoning needs no outer replacement. A [Codex reasoning summary](codex-http-summary-disconnect.md) is handled separately by the tool loop. Do not park failed sockets; a second loss on the session endpoint selects HTTP.
 
 ## Verification
 

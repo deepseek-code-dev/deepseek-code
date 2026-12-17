@@ -836,6 +836,26 @@ async fn unsupported_protocol_fails_before_network_or_process_launch() {
 }
 
 #[test]
+fn responses_marks_tool_start_once_even_without_an_added_item() {
+    let delta = json!({"type":"response.function_call_arguments.delta","delta":"{"});
+    for start in [
+        json!({"type":"response.output_item.added","item":{"type":"function_call"}}),
+        json!({"type":"response.output_item.added","item":{"type":"web_search_call"}}),
+        delta.clone(),
+    ] {
+        let mut state = events::State::default();
+        let out = state.convert("openai-responses", start).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["response_content_started"], true);
+        assert_eq!(out[0]["choices"][0]["delta"], json!({}));
+        assert!(state
+            .convert("openai-responses", delta.clone())
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[test]
 fn responses_preserves_output_and_reports_failure() {
     let mut state = events::State::default();
     let call = json!({"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":"{}"});
