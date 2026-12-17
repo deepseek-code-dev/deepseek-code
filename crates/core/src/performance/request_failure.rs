@@ -698,6 +698,10 @@ fn carries_request_structure(text: &str) -> bool {
     .is_match(&text)
 }
 
+pub(super) fn echoes_request(text: &str) -> bool {
+    carries_request_structure(text)
+}
+
 fn flatten_controls(text: &str) -> String {
     text.chars()
         .map(|character| {

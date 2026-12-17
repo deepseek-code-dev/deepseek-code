@@ -18,3 +18,7 @@ description: dcl 耗时行只剩 HTTP 400 和任务编号，OpenCode 模型要�
 ## Verification
 
 `cargo test --locked -p deepseek-code-cli --bin dcl http_error_box` 的脱敏原因和旧状态行用例修复前均失败。修复后在 `terminal::todos::` 与 `worker_frontend::failure_tests::` 中通过，覆盖 24/60/80/160 列、任务编号、伪造诊断、取消和非 HTTP 状态。
+
+## Provider's own words
+
+`ApiError`、诊断、日志和事件仍只含固定词表。`note_provider_message` 在进程内保留最近一次失败响应的 `error.message`（清理凭据和 URL 参数、拒绝疑似请求回显、限 300 字），`record_worker_failure` 仅在摘要匹配时写入该任务 `failure.json` 的 `provider_message`，前端只把它放进错误框和本机保存的结束状态行。不要把它并入 `summary`：摘要会进入日志、父任务和模型上下文。

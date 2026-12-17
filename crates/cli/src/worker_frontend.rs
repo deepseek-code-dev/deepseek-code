@@ -664,7 +664,12 @@ async fn finish_observation(
                 view.notice(&format!("Task {} continues in the background after a view error. Use /tasks attach {} to return; /tasks show {} contains the original diagnostic.", job.id, job.id, job.id));
                 format!("Task view failed; worker continues. Details: /tasks show {}", job.id)
             } else {
-                failure_message(&job.id, state.as_ref().map(|j| j.status.as_str()).unwrap_or("failed"), &format!("{error:#}"))
+                let diagnostic = format!("{error:#}");
+                let message = failure_message(&job.id, state.as_ref().map(|j| j.status.as_str()).unwrap_or("failed"), &diagnostic);
+                match jobs::provider_message(root, &job.id, &diagnostic) {
+                    Some(text) => with_provider_message(message, &text),
+                    None => message,
+                }
             });
         }
         if let Some(shells) = closing_shells {
@@ -1636,6 +1641,20 @@ fn compaction_failure_reason(diagnostic: &str) -> String {
     describe(label, &lower)
 }
 
+/// Put the provider's own words in the error box, in place of the fixed code and
+/// category that stand in for them.
+fn with_provider_message(message: String, text: &str) -> String {
+    let Some((description, task)) = message.rsplit_once(". Details: /tasks show ") else {
+        return message;
+    };
+    let summary = description.split(" \u{b7} ").next().unwrap_or(description);
+    if !summary.starts_with("HTTP ") {
+        return message;
+    }
+    let text = text.trim_end_matches('.');
+    format!("{summary} \u{b7} {text}. Details: /tasks show {task}")
+}
+
 fn failure_message(id: &str, status: &str, diagnostic: &str) -> String {
     if status == "cancelled" {
         return "Interrupted".into();
@@ -2583,6 +2602,29 @@ mod failure_tests {
         let diagnostic = "Model API error 400: Invalid input[1].call_id: string too long secret";
         assert_eq!(failure_message("task", "failed", diagnostic), "HTTP 400: tool call ID exceeds the provider length limit. Details: /tasks show task");
         assert_eq!(failure_message("task", "failed", "Model API error 401: secret"), "HTTP 401. Details: /tasks show task");
+    }
+
+    #[test]
+    fn http_error_box_shows_the_provider_words_instead_of_the_stand_in() {
+        let message = "HTTP 410 (opencode.ai) \u{b7} modeldeprecated \u{b7} model deprecated. Details: /tasks show id";
+        assert_eq!(
+            with_provider_message(message.into(), "Model a has been deprecated. Use b instead."),
+            "HTTP 410 (opencode.ai) \u{b7} Model a has been deprecated. Use b instead. Details: /tasks show id"
+        );
+        for kept in ["Interrupted", "Request timed out (host). Details: /tasks show id"] {
+            assert_eq!(with_provider_message(kept.into(), "text"), kept);
+        }
+    }
+
+    #[test]
+    fn http_error_box_says_that_the_model_was_deprecated() {
+        let cause = deepseek_code_core::performance::safe_remote_value(&serde_json::json!({"error": {
+            "type": "ModelDeprecated",
+            "message": "Model free-model has been deprecated. Use new-model instead."
+        }}));
+        let diagnostic = format!("Worker id: failed - Engine execution failed: Model API error 410: https://opencode.ai -> {cause}[stage=response; class=permanent; http=410; attempts=1; retries=0; content_started=unknown] (session s)");
+        let message = failure_message("id", "failed", &diagnostic);
+        assert!(message.contains("HTTP 410") && message.contains("model deprecated by the provider, choose another with /model"), "{message}");
     }
 
     #[test]

@@ -260,14 +260,57 @@ pub async fn checked_response(mut response: reqwest::Response) -> Result<reqwest
             .and_then(|value| body_request_id(value))
     });
     let remote_code = parsed.as_ref().and_then(remote_error_code);
+    let message = safe_remote_error(&body, &content_type);
+    note_provider_message(status, &message, parsed.as_ref());
     Err(anyhow::Error::new(ApiError {
         status,
         retry_after,
-        message: safe_remote_error(&body, &content_type),
+        message,
         server_request_id,
         remote_code,
     })
     .context(request_failure::RequestTargetUrl(target_url)))
+}
+
+/// The provider's own words for the latest failed response, kept in memory for
+/// the user's error box. `ApiError`, diagnostics, logs and events never carry it:
+/// the text can echo the request.
+static PROVIDER_MESSAGE: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+fn note_provider_message(status: u16, summary: &str, body: Option<&serde_json::Value>) {
+    let text = body.and_then(|body| {
+        [&["error", "message"][..], &["message"][..]]
+            .iter()
+            .find_map(|path| lookup(body, path))
+            .and_then(displayable_provider_text)
+    });
+    *PROVIDER_MESSAGE.lock().unwrap_or_else(|e| e.into_inner()) =
+        text.map(|text| (format!("Model API error {status}: \n{summary}"), text));
+}
+
+/// Credentials, URL queries and control characters are removed, text that looks
+/// like an echoed request is refused, and the rest is cut to a few lines.
+fn displayable_provider_text(text: &str) -> Option<String> {
+    const LIMIT: usize = 300;
+    if text.trim().is_empty() || request_failure::echoes_request(text) {
+        return None;
+    }
+    // The saved completion line separates its parts with this character.
+    let text = request_failure::sanitize_message(text).replace('\u{b7}', "-");
+    let mut shown: String = text.chars().take(LIMIT).collect();
+    if shown.len() < text.len() {
+        shown.push('\u{2026}');
+    }
+    Some(shown)
+}
+
+/// The provider's words for exactly the failure this diagnostic describes.
+pub fn provider_message_for(diagnostic: &str) -> Option<String> {
+    let noted = PROVIDER_MESSAGE.lock().unwrap_or_else(|e| e.into_inner());
+    let (key, text) = noted.as_ref()?;
+    key.split('\n')
+        .all(|part| diagnostic.contains(part))
+        .then(|| text.clone())
 }
 
 /// Only a recognized media type may leave this function; parameters and any
@@ -474,7 +517,7 @@ fn lookup<'a>(value: &'a serde_json::Value, path: &[&str]) -> Option<&'a str> {
 
 /// Project error identifiers, shared by the major providers. A value that is not
 /// on this list is treated as free text and never reproduced.
-const KNOWN_ERROR_IDENTIFIERS: [&str; 37] = [
+const KNOWN_ERROR_IDENTIFIERS: [&str; 39] = [
     "previous_response_not_found",
     "websocket_connection_limit_reached",
     "websocket_error",
@@ -494,6 +537,8 @@ const KNOWN_ERROR_IDENTIFIERS: [&str; 37] = [
     "regionerror",
     "not_found_error",
     "model_not_found",
+    "model_deprecated",
+    "modeldeprecated",
     "not_found",
     "rate_limit_error",
     "rate_limit_exceeded",
@@ -535,6 +580,13 @@ fn remote_error_category(text: &str) -> Option<&'static str> {
         "all providers for this model train on request data",
     ]) {
         Some("All providers for this model train on request data. Choose another model or review the setting \"Allow paid endpoints that train on request data\"")
+    } else if has(&["model deprecated"])
+        // The subject has to be the model: "`temperature` is deprecated for this
+        // model" rejects a parameter.
+        || ["model ", "the model "].iter().any(|start| lower.starts_with(start))
+            && has(&["has been deprecated", "has been retired"])
+    {
+        Some("model deprecated by the provider, choose another with /model")
     } else if has(&[
         "not available in your country",
         "model unavailable in this region",
@@ -1317,6 +1369,59 @@ mod tests {
         assert_eq!(body["system"], "short");
         assert_eq!(body["messages"][0]["content"], serde_json::json!([{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]));
     }
+    #[test]
+    fn deprecated_model_is_named_as_the_reason_but_a_deprecated_parameter_is_not() {
+        let body = serde_json::json!({"type": "error", "error": {
+            "type": "ModelDeprecated",
+            "message": "Model prompt-echo has been deprecated. Use secret instead."
+        }});
+        let cause = safe_remote_value(&body);
+        assert!(!cause.contains("secret") && !cause.contains("prompt-echo"));
+        let error = ApiError {
+            status: 410,
+            message: cause,
+            retry_after: None,
+            server_request_id: None,
+            remote_code: remote_error_code(&body),
+        };
+        let failure = RequestFailure::from_error(&error.into(), 1);
+        let summary = parse_failure_summary(&failure.diagnostic()).unwrap();
+        assert_eq!(summary.class, "permanent");
+        assert_eq!(summary.remote_code, Some("modeldeprecated"));
+        assert!(summary.remote_category.unwrap().contains("/model"));
+        for other in [
+            "`temperature` is deprecated for this model.",
+            "The parameter x has been deprecated for this model",
+        ] {
+            assert_eq!(remote_error_category(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn provider_message_is_cleaned_bounded_and_bound_to_its_failure() {
+        let body = serde_json::json!({"error": {"message":
+            "Model a has been deprecated. Use b instead. See https://example.org/x?key=secret"}});
+        let summary = safe_remote_value(&body);
+        note_provider_message(410, &summary, Some(&body));
+        let text = provider_message_for(&format!(
+            "Engine execution failed: Model API error 410: https://example.org -> {summary}[stage=response]"
+        ))
+        .unwrap();
+        assert!(text.starts_with("Model a has been deprecated. Use b instead."));
+        assert!(!text.contains("secret") && !summary.contains("Use b"));
+        assert_eq!(
+            provider_message_for(&format!("Model API error 400: {summary}")),
+            None
+        );
+        for echoed in ["bad input {\"input\": \"my prompt\"}", "\"input\" : \"my prompt\"", " "] {
+            assert_eq!(displayable_provider_text(echoed), None, "{echoed}");
+        }
+        assert_eq!(displayable_provider_text(&"长".repeat(900)).unwrap().chars().count(), 301);
+        // A later failure without a message must not show the previous one.
+        note_provider_message(410, &summary, None);
+        assert_eq!(provider_message_for(&format!("Model API error 410: {summary}")), None);
+    }
+
     #[test]
     fn training_policy_rejection_keeps_only_the_safe_reason_and_code() {
         let body = serde_json::json!({"error": {

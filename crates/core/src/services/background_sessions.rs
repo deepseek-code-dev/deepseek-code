@@ -1601,6 +1601,10 @@ pub struct WorkerFailure {
     pub attempts: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retries: Option<u32>,
+    /// The provider's own cleaned words, only for the user's error box. Never
+    /// part of `summary`, which reaches logs, parents and the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_message: Option<String>,
 }
 
 impl WorkerFailure {
@@ -1614,6 +1618,7 @@ impl WorkerFailure {
                 http: failure.status(),
                 attempts: failure.attempts(),
                 retries: failure.retries(),
+                provider_message: None,
             },
             None => Self {
                 // Already sanitized: credentials, URLs and nested causes.
@@ -1623,6 +1628,7 @@ impl WorkerFailure {
                 http: None,
                 attempts: None,
                 retries: None,
+                provider_message: None,
             },
         }
     }
@@ -1631,8 +1637,19 @@ impl WorkerFailure {
 /// A worker in a background task records the failure for its supervisor.
 /// Only this task's own directory is written; nothing is copied from output.
 pub fn record_worker_failure(directory: &Path, error: &anyhow::Error) -> Result<()> {
-    let failure = WorkerFailure::from_error(error);
+    let mut failure = WorkerFailure::from_error(error);
+    failure.provider_message = crate::performance::provider_message_for(&failure.summary);
     save(&directory.join(FAILURE_FILE), &failure)
+}
+
+/// What the provider said about the failure in `diagnostic`, for display only.
+pub fn provider_message(root: &Path, id: &str, diagnostic: &str) -> Option<String> {
+    let bytes = std::fs::read(directory(root, id).ok()?.join(FAILURE_FILE)).ok()?;
+    let failure: WorkerFailure = serde_json::from_slice(&bytes).ok()?;
+    let summary = failure.summary.trim();
+    (!summary.is_empty() && diagnostic.contains(summary))
+        .then_some(failure.provider_message)
+        .flatten()
 }
 
 fn read_worker_failure(dir: &Path) -> Option<String> {
