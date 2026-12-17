@@ -1422,12 +1422,15 @@ pub fn owned_jobs(root: &Path, parent: &str) -> Result<Vec<Job>> {
 
 /// Jobs owned by this parent whose worker may still be running. A one-shot
 /// frontend waits for these and a foreground `sleep` cannot replace that wait.
+/// A foreground job in the parent's own session is the parent's current turn,
+/// not work that the turn could wait for.
 pub fn owned_running_jobs(root: &Path, parent: &str) -> Result<Vec<Job>> {
     let jobs = owned_jobs(root, parent)?;
     Ok(jobs
         .into_iter()
         .filter(|job| {
             matches!(job.status.as_str(), "starting" | "running")
+                && !(job.foreground && job.session_id == parent)
                 && job_process_may_be_alive(job)
         })
         .collect())

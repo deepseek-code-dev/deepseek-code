@@ -44,7 +44,7 @@ impl Fault {
 
     fn guidance(self) -> &'static str {
         match self {
-            Self::SharedService => "Do not stop or restart the shared Browser service. Inspect your own task only; leave other controllers and profiles intact.",
+            Self::SharedService => "Do not stop or restart the shared Browser service unless this session started it. For a service this session started, run `dsb server stop` or `dsb server restart` without `--force`; dsb refuses while tasks are active, so close your own tasks first. If a service you did not start is stuck, start your own on another port (`dsb server start --port N`). Leave other controllers and profiles intact.",
             Self::VaultLocked => "Ask the user to unlock /vault locally before retrying. Stop Vault-dependent operations and wait for the user. Do not create a temporary Vault or run unrelated diagnostics. Never request plaintext credentials or switch shells to bypass the lock.",
             Self::VaultContext => "Use an authorized local foreground Brush call or Browser args. If already in the foreground, ask the user to check /vault locally and submit a new prompt after unlocking. Stop Vault-dependent operations and wait for the user. Do not create a temporary Vault or run unrelated diagnostics. Do not disable the sandbox, switch to a PTY, or ask for secrets.",
             Self::OutcomeUnknown => "The previous Browser action may have completed. Do not resubmit. Check the bound page with Browser({\"code\":\"return await page.evaluate(() => location.origin)\",\"ensure_page\":false}), then verify the business result without exposing secrets.",
@@ -101,16 +101,6 @@ impl Recovery {
     /// Serial preparation precedes parallel execution. Reserve the remaining
     /// retry now, so two siblings cannot both spend the last attempt.
     fn guard(&mut self, name: &str, input: &Value, cwd: &str) -> Option<Fault> {
-        let service_command = match name {
-            "Bash" => input["command"]
-                .as_str()
-                .is_some_and(manages_shared_browser),
-            "Browser" => input["code"].as_str().is_some_and(closes_shared_browser),
-            _ => false,
-        };
-        if service_command {
-            return Some(Fault::SharedService);
-        }
         if name == "Browser" && self.inspect_browser {
             if browser_inspection(input) {
                 return None;
@@ -274,7 +264,163 @@ fn manages_shared_browser(command: &str) -> bool {
     })
 }
 
+/// A Browser service this session launched. `dsb` prints the address and PID
+/// only when it started the process itself, not when one was already running.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct OwnedBrowser {
+    port: u16,
+    /// Started without `--port`, so commands without it reach this service.
+    default: bool,
+    pid: u32,
+}
+
+/// The `dsb server <action>` calls in a command, with their explicit port.
+fn dsb_server_actions(command: &str) -> Vec<(String, Option<String>, Vec<String>)> {
+    split_shell_segments(command)
+        .into_iter()
+        .filter_map(|words| {
+            let dsb = words.iter().position(|word| {
+                matches!(word.rsplit(['/', '\\']).next(), Some("dsb" | "dsb.exe"))
+            })?;
+            let args = words[dsb + 1..].to_vec();
+            let server = args.iter().position(|word| word == "server")?;
+            let action = args[server + 1..]
+                .iter()
+                .find(|word| {
+                    matches!(word.as_str(), "start" | "stop" | "restart" | "wipe-profile")
+                })?
+                .clone();
+            let port = args.iter().enumerate().find_map(|(i, word)| {
+                word.strip_prefix("--port=")
+                    .map(str::to_owned)
+                    .or_else(|| (word == "--port").then(|| args.get(i + 1).cloned())?)
+            });
+            Some((action, port, args))
+        })
+        .collect()
+}
+
+/// Whether every service command stops or restarts a service in `owned`.
+/// `--force` would also end tasks of other sessions, which dsb cannot tell apart.
+fn manages_only_owned(command: &str, owned: &[OwnedBrowser]) -> bool {
+    // These select another service or profile than the recorded one.
+    if command.contains("DSB_") || command.contains("--base-url") {
+        return false;
+    }
+    let managed = split_shell_segments(command)
+        .iter()
+        .filter(|words| manages_shared_browser(&words.join(" ")))
+        .count();
+    let actions: Vec<_> = dsb_server_actions(command)
+        .into_iter()
+        .filter(|(action, ..)| action != "start")
+        .collect();
+    managed > 0
+        && managed == actions.len()
+        && actions.iter().all(|(action, port, args)| {
+            matches!(action.as_str(), "stop" | "restart")
+                && !args.iter().any(|word| word.starts_with("--force"))
+                && owned.iter().any(|service| match port {
+                    Some(port) => port.parse() == Ok(service.port),
+                    None => service.default,
+                })
+        })
+}
+
+/// Services a successful command reports as launched by itself.
+fn launched_browsers(command: &str, output: &str) -> Vec<OwnedBrowser> {
+    static READY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"服务已就绪[:：]https?://[^\s:/]+:(\d+)\(pid (\d+)").unwrap()
+    });
+    let actions = dsb_server_actions(command);
+    if !actions
+        .iter()
+        .any(|(action, ..)| matches!(action.as_str(), "start" | "restart"))
+    {
+        return Vec::new();
+    }
+    READY
+        .captures_iter(output)
+        .filter_map(|found| {
+            let port = found[1].parse().ok()?;
+            Some(OwnedBrowser {
+                port,
+                default: !actions
+                    .iter()
+                    .any(|(_, explicit, _)| explicit.as_deref() == Some(&found[1])),
+                pid: found[2].parse().ok()?,
+            })
+        })
+        .collect()
+}
+
 impl ToolLoopExecutor {
+    /// Kept outside the turn: the engine process may be replaced between turns.
+    fn owned_browsers_path(&self) -> Option<std::path::PathBuf> {
+        let root = self
+            .search_config_path
+            .as_deref()
+            .and_then(crate::data_layout::data_root_of)?;
+        let session = self.conv_id.as_deref()?;
+        Some(
+            root.join("state/browser-services")
+                .join(format!("{session}.json")),
+        )
+    }
+
+    fn owned_browsers(&self) -> Vec<OwnedBrowser> {
+        let mut owned: Vec<OwnedBrowser> = self
+            .owned_browsers_path()
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        owned.retain(|service| !crate::services::session_worker::process_exited(service.pid));
+        owned
+    }
+
+    fn manages_foreign_browser(&self, name: &str, input: &Value) -> bool {
+        match name {
+            "Bash" => input["command"].as_str().is_some_and(|command| {
+                manages_shared_browser(command)
+                    && !manages_only_owned(command, &self.owned_browsers())
+            }),
+            "Browser" => input["code"].as_str().is_some_and(closes_shared_browser),
+            _ => false,
+        }
+    }
+
+    pub(super) fn record_launched_browser(
+        &self,
+        name: &str,
+        input: &Value,
+        result: &Result<Value>,
+    ) {
+        let (Some(command), Ok(result)) = (input["command"].as_str(), result) else {
+            return;
+        };
+        if name != "Bash" || !command.contains("dsb") {
+            return;
+        }
+        let output = format!(
+            "{}\n{}",
+            result["stdout"].as_str().unwrap_or_default(),
+            result["stderr"].as_str().unwrap_or_default()
+        );
+        let launched = launched_browsers(command, &output);
+        let Some(path) = self.owned_browsers_path().filter(|_| !launched.is_empty()) else {
+            return;
+        };
+        let mut owned = self.owned_browsers();
+        owned.retain(|old| launched.iter().all(|new| new.port != old.port));
+        owned.extend(launched);
+        let saved = std::fs::create_dir_all(path.parent().unwrap())
+            .map_err(anyhow::Error::from)
+            .and_then(|()| Ok(std::fs::write(&path, serde_json::to_vec(&owned)?)?));
+        if let Err(error) = saved {
+            tracing::warn!(%error, "Recording the Browser service this session started");
+        }
+    }
+
     pub(super) fn recovery_cwd(&self, name: &str, input: &Value) -> String {
         if is_foreground_bash_call(name, input) {
             self.shell_result_cwd()
@@ -292,6 +438,9 @@ impl ToolLoopExecutor {
     ) -> Option<String> {
         let fault = self.vault_guard(name, input, id).or_else(|| {
             let cwd = self.recovery_cwd(name, input);
+            if self.manages_foreign_browser(name, input) {
+                return Some(Fault::SharedService);
+            }
             self.recovery.guard(name, input, &cwd)
         })?;
         self.recovery.pending.insert(fault);

@@ -239,7 +239,12 @@ async fn prompt_picker_panels_and_focus_share_one_owner() {
     key(&mut tty, b"\x1b[B ", b"Show disabled").await;
     key(&mut tty, b"\r", b"Disabled plugins").await;
     // The list defers usage totals, so wait for the enabled mark itself.
-    key(&mut tty, b"\x1b[B\x1b[B ", "\u{2714} owner-plugin".as_bytes()).await;
+    key(
+        &mut tty,
+        b"\x1b[B\x1b[B ",
+        "\u{2714} owner-plugin".as_bytes(),
+    )
+    .await;
     key(&mut tty, b"\x1b", b"\x1b[?2004h").await;
     tty.wait_output(PROMPT, true).await;
     assert_eq!(
@@ -507,6 +512,37 @@ async fn crash_takeover(in_flight: bool, separate_session: bool) {
     for (pid, _) in children {
         assert!(worker::process_exited(pid));
     }
+}
+
+// `detach: true` promises that the service outlives the call. The worker that
+// started it retires after ten idle minutes or with the frontend.
+#[tokio::test]
+async fn detached_service_outlives_its_worker() {
+    let fixture = OwnerFixture::new().await;
+    let mut cli = portable_pty::CommandBuilder::new(test_cli_executable());
+    cli.args(["--allowed-tools", "Bash"]);
+    let mut tty = fixture.launch(cli).await;
+    repl(&mut tty, "start detached service", b"worker result").await;
+    let host = fixture.worker();
+    let pid: u32 = fs::read_to_string(fixture.temp.path().join("work/service.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let server = fixture.starts()[0].0;
+    tty.submit("/exit", false).await;
+    tty.wait_success().await;
+    let stopped = fixture.worker().status == "stopped"
+        && worker::process_exited(host.child_pid.unwrap())
+        && worker::process_exited(host.supervisor_pid.unwrap());
+    let survived = !worker::process_exited(pid);
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    assert!(stopped, "the worker did not retire cleanly");
+    assert!(survived, "the detached service stopped with its worker");
+    assert!(
+        worker::process_exited(server),
+        "the MCP server kept running"
+    );
 }
 
 #[tokio::test]

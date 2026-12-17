@@ -17,6 +17,9 @@ mod fences;
 pub(crate) use fences::drain_predecessors;
 
 const INSTANCE_ENV: &str = "DEEPSEEK_CODE_MCP_INSTANCE";
+/// Names the worker whose engine started a process. Children inherit it, so a
+/// service that moved to a session of its own can be told from an orphan.
+const WORKER_OWNER_ENV: &str = "DEEPSEEK_CODE_WORKER_OWNER";
 const TERM_GRACE: Duration = Duration::from_millis(250);
 const STOP_BOUND: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(10);
@@ -64,6 +67,8 @@ pub fn init_worker_mcp(
         id: owner_uuid(worker_id),
         supervisor_pid,
     };
+    // Replaces the value of an outer worker when dcl runs inside dcl.
+    std::env::set_var(WORKER_OWNER_ENV, owner.id.to_string());
     anyhow::ensure!(
         OWNER.set(owner).is_ok(),
         "MCP process owner already initialized"
@@ -406,16 +411,25 @@ fn check_deadline(deadline: Instant) -> io::Result<()> {
 }
 
 enum Scope<'a> {
-    Instance { entry: &'a str, launcher: i32 },
-    Worker { prefix: &'a str },
-    Predecessor { entry: &'a str },
+    Instance {
+        entry: &'a str,
+        launcher: i32,
+    },
+    Worker {
+        prefix: &'a str,
+        owner: &'a str,
+        engine: i32,
+    },
+    Predecessor {
+        entry: &'a str,
+    },
 }
 
 impl Scope<'_> {
     fn matches(&self, env: &[u8]) -> bool {
         match self {
             Self::Instance { entry, .. } | Self::Predecessor { entry } => env == entry.as_bytes(),
-            Self::Worker { prefix } => env.starts_with(prefix.as_bytes()),
+            Self::Worker { prefix, .. } => env.starts_with(prefix.as_bytes()),
         }
     }
 
@@ -424,6 +438,35 @@ impl Scope<'_> {
             Self::Instance { launcher, .. } => Some(*launcher),
             Self::Worker { .. } | Self::Predecessor { .. } => None,
         }
+    }
+
+    /// A service that left the engine's session on purpose (`Bash(detach: true)`
+    /// or a daemon such as the dsb backend) outlives the worker. Everything that
+    /// belongs to an MCP server stops, whatever session it runs in.
+    fn outlives(&self, pid: i32) -> bool {
+        let Self::Worker {
+            prefix,
+            owner,
+            engine,
+        } = self
+        else {
+            return false;
+        };
+        let session = unsafe { libc::getsid(pid) };
+        if session <= 0 || session == *engine {
+            return false;
+        }
+        let Ok(env) = proc_file(pid, "environ") else {
+            return false;
+        };
+        let mut owned = false;
+        for entry in env.split(|&b| b == 0) {
+            if entry.starts_with(prefix.as_bytes()) {
+                return false;
+            }
+            owned |= entry == owner.as_bytes();
+        }
+        owned
     }
 }
 
@@ -458,6 +501,7 @@ fn drain(
                         members.0.insert(pid, s.birth);
                     }
                 }
+                members.0.retain(|&pid, _| !scope.outlives(pid));
             }
             let signal = if start.elapsed() < TERM_GRACE {
                 libc::SIGTERM
@@ -572,33 +616,45 @@ impl Tracker {
 
 /// After engine death the supervisor has no connector handles. Its worker UUID
 /// covers every instance, even one whose launcher exited before registration.
-pub(crate) fn drain_worker(worker_id: &str, session_dir: &std::path::Path) -> anyhow::Result<()> {
+pub(crate) fn drain_worker(
+    worker_id: &str,
+    session_dir: &std::path::Path,
+    engine: i32,
+) -> anyhow::Result<()> {
     let owner = owner_uuid(worker_id);
     let prefix = worker_prefix(owner);
+    let owner_entry = format!("{WORKER_OWNER_ENV}={owner}");
+    let scope = || Scope::Worker {
+        prefix: &prefix,
+        owner: &owner_entry,
+        engine,
+    };
     let mut members = Members::default();
-    let result = drain(
-        &mut members,
-        Scope::Worker { prefix: &prefix },
-        &Kernel,
-        |deadline| {
-            // ECHILD confirms the kernel finished reparenting the worker's children.
-            loop {
-                check_deadline(deadline)?;
-                match unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } {
-                    0 => return Ok(false),
-                    -1 => {
-                        let error = io::Error::last_os_error();
-                        return if error.raw_os_error() == Some(libc::ECHILD) {
-                            Ok(true)
-                        } else {
-                            Err(error)
-                        };
-                    }
-                    _ => {}
+    let result = drain(&mut members, scope(), &Kernel, |deadline| {
+        // ECHILD confirms the kernel finished reparenting the worker's children.
+        loop {
+            check_deadline(deadline)?;
+            match unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } {
+                // Only services that outlive the worker may remain. They
+                // move to init when this supervisor exits.
+                0 => {
+                    let scope = scope();
+                    return Ok(children(std::process::id() as i32, deadline)?
+                        .into_iter()
+                        .all(|pid| scope.outlives(pid)));
                 }
+                -1 => {
+                    let error = io::Error::last_os_error();
+                    return if error.raw_os_error() == Some(libc::ECHILD) {
+                        Ok(true)
+                    } else {
+                        Err(error)
+                    };
+                }
+                _ => {}
             }
-        },
-    );
+        }
+    });
     fences::supervisor_finished(session_dir, owner, &members, result.is_ok())?;
     Ok(result?)
 }
@@ -632,9 +688,58 @@ mod tests {
         let token = instance_token(owner_uuid(worker), Uuid::new_v4());
         let entry = format!("{INSTANCE_ENV}={token}");
         let prefix = worker_prefix(owner_uuid(worker));
-        assert!(Scope::Worker { prefix: &prefix }.matches(entry.as_bytes()));
+        let scope = |prefix| Scope::Worker {
+            prefix,
+            owner: "",
+            engine: 0,
+        };
+        assert!(scope(&prefix).matches(entry.as_bytes()));
         let other = worker_prefix(owner_uuid("another-free-form-worker"));
-        assert!(!Scope::Worker { prefix: &other }.matches(entry.as_bytes()));
+        assert!(!scope(&other).matches(entry.as_bytes()));
+    }
+
+    #[test]
+    fn only_a_service_in_its_own_session_outlives_the_worker() {
+        use std::os::unix::process::CommandExt;
+        let owner = owner_uuid("outliving-worker").to_string();
+        let prefix = worker_prefix(owner_uuid("outliving-worker"));
+        let entry = format!("{WORKER_OWNER_ENV}={owner}");
+        let engine = unsafe { libc::getsid(0) };
+        let scope = Scope::Worker {
+            prefix: &prefix,
+            owner: &entry,
+            engine,
+        };
+        let outlives = |own_session: bool, env: &[(&str, &str)]| {
+            let mut command = std::process::Command::new("sleep");
+            command.arg("30").env_remove(WORKER_OWNER_ENV);
+            command.envs(env.iter().copied());
+            if own_session {
+                unsafe {
+                    command.pre_exec(|| {
+                        if libc::setsid() < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+            }
+            let mut child = command.spawn().unwrap();
+            let result = scope.outlives(child.id() as i32);
+            child.kill().unwrap();
+            child.wait().unwrap();
+            result
+        };
+        let ours = (WORKER_OWNER_ENV, owner.as_str());
+        let token = format!("{owner}:{}", Uuid::new_v4());
+        assert!(outlives(true, &[ours]));
+        assert!(!outlives(false, &[ours]), "still in the engine's session");
+        assert!(!outlives(true, &[]), "an orphan without a known origin");
+        assert!(!outlives(true, &[(WORKER_OWNER_ENV, "another-worker")]));
+        assert!(
+            !outlives(true, &[ours, (INSTANCE_ENV, &token)]),
+            "an MCP server may not escape through its own session"
+        );
     }
 
     struct Denied {

@@ -27,6 +27,74 @@ fn only_real_commands_targeting_shared_browser_are_protected() {
 }
 
 #[test]
+fn a_session_may_stop_only_the_browser_service_it_started() {
+    let ready = "服务已就绪:http://127.0.0.1:10049(pid 4242,jar /x/playwright-server.jar)";
+    let other = "服务已就绪:http://127.0.0.1:10050(pid 4243,jar /x/playwright-server.jar)";
+    let default = launched_browsers(
+        "export A=1 && dsb server start --repo-dir /x 2>&1 | tail -30",
+        ready,
+    );
+    assert_eq!(
+        (default[0].port, default[0].pid, default[0].default),
+        (10049, 4242, true)
+    );
+    for command in [
+        "dsb server stop --repo-dir /x 2>&1 | tail -5; dsb server start --repo-dir /x",
+        "dsb server restart --when-idle",
+        "/usr/local/bin/dsb server stop --port 10049",
+    ] {
+        assert!(manages_only_owned(command, &default), "{command}");
+        assert!(!manages_only_owned(command, &[]), "{command}");
+    }
+    for command in [
+        "dsb server stop --force",
+        "dsb server stop --port 10050",
+        "dsb server stop; dsb server stop --port=10050",
+        "dsb server wipe-profile --yes",
+        "dsb server stop; pkill -f deepseek-browser-use",
+        "DSB_BASE_URL=http://localhost:10050 dsb server stop",
+        "dsb --base-url http://localhost:10050 server stop",
+        "dsb close --close-browser",
+    ] {
+        assert!(!manages_only_owned(command, &default), "{command}");
+    }
+    // A service on an explicit port is not what a command without one reaches.
+    let second = launched_browsers("dsb server start --port 10050", other);
+    assert!(manages_only_owned("dsb server stop --port 10050", &second));
+    assert!(!manages_only_owned("dsb server stop", &second));
+    // Printing the text, or finding a running service, starts nothing.
+    assert!(launched_browsers("cat dsb.log", ready).is_empty());
+    assert!(launched_browsers(
+        "dsb server start",
+        "服务已在运行:http://localhost:10049(端口 10049)"
+    )
+    .is_empty());
+}
+
+#[tokio::test]
+async fn an_owned_browser_service_is_remembered_until_its_process_ends() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (ex, _rx, _manager) = auto_permission_tests::executor(dir.path(), "http://127.0.0.1:1");
+    let stop = json!({"command":"dsb server stop"});
+    let start = json!({"command":"dsb server start"});
+    assert!(ex.manages_foreign_browser("Bash", &stop));
+    let report = |pid: u32| {
+        Ok(
+            json!({"stdout":format!("服务已就绪:http://127.0.0.1:10049(pid {pid},jar a.jar)"),"stderr":""}),
+        )
+    };
+    ex.record_launched_browser("Bash", &start, &report(std::process::id()));
+    assert!(!ex.manages_foreign_browser("Bash", &stop));
+    let mut ended = std::process::Command::new("node")
+        .args(["-e", ""])
+        .spawn()?;
+    ended.wait()?;
+    ex.record_launched_browser("Bash", &start, &report(ended.id()));
+    assert!(ex.manages_foreign_browser("Bash", &stop));
+    Ok(())
+}
+
+#[test]
 fn failures_are_keyed_by_action_and_reserve_the_last_retry() {
     let mut state = Recovery::default();
     let args = json!({"command":"false"});

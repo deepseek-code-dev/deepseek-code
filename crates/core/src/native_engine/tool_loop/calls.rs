@@ -859,6 +859,7 @@ impl ToolLoopExecutor {
         // Classify the actual body result before formatting, spill or post-tool hooks.
         let cwd = self.recovery_cwd(tool_name, tool_input);
         let fault = self.recovery.observe(tool_name, tool_input, &cwd, &result);
+        self.record_launched_browser(tool_name, tool_input, &result);
         let mut value = match result {
             Ok(value) => value,
             Err(error) => {

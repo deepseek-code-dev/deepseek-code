@@ -1534,7 +1534,11 @@ fn supervise(dir: &Path, worker: &mut Worker) -> Result<()> {
                 std::thread::sleep(Duration::from_secs(1));
             }
             #[cfg(target_os = "linux")]
-            if let Err(error) = crate::mcp::process::drain_worker(&self.1, self.2.parent().unwrap()) {
+            if let Err(error) = crate::mcp::process::drain_worker(
+                &self.1,
+                self.2.parent().unwrap(),
+                self.0.id() as i32,
+            ) {
                 let message = format!("MCP worker {} could not be stopped: {error}", self.1);
                 tracing::error!("{message}");
                 // The detached supervisor has no stderr subscriber.

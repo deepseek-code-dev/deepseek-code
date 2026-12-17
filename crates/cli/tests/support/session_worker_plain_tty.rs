@@ -17,11 +17,19 @@ pub(super) fn provider_reply(body: &Value) -> Option<axum::response::Response> {
                 .into_response(),
         );
     }
-    if prompt != "request gated write" {
-        return None;
-    }
+    let (name, arguments) = match prompt.as_str() {
+        "request gated write" => (
+            "Write",
+            json!({"file_path":"gated.txt","content":"approved"}),
+        ),
+        "start detached service" => (
+            "Bash",
+            json!({"command":"/bin/sh -c 'echo $$ > service.pid; exec sleep 300'","detach":true}),
+        ),
+        _ => return None,
+    };
     let call = json!({"index":0,"id":"gated-write","type":"function","function":{
-        "name":"Write", "arguments":json!({"file_path":"gated.txt","content":"approved"}).to_string()
+        "name":name, "arguments":arguments.to_string()
     }});
     let delta = json!({"choices":[{"index":0,"delta":{"tool_calls":[call]},"finish_reason":null}]});
     let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});

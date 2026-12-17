@@ -176,6 +176,32 @@ mod tests {
         })
         .await
         .is_none());
+        // The turn that runs the command is a job too, but never its own wait.
+        let mut turn: crate::services::background_sessions::Job =
+            serde_json::from_value(serde_json::json!({
+                "id": uuid::Uuid::new_v4().to_string(), "foreground": true,
+                "parent_session_id": "turn", "session_id": "turn", "title": "Continue",
+                "status": "running", "supervisor_pid": std::process::id(),
+                "child_pid": std::process::id(),
+                "started_ms": crate::services::background_sessions::now(),
+                "heartbeat_ms": crate::services::background_sessions::now(),
+                "finished_ms": null, "exit_code": null, "error": null
+            }))
+            .unwrap();
+        let session = uuid::Uuid::new_v4().to_string();
+        turn.parent_session_id = session.clone();
+        turn.session_id = session.clone();
+        let jobs = root.path().join("tasks/background").join(&turn.id);
+        std::fs::create_dir_all(&jobs).unwrap();
+        let save = |job: &crate::services::background_sessions::Job| {
+            std::fs::write(jobs.join("state.json"), serde_json::to_vec(job).unwrap()).unwrap()
+        };
+        save(&turn);
+        assert!(running(root.path(), &session).is_empty());
+        turn.foreground = false;
+        turn.session_id = uuid::Uuid::new_v4().to_string();
+        save(&turn);
+        assert_eq!(running(root.path(), &session).len(), 1);
         // Outside an engine session the guard has no owner to protect.
         assert!(foreground_wait_refusal("sleep 30").is_none());
     }
