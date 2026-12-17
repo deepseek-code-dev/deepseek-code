@@ -6,13 +6,14 @@
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
-use super::database::{default_store_path, find_on_path, open_store};
+use super::connections::{default_path as default_store_path, open};
+use super::database::find_on_path;
 use super::database::{optional_non_empty, require_non_empty};
 use super::ToolDefinition;
 
@@ -25,7 +26,7 @@ const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const ASKPASS_ENV: &str = "DEEPSEEK_CODE_SSH_PASSWORD";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Profile {
+pub(super) struct Profile {
     name: String,
     host: String,
     port: Option<u16>,
@@ -122,21 +123,15 @@ pub(super) fn run_askpass_from_env() -> Option<i32> {
     Some(0)
 }
 
-fn open(store_path: &Path) -> Result<Connection> {
-    let conn = open_store(store_path)?;
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS ssh_connections (
-             name TEXT PRIMARY KEY,
-             host TEXT NOT NULL,
-             port INTEGER,
-             username TEXT,
-             password TEXT,
-             identity_file TEXT,
-             updated_at TEXT NOT NULL
-         );",
-    )?;
-    Ok(conn)
-}
+pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS ssh_connections (
+    name TEXT PRIMARY KEY,
+    host TEXT NOT NULL,
+    port INTEGER,
+    username TEXT,
+    password TEXT,
+    identity_file TEXT,
+    updated_at TEXT NOT NULL
+);";
 
 const COLUMNS: &str = "name, host, port, username, password, identity_file";
 
@@ -151,8 +146,8 @@ fn read_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
     })
 }
 
-fn save(store_path: &Path, profile: &Profile) -> Result<()> {
-    open(store_path)?.execute(
+pub(super) fn insert(conn: &Connection, profile: &Profile) -> Result<()> {
+    conn.execute(
         "INSERT OR REPLACE INTO ssh_connections
              (name, host, port, username, password, identity_file, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -191,7 +186,7 @@ fn list(store_path: &Path) -> Result<Vec<Value>> {
     rows.map(|row| Ok(row?.describe())).collect()
 }
 
-fn profile_from_input(input: &Value, cwd: &str) -> Result<Profile> {
+pub(super) fn profile_from_input(input: &Value, cwd: &str) -> Result<Profile> {
     let mut host = require_non_empty(input, "host")?;
     let mut username = optional_non_empty(input, "username");
     if let (None, Some((user, rest))) = (username, host.rsplit_once('@')) {
@@ -367,7 +362,7 @@ async fn execute_with_store(store_path: &Path, input: Value, cwd: &str) -> Resul
     match optional_non_empty(&input, "action").unwrap_or("run") {
         "save" => {
             let profile = profile_from_input(&input, cwd)?;
-            save(store_path, &profile)?;
+            insert(&open(store_path)?, &profile)?;
             let mut saved = profile.describe();
             saved["status"] = json!("saved");
             Ok(saved)
@@ -380,7 +375,9 @@ async fn execute_with_store(store_path: &Path, input: Value, cwd: &str) -> Resul
             let wanted = host.rsplit('@').next().unwrap_or(host);
             connections.retain(|profile| {
                 ["name", "host"].into_iter().any(|key| {
-                    profile[key].as_str().is_some_and(|v| v.eq_ignore_ascii_case(wanted))
+                    profile[key]
+                        .as_str()
+                        .is_some_and(|v| v.eq_ignore_ascii_case(wanted))
                 })
             });
             if connections.is_empty() {
@@ -435,7 +432,7 @@ mod tests {
     #[tokio::test]
     async fn profiles_are_saved_listed_without_passwords_and_deleted() {
         let dir = tempfile::tempdir().unwrap();
-        let store = dir.path().join("db_connections.sqlite");
+        let store = dir.path().join("connections.sqlite");
         let cwd = dir.path().to_string_lossy().into_owned();
         let call = |input: Value| execute_with_store(&store, input, &cwd);
 
@@ -451,12 +448,16 @@ mod tests {
         .await
         .unwrap();
         for wanted in ["BUILD", "keys", "me@build"] {
-            let one = call(json!({"action": "list", "host": wanted})).await.unwrap();
+            let one = call(json!({"action": "list", "host": wanted}))
+                .await
+                .unwrap();
             assert_eq!(one["connections"].as_array().unwrap().len(), 1, "{one}");
             assert_eq!(one["connections"][0]["name"], "keys");
         }
         // Looking for an unsaved host must not reveal the saved ones.
-        let none = call(json!({"action": "list", "host": "10.0.0.2"})).await.unwrap();
+        let none = call(json!({"action": "list", "host": "10.0.0.2"}))
+            .await
+            .unwrap();
         assert_eq!(
             none,
             json!({"connections": [], "message": "No saved connection for `10.0.0.2`."})

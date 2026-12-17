@@ -342,6 +342,8 @@ impl ToolLoopExecutor {
         self.session_reminders.resident_indexes = index;
         self.session_reminders.skills =
             crate::services::turn_context::invoked_skills_reminder(&entries, &messages);
+        self.session_reminders.persistent_mode =
+            crate::services::persistent_mode::compacted(&entries, &messages);
         self.context_reminders =
             crate::prompt::first_message_reminders(self.session_reminders.clone());
         if let Some(window) = self.in_flight_window.as_mut().filter(|_| indexes_changed) {

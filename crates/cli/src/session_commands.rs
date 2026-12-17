@@ -612,6 +612,7 @@ pub async fn handle(
             ensure!(!recap.is_empty(), "Model returned an empty recap");
             command_println!("{recap}");
         }
+        "/persistent" => persistent_mode(session, argument)?,
         "/goal" => {
             use deepseek_code_core::services::session_goals as goals;
             migrate_goal(session)?;
@@ -640,6 +641,48 @@ pub async fn handle(
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+/// Saves the mode; the engine tells the model with the next message.
+fn persistent_mode(session: &Session, argument: &str) -> Result<()> {
+    use crate::terminal::picker::{self, Entry, Picker};
+    use deepseek_code_core::db::session_store::settings::PERSISTENT_MODE;
+    let shard = session.selected_session()?;
+    let current = shard.read(|r| r.setting(PERSISTENT_MODE))?.unwrap_or(false);
+    let wanted = match argument {
+        "on" => true,
+        "off" => false,
+        "" if picker::available() => {
+            let entry = |title: &str, detail: &str| Entry {
+                title: title.into(),
+                detail: detail.into(),
+            };
+            let entries = [
+                entry("On", "finish the task and its follow-up; authorization you give stays valid"),
+                entry("Off", "the usual behavior"),
+            ];
+            let picked = Picker {
+                heading: "Persistent mode",
+                subtitle: Some("For this session. Tool permissions stay as set in /permissions."),
+                entries: &entries,
+                search: false,
+                hint: "Enter to select \u{b7} Esc to cancel",
+                selected: usize::from(!current),
+            }
+            .run()?;
+            match picked {
+                Some(index) => index == 0,
+                None => return Ok(()),
+            }
+        }
+        "" => current,
+        _ => anyhow::bail!("Usage: /persistent [on|off]"),
+    };
+    if wanted != current {
+        shard.write(|w| w.set_setting(PERSISTENT_MODE, &wanted))?;
+    }
+    command_eprintln!("Persistent mode is {}.", if wanted { "on" } else { "off" });
+    Ok(())
 }
 
 pub fn is_goal_clear(argument: &str) -> bool {

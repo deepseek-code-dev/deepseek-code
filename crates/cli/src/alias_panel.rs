@@ -15,26 +15,46 @@ const FIELDS: [&str; 3] = ["name", "description", "prompt"];
 const PROMPT: usize = 2;
 
 #[derive(Default)]
-struct Field {
-    chars: Vec<char>,
-    cursor: usize,
+pub(crate) struct Field {
+    pub(crate) chars: Vec<char>,
+    pub(crate) cursor: usize,
 }
 
 impl Field {
-    fn new(text: &str) -> Self {
+    pub(crate) fn new(text: &str) -> Self {
         let chars: Vec<char> = text.chars().collect();
         Self {
             cursor: chars.len(),
             chars,
         }
     }
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         self.chars.iter().collect()
     }
-    fn insert(&mut self, text: &str) {
+    pub(crate) fn insert(&mut self, text: &str) {
         for ch in text.chars() {
             self.chars.insert(self.cursor, ch);
             self.cursor += 1;
+        }
+    }
+    /// The keys that edit one line of text.
+    pub(crate) fn key(&mut self, key: KeyEvent) {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Right => self.cursor = (self.cursor + 1).min(self.chars.len()),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.chars.len(),
+            KeyCode::Backspace if self.cursor > 0 => {
+                self.cursor -= 1;
+                self.chars.remove(self.cursor);
+            }
+            KeyCode::Delete if self.cursor < self.chars.len() => {
+                self.chars.remove(self.cursor);
+            }
+            KeyCode::Char('u') if control => *self = Self::default(),
+            KeyCode::Char(ch) if !control => self.insert(&ch.to_string()),
+            _ => {}
         }
     }
 }
@@ -221,10 +241,7 @@ impl Panel {
                 ""
             };
             let padding = " ".repeat(column - name.width());
-            let description = description
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
+            let description = description.split_whitespace().collect::<Vec<_>>().join(" ");
             let marker = if index == selected { ">" } else { " " };
             lines.push((
                 clipped(
@@ -359,20 +376,22 @@ impl Panel {
                 };
                 match key.code {
                     KeyCode::Esc => self.view = View::List,
-                    KeyCode::Enter => match save(&self.data_dir, &self.workspace, form) {
-                        Ok(name) => {
-                            self.view = View::List;
-                            self.filter.clear();
-                            self.reload()?;
-                            self.selected = self
+                    KeyCode::Enter => {
+                        match save(&self.data_dir, &self.workspace, form) {
+                            Ok(name) => {
+                                self.view = View::List;
+                                self.filter.clear();
+                                self.reload()?;
+                                self.selected = self
                                 .rows
                                 .iter()
                                 .position(|row| matches!(row, Row::Saved(alias) if alias.name == name))
                                 .unwrap_or(0);
-                            self.notice = Some((format!("Saved /{name}"), TextStyle::Success));
+                                self.notice = Some((format!("Saved /{name}"), TextStyle::Success));
+                            }
+                            Err(error) => form.error = Some(format!("{error:#}")),
                         }
-                        Err(error) => form.error = Some(format!("{error:#}")),
-                    },
+                    }
                     KeyCode::Tab => form.field = (form.field + 1) % FIELDS.len(),
                     KeyCode::BackTab => form.field = (form.field + FIELDS.len() - 1) % FIELDS.len(),
                     KeyCode::Up => match vertical(field, false) {
@@ -383,20 +402,7 @@ impl Panel {
                         Some(cursor) => field.cursor = cursor,
                         None => form.field = (form.field + 1).min(PROMPT),
                     },
-                    KeyCode::Left => field.cursor = field.cursor.saturating_sub(1),
-                    KeyCode::Right => field.cursor = (field.cursor + 1).min(field.chars.len()),
-                    KeyCode::Home => field.cursor = 0,
-                    KeyCode::End => field.cursor = field.chars.len(),
-                    KeyCode::Backspace if field.cursor > 0 => {
-                        field.cursor -= 1;
-                        field.chars.remove(field.cursor);
-                    }
-                    KeyCode::Delete if field.cursor < field.chars.len() => {
-                        field.chars.remove(field.cursor);
-                    }
-                    KeyCode::Char('u') if control => *field = Field::default(),
-                    KeyCode::Char(ch) if !control => field.insert(&ch.to_string()),
-                    _ => {}
+                    _ => field.key(key),
                 }
             }
         }
@@ -472,9 +478,7 @@ pub(crate) fn text(data_dir: &Path, workspace: &Path) -> Result<String> {
     if rows.is_empty() {
         rows.push(format!(
             "No aliases in this project. Add one as {}",
-            loaded.directory
-                .join("NAME.md")
-                .display()
+            loaded.directory.join("NAME.md").display()
         ));
     }
     rows.extend(

@@ -27,6 +27,7 @@ pub(crate) mod read;
 pub use read::allow_user_selected_file;
 pub(crate) mod search;
 mod sleep_guard;
+pub mod connections;
 pub(crate) mod ssh;
 pub mod tasks;
 pub mod cua_repl;

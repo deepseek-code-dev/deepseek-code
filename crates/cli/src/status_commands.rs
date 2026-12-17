@@ -331,6 +331,13 @@ pub async fn text(session: &Session, argument: &str) -> Result<String> {
             ("Compactions", compactions.to_string()),
         ],
     ];
+    if session
+        .selected_session()?
+        .read(|r| r.setting(deepseek_code_core::db::session_store::settings::PERSISTENT_MODE))?
+        .unwrap_or(false)
+    {
+        sections[1].push(("Persistent mode", "on \u{b7} /persistent".into()));
+    }
     let mut tools_section = vec![(
         "Worker",
         format!(

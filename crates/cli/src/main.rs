@@ -32,6 +32,7 @@ mod account_commands;
 mod server_account;
 mod agent_commands;
 mod alias_panel;
+mod connection_panel;
 mod alias_submission;
 mod args;
 mod background_commands;
@@ -2563,6 +2564,10 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 if line.trim() == "/tasks" {
                     line = "/tasks list".to_owned();
                 }
+            }
+            if let Some(result) = connection_panel::command(&line, &paths.data_dir, &session.workspace) {
+                if let Err(error) = result { command_eprintln!("Connections: {error:#}"); }
+                continue;
             }
             if line.trim() == "/alias" {
                 let result = if terminal::picker::available() {

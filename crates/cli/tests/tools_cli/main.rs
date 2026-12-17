@@ -14,6 +14,7 @@ mod memory_files;
 mod node_tool;
 mod output_errors;
 mod peripheral;
+mod persistent_mode;
 mod skills;
 mod final_reply;
 mod standalone;

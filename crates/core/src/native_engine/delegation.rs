@@ -1310,6 +1310,7 @@ impl ToolLoopExecutor {
                 &self.turn_context,
                 &self.messages,
             ),
+            persistent_mode: None,
         });
         Ok(())
     }

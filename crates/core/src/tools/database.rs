@@ -1,5 +1,5 @@
 //! On-demand native database tools (`MySQL`, `Postgres`, `SQLite`) backed by a
-//! local SQLite connection profile store (`<data_dir>/data/db_connections.sqlite`).
+//! local SQLite connection profile store (`<data_dir>/data/connections.sqlite`).
 
 use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::{params, types::ValueRef, Connection, OptionalExtension};
@@ -9,6 +9,7 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 
+use super::connections::{default_path as default_store_path, open as open_store};
 use super::ToolDefinition;
 
 pub(crate) const MYSQL_NAME: &str = "MySQL";
@@ -22,7 +23,7 @@ const MAX_SQLITE_MAX_ROWS: usize = 2_000;
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct DbConnectionRecord {
+pub(super) struct DbConnectionRecord {
     id: String,
     name: String,
     engine: String,
@@ -242,39 +243,54 @@ Use `action: \"save\"` with `{name, path}` to store a reusable profile; `list` a
     }
 }
 
-pub(super) fn default_store_path() -> Result<PathBuf> {
-    let data_dir = crate::runtime::resolve_default_data_dir()?;
-    Ok(data_dir.join("data").join("db_connections.sqlite"))
-}
+pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS db_connections (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    engine TEXT NOT NULL,
+    host TEXT,
+    port INTEGER,
+    username TEXT,
+    password TEXT,
+    database_name TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);";
 
-pub(super) fn open_store(path: &Path) -> Result<Connection> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Creating directory {}", parent.display()))?;
+/// Checks what a tool call or form asks to save for `engine`.
+pub(super) fn record_from_input(
+    engine: &str,
+    input: &Value,
+    cwd: &str,
+) -> Result<DbConnectionRecord> {
+    let mut record = DbConnectionRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        name: require_non_empty(input, "name")?.to_owned(),
+        engine: engine.to_owned(),
+        host: None,
+        port: None,
+        username: None,
+        password: None,
+        database_name: None,
+    };
+    if engine == "sqlite" {
+        let path = resolve_sqlite_path(require_non_empty(input, "path")?, cwd);
+        record.database_name = Some(path.to_string_lossy().into_owned());
+        return Ok(record);
     }
-    let conn = Connection::open(path)
-        .with_context(|| format!("Opening database connection store {}", path.display()))?;
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA busy_timeout = 5000;
-         CREATE TABLE IF NOT EXISTS db_connections (
-             id TEXT PRIMARY KEY,
-             name TEXT NOT NULL UNIQUE,
-             engine TEXT NOT NULL,
-             host TEXT,
-             port INTEGER,
-             username TEXT,
-             password TEXT,
-             database_name TEXT,
-             created_at TEXT NOT NULL,
-             updated_at TEXT NOT NULL
-         );",
-    )?;
-    Ok(conn)
+    record.host = Some(require_non_empty(input, "host")?.to_owned());
+    record.username = Some(require_non_empty(input, "username")?.to_owned());
+    let port = match input["port"].as_u64() {
+        Some(port) => u16::try_from(port).context("Invalid port")?,
+        None if engine == "postgres" => 5432,
+        None => 3306,
+    };
+    record.port = Some(port);
+    record.password = input["password"].as_str().map(str::to_owned);
+    record.database_name = optional_non_empty(input, "database").map(str::to_owned);
+    Ok(record)
 }
 
-fn save_connection(store_path: &Path, record: &DbConnectionRecord) -> Result<()> {
-    let conn = open_store(store_path)?;
+pub(super) fn insert(conn: &Connection, record: &DbConnectionRecord) -> Result<()> {
     let now = chrono::Utc::now().to_rfc3339();
     conn.execute(
         "INSERT INTO db_connections (id, name, engine, host, port, username, password, database_name, created_at, updated_at)
@@ -493,39 +509,16 @@ async fn execute_mysql_with_store(store_path: &Path, input: Value) -> Result<Val
     let action = optional_non_empty(&input, "action").unwrap_or("query");
     match action {
         "save" => {
-            let name = require_non_empty(&input, "name")?;
-            let host = require_non_empty(&input, "host")?;
-            let username = require_non_empty(&input, "username")?;
-            let port = input
-                .get("port")
-                .and_then(Value::as_u64)
-                .map(|p| u16::try_from(p).context("Invalid port"))
-                .transpose()?
-                .unwrap_or(3306);
-            let password = input
-                .get("password")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let database = optional_non_empty(&input, "database").map(str::to_owned);
-            let record = DbConnectionRecord {
-                id: uuid::Uuid::new_v4().to_string(),
-                name: name.to_owned(),
-                engine: "mysql".to_owned(),
-                host: Some(host.to_owned()),
-                port: Some(port),
-                username: Some(username.to_owned()),
-                password,
-                database_name: database.clone(),
-            };
-            save_connection(store_path, &record)?;
+            let record = record_from_input("mysql", &input, "")?;
+            insert(&open_store(store_path)?, &record)?;
             Ok(json!({
                 "status": "saved",
                 "engine": "mysql",
-                "name": name,
-                "host": host,
-                "port": port,
-                "username": username,
-                "database": database
+                "name": record.name,
+                "host": record.host,
+                "port": record.port,
+                "username": record.username,
+                "database": record.database_name
             }))
         }
         "list" => {
@@ -663,39 +656,16 @@ async fn execute_postgres_with_store(store_path: &Path, input: Value) -> Result<
     let action = optional_non_empty(&input, "action").unwrap_or("query");
     match action {
         "save" => {
-            let name = require_non_empty(&input, "name")?;
-            let host = require_non_empty(&input, "host")?;
-            let username = require_non_empty(&input, "username")?;
-            let port = input
-                .get("port")
-                .and_then(Value::as_u64)
-                .map(|p| u16::try_from(p).context("Invalid port"))
-                .transpose()?
-                .unwrap_or(5432);
-            let password = input
-                .get("password")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let database = optional_non_empty(&input, "database").map(str::to_owned);
-            let record = DbConnectionRecord {
-                id: uuid::Uuid::new_v4().to_string(),
-                name: name.to_owned(),
-                engine: "postgres".to_owned(),
-                host: Some(host.to_owned()),
-                port: Some(port),
-                username: Some(username.to_owned()),
-                password,
-                database_name: database.clone(),
-            };
-            save_connection(store_path, &record)?;
+            let record = record_from_input("postgres", &input, "")?;
+            insert(&open_store(store_path)?, &record)?;
             Ok(json!({
                 "status": "saved",
                 "engine": "postgres",
-                "name": name,
-                "host": host,
-                "port": port,
-                "username": username,
-                "database": database
+                "name": record.name,
+                "host": record.host,
+                "port": record.port,
+                "username": record.username,
+                "database": record.database_name
             }))
         }
         "list" => {
@@ -927,26 +897,13 @@ fn execute_sqlite_with_store(store_path: &Path, input: Value, cwd: &str) -> Resu
     let action = optional_non_empty(&input, "action").unwrap_or("query");
     match action {
         "save" => {
-            let name = require_non_empty(&input, "name")?;
-            let path = require_non_empty(&input, "path")?;
-            let resolved = resolve_sqlite_path(path, cwd);
-            let resolved_str = resolved.to_string_lossy().into_owned();
-            let record = DbConnectionRecord {
-                id: uuid::Uuid::new_v4().to_string(),
-                name: name.to_owned(),
-                engine: "sqlite".to_owned(),
-                host: None,
-                port: None,
-                username: None,
-                password: None,
-                database_name: Some(resolved_str.clone()),
-            };
-            save_connection(store_path, &record)?;
+            let record = record_from_input("sqlite", &input, cwd)?;
+            insert(&open_store(store_path)?, &record)?;
             Ok(json!({
                 "status": "saved",
                 "engine": "sqlite",
-                "name": name,
-                "path": resolved_str
+                "name": record.name,
+                "path": record.database_name
             }))
         }
         "list" => {
@@ -1049,7 +1006,7 @@ mod tests {
     #[tokio::test]
     async fn connection_store_saves_lists_without_passwords_and_deletes() {
         let dir = tempfile::tempdir().unwrap();
-        let store = dir.path().join("db_connections.sqlite");
+        let store = dir.path().join("connections.sqlite");
 
         let saved = execute_mysql_with_store(
             &store,
@@ -1094,7 +1051,7 @@ mod tests {
     #[test]
     fn sqlite_tool_supports_direct_path_and_saved_profiles() {
         let dir = tempfile::tempdir().unwrap();
-        let store = dir.path().join("db_connections.sqlite");
+        let store = dir.path().join("connections.sqlite");
         let cwd = dir.path().to_string_lossy().into_owned();
 
         // Create table & insert via direct relative path
@@ -1153,7 +1110,7 @@ mod tests {
     #[test]
     fn sqlite_tool_runs_every_statement_in_one_call() {
         let dir = tempfile::tempdir().unwrap();
-        let store = dir.path().join("db_connections.sqlite");
+        let store = dir.path().join("connections.sqlite");
         let cwd = dir.path().to_string_lossy().into_owned();
         let run = |sql: &str, max_rows: usize| {
             let input = json!({"path": "app.sqlite", "sql": sql, "max_rows": max_rows});

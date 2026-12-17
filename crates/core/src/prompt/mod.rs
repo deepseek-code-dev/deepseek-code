@@ -723,6 +723,8 @@ pub struct SessionReminders {
     pub session_origin: Option<String>,
     /// Skills invoked earlier whose message a compaction removed.
     pub skills: Option<String>,
+    /// Persistent-mode instructions whose message a compaction removed.
+    pub persistent_mode: Option<String>,
 }
 
 /// Only host-classified rules belong in the system prompt. Never infer provenance
@@ -810,6 +812,7 @@ pub fn first_message_reminders(parts: SessionReminders) -> Vec<String> {
     blocks.extend(parts.git);
     blocks.extend(parts.session_origin);
     blocks.extend(parts.skills);
+    blocks.extend(parts.persistent_mode);
     blocks
 }
 
@@ -2010,11 +2013,12 @@ mod tests {
                 sender_name: Some("Alice".into()),
             }),
             skills: Some("<system-reminder>\ninvoked skills\n</system-reminder>".into()),
+            persistent_mode: Some("<system-reminder>\npersistent mode\n</system-reminder>".into()),
         };
         let expected_tips = parts.session_tips();
         let rules = parts.system_rules();
         let blocks = first_message_reminders(parts);
-        assert_eq!(blocks.len(), 10);
+        assert_eq!(blocks.len(), 11);
         for rule in [STANDALONE_FRONTEND, "user rules", "project rules", &expected_tips] {
             assert_eq!(rules.matches(rule).count(), 1);
             assert!(!blocks.iter().any(|block| block.contains(rule)));

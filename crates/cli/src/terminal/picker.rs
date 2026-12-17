@@ -212,7 +212,7 @@ pub(crate) fn render_display_line((text, style): &DisplayLine, color: bool) -> S
 /// These idle commands use a relative picker rather than owning an alternate
 /// screen themselves. Subcommands such as `/tasks list` are ordinary output.
 pub(super) fn is_panel_command(command: &str) -> bool {
-    matches!(command, "/tasks" | "/mcp" | "/model" | "/hooks" | "/permissions" | "/rewind")
+    matches!(command, "/tasks" | "/mcp" | "/model" | "/hooks" | "/permissions" | "/rewind" | "/persistent")
 }
 
 /// Restore the caller's terminal mode even when a picker fails or is cancelled.

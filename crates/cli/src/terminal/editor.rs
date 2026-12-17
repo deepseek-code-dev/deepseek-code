@@ -1335,6 +1335,7 @@ fn opens_panel(text: &str) -> bool {
         "/config" | "/cost" | "/usage" | "/status"
             | "/skills" | "/plugins" | "/tools" | "tools" | ".tools" | "/provider"
             | "/agents" | "/subagents" | "/mode" | "/vault" | "/alias" | "/skill-doctor"
+            | "/db-config" | "/ssh-config"
             | "/experience-doctor" | "/doctor skill" | "/doctor experience"
             | "/" | "/help" | "help" | ".help" | ":h"
     )

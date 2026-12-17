@@ -1999,7 +1999,17 @@ impl QueryEngine {
             crate::prompt::date_change_reminder(&turn_root, &turn_session, &frozen_date, &today)
         })
         .flatten();
+        let persistent_mode = selected
+            .read(|r| r.setting(crate::db::session_store::settings::PERSISTENT_MODE))?
+            .unwrap_or(false);
         tokio::task::spawn_blocking(move || -> Result<()> {
+            if !replay {
+                let sent = crate::services::turn_context::load(&turn_root, &turn_session)?;
+                turn_blocks.extend(
+                    crate::services::persistent_mode::change(&sent, persistent_mode)
+                        .map(|block| (block, None)),
+                );
+            }
             for (block, skill) in turn_blocks {
                 if let Some(entry) =
                     crate::services::turn_context::for_last(&turn_messages, vec![block])
@@ -2086,6 +2096,10 @@ impl QueryEngine {
                 .as_ref()
                 .and_then(crate::prompt::session_origin_reminder),
             skills: crate::services::turn_context::invoked_skills_reminder(
+                &turn_context,
+                &request.messages,
+            ),
+            persistent_mode: crate::services::persistent_mode::compacted(
                 &turn_context,
                 &request.messages,
             ),

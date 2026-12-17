@@ -309,6 +309,8 @@ pub(crate) const MODEL_REQUEST_OPTIONS: Setting<
     crate::native_engine::engine_core::SessionRequestOptions,
 > = Setting::new("model.request_options");
 pub const SESSION_ORIGIN: Setting<crate::prompt::SessionOrigin> = Setting::new("session.origin");
+/// Persistent mode, see `services::persistent_mode`.
+pub const PERSISTENT_MODE: Setting<bool> = Setting::new("session.persistent-mode");
 pub const PREFERENCES: Setting<Preferences> = Setting::new("cli.session");
 pub(crate) const ROUTER_POLICY: Setting<crate::permissions::manager::RouterPolicy> =
     Setting::new("super-agent.router-policy");
