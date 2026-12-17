@@ -2,25 +2,47 @@
 
 use crate::{error, sys, traps};
 
-/// A stub enum representing system signals on unsupported platforms.
-#[allow(unnameable_types)]
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum Signal {}
+macro_rules! signals {
+    ($($name:ident = $number:literal),* $(,)?) => {
+        /// The signals shells send each other, numbered as on Linux. The system has none.
+        #[allow(unnameable_types)]
+        #[allow(missing_docs, reason = "these are the usual names")]
+        #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+        pub enum Signal {
+            $($name = $number),*
+        }
+
+        impl Signal {
+            const ALL: &[Self] = &[$(Self::$name),*];
+
+            /// Converts the signal into its corresponding name as a `&'static str`.
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$name => stringify!($name)),*
+                }
+            }
+        }
+    };
+}
+
+signals! {
+    SIGHUP = 1, SIGINT = 2, SIGQUIT = 3, SIGILL = 4, SIGTRAP = 5, SIGABRT = 6, SIGBUS = 7,
+    SIGFPE = 8, SIGKILL = 9, SIGUSR1 = 10, SIGSEGV = 11, SIGUSR2 = 12, SIGPIPE = 13,
+    SIGALRM = 14, SIGTERM = 15, SIGCHLD = 17, SIGCONT = 18, SIGSTOP = 19, SIGTSTP = 20,
+    SIGTTIN = 21, SIGTTOU = 22, SIGURG = 23, SIGWINCH = 28,
+}
 
 impl Signal {
     /// Returns an iterator over all possible signals.
     pub fn iterator() -> impl Iterator<Item = Self> {
-        std::iter::empty()
-    }
-
-    /// Converts the signal into its corresponding name as a `&'static str`.
-    pub const fn as_str(self) -> &'static str {
-        ""
+        Self::ALL.iter().copied()
     }
 
     /// Creates a `Signal` from a string representation.
     pub fn from_str(s: &str) -> Result<Self, error::Error> {
-        Err(error::ErrorKind::InvalidSignal(s.into()).into())
+        Self::iterator()
+            .find(|signal| signal.as_str() == s)
+            .ok_or_else(|| error::ErrorKind::InvalidSignal(s.into()).into())
     }
 }
 
@@ -28,7 +50,9 @@ impl TryFrom<i32> for Signal {
     type Error = error::Error;
 
     fn try_from(value: i32) -> Result<Self, Self::Error> {
-        Err(error::ErrorKind::InvalidSignal(std::format!("{value}")).into())
+        Self::iterator()
+            .find(|signal| *signal as i32 == value)
+            .ok_or_else(|| error::ErrorKind::InvalidSignal(value.to_string()).into())
     }
 }
 

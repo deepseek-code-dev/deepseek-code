@@ -236,6 +236,20 @@ impl ShellVariable {
         }
     }
 
+    fn check_size(&self, value: &ShellValueLiteral, append: bool) -> Result<(), error::Error> {
+        match value {
+            ShellValueLiteral::Scalar(added) => crate::limits::check_value(match &self.value {
+                ShellValue::String(base) if append => base.len() + added.len(),
+                _ => added.len(),
+            }),
+            ShellValueLiteral::Array(added) => crate::limits::check_elements(match &self.value {
+                ShellValue::IndexedArray(base) if append => base.len() + added.0.len(),
+                ShellValue::AssociativeArray(base) if append => base.len() + added.0.len(),
+                _ => added.0.len(),
+            }),
+        }
+    }
+
     /// Assign the given value to the variable, conditionally appending to the preexisting value.
     ///
     /// # Arguments
@@ -249,6 +263,7 @@ impl ShellVariable {
         }
 
         let value = self.convert_value_literal_for_assignment(value);
+        self.check_size(&value, append)?;
 
         if append {
             match (&self.value, &value) {

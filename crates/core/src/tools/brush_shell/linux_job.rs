@@ -49,12 +49,13 @@ impl BrushJob {
                 groups: Mutex::default(),
             },
             stopped: Default::default(),
+            script: Default::default(),
         }))
     }
 
     pub(crate) fn stop(&self) -> io::Result<()> {
         let mut groups = self.linux.groups.lock().unwrap_or_else(|e| e.into_inner());
-        self.stopped.send_replace(true);
+        self.stop_script();
         let mut result = Ok(());
         for group in groups.drain(..) {
             if let Err(error) = group.terminate() {

@@ -8,7 +8,7 @@ use brush_core::builtins::{
 };
 use brush_core::commands::{compose_launch_request, ProgramEnvironment};
 use brush_core::extensions::{
-    DefaultErrorFormatter, DefaultProcessLauncher, DefaultTaskSpawner, ProcessLauncher,
+    DefaultErrorFormatter, DefaultProcessLauncher, ProcessLauncher,
     ShellExtensionsImpl, TaskSpawner,
 };
 use brush_core::tasks::TaskHandle;
@@ -27,7 +27,11 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
 mod linux_job;
 mod managed_exec;
+mod process_builtins;
+mod script_thread;
 mod vault_builtin;
+#[cfg(test)]
+mod bash_compat_tests;
 #[cfg(test)]
 mod worker_env_tests;
 
@@ -182,6 +186,15 @@ fn run_exec_role(args: &[OsString]) -> i32 {
     let mut pipefail = true;
     let mut command: Option<String> = None;
     let mut i = 0;
+    // A shim that a system shell runs: one command, with its arguments as they are.
+    let shim = args.first().is_some_and(|arg| arg == SHIM_FLAG);
+    if shim {
+        let quoted = args[1..]
+            .iter()
+            .map(|arg| format!("'{}'", arg.to_string_lossy().replace('\'', r"'\''")));
+        command = Some(quoted.collect::<Vec<_>>().join(" "));
+        i = args.len();
+    }
     while i < args.len() {
         let arg = args[i].to_string_lossy();
         match arg.as_ref() {
@@ -215,14 +228,17 @@ fn run_exec_role(args: &[OsString]) -> i32 {
             return 1;
         }
     };
-    let launcher = LaunchMode::Standalone;
+    let launcher = match super::brush_mcp::bridge_from_env().filter(|_| shim) {
+        Some((addr, token)) => LaunchMode::Sandboxed(super::vault::Client::Host { addr, token }),
+        None => LaunchMode::Standalone,
+    };
     #[cfg(unix)]
     let launcher = if args
         .get(i + 2)
         .is_some_and(|v| v == super::vault::bridge::FLAG)
     {
         match super::vault::bridge::Client::from_stdin() {
-            Ok(client) => LaunchMode::Sandboxed(client),
+            Ok(client) => LaunchMode::Sandboxed(super::vault::Client::Channel(client)),
             Err(_) => {
                 eprintln!("brush: Vault channel unavailable");
                 return 1;
@@ -231,33 +247,18 @@ fn run_exec_role(args: &[OsString]) -> i32 {
     } else {
         launcher
     };
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(err) => {
-            eprintln!("brush: failed to start runtime: {err}");
-            return 1;
-        }
-    };
-    runtime.block_on(async move {
+    let script = script_thread::run(async move {
         // `dcl brush` runs as a standalone child process (for `detach: true`,
         // OS sandbox, or direct CLI invocation). Its caller owns any Job Object
         // lifecycle; wrapping children in a kill-on-close BrushJob here would
         // immediately kill detached daemons (e.g. `dsb server start`) as soon as
         // the launcher command exits.
-        let bridge_ctx = match (
-            std::env::var(super::brush_mcp::BRUSH_MCP_ADDR_ENV),
-            std::env::var(super::brush_mcp::BRUSH_MCP_TOKEN_ENV),
-        ) {
-            (Ok(addr), Ok(token)) if !addr.is_empty() && !token.is_empty() => {
-                super::brush_mcp::connect_bridge(&addr, &token)
-                    .await
-                    .ok()
-                    .flatten()
-            }
-            _ => None,
+        let bridge_ctx = match super::brush_mcp::bridge_from_env() {
+            Some((addr, token)) => super::brush_mcp::connect_bridge(&addr, &token)
+                .await
+                .ok()
+                .flatten(),
+            None => None,
         };
         super::brush_mcp::scope(bridge_ctx, async move {
             let mut shell = match build_brush_shell(cwd, launcher, pipefail).await {
@@ -276,6 +277,10 @@ fn run_exec_role(args: &[OsString]) -> i32 {
             }
         })
         .await
+    });
+    script.blocking_recv().unwrap_or_else(|_| {
+        eprintln!("brush: stopped unexpectedly");
+        1
     })
 }
 
@@ -295,9 +300,25 @@ pub(crate) struct BrushJob {
     /// Set once by `terminate`. The script and its tasks run in this process,
     /// so they watch this to end themselves.
     stopped: tokio::sync::watch::Sender<bool>,
+    script: std::sync::OnceLock<std::sync::Weak<brush_core::scripts::ScriptProcess>>,
 }
 
 impl BrushJob {
+    /// Lets the script's own code see the stop; everything else watches `stopped`.
+    fn watch_script(&self, script: &Arc<brush_core::scripts::ScriptProcess>) {
+        let _ = self.script.set(Arc::downgrade(script));
+        if *self.stopped.borrow() {
+            script.signal(brush_core::scripts::SIGKILL);
+        }
+    }
+
+    fn stop_script(&self) {
+        self.stopped.send_replace(true);
+        if let Some(script) = self.script.get().and_then(std::sync::Weak::upgrade) {
+            script.signal(brush_core::scripts::SIGKILL);
+        }
+    }
+
     /// Runs `run` until it finishes or the job is stopped (`None`).
     fn until_stopped<F: std::future::Future>(
         self: &Arc<Self>,
@@ -343,6 +364,7 @@ impl BrushJob {
             Some(Arc::new(Self {
                 handle: handle.0 as isize,
                 stopped: Default::default(),
+            script: Default::default(),
             }))
         }
     }
@@ -372,7 +394,7 @@ impl BrushJob {
     pub(crate) fn terminate(&self) {
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::System::JobObjects::TerminateJobObject;
-        self.stopped.send_replace(true);
+        self.stop_script();
         unsafe {
             let _ = TerminateJobObject(HANDLE(self.handle as *mut std::ffi::c_void), 1);
         }
@@ -395,6 +417,7 @@ impl BrushJob {
         Some(Arc::new(Self {
             pids: std::sync::Mutex::new(Vec::new()),
             stopped: Default::default(),
+            script: Default::default(),
         }))
     }
 
@@ -405,7 +428,7 @@ impl BrushJob {
     }
 
     pub(crate) fn terminate(&self) {
-        self.stopped.send_replace(true);
+        self.stop_script();
         #[cfg(unix)]
         if let Ok(pids) = self.pids.lock() {
             for &pid in pids.iter() {
@@ -422,8 +445,8 @@ impl BrushJob {
 #[derive(Clone)]
 enum LaunchMode {
     Embedded(Option<Arc<BrushJob>>),
-    #[cfg(unix)]
-    Sandboxed(super::vault::bridge::Client),
+    /// A process of its own that reaches its host's Vault through the client.
+    Sandboxed(super::vault::Client),
     Standalone,
 }
 
@@ -512,20 +535,19 @@ impl CarryTaskSpawner {
     }
 }
 
-fn stoppable<T: Send + 'static>(task: TaskHandle<Option<T>>) -> TaskHandle<T> {
-    TaskHandle::from_future(async move {
-        task.await?
-            .ok_or_else(|| brush_core::ErrorKind::Interrupted.into())
-    })
-}
-
 impl TaskSpawner for CarryTaskSpawner {
     fn spawn<F>(&self, future: F) -> TaskHandle<F::Output>
     where
         F: std::future::Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        stoppable(DefaultTaskSpawner.spawn(self.prepare(future)))
+        let task = script_thread::run_subshell(self.prepare(future));
+        TaskHandle::from_future(async move {
+            task.await
+                .ok()
+                .flatten()
+                .ok_or_else(|| brush_core::ErrorKind::Interrupted.into())
+        })
     }
 
     fn spawn_blocking<F>(
@@ -536,8 +558,7 @@ impl TaskSpawner for CarryTaskSpawner {
         F: std::future::Future + Send + 'static,
         F::Output: Send + Sync + 'static,
     {
-        let task = DefaultTaskSpawner.spawn_blocking(self.prepare(future));
-        async move { stoppable(task.await) }
+        std::future::ready(self.spawn(future))
     }
 }
 
@@ -621,7 +642,7 @@ struct DcToolBuiltin {
 
 const DC_GLOB_USAGE: &str = "Usage: dc-glob <pattern> [pattern...] [--path <dir>]";
 const DC_READ_USAGE: &str =
-    "Usage: dc-read <file_path> [--offset <n>] [--limit <n>] [--pages <range>] [--allow-large] [--raw]";
+    "Usage: dc-read <file_path> [--offset <n>] [--limit <n>] [--pages <range>] [--allow-large] [--raw]\nAudio and video are attached to the Bash result as an overview; use the Read tool for a time range, frame rate or full resolution, and for images.";
 
 /// Environment variable carrying trusted workspace roots into non-`brush`
 /// `dcl tool` shims so external shells share the same read boundary.
@@ -664,6 +685,7 @@ pub fn run_dc_tool_cli(tool: &str, args: &[String], cwd: &str) -> Result<(String
             args,
             cwd,
             process_stdin_is_piped(),
+            &|| false,
             || {
                 let mut buf = Vec::new();
                 std::io::stdin()
@@ -717,6 +739,63 @@ pub fn run_dc_tool_from_env(tool: &str, args: &[String]) -> i32 {
 /// Create or refresh lightweight `dc-glob`, `dc-read`, and `rg` PATH shims
 /// under `<data_dir>/state/tool-shims/` forwarding to `<dcl> tool <name>` for
 /// non-`brush` shells (bash, zsh, Git Bash, PowerShell, cmd).
+/// The commands a system shell gets, and the arguments that run them.
+const SHIMS: [(&str, &str); 6] = [
+    ("dc-glob", "tool glob"),
+    ("dc-read", "tool read"),
+    ("rg", "tool rg"),
+    ("dc-todo-read", "brush --command dc-todo-read"),
+    ("dc-todo-write", "brush --command dc-todo-write"),
+    ("dc-vault", "brush --command dc-vault"),
+];
+
+/// Runs one built-in command: `dcl brush --command NAME [ARGS...]`.
+const SHIM_FLAG: &str = "--command";
+
+/// Makes the MCP commands available to a system shell. Returns their directory. A shim
+/// whose tool is no longer active says so when it runs, so old ones stay.
+pub(crate) fn ensure_mcp_shims(shim_dir: &Path, names: &[String]) -> Option<PathBuf> {
+    let dir = shim_dir.join("mcp");
+    std::fs::create_dir_all(&dir).ok()?;
+    let exe = std::fs::read_to_string(shim_dir.join(".exe-path")).ok()?;
+    for name in names {
+        if !dir.join(name).exists() {
+            write_shim(&dir, name, exe.trim(), &format!("brush {SHIM_FLAG} {name}")).ok()?;
+        }
+    }
+    Some(dir)
+}
+
+/// Writes a script that runs the executable with the given arguments and its own.
+fn write_shim(dir: &Path, name: &str, exe: &str, args: &str) -> std::io::Result<()> {
+    let sh_exe = exe.replace('\\', "/").replace('\'', "'\"'\"'");
+    // Another call may run the shim right now, so replace it in one step.
+    let write = |file: String, body: String| {
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        temp.write_all(body.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            temp.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        }
+        temp.persist(dir.join(file))?;
+        Ok::<_, std::io::Error>(())
+    };
+    write(
+        name.to_owned(),
+        format!("#!/bin/sh\nexec '{sh_exe}' {args} \"$@\"\n"),
+    )?;
+    if cfg!(windows) {
+        write(
+            format!("{name}.cmd"),
+            format!("@echo off\r\n\"{exe}\" {args} %*\r\n"),
+        )?;
+    }
+    Ok(())
+}
+
+/// Makes the built-in commands available to a system shell. Returns their directory.
 pub fn ensure_non_brush_tool_shims(data_dir: &Path) -> Option<PathBuf> {
     if !internal_role_enabled() {
         return None;
@@ -728,35 +807,20 @@ pub fn ensure_non_brush_tool_shims(data_dir: &Path) -> Option<PathBuf> {
     let up_to_date = std::fs::read_to_string(&marker)
         .ok()
         .is_some_and(|saved| saved.trim() == exe_str)
-        && dir.join("dc-read").exists()
-        && dir.join("rg").exists()
-        && !dir.join("dc-grep").exists()
-        && (!cfg!(windows)
-            || (dir.join("dc-read.cmd").exists()
-                && dir.join("rg.cmd").exists()
-                && !dir.join("dc-grep.cmd").exists()));
+        && SHIMS.iter().all(|(name, _)| {
+            dir.join(name).exists()
+                && (!cfg!(windows) || dir.join(format!("{name}.cmd")).exists())
+        })
+        && !dir.join("dc-grep").exists();
     if up_to_date {
         return Some(dir);
     }
     std::fs::create_dir_all(&dir).ok()?;
     let _ = std::fs::remove_file(dir.join("dc-grep"));
     let _ = std::fs::remove_file(dir.join("dc-grep.cmd"));
-    let sh_exe = exe_str.replace('\\', "/").replace('\'', "'\"'\"'");
-    for (shim, sub) in [("dc-glob", "glob"), ("dc-read", "read"), ("rg", "rg")] {
-        let sh_path = dir.join(shim);
-        let sh_body = format!("#!/bin/sh\nexec '{sh_exe}' tool {sub} \"$@\"\n");
-        std::fs::write(&sh_path, sh_body).ok()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&sh_path, std::fs::Permissions::from_mode(0o755));
-        }
-        #[cfg(windows)]
-        {
-            let cmd_path = dir.join(format!("{shim}.cmd"));
-            let cmd_body = format!("@echo off\r\n\"{exe_str}\" tool {sub} %*\r\n");
-            std::fs::write(&cmd_path, cmd_body).ok()?;
-        }
+    let _ = std::fs::remove_dir_all(dir.join("mcp"));
+    for (name, args) in SHIMS {
+        write_shim(&dir, name, &exe_str, args).ok()?;
     }
     let _ = std::fs::write(&marker, format!("{exe_str}\n"));
     Some(dir)
@@ -992,7 +1056,8 @@ impl<SE: brush_core::ShellExtensions> Builtin<SE> for RgBuiltin {
             Some(OpenFile::File(f)) => f.metadata().map(|m| m.is_file()).unwrap_or(false),
             _ => false,
         };
-        let (stdout, stderr, code) = super::brush_rg::run(&self.args, &cwd, stdin_is_piped, || {
+        let stop = || context.shell.process().is_ended();
+        let (stdout, stderr, code) = super::brush_rg::run(&self.args, &cwd, stdin_is_piped, &stop, || {
             let mut buf = Vec::new();
             context
                 .stdin()
@@ -1229,7 +1294,7 @@ pub async fn execute(
     let env_script = env_script.map(str::to_owned);
     let job = BrushJob::new();
     let writers = super::bash_spill::writers();
-    let task = tokio::spawn(super::path_scope::carry_future({
+    let (run, abort) = futures::future::abortable(super::path_scope::carry_future({
         let job = job.clone();
         async move {
             execute_inner(
@@ -1245,21 +1310,35 @@ pub async fn execute(
             .await
         }
     }));
-    // A spawned task outlives its JoinHandle, so a cancelled caller (an aborted
-    // turn) would leave the script running. Stop it and its children instead.
+    let task = script_thread::run(run);
+    // The thread outlives its receiver, so a cancelled caller (an aborted turn)
+    // would leave the script running. Stop it and its children instead.
     let mut guard = StopBrushOnDrop {
-        task: Some(task.abort_handle()),
+        task: Some(abort),
         job,
     };
-    let result = task.await;
+    // A builtin blocked in the system (opening a FIFO nobody writes to) cannot be
+    // interrupted. Give up on its thread rather than never returning.
+    let result = match tokio::time::timeout(timeout + STUCK_GRACE, task).await {
+        Ok(result) => result.map_err(|_| anyhow!("brush stopped unexpectedly"))?,
+        Err(_) => {
+            return Err(anyhow!(
+                "Command timed out after {}ms and did not stop. Its output was lost.",
+                timeout.as_millis()
+            ))
+        }
+    };
     guard.task = None;
-    result.map_err(|e| anyhow!("brush task failed: {e}"))?
+    result.map_err(|_| anyhow!("brush job stopped"))?
 }
+
+/// How long a stopped or timed-out script may take to collect its output and end.
+const STUCK_GRACE: Duration = Duration::from_secs(5);
 
 /// Aborts an in-process `brush` run and kills the processes it started when
 /// the caller is dropped before the run finishes.
 struct StopBrushOnDrop {
-    task: Option<tokio::task::AbortHandle>,
+    task: Option<futures::future::AbortHandle>,
     job: Option<Arc<BrushJob>>,
 }
 
@@ -1301,6 +1380,7 @@ async fn build_brush_shell(
     };
     let mut builder = Shell::builder_with_extensions::<BrushExtensions>()
         .task_spawner(CarryTaskSpawner { job })
+        .owns_process(standalone)
         .shell_name("brush".to_string())
         .process_launcher(JobProcessLauncher {
             mode,
@@ -1320,6 +1400,9 @@ async fn build_brush_shell(
         vault_builtin::NAME,
         Registration::of::<vault_builtin::DcVault>(),
     );
+    builder = builder
+        .builtin("wait", Registration::of::<process_builtins::Wait>())
+        .builtin("kill", Registration::of::<process_builtins::Kill>());
     if !standalone {
         builder = builder.builtin(
             "exec",
@@ -1392,7 +1475,6 @@ pub(crate) fn spawn_background_thread(
     let todo_ctx = super::brush_todo::task_context();
     let permissions = super::path_scope::permission_manager();
     let allowed_roots = super::path_scope::allowed_roots();
-    let (tx, rx) = tokio::sync::oneshot::channel();
     let writers = super::bash_spill::writers();
     let run = super::vault::carry(async move {
         execute_inner(
@@ -1407,26 +1489,13 @@ pub(crate) fn spawn_background_thread(
         )
         .await
     });
-    std::thread::Builder::new()
-        .name("dcl-brush-bg".into())
-        .stack_size(8 * 1024 * 1024)
-        .spawn(move || {
-            let outcome = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt.block_on(super::path_scope::scope(
-                    allowed_roots,
-                    super::path_scope::with_permissions(
-                        permissions,
-                        super::brush_mcp::scope(mcp_ctx, super::brush_todo::scope(todo_ctx, run)),
-                    ),
-                )),
-                Err(err) => Err(anyhow!("Failed to start brush background runtime: {err}")),
-            };
-            let _ = tx.send(outcome);
-        })
-        .map_err(|e| anyhow!("Failed to spawn brush background thread: {e}"))?;
+    let rx = script_thread::run(super::path_scope::scope(
+        allowed_roots,
+        super::path_scope::with_permissions(
+            permissions,
+            super::brush_mcp::scope(mcp_ctx, super::brush_todo::scope(todo_ctx, run)),
+        ),
+    ));
     Ok(BackgroundBrush { job, rx })
 }
 
@@ -1461,7 +1530,6 @@ pub(crate) fn spawn_monitor_thread(
     let mcp_ctx = super::brush_mcp::current();
     let todo_ctx = super::brush_todo::task_context();
     let permissions = super::path_scope::permission_manager();
-    let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
     let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
     let script = match env_script {
         Some(env_script) => format!(
@@ -1471,57 +1539,46 @@ pub(crate) fn spawn_monitor_thread(
         None => command,
     };
 
-    std::thread::Builder::new()
-        .name("dcl-brush-mon".into())
-        .stack_size(8 * 1024 * 1024)
-        .spawn(move || {
-            let code = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt.block_on(super::path_scope::with_permissions(
-                    permissions,
-                    super::brush_mcp::scope(mcp_ctx, super::brush_todo::scope(todo_ctx, async move {
-                    let launcher = LaunchMode::Embedded(job_for_thread);
-                    let mut shell = match build_brush_shell(cwd, launcher, true).await {
-                        Ok(s) => s,
-                        Err(err) => {
-                            let mut w = stderr_writer;
-                            let _ = writeln!(w, "Failed to initialize brush monitor: {err}");
-                            return 1;
-                        }
-                    };
-                    let files: Vec<(ShellFd, OpenFile)> = vec![
-                        (OpenFiles::STDIN_FD, stdin_open),
-                        (OpenFiles::STDOUT_FD, OpenFile::from(stdout_writer)),
-                        (OpenFiles::STDERR_FD, OpenFile::from(stderr_writer)),
-                    ];
-                    shell.open_files_mut().update_from(files.into_iter());
-                    let result = tokio::select! {
-                        result = shell.run_dash_c_command(script) => result,
-                        // 128 + SIGTERM, as a stopped external shell reports.
-                        _ = cancelled => return 143,
-                    };
-                    match result {
-                        Ok(res) => vault_builtin::exit_code(&shell, res),
-                        Err(err) => {
-                            if let Some(mut err_out) = shell.open_files().try_stderr().cloned() {
-                                let _ = writeln!(err_out, "brush monitor error: {err}");
-                            }
-                            1
-                        }
-                    }
-                })),
-                )),
-                Err(err) => {
-                    let mut w = stderr_writer;
-                    let _ = writeln!(w, "Failed to start brush monitor runtime: {err}");
-                    1
+    let run = async move {
+        let job_for_script = job_for_thread.clone();
+        let launcher = LaunchMode::Embedded(job_for_thread);
+        let mut shell = match build_brush_shell(cwd, launcher, true).await {
+            Ok(s) => s,
+            Err(err) => {
+                let mut w = stderr_writer;
+                let _ = writeln!(w, "Failed to initialize brush monitor: {err}");
+                return 1;
+            }
+        };
+        let files: Vec<(ShellFd, OpenFile)> = vec![
+            (OpenFiles::STDIN_FD, stdin_open),
+            (OpenFiles::STDOUT_FD, OpenFile::from(stdout_writer)),
+            (OpenFiles::STDERR_FD, OpenFile::from(stderr_writer)),
+        ];
+        shell.open_files_mut().update_from(files.into_iter());
+        if let Some(job) = &job_for_script {
+            job.watch_script(shell.process());
+        }
+        let result = tokio::select! {
+            result = shell.run_dash_c_command(script) => result,
+            // 128 + SIGTERM, as a stopped external shell reports.
+            _ = cancelled => return 143,
+        };
+        match result {
+            Ok(_) if job_for_script.as_ref().is_some_and(|job| *job.stopped.borrow()) => 143,
+            Ok(res) => vault_builtin::exit_code(&shell, res),
+            Err(err) => {
+                if let Some(mut err_out) = shell.open_files().try_stderr().cloned() {
+                    let _ = writeln!(err_out, "brush monitor error: {err}");
                 }
-            };
-            let _ = exit_tx.send(code);
-        })
-        .map_err(|e| anyhow!("Failed to spawn brush monitor thread: {e}"))?;
+                1
+            }
+        }
+    };
+    let exit_rx = script_thread::run(super::path_scope::with_permissions(
+        permissions,
+        super::brush_mcp::scope(mcp_ctx, super::brush_todo::scope(todo_ctx, run)),
+    ));
 
     Ok(MonitorBrush {
         job,
@@ -1576,6 +1633,26 @@ async fn execute_inner(
 
     let launcher = LaunchMode::Embedded(job.clone());
     let mut shell = build_brush_shell(cwd.to_path_buf(), launcher, true).await?;
+    let expired = Arc::new(AtomicBool::new(false));
+    let (_collecting, collected) = tokio::sync::oneshot::channel::<()>();
+    if let Some(job) = &job {
+        job.watch_script(shell.process());
+        // A builtin waiting for a pipe blocks this thread and its timer, and a job left
+        // in the background can keep the output open after the script has finished.
+        if let Some(limit) = timeout {
+            let job = job.clone();
+            let expired = expired.clone();
+            script_thread::watch(async move {
+                tokio::select! {
+                    _ = collected => {}
+                    _ = tokio::time::sleep(limit + Duration::from_millis(200)) => {
+                        expired.store(true, Ordering::Release);
+                        job.terminate();
+                    }
+                }
+            });
+        }
+    }
 
     let files: Vec<(ShellFd, OpenFile)> = vec![
         (OpenFiles::STDIN_FD, stdin_open),
@@ -1598,6 +1675,7 @@ async fn execute_inner(
         None => Some(run.await),
     };
     let run_result = match run_result {
+        Some(None) if expired.load(Ordering::Acquire) => None,
         Some(None) => return Err(anyhow!("brush job stopped")),
         Some(finished) => finished,
         None => None,
@@ -1611,7 +1689,7 @@ async fn execute_inner(
         shell.working_dir().to_path_buf()
     };
 
-    let (exit_code, timed_out) = match run_result {
+    let (mut exit_code, mut timed_out) = match run_result {
         Some(Ok(exec_res)) => (vault_builtin::exit_code(&shell, exec_res), false),
         Some(Err(err)) => {
             let mut err_out = shell.open_files().try_stderr().cloned();
@@ -1633,6 +1711,9 @@ async fn execute_inner(
 
     let (stdout_bytes, stdout_over) = stdout_task.await.unwrap_or_default();
     let (stderr_bytes, stderr_over) = stderr_task.await.unwrap_or_default();
+    if expired.load(Ordering::Acquire) {
+        (exit_code, timed_out) = (124, true);
+    }
     let (stdout, stdout_truncated) = format_stream(&stdout_bytes, stdout_over);
     let (mut stderr, stderr_truncated) = format_stream(&stderr_bytes, stderr_over);
     if timed_out {
@@ -2207,7 +2288,7 @@ mobile-mcp__mobile_take_screenshot
         assert!(captured[0].path.is_some());
 
         // 5. Loopback bridge forwards list/call, enforces host permissions, and captures images on the host.
-        let bridge = brush_mcp::start_bridge(mcp_ctx.clone()).await.unwrap();
+        let bridge = brush_mcp::start_bridge(Some(mcp_ctx.clone()), None).await.unwrap();
         let bridged_ctx = brush_mcp::connect_bridge(&bridge.addr, &bridge.token)
             .await
             .unwrap()

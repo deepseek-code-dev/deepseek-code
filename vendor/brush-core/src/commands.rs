@@ -514,7 +514,8 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
         // Builtins may block (e.g., reading input), so keep them from holding up the
         // rest of the pipeline.
         let spawner = shell.task_spawner().clone();
-        let task = spawner.spawn_blocking(async move {
+        let process = shell.process().clone();
+        let task = spawner.spawn_blocking(process.run_subshell(async move {
             // The stage runs in a shell of its own, as a subshell does, so an
             // error ends the stage alone: it's reported on the stage's
             // standard error and becomes the stage's status.
@@ -528,7 +529,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
             shell.update_last_arg_variable(last_arg);
 
             Ok(result)
-        });
+        }));
 
         async move { ExecutionSpawnResult::StartedTask(task.await) }
     }
@@ -540,6 +541,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
         let mut shell = self.shell;
         let last_arg = Self::take_last_arg(&self.args);
 
+        shell.process().is_a_shell();
         let cmd_context = ExecutionContext::new(&mut shell, self.command_name, self.params);
 
         let result = execute_builtin_command(&builtin, cmd_context, self.args).await;
@@ -598,7 +600,8 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
     ) -> impl Future<Output = ExecutionSpawnResult> + use<SE> {
         let last_arg = Self::take_last_arg(&args);
         let spawner = shell.task_spawner().clone();
-        let task = spawner.spawn_blocking(async move {
+        let process = shell.process().clone();
+        let task = spawner.spawn_blocking(process.run_subshell(async move {
             // The stage runs in a shell of its own, as a subshell does, so an
             // error ends the stage alone.
             let stderr = params.try_stderr(&shell);
@@ -625,7 +628,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
                 }
             };
             Ok(shell.end_subshell(result, || stderr))
-        });
+        }));
 
         async move { ExecutionSpawnResult::StartedTask(task.await) }
     }
@@ -637,6 +640,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
         let mut shell = self.shell;
         let last_arg = Self::take_last_arg(&self.args);
 
+        shell.process().is_a_shell();
         let cmd_context = ExecutionContext::new(&mut shell, self.command_name, self.params);
 
         // Strip the function name off args.
@@ -739,7 +743,9 @@ pub(crate) fn execute_external_command(
     );
 
     match context.shell.process_launcher().spawn(request) {
-        Ok(child) => Ok(ExecutionSpawnResult::StartedProcess(child)),
+        Ok(child) => Ok(ExecutionSpawnResult::StartedProcess(
+            child.started_by(context.shell.process()),
+        )),
         Err(spawn_err) => {
             if context.shell.options().interactive {
                 sys::terminal::move_self_to_foreground()?;
@@ -865,12 +871,16 @@ pub(crate) async fn invoke_command_in_subshell_and_get_output(
     // The command may block writing to the pipe (e.g., a builtin writing more than the
     // pipe's buffer holds), so don't run it on a thread that drives the runtime's I/O:
     // that thread must stay free to deliver readiness to the reader below.
+    let process = subshell.process().clone();
     let cmd_join_handle = shell
         .task_spawner()
-        .spawn_blocking(run_substitution_command(subshell, params, s))
+        .spawn_blocking(process.run_subshell(run_substitution_command(subshell, params, s)))
         .await;
 
     let output_str = async_reader.read_to_string().await?;
+    // Lets a command that has more to write fail instead of waiting for a reader.
+    drop(async_reader);
+    crate::limits::check_value(output_str.len())?;
 
     // Now observe the command's completion.
     let run_result = cmd_join_handle.await?;
@@ -890,6 +900,8 @@ async fn run_substitution_command(
     mut params: ExecutionParameters,
     command: String,
 ) -> Result<ExecutionResult, error::Error> {
+    shell.check_nesting(&command)?;
+
     // Parse the string into a whole shell program.
     let parse_result = shell.parse_string(command);
 

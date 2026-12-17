@@ -90,6 +90,31 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
             .await
     }
 
+    /// Acts on the signals sent to this shell: runs their handlers, or returns the
+    /// result that ends the shell.
+    pub(crate) async fn handle_signals(
+        &mut self,
+        params: &ExecutionParameters,
+    ) -> Result<Option<ExecutionResult>, error::Error> {
+        while let Some(signal) = self.process().take_signal() {
+            let number = match signal {
+                Ok(number) => number,
+                Err(fatal) => {
+                    let mut result = crate::scripts::killed_by(fatal);
+                    result.next_control_flow = crate::ExecutionControlFlow::ExitShell;
+                    return Ok(Some(result));
+                }
+            };
+            let result = self
+                .invoke_trap_handler(TrapSignal::try_from(number)?, params)
+                .await?;
+            if result.is_exit() {
+                return Ok(Some(result));
+            }
+        }
+        Ok(None)
+    }
+
     /// Returns whether the given trap signal is inherited in the current
     /// function or subshell scope.
     fn is_trap_inherited_in_current_scope(&self, signal: TrapSignal) -> bool {

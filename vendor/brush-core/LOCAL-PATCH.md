@@ -1,18 +1,37 @@
 # Local patch to brush-core 0.6.0
 
-The source and MIT license are from the crates.io release. The local patch adds
-one `tokio::task::consume_budget().await` at the start of
-`Command::execute_in_pipeline` in `src/interp.rs`.
+The source and MIT license are from the crates.io release. The embedded shell runs
+inside the host process, because iOS cannot start child processes. The patch makes
+scripts behave as in bash there, and keeps them from taking the host down.
 
-The embedded shell runs inside the host process, because iOS cannot start child
-processes, so a script can only be stopped by dropping its future. A loop such as
-`while true; do :; done` runs builtins only and never returned to the runtime,
-which made cancellation and timeouts ineffective. Every loop iteration and
-function call passes through the patched function.
+- **Identities** (`src/scripts.rs`): every shell has an ID for `$$`, `$!` and
+  `$BASHPID`, and receives signals sent to that ID. `kill` can end a subshell or the
+  script but never the host. Trapped signals run their handlers between commands.
+- **Jobs** (`src/jobs.rs`): background jobs are found by process ID, and their
+  statuses are kept for `wait`.
+- **Threads** (`src/interp.rs`): process substitutions, `&` jobs and coprocesses run
+  through `spawn_blocking`. As tasks of the same thread they never ran while a builtin
+  such as `read` waited for them.
+- **Stopping**: each command yields to the runtime and looks for a signal, and a read
+  from a pipe ends with its shell (`sys/os_pipes.rs`).
+- **Limits** (`src/limits.rs`): recursion, nesting, live subshells, and the size of
+  values, arrays and brace expansions end in an error. They used to overflow the stack
+  or exhaust memory, which aborts the process. The limits shrink with the device's memory.
+- **Language**: `select` (with the patched `brush-parser`), `globstar`, and substitution
+  output that isn't UTF-8.
+- **Windows**: `read -t` works on pipes; a substitution's output is read on the shell's
+  own thread, since nested ones used up tokio's blocking pool and then hung every script;
+  `trap` knows the usual signal names, and a program ended by `kill` has the status
+  128 + signal; programs get a temporary file for `<(...)`, so they start once its output
+  is complete, and `>(...)` works only with builtins. The `time` feature of tokio is declared.
 
-`Cargo.toml` omits the development dependencies, example and test targets and
-lint settings, and examples and tests are not copied. Every other file uses the
-crates.io 0.6.0 source. The tests are in `crates/core/src/tools/brush_shell.rs`
-(`a_busy_script_*`).
+The host must run scripts and subshells on threads that called
+`limits::note_stack_size`; see `crates/core/src/tools/brush_shell/script_thread.rs`.
+`wait` and `kill` are in `process_builtins.rs` next to it, replacing those of
+`brush-builtins`.
 
-Remove the workspace patch when the dependency yields by itself.
+`Cargo.toml` omits the development dependencies, example and test targets and lint
+settings, and examples and tests are not copied. The tests of the patch are in
+`crates/core/src/tools/brush_shell/bash_compat_tests.rs`. To run the crate's own tests,
+copy it elsewhere and add `anyhow`, `pretty_assertions` (feature `unstable`),
+`tempfile` and `tokio` (feature `full`) as development dependencies.

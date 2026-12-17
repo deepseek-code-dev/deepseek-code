@@ -251,7 +251,7 @@ impl Execute for ast::CompoundList {
             let run_async = matches!(sep, ast::SeparatorOperator::Async);
 
             if run_async {
-                let job = spawn_async_ao_list_in_task(ao_list, shell, params);
+                let job = Box::pin(spawn_async_ao_list_in_task(ao_list, shell, params)).await;
                 let job_formatted = job.to_pid_style_string();
 
                 if shell.options().interactive && !shell.is_subshell() {
@@ -268,6 +268,11 @@ impl Execute for ast::CompoundList {
 
             if !result.is_normal_flow() {
                 break;
+            }
+            if shell.process().needs_attention()
+                && let Some(end) = Box::pin(shell.handle_signals(params)).await?
+            {
+                return Ok(end);
             }
         }
 
@@ -287,13 +292,22 @@ fn spawn_compound_in_subshell<SE: extensions::ShellExtensions>(
     params: ExecutionParameters,
 ) -> impl Future<Output = tasks::TaskHandle<Result<ExecutionResult, error::Error>>> + use<SE> {
     let spawner = shell.task_spawner().clone();
-    spawner.spawn_blocking(async move {
+    let process = shell.process().clone();
+    spawner.spawn_blocking(process.run_subshell(async move {
         let result = compound.execute(&mut shell, &params).await;
         Ok(shell.end_subshell(result, || params.try_stderr(&shell)))
-    })
+    }))
 }
 
-fn spawn_async_ao_list_in_task<'a, SE: extensions::ShellExtensions>(
+/// Returns whether a background job is a single command, whose process `$!` names.
+fn is_single_command(ao_list: &ast::AndOrList) -> bool {
+    ao_list.additional.is_empty()
+        && !ao_list.first.bang
+        && ao_list.first.timed.is_none()
+        && matches!(ao_list.first.seq.as_slice(), [ast::Command::Simple(_)])
+}
+
+async fn spawn_async_ao_list_in_task<'a, SE: extensions::ShellExtensions>(
     ao_list: &ast::AndOrList,
     shell: &'a mut Shell<SE>,
     params: &ExecutionParameters,
@@ -311,19 +325,29 @@ fn spawn_async_ao_list_in_task<'a, SE: extensions::ShellExtensions>(
         cloned_params.set_fd(openfiles::OpenFiles::STDIN_FD, null);
     }
 
-    // The job runs in a shell of its own, so only its status leaves it.
-    let join_handle = shell.task_spawner().spawn(async move {
+    let process = cloned_shell.process().clone();
+    if is_single_command(ao_list) {
+        process.may_be_a_program();
+    }
+
+    // The job runs in a shell of its own, so only its status leaves it. It may block its
+    // thread, as a builtin here may block this one waiting for it.
+    let task = process.clone().run_subshell(async move {
         let result = cloned_ao_list
             .execute(&mut cloned_shell, &cloned_params)
             .await;
         Ok(cloned_shell.end_subshell(result, || cloned_params.try_stderr(&cloned_shell)))
     });
+    let join_handle = shell.task_spawner().spawn_blocking(task).await;
 
-    shell.jobs_mut().add_as_current(jobs::Job::new(
-        [jobs::JobTask::Internal(join_handle)],
-        ao_list.to_string(),
-        jobs::JobState::Running,
-    ))
+    shell.jobs_mut().add_background(
+        jobs::Job::new(
+            [jobs::JobTask::Internal(join_handle)],
+            ao_list.to_string(),
+            jobs::JobState::Running,
+        ),
+        process,
+    )
 }
 
 #[async_trait::async_trait]
@@ -677,6 +701,13 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
         // runtime a regular chance to drop this future (cancellation, timeouts).
         // Every loop iteration and function call passes through here.
         tokio::task::consume_budget().await;
+        crate::limits::check_stack()?;
+        pipeline_context.shell.process().check_live_shells()?;
+        if pipeline_context.shell.process().needs_attention()
+            && let Some(end) = Box::pin(pipeline_context.shell.handle_signals(&params)).await?
+        {
+            return Ok(end.into());
+        }
 
         // Updates the shell with information about the currently executing command.
         pipeline_context.shell.set_current_cmd(self);
@@ -795,6 +826,13 @@ impl Execute for ast::CoprocessCommand {
         // Crete a subshell that the coprocess will own and run in.
         let mut child_shell = shell.clone();
         child_shell.options_mut().interactive = false;
+        // Its copy of the parent's end would keep its input from ever ending.
+        child_shell.open_files_mut().remove_fd(stdout_fd);
+        child_shell.open_files_mut().remove_fd(stdin_fd);
+        let process = child_shell.process().clone();
+        if matches!(*self.body, ast::Command::Simple(_)) {
+            process.may_be_a_program();
+        }
 
         // Setup redirection for the coprocess's shell's stdin/stdout.
         let mut child_params = params.clone();
@@ -806,7 +844,7 @@ impl Execute for ast::CoprocessCommand {
             .set_fd(OpenFiles::STDOUT_FD, stdout_writer.into());
 
         let body = self.body.clone();
-        let join_handle = shell.task_spawner().spawn(async move {
+        let task = process.clone().run_subshell(async move {
             let pipeline_context = PipelineExecutionContext {
                 shell: commands::ShellForCommand::ParentShell(&mut child_shell),
                 process_group_id: None,
@@ -819,13 +857,16 @@ impl Execute for ast::CoprocessCommand {
                 ExecutionWaitResult::Stopped(_) => Ok(ExecutionResult::stopped()),
             }
         });
+        let join_handle = shell.task_spawner().spawn_blocking(task).await;
 
-        let job = shell.jobs_mut().add_as_current(jobs::Job::new(
-            [jobs::JobTask::Internal(join_handle)],
-            format!("coproc {name}"),
-            jobs::JobState::Running,
-        ));
-        let job_id = job.id;
+        shell.jobs_mut().add_background(
+            jobs::Job::new(
+                [jobs::JobTask::Internal(join_handle)],
+                format!("coproc {name}"),
+                jobs::JobState::Running,
+            ),
+            process.clone(),
+        );
 
         // Fill out the fd variable.
         let arr_value = ShellValue::from(vec![stdout_fd.to_string(), stdin_fd.to_string()]);
@@ -833,14 +874,95 @@ impl Execute for ast::CoprocessCommand {
             .env_mut()
             .set_global(name.clone(), ShellVariable::new(arr_value))?;
 
-        // Set the job ID for the coprocess in a separate variable with the _PID suffix.
+        // Set the process ID for the coprocess in a separate variable with the _PID suffix.
         let pid_name = format!("{name}_PID");
-        shell
-            .env_mut()
-            .set_global(pid_name, ShellVariable::new(job_id.to_string()))?;
+        shell.env_mut().set_global(
+            pid_name,
+            ShellVariable::new(process.job_id().await.to_string()),
+        )?;
 
         Ok(ExecutionResult::success())
     }
+}
+
+/// Runs a `select` loop: lists the values, and runs the body for each number read.
+async fn select_from(
+    clause: &ast::ForClauseCommand,
+    values: Vec<String>,
+    shell: &mut Shell<impl extensions::ShellExtensions>,
+    params: &ExecutionParameters,
+) -> Result<ExecutionResult, error::Error> {
+    let mut result = ExecutionResult::success();
+    let mut show_menu = true;
+    while !values.is_empty() {
+        let mut stderr = params.stderr(shell);
+        if show_menu {
+            for (index, value) in values.iter().enumerate() {
+                writeln!(stderr, "{}) {value}", index + 1)?;
+            }
+        }
+        let prompt = shell
+            .env_str("PS3")
+            .map_or_else(|| "#? ".into(), Cow::into_owned);
+        write!(stderr, "{prompt}")?;
+
+        // One byte at a time: the body may read the rest of the input.
+        let (mut line, mut byte, mut ended) = (vec![], [0u8], false);
+        let mut stdin = params.stdin(shell);
+        loop {
+            match std::io::Read::read(&mut stdin, &mut byte) {
+                Ok(0) => {
+                    ended = true;
+                    break;
+                }
+                Ok(_) if byte[0] == b'\n' => break,
+                Ok(_) => line.push(byte[0]),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        if ended && line.is_empty() {
+            writeln!(stderr)?;
+            result = ExecutionResult::general_error();
+            break;
+        }
+        let reply = String::from_utf8_lossy(&line).trim().to_owned();
+        show_menu = reply.is_empty();
+        if show_menu {
+            continue;
+        }
+        let chosen = reply
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| values.get(n.checked_sub(1)?));
+        for (name, value) in [
+            ("REPLY", reply.clone()),
+            (
+                clause.variable_name.as_str(),
+                chosen.cloned().unwrap_or_default(),
+            ),
+        ] {
+            shell.env_mut().update_or_add(
+                name,
+                ShellValueLiteral::Scalar(value),
+                |_| Ok(()),
+                EnvironmentLookup::Anywhere,
+                EnvironmentScope::Global,
+            )?;
+        }
+
+        result = clause.body.list.execute(shell, params).await?;
+        if result.is_return_or_exit() {
+            break;
+        }
+        let is_break = result.is_break();
+        result.next_control_flow = result.next_control_flow.try_decrement_loop_levels();
+        if is_break || result.is_continue() {
+            break;
+        }
+    }
+    shell.set_last_exit_status(result.exit_code.into());
+    Ok(result)
 }
 
 #[async_trait::async_trait]
@@ -860,6 +982,10 @@ impl Execute for ast::ForClauseCommand {
             // Otherwise, we use the current positional parameters.
             shell.current_shell_args().to_vec()
         };
+
+        if self.select {
+            return select_from(self, expanded_values, shell, params).await;
+        }
 
         for value in expanded_values {
             if shell.options().print_commands_and_arguments {
@@ -1224,12 +1350,10 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::SimpleComma
                     }
                 }
                 CommandPrefixOrSuffixItem::ProcessSubstitution(kind, subshell_command) => {
-                    let (installed_fd_num, substitution_file) = setup_process_substitution(
-                        &context.shell,
-                        &params,
-                        kind,
-                        subshell_command,
-                    )?;
+                    let (installed_fd_num, substitution_file) = Box::pin(
+                        setup_process_substitution(&context.shell, &params, kind, subshell_command),
+                    )
+                    .await?;
 
                     params
                         .open_files
@@ -1933,12 +2057,14 @@ pub(crate) async fn setup_redirect(
                         | ast::IoFileRedirectKind::Append
                         | ast::IoFileRedirectKind::ReadAndWrite
                         | ast::IoFileRedirectKind::Clobber => {
-                            let (substitution_fd, substitution_file) = setup_process_substitution(
-                                shell,
-                                params,
-                                substitution_kind,
-                                subshell_cmd,
-                            )?;
+                            let (substitution_fd, substitution_file) =
+                                Box::pin(setup_process_substitution(
+                                    shell,
+                                    params,
+                                    substitution_kind,
+                                    subshell_cmd,
+                                ))
+                                .await?;
 
                             let target_file = substitution_file.clone();
                             params.open_files.set_fd(substitution_fd, substitution_file);
@@ -2038,13 +2164,12 @@ const fn get_default_fd_for_redirect_kind(kind: &ast::IoFileRedirectKind) -> She
     }
 }
 
-fn setup_process_substitution(
+async fn setup_process_substitution(
     shell: &Shell<impl extensions::ShellExtensions>,
     params: &ExecutionParameters,
     kind: &ast::ProcessSubstitutionKind,
     subshell_cmd: &ast::SubshellCommand,
 ) -> Result<(ShellFd, OpenFile), error::Error> {
-    // TODO(execute): Don't execute synchronously!
     // Execute in a subshell.
     let mut subshell = shell.clone();
 
@@ -2070,13 +2195,17 @@ fn setup_process_substitution(
     // Asynchronously spawn off the subshell; we intentionally don't block on its
     // completion.
     let subshell_cmd = subshell_cmd.to_owned();
-    shell.task_spawner().spawn(async move {
-        // Intentionally ignore the result of the subshell command.
-        let _ = subshell_cmd
+    // It gets a thread of its own: the command may be a builtin that blocks this one
+    // until the subshell writes something.
+    let process = subshell.process().clone();
+    let task = process.run_subshell(async move {
+        let result = subshell_cmd
             .list
             .execute(&mut subshell, &child_params)
             .await;
+        Ok(subshell.end_subshell(result, || child_params.try_stderr(&subshell)))
     });
+    let _ = shell.task_spawner().spawn_blocking(task).await;
 
     // Starting at 63 (a.k.a. 64-1)--and decrementing--look for an
     // available fd.

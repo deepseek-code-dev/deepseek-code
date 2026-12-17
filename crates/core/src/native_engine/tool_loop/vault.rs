@@ -146,12 +146,13 @@ impl ToolLoopExecutor {
             {
                 return None;
             }
-            let brush = match input["shell"].as_str() {
-                Some(shell) => shell == "brush",
-                None => crate::services::shell_settings::load(root)
-                    .is_ok_and(|settings| settings.tool_default == "brush"),
+            let shell = match input["shell"].as_str() {
+                Some(shell) => shell.to_owned(),
+                None => crate::services::shell_settings::load(root).ok()?.tool_default,
             };
-            if !brush {
+            // Only brush resolves references itself. The other shells run `dc-vault`
+            // as a program, which WSL cannot.
+            if shell == "wsl" || (shell != "brush" && !command.contains("dc-vault")) {
                 return None;
             }
         }

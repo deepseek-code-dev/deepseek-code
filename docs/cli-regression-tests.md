@@ -1171,6 +1171,8 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::
 
 - `cargo test --locked -p deepseek-code-core --lib brush_shell` 和 `cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::brush_exec`：嵌入式 shell 不得替换宿主进程。Unix 下前台和后台的 `exec` 分别返回目标的 stderr 与退出码，后台任务进入终态；同一 PID 的 worker 随后能执行下一条 Bash。`exec` 前的操作只发生一次，后续脚本不执行，纯重定向不退出 shell；同时覆盖参数、空环境和超时。
 
+- `cargo test --locked -p deepseek-code-core --lib bash_compat_tests`：用同一组脚本对照预期输出和系统 Bash（5.1 及以上），覆盖 `wait`、`kill`、`trap`、`$$`、进程替换、`coproc`、`select`、`globstar`；失控脚本（无限递归、变量翻倍、超大展开、超深嵌套）只能自己报错；脚本不能结束宿主；阻塞在管道上的内置命令按超时停止。
+- `cargo test --locked -p deepseek-code-cli --test tools_cli system_shell_commands` 和 `cargo test --locked -p deepseek-code-core --lib a_system_shell_gets`：系统 Bash 中 `dc-todo-*`、`dc-read`、`rg`、MCP 命令可用；`dc-vault` 只能取得命令写明的凭据，前台调用结束后失效。
 - `cargo test --locked -p deepseek-code-core --lib brush_mcp`：验证 `mcp__` 前缀剥离、按 JSON Schema 类型的 `--key value`/`--flag`/`--no-flag`/重复数组转换、单位置参数绑定、`--json`/`--stdin` 与 flag 覆盖、必填与未知参数报错、图片附件上限（最近 2 张）及文本/错误/图片输出格式化。
 - `cargo test --locked -p deepseek-code-core --lib brush_shell`：验证进程内 `brush`（含 `$(...)` 命令替换与管道子任务 `CarryTaskSpawner`）串行调用多个 `<server>__<tool>` 命令、`--help`、图片自动落盘并作为多模态附件附着到 `Bash` 结果、`isError` 退出码 `1` 短路 `&&`、`PlanMode` 下放行只读 MCP 并拒绝非只读 MCP（退出码 `126`）、沙箱子进程回环 MCP 桥转发，以及 `adb` 不被前台 `BrushJob` 误杀。
 - `cargo test --locked -p deepseek-code-core --lib shell_tool_description`：验证默认 `brush` 的工具说明包含 `<server>__<tool>` 串行调用、图片自动附着与优先使用 `--ref` 的引导。

@@ -962,7 +962,12 @@ impl Drop for BrushMcpBridge {
 /// Starts an ephemeral loopback bridge on `127.0.0.1:0` so a sandboxed
 /// `dcl brush` child process can invoke the host's active MCP tools while
 /// enforcing host permissions and capturing image attachments on the host.
-pub(crate) async fn start_bridge(ctx: BrushMcpContext) -> Result<BrushMcpBridge> {
+///
+/// A system shell's commands also reach the Vault through it, if the call may.
+pub(crate) async fn start_bridge(
+    ctx: Option<BrushMcpContext>,
+    vault: Option<super::vault::ShellAccess>,
+) -> Result<BrushMcpBridge> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .context("Failed to bind brush MCP loopback bridge")?;
@@ -974,10 +979,11 @@ pub(crate) async fn start_bridge(ctx: BrushMcpContext) -> Result<BrushMcpBridge>
     let task = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let ctx = ctx.clone();
+            let vault = vault.clone();
             let expected_token = expected_token.clone();
             let permissions = permissions.clone();
             tokio::spawn(async move {
-                let _ = handle_bridge_conn(stream, ctx, expected_token, permissions).await;
+                let _ = handle_bridge_conn(stream, ctx, vault, expected_token, permissions).await;
             });
         }
     });
@@ -987,7 +993,8 @@ pub(crate) async fn start_bridge(ctx: BrushMcpContext) -> Result<BrushMcpBridge>
 
 async fn handle_bridge_conn(
     stream: TcpStream,
-    ctx: BrushMcpContext,
+    ctx: Option<BrushMcpContext>,
+    vault: Option<super::vault::ShellAccess>,
     expected_token: String,
     permissions: Option<Arc<PermissionManager>>,
 ) -> Result<()> {
@@ -1008,7 +1015,27 @@ async fn handle_bridge_conn(
         write_bridge_json(&mut writer, &json!({"ok": false, "code": 126, "error": "unauthorized"})).await?;
         return Ok(());
     }
-    let response = match req.get("op").and_then(Value::as_str) {
+    let op = req.get("op").and_then(Value::as_str);
+    if op == Some("vault") {
+        let request = req["request"].clone();
+        let answer = match vault {
+            Some(vault) => tokio::task::spawn_blocking(move || vault.answer(request)).await?,
+            None => Err("No Vault access in this call. Run a foreground command that names dc-vault.".into()),
+        };
+        let response = match answer {
+            Ok(reply) => json!({"ok": true, "reply": reply}),
+            Err(error) => json!({"ok": false, "error": error}),
+        };
+        return write_bridge_json(&mut writer, &response).await;
+    }
+    let Some(ctx) = ctx else {
+        let response = match op {
+            Some("list") => json!({"ok": true, "tools": []}),
+            _ => json!({"ok": false, "code": 127, "error": "MCP tool is no longer active"}),
+        };
+        return write_bridge_json(&mut writer, &response).await;
+    };
+    let response = match op {
         Some("list") => {
             let tools: Vec<McpToolDefinition> = ctx.tools.values().cloned().collect();
             json!({ "ok": true, "tools": tools })
@@ -1071,6 +1098,12 @@ async fn bridge_request(addr: &str, payload: &Value) -> Result<Value> {
     let resp: Value = serde_json::from_str(line.trim())
         .context("Invalid JSON response from brush MCP bridge")?;
     Ok(resp)
+}
+
+/// The address and token of the host's bridge, if this process was given one.
+pub(crate) fn bridge_from_env() -> Option<(String, String)> {
+    let get = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
+    Some((get(BRUSH_MCP_ADDR_ENV)?, get(BRUSH_MCP_TOKEN_ENV)?))
 }
 
 /// Connects a `dcl brush` subprocess to the host's loopback MCP bridge and

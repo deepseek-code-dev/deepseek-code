@@ -91,6 +91,13 @@ pub struct Shell<SE: extensions::ShellExtensions = extensions::DefaultShellExten
     /// Runtime shell options.
     options: RuntimeOptions,
 
+    /// The identity `$BASHPID` and signals use.
+    #[cfg_attr(feature = "serde", serde(skip, default = "default_process"))]
+    process: std::sync::Arc<crate::scripts::ScriptProcess>,
+
+    /// The ID `$$` gives: that of the script's outermost shell.
+    main_process_id: i32,
+
     /// State of managed jobs.
     /// TODO(serde): Need to warn somehow that jobs cannot be serialized.
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -165,18 +172,21 @@ pub struct Shell<SE: extensions::ShellExtensions = extensions::DefaultShellExten
 
 impl<SE: extensions::ShellExtensions> Clone for Shell<SE> {
     fn clone(&self) -> Self {
+        let process = self.process.child();
         Self {
+            main_process_id: self.main_process_id,
             error_formatter: self.error_formatter.clone(),
             process_launcher: self.process_launcher.clone(),
             task_spawner: self.task_spawner.clone(),
             builtin_states: self.builtin_states.clone(),
-            traps: self.traps.clone(),
+            traps: self.traps.for_process(&process),
+            process,
             open_files: self.open_files.clone(),
             working_dir: self.working_dir.clone(),
             env: self.env.clone(),
             funcs: self.funcs.clone(),
             options: self.options.clone(),
-            jobs: jobs::JobManager::new(),
+            jobs: self.jobs.for_subshell(),
             aliases: self.aliases.clone(),
             last_exit_status: self.last_exit_status,
             last_exit_status_change_count: self.last_exit_status_change_count,
@@ -252,6 +262,12 @@ impl<SE: extensions::ShellExtensions> Shell<SE> {
             key_bindings: options.key_bindings,
             ..Self::default()
         };
+        if options.owns_process {
+            let id = i32::try_from(std::process::id()).ok();
+            shell.process = crate::scripts::ScriptProcess::root(id);
+            shell.main_process_id = shell.process.id();
+            shell.traps = shell.traps.for_process(&shell.process);
+        }
 
         // Add in any open files provided.
         shell.open_files.update_from(options.fds.into_iter());
@@ -286,6 +302,16 @@ impl<SE: extensions::ShellExtensions> Shell<SE> {
 }
 
 impl<SE: extensions::ShellExtensions> Shell<SE> {
+    /// Returns the shell's identity.
+    pub const fn process(&self) -> &std::sync::Arc<crate::scripts::ScriptProcess> {
+        &self.process
+    }
+
+    /// Returns the ID `$$` gives.
+    pub const fn main_process_id(&self) -> i32 {
+        self.main_process_id
+    }
+
     /// Increments the interactive line offset in the shell by the indicated number
     /// of lines. The interactive loop calls this once after each command it runs, so
     /// it also advances the command number that the `\#` prompt escape shows.
@@ -479,6 +505,11 @@ impl<SE: extensions::ShellExtensions> ShellState for Shell<SE> {
         &mut self.aliases
     }
 
+    /// Returns the ID `$BASHPID` gives.
+    pub fn process_id(&self) -> i32 {
+        self.process.id()
+    }
+
     /// Returns the shell's job manager.
     pub fn jobs(&self) -> &jobs::JobManager {
         &self.jobs
@@ -635,6 +666,11 @@ fn default_error_formatter<EF: extensions::ErrorFormatter>() -> EF {
 #[cfg(feature = "serde")]
 fn default_process_launcher<PL: extensions::ProcessLauncher>() -> PL {
     PL::default()
+}
+
+#[cfg(feature = "serde")]
+fn default_process() -> std::sync::Arc<crate::scripts::ScriptProcess> {
+    crate::scripts::ScriptProcess::root(None)
 }
 
 #[cfg(feature = "serde")]

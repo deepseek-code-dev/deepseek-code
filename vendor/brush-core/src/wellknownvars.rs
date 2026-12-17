@@ -86,7 +86,10 @@ pub(crate) fn init_well_known_vars(
     #[cfg(not(target_family = "wasm"))] // ast-grep-ignore: platform-cfg-outside-sys
     {
         let mut bashpid_var =
-            ShellVariable::new(ShellValue::String(std::process::id().to_string()));
+            ShellVariable::new(ShellValue::Dynamic {
+                getter: |shell| shell.process_id().to_string().into(),
+                setter: |_| (),
+            });
         bashpid_var.treat_as_integer();
         shell.env_mut().set_global("BASHPID", bashpid_var)?;
     }

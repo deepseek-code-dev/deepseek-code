@@ -18,7 +18,15 @@ pub(crate) type ProcessId = i32;
 /// # Arguments
 ///
 /// * `command` - The process to start.
-pub(crate) fn spawn(command: LaunchRequest) -> std::io::Result<ChildProcess> {
+pub(crate) fn spawn(
+    #[cfg_attr(
+        not(windows),
+        allow(unused_mut, reason = "only mutated on some platforms")
+    )]
+    mut command: LaunchRequest,
+) -> std::io::Result<ChildProcess> {
+    #[cfg(windows)]
+    let files = crate::sys::platform::fd_files::replace_descriptors(&mut command)?;
     let process_group = command.process_group;
     // See `CreateOptions::kill_external_commands_on_drop` (false for ordinary shells).
     let kill_on_drop = command.kill_on_drop;
@@ -39,9 +47,11 @@ pub(crate) fn spawn(command: LaunchRequest) -> std::io::Result<ChildProcess> {
         ProcessGroup::New { .. } | ProcessGroup::NewSession => pid,
     };
 
-    let exited = child
-        .wait_with_output()
-        .map(|output| output.map(ExecutionResult::from));
+    let exited = child.wait_with_output().map(move |output| {
+        #[cfg(windows)]
+        drop(files);
+        output.map(ExecutionResult::from)
+    });
     Ok(ChildProcess::from_future(exited).native_child(pid, pgid))
 }
 

@@ -239,6 +239,9 @@ pub struct CreateOptions<SE: extensions::ShellExtensions = extensions::DefaultSh
     /// Whether the shell is in command string mode (-c).
     #[builder(default)]
     pub command_string_mode: bool,
+    /// Whether the shell has its process to itself, so `$$` is the real process ID.
+    #[builder(default)]
+    pub owns_process: bool,
     /// Maximum function call depth.
     pub max_function_call_depth: Option<usize>,
     /// Key bindings helper for the shell to use.
@@ -249,12 +252,15 @@ pub struct CreateOptions<SE: extensions::ShellExtensions = extensions::DefaultSh
 
 impl<SE: extensions::ShellExtensions> Default for Shell<SE> {
     fn default() -> Self {
+        let process = crate::scripts::ScriptProcess::root(None);
         Self {
+            main_process_id: process.id(),
             error_formatter: SE::ErrorFormatter::default(),
             process_launcher: SE::ProcessLauncher::default(),
             task_spawner: SE::TaskSpawner::default(),
             builtin_states: builtins::BuiltinStates::default(),
-            traps: traps::TrapHandlerConfig::default(),
+            traps: traps::TrapHandlerConfig::default().for_process(&process),
+            process,
             open_files: openfiles::OpenFiles::default(),
             working_dir: PathBuf::default(),
             env: env::ShellEnvironment::default(),

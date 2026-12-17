@@ -242,7 +242,10 @@ impl std::io::Read for OpenFile {
             // The handle is shared behind an `Arc`; read through a shared reference (`&File`
             // and `&PipeReader` both implement `Read`).
             Self::File(f) => f.as_ref().read(buf),
-            Self::PipeReader(reader) => reader.as_ref().read(buf),
+            Self::PipeReader(reader) => {
+                crate::scripts::wait_to_read(|limit| sys::pipes::wait_to_read(reader, limit))?;
+                reader.as_ref().read(buf)
+            }
             Self::PipeWriter(_) => Err(std::io::Error::other(
                 error::ErrorKind::OpenFileNotReadable("pipe writer"),
             )),
