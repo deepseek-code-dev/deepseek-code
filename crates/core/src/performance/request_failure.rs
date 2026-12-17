@@ -474,6 +474,27 @@ pub struct FailureSummary {
     pub attempts: Option<u32>,
     pub retries: Option<u32>,
     pub content_started: Option<bool>,
+    pub remote_category: Option<&'static str>,
+    pub remote_code: Option<&'static str>,
+}
+
+/// Recover only fixed vocabulary from `remote_error_summary`, never a slice of
+/// the worker's diagnostic (which may include a request echo or credentials).
+fn remote_details(prefix: &str) -> (Option<&'static str>, Option<&'static str>) {
+    let Some((_, detail)) = prefix
+        .strip_suffix("; content omitted")
+        .and_then(|text| text.rsplit_once("service reported an error"))
+    else {
+        return (None, None);
+    };
+    let (label, code) = match detail.strip_suffix(')').and_then(|s| s.rsplit_once(" (")) {
+        Some((label, code)) => (label, super::known_error_identifier(code)),
+        None => (detail, None),
+    };
+    let category = label
+        .strip_prefix(": ")
+        .and_then(|text| super::remote_error_category(text).filter(|known| *known == text));
+    (category, code)
 }
 
 /// Parse the trailing metadata bracket of a host-generated diagnostic.
@@ -525,6 +546,7 @@ pub fn parse_failure_summary(text: &str) -> Option<FailureSummary> {
             _ => {}
         }
     }
+    let (remote_category, remote_code) = remote_details(prefix);
     Some(FailureSummary {
         stage: stage.filter(|stage| !stage.is_empty())?,
         class: class.filter(|class| !class.is_empty())?,
@@ -532,6 +554,8 @@ pub fn parse_failure_summary(text: &str) -> Option<FailureSummary> {
         attempts,
         retries,
         content_started,
+        remote_category,
+        remote_code,
     })
 }
 

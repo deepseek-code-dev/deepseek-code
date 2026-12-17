@@ -110,8 +110,50 @@ pub(crate) fn turn_footer(
             _ => change_view::styled(&text, change_view::Style::TerminalDefault),
         })
         .collect();
-    lines.push(change_view::muted(status));
+    if let Some(error) = http_error_box(status, width) {
+        lines.extend(error);
+    } else {
+        lines.push(change_view::muted(status));
+    }
     lines
+}
+
+/// Keep the saved one-line completion format so old and new turns can be
+/// rendered at the current terminal width, including after /resume.
+fn http_error_box(status: &str, width: usize) -> Option<Vec<change_view::Line>> {
+    use unicode_width::UnicodeWidthStr;
+
+    let (elapsed, error) = status.split_once(" · ")?;
+    let code = error.strip_prefix("HTTP ")?.get(..3)?.parse::<u16>().ok()?;
+    if !(400..=599).contains(&code) {
+        return None;
+    }
+    let (description, task) = error.rsplit_once(". Details: /tasks show ")?;
+    if width < 12 {
+        return Some(vec![change_view::muted(&format!(
+            "{elapsed} · Failed {error}"
+        ))]);
+    }
+    // The worker appends the provider code and reason after the original summary.
+    let summary = description.split(" · ").next()?;
+    let inner = width.min(88) - 4;
+    let mut lines = vec![
+        change_view::muted(&format!(
+            "{elapsed} · Failed {summary}. Details: /tasks show {task}"
+        )),
+        change_view::failure(&format!("╭─ Error {}╮", "─".repeat(inner - 6))),
+    ];
+    for text in description.split(" · ") {
+        for row in super::picker::wrap_words(text, inner) {
+            let pad = " ".repeat(inner.saturating_sub(row.width()));
+            lines.push(change_view::failure(&format!("│ {row}{pad} │")));
+        }
+    }
+    lines.push(change_view::failure(&format!(
+        "╰{}╯",
+        "─".repeat(inner + 2)
+    )));
+    Some(lines)
 }
 
 #[cfg(test)]
@@ -158,6 +200,58 @@ mod tests {
         let lines = turn_footer(&todos, 80, "done");
         for line in [&lines[0], &lines[2], &lines[3]] {
             assert!(line.0.iter().all(|span| matches!(span.style, change_view::Style::TerminalDefault)));
+        }
+    }
+
+    #[test]
+    fn http_error_box_keeps_the_task_command_only_on_the_elapsed_line() {
+        use unicode_width::UnicodeWidthStr;
+        let id = "94727627-adc5-474f-9650-8143c8a6741f";
+        let status = format!("✻ Crafted for 3s · HTTP 400 (opencode.ai). Details: /tasks show {id} 12:01 AM · 1 shell still running");
+        let todos = [("test".into(), "in_progress".into())];
+        for width in [24, 60, 80, 160] {
+            let lines = turn_footer(&todos, width, &status);
+            let text = change_view::plain(&lines);
+            let rows: Vec<_> = text.lines().collect();
+            assert!(rows[1].contains("test"));
+            assert_eq!(rows[2], status.replacen("HTTP 400", "Failed HTTP 400", 1));
+            assert!(rows[3].starts_with("╭─ Error"), "{text}");
+            assert!(rows.last().unwrap().ends_with('╯'));
+            assert!(rows[3..]
+                .iter()
+                .all(|row| row.width() == rows[3].width() && row.width() <= width));
+            assert!(lines[3..]
+                .iter()
+                .all(|line| matches!(line.0[0].style, change_view::Style::Failure)));
+            let body = rows[3..].join("\n");
+            assert!(body.contains("HTTP 400") && body.contains("opencode.ai"));
+            assert!(!body.contains("/tasks") && !body.contains(id));
+        }
+    }
+
+    #[test]
+    fn http_error_box_keeps_provider_details_out_of_the_summary() {
+        let status = "✻ Crafted for 3s · HTTP 400 (opencode.ai) · invalid_request_error · All providers for this model train on request data. Details: /tasks show task-id 12:01 AM";
+        let text = change_view::plain(&turn_footer(&[], 80, status));
+        let (summary, body) = text.split_once('\n').unwrap();
+        assert_eq!(summary, "✻ Crafted for 3s · Failed HTTP 400 (opencode.ai). Details: /tasks show task-id 12:01 AM");
+        assert!(body.contains("invalid_request_error") && body.contains("train on request data"));
+        assert!(!body.contains("/tasks") && !body.contains("task-id"));
+        assert_eq!(
+            change_view::plain(&turn_footer(&[], 10, status)),
+            status.replacen("HTTP 400", "Failed HTTP 400", 1)
+        );
+    }
+
+    #[test]
+    fn http_error_box_leaves_non_http_completions_alone() {
+        for status in [
+            "✻ Worked for 1s · done 1:20 PM",
+            "✻ Worked for 1s · Request failed. Details: /tasks show id 1:20 PM",
+            "✻ Worked for 1s · detached - worker continues 1:20 PM",
+            "✻ Worked for 1s · HTTP 200. Details: /tasks show id 1:20 PM",
+        ] {
+            assert_eq!(change_view::plain(&turn_footer(&[], 80, status)), status);
         }
     }
 

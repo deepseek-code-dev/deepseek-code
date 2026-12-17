@@ -531,7 +531,13 @@ fn remote_error_category(text: &str) -> Option<&'static str> {
     let lower = text.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|word| lower.contains(word));
     if has(&[
+        "every provider serving this model trains on request data",
+        "all providers for this model train on request data",
+    ]) {
+        Some("All providers for this model train on request data. Choose another model or review the setting \"Allow paid endpoints that train on request data\"")
+    } else if has(&[
         "not available in your country",
+        "model unavailable in this region",
         "country, region, or territory",
         "unsupported_country_region_territory",
     ]) {
@@ -1311,6 +1317,31 @@ mod tests {
         assert_eq!(body["system"], "short");
         assert_eq!(body["messages"][0]["content"], serde_json::json!([{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]));
     }
+    #[test]
+    fn training_policy_rejection_keeps_only_the_safe_reason_and_code() {
+        let body = serde_json::json!({"error": {
+            "type": "invalid_request_error",
+            "message": "Every provider serving this model trains on request data. See https://example.org/account/secret prompt-echo"
+        }});
+        let cause = safe_remote_value(&body);
+        assert!(!cause.contains("secret") && !cause.contains("prompt-echo"));
+        let error = ApiError {
+            status: 400,
+            message: cause,
+            retry_after: None,
+            server_request_id: None,
+            remote_code: remote_error_code(&body),
+        };
+        let failure = RequestFailure::from_error(&error.into(), 1);
+        let summary = parse_failure_summary(&failure.diagnostic()).unwrap();
+        assert_eq!(summary.class, "permanent");
+        assert_eq!(summary.remote_code, Some("invalid_request_error"));
+        assert!(summary
+            .remote_category
+            .unwrap()
+            .contains("train on request data"));
+    }
+
     #[test]
     fn region_and_session_rejections_stay_actionable_without_echoing_text() {
         // OpenCode Go answers this for a model the account's region cannot use.

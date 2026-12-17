@@ -1586,7 +1586,7 @@ fn render(display: &mut TurnDisplay, event: &Value) -> Result<()> {
             text("status"),
             event["tool_name"].as_str(),
         ),
-        "error" => {} // Final job state produces one concise footer; logs retain all diagnostics.
+        "error" => {} // Present the final job failure once, not each intermediate event.
         "result" => {
             display.reported_usage(&event["usage"]);
         }
@@ -1754,9 +1754,19 @@ fn structured_failure_message(
             None => format!("The model service returned no usable response{attempts}"),
         },
     };
-    let detail = endpoint_authority(diagnostic)
+    let mut detail = endpoint_authority(diagnostic)
         .map(|host| format!("{reason} ({host})"))
         .unwrap_or(reason);
+    if matches!(failure.http, Some(400..=599)) && failure.stage == "response" {
+        if let Some(code) = failure.remote_code {
+            detail.push_str(&format!(" · {code}"));
+        }
+        if let Some(category) = failure.remote_category {
+            if !detail.contains(category) {
+                detail.push_str(&format!(" · {category}"));
+            }
+        }
+    }
     format!("{detail}. Details: /tasks show {id}")
 }
 
@@ -2573,6 +2583,45 @@ mod failure_tests {
         let diagnostic = "Model API error 400: Invalid input[1].call_id: string too long secret";
         assert_eq!(failure_message("task", "failed", diagnostic), "HTTP 400: tool call ID exceeds the provider length limit. Details: /tasks show task");
         assert_eq!(failure_message("task", "failed", "Model API error 401: secret"), "HTTP 401. Details: /tasks show task");
+    }
+
+    #[test]
+    fn http_error_box_preserves_the_safe_provider_reason_not_the_response() {
+        let body = serde_json::json!({"error": {
+            "type": "invalid_request_error",
+            "message": "Every provider serving this model trains on request data. Turn on \"Allow paid endpoints that train on request data\" at https://example.org/private?key=secret to use it. prompt-echo"
+        }});
+        let cause = deepseek_code_core::performance::safe_remote_value(&body);
+        let diagnostic = format!("Worker id: failed - Engine execution failed: Model API error 400: https://opencode.ai -> {cause}[stage=response; class=permanent; http=400; attempts=1; retries=0; content_started=unknown] (session s)");
+        let message = failure_message("id", "failed", &diagnostic);
+        for expected in [
+            "HTTP 400",
+            "opencode.ai",
+            "invalid_request_error",
+            "train on request data",
+            "/tasks show id",
+        ] {
+            assert!(message.contains(expected), "{message}");
+        }
+        for private in ["secret", "prompt-echo", "example.org", "private"] {
+            assert!(!message.contains(private), "{message}");
+        }
+        assert_eq!(
+            failure_message("id", "cancelled", &diagnostic),
+            "Interrupted"
+        );
+        let old = diagnostic.replace(
+            &cause,
+            "service reported an error (invalid_request_error); content omitted",
+        );
+        let message = failure_message("id", "failed", &old);
+        assert!(message.contains("invalid_request_error") && !message.contains("train on"));
+        let forged = diagnostic.replace(
+            &cause,
+            "service reported an error: prompt-echo (secret); content omitted",
+        );
+        let message = failure_message("id", "failed", &forged);
+        assert!(!message.contains("prompt-echo") && !message.contains("secret"));
     }
 
     #[test]

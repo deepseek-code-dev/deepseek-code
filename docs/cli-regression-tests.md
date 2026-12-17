@@ -959,6 +959,7 @@ Responses 的内容前断流：`cargo test --locked -p deepseek-code-core --lib 
 4. 服务端保持连接但不返回响应：在等待响应期间按 `Esc`，取消后超过下一次重试时刻仍没有新请求。
 5. 已输出部分正文后断开：已显示内容只出现一次，不自动重放，摘要标明已开始输出；已完成的工具不再执行，历史不重复写入。
 6. 401 与 400 参数错误：只请求一次，摘要分别显示认证失败与“参数错误”类别；服务端自由描述文字不再出现，已知错误标识（如 `invalid_request_error`）会保留。
+   - `cargo test --locked -p deepseek-code-cli --bin dcl http_error_box`，再在 80 列终端用本地 mock 返回 400、`invalid_request_error` 和 `Every provider serving this model trains on request data.`，尾部附加模拟的私有链接和提问回显。耗时行显示 `· Failed HTTP 400 (主机). Details: /tasks show ID`，保留完整任务编号、时间和指标。下方只画一个错误框，含 HTTP 状态、主机、错误标识和训练限制说明，不重复任务命令或编号。两处都不含私有链接和回显。用 60 列、`NO_COLOR=1` 恢复同一会话，确认耗时行和框按当前宽度换行且不重发请求；后续成功或 Esc 取消不再画错误框。
 7. 脱敏输入：`Cookie` 的每一项、`Authorization` 与 `Proxy-Authorization` 的完整值（含 `Basic` 编码凭据）、URL 查询参数，以及服务端回显的请求正文，都不出现在摘要、日志、事件、请求快照或会话记录中。服务端把用户提问回显到 `error.message` 时同样不出现。
 8. 底层错误经过多层包装后仍能显示阶段、类别和次数；三处（最终输出、请求快照、任务记录）的数字一致。
 9. 流式响应在收到部分内容后正常结束但缺少完成标记：阶段为流式中断、HTTP 状态为已收到的 200、尝试次数为发送层真实值。OpenAI、Anthropic 与内置 Chat Completions 都要报告真实次数与状态；Responses、Anthropic（内置）等其它内置协议仍按发送层单独重试，正文读取不再计入预算，次数与状态保持 `unknown`，不能用推测值替代。
