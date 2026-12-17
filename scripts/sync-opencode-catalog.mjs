@@ -59,9 +59,6 @@ function compatFor(id, family, api) {
 }
 
 // Image, video, speech and embedding models have no conversation transport.
-// Zen serves its free chat models only to the OpenCode client (opencode.ai/docs/zen).
-const isFree = ({ cost }) => cost?.text?.input?.price === 0 && cost?.text?.output?.price === 0;
-const usable = model => service.id !== 'opencode' || !isFree(model);
 const transportOf = model => Object.entries(model.api || {}).find(([name]) => PROTOCOLS[name]);
 
 function convert(model, previous) {
@@ -108,7 +105,7 @@ const index = catalog.providers.findIndex(provider => provider.id === PROVIDER_I
 const previous = index === -1 ? null : catalog.providers[index];
 const previousModels = new Map((previous?.models || []).map(model => [model.id, model]));
 const models = payload.data
-  .filter(model => usable(model) && transportOf(model))
+  .filter(transportOf)
   .map(model => convert(model, previousModels.get(model.id)))
   .sort((a, b) => (b.id === DEFAULT_MODEL) - (a.id === DEFAULT_MODEL));
 const diff = models.filter(model => {
