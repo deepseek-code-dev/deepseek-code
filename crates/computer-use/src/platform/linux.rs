@@ -1,6 +1,7 @@
 //! Linux Computer Use: one local X11 display per backend, AT-SPI2 per process/window.
 
 mod ax;
+mod secure;
 mod x11;
 
 use crate::contract::{
@@ -10,6 +11,7 @@ use crate::contract::{
     WindowSummary,
 };
 use async_trait::async_trait;
+pub use secure::{fill_secure_field, SecureTarget};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::time::Duration;

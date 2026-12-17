@@ -293,6 +293,7 @@ const CUA_PRELUDE_JS: &str = r#"
 /// screen may keep moving, before a settled screenshot is returned anyway.
 const SETTLE_CHANGE_MS: u64 = 300;
 const SETTLE_TIMEOUT_MS: u64 = 2_000;
+const NO_CONTROLS_NOTE: &str = "This window exposes no controls, so a screenshot is attached. Continue here with app.clickScreenshot([x,y]).";
 /// Extra screenshots (`keep: true`) attached besides the latest one.
 const MAX_KEPT_SCREENSHOTS: usize = 5;
 
@@ -367,10 +368,25 @@ impl CuaToolHandler {
             _ => self.session.dispatch_tool("get_app_state", &args).await?,
         };
         let mut value = res.value;
+        let mut screenshot = res.screenshot;
+        if args["include_ax"] == true && value["element_count"] == 0 && screenshot.is_none() {
+            // Without controls the next step needs pixels; do not cost a round trip.
+            args["include_ax"] = json!(false);
+            args["include_screenshot"] = json!(true);
+            args["window_id"] = value["window_id"].clone();
+            let shot = self.session.dispatch_tool("get_app_state", &args).await;
+            if let Some(shot) = shot.ok().and_then(|res| res.screenshot) {
+                value["has_screenshot"] = json!(true);
+                if let Some(notes) = value["notes"].as_array_mut() {
+                    notes.push(json!(NO_CONTROLS_NOTE));
+                }
+                screenshot = Some(shot);
+            }
+        }
         if let Some(still) = still {
             value["settled"] = json!(still);
         }
-        if let Some(shot) = res.screenshot {
+        if let Some(shot) = screenshot {
             // Points come from the image the model sees, not the saved original.
             let (width, height) = crate::native_engine::image_context::seen_size(shot.width, shot.height);
             value["screenshot_size"] = json!({ "width": width, "height": height });
@@ -653,10 +669,36 @@ pub(super) async fn global_control_via_helper(
     }))
 }
 
+fn vault_target_schema() -> Value {
+    if cfg!(target_os = "linux") {
+        return json!({
+            "type": "object",
+            "description": "Only for cua.fillFromVault(). Copy window_id from listWindows. exe is the absolute path of the trusted program. Focus the password field first.",
+            "properties": {
+                "app": {"type":"string"}, "pid": {"type":"integer","minimum":1},
+                "window_id": {"type":"string"}, "exe": {"type":"string","pattern":"^/"}
+            },
+            "required": ["app", "pid", "window_id", "exe"],
+            "additionalProperties": false
+        });
+    }
+    json!({
+        "type": "object",
+        "description": "Only for cua.fillFromVault(). Verify app, remote destination and installed code hash independently; use the focused native secure field's AXIdentifier.",
+        "properties": {
+            "app": {"type":"string"}, "pid": {"type":"integer","minimum":1},
+            "window_id": {"type":"string"}, "identifier": {"type":"string"},
+            "cdhash": {"type":"string","pattern":"^[0-9a-f]{40}$"}
+        },
+        "required": ["app", "pid", "window_id", "identifier", "cdhash"],
+        "additionalProperties": false
+    })
+}
+
 pub fn definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
-            summary: Some("Run stateful JavaScript to observe and control desktop apps via native Accessibility Computer Use".into()),
+            summary: Some("Run stateful JavaScript to observe and control desktop apps via native Accessibility Computer Use; use it before xdotool or screenshot commands".into()),
             name: CUA_JS_NAME.to_string(),
             description: "Run stateful JavaScript inside an embedded QuickJS REPL bound to native cross-platform Computer Use (`cua.*`). Load the `computer-use` skill before first use.\n\
 Plain JavaScript (ES2020+, top-level await, JSON/Math/RegExp/data processing) also runs directly inside this isolated sandbox (no filesystem, network, or process access).\n\
@@ -664,8 +706,8 @@ Every call is a model round trip of several seconds, while one UI step takes wel
 After an action use `await app.getScreenshot({settle:true})`: it waits until the window reacts and stops changing, so do not guess `cua.sleep` times. Raise `changeMs` (default 300) for slow actions and `timeoutMs` (default 2000) for long animations. Add `keep:true` to also attach an intermediate screenshot; otherwise only the last one is attached.\n\
 Use `cua.diagnostics()` (check OS permissions & screen lock), `cua.listApps()` (returns `{ apps: [...] }`), `cua.listWindows(app)` (returns `{ windows: [...] }`), `cua.sleep(ms)` (or `setTimeout`), `var app = await cua.getApp(name, { windowId? })`, `await app.listWindows()`, `await app.getAXState(opts?)` (fast, no screenshot; returns `rendered_tree`; options `disableDiffing: true` for the full tree instead of a diff against the last snapshot, `textLimit: <chars>|'max'` to keep long element text such as a terminal's contents, `maxTreeNodes`, `maxTreeDepth`), `await app.findElements(query)` (check enabled and actions), `await app.getScreenshot()` (preserves indexes for the same window; returns `window_id`, `window_bounds`, `screenshot_size`, `notes`), `await app.click(elementIndex)`, `await app.setValue(elementIndex, text)`, `await app.typeText(text)`, `await app.pressKey(key)`, `await app.scroll(dir)`, `await app.drag(...)`, and `await app.waitForSettledState()`.\n\
 If AX cannot target a control, take `await app.getScreenshot()` then `await app.clickScreenshot([x,y])` with pixels of the attached image (`screenshot_size`; pass `{width,height}` only if you read the point at another size). One screenshot serves several clicks while the window keeps its size and position. `click([x,y])` uses window units, not Retina pixels.\n\
-For authorized macOS native passwords only, use exactly `cua.fillFromVault()` with top-level vault and target (see dc-vault). This is a fixed host action, not JavaScript. Never type or paste a secret.\n\
-On Linux, pass top-level display (trusted local X11 only, e.g. ':77'). Omit to reuse the selection (initially DISPLAY); changing it clears JS and AX state. Check diagnostics, listWindows(String(pid)), then getApp(String(pid), {windowId: chosen.window_id}). XTEST requires a focused, unobscured target point; no global keyboard fallback.\n\
+For authorized native passwords on macOS and Linux X11 only, use exactly `cua.fillFromVault()` with top-level vault and target (see dc-vault). This is a fixed host action, not JavaScript. Never type or paste a secret.\n\
+On Linux, pass top-level display (trusted local X11 only, e.g. ':77'). Omit to reuse the selection (initially DISPLAY); changing it clears JS and AX state. Check diagnostics, listWindows(String(pid)), then getApp(String(pid), {windowId: chosen.window_id}). Pointer input brings the window to the front first; the target point must not be covered. No global keyboard fallback. If one step needs `xdotool`, such as typing into an app without controls, return to `cua_js` for the next one.\n\
 On Windows, you can isolate GUI work off-screen without disturbing the user's primary desktop via `await cua.createDesktop()`, `await cua.launchInDesktop('mspaint.exe')`, and `await cua.closeDesktop()`.\n\
 Top-level `var` bindings live in this worker only. After restart, reset or timeout, rebind app variables with `cua.getApp` and refresh AX indexes. For stale targets list windows again. `delivered` means input was sent, not that the UI changed: observe before retrying, and stop on disabled controls. Use `nodeRepl.write(value)` for concise output. The latest screenshot is attached with its saved path.".to_string(),
             input_schema: json!({
@@ -679,17 +721,7 @@ Top-level `var` bindings live in this worker only. After restart, reset or timeo
                         "type": "string",
                         "description": "One vault://name/field reference for cua.fillFromVault() only."
                     },
-                    "target": {
-                        "type": "object",
-                        "description": "Only for cua.fillFromVault(). Verify app, remote destination and installed code hash independently; use the focused native secure field's AXIdentifier.",
-                        "properties": {
-                            "app": {"type":"string"}, "pid": {"type":"integer","minimum":1},
-                            "window_id": {"type":"string"}, "identifier": {"type":"string"},
-                            "cdhash": {"type":"string","pattern":"^[0-9a-f]{40}$"}
-                        },
-                        "required": ["app", "pid", "window_id", "identifier", "cdhash"],
-                        "additionalProperties": false
-                    },
+                    "target": vault_target_schema(),
                     "display": {
                         "type": "string",
                         "pattern": "^:[0-9]+(\\.[0-9]+)?$",
@@ -718,17 +750,20 @@ Top-level `var` bindings live in this worker only. After restart, reset or timeo
     ]
 }
 
+#[cfg(target_os = "macos")]
+use deepseek_code_computer_use::ipc::{fill_secure_field, SecureTarget};
+#[cfg(target_os = "linux")]
+use deepseek_code_computer_use::platform::linux::{fill_secure_field, SecureTarget};
+
 const FILL_FROM_VAULT: &str = "cua.fillFromVault()";
 
 pub(crate) fn is_vault_fill(input: &Value) -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let valid_target = || {
-        serde_json::from_value::<deepseek_code_computer_use::ipc::SecureTarget>(
-            input["target"].clone(),
-        )
-        .is_ok_and(|target| target.valid())
+        serde_json::from_value::<SecureTarget>(input["target"].clone())
+            .is_ok_and(|target| target.valid())
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let valid_target = || input["target"].is_object();
     input["code"] == FILL_FROM_VAULT
         && input.as_object().is_some_and(|obj| obj.len() == 3)
@@ -743,7 +778,7 @@ pub(crate) fn is_vault_fill(input: &Value) -> bool {
 }
 
 // Do not pass credentials or a resolver to the persistent VM, even temporarily.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn fill_from_vault(input: &Value) -> Result<Value> {
     let target = serde_json::from_value(input["target"].clone())
         .map_err(|_| anyhow!("Invalid native password target"))?;
@@ -751,14 +786,19 @@ async fn fill_from_vault(input: &Value) -> Result<Value> {
         .as_str()
         .ok_or_else(|| anyhow!("Missing Vault reference"))?;
     let refs = super::vault::current().ok_or_else(|| anyhow!("No foreground Vault access"))?;
-    deepseek_code_computer_use::ipc::fill_secure_field(target, || {
-        refs.resolve_exact(reference).ok()
-    })
-    .await?;
-    Ok(json!({
-        "success":true,
-        "message":"Password field write accepted. Verify sign-in separately."
-    }))
+    let filled = fill_secure_field(target, || refs.resolve_exact(reference).ok()).await?;
+    #[cfg(target_os = "macos")]
+    let message = {
+        let () = filled;
+        "Password field write accepted. Verify sign-in separately."
+    };
+    #[cfg(target_os = "linux")]
+    let message = if filled {
+        "Typed into the focused password field. Verify sign-in separately."
+    } else {
+        "Typed into the focused field, which could not be confirmed as a password field. Submit before taking any screenshot, then verify sign-in separately."
+    };
+    Ok(json!({"success":true, "message":message}))
 }
 
 pub async fn execute_cua_js(input: Value) -> Result<Value> {
@@ -770,10 +810,15 @@ pub async fn execute_cua_js(input: Value) -> Result<Value> {
             is_vault_fill(&input),
             "Expected only cua.fillFromVault(), vault and target"
         );
-        #[cfg(target_os = "macos")]
-        return Box::pin(fill_from_vault(&input)).await;
-        #[cfg(not(target_os = "macos"))]
-        anyhow::bail!("Native Vault fill requires macOS");
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            // A named type keeps the X11 and D-Bus futures out of the caller's `Send` check.
+            let fill: futures::future::BoxFuture<'_, Result<Value>> =
+                Box::pin(fill_from_vault(&input));
+            return fill.await;
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        anyhow::bail!("Native Vault fill requires macOS or Linux X11");
     }
     anyhow::ensure!(
         !code.contains("vault://"),
@@ -809,9 +854,12 @@ pub async fn execute_cua_js(input: Value) -> Result<Value> {
 
 #[tokio::test]
 async fn cua_vault_rejects_script_mixing_and_missing_foreground_access() {
-    let input = json!({"code":FILL_FROM_VAULT, "vault":"vault://demo/password", "target":{
-        "app":"Test", "pid":123, "window_id":"1", "identifier":"password", "cdhash":"0".repeat(40)
-    }});
+    let target = if cfg!(target_os = "linux") {
+        json!({"app":"Test", "pid":123, "window_id":":77/123/0x1", "exe":"/opt/test"})
+    } else {
+        json!({"app":"Test", "pid":123, "window_id":"1", "identifier":"password", "cdhash":"0".repeat(40)})
+    };
+    let input = json!({"code":FILL_FROM_VAULT, "vault":"vault://demo/password", "target":target});
     assert!(is_vault_fill(&input));
     assert!(execute_cua_js(input.clone()).await.is_err());
     for (key, value) in [
@@ -819,7 +867,7 @@ async fn cua_vault_rejects_script_mixing_and_missing_foreground_access() {
         ("vault", json!("vault://demo/password vault://demo/other")),
         ("vault", json!("vault://demo/password/extra")),
         ("vault", json!("not-a-reference")),
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         ("target", json!({})),
         ("timeout_ms", json!(100)),
     ] {

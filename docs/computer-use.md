@@ -14,7 +14,7 @@ DeepSeek Code 内置两套职责分明的桌面自动化 crate，均默认作为
 | 平台 | 实现技术 | 核心能力 | 当前验证状态 |
 | --- | --- | --- | --- |
 | **Windows** | Win32 + COM `IUIAutomation` + `PrintWindow(PW_RENDERFULLCONTENT)` + UIPI 完整性检查 + `CreateDesktopW` 独立后台桌面 | `list_apps`、`list_windows`、`get_app_state`（含 `include_ax` / `include_screenshot`）、`click`、`perform_secondary_action`、`scroll`、`drag`、`type_text`、`press_key`（支持单键与 `Ctrl+S`/`Ctrl+Shift+Z`/`Alt+F4`/`Win+R` 等组合键）、`set_value`（写后 600ms 校验）、`create_desktop`/`launch_in_desktop`/`close_desktop` | 已在本机 Windows 编译并通过跨平台契约单测 + 独立后台桌面真机实测。 |
-| **Linux** | `zbus`（AT-SPI2 D-Bus）+ `x11rb`（本地 X11、EWMH、Composite、XTEST） | 支持按 PID、`list_windows` 和 `window_id` 选窗、AX、窗口截图、控件操作与受限指针输入。不支持 `press_key`、`type_text` 或原生 Wayland。 | 隔离桌面验收见 `crates/core/tests/cua_linux_x11.rs`。 |
+| **Linux** | `zbus`（AT-SPI2 D-Bus）+ `x11rb`（本地 X11、EWMH、Composite、XTEST） | 支持按 PID、`list_windows` 和 `window_id` 选窗、AX、窗口截图、控件操作、受限指针输入和 Vault 密码填写。不支持 `press_key`、`type_text` 或原生 Wayland。 | 隔离桌面验收见 `crates/core/tests/cua_linux_x11.rs`。 |
 | **macOS** | `ApplicationServices`（`AXUIElement` FFI）+ `CoreGraphics`（`CGWindowListCopyWindowInfo`、`CGWindowListCreateImage`、`CGEvent::post_to_pid`）+ `CGVirtualDisplay` Objective-C shim | 核心 10 工具（`press_key` 支持 `Cmd+C`/`Ctrl+Shift+Z` 等组合键）+ 虚拟显示器独立后台桌面 | 跨平台契约与会话逻辑已验证；**未在 macOS 14+ 真机实测**。 |
 
 ---
@@ -80,7 +80,13 @@ nodeRepl.write(shot.settled); // false 表示到 timeoutMs 时画面仍在变
 {"display":":77","code":"return await cua.diagnostics()"}
 ```
 
-`ready` 表示可连接并枚举 X11，`atspi_bus` 表示能否读取 AX 注册表（未探测为 `null`），不保证某窗口暴露控件。先用 `cua.listApps()` 找 PID，再用 `cua.listWindows(String(pid))` 核对标题与边界。多个候选不会自动选择。将返回的 `window_id` 原样传给 `cua.getApp(String(pid), {windowId: chosen.window_id})`；它包含显示、PID 与 XID，切换后重新枚举。AX 需要进程及顶层标题、几何唯一对应，否则看 `notes`，可尝试 `getScreenshot()`。坐标相对客户区；XTEST 会移动鼠标，只允许目标已获焦且操作点未被遮挡。元素动作失败不会自动补点。
+`ready` 表示可连接并枚举 X11，`atspi_bus` 表示能否读取 AX 注册表（未探测为 `null`），不保证某窗口暴露控件。先用 `cua.listApps()` 找 PID，再用 `cua.listWindows(String(pid))` 核对标题与边界。多个候选不会自动选择。将返回的 `window_id` 原样传给 `cua.getApp(String(pid), {windowId: chosen.window_id})`；它包含显示、PID 与 XID，切换后重新枚举。AX 需要进程及顶层标题、几何唯一对应，否则看 `notes`，此时会自动附上窗口截图，可接着用 `clickScreenshot()`。坐标相对客户区；XTEST 会移动鼠标。指针操作先请窗口管理器激活目标窗口（`_NET_ACTIVE_WINDOW`），最多等 1.5 秒；未获焦或操作点仍被遮挡时拒绝。元素动作失败不会自动补点。
+
+Linux 的 `cua.fillFromVault()` 由宿主执行，`target` 为 `{app, pid, window_id, exe}`，显示取自 `window_id`。它按 X 服务器记录的客户端 PID（XRes，不信 `_NET_WM_PID`）核对 `/proc/PID/exe`，激活窗口后向当前焦点输入一次：
+
+- 有控件树时，焦点是普通文本框则拒绝；没有控件树时照常输入，并在结果中注明无法确认是密码框。
+- 输入期间锁定 X 服务器，焦点不会变化。Caps Lock、按住的修饰键、其他键盘布局、键盘被占用，或当前布局缺少某个字符时，一个字符也不输入。
+- 输入已开始但无法确认时报告结果未知，不重试。
 
 ### 独立后台桌面（不打扰主桌面：Windows & macOS）
 

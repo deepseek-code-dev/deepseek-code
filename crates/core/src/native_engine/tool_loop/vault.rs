@@ -128,7 +128,9 @@ impl ToolLoopExecutor {
         }
         let root = self.goal_db.as_ref()?.data_dir();
         if name == "cua_js" {
-            if !cfg!(target_os = "macos") || !crate::tools::cua_repl::is_vault_fill(input) {
+            if !cfg!(any(target_os = "macos", target_os = "linux"))
+                || !crate::tools::cua_repl::is_vault_fill(input)
+            {
                 return None;
             }
         } else if name != "Browser" {
@@ -148,7 +150,11 @@ impl ToolLoopExecutor {
             }
             let shell = match input["shell"].as_str() {
                 Some(shell) => shell.to_owned(),
-                None => crate::services::shell_settings::load(root).ok()?.tool_default,
+                None => {
+                    crate::services::shell_settings::load(root)
+                        .ok()?
+                        .tool_default
+                }
             };
             // Only brush resolves references itself. The other shells run `dc-vault`
             // as a program, which WSL cannot.

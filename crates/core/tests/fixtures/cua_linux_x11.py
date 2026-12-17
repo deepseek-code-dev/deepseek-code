@@ -53,9 +53,11 @@ def launch(binary, chrome):
 def gtk(names):
     import gi
     gi.require_version('Gtk', '3.0')
-    from gi.repository import Gtk, GLib
+    gi.require_version('Atk', '1.0')
+    from gi.repository import Atk, Gtk, GLib
     windows = []
     fields = {}
+    secrets_ = {}
     for i, name in enumerate(names):
         w = Gtk.Window(title=name)
         windows.append(w)
@@ -78,6 +80,10 @@ def gtk(names):
         entry.get_accessible().set_name('FixtureText' + name)
         box.pack_start(Gtk.Label(label='FixtureText' + name), False, False, 0)
         box.pack_start(entry, False, False, 0)
+        secret = Gtk.Entry(visibility=False)
+        secret.get_accessible().set_role(Atk.Role.PASSWORD_TEXT)
+        secrets_[name] = secret
+        box.pack_start(secret, False, False, 0)
         w.add(box)
         w.show_all()
         if name == 'Other':
@@ -88,6 +94,7 @@ def gtk(names):
             return True
         for name, entry in fields.items():
             Path('value-' + name).write_text(entry.get_text())
+            Path('secret-' + name).write_text(secrets_[name].get_text())
         return False
 
     GLib.timeout_add(50, read_fields)
@@ -287,8 +294,10 @@ def desktop(binary, chrome):
             actual = result.read_text()
             print('independent Gtk.Entry.get_text', name, actual)
             assert actual == ('BlueTest42' if not writable and name == 'Beta' else 'Initial' + name)
+        for name, expected in [('NoAX', 'Vault-Test_42!'), ('Beta', 'Vault-Test_42!'), ('Alpha', '')]:
+            assert Path('secret-' + name).read_text() == expected, name
         print('independent GTK events:', Path('events').read_text().splitlines())
-        assert Path('events').read_text().splitlines() == ['Beta']
+        assert Path('events').read_text().splitlines() == ['Alpha', 'Alpha', 'Beta']
         verify_images(home, chrome)
     finally:
         for p in reversed(processes):

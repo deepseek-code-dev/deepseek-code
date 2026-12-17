@@ -576,9 +576,12 @@ async fn vault_tools_are_absent_even_with_a_local_frontend() {
 }
 
 fn native_fill() -> Value {
-    json!({"code":"cua.fillFromVault()", "vault":"vault://demo/password", "target":{
-        "app":"Fixture", "pid":42, "window_id":"1", "identifier":"password", "cdhash":"a".repeat(40)
-    }})
+    let target = if cfg!(target_os = "linux") {
+        json!({"app":"Fixture", "pid":42, "window_id":":77/42/0x1", "exe":"/opt/fixture"})
+    } else {
+        json!({"app":"Fixture", "pid":42, "window_id":"1", "identifier":"password", "cdhash":"a".repeat(40)})
+    };
+    json!({"code":"cua.fillFromVault()", "vault":"vault://demo/password", "target":target})
 }
 
 #[test]
@@ -600,7 +603,10 @@ fn vault_requires_a_direct_foreground_shell_browser_or_native_fill_call() {
     assert!(browser(&executor));
     let fill = native_fill();
     let native = |e: &ToolLoopExecutor| e.vault_for_call("cua_js", &fill, id).is_some();
-    assert_eq!(native(&executor), cfg!(target_os = "macos"));
+    assert_eq!(
+        native(&executor),
+        cfg!(any(target_os = "macos", target_os = "linux"))
+    );
     assert!(executor.vault_for_call("cua_js", &fill, None).is_none());
     let mut script = fill.clone();
     script["code"] = json!("cua.fillFromVault(); nodeRepl.write(1)");

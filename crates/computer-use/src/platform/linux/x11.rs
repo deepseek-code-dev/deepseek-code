@@ -2,14 +2,20 @@ use crate::contract::{
     encode_bgra_to_png, is_denied_password_manager, CuaError, CuaResult, Rect, ScreenshotPayload,
     WindowSummary,
 };
+use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
+use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
 use x11rb::protocol::xproto::{
-    AtomEnum, ConnectionExt as _, EventMask, GetPropertyReply, GrabMode, GrabStatus, ImageFormat,
-    MapState, Window,
+    AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, GetPropertyReply, GrabMode,
+    GrabStatus, ImageFormat, KeyButMask, MapState, Window,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
+use zeroize::Zeroizing;
+
+/// How long the window manager may take to focus and raise a window.
+const ACTIVATE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 pub(super) struct X11 {
     conn: RustConnection,
@@ -418,6 +424,79 @@ impl X11 {
         ))
     }
 
+    /// Ask the window manager to show, raise and focus the window, as a taskbar
+    /// click does. Nothing is sent to the application itself.
+    pub fn activate(&self, win: &X11WindowInfo) -> CuaResult<()> {
+        let ready = || -> CuaResult<bool> {
+            Ok(self.active()? == Some(win.window) && self.owns_focus(win.window)?)
+        };
+        if !win.summary.minimized && ready()? {
+            return Ok(());
+        }
+        // Source 2 is direct user action, which focus stealing prevention lets through.
+        let message = ClientMessageEvent::new(
+            32,
+            win.window,
+            self.atom(b"_NET_ACTIVE_WINDOW")?,
+            [2u32, 0, 0, 0, 0],
+        );
+        self.conn
+            .send_event(
+                false,
+                self.root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                message,
+            )
+            .map_err(xerr)?
+            .check()
+            .map_err(xerr)?;
+        let deadline = Instant::now() + ACTIVATE_TIMEOUT;
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(30));
+            if ready()? {
+                // Focus can arrive just before the window is raised.
+                std::thread::sleep(Duration::from_millis(80));
+                return Ok(());
+            }
+        }
+        Err(CuaError::SafetyDenied(
+            "the window manager did not focus the selected X11 window; a dialog of the same \
+             application may be open (see listWindows)"
+                .into(),
+        ))
+    }
+
+    /// Hold the server so that nothing can move focus between this check and the input.
+    fn grab_focused(&self, win: &X11WindowInfo) -> CuaResult<()> {
+        self.conn
+            .grab_server()
+            .map_err(xerr)?
+            .check()
+            .map_err(xerr)?;
+        let live = self
+            .info(win.window, self.active()? == Some(win.window))?
+            .ok_or_else(|| xerr("window vanished"))?;
+        if live.summary != win.summary {
+            return Err(CuaError::StaleElement(
+                "X11 window changed; observe again".into(),
+            ));
+        }
+        if live.summary.minimized || !live.summary.focused || !self.owns_focus(win.window)? {
+            return Err(CuaError::SafetyDenied(
+                "XTEST requires the selected X11 window to be focused".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn fake_input(&self, kind: u8, detail: u8, x: i16, y: i16) -> CuaResult<()> {
+        self.conn
+            .xtest_fake_input(kind, detail, 0, self.root, x, y, 0)
+            .map_err(xerr)?
+            .check()
+            .map_err(xerr)
+    }
+
     pub fn pointer(
         &self,
         app: &str,
@@ -425,23 +504,17 @@ impl X11 {
         bounds: Option<Rect>,
         action: PointerAction,
     ) -> CuaResult<()> {
-        let win = self.resolve_x11_window(app, id)?;
+        let found = self.resolve_x11_window(app, id)?;
+        self.activate(&found)?;
+        let win = self.resolve_x11_window(app, Some(&found.summary.window_id))?;
         let conn = &self.conn;
         // Keep the final checks and input together. No async work under this short server grab;
         // dropping this dedicated connection releases the grab on every error path.
-        conn.grab_server().map_err(xerr)?.check().map_err(xerr)?;
-        let live = self
-            .info(win.window, self.active()? == Some(win.window))?
-            .ok_or_else(|| xerr("window vanished"))?;
-        let s = &live.summary;
-        if s != &win.summary || bounds.is_some_and(|r| r != s.bounds) {
+        self.grab_focused(&win)?;
+        let s = &win.summary;
+        if bounds.is_some_and(|r| r != s.bounds) {
             return Err(CuaError::StaleElement(
                 "X11 window changed; observe again".into(),
-            ));
-        }
-        if s.minimized || !s.focused || !self.owns_focus(win.window)? {
-            return Err(CuaError::SafetyDenied(
-                "XTEST requires the selected X11 window to be focused".into(),
             ));
         }
         let (start, end, button, count) = match action {
@@ -482,12 +555,7 @@ impl X11 {
             .map_err(xerr)?
             .check()
             .map_err(xerr)?;
-        let send = |kind, detail, x, y| {
-            conn.xtest_fake_input(kind, detail, 0, self.root, x, y, 0)
-                .map_err(xerr)?
-                .check()
-                .map_err(xerr)
-        };
+        let send = |kind, detail, x, y| self.fake_input(kind, detail, x, y);
         send(6, 0, x, y)?;
         let pointer = conn
             .query_pointer(win.window)
@@ -512,6 +580,143 @@ impl X11 {
         }
         conn.ungrab_server().map_err(xerr)?.check().map_err(xerr)
     }
+
+    /// The process that owns the window's connection, as the X server sees it.
+    /// `_NET_WM_PID` is only what the application says about itself.
+    pub fn client_pid(&self, win: &X11WindowInfo) -> CuaResult<u32> {
+        self.conn.res_query_version(1, 2).map_err(xerr)?;
+        let reply = self
+            .conn
+            .res_query_client_ids(&[ClientIdSpec {
+                client: win.window,
+                mask: ClientIdMask::LOCAL_CLIENT_PID.into(),
+            }])
+            .map_err(xerr)?
+            .reply()
+            .map_err(xerr)?;
+        reply
+            .ids
+            .iter()
+            .find(|id| u32::from(id.spec.mask) == u32::from(ClientIdMask::LOCAL_CLIENT_PID))
+            .and_then(|id| id.value.first().copied())
+            .ok_or_else(|| xerr("the server does not know the window's process"))
+    }
+
+    /// Type once into whatever holds the keyboard focus of exactly this window.
+    pub fn type_secret(&self, win: &X11WindowInfo, text: &str) -> CuaResult<()> {
+        let conn = &self.conn;
+        let setup = conn.setup();
+        let count = setup.max_keycode - setup.min_keycode + 1;
+        let map = conn
+            .get_keyboard_mapping(setup.min_keycode, count)
+            .map_err(xerr)?
+            .reply()
+            .map_err(xerr)?;
+        let modifiers = conn
+            .get_modifier_mapping()
+            .map_err(xerr)?
+            .reply()
+            .map_err(xerr)?;
+        let shift = modifiers
+            .keycodes
+            .iter()
+            .take(modifiers.keycodes_per_modifier().into())
+            .copied()
+            .find(|&code| code != 0)
+            .ok_or_else(|| xerr("no Shift key in the keyboard layout"))?;
+        let keys = key_strokes(
+            setup.min_keycode,
+            map.keysyms_per_keycode.into(),
+            &map.keysyms,
+            text,
+        )
+        .ok_or_else(|| {
+            CuaError::Unsupported(
+                "the value has a character the current keyboard layout cannot type; nothing was typed"
+                    .into(),
+            )
+        })?;
+
+        self.grab_focused(win)?;
+        let held = u16::from(
+            conn.query_pointer(win.window)
+                .map_err(xerr)?
+                .reply()
+                .map_err(xerr)?
+                .mask,
+        );
+        // Caps Lock, a held modifier or a second layout would change the characters.
+        if held & !u16::from(KeyButMask::MOD2) != 0 {
+            return Err(CuaError::SafetyDenied(
+                "Caps Lock, a modifier, a button or another keyboard layout is active; nothing was typed"
+                    .into(),
+            ));
+        }
+        let grabbed = conn
+            .grab_keyboard(false, win.window, 0u32, GrabMode::ASYNC, GrabMode::ASYNC)
+            .map_err(xerr)?
+            .reply()
+            .map_err(xerr)?
+            .status
+            != GrabStatus::SUCCESS;
+        if grabbed {
+            return Err(CuaError::SafetyDenied(
+                "another program holds the keyboard; nothing was typed".into(),
+            ));
+        }
+        conn.ungrab_keyboard(0u32)
+            .map_err(xerr)?
+            .check()
+            .map_err(xerr)?;
+        let key = |kind, code| {
+            self.fake_input(kind, code, 0, 0).map_err(|_| {
+                CuaError::UncertainDelivery("typing not confirmed; do not replay".into())
+            })
+        };
+        for &(code, shifted) in keys.iter() {
+            if shifted {
+                key(KEY_PRESS, shift)?;
+            }
+            let typed = key(KEY_PRESS, code).and(key(KEY_RELEASE, code));
+            if shifted {
+                key(KEY_RELEASE, shift)?;
+            }
+            typed?;
+        }
+        conn.ungrab_server().map_err(xerr)?.check().map_err(xerr)
+    }
+}
+
+const KEY_PRESS: u8 = 2;
+const KEY_RELEASE: u8 = 3;
+
+/// Keycode and Shift state for each character, or `None` if any cannot be typed.
+fn key_strokes(
+    min_keycode: u8,
+    per_code: usize,
+    keysyms: &[u32],
+    text: &str,
+) -> Option<Zeroizing<Vec<(u8, bool)>>> {
+    if per_code == 0 {
+        return None;
+    }
+    let mut keys = Zeroizing::new(Vec::with_capacity(text.len()));
+    for c in text.chars() {
+        let keysym = match c as u32 {
+            latin @ (0x20..=0x7e | 0xa0..=0xff) => latin,
+            0..=0x9f => return None,
+            other => 0x0100_0000 | other,
+        };
+        let stroke = [false, true].into_iter().find_map(|shifted| {
+            keysyms
+                .chunks(per_code)
+                .position(|row| row.get(usize::from(shifted)) == Some(&keysym))
+                .map(|index| (index, shifted))
+        });
+        let (index, shifted) = stroke?;
+        keys.push((min_keycode.checked_add(index.try_into().ok()?)?, shifted));
+    }
+    Some(keys)
 }
 
 #[cfg(test)]
@@ -616,6 +821,21 @@ mod tests {
         ] {
             assert!(select(wins.clone(), app, Some(id)).is_err());
         }
+    }
+
+    #[test]
+    fn secret_is_typed_completely_or_not_at_all() {
+        // Keycodes 8 to 10: a/A, 1/!, space. Two columns each.
+        let map = [0x61, 0x41, 0x31, 0x21, 0x20, 0];
+        let keys = |text: &str| key_strokes(8, 2, &map, text).map(|keys| keys.to_vec());
+        assert_eq!(
+            keys("aA1! ").unwrap(),
+            [(8, false), (8, true), (9, false), (9, true), (10, false)]
+        );
+        for text in ["ab", "a\n", "a\t", "\0", "密"] {
+            assert!(keys(text).is_none(), "{text:?}");
+        }
+        assert!(key_strokes(8, 0, &[], "a").is_none());
     }
 
     #[test]

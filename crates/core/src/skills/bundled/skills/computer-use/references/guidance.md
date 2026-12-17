@@ -25,6 +25,11 @@
 - **Locked screen / sleeping display**: when `screen_locked: true`, macOS hides non-active windows and renders black frames. Ask the user to unlock the desktop before retrying.
 - **Background launch**: `cua.getApp("TextEdit")` or `cua.getApp("com.apple.TextEdit")` automatically launches the app in the background if no window is currently visible.
 
+## Linux Specifics
+- **Apps without controls**: many apps expose no AX tree. `getAXState()` then returns `element_count: 0` with a screenshot attached; continue with `clickScreenshot([x, y])`.
+- **Focus**: click, scroll and drag bring the window to the front themselves, so no `xdotool windowactivate` or `wmctrl` is needed. If it reports that the window was not focused, look for a dialog of the same app with `listWindows()`.
+- **Keyboard**: `typeText` and `pressKey` are not available. Use `setValue` on an editable element. Only where there is none, use `xdotool` for that typing step.
+
 ## Windows Specifics
 - **Isolated background desktop**: use `await cua.createDesktop()` + `await cua.launchInDesktop('notepad.exe')` to automate classic Win32/WPF apps without disturbing the user's primary desktop, and always clean up with `await cua.closeDesktop({ terminateProcesses: true })`.
 - **UWP / Store apps** (e.g. modern Calculator): run on the primary desktop (`ApplicationFrameHost`).

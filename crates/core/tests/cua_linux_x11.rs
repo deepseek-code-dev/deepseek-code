@@ -61,6 +61,20 @@ async fn display_is_sticky_local_and_replaces_the_vm_without_mutating_display() 
     assert_eq!(env::var_os("DISPLAY"), before);
 }
 
+const SECRET: &str = "Vault-Test_42!";
+
+/// The host action behind `cua.fillFromVault()`, with a fixed value instead of a Vault.
+async fn fill(pid: u32, window: &Value, exe: &str) -> Result<bool, String> {
+    use deepseek_code_computer_use::platform::linux::{fill_secure_field, SecureTarget};
+    let target: SecureTarget = serde_json::from_value(json!({
+        "app":pid.to_string(), "pid":pid, "window_id":window, "exe":exe
+    }))
+    .unwrap();
+    let result = fill_secure_field(target, || Some(SECRET.to_owned().into())).await;
+    println!("fill {window} {exe}: {result:?}");
+    result.map_err(|e| e.to_string())
+}
+
 async fn screenshot(code: &str, marker: &str) {
     let result = call(None, code).await;
     let snap = &result["value"];
@@ -152,7 +166,21 @@ async fn isolated_linux_x11() {
         "{missing}"
     );
     println!("missing AX: {}", missing["notes"]);
-    screenshot("return await missing.getScreenshot()", "NoAX").await;
+    assert_eq!(missing["has_screenshot"], true, "{missing}");
+    assert!(missing["notes"].to_string().contains("clickScreenshot"));
+    screenshot("return await missing.getAXState()", "NoAX").await;
+    // The window is behind others and never had focus: no separate activation step.
+    let clicked = run(
+        "var s = (await missing.getAXState()).screenshot_size; return (await missing.clickScreenshot([60, s.height - 12])).delivered",
+    )
+    .await;
+    assert_eq!(clicked, true);
+    let python = std::fs::read_link(format!("/proc/{noax}/exe")).unwrap();
+    let python = python.to_str().unwrap();
+    let window = &missing["window_id"];
+    let wrong = fill(noax, window, "/usr/bin/other").await.unwrap_err();
+    assert!(wrong.contains("executable"), "{wrong}");
+    assert!(!fill(noax, window, python).await.unwrap());
     let mismatch = run(&format!(
         "return await (await cua.getApp('{other}')).getAXState()"
     ))
@@ -276,7 +304,23 @@ async fn isolated_linux_x11() {
     println!("GTK no Action: {filler}");
     rejected("await alpha.click(0)", "not ").await;
     rejected("await pair.click(0)", "windowId").await;
-    rejected("await alpha.click([30,30])", "focused").await;
+    assert_eq!(
+        run("return (await alpha.click([30,30])).delivered").await,
+        true
+    );
+    let focused =
+        run("return (await pair.listWindows()).windows.filter(w=>w.focused).map(w=>w.title)").await;
+    assert_eq!(focused, json!(["Alpha"]));
+    // A recognizable visible text field never receives the value.
+    let from_bottom = |y: u32| {
+        format!("return (await beta.click([60,(await pair.listWindows()).windows.find(w=>w.title==='Beta').bounds.height-{y}])).delivered")
+    };
+    assert_eq!(run(&from_bottom(46)).await, true);
+    let visible = fill(pid, &beta["window_id"], python).await.unwrap_err();
+    assert!(visible.contains("not a password field"), "{visible}");
+    assert_eq!(run(&from_bottom(12)).await, true);
+    run("return (await alpha.click([2,2])).delivered").await;
+    assert!(fill(pid, &beta["window_id"], python).await.unwrap());
     rejected("await beta.click([-1,30])", "outside").await;
     rejected("await beta.pressKey('Enter')", "keyboard").await;
     if !chrome_edit {

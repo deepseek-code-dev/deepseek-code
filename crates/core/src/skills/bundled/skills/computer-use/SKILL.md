@@ -10,7 +10,7 @@ Control native desktop apps on macOS, Windows, and Linux using DeepSeek Code's n
 ## Core Rules
 
 1. **Load only if missing**: if `cua_js` is available, call it directly, including after compaction. Otherwise `ToolLoad({"names": ["computer_use"]})` loads `cua_js` and `cua_js_reset`. Only load `computer_control` when legacy global screen-coordinate input or full-screen screenshots are explicitly requested.
-2. **Use `cua_js` for UI actions**: do not bypass `cua_js` with `Bash` (`osascript`, AppleScript, `screencapture`, System Events) unless the user explicitly asks for shell diagnostics.
+2. **Use `cua_js` for UI actions**: do not bypass `cua_js` with `Bash` (`osascript`, AppleScript, `screencapture`, System Events) unless the user explicitly asks for shell diagnostics. On Linux this includes `xdotool`, `wmctrl`, `import` and `scrot`. If one step does need such a command, for example typing into an app that exposes no controls, return to `cua_js` for the next step.
 3. **Prefer purpose-built tools first**: if a dedicated CLI, API, or file tool can complete the task directly without GUI interaction, prefer it.
 4. **State belongs to the running worker**: top-level `var` bindings survive calls, not worker restarts (including idle exit), resets or script timeouts. After a fresh start, rebind with `cua.getApp` and refresh the target window's AX tree. Reloading tools does not recover variables.
 
@@ -32,9 +32,11 @@ Control native desktop apps on macOS, Windows, and Linux using DeepSeek Code's n
    - Use `await app.getScreenshot()` or `await app.getAXStateAndScreenshot()` for visual confirmation. Reuse the attached screenshot's saved path instead of recapturing or changing settings just to obtain an image.
 4. **Verify end-to-end**: never treat sending a click or keystroke as completion. Confirm the requested outcome is visibly present in the latest AX state or screenshot.
 
-## Native password fields (macOS only)
+## Native password fields (macOS and Linux X11)
 
-For an authorized sign-in, load `dc-vault` and follow its native password instructions. Use `cua.diagnostics()` to check `ready` and `supports_secure_field_v1`. Before filling, check the app, destination and focused secure field's `AXIdentifier` in `getAXState().notes`. Only a standalone `cua.fillFromVault()` host action can consume the reference, not a JS expression. Never substitute a screenshot click, keyboard input, clipboard or `setValue` for a missing secure field. Do not reveal, capture or read back passwords.
+For an authorized sign-in, load `dc-vault` and follow its native password instructions for this platform. Only a standalone `cua.fillFromVault()` host action can consume the reference, not a JS expression. Do not reveal, capture or read back passwords.
+
+On macOS, use `cua.diagnostics()` to check `ready` and `supports_secure_field_v1`. Before filling, check the app, destination and focused secure field's `AXIdentifier` in `getAXState().notes`. Never substitute a screenshot click, keyboard input, clipboard or `setValue` for a missing secure field.
 
 ## Reference Guides
 
