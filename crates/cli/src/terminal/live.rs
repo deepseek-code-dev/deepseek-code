@@ -885,7 +885,7 @@ impl State {
         }
         true
     }
-    /// The activity line: `✢ Brewing… (4m 13s · ↑ 1.2m ↓ 13.7k tokens · thinking)`.
+    /// The activity line: `✢ Brewing… (4m 13s · ↑ 24.6k ↓ 13.7k tokens · thinking)`.
     fn set_phase(&mut self, phase: Phase) {
         if self.phase == Phase::Cancelled {
             return;
@@ -935,7 +935,7 @@ impl State {
         };
         let mut details = vec![short_duration(self.started.elapsed().as_secs())];
         // Both add up the requests of this turn.
-        let input = self.usage.total_input();
+        let input = self.usage.new_input();
         let output = self.usage.total_output() + (self.generated_characters as u64).div_ceil(4);
         let counts: Vec<_> = [("\u{2191}", input), ("\u{2193}", output)]
             .into_iter()
@@ -4799,13 +4799,16 @@ mod tests {
         assert!(!state.status_line().contains("tokens"));
         state.generated_characters = 40;
         assert!(state.status_line().contains(" \u{b7} \u{2193} 10 tokens"));
-        for (request, input, output) in [("a", 900_000, 20), ("b", 950_000, 1_500)] {
+        for (request, input, cached, output) in
+            [("a", 36_000, 30_000, 20), ("b", 38_000, 36_000, 1_500)]
+        {
             state.usage.update(&serde_json::json!({
-                "request_id": request, "input_including_cache": input, "output": output,
+                "request_id": request, "input_including_cache": input,
+                "cache_read": cached, "output": output,
             }));
         }
         state.generated_characters = 0;
-        assert!(state.status_line().contains(" \u{b7} \u{2191} 1.9m \u{2193} 1.5k tokens"));
+        assert!(state.status_line().contains(" \u{b7} \u{2191} 8.0k \u{2193} 1.5k tokens"));
     }
 
     #[test]

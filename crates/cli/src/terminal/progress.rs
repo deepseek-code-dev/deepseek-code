@@ -547,6 +547,12 @@ impl ReportedUsage {
             .saturating_add(self.input.unwrap_or(0))
     }
 
+    /// The input the provider hadn't cached: what the turn added, not the
+    /// conversation that every request repeats.
+    pub(crate) fn new_input(&self) -> u64 {
+        self.total_input().saturating_sub(self.total_cache_read())
+    }
+
     pub(crate) fn total_cache_read(&self) -> u64 {
         self.completed_cache_read
             .saturating_add(self.cache_read.unwrap_or(0))
