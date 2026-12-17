@@ -74,7 +74,22 @@ fn take_computer_use_screenshot(
     let media_type = crate::runtime::image_media_type_from_bytes(&bytes)
         .or_else(|| value["mime_type"].as_str())?;
     use base64::Engine;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let image = |media_type: &str, bytes: &[u8]| {
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        json!({"type": "image", "mimeType": media_type, "data": data})
+    };
+    // Screenshots a script chose to keep come before the current screen.
+    let mut content: Vec<Value> = value["kept_screenshot_paths"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|path| std::fs::read(path.as_str()?).ok())
+        .filter_map(|bytes| {
+            let kind = crate::runtime::image_media_type_from_bytes(&bytes)?;
+            Some(image(kind, &bytes))
+        })
+        .collect();
+    content.push(image(media_type, &bytes));
     let text = if tool_name == "cua_js" {
         crate::tools::cua_repl::format_cua_result_text(value, true)
             .filter(|s| !s.is_empty())
@@ -84,12 +99,8 @@ fn take_computer_use_screenshot(
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "[screenshot attached]".to_owned())
     };
-    let transport = json!({
-        "content": [
-            {"type": "image", "mimeType": media_type, "data": encoded},
-            {"type": "text", "text": text}
-        ]
-    });
+    content.push(json!({"type": "text", "text": text}));
+    let transport = json!({ "content": content });
     Some(
         McpOutput::from_transport(&transport)
             .map(|content| (text, content))

@@ -373,18 +373,30 @@ fn format_caught_error(err: CaughtError<'_>) -> ToolScriptError {
     }
 }
 
-/// Promotes top-level `var name = ...` / `let name = ...` / `const name = ...`
-/// declarations onto `globalThis` so bindings persist across sequential async
-/// REPL calls. "Top level" means outside any bracket, so several declarations
-/// on one line (`var a = 1; var b = 2;`) all persist, while a `for (let i = 0;`
-/// or a declaration inside a block stays local. Strings, template literals,
+#[derive(Clone, Copy, PartialEq)]
+enum Bracket {
+    /// The parentheses of `if (...)`, `for (...)` and similar, before a block.
+    Control,
+    /// A statement block, whose `var` belongs to the surrounding function.
+    Block,
+    /// Function bodies, object literals, calls, arrays and anything else.
+    Other,
+}
+
+/// Promotes top-level `var` / `let` / `const` declarations onto `globalThis`
+/// so bindings persist across sequential async REPL calls. Several
+/// declarations on one line (`var a = 1; var b = 2;`) all persist. As in plain
+/// JavaScript, a `var` in an `if`, loop or `try` block belongs to the script
+/// too, while `let`, `const`, loop headers and function bodies stay local. Strings, template literals,
 /// comments and regular expression literals are skipped.
 fn hoist_top_level_bindings(source: &str) -> String {
     let bytes = source.as_bytes();
     let mut out = String::with_capacity(source.len() + 64);
     let mut copied = 0;
-    let mut depth = 0usize;
-    let mut in_declaration = false;
+    let mut brackets: Vec<Bracket> = Vec::new();
+    let mut closed = Bracket::Other;
+    // The bracket depth of the declaration being read.
+    let mut declaration: Option<usize> = None;
     // The last significant byte outside strings and comments, to tell a
     // regular expression from a division.
     let mut previous: Option<u8> = None;
@@ -445,9 +457,28 @@ fn hoist_top_level_bindings(source: &str) -> String {
                 previous_word.clear();
                 continue;
             }
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            b';' if depth == 0 => in_declaration = false,
+            b'(' => brackets.push(match previous_word.as_str() {
+                // `await` is the one in `for await (...)`.
+                "if" | "for" | "await" | "while" | "switch" | "catch" => Bracket::Control,
+                _ => Bracket::Other,
+            }),
+            b'{' => {
+                let after_control = previous == Some(b')') && closed == Bracket::Control;
+                let keyword = ["else", "try", "catch", "finally", "do"];
+                brackets.push(if after_control || keyword.contains(&previous_word.as_str()) {
+                    Bracket::Block
+                } else {
+                    Bracket::Other
+                });
+            }
+            b'[' => brackets.push(Bracket::Other),
+            b')' | b']' | b'}' => {
+                closed = brackets.pop().unwrap_or(Bracket::Other);
+                if declaration.is_some_and(|depth| depth > brackets.len()) {
+                    declaration = None;
+                }
+            }
+            b';' if declaration == Some(brackets.len()) => declaration = None,
             _ if ident(byte) => {
                 let begin = index;
                 while index < bytes.len() && ident(bytes[index]) {
@@ -457,11 +488,14 @@ fn hoist_top_level_bindings(source: &str) -> String {
                 let after_dot = begin > 0 && bytes[begin - 1] == b'.';
                 // Only a top-level comma in a declaration starts a new binding.
                 // Commas in calls, arrays and parenthesized expressions stay local.
-                let continuation = in_declaration && previous == Some(b',');
-                if depth == 0
-                    && !after_dot
-                    && (continuation || matches!(word, "var" | "let" | "const"))
-                {
+                let continuation =
+                    declaration == Some(brackets.len()) && previous == Some(b',');
+                let declares = match word {
+                    "var" => brackets.iter().all(|b| *b == Bracket::Block),
+                    "let" | "const" => brackets.is_empty(),
+                    _ => false,
+                };
+                if !after_dot && (continuation || declares) {
                     let rest = &source[index..];
                     let name_start = if continuation {
                         begin
@@ -473,23 +507,35 @@ fn hoist_top_level_bindings(source: &str) -> String {
                         name_end += 1;
                     }
                     let after = source[name_end..].trim_start();
+                    let gap = &source[name_end..source.len() - after.len()];
+                    let assigned = after.starts_with('=')
+                        && !after.starts_with("==")
+                        && !after.starts_with("=>");
+                    let bare = !assigned
+                        && (after.is_empty()
+                            || after.starts_with([';', ',', '}'])
+                            || gap.contains('\n'));
                     if name_end > name_start
                         && !bytes[name_start].is_ascii_digit()
-                        && after.starts_with('=')
-                        && !after.starts_with("==")
-                        && !after.starts_with("=>")
+                        && (assigned || bare)
                     {
-                        in_declaration = true;
+                        let name = &source[name_start..name_end];
+                        declaration = Some(brackets.len());
                         out.push_str(&source[copied..begin]);
                         out.push_str("globalThis.");
-                        out.push_str(&source[name_start..name_end]);
+                        out.push_str(name);
+                        if bare {
+                            // Declaring a name again keeps its value.
+                            out.push_str(" = globalThis.");
+                            out.push_str(name);
+                        }
                         copied = name_end;
                         index = name_end;
                         previous = Some(b'a');
                         previous_word.clear();
                         continue;
                     }
-                    in_declaration = false;
+                    declaration = None;
                 }
                 previous = Some(b'a');
                 previous_word = word.to_owned();
@@ -525,12 +571,44 @@ mod hoist_tests {
     }
 
     #[test]
+    fn block_level_var_persists_but_function_and_block_scopes_do_not() {
+        for (source, expected) in [
+            ("if (a) { var x = 1, y = 2; }", "if (a) { globalThis.x = 1, globalThis.y = 2; }"),
+            (
+                "try { var app = f(); } catch (e) { var bad = e }",
+                "try { globalThis.app = f(); } catch (e) { globalThis.bad = e }",
+            ),
+            (
+                "for (var i of xs) { if (i) { var hit = i; } else { var miss = i; } }",
+                "for (var i of xs) { if (i) { globalThis.hit = i; } else { globalThis.miss = i; } }",
+            ),
+            (
+                "var calc; try { calc = f() } catch {}",
+                "globalThis.calc = globalThis.calc; try { calc = f() } catch {}",
+            ),
+            ("var a, b = 2, c", "globalThis.a = globalThis.a, globalThis.b = 2, globalThis.c = globalThis.c"),
+            ("let n\nn = 1", "globalThis.n = globalThis.n\nn = 1"),
+        ] {
+            assert_eq!(hoist(source), format!("{expected}\n"));
+        }
+        for local in [
+            "if (a) { let x = 1; const y = 2; }",
+            "function f() { var x = 1; if (x) { var y = 2; } }",
+            "async () => { var x = 1; }",
+            "run(function (a) { var x = 1; })",
+            "if (a) { xs.map(x => { var y = x; return y; }); }",
+            "class A { m() { var x = 1; } }",
+        ] {
+            assert_eq!(hoist(local), format!("{local}\n"));
+        }
+    }
+
+    #[test]
     fn nested_quoted_and_commented_declarations_stay_local() {
         let source = "for (let i = 0; i < 2; i++) { var inner = i; }\nvar s = 'var q = 1; {'; // var c = 1\n/* var d = 2 */ var e = `var t = ${1}`;\nvar r = s.replace(/'|\\//g, ''); var after = 1;\nobj.var = 3; var n == 1;";
         let hoisted = hoist(source);
         for local in [
             "let i = 0",
-            "var inner = i",
             "'var q = 1; {'",
             "// var c = 1",
             "/* var d = 2 */",
@@ -541,6 +619,7 @@ mod hoist_tests {
             assert!(hoisted.contains(local), "{local} changed:\n{hoisted}");
         }
         for global in [
+            "globalThis.inner = i",
             "globalThis.s = ",
             "globalThis.e = ",
             "globalThis.r = ",

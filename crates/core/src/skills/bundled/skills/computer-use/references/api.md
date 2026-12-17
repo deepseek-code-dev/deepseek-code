@@ -44,7 +44,8 @@ type AppSnapshot = {
   include_ax: boolean;
   include_screenshot: boolean;
   has_screenshot: boolean;
-  screenshot_size: { width: number; height: number } | null;
+  screenshot_size?: { width: number; height: number };
+  settled?: boolean; // only with settle: false means still changing at timeoutMs
   tree_truncated: boolean;
   element_count: number;
   rendered_tree: string;
@@ -54,8 +55,9 @@ type AppSnapshot = {
 type ActionOutcome = {
   delivered: boolean;
   summary: string;
-  note: string | null;
-  snapshot: AppSnapshot | null;
+  // Absent when there is nothing to report.
+  note?: string;
+  snapshot?: AppSnapshot;
 };
 
 type ObserveOptions = {
@@ -66,6 +68,13 @@ type ObserveOptions = {
   maxTreeNodes?: number;
   maxTreeDepth?: number;
   textLimit?: number | "max";
+  // Screenshots only: wait until the window differs from the last screenshot
+  // (at most changeMs, default 300) and then stops changing (timeoutMs, default 2000).
+  settle?: boolean;
+  changeMs?: number;
+  timeoutMs?: number;
+  // Attach this screenshot too, not only the last one of the call (at most 5).
+  keep?: boolean;
 };
 
 interface AppHandle {

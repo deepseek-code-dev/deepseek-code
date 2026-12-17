@@ -1,11 +1,20 @@
 # Computer Use Platform & Workflow Guidance
 
 ## Observation Efficiency
+- **Batch steps**: a call costs a model round trip of several seconds, a click well under one. When the layout is known, run the whole sequence in one call and look at the end:
+  ```js
+  await app.getScreenshot();
+  var tap = async (...points) => { for (const p of points) await app.clickScreenshot(p); return await app.getScreenshot({ settle: true, keep: true }); };
+  await tap([120, 40], [240, 40]); // two clicks, one look
+  await tap([360, 40]);
+  ```
+  Stop batching when the next step depends on what appears, or before anything hard to undo.
+- **Do not guess delays**: `getScreenshot({ settle: true })` returns as soon as the window has reacted and is still. `settled: false` means it was still changing at `timeoutMs`. For slow work such as a connection, raise `changeMs`.
 - **Prefer AX over screenshots**: `await app.getAXState()` is fast and token-light. Use `getScreenshot()` or `getAXStateAndScreenshot()` only when visual verification or pixel coordinates are needed.
 - **Leverage AX tree diffing**: subsequent `getAXState()` calls on the same window return only added/removed lines (`+`/`-`) or `(no accessibility tree changes)`. A screenshot of that same window preserves indices. On a window change or stale index, request `getAXState({ disableDiffing: true })` on the intended window.
 - **Do not repeat identical no-op observations**: if `getAXState()` reports no changes, perform an action or switch to `getScreenshot()` rather than polling the same AX tree repeatedly.
 - **Prefer element indices over pixel coordinates**: use `app.click(elementIndex)` and `app.setValue(elementIndex, text)` whenever the control appears in the AX tree. Only fall back to `[x, y]` coordinates when AX actions are unsupported.
-- **Use the right coordinate space**: `app.click([x, y])` takes window-relative units, not Retina pixels. After `await app.getScreenshot()`, use `await app.clickScreenshot([x, y], {width, height})` for the full, uncropped preview at its displayed pixel dimensions. Omit both dimensions for original PNG pixels. A new observation or click replaces or clears this handle's mapping. Refresh after UI changes and verify the result before any further input.
+- **Use the right coordinate space**: `app.click([x, y])` takes window-relative units, not Retina pixels. After `await app.getScreenshot()`, use `await app.clickScreenshot([x, y], {width, height})` for the full, uncropped preview at its displayed pixel dimensions. Omit both dimensions for original PNG pixels. One screenshot serves any number of clicks while the window keeps its size and position. Refresh after UI changes and verify the result before any further input.
 - **Only invoke documented secondary actions**: `performSecondaryAction(idx, action)` must use an action name actually listed in `actions=[...]` for that element.
 
 ## macOS Specifics

@@ -43,6 +43,20 @@ await app.waitForSettledState({ settleMs: 150 });
 await app.getScreenshot();
 ```
 
+每次调用都要等一次模型往返，通常几秒，而点击本身不到一秒。能预见的步骤应写进一次调用，用 `settle` 等画面稳定，不要猜 `cua.sleep` 的时长：
+
+```js
+await app.getScreenshot();
+await app.clickScreenshot([120, 40]);
+// keep：除最后一张外，也附上这张（每次调用最多 5 张）
+await app.getScreenshot({ settle: true, keep: true });
+await app.clickScreenshot([240, 40]);
+var shot = await app.getScreenshot({ settle: true });
+nodeRepl.write(shot.settled); // false 表示到 timeoutMs 时画面仍在变
+```
+
+`settle` 先等画面与上一张截图不同（最多 `changeMs`，默认 300 毫秒），再等它停止变化（最多 `timeoutMs`，默认 2000 毫秒）。没有内容的字段直接省略，不返回 `null`。
+
 如需清空 JS 变量和已缓存的 `element_index` 快照，调用 `cua_js_reset` 即可。
 
 > **TUI 与模型输出格式**：`dcl` 终端中 `cua_js` 折叠标题会预览执行代码（`● #N cua_js(code…) (click to expand)`），点击展开后完整显示多行代码与格式化后的纯文本输出；发送给大模型的 `function_call_output` 也自动转换为干净纯文本（去除 `fresh_vm`、`mime_type: null`、`screenshot_path: null`、`tool_calls` 等冗余元数据字段）。
