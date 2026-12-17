@@ -703,6 +703,7 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 10. macOS/Linux 上用同一用户的交互式 SSH 终端重复第 9 项。重新解锁后退出所有交互终端，再连接并启动 dcl，不打开 `/vault` 也应能在前台执行第 9 项的查询和模拟登录。用 `/vault` 的 `L` 锁定，确认 Agent 退出、旧引用失效，新终端需重新解锁。用隔离数据目录模拟 Agent 异常退出，遗留的定位文件不能恢复密钥；主密码再次解锁应可用。检查进程参数、环境和文件没有主密码、解密密钥或凭据。设置 `DEEPSEEK_CODE_VAULT_SHARE=0` 后启动的终端既不发布也不发现共享；无 TTY、嵌套 dcl 不能共享。系统密钥环模式不得启动 Agent。
 11. 在本机隔离模型中验证内置 `dc-vault`：未登录时应先在前台 Brush 实际查 `dc-vault list demo --json`，再用 Browser 引用填写并提交。令本地测试程序只输出随机假令牌，管道接 `dc-vault set demo token --stdin`。核对新增、重复拒绝、锁定拒绝、审计及同一引用再次使用。不要把假值写进模型脚本。
 12. 对已绑定 dsb 的测试 HTTPS 页，用 [Browser 固定保存操作](./browser-tool.md#save-a-newly-issued-credential) 保存新假令牌。验收唯一可见只读框或代码块、来源不符、密码框、隐藏或多个匹配、已有字段、篡改密文和未绑定任务；检查 dsb 脚本结果只有密文，模型和终端只收到引用或安全错误，历史和输出缓存没有原值。
+13. 用隔离的主密码库，在尚未解锁的新交互终端里由模拟模型前台调用 `dc-vault status --json` 和 `dc-vault list demo --json`。worker 未取得授权时应报 `lock state unknown` 并提示 `/vault`，不得断言终端不在前台或返回条目。解锁后直接提交新提示，应返回 `unlocked` 和字段名；锁定后不得再返回条目。
 
 ### H5. `dc-grep` 的 grep 写法
 
@@ -1142,6 +1143,7 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::
   - `cua_helper_install` 的 `managed_peer_` 用例：让 ping、diagnostics 和模拟 launchd 的 PID 一致，但与原握手连接的内核对端 PID 不同。普通 `status` 仍展示诊断；受管 `ensure` / `setup` 必须非零、`unmanaged`，不另连核验、不请求权限、不启停。请求后由另一测试进程换绑并冒认原 PID，确认也不得重启。核对刷新后不采信冒认的新进程，`install` / `stop` 拒绝冒认的旧目标，激活核验失败恢复旧版。正例使用真实对端 PID，连续两次健康探测只接受两次连接。
   - 仅模拟 `request_permission`：分别缺辅助功能、屏幕录制、两项均缺、已授权和锁屏。检查只请求缺项且同连接确认 PID；`opened=true` 不能当作已授权。`--no-wait`、非交互、拒绝确认、权限已刷新或服务已换 PID 都不重启；明确确认且仍未生效时只重启一次，复验新进程，提示刷新 AX 树及索引，绝不发送输入或 `reset`。
 - `cargo test --locked -p deepseek-code-core --lib -- tools::cua_repl cua_js_model_output computer_use_screenshot`：模拟同窗截图后继续点击、跨窗拒绝复用索引、禁用控件拒绝点击和写入、查询不泄露密码值、截图路径与图片同时提供。重置后报告新 JS 环境，未定义变量提示重新绑定而不是重新加载工具。
+  - `screenshot_click_scales_once_and_rejects_invalid_or_stale_targets`：检查原图和等比预览只换算一次，右键、双击及边界落点正确。尺寸不符、越界、跨窗口、PID 变化、窗口缩放或最小化均不发点击。macOS Retina 真机另测无 AX 子控件的窗口：`getScreenshot()` 后按完整预览的像素尺寸 `clickScreenshot([x,y], {width,height})`，刷新截图核对实际控件变化。
 - `cargo test --locked -p deepseek-code-toolscript --lib comma_separated_bindings`：`var r1 = null, r2 = null;` 后两者在下次调用中均可用，函数、数组内部的逗号不导致错误提升。`cargo test --locked -p deepseek-code-computer-control --lib failed_capture`：模拟已发送点击后截图失败，提示先观察，显式截图失败仍报错。
 - macOS 真机：仅在有权限的测试桌面，核对禁用控件的 AX 树与 `findElements` 均提示禁用；在可丢弃的窗口中查看 `delivered` 后另读 AX 验证状态。Worker 空闲退出后恢复原会话，直接调用 `cua_js`，验证提示新运行环境，不重放旧输入。
 - `cargo test --locked -p deepseek-code-computer-use`：验证密码管理器拒绝列表、PNG 尺寸门槛、选择性观测（`include_ax` / `include_screenshot`）及索引作废、`set_value` 写后校验、MCP JSON-RPC 协议与当前平台 `list_apps`。

@@ -8,7 +8,7 @@ const HELP: &str = "dc-vault status | list [NAME] | get NAME FIELD | exists NAME
 const SET_FAILED: &str =
     "Cannot insert Vault field. Use a pipe and a new field in an unlocked Vault.";
 const FIELD_LIMIT: usize = 65536;
-const LOCAL: &str = "Vault requires a local foreground Brush call.";
+const LOCAL: &str = "No Vault access in this call; lock state unknown. A locked Vault can route even an interactive prompt to a worker. After unlocking, submit a new foreground Brush request.";
 
 pub(super) fn exit_code(shell: &Shell<BrushExtensions>, result: ExecutionResult) -> i32 {
     let code = i32::from(u8::from(result.exit_code));
@@ -18,7 +18,10 @@ pub(super) fn exit_code(shell: &Shell<BrushExtensions>, result: ExecutionResult)
     }
     // Report outside the failing command's redirections, without replaying its arguments.
     if let Some(mut stderr) = shell.open_files().try_stderr().cloned() {
-        let _ = writeln!(stderr, "dc-vault: Vault operation failed. Open /vault locally to unlock or check the entry and field.");
+        let _ = writeln!(
+            stderr,
+            "dc-vault: Vault operation failed. Check /vault in the interactive terminal."
+        );
     }
     code.max(1)
 }
@@ -302,6 +305,25 @@ mod tests {
             Ok(())
         })
         .await
+    }
+
+    #[tokio::test]
+    async fn vault_status_distinguishes_missing_access_from_a_locked_vault() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path())?;
+        vault.initialize(Some("mock passphrase"))?;
+        vault.lock();
+        let cmd = "dc-vault status --json";
+        let status = || execute(cmd, dir.path(), Duration::from_secs(6), None);
+        let denied = status().await?;
+        assert_eq!(denied.exit_code, 1);
+        assert!(denied.stdout.is_empty());
+        assert!(denied.stderr.contains("lock state unknown"));
+        assert!(denied.stderr.contains("/vault"));
+        let locked = vault::scope(Some(vault), status()).await?;
+        assert_eq!(locked.exit_code, 0);
+        assert_eq!(locked.stdout.trim(), r#"{"state":"locked"}"#);
+        Ok(())
     }
 
     #[tokio::test]

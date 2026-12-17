@@ -85,6 +85,10 @@ interface AppHandle {
     target: number | [number, number] | { element_index?: number; x?: number; y?: number },
     opts?: { windowId?: string; button?: "left" | "right" | "middle"; clickCount?: number },
   ): Promise<ActionOutcome>;
+  clickScreenshot(
+    point: [number, number],
+    opts?: { width?: number; height?: number; button?: "left" | "right" | "middle"; clickCount?: number },
+  ): Promise<ActionOutcome>;
   performSecondaryAction(elementIndex: number, action: string, opts?: { windowId?: string }): Promise<ActionOutcome>;
   scroll(
     direction: "up" | "down" | "left" | "right",

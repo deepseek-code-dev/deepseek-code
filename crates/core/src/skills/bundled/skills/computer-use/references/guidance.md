@@ -5,6 +5,7 @@
 - **Leverage AX tree diffing**: subsequent `getAXState()` calls on the same window return only added/removed lines (`+`/`-`) or `(no accessibility tree changes)`. A screenshot of that same window preserves indices. On a window change or stale index, request `getAXState({ disableDiffing: true })` on the intended window.
 - **Do not repeat identical no-op observations**: if `getAXState()` reports no changes, perform an action or switch to `getScreenshot()` rather than polling the same AX tree repeatedly.
 - **Prefer element indices over pixel coordinates**: use `app.click(elementIndex)` and `app.setValue(elementIndex, text)` whenever the control appears in the AX tree. Only fall back to `[x, y]` coordinates when AX actions are unsupported.
+- **Use the right coordinate space**: `app.click([x, y])` takes window-relative units, not Retina pixels. After `await app.getScreenshot()`, use `await app.clickScreenshot([x, y], {width, height})` for the full, uncropped preview at its displayed pixel dimensions. Omit both dimensions for original PNG pixels. A new observation or click replaces or clears this handle's mapping. Refresh after UI changes and verify the result before any further input.
 - **Only invoke documented secondary actions**: `performSecondaryAction(idx, action)` must use an action name actually listed in `actions=[...]` for that element.
 
 ## macOS Specifics

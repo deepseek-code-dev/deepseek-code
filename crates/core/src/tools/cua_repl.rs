@@ -57,6 +57,7 @@ const CUA_PRELUDE_JS: &str = r#"
 
   function bindApp(appName, defaultWindowId) {
     const resolveWid = (opts) => windowId(opts, defaultWindowId);
+    let screenshot;
     return Object.freeze({
       app: appName,
       windowId: defaultWindowId || null,
@@ -64,7 +65,8 @@ const CUA_PRELUDE_JS: &str = r#"
         return await call('list_windows', { app: appName });
       },
       async getState(opts = {}) {
-        return await call('get_app_state', compact({
+        screenshot = undefined;
+        const state = await call('get_app_state', compact({
           app: appName,
           window_id: resolveWid(opts),
           include_ax: opts.includeAX !== undefined ? opts.includeAX : (opts.include_ax !== undefined ? opts.include_ax : true),
@@ -75,6 +77,11 @@ const CUA_PRELUDE_JS: &str = r#"
           text_limit: opts.textLimit || opts.text_limit,
           element_query: opts.elementQuery,
         }));
+        if (state.has_screenshot && state.screenshot_size) {
+          screenshot = { pid: state.pid, id: state.window_id,
+            bounds: { ...state.window_bounds }, size: { ...state.screenshot_size } };
+        }
+        return state;
       },
       async getAXState(opts = {}) {
         return await this.getState({ ...opts, includeAX: true, includeScreenshot: false });
@@ -107,6 +114,7 @@ const CUA_PRELUDE_JS: &str = r#"
         return matches;
       },
       async click(target, opts = {}) {
+        screenshot = undefined;
         const payload = compact({
           app: appName,
           window_id: resolveWid(opts),
@@ -124,6 +132,29 @@ const CUA_PRELUDE_JS: &str = r#"
           if (target.y !== undefined) payload.y = target.y;
         }
         return await call('click', payload);
+      },
+      async clickScreenshot([x, y], opts = {}) {
+        const shot = screenshot;
+        if (!shot) throw new Error('Call getScreenshot() on this app before clickScreenshot()');
+        const { id, pid, bounds, size } = shot;
+        const { width, height } = opts.width === undefined && opts.height === undefined ? size : opts;
+        // A resized full-window preview may differ by one pixel due to rounding.
+        if (![width, height].every(v => Number.isSafeInteger(v) && v > 0) ||
+            Math.abs(width * size.height - height * size.width) > Math.max(size.width, size.height)) {
+          throw new RangeError('Use the width and height of the full, uncropped screenshot');
+        }
+        if (![x, y].every(Number.isSafeInteger) || x < 0 || y < 0 || x >= width || y >= height) {
+          throw new RangeError('Point must be an integer pixel inside the screenshot');
+        }
+        screenshot = undefined;
+        const { windows } = await this.listWindows();
+        const win = windows.find(w => w.window_id === id && w.pid === pid);
+        if (!win || win.minimized || windowId(opts, id) !== id || bounds.width <= 0 || bounds.height <= 0 ||
+            ['x','y','width','height'].some(k => win.bounds[k] !== bounds[k])) {
+          throw new Error('Screenshot window changed; refresh getScreenshot() before clicking');
+        }
+        return await this.click([Math.floor(x * bounds.width / width), Math.floor(y * bounds.height / height)],
+                                { ...opts, windowId: id });
       },
       async performSecondaryAction(elementIndex, action, opts = {}) {
         return await call('perform_secondary_action', compact({
@@ -445,6 +476,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
             description: "Run stateful JavaScript inside an embedded QuickJS REPL bound to native cross-platform Computer Use (`cua.*`).\n\
 Plain JavaScript (ES2020+, top-level await, JSON/Math/RegExp/data processing) also runs directly inside this isolated sandbox (no filesystem, network, or process access).\n\
 Use `cua.diagnostics()` (check OS permissions & screen lock), `cua.listApps()` (returns `{ apps: [...] }`), `cua.listWindows(app)` (returns `{ windows: [...] }`), `cua.sleep(ms)` (or `setTimeout`), `var app = await cua.getApp(name, { windowId? })`, `await app.listWindows()`, `await app.getAXState(opts?)` (fast, no screenshot; returns `rendered_tree`; options `disableDiffing: true` for the full tree instead of a diff against the last snapshot, `textLimit: <chars>|'max'` to keep long element text such as a terminal's contents, `maxTreeNodes`, `maxTreeDepth`), `await app.findElements(query)` (check enabled and actions), `await app.getScreenshot()` (preserves indexes for the same window; returns `window_id`, `window_bounds`, `screenshot_size`, `notes`), `await app.click(elementIndex)`, `await app.setValue(elementIndex, text)`, `await app.typeText(text)`, `await app.pressKey(key)`, `await app.scroll(dir)`, `await app.drag(...)`, and `await app.waitForSettledState()`.\n\
+If AX cannot target a control, take `await app.getScreenshot()` then `await app.clickScreenshot([x,y], {width,height})` using the full preview's pixel dimensions (omit both for original PNG pixels). `click([x,y])` uses window units, not Retina pixels. Observe again after clicking.\n\
 On Linux, pass top-level display (trusted local X11 only, e.g. ':77'). Omit to reuse the selection (initially DISPLAY); changing it clears JS and AX state. Check diagnostics, listWindows(String(pid)), then getApp(String(pid), {windowId: chosen.window_id}). XTEST requires a focused, unobscured target point; no global keyboard fallback.\n\
 On Windows, you can isolate GUI work off-screen without disturbing the user's primary desktop via `await cua.createDesktop()`, `await cua.launchInDesktop('mspaint.exe')`, and `await cua.closeDesktop()`.\n\
 Top-level `var` bindings live in this worker only. After restart, reset or timeout, rebind app variables with `cua.getApp` and refresh AX indexes. For stale targets list windows again. `delivered` means input was sent, not that the UI changed: observe before retrying, and stop on disabled controls. Use `nodeRepl.write(value)` for concise output. The latest screenshot is attached with its saved path.".to_string(),
@@ -918,6 +950,94 @@ mod tests {
             .unwrap();
         assert_eq!(stale["is_error"], true);
         assert!(stale["error"].as_str().unwrap().contains("not other"));
+    }
+
+    #[tokio::test]
+    async fn screenshot_click_scales_once_and_rejects_invalid_or_stale_targets() {
+        #[derive(Default)]
+        struct ScreenshotHost(Mutex<Vec<Value>>);
+
+        #[async_trait]
+        impl ToolCallHandler for ScreenshotHost {
+            async fn call(
+                &self,
+                req: ToolCallRequest,
+                _: Cancellation,
+            ) -> std::result::Result<Value, ToolCallError> {
+                let mut bounds = json!({"x":182, "y":59, "width":1150, "height":760});
+                let app = req.args["app"].as_str().unwrap();
+                Ok(match req.name.as_str() {
+                    "__assert_app_allowed" => json!({"allowed":true}),
+                    "get_app_state" => json!({
+                        "pid":42, "window_id":"w1", "window_bounds":bounds,
+                        "has_screenshot":req.args["include_screenshot"],
+                        "screenshot_size":{"width":2300, "height":1520}
+                    }),
+                    "list_windows" => {
+                        if app == "Resized" {
+                            bounds["width"] = json!(950);
+                        }
+                        json!({"windows":[{
+                            "pid":if app == "Restarted" { 43 } else { 42 },
+                            "window_id":"w1", "bounds":bounds, "minimized":app == "Minimized"
+                        }]})
+                    }
+                    "click" => {
+                        self.0.lock().unwrap().push(req.args);
+                        json!({"delivered":true})
+                    }
+                    _ => panic!("unexpected tool {}", req.name),
+                })
+            }
+        }
+
+        let host = Arc::new(ScreenshotHost::default());
+        let repl = ReplSession::new(
+            host.clone(),
+            Default::default(),
+            Some(CUA_PRELUDE_JS.into()),
+        )
+        .unwrap();
+        repl.eval(
+            "var app = await cua.getApp('Demo'); await app.getScreenshot();",
+            None,
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+        repl.eval(
+            "await app.clickScreenshot([1318,870], {width:1319,height:871,button:'right'});\n\
+             await app.getAXStateAndScreenshot(); await app.clickScreenshot([900,584], {clickCount:2});",
+            None,
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+        for (code, expected) in [
+            ("await app.clickScreenshot([1,1])", "getScreenshot"),
+            ("await app.getScreenshot(); await app.clickScreenshot([2300,0])", "inside"),
+            ("await app.clickScreenshot([1,1],{width:100,height:100})", "uncropped"),
+            ("await app.clickScreenshot([1,1],{windowId:'w2'})", "window changed"),
+            ("await app.getScreenshot(); await app.getAXState(); await app.clickScreenshot([1,1])", "getScreenshot"),
+        ] {
+            let err = repl.eval(code, None, Cancellation::new()).await.unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+        for name in ["Resized", "Restarted", "Minimized"] {
+            let code = format!("var stale = await cua.getApp('{name}'); await stale.getScreenshot(); await stale.clickScreenshot([1,1]);");
+            let err = repl
+                .eval(code, None, Cancellation::new())
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("window changed"), "{err}");
+        }
+        assert_eq!(
+            *host.0.lock().unwrap(),
+            vec![
+                json!({"app":"Demo","window_id":"w1","x":1149,"y":759,"button":"right","click_count":1}),
+                json!({"app":"Demo","window_id":"w1","x":450,"y":292,"button":"left","click_count":2}),
+            ]
+        );
     }
 
     #[tokio::test]
