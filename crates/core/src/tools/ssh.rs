@@ -58,9 +58,9 @@ pub(crate) fn definition() -> ToolDefinition {
 Use `action: \"save\"` once to store `{name, host, port?, username?, password? | identity_file?}`, \
 then run commands with `{\"name\":\"<profile>\",\"command\":\"...\"}` (defaults to `action: \"run\"`). \
 Leave out `password` for key login: the SSH agent, the default keys and `~/.ssh/config` are used, and `host` may be an alias from that file. \
-The command is passed to the remote login shell exactly as written, so it needs no extra quoting for a local shell. \
+Commands run as written in the remote login shell; use `grep` unless you know `rg` is available there. \
 Each call is a new non-interactive session: the remote directory and variables are not kept. \
-Also supports `action: \"list\"` and `action: \"delete\"`; passwords are never echoed back."
+Also supports `action: \"list\"` (pass `host` to look up one host without listing the others) and `action: \"delete\"`; passwords are never echoed back."
             .into(),
         input_schema: json!({
             "type": "object",
@@ -81,7 +81,7 @@ Also supports `action: \"list\"` and `action: \"delete\"`; passwords are never e
                 },
                 "host": {
                     "type": "string",
-                    "description": "Host name, address, or (with key login) alias from ~/.ssh/config (required for action=\"save\")."
+                    "description": "Host name, address, or (with key login) alias from ~/.ssh/config (required for action=\"save\"). With action=\"list\", return only the profiles saved under this host or name."
                 },
                 "port": {
                     "type": "integer",
@@ -372,7 +372,23 @@ async fn execute_with_store(store_path: &Path, input: Value, cwd: &str) -> Resul
             saved["status"] = json!("saved");
             Ok(saved)
         }
-        "list" => Ok(json!({ "connections": list(store_path)? })),
+        "list" => {
+            let mut connections = list(store_path)?;
+            let Some(host) = optional_non_empty(&input, "host") else {
+                return Ok(json!({ "connections": connections }));
+            };
+            let wanted = host.rsplit('@').next().unwrap_or(host);
+            connections.retain(|profile| {
+                ["name", "host"].into_iter().any(|key| {
+                    profile[key].as_str().is_some_and(|v| v.eq_ignore_ascii_case(wanted))
+                })
+            });
+            if connections.is_empty() {
+                let message = format!("No saved connection for `{host}`.");
+                return Ok(json!({ "connections": [], "message": message }));
+            }
+            Ok(json!({ "connections": connections }))
+        }
         "delete" => {
             let name = require_non_empty(&input, "name")?;
             let deleted =
@@ -409,6 +425,13 @@ mod tests {
         value.map(|value| value.to_string_lossy().into_owned())
     }
 
+    #[test]
+    fn remote_search_does_not_assume_ripgrep_is_installed() {
+        let tool = definition();
+        assert!(tool.description.contains("remote login shell"));
+        assert!(tool.description.contains("use `grep` unless you know `rg`"));
+    }
+
     #[tokio::test]
     async fn profiles_are_saved_listed_without_passwords_and_deleted() {
         let dir = tempfile::tempdir().unwrap();
@@ -427,6 +450,17 @@ mod tests {
         )
         .await
         .unwrap();
+        for wanted in ["BUILD", "keys", "me@build"] {
+            let one = call(json!({"action": "list", "host": wanted})).await.unwrap();
+            assert_eq!(one["connections"].as_array().unwrap().len(), 1, "{one}");
+            assert_eq!(one["connections"][0]["name"], "keys");
+        }
+        // Looking for an unsaved host must not reveal the saved ones.
+        let none = call(json!({"action": "list", "host": "10.0.0.2"})).await.unwrap();
+        assert_eq!(
+            none,
+            json!({"connections": [], "message": "No saved connection for `10.0.0.2`."})
+        );
         let listed = call(json!({"action": "list"})).await.unwrap();
         assert!(!format!("{saved}{listed}").contains("s3cret"));
         assert_eq!(listed["connections"][0]["name"], "keys");

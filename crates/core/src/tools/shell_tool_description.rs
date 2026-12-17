@@ -11,7 +11,7 @@ use std::sync::Mutex;
 
 const BASH_DESCRIPTION: &str = "Run a command and read its output. Each call spawns a new process; foreground calls start in the workspace and keep their directory across calls, so do not repeat a leading `cd` to the workspace. Explicit background tasks start in the workspace.
 
-Use `Read`, `Grep`, and `Glob` instead of `cat`/`sed`/`head`/`tail`/`grep`/`find` so read and search calls run in parallel; never run bare `grep -r` without `--exclude-dir`. Combine dependent steps with `&&` and independent checks with `;` or `&&` in one compound command, and batch independent read-only checks (logcat, DB/Redis, browser state) in parallel in one turn; fix all errors before re-running.
+For local files use `Read`, `Grep`, and `Glob` in parallel; for chained file searches use `rg` if available, never recursive `grep`. Combine dependent steps with `&&` and independent checks with `;` or `&&` in one compound command, and batch independent read-only checks (logcat, DB/Redis, browser state) in parallel in one turn; fix all errors before re-running.
 
 Background tasks (`run_in_background: true`) and timed-out managed foreground commands notify and wake you on completion. Never poll with foreground `sleep` loops or repeated TaskGet calls: continue other work or end your turn. `<task-notification>` names the task and `<output-file>`; read it with `Read`, `Grep` or a pipeline. While this session has managed background work, a foreground `sleep` wait is refused. Without a managed session, a foreground timeout stops the process tree.
 
@@ -609,7 +609,10 @@ mod tests {
     #[test]
     fn bash_description_reinforces_efficiency_rules() {
         assert!(BASH_DESCRIPTION.contains("do not repeat a leading `cd`"));
-        assert!(BASH_DESCRIPTION.contains("Use `Read`, `Grep`, and `Glob` instead"));
+        assert!(BASH_DESCRIPTION.contains("For local files use `Read`, `Grep`, and `Glob`"));
+        assert!(BASH_DESCRIPTION.contains("chained file searches use `rg` if available"));
+        assert!(BASH_DESCRIPTION.contains("never recursive `grep`"));
+        assert!(!BASH_DESCRIPTION.contains("--exclude-dir"));
         assert!(BASH_DESCRIPTION.contains("Combine dependent steps with `&&`"));
         assert!(BASH_DESCRIPTION.contains("fix all errors before re-running"));
         assert!(BASH_DESCRIPTION.contains("Never poll with foreground `sleep` loops"));

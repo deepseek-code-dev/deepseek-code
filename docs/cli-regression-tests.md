@@ -687,6 +687,7 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 
 1. `cargo test --locked -p deepseek-code-core --lib tools::ssh`：连接与数据库连接可以同名，列表不含密码；密码不进入 `ssh` 的参数；以 `-` 开头的主机被拒绝，以 `-` 开头的命令不会被本机 `ssh` 当成选项；非零退出、超时和超长输出都保留已有内容。
 2. 手工检查（单元测试不启动 SSH 服务）：在一次性容器里运行 `sshd`，分别用密码和密钥连接执行带引号、管道和 `exit 3` 的命令；再测密码错误。`ps` 里不应出现密码，终端里的标签应为 `SSH(连接名,命令)`。测完用 `ssh-keygen -R` 删除容器的主机记录。Windows 上还要确认密码登录可用。
+3. 工具选择：用相同的隔离数据和限轮问题对照新旧 CLI。回环 SSH 只给一个目标保存非默认端口；不点名工具，问系统版本，记录首个 `SSH(list)` 前的调用、shell 登录尝试和答案。另问未保存的目标，检查能结束且不透露其他配置。在没有 `rg` 的远端查文件，核对是否直接用 `grep`。本地项目放入被忽略的大目录，分开统计链式文件搜索和过滤命令输出，后者用 `grep` 不算递归搜索。比较实际请求，确认 SSH 只在加载后出现于工具定义，名称、顺序和参数不变。
 
 ### H4a. Vault 凭据保管与授权
 
@@ -1152,6 +1153,8 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::
   - `cua_helper_install` 的 `managed_peer_` 用例：让 ping、diagnostics 和模拟 launchd 的 PID 一致，但与原握手连接的内核对端 PID 不同。普通 `status` 仍展示诊断；受管 `ensure` / `setup` 必须非零、`unmanaged`，不另连核验、不请求权限、不启停。请求后由另一测试进程换绑并冒认原 PID，确认也不得重启。核对刷新后不采信冒认的新进程，`install` / `stop` 拒绝冒认的旧目标，激活核验失败恢复旧版。正例使用真实对端 PID，连续两次健康探测只接受两次连接。
   - 仅模拟 `request_permission`：分别缺辅助功能、屏幕录制、两项均缺、已授权和锁屏。检查只请求缺项且同连接确认 PID；`opened=true` 不能当作已授权。`--no-wait`、非交互、拒绝确认、权限已刷新或服务已换 PID 都不重启；明确确认且仍未生效时只重启一次，复验新进程，提示刷新 AX 树及索引，绝不发送输入或 `reset`。
 - `cargo test --locked -p deepseek-code-core --lib -- tools::cua_repl cua_js_model_output computer_use_screenshot`：模拟同窗截图后继续点击、跨窗拒绝复用索引、禁用控件拒绝点击和写入、查询不泄露密码值、截图路径与图片同时提供。重置后报告新 JS 环境，未定义变量提示重新绑定而不是重新加载工具。
+  - `settled_screenshot_waits_for_the_reaction_and_reports_a_busy_window`：跳过操作前的旧画面和过渡画面，画面没有反应时只等 `changeMs`，一直变化时到 `timeoutMs` 返回 `settled: false`。
+  - `absent_fields_never_reach_the_script`、`kept_screenshots_are_listed_before_the_current_one`：返回值不含 `null`；`keep` 的截图按顺序排在当前截图之前。
   - `screenshot_click_scales_once_and_rejects_invalid_or_stale_targets`：检查原图和等比预览只换算一次，右键、双击及边界落点正确。尺寸不符、越界、跨窗口、PID 变化、窗口缩放或最小化均不发点击。macOS Retina 真机另测无 AX 子控件的窗口：`getScreenshot()` 后按完整预览的像素尺寸 `clickScreenshot([x,y], {width,height})`，刷新截图核对实际控件变化。
 - macOS 原生密码填写：`cargo test --locked -p deepseek-code-vault --lib exact_reference`、`cargo test --locked -p deepseek-code-core --lib -- cua_vault vault_requires_a_direct vault_frontend_does_not_override`、`cargo test --locked -p deepseek-code-computer-use --lib -- ipc::secure platform::macos::secure`。只用假凭据，核对单字段引用、禁用和锁定、拒绝嵌套调用、混入脚本、错误身份或目标；检查 JSON 请求头不含值，未就绪不解析，回执丢失不重发。
   - 已获授权的测试 Mac 上，可用 `cargo test --locked -p deepseek-code-computer-use --lib verify_installed_helper_peer -- --ignored --nocapture` 仅读核对签名 Helper 的真实对端和能力；不能把签名通过当成已支持填写。需要升级时另行确认，不自动替换或重启 Helper。
