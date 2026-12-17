@@ -24,10 +24,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 jsonschema = { version = "0.33", default-features = false }
 tokio = { version = "1", features = ["full"] }
-reqwest = { version = "0.12", features = ["json", "stream", "multipart", "rustls-tls", "blocking", "gzip", "brotli", "deflate"], default-features = false }
-hyper = "1"
+reqwest = { version = "0.12", features = ["json", "stream", "multipart", "rustls-tls", "blocking", "gzip", "brotli", "deflate", "socks"], default-features = false }
+hyper = { version = "1", features = ["client", "http1"] }
 # Use the same HTTP(S) proxy and NO_PROXY matching as reqwest.
-hyper-util = { version = "0.1", features = ["client-proxy"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "http1", "tokio"] }
+tower-service = "0.3"
 # Match reqwest's TLS backend so retry policy can inspect typed TLS failures.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 axum = { version = "0.8", features = ["macros", "multipart"] }

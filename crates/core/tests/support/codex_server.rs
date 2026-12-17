@@ -101,6 +101,13 @@ impl Server {
                         http(tcp, log, steps, &route).await.unwrap();
                         return;
                     }
+                    if first[0] == b'C' {
+                        // As a forward proxy, it refuses tunnels.
+                        read_head(&mut tcp).await.unwrap();
+                        let refused = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+                        tcp.write_all(refused.as_bytes()).await.unwrap();
+                        return;
+                    }
                     if let Some(status) = reject {
                         log.lock().unwrap().gets.push(Default::default());
                         if status != 0 {
@@ -173,6 +180,54 @@ impl Server {
         });
         Self { base, log, task }
     }
+}
+
+/// A proxy that opens tunnels to any host name, all of which lead to `target`. It wants
+/// `user:secret` on CONNECT. Returns its address and the requested destinations.
+#[allow(dead_code)]
+pub async fn tunnel_proxy(target: std::net::SocketAddr) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let log = log.clone();
+            tokio::spawn(async move {
+                let mut first = [0];
+                tcp.peek(&mut first).await?;
+                if first[0] == 5 {
+                    let mut hello = [0; 2];
+                    tcp.read_exact(&mut hello).await?;
+                    tcp.read_exact(&mut vec![0; hello[1].into()]).await?;
+                    tcp.write_all(&[5, 0]).await?;
+                    let mut request = [0; 5];
+                    tcp.read_exact(&mut request).await?;
+                    assert_eq!(request[..4], [5, 1, 0, 3], "a host name, not an address");
+                    let mut name = vec![0; request[4].into()];
+                    tcp.read_exact(&mut name).await?;
+                    let port = tcp.read_u16().await?;
+                    let name = String::from_utf8(name).unwrap();
+                    log.lock().unwrap().push(format!("socks5 {name}:{port}"));
+                    tcp.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+                } else {
+                    let (head, _) = read_head(&mut tcp).await?;
+                    let line = head.lines().next().unwrap();
+                    log.lock().unwrap().push(line.to_owned());
+                    let auth = "proxy-authorization: basic dxnlcjpzzwnyzxq=";
+                    if !head.to_lowercase().contains(auth) {
+                        let refused = "HTTP/1.1 407 No\r\nContent-Length: 0\r\n\r\n";
+                        return tcp.write_all(refused.as_bytes()).await;
+                    }
+                    tcp.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await?;
+                }
+                let mut server = TcpStream::connect(target).await?;
+                tokio::io::copy_bidirectional(&mut tcp, &mut server).await?;
+                Ok::<_, std::io::Error>(())
+            });
+        }
+    });
+    (address, seen)
 }
 
 async fn read_head(tcp: &mut TcpStream) -> std::io::Result<(String, BufReader<&mut TcpStream>)> {

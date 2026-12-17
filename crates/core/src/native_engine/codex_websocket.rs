@@ -5,6 +5,10 @@ use super::{
 };
 use anyhow::Result;
 use futures::{SinkExt, StreamExt};
+use hyper_util::client::{
+    legacy::connect::{proxy::Tunnel, HttpConnector},
+    proxy::matcher::{Intercept, Matcher},
+};
 use reqwest::{header, Request, Response, ResponseBuilderExt, Url};
 use responses_codec::{
     handshake::{client::generate_key, derive_accept_key},
@@ -339,13 +343,61 @@ fn negotiated(headers: &header::HeaderMap, offered: bool) -> Result<Option<Defla
     }))
 }
 
+/// The HTTP proxy for a plain-text endpoint. reqwest forwards such requests instead
+/// of opening a tunnel, and a forwarded upgrade rarely survives. For TLS endpoints
+/// and SOCKS proxies, reqwest tunnels by itself.
+fn plain_http_proxy(url: &Url) -> Option<Intercept> {
+    if url.scheme() != "http" {
+        return None;
+    }
+    Matcher::from_system()
+        .intercept(&url.as_str().parse().ok()?)
+        .filter(|proxy| matches!(proxy.uri().scheme_str(), Some("http" | "https")))
+}
+
+/// Sends the upgrade request through a tunnel opened with CONNECT.
+async fn send_tunneled(request: Request, proxy: Intercept) -> Result<Response> {
+    use tower_service::Service;
+    let url = request.url().clone();
+    let host = url.host_str().unwrap_or_default();
+    let port = url.port_or_known_default().unwrap_or(80);
+    // Only an `http://` proxy is accepted here, so credentials in an `https://`
+    // one are never sent in the clear; the caller falls back to HTTP.
+    let mut tunnel = Tunnel::new(proxy.uri().clone(), HttpConnector::new());
+    if let Some(auth) = proxy.basic_auth() {
+        tunnel = tunnel.with_auth(auth.clone());
+    }
+    std::future::poll_fn(|cx| tunnel.poll_ready(cx)).await?;
+    let io = tunnel
+        .call(format!("http://{host}:{port}").parse()?)
+        .await?;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(io).await?;
+    tokio::spawn(connection.with_upgrades());
+    let mut request = axum::http::Request::<reqwest::Body>::try_from(request)?;
+    let path = request.uri().path_and_query().cloned();
+    *request.uri_mut() = path.map_or_else(Default::default, Into::into);
+    let authority = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    };
+    request
+        .headers_mut()
+        .insert(header::HOST, authority.parse()?);
+    let mut response = sender.send_request(request).await?.map(reqwest::Body::wrap);
+    let (with_url, ()) = axum::http::Response::builder()
+        .url(url)
+        .body(())?
+        .into_parts();
+    response.extensions_mut().extend(with_url.extensions);
+    Ok(response.into())
+}
+
 async fn upgrade(request: &Request, compression: bool) -> Result<Open> {
     // Choose the frame codec only after the 101. Hyper preserves any frames
     // already received together with the handshake when transferring the IO.
     let client = reqwest::Client::builder()
         .http1_only()
         .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
         .no_gzip()
         .no_brotli()
         .no_deflate()
@@ -378,7 +430,10 @@ async fn upgrade(request: &Request, compression: bool) -> Result<Open> {
             get = get.header(name, value);
         }
     }
-    let mut response = get.send().await?;
+    let mut response = match plain_http_proxy(request.url()) {
+        Some(proxy) => send_tunneled(get.build()?, proxy).await?,
+        None => get.send().await?,
+    };
     if matches!(response.status().as_u16(), 401 | 402 | 403 | 429) {
         return Ok(Open::Rejected(response));
     }
@@ -592,9 +647,6 @@ pub(super) async fn open(
     {
         return Ok(None);
     }
-    let Ok(uri) = request.url().as_str().parse() else {
-        return Ok(None);
-    };
     let pool = options.codex_pool.clone();
     let transport = crate::config::responses_transport::resolve(options.settings_root.as_deref());
     let key = Key::new(request, provider, transport.compression);
@@ -611,12 +663,7 @@ pub(super) async fn open(
         }
         parked
     };
-    // A system forward proxy must not be bypassed by the direct socket dialer.
-    if transport.force_http
-        || hyper_util::client::proxy::matcher::Matcher::from_system()
-            .intercept(&uri)
-            .is_some()
-    {
+    if transport.force_http {
         return Ok(None);
     }
     let deadline = Instant::now() + idle.min(FIRST_EVENT);

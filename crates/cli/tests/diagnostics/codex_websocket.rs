@@ -512,16 +512,23 @@ async fn exercise(root: &Path, mode: &str) -> Value {
     let data = root.join(mode);
     let id = uuid::Uuid::new_v4().to_string();
     let proxy = mode == "proxy";
-    let websocket = matches!(mode, "auto" | "ordinary");
+    let tunnel = matches!(mode, "http-tunnel" | "socks5");
+    let websocket = tunnel || matches!(mode, "auto" | "ordinary");
     let api = if mode == "ordinary" {
         "openai-responses"
     } else {
         "openai-codex-responses"
     };
+    let target = reqwest::Url::parse(&server.base).unwrap();
+    let (tunnel_address, tunnels) =
+        mock::tunnel_proxy(target.socket_addrs(|| None).unwrap()[0]).await;
     let base = if proxy {
-        "http://127.0.0.1:1/v1"
+        "http://127.0.0.1:1/v1".to_owned()
+    } else if tunnel {
+        // Only the proxy knows this host.
+        format!("http://provider.invalid{}", target.path())
     } else {
-        &server.base
+        server.base.clone()
     };
     deepseek_code_core::data_layout::write_config_file(data.join("config/providers.json"),json!([{
         "id":"fixture","name":"Fixture","base_url":base,"api_key":"fixture-key-not-for-records","api_format":"openai","builtin_id":"openai","enabled":true,
@@ -539,6 +546,16 @@ async fn exercise(root: &Path, mode: &str) -> Value {
                     .origin()
                     .ascii_serialization(),
             );
+    } else if tunnel {
+        for name in ["NO_PROXY", "no_proxy", "http_proxy", "all_proxy"] {
+            cmd.env_remove(name);
+        }
+        if mode == "socks5" {
+            cmd.env_remove("HTTP_PROXY")
+                .env("ALL_PROXY", format!("socks5h://{tunnel_address}"));
+        } else {
+            cmd.env("HTTP_PROXY", format!("http://user:secret@{tunnel_address}"));
+        }
     } else if mode == "http" {
         cmd.env("DEEPSEEK_CODE_RESPONSES_TRANSPORT", "http");
     }
@@ -702,6 +719,16 @@ async fn exercise(root: &Path, mode: &str) -> Value {
         );
     }
     assert_eq!(log.gets.len(), usize::from(websocket));
+    let tunnels = tunnels.lock().unwrap();
+    match mode {
+        "http-tunnel" => assert!(tunnels
+            .iter()
+            .any(|line| line == "CONNECT provider.invalid:80 HTTP/1.1")),
+        "socks5" => assert!(tunnels
+            .iter()
+            .any(|line| line == "socks5 provider.invalid:80")),
+        _ => assert!(tunnels.is_empty()),
+    }
     assert_eq!(incremental, if websocket { CALLS } else { 0 });
     json!({"messages":blocks,"usage":result["usage"],"result":result["result"]})
 }
@@ -720,4 +747,6 @@ async fn dcl_tool_loop_incremental_recording_and_http_equivalence() {
     assert_eq!(ws, exercise(root.path(), "ordinary").await);
     assert_eq!(ws, exercise(root.path(), "http").await);
     assert_eq!(ws, exercise(root.path(), "proxy").await);
+    assert_eq!(ws, exercise(root.path(), "http-tunnel").await);
+    assert_eq!(ws, exercise(root.path(), "socks5").await);
 }
