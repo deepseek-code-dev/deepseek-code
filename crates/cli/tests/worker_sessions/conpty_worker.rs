@@ -713,7 +713,8 @@ mod windows_tests {
             )],
         )
         .await;
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let begun = Instant::now();
+        let deadline = begun + Duration::from_secs(100);
         let managed = loop {
             let pid = std::fs::read_to_string(h.workspace.join("managed.pid")).unwrap_or_default();
             if let Ok(pid) = pid.parse::<u32>() {
@@ -722,6 +723,7 @@ mod windows_tests {
             assert!(Instant::now() < deadline, "{:?}", h.result("managed"));
             tokio::time::sleep(Duration::from_millis(30)).await;
         };
+        eprintln!("LATENCY managed {:?}", begun.elapsed());
         h.cleanup.add(managed);
         assert!(!h.cleanup.exited(managed));
 

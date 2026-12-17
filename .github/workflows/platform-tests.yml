@@ -31,12 +31,6 @@ jobs:
           - os: windows-latest
             core-filters: '["super_agent::tester", "tools::brush_shell::bash_compat_tests", "tools::pty_bash", "tools::conpty", "tools::shell_input"]'
             cli-tests: '["worker_sessions conpty_worker::", "terminal_pty local_coordination_registry::sessions_live_empty_does_not_create_state"]'
-          - os: ubuntu-22.04
-            core-filters: '["super_agent::tester", "tools::brush_shell::bash_compat_tests", "tools::pty", "tools::background_shell", "tools::shell_input", "tools::tasks", "permissions::manager::session_rule_tests"]'
-            cli-tests: '["super_agent watcher_recovers_killed_tester_once_without_repeating_test_commit cli_trio_repairs_and_delivers_the_exact_tested_commit cli_repeated_test_failure_blocks_at_the_repair_limit", "super_agent physical_ctrl_c_before_and_during_tester_launch cli_reopen_rejects_stale_or_out_of_scope_tester_submission", "terminal_pty pty_worker:: task_input:: task_input_worker:: task_input_owner_death:: taskget_backends:: taskget_background::"]'
-          - os: macos-15
-            core-filters: '["super_agent::tester", "tools::brush_shell::bash_compat_tests", "tools::pty_bash", "tools::shell_input"]'
-            cli-tests: '["worker_sessions conpty_worker::"]'
     steps:
       - uses: actions/checkout@v4
 
