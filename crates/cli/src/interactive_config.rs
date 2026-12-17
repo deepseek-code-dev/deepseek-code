@@ -2787,6 +2787,9 @@ mod tests {
         for model in catalog {
             let url = model["baseUrl"].as_str().unwrap();
             assert!(is_opencode_zen_url(url), "{} uses {url}", model["id"]);
+            // Zen rejects free chat models from clients other than OpenCode.
+            let id = model["id"].as_str().unwrap();
+            assert!(!id.ends_with("-free") && id != "big-pickle", "{id}");
         }
     }
 

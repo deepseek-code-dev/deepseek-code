@@ -11605,73 +11605,6 @@
           }
         },
         {
-          "id": "big-pickle",
-          "name": "Big Pickle",
-          "enabled": true,
-          "contextWindow": 200000,
-          "maxTokens": 32000,
-          "inputTypes": [
-            "text"
-          ],
-          "api": "openai-completions",
-          "reasoning": true,
-          "baseUrl": "https://opencode.ai/inference/openai/v1",
-          "compat": {
-            "supportsStore": false,
-            "supportsDeveloperRole": false,
-            "maxTokensField": "max_tokens"
-          }
-        },
-        {
-          "id": "mimo-v2.6-flash-free",
-          "name": "MiMo-V2.6-Flash Free",
-          "enabled": true,
-          "contextWindow": 200000,
-          "maxTokens": 32000,
-          "inputTypes": [
-            "text",
-            "image"
-          ],
-          "api": "openai-completions",
-          "reasoning": true,
-          "baseUrl": "https://opencode.ai/inference/openai/v1",
-          "compat": {
-            "supportsStore": false,
-            "supportsDeveloperRole": false,
-            "maxTokensField": "max_tokens"
-          }
-        },
-        {
-          "id": "deepseek-v4.1-flash-free",
-          "name": "DeepSeek V4.1 Flash 1214 Free",
-          "enabled": true,
-          "contextWindow": 200000,
-          "maxTokens": 32000,
-          "inputTypes": [
-            "text",
-            "image"
-          ],
-          "api": "openai-completions",
-          "reasoning": true,
-          "baseUrl": "https://opencode.ai/inference/openai/v1",
-          "thinkingLevelMap": {
-            "off": null,
-            "minimal": null,
-            "low": "low",
-            "medium": null,
-            "high": "high",
-            "xhigh": null,
-            "max": "max"
-          },
-          "compat": {
-            "supportsStore": false,
-            "supportsDeveloperRole": false,
-            "maxTokensField": "max_tokens",
-            "requiresReasoningContentOnAssistantMessages": true,
-            "thinkingFormat": "deepseek"
-          }
-        },
-        {
           "id": "claude-fable-5",
           "name": "Claude Fable 5",
           "enabled": true,
@@ -13192,70 +13125,6 @@
           }
         },
         {
-          "id": "iceman-free",
-          "name": "Iceman Free",
-          "enabled": true,
-          "contextWindow": 262144,
-          "maxTokens": 131072,
-          "inputTypes": [
-            "text"
-          ],
-          "api": "openai-completions",
-          "reasoning": true,
-          "baseUrl": "https://opencode.ai/inference/openai/v1",
-          "compat": {
-            "supportsStore": false,
-            "supportsDeveloperRole": false,
-            "maxTokensField": "max_tokens"
-          }
-        },
-        {
-          "id": "nemotron-3.5-super-vl-free",
-          "name": "Nemotron 3.5 Super VL Free",
-          "enabled": true,
-          "contextWindow": 1048576,
-          "maxTokens": 131072,
-          "inputTypes": [
-            "text",
-            "image"
-          ],
-          "api": "openai-completions",
-          "reasoning": true,
-          "baseUrl": "https://opencode.ai/inference/openai/v1",
-          "thinkingLevelMap": {
-            "off": null,
-            "minimal": "minimal",
-            "low": "low",
-            "medium": "medium",
-            "high": "high",
-            "xhigh": "xhigh",
-            "max": null
-          },
-          "compat": {
-            "supportsStore": false,
-            "supportsDeveloperRole": false,
-            "maxTokensField": "max_tokens"
-          }
-        },
-        {
-          "id": "nemotron-3.5-lightning-free",
-          "name": "Nemotron 3.5 Lightning Free",
-          "enabled": true,
-          "contextWindow": 262144,
-          "maxTokens": 262144,
-          "inputTypes": [
-            "text"
-          ],
-          "api": "openai-completions",
-          "reasoning": true,
-          "baseUrl": "https://opencode.ai/inference/openai/v1",
-          "compat": {
-            "supportsStore": false,
-            "supportsDeveloperRole": false,
-            "maxTokensField": "max_tokens"
-          }
-        },
-        {
           "id": "muse-ember-1.0",
           "name": "Muse Ember 1.0",
           "enabled": true,
@@ -13374,34 +13243,6 @@
           }
         },
         {
-          "id": "hy4-flash-free",
-          "name": "Hy4 flash Free",
-          "enabled": true,
-          "contextWindow": 1048576,
-          "maxTokens": 65536,
-          "inputTypes": [
-            "text",
-            "image"
-          ],
-          "api": "openai-completions",
-          "reasoning": true,
-          "baseUrl": "https://opencode.ai/inference/openai/v1",
-          "thinkingLevelMap": {
-            "off": null,
-            "minimal": null,
-            "low": null,
-            "medium": null,
-            "high": "high",
-            "xhigh": null,
-            "max": null
-          },
-          "compat": {
-            "supportsStore": false,
-            "supportsDeveloperRole": false,
-            "maxTokensField": "max_tokens"
-          }
-        },
-        {
           "id": "gpt-6.2-sol",
           "name": "GPT-6.2 Sol",
           "enabled": true,
@@ -13505,32 +13346,6 @@
           }
         },
         {
-          "id": "subq-savant-1.4-free",
-          "name": "SubQ Savant 1.4 Free",
-          "enabled": true,
-          "contextWindow": 4194304,
-          "maxTokens": 4194304,
-          "inputTypes": [
-            "text",
-            "image"
-          ],
-          "api": "openai-responses",
-          "reasoning": true,
-          "baseUrl": "https://opencode.ai/inference/openai/v1",
-          "thinkingLevelMap": {
-            "off": null,
-            "minimal": null,
-            "low": "low",
-            "medium": null,
-            "high": "high",
-            "xhigh": null,
-            "max": "max"
-          },
-          "compat": {
-            "sessionAffinityFormat": "openai-nosession"
-          }
-        },
-        {
           "id": "deepseek-v4.1-flash-ultra-fast",
           "name": "DeepSeek V4.1 Flash 1214 Ultra Fast",
           "enabled": true,
@@ -13609,50 +13424,6 @@
             "xhigh": "xhigh",
             "max": null
           },
-          "compat": {
-            "supportsStore": false,
-            "supportsDeveloperRole": false,
-            "maxTokensField": "max_tokens"
-          }
-        },
-        {
-          "id": "muse-ember-1.1-free",
-          "name": "Muse Ember 1.1 Free",
-          "enabled": true,
-          "contextWindow": 1048576,
-          "maxTokens": 270000,
-          "inputTypes": [
-            "text",
-            "image"
-          ],
-          "api": "openai-responses",
-          "reasoning": true,
-          "baseUrl": "https://opencode.ai/inference/openai/v1",
-          "thinkingLevelMap": {
-            "off": null,
-            "minimal": "minimal",
-            "low": "low",
-            "medium": "medium",
-            "high": "high",
-            "xhigh": "xhigh",
-            "max": "max"
-          },
-          "compat": {
-            "sessionAffinityFormat": "openai-nosession"
-          }
-        },
-        {
-          "id": "flint-v1.1-free",
-          "name": "Flint 1.1 Free",
-          "enabled": true,
-          "contextWindow": 262144,
-          "maxTokens": 262144,
-          "inputTypes": [
-            "text"
-          ],
-          "api": "openai-completions",
-          "reasoning": true,
-          "baseUrl": "https://opencode.ai/inference/openai/v1",
           "compat": {
             "supportsStore": false,
             "supportsDeveloperRole": false,
