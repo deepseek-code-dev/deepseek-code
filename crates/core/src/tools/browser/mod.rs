@@ -13,6 +13,51 @@ use std::{path::Path, time::Duration};
 
 pub(crate) use http::Backend;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BrowserFailure {
+    OutcomeUnknown,
+    Busy,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+struct BrowserError {
+    kind: Option<BrowserFailure>,
+    message: String,
+}
+
+pub(crate) fn classify_failure(error: &anyhow::Error) -> Option<BrowserFailure> {
+    error.downcast_ref::<BrowserError>()?.kind
+}
+
+fn failure(kind: Option<BrowserFailure>, message: impl Into<String>) -> anyhow::Error {
+    BrowserError {
+        kind,
+        message: message.into(),
+    }
+    .into()
+}
+
+// Only inspect dsb's command metadata, never script output, diagnostics or page state.
+fn script_failure(reply: &Value) -> Option<BrowserFailure> {
+    match reply["ok"].as_bool() {
+        Some(true) => return None,
+        None => return Some(BrowserFailure::OutcomeUnknown),
+        Some(false) => {}
+    }
+    let data = &reply["data"];
+    let steps = [data, &data["failedStep"]];
+    if steps.iter().any(|step| {
+        step["actionStatus"] == "unknown" || step["execution"]["actionStatus"] == "unknown"
+    }) {
+        return Some(BrowserFailure::OutcomeUnknown);
+    }
+    steps
+        .iter()
+        .any(|step| step["errorCode"] == "COMMAND_BUSY")
+        .then_some(BrowserFailure::Busy)
+}
+
 pub(crate) fn definition() -> ToolDefinition {
     ToolDefinition {
         name: "Browser".into(),
@@ -108,7 +153,7 @@ impl Backend {
             if error.to_string().contains(&hint) {
                 error
             } else {
-                anyhow::anyhow!("{hint}\n{error:#}")
+                failure(classify_failure(&error), format!("{hint}\n{error:#}"))
             }
         })
     }
@@ -182,29 +227,40 @@ impl Backend {
             let started = self
                 .command(id, "start", json!({"headless":false}), self.timeout)
                 .await?;
-            ensure!(
-                started["ok"] == true,
-                "Browser task {id} start failed; script not sent: {}",
-                started["msg"]
-            );
+            if started["ok"] != true {
+                return Err(failure(
+                    (started["data"]["errorCode"] == "COMMAND_BUSY")
+                        .then_some(BrowserFailure::Busy),
+                    format!(
+                        "Browser task {id} start failed; script not sent: {}",
+                        started["msg"]
+                    ),
+                ));
+            }
         }
         let mut params = json!({"code":code,"args":args,"state":state && vault.is_none(),
             "timeoutMs":ms,"sensitive":sensitive || vault.is_some()});
         let timeout = Duration::from_millis(ms + 5000).min(self.timeout);
-        if let Some(vault) = vault {
+        let (value, kind) = if let Some(vault) = vault {
             expand_args(&mut params["args"], &vault)
                 .map_err(|e| anyhow::anyhow!("{}", vault.redact(&format!("{e:#}"))))?;
             // Scripts can echo transformed credentials, including screenshots. Never
             // pass their payload, diagnostics or attachments to the spill renderer.
-            let ok = self
+            const UNKNOWN: &str = "Browser Vault script outcome unknown; do not replay";
+            let reply = self
                 .command(id, "run_script", params, timeout)
                 .await
-                .ok()
-                .and_then(|reply| reply["ok"].as_bool())
-                .context("Browser Vault script outcome unknown; do not replay")?;
-            return output::render(root, id, &json!({"ok":ok}));
-        }
-        let value = self.command(id, "run_script", params, timeout).await?;
-        output::render(root, id, &value)
+                .map_err(|e| failure(classify_failure(&e), UNKNOWN))?;
+            let kind = script_failure(&reply);
+            let ok = reply["ok"]
+                .as_bool()
+                .ok_or_else(|| failure(kind, UNKNOWN))?;
+            (json!({"ok":ok}), kind)
+        } else {
+            let reply = self.command(id, "run_script", params, timeout).await?;
+            let kind = script_failure(&reply);
+            (reply, kind)
+        };
+        output::render(root, id, &value).map_err(|e| failure(kind, e.to_string()))
     }
 }

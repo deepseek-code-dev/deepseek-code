@@ -705,6 +705,13 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 12. 对已绑定 dsb 的测试 HTTPS 页，用 [Browser 固定保存操作](./browser-tool.md#save-a-newly-issued-credential) 保存新假令牌。验收唯一可见只读框或代码块、来源不符、密码框、隐藏或多个匹配、已有字段、篡改密文和未绑定任务；检查 dsb 脚本结果只有密文，模型和终端只收到引用或安全错误，历史和输出缓存没有原值。
 13. 用隔离的主密码库，在尚未解锁的新交互终端里由模拟模型前台调用 `dc-vault status --json` 和 `dc-vault list demo --json`。worker 未取得授权时应报 `lock state unknown` 并提示 `/vault`，不得断言终端不在前台或返回条目。解锁后直接提交新提示，应返回 `unlocked` 和字段名；锁定后不得再返回条目。
 
+### H4b. 任务工具推荐、错误恢复和重试保护
+
+1. `cargo test --locked -p deepseek-code-core --lib -- tool_loop::recommendation:: tool_loop::recovery:: recovery_advises vault_guard_ tools::browser::`。用真实输入和非用户通知对照，确认只推荐可用工具：按需时先给 `ToolLoad`，已加载不重复加载，禁用或拒绝时不推荐。模拟 SSH 复合命令失败，提示先 `SSH({"action":"list"})`，不引导重复保存密码。授权上下文缺失不等于 Vault 已锁定。
+2. 用隔离 `--data-dir` 和本地模拟模型检查 Chat、Responses 和 Anthropic 请求。一次响应调用多个工具，错误码和事实留在各自的结果中；恢复建议只在完整批次末尾出现一次（Responses 为最后一个 `function_call_output` 后的 user，Anthropic 为最后一个 `tool_result` 后的 text）。不把页面文本、命令、凭据或模拟的错误码插入提醒。单次普通错误不加恢复提醒。
+3. 让模拟 dsb 返回 `actionStatus: unknown`，同批重发、换脚本或加 `state:true` 均不能再次触发提交。按提示只读检查绑定页来源后可继续核验；`COMMAND_BUSY` 不当作结果未知。模拟共享服务重启时使用不存在的可执行文件和哨兵，不触碰真实服务。验证连续三个批次全被拦截后不再请求模型。
+4. 相同执行操作失败两次后，改 `description` 不能重试，检查磁盘上的执行次数。成功修改源码后允许重新运行原测试命令；请求中的 Browser 未知结果保护不能被文件编辑解除。
+
 ### H5. `dc-grep` 的 grep 写法
 
 `cargo test --locked -p deepseek-code-core --lib brush_dc_builtins`：接受 `-r`、`-rn`、`-C3`、`-E`、`-F`、`-w`、`-e`、`--include`、`--exclude`、`--exclude-dir`；多个 `--glob` 同时生效；`a\|b` 没有字面匹配时按“或”再查一次。不支持的选项（如 `-v`）仍然报错。
@@ -2569,19 +2576,19 @@ cargo check --locked -p deepseek-code-desktop --all-targets
 
 ### I50a. 请求中的图片：只带最近的工具图片，看图的模型收到缩小的副本
 
-压缩回归：`cargo test --locked -p deepseek-code-core --test compaction -- compacted_tool_images compacted_credentials a_compacted_session_calls`。本地模拟网关检查 Chat 与 Anthropic 压缩请求和普通请求均保留用户图片及最近三张工具图；用虚构凭据检查压缩输入、生成的文本摘要和下一轮请求。Responses 压缩后首轮可直调先前成功加载的工具，待加载目录不再列出它，仍保留未加载项。`cargo test --locked -p deepseek-code-core --lib -- nested_tool_images quoted_credentials` 另查分段恢复不把图片编码当文本、工具参数脱敏后仍是合法 JSON。
+压缩回归：`cargo test --locked -p deepseek-code-core --test compaction -- compacted_tool_images compacted_credentials a_compacted_session_calls`。本地模拟网关检查 Chat 与 Anthropic 压缩请求和普通请求：8 张工具图中保留最近 6 张，前 2 张替换为占位文字，另保留 1 张用户图片；用虚构凭据检查压缩输入、生成的文本摘要和下一轮请求。Responses 压缩后首轮可直调先前成功加载的工具，待加载目录不再列出它，仍保留未加载项。`cargo test --locked -p deepseek-code-core --lib -- nested_tool_images quoted_credentials` 另查分段恢复不把图片编码当文本、工具参数脱敏后仍是合法 JSON。
 
 改动范围：`crates/core/src/native_engine/image_context.rs`，以及 `tool_loop/anthropic.rs`、`tool_loop/openai.rs` 中调用它的地方。
 
-1. 每个请求只带最近 3 张工具图片（Read 读的图片、MCP 截图等）。更早的工具图片在本次请求里换成一行文字，说明可以重新读取。用户自己附加的图片始终保留。再次处理同一请求时结果不变，所以请求前缀不会被反复改写。
+1. 每个请求只带最近 6 张工具图片（Read 读的图片、MCP 截图等）。更早的工具图片在本次请求里换成一行文字，说明可以重新读取。用户自己附加的图片始终保留。再次处理同一请求时结果不变，所以请求前缀不会被反复改写。
 2. 模型直接看图（未处于 OCR 模式）时，长边超过 1568 像素或总像素超过约 115 万的 PNG、JPEG、WebP，会按比例缩小后发送。PNG 和 WebP 输出为 PNG，JPEG 仍为 JPEG；GIF 不缩放，以免丢失动画。缩放结果按内容缓存，同一会话的后续请求不再重复解码。
 3. 只改本次请求的副本：保存的消息和工具输出仍是原图。OCR 模式不缩图，本地 OCR 读取原始分辨率（见 I51 第 4 条）。
 
-自动回归：`cargo test --locked -p deepseek-code-core --lib -- image_context`。真实终端：`dev-support/deepseek-code/image-context-20261205/pty_image_check.py <临时目录> <dcl 路径>` 用本地假模型让 dcl 连续 4 次 Read 一张 3200×1800 的 PNG。最后一次请求应有 1 个占位符、3 张工具图片，外加用户提示里提到 `big.png` 时自动附上的那张；每张都是 1429×804，磁盘上的原文件不变。2026-12-05 结果与此一致。
+真实终端：复制 `dev-support/deepseek-code/image-context-20261205/pty_image_check.py`，把副本中 `reads < 4` 改为 `reads < 7`。用 `python3 <脚本副本> <全新临时目录> <dcl 路径>` 让本地假模型连续 7 次 Read 一张 3200×1800 的 PNG。最后一次请求应有 1 个占位符、6 张工具图片，外加用户提示里提到 `big.png` 时自动附上的那张；每张都是 1429×804，磁盘上的原文件不变。
 
 自动回归：`cargo test --locked -p deepseek-code-core --lib native_engine::image_context`。
 
-手工检查：用看图的模型连续 Read 5 张大于 1568 像素的截图，在请求记录（`dcl` 的 request recording）里确认最近 3 张仍是图片且尺寸已缩小，前 2 张换成了占位文字；会话历史中的原图大小不变。
+手工检查：用看图的模型连续 Read 8 张大于 1568 像素的截图，在请求记录（`dcl` 的 request recording）里确认最近 6 张仍是图片且尺寸已缩小，前 2 张换成了占位文字；会话历史中的原图大小不变。
 
 ### I51. 原图留存与按需 `OcrImage` 工具
 

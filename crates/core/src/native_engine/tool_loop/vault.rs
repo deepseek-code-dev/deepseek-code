@@ -1,8 +1,97 @@
+use super::recovery::Fault;
 use super::*;
 use crate::permissions::PermissionMode;
-use deepseek_code_vault::Vault;
+use deepseek_code_vault::{valid_name, Vault};
+
+// A shell script mentioning the builtin need not run it. Leave substitutions,
+// pipelines, redirections, conditional commands and external launches to Brush.
+fn direct_query(command: &str) -> bool {
+    let command = command.trim_matches([' ', '\t', '\n']);
+    if command.contains('\n') {
+        return false;
+    }
+    let mut words = command.split([' ', '\t']).filter(|s| !s.is_empty());
+    if words.next() != Some("dc-vault") {
+        return false;
+    }
+    let mut words = words.filter(|s| *s != "--json");
+    let verb = words.next();
+    let args: Vec<_> = words.take(3).collect();
+    args.iter().all(|s| valid_name(s) && !s.starts_with("--"))
+        && matches!(
+            (verb, args.len()),
+            (Some("list" | "audit"), 0 | 1) | (Some("get"), 2) | (Some("exists"), 1 | 2)
+        )
+}
+
+// None defers malformed or ambiguous inputs to Browser's own validation.
+fn browser_reference(value: &Value) -> Option<bool> {
+    match value {
+        Value::String(s) => {
+            let Some((_, reference)) = s.split_once("vault://") else {
+                return Some(false);
+            };
+            let (name, field) = reference.split_once('/')?;
+            (valid_name(name) && valid_name(field)).then_some(true)
+        }
+        Value::Array(items) => items
+            .iter()
+            .try_fold(false, |found, item| Some(found | browser_reference(item)?)),
+        Value::Object(items) => items.iter().try_fold(false, |found, (key, item)| {
+            if key.contains("vault://") {
+                return None;
+            }
+            Some(found | browser_reference(item)?)
+        }),
+        _ => Some(false),
+    }
+}
+
+fn browser_operation(input: &Value) -> Option<bool> {
+    let code = input["code"].as_str()?;
+    if code.trim().is_empty() || code.len() > 1 << 20 || code.contains("vault://") {
+        return None;
+    }
+    let args = input["args"].as_object()?;
+    let reference = browser_reference(&input["args"])?;
+    if code.trim() != "browserUse.saveToVault()" {
+        return Some(reference);
+    }
+    let origin = args.get("origin")?.as_str()?;
+    let selector = args.get("selector")?.as_str()?;
+    Some(
+        !reference
+            && input
+                .as_object()?
+                .keys()
+                .all(|k| matches!(k.as_str(), "code" | "args" | "description"))
+            && args.len() == 4
+            && valid_name(args.get("name")?.as_str()?)
+            && valid_name(args.get("field")?.as_str()?)
+            && reqwest::Url::parse(origin)
+                .is_ok_and(|u| u.scheme() == "https" && u.origin().ascii_serialization() == origin)
+            && !selector.trim().is_empty()
+            && selector.len() <= 512,
+    )
+}
 
 impl ToolLoopExecutor {
+    pub(super) fn vault_guard(&self, name: &str, input: &Value, id: &str) -> Option<Fault> {
+        match name {
+            "Bash" if direct_query(input["command"].as_str()?) => {}
+            "Browser" if browser_operation(input)? => {}
+            _ => return None,
+        }
+        let Some(root) = self.vault_root_for_call(name, input, Some(id)) else {
+            // No foreground capability says nothing about the Vault's lock state.
+            return Some(Fault::VaultContext);
+        };
+        Vault::frontend(root)
+            .ok()?
+            .is_locally_locked()
+            .then_some(Fault::VaultLocked)
+    }
+
     /// Called only for prepared builtin bodies, after normal tool permissions.
     /// ToolScript runs nested bodies without a top-level tool use ID.
     pub(super) fn vault_for_call(
@@ -11,6 +100,15 @@ impl ToolLoopExecutor {
         input: &Value,
         tool_use_id: Option<&str>,
     ) -> Option<Vault> {
+        Vault::frontend(self.vault_root_for_call(name, input, tool_use_id)?).ok()
+    }
+
+    fn vault_root_for_call(
+        &self,
+        name: &str,
+        input: &Value,
+        tool_use_id: Option<&str>,
+    ) -> Option<&std::path::Path> {
         tool_use_id?;
         if !self.vault_frontend
             || !self.permission_host_available
@@ -53,6 +151,100 @@ impl ToolLoopExecutor {
                 return None;
             }
         }
-        Vault::frontend(root).ok()
+        Some(root)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vault_guard_ignores_status_mentions_and_conditional_execution() {
+        for query in [
+            "list",
+            "list demo --json",
+            "--json get demo token",
+            "exists demo",
+            "exists demo token",
+            "audit demo",
+        ] {
+            assert!(direct_query(&format!("dc-vault {query}")), "{query}");
+        }
+        for command in [
+            "dc-vault status --json",
+            "dc-vault --help",
+            "dc-vault run -- true",
+            "dc-vault get demo",
+            "dc-vault list bad/name",
+            "dc-vault list --bad",
+            "dc-vault list; true",
+            "dc-vault list\ntrue",
+            "true || dc-vault list",
+            "echo dc-vault list",
+            "printf vault://demo/token",
+            "# dc-vault get demo token",
+            "dc-vault list $(echo demo)",
+            "dc-vault get demo token | cat",
+        ] {
+            assert!(!direct_query(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn vault_guard_only_recognizes_browser_values_or_an_explicit_save() {
+        let save = json!({"code":"browserUse.saveToVault()", "args":{
+            "origin":"https://example.org", "selector":"#token", "name":"demo", "field":"token"
+        }});
+        assert_eq!(browser_operation(&save), Some(true));
+        for input in [
+            json!({"code":"return 1", "description":"vault://demo/token"}),
+            json!({"code":"return 'vault://demo/token'", "args":{"key":"vault://demo/token"}}),
+            json!({"code":"return 1", "args":{"vault://key/name":"vault://demo/token"}}),
+            json!({"code":"return 1", "args":{"bad":"vault://demo/"}}),
+            json!({"code":"browserUse.saveToVault()", "args":{}}),
+        ] {
+            assert_ne!(browser_operation(&input), Some(true));
+        }
+    }
+
+    #[test]
+    fn vault_guard_distinguishes_context_from_a_local_lock() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (executor, _rx, _) = auto_permission_tests::executor(root.path(), "http://127.0.0.1:1");
+        let db = Arc::new(crate::db::session_store::Stores::open(root.path())?);
+        let mut executor = executor.with_goal_state(db);
+        let query = json!({"command":"dc-vault list demo --json", "shell":"brush", "__sandbox":{"mode":"workspace-write"}});
+        let browser =
+            json!({"code":"return 1", "args":{"nested":[{"header":"Bearer vault://demo/token"}]}});
+        let guard = |ex: &ToolLoopExecutor| ex.vault_guard("Bash", &query, "call");
+        assert!(matches!(guard(&executor), Some(Fault::VaultContext)));
+        executor.vault_frontend = true;
+        assert!(guard(&executor).is_none());
+        let vault = Vault::open(root.path())?;
+        vault.initialize(Some("mock passphrase"))?;
+        assert!(guard(&executor).is_none());
+        assert!(executor.vault_guard("Browser", &browser, "call").is_none());
+        vault.lock();
+        assert!(matches!(guard(&executor), Some(Fault::VaultLocked)));
+        assert!(matches!(
+            executor.vault_guard("Browser", &browser, "call"),
+            Some(Fault::VaultLocked)
+        ));
+        assert!(executor
+            .vault_guard("Bash", &json!({"command":"dc-vault status"}), "call")
+            .is_none());
+        let mut background = query.clone();
+        background["run_in_background"] = json!(true);
+        assert!(matches!(
+            executor.vault_guard("Bash", &background, "call"),
+            Some(Fault::VaultContext)
+        ));
+        executor.delegation_depth = 1;
+        assert!(matches!(guard(&executor), Some(Fault::VaultContext)));
+        assert!(executor
+            .vault_for_call("Browser", &browser, Some("call"))
+            .is_none());
+        Ok(())
     }
 }

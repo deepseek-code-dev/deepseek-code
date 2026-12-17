@@ -856,11 +856,17 @@ impl ToolLoopExecutor {
         tool_use_id: &str,
         result: Result<Value>,
     ) -> (String, bool) {
+        // Classify the actual body result before formatting, spill or post-tool hooks.
+        let cwd = self.recovery_cwd(tool_name, tool_input);
+        let fault = self.recovery.observe(tool_name, tool_input, &cwd, &result);
         let mut value = match result {
             Ok(value) => value,
             Err(error) => {
                 let error = error.to_string();
-                let mut output = format!("Error: {error}");
+                let mut output = match fault {
+                    Some(fault) => format!("Error: [{}] {error}", fault.code()),
+                    None => format!("Error: {error}"),
+                };
                 if tool_name == "Bash" {
                     self.bash_coaching.append_missing_command_notice(
                         &error, self.file_state.session.as_ref(), &mut output,

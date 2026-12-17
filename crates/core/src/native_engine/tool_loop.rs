@@ -49,6 +49,8 @@ mod events;
 mod openai;
 mod permission_check;
 mod questions;
+mod recommendation;
+mod recovery;
 mod rendering;
 mod setup;
 mod shell_cwd;
@@ -243,6 +245,8 @@ pub struct ToolLoopExecutor {
     /// Per-category turn cooldowns for ephemeral `<system-reminder>` Bash
     /// coaching messages injected after tool results. Resets on compaction.
     bash_coaching: BashCoachingState,
+    /// Host observations survive context cuts, but never grant tool access.
+    recovery: recovery::Recovery,
     /// Tracks tool-calling turns since the last `TodoWrite` so an ephemeral
     /// `<system-reminder>` can prompt the model when saved todos go stale.
     todo_reminder: TodoReminderState,

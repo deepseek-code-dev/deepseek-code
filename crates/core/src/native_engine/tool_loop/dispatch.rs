@@ -927,6 +927,10 @@ impl ToolLoopExecutor {
         if let Some(error) = self.unread_file_error(tool_name, tool_input) {
             return CallStep::Finished((tool_input.clone(), format!("Error: {error}"), true));
         }
+        if let Some(reason) = self.recovery_denial(tool_name, tool_input, _tool_use_id) {
+            *body_start = None;
+            return CallStep::Finished((tool_input.clone(), reason, true));
+        }
         CallStep::Builtin(
             tool_input.clone(),
             self.approved_call.as_ref().is_some_and(|call| {

@@ -152,7 +152,7 @@ async fn run_turn(
     let drain = tokio::spawn(async move { while events.recv().await.is_some() {} });
     let mut executor = ToolLoopExecutor::new(
         provider,
-        vec![json!({"role":"user","content":prompt})],
+        vec![json!({"role":"user","origin":"typed","content":prompt})],
         None,
         512,
         tx,
@@ -209,6 +209,61 @@ async fn bash_coaching_is_a_separate_reminder_on_both_protocols() {
             "{format}: {reminders:?}"
         );
         assert!(!last.contains("ALREADY"), "{format}: {last}");
+    }
+}
+
+#[tokio::test]
+async fn recovery_advises_before_ssh_and_redirects_after_compound_shell_failure() {
+    crate::config::OrchestrationConfig::init_global().unwrap();
+    fn respond(format: &str, index: usize) -> String {
+        let call = match index {
+            0 => Some((
+                "ssh-shell".into(),
+                "Bash",
+                json!({"shell":"bash", "command":"pwd; /nonexistent/ssh fixture uptime"})
+                    .to_string(),
+            )),
+            1 => Some((
+                "load".into(),
+                "ToolLoad",
+                json!({"names":["SSH"]}).to_string(),
+            )),
+            2 => Some((
+                "profiles".into(),
+                "SSH",
+                json!({"action":"list"}).to_string(),
+            )),
+            _ => None,
+        };
+        scripted(format, call)
+    }
+    for format in ["openai", "anthropic"] {
+        let requests = run_turn(format, "用 SSH 连接已有服务器并执行 uptime", respond).await;
+        assert_eq!(requests.len(), 4);
+        let first = tool_results_and_reminders(format, &requests[0]).1;
+        assert!(
+            first.iter().any(|s| s.contains("Task-specific tool: SSH")
+                && s.contains("ToolLoad")
+                && s.contains("list")),
+            "{format}: {first:?}"
+        );
+        let (results, notices) = tool_results_and_reminders(format, &requests[1]);
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].contains("saved profiles"));
+        assert_eq!(notices.len(), first.len() + 1);
+        assert!(notices
+            .last()
+            .unwrap()
+            .contains("shell command using ssh failed"));
+        let (results, notices) = tool_results_and_reminders(format, &requests[3]);
+        assert!(results.last().unwrap().contains("connections"));
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|n| n.contains("saved profiles"))
+                .count(),
+            2
+        );
     }
 }
 

@@ -1,4 +1,4 @@
-use super::{binding, bound, Backend};
+use super::{binding, bound, classify_failure, failure, script_failure, Backend};
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use deepseek_code_vault::{valid_name, Zeroizing};
@@ -96,13 +96,16 @@ impl Backend {
         let params = json!({"code":include_str!("save.js"), "state":false, "sensitive":true,
             "args":{"origin":origin,"selector":selector,"publicKey":STANDARD.encode(public)},"timeoutMs":10000});
         // Never send the dsb reply (including errors, state and attachments) to the renderer.
-        let value = self
+        const FAILED: &str =
+            "Vault save failed; check the HTTPS origin and unique visible token field";
+        let reply = self
             .command(id, "run_script", params, Duration::from_secs(15))
             .await
-            .ok()
-            .filter(|v| v["ok"] == true)
-            .and_then(|v| decrypt(private, &v["data"]["result"]))
-            .context("Vault save failed; check the HTTPS origin and unique visible token field")?;
+            .map_err(|e| failure(classify_failure(&e), FAILED))?;
+        if reply["ok"] != true {
+            return Err(failure(script_failure(&reply), FAILED));
+        }
+        let value = decrypt(private, &reply["data"]["result"]).context(FAILED)?;
         self.vault_access()?
             .vault()
             .insert_field(&name, &field, value)

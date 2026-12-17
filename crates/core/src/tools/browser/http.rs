@@ -1,3 +1,4 @@
+use super::{failure, BrowserFailure};
 use anyhow::{bail, ensure, Context, Result};
 use reqwest::{header, Client, Url};
 use serde_json::{json, Value};
@@ -121,10 +122,12 @@ impl Backend {
                 return Ok(true);
             }
         }
-        ensure!(
-            data["launching"].is_null(),
-            "dsb is already launching a browser; no script sent"
-        );
+        if !data["launching"].is_null() {
+            return Err(failure(
+                Some(BrowserFailure::Busy),
+                "dsb is already launching a browser; no script sent",
+            ));
+        }
         Ok(false)
     }
 
@@ -137,8 +140,14 @@ impl Backend {
     ) -> Result<Value> {
         let body =
             json!({"id":id.to_string(),"method":method,"params":params,"responseMode":"compact"});
-        self.request("command", Some(body), timeout).await
-            .map_err(|e| anyhow::anyhow!("Browser task {id} {method}: {e:#}; outcome unknown, inspect state before replay"))
+        self.request("command", Some(body), timeout).await.map_err(|e| {
+            let unsent = e.downcast_ref::<reqwest::Error>()
+                .is_some_and(|e| e.is_connect() || e.is_builder());
+            failure(
+                (method == "run_script" && !unsent).then_some(BrowserFailure::OutcomeUnknown),
+                format!("Browser task {id} {method}: {e:#}; outcome unknown, inspect state before replay"),
+            )
+        })
     }
 
     async fn request(&self, path: &str, body: Option<Value>, timeout: Duration) -> Result<Value> {
