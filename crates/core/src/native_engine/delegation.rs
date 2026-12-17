@@ -1222,7 +1222,7 @@ impl ToolLoopExecutor {
         skills.extend(crate::skills::discovery::discover(root, &workspace)?);
         let lines = skills
             .values()
-            .filter(|skill| skill.model_invocable() && !skill.always_inline)
+            .filter(|skill| skill.listed())
             .map(|skill| {
                 crate::native_engine::engine_core::skill_listing_line(
                     &skill.name,

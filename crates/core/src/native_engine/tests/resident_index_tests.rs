@@ -481,3 +481,13 @@ async fn memory_resident_scopes_across_boundaries_and_resume() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_deployment_index_edit_is_not_reported_as_a_permission_problem() {
+    let notice = crate::services::memory_files::DEPLOY_INDEX_NOTICE;
+    assert_eq!(ToolLoopExecutor::denial_text(notice), notice);
+    assert_eq!(
+        ToolLoopExecutor::denial_text("blocked by a rule"),
+        "Permission denied: blocked by a rule"
+    );
+}

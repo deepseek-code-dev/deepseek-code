@@ -84,7 +84,7 @@ impl ToolLoopExecutor {
         if let Some(reason) = self.permission_hard_denial_for(tool_name, tool_input, hook_allowed) {
             return CallStep::Finished((
                 tool_input.clone(),
-                format!("Permission denied: {reason}"),
+                Self::denial_text(&reason),
                 true,
             ));
         }
@@ -146,7 +146,7 @@ impl ToolLoopExecutor {
                 PermissionResult::Denied(reason) => {
                     return CallStep::Finished((
                         tool_input.clone(),
-                        format!("Permission denied: {reason}"),
+                        Self::denial_text(&reason),
                         true,
                     ))
                 }
@@ -217,7 +217,7 @@ impl ToolLoopExecutor {
                 PermissionResult::Denied(reason) => {
                     return CallStep::Finished((
                         tool_input.clone(),
-                        format!("Permission denied: {reason}"),
+                        Self::denial_text(&reason),
                         true,
                     ))
                 }
@@ -254,7 +254,7 @@ impl ToolLoopExecutor {
                 PermissionResult::Denied(reason) => {
                     return CallStep::Finished((
                         tool_input.clone(),
-                        format!("Permission denied: {reason}"),
+                        Self::denial_text(&reason),
                         true,
                     ))
                 }
@@ -570,7 +570,7 @@ impl ToolLoopExecutor {
             PermissionResult::Denied(reason) => {
                 return CallStep::Finished((
                     tool_input.clone(),
-                    format!("Permission denied: {}", reason),
+                    Self::denial_text(&reason),
                     true,
                 ));
             }

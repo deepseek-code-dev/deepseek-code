@@ -41,7 +41,7 @@ crop. The image is read locally and is not uploaded by this tool; only the retur
 becomes a normal tool result. Recognition can misread look-alike characters, so verify exact \
 paths, identifiers, error codes and numbers before relying on them. Paths may be absolute or \
 relative to the workspace. Supports PNG, JPEG, GIF and WebP up to 5 MiB. Do not use this for \
-PDFs; use Read with pages for text PDFs."
+PDFs; use Read with pages for text PDFs. The `paddle-ocr-docs` skill covers batch OCR in scripts."
             .into(),
         input_schema: json!({
             "type": "object",

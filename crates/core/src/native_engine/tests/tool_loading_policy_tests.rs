@@ -983,10 +983,10 @@ fn tool_load_cua_js_brings_its_reset_tool_in_the_same_request() {
     assert!(reminder.ends_with("</system-reminder>"));
 }
 
-/// A mode that leaves out the `computer-use` skill gets no reminder to load
-/// it: the `Skill` call would fail with "Unknown skill".
+/// A mode that leaves out the `computer-use` skill can still load it. Only when
+/// the user turned it off is there no reminder: the `Skill` call would fail.
 #[test]
-fn tool_load_cua_js_skips_the_skill_reminder_when_the_mode_hides_the_skill() {
+fn tool_load_cua_js_skips_the_skill_reminder_only_when_the_user_disabled_it() {
     let (root, mut executor) = setup();
     crate::modes::upsert_mode(
         root.path(),
@@ -1001,6 +1001,10 @@ fn tool_load_cua_js_skips_the_skill_reminder_when_the_mode_hides_the_skill() {
     )
     .unwrap();
     crate::modes::set_active_mode(root.path(), "mobile").unwrap();
+    assert!(executor.model_can_load_skill("computer-use"));
+    assert!(!executor.model_can_load_skill("project-docs"));
+    let off = crate::skills::states::SkillState::Off;
+    crate::skills::states::set(root.path(), "computer-use", off).unwrap();
     let (_, output, failed) =
         futures::executor::block_on(executor.execute_tool_load(&json!({"names":["cua_js"]})));
     assert!(!failed, "{output}");

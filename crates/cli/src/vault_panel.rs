@@ -14,6 +14,9 @@ use unicode_width::UnicodeWidthStr;
 
 pub const LOCAL_ONLY: &str =
     "Type /vault alone at an idle local terminal. Never send credentials in chat.";
+/// Each process unlocks a master password for itself, so this one being locked
+/// says nothing about a running session.
+const OWN_LOCK: &str = "Only this separate process is locked; a dcl session may have the Vault unlocked. Inside a session, run `dc-vault` directly by name in the built-in shell.";
 pub const REJECTED: &str = "/vault [arguments rejected]";
 
 pub fn is_command(text: &str) -> bool {
@@ -175,6 +178,10 @@ fn run_inner(paths: &RuntimePaths, command: Option<&Command>, repl: bool) -> Res
         return deepseek_code_vault::run(&vault, env_file.as_deref(), command);
     }
     if let Some(args) = query {
+        // An unlock in this terminal has already happened above.
+        if !repl && vault.state().is_ok_and(|state| state == State::Locked) {
+            command_eprintln!("{OWN_LOCK}");
+        }
         let (output, code) = deepseek_code_vault::command(&vault, &args)?;
         let mut stdout = crate::terminal_output::stdout_locked();
         stdout.write_all(output.as_bytes())?;

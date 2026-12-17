@@ -77,6 +77,12 @@ pub fn initialize_global_index(context: &ServiceContext) -> Result<()> {
     Ok(())
 }
 
+/// Answers an edit of the deployment index. Nothing is wrong with permissions,
+/// so it is shown without the usual "Permission denied".
+pub(crate) const DEPLOY_INDEX_NOTICE: &str =
+    "The index is updated automatically from its entries and needs no editing. To change its line for an entry, edit that entry's name or description.";
+const INDEX_UPDATED: &str = "MEMORY.md was updated automatically; no further edit is needed.";
+
 fn deploy_directory(root: &Path) -> PathBuf {
     crate::data_layout::DataLayout::from_root(root)
         .memory_files()
@@ -864,7 +870,7 @@ impl FileMemory {
         );
         ensure!(
             name != "MEMORY.md" || tool == "Read",
-            "The deployment index is generated automatically; update the entry instead"
+            "{DEPLOY_INDEX_NOTICE}"
         );
         Ok(())
     }
@@ -1104,7 +1110,7 @@ impl FileMemory {
         let snapshot = store.context("Missing writable memory store")?.snapshot()?;
         let index = snapshot.index_context(&directory.join("MEMORY.md").to_string_lossy());
         Ok(
-            json!({"success":true,"saved":filename,"version":version,"index_over_budget":index.truncated,"omitted":index.omitted}),
+            json!({"success":true,"saved":filename,"version":version,"index":INDEX_UPDATED,"index_over_budget":index.truncated,"omitted":index.omitted}),
         )
     }
 }
@@ -1854,7 +1860,8 @@ mod tests {
         let entry = memory.target("Write", &input, "")?.unwrap();
         assert!(memory.tool("Write", &input, &entry, true).is_err());
         assert!(!path.exists());
-        memory.tool("Write", &input, &entry, false)?;
+        let receipt = memory.tool("Write", &input, &entry, false)?;
+        assert_eq!(receipt["index"], INDEX_UPDATED);
         let edit = json!({"file_path":path,"old_string":"api-v1","new_string":"api-v2"});
         memory.tool("Edit", &edit, &entry, false)?;
         let saved = std::fs::read_to_string(&index)?;
@@ -1904,9 +1911,8 @@ mod tests {
         ] {
             assert!(patch(&body).is_err());
         }
-        assert!(memory
-            .target("Edit", &json!({"file_path":index}), "")
-            .is_err());
+        let refused = memory.target("Edit", &json!({"file_path":index}), "");
+        assert_eq!(refused.unwrap_err().to_string(), DEPLOY_INDEX_NOTICE);
         assert!(memory.target("Read", &json!({"files":[read]}), "").is_err());
         for path in [dir.join("../deploy/service.md"), dir.join("nested/x.md")] {
             assert!(memory

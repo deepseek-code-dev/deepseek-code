@@ -1642,7 +1642,7 @@ impl QueryEngine {
         }
         let model_skills: Vec<_> = discovered_skills
             .values()
-            .filter(|skill| skill.model_invocable() && !skill.always_inline)
+            .filter(|skill| skill.listed())
             .collect();
         let available_skills = model_skills
             .iter()

@@ -463,7 +463,7 @@ impl ToolLoopExecutor {
             // Hidden Super schemas must still report the common hard gate.
             // Loaded tools keep their ordinary input-rewriting hook order.
             if let Some(reason) = self.super_agent_hard_denial(name, input) {
-                return finished(input.clone(), format!("Permission denied: {reason}"));
+                return finished(input.clone(), Self::denial_text(&reason));
             }
             return finished(input.clone(), violation);
         }
@@ -539,7 +539,7 @@ impl ToolLoopExecutor {
                 .map(|pm| self.evaluate_tool_input(pm, name, &input).result)
                 .unwrap_or(PermissionResult::Granted);
             if let PermissionResult::Denied(reason) = hook_decision {
-                return finished(input, format!("Permission denied: {reason}"));
+                return finished(input, Self::denial_text(&reason));
             }
             input = match self.request_hook_approval_with(name, &input, id).await {
                 Ok(actual) => actual,

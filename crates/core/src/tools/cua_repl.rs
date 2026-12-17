@@ -658,7 +658,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             summary: Some("Run stateful JavaScript to observe and control desktop apps via native Accessibility Computer Use".into()),
             name: CUA_JS_NAME.to_string(),
-            description: "Run stateful JavaScript inside an embedded QuickJS REPL bound to native cross-platform Computer Use (`cua.*`).\n\
+            description: "Run stateful JavaScript inside an embedded QuickJS REPL bound to native cross-platform Computer Use (`cua.*`). Load the `computer-use` skill before first use.\n\
 Plain JavaScript (ES2020+, top-level await, JSON/Math/RegExp/data processing) also runs directly inside this isolated sandbox (no filesystem, network, or process access).\n\
 Every call is a model round trip of several seconds, while one UI step takes well under a second. Put all steps you can already predict in one call, such as known clicks, typing and the check at the end; stop to look only when the next step depends on what appears.\n\
 After an action use `await app.getScreenshot({settle:true})`: it waits until the window reacts and stops changing, so do not guess `cua.sleep` times. Raise `changeMs` (default 300) for slow actions and `timeoutMs` (default 2000) for long animations. Add `keep:true` to also attach an intermediate screenshot; otherwise only the last one is attached.\n\

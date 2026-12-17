@@ -206,6 +206,14 @@ impl ToolLoopExecutor {
         None
     }
 
+    /// The tool result for a refused call.
+    pub(super) fn denial_text(reason: &str) -> String {
+        if reason == crate::services::memory_files::DEPLOY_INDEX_NOTICE {
+            return reason.into();
+        }
+        format!("Permission denied: {reason}")
+    }
+
     pub(super) fn permission_hard_denial_for(
         &self,
         tool: &str,

@@ -102,6 +102,11 @@ pub fn load(data_dir: &Path) -> BTreeMap<String, SkillState> {
 /// Skills that ship hidden from the model: the user calls them by name.
 const USER_ONLY_BY_DEFAULT: [&str; 2] = ["translate-zh-en", "translate-en-zh"];
 
+/// Built-in skills that explain a built-in tool. The tool, its load reminder
+/// or the system prompt names them, so they need no line in the skill list,
+/// and a mode that leaves them out still lets the model load them.
+const TOOL_GUIDES: [&str; 3] = ["computer-use", "dc-vault", "paddle-ocr-docs"];
+
 /// The state a skill outside the built-in tree has when the states file does
 /// not mention it.
 pub fn default_state(name: &str) -> SkillState {
@@ -242,7 +247,13 @@ pub fn apply_in_for_mode(
 ) {
     commands.retain(|name, command| {
         let bundled = bundled_root.is_some_and(|root| command.path.starts_with(root));
-        let state = crate::modes::effective_skill_state(mode, states, name, bundled);
+        let state = if bundled && TOOL_GUIDES.contains(&name.as_str()) {
+            // Only a state the user chose lists or disables one.
+            command.unlisted = !states.contains_key(name);
+            effective_in(states, name, bundled)
+        } else {
+            crate::modes::effective_skill_state(mode, states, name, bundled)
+        };
         match state {
             SkillState::User | SkillState::Off => {}
             SkillState::NameOnly => command.listing_name_only = true,
@@ -271,6 +282,7 @@ mod tests {
             user_invocable: true,
             disable_model_invocation: false,
             listing_name_only: false,
+            unlisted: false,
             always_inline: false,
             context: None,
             shell: None,
@@ -295,6 +307,36 @@ mod tests {
         .unwrap();
         assert_eq!(get(dir.path(), "known"), SkillState::NameOnly);
         assert_eq!(get(dir.path(), "future"), SkillState::User);
+    }
+
+    #[test]
+    fn tool_guides_load_in_every_mode_without_a_listing() {
+        let root = PathBuf::from("/data/skills/bundled");
+        let mut mode = crate::modes::ModeConfig::default_code();
+        mode.skills = crate::modes::ResourceFilter::selected(["dc-docs".into()]);
+        let apply = |states: &[(&str, SkillState)]| {
+            let mut commands: BTreeMap<_, _> = ["dc-docs", "dc-vault", "project-docs"]
+                .into_iter()
+                .map(|name| {
+                    let mut skill = command(name);
+                    skill.path = root.join(name).join("SKILL.md");
+                    (name.to_owned(), skill)
+                })
+                .collect();
+            let states = states.iter().map(|(n, s)| ((*n).to_owned(), *s)).collect();
+            apply_in_for_mode(&mut commands, &states, Some(&root), &mode);
+            commands
+        };
+        let commands = apply(&[]);
+        assert_eq!(commands.keys().collect::<Vec<_>>(), ["dc-docs", "dc-vault"]);
+        assert!(commands["dc-docs"].listed());
+        assert!(commands["dc-vault"].model_invocable() && !commands["dc-vault"].listed());
+        assert!(apply(&[("dc-vault", SkillState::User)])["dc-vault"].listed());
+        assert!(!apply(&[("dc-vault", SkillState::Off)]).contains_key("dc-vault"));
+        // A user's own skill of that name follows the mode as usual.
+        let mut own = BTreeMap::from([("dc-vault".to_owned(), command("dc-vault"))]);
+        apply_in_for_mode(&mut own, &BTreeMap::new(), Some(&root), &mode);
+        assert!(own.is_empty());
     }
 
     #[test]

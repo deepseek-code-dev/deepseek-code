@@ -17,6 +17,8 @@ pub struct SkillCommand {
     pub disable_model_invocation: bool,
     /// Listed to the model by name only; still invocable.
     pub listing_name_only: bool,
+    /// Left out of the model's skill list; still invocable.
+    pub unlisted: bool,
     /// Full skill body is injected into the first-turn context.
     pub always_inline: bool,
     pub context: Option<String>,
@@ -29,6 +31,10 @@ impl SkillCommand {
     /// user-invocable only controls manual slash invocation.
     pub fn model_invocable(&self) -> bool {
         !self.disable_model_invocation
+    }
+    /// Whether the model's skill list names it.
+    pub fn listed(&self) -> bool {
+        self.model_invocable() && !self.always_inline && !self.unlisted
     }
     pub fn render(&self, arguments: &str, session_id: &str) -> Result<String> {
         ensure!(
@@ -328,6 +334,7 @@ pub fn discover_plugin(
                             false,
                         )?,
                         listing_name_only: false,
+                        unlisted: false,
                         always_inline: false,
                         context: metadata
                             .get("context")
@@ -633,6 +640,7 @@ fn command_from(path: &Path, name: String, definition: Definition) -> Result<Ski
         )?,
         disable_model_invocation: boolean(&metadata, "disable-model-invocation", false)?,
         listing_name_only: false,
+        unlisted: false,
         always_inline: false,
         context: metadata
             .get("context")
@@ -1314,7 +1322,8 @@ mod tests {
         );
         let vault = &found["dc-vault"];
         assert!(vault.model_invocable() && vault.user_invocable);
-        assert!(!vault.always_inline);
+        assert!(!vault.always_inline && !vault.listed());
+        assert!(creators[0].listed());
         assert!(!found.contains_key("vault"));
         let instructions = vault.render("", "session").unwrap();
         assert!(instructions.contains("$(dc-vault get github token)"));

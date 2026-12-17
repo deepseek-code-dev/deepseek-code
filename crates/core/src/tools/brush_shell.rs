@@ -759,18 +759,22 @@ pub(crate) fn ensure_mcp_shims(shim_dir: &Path, names: &[String]) -> Option<Path
     std::fs::create_dir_all(&dir).ok()?;
     let exe = std::fs::read_to_string(shim_dir.join(".exe-path")).ok()?;
     for name in names {
-        if !dir.join(name).exists() {
-            write_shim(&dir, name, exe.trim(), &format!("brush {SHIM_FLAG} {name}")).ok()?;
-        }
+        write_shim(&dir, name, exe.trim(), &format!("brush {SHIM_FLAG} {name}")).ok()?;
     }
     Some(dir)
 }
 
-/// Writes a script that runs the executable with the given arguments and its own.
+/// Writes the scripts that run the executable with the given arguments and their
+/// own. Another dcl version may have left different ones, so the content decides
+/// whether to write, not whether a file exists.
 fn write_shim(dir: &Path, name: &str, exe: &str, args: &str) -> std::io::Result<()> {
     let sh_exe = exe.replace('\\', "/").replace('\'', "'\"'\"'");
-    // Another call may run the shim right now, so replace it in one step.
     let write = |file: String, body: String| {
+        let path = dir.join(file);
+        if std::fs::read(&path).is_ok_and(|saved| saved == body.as_bytes()) {
+            return Ok(());
+        }
+        // Another call may run the shim right now, so replace it in one step.
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
         temp.write_all(body.as_bytes())?;
         #[cfg(unix)]
@@ -779,7 +783,7 @@ fn write_shim(dir: &Path, name: &str, exe: &str, args: &str) -> std::io::Result<
             temp.as_file()
                 .set_permissions(std::fs::Permissions::from_mode(0o755))?;
         }
-        temp.persist(dir.join(file))?;
+        temp.persist(path)?;
         Ok::<_, std::io::Error>(())
     };
     write(
@@ -804,25 +808,16 @@ pub fn ensure_non_brush_tool_shims(data_dir: &Path) -> Option<PathBuf> {
     let exe_str = exe.to_string_lossy().into_owned();
     let dir = data_dir.join("state").join("tool-shims");
     let marker = dir.join(".exe-path");
-    let up_to_date = std::fs::read_to_string(&marker)
-        .ok()
-        .is_some_and(|saved| saved.trim() == exe_str)
-        && SHIMS.iter().all(|(name, _)| {
-            dir.join(name).exists()
-                && (!cfg!(windows) || dir.join(format!("{name}.cmd")).exists())
-        })
-        && !dir.join("dc-grep").exists();
-    if up_to_date {
-        return Some(dir);
-    }
     std::fs::create_dir_all(&dir).ok()?;
     let _ = std::fs::remove_file(dir.join("dc-grep"));
     let _ = std::fs::remove_file(dir.join("dc-grep.cmd"));
-    let _ = std::fs::remove_dir_all(dir.join("mcp"));
     for (name, args) in SHIMS {
         write_shim(&dir, name, &exe_str, args).ok()?;
     }
-    let _ = std::fs::write(&marker, format!("{exe_str}\n"));
+    let current = format!("{exe_str}\n");
+    if std::fs::read_to_string(&marker).ok().as_deref() != Some(current.as_str()) {
+        std::fs::write(&marker, current).ok()?;
+    }
     Some(dir)
 }
 
@@ -1743,6 +1738,20 @@ async fn execute_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shim_from_another_version_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dc-vault");
+        std::fs::write(&path, "#!/bin/sh\nexec '/old/dcl' vault \"$@\"\n").unwrap();
+        let write = || write_shim(dir.path(), "dc-vault", "/new/dcl", "brush --command dc-vault");
+        write().unwrap();
+        let current = "#!/bin/sh\nexec '/new/dcl' brush --command dc-vault \"$@\"\n";
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), current);
+        let saved = path.metadata().unwrap().modified().unwrap();
+        write().unwrap();
+        assert_eq!(path.metadata().unwrap().modified().unwrap(), saved);
+    }
 
     #[tokio::test]
     async fn brush_core_runs_scripts_pipes_and_tracks_working_dir() {

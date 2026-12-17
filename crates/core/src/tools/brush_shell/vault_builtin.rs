@@ -9,6 +9,7 @@ const SET_FAILED: &str =
     "Cannot insert Vault field. Use a pipe and a new field in an unlocked Vault.";
 const FIELD_LIMIT: usize = 65536;
 const LOCAL: &str = "No Vault access in this call; lock state unknown. A locked Vault can route even an interactive prompt to a worker. After unlocking, submit a new foreground Brush request.";
+const STANDALONE: &str = "This separate process cannot reach the session's Vault; that says nothing about its lock state. Run `dc-vault` directly by name in the built-in shell, not through a path or another program.";
 
 pub(super) fn exit_code(shell: &Shell<BrushExtensions>, result: ExecutionResult) -> i32 {
     let code = i32::from(u8::from(result.exit_code));
@@ -127,14 +128,15 @@ impl DcVault {
                 LaunchMode::Embedded(_) => {
                     deepseek_code_vault::command(vault::current().context(LOCAL)?.vault(), &self.0)?
                 }
-                LaunchMode::Standalone => bail!(LOCAL),
+                LaunchMode::Standalone => bail!(STANDALONE),
             };
             context.stdout().write_all(text.as_bytes())?;
             return Ok(ExecutionResult::new(status as u8));
         }
-        if matches!(launcher, LaunchMode::Standalone)
-            || (matches!(launcher, LaunchMode::Embedded(_)) && vault::current().is_none())
-        {
+        if matches!(launcher, LaunchMode::Standalone) {
+            bail!(STANDALONE);
+        }
+        if matches!(launcher, LaunchMode::Embedded(_)) && vault::current().is_none() {
             bail!(LOCAL);
         }
         if verb == "set" {
@@ -170,7 +172,7 @@ impl DcVault {
                     .context(LOCAL)?
                     .vault()
                     .insert_field(name, field, value),
-                LaunchMode::Standalone => bail!(LOCAL),
+                LaunchMode::Standalone => bail!(STANDALONE),
             }
             .map_err(|_| anyhow!(SET_FAILED))?;
             writeln!(context.stdout(), "vault://{name}/{field}")?;
