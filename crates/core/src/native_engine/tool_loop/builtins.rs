@@ -219,6 +219,10 @@ pub(super) async fn execute_builtin_tool(
         } else {
             None
         };
+        let unscoped_status = is_foreground_bash_call(name, &input)
+            && input["command"]
+                .as_str()
+                .is_some_and(crate::tools::vault::is_unscoped_status);
         // File reads and searches are synchronous; a blocking thread lets a batch of them overlap.
         // Read resolves and renders on that blocking thread, and only an
         // authorized PDF continues asynchronously for per-page OCR progress.
@@ -271,7 +275,11 @@ pub(super) async fn execute_builtin_tool(
             || result["success"] == false
             || result["exit_code"].as_i64().is_some_and(|code| code != 0)
         {
-            return Err(anyhow!(serde_json::to_string_pretty(&result)?));
+            let text = serde_json::to_string_pretty(&result)?;
+            if unscoped_status && result["shell"] == "brush" && result["exit_code"] == 1 {
+                return Err(crate::tools::vault::StatusWithoutAccess(text).into());
+            }
+            return Err(anyhow!(text));
         }
         if let Some(file) = file {
             if let Some(feedback) = crate::tools::lsp_passive_feedback(cwd, &file).await {

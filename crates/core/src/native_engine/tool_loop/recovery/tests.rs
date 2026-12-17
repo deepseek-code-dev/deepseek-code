@@ -132,6 +132,31 @@ async fn blocked_actions_do_not_run_and_merge_once_without_untrusted_text() -> R
     Ok(())
 }
 
+#[tokio::test]
+async fn vault_status_with_access_reports_locked_without_a_recovery_notice() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (ex, _rx, manager) = auto_permission_tests::executor(dir.path(), "http://127.0.0.1:1");
+    manager.set_mode(PermissionMode::BypassPermissions);
+    let db = Arc::new(crate::db::session_store::Stores::open(dir.path())?);
+    let mut ex = ex.with_goal_state(db);
+    // Exercise embedded Brush; this test host has no `dcl brush` role.
+    ex.search_config_path = None;
+    ex.vault_frontend = true;
+    let vault = deepseek_code_vault::Vault::open(dir.path())?;
+    vault.initialize(Some("mock passphrase"))?;
+    vault.lock();
+    let input = json!({"command":"dc-vault status --json","shell":"brush"});
+    let (_, output, failed) = ex.execute_tool_call("Bash", &input, "status").await;
+    assert!(!failed, "{output}");
+    let result: Value = serde_json::from_str(&output)?;
+    assert_eq!(
+        result["stdout"].as_str().unwrap().trim(),
+        r#"{"state":"locked"}"#
+    );
+    assert!(ex.recovery_reminder(1, &[], &[])?.is_none());
+    Ok(())
+}
+
 #[test]
 fn routing_uses_real_access_and_does_not_reload_or_invent_an_input() -> Result<()> {
     let dir = tempfile::tempdir()?;

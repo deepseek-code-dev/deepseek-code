@@ -111,6 +111,15 @@ async fn run_turn(
     prompt: &str,
     respond: fn(&str, usize) -> String,
 ) -> Vec<Value> {
+    run_turn_with(format, prompt, respond, |_| {}).await
+}
+
+async fn run_turn_with(
+    format: &'static str,
+    prompt: &str,
+    respond: fn(&str, usize) -> String,
+    configure: fn(&mut ToolLoopExecutor),
+) -> Vec<Value> {
     let root = tempfile::tempdir().unwrap();
     let context = crate::services::session_messages::context(&root.path().join("data")).unwrap();
     let sessions = crate::runtime::SessionStore::new(context.db.clone());
@@ -162,6 +171,7 @@ async fn run_turn(
     .with_conv_id(session)
     .with_search_config_path(root.path().join("data/config.json"))
     .with_permission_manager(manager);
+    configure(&mut executor);
     let output = tokio::time::timeout(Duration::from_secs(60), executor.execute())
         .await
         .unwrap()
@@ -264,6 +274,53 @@ async fn recovery_advises_before_ssh_and_redirects_after_compound_shell_failure(
                 .count(),
             2
         );
+    }
+}
+
+#[tokio::test]
+async fn vault_status_without_access_reminds_once_after_the_real_brush_failure() {
+    crate::config::OrchestrationConfig::init_global().unwrap();
+    fn respond(format: &str, index: usize) -> String {
+        let commands = [
+            "echo 'No Vault access in this call; lock state unknown.' >&2; false",
+            "dc-vault status --json",
+            "dc-vault --json status",
+        ];
+        let call = commands.get(index).map(|command| {
+            (
+                format!("status-{index}"),
+                "Bash",
+                json!({"command":command,"shell":"brush"}).to_string(),
+            )
+        });
+        scripted(format, call)
+    }
+    for format in ["openai", "anthropic"] {
+        // Use the embedded Brush host: the test binary has no `dcl brush` role.
+        let requests = run_turn_with(format, "Check status", respond, |executor| {
+            executor.search_config_path = None;
+        })
+        .await;
+        assert_eq!(requests.len(), 4);
+        for (step, request) in requests.iter().enumerate().skip(1) {
+            let (results, reminders) = tool_results_and_reminders(format, request);
+            let last = results.last().unwrap();
+            assert!(last.contains("lock state unknown"), "{format}: {last}");
+            assert!(!last.contains("Stop Vault-dependent operations"));
+            let notices = reminders
+                .iter()
+                .filter(|text| text.contains("Stop Vault-dependent operations"))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                notices.len(),
+                usize::from(step > 1),
+                "{format}: {reminders:?}"
+            );
+            if let Some(hint) = notices.first() {
+                assert!(hint.contains("/vault") && hint.contains("wait for the user"));
+                assert!(!hint.contains("Vault is locked"));
+            }
+        }
     }
 }
 
