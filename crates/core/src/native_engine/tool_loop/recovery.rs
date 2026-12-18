@@ -445,6 +445,10 @@ impl ToolLoopExecutor {
         })?;
         self.recovery.pending.insert(fault);
         self.recovery.blocked = true;
+        if fault == Fault::VaultLocked {
+            // The call never ran, but the next one after unlocking needs the guide.
+            self.remind_vault_guide(name, input);
+        }
         Some(format!(
             "Error: [{}] Tool not executed. {}",
             fault.code(),

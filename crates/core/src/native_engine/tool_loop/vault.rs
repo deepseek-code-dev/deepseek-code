@@ -270,6 +270,9 @@ mod tests {
             executor.vault_guard("Browser", &browser, "call"),
             Some(Fault::VaultLocked)
         ));
+        assert!(executor.pending_tool_load_reminders.is_empty());
+        assert!(executor.recovery_denial("Bash", &query, "call").is_some());
+        assert_eq!(executor.pending_tool_load_reminders.len(), 1);
         assert!(executor
             .vault_guard("Bash", &json!({"command":"dc-vault status"}), "call")
             .is_none());
