@@ -2949,3 +2949,15 @@ cargo test --locked -p deepseek-code-core --lib -- browser vault
 ```bash
 cargo test --locked -p deepseek-code-cli --bin dcl status_commands
 ```
+
+### I70. 运行中的调用用闪烁圆点表示
+
+改动范围：`crates/cli/src/terminal/live.rs`。
+
+1. 执行 `sleep 10`，标题前的 `●` 约每 0.6 秒亮灭一次，文字和输入框不移动。完成后固定为绿色 `●`，失败为红色。
+2. 紧凑全屏、普通模式和向上滚动的历史视图都会闪烁。圆点熄灭时点击标题仍能展开命令。
+3. 保存的记录和复制的正文不受闪烁影响。
+
+```bash
+cargo test --locked -p deepseek-code-cli --bin dcl terminal::live
+```

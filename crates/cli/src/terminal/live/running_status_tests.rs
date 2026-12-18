@@ -56,7 +56,7 @@ fn assert_owners(rows: &[String], numbers: std::ops::RangeInclusive<usize>) {
     for number in numbers {
         let (i, _) = owners.next().expect("missing running status");
         assert!(
-            i > 0 && rows[i - 1].contains(&format!("○ #{number} ")),
+            i > 0 && rows[i - 1].contains(&format!("● #{number} ")),
             "detached status: {rows:?}"
         );
     }
@@ -466,7 +466,7 @@ fn assert_visible_pairs(rows: &[String], count: usize) {
     let headers: Vec<usize> = rows
         .iter()
         .enumerate()
-        .filter(|(_, row)| row.contains("○ #"))
+        .filter(|(_, row)| row.contains("● #"))
         .map(|(index, _)| index)
         .collect();
     let statuses: Vec<usize> = rows
@@ -479,7 +479,7 @@ fn assert_visible_pairs(rows: &[String], count: usize) {
     assert_eq!(statuses.len(), count, "missing running statuses: {rows:#?}");
     for status in statuses {
         assert!(
-            status > 0 && rows[status - 1].contains("○ #"),
+            status > 0 && rows[status - 1].contains("● #"),
             "detached status: {rows:#?}"
         );
     }
@@ -542,7 +542,7 @@ fn manual_scroll_stops_the_compact_follow_until_ctrl_end() {
     );
     let visible = turn.visible_rows();
     assert!(
-        !visible.iter().any(|row| row.contains("○ #3")),
+        !visible.iter().any(|row| row.contains("● #3")),
         "the newest call stays below a manual scroll: {visible:#?}"
     );
     turn.frame.history_view.navigate(
@@ -570,7 +570,7 @@ fn wheel_down_reaches_running_call_after_manual_scroll() {
     turn.start(2, 3);
     turn.draw();
     assert!(
-        !turn.visible_rows().iter().any(|row| row.contains("○ #3")),
+        !turn.visible_rows().iter().any(|row| row.contains("● #3")),
         "the newest call starts below a manual scroll"
     );
     for _ in 0..20 {

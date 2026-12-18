@@ -1663,6 +1663,27 @@ fn running_lines(
     }
     (rows, shell)
 }
+/// Ticks of 120 ms for which the marker of a running call stays on, then off.
+const BLINK_TICKS: usize = 5;
+
+/// Draws the marker of running calls as a blinking `●`. The stored header keeps
+/// `○`, so nothing that reads the transcript sees the blinking.
+fn blink_markers(rows: &mut [String], frame: usize) {
+    let mark = if (frame / BLINK_TICKS).is_multiple_of(2) { "\u{25cf}" } else { " " };
+    for row in rows {
+        if super::markdown::plain_rendered(row).starts_with(change_view::RUNNING_MARKER) {
+            *row = row.replacen('\u{25cb}', mark, 1);
+        }
+    }
+}
+
+/// Whether a drawn row is the header of `call`, at either phase of its marker.
+fn shows_running_header(plain: &str, call: &Running, width: usize) -> bool {
+    let header = compact_running_header(call, width, false);
+    let body = |row: &str| row.chars().skip(1).collect::<String>().trim().to_owned();
+    plain.starts_with(['\u{25cf}', '\u{25cb}', ' ']) && body(plain) == body(&header)
+}
+
 fn compact_running_header(call: &Running, width: usize, color: bool) -> String {
     change_view::render(
         &change_view::disclosure_header(call.header.clone(), change_view::EXPAND_HINT),
@@ -2130,7 +2151,8 @@ impl Frame {
         } else {
             usize::MAX
         };
-        let (running, _) = running_lines(state, width, content_budget(height), false, room, adjacent);
+        let (mut running, _) = running_lines(state, width, content_budget(height), false, room, adjacent);
+        blink_markers(&mut running, state.frame);
         if !running.is_empty() {
             let gap = if adjacent { "" } else { "\n" };
             self.history_view.append(&format!("{gap}{}", running.join("\n")), width);
@@ -2738,7 +2760,8 @@ impl Frame {
             let skip = suffix.len().saturating_sub(available.saturating_sub(minimum));
             let suffix = &suffix[skip..];
             let room = available.saturating_sub(suffix.len()).min(budget.max(minimum + 1));
-            let (running, shell) = running_lines(state, width, budget, color, room, adjacent);
+            let (mut running, shell) = running_lines(state, width, budget, color, room, adjacent);
+            blink_markers(&mut running, state.frame);
             // Only the preview above these complete call groups may be trimmed.
             content_limit = budget.max(running.len() + suffix.len()).min(available);
             self.shell_rows = shell.map(|rows| rows.start + start..rows.end + start);
@@ -4088,8 +4111,7 @@ fn run(
                                 let plain = super::markdown::plain_rendered(row);
                                 if let Some(call) = state.running.iter().find(|c| {
                                     state.shell_commands.contains_key(&c.id)
-                                        && plain.trim()
-                                            == compact_running_header(c, width, false).trim()
+                                        && shows_running_header(&plain, c, width)
                                 }) {
                                     state.inspected_shell = Some(call.id.clone());
                                     screen.draw(state)?;
@@ -4431,6 +4453,37 @@ mod tests {
         let text = inspected_command(&state, "call").unwrap();
         assert!(text.contains("echo first\n# middle\necho last"), "{text}");
         assert!(inspected_command(&state, "other").is_none());
+    }
+
+    #[test]
+    fn running_markers_blink_without_moving_the_row_or_its_click_target() {
+        let _settings = crate::terminal::presentation::scoped(false, true);
+        let mut state = State::new("ask".into());
+        state.running.push(Running {
+            id: "call".into(),
+            header: change_view::running_tool_call("Bash(echo \u{25cb})", Some(1)),
+            shell: true,
+            started: Instant::now(),
+        });
+        state.shell_commands.insert("call".into(), vec![state.running[0].header.clone()]);
+        for color in [false, true] {
+            let row = |frame| {
+                let (mut rows, _) = running_lines(&state, 60, 4, color, 4, false);
+                rows.push("     \u{25cb} output".into());
+                blink_markers(&mut rows, frame);
+                assert_eq!(rows[1], "     \u{25cb} output");
+                crate::terminal::markdown::plain_rendered(&rows[0])
+            };
+            let (on, off) = (row(0), row(BLINK_TICKS));
+            assert!(on.starts_with("\u{25cf} #1 Bash(echo \u{25cb})"), "{on}");
+            assert!(off.starts_with("  #1 Bash(echo \u{25cb})"), "{off}");
+            assert_eq!(on.width(), off.width());
+            assert_eq!(on, row(2 * BLINK_TICKS));
+            for row in [on, off] {
+                assert!(shows_running_header(&row, &state.running[0], 60), "{row}");
+            }
+            assert!(!shows_running_header("  #2 Bash(ls)", &state.running[0], 60));
+        }
     }
 
     #[test]
