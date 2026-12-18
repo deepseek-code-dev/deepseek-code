@@ -570,7 +570,7 @@ cargo test --locked -p deepseek-code-cli --bin dcl -- monitor_events_are_queued_
 3. 详情里 `e` 编辑后列表立即更新并保留重要性，`x` 删除，`←` 返回，`Esc` 关闭。
 4. `/memory` 的说明文件选项和 `/memory show` 不受影响。
 5. 使用隔离 data-dir 检查 `/config`：Global、Project、Session 默认开启，Team 默认关闭；分别修改并重启，确认四个选择独立持久化。关闭只停止对应提示词和索引注入，不删除文件或改变受管文件权限。Global 开启时首次启动创建 `data/memory/global/MEMORY.md`，再次启动不覆盖原文。
-6. Deployment memory 默认开启。用 `/config memory deploy off` 关闭并重启，检查 `/config` 面板和 `dcl config memory` 状态一致，已存文件不变，部署提示词、路径和受管读写权限均关闭。重新开启后，在同一 data-dir 的项目 A 创建、更新一条 `metadata.type: reference` 部署记录；项目 B 应能先读 `data/memory/deploy/MEMORY.md` 再读取对应文件，普通请求只提示绝对路径，不含索引行和正文。检查 Plan 只读、版本冲突、含凭据的记录、混合补丁及手改索引被拒绝。自动回归：core `services::memory_files::tests::deploy_memory_`、CLI `--test tools_cli -- memory_files::gpt_deployment_memory_is_shared_across_projects_only_on_explicit_read peripheral::config_memory_switches_persist_independently`。
+6. Deployment memory 默认开启。用 `/config memory deploy off` 关闭并重启，检查 `/config` 面板和 `dcl config memory` 状态一致，已存文件不变，部署提示词、路径和受管读写权限均关闭。重新开启后，在同一 data-dir 的项目 A 创建、更新一条 `metadata.type: reference` 部署记录；项目 B 应能先读 `data/memory/deploy/MEMORY.md` 再读取对应文件，普通请求只提示绝对路径，不含索引行和正文。检查 Plan 只读、版本冲突、含凭据的记录、混合补丁及手改索引被拒绝。自动回归：core `services::memory_files::tests::deploy_memory_`、CLI `--test tools_cli -- memory_files::gpt_deployment_memory_is_shared_across_projects_only_on_explicit_read peripheral::config_memory_switches_persist_independently`。 再用一次 `Read` 的 `files` 同时读取索引、一条部署记录和一个普通项目文件，应全部成功；关闭部署记忆后同样的调用应被拒绝。
 
 提示词分段运行 `cargo test --locked -p deepseek-code-core --lib prompt::`：共有 `memory.md` 始终存在；逐项启用 Global、Team、Project、Session、Profile、Deploy 时，只增加对应模板和开启状态说明。检查 Code、Desktop 的共享组装，以及 Anthropic 缓存块拼接后是否保留原文。
 
