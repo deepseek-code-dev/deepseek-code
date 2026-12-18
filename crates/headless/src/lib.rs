@@ -25,6 +25,7 @@ pub trait Engine: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Stop>> + Send;
 
     /// Stored user and assistant messages in chronological order, if saved.
+    /// See [`answer_parts`] for how an answer's reasoning is ordered.
     fn history(&self, _id: &str) -> Result<Option<(Conversation, Vec<Value>)>> {
         Ok(None)
     }
@@ -57,6 +58,33 @@ pub trait Engine: Send + Sync + 'static {
     fn archive(&self, _id: &str, _archived: bool) -> Result<()> {
         bail!("Cannot archive sessions")
     }
+}
+
+/// One piece of a saved answer, in the order the model produced it.
+pub enum AnswerPart<'a> {
+    Thinking(&'a str),
+    Call(&'a Value),
+}
+
+/// The reasoning and tool calls of a saved assistant message. `thinking_steps`
+/// places each step's reasoning before the call it led to; a message without
+/// them has its whole `thinking` first.
+pub fn answer_parts(message: &Value) -> Vec<AnswerPart<'_>> {
+    let text = |value: &'_ Value| value.as_str().is_some_and(|t| !t.trim().is_empty());
+    let mut parts = Vec::new();
+    let steps = message["thinking_steps"].as_array().map_or(&[][..], |s| s);
+    if steps.is_empty() && text(&message["thinking"]) {
+        parts.extend(message["thinking"].as_str().map(AnswerPart::Thinking));
+    }
+    let mut steps = steps.iter().filter(|step| text(&step["text"])).peekable();
+    for call in message["tool_calls"].as_array().into_iter().flatten() {
+        while let Some(step) = steps.next_if(|step| step["before"] == call["id"]) {
+            parts.extend(step["text"].as_str().map(AnswerPart::Thinking));
+        }
+        parts.push(AnswerPart::Call(call));
+    }
+    parts.extend(steps.filter_map(|step| step["text"].as_str().map(AnswerPart::Thinking)));
+    parts
 }
 
 #[derive(Default)]

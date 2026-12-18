@@ -13,7 +13,8 @@
 use anyhow::Result;
 pub use deepseek_code_headless as headless;
 use headless::{
-    blocking, content_text, tool_output, Control, Engine, Model, Stop, TurnEvent, Verdict,
+    answer_parts, blocking, content_text, tool_output, AnswerPart, Control, Engine, Model, Stop,
+    TurnEvent, Verdict,
 };
 use serde_json::{json, Value};
 use std::{
@@ -547,13 +548,14 @@ fn history_updates(messages: &[Value]) -> Vec<Value> {
                 }
             }
             "assistant" => {
-                if let Some(thinking) = message["thinking"]
-                    .as_str()
-                    .filter(|t| !t.trim().is_empty())
-                {
-                    updates.push(text_update("agent_thought_chunk", thinking));
-                }
-                for call in message["tool_calls"].as_array().into_iter().flatten() {
+                for part in answer_parts(message) {
+                    let call = match part {
+                        AnswerPart::Call(call) => call,
+                        AnswerPart::Thinking(text) => {
+                            updates.push(text_update("agent_thought_chunk", text));
+                            continue;
+                        }
+                    };
                     // The same id the live turn streamed, so a client can match them.
                     let id = call["id"].as_str().unwrap_or("");
                     let name = call["name"].as_str().unwrap_or("tool");

@@ -21,7 +21,8 @@ use anyhow::Result;
 pub use deepseek_code_app_server_protocol as protocol;
 pub use deepseek_code_headless as headless;
 use headless::{
-    content_text, shell_result, Control, Conversation, Engine, Models, Stop, TurnEvent, Verdict,
+    answer_parts, content_text, shell_result, AnswerPart, Control, Conversation, Engine, Models,
+    Stop, TurnEvent, Verdict,
 };
 use protocol::{
     method, Notification, Request, Response, INTERNAL_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND,
@@ -1402,7 +1403,8 @@ fn sdk_content(options: &Options, input: &Value) -> RpcResult {
                     .as_str()
                     .map(|name| json!({"type": "text", "text": format!("/{name}")})),
             ),
-            _ => {}
+            // Dropping it would leave the model answering without the input.
+            other => return Err(invalid(format!("Unsupported input type: {other:?}"))),
         }
     }
     if blocks.iter().any(|block| block["type"] != "text") {
@@ -1475,13 +1477,16 @@ fn history_turns(messages: &[Value]) -> Vec<Value> {
         }
         let turn = turns.last_mut().unwrap();
         let items = turn["items"].as_array_mut().unwrap();
-        if let Some(thinking) = message["thinking"]
-            .as_str()
-            .filter(|t| !t.trim().is_empty())
-        {
-            items.push(json!({"type": "reasoning", "id": format!("{id}-reasoning"), "summary": [], "content": [thinking]}));
-        }
-        for call in message["tool_calls"].as_array().into_iter().flatten() {
+        let mut thoughts = 0;
+        for part in answer_parts(message) {
+            let call = match part {
+                AnswerPart::Call(call) => call,
+                AnswerPart::Thinking(text) => {
+                    thoughts += 1;
+                    items.push(json!({"type": "reasoning", "id": format!("{id}-reasoning-{thoughts}"), "summary": [], "content": [text]}));
+                    continue;
+                }
+            };
             let status = match call["status"].as_str() {
                 Some("done") => "completed",
                 _ => "failed",
@@ -2199,6 +2204,28 @@ mod tests {
             json!([{"type":"text","text":"run it","text_elements":[]}])
         );
         assert_eq!(turns[0]["items"][2]["id"], "b1");
+        let stepped = json!([{"id":"a1","role":"assistant","content":"ok","thinking":"one\n\ntwo\n\nthree",
+            "thinking_steps":[{"text":"one","before":"b1"},{"text":"two","before":"b2"},{"text":"three","before":null}],
+            "tool_calls":[{"id":"b1","name":"Bash","input":{},"status":"done"},{"id":"b2","name":"Bash","input":{},"status":"done"}]}]);
+        let items = history_turns(stepped.as_array().unwrap())[0]["items"].clone();
+        let ids: Vec<_> = items
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "a1-reasoning-1",
+                "b1",
+                "a1-reasoning-2",
+                "b2",
+                "a1-reasoning-3",
+                "a1"
+            ]
+        );
+        assert_eq!(items[2]["content"], json!(["two"]));
         assert_eq!(turns[0]["items"][2]["aggregatedOutput"], "hi\n");
         assert_eq!(turns[1]["status"], "interrupted");
         assert_eq!(
@@ -2238,6 +2265,9 @@ mod tests {
             sdk_content(&json!([{"type":"mention","name":"a","path":"/w/a.rs"}])).unwrap(),
             json!("@/w/a.rs")
         );
+        for unknown in [json!({"type":"audio","url":url}), json!({"text":"hi"})] {
+            assert!(sdk_content(&json!([{"type":"text","text":"see"}, unknown])).is_err());
+        }
     }
 
     #[test]

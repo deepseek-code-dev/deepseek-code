@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use deepseek_code_core::{
     db::{
         conversation_repo::ConversationRow,
+        message_repo::StepThinking,
         project_repo::ProjectRow,
         session_store::{ProjectEdit, Projects},
     },
@@ -23,7 +24,7 @@ use deepseek_code_headless::{
     TurnRequest, Verdict,
 };
 use serde_json::{json, Value};
-use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -41,6 +42,34 @@ const START_GRACE: Duration = Duration::from_secs(60);
 const IDLE: Duration = Duration::from_secs(10 * 60);
 
 pub struct DclEngine(pub RuntimePaths);
+
+/// Each request's reasoning with the first shown call that request or a later
+/// one made, so steps keep their order even when a request made no call.
+fn thinking_steps(
+    steps: &[StepThinking],
+    requests: &HashMap<String, String>,
+    message: &Value,
+) -> Value {
+    let prefix = message["id"].as_str().unwrap_or_default();
+    let mut before = vec![Value::Null; steps.len()];
+    let mut next = 0;
+    for call in message["tool_calls"].as_array().into_iter().flatten() {
+        let id = call["id"].as_str().unwrap_or_default();
+        let request = requests
+            .get(&format!("{prefix}:{id}"))
+            .or_else(|| requests.get(id));
+        let step = request.and_then(|r| steps[next..].iter().position(|s| s.request_id == *r));
+        if let Some(step) = step {
+            before[next..=next + step].fill(call["id"].clone());
+            next += step + 1;
+        }
+    }
+    steps
+        .iter()
+        .zip(before)
+        .map(|(step, before)| json!({"text": step.thinking, "before": before}))
+        .collect()
+}
 
 impl Engine for DclEngine {
     type Session = Worker;
@@ -65,8 +94,21 @@ impl Engine for DclEngine {
     }
 
     fn history(&self, id: &str) -> Result<Option<(Conversation, Vec<Value>)>> {
-        let (row, messages) = self.0.open_stores()?.conversation_detail(id)?;
-        Ok(row.map(|row| (conversation(row), messages)))
+        let stores = self.0.open_stores()?;
+        let (row, mut messages) = stores.conversation_detail(id)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let session = stores.open_session(id)?;
+        for message in messages.iter_mut().filter(|m| m["role"] == "assistant") {
+            let Some(id) = message["id"].as_str().map(str::to_owned) else {
+                continue;
+            };
+            let (steps, requests) = session
+                .read(|history| Ok((history.step_thinkings(&id)?, history.tool_request_ids(&id)?)))?;
+            message["thinking_steps"] = thinking_steps(&steps, &requests, message);
+        }
+        Ok(Some((conversation(row), messages)))
     }
 
     fn sessions(&self) -> Result<Vec<Conversation>> {
