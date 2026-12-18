@@ -132,6 +132,39 @@ fn parse_glob_patterns(input: &Value) -> Result<Vec<String>> {
     }
 }
 
+/// The directories that can hold a match, so that `docs/*.md` never walks the
+/// rest of a large workspace. Matched against paths relative to `base`.
+fn reachable_directories(patterns: &[String], base: &str) -> Result<globset::GlobSet> {
+    let base = format!("{}/", base.replace('\\', "/").trim_end_matches('/'));
+    let mut set = globset::GlobSetBuilder::new();
+    for pattern in patterns {
+        let pattern = pattern.strip_prefix(&base).unwrap_or(pattern);
+        let mut directory = String::new();
+        let mut segments = pattern.split('/').peekable();
+        while let Some(segment) = segments.next() {
+            // `**` reaches every depth, `{a/b,c}` hides a separator, and an
+            // absolute pattern is matched against the whole path.
+            if segment.is_empty() || segment.contains("**") || segment.contains(['{', '[']) {
+                directory.push_str("**");
+            } else if segments.peek().is_none() {
+                break;
+            } else {
+                directory.push_str(segment);
+            }
+            set.add(
+                globset::GlobBuilder::new(&directory)
+                    .literal_separator(true)
+                    .build()?,
+            );
+            if directory.ends_with("**") {
+                break;
+            }
+            directory.push('/');
+        }
+    }
+    Ok(set.build()?)
+}
+
 pub fn glob(input: Value, cwd: &str) -> Result<Value> {
     execute("Glob", input, cwd, None)
 }
@@ -144,32 +177,49 @@ fn glob_one(input: Value, cwd: &str) -> Result<Value> {
         "Directory does not exist: {base}"
     );
     let mut set_builder = globset::GlobSetBuilder::new();
+    let patterns: Vec<String> = patterns.iter().map(|p| p.replace('\\', "/")).collect();
     for pattern in &patterns {
         set_builder.add(
-            globset::GlobBuilder::new(&pattern.replace('\\', "/"))
+            globset::GlobBuilder::new(pattern)
                 .literal_separator(true)
                 .build()?,
         );
     }
     let matcher = set_builder.build()?;
     let base_path = Path::new(&base);
-    let mut files = Vec::new();
-    for entry in walker(base_path).build().filter_map(|e| e.ok()) {
-        if !entry.file_type().is_some_and(|t| t.is_file()) {
-            continue;
-        }
-        let path = entry.path();
-        let relative = path
-            .strip_prefix(base_path)
+    let relative = |path: &Path, base: &Path| {
+        path.strip_prefix(base)
             .unwrap_or(path)
             .to_string_lossy()
-            .replace('\\', "/");
-        if matcher.is_match(&relative)
-            || matcher.is_match(path.to_string_lossy().replace('\\', "/"))
-        {
-            files.push(path.to_path_buf());
-        }
-    }
+            .replace('\\', "/")
+    };
+    let directories = reachable_directories(&patterns, &base)?;
+    let root = base_path.to_path_buf();
+    let mut builder = walker(base_path);
+    builder.filter_entry(move |entry| {
+        entry.file_name() != ".git"
+            && (entry.depth() == 0
+                || !entry.file_type().is_some_and(|t| t.is_dir())
+                || directories.is_match(relative(entry.path(), &root)))
+    });
+    let (found, files) = std::sync::mpsc::channel();
+    builder.build_parallel().run(|| {
+        let (found, matcher) = (found.clone(), &matcher);
+        Box::new(move |entry| {
+            if let Ok(entry) = entry {
+                let path = entry.path();
+                if entry.file_type().is_some_and(|t| t.is_file())
+                    && (matcher.is_match(relative(path, base_path))
+                        || matcher.is_match(path.to_string_lossy().replace('\\', "/")))
+                {
+                    let _ = found.send(path.to_path_buf());
+                }
+            }
+            ignore::WalkState::Continue
+        })
+    });
+    drop(found);
+    let mut files: Vec<PathBuf> = files.into_iter().collect();
     sort_by_mtime(&mut files);
     let total = files.len();
     files.truncate(GLOB_LIMIT);
@@ -621,6 +671,45 @@ mod tests {
             glob(json!({"pattern":"*.md"}), root.to_str().unwrap()).unwrap()["content"],
             "No files found"
         );
+    }
+
+    #[test]
+    fn glob_only_walks_directories_a_pattern_can_reach() {
+        let reach = |patterns: &[&str]| {
+            let patterns: Vec<String> = patterns.iter().map(|p| (*p).to_owned()).collect();
+            let set = reachable_directories(&patterns, "/work").unwrap();
+            ["docs", "docs/a", "docs/a/b", "src", "src/a"].map(|dir| set.is_match(dir))
+        };
+        assert_eq!(reach(&["*.md"]), [false; 5]);
+        assert_eq!(reach(&["docs/*.md"]), [true, false, false, false, false]);
+        assert_eq!(reach(&["docs/*/x", "*.md"]), [true, true, false, false, false]);
+        assert_eq!(reach(&["docs/**/x"]), [true, true, true, false, false]);
+        assert_eq!(reach(&["/work/src/*.rs"]), [false, false, false, true, false]);
+        for all in ["**/*.md", "{docs/a,src}/*", "/other/*"] {
+            assert_eq!(reach(&[all]), [true; 5], "{all}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("docs/a/b")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        for file in ["top.md", "docs/one.md", "docs/a/two.md", "docs/a/b/three.md", "src/four.md"] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        let absolute = format!("{}/docs/*.md", root.to_str().unwrap().replace('\\', "/"));
+        for (pattern, count) in [
+            ("*.md", 1),
+            ("docs/*", 1),
+            ("docs/*/*.md", 1),
+            ("docs/**/*.md", 3),
+            ("docs/**", 3),
+            ("{docs/a,src}/*.md", 2),
+            ("**/*.md", 5),
+            (absolute.as_str(), 1),
+        ] {
+            let out = glob(json!({"pattern":pattern}), root.to_str().unwrap()).unwrap();
+            assert_eq!(out["count"], count, "{pattern}: {out}");
+        }
     }
 
     #[test]
