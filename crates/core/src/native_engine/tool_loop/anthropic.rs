@@ -75,22 +75,36 @@ impl ToolLoopExecutor {
             if queued.iter().any(|input| input.message_id.is_some()) || !peers.is_empty() {
                 self.publish_input_segment_rollover(&mut full_text).await?;
             }
+            let note_after = self.note_mid_turn_input(&queued);
             let memory_changed = self.refresh_memory(&mut conversation_messages)?;
             if memory_changed || (iteration > 0 && self.boundary_changed()?) {
                 self.reload_session_history()?;
                 conversation_messages = self.build_anthropic_messages()?;
+                if note_after.is_some() && self.in_flight_window.is_some() {
+                    // A compacted live window is kept as sent, without replay.
+                    append_anthropic_user_reminder(
+                        &mut conversation_messages,
+                        rendering::MID_TURN_INPUT.into(),
+                    );
+                }
                 // The rebuilt window ends at the saved history's last row.
                 let anchor = (iteration == 0).then(|| self.turn_start_anchor()).flatten();
                 self.anchor_reminders(anchor, conversation_messages.len());
             } else if !queued.is_empty() || !peers.is_empty() {
                 // Append queued/background notifications and peer messages in place
                 // so the in-flight prefix stays byte-identical for prompt caching.
-                for input in &queued {
+                for (index, input) in queued.iter().enumerate() {
                     let content = multimodal::anthropic_content(&input.content)?;
                     conversation_messages.push(AnthropicMessage {
                         role: "user".into(),
                         content,
                     });
+                    if note_after == Some(index) {
+                        append_anthropic_user_reminder(
+                        &mut conversation_messages,
+                        rendering::MID_TURN_INPUT.into(),
+                    );
+                    }
                 }
                 for peer in &peers {
                     conversation_messages.push(AnthropicMessage {

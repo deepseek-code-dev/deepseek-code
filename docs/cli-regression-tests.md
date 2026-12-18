@@ -2973,3 +2973,15 @@ cargo test --locked -p deepseek-code-cli --bin dcl terminal::live
 ```bash
 cargo test --locked -p deepseek-code-core --lib -- prompt skills:: persistent
 ```
+
+### I72. 中途发来的消息不会取代前一个问题
+
+改动范围：`crates/core/src/native_engine/tool_loop/{rendering,openai,anthropic}.rs`。
+
+1. 模型执行命令时再发一个问题。下一次请求在这条消息后附一段系统提醒，说明前一个请求还没答完，界面只显示用户原话。最终回答包含两个问题的答案。
+2. 中途消息要求取消或改做别的事时，以新要求为准。
+3. 提醒只出现一次。恢复会话后原样重放，之前发过的请求内容不变。回合结束后才执行的普通消息不带提醒。
+
+```bash
+cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::steering
+```

@@ -90,17 +90,22 @@ impl ToolLoopExecutor {
             if queued.iter().any(|input| input.message_id.is_some()) || !peers.is_empty() {
                 self.publish_input_segment_rollover(&mut full_text).await?;
             }
+            let note_after = self.note_mid_turn_input(&queued);
             let memory_changed = self.refresh_memory(&mut conversation_messages)?;
             if memory_changed || (iteration > 0 && self.boundary_changed()?) {
                 self.reload_session_history()?;
                 conversation_messages = self.build_openai_messages()?;
+                if note_after.is_some() && self.in_flight_window.is_some() {
+                    // A compacted live window is kept as sent, without replay.
+                    conversation_messages.push(rendering::openai_user_text(rendering::MID_TURN_INPUT.into()));
+                }
                 // The rebuilt window ends at the saved history's last row.
                 let anchor = (iteration == 0).then(|| self.turn_start_anchor()).flatten();
                 self.anchor_reminders(anchor, conversation_messages.len());
             } else if !queued.is_empty() || !peers.is_empty() {
                 // Append queued/background notifications and peer messages in place
                 // so native Responses items and prompt cache prefixes stay intact.
-                for input in &queued {
+                for (index, input) in queued.iter().enumerate() {
                     let content = multimodal::openai_content(&input.content)?;
                     conversation_messages.push(OpenAIMessage {
                         role: "user".into(),
@@ -110,6 +115,9 @@ impl ToolLoopExecutor {
                         reasoning_content: None,
                         provider_content: None,
                     });
+                    if note_after == Some(index) {
+                        conversation_messages.push(rendering::openai_user_text(rendering::MID_TURN_INPUT.into()));
+                    }
                 }
                 for peer in &peers {
                     conversation_messages.push(OpenAIMessage {

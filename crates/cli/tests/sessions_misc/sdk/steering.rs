@@ -95,6 +95,33 @@ fn durable_tool_index(history: &[Value]) -> Option<usize> {
     })
 }
 
+const NOTE: &str = "sent the message above while you were still working";
+
+/// One note directly after the steer, and a resumed session that repeats the
+/// steered request as its prefix.
+fn assert_note_replays(sent: &Value, steer: &str, replay: &Value) {
+    fn plain(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .filter(|(key, _)| *key != "cache_control")
+                    .map(|(key, value)| (key.clone(), plain(value)))
+                    .collect(),
+            ),
+            Value::Array(items) => items.iter().map(plain).collect(),
+            other => other.clone(),
+        }
+    }
+    for body in [sent, replay] {
+        let text = body["messages"].to_string();
+        assert_eq!(text.matches(NOTE).count(), 1, "{text}");
+        assert!(text.find(steer).unwrap() < text.find(NOTE).unwrap(), "{text}");
+    }
+    let (sent, replay) = (plain(&sent["messages"]), plain(&replay["messages"]));
+    let sent = sent.as_array().unwrap();
+    assert_eq!(sent[..], replay.as_array().unwrap()[..sent.len()]);
+}
+
 /// The baseline probe: the host keeps stdin open and corrects a running turn.
 #[tokio::test]
 async fn user_frame_during_a_tool_run_reaches_the_next_model_request() {
@@ -274,6 +301,8 @@ async fn user_frame_during_a_tool_run_reaches_the_next_model_request() {
         let replay = streamed_requests(&server).pop().unwrap();
         let at = message_index(&replay, "answer STEERED now").unwrap();
         assert!(!replay.to_string().contains("steer-recall-marker"));
+        assert!(!requests[0].to_string().contains(NOTE));
+        assert_note_replays(second, "answer STEERED now", &replay);
         assert_eq!(
             replay["messages"][at]
                 .to_string()
@@ -333,6 +362,17 @@ async fn two_frames_arrive_in_order_and_exactly_once() {
             .position(|message| message.to_string().contains("STEER_TWO"))
             .unwrap();
         assert!(one < two, "persisted arrival order: {transcript}");
+
+        let mut resumed = Client::start(
+            root.path(),
+            &server,
+            &["--resume", result["session_id"].as_str().unwrap()],
+        );
+        resumed.send(user("one last question")).await;
+        assert_eq!(resumed.result().await["is_error"], false);
+        assert!(resumed.finish().await.0.success());
+        let replay = streamed_requests(&server).pop().unwrap();
+        assert_note_replays(&requests[1], "STEER_TWO", &replay);
     }
 }
 
@@ -355,6 +395,7 @@ async fn frame_during_the_final_answer_runs_as_the_next_turn_once() {
         assert_eq!(requests.len(), 2, "{requests:?}");
         assert_eq!(message_count(&requests[0], "LATE_STEER_SENTINEL"), 0);
         assert_eq!(message_count(&requests[1], "LATE_STEER_SENTINEL"), 1);
+        assert!(!requests[1].to_string().contains(NOTE));
     }
 }
 

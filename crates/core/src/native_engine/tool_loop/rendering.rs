@@ -5,6 +5,9 @@ fn compact_now(percent: u64, used: u64, window: u64, limit: &str) -> String {
     format!("<system-reminder>\nEstimated context-window usage is now {percent}% ({used}/{window} tokens), reaching the {limit} compaction threshold.\n\nCall `CompactContext` once now. Set `keep` to a concise description of what compaction must preserve: the user's current goal and constraints, completed and pending work, key decisions, relevant file paths, verification results and unresolved failures, and the next steps.\n\nCompaction runs immediately after this tool batch. Continue the current task from the summary without waiting for user input. If the call fails or is refused, do not retry in a loop.\n</system-reminder>")
 }
 
+/// Follows a message the user typed while the model was working.
+pub(in crate::native_engine) const MID_TURN_INPUT: &str = "<system-reminder>\nThe user sent the message above while you were still working on an earlier request. Unless it cancels or changes that request, do both: your reply must also answer the earlier request. The user sees only the text you write, so state anything you found but have not told them yet.\n</system-reminder>";
+
 impl ToolLoopExecutor {
     /// Split before restoring archived ToolLoad results. Memory receipts, Git
     /// and invoked skills belong to a particular window, not the session.
@@ -211,6 +214,26 @@ impl ToolLoopExecutor {
             self.reminder_anchor = Some((key.clone(), window.len()));
             self.record_anchored(key, vec![text]);
         }
+    }
+
+    /// Tells the model that the user's message arrived while it was working, so
+    /// it finishes the earlier request too. Returns the position the note
+    /// follows in `queued`. It is recorded here, before any rebuild, and a
+    /// window rendered from saved history puts it back by itself.
+    pub(super) fn note_mid_turn_input(
+        &mut self,
+        queued: &[crate::services::input_queue::DeliveredInput],
+    ) -> Option<usize> {
+        let index = queued
+            .iter()
+            .rposition(|input| input.prompt_origin.as_deref() == Some("typed"))?;
+        if let Some(id) = &queued[index].message_id {
+            self.record_anchored(
+                format!("{}{id}", crate::services::turn_context::AFTER_MESSAGE),
+                vec![MID_TURN_INPUT.into()],
+            );
+        }
+        Some(index)
     }
 
     /// The anchor for reminders sent at turn start: the last saved user message
