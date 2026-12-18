@@ -39,6 +39,13 @@ fn collect_file_tool_paths(value: &Value, out: &mut Vec<String>) {
     }
 }
 
+/// A run without a user answers questions with a note instead.
+fn answered_by_user(output: &str) -> bool {
+    serde_json::from_str::<Value>(output).is_ok_and(|value| {
+        value["answers"].as_object().is_some_and(|answers| !answers.is_empty())
+    })
+}
+
 impl ToolLoopExecutor {
     #[cfg(test)]
     pub(super) fn execute_tool_call_inner<'a>(
@@ -167,6 +174,12 @@ impl ToolLoopExecutor {
             if tool_name == "CrpRunTest" {
                 return CallStep::Builtin(tool_input.clone(), true);
             }
+        }
+        if crate::orchestration::checkpoint::task::handles(tool_name) {
+            *body_start = Some(std::time::Instant::now());
+            let (output, failed) =
+                Box::pin(self.execute_checkpoint_tool(tool_name, tool_input, _tool_use_id)).await;
+            return CallStep::Finished((tool_input.clone(), output, failed));
         }
         if crate::super_agent::crp::handles(tool_name) {
             *body_start = Some(std::time::Instant::now());
@@ -467,10 +480,13 @@ impl ToolLoopExecutor {
         }
         if tool_name == "AskUserQuestion" {
             *body_start = Some(std::time::Instant::now());
-            return CallStep::Finished(
-                self.execute_ask_user_question(tool_input, _tool_use_id)
-                    .await,
-            );
+            let result = self
+                .execute_ask_user_question(tool_input, _tool_use_id)
+                .await;
+            if let Some(supervisor) = &mut self.supervisor {
+                supervisor.answered |= !result.2 && answered_by_user(&result.1);
+            }
+            return CallStep::Finished(result);
         }
         if tool_name == "CompactContext" {
             *body_start = Some(std::time::Instant::now());

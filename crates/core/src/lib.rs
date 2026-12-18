@@ -57,8 +57,10 @@ pub mod document;
 pub mod sandbox;
 #[cfg(feature = "desktop")]
 pub mod multiagent;
-#[cfg(feature = "desktop")]
 pub mod orchestration;
+/// The Desktop multi-agent workflow.
+#[cfg(feature = "desktop")]
+pub mod workflow;
 pub mod db;
 pub mod permissions;
 pub mod memory;

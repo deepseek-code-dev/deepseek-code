@@ -4,6 +4,8 @@ use crate::db::session_store::ExecutorHistory;
 mod auto_permission_tests;
 #[path = "deep_research.rs"]
 mod deep_research;
+#[path = "../orchestration/checkpoint/run.rs"]
+pub(in crate::native_engine) mod checkpoint;
 #[path = "delegation.rs"]
 pub(crate) mod delegation;
 #[path = "memory_maintenance.rs"]
@@ -381,6 +383,10 @@ pub struct ToolLoopExecutor {
     host_tool: Option<String>,
     /// Durable Super Agent identity of this session, resolved by the host.
     pub(super) super_agent_role: crate::super_agent::Role,
+    /// Set in a Checkpoint Supervisor session.
+    pub(super) supervisor: Option<checkpoint::Supervisor>,
+    /// Set in the Operator session of a Checkpoint task.
+    operator: Option<checkpoint::OperatorRun>,
     member_router: Option<crate::db::session_store::SessionDb>,
     super_agent_member: Option<crate::super_agent::MemberRole>,
     super_agent: Option<crate::super_agent::crp::ToolRuntime>,

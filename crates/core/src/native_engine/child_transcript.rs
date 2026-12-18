@@ -20,6 +20,8 @@ pub(super) struct ChildTranscript {
     arguments: HashMap<String, String>,
     evidence_ids: HashSet<String>,
     collect_web_evidence: bool,
+    /// Evidence of a Checkpoint Operator segment.
+    pub(super) segment: Option<std::sync::Arc<crate::orchestration::checkpoint::evidence::SegmentLog>>,
     last_preview: Instant,
 }
 
@@ -34,6 +36,7 @@ impl ChildTranscript {
             state,
             receiver,
             collect_web_evidence,
+            segment: None,
             web_evidence: Vec::new(),
             assistant_id,
             text: String::new(),
@@ -256,6 +259,9 @@ impl ChildTranscript {
                     && self.evidence_ids.insert(id.clone())
                 {
                     self.web_evidence.push(json!({"tool_use_id":tool_use_id,"name":tool_name,"input":tool_input,"output":serde_json::from_str::<Value>(&output).unwrap_or_else(|_|Value::String(output.clone())),"is_error":is_error}));
+                }
+                if let Some(segment) = &self.segment {
+                    segment.tool(&id, &tool_name, &tool_input, &output, is_error);
                 }
                 let mut row = self.tool(&id, &tool_name);
                 let input = Some(tool_input.to_string());

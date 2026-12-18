@@ -135,8 +135,9 @@ pub struct Cli {
     pub observed_generation: Option<u64>,
     #[arg(skip)]
     launch_options: Vec<(String, std::ffi::OsString)>,
-    /// Session role for Super Agent: agent (default) or router. The role is
-    /// independent of the permission mode and is kept on resume.
+    /// Session role: agent (default), router for Super Agent, or supervisor for
+    /// Checkpoint. It is independent of the permission mode and is kept on
+    /// resume. `/orchestration` changes it in a session.
     #[arg(long, value_enum, global = true)]
     pub role: Option<RoleArg>,
     /// Bypass interactive permission prompts; explicit deny rules still apply.
@@ -430,6 +431,8 @@ pub enum RoleArg {
     Agent,
     /// A Super Agent Router that schedules Coder, Tester and Reviewer sessions.
     Router,
+    /// A Checkpoint Supervisor that plans and checks the work of one Operator.
+    Supervisor,
 }
 
 impl From<RoleArg> for deepseek_code_core::super_agent::Role {
@@ -437,6 +440,7 @@ impl From<RoleArg> for deepseek_code_core::super_agent::Role {
         match value {
             RoleArg::Agent => Self::Agent,
             RoleArg::Router => Self::Router,
+            RoleArg::Supervisor => Self::Supervisor,
         }
     }
 }
@@ -1321,7 +1325,13 @@ mod tests {
                 .role,
             Some(super::RoleArg::Agent)
         ));
-        for role in ["supervisor", "tester", "coder", "reviewer"] {
+        assert!(matches!(
+            super::Cli::try_parse_from(["dcl", "--role", "supervisor"])
+                .unwrap()
+                .role,
+            Some(super::RoleArg::Supervisor)
+        ));
+        for role in ["operator", "tester", "coder", "reviewer"] {
             assert!(super::Cli::try_parse_from(["dcl", "--role", role]).is_err());
         }
     }

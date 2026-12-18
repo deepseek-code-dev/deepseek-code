@@ -1,6 +1,10 @@
 //! Turning the saved history into request messages for each protocol.
 use super::*;
 
+fn compact_now(percent: u64, used: u64, window: u64, limit: &str) -> String {
+    format!("<system-reminder>\nEstimated context-window usage is now {percent}% ({used}/{window} tokens), reaching the {limit} compaction threshold.\n\nCall `CompactContext` once now. Set `keep` to a concise description of what compaction must preserve: the user's current goal and constraints, completed and pending work, key decisions, relevant file paths, verification results and unresolved failures, and the next steps.\n\nCompaction runs immediately after this tool batch. Continue the current task from the summary without waiting for user input. If the call fails or is refused, do not retry in a loop.\n</system-reminder>")
+}
+
 impl ToolLoopExecutor {
     /// Split before restoring archived ToolLoad results. Memory receipts, Git
     /// and invoked skills belong to a particular window, not the session.
@@ -303,6 +307,9 @@ impl ToolLoopExecutor {
             .unwrap_or_default();
         let threshold = prefs.compact_reminder_percent(window);
         let percent = used.saturating_mul(100) / window;
+        if let Some(tokens) = self.operator_reminder_tokens(&prefs, window) {
+            return (used >= tokens).then(|| compact_now(percent, used, window, &format!("{tokens}-token")));
+        }
         if percent < u64::from(threshold) {
             let advisory = settings::default_compact_advisory_percent(window)?;
             if prefs.compact_reminder_percent.is_some()
@@ -316,7 +323,7 @@ impl ToolLoopExecutor {
                  If the task is nearly complete, finish without compacting. If substantial work remains, consider calling `CompactContext` at a natural task boundary before usage reaches {threshold}%.\n</system-reminder>"
             ));
         }
-        Some(format!("<system-reminder>\nEstimated context-window usage is now {percent}% ({used}/{window} tokens), reaching the {threshold}% compaction threshold.\n\nCall `CompactContext` once now. Set `keep` to a concise description of what compaction must preserve: the user's current goal and constraints, completed and pending work, key decisions, relevant file paths, verification results and unresolved failures, and the next steps.\n\nCompaction runs immediately after this tool batch. Continue the current task from the summary without waiting for user input. If the call fails or is refused, do not retry in a loop.\n</system-reminder>"))
+        Some(compact_now(percent, used, window, &format!("{threshold}%")))
     }
 
     pub(super) fn message_additions(&self, messages: &[Value]) -> Vec<MessageAdditions> {

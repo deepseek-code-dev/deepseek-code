@@ -23,7 +23,7 @@ use crate::preview_engine::PreviewEngine;
 use crate::SystemStatus;
 use crate::process::ProcessManager;
 use crate::research::ResearchEvent;
-use crate::orchestration::{MultiAgentOrchestrator, OrchestratorConfigFile, AgentStreamEvent};
+use crate::workflow::{MultiAgentOrchestrator, OrchestratorConfigFile, AgentStreamEvent};
 use crate::skills::SkillsManager;
 use crate::streaming::{StreamManager, SSE_IDLE_TIMEOUT_SECS, SSE_MAX_DURATION_SECS};
 use crate::task::{TaskExecutor, TaskRequest, TaskResult};
@@ -187,7 +187,7 @@ pub type AppStateTuple = (
     Arc<Mutex<Logger>>,
     Arc<Mutex<Option<NativeEngine>>>,
     Arc<Mutex<HashMap<String, ResearchTask>>>,
-    Arc<Mutex<Option<crate::orchestration::MultiAgentOrchestrator>>>,
+    Arc<Mutex<Option<crate::workflow::MultiAgentOrchestrator>>>,
     Arc<MemExClient>,
     String,
     Arc<RateLimiter>,
@@ -2446,9 +2446,9 @@ async fn workflow_execute(
     Json(req): Json<WorkflowExecuteRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let config_manager: Arc<Mutex<Option<ConfigManager>>> = state.config_manager.clone();
-    let orchestrator: Arc<Mutex<Option<crate::orchestration::MultiAgentOrchestrator>>> = state.orchestrator.clone();
+    let orchestrator: Arc<Mutex<Option<crate::workflow::MultiAgentOrchestrator>>> = state.orchestrator.clone();
 
-    let orchestrator_guard: tokio::sync::MutexGuard<'_, Option<crate::orchestration::MultiAgentOrchestrator>> = orchestrator.lock().await;
+    let orchestrator_guard: tokio::sync::MutexGuard<'_, Option<crate::workflow::MultiAgentOrchestrator>> = orchestrator.lock().await;
     let orchestrator = orchestrator_guard.as_ref()
         .ok_or_else(|| {
             tracing::error!(module = "Bridge", "Orchestrator not initialized");
@@ -2524,9 +2524,9 @@ async fn workflow_execute_stream(
     Json(req): Json<WorkflowExecuteRequest>,
 ) -> Result<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>, StatusCode> {
     let config_manager: Arc<Mutex<Option<ConfigManager>>> = state.config_manager.clone();
-    let orchestrator: Arc<Mutex<Option<crate::orchestration::MultiAgentOrchestrator>>> = state.orchestrator.clone();
+    let orchestrator: Arc<Mutex<Option<crate::workflow::MultiAgentOrchestrator>>> = state.orchestrator.clone();
 
-    let orchestrator_guard: tokio::sync::MutexGuard<'_, Option<crate::orchestration::MultiAgentOrchestrator>> = orchestrator.lock().await;
+    let orchestrator_guard: tokio::sync::MutexGuard<'_, Option<crate::workflow::MultiAgentOrchestrator>> = orchestrator.lock().await;
     let orchestrator = orchestrator_guard.as_ref()
         .ok_or_else(|| {
             tracing::error!(module = "Bridge", "Orchestrator not initialized");
@@ -2618,9 +2618,9 @@ async fn workflow_execute_stream(
 async fn workflow_stats(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let orchestrator: Arc<Mutex<Option<crate::orchestration::MultiAgentOrchestrator>>> = state.orchestrator.clone();
+    let orchestrator: Arc<Mutex<Option<crate::workflow::MultiAgentOrchestrator>>> = state.orchestrator.clone();
 
-    let orchestrator_guard: tokio::sync::MutexGuard<'_, Option<crate::orchestration::MultiAgentOrchestrator>> = orchestrator.lock().await;
+    let orchestrator_guard: tokio::sync::MutexGuard<'_, Option<crate::workflow::MultiAgentOrchestrator>> = orchestrator.lock().await;
     if let Some(orchestrator) = orchestrator_guard.as_ref() {
         let stats: serde_json::Value = orchestrator.get_scheduling_stats().await;
         Ok(Json(stats))

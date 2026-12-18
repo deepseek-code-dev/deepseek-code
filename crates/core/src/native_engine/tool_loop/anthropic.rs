@@ -36,6 +36,7 @@ impl ToolLoopExecutor {
         let mut after_tool_results = cursor.after_tools;
         for iteration in cursor.iteration.. {
             gate.begin_iteration(iteration);
+            self.note_operator_call(iteration);
             self.refresh_provider()?;
             if self.provider.provider.api_format != ApiFormat::Anthropic {
                 let messages = provider_transcript::openai(conversation_messages)?;
@@ -967,6 +968,20 @@ impl ToolLoopExecutor {
                     });
                     continue;
                 }
+                break;
+            }
+
+            // A checkpoint is a planned stop after a complete tool batch.
+            if self.operator_segment_over(iteration) {
+                self.finish_deferred_steers(false).await?;
+                stop_reason = Some("checkpoint".to_string());
+                let _ = self
+                    .event_tx
+                    .send(EngineEvent::MessageStop {
+                        full_text: full_text.clone(),
+                        stop_reason: stop_reason.clone(),
+                    })
+                    .await;
                 break;
             }
 

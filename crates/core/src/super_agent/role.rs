@@ -13,6 +13,8 @@ pub enum Role {
     Agent,
     /// A Super Agent Router: it schedules work and does not edit business code.
     Router,
+    /// A Checkpoint Supervisor: it plans and checks, its Operator does the work.
+    Supervisor,
 }
 
 impl Role {
@@ -20,7 +22,8 @@ impl Role {
         match value.trim().to_ascii_lowercase().as_str() {
             "agent" => Ok(Self::Agent),
             "router" => Ok(Self::Router),
-            other => bail!("Unknown role: {other}. Use agent or router"),
+            "supervisor" => Ok(Self::Supervisor),
+            other => bail!("Unknown role: {other}. Use agent, router or supervisor"),
         }
     }
 
@@ -28,11 +31,16 @@ impl Role {
         match self {
             Self::Agent => "agent",
             Self::Router => "router",
+            Self::Supervisor => "supervisor",
         }
     }
 
     pub fn is_router(self) -> bool {
         self == Self::Router
+    }
+
+    pub fn is_supervisor(self) -> bool {
+        self == Self::Supervisor
     }
 }
 
@@ -125,7 +133,8 @@ mod tests {
         set(&db, &first, Role::Agent).unwrap();
         assert_eq!(load(&db, &first).unwrap(), Role::Agent);
         assert!(Role::parse("router").unwrap().is_router());
-        assert!(Role::parse("supervisor").is_err());
+        assert!(Role::parse("supervisor").unwrap().is_supervisor());
+        assert!(Role::parse("operator").is_err());
         assert!(set(&db, "  ", Role::Router).is_err());
     }
 

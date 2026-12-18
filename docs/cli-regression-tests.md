@@ -1785,7 +1785,7 @@ env -u DEEPSEEK_CODE_BACKGROUND_CONTROL -u DEEPSEEK_CODE_BACKGROUND_JOB \
 - `cargo test --locked -p deepseek-code-cli --test super_agent super_agent_router::`：真实 `dcl` Router 会话调用 `CrpCreate`；宿主 tick 启动真实 `dcl` Coder，其本地模型 mock 调用 `CrpSubmit(plan)`；tick 生成审批；第二次真实 `dcl` 会话调用 `CrpAnswer`；tick 恢复同一 Coder。仅使用本地 mock，检查任务归属、阶段从 PLANNING 变为 IMPLEMENTING、会话 ID 不变、子进程工作目录为任务工作树、父工作目录无写入且没有重复活动子进程。
 - `cargo test --locked -p deepseek-code-cli --test super_agent super_agent_child::`：现有 Agent 子会话的真实工作目录与恢复行为不变。
 - 现有回归：`cargo test --locked -p deepseek-code-core --lib native_engine::tool_loop::delegation`、`cargo test --locked -p deepseek-code-core --test agent_memory delegation::`、`cargo test --locked -p deepseek-code-cli`。
-- 当前无法自动化的部分：`/role` 交互渲染、等待用户输入时的手工恢复、参考文档第 13 节的完整配置项（本轮只读取 `router`、`agents`、`approvals.plan`、`review.maxRounds`、`scheduler` 中已被使用的字段）、Windows 下的工作树与进程行为、真实多仓库与审核/集成流程。
+- 当前无法自动化的部分：`/orchestration` 面板渲染、等待用户输入时的手工恢复、参考文档第 13 节的完整配置项（本轮只读取 `router`、`agents`、`approvals.plan`、`review.maxRounds`、`scheduler` 中已被使用的字段）、Windows 下的工作树与进程行为、真实多仓库与审核/集成流程。
 
 ### Super Agent 独立 Tester：状态、设置和验收
 
@@ -2866,5 +2866,26 @@ cargo check --locked -p deepseek-code-cli --all-targets
 ```bash
 cargo test --locked -p deepseek-code-core --lib -- media::tests::defaults::media_warning_deduplicates_across_turns_in_same_session media::tests::defaults::scanned_pdf_read_with_complete_ocr_skips_redundant_page_images media::tests::defaults::cached_ocr_png_is_reused_without_spawning_renderer media::tests::defaults::windows_native_pdf_renderer_produces_png_without_ocr_worker media::tests::defaults::pdf_unknown_uses_png_and_oversized_original_uses_derived_pages media::tests::defaults::undeclared_audio_warns_user_once_and_never_sends_bytes tools::read::tests::media_read
 cargo check --locked -p deepseek-code-cli --all-targets
+cargo check --locked -p deepseek-code-desktop --all-targets
+```
+
+### I64. `/orchestration` 面板、Checkpoint 双角色协作与 Glob 按需遍历
+
+改动范围：`crates/core/src/orchestration/checkpoint/`、`crates/core/src/native_engine/{delegation,engine_core}.rs`、`crates/core/src/native_engine/tool_loop/`、`crates/core/src/super_agent/role.rs`、`crates/cli/src/orchestration_panel.rs`、`crates/core/src/tools/search.rs`。桌面端多代理编排移到 `crates/core/src/workflow/`，行为不变。
+
+1. **面板**：`/orchestration` 取代 `/role`，三项为 Off、Super Agent、Checkpoint。Super Agent 成员设置从 `/config` 移入此处，`dcl config set superAgent.agents.*` 仍可用。检查模型行 `◂ [模型] ▸` 与强度滑块、模型列表过滤、Ctrl+S、Ctrl+U、Esc 放弃修改，60、80、160 列不换行。
+2. **Supervisor**：使用单独的提示词和工具表，没有任何编辑工具，Bash 只读；保留用户自己的指令。
+3. **检查点**：按 Operator 模型调用计数，等当前工具批次结束再停；纠偏后继续用同一个 Operator 会话，历史中保留之前的调用。
+4. **验收**：缺少任一标准的证据，或宿主运行的检查命令返回非 0，都不能通过。命令失败时证据要给出退出码和输出，不显示原始 JSON。
+5. **暂停**：连续两次无进展或预算用完后暂停。同一轮内不能继续也不能另开任务，重启进程后用户发话才继续。
+6. **压缩提醒**：Supervisor 为 `gpt-*` 时，Operator 达到 200k tokens 提醒压缩。
+7. **Glob**：只进入模式可能匹配的目录。在大工作区执行 `docs/*.md` 不得遍历其他目录；`**`、花括号和绝对路径模式的结果不变。
+
+验证命令：
+
+```bash
+cargo test --locked -p deepseek-code-core --lib -- orchestration::checkpoint super_agent::role tools::search
+cargo test --locked -p deepseek-code-cli --bin dcl -- orchestration_panel mode_panel args::
+cargo test --locked --no-fail-fast -p deepseek-code-cli --test super_agent
 cargo check --locked -p deepseek-code-desktop --all-targets
 ```

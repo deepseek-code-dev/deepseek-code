@@ -338,6 +338,9 @@ pub async fn text(session: &Session, argument: &str) -> Result<String> {
     {
         sections[1].push(("Persistent mode", "on \u{b7} /persistent".into()));
     }
+    if let Some(text) = crate::orchestration_panel::status(session)? {
+        sections[1].push(("Orchestration", text));
+    }
     let mut tools_section = vec![(
         "Worker",
         format!(

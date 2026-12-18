@@ -1459,32 +1459,6 @@ pub async fn handle(
         "/permissions" => {
             crate::permission_commands::handle(argument, session).await?;
         }
-        "/role" => {
-            use deepseek_code_core::super_agent::Role;
-            let current =
-                deepseek_code_core::super_agent::role::load(&session.selected_session()?, &session.id)?;
-            let wanted = argument.trim();
-            if wanted.is_empty() {
-                command_eprintln!(
-                    "Role: {}. Use /role agent or /role router. The role is independent of the permission mode.",
-                    current.as_str()
-                );
-            } else {
-                let role = Role::parse(wanted)?;
-                if role.is_router() {
-                    session.activate_router_policy()?;
-                }
-                deepseek_code_core::super_agent::role::set(&session.store.db, &session.id, role)?;
-                command_eprintln!(
-                    "Role set to {}. {}",
-                    role.as_str(),
-                    match role {
-                        Role::Router => "New tasks are scheduled through the host orchestrator; business-code editing tools are blocked.",
-                        Role::Agent => "This session behaves like a regular Agent.",
-                    }
-                );
-            }
-        }
         "/rename" => {
             let title = argument.trim();
             rename(&session.store, &session.id, title)?;

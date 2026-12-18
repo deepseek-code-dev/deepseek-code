@@ -144,6 +144,8 @@ impl ToolLoopExecutor {
             builtin_names: Default::default(),
             host_tool: None,
             super_agent_role: crate::super_agent::Role::Agent,
+            supervisor: None,
+            operator: None,
             member_router: None,
             super_agent_member: None,
             super_agent: None,

@@ -803,6 +803,8 @@ impl ToolLoopExecutor {
         }
         if !self.compaction_requests_available() {
             tools.retain(|tool| tool.name != "CompactContext" && tool.name != "Restart");
+        } else if self.operator.is_some() {
+            tools.retain(|tool| tool.name != "Restart");
         }
         if self.search_config_path.is_some() && self.delegation_depth < 2 {
             let mut definitions = delegation::definitions();
@@ -1078,6 +1080,13 @@ impl ToolLoopExecutor {
                     .filter(|tool| !names.contains(&tool.name)),
             );
         }
+        if self.supervisor.is_some() {
+            tools.extend(
+                crate::orchestration::checkpoint::tools::definitions()
+                    .into_iter()
+                    .filter(|tool| allowed(&tool.name)),
+            );
+        }
         // Agent is deferred by default, so a model that wants to pick a type
         // cannot see the list. While Agent is absent from this request but the
         // model could still load it, ToolLoad carries the same list. Once
@@ -1176,8 +1185,8 @@ impl ToolLoopExecutor {
 
     pub(super) fn compaction_requests_available(&self) -> bool {
         self.context_usage.is_some()
-            && self.delegation_depth == 0
-            && self.subagent_hook_context.is_none()
+            && (self.operator.is_some()
+                || (self.delegation_depth == 0 && self.subagent_hook_context.is_none()))
             && self.session_search_storage().is_some()
             && self.conv_id.is_some()
     }

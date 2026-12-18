@@ -383,16 +383,16 @@ async fn cli_test_cycle(cycle: Cycle) {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         assert_eq!(jobs(), before, "new member before explicit input at {key}");
                     }
-                    eprintln!("Physical Ctrl+C at {key}: held {} member jobs through exit; resuming with /role",before.len());
+                    eprintln!("Physical Ctrl+C at {key}: held {} member jobs through exit; resuming with /orchestration",before.len());
                     barriers.next();
                 }
             }
             if interrupt_tester {
                 let offset = terminal.transcript.len();
-                submit_when_idle(&mut terminal, "/role").await;
-                wait_for_next_editor(&mut terminal, offset, b"Role: router.").await;
+                submit_when_idle(&mut terminal, "/orchestration list").await;
+                wait_for_next_editor(&mut terminal, offset, b"* super-agent (Super Agent)").await;
             } else {
-                terminal.send(b"\x1b[200~/role\x1b[201~");
+                terminal.send(b"\x1b[200~/orchestration list\x1b[201~");
                 tokio::time::sleep(Duration::from_millis(65)).await;
                 terminal.send(b"\r");
             }

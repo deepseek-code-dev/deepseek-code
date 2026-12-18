@@ -73,6 +73,7 @@ mod memory_shortcut;
 mod mentions;
 mod migration;
 mod mode_panel;
+mod orchestration_panel;
 mod observe;
 mod output;
 mod permission_commands;
@@ -2705,6 +2706,28 @@ async fn run(cli: &mut Cli) -> Result<()> {
                         },
                         Err(error) => command_eprintln!("Error: {error:#}"),
                     }
+                }
+                continue;
+            }
+            if line.trim() == "/orchestration" || line.trim().starts_with("/orchestration ") {
+                let argument = line.trim()["/orchestration".len()..].trim();
+                let panel = argument.is_empty()
+                    && !input.as_ref().is_some_and(|i| i.is_fixture())
+                    && terminal::picker::available();
+                let result = if panel {
+                    orchestration_panel::run(&paths, &mut session).await
+                } else {
+                    orchestration_panel::command(&paths, &mut session, argument).await.map(Some)
+                };
+                match result {
+                    Ok(Some(text)) => command_eprintln!("{text}"),
+                    Ok(None) => {}
+                    Err(error) => command_eprintln!("Error: {error:#}"),
+                }
+                if let Some(input) = input.as_mut() {
+                    let updated = session_commands::status_bar(&session).await;
+                    input.set_effort(Some(updated.render_single_line(session.permission_mode())));
+                    input.set_status_bar(updated);
                 }
                 continue;
             }

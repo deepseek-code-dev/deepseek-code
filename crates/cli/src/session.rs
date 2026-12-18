@@ -7097,7 +7097,7 @@ mod missing_workspace_tests {
             ("/loop", "5m hi"),
             ("/model", "other"),
             ("/effort", "high"),
-            ("/role", "router"),
+            ("/orchestration", "use super-agent"),
             ("/rename", "x"),
             ("/permissions", ""),
             ("/remote-control", "listen"),

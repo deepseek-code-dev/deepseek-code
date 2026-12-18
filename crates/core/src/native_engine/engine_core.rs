@@ -1671,9 +1671,17 @@ impl QueryEngine {
         // The set of tools ToolLoad can offer and the model-invocable skills
         // are frozen into the first user message. A later discovery only adds a
         // change reminder to the latest message, never an edit to that prefix.
-        let allowed_tool_names = agent
+        let super_agent_role = crate::super_agent::role::load(&selected, &conv_id)?;
+        let agent_tools = agent
             .as_ref()
             .and_then(|definition| definition.tools.clone());
+        let allowed_tool_names = if super_agent_role.is_supervisor() {
+            Some(crate::orchestration::checkpoint::task::supervisor_tools(
+                agent_tools.as_deref(),
+            ))
+        } else {
+            agent_tools.clone()
+        };
         let tool_load_available = customization.loading("ToolLoad").enabled
             && allowed_tool_names
                 .as_ref()
@@ -2002,6 +2010,10 @@ impl QueryEngine {
         let persistent_mode = selected
             .read(|r| r.setting(crate::db::session_store::settings::PERSISTENT_MODE))?
             .unwrap_or(false);
+        if !replay && super_agent_role.is_supervisor() {
+            let task = selected.read(|r| r.setting(crate::db::session_store::settings::CHECKPOINT_TASK))?;
+            turn_blocks.extend(task.and_then(|task| task.reminder()).map(|block| (block, None)));
+        }
         tokio::task::spawn_blocking(move || -> Result<()> {
             if !replay {
                 let sent = crate::services::turn_context::load(&turn_root, &turn_session)?;
@@ -2086,7 +2098,8 @@ impl QueryEngine {
             knowledge: None,
             standalone_frontend,
             loadable_tools,
-            available_skills: available_skills_listing,
+            // The Supervisor has no Skill tool; its Operator loads skills.
+            available_skills: available_skills_listing.filter(|_| !super_agent_role.is_supervisor()),
             inline_skills,
             date: Some(frozen_date),
             git: git_snapshot
@@ -2275,15 +2288,28 @@ impl QueryEngine {
         // Super Agent identity is durable, so a resumed session keeps its role
         // and a task member keeps its member tools. A stale call is rejected at
         // execution even when the schema no longer offers it.
-        let super_agent_role = crate::super_agent::role::load(&selected, &conv_id)?;
         let data_dir = plugin_context.paths.data_dir.clone();
         let system_prompt = if super_agent_role.is_router() {
             Some(crate::super_agent::prompt::append_router(
                 request.system_prompt.as_deref().unwrap_or_default(),
             ))
+        } else if super_agent_role.is_supervisor() {
+            Some(crate::orchestration::checkpoint::task::supervisor_prompt(
+                request.system_prompt.as_deref().unwrap_or_default(),
+            ))
         } else {
             request.system_prompt.clone()
         };
+        let agent_read_only = agent.as_ref().is_some_and(|d| d.read_only_shell);
+        let supervisor = super_agent_role.is_supervisor().then(|| {
+            super::tool_loop::checkpoint::Supervisor {
+                base_prompt: request.system_prompt.clone().unwrap_or_default(),
+                file_editing_slot,
+                tools: agent_tools,
+                read_only_shell: agent_read_only,
+                answered: false,
+            }
+        });
         let learning = if !replay
             && plugin_context
                 .global_setting::<bool>(GlobalSetting::LearningRecord("learning.enabled"))?
@@ -2333,8 +2359,8 @@ impl QueryEngine {
         .with_goal_state(self.db_manager.clone())
         .with_context_boundary(request.context_boundary)
         .with_applied_compaction(applied_compaction.is_some())
-        .with_allowed_tools(agent.as_ref().and_then(|d| d.tools.clone()))
-        .with_read_only_shell(agent.as_ref().is_some_and(|d| d.read_only_shell))
+        .with_allowed_tools(allowed_tool_names)
+        .with_read_only_shell(agent_read_only || supervisor.is_some())
         .with_prompt_profile(prompt_profile)
         .with_edit_tool_profile(edit_tool_profile)
         .with_browser(browser)
@@ -2381,7 +2407,9 @@ impl QueryEngine {
             self.resource_monitor.clone()
         });
         executor.compaction_gate = compaction_gate;
-        executor.file_editing_slot = file_editing_slot;
+        // The Supervisor prompt has no file editing section to fill in.
+        executor.file_editing_slot = file_editing_slot.filter(|_| supervisor.is_none());
+        executor.supervisor = supervisor;
 
         if let Some(memory) = file_memory {
             executor = executor.with_file_memory(memory);

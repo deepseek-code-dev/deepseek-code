@@ -15,7 +15,7 @@ use crate::mcp::McpServerManager;
 use crate::memory::{ContextManager, MemExClient};
 use crate::native_engine::NativeEngine;
 use crate::notification::NotificationManager;
-use crate::orchestration::MultiAgentOrchestrator;
+use crate::workflow::MultiAgentOrchestrator;
 use crate::permissions::{PermissionManager, PermissionMode};
 use crate::preview_engine::PreviewEngine;
 use crate::process::ProcessManager;

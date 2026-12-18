@@ -23,12 +23,12 @@ use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 
 /// Restore alternate screen, bracketed paste and raw mode on every exit.
-struct PanelScreen {
+pub(crate) struct PanelScreen {
     was_raw: bool,
 }
 
 impl PanelScreen {
-    fn enter() -> io::Result<Self> {
+    pub(crate) fn enter() -> io::Result<Self> {
         crate::terminal::release_handoff();
         let was_raw = terminal::is_raw_mode_enabled()?;
         if !was_raw {
@@ -511,7 +511,7 @@ impl PanelState {
     }
 }
 
-fn pad_display(text: &str, width: usize) -> String {
+pub(crate) fn pad_display(text: &str, width: usize) -> String {
     let pad = width.saturating_sub(UnicodeWidthStr::width(text));
     if pad == 0 {
         text.to_owned()
@@ -521,17 +521,22 @@ fn pad_display(text: &str, width: usize) -> String {
 }
 
 fn overview_header_lines(active_mode: &str, width: usize) -> Vec<DisplayLine> {
+    panel_header_lines("mode", active_mode, width)
+}
+
+/// The rule and title line of a panel that has one active choice.
+pub(crate) fn panel_header_lines(name: &str, active_choice: &str, width: usize) -> Vec<DisplayLine> {
     let rule = "\u{2500}".repeat(width);
     let no_color = std::env::var_os("NO_COLOR").is_some();
     let title = if no_color {
-        "[mode]".to_owned()
+        format!("[{name}]")
     } else {
-        "\x1b[1;38;2;215;119;87mmode\x1b[0m".to_owned()
+        format!("\x1b[1;38;2;215;119;87m{name}\x1b[0m")
     };
     let active = if no_color {
-        format!("active: {active_mode}")
+        format!("active: {active_choice}")
     } else {
-        format!("\x1b[38;2;153;153;153mactive: {active_mode}\x1b[0m")
+        format!("\x1b[38;2;153;153;153mactive: {active_choice}\x1b[0m")
     };
     let bar = format!("  {title}    {active}");
     vec![(rule, TextStyle::Border), (bar, TextStyle::Plain)]
@@ -568,7 +573,7 @@ fn editor_header_lines(editor: &EditorState, catalog: &ResourceCatalog, width: u
     vec![(rule, TextStyle::Border), (bar, TextStyle::Plain)]
 }
 
-fn search_box_lines(query: &str, width: usize) -> (Vec<DisplayLine>, usize, usize) {
+pub(crate) fn search_box_lines(query: &str, width: usize) -> (Vec<DisplayLine>, usize, usize) {
     let inner = width.saturating_sub(2).max(4);
     let top = format!("\u{250c}{}\u{2510}", "\u{2500}".repeat(inner));
     let body = clipped(&format!("\u{2502} {query}"), width);

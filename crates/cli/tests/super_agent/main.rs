@@ -7,6 +7,7 @@
 #[allow(dead_code)]
 mod linux_terminal;
 mod agent_fork;
+mod checkpoint;
 mod super_agent_child;
 mod super_agent_review_loop;
 mod super_agent_router;
