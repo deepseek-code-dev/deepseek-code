@@ -1194,7 +1194,7 @@ fn the_switch_pair_is_read_from_the_shared_file() {
 
 #[tokio::test]
 async fn read_only_agent_runs_read_only_bash_and_refuses_the_rest() {
-    const REFUSAL: &str = "This agent can run read-only shell commands only (for example git log, git blame, ls, find, cat); this command was refused.";
+    const REFUSAL: &str = "This agent can run read-only shell commands only";
     let root = tempfile::tempdir().unwrap();
     let mut executor = executor(root.path())
         .with_allowed_tools(Some(
@@ -1210,20 +1210,22 @@ async fn read_only_agent_runs_read_only_bash_and_refuses_the_rest() {
         .execute_tool_call("Bash", &json!({"command":"git log -1"}), "call-read")
         .await;
     assert!(!output.contains(REFUSAL), "{output}");
-    for (id, input) in [
-        ("call-touch", json!({"command":"touch x"})),
+    for (id, input, part) in [
+        ("call-touch", json!({"command":"ls && touch x"}), "because of: touch x"),
         (
             "call-background",
             json!({"command":"git log -1","run_in_background":true}),
+            "in the background",
         ),
         (
             "call-detach",
             json!({"command":"git log -1","detach":true}),
+            "in the background",
         ),
     ] {
         let (_, output, failed) = executor.execute_tool_call("Bash", &input, id).await;
         assert!(failed, "{input} must be refused");
-        assert_eq!(output, REFUSAL, "{input}");
+        assert!(output.starts_with(REFUSAL) && output.ends_with(part), "{output}");
     }
 }
 

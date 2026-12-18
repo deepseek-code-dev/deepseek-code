@@ -121,10 +121,15 @@ impl ToolLoopExecutor {
             let command = tool_input["command"].as_str().unwrap_or_default();
             let wants_background =
                 tool_input["run_in_background"] == true || tool_input["detach"] == true;
-            if wants_background || !crate::permissions::shell_read_only::is_read_only(command) {
+            let refused = if wants_background {
+                Some("running in the background".to_owned())
+            } else {
+                crate::permissions::shell_read_only::refused_part(command)
+            };
+            if let Some(part) = refused {
                 return CallStep::Finished((
                     tool_input.clone(),
-                    "This agent can run read-only shell commands only (for example git log, git blame, ls, find, cat); this command was refused.".into(),
+                    format!("This agent can run read-only shell commands only (for example ls, find, rg, cat, sed -n '1,20p', git log, git diff). The command was not run because of: {part}"),
                     true,
                 ));
             }

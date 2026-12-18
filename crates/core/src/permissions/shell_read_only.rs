@@ -4,9 +4,9 @@
 
 /// Programs that never write files or run other commands with ordinary arguments.
 const READ_ONLY_PROGRAMS: &[&str] = &[
-    "ls", "dir", "cat", "head", "tail", "wc", "pwd", "echo", "grep", "egrep", "fgrep", "rg",
-    "tree", "file", "stat", "du", "df", "which", "whereis", "type", "printenv", "date", "uname",
-    "whoami", "id", "hostname", "uniq", "cut", "diff", "cmp", "basename", "dirname", "realpath",
+    "ls", "dir", "cat", "head", "tail", "wc", "pwd", "echo", "grep", "egrep", "fgrep", "dc-read",
+    "dc-glob", "stat", "du", "df", "which", "whereis", "type", "printenv", "uname",
+    "whoami", "id", "cut", "diff", "cmp", "basename", "dirname", "realpath",
     "readlink", "nl", "column", "jq", "true", "false", "test",
 ];
 
@@ -27,63 +27,237 @@ const READ_ONLY_GIT: &[&str] = &[
 ];
 
 pub fn is_read_only(command: &str) -> bool {
-    let mut command = command.trim().to_owned();
-    // Discarding or merging output streams writes nothing.
-    for harmless in ["2>&1", "2>/dev/null", ">/dev/null", "2> /dev/null", "> /dev/null", "2>$null", ">$null"] {
-        command = command.replace(harmless, " ");
-    }
-    if command.is_empty()
-        || command.contains(['>', '`', '{', '}'])
-        || command.contains("$(")
-        || command.contains("<(")
-        || command.replace("&&", "").contains('&')
-    {
-        return false;
-    }
-    command
-        .split(['\n', ';', '|'])
-        .flat_map(|part| part.split("&&"))
-        .map(str::trim)
-        .filter(|segment| !segment.is_empty())
-        .all(segment_read_only)
+    refused_part(command).is_none()
 }
 
-fn segment_read_only(segment: &str) -> bool {
-    let words: Vec<String> = segment
-        .split_whitespace()
-        .map(|word| word.trim_matches(|c| c == '\'' || c == '"').to_owned())
+/// The first part of `command` that is not known to only read, or `None` for a
+/// read-only command.
+pub fn refused_part(command: &str) -> Option<String> {
+    let segments = match segments(command) {
+        Ok(segments) if segments.is_empty() => return Some("an empty command".into()),
+        Ok(segments) => segments,
+        Err(reason) => return Some(reason.into()),
+    };
+    segments.iter().find(|words| !segment_read_only(words)).map(|words| words.join(" "))
+}
+
+/// Splits a command line into simple commands and their unquoted words. Anything
+/// that could write, run something else or be read differently by another shell
+/// is an error; the caller does not know which shell runs the command.
+fn segments(command: &str) -> Result<Vec<Vec<String>>, &'static str> {
+    // cmd.exe does not treat single quotes as quotes, and PowerShell also
+    // accepts typographic ones.
+    let windows = cfg!(windows);
+    if windows && command.contains(['\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}']) {
+        return Err("typographic quotes");
+    }
+    let chars: Vec<char> = command.chars().collect();
+    let mut segments = vec![Vec::new()];
+    let mut word: Option<String> = None;
+    let mut at = 0;
+    while at < chars.len() {
+        let char = chars[at];
+        let next = chars.get(at + 1).copied();
+        let mut end_word = false;
+        let mut end_segment = false;
+        match char {
+            '\'' => {
+                let text = word.get_or_insert_with(String::new);
+                loop {
+                    at += 1;
+                    match chars.get(at) {
+                        None => return Err("an unclosed quote"),
+                        Some('\'') => break,
+                        Some('|' | '&' | '>' | '<' | '\n') if windows => {
+                            return Err("an operator inside single quotes")
+                        }
+                        Some(char) => text.push(*char),
+                    }
+                }
+            }
+            '"' => {
+                let text = word.get_or_insert_with(String::new);
+                loop {
+                    at += 1;
+                    match (chars.get(at), chars.get(at + 1)) {
+                        (None, _) => return Err("an unclosed quote"),
+                        (Some('"'), _) => break,
+                        (Some('`'), _) | (Some('$'), Some('(' | '{')) => {
+                            return Err("a command or parameter substitution")
+                        }
+                        (Some('\\'), Some('"')) => return Err("an escaped quote"),
+                        (Some('\\'), Some('\\')) if !windows => {
+                            at += 1;
+                            text.push('\\');
+                        }
+                        (Some(char), _) => text.push(*char),
+                    }
+                }
+            }
+            '`' => return Err("a command substitution"),
+            '$' | '@' if matches!(next, Some('\'' | '"')) => return Err("a special quoted string"),
+            '$' if next == Some('(') => return Err("a command substitution"),
+            '(' | ')' | '{' | '}' => return Err("a group, substitution or script block"),
+            '\\' if !windows => {
+                at += 1;
+                match chars.get(at) {
+                    None | Some('\'' | '"') => return Err("an escaped quote"),
+                    Some('\n') => {}
+                    Some(char) => word.get_or_insert_with(String::new).push(*char),
+                }
+            }
+            '#' if word.is_none() => {
+                if windows {
+                    return Err("a comment");
+                }
+                while chars.get(at + 1).is_some_and(|char| *char != '\n') {
+                    at += 1;
+                }
+            }
+            '>' => {
+                // `2>` names a stream. `a2>` is the word `a2` before a redirection.
+                if word.as_deref().is_some_and(|word| matches!(word, "1" | "2")) {
+                    word = None;
+                }
+                at = discarded(&chars, at)?;
+                end_word = true;
+            }
+            '<' => {
+                if matches!(next, Some('<' | '(' | '>' | '&')) {
+                    return Err("a here-document or process substitution");
+                }
+                end_word = true;
+            }
+            '&' => {
+                if next != Some('&') {
+                    return Err("a background command");
+                }
+                at += 1;
+                end_segment = true;
+            }
+            '|' | ';' | '\n' => end_segment = true,
+            char if char.is_whitespace() => end_word = true,
+            char => word.get_or_insert_with(String::new).push(char),
+        }
+        if end_word || end_segment {
+            segments.last_mut().unwrap().extend(word.take());
+        }
+        if end_segment {
+            segments.push(Vec::new());
+        }
+        at += 1;
+    }
+    segments.last_mut().unwrap().extend(word);
+    segments.retain(|words| !words.is_empty());
+    Ok(segments)
+}
+
+/// Accepts only redirections that discard or merge output, starting at `>`.
+/// Returns the index of the last character that belongs to the redirection.
+fn discarded(chars: &[char], at: usize) -> Result<usize, &'static str> {
+    const REFUSED: &str = "a redirection to a file";
+    let mut start = at + 1;
+    if chars.get(start) != Some(&'&') {
+        while chars.get(start) == Some(&' ') {
+            start += 1;
+        }
+    }
+    let target: String = chars[start..]
+        .iter()
+        .take_while(|char| !char.is_whitespace() && !matches!(char, '|' | ';'))
         .collect();
+    // `>/dev/null&&next` and `>/dev/null&` both end the target at `&`.
+    let target = match target.char_indices().skip(1).find(|(_, char)| *char == '&') {
+        Some((end, _)) => &target[..end],
+        None => &target,
+    };
+    if !matches!(target, "&1" | "&2" | "/dev/null" | "$null") {
+        return Err(REFUSED);
+    }
+    Ok(start + target.chars().count() - 1)
+}
+
+fn segment_read_only(words: &Vec<String>) -> bool {
     let Some(program) = words.first() else {
         return true;
     };
-    let program = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let program = match program.rsplit_once(['/', '\\']) {
+        // A program of the same name elsewhere can do anything.
+        Some((directory, _)) if !cfg!(windows) && !matches!(directory, "/bin" | "/usr/bin") => {
+            return false
+        }
+        Some((_, name)) => name,
+        None => program,
+    };
     let lower = program.to_ascii_lowercase();
     let lower = lower.strip_suffix(".exe").unwrap_or(&lower);
     let arguments = &words[1..];
     if arguments.len() == 1 && matches!(arguments[0].as_str(), "--version" | "-V" | "-v" | "version") {
         return true;
     }
+    let has = |prefixes: &[&str]| {
+        arguments.iter().any(|argument| prefixes.iter().any(|prefix| argument.starts_with(prefix)))
+    };
     match lower {
         "git" => git_read_only(arguments),
-        "find" => !arguments.iter().any(|argument| {
-            argument.starts_with("-exec")
-                || argument.starts_with("-ok")
-                || argument.starts_with("-fprint")
-                || argument.starts_with("-fls")
-                || argument == "-delete"
-        }),
-        "sort" => !arguments.iter().any(|argument| argument == "-o" || argument.starts_with("--output")),
+        "find" => !has(&["-exec", "-ok", "-fprint", "-fls", "-delete"]),
+        "sort" => !has(&["-o", "--o", "--compress-program", "--files0-from"]) && !short_option(arguments, 'o'),
+        // These run another program for each file or to find the host name.
+        "rg" => !has(&["--pre", "--hostname-bin"]),
+        "tree" => !has(&["-o", "--output"]) && !short_option(arguments, 'o'),
+        "date" => !has(&["-s", "--s"]) && !short_option(arguments, 's'),
+        "file" => !has(&["-C", "--compile"]) && !short_option(arguments, 'C'),
+        // A second operand is the output file.
+        "uniq" => arguments.iter().filter(|argument| !argument.starts_with('-')).count() < 2,
+        "hostname" => arguments.iter().all(|argument| argument.starts_with('-')) && !has(&["-F", "--file", "-b"]),
+        "sed" => sed_prints_lines(arguments),
         _ => READ_ONLY_PROGRAMS.contains(&lower) || READ_ONLY_CMDLETS.contains(&lower),
     }
 }
 
-fn git_read_only(arguments: &[String]) -> bool {
-    let mut rest = arguments.iter().skip_while(|argument| argument.starts_with('-'));
-    let Some(subcommand) = rest.next() else {
+/// Whether a group of short options such as `-ro` contains `option`.
+fn short_option(arguments: &[String], option: char) -> bool {
+    arguments.iter().any(|argument| {
+        argument.starts_with('-') && !argument.starts_with("--") && argument.contains(option)
+    })
+}
+
+/// Only `sed -n 'N,Mp' FILE...`: other scripts can write files or run commands.
+fn sed_prints_lines(arguments: &[String]) -> bool {
+    let [flag, script, files @ ..] = arguments else {
         return false;
     };
-    let options: Vec<&str> = rest.map(String::as_str).collect();
-    match subcommand.as_str() {
+    let address = |text: &str| text == "$" || (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()));
+    flag == "-n"
+        && files.iter().all(|file| !file.starts_with('-'))
+        && script.split(';').all(|print| {
+            print.trim().strip_suffix('p').is_some_and(|range| {
+                range.split_once(',').map_or_else(|| address(range), |(from, to)| address(from) && address(to))
+            })
+        })
+}
+
+fn git_read_only(arguments: &[String]) -> bool {
+    let mut rest = arguments.iter().map(String::as_str);
+    // Other global options can change the configuration and so run programs.
+    let subcommand = loop {
+        match rest.next() {
+            Some("-C") => drop(rest.next()),
+            Some("--no-pager" | "--no-optional-locks") => {}
+            Some(subcommand) => break subcommand,
+            None => return false,
+        }
+    };
+    let options: Vec<&str> = rest.collect();
+    // These write a file or start a program.
+    if options.iter().any(|option| {
+        ["--o", "--ext-diff", "-O", "--open"].iter().any(|bad| option.starts_with(bad))
+            && !matches!(*option, "--oneline" | "--only-matching" | "--others")
+            && !(subcommand != "grep" && option.starts_with("-O"))
+    }) {
+        return false;
+    }
+    match subcommand {
         "branch" | "tag" => options.iter().all(|option| {
             matches!(*option, "-a" | "-r" | "-v" | "-vv" | "--list" | "-l" | "--all" | "--show-current")
         }),
@@ -102,10 +276,10 @@ pub fn reads_only_inside(command: &str, workspace: &std::path::Path) -> bool {
     if !is_read_only(command) {
         return false;
     }
-    command
-        .split(['\n', ';', '|', '&'])
-        .flat_map(|segment| segment.split_whitespace().skip(1))
-        .map(|word| word.trim_matches(|c| c == '\'' || c == '"'))
+    segments(command)
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|words| words.iter().skip(1).map(String::as_str))
         .flat_map(|word| [Some(word), word.split_once('=').map(|(_, value)| value)])
         .flatten()
         .all(|word| path_inside(word, workspace))
@@ -168,8 +342,67 @@ mod tests {
             "node --version",
             "git branch -a",
             "echo hello",
+            "ls >/dev/null 2>&1; pwd",
+            "git -C sub --no-pager log --oneline",
+            "sed -n '10,20p' src/lib.rs && sed -n '$p;3p' a",
+            "dc-read src/lib.rs --offset 1",
+            "rg -n \"foo|bar\" src -g \"*.rs\" | head -40",
+            "cat a || echo \"a & b; c > d {e}\"",
         ] {
-            assert!(is_read_only(command), "{command}");
+            assert!(is_read_only(command), "{command}: {:?}", super::refused_part(command));
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn operators_inside_quotes_are_text() {
+        for command in [
+            r#"ls crates/src/ && rg -n "composer|input_bar|TextEdit" crates/src -g "*.rs" | head -40"#,
+            r#"rg -n "send_text|write\(" a.rs | head -30 && rg -n "key|Key::" a.rs | head -30"#,
+            "grep -E 'a|b && c; d > e `x` $(y)' file",
+            "# list them\nfind . \\( -name '*.rs' -o -name '*.md' \\)",
+        ] {
+            assert!(is_read_only(command), "{command}: {:?}", super::refused_part(command));
+        }
+        assert!(super::reads_only_inside("rg 'a|b' src", std::path::Path::new("/w")));
+        assert!(!super::reads_only_inside("rg 'a|b' '/etc'", std::path::Path::new("/w")));
+        assert!(!super::reads_only_inside("cat < /etc/passwd", std::path::Path::new("/w")));
+        assert_eq!(super::refused_part("ls | xargs rm").as_deref(), Some("xargs rm"));
+    }
+
+    #[test]
+    fn quoting_does_not_hide_commands_or_writes() {
+        for command in [
+            "rg 'a' ; rm x ; echo 'b'",
+            "echo \"$(rm x)\"",
+            "echo \"`rm x`\"",
+            "echo \"${x@P}\"",
+            "echo \"a\\\" ; rm x ; echo \"",
+            "echo $'a\\'' ; rm x ; echo ''",
+            "echo (Remove-Item x)",
+            "cat <<EOF\n'\nEOF\nrm x\n'",
+            "ls # '\nrm x # '",
+            "ls 'unclosed",
+            "ls >/dev/null/../x",
+            "ls >/dev/nullx",
+            "ls 2> err.txt",
+            "ls &>out",
+            "find . -ex''ec rm {} +",
+            "rg --pre ./run x",
+            "git -c core.pager=./run log",
+            "git diff --output=x",
+            "git grep -O./run x",
+            "/tmp/evil/ls",
+            "sed -n '1w out' a",
+            "sed -i s/a/b/ a",
+            "sort -uo out in",
+            "uniq in out",
+            "date -s 10:00",
+        ] {
+            if cfg!(windows) && command.starts_with("/tmp") {
+                continue;
+            }
+            assert!(!is_read_only(command), "{command}");
         }
     }
 
