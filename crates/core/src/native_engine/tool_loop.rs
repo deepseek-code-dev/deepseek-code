@@ -295,9 +295,9 @@ pub struct ToolLoopExecutor {
     permission_interrupted: Arc<std::sync::Mutex<Option<String>>>,
     /// Notes the user attached to approvals, delivered after the tool results.
     approval_notes: Arc<std::sync::Mutex<Vec<String>>>,
-    /// User-role `<system-reminder>` messages queued by `ToolLoad` (e.g. local
-    /// OCR worker/model discovery when `OcrImage` is loaded) and injected on
-    /// the next model request.
+    /// User-role `<system-reminder>` messages queued by a tool call (e.g. local
+    /// OCR worker/model discovery when `OcrImage` is loaded, or the Vault guide)
+    /// and injected on the next model request.
     pending_tool_load_reminders: Vec<String>,
     approved_call: Option<tool_approval::ExactApproval>,
     runtime_agents: super::runtime_agents::Catalog,

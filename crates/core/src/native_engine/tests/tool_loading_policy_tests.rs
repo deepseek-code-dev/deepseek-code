@@ -1040,6 +1040,31 @@ async fn tool_load_lsp_names_its_guide_unless_the_user_disabled_it() {
 }
 
 #[test]
+fn vault_use_without_its_guide_names_it_once_unless_the_user_disabled_it() {
+    let list = json!({"command":"dc-vault list demo --json"});
+    let (_root, mut executor) = setup();
+    executor.remind_vault_guide("Bash", &json!({"command":"ls"}));
+    executor.remind_vault_guide("Browser", &json!({"code":"return 1"}));
+    executor.remind_vault_guide("Browser", &json!({"code":"return 1","args":{"a":"b"}}));
+    assert!(executor.pending_tool_load_reminders.is_empty());
+    executor.remind_vault_guide("Bash", &list);
+    executor.remind_vault_guide("Browser", &json!({"args":{"p":"vault://demo/password"}}));
+    assert_eq!(executor.pending_tool_load_reminders.len(), 1);
+    let reminder = executor.pending_tool_load_reminders.pop().unwrap();
+    assert!(reminder.contains(r#"Skill({"skill": "dc-vault"})"#), "{reminder}");
+    // Once sent, it is part of the recorded context and is not repeated.
+    executor.record_anchored("after-call:1".into(), vec![reminder]);
+    executor.remind_vault_guide("Bash", &list);
+    assert!(executor.pending_tool_load_reminders.is_empty());
+
+    let (root, mut executor) = setup();
+    let off = crate::skills::states::SkillState::Off;
+    crate::skills::states::set(root.path(), "dc-vault", off).unwrap();
+    executor.remind_vault_guide("Bash", &list);
+    assert!(executor.pending_tool_load_reminders.is_empty());
+}
+
+#[test]
 fn tool_load_ocr_image_queues_user_system_reminder() {
     let (_root, mut executor) = setup();
     let (_, output, failed) =

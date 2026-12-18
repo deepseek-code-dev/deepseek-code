@@ -24,6 +24,23 @@ fn path(root: &Path, session: &str) -> std::path::PathBuf {
         .join(format!("{:x}.json", Sha256::digest(session.as_bytes())))
 }
 
+/// The task a session gets when nothing else is bound. It is derived from the
+/// session, so `dsb` in the session's shell can use it before the first
+/// Browser call, and stays inside the exact integer range of JS.
+fn default_task(session: &str) -> i64 {
+    let digest = Sha256::digest(session.as_bytes());
+    let head = u64::from_be_bytes(digest[..8].try_into().unwrap());
+    ((head & ((1 << 52) - 1)) + 1) as i64
+}
+
+/// The task `dsb` in this session's shell should use.
+pub(super) fn shell_task(root: &Path, session: &str) -> i64 {
+    fs::read(path(root, session))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Binding>(&bytes).ok())
+        .map_or_else(|| default_task(session), |bound| bound.id)
+}
+
 pub(super) fn saved(
     root: &Path,
     session: &str,
@@ -61,11 +78,10 @@ pub(super) fn bind(
 ) -> Result<i64> {
     let path = path(root, session);
     let directory = path.parent().unwrap();
-    // Stay inside the exact integer range of JS (ToolScript / provider clients).
     let id = backend
         .host_task
         .or(requested)
-        .unwrap_or_else(|| ((uuid::Uuid::new_v4().as_u128() & ((1 << 52) - 1)) + 1) as i64);
+        .unwrap_or_else(|| default_task(session));
     fs::create_dir_all(directory)?;
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
     serde_json::to_writer(

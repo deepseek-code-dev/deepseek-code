@@ -75,7 +75,35 @@ fn browser_operation(input: &Value) -> Option<bool> {
     )
 }
 
+const GUIDE: &str = "dc-vault";
+
 impl ToolLoopExecutor {
+    /// Names the `dc-vault` skill once when the model uses the Vault without it.
+    /// The skill is not in the skill list, so a model may never look for it.
+    pub(super) fn remind_vault_guide(&mut self, name: &str, input: &Value) {
+        let uses_vault = match name {
+            "Bash" => input["command"].as_str().is_some_and(|command| {
+                command.contains("dc-vault") || command.contains("vault://")
+            }),
+            "Browser" => browser_reference(&input["args"]) != Some(false),
+            _ => false,
+        };
+        let call = format!("Skill({{\"skill\": \"{GUIDE}\"}})");
+        if !uses_vault
+            || self.turn_context.iter().any(|entry| {
+                entry.skill.as_ref().is_some_and(|skill| skill.name == GUIDE)
+                    || entry.blocks.iter().any(|block| block.contains(&call))
+            })
+            || self.pending_tool_load_reminders.iter().any(|text| text.contains(&call))
+            || !self.model_can_load_skill(GUIDE)
+        {
+            return;
+        }
+        self.pending_tool_load_reminders.push(format!(
+            "<system-reminder>You are using the Vault without its guide. Before the next Vault step, call `{call}` to load the `{GUIDE}` skill for signing in through Browser args, passing references and saving new credentials.</system-reminder>"
+        ));
+    }
+
     pub(super) fn vault_guard(&self, name: &str, input: &Value, id: &str) -> Option<Fault> {
         match name {
             "Bash" if direct_query(input["command"].as_str()?) => {}

@@ -515,3 +515,49 @@ async fn live_owned_blank_page() -> Result<()> {
     }
     result
 }
+
+#[tokio::test]
+async fn the_session_shell_uses_the_browser_task_before_and_after_binding() -> Result<()> {
+    let (b, calls) = mock().await;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let before = binding::shell_task(root, "A");
+    assert_ne!(before, binding::shell_task(root, "B"));
+    b.execute(root, "A", &json!({"code":"return 1"})).await?;
+    assert_eq!(calls.lock().unwrap()[0]["id"], before.to_string());
+    assert_eq!(binding::shell_task(root, "A"), before);
+    // A task handed over explicitly replaces the default.
+    b.execute(root, "B", &json!({"code":"return 1","task_id":72})).await?;
+    assert_eq!(binding::shell_task(root, "B"), 72);
+    Ok(())
+}
+
+#[test]
+fn a_task_set_for_a_shell_is_not_a_host_binding() {
+    let get = |pairs: &'static [(&str, &str)]| {
+        host_task(move |key| pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| v.to_string()))
+    };
+    assert_eq!(get(&[]), None);
+    assert_eq!(get(&[("DSB_TASK_ID", "7")]).as_deref(), Some("7"));
+    assert_eq!(get(&[("DSB_TASK_ID", "7"), ("DCL_SHELL_DSB_TASK_ID", "7")]), None);
+    assert_eq!(
+        get(&[("DSB_TASK_ID", "8"), ("DCL_SHELL_DSB_TASK_ID", "7")]).as_deref(),
+        Some("8")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn every_session_shell_exports_the_browser_task() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let cwd = tmp.path().to_str().unwrap();
+    let task = binding::shell_task(tmp.path(), "A").to_string();
+    for shell in ["brush", "bash"] {
+        let input = json!({"command":"sh -c 'echo task=$DSB_TASK_ID'","shell":shell});
+        let run = crate::tools::tool_bash_async(input, cwd);
+        let owner = Some((tmp.path().to_path_buf(), "A".to_owned()));
+        let out = crate::tools::background_shell::scope(owner, run).await?;
+        assert!(out.to_string().contains(&format!("task={task}")), "{shell}: {out}");
+    }
+    Ok(())
+}

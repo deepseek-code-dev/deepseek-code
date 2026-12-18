@@ -40,7 +40,7 @@ impl Backend {
         fn env(key: &str) -> Option<String> {
             std::env::var(key).ok().filter(|s| !s.is_empty())
         }
-        let task = env("DSB_TASK_ID")
+        let task = super::host_task(env)
             .map(|s| super::binding::number(&Value::String(s)))
             .transpose()?;
         if let Some(base) = env("DSB_BASE_URL") {

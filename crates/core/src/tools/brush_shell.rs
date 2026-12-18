@@ -1305,7 +1305,11 @@ pub async fn execute(
             .await
         }
     }));
-    let task = script_thread::run(run);
+    // The script runs on its own thread, which does not see this task's owner.
+    let task = script_thread::run(super::background_shell::scope(
+        super::background_shell::owner(),
+        run,
+    ));
     // The thread outlives its receiver, so a cancelled caller (an aborted turn)
     // would leave the script running. Stop it and its children instead.
     let mut guard = StopBrushOnDrop {
@@ -1451,6 +1455,13 @@ async fn build_brush_shell(
     ] {
         let _ = shell.env_mut().unset(key);
     }
+    if let Some((root, session)) = super::background_shell::owner() {
+        for (name, value) in super::browser::shell_env(&root, &session) {
+            let mut variable = brush_core::ShellVariable::new(value);
+            variable.export();
+            shell.env_mut().set_global(name, variable)?;
+        }
+    }
     Ok(shell)
 }
 
@@ -1484,6 +1495,7 @@ pub(crate) fn spawn_background_thread(
         )
         .await
     });
+    let run = super::background_shell::scope(super::background_shell::owner(), run);
     let rx = script_thread::run(super::path_scope::scope(
         allowed_roots,
         super::path_scope::with_permissions(
@@ -1570,6 +1582,7 @@ pub(crate) fn spawn_monitor_thread(
             }
         }
     };
+    let run = super::background_shell::scope(super::background_shell::owner(), run);
     let exit_rx = script_thread::run(super::path_scope::with_permissions(
         permissions,
         super::brush_mcp::scope(mcp_ctx, super::brush_todo::scope(todo_ctx, run)),

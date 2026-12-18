@@ -2479,6 +2479,9 @@ pub(crate) async fn tool_bash_async(
             }
         }
     }
+    if let Some((root, session)) = background_shell::owner() {
+        cmd.envs(browser::shell_env(&root, &session));
+    }
     if resolved.wsl.is_none() {
         if let Some(shim_dir) = crate::runtime::resolve_default_data_dir()
             .ok()

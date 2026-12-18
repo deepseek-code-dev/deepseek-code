@@ -471,8 +471,13 @@ pub async fn scope<F: Future>(context: Option<(PathBuf, String)>, future: F) -> 
     CONTEXT.scope(context, future).await
 }
 
+/// The data directory and session that own this call.
+pub(super) fn owner() -> Option<(PathBuf, String)> {
+    CONTEXT.try_with(Clone::clone).ok().flatten()
+}
+
 pub(super) fn session_environment() -> Result<Option<String>> {
-    match CONTEXT.try_with(Clone::clone).ok().flatten() {
+    match owner() {
         Some((root, session)) => crate::services::session_environment::script(&root, &session),
         None => Ok(None),
     }

@@ -860,6 +860,7 @@ impl ToolLoopExecutor {
         let cwd = self.recovery_cwd(tool_name, tool_input);
         let fault = self.recovery.observe(tool_name, tool_input, &cwd, &result);
         self.record_launched_browser(tool_name, tool_input, &result);
+        self.remind_vault_guide(tool_name, tool_input);
         let mut value = match result {
             Ok(value) => value,
             Err(error) => {

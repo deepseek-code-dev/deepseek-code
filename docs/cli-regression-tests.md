@@ -2889,3 +2889,16 @@ cargo test --locked -p deepseek-code-cli --bin dcl -- orchestration_panel mode_p
 cargo test --locked --no-fail-fast -p deepseek-code-cli --test super_agent
 cargo check --locked -p deepseek-code-desktop --all-targets
 ```
+
+### I65. Browser 与命令行 `dsb` 共用任务、Vault 技能提醒与合并步骤
+
+改动范围：`crates/core/src/tools/browser/`、`crates/core/src/tools/{mod,background_shell,brush_shell}.rs`、`crates/core/src/native_engine/tool_loop/vault.rs`、`crates/core/src/prompt/code.md`、内置 `dc-vault` 技能。
+
+1. **同一任务**：会话的 brush、系统 Bash、后台命令和 Monitor 都带 `DSB_TASK_ID`，值与 Browser 工具的任务相同，首次使用 Browser 之前也如此。先用 shell `dsb` 打开命名资料，再用 Browser 工具，应直接在同一页面执行，不报 `BROWSER_CONFIG_CONFLICT`。
+2. **宿主绑定优先**：启动 dcl 前已设置的 `DSB_TASK_ID` 不变。从会话 shell 里再启动的 dcl 使用自己的任务，不沿用外层的。
+3. **Vault 技能**：没有加载 `dc-vault` 就执行 `dc-vault` 或在 Browser `args` 里用 `vault://` 时，下一次请求带一条加载提醒，整个会话只提醒一次；用户停用该技能后不提醒。
+4. **合并步骤**：Browser 工具说明要求先一次看全控件，再把可预料的步骤写进一段脚本。
+
+```bash
+cargo test --locked -p deepseek-code-core --lib -- browser vault tool_loading brush
+```

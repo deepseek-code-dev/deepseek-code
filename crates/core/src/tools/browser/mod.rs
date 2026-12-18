@@ -63,7 +63,9 @@ pub(crate) fn definition() -> ToolDefinition {
         name: "Browser".into(),
         summary: Some("Run dsb JavaScript directly (like dsb -e); automatically start the local backend and reuse or open a visible page".into()),
         description: r#"Run JavaScript on the dsb server, like dsb -e. Pass code directly, not a file or method/steps. Use page, context, expect and browserUse. Example: await page.goto(browserUse.args.url); return {title: await page.title(), url: await page.evaluate(() => location.href)};
-The tool waits for the local backend and ensures a visible page if the task is missing. No Bash health check, log read, start or binding probe needed. Omit task_id to reuse the session binding. If unbound, send page code directly; the first call allocates and binds a task. Use one controller at a time. Set ensure_page:false for manual browserUse.start({}), attach, close or help. Verify business results. Never replay uncertain actions or shut down the shared service."#.into(),
+The tool waits for the local backend and ensures a visible page if the task is missing. No Bash health check, log read, start or binding probe needed. Omit task_id to reuse the session binding. If unbound, send page code directly; the first call allocates and binds a task. Use one controller at a time. Set ensure_page:false for manual browserUse.start({}), attach, close or help. For a named profile or X display, first send browserUse.start({profile, display}) that way. dsb in this session's shell uses the same task; prefer this tool, since only its args take Vault references.
+Each call costs a model turn, so put every step you can predict into one script. First return all the controls you need (role, name, checked). Then fill, select and continue in a single script with getByRole/getByLabel locators, expect between pages and a check of the result at the end. Split only where you must decide: sign-in, CAPTCHA, unknown dialogs, or before submitting. Element indexes go stale when the page changes. Return only the fields you need instead of truncating page dumps.
+Verify business results. Never replay uncertain actions or shut down the shared service."#.into(),
         input_schema: json!({"type":"object","additionalProperties":false,"required":["code"],"properties":{
             "description":{"type":"string","description":"Give the user a short label for what this script does. The label and code are visible; never include secrets in either."},
             "code":{"type":"string","minLength":1,"description":"Async JavaScript body, up to 1 MiB. To save a newly issued credential on a bound HTTPS page use exactly browserUse.saveToVault() with only args {origin,selector,name,field} and optional description. See dc-vault. Never return secrets."},
@@ -74,6 +76,26 @@ The tool waits for the local backend and ensures a visible page if the task is m
             "task_id":{"description":"Only for initial handoff of an owned task. Use a decimal string for long IDs.","anyOf":[{"type":"string"},{"type":"integer"}]}
         }}),
     }
+}
+
+const TASK_ENV: &str = "DSB_TASK_ID";
+/// Marks a `DSB_TASK_ID` as set for a session's shell, so a dcl started there
+/// does not take it for its own host binding.
+const SHELL_TASK_ENV: &str = "DCL_SHELL_DSB_TASK_ID";
+
+fn host_task(get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    get(TASK_ENV).filter(|task| get(SHELL_TASK_ENV).as_ref() != Some(task))
+}
+
+/// Variables that make `dsb` in a session's shell use the same task as the
+/// Browser tool. Empty when the host bound a task itself.
+pub(crate) fn shell_env(root: &Path, session: &str) -> Vec<(&'static str, String)> {
+    let get = |key: &str| std::env::var(key).ok().filter(|value| !value.is_empty());
+    if host_task(get).is_some() {
+        return Vec::new();
+    }
+    let task = binding::shell_task(root, session).to_string();
+    vec![(TASK_ENV, task.clone()), (SHELL_TASK_ENV, task)]
 }
 
 pub(crate) const UNBOUND: &str = "Task binding: unbound. Send page code directly; the first call allocates and binds a new task.";
