@@ -707,13 +707,31 @@ impl FileMemory {
                 .parent()
                 .and_then(|parent| parent.canonicalize().ok());
             if batch_read {
-                // A batched Read uses the workspace reader, not managed version receipts.
-                ensure!(
-                    !under_deploy(&normalized)
-                        && !under_deploy(&resolved)
-                        && !real_parent.as_deref().is_some_and(under_deploy),
-                    "Read deployment memory one file at a time with file_path"
-                );
+                // A batched Read uses the workspace reader, not managed version
+                // receipts, so an update still needs its own complete Read.
+                if under_deploy(&normalized)
+                    || under_deploy(&resolved)
+                    || real_parent.as_deref().is_some_and(under_deploy)
+                {
+                    let same = |left: Option<&Path>, right: &Path| {
+                        left.is_some_and(|left| dunce::simplified(left) == dunce::simplified(right))
+                    };
+                    let real = deploy.canonicalize().unwrap_or_else(|_| deploy.clone());
+                    ensure!(
+                        same(normalized.parent(), &deploy)
+                            && (same(resolved.parent(), &real) || same(resolved.parent(), &deploy)),
+                        "Use a file directly in the deployment memory directory"
+                    );
+                    let name = normalized
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .context("Invalid memory filename")?;
+                    ensure!(
+                        name == "MEMORY.md" || crate::memory::files::valid_filename(name),
+                        "Invalid memory filename"
+                    );
+                    self.check_deploy_access(tool, name)?;
+                }
                 continue;
             }
             let profile_tail = profile_relative(&root, &absolute);
@@ -1913,7 +1931,22 @@ mod tests {
         }
         let refused = memory.target("Edit", &json!({"file_path":index}), "");
         assert_eq!(refused.unwrap_err().to_string(), DEPLOY_INDEX_NOTICE);
-        assert!(memory.target("Read", &json!({"files":[read]}), "").is_err());
+        // Several files can be read at once, under the rules of a single read.
+        let batch = |paths: &[PathBuf]| {
+            let files: Vec<_> = paths.iter().map(|path| json!({"file_path":path})).collect();
+            memory.target("Read", &json!({"files":files}), "")
+        };
+        let ordinary = memory.context.paths.data_dir.join("notes.md");
+        assert_eq!(batch(&[index.clone(), file.clone(), ordinary])?, None);
+        for path in [dir.join("nested/x.md"), dir.join("notes.txt"), dir.clone()] {
+            assert!(batch(&[index.clone(), path]).is_err());
+        }
+        let mut cfg = config(&memory.context)?;
+        cfg.deploy_enabled = false;
+        save_config(&memory.context, &cfg)?;
+        assert!(batch(&[index.clone()]).is_err());
+        cfg.deploy_enabled = true;
+        save_config(&memory.context, &cfg)?;
         for path in [dir.join("../deploy/service.md"), dir.join("nested/x.md")] {
             assert!(memory
                 .target("Read", &json!({"file_path":path}), "")
