@@ -8,6 +8,17 @@ use std::{path::Path, sync::Arc};
 pub trait RecordingPolicies {
     fn recording_root(&self) -> &Path;
     fn recording_policy_and_parent(&self, session: &str) -> (Option<Policy>, Option<String>);
+    /// The role a child session was started with.
+    fn session_role(&self, _session: &str) -> Option<String> {
+        None
+    }
+}
+
+fn saved_role(session: &super::SessionDb) -> Option<String> {
+    session
+        .read(|r| r.setting(super::settings::MEMORY_AGENT))
+        .ok()
+        .flatten()
 }
 
 impl super::SessionDb {
@@ -87,6 +98,9 @@ impl RecordingPolicies for Stores {
             lineage.get(1).map(|(id, _)| id.clone()),
         )
     }
+    fn session_role(&self, session: &str) -> Option<String> {
+        saved_role(&self.open_session(session).ok()?)
+    }
 }
 
 impl RecordingPolicies for DbManager {
@@ -150,6 +164,12 @@ impl RecordingPolicies for super::ExecutorHistory {
             Self::Shared(db, _) => db.recording_policy_and_parent(id),
         }
     }
+    fn session_role(&self, id: &str) -> Option<String> {
+        match self {
+            Self::Session(s) if s.id() == id => saved_role(s),
+            _ => None,
+        }
+    }
 }
 impl<D: RecordingPolicies> RecordingPolicies for Arc<D> {
     fn recording_root(&self) -> &Path {
@@ -157,5 +177,8 @@ impl<D: RecordingPolicies> RecordingPolicies for Arc<D> {
     }
     fn recording_policy_and_parent(&self, session: &str) -> (Option<Policy>, Option<String>) {
         self.as_ref().recording_policy_and_parent(session)
+    }
+    fn session_role(&self, session: &str) -> Option<String> {
+        self.as_ref().session_role(session)
     }
 }

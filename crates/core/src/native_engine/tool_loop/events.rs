@@ -120,6 +120,18 @@ pub enum EngineEvent {
         parent_tool_use_id: String,
         sequence: u64,
     },
+    /// A step of a Checkpoint Operator, for display under the Supervisor's
+    /// call that runs it. The Operator's own session keeps the record.
+    OperatorCall {
+        parent_tool_use_id: String,
+        /// 1-based position within this segment.
+        sequence: usize,
+        tool_use_id: String,
+        tool_name: String,
+        tool_input: Value,
+        /// The output and whether it is an error, once the call has finished.
+        result: Option<(String, bool)>,
+    },
     /// Links an executor tool occurrence (`tool_use_id`) to the originating
     /// `model_requests.id` and provider-emitted `provider_call_id`.
     ToolCallRequestLink {

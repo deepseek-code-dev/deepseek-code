@@ -323,6 +323,8 @@ pub(super) struct OperatorLaunch {
 pub(super) struct PreparedChild {
     context: ServiceContext,
     id: String,
+    /// The stored message that carries the child's prompt.
+    prompt_message: String,
     agent_type: String,
     child: ToolLoopExecutor,
     receiver: tokio::sync::mpsc::Receiver<EngineEvent>,
@@ -837,6 +839,7 @@ impl ToolLoopExecutor {
         input: &Value,
         tool_use_id: Option<&str>,
         mode: &str,
+        prompt_message: Option<&str>,
     ) -> Result<Option<crate::native_engine::child_session::InvocationGuard>> {
         let parent = self.conv_id.as_deref().context("Child owner unavailable")?;
         crate::native_engine::child_session::record_child_invocation(
@@ -847,6 +850,7 @@ impl ToolLoopExecutor {
             tool_use_id,
             self.parent_message_id.as_deref(),
             mode,
+            prompt_message,
         )
     }
 
@@ -896,7 +900,7 @@ impl ToolLoopExecutor {
             Box::pin(self.prepare_child(input, Some(schema), Some(vec![]), None, ChildKind::MemoryReview))
                 .await?;
         let invocation =
-            self.record_child_invocation(&prepared.context, &prepared.id, input, Some(&id), mode)?;
+            self.record_child_invocation(&prepared.context, &prepared.id, input, Some(&id), mode, None)?;
         let cleanup_root = self
             .search_config_path
             .as_deref()
@@ -991,7 +995,7 @@ impl ToolLoopExecutor {
                 "Child belongs to another owner"
             );
             let mut invocation =
-                self.record_child_invocation(&context, id, &input, tool_use_id, "foreground")?;
+                self.record_child_invocation(&context, id, &input, tool_use_id, "foreground", None)?;
             let result =
                 Box::pin(self.resume_owned_child(id, input["prompt"].as_str(), false)).await;
             if let Some(invocation) = &mut invocation {
@@ -1022,6 +1026,7 @@ impl ToolLoopExecutor {
             &input,
             tool_use_id,
             "foreground",
+            Some(&prepared.prompt_message),
         )?;
         if web_research {
             prepared.child.raw_web_fetch = true;
@@ -1378,6 +1383,7 @@ impl ToolLoopExecutor {
             input,
             Some(tool_use_id),
             "foreground",
+            Some(&prepared.prompt_message),
         )?;
         let result = Box::pin(self.run_owned_child(
             prepared.context,
@@ -1445,7 +1451,7 @@ impl ToolLoopExecutor {
             },
             None => match &operator {
                 Some(launch) => agents::Definition {
-                    id: "operator".into(),
+                    id: crate::orchestration::checkpoint::task::OPERATOR_AGENT.into(),
                     description: "Does the work of a Checkpoint task".into(),
                     system_prompt: crate::orchestration::checkpoint::task::OPERATOR_PROMPT
                         .trim()
@@ -1671,7 +1677,7 @@ impl ToolLoopExecutor {
                 &definition.id,
             )
         })?;
-        sessions.append_prompt(&id, prompt, "delegation")?;
+        let prompt_message = sessions.append_prompt(&id, prompt, "delegation")?;
         let (events, receiver) = tokio::sync::mpsc::channel(500);
         let web_fetch = definition.id.eq_ignore_ascii_case(agents::WEB_FETCH);
         // `web-fetch` only has WebFetch and does not need the parent's ~25k
@@ -1859,6 +1865,7 @@ impl ToolLoopExecutor {
             model,
             context,
             id,
+            prompt_message,
             agent_type: definition.id.clone(),
             child,
             receiver,

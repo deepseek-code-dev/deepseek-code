@@ -22,6 +22,8 @@ pub(super) struct ChildTranscript {
     collect_web_evidence: bool,
     /// Evidence of a Checkpoint Operator segment.
     pub(super) segment: Option<std::sync::Arc<crate::orchestration::checkpoint::evidence::SegmentLog>>,
+    /// Operator steps to show in the Supervisor's session.
+    steps: Vec<EngineEvent>,
     last_preview: Instant,
 }
 
@@ -47,6 +49,7 @@ impl ChildTranscript {
             request_links: HashMap::new(),
             arguments: HashMap::new(),
             evidence_ids: HashSet::new(),
+            steps: Vec::new(),
             last_preview: Instant::now(),
         };
         transcript.persist()?;
@@ -96,7 +99,8 @@ impl ChildTranscript {
     }
 
     pub async fn process(&mut self, event: EngineEvent) -> Result<()> {
-        if let Some(event) = self.reduce(event)? {
+        let progress = self.reduce(event)?;
+        for event in std::mem::take(&mut self.steps).into_iter().chain(progress) {
             let _ = self.state.event_tx.send(event).await;
         }
         Ok(())
@@ -107,6 +111,19 @@ impl ChildTranscript {
             self.process(event).await?;
         }
         Ok(())
+    }
+
+    fn step(&mut self, id: &str, name: &str, input: &Value, result: Option<(String, bool)>) {
+        if let Some(segment) = &self.segment {
+            self.steps.push(EngineEvent::OperatorCall {
+                parent_tool_use_id: segment.call().to_owned(),
+                sequence: segment.sequence(id),
+                tool_use_id: id.to_owned(),
+                tool_name: name.to_owned(),
+                tool_input: input.clone(),
+                result,
+            });
+        }
     }
 
     fn reduce(&mut self, event: EngineEvent) -> Result<Option<EngineEvent>> {
@@ -213,6 +230,9 @@ impl ChildTranscript {
             EngineEvent::ToolArgDelta { tool_use_id, delta } => {
                 self.state.streamed(&delta);
                 let id = format!("{}:{tool_use_id}", self.assistant_id);
+                if let Some(segment) = &self.segment {
+                    segment.sequence(&id);
+                }
                 let mut row = self.tool(&id, "");
                 let input = self.arguments.entry(id.clone()).or_default();
                 input.push_str(&delta);
@@ -232,6 +252,7 @@ impl ChildTranscript {
                 row.name = tool_name.clone();
                 if row.output.is_none() {
                     row.input = Some(tool_input.to_string());
+                    self.step(&id, &tool_name, &tool_input, None);
                 }
                 self.save_tool(&row)?;
                 self.tools.insert(id, row);
@@ -272,6 +293,7 @@ impl ChildTranscript {
                 {
                     return Ok(None);
                 }
+                self.step(&id, &tool_name, &tool_input, Some((output.clone(), is_error)));
                 row.name = tool_name.clone();
                 row.input = input;
                 row.output = Some(output);

@@ -47,7 +47,7 @@ enum Update {
     Text(String),
     Notice(String),
     Inspection(String, String),
-    Copy(usize, String, String),
+    Copy(String, String, String),
     Styled(Vec<change_view::Line>),
     FileSummary(Vec<change_view::Line>, Vec<super::file_review::File>),
     /// A tool result with hidden lines: the short form to show, and the full
@@ -4501,7 +4501,7 @@ mod tests {
         frame.start_call(
             &mut state,
             id.into(),
-            change_view::running_tool_call("Read(notes)", None),
+            change_view::running_tool_call("Read(notes)", None::<usize>),
             false,
         );
         assert!(
@@ -4634,7 +4634,7 @@ mod tests {
         assert_eq!(state.phase, Phase::Idle);
         assert_eq!(state.activity, "Composing");
         for id in ["one", "two"] {
-            frame.start_call(&mut state, id.into(), change_view::running_tool_call(id, None), false);
+            frame.start_call(&mut state, id.into(), change_view::running_tool_call(id, None::<usize>), false);
             assert!(state.status_line().ends_with("· executing)"));
         }
         state.end_call("two");
@@ -4660,7 +4660,7 @@ mod tests {
             frame.start_call(
                 &mut state,
                 id.into(),
-                change_view::running_tool_call(id, None),
+                change_view::running_tool_call(id, None::<usize>),
                 false,
             );
         }
@@ -5830,14 +5830,14 @@ mod tests {
         let mut state = State::new("ask".into());
         let mut frame = Frame::default();
         state.detail("one".into(), "Node".into(), "console.log(42)".into());
-        frame.start_call(&mut state, "one".into(), change_view::running_tool_call("Node", None), true);
+        frame.start_call(&mut state, "one".into(), change_view::running_tool_call("Node", None::<usize>), true);
         state.activity = "Working".into();
         assert!(state.running_command());
         assert!(!state.status_line().contains("console.log"));
         state.end_call("one");
         assert!(!state.running_command());
         state.detail("two".into(), "NodeInfo".into(), "query".into());
-        frame.start_call(&mut state, "two".into(), change_view::running_tool_call("Node", None), false);
+        frame.start_call(&mut state, "two".into(), change_view::running_tool_call("Node", None::<usize>), false);
         assert!(!state.running_command());
     }
 
@@ -6268,6 +6268,9 @@ pub struct TurnDisplay {
     change_details: std::collections::BTreeMap<String, Vec<change_view::Line>>,
     /// The session-wide numbers of this turn's shell commands.
     numbers: std::collections::HashMap<String, usize>,
+    /// A Checkpoint Operator's steps: the Supervisor's call and the position
+    /// under it. They take no number of their own.
+    steps: std::collections::HashMap<String, (String, usize)>,
     /// Notices recorded so tests can assert rendering without a terminal.
     #[cfg(test)]
     notices: Vec<String>,
@@ -6371,6 +6374,7 @@ impl TurnDisplay {
             changes: Default::default(),
             change_details: Default::default(),
             numbers: Default::default(),
+            steps: Default::default(),
             #[cfg(test)]
             notices: Vec::new(),
             deferred_background: None,
@@ -6542,6 +6546,49 @@ impl TurnDisplay {
             self.fallback.before_text(text);
         }
     }
+    fn assign_number(&mut self, id: &str) -> String {
+        if !self.steps.contains_key(id) {
+            let next = self.numbers.values().copied().max().unwrap_or(0) + 1;
+            self.numbers.entry(id.to_owned()).or_insert(next);
+        }
+        self.number(id).unwrap_or_default()
+    }
+    fn number(&self, id: &str) -> Option<String> {
+        match self.order(id) {
+            (0, _) => None,
+            (number, 0) => Some(number.to_string()),
+            (number, step) => Some(format!("{number}-{step}")),
+        }
+    }
+    /// The call's number and, for an Operator's step, its position under it.
+    fn order(&self, id: &str) -> (usize, usize) {
+        let (call, step) = match self.steps.get(id) {
+            Some((parent, step)) => (parent.as_str(), *step),
+            None => (id, 0),
+        };
+        (self.numbers.get(call).copied().unwrap_or(0), step)
+    }
+    /// A step of a Checkpoint Operator, shown like a call of the session but
+    /// numbered under the Supervisor's call: `#9-2`.
+    pub fn operator_call(
+        &mut self,
+        parent: &str,
+        step: usize,
+        id: &str,
+        name: &str,
+        input: &Value,
+        result: Option<(&str, bool)>,
+    ) {
+        // Plain output already names each step through the agent's progress.
+        if self.live.is_none() || !self.numbers.contains_key(parent) {
+            return;
+        }
+        self.steps.insert(id.to_owned(), (parent.to_owned(), step));
+        match result {
+            Some((output, failed)) => self.tool_finished(id, name, input, output, failed),
+            None => self.tool_started(id, name, input),
+        }
+    }
     pub fn tool_started(&mut self, id: &str, name: &str, input: &Value) {
         self.tool_started_named(id, name, input, None);
     }
@@ -6554,17 +6601,19 @@ impl TurnDisplay {
         if richer || !self.started_inputs.contains_key(id) {
             self.started_inputs.insert(id.to_owned(), input.clone());
         }
+        let number = match self.live {
+            Some(_) => self.assign_number(id),
+            None => String::new(),
+        };
         if let Some(live) = &self.live {
             if super::presentation::current().compact && !self.finished.contains_key(id) {
                 if let Some(mut lines) =
                     super::tool_view::compact::expanded_shell_header(name, input, false)
                 {
                     change_view::mark_running(&mut lines[0]);
-                    let next = self.numbers.values().copied().max().unwrap_or(0) + 1;
-                    let number = *self.numbers.entry(id.to_owned()).or_insert(next);
                     let _ = live.updates.send(Update::ShellCommand(
                         id.to_owned(),
-                        super::tool_view::numbered(lines, Some(number)),
+                        super::tool_view::numbered(lines, Some(&number)),
                     ));
                 }
             }
@@ -6586,8 +6635,6 @@ impl TurnDisplay {
             // The call is printed once, with its result, when it finishes; the
             // status line names what is running meanwhile.
             let label = super::tool_view::display_label(name, input, self.workspace.as_deref(), title);
-            let next = self.numbers.values().copied().max().unwrap_or(0) + 1;
-            let number = *self.numbers.entry(id.to_owned()).or_insert(next);
             let header = change_view::running_tool_call(&label, Some(number));
             live.tool_started(id, header, shell);
             let activity = super::tool_view::task_output_activity(name, input)
@@ -6638,8 +6685,7 @@ impl TurnDisplay {
             id.to_owned(),
             (name.into(), effective_input.clone(), digest, failed),
         );
-        let next = self.numbers.values().copied().max().unwrap_or(0) + 1;
-        self.numbers.entry(id.to_owned()).or_insert(next);
+        let number = self.assign_number(id);
         if !failed {
             if let Ok(value) = serde_json::from_str::<Value>(output) {
                 let change = &value["file_change"];
@@ -6658,7 +6704,9 @@ impl TurnDisplay {
             }
         }
         if let Some(live) = &self.live {
-            if let Some(todos) = super::todos::from_tool(name, &effective_input, output, failed) {
+            if let Some(todos) = super::todos::from_tool(name, &effective_input, output, failed)
+                .filter(|_| !self.steps.contains_key(id))
+            {
                 let _ = live.updates.send(Update::Todos(todos));
             }
             let previous = self.tools.remove(id);
@@ -6669,7 +6717,7 @@ impl TurnDisplay {
                 self.default_finished(live, id, name, &effective_input, output, failed, elapsed);
             }
             let _ = live.updates.send(Update::Copy(
-                self.numbers[id],
+                number,
                 super::tool_view::copy_command(name, &effective_input),
                 super::tool_view::named_result_text(name, output),
             ));
@@ -6690,7 +6738,7 @@ impl TurnDisplay {
             return;
         }
         let mut pending: Vec<_> = self.tools.keys().cloned().collect();
-        pending.sort_by_key(|id| self.numbers[id]);
+        pending.sort_by_key(|id| self.order(id));
         for id in pending {
             if let Some(viewer) = &self.viewer {
                 match viewer.read(|history| history.finished_occurrence(&id)) {
@@ -6748,7 +6796,7 @@ impl TurnDisplay {
             let display_lines = super::tool_view::numbered(
                 change_view::change_in_workspace(output, failed, self.workspace.as_deref())
                     .unwrap_or_else(|| lines.clone()),
-                self.numbers.get(id).copied(),
+                self.number(id),
             );
             // Summary plus four diff rows; a click, where the terminal reports one,
             // shows the diff. Ctrl+O has the full text regardless.
@@ -6762,7 +6810,8 @@ impl TurnDisplay {
             }
         } else {
             let label_input = effective_input;
-            let number = self.numbers.get(id).copied();
+            let number = self.number(id);
+            let number = number.as_deref();
             let title = self.tool_titles.get(id).map(String::as_str);
             let short = super::tool_view::numbered(
                 super::tool_view::titled(
@@ -6797,7 +6846,9 @@ impl TurnDisplay {
                     ),
                     number,
                 );
-                if let Some(task) = super::tool_view::shell_receipt(name, output, failed) {
+                if let Some(task) = super::tool_view::shell_receipt(name, output, failed)
+                    .filter(|_| !self.steps.contains_key(id))
+                {
                     let _ = live.updates.send(Update::BackgroundFinished(
                         id.into(),
                         name.into(),
@@ -6844,7 +6895,8 @@ impl TurnDisplay {
         );
         let display = tool_view::display_receipt(name, output, self.viewer.as_ref());
         let title = self.tool_titles.get(id).map(String::as_str);
-        let number = self.numbers.get(id).copied();
+        let number = self.number(id);
+        let number = number.as_deref();
         let numbered =
             |lines| tool_view::numbered(tool_view::titled(lines, name, title, failed), number);
         let workspace = self.workspace.as_deref();
@@ -6864,7 +6916,9 @@ impl TurnDisplay {
             elapsed,
             workspace,
         ));
-        if let Some(task) = tool_view::shell_receipt(name, output, failed) {
+        if let Some(task) = tool_view::shell_receipt(name, output, failed)
+            .filter(|_| !self.steps.contains_key(id))
+        {
             let _ = live.updates.send(Update::BackgroundFinished(
                 id.into(),
                 name.into(),
@@ -7290,6 +7344,54 @@ mod completion_tests {
         assert!(screen.logged[0]
             .1
             .contains("Thought for 1s 2 lines (click to expand)"));
+    }
+
+    #[test]
+    fn operator_steps_are_numbered_under_the_supervisors_call() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut display =
+            TurnDisplay::new(false, "ask", &temp.path().join("keys.json"), vec![]).unwrap();
+        let (send, receive) = mpsc::channel();
+        let (_, actions) = async_mpsc::unbounded_channel();
+        display.live = Some(LiveTurn {
+            controls: LiveControls { updates: send },
+            actions,
+            worker: None,
+        });
+        let task = serde_json::json!({"goal":"g"});
+        let shell = serde_json::json!({"command":"ls"});
+        display.tool_started("read", "Read", &serde_json::json!({"file_path":"a"}));
+        display.tool_started("start", "OperatorStart", &task);
+        display.operator_call("start", 1, "child:a", "Bash", &shell, None);
+        display.operator_call("start", 2, "child:b", "Bash", &shell, None);
+        // A step of a call this view never showed is not guessed at.
+        display.operator_call("elsewhere", 1, "child:x", "Bash", &shell, None);
+        display.operator_call("start", 1, "child:a", "Bash", &shell, Some(("out", false)));
+        let todos = serde_json::json!({"todos":[{"content":"step","status":"pending"}]});
+        display.operator_call("start", 3, "child:t", "TodoWrite", &todos, Some(("{}", false)));
+        // The Operator's steps take no number from the session's own calls.
+        display.tool_finished("start", "OperatorStart", &task, "Check 1", false);
+        display.tool_started("next", "Bash", &shell);
+        display.finish_interrupted_calls();
+        let (mut running, mut finished) = (Vec::new(), Vec::new());
+        for update in receive.try_iter() {
+            match update {
+                Update::ToolStarted(_, line, _) => running.push(change_view::plain(&[line])),
+                Update::Finished(_, _, _, short, _) => {
+                    finished.push(change_view::plain(&short[..1]))
+                }
+                Update::Todos(_) => panic!("the Operator's checklist replaced the session's"),
+                _ => {}
+            }
+        }
+        let starts = |rows: &[String], marks: &[&str]| {
+            assert_eq!(rows.len(), marks.len(), "{rows:?}");
+            for (row, mark) in rows.iter().zip(marks) {
+                assert!(row.contains(&format!("{mark} ")), "{mark}: {rows:?}");
+            }
+        };
+        starts(&running, &["#1", "#2", "#2-1", "#2-2", "#3"]);
+        starts(&finished, &["#2-1", "#2-3", "#2", "#1", "#2-2", "#3"]);
     }
 
     #[test]

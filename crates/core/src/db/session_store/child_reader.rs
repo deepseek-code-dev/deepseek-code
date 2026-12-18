@@ -90,7 +90,54 @@ impl DbManager {
     }
 }
 
+/// One tool call of a Checkpoint Operator. `sequence` counts from 1 within the
+/// Supervisor's call that ran it.
+#[derive(Debug, Clone)]
+pub struct OperatorCall {
+    pub sequence: usize,
+    pub tool: crate::db::message_repo::ToolCallRow,
+}
+
 impl SessionDb {
+    /// What the Operator did under one `OperatorStart` or `OperatorCheck`,
+    /// read from the Operator's own session.
+    pub fn operator_calls(&self, tool_use_id: &str) -> Result<Vec<OperatorCall>> {
+        let invocations = self.saved_invocations()?;
+        let Some((incarnation, run)) = invocations
+            .iter()
+            .rev()
+            .find(|(_, inv)| inv.tool_use_id == tool_use_id)
+        else {
+            return Ok(Vec::new());
+        };
+        let Some(prompt) = run.prompt_message_id.as_deref() else {
+            return Ok(Vec::new());
+        };
+        let Some(child) = self.stores.selected_child(&run.child_session_id, incarnation)? else {
+            return Ok(Vec::new());
+        };
+        let prompts: std::collections::HashSet<_> = invocations
+            .iter()
+            .filter_map(|(_, inv)| inv.prompt_message_id.as_deref())
+            .collect();
+        child.read(|history| {
+            let mut calls = Vec::new();
+            let messages = history.messages()?;
+            for message in messages
+                .iter()
+                .skip_while(|message| message.id != prompt)
+                .skip(1)
+                .take_while(|message| !prompts.contains(message.id.as_str()))
+            {
+                for tool in history.tools(&message.id)? {
+                    let sequence = calls.len() + 1;
+                    calls.push(OperatorCall { sequence, tool });
+                }
+            }
+            Ok(calls)
+        })
+    }
+
     fn saved_invocations(&self) -> Result<Vec<(String, Invocation)>> {
         self.read_invocations("SELECT attempt_key,child_incarnation,invocation FROM deepseek_code_child_invocations ORDER BY rowid")
     }

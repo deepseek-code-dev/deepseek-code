@@ -63,6 +63,9 @@ pub struct RequestOptions {
         std::time::Instant,
     )>,
     pub session_id: Option<String>,
+    /// The session the request is logged under when it is not `session_id`:
+    /// a Checkpoint Operator's requests belong to its Supervisor's log.
+    pub log_session: Option<String>,
     pub compact: bool,
     pub recording: Option<super::request_recording::RecordingContext>,
     pub purpose: String,
@@ -105,6 +108,12 @@ impl RequestOptions {
         let Some(session) = session else { return (options,None) };
         let (policy, parent) = db.recording_policy_and_parent(session);
         options.settings_root = Some(db.recording_root().into());
+        if parent.is_some()
+            && db.session_role(session).as_deref()
+                == Some(crate::orchestration::checkpoint::task::OPERATOR_AGENT)
+        {
+            options.log_session = parent.clone();
+        }
         if policy.unwrap_or_default().enabled_at(db.recording_root()) {
             if purpose=="main" && parent.is_some() {options.purpose="subagent".into();}
             options.recording = Some(super::request_recording::RecordingContext {
@@ -113,6 +122,11 @@ impl RequestOptions {
             });
         }
         (options,parent)
+    }
+
+    /// The session whose records and request headers this request joins.
+    pub(super) fn logged_session(&self) -> Option<&str> {
+        self.log_session.as_deref().or(self.session_id.as_deref())
     }
 
     pub fn with_purpose(mut self, purpose: &str) -> Self {

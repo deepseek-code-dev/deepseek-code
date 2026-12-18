@@ -6,7 +6,7 @@ use crate::db::session_store::{settings, SessionDb};
 use crate::orchestration::checkpoint::{
     config::{is_gpt, GPT_OPERATOR_REMINDER_TOKENS},
     evidence::{add_changes, baseline, CommandRun, Evidence, SegmentLog},
-    task::{reported_status, CheckInput, Outcome, StartInput, START_TOOL},
+    task::{reported_status, CheckInput, Outcome, StartInput, OPERATOR_AGENT, START_TOOL},
     CheckpointConfig, Task,
 };
 use anyhow::{ensure, Context, Result};
@@ -280,7 +280,7 @@ impl ToolLoopExecutor {
                 "The session is in plan mode, so the Operator cannot change anything. Present the plan to the user and ask them to leave plan mode"
             );
         }
-        let log = Arc::new(SegmentLog::default());
+        let log = Arc::new(SegmentLog::for_call(tool_use_id));
         let launch = self.operator_launch(&task, config, log.clone()).await?;
         let calls = launch.run.calls;
         let previous = task
@@ -291,7 +291,7 @@ impl ToolLoopExecutor {
         let description = format!("Operator: {}", task.goal.lines().next().unwrap_or_default());
         let input = json!({
             "prompt": task.operator_message(),
-            "agent_type": "operator",
+            "agent_type": OPERATOR_AGENT,
             "description": description.chars().take(80).collect::<String>(),
         });
         let prepared =

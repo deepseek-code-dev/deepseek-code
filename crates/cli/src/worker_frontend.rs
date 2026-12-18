@@ -1584,6 +1584,16 @@ fn render(display: &mut TurnDisplay, event: &Value) -> Result<()> {
                 .as_u64()
                 .map(std::time::Duration::from_millis),
         ),
+        "operator_call" => display.operator_call(
+            text("parent_id"),
+            event["sequence"].as_u64().unwrap_or(0) as usize,
+            text("id"),
+            text("name"),
+            &event["input"],
+            event["output"]
+                .as_str()
+                .map(|output| (output, event["is_error"] == true)),
+        ),
         "agent_progress" => display.agent_progress(
             serde_json::from_value(event["address"].clone()).ok(),
             text("session_id"),

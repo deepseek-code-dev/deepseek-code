@@ -464,6 +464,7 @@ impl ToolLoopExecutor {
         } else if let Some(pool) = self.provider.codex_pool() {
             options.codex_pool = pool;
         }
+        let log_session = options.log_session.clone();
         let mut sockets = super::super::codex_websocket::Turn::new(&options);
         self.openai_client.request_options = options.clone();
         self.anthropic_client.request_options = options;
@@ -474,7 +475,8 @@ impl ToolLoopExecutor {
         self.restore_request_context().await?;
         let identity =
             super::super::request_identity::TurnIdentity::new(self.conv_id.clone(), parent_session)
-                .with_cache_scope(self.prompt_cache_scope.clone());
+                .with_cache_scope(self.prompt_cache_scope.clone())
+                .logged_under(log_session);
         let result = identity
             .scope(crate::performance::retry_events::scope(
                 self.event_tx.clone(),

@@ -10,6 +10,8 @@ use std::fmt::Write;
 
 pub const START_TOOL: &str = "OperatorStart";
 pub const CHECK_TOOL: &str = "OperatorCheck";
+/// The agent type an Operator session is bound to.
+pub const OPERATOR_AGENT: &str = "operator";
 pub const OPERATOR_PROMPT: &str = include_str!("operator.md");
 const SUPERVISOR_PROMPT: &str = include_str!("supervisor.md");
 /// Checks in a row without progress that pause a task.

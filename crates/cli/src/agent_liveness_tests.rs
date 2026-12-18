@@ -107,6 +107,7 @@ impl Fixture {
                         mode: "foreground".into(),
                         status: "starting".into(),
                         description: description.into(),
+                        prompt_message_id: None,
                     },
                 )
             })

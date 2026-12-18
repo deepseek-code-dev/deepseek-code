@@ -407,7 +407,7 @@ pub(super) fn mark_running(line: &mut Line) {
     }
 }
 
-pub(crate) fn running_tool_call(label: &str, number: Option<usize>) -> Line {
+pub(crate) fn running_tool_call(label: &str, number: Option<impl std::fmt::Display>) -> Line {
     let mut line = tool_call(label, "", false);
     mark_running(&mut line);
     if let Some(number) = number {
@@ -442,7 +442,7 @@ pub fn tool_call(label: &str, detail: &str, failed: bool) -> Line {
     Line(spans)
 }
 /// Puts a shell command's number left of its header: `● #3 Bash(ls -la)`.
-pub fn number_header(line: &mut Line, number: usize) {
+pub fn number_header(line: &mut Line, number: impl std::fmt::Display) {
     let at = usize::from(
         line.0
             .first()

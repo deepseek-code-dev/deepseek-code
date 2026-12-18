@@ -458,6 +458,7 @@ fn history_nested_replay_full_partial_clear_and_worker_address() -> Result<()> {
                 mode: "owned".into(),
                 status: "done".into(),
                 description: "fixture".into(),
+                prompt_message_id: None,
             },
         )
     })?;

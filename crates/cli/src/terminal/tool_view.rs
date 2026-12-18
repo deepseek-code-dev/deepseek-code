@@ -24,7 +24,8 @@ pub fn task_output_activity(name: &str, input: &Value) -> Option<&'static str> {
 }
 
 /// The numbered form of a call's lines: `● #3 Bash(ls -la)`.
-pub fn numbered(mut lines: Vec<Line>, number: Option<usize>) -> Vec<Line> {
+/// An Operator's step is numbered under its Supervisor's call: `#9-2`.
+pub fn numbered(mut lines: Vec<Line>, number: Option<impl std::fmt::Display>) -> Vec<Line> {
     if let (Some(number), Some(first)) = (number, lines.first_mut()) {
         change_view::number_header(first, number);
     }

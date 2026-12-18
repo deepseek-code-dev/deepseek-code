@@ -331,7 +331,7 @@ impl Attempt {
         request: &reqwest::Request,
         streaming: bool,
     ) -> Result<Option<Self>> {
-        let (Some(context), Some(session)) = (&options.recording, &options.session_id) else {
+        let (Some(context), Some(session)) = (&options.recording, options.logged_session()) else {
             return Ok(None);
         };
         let root = context.root.join("diagnostics/request-records");
@@ -373,9 +373,14 @@ impl Attempt {
         url.set_fragment(None);
         let _ = url.set_username("");
         let _ = url.set_password(None);
+        // The log is the Supervisor's; its Operator's steps say so.
+        let purpose = match options.purpose.as_str() {
+            "subagent" if options.log_session.is_some() => "operator",
+            purpose => purpose,
+        };
         let meta = json!({"sequence":sequence,"request_id":request_id,"model_request_id":options.model_request_id,
-            "session_id":session,"parent_session_id":context.parent_session_id,"provider":provider.provider.id,
-            "model":provider.model.id,"api_format":api,"method":request.method().as_str(),"url":url.as_str(),"purpose":options.purpose,
+            "session_id":session,"parent_session_id":context.parent_session_id.as_deref().filter(|id| *id != session),"provider":provider.provider.id,
+            "model":provider.model.id,"api_format":api,"method":request.method().as_str(),"url":url.as_str(),"purpose":purpose,"role_session_id":options.log_session.as_ref().and(options.session_id.as_ref()),
             "compaction_stage":options.compaction_stage,"compaction_label":options.compaction_label,"attempt":attempt,"http_status":null,
             "started_at":chrono::Utc::now().to_rfc3339(),"ended_at":null,"error":null,"stream_completed":false,"sends":[]});
         write_new(&path, &serde_json::to_vec_pretty(&meta)?)?;
@@ -780,7 +785,7 @@ impl CompactionRecord {
         transcript: &str,
     ) -> Option<Self> {
         let result = (|| -> Result<Option<Self>> {
-            let (Some(context), Some(session)) = (&options.recording, &options.session_id) else {
+            let (Some(context), Some(session)) = (&options.recording, options.logged_session()) else {
                 return Ok(None);
             };
             let root = context.root.join("diagnostics/request-records");

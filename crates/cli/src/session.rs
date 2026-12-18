@@ -3797,6 +3797,8 @@ impl Session {
                             crate::session_commands::save_live_requests(self, &[]),
                         );
                     },
+                    EngineEvent::OperatorCall { parent_tool_use_id, sequence, tool_use_id, tool_name, tool_input, result } => progress.operator_call(
+                        &parent_tool_use_id, sequence, &tool_use_id, &tool_name, &tool_input, result.as_ref().map(|(output, failed)| (output.as_str(), *failed))),
                     EngineEvent::AgentProgress { session_id, address, agent_type, status, tool_name } => progress.agent_progress(address, &session_id, &agent_type, &status, tool_name.as_deref()),
                     EngineEvent::Usage(value) => {
                         progress.reported_usage(&value);
@@ -5242,6 +5244,14 @@ pub(crate) fn event_json_with(event: &EngineEvent, summaries: bool) -> Option<Va
                     Some(tool) => format!("{agent_type}: {status} ({tool})"),
                     None => format!("{agent_type}: {status}"),
                 });
+            }
+            value
+        }
+        EngineEvent::OperatorCall { parent_tool_use_id, sequence, tool_use_id, tool_name, tool_input, result } => {
+            let mut value = json!({"type":"operator_call","parent_id":parent_tool_use_id,"sequence":sequence,"id":tool_use_id,"name":tool_name,"input":tool_input});
+            if let Some((output, is_error)) = result {
+                value["output"] = json!(output);
+                value["is_error"] = json!(is_error);
             }
             value
         }

@@ -256,12 +256,13 @@ pub(crate) async fn status_bar(session: &Session) -> crate::terminal::status_bar
         .ok()
         .flatten()
         .unwrap_or_default();
+    let (model, effort) = status_bar_model(session, effort);
     let mut bar = crate::terminal::status_bar::StatusBarData {
         active_mode: deepseek_code_core::modes::active_mode_id_for_workspace(
             &session.paths.data_dir,
             Some(&session.workspace),
         ),
-        model: status_bar_model(session),
+        model,
         effort,
         user_host: crate::terminal::status_bar::current_user_host(),
         current_dir: session.workspace.display().to_string(),
@@ -285,15 +286,41 @@ pub(crate) async fn status_bar(session: &Session) -> crate::terminal::status_bar
 }
 
 /// The model, marked as the Supervisor's while Checkpoint runs this session.
-fn status_bar_model(session: &Session) -> String {
-    let model = session.binding_state().model.clone();
+/// The model segment of the status line and the effort shown after it. A
+/// Checkpoint session names both roles:
+/// `Checkpoint gpt-6.3-astra [high] deepseek-v4.1-flash [high]`.
+fn status_bar_model(session: &Session, effort: String) -> (String, String) {
+    use deepseek_code_core::orchestration::checkpoint::CheckpointConfig;
+    let binding = session.binding_state();
+    let model = binding.model.clone();
     let role = session
         .selected_session()
         .and_then(|shard| deepseek_code_core::super_agent::role::load(&shard, &session.id));
-    match role {
-        Ok(role) if role.is_supervisor() => format!("Checkpoint supervisor-model {model}"),
-        _ => model,
+    if !role.is_ok_and(|role| role.is_supervisor()) {
+        return (model, effort);
     }
+    let operator = CheckpointConfig::load(&session.paths.data_dir)
+        .unwrap_or_default()
+        .operator;
+    let (operator_model, default_effort) = match operator.selector() {
+        Some((provider, id)) => {
+            let found = binding.resolve(provider, id);
+            (
+                found.as_ref().map_or_else(|| id.to_owned(), |found| found.model.id.clone()),
+                found.and_then(|found| found.model.effort),
+            )
+        }
+        None => (model.clone(), Some(effort.clone())),
+    };
+    let operator_effort = operator
+        .effort
+        .or(default_effort)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "default".into());
+    (
+        format!("Checkpoint {model} [{effort}] {operator_model}"),
+        operator_effort,
+    )
 }
 
 /// While a request is live it may not yet be in the durable history.

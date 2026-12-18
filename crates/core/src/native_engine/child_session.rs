@@ -599,6 +599,7 @@ pub(crate) fn launch_prepared_child(prepared: PreparedChildLaunch) -> Result<Chi
             Some(&invocation.tool_use_id),
             invocation.parent_message_id.as_deref(),
             &invocation.mode,
+            None,
         )?,
         None => None,
     };
@@ -769,6 +770,7 @@ pub(crate) fn record_child_invocation(
     tool_use_id: Option<&str>,
     parent_message: Option<&str>,
     mode: &str,
+    prompt_message: Option<&str>,
 ) -> Result<Option<InvocationGuard>> {
     let Some(tool_use_id)=tool_use_id else{return Ok(None)};
     let parent=context.db.executor_history(parent)?;
@@ -782,6 +784,7 @@ pub(crate) fn record_child_invocation(
         mode:mode.into(),
         status:"starting".into(),
         description:description.into(),
+        prompt_message_id:prompt_message.map(str::to_owned),
     };
     parent.save_invocation(&child,&invocation)?;
     Ok(Some(InvocationGuard{parent,child,invocation}))

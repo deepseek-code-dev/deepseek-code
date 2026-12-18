@@ -128,7 +128,8 @@ pub(super) fn render(
                     .as_ref()
                     .is_some_and(|record| record.turn_id == turn)
             });
-        for (tool, elapsed) in &entry.tools {
+        for call in entry.shown_calls(owner, &mut tool_number) {
+            let (tool, elapsed) = (call.tool.as_ref(), &call.elapsed);
             if let Some(req_id) = tool_request_ids.get(&tool.id) {
                 if let Some(pos) = step_thinkings[next_step_thinking..]
                     .iter()
@@ -141,8 +142,7 @@ pub(super) fn render(
                     next_step_thinking = end + 1;
                 }
             }
-            tool_number += 1;
-            let number = Some(tool_number);
+            let number = Some(call.number.as_str());
             let input = tool
                 .input
                 .as_deref()
@@ -160,7 +160,9 @@ pub(super) fn render(
             if let Some(items) = tool.output.as_deref().and_then(|output| {
                 crate::terminal::todos::from_tool(&tool.name, &input, output, tool.is_error)
             }) {
-                todos = items;
+                if !call.operator {
+                    todos = items;
+                }
             }
             let output = tool.output.as_deref().unwrap_or("No result recorded");
             let display_output = tool_view::display_receipt(&tool.name, output, Some(owner));
@@ -210,7 +212,11 @@ pub(super) fn render(
                     tool_view::numbered(short, number),
                     tool_view::numbered(full, number),
                 );
-                recorded.bind_stored_call(id, &message.id, &tool.id);
+                if call.operator {
+                    recorded.bind_call(id, &tool.id);
+                } else {
+                    recorded.bind_stored_call(id, &message.id, &tool.id);
+                }
                 recorded.bind_copy(
                     id,
                     tool_view::copy_command(&tool.name, &input),
@@ -219,7 +225,7 @@ pub(super) fn render(
                 for row in rows {
                     recorded.push(row, Some(id));
                 }
-                if let Some(view) = resumed.as_deref_mut() {
+                if let Some(view) = resumed.as_deref_mut().filter(|_| !call.operator) {
                     view.messages
                         .entry(message.id.clone())
                         .or_default()

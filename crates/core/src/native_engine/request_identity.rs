@@ -12,6 +12,7 @@ pub(crate) struct TurnIdentity {
     parent: Option<String>,
     turn: String,
     cache_scope: Option<String>,
+    log_session: Option<String>,
 }
 
 impl TurnIdentity {
@@ -26,7 +27,15 @@ impl TurnIdentity {
             session,
             turn: uuid::Uuid::new_v4().to_string(),
             cache_scope: None,
+            log_session: None,
         }
+    }
+
+    /// Sends the requests under another session's ID, so that a Supervisor
+    /// and its Operator read as one conversation in a proxy's request log.
+    pub(crate) fn logged_under(mut self, session: Option<String>) -> Self {
+        self.log_session = session;
+        self
     }
 
     pub(crate) fn with_cache_scope(mut self, scope: Option<String>) -> Self {
@@ -215,10 +224,12 @@ impl RequestIdentity {
         let mut session = None;
         let mut parent = None;
         let mut turn = None;
+        let mut log_session = None;
         let _ = TURN.try_with(|identity| {
             session = identity.session.clone();
             parent = identity.parent.clone();
             turn = Some(identity.turn.clone());
+            log_session = identity.log_session.clone();
         });
         // An explicit session is only a fallback: a live turn always owns the
         // request identity, even when awareness of the session differs.
@@ -226,9 +237,13 @@ impl RequestIdentity {
             session = explicit_session.map(str::to_owned);
             parent = parent.or_else(|| explicit_parent.map(str::to_owned));
         }
-        let parent = parent.filter(|id| Some(id) != session.as_ref());
-        if let Some(current) = &session {
+        let logged = log_session.as_ref().or(session.as_ref());
+        let parent = parent.filter(|id| Some(id) != logged);
+        if let Some(current) = logged {
             set("x-dcl-session-id", current);
+        }
+        if log_session.is_some() {
+            set("x-dcl-role", crate::orchestration::checkpoint::task::OPERATOR_AGENT);
         }
         if let Some(parent) = &parent {
             set("x-parent-session-id", parent);

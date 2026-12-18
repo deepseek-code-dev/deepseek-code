@@ -2943,7 +2943,7 @@ cargo test --locked -p deepseek-code-core --lib -- browser vault
 
 改动范围：`crates/cli/src/session_commands.rs`。
 
-1. `/orchestration checkpoint` 后，状态栏的模型段立即变为 `Checkpoint supervisor-model 模型 [强度]`。重启并恢复会话后仍显示。
+1. `/orchestration checkpoint` 后，状态栏的模型段立即变为 `Checkpoint Supervisor模型 [强度] Operator模型 [强度]`，Operator 没有单独设置时显示会话的模型和强度。重启并恢复会话后仍显示。
 2. `/orchestration off` 后立即恢复为 `模型 [强度]`。`model` 与 `model-with-reasoning` 两种显示项都适用。
 
 ```bash
@@ -2984,4 +2984,20 @@ cargo test --locked -p deepseek-code-core --lib -- prompt skills:: persistent
 
 ```bash
 cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::steering
+```
+
+### I73. Checkpoint 中显示 Operator 的步骤，两个角色共用请求记录
+
+改动范围：`crates/core/src/native_engine/{child_transcript,request_identity,request_options,request_recording}.rs`、`crates/core/src/db/session_store/child_reader.rs`、`crates/cli/src/{session,worker_frontend,repl}.rs`、`crates/cli/src/terminal/live.rs`。
+
+1. Supervisor 调用 `#9 OperatorStart` 后，Operator 的每次工具调用依次显示为 `#9-1`、`#9-2`，运行中、完成和失败的样式与普通调用相同。下一个 Supervisor 调用仍是 `#10`，Operator 的待办不替换会话的待办。
+2. 退出并恢复会话，步骤和编号与运行时一致。
+3. 两个角色的请求都带 Supervisor 的 `x-dcl-session-id`，Operator 另带 `x-dcl-role: operator`，不带 `x-parent-session-id`。`dcl requests <会话 ID>` 列出全部请求，Operator 的用途为 `operator`。
+4. Operator 的 `x-opencode-session` 和 `prompt_cache_key` 仍用它自己的会话 ID。普通子代理不变。
+5. `stream-json` 输出 `operator_call` 事件：开始时没有 `output`，结束时带 `output` 和 `is_error`。
+
+```bash
+cargo test --locked -p deepseek-code-cli --test super_agent checkpoint
+cargo test --locked -p deepseek-code-cli --bin dcl operator_steps
+cargo test --locked -p deepseek-code-core --lib request_identity
 ```

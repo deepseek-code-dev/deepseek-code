@@ -385,17 +385,33 @@ async fn a_committed_compaction_replaces_pre_compaction_usage_and_counts_once() 
 }
 
 #[tokio::test]
-async fn the_footer_marks_the_checkpoint_supervisor_model() {
+async fn the_footer_names_both_checkpoint_models() {
+    use deepseek_code_core::orchestration::checkpoint::{CheckpointConfig, RoleModel};
     use deepseek_code_core::super_agent::role::{set, Role};
     let (_root, session) = fixture("fixture", Some(258_000)).await;
     let line = || async {
         let bar = crate::session_commands::status_bar(&session).await;
         bar.render_lines("ask", None, None, 400).join(" ")
     };
-    assert!(!line().await.contains("supervisor-model"));
+    assert!(!line().await.contains("Checkpoint"));
     set(&session.store.db, &session.id, Role::Supervisor).unwrap();
     let footer = line().await;
-    assert!(footer.contains(" | Checkpoint supervisor-model fixture ["), "{footer}");
+    let effort = crate::session_commands::status_bar(&session).await.effort;
+    // Without its own settings the Operator runs the session's model.
+    let both = format!(" | Checkpoint fixture [{effort}] fixture [{effort}]");
+    assert!(footer.contains(&both), "{footer}");
+    CheckpointConfig {
+        operator: RoleModel {
+            model: Some("gone::worker-model".into()),
+            effort: Some("max".into()),
+        },
+        ..Default::default()
+    }
+    .save(&session.paths.data_dir)
+    .unwrap();
+    let footer = line().await;
+    let both = format!(" | Checkpoint fixture [{effort}] worker-model [max]");
+    assert!(footer.contains(&both), "{footer}");
     set(&session.store.db, &session.id, Role::Agent).unwrap();
-    assert!(!line().await.contains("supervisor-model"));
+    assert!(!line().await.contains("Checkpoint"));
 }

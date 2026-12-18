@@ -511,7 +511,7 @@ impl Scrollback {
         result
     }
 
-    pub(super) fn bind_tool_copy(&mut self, number: usize, command: String, body: String) {
+    pub(super) fn bind_tool_copy(&mut self, number: String, command: String, body: String) {
         let marker = format!("#{} ", number);
         if let Some(block) = self.blocks.iter_mut().rev().find(|block| {
             change_view::plain(&block.short[..block.short.len().min(1)]).contains(&marker)

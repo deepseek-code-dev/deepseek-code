@@ -340,7 +340,55 @@ struct TranscriptEntry {
     peer: bool,
 }
 
+/// A call with the number it is shown under and, for an Operator's step, the
+/// fact that it is not a call of this session.
+struct ShownCall<'a> {
+    tool: std::borrow::Cow<'a, deepseek_code_core::db::message_repo::ToolCallRow>,
+    elapsed: Option<std::time::Duration>,
+    number: String,
+    operator: bool,
+}
+
 impl TranscriptEntry {
+    /// The calls in the order a live turn prints them: an Operator's steps
+    /// appear before the Supervisor's call that ran them has its result.
+    fn shown_calls(
+        &self,
+        owner: &deepseek_code_core::db::session_store::SessionDb,
+        last_number: &mut usize,
+    ) -> Vec<ShownCall<'_>> {
+        use deepseek_code_core::orchestration::checkpoint::task::handles;
+        let mut calls = Vec::with_capacity(self.tools.len());
+        for (tool, elapsed) in &self.tools {
+            *last_number += 1;
+            // A running call's steps arrive as live events.
+            if handles(&tool.name) && tool.output.is_some() {
+                let id = tool
+                    .id
+                    .strip_prefix(&format!("{}:", self.message.id))
+                    .unwrap_or(&tool.id);
+                match owner.operator_calls(id) {
+                    Ok(steps) => calls.extend(steps.into_iter().map(|step| ShownCall {
+                        number: format!("{last_number}-{}", step.sequence),
+                        tool: std::borrow::Cow::Owned(step.tool),
+                        elapsed: None,
+                        operator: true,
+                    })),
+                    Err(error) => {
+                        tracing::warn!(%error, "Could not read the Operator's steps")
+                    }
+                }
+            }
+            calls.push(ShownCall {
+                tool: std::borrow::Cow::Borrowed(tool),
+                elapsed: *elapsed,
+                number: last_number.to_string(),
+                operator: false,
+            });
+        }
+        calls
+    }
+
     fn omit_restart_footer(&self, last: bool, view: Option<&ResumedView>) -> bool {
         last && view.is_some_and(|view| view.restart_continue)
             && self.turn.as_ref().is_none_or(|turn| {
@@ -658,9 +706,9 @@ fn compact_conversation(
                     .as_ref()
                     .is_some_and(|record| record.turn_id == turn)
             });
-        for (tool, elapsed) in &entry.tools {
-            tool_number += 1;
-            let number = Some(tool_number);
+        for call in entry.shown_calls(owner, &mut tool_number) {
+            let (tool, elapsed) = (call.tool.as_ref(), &call.elapsed);
+            let number = Some(call.number.as_str());
             let input = tool
                 .input
                 .as_deref()
@@ -678,7 +726,9 @@ fn compact_conversation(
             if let Some(items) = tool.output.as_deref().and_then(|output| {
                 crate::terminal::todos::from_tool(&tool.name, &input, output, tool.is_error)
             }) {
-                todos = items;
+                if !call.operator {
+                    todos = items;
+                }
             }
             let output = tool.output.as_deref().unwrap_or("No result recorded");
             let display_output = tool_view::display_receipt(&tool.name, output, Some(owner));
@@ -710,7 +760,11 @@ fn compact_conversation(
                     tool_view::numbered(short, number),
                     tool_view::numbered(full, number),
                 );
-                recorded.bind_stored_call(id, &message.id, &tool.id);
+                if call.operator {
+                    recorded.bind_call(id, &tool.id);
+                } else {
+                    recorded.bind_stored_call(id, &message.id, &tool.id);
+                }
                 if let Some(task) = &receipt {
                     recorded.bind_background(
                         id,
@@ -727,7 +781,7 @@ fn compact_conversation(
                 for row in rows {
                     recorded.push(row, Some(id));
                 }
-                if let Some(view) = resumed.as_deref_mut() {
+                if let Some(view) = resumed.as_deref_mut().filter(|_| !call.operator) {
                     view.messages
                         .entry(message.id.clone())
                         .or_default()

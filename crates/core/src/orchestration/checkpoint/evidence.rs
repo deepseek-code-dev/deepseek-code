@@ -148,6 +148,8 @@ impl Evidence {
 /// Filled while the Operator runs, so an interrupted segment keeps its record.
 #[derive(Debug, Default)]
 pub(crate) struct SegmentLog {
+    /// The Supervisor's tool call that runs the segment.
+    call: String,
     calls: AtomicU32,
     tools: Mutex<Tools>,
 }
@@ -158,9 +160,32 @@ struct Tools {
     commands: Vec<CommandRun>,
     edited: BTreeSet<String>,
     stop: Option<String>,
+    /// Every tool call of the segment in the order it appeared.
+    order: Vec<String>,
 }
 
 impl SegmentLog {
+    pub(crate) fn for_call(id: &str) -> Self {
+        Self {
+            call: id.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn call(&self) -> &str {
+        &self.call
+    }
+
+    /// The 1-based position of a call, assigned when it first appears.
+    pub(crate) fn sequence(&self, id: &str) -> usize {
+        let mut tools = self.lock();
+        if let Some(at) = tools.order.iter().position(|seen| seen == id) {
+            return at + 1;
+        }
+        tools.order.push(id.to_owned());
+        tools.order.len()
+    }
+
     pub(crate) fn model_call(&self, number: usize) {
         self.calls.store(number as u32, Ordering::Relaxed);
     }

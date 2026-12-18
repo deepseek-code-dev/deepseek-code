@@ -24,6 +24,8 @@ struct Fixture {
     supervisor: Arc<Mutex<VecDeque<Reply>>>,
     operator: Arc<Mutex<VecDeque<Reply>>>,
     requests: Arc<Mutex<Vec<Value>>>,
+    /// The model and its session, parent and role headers.
+    sent: Arc<Mutex<Vec<(String, [Option<String>; 3])>>>,
 }
 
 impl Fixture {
@@ -39,9 +41,15 @@ impl Fixture {
 
 async fn respond(
     State(fixture): State<Fixture>,
+    headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
 ) -> axum::response::Response {
     fixture.requests.lock().unwrap().push(body.clone());
+    let header = |name: &str| headers.get(name).map(|value| value.to_str().unwrap().to_owned());
+    fixture.sent.lock().unwrap().push((
+        body["model"].as_str().unwrap().to_owned(),
+        [header("x-dcl-session-id"), header("x-parent-session-id"), header("x-dcl-role")],
+    ));
     let operator = body["model"] == "worker-model";
     let script = if operator { &fixture.operator } else { &fixture.supervisor };
     // A request without tools is a title or another side request.
@@ -132,10 +140,10 @@ impl Bench {
         self.fixture.operator.lock().unwrap().extend(operator);
     }
 
-    async fn turn(&self, resume: bool, prompt: &str) {
+    async fn turn(&self, resume: bool, prompt: &str) -> Vec<Value> {
         let exe: &Path = env!("CARGO_BIN_EXE_dcl").as_ref();
         let mut cmd = tokio::process::Command::new(exe);
-        cmd.args(["--print", "--data-dir"])
+        cmd.args(["--print", "--output-format", "stream-json", "--verbose", "--record-requests", "--data-dir"])
             .arg(self.data())
             .arg("--path")
             .arg(self.workspace())
@@ -159,6 +167,11 @@ impl Bench {
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         assert!(self.fixture.supervisor.lock().unwrap().is_empty(), "unused Supervisor replies");
         assert!(self.fixture.operator.lock().unwrap().is_empty(), "unused Operator replies");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
     }
 
     fn task(&self) -> Task {
@@ -222,7 +235,37 @@ async fn the_supervisor_corrects_and_accepts_one_operator_session() {
             Reply::Text("STATUS: done\nCreated a.txt"),
         ],
     );
-    bench.turn(false, "make a file").await;
+    let events = bench.turn(false, "make a file").await;
+
+    // Each step is announced under the Supervisor's call and can be read back.
+    let shown: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "operator_call")
+        .map(|event| (event["sequence"].as_u64().unwrap(), event["name"].as_str().unwrap(), event["output"].is_string()))
+        .collect();
+    assert_eq!(shown, [(1, "Write", false), (1, "Write", true), (2, "Bash", false), (2, "Bash", true)]);
+    let call = events.iter().find(|event| event["type"] == "operator_call").unwrap()["parent_id"].as_str().unwrap();
+    let stores = Stores::open(&bench.data()).unwrap();
+    let saved = stores.open_session(&bench.session).unwrap().operator_calls(call).unwrap();
+    let saved: Vec<_> = saved.iter().map(|step| (step.sequence, step.tool.name.as_str())).collect();
+    assert_eq!(saved, [(1, "Write"), (2, "Bash")]);
+
+    // One request log holds both roles.
+    let sent = bench.fixture.sent.lock().unwrap().clone();
+    let role = |model: &str| sent.iter().filter(|(id, ..)| id == model).cloned().collect::<Vec<_>>();
+    let session = Some(bench.session.clone());
+    for (_, headers) in role("worker-model") {
+        assert_eq!(headers, [session.clone(), None, Some("operator".into())]);
+    }
+    for (_, headers) in role("gpt-supervisor") {
+        assert_eq!(headers, [session.clone(), None, None]);
+    }
+    let records = bench.data().join("diagnostics/request-records");
+    let sessions: Vec<_> = std::fs::read_dir(&records).unwrap().flatten()
+        .filter(|entry| entry.path().is_dir()).map(|entry| entry.file_name().into_string().unwrap()).collect();
+    assert_eq!(sessions, [bench.session.clone()]);
+    let listed = deepseek_code_core::native_engine::request_recording::list(&bench.data(), &bench.session).unwrap();
+    assert_eq!(listed.matches("purpose=\"operator\" model=\"worker-model\"").count(), 3, "{listed}");
 
     let supervisor = bench.fixture.of("gpt-supervisor");
     let offered = names(&supervisor[0]);
