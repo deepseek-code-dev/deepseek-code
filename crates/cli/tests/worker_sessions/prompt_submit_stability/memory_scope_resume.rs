@@ -175,14 +175,20 @@ impl Fixture {
         }
         let paths = RuntimePaths::new(self.data.clone()).unwrap();
         let store = SessionStore::new(paths.open_database().unwrap());
-        let history = store.history(&self.id).unwrap();
-        assert!(
-            history.ends_with(&[
-                json!({"role":"user","content":NEXT}),
-                json!({"role":"assistant","content":REPLY})
-            ]),
-            "{history:?}"
-        );
+        // The reply is on screen before the turn is saved.
+        let saved = [
+            json!({"role":"user","content":NEXT}),
+            json!({"role":"assistant","content":REPLY}),
+        ];
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let history = store.history(&self.id).unwrap();
+            if history.ends_with(&saved) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{history:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
