@@ -229,7 +229,12 @@ impl ToolLoopExecutor {
         log: Arc<SegmentLog>,
     ) -> Result<OperatorLaunch> {
         let supervisor = self.supervisor.as_ref().context("Supervisor unavailable")?;
-        let mut provider = match config.operator.selector() {
+        let Some(ExecutorHistory::Session(shard)) = &self.executor_history else {
+            anyhow::bail!("Checkpoint needs a saved session");
+        };
+        let operator =
+            config.operator_model(shard.read(|r| r.setting(settings::CHECKPOINT_SESSION_MODEL))?);
+        let mut provider = match operator.selector() {
             Some((provider, model)) => self
                 .provider_manager
                 .as_ref()
@@ -242,7 +247,7 @@ impl ToolLoopExecutor {
                 })?,
             None => self.provider.clone(),
         };
-        if let Some(effort) = &config.operator.effort {
+        if let Some(effort) = &operator.effort {
             provider.model.effort = Some(effort.clone());
         }
         let parent = self.conv_id.as_deref().context("Session unavailable")?;

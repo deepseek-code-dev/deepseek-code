@@ -285,7 +285,6 @@ pub(crate) async fn status_bar(session: &Session) -> crate::terminal::status_bar
     bar
 }
 
-/// The model, marked as the Supervisor's while Checkpoint runs this session.
 /// The model segment of the status line and the effort shown after it. A
 /// Checkpoint session names both roles:
 /// `Checkpoint gpt-6.3-astra [high] deepseek-v4.1-flash [high]`.
@@ -293,15 +292,19 @@ fn status_bar_model(session: &Session, effort: String) -> (String, String) {
     use deepseek_code_core::orchestration::checkpoint::CheckpointConfig;
     let binding = session.binding_state();
     let model = binding.model.clone();
-    let role = session
-        .selected_session()
-        .and_then(|shard| deepseek_code_core::super_agent::role::load(&shard, &session.id));
-    if !role.is_ok_and(|role| role.is_supervisor()) {
+    let Some(shard) = session.selected_session().ok().filter(|shard| {
+        deepseek_code_core::super_agent::role::load(shard, &session.id)
+            .is_ok_and(|role| role.is_supervisor())
+    }) else {
         return (model, effort);
-    }
+    };
+    let own = shard
+        .read(|r| r.setting(deepseek_code_core::db::session_store::settings::CHECKPOINT_SESSION_MODEL))
+        .ok()
+        .flatten();
     let operator = CheckpointConfig::load(&session.paths.data_dir)
         .unwrap_or_default()
-        .operator;
+        .operator_model(own);
     let (operator_model, default_effort) = match operator.selector() {
         Some((provider, id)) => {
             let found = binding.resolve(provider, id);

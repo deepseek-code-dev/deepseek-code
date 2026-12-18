@@ -84,6 +84,17 @@ impl CheckpointConfig {
         Ok(())
     }
 
+    /// What the Operator runs on. `session` is the session's own model when
+    /// the Supervisor's took its place; without it the two are the same.
+    pub fn operator_model(&self, session: Option<RoleModel>) -> RoleModel {
+        let mut operator = self.operator.clone();
+        if let (None, Some(session)) = (&operator.model, session) {
+            operator.model = session.model;
+            operator.effort = operator.effort.or(session.effort);
+        }
+        operator
+    }
+
     pub fn load(data_dir: &Path) -> Result<Self> {
         let value = document(data_dir)?[SETTINGS_KEY]["checkpoint"].take();
         if value.is_null() {

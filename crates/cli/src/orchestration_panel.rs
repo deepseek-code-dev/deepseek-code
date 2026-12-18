@@ -7,7 +7,7 @@ use crate::terminal::paste_input::Reader;
 use anyhow::{bail, Result};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use deepseek_code_core::{
-    db::session_store::settings::CHECKPOINT_TASK,
+    db::session_store::settings::{CHECKPOINT_SESSION_MODEL, CHECKPOINT_TASK},
     orchestration::checkpoint::{config::EFFORTS, CheckpointConfig, RoleModel},
     runtime::RuntimePaths,
     super_agent::{config::AgentsConfig, role, Role, SuperAgentConfig},
@@ -684,29 +684,69 @@ fn choose(paths: &RuntimePaths, session: &Session) -> Result<Option<Role>> {
     }
 }
 
-/// Switches the session and describes what applies now.
+/// Switches the session and describes what applies now. Checkpoint puts the
+/// Supervisor's model in place of the session's own, which is kept for an
+/// Operator set to "session model" and comes back when Checkpoint is left.
 pub(crate) async fn activate(
     paths: &RuntimePaths,
     session: &mut Session,
     role: Role,
 ) -> Result<String> {
-    let before = role::load(&session.selected_session()?, &session.id)?;
-    match role {
-        Role::Agent => {}
-        Role::Router => session.activate_router_policy()?,
-        Role::Supervisor => {
-            let supervisor = CheckpointConfig::load(&paths.data_dir)?.supervisor;
-            let binding = session.binding_state();
-            let selection = supervisor
+    let shard = session.selected_session()?;
+    let before = role::load(&shard, &session.id)?;
+    let own = match before {
+        Role::Supervisor => shard.read(|r| r.setting(CHECKPOINT_SESSION_MODEL))?,
+        _ => None,
+    };
+    let supervisor = match role {
+        Role::Supervisor => CheckpointConfig::load(&paths.data_dir)?.supervisor,
+        _ => RoleModel::default(),
+    };
+    let overrides = supervisor != RoleModel::default();
+    if overrides || own.is_some() {
+        let binding = session.binding_state();
+        let current = (binding.provider_id.as_str(), binding.model.as_str());
+        let replaced = own.is_some();
+        let own = match own {
+            Some(own) => own,
+            None => RoleModel {
+                model: Some(format!("{}::{}", current.0, current.1)),
+                effort: crate::session_commands::session_effort(session)?,
+            },
+        };
+        let select = |target: &RoleModel| {
+            target
                 .selector()
-                .filter(|chosen| *chosen != (binding.provider_id.as_str(), binding.model.as_str()))
+                .filter(|chosen| *chosen != current)
                 .map(|(provider, model)| crate::interactive_config::select(paths, provider, model))
-                .transpose()?;
-            let effort = supervisor.effort.as_deref().map(Some);
-            if selection.is_some() || effort.is_some() {
-                session.switch_with_effort(paths, selection, effort).await?;
-            }
+                .transpose()
+        };
+        let selection = if supervisor.model.is_some() {
+            select(&supervisor)?
+        } else {
+            // A model removed meanwhile must not keep Checkpoint on.
+            select(&own).unwrap_or_default()
+        };
+        let effort = match &supervisor.effort {
+            Some(effort) => Some(Some(effort.as_str())),
+            None => replaced.then_some(own.effort.as_deref()),
+        };
+        if selection.is_some() || effort.is_some() {
+            session.switch_with_effort(paths, selection, effort).await?;
         }
+        shard.write(|w| {
+            if overrides {
+                w.set_setting(CHECKPOINT_SESSION_MODEL, &own)
+            } else {
+                w.clear_setting(CHECKPOINT_SESSION_MODEL)
+            }
+        })?;
+    } else if role == Role::Supervisor {
+        // Left by a Checkpoint that ended without this command.
+        shard.write(|w| w.clear_setting(CHECKPOINT_SESSION_MODEL))?;
+    }
+    if role == Role::Router {
+        session.activate_router_policy()?;
     }
     role::set(&session.store.db, &session.id, role)?;
     let model = session.binding_state().model.clone();

@@ -415,3 +415,55 @@ async fn the_footer_names_both_checkpoint_models() {
     set(&session.store.db, &session.id, Role::Agent).unwrap();
     assert!(!line().await.contains("Checkpoint"));
 }
+
+/// The Supervisor's model takes the session's place, but an Operator set to
+/// "session model" keeps the one the user had chosen.
+#[tokio::test]
+async fn the_operator_keeps_the_model_the_session_had_before_checkpoint() {
+    use crate::{orchestration_panel::command, session_commands::session_effort};
+    use deepseek_code_core::orchestration::checkpoint::{CheckpointConfig, RoleModel};
+    let (_root, mut session) = fixture("flash", Some(1_000_000)).await;
+    let paths = session.paths.clone();
+    let model = |id: &str| json!({"id":id,"name":id,"enabled":true,
+        "supports_vision":false,"supports_web_search":false});
+    deepseek_code_core::data_layout::write_config_file(
+        paths.layout().config_file("providers.json"),
+        json!([{"id":"fixture","name":"Fixture","base_url":"http://127.0.0.1:1",
+            "api_key":"fixture-only","api_format":"openai","enabled":true,
+            "models":[model("flash"),model("gpt-lead"),model("gpt-other")]}])
+        .to_string(),
+    )
+    .unwrap();
+    crate::session_commands::set_effort(&session, Some("low")).unwrap();
+    let configure = |supervisor: Option<&str>, operator: Option<&str>| {
+        CheckpointConfig {
+            supervisor: RoleModel {
+                model: supervisor.map(|id| format!("fixture::{id}")),
+                effort: supervisor.map(|_| "high".into()),
+            },
+            operator: RoleModel { model: None, effort: operator.map(Into::into) },
+            ..Default::default()
+        }
+        .save(&paths.data_dir)
+        .unwrap()
+    };
+    // Choosing it again, also with another Supervisor, keeps the first model.
+    for (supervisor, operator, shown) in [
+        (Some("gpt-lead"), None, "Checkpoint gpt-lead [high] flash [low]"),
+        (Some("gpt-lead"), Some("max"), "Checkpoint gpt-lead [high] flash [max]"),
+        (Some("gpt-other"), None, "Checkpoint gpt-other [high] flash [low]"),
+        (None, None, "Checkpoint flash [low] flash [low]"),
+        (Some("gpt-lead"), None, "Checkpoint gpt-lead [high] flash [low]"),
+    ] {
+        configure(supervisor, operator);
+        command(&paths, &mut session, "use checkpoint").await.unwrap();
+        let footer = crate::session_commands::status_bar(&session).await;
+        let footer = footer.render_lines("ask", None, None, 400).join(" ");
+        assert!(footer.contains(shown), "{shown}: {footer}");
+    }
+    let off = command(&paths, &mut session, "use off").await.unwrap();
+    assert!(off.contains("flash"), "{off}");
+    assert_eq!(session.binding_state().model, "flash");
+    assert_eq!(session_effort(&session).unwrap().as_deref(), Some("low"));
+    session.close().await.unwrap();
+}

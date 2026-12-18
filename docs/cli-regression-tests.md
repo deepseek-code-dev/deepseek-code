@@ -3052,3 +3052,15 @@ cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::
 ```bash
 cargo test --locked -p deepseek-code-cli --test sessions_misc -- sdk::app_server sdk::acp sdk::protocol_golden
 ```
+
+### I78. Checkpoint 的 session model 是会话原来的模型
+
+改动范围：`crates/cli/src/{orchestration_panel.rs,session_commands.rs}`、`crates/core/src/orchestration/checkpoint/{config.rs,run.rs}`。
+
+1. 启用 Checkpoint 时会话换成 Supervisor 的模型，同时记住原来的模型和强度。Operator 设为 `session model` 时使用原来的模型，状态栏显示的与实际请求一致。
+2. 再次启用或改换 Supervisor 时，记住的仍是最初的模型。关闭 Checkpoint 后恢复原来的模型和强度。
+
+```bash
+cargo test --locked -p deepseek-code-cli --bin dcl -- checkpoint orchestration_panel
+cargo test --locked -p deepseek-code-cli --test super_agent checkpoint
+```

@@ -331,6 +331,10 @@ pub const ROLE: Setting<Role> = Setting::new("super-agent.role");
 /// The open or last task of a Checkpoint Supervisor.
 pub const CHECKPOINT_TASK: Setting<crate::orchestration::checkpoint::Task> =
     Setting::new("orchestration.checkpoint-task");
+/// The model and effort the session had before Checkpoint switched it to the
+/// Supervisor's. Only meaningful while the role is Supervisor.
+pub const CHECKPOINT_SESSION_MODEL: Setting<crate::orchestration::checkpoint::RoleModel> =
+    Setting::new("orchestration.checkpoint-session-model");
 /// Agent-tool fork provenance used by the engine's nested-fork check.
 pub const AGENT_FORK_PARENT: Setting<String> = Setting::new("fork-of");
 pub const AGENT_DESCRIPTION: Setting<String> = Setting::new("agent-description");

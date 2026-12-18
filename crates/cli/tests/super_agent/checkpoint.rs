@@ -344,3 +344,34 @@ async fn a_stalled_task_pauses_and_goes_on_in_a_new_process() {
     let calls = operator["messages"].as_array().unwrap().iter();
     assert_eq!(calls.filter(|message| message["role"] == "tool").count(), 2, "{operator}");
 }
+
+/// The model in the footer is also the one that does the work.
+#[tokio::test]
+async fn an_operator_on_the_session_model_does_not_use_the_supervisors() {
+    let bench = Bench::new(2).await;
+    CheckpointConfig::default().save(&bench.data()).unwrap();
+    bench.script(vec![Reply::Text("hello")], vec![]);
+    bench.turn(false, "hi").await;
+    Stores::open(&bench.data())
+        .unwrap()
+        .open_session(&bench.session)
+        .unwrap()
+        .write(|w| {
+            w.set_setting(
+                settings::CHECKPOINT_SESSION_MODEL,
+                &RoleModel {
+                    model: Some("fixture::worker-model".into()),
+                    effort: Some("low".into()),
+                },
+            )
+        })
+        .unwrap();
+    bench.script(
+        vec![start("make a file"), Reply::Text("stopped")],
+        vec![Reply::Text("STATUS: blocked\nNothing to do")],
+    );
+    bench.turn(true, "make a file").await;
+    let operator = bench.fixture.of("worker-model");
+    assert_eq!(operator.len(), 1);
+    assert_eq!(operator[0]["reasoning_effort"], "low");
+}
