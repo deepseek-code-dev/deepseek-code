@@ -3014,3 +3014,29 @@ cargo test --locked -p deepseek-code-core --lib request_identity
 ```bash
 cargo test --locked -p deepseek-code-core --lib -- browser vault prompt skills::
 ```
+
+### I75. 手机照片按原图接收
+
+改动范围：`crates/core/src/runtime_user_content.rs`、`crates/app-server/src/lib.rs`、`crates/ocr-protocol/src/lib.rs`。
+
+1. 用户消息中的 PNG、JPEG、WebP 每张最多 20 MiB，会话保存原图；发给模型的请求仍由 `image_context` 缩小。
+2. GIF 不缩小，超过 5 MiB 时拒绝并说明原因。工具结果和 `Read` 的图片上限仍是 5 MiB。
+3. app-server 收到不支持的输入类型时返回错误，不丢掉该项后继续执行。
+4. 手工：向 `dcl app-server` 发送约 6 MiB 的照片，请求记录中的图片长边不超过 1568 像素，会话库中仍是原图。
+
+```bash
+cargo test --locked -p deepseek-code-core --lib -- runtime_user_content image_context mcp_output multimodal ocr
+cargo test --locked -p deepseek-code-app-server user_input_becomes_sdk_content
+```
+
+### I76. 历史会话按原顺序返回思考
+
+改动范围：`crates/headless/src/lib.rs`、`crates/cli/src/headless.rs`、`crates/{app-server,acp}/src/lib.rs`。
+
+1. app-server 的 `thread/read`、`thread/turns/list`、`thread/resume` 和 ACP 的会话回放按每次模型请求拆分思考，放在它引出的工具调用之前；最后一次请求的思考放在正文之前。
+2. 顺序取自会话库已有的请求记录，不新增字段。没有请求记录的消息仍返回一整块思考。
+
+```bash
+cargo test --locked -p deepseek-code-app-server -p deepseek-code-acp history
+cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::
+```

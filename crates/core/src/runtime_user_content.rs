@@ -123,10 +123,8 @@ pub fn normalize_user_content(content: &Value) -> Result<Value> {
                 let decoded = base64::engine::general_purpose::STANDARD
                     .decode(data)
                     .context("Invalid image base64")?;
-                ensure!(
-                    !decoded.is_empty() && decoded.len() <= 5 * 1024 * 1024,
-                    "Image must contain 1 byte to 5 MiB"
-                );
+                ensure!(!decoded.is_empty(), "Image is empty");
+                check_image_size(decoded.len() as u64, mime)?;
                 let valid =
                     image_media_type_from_bytes(&decoded) == Some(mime);
                 ensure!(valid, "Image bytes do not match declared media type");
@@ -378,8 +376,22 @@ mod tests {
     }
 }
 
-/// Largest image file attached from a path or the clipboard.
-pub const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+/// Largest image a user message may carry. The original is saved; each request
+/// sends the scaled copy made by `native_engine::image_context`.
+pub const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+/// GIFs are sent as they are, because scaling would drop the animation.
+const MAX_GIF_BYTES: u64 = 5 * 1024 * 1024;
+
+fn check_image_size(size: u64, media_type: &str) -> Result<()> {
+    if media_type == "image/gif" {
+        ensure!(
+            size <= MAX_GIF_BYTES,
+            "GIF is larger than 5 MiB and cannot be scaled down without losing its animation"
+        );
+    }
+    ensure!(size <= MAX_IMAGE_BYTES, "Image is larger than 20 MiB");
+    Ok(())
+}
 
 /// The media type of a supported image file, from its extension.
 pub fn image_media_type(path: &std::path::Path) -> Option<&'static str> {
@@ -398,12 +410,13 @@ pub fn image_block_from_file(path: &std::path::Path) -> Result<Value> {
     let size = std::fs::metadata(path)?.len();
     ensure!(
         size <= MAX_IMAGE_BYTES,
-        "Image {} is larger than 5 MB",
+        "Image {} is larger than 20 MiB",
         path.display()
     );
     let bytes = std::fs::read(path)?;
     let media_type = image_media_type_from_bytes(&bytes)
         .context("Only PNG, JPEG, GIF and WebP images can be attached")?;
+    check_image_size(size, media_type)?;
     let data = base64::engine::general_purpose::STANDARD.encode(bytes);
     Ok(
         serde_json::json!({"type":"image","source":{"type":"base64","media_type":media_type,"data":data}}),
@@ -441,6 +454,24 @@ mod image_file_tests {
         assert_eq!(block["source"]["media_type"], "image/webp");
         assert!(normalize_user_content(&serde_json::json!([block])).is_ok());
         assert!(image_block_from_file(&dir.path().join("notes.txt")).is_err());
+    }
+
+    #[test]
+    fn photos_up_to_20_mib_are_kept_whole_but_large_gifs_are_refused() {
+        let block = |mime: &str, magic: &[u8], size: usize| {
+            let mut bytes = magic.to_vec();
+            bytes.resize(size, 0);
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            serde_json::json!([{"type":"image_url","image_url":{"url":format!("data:{mime};base64,{data}")}}])
+        };
+        const MIB: usize = 1024 * 1024;
+        let jpeg: &[u8] = &[0xff, 0xd8, 0xff];
+        let photo = block("image/jpeg", jpeg, 20 * MIB);
+        assert_eq!(normalize_user_content(&photo).unwrap(), photo);
+        let error = |content| normalize_user_content(&content).unwrap_err().to_string();
+        assert!(error(block("image/jpeg", jpeg, 20 * MIB + 1)).contains("20 MiB"));
+        assert!(normalize_user_content(&block("image/gif", b"GIF89a", 5 * MIB)).is_ok());
+        assert!(error(block("image/gif", b"GIF89a", 5 * MIB + 1)).contains("animation"));
     }
 
     #[test]

@@ -310,7 +310,9 @@ fn normalize_block(block: &Value) -> Value {
     }
 }
 
-const MAX_IMAGE_BASE64_LEN: usize = (crate::runtime::MAX_IMAGE_BYTES as usize).div_ceil(3) * 4;
+/// Largest image kept from a tool result.
+const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+const MAX_IMAGE_BASE64_LEN: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
 
 /// Keep stored image content sendable: the bytes decide the declared type,
 /// and an unusable image becomes text instead of failing the whole turn.
@@ -328,7 +330,7 @@ fn repair_image(block: &mut Value) -> bool {
         )});
         return true;
     };
-    let max_mib = crate::runtime::MAX_IMAGE_BYTES / (1024 * 1024);
+    let max_mib = MAX_IMAGE_BYTES / (1024 * 1024);
     if data.len() > MAX_IMAGE_BASE64_LEN {
         *block = json!({"type":"text","text":format!(
             "[Image content omitted: image exceeds the {max_mib} MiB size limit (declared {declared}).]"
@@ -341,7 +343,7 @@ fn repair_image(block: &mut Value) -> bool {
         )});
         return true;
     };
-    if decoded.len() > crate::runtime::MAX_IMAGE_BYTES as usize {
+    if decoded.len() > MAX_IMAGE_BYTES {
         *block = json!({"type":"text","text":format!(
             "[Image content omitted: image exceeds the {max_mib} MiB size limit (declared {declared}).]"
         )});
@@ -521,7 +523,7 @@ mod tests {
         assert!(text.contains("not valid base64"), "{text}");
 
         // Oversized valid images report the size limit instead of format mismatch.
-        let mut oversized = vec![0u8; crate::runtime::MAX_IMAGE_BYTES as usize + 1];
+        let mut oversized = vec![0u8; MAX_IMAGE_BYTES + 1];
         oversized[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
         let encoded = base64::engine::general_purpose::STANDARD.encode(&oversized);
         let output = McpOutput::from_transport(

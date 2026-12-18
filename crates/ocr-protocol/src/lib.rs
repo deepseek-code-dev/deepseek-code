@@ -7,9 +7,9 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Upper bound for an OCR image accepted by the worker (5 MiB, matching the
-/// existing single-image limit).
-pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+/// Upper bound for an OCR image accepted by the worker (20 MiB, matching
+/// the largest image a user message may carry).
+pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 /// Maximum decoded pixel count before det preprocessing.
 pub const MAX_IMAGE_PIXELS: u64 = 16 * 1024 * 1024;
 /// Maximum area of the aligned detection input.
