@@ -2961,3 +2961,15 @@ cargo test --locked -p deepseek-code-cli --bin dcl status_commands
 ```bash
 cargo test --locked -p deepseek-code-cli --bin dcl terminal::live
 ```
+
+### I71. 登录时的邮箱验证由模型完成
+
+改动范围：`dc-vault` 技能、`crates/core/src/prompt/persistent-mode.md`。
+
+1. 用户已提供邮箱登录信息时，模型核对发件人、网站和时间后自己点击验证链接或填写邮件验证码，过期则重发一次，不请用户代点。
+2. 验证器应用、短信、安全密钥和人机验证仍请用户处理。接受条款、付款等仍按已有授权判断。
+3. 报名表要用户提供姓名、资格声明和条款同意时，先看完各步骤，合并成一次提问。已授权的步骤不再列入。
+
+```bash
+cargo test --locked -p deepseek-code-core --lib -- prompt skills:: persistent
+```
