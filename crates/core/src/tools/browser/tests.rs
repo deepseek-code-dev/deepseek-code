@@ -60,6 +60,10 @@ pub(crate) async fn mock() -> (Backend, Calls) {
                 let result = encrypted_fixture(&body["params"]["args"]);
                 json!({"result":result,"logs":["issued-fixture".repeat(1000)]})
             }
+            // Only known flags may pass. The rest stands for page text.
+            include_str!("sign_in.js") => json!({"result":{"account":false,"password":false,"code":true,
+                "email":true,"phone":"private","app":false,"captcha":false,"title":"fixture-private"},
+                "logs":["private"],"state":"private"}),
             "return browserUse.args" | "throw browserUse.args" => {
                 let args = &body["params"]["args"];
                 return Json(json!({
@@ -233,6 +237,7 @@ async fn vault_only_expands_script_args_and_withholds_echoes_and_artifacts() -> 
         let failure = format!("{failure:#}");
         assert!(failure.starts_with(&format!("run_script FAILED\n{}\nThe message is withheld", bound(72))), "{failure}");
         for text in [&success, &failure] {
+            assert!(text.contains("\nPage now: it asks for a verification code (the page mentions email)."), "{text}");
             assert!(!text.contains("fixture-") && !text.contains("private") && !text.contains("screenshot"), "{text}");
         }
         Ok::<_, anyhow::Error>(())
@@ -243,8 +248,12 @@ async fn vault_only_expands_script_args_and_withholds_echoes_and_artifacts() -> 
         "Bearer vault://login/token"
     );
     let calls = calls.lock().unwrap();
-    assert_eq!(calls.len(), 2);
-    for call in calls.iter() {
+    assert_eq!(calls.len(), 4);
+    for look in calls.iter().skip(1).step_by(2) {
+        assert_eq!(look["params"]["code"], include_str!("sign_in.js"));
+        assert!(!look.to_string().contains("fixture-"));
+    }
+    for call in calls.iter().step_by(2) {
         assert_eq!(call["method"], "run_script");
         assert_eq!(call["params"]["sensitive"], true);
         assert!(call["params"].get("description").is_none());
@@ -257,6 +266,23 @@ async fn vault_only_expands_script_args_and_withholds_echoes_and_artifacts() -> 
     let dir = crate::data_layout::DataLayout::from_root(root).cache_dir("tool-outputs");
     assert!(!dir.exists());
     Ok(())
+}
+
+#[test]
+fn the_sign_in_state_is_a_fixed_sentence() {
+    let say = |flags: Value| sign_in_state(&json!({"ok":true,"data":{"result":flags}}));
+    let one = |key: &str| {
+        let mut flags = json!({"account":false,"password":false});
+        flags[key] = json!(true);
+        say(flags).unwrap()
+    };
+    assert_eq!(one("password"), "Page now: a password field is shown.");
+    assert_eq!(one("none"), "Page now: no sign-in field is left; confirm the signed-in account.");
+    assert!(one("rejected").contains("not accepted"));
+    assert!(one("captcha").contains("CAPTCHA"));
+    assert_eq!(say(json!("private")), None);
+    assert_eq!(say(json!({"password":"private"})), None);
+    assert_eq!(sign_in_state(&json!({"ok":false,"data":{"result":{"password":true}}})), None);
 }
 
 #[tokio::test]

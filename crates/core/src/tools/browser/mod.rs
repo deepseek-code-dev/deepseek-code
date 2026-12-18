@@ -101,7 +101,47 @@ fn withheld_failure(reply: &Value, code: &str) -> String {
         parts.push(kind.to_owned());
     }
     let place = if parts.is_empty() { String::new() } else { format!("Failed: {}\n", parts.join(", ")) };
-    format!("{place}The message is withheld because args used the Vault. Check the page in a separate call without Vault args before any retry.")
+    format!("{place}The message is withheld because args used the Vault. Check the page before any retry.")
+}
+
+/// One fixed sentence for the flags of `sign_in.js`. Anything else in the reply
+/// is dropped: the page and the caller's script both influence it.
+fn sign_in_state(reply: &Value) -> Option<String> {
+    let flags = reply["data"]["result"].as_object().filter(|_| reply["ok"] == true)?;
+    let on = |key: &str| flags.get(key).and_then(Value::as_bool);
+    let shown = |key| on(key) == Some(true);
+    on("password")?;
+    let mut parts = Vec::new();
+    if shown("rejected") {
+        parts.push("an error says the account, password or code was not accepted".to_owned());
+    }
+    if shown("limited") {
+        parts.push("the site says to wait before trying again".to_owned());
+    }
+    if shown("captcha") {
+        parts.push("a CAPTCHA is shown".to_owned());
+    }
+    if shown("code") {
+        let from: Vec<_> = [("email", "email"), ("phone", "phone"), ("app", "an authenticator app")]
+            .into_iter()
+            .filter_map(|(key, name)| shown(key).then_some(name))
+            .collect();
+        parts.push(if from.is_empty() {
+            "it asks for a verification code".to_owned()
+        } else {
+            format!("it asks for a verification code (the page mentions {})", from.join(" and "))
+        });
+    }
+    match (shown("account"), shown("password")) {
+        (true, true) => parts.push("account and password fields are shown".to_owned()),
+        (true, false) => parts.push("an account field is shown".to_owned()),
+        (false, true) => parts.push("a password field is shown".to_owned()),
+        (false, false) if parts.is_empty() => {
+            parts.push("no sign-in field is left; confirm the signed-in account".to_owned());
+        }
+        _ => {}
+    }
+    Some(format!("Page now: {}.", parts.join("; ")))
 }
 
 pub(crate) fn definition() -> ToolDefinition {
@@ -110,12 +150,12 @@ pub(crate) fn definition() -> ToolDefinition {
         summary: Some("Run dsb JavaScript directly (like dsb -e); automatically start the local backend and reuse or open a visible page".into()),
         description: r#"Run JavaScript on the dsb server, like dsb -e. Pass code directly, not a file or method/steps. Use page, context, expect and browserUse. Example: await page.goto(browserUse.args.url); return {title: await page.title(), url: await page.evaluate(() => location.href)};
 The tool waits for the local backend and ensures a visible page if the task is missing, in the browser that is already open when there is one. No Bash health check, log read, start or binding probe needed. Omit task_id to reuse the session binding. If unbound, send page code directly; the first call allocates and binds a task. Use one controller at a time. Set ensure_page:false for manual browserUse.start({}), attach, close or help. For a specific profile or X display, first send browserUse.start({profile, display}) that way. dsb in this session's shell uses the same task; prefer this tool, since only its args take Vault references.
-Each call costs a model turn, so put every step you can predict into one script. First return all the controls you need (role, name, checked). Then fill, select and continue in a single script with getByRole/getByLabel locators, expect between pages and a check of the result at the end. Split only where you must decide: sign-in, CAPTCHA, unknown dialogs, or before submitting. Element indexes go stale when the page changes. Return only the fields you need instead of truncating page dumps.
+Each call costs a model turn, so put every step you can predict into one script. First return all the controls you need (role, name, checked). Then fill, select and continue in a single script with getByRole/getByLabel locators, expect between pages and a check of the result at the end. Split only where you must decide: a CAPTCHA, an unknown dialog, or before an irreversible submit. A sign-in can be one script up to the point where it needs a code. When the user sends a one-time code, enter it right away through args. Element indexes go stale when the page changes. Return only the fields you need instead of truncating page dumps.
 Verify business results. Never replay uncertain actions or shut down the shared service."#.into(),
         input_schema: json!({"type":"object","additionalProperties":false,"required":["code"],"properties":{
             "description":{"type":"string","description":"Give the user a short label for what this script does. The label and code are visible; never include secrets in either."},
             "code":{"type":"string","minLength":1,"description":"Async JavaScript body, up to 1 MiB. To save a newly issued credential on a bound HTTPS page use exactly browserUse.saveToVault() with only args {origin,selector,name,field} and optional description. See dc-vault. Never return secrets."},
-            "args":{"type":"object","description":"Values accessible via browserUse.args. On an authorized local foreground turn, put vault://name/field only in args string values, never in keys or code. Vault calls return only the status and, on failure, the failed line and step; do not log, capture or return secrets."},
+            "args":{"type":"object","description":"Values accessible via browserUse.args. On an authorized local foreground turn, put vault://name/field only in args string values, never in keys or code. Vault calls return only the status, what the sign-in page asks for next and, on failure, the failed line and step; do not log, capture or return secrets."},
             "state":{"type":"boolean","description":"Include final page state, like --state."},
             "timeout_ms":{"type":"integer","minimum":1,"maximum":900000,"description":"Server script timeout; default 300000."},
             "ensure_page":{"type":"boolean","description":"Open a visible page only if absent (default true)."},
@@ -323,11 +363,19 @@ impl Backend {
             let ok = reply["ok"]
                 .as_bool()
                 .ok_or_else(|| failure(kind, UNKNOWN))?;
-            let note = if ok {
-                "The result is withheld because args used the Vault. Check the page in a separate call without Vault args.".to_owned()
+            let mut note = if ok {
+                "The result is withheld because args used the Vault.".to_owned()
             } else {
                 withheld_failure(&reply, code)
             };
+            // The script has already run, so failing to look never fails the call.
+            let look = json!({"code":include_str!("sign_in.js"),"args":{},"state":false,
+                "timeoutMs":10_000,"sensitive":true});
+            let page = self.command(id, "run_script", look, Duration::from_secs(12)).await;
+            match page.ok().as_ref().and_then(sign_in_state) {
+                Some(page) => note = format!("{note}\n{page}"),
+                None => note.push_str(" Look at the page in a separate call without Vault args."),
+            }
             (json!({"ok":ok,"msg":note}), kind)
         } else {
             let reply = self.command(id, "run_script", params, timeout).await?;

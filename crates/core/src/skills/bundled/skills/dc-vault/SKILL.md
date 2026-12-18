@@ -25,9 +25,33 @@ In the Bash tool's default Brush shell, use the `dc-vault` builtin. These querie
    await page.locator("button[type=submit]").click();
    ```
 
-   Keep the slash after the host. If the site asks for the password on a second page, use one call per page. Use a short non-secret `description`. The runtime resolves the references; do not log, capture or return the arguments, form values or page state.
+   Keep the slash after the host. Fill every field that is usable now in one script. A field can exist but be covered or belong to a later step, so use `:visible` and, when a dialog is open, search inside it: the page behind it often has a button with the same name.
+
+   When the password comes after the account, still pass both references and write one script that stops if the site asks for a code instead:
+
+   ```js
+   const box = page.locator("[role=dialog]:visible").last();
+   await page.locator("input[autocomplete~=username]:visible").fill(browserUse.args.username);
+   await page.getByRole("button", {name: "Continue", exact: true}).click();
+   const password = box.locator("input[type=password]:visible");
+   const code = box.locator("input[autocomplete=one-time-code]:visible");
+   await password.or(code).first().waitFor({timeout: 15000});
+   if (await password.isVisible()) {
+     await password.fill(browserUse.args.password);
+     await box.getByRole("button", {name: "Continue", exact: true}).click();
+   }
+   ```
+
+   Use a short non-secret `description`. The runtime resolves the references; do not log, capture or return the arguments, form values or page state.
    Do not sign in through a shell command such as `U=vault://site/username dc-vault run -- dsb ... --arg "email=$U"`: the shell expands `$U` before `dc-vault` sets it, so the form receives an empty value. If the browser needs a named profile or display, open it first with a Browser call of `ensure_page: false` and `browserUse.start({profile, display})`.
-4. Verify success separately with a non-secret signed-in indicator. The credential call returns only the status and, on failure, the line and step that failed. Fix that line instead of probing the arguments. If the failure came after the submit click, check the page first: it may have signed in. A code field often submits itself after the last digit. Fill it, wait, and press Enter only if the field is still there. If the site emails a verification link or code for the sign-in you are doing, and the user gave you access to that mailbox, finish it yourself: open the newest message, check that the sender, the site and the time match this attempt, then click the link or enter the code. If it has expired, request one new message. Ask the user only for what you cannot reach, such as an authenticator app, a text message or a security key, and for a CAPTCHA or a confirmed login failure. An empty form is not a reason to ask. Do not retry an uncertain submission.
+4. Read the result. A Vault call returns only the status, a fixed `Page now:` line saying what the page asks for next and, on failure, the line and step that failed. Act on that line; do not look at the same page again unless it leaves the next step open. Fix the failed line instead of probing the arguments. If the failure came after the submit click, the page may have moved on. Do not retry an uncertain submission. At the end, confirm the signed-in account with a non-secret indicator.
+5. Handle a verification code yourself where you can:
+   - **By email:** if the user let you use that mailbox, or it is already signed in in this browser, get the code there. Do not switch to another method such as a password while the site waits for an emailed code: that can trigger a further check you cannot pass. Open the mailbox with `context.newPage()` so the sign-in page stays as it is, open the newest message, check that the sender, the site and the time match this attempt, then enter the code or click the link. If it has expired, request one new message.
+   - **By text message, authenticator app or security key:** ask the user once. For a code, ask them to send it here in the chat.
+   - **A code the user sends you is meant to be used.** A one-time code is not a stored password: enter it at once in the waiting page through `args`. Do not ask them to type it themselves, send it again or save it in the Vault.
+   - A code field often submits itself after the last digit. Fill it, wait, and press Enter only if the field is still there.
+
+   Otherwise ask the user only for a CAPTCHA or a confirmed login failure. An empty form is not a reason to ask.
 
 ## Fill a native password on macOS
 

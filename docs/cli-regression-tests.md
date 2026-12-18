@@ -3001,3 +3001,16 @@ cargo test --locked -p deepseek-code-cli --test super_agent checkpoint
 cargo test --locked -p deepseek-code-cli --bin dcl operator_steps
 cargo test --locked -p deepseek-code-core --lib request_identity
 ```
+
+### I74. 登录一次走到验证码，验证码自己处理
+
+改动范围：`dc-vault` 技能、`crates/core/src/prompt/persistent-mode.md`、`crates/core/src/tools/browser/{mod.rs,sign_in.js}`，配合 dsb 技能。
+
+1. 使用 Vault 的 Browser 调用在结果后附一行固定的 `Page now: …`，说明页面接下来要什么：账号、密码、验证码（邮箱、手机或验证器）、人机验证、登录信息被拒、操作过于频繁，或已没有登录框。网页文字、地址和输入值都不返回。读取失败时仍按原脚本的结果返回。
+2. 被遮住的密码框不算可填；有弹窗时只看弹窗内的输入框。
+3. 网站等邮件验证码且邮箱可用时，模型打开邮箱取码，不改用密码登录。
+4. 用户在对话里发来一次性验证码时，模型立即填入当前页面，不要求重发、自己输入或存进 Vault。
+
+```bash
+cargo test --locked -p deepseek-code-core --lib -- browser vault prompt skills::
+```
