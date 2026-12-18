@@ -131,6 +131,22 @@ impl Stores {
         &self,
         id: &str,
     ) -> Result<(Option<conversations::ConversationRow>, Vec<Value>)> {
+        self.conversation_with(id, |r| r.enriched_messages())
+    }
+
+    /// [`Self::conversation_detail`] without the request snapshots.
+    pub fn conversation_history(
+        &self,
+        id: &str,
+    ) -> Result<(Option<conversations::ConversationRow>, Vec<Value>)> {
+        self.conversation_with(id, |r| r.history_messages())
+    }
+
+    fn conversation_with(
+        &self,
+        id: &str,
+        read: impl Fn(&super::SessionRead<'_>) -> Result<Vec<Value>>,
+    ) -> Result<(Option<conversations::ConversationRow>, Vec<Value>)> {
         let Some(selected) = self.global().read_directory_row(id, |c| super::directory::one(c, id))? else {
             return Ok((None, Vec::new()));
         };
@@ -141,7 +157,7 @@ impl Stores {
             // edits and projection updates can still run alongside this reader.
             let row = self.global().read(|c| super::directory::one(c, id))?
                 .context("Conversation retired")?;
-            let (messages, projection) = shard.read(|r| Ok((r.enriched_messages()?, r.projection()?)))?;
+            let (messages, projection) = shard.read(|r| Ok((read(r)?, r.projection()?)))?;
             let unchanged = self.global().read(|c| Ok(c.query_row(
                 "SELECT metadata_revision=?2 AND content_revision=?3 FROM deepseek_code_conversations WHERE id=?1",
                 rusqlite::params![id, row.metadata_revision, row.content_revision], |r| r.get::<_, bool>(0)

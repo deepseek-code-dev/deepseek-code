@@ -328,12 +328,17 @@ impl SessionDb {
 
 impl SessionRead<'_> {
     pub fn enriched_messages(&self) -> Result<Vec<Value>> {
-        let id: String =
-            self.0
-                .query_row("SELECT id FROM deepseek_code_manifest WHERE singleton=1", [], |r| {
-                    r.get(0)
-                })?;
-        crate::db::transcript::enriched_messages(self.0, &id)
+        crate::db::transcript::enriched_messages(self.0, &self.manifest_id()?)
+    }
+    pub fn history_messages(&self) -> Result<Vec<Value>> {
+        crate::db::transcript::history_messages(self.0, &self.manifest_id()?)
+    }
+    fn manifest_id(&self) -> Result<String> {
+        Ok(self
+            .0
+            .query_row("SELECT id FROM deepseek_code_manifest WHERE singleton=1", [], |r| {
+                r.get(0)
+            })?)
     }
     /// The last non-empty assistant message written by one of `turns`. A
     /// background job reads its report this way, so a later turn of the same

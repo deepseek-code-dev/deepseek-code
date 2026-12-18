@@ -95,7 +95,7 @@ impl Engine for DclEngine {
 
     fn history(&self, id: &str) -> Result<Option<(Conversation, Vec<Value>)>> {
         let stores = self.0.open_stores()?;
-        let (row, mut messages) = stores.conversation_detail(id)?;
+        let (row, mut messages) = stores.conversation_history(id)?;
         let Some(row) = row else {
             return Ok(None);
         };

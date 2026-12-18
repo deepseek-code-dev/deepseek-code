@@ -36,6 +36,7 @@ pub mod method {
     pub const FILE_APPROVAL: &str = "item/fileChange/requestApproval";
     pub const REQUEST_RESOLVED: &str = "serverRequest/resolved";
     pub const THREAD_STARTED: &str = "thread/started";
+    pub const THREAD_CLOSED: &str = "thread/closed";
     pub const THREAD_ARCHIVED: &str = "thread/archived";
     pub const THREAD_UNARCHIVED: &str = "thread/unarchived";
     pub const THREAD_NAME_UPDATED: &str = "thread/name/updated";

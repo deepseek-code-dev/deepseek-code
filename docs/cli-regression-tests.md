@@ -3040,3 +3040,15 @@ cargo test --locked -p deepseek-code-app-server user_input_becomes_sdk_content
 cargo test --locked -p deepseek-code-app-server -p deepseek-code-acp history
 cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::
 ```
+
+### I77. 离开会话后可以再次打开
+
+改动范围：`crates/app-server/src/lib.rs`、`crates/core/src/db/{transcript.rs,session_store/conversations.rs}`。
+
+1. `thread/unsubscribe` 后发 `thread/closed`；有回合在运行时，回合结束后再发。未加载的线程返回 `notLoaded`。ds-harness-remote 0.6.6 起会等这个通知，收不到就一直拒绝打开该会话。
+2. 关闭后线程状态为 `notLoaded`，再次打开时保留模型、审批和沙箱设置；子进程仍按空闲时间关闭。
+3. app-server 和 ACP 读取历史时不加载请求快照，打开长会话不会占用数百 MB 内存。
+
+```bash
+cargo test --locked -p deepseek-code-cli --test sessions_misc -- sdk::app_server sdk::acp sdk::protocol_golden
+```

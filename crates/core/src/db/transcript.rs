@@ -79,6 +79,21 @@ pub fn enriched_messages(
     conn: &rusqlite::Connection,
     id: &str,
 ) -> anyhow::Result<Vec<serde_json::Value>> {
+    let mut messages = history_messages(conn, id)?;
+    for message in &mut messages {
+        let id = message["id"].as_str().unwrap_or_default().to_owned();
+        message["requestSnapshots"] = super::message_repo::get_request_snapshots(conn, &id)
+            .unwrap_or_else(|_| serde_json::json!([]));
+    }
+    Ok(messages)
+}
+
+/// [`enriched_messages`] without `requestSnapshots`. Those repeat the system
+/// prompt and tools of every request, hundreds of megabytes in a long session.
+pub fn history_messages(
+    conn: &rusqlite::Connection,
+    id: &str,
+) -> anyhow::Result<Vec<serde_json::Value>> {
     let messages = super::message_repo::get_messages_by_conversation(conn, id)?;
     // Some billed requests (notably compaction) have no trajectory. Keep these
     // measurements separate from replayable messages, steps and context.
@@ -106,9 +121,6 @@ pub fn enriched_messages(
         .map(|msg| {
             let mut value = serde_json::to_value(msg)?;
             value["content"] = super::message_repo::user_content_for_display(conn, msg)?;
-            value["requestSnapshots"] =
-                super::message_repo::get_request_snapshots(conn, &msg.id)
-                    .unwrap_or_else(|_| serde_json::json!([]));
             let mut message_usage = crate::request_usage::UsageTotals::default();
             if let Some(recorded) = accounting.remove(&msg.id) {
                 for request in recorded.iter().filter(|r| r["originSession"].is_null()) {

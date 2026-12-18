@@ -310,7 +310,9 @@ async fn app_server_loads_local_images_and_persists_thread_edits() {
     let thread = app.start_thread(&cwd, json!({})).await;
     let png = super::protocol_golden::PNG;
     let path = root.path().join("sample.png");
-    let pixels = base64::engine::general_purpose::STANDARD.decode(png).unwrap();
+    let pixels = base64::engine::general_purpose::STANDARD
+        .decode(png)
+        .unwrap();
     std::fs::write(&path, pixels).unwrap();
     app.call(
         "turn/start",
@@ -364,11 +366,23 @@ async fn app_server_rejects_the_entire_turn_for_bad_images() {
         json!({"type":"image","url":"https://example.invalid/file.jpg"}),
         json!({"type":"image","url":"data:image/png;base64,broken"}),
     ] {
-        let error = app.error("turn/start", json!({"threadId":thread,"input":[
-            {"type":"text","text":"must not submit"}, image
-        ]})).await;
+        let error = app
+            .error(
+                "turn/start",
+                json!({"threadId":thread,"input":[
+                    {"type":"text","text":"must not submit"}, image
+                ]}),
+            )
+            .await;
         assert_eq!(error["code"], -32600, "{image}: {error}");
-        assert!(error["message"].as_str().unwrap().to_lowercase().contains("image"), "{error}");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .to_lowercase()
+                .contains("image"),
+            "{error}"
+        );
     }
     assert_eq!(agent_text(&app.turn(&thread, "accepted").await), "reply-1");
     app.close().await;
@@ -531,6 +545,57 @@ async fn app_server_threads_stream_list_and_resume_after_restart() {
         missing["message"].as_str().unwrap().contains("not found"),
         "{missing}"
     );
+    app.close().await;
+}
+
+/// Clients wait for `thread/closed` after unsubscribing and refuse to use the
+/// thread until it arrives.
+#[tokio::test]
+async fn app_server_closes_an_unsubscribed_thread_and_keeps_its_settings() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start(false, Mode::ShellApproval).await;
+    write_provider(root.path(), &server.url);
+    let cwd = project(root.path());
+    let mut app = AppServer::start(root.path());
+    app.initialize().await;
+    let unknown = json!({"threadId":"00000000-0000-4000-8000-000000000000"});
+    let status = app.call("thread/unsubscribe", unknown).await;
+    assert_eq!(status["status"], "notLoaded");
+
+    // A running turn closes the thread only once it ends.
+    let thread = app
+        .start_thread(&cwd, json!({"approvalPolicy":"untrusted"}))
+        .await;
+    let id = json!({"threadId":thread});
+    app.start_turn(&thread, "run it").await;
+    let approval = app.message().await;
+    for status in ["unsubscribed", "notSubscribed"] {
+        let reply = app.call("thread/unsubscribe", id.clone()).await;
+        assert_eq!(reply["status"], status);
+    }
+    assert!(app
+        .take_notes()
+        .iter()
+        .all(|n| n["method"] != "thread/closed"));
+    app.send(json!({"id":approval["id"],"result":{"decision":"accept"}}))
+        .await;
+    let closed = app.until("thread/closed").await;
+    assert_eq!(closed["params"], id);
+    note(&app.take_notes(), "turn/completed");
+    let read = app.call("thread/read", id.clone()).await;
+    assert_eq!(read["thread"]["status"]["type"], "notLoaded");
+    let again = app.call("thread/unsubscribe", id.clone()).await;
+    assert_eq!(again["status"], "notLoaded");
+
+    // Opening it again keeps what the client chose before; leaving an idle
+    // thread closes it at once.
+    let resumed = app.call("thread/resume", id.clone()).await;
+    assert_eq!(resumed["approvalPolicy"], "untrusted", "{resumed}");
+    assert_eq!(resumed["thread"]["status"]["type"], "idle");
+    app.take_notes();
+    let left = app.call("thread/unsubscribe", id.clone()).await;
+    assert_eq!(left["status"], "unsubscribed");
+    assert_eq!(app.until("thread/closed").await["params"], id);
     app.close().await;
 }
 

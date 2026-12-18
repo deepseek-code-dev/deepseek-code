@@ -101,6 +101,10 @@ struct ThreadState {
     active: Option<Active>,
     /// Approvals the client has not answered yet.
     waiting: usize,
+    /// Cleared by `thread/unsubscribe`. The thread then reads as not loaded,
+    /// but keeps its settings and its child until the engine's idle limit, so
+    /// leaving a session neither resets it nor stops its background work.
+    subscribed: bool,
 }
 
 struct Active {
@@ -256,6 +260,23 @@ impl<E: Engine> Server<E> {
             }
             return;
         }
+        if method == method::THREAD_UNSUBSCRIBE {
+            let closed = match thread_id(&params) {
+                Ok(id) => {
+                    let (status, closed) = self.unsubscribe(&id);
+                    self.send(respond(Ok(json!({"status": status}))));
+                    closed.then_some(id)
+                }
+                Err(error) => {
+                    self.send(respond(Err(error)));
+                    None
+                }
+            };
+            if let Some(id) = closed {
+                self.notify_closed(&id);
+            }
+            return;
+        }
         let result = match method.as_str() {
             method::INITIALIZE => Ok(self.initialize()),
             method::ACCOUNT_READ => {
@@ -273,7 +294,6 @@ impl<E: Engine> Server<E> {
             method::THREAD_NAME_SET => self.thread_name_set(&params).await,
             method::THREAD_ARCHIVE => self.thread_archive(&params, true).await,
             method::THREAD_UNARCHIVE => self.thread_archive(&params, false).await,
-            method::THREAD_UNSUBSCRIBE => Ok(json!({"status": "unsubscribed"})),
             method::THREAD_SETTINGS_UPDATE => self.thread_settings_update(&params).await,
             method::TURN_STEER => self.turn_steer(&params),
             method::TURN_INTERRUPT => self.turn_interrupt(&params),
@@ -421,6 +441,7 @@ impl<E: Engine> Server<E> {
             name_pending: false,
             active: None,
             waiting: 0,
+            subscribed: true,
         };
         apply_settings(&mut state, params, cwd);
         state
@@ -467,6 +488,7 @@ impl<E: Engine> Server<E> {
         if let Some(thread) = self.loaded(id) {
             let mut state = thread.state.lock().unwrap();
             apply_settings(&mut state, params, &thread.cwd);
+            state.subscribed = true;
             drop(state);
             return Ok((thread, None));
         }
@@ -561,6 +583,31 @@ impl<E: Engine> Server<E> {
             json!({"thread": response["thread"]}),
         );
         Ok(response)
+    }
+
+    /// The unsubscribe status, and whether the thread closed at once. One with
+    /// a running turn closes when the turn ends.
+    fn unsubscribe(&self, id: &str) -> (&'static str, bool) {
+        let Some(thread) = self.loaded(id) else {
+            return ("notLoaded", false);
+        };
+        let mut state = thread.state.lock().unwrap();
+        let idle = state.active.is_none();
+        match (std::mem::take(&mut state.subscribed), idle) {
+            (true, _) => ("unsubscribed", idle),
+            (false, true) => ("notLoaded", false),
+            (false, false) => ("notSubscribed", false),
+        }
+    }
+
+    /// Clients that unsubscribed wait for `thread/closed` before they use the
+    /// thread again.
+    fn notify_closed(&self, id: &str) {
+        self.notify(
+            method::THREAD_STATUS_CHANGED,
+            json!({"threadId": id, "status": {"type": "notLoaded"}}),
+        );
+        self.notify(method::THREAD_CLOSED, json!({"threadId": id}));
     }
 
     fn status(&self, id: &str) -> Value {
@@ -968,13 +1015,14 @@ impl<E: Engine> Server<E> {
         for note in projector.finish() {
             self.send(note);
         }
-        let pending_name = {
+        let (pending_name, closed) = {
             let mut state = thread.state.lock().unwrap();
             state.active = None;
             state.waiting = 0;
-            std::mem::take(&mut state.name_pending)
+            let name = std::mem::take(&mut state.name_pending)
                 .then(|| state.name.clone())
-                .flatten()
+                .flatten();
+            (name, !state.subscribed)
         };
         if let Some(name) = pending_name {
             let id = tid.clone();
@@ -1000,6 +1048,9 @@ impl<E: Engine> Server<E> {
             method::TURN_COMPLETED,
             json!({"threadId": tid, "turn": done}),
         );
+        if closed {
+            self.notify_closed(&tid);
+        }
     }
 
     fn forward(
@@ -1241,6 +1292,7 @@ fn status_value(state: &ThreadState) -> Value {
             json!({"type": "active", "activeFlags": ["waitingOnApproval"]})
         }
         Some(_) => json!({"type": "active", "activeFlags": []}),
+        None if !state.subscribed => json!({"type": "notLoaded"}),
         None => json!({"type": "idle"}),
     }
 }
