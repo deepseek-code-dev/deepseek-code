@@ -211,6 +211,9 @@ fn the_supervisor_never_gets_editing_tools() {
     for tool in ["Write", "Edit", "ApplyPatch", "Agent", "Skill", "ToolLoad"] {
         assert!(!names.iter().any(|name| name == tool), "{tool}");
     }
+    for tool in ["Bash", "TaskGet", "TaskStop"] {
+        assert!(names.iter().any(|name| name == tool), "{tool}");
+    }
     let limited = supervisor_tools(Some(&["Read".to_owned()]));
     assert_eq!(limited, ["Read", START_TOOL, CHECK_TOOL]);
 }

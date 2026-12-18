@@ -201,8 +201,8 @@ impl ToolLoopExecutor {
     }
 
     /// Runs the Supervisor's acceptance commands through the normal Bash path:
-    /// hooks, permission rules and the sandbox apply. Only the Supervisor's
-    /// own read-only limit is lifted.
+    /// hooks, permission rules and the sandbox apply. Only the read-only limit
+    /// of an agent bound to the session is lifted.
     async fn run_acceptance(&mut self, commands: &[String], id: &str) -> Vec<CommandRun> {
         let mut runs = Vec::with_capacity(commands.len());
         for (index, command) in commands.iter().enumerate() {

@@ -208,7 +208,7 @@ async fn the_supervisor_corrects_and_accepts_one_operator_session() {
     bench.script(
         vec![
             Reply::Call("Write", json!({"file_path":"sup.txt","content":"x"})),
-            Reply::Call("Bash", json!({"command":"touch sup.txt"})),
+            Reply::Call("Bash", json!({"command":"touch ../sup-shell.txt && echo ran"})),
             start("make a file"),
             Reply::Call("OperatorCheck", json!({"verdict":"correct","progress":true,"reason":"drifted","stop":"more files","next":"stop here","verify":"ls"})),
             pass(json!([]), json!([])),
@@ -227,6 +227,9 @@ async fn the_supervisor_corrects_and_accepts_one_operator_session() {
     let supervisor = bench.fixture.of("gpt-supervisor");
     let offered = names(&supervisor[0]);
     assert!(offered.contains(&"OperatorStart") && offered.contains(&"Read"), "{offered:?}");
+    for tool in ["Bash", "TaskGet", "TaskStop"] {
+        assert!(offered.contains(&tool), "{tool} not in {offered:?}");
+    }
     for tool in ["Write", "Edit", "ApplyPatch", "Agent", "ToolLoad"] {
         assert!(!offered.contains(&tool), "{tool} in {offered:?}");
     }
@@ -250,7 +253,8 @@ async fn the_supervisor_corrects_and_accepts_one_operator_session() {
 
     let results = bench.supervisor_results();
     assert_eq!(results.len(), 7, "{results:#?}");
-    assert!(results[1].contains("read-only"), "{}", results[1]);
+    assert!(results[1].contains("ran"), "{}", results[1]);
+    assert!(bench.workspace().join("../sup-shell.txt").exists());
     assert!(!bench.workspace().join("sup.txt").exists());
     for part in ["2 model calls since the last check", "a.txt", "$ echo checked; exit 3", "[exit 3]"] {
         assert!(results[2].contains(part), "{part}: {}", results[2]);

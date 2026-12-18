@@ -16,8 +16,9 @@ const SUPERVISOR_PROMPT: &str = include_str!("supervisor.md");
 const STALL_LIMIT: u32 = 2;
 const KEPT_CHECKS: usize = 30;
 
-/// The Supervisor's tools. It reads and asks; the Operator does the work.
-pub const SUPERVISOR_TOOLS: [&str; 11] = [
+/// The Supervisor's tools: the full shell, reading and asking. File changes
+/// are the Operator's work, so there are no editing tools.
+pub const SUPERVISOR_TOOLS: [&str; 13] = [
     "AskUserQuestion",
     "Bash",
     "CompactContext",
@@ -25,6 +26,8 @@ pub const SUPERVISOR_TOOLS: [&str; 11] = [
     "Glob",
     "Grep",
     "Read",
+    "TaskGet",
+    "TaskStop",
     "WebFetch",
     "WebSearch",
     START_TOOL,

@@ -2360,7 +2360,7 @@ impl QueryEngine {
         .with_context_boundary(request.context_boundary)
         .with_applied_compaction(applied_compaction.is_some())
         .with_allowed_tools(allowed_tool_names)
-        .with_read_only_shell(agent_read_only || supervisor.is_some())
+        .with_read_only_shell(agent_read_only)
         .with_prompt_profile(prompt_profile)
         .with_edit_tool_profile(edit_tool_profile)
         .with_browser(browser)
