@@ -963,3 +963,290 @@ async fn app_server_keeps_one_dcl_per_thread_and_records_an_early_stop() {
     assert_eq!(children(&app), before);
     app.close().await;
 }
+
+impl AppServer {
+    /// Collects notifications until the goal has this status.
+    async fn until_goal(&mut self, status: &str) -> Value {
+        loop {
+            let goal = self.until("thread/goal/updated").await["params"]["goal"].clone();
+            if goal["status"] == status {
+                return goal;
+            }
+            let seen = |note: &Value| note["method"] == "thread/goal/updated";
+            let at = self.notes.iter().position(seen).unwrap();
+            self.notes.remove(at);
+        }
+    }
+}
+
+/// `/goal` on a phone: the goal starts the work in a new session, and goes on
+/// in further turns until the check finds it met.
+#[tokio::test]
+async fn app_server_works_on_a_goal_until_it_is_met() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start(false, Mode::Goal(&["continue", "complete"])).await;
+    write_provider(root.path(), &server.url);
+    let cwd = project(root.path());
+    let mut app = AppServer::start(root.path());
+    app.initialize().await;
+    let thread = app.start_thread(&cwd, json!({})).await;
+    let id = json!({"threadId":thread});
+    assert_eq!(
+        app.call("thread/goal/get", id.clone()).await,
+        json!({"goal":null})
+    );
+    assert_eq!(
+        app.call("thread/goal/clear", id.clone()).await,
+        json!({"cleared":false})
+    );
+    for (params, why) in [
+        (
+            json!({"threadId":thread,"status":"paused"}),
+            "no goal exists",
+        ),
+        (json!({"threadId":thread,"objective":"  "}), "objective"),
+        (
+            json!({"threadId":thread,"objective":"x","tokenBudget":5}),
+            "budgets",
+        ),
+    ] {
+        let error = app.error("thread/goal/set", params).await;
+        assert!(error["message"].as_str().unwrap().contains(why), "{error}");
+    }
+
+    let set = app
+        .call(
+            "thread/goal/set",
+            json!({"threadId":thread,"objective":" write both parts ","origin":"user"}),
+        )
+        .await;
+    assert_eq!(set["goal"]["objective"], "write both parts", "{set}");
+    assert_eq!(set["goal"]["status"], "active");
+    assert_eq!(set["goal"]["threadId"], thread);
+    let goal = app.until_goal("complete").await;
+    assert!(goal["tokensUsed"].as_i64().unwrap() > 0, "{goal}");
+    let notes = app.take_notes();
+    let count = |method: &str| notes.iter().filter(|n| n["method"] == method).count();
+    assert_eq!((count("turn/started"), count("turn/completed")), (2, 2));
+    // Only the goal itself is the user's message.
+    let said = completed(&notes, "userMessage");
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said[0]["content"][0]["text"], "write both parts");
+    let got = app.call("thread/goal/get", id.clone()).await;
+    assert_eq!(got["goal"]["status"], "complete");
+    let error = app
+        .error(
+            "thread/goal/set",
+            json!({"threadId":thread,"status":"active"}),
+        )
+        .await;
+    assert!(
+        error["message"].as_str().unwrap().contains("complete"),
+        "{error}"
+    );
+
+    let read = app
+        .call(
+            "thread/read",
+            json!({"threadId":thread,"includeTurns":true}),
+        )
+        .await;
+    let turns = read["thread"]["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2, "{read}");
+    let kinds = |turn: &Value| -> Vec<String> {
+        let items = turn["items"].as_array().unwrap();
+        items
+            .iter()
+            .map(|item| item["type"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(kinds(&turns[0]), ["userMessage", "agentMessage"]);
+    assert_eq!(kinds(&turns[1]), ["agentMessage"]);
+    let requests = server.fixture.requests.lock().unwrap().clone();
+    let step = requests
+        .iter()
+        .filter(|body| !is_goal_check(body) && body["tools"].is_array())
+        .nth(1);
+    assert!(step.unwrap().to_string().contains("write the second part"));
+
+    assert_eq!(
+        app.call("thread/goal/clear", id.clone()).await,
+        json!({"cleared":true})
+    );
+    app.until("thread/goal/cleared").await;
+    assert_eq!(app.call("thread/goal/get", id).await, json!({"goal":null}));
+    app.close().await;
+}
+
+/// The phone's stop button pauses the goal, then interrupts the turn.
+#[tokio::test]
+async fn app_server_pauses_resumes_and_replaces_a_goal() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start(false, Mode::Goal(&["continue", "continue", "blocked"])).await;
+    write_provider(root.path(), &server.url);
+    let cwd = project(root.path());
+    let mut app = AppServer::start(root.path());
+    app.initialize().await;
+    let thread = app.start_thread(&cwd, json!({})).await;
+    let pause = json!({"threadId":thread,"status":"paused","origin":"user"});
+    // Right after the start, before the new session has stored its goal.
+    app.call(
+        "thread/goal/set",
+        json!({"threadId":thread,"objective":"first"}),
+    )
+    .await;
+    let paused = app.call("thread/goal/set", pause.clone()).await;
+    assert_eq!(paused["goal"]["status"], "paused", "{paused}");
+    app.until("turn/completed").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let got = app
+        .call("thread/goal/get", json!({"threadId":thread}))
+        .await;
+    assert_eq!(got["goal"]["status"], "paused", "{got}");
+    let checks = || {
+        server
+            .fixture
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|b| is_goal_check(b))
+            .count()
+    };
+    assert_eq!(checks(), 0);
+
+    // A pause right after taking it up again holds too.
+    let resume = json!({"threadId":thread,"status":"active","origin":"user"});
+    app.take_notes();
+    app.call("thread/goal/set", resume).await;
+    app.call("thread/goal/set", pause.clone()).await;
+    app.until("turn/completed").await;
+    let got = app
+        .call("thread/goal/get", json!({"threadId":thread}))
+        .await;
+    assert_eq!(got["goal"]["status"], "paused", "{got}");
+    assert_eq!(checks(), 0);
+
+    // Resumed, it goes on until the check reports that it is blocked.
+    app.take_notes();
+    let resumed = app
+        .call(
+            "thread/goal/set",
+            json!({"threadId":thread,"status":"active","origin":"user"}),
+        )
+        .await;
+    assert_eq!(resumed["goal"]["objective"], "first");
+    assert_eq!(resumed["goal"]["status"], "active");
+    app.until_goal("blocked").await;
+    assert_eq!(checks(), 3);
+    app.take_notes();
+
+    // A goal can be replaced, and a message still works without one.
+    app.call(
+        "thread/goal/set",
+        json!({"threadId":thread,"objective":"second"}),
+    )
+    .await;
+    let goal = app.until_goal("blocked").await;
+    assert_eq!(goal["objective"], "second");
+    app.call("thread/goal/clear", json!({"threadId":thread}))
+        .await;
+    app.take_notes();
+    let notes = app.turn(&thread, "hello").await;
+    assert!(notes.iter().all(|n| n["method"] != "thread/goal/updated"));
+    assert_eq!(checks(), 4);
+    app.close().await;
+}
+
+#[tokio::test]
+async fn app_server_interrupt_pauses_the_goal() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start(false, Mode::ShellApproval).await;
+    write_provider(root.path(), &server.url);
+    let cwd = project(root.path());
+    let mut app = AppServer::start(root.path());
+    app.initialize().await;
+    let thread = app
+        .start_thread(&cwd, json!({"approvalPolicy":"untrusted"}))
+        .await;
+    app.call(
+        "thread/goal/set",
+        json!({"threadId":thread,"objective":"run it"}),
+    )
+    .await;
+    let approval = app.message().await;
+    assert_eq!(approval["method"], "item/commandExecution/requestApproval");
+    app.call("turn/interrupt", json!({"threadId":thread,"turnId":"live"}))
+        .await;
+    let done = app.until("turn/completed").await;
+    assert_eq!(done["params"]["turn"]["status"], "interrupted", "{done}");
+    let got = app
+        .call("thread/goal/get", json!({"threadId":thread}))
+        .await;
+    assert_eq!(got["goal"]["status"], "paused", "{got}");
+    app.close().await;
+}
+
+/// A message sent while the goal is being checked does not wait for the check.
+#[tokio::test]
+async fn app_server_message_goes_before_a_running_goal_check() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start(false, Mode::Goal(&["continue", "slow"])).await;
+    let _release = ReleaseHeld(server.fixture.release.clone());
+    write_provider(root.path(), &server.url);
+    let cwd = project(root.path());
+    let mut app = AppServer::start(root.path());
+    app.initialize().await;
+    let thread = app.start_thread(&cwd, json!({})).await;
+    app.call(
+        "thread/goal/set",
+        json!({"threadId":thread,"objective":"first"}),
+    )
+    .await;
+    app.until("turn/completed").await;
+    let checks = || {
+        server
+            .fixture
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|b| is_goal_check(b))
+            .count()
+    };
+    while checks() == 0 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    app.take_notes();
+    let sent = std::time::Instant::now();
+    let notes = app.turn(&thread, "one more thing").await;
+    assert!(sent.elapsed() < Duration::from_secs(20));
+    assert!(agent_text(&notes).starts_with("reply-"), "{notes:?}");
+    app.call("thread/goal/clear", json!({"threadId":thread}))
+        .await;
+    app.close().await;
+}
+
+#[tokio::test]
+async fn app_server_goal_without_progress_ends_paused() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start(false, Mode::Goal(&["continue"])).await;
+    write_provider(root.path(), &server.url);
+    let cwd = project(root.path());
+    let mut app = AppServer::start(root.path());
+    app.initialize().await;
+    let thread = app.start_thread(&cwd, json!({})).await;
+    app.call(
+        "thread/goal/set",
+        json!({"threadId":thread,"objective":"never met"}),
+    )
+    .await;
+    app.until_goal("paused").await;
+    let turns = app
+        .take_notes()
+        .iter()
+        .filter(|n| n["method"] == "turn/completed")
+        .count();
+    assert_eq!(turns, 9);
+    app.close().await;
+}

@@ -9,6 +9,9 @@ impl SessionRepository<'_> {
     pub(crate) fn active_goal(&self) -> Result<Option<Goal>> {
         self.read(session_goals::active_conn)
     }
+    pub(crate) fn latest_goal(&self) -> Result<Option<Goal>> {
+        self.read(session_goals::latest_conn)
+    }
     /// Human intent and goal revision change together. Evaluator updates never grant authority.
     pub(crate) fn update_goal<T>(
         &self,

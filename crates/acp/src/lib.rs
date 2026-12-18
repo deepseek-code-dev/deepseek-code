@@ -361,6 +361,7 @@ impl<E: Engine> Server<E> {
             permission_mode: self.options.permission_mode.clone(),
             sandbox: None,
             content: json!(text),
+            goal: None,
         };
         let (events_tx, mut events) = mpsc::unbounded_channel();
         let turn = self

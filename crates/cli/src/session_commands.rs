@@ -670,12 +670,11 @@ pub async fn handle(
                 }
                 return Ok(true);
             } else if !argument.is_empty() {
-                ensure_goal_allowed(session)?;
-                goals::set_from_user(
-                    &session.store.db,
-                    &session.id,
+                set_goal(
+                    &session.paths,
+                    &session.selected_session()?,
+                    &session.workspace,
                     argument,
-                    &format!("{command} {argument}"),
                 )?;
             }
             command_eprintln!("{}", goal_status(session)?);
@@ -734,15 +733,33 @@ pub fn is_goal_clear(argument: &str) -> bool {
     )
 }
 
-fn ensure_goal_allowed(session: &Session) -> Result<()> {
-    session
-        .selected_session()?
-        .repository()
-        .workspace_project()?;
+/// Sets a goal the user asked for, in this or another frontend.
+pub(crate) fn set_goal(
+    paths: &RuntimePaths,
+    shard: &deepseek_code_core::db::session_store::SessionDb,
+    workspace: &std::path::Path,
+    condition: &str,
+) -> Result<()> {
+    ensure_goal_allowed(paths, shard, workspace)?;
+    deepseek_code_core::services::session_goals::set_from_user(
+        shard,
+        shard.id(),
+        condition,
+        &format!("/goal {condition}"),
+    )?;
+    Ok(())
+}
+
+fn ensure_goal_allowed(
+    paths: &RuntimePaths,
+    shard: &deepseek_code_core::db::session_store::SessionDb,
+    workspace: &std::path::Path,
+) -> Result<()> {
+    shard.repository().workspace_project()?;
     for path in [
-        session.paths.layout().config_file("settings.json"),
-        session.workspace.join(".claude/settings.json"),
-        session.workspace.join(".claude/settings.local.json"),
+        paths.layout().config_file("settings.json"),
+        workspace.join(".claude/settings.json"),
+        workspace.join(".claude/settings.local.json"),
     ] {
         let content = match std::fs::read_to_string(&path) {
             Ok(content) => content,
@@ -1054,7 +1071,11 @@ pub async fn goal_check(session: &Session) -> Result<Option<String>> {
     else {
         return Ok(None);
     };
-    ensure_goal_allowed(session)?;
+    ensure_goal_allowed(
+        &session.paths,
+        &session.selected_session()?,
+        &session.workspace,
+    )?;
     let history = session.store.history(&session.id)?;
     let input = serde_json::to_string(
         &serde_json::json!({ "goal": goal.condition, "transcript": history }),

@@ -18,10 +18,11 @@ use deepseek_code_core::{
     executable::{self, START_ERROR},
     native_engine::provider_manager::{catalog_input, Provider},
     runtime::RuntimePaths,
+    services::session_goals,
 };
 use deepseek_code_headless::{
-    Control, Controls, Conversation, Engine, Events, Model, Models, Project, Stop, TurnEvent,
-    TurnRequest, Verdict,
+    Control, Controls, Conversation, Engine, Events, Goal, GoalStatus, GoalTurn, GoalUpdate, Model,
+    Models, Project, Stop, TurnEvent, TurnRequest, Verdict,
 };
 use serde_json::{json, Value};
 use std::{collections::HashMap, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
@@ -100,6 +101,13 @@ impl Engine for DclEngine {
             return Ok(None);
         };
         let session = stores.open_session(id)?;
+        for message in messages.iter_mut().filter(|m| m["role"] == "user") {
+            let id = message["id"].as_str().unwrap_or_default().to_owned();
+            let metadata = session.read(|history| history.message_metadata(&id))?;
+            if metadata.is_some_and(|data| data["promptOrigin"] == "goal_continuation") {
+                message["goal_step"] = json!(true);
+            }
+        }
         for message in messages.iter_mut().filter(|m| m["role"] == "assistant") {
             let Some(id) = message["id"].as_str().map(str::to_owned) else {
                 continue;
@@ -201,6 +209,65 @@ impl Engine for DclEngine {
             .open_stores()?
             .open_session(id)?
             .set_archived(archived)
+    }
+
+    fn supports_goals(&self) -> bool {
+        true
+    }
+
+    fn goal(&self, id: &str) -> Result<Option<Goal>> {
+        // A thread without a message has no session yet.
+        if !self.saved(id) {
+            return Ok(None);
+        }
+        let goal = session_goals::latest(&self.0.open_stores()?.open_session(id)?, id)?;
+        Ok(goal.map(|goal| Goal {
+            status: match goal.state.as_str() {
+                "achieved" => GoalStatus::Complete,
+                "could not be achieved" => GoalStatus::Blocked,
+                "paused" => GoalStatus::Paused,
+                _ => GoalStatus::Active,
+            },
+            objective: goal.condition,
+            tokens_used: goal.tokens,
+            started_ms: goal.started_ms,
+            finished_ms: goal.finished_ms,
+        }))
+    }
+
+    fn update_goal(&self, id: &str, update: GoalUpdate) -> Result<()> {
+        let stores = self.0.open_stores()?;
+        let session = stores.open_session(id)?;
+        match update {
+            GoalUpdate::Set(objective) => {
+                let workspace = stores
+                    .global()
+                    .conversation(id)?
+                    .and_then(|row| row.workspace_path)
+                    .context("The session has no working directory")?;
+                crate::session_commands::set_goal(&self.0, &session, workspace.as_ref(), &objective)
+            }
+            GoalUpdate::Pause => {
+                if let Some(goal) = session_goals::active(&session, id)? {
+                    session_goals::pause(&session, id, &goal.id, "Paused by the user")?;
+                }
+                Ok(())
+            }
+            GoalUpdate::Resume => session_goals::begin_input(&session, id),
+            GoalUpdate::Clear => {
+                session_goals::clear_from_user(&session, id, "/goal clear").map(|_| ())
+            }
+        }
+    }
+
+    async fn next_goal_step(
+        &self,
+        session: &Worker,
+        request: TurnRequest,
+    ) -> Result<Option<String>> {
+        session
+            .next_goal_step(self.0.data_dir.clone(), request)
+            .await
     }
 }
 
@@ -341,6 +408,69 @@ impl Worker {
         control: mpsc::UnboundedReceiver<Control>,
     ) -> Result<Stop> {
         let mut slot = self.0.lock().await;
+        let content = request.content.clone();
+        let goal = request.goal;
+        let process = Self::ready(&mut slot, data_dir, request).await?;
+        let outcome = turn(process, user_frame(content, goal), events, control).await;
+        match &outcome {
+            // The child keeps serving the session; close it once it idles.
+            Ok(_) | Err(TurnError::Failed(_)) => {
+                process.idle_since = Instant::now();
+                self.close_when_idle();
+            }
+            Err(TurnError::Broken(_)) => {
+                if let Some(old) = slot.take() {
+                    old.close().await;
+                }
+            }
+        }
+        outcome.map_err(TurnError::into_inner)
+    }
+
+    /// Has the child check the session goal between two turns.
+    pub async fn next_goal_step(
+        &self,
+        data_dir: PathBuf,
+        request: TurnRequest,
+    ) -> Result<Option<String>> {
+        let mut slot = self.0.lock().await;
+        let process = Self::ready(&mut slot, data_dir, request).await?;
+        let next = loop {
+            let id = format!("goal-{}", uuid::Uuid::new_v4());
+            write_frame(
+                &mut process.stdin,
+                &json!({"type":"control_request","request_id":id,"request":{"subtype":"next_goal_step"}}),
+            )
+            .await?;
+            let reply = loop {
+                let line = process.lines.next_line().await?;
+                let line = line.context("dcl exited during the goal check")?;
+                let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if frame["type"] == "control_response" && frame["response"]["request_id"] == id {
+                    break frame["response"].clone();
+                }
+            };
+            if reply["subtype"] == "success" {
+                break reply["response"]["next"].as_str().map(str::to_owned);
+            }
+            let error = reply["error"].as_str().unwrap_or("The goal check failed");
+            // The child is still finishing the turn whose result it sent.
+            anyhow::ensure!(error.contains("require an idle session"), "{error}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        process.idle_since = Instant::now();
+        self.close_when_idle();
+        Ok(next)
+    }
+
+    /// The session's child, started again when its settings changed.
+    async fn ready(
+        slot: &mut Option<Process>,
+        data_dir: PathBuf,
+        request: TurnRequest,
+    ) -> Result<&mut Process> {
         let launch = Launch {
             data_dir,
             cwd: request.cwd,
@@ -360,21 +490,7 @@ impl Worker {
             }
             *slot = Some(Process::spawn(launch, request.resume)?);
         }
-        let process = slot.as_mut().expect("child started above");
-        let outcome = turn(process, request.content, events, control).await;
-        match &outcome {
-            // The child keeps serving the session; close it once it idles.
-            Ok(_) | Err(TurnError::Failed(_)) => {
-                process.idle_since = Instant::now();
-                self.close_when_idle();
-            }
-            Err(TurnError::Broken(_)) => {
-                if let Some(old) = slot.take() {
-                    old.close().await;
-                }
-            }
-        }
-        outcome.map_err(TurnError::into_inner)
+        Ok(slot.as_mut().expect("child started above"))
     }
 
     fn close_when_idle(&self) {
@@ -421,12 +537,12 @@ fn broken(error: impl Into<anyhow::Error>) -> TurnError {
 
 async fn turn(
     process: &mut Process,
-    content: Value,
+    message: Value,
     events: mpsc::UnboundedSender<TurnEvent>,
     mut control: mpsc::UnboundedReceiver<Control>,
 ) -> Result<Stop, TurnError> {
     let Process { stdin, lines, .. } = process;
-    write_frame(stdin, &user_frame(content))
+    write_frame(stdin, &message)
         .await
         .context(START_ERROR)
         .map_err(broken)?;
@@ -453,7 +569,7 @@ async fn turn(
                         interrupted = cancel_asked;
                     }
                 }
-                Some(Control::Steer(content)) => write_frame(stdin, &user_frame(content)).await.map_err(broken)?,
+                Some(Control::Steer(content)) => write_frame(stdin, &user_frame(content, None)).await.map_err(broken)?,
                 None => control_open = false,
             },
             // An interrupted turn that does not end in time takes its child with it.
@@ -624,8 +740,12 @@ async fn interrupt(stdin: &mut ChildStdin) -> Result<()> {
     write_frame(stdin, &request).await
 }
 
-fn user_frame(content: Value) -> Value {
-    json!({"type":"user","message":{"role":"user","content":content}})
+fn user_frame(content: Value, goal: Option<GoalTurn>) -> Value {
+    let mut frame = json!({"type":"user","message":{"role":"user","content":content}});
+    if let Some(goal) = goal {
+        frame["goal"] = json!(goal.as_str());
+    }
+    frame
 }
 
 async fn write_frame(stdin: &mut ChildStdin, frame: &Value) -> Result<()> {

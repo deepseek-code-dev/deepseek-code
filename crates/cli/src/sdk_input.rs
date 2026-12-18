@@ -1,6 +1,7 @@
 //! Incremental NDJSON input for non-interactive clients. This reader never waits
 //! for stdin EOF before delivering a complete user message.
 use anyhow::{bail, ensure, Context, Result};
+use deepseek_code_headless::GoalTurn;
 use serde_json::Value;
 use std::io::{BufRead, Read};
 use tokio::sync::mpsc;
@@ -23,6 +24,8 @@ pub struct UserMessage {
     pub uuid: Option<String>,
     pub envelope: Value,
     pub content: Value,
+    /// Sent by `dcl app-server`, see `headless::GoalTurn`.
+    pub(crate) goal: Option<GoalTurn>,
 }
 
 #[derive(Debug)]
@@ -103,6 +106,9 @@ pub fn parse_line(line: &str) -> Result<UserMessage> {
         source: UserSource::Frame,
         text,
         content,
+        goal: optional_string(&frame, "goal")?
+            .map(|goal| GoalTurn::parse(&goal).context("Unknown SDK goal action"))
+            .transpose()?,
         session_id: optional_string(&frame, "session_id")?,
         uuid: optional_string(&frame, "uuid")?,
         envelope: frame,
@@ -163,6 +169,7 @@ pub fn frames_from_reader(
                         uuid: None,
                         envelope: Value::Null,
                         content: Value::Null,
+                        goal: None,
                     })));
                 }
                 parse_frame(text).map(Some)

@@ -81,6 +81,16 @@ pub(crate) fn active_conn(conn: &rusqlite::Connection, session: &str) -> Result<
     Ok(read_conn(conn, session)?.active)
 }
 
+/// The active goal, otherwise the last finished one.
+pub fn latest(db: &impl SessionAccess, session: &str) -> Result<Option<Goal>> {
+    db.select_session(session)?.latest_goal()
+}
+
+pub(crate) fn latest_conn(conn: &rusqlite::Connection, session: &str) -> Result<Option<Goal>> {
+    let state = read_conn(conn, session)?;
+    Ok(state.active.or(state.last))
+}
+
 pub fn status(db: &impl SessionAccess, session: &str) -> Result<Option<Goal>> {
     modify(db, session, |s| s.active.clone().or_else(|| s.last.clone()))
 }
@@ -162,10 +172,12 @@ pub(crate) fn clear_conn(conn: &rusqlite::Connection, session: &str) -> Result<b
 /// with the state change so automatic permission review cannot retain only
 /// the earlier goal after cancellation. Internal cleanup must use `clear`.
 pub fn clear_from_user(db: &impl SessionAccess, session: &str, raw_input: &str) -> Result<bool> {
-    db.select_session(session)?.update_goal(Some(raw_input),|state| {
-        state.revision = state.revision.saturating_add(1);
-        Ok(state.active.take().is_some())
-    })
+    db.select_session(session)?
+        .update_goal(Some(raw_input), |state| {
+            state.revision = state.revision.saturating_add(1);
+            state.last = None;
+            Ok(state.active.take().is_some())
+        })
 }
 
 /// Only a real user input resets the shared Stop-hook continuation budget.

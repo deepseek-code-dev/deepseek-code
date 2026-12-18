@@ -146,6 +146,8 @@ enum Mode {
     /// must stay independent.
     ApplyPatchReusedId,
     RoleEveryChunk,
+    /// Goal checks answer these statuses in turn, the last one from then on.
+    Goal(&'static [&'static str]),
     /// The first response sends a text delta, then stops sending bytes forever,
     /// so only the configured streaming idle deadline can end it.
     TimeoutAfterText,
@@ -211,12 +213,38 @@ impl Drop for ReleaseHeld {
     }
 }
 
+fn is_goal_check(body: &Value) -> bool {
+    body.to_string()
+        .contains("Evaluate the user's explicit goal")
+}
+
+/// The answer when the newest request is a goal check.
+fn goal_verdict(state: &Fixture) -> Option<String> {
+    let Mode::Goal(statuses) = state.mode else {
+        return None;
+    };
+    let requests = state.requests.lock().unwrap();
+    if !is_goal_check(requests.last()?) {
+        return None;
+    }
+    let checks = requests.iter().filter(|body| is_goal_check(body)).count();
+    let status = statuses[checks.min(statuses.len()) - 1];
+    Some(json!({"status":status,"reason":"seen","next_step":"write the second part"}).to_string())
+}
+
 async fn respond(State(state): State<Fixture>, Json(body): Json<Value>) -> Response {
     let count = {
         let mut requests = state.requests.lock().unwrap();
         requests.push(body.clone());
         requests.len()
     };
+    let verdict = goal_verdict(&state);
+    if matches!(state.mode, Mode::Goal(["continue", "slow"])) && is_goal_check(&body) {
+        let _ = tokio::time::timeout(Duration::from_secs(30), state.release.notified()).await;
+    }
+    if let (Some(verdict), false) = (&verdict, body["stream"].as_bool() == Some(true)) {
+        return Json(json!({"id":"fixture","object":"chat.completion","created":0,"model":"fixture-model","choices":[{"index":0,"message":{"role":"assistant","content":verdict},"finish_reason":"stop"}]})).into_response();
+    }
     if body["stream"].as_bool() != Some(true) {
         if state.anthropic {
             return Json(json!({"id":"fixture","type":"message","role":"assistant","content":[{"type":"text","text":"suggested-next"}],"model":"fixture","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}})).into_response();
@@ -235,7 +263,7 @@ async fn respond(State(state): State<Fixture>, Json(body): Json<Value>) -> Respo
     let text = match state.mode {
         Mode::SchemaGood => r#"{"answer":42}"#.into(),
         Mode::SchemaBad => r#"{"answer":"wrong"}"#.into(),
-        _ => format!("reply-{count}"),
+        _ => verdict.unwrap_or_else(|| format!("reply-{count}")),
     };
     let truncated = matches!(
         state.mode,

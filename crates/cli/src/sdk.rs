@@ -7,6 +7,7 @@ use crate::{
 use anyhow::{bail, ensure, Context, Result};
 use deepseek_code_core::native_engine::permission_response::PermissionResponse;
 use deepseek_code_core::services::input_queue::{self, QueueMode, QueueState};
+use deepseek_code_headless::GoalTurn;
 use serde_json::{json, Value};
 enum Reply {
     Question(Option<String>),
@@ -516,10 +517,27 @@ struct SteeredFrame {
     message: UserMessage,
 }
 
+/// A failed check pauses the goal, as it does in the terminal.
+async fn next_goal_step(session: &Session) -> Result<Option<String>> {
+    use deepseek_code_core::services::session_goals as goals;
+    let goal = goals::active(&session.store.db, &session.id)?;
+    let next = Box::pin(crate::session_commands::goal_check(session)).await;
+    if let (Err(error), Some(goal)) = (&next, goal) {
+        goals::pause(
+            &session.store.db,
+            &session.id,
+            &goal.id,
+            &format!("{error:#}"),
+        )?;
+    }
+    next
+}
+
 /// Plain prompts follow the REPL rule; commands and frames for another session
 /// keep their previous next-turn behavior.
 fn steers_mid_turn(message: &UserMessage, session: &str) -> bool {
     message.source != UserSource::SessionStartHook
+        && message.goal.is_none()
         && crate::session::queues_mid_turn(&message.text)
         && message
             .session_id
@@ -721,6 +739,8 @@ async fn run_inner(
     // frame, a turn or a control reply is being handled still ends the input
     // loop instead of becoming the next wait's baseline.
     let mut signal_scope = crate::signals::interrupt_scope();
+    // A frame that ended a goal check, still to be handled.
+    let mut held = None::<Option<Result<Frame>>>;
     deepseek_code_core::foreground::check()?;
     loop {
         for (uuid, id) in std::mem::take(&mut answered) {
@@ -799,12 +819,14 @@ async fn run_inner(
                 .as_array()
                 .filter(|blocks| blocks.iter().any(|b| b["type"] != "text"))
                 .map(|_| message.content.clone());
-            let command =
-                if rich_content.is_none() && message.source != UserSource::SessionStartHook {
-                    crate::headless_commands::parse(session, &message.text)?
-                } else {
-                    None
-                };
+            let command = if rich_content.is_none()
+                && message.goal.is_none()
+                && message.source != UserSource::SessionStartHook
+            {
+                crate::headless_commands::parse(session, &message.text)?
+            } else {
+                None
+            };
             if let Some(command) = command {
                 let requires_host = session.sdk_hooks.as_ref().is_some_and(|hooks| hooks.has_callbacks())
                     || !session.sdk_mcp.names().is_empty();
@@ -840,6 +862,25 @@ async fn run_inner(
                 result?;
                 background_wake = !failed;
                 continue;
+            }
+            if message.goal == Some(GoalTurn::Set) {
+                let set = session.selected_session().and_then(|shard| {
+                    crate::session_commands::set_goal(
+                        &session.paths,
+                        &shard,
+                        &session.workspace,
+                        &message.text,
+                    )
+                });
+                if let Err(error) = set {
+                    failed = true;
+                    background_wake = false;
+                    crate::session::emit_json(&crate::sdk_messages::error_result(
+                        &session.id,
+                        &format!("{error:#}"),
+                    ))?;
+                    continue;
+                }
             }
             if message.source != UserSource::SessionStartHook
                 && session.sdk_overrides.prompt_suggestions
@@ -882,6 +923,7 @@ async fn run_inner(
             // The turn's own observation: every signal waiter polled inside
             // this future records here, so the handoff below is exactly what
             // this message handled rather than whatever else saw the signal.
+            session.goal_turn.store(message.goal.is_some(), std::sync::atomic::Ordering::Relaxed);
             let turn = Box::pin(crate::signals::capture_turn_interrupt(async {
                 if let Some(literal) = alias? {
                     return session
@@ -894,6 +936,12 @@ async fn run_inner(
                         .await;
                 }
                 let origin = match message.source {
+                    _ if message.goal == Some(GoalTurn::Step) => {
+                        crate::session::TurnOrigin::GoalContinuation
+                    }
+                    _ if message.goal == Some(GoalTurn::Resume) => {
+                        crate::session::TurnOrigin::Continuation
+                    }
                     UserSource::SessionStartHook => {
                         return session
                             .turn_initial_hook(cli, &text, &mut terminal, true)
@@ -1050,7 +1098,7 @@ async fn run_inner(
         match tokio::select! {
             biased;
             _ = signal_scope.interrupted() => bail!("SDK input interrupted"),
-            frame = frames.recv(), if !eof => frame,
+            frame = async { match held.take() { Some(frame) => frame, None => frames.recv().await } }, if !eof => frame,
             result = suggestions.join_next(), if !suggestions.is_empty() => {
                 match result {
                     Some(Ok(Ok(Some(text)))) => emit_prompt_suggestion(session, &text)?,
@@ -1072,6 +1120,14 @@ async fn run_inner(
             }
             Some(Err(error)) => return Err(error),
             Some(Ok(Frame::User(user))) => queue.push_back(user),
+            Some(Ok(Frame::Control(value))) if value["request"]["subtype"] == "next_goal_step" => {
+                let next = tokio::select! {
+                    next = next_goal_step(session) => next,
+                    // New input decides what happens next.
+                    frame = frames.recv() => { held = Some(frame); Ok(None) }
+                };
+                response(&value["request_id"], next.map(|next| json!({"next": next})))?;
+            }
             Some(Ok(Frame::Control(value))) => {
                 idle_control(cli, &mut initialization, session, &value).await?
             }

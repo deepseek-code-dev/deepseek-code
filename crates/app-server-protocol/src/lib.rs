@@ -28,6 +28,11 @@ pub mod method {
     pub const THREAD_ARCHIVE: &str = "thread/archive";
     pub const THREAD_UNARCHIVE: &str = "thread/unarchive";
     pub const THREAD_UNSUBSCRIBE: &str = "thread/unsubscribe";
+    pub const THREAD_GOAL_GET: &str = "thread/goal/get";
+    pub const THREAD_GOAL_SET: &str = "thread/goal/set";
+    pub const THREAD_GOAL_CLEAR: &str = "thread/goal/clear";
+    pub const THREAD_GOAL_UPDATED: &str = "thread/goal/updated";
+    pub const THREAD_GOAL_CLEARED: &str = "thread/goal/cleared";
     pub const THREAD_SETTINGS_UPDATE: &str = "thread/settings/update";
     pub const TURN_START: &str = "turn/start";
     pub const TURN_STEER: &str = "turn/steer";

@@ -39,6 +39,7 @@ async fn main() -> Result<()> {
         permission_mode: None,
         sandbox: None,
         content: json!("hello"),
+        goal: None,
     };
     let (events, mut stream) = mpsc::unbounded_channel();
     let (tx, control) = mpsc::unbounded_channel();

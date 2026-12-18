@@ -3064,3 +3064,17 @@ cargo test --locked -p deepseek-code-cli --test sessions_misc -- sdk::app_server
 cargo test --locked -p deepseek-code-cli --bin dcl -- checkpoint orchestration_panel
 cargo test --locked -p deepseek-code-cli --test super_agent checkpoint
 ```
+
+### I79. app-server 的目标（goal）
+
+改动范围：`crates/app-server/src/lib.rs`、`crates/headless/src/lib.rs`、`crates/cli/src/{headless.rs,sdk.rs,sdk_input.rs,session_commands.rs,session.rs}`、`crates/core/src/services/session_goals.rs`。
+
+1. `thread/goal/set` 设目标后，空闲的线程立即开始一个回合；有回合在运行时，该回合结束后按新目标检查。目标与终端里的 `/goal` 是同一份数据。
+2. 每个回合完成后检查目标。没达成就自动开始下一回合，达成或受阻就停下。状态变化发 `thread/goal/updated`，清除发 `thread/goal/cleared`。
+3. 暂停、中断或回合失败后不再续跑，状态为 `paused`；`status: active` 继续。检查期间发来的消息先执行。连续 8 次检查仍未达成时自动暂停。
+4. 自动续跑的回合不显示用户消息。
+
+```bash
+cargo test --locked -p deepseek-code-cli --test sessions_misc -- goal
+cargo test --locked -p deepseek-code-core --lib session_goals
+```

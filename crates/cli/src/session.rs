@@ -203,6 +203,8 @@ pub struct Session {
     pub(crate) sdk_permissions: Option<Arc<crate::sdk::Permissions>>,
     pub(crate) sdk_interrupt: Option<tokio::sync::watch::Receiver<bool>>,
     pub(crate) sdk_content: Option<Value>,
+    /// The next turn carries a `headless::GoalTurn`.
+    pub(crate) goal_turn: std::sync::atomic::AtomicBool,
     /// Stream-json user frames steered into the running turn, keyed by their
     /// handoff message id, replayed when the engine delivers them.
     pub(crate) sdk_steered_replays: Arc<std::sync::Mutex<std::collections::HashMap<String, Value>>>,
@@ -1420,6 +1422,7 @@ impl Session {
             sdk_permissions: None,
             sdk_interrupt: None,
             sdk_content: None,
+            goal_turn: Default::default(),
             sdk_steered_replays: Default::default(),
             sdk_overrides: Default::default(),
             sdk_hooks: None,
@@ -2610,7 +2613,12 @@ impl Session {
             }
         };
         crate::session_commands::migrate_goal(self)?;
-        deepseek_code_core::services::session_goals::begin_input(&self.store.db, &self.id)?;
+        // `dcl app-server` already stored the goal this turn works on. Taking it
+        // up again here would undo a pause that came in meanwhile, and reset the
+        // count that ends a goal making no progress.
+        if !self.goal_turn.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            deepseek_code_core::services::session_goals::begin_input(&self.store.db, &self.id)?;
+        }
         if self.uses_worker() {
             return crate::worker_frontend::turn(cli, self, prompt, input, origin, None).await;
         }

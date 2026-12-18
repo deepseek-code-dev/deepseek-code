@@ -58,6 +58,81 @@ pub trait Engine: Send + Sync + 'static {
     fn archive(&self, _id: &str, _archived: bool) -> Result<()> {
         bail!("Cannot archive sessions")
     }
+
+    // Optional session goals: work that goes on, turn after turn, until a
+    // check finds the goal met.
+    fn supports_goals(&self) -> bool {
+        false
+    }
+    fn goal(&self, _id: &str) -> Result<Option<Goal>> {
+        Ok(None)
+    }
+    /// Changes the goal of a saved session without starting a turn.
+    fn update_goal(&self, _id: &str, _update: GoalUpdate) -> Result<()> {
+        bail!("Cannot set goals")
+    }
+    /// Checks the active goal against the conversation. Returns what the next
+    /// turn should do, or `None` when the goal no longer asks for one.
+    /// Dropping the future gives up the check. `request.content` is unused.
+    fn next_goal_step(
+        &self,
+        _session: &Self::Session,
+        _request: TurnRequest,
+    ) -> impl Future<Output = Result<Option<String>>> + Send {
+        async { Ok(None) }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Goal {
+    pub objective: String,
+    pub status: GoalStatus,
+    pub tokens_used: u64,
+    /// Unix milliseconds.
+    pub started_ms: i64,
+    pub finished_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoalStatus {
+    Active,
+    Paused,
+    /// The check found that it cannot be reached without the user.
+    Blocked,
+    Complete,
+}
+
+pub enum GoalUpdate {
+    Set(String),
+    Pause,
+    Resume,
+    Clear,
+}
+
+/// What a turn means for the session goal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoalTurn {
+    /// The user's message is the new goal.
+    Set,
+    /// The user took a paused goal up again, with [`GoalUpdate::Resume`].
+    Resume,
+    /// The next step from [`Engine::next_goal_step`], not written by the user.
+    Step,
+}
+
+impl GoalTurn {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Set => "set",
+            Self::Resume => "resume",
+            Self::Step => "step",
+        }
+    }
+    pub fn parse(value: &str) -> Option<Self> {
+        [Self::Set, Self::Resume, Self::Step]
+            .into_iter()
+            .find(|goal| goal.as_str() == value)
+    }
 }
 
 /// One piece of a saved answer, in the order the model produced it.
@@ -137,6 +212,7 @@ pub struct TurnRequest {
     pub sandbox: Option<String>,
     /// SDK user message content: a string or text/`image_url` blocks.
     pub content: Value,
+    pub goal: Option<GoalTurn>,
 }
 
 pub enum TurnEvent {

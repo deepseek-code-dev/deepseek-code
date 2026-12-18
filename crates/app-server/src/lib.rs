@@ -15,14 +15,19 @@
 //! `project/list`, `project/create`, `thread/start`, `thread/resume`,
 //! `thread/fork`, `thread/list`, `thread/read`, `thread/turns/list`,
 //! `thread/name/set`, `thread/archive`, `thread/unarchive`,
-//! `thread/unsubscribe`, `thread/settings/update`, `turn/start`,
-//! `turn/steer` and `turn/interrupt`.
+//! `thread/unsubscribe`, `thread/settings/update`, `thread/goal/get`,
+//! `thread/goal/set`, `thread/goal/clear`, `turn/start`, `turn/steer` and
+//! `turn/interrupt`.
+//!
+//! Setting a goal on an idle thread starts a turn on it. After each completed
+//! turn the engine checks an active goal, and a goal not met yet starts the
+//! next turn by itself.
 use anyhow::Result;
 pub use deepseek_code_app_server_protocol as protocol;
 pub use deepseek_code_headless as headless;
 use headless::{
-    answer_parts, content_text, shell_result, AnswerPart, Control, Conversation, Engine, Models,
-    Stop, TurnEvent, Verdict,
+    answer_parts, content_text, shell_result, AnswerPart, Control, Conversation, Engine, Goal,
+    GoalStatus, GoalTurn, GoalUpdate, Models, Stop, TurnEvent, Verdict,
 };
 use protocol::{
     method, Notification, Request, Response, INTERNAL_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND,
@@ -48,6 +53,8 @@ const EFFORTS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
 /// can store hundreds of kilobytes of thinking, which remote clients relay to
 /// a phone in one history page; the full text stays in the session.
 const HISTORY_TEXT_LIMIT: usize = 8 * 1024;
+/// UTF-16 units in a goal, the limit of the session store.
+const GOAL_LIMIT: usize = 4000;
 
 type RpcResult = Result<Value, (i64, String)>;
 
@@ -105,6 +112,12 @@ struct ThreadState {
     /// but keeps its settings and its child until the engine's idle limit, so
     /// leaving a session neither resets it nor stops its background work.
     subscribed: bool,
+    /// The goal of a turn that just started, until the engine has stored it.
+    starting_goal: Option<Goal>,
+    /// The client was told about a goal, so it also hears when there is none.
+    goal_announced: bool,
+    /// A goal check between two turns; dropping this gives it up.
+    checking: Option<oneshot::Sender<()>>,
 }
 
 struct Active {
@@ -132,6 +145,7 @@ struct NewTurn<S> {
     content: Value,
     input: Value,
     control: mpsc::UnboundedReceiver<Control>,
+    goal: Option<GoalTurn>,
 }
 
 /// Serve one connection until EOF. The streams may be borrowed or pinned.
@@ -260,6 +274,24 @@ impl<E: Engine> Server<E> {
             }
             return;
         }
+        if method == method::THREAD_GOAL_SET {
+            match self.goal_set(&params).await {
+                Ok((thread, goal, turn)) => {
+                    let goal = goal_json(&thread.id, &goal);
+                    self.send(respond(Ok(json!({"goal": goal}))));
+                    thread.state.lock().unwrap().goal_announced = true;
+                    self.notify(
+                        method::THREAD_GOAL_UPDATED,
+                        json!({"threadId": thread.id, "turnId": null, "goal": goal}),
+                    );
+                    if let Some(turn) = turn {
+                        self.run_turn(turn).await;
+                    }
+                }
+                Err(error) => self.send(respond(Err(error))),
+            }
+            return;
+        }
         if method == method::THREAD_UNSUBSCRIBE {
             let closed = match thread_id(&params) {
                 Ok(id) => {
@@ -295,6 +327,8 @@ impl<E: Engine> Server<E> {
             method::THREAD_ARCHIVE => self.thread_archive(&params, true).await,
             method::THREAD_UNARCHIVE => self.thread_archive(&params, false).await,
             method::THREAD_SETTINGS_UPDATE => self.thread_settings_update(&params).await,
+            method::THREAD_GOAL_GET => self.goal_get(&params).await,
+            method::THREAD_GOAL_CLEAR => self.goal_clear(&params).await,
             method::TURN_STEER => self.turn_steer(&params),
             method::TURN_INTERRUPT => self.turn_interrupt(&params),
             other => Err((METHOD_NOT_FOUND, format!("method not found: {other}"))),
@@ -442,6 +476,9 @@ impl<E: Engine> Server<E> {
             active: None,
             waiting: 0,
             subscribed: true,
+            starting_goal: None,
+            goal_announced: false,
+            checking: None,
         };
         apply_settings(&mut state, params, cwd);
         state
@@ -907,14 +944,39 @@ impl<E: Engine> Server<E> {
             return Err(invalid("input must not be empty"));
         }
         let (thread, _) = self.thread_or_load(&id, params).await?;
+        let turn = self
+            .begin_turn(&thread, input, content, None)
+            .ok_or_else(|| invalid("thread already has an active turn"))?;
+        let started = turn_json(
+            &turn.turn_id,
+            Vec::new(),
+            "notLoaded",
+            "inProgress",
+            None,
+            Some(turn.started_at),
+            None,
+        );
+        Ok((json!({"turn": started}), turn))
+    }
+
+    /// Marks the thread busy with a new turn, unless it already is.
+    fn begin_turn(
+        &self,
+        thread: &Arc<Thread<E::Session>>,
+        input: Value,
+        content: Value,
+        goal: Option<GoalTurn>,
+    ) -> Option<NewTurn<E::Session>> {
         let (control_tx, control) = mpsc::unbounded_channel();
         let turn_id = uuid::Uuid::new_v4().to_string();
         let started_at = now_secs();
         {
             let mut state = thread.state.lock().unwrap();
             if state.active.is_some() {
-                return Err(invalid("thread already has an active turn"));
+                return None;
             }
+            // This turn goes first; the goal is checked after it.
+            state.checking = None;
             // EOF can precede registration when the last line was buffered.
             if self.disconnected.load(Ordering::Acquire) {
                 let _ = control_tx.send(Control::Cancel);
@@ -925,51 +987,37 @@ impl<E: Engine> Server<E> {
                 control: control_tx,
             });
         }
-        let turn = turn_json(
-            &turn_id,
-            Vec::new(),
-            "notLoaded",
-            "inProgress",
-            None,
-            Some(started_at),
-            None,
-        );
-        Ok((
-            json!({"turn": turn}),
-            NewTurn {
-                thread,
-                turn_id,
-                started_at,
-                content,
-                input,
-                control,
-            },
-        ))
-    }
-
-    async fn run_turn(self: &Arc<Self>, turn: NewTurn<E::Session>) {
-        let NewTurn {
-            thread,
+        Some(NewTurn {
+            thread: thread.clone(),
             turn_id,
             started_at,
             content,
             input,
             control,
-        } = turn;
-        let tid = thread.id.clone();
-        self.notify(
-            method::TURN_STARTED,
-            json!({"threadId": tid, "turn": turn_json(&turn_id, Vec::new(), "notLoaded", "inProgress", None, Some(started_at), None)}),
-        );
-        self.notify(
-            method::THREAD_STATUS_CHANGED,
-            json!({"threadId": tid, "status": {"type": "active", "activeFlags": []}}),
-        );
-        let user = json!({"type": "userMessage", "id": format!("{turn_id}-user"), "clientId": null, "content": input});
-        let mut projector = Projector::new(&tid, &turn_id, &thread.cwd);
-        for note in projector.whole(user) {
-            self.send(note);
+            goal,
+        })
+    }
+
+    /// Runs a turn and the ones an unfinished goal asks for after it.
+    async fn run_turn(self: &Arc<Self>, mut turn: NewTurn<E::Session>) {
+        let thread = turn.thread.clone();
+        while self.run_one_turn(turn).await {
+            let Some(step) = self.next_goal_step(&thread).await else {
+                return;
+            };
+            match self.begin_turn(&thread, Value::Null, json!(step), Some(GoalTurn::Step)) {
+                Some(next) => turn = next,
+                None => return,
+            }
         }
+    }
+
+    async fn turn_request(
+        &self,
+        thread: &Thread<E::Session>,
+        content: Value,
+        goal: Option<GoalTurn>,
+    ) -> headless::TurnRequest {
         let (model, effort, mode, sandbox) = {
             let state = thread.state.lock().unwrap();
             let mode = self
@@ -980,16 +1028,279 @@ impl<E: Engine> Server<E> {
             let sandbox = state.sandbox_mode.map(str::to_owned);
             (state.model.clone(), state.effort.clone(), mode, sandbox)
         };
-        let request = headless::TurnRequest {
+        headless::TurnRequest {
             cwd: thread.cwd.clone(),
-            session_id: tid.clone(),
-            resume: headless::saved(&self.engine, &tid).await,
+            session_id: thread.id.clone(),
+            resume: headless::saved(&self.engine, &thread.id).await,
             model,
             effort,
             permission_mode: Some(mode),
             sandbox,
             content,
+            goal,
+        }
+    }
+
+    /// What the goal asks for after a completed turn. `None` when it is met,
+    /// paused or gone, or when the user started a turn meanwhile.
+    async fn next_goal_step(&self, thread: &Arc<Thread<E::Session>>) -> Option<String> {
+        if !self.goal_is_active(thread).await {
+            return None;
+        }
+        let request = self.turn_request(thread, Value::Null, None).await;
+        let (checking, given_up) = oneshot::channel();
+        {
+            let mut state = thread.state.lock().unwrap();
+            if state.active.is_some() || self.disconnected.load(Ordering::Acquire) {
+                return None;
+            }
+            state.checking = Some(checking);
+        }
+        let next = tokio::select! {
+            next = self.engine.next_goal_step(&thread.worker, request) => next,
+            _ = given_up => return None,
         };
+        if next.is_err() {
+            // Nothing works on it any more, so it must not look active.
+            let _ = self.change_goal(thread, GoalUpdate::Pause).await;
+        }
+        self.announce_goal(thread).await;
+        // A pause or clear can arrive after the check answered.
+        let next = next.ok().flatten()?;
+        self.goal_is_active(thread).await.then_some(next)
+    }
+
+    async fn read_goal(&self, thread: &Thread<E::Session>) -> Result<Option<Goal>, (i64, String)> {
+        let id = thread.id.clone();
+        self.blocking(move |engine| engine.goal(&id)).await
+    }
+
+    async fn change_goal(
+        &self,
+        thread: &Thread<E::Session>,
+        update: GoalUpdate,
+    ) -> Result<(), (i64, String)> {
+        let id = thread.id.clone();
+        self.blocking(move |engine| engine.update_goal(&id, update))
+            .await
+    }
+
+    async fn goal_is_active(&self, thread: &Thread<E::Session>) -> bool {
+        self.engine.supports_goals()
+            && self
+                .read_goal(thread)
+                .await
+                .is_ok_and(|goal| goal.is_some_and(|goal| goal.status == GoalStatus::Active))
+    }
+
+    /// Reports the stored goal, or that the one the client knows is gone.
+    async fn announce_goal(&self, thread: &Thread<E::Session>) {
+        if !self.engine.supports_goals() {
+            return;
+        }
+        let Ok(goal) = self.read_goal(thread).await else {
+            return;
+        };
+        let known = std::mem::replace(
+            &mut thread.state.lock().unwrap().goal_announced,
+            goal.is_some(),
+        );
+        match goal {
+            Some(goal) => self.notify(
+                method::THREAD_GOAL_UPDATED,
+                json!({"threadId": thread.id, "turnId": null, "goal": goal_json(&thread.id, &goal)}),
+            ),
+            None if known => {
+                self.notify(method::THREAD_GOAL_CLEARED, json!({"threadId": thread.id}))
+            }
+            None => {}
+        }
+    }
+
+    /// The thread of a goal request and its stored goal. The turn that sets a
+    /// goal stores it a moment after it started; changes wait for that.
+    async fn goal_thread(
+        &self,
+        params: &Value,
+    ) -> Result<(Arc<Thread<E::Session>>, Option<Goal>), (i64, String)> {
+        self.goals_supported()?;
+        let (thread, _) = self
+            .thread_or_load(&thread_id(params)?, &Value::Null)
+            .await?;
+        loop {
+            let goal = self.read_goal(&thread).await?;
+            {
+                let mut state = thread.state.lock().unwrap();
+                let stored = state.starting_goal.as_ref().is_none_or(|starting| {
+                    goal.as_ref().is_some_and(|goal| {
+                        goal.started_ms >= starting.started_ms
+                    })
+                });
+                if stored || state.active.is_none() {
+                    state.starting_goal = None;
+                    return Ok((thread.clone(), goal));
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    fn goals_supported(&self) -> Result<(), (i64, String)> {
+        if self.engine.supports_goals() {
+            return Ok(());
+        }
+        Err((METHOD_NOT_FOUND, "goals are not supported".into()))
+    }
+
+    async fn goal_get(&self, params: &Value) -> RpcResult {
+        self.goals_supported()?;
+        let id = thread_id(params)?;
+        let starting = self
+            .loaded(&id)
+            .and_then(|thread| thread.state.lock().unwrap().starting_goal.clone());
+        let goal = match starting {
+            Some(goal) => Some(goal),
+            None => {
+                let id = id.clone();
+                self.blocking(move |engine| engine.goal(&id)).await?
+            }
+        };
+        Ok(json!({"goal": goal.map(|goal| goal_json(&id, &goal))}))
+    }
+
+    async fn goal_clear(&self, params: &Value) -> RpcResult {
+        let (thread, goal) = self.goal_thread(params).await?;
+        if goal.is_some() {
+            self.change_goal(&thread, GoalUpdate::Clear).await?;
+            thread.state.lock().unwrap().checking = None;
+            self.announce_goal(&thread).await;
+        }
+        Ok(json!({"cleared": goal.is_some()}))
+    }
+
+    /// The thread, its goal after the change, and the turn that works on it
+    /// when none is running.
+    async fn goal_set(
+        &self,
+        params: &Value,
+    ) -> Result<(Arc<Thread<E::Session>>, Goal, Option<NewTurn<E::Session>>), (i64, String)> {
+        let objective = params["objective"].as_str().map(str::trim);
+        if objective.is_some_and(|o| o.is_empty() || o.encode_utf16().count() > GOAL_LIMIT) {
+            return Err(invalid(format!(
+                "goal objective must have 1 to {GOAL_LIMIT} characters"
+            )));
+        }
+        if !params["tokenBudget"].is_null() {
+            return Err(invalid("goal token budgets are not supported"));
+        }
+        let pause = match &params["status"] {
+            Value::Null => false,
+            Value::String(status) if status == "active" => false,
+            Value::String(status) if status == "paused" => true,
+            _ => return Err(invalid("goal status must be active or paused")),
+        };
+        if objective.is_none() && params["status"].is_null() {
+            return Err(invalid("objective or status is required"));
+        }
+        let (thread, current) = self.goal_thread(params).await?;
+        // Resuming keeps the counts; a new objective starts them again.
+        let resumed = current
+            .clone()
+            .filter(|goal| objective.is_none() && goal.finished_ms.is_none());
+        let (update, kind, text) = match (objective, current) {
+            (Some(objective), _) => (
+                GoalUpdate::Set(objective.to_owned()),
+                GoalTurn::Set,
+                objective.to_owned(),
+            ),
+            (None, None) => return Err(invalid("cannot update goal: no goal exists")),
+            (None, Some(goal)) if pause => {
+                if goal.finished_ms.is_none() {
+                    self.change_goal(&thread, GoalUpdate::Pause).await?;
+                }
+                thread.state.lock().unwrap().checking = None;
+                let goal = self.read_goal(&thread).await?.unwrap_or(goal);
+                return Ok((thread, goal, None));
+            }
+            (None, Some(goal)) => match goal.status {
+                GoalStatus::Complete => {
+                    return Err(invalid("the goal is complete; set a new objective"))
+                }
+                // A finished goal is set again, now that the user says it can go on.
+                GoalStatus::Blocked => (
+                    GoalUpdate::Set(goal.objective.clone()),
+                    GoalTurn::Set,
+                    goal.objective,
+                ),
+                GoalStatus::Active | GoalStatus::Paused => (
+                    GoalUpdate::Resume,
+                    GoalTurn::Resume,
+                    format!("Continue toward the goal: {}", goal.objective),
+                ),
+            },
+        };
+        if !pause {
+            if kind == GoalTurn::Resume {
+                self.change_goal(&thread, GoalUpdate::Resume).await?;
+            }
+            let input = json!([{"type": "text", "text": text, "text_elements": []}]);
+            if let Some(turn) = self.begin_turn(&thread, input, json!(text), Some(kind)) {
+                let goal = Goal {
+                    status: GoalStatus::Active,
+                    ..resumed.unwrap_or_else(|| Goal {
+                        objective: text,
+                        status: GoalStatus::Active,
+                        tokens_used: 0,
+                        started_ms: now_ms(),
+                        finished_ms: None,
+                    })
+                };
+                if kind == GoalTurn::Set {
+                    thread.state.lock().unwrap().starting_goal = Some(goal.clone());
+                }
+                return Ok((thread, goal, Some(turn)));
+            }
+        }
+        // The running turn ends with a check of the new goal.
+        self.change_goal(&thread, update).await?;
+        if pause {
+            self.change_goal(&thread, GoalUpdate::Pause).await?;
+        }
+        let goal = self
+            .read_goal(&thread)
+            .await?
+            .ok_or_else(|| internal("the goal was not saved"))?;
+        Ok((thread, goal, None))
+    }
+
+    /// Returns whether the turn completed and the thread is still in use.
+    async fn run_one_turn(self: &Arc<Self>, turn: NewTurn<E::Session>) -> bool {
+        let NewTurn {
+            thread,
+            turn_id,
+            started_at,
+            content,
+            input,
+            control,
+            goal,
+        } = turn;
+        let tid = thread.id.clone();
+        self.notify(
+            method::TURN_STARTED,
+            json!({"threadId": tid, "turn": turn_json(&turn_id, Vec::new(), "notLoaded", "inProgress", None, Some(started_at), None)}),
+        );
+        self.notify(
+            method::THREAD_STATUS_CHANGED,
+            json!({"threadId": tid, "status": {"type": "active", "activeFlags": []}}),
+        );
+        let mut projector = Projector::new(&tid, &turn_id, &thread.cwd);
+        if goal != Some(GoalTurn::Step) {
+            let user = json!({"type": "userMessage", "id": format!("{turn_id}-user"), "clientId": null, "content": input});
+            for note in projector.whole(user) {
+                self.send(note);
+            }
+        }
+        let request = self.turn_request(&thread, content, goal).await;
         let declined = Arc::new(Mutex::new(HashSet::new()));
         let (events_tx, mut events) = mpsc::unbounded_channel();
         let run = self
@@ -1015,9 +1326,14 @@ impl<E: Engine> Server<E> {
         for note in projector.finish() {
             self.send(note);
         }
+        if status != "completed" && self.goal_is_active(&thread).await {
+            let _ = self.change_goal(&thread, GoalUpdate::Pause).await;
+        }
+        self.announce_goal(&thread).await;
         let (pending_name, closed) = {
             let mut state = thread.state.lock().unwrap();
             state.active = None;
+            state.starting_goal = None;
             state.waiting = 0;
             let name = std::mem::take(&mut state.name_pending)
                 .then(|| state.name.clone())
@@ -1051,6 +1367,7 @@ impl<E: Engine> Server<E> {
         if closed {
             self.notify_closed(&tid);
         }
+        status == "completed" && !closed
     }
 
     fn forward(
@@ -1286,6 +1603,25 @@ fn codex_effort(dcl: &str) -> String {
     }
 }
 
+fn goal_json(thread: &str, goal: &Goal) -> Value {
+    let end = goal.finished_ms.unwrap_or_else(now_ms);
+    json!({
+        "threadId": thread,
+        "objective": goal.objective,
+        "status": match goal.status {
+            GoalStatus::Active => "active",
+            GoalStatus::Paused => "paused",
+            GoalStatus::Blocked => "blocked",
+            GoalStatus::Complete => "complete",
+        },
+        "tokenBudget": null,
+        "tokensUsed": goal.tokens_used,
+        "timeUsedSeconds": (end - goal.started_ms).max(0) / 1000,
+        "createdAt": goal.started_ms / 1000,
+        "updatedAt": end / 1000,
+    })
+}
+
 fn status_value(state: &ThreadState) -> Value {
     match &state.active {
         Some(_) if state.waiting > 0 => {
@@ -1501,10 +1837,17 @@ fn history_turns(messages: &[Value]) -> Vec<Value> {
         }
         let role = message["role"].as_str().unwrap_or("");
         if role == "user" {
-            let user = json!({"type": "userMessage", "id": id, "clientId": null, "content": user_inputs(&message["content"])});
+            // The engine wrote a goal's next step, so it is no user message.
+            let items = if message["goal_step"] == true {
+                Vec::new()
+            } else {
+                vec![
+                    json!({"type": "userMessage", "id": id, "clientId": null, "content": user_inputs(&message["content"])}),
+                ]
+            };
             turns.push(turn_json(
                 id,
-                vec![user],
+                items,
                 "full",
                 "completed",
                 None,
