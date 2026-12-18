@@ -1224,7 +1224,7 @@ fn mcp_command_names_for_shell(
         .collect()
 }
 
-const CAPTURE_LIMIT: usize = 1024 * 1024;
+pub const CAPTURE_LIMIT: usize = 1024 * 1024;
 const CAPTURE_MARKER: &[u8] = b"\n... (capture truncated; middle omitted) ...\n";
 
 fn read_bounded(
@@ -1284,6 +1284,18 @@ pub async fn execute(
     timeout: Duration,
     env_script: Option<&str>,
 ) -> Result<BrushOutput> {
+    execute_logged(command, cwd, timeout, env_script, None).await
+}
+
+/// Like [`execute`], and also writes the first [`CAPTURE_LIMIT`] bytes of stdout
+/// and stderr to `logs` while the command runs.
+pub async fn execute_logged(
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+    env_script: Option<&str>,
+    logs: Option<(PathBuf, PathBuf)>,
+) -> Result<BrushOutput> {
     let command = command.to_owned();
     let cwd = cwd.to_path_buf();
     let env_script = env_script.map(str::to_owned);
@@ -1297,7 +1309,7 @@ pub async fn execute(
                 &cwd,
                 Some(timeout),
                 env_script.as_deref(),
-                None,
+                logs,
                 None,
                 job,
                 writers,

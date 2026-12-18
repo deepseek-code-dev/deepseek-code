@@ -2902,3 +2902,15 @@ cargo check --locked -p deepseek-code-desktop --all-targets
 ```bash
 cargo test --locked -p deepseek-code-core --lib -- browser vault tool_loading brush
 ```
+
+### I66. `!` 命令边运行边显示输出
+
+改动范围：`crates/cli/src/shell_mode.rs`、`crates/core/src/tools/brush_shell.rs`。
+
+1. 在终端分别用 brush 和系统 bash 执行 `! echo https://example.org; sleep 600`。网址应立即显示，安静超过 1 秒后出现 `Running… Ctrl+C to stop`，有新输出时该提示消失。
+2. 按 Ctrl+C 后显示 `Interrupted` 并回到输入框。已有输出保留在屏幕和会话中，会话里的 stderr 以 `[Interrupted by user]` 结尾，不残留 `sleep` 进程。
+3. 没有换行的提示（如 `printf 'Code: '`）短暂停顿后也要显示。命令返回非 0 时显示 `Exit code N`。命令不设时限。
+
+```bash
+cargo test --locked -p deepseek-code-cli --bin dcl shell_mode
+```
