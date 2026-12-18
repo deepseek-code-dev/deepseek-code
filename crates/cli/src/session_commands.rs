@@ -261,7 +261,7 @@ pub(crate) async fn status_bar(session: &Session) -> crate::terminal::status_bar
             &session.paths.data_dir,
             Some(&session.workspace),
         ),
-        model: session.binding_state().model.clone(),
+        model: status_bar_model(session),
         effort,
         user_host: crate::terminal::status_bar::current_user_host(),
         current_dir: session.workspace.display().to_string(),
@@ -282,6 +282,18 @@ pub(crate) async fn status_bar(session: &Session) -> crate::terminal::status_bar
         bar.update_context_usage(used);
     }
     bar
+}
+
+/// The model, marked as the Supervisor's while Checkpoint runs this session.
+fn status_bar_model(session: &Session) -> String {
+    let model = session.binding_state().model.clone();
+    let role = session
+        .selected_session()
+        .and_then(|shard| deepseek_code_core::super_agent::role::load(&shard, &session.id));
+    match role {
+        Ok(role) if role.is_supervisor() => format!("Checkpoint supervisor-model {model}"),
+        _ => model,
+    }
 }
 
 /// While a request is live it may not yet be in the durable history.

@@ -2874,7 +2874,7 @@ cargo check --locked -p deepseek-code-desktop --all-targets
 改动范围：`crates/core/src/orchestration/checkpoint/`、`crates/core/src/native_engine/{delegation,engine_core}.rs`、`crates/core/src/native_engine/tool_loop/`、`crates/core/src/super_agent/role.rs`、`crates/cli/src/orchestration_panel.rs`、`crates/core/src/tools/search.rs`。桌面端多代理编排移到 `crates/core/src/workflow/`，行为不变。
 
 1. **面板**：`/orchestration` 取代 `/role`，三项为 Off、Super Agent、Checkpoint。Super Agent 成员设置从 `/config` 移入此处，`dcl config set superAgent.agents.*` 仍可用。检查模型行 `◂ [模型] ▸` 与强度滑块、模型列表过滤、Ctrl+S、Ctrl+U、Esc 放弃修改，60、80、160 列不换行。
-2. **Supervisor**：使用单独的提示词和工具表，没有任何编辑工具，Bash 只读；保留用户自己的指令。
+2. **Supervisor**：使用单独的提示词和工具表，没有任何编辑工具。Bash 不限只读，可以构建、测试和后台运行，并有 `TaskGet`、`TaskStop`；权限规则和沙箱照常生效。保留用户自己的指令。
 3. **检查点**：按 Operator 模型调用计数，等当前工具批次结束再停；纠偏后继续用同一个 Operator 会话，历史中保留之前的调用。
 4. **验收**：缺少任一标准的证据，或宿主运行的检查命令返回非 0，都不能通过。命令失败时证据要给出退出码和输出，不显示原始 JSON。
 5. **暂停**：默认不限调用次数；连续两次无进展，或用完用户设定的次数后暂停。同一轮内不能继续也不能另开任务，重启进程后用户发话才继续。
@@ -2913,4 +2913,39 @@ cargo test --locked -p deepseek-code-core --lib -- browser vault tool_loading br
 
 ```bash
 cargo test --locked -p deepseek-code-cli --bin dcl shell_mode
+```
+
+### I67. 只读 Shell 判断识别引号
+
+改动范围：`crates/core/src/permissions/shell_read_only.rs`、`native_engine/tool_loop/dispatch.rs`。影响 explore、plan 等只读代理，ask 模式的免审批判断和并行执行判断。
+
+1. 引号内的 `|`、`;`、`>`、`{}` 是普通文字：`ls src && rg -n "a|b" src -g "*.rs" | head` 判为只读。
+2. 引号不能掩盖写入或执行：`$(…)`、反引号、`rg --pre`、`git -c`、`git diff --output`、`sort -o`、`uniq 输入 输出` 不算只读。
+3. 拒绝时写明是哪一段命令不符合。
+
+```bash
+cargo test --locked -p deepseek-code-core --lib -- shell_read_only read_only_agent
+```
+
+### I68. 使用 Vault 的 Browser 脚本说明失败位置
+
+改动范围：`crates/core/src/tools/browser/mod.rs`、`dc-vault` 技能，配合 dsb 的 `cause`、`failedStep.reason`。
+
+1. 脚本失败时返回行号、方法名和固定说明，例如 `Failed: line 3, in press(), …` 或 `Failed: URL is not defined in scripts`。错误原文、调用栈、日志、截图和页面状态仍不返回，名称只在脚本原文中出现过时才返回。
+2. 脚本成功时说明结果已隐藏，并提示另用一次不带 Vault 参数的调用检查页面。
+3. 已有用命名 profile 打开的浏览器时，未绑定任务直接发送页面代码，应在该浏览器中打开页签，不报 `BROWSER_CONFIG_CONFLICT`。
+
+```bash
+cargo test --locked -p deepseek-code-core --lib -- browser vault
+```
+
+### I69. 状态栏显示 Checkpoint
+
+改动范围：`crates/cli/src/session_commands.rs`。
+
+1. `/orchestration checkpoint` 后，状态栏的模型段立即变为 `Checkpoint supervisor-model 模型 [强度]`。重启并恢复会话后仍显示。
+2. `/orchestration off` 后立即恢复为 `模型 [强度]`。`model` 与 `model-with-reasoning` 两种显示项都适用。
+
+```bash
+cargo test --locked -p deepseek-code-cli --bin dcl status_commands
 ```
