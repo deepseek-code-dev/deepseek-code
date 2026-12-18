@@ -3807,6 +3807,7 @@ impl Session {
                     },
                     EngineEvent::OperatorCall { parent_tool_use_id, sequence, tool_use_id, tool_name, tool_input, result } => progress.operator_call(
                         &parent_tool_use_id, sequence, &tool_use_id, &tool_name, &tool_input, result.as_ref().map(|(output, failed)| (output.as_str(), *failed))),
+                    EngineEvent::OperatorThinking { parent_tool_use_id, delta } => progress.operator_thinking(&parent_tool_use_id, &delta),
                     EngineEvent::AgentProgress { session_id, address, agent_type, status, tool_name } => progress.agent_progress(address, &session_id, &agent_type, &status, tool_name.as_deref()),
                     EngineEvent::Usage(value) => {
                         progress.reported_usage(&value);
@@ -5263,6 +5264,10 @@ pub(crate) fn event_json_with(event: &EngineEvent, summaries: bool) -> Option<Va
             }
             value
         }
+        EngineEvent::OperatorThinking {
+            parent_tool_use_id,
+            delta,
+        } => json!({"type":"operator_thinking","parent_id":parent_tool_use_id,"delta":delta}),
         EngineEvent::Error(error) => json!({"type":"error","error":error}),
         EngineEvent::ToolUseStart {
             tool_use_id,

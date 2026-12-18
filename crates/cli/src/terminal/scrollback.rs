@@ -1852,7 +1852,8 @@ mod tests {
     #[test]
     fn thought_header_content_and_footer_toggle_the_entire_block() {
         let mut history = Scrollback::default();
-        let (short, full) = super::super::tool_view::thought("one\ntwo\nthree\nfour\nfive", Some(12));
+        let (short, full) =
+            super::super::tool_view::thought("one\ntwo\nthree\nfour\nfive", Some(12), None);
         let (id, rows) = history.block(short, full);
         for row in rows { history.push(row, Some(id)); }
         assert!(history.all()[0].contains("Thought for 12s 5 lines (click to expand)"));

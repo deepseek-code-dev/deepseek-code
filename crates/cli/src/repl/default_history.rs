@@ -17,6 +17,7 @@ pub(super) fn render(
     let mut mail = PeerReplay::new(source, &rows)?;
     let mut lines = Vec::new();
     let mut tool_number = 0;
+    let mut role = None;
     // Replay writes in order: today's session list must not rewrite an older footer.
     let mut todos = Vec::new();
     for (index, entry) in rows.iter().enumerate() {
@@ -45,6 +46,7 @@ pub(super) fn render(
             continue;
         }
         if message.role == "user" {
+            role = entry.supervised.then_some(tool_view::Role::Supervisor);
             if let Some(summary) = crate::background_commands::notification_text(&message.content) {
                 lines.extend(summary.lines().map(change_view::body));
                 if let Some(recorded) = recorded.as_deref_mut() {
@@ -82,40 +84,19 @@ pub(super) fn render(
             owner.read(|history| history.tool_request_ids(&message.id))?
         };
         let mut next_step_thinking = 0usize;
-        let emit_thinking =
-            |thinking: &str,
-             recorded: &mut Option<&mut crate::terminal::scrollback::Scrollback>,
-             lines: &mut Vec<change_view::Line>| {
-                if let Some(recorded) = recorded.as_deref_mut() {
-                    if recorded.needs_separator() {
-                        recorded.push(String::new(), None);
-                    }
-                    let (short, full) = tool_view::thought(thinking, None);
-                    let (id, rows) = recorded.block(short, full);
-                    for row in rows {
-                        recorded.push(row, Some(id));
-                    }
-                }
-                if detailed {
-                    separate_block(lines);
-                    let mut text = thinking.lines();
-                    lines.push(change_view::muted(&format!(
-                        "\u{2234} {}",
-                        text.next().unwrap_or_default()
-                    )));
-                    lines.extend(
-                        text.take(400)
-                            .map(|line| change_view::muted(&format!("  {line}"))),
-                    );
-                }
-            };
         if step_thinkings.is_empty() {
             if let Some(thinking) = message
                 .thinking
                 .as_deref()
                 .filter(|text| !text.trim().is_empty())
             {
-                emit_thinking(thinking, &mut recorded, &mut lines);
+                emit_thought(
+                    thinking,
+                    role,
+                    detailed,
+                    recorded.as_deref_mut(),
+                    &mut lines,
+                );
             }
         }
         if let Some(recorded) = recorded.as_deref_mut() {
@@ -128,21 +109,37 @@ pub(super) fn render(
                     .as_ref()
                     .is_some_and(|record| record.turn_id == turn)
             });
-        for call in entry.shown_calls(owner, &mut tool_number) {
+        for call in entry.shown_calls(owner, &mut tool_number, role) {
             let (tool, elapsed) = (call.tool.as_ref(), &call.elapsed);
-            if let Some(req_id) = tool_request_ids.get(&tool.id) {
+            if let Some(req_id) = tool_request_ids.get(call.owner) {
                 if let Some(pos) = step_thinkings[next_step_thinking..]
                     .iter()
                     .position(|step| &step.request_id == req_id)
                 {
                     let end = next_step_thinking + pos;
                     for step in &step_thinkings[next_step_thinking..=end] {
-                        emit_thinking(&step.thinking, &mut recorded, &mut lines);
+                        emit_thought(
+                            &step.thinking,
+                            role,
+                            detailed,
+                            recorded.as_deref_mut(),
+                            &mut lines,
+                        );
                     }
                     next_step_thinking = end + 1;
                 }
             }
-            let number = Some(call.number.as_str());
+            for thinking in &call.thinking {
+                let operator = Some(tool_view::Role::Operator);
+                emit_thought(
+                    thinking,
+                    operator,
+                    detailed,
+                    recorded.as_deref_mut(),
+                    &mut lines,
+                );
+            }
+            let number = Some(call.number.as_str()).filter(|number| !number.is_empty());
             let input = tool
                 .input
                 .as_deref()
@@ -259,7 +256,13 @@ pub(super) fn render(
             ));
         }
         for step in &step_thinkings[next_step_thinking..] {
-            emit_thinking(&step.thinking, &mut recorded, &mut lines);
+            emit_thought(
+                &step.thinking,
+                role,
+                detailed,
+                recorded.as_deref_mut(),
+                &mut lines,
+            );
         }
         let answer_start = lines.len();
         let mut text = message.content.lines();

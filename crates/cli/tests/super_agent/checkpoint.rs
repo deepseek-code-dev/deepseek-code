@@ -54,7 +54,7 @@ async fn respond(
     let script = if operator { &fixture.operator } else { &fixture.supervisor };
     // A request without tools is a title or another side request.
     let reply = if body["tools"].is_array() { script.lock().unwrap().pop_front() } else { None };
-    let (delta, reason) = match reply.unwrap_or(Reply::Text("end of script")) {
+    let (mut delta, reason) = match reply.unwrap_or(Reply::Text("end of script")) {
         Reply::Text(text) => (json!({"content":text}), "stop"),
         Reply::Call(name, input) => (
             json!({"tool_calls":[{"index":0,"id":uuid::Uuid::new_v4(),"type":"function",
@@ -62,6 +62,9 @@ async fn respond(
             "tool_calls",
         ),
     };
+    if operator {
+        delta["reasoning_content"] = json!("worker thought");
+    }
     let used = if operator { 210_000 } else { 1_000 };
     let frames = [
         json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]}),
@@ -246,8 +249,32 @@ async fn the_supervisor_corrects_and_accepts_one_operator_session() {
     assert_eq!(shown, [(1, "Write", false), (1, "Write", true), (2, "Bash", false), (2, "Bash", true)]);
     let call = events.iter().find(|event| event["type"] == "operator_call").unwrap()["parent_id"].as_str().unwrap();
     let stores = Stores::open(&bench.data()).unwrap();
-    let saved = stores.open_session(&bench.session).unwrap().operator_calls(call).unwrap();
-    let saved: Vec<_> = saved.iter().map(|step| (step.sequence, step.tool.name.as_str())).collect();
+    let saved = stores
+        .open_session(&bench.session)
+        .unwrap()
+        .operator_calls(call)
+        .unwrap()
+        .0;
+    let counts = stores
+        .open_session(&bench.session)
+        .unwrap()
+        .operator_call_counts()
+        .unwrap();
+    assert_eq!(counts.get(call), Some(&2));
+    // Its reasoning is shown too, and read back before the call it led to.
+    let thoughts = events
+        .iter()
+        .filter(|event| event["type"] == "operator_thinking")
+        .count();
+    assert_eq!(thoughts, 3);
+    assert!(
+        saved.iter().all(|step| step.thinking == ["worker thought"]),
+        "{saved:?}"
+    );
+    let saved: Vec<_> = saved
+        .iter()
+        .map(|step| (step.sequence, step.tool.name.as_str()))
+        .collect();
     assert_eq!(saved, [(1, "Write"), (2, "Bash")]);
 
     // One request log holds both roles.

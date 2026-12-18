@@ -3078,3 +3078,16 @@ cargo test --locked -p deepseek-code-cli --test super_agent checkpoint
 cargo test --locked -p deepseek-code-cli --test sessions_misc -- goal
 cargo test --locked -p deepseek-code-core --lib session_goals
 ```
+
+### I80. Checkpoint 的编号、角色和 Operator 思考
+
+改动范围：`crates/cli/src/terminal/{live.rs,tool_view.rs}`、`crates/cli/src/repl.rs`、`crates/cli/src/repl/default_history.rs`、`crates/core/src/db/session_store/child_reader.rs`、`crates/core/src/native_engine/child_transcript.rs`。
+
+1. Supervisor 和 Operator 的调用共用一个序号，编号后写角色，例如 `#13 Operator Bash`、`#14 Supervisor Bash`。重新打开会话后编号相同。
+2. 运行中的 `OperatorStart`、`OperatorCheck` 始终在各步骤下面，只占一行，没有编号；结束后取下一个号。
+3. Operator 的思考显示为 `Operator thought for 3s`，重新打开会话后仍在它引出的调用前面。它的字数不计入本会话的 token 估算。
+
+```bash
+cargo test --locked -p deepseek-code-cli --bin dcl -- operator
+cargo test --locked -p deepseek-code-cli --test super_agent checkpoint
+```

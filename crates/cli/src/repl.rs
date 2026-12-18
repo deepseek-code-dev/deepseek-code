@@ -338,15 +338,58 @@ struct TranscriptEntry {
     )>,
     turn: Option<deepseek_code_core::db::turn_repo::TurnRecord>,
     peer: bool,
+    /// For a prompt: whether it went to a Checkpoint Supervisor.
+    supervised: bool,
 }
 
-/// A call with the number it is shown under and, for an Operator's step, the
-/// fact that it is not a call of this session.
+/// Prints a finished thought in both forms a conversation is read in.
+fn emit_thought(
+    thinking: &str,
+    role: Option<crate::terminal::tool_view::Role>,
+    detailed: bool,
+    recorded: Option<&mut crate::terminal::scrollback::Scrollback>,
+    lines: &mut Vec<crate::terminal::change_view::Line>,
+) {
+    use crate::terminal::{change_view, tool_view};
+    if thinking.trim().is_empty() {
+        return;
+    }
+    if let Some(recorded) = recorded {
+        if recorded.needs_separator() {
+            recorded.push(String::new(), None);
+        }
+        let (short, full) = tool_view::thought(thinking, None, role);
+        let (id, rows) = recorded.block(short, full);
+        for row in rows {
+            recorded.push(row, Some(id));
+        }
+    }
+    if detailed {
+        separate_block(lines);
+        let role = role.map_or_else(String::new, |role| format!("{role}: "));
+        let mut text = thinking.lines();
+        lines.push(change_view::muted(&format!(
+            "\u{2234} {role}{}",
+            text.next().unwrap_or_default()
+        )));
+        lines.extend(
+            text.take(400)
+                .map(|line| change_view::muted(&format!("  {line}"))),
+        );
+    }
+}
+
+/// A call with the number it is shown under. An Operator's step is not a call
+/// of this session.
 struct ShownCall<'a> {
     tool: std::borrow::Cow<'a, deepseek_code_core::db::message_repo::ToolCallRow>,
     elapsed: Option<std::time::Duration>,
     number: String,
     operator: bool,
+    /// What the Operator thought before this row.
+    thinking: Vec<String>,
+    /// The session's own call this row belongs to, whose thinking comes first.
+    owner: &'a str,
 }
 
 impl TranscriptEntry {
@@ -356,34 +399,55 @@ impl TranscriptEntry {
         &self,
         owner: &deepseek_code_core::db::session_store::SessionDb,
         last_number: &mut usize,
+        role: Option<crate::terminal::tool_view::Role>,
     ) -> Vec<ShownCall<'_>> {
+        use crate::terminal::tool_view::{call_number, Role};
         use deepseek_code_core::orchestration::checkpoint::task::handles;
         let mut calls = Vec::with_capacity(self.tools.len());
         for (tool, elapsed) in &self.tools {
-            *last_number += 1;
-            // A running call's steps arrive as live events.
-            if handles(&tool.name) && tool.output.is_some() {
+            let delegates = handles(&tool.name);
+            let mut thinking = Vec::new();
+            // A running call's steps arrive as live events, and the call is
+            // numbered after them.
+            if delegates && tool.output.is_some() {
                 let id = tool
                     .id
                     .strip_prefix(&format!("{}:", self.message.id))
                     .unwrap_or(&tool.id);
                 match owner.operator_calls(id) {
-                    Ok(steps) => calls.extend(steps.into_iter().map(|step| ShownCall {
-                        number: format!("{last_number}-{}", step.sequence),
-                        tool: std::borrow::Cow::Owned(step.tool),
-                        elapsed: None,
-                        operator: true,
-                    })),
+                    Ok((steps, closing)) => {
+                        thinking = closing;
+                        calls.extend(steps.into_iter().map(|step| {
+                            *last_number += 1;
+                            ShownCall {
+                                number: call_number(*last_number, Some(Role::Operator)),
+                                tool: std::borrow::Cow::Owned(step.tool),
+                                elapsed: None,
+                                operator: true,
+                                thinking: step.thinking,
+                                owner: &tool.id,
+                            }
+                        }));
+                    }
                     Err(error) => {
                         tracing::warn!(%error, "Could not read the Operator's steps")
                     }
                 }
             }
+            let role = role.or(delegates.then_some(Role::Supervisor));
+            let number = if delegates && tool.output.is_none() {
+                String::new()
+            } else {
+                *last_number += 1;
+                call_number(*last_number, role)
+            };
             calls.push(ShownCall {
                 tool: std::borrow::Cow::Borrowed(tool),
                 elapsed: *elapsed,
-                number: last_number.to_string(),
+                number,
                 operator: false,
+                thinking,
+                owner: &tool.id,
             });
         }
         calls
@@ -430,6 +494,10 @@ impl TranscriptSource {
                 deepseek_code_core::db::session_store::panel_access::checkpoint()?;
                 let peer = message.role == "user"
                     && history.message_origin(&message.id)?.as_deref() == Some("peer");
+                let supervised = message.role == "user"
+                    && history
+                        .message_metadata(&message.id)?
+                        .is_some_and(|data| data["role"] == "supervisor");
                 let (tools, turn) = if message.role != "user" && !message.is_compact_boundary {
                     (
                         history
@@ -456,6 +524,7 @@ impl TranscriptSource {
                     tools,
                     turn,
                     peer,
+                    supervised,
                 });
             }
             Ok(entries)
@@ -611,6 +680,7 @@ fn compact_conversation(
     let mut mail = PeerReplay::new(source, &rows)?;
     let mut lines = Vec::new();
     let mut tool_number = 0;
+    let mut role = None;
     // Replay writes in order: today's session list must not rewrite an older footer.
     let mut todos = Vec::new();
     for (index, entry) in rows.iter().enumerate() {
@@ -634,6 +704,7 @@ fn compact_conversation(
             continue;
         }
         if message.role == "user" {
+            role = entry.supervised.then_some(tool_view::Role::Supervisor);
             if let Some(summary) = crate::background_commands::notification_text(&message.content) {
                 lines.extend(summary.lines().map(change_view::body));
                 if let Some(recorded) = recorded.as_deref_mut() {
@@ -664,36 +735,13 @@ fn compact_conversation(
             let header = format!("{time} {}", source.model);
             lines.push(change_view::muted(&format!("{header:>width$}")));
         }
-        if let (Some(recorded), Some(thinking)) = (
-            recorded.as_deref_mut(),
-            message
-                .thinking
-                .as_deref()
-                .filter(|text| !text.trim().is_empty()),
-        ) {
-            if recorded.needs_separator() {
-                recorded.push(String::new(), None);
-            }
-            let (short, full) = tool_view::thought(thinking, None);
-            let (id, rows) = recorded.block(short, full);
-            for row in rows {
-                recorded.push(row, Some(id));
-            }
-        }
-        if let Some(thinking) = message
-            .thinking
-            .as_deref()
-            .filter(|text| detailed && !text.trim().is_empty())
-        {
-            separate_block(&mut lines);
-            let mut text = thinking.lines();
-            lines.push(change_view::muted(&format!(
-                "\u{2234} {}",
-                text.next().unwrap_or_default()
-            )));
-            lines.extend(
-                text.take(400)
-                    .map(|line| change_view::muted(&format!("  {line}"))),
+        if let Some(thinking) = message.thinking.as_deref() {
+            emit_thought(
+                thinking,
+                role,
+                detailed,
+                recorded.as_deref_mut(),
+                &mut lines,
             );
         }
         if let Some(recorded) = recorded.as_deref_mut() {
@@ -706,9 +754,19 @@ fn compact_conversation(
                     .as_ref()
                     .is_some_and(|record| record.turn_id == turn)
             });
-        for call in entry.shown_calls(owner, &mut tool_number) {
+        for call in entry.shown_calls(owner, &mut tool_number, role) {
             let (tool, elapsed) = (call.tool.as_ref(), &call.elapsed);
-            let number = Some(call.number.as_str());
+            for thinking in &call.thinking {
+                let operator = Some(tool_view::Role::Operator);
+                emit_thought(
+                    thinking,
+                    operator,
+                    detailed,
+                    recorded.as_deref_mut(),
+                    &mut lines,
+                );
+            }
+            let number = Some(call.number.as_str()).filter(|number| !number.is_empty());
             let input = tool
                 .input
                 .as_deref()

@@ -132,6 +132,11 @@ pub enum EngineEvent {
         /// The output and whether it is an error, once the call has finished.
         result: Option<(String, bool)>,
     },
+    /// Reasoning of a Checkpoint Operator as it streams, for display only.
+    OperatorThinking {
+        parent_tool_use_id: String,
+        delta: String,
+    },
     /// Links an executor tool occurrence (`tool_use_id`) to the originating
     /// `model_requests.id` and provider-emitted `provider_call_id`.
     ToolCallRequestLink {

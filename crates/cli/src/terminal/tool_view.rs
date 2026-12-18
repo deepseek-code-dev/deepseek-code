@@ -23,8 +23,29 @@ pub fn task_output_activity(name: &str, input: &Value) -> Option<&'static str> {
     })
 }
 
+/// Who made a call in a Checkpoint session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Supervisor,
+    Operator,
+}
+
+impl std::fmt::Display for Role {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Supervisor => "Supervisor",
+            Self::Operator => "Operator",
+        })
+    }
+}
+
+/// A call's number, with the role in a Checkpoint session.
+pub fn call_number(number: usize, role: Option<Role>) -> String {
+    role.map_or_else(|| number.to_string(), |role| format!("{number} {role}"))
+}
+
 /// The numbered form of a call's lines: `● #3 Bash(ls -la)`.
-/// An Operator's step is numbered under its Supervisor's call: `#9-2`.
+/// In a Checkpoint session the role follows the number: `● #3 Operator Bash(ls)`.
 pub fn numbered(mut lines: Vec<Line>, number: Option<impl std::fmt::Display>) -> Vec<Line> {
     if let (Some(number), Some(first)) = (number, lines.first_mut()) {
         change_view::number_header(first, number);
@@ -2262,13 +2283,14 @@ mod tests {
 }
 
 /// One disclosure for a completed reasoning segment. Missing historical timing stays unknown.
-pub fn thought(text: &str, seconds: Option<u64>) -> (Vec<Line>, Vec<Line>) {
+pub fn thought(text: &str, seconds: Option<u64>, role: Option<Role>) -> (Vec<Line>, Vec<Line>) {
     let text = text.trim_end();
     let count = text.lines().count();
     let unit = if count == 1 { "line" } else { "lines" };
+    let verb = role.map_or("Thought".to_owned(), |role| format!("{role} thought"));
     let title = match seconds {
-        Some(seconds) => format!("● Thought for {seconds}s {count} {unit}"),
-        None => format!("● Thought {count} {unit}"),
+        Some(seconds) => format!("● {verb} for {seconds}s {count} {unit}"),
+        None => format!("● {verb} {count} {unit}"),
     };
     let readable = |text: &str| change_view::styled(text, change_view::Style::TerminalDefault);
     let short = vec![readable(&format!("{title} (click to expand)"))];

@@ -16,7 +16,7 @@ fn scripted_display(keys: &std::path::Path) -> (TurnDisplay, mpsc::Receiver<Upda
 fn dispatch(receive: &mpsc::Receiver<Update>, frame: &mut Frame, state: &mut State) {
     for event in receive.try_iter() {
         match event {
-            Update::Thinking(text) => {
+            Update::Thinking(text, _) => {
                 let now = Instant::now();
                 state.thinking_span = Some((now - Duration::from_secs(8), now));
                 state.thinking_preview = text;

@@ -418,6 +418,9 @@ impl SessionRead<'_> {
     pub fn step_thinkings(&self, id: &str) -> Result<Vec<messages::StepThinking>> {
         messages::get_step_thinkings(self.0, id)
     }
+    pub(super) fn request_thinkings(&self, id: &str) -> Result<Vec<messages::StepThinking>> {
+        messages::get_request_thinkings(self.0, id)
+    }
     pub fn tool_request_ids(
         &self,
         id: &str,
@@ -601,7 +604,11 @@ impl SessionWrite<'_> {
         Ok(id)
     }
     pub(super) fn set_prompt_origin(&self, id: &str, origin: &str) -> Result<()> {
-        self.set_message_metadata(id, &serde_json::json!({"promptOrigin": origin}))
+        let mut metadata = serde_json::json!({"promptOrigin": origin});
+        if self.setting(super::settings::ROLE)? == Some(crate::super_agent::Role::Supervisor) {
+            metadata["role"] = "supervisor".into();
+        }
+        self.set_message_metadata(id, &metadata)
     }
     pub(super) fn append_user(
         &self,

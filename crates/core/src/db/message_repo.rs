@@ -391,6 +391,33 @@ pub fn get_step_thinkings(conn: &Connection, message_id: &str) -> Result<Vec<Ste
     Ok(result)
 }
 
+/// [`get_step_thinkings`] for a child session, which keeps its requests but no
+/// trajectory.
+pub fn get_request_thinkings(conn: &Connection, message_id: &str) -> Result<Vec<StepThinking>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, response_blocks_json FROM deepseek_code_model_requests
+         WHERE message_id = ?1 AND origin_session IS NULL
+         ORDER BY request_number ASC, rowid ASC",
+    )?;
+    let rows = stmt.query_map(params![message_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    })?;
+    let mut result = Vec::new();
+    for row in rows {
+        let (request_id, blocks) = row?;
+        if let Some(thinking) = blocks
+            .as_deref()
+            .and_then(extract_thinking_from_response_blocks)
+        {
+            result.push(StepThinking {
+                request_id,
+                thinking,
+            });
+        }
+    }
+    Ok(result)
+}
+
 /// Maps `tool_call_id -> request_id` for all tool calls belonging to `message_id`.
 pub fn get_tool_call_request_ids(
     conn: &Connection,

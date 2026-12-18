@@ -206,6 +206,12 @@ impl ChildTranscript {
                                 self.thinking.push_str("\n\n");
                             }
                             self.thinking.push_str(&text);
+                            if let Some(segment) = &self.segment {
+                                self.steps.push(EngineEvent::OperatorThinking {
+                                    parent_tool_use_id: segment.call().to_owned(),
+                                    delta: text.clone(),
+                                });
+                            }
                         }
                         text
                     }

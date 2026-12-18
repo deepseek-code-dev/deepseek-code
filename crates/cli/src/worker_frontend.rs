@@ -1584,6 +1584,7 @@ fn render(display: &mut TurnDisplay, event: &Value) -> Result<()> {
                 .as_u64()
                 .map(std::time::Duration::from_millis),
         ),
+        "operator_thinking" => display.operator_thinking(text("parent_id"), text("delta")),
         "operator_call" => display.operator_call(
             text("parent_id"),
             event["sequence"].as_u64().unwrap_or(0) as usize,

@@ -36,7 +36,7 @@ pub struct Span {
 }
 #[derive(Clone, Debug)]
 pub struct Line(pub Vec<Span>);
-fn span(text: impl Into<String>, style: Style) -> Span {
+pub(super) fn span(text: impl Into<String>, style: Style) -> Span {
     Span {
         text: text.into(),
         style,
