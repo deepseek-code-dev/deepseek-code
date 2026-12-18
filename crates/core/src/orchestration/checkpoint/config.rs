@@ -54,7 +54,8 @@ pub struct CheckpointConfig {
     /// Operator model calls between two checks.
     pub calls_per_check: u32,
     /// Operator model calls one task may use before it pauses for the user.
-    pub max_calls: u32,
+    /// `None` sets no limit.
+    pub max_calls: Option<u32>,
 }
 
 impl Default for CheckpointConfig {
@@ -63,7 +64,7 @@ impl Default for CheckpointConfig {
             supervisor: RoleModel::default(),
             operator: RoleModel::default(),
             calls_per_check: 10,
-            max_calls: 200,
+            max_calls: None,
         }
     }
 }
@@ -77,8 +78,8 @@ impl CheckpointConfig {
             "Check every 1 to 100 model calls"
         );
         ensure!(
-            (self.calls_per_check..=5000).contains(&self.max_calls),
-            "The task budget must be between the check interval and 5000 model calls"
+            self.max_calls.is_none_or(|max| (1..=100_000).contains(&max)),
+            "The task budget must be 1 to 100000 model calls, or null for no limit"
         );
         Ok(())
     }
@@ -147,8 +148,11 @@ mod tests {
         };
         assert!(config.save(root.path()).is_err());
         config.operator.effort = None;
-        config.max_calls = 5;
+        config.max_calls = Some(0);
         assert!(config.save(root.path()).is_err());
+        config.max_calls = Some(5);
+        config.save(root.path()).unwrap();
+        assert_eq!(CheckpointConfig::load(root.path()).unwrap(), config);
     }
 
     #[test]

@@ -19,6 +19,7 @@ pub(crate) const USAGE: &str = "Usage: /orchestration [list|use off|super-agent|
 const CHOICES: [Role; 3] = [Role::Agent, Role::Router, Role::Supervisor];
 const CALL_STEPS: [u32; 8] = [3, 5, 8, 10, 15, 20, 30, 50];
 const BUDGET_STEPS: [u32; 7] = [50, 100, 200, 300, 500, 1000, 2000];
+const BUDGET_MAX: u32 = 100_000;
 
 fn id(role: Role) -> &'static str {
     match role {
@@ -121,6 +122,18 @@ fn step_number(value: &mut u32, steps: &[u32], forward: bool) {
         steps.iter().rev().find(|step| **step < *value)
     };
     *value = next.copied().unwrap_or(*value);
+}
+
+/// The step below the first is no limit.
+fn step_budget(value: &mut Option<u32>, forward: bool) {
+    *value = match value {
+        None => forward.then_some(BUDGET_STEPS[0]),
+        Some(budget) if forward || *budget > BUDGET_STEPS[0] => {
+            step_number(budget, &BUDGET_STEPS, forward);
+            Some(*budget)
+        }
+        Some(_) => None,
+    };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,7 +281,7 @@ impl Panel {
             Cell::SupervisorEffort => step_effort(&mut self.checkpoint.supervisor.effort, forward),
             Cell::OperatorEffort => step_effort(&mut self.checkpoint.operator.effort, forward),
             Cell::Calls => step_number(&mut self.checkpoint.calls_per_check, &CALL_STEPS, forward),
-            Cell::Budget => step_number(&mut self.checkpoint.max_calls, &BUDGET_STEPS, forward),
+            Cell::Budget => step_budget(&mut self.checkpoint.max_calls, forward),
             Cell::TesterEnabled => self.members.tester.enabled = !self.members.tester.enabled,
             _ => {
                 let choices = self.model_choices(cell);
@@ -342,6 +355,18 @@ impl Panel {
                         cursor,
                     });
                 }
+            }
+            // A budget can also be typed. Without digits there is no limit.
+            KeyCode::Char(digit @ '0'..='9') if cell == Cell::Budget => {
+                let digit = digit as u32 - '0' as u32;
+                let typed = self.checkpoint.max_calls.unwrap_or(0) * 10 + digit;
+                if (1..=BUDGET_MAX).contains(&typed) {
+                    self.checkpoint.max_calls = Some(typed);
+                }
+            }
+            KeyCode::Backspace if cell == Cell::Budget => {
+                let left = self.checkpoint.max_calls.map_or(0, |max| max / 10);
+                self.checkpoint.max_calls = (left > 0).then_some(left);
             }
             KeyCode::Left => self.adjust(cell, false),
             KeyCode::Right | KeyCode::Char(' ') | KeyCode::Enter => self.adjust(cell, true),
@@ -515,10 +540,13 @@ impl Panel {
                         "{} Operator model calls",
                         Self::framed(&self.checkpoint.calls_per_check.to_string(), focused)
                     ),
-                    Cell::Budget => format!(
-                        "{} model calls, then pause",
-                        Self::framed(&self.checkpoint.max_calls.to_string(), focused)
-                    ),
+                    Cell::Budget => match self.checkpoint.max_calls {
+                        Some(max) => format!(
+                            "{} model calls, then pause",
+                            Self::framed(&max.to_string(), focused)
+                        ),
+                        None => Self::framed("unlimited", focused),
+                    },
                     Cell::TesterEnabled => {
                         Self::framed(if self.members.tester.enabled { "on" } else { "off" }, focused)
                     }
@@ -538,6 +566,9 @@ impl Panel {
         hints.push("\u{2190}\u{2192} change");
         if editor.cell().is_model() {
             hints.push("Enter list");
+        }
+        if editor.cell() == Cell::Budget {
+            hints.push("0-9 type");
         }
         hints.extend(["Ctrl+S save", "Ctrl+U save & use", "Esc back"]);
         self.footer(lines, &hints.join(" \u{b7} "), width);
@@ -734,10 +765,9 @@ pub(crate) fn status(session: &Session) -> Result<Option<String>> {
     if role.is_supervisor() {
         if let Some(task) = shard.read(|r| r.setting(CHECKPOINT_TASK))? {
             text.push_str(&format!(
-                " \u{b7} task {} \u{b7} {}/{} calls",
+                " \u{b7} task {} \u{b7} {} calls",
                 task.status.label(),
-                task.calls_used,
-                task.budget
+                task.calls_label()
             ));
         }
     }
@@ -802,8 +832,17 @@ mod tests {
         assert_eq!(panel.checkpoint.supervisor.effort.as_deref(), Some("high"));
         press(&mut panel, &[Down, Tab, Left]);
         assert_eq!(panel.checkpoint.operator.model.as_deref(), Some("go::deepseek"));
-        press(&mut panel, &[Down, Right, Down, Left]);
-        assert_eq!((panel.checkpoint.calls_per_check, panel.checkpoint.max_calls), (15, 100));
+        press(&mut panel, &[Down, Right, Down]);
+        assert_eq!((panel.checkpoint.calls_per_check, panel.checkpoint.max_calls), (15, None));
+        assert!(screen(&panel, 120).iter().any(|line| line.contains("◂ [unlimited] ▸")));
+        press(&mut panel, &[Left, Right, Right]);
+        assert_eq!(panel.checkpoint.max_calls, Some(100));
+        press(&mut panel, &[Left, Left]);
+        assert_eq!(panel.checkpoint.max_calls, None);
+        press(&mut panel, &[KeyCode::Char('0'), KeyCode::Char('7'), KeyCode::Char('5')]);
+        assert_eq!(panel.checkpoint.max_calls, Some(75));
+        press(&mut panel, &[KeyCode::Backspace, KeyCode::Backspace]);
+        assert_eq!(panel.checkpoint.max_calls, None);
         assert!(matches!(panel.key(KeyCode::Char('s'), true), Step::Save));
         assert!(matches!(panel.key(KeyCode::Char('u'), true), Step::Use(Role::Supervisor)));
         // Leaving without saving drops the edits.

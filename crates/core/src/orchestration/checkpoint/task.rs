@@ -142,7 +142,9 @@ pub struct Task {
     /// What the Operator was last told to do.
     pub next_step: String,
     pub calls_used: u32,
-    pub budget: u32,
+    /// The most model calls the task may use. `None` sets no limit.
+    #[serde(default)]
+    pub budget: Option<u32>,
     #[serde(default)]
     pub stalled: u32,
     /// The Supervisor turn that last moved the task. That turn can neither
@@ -225,7 +227,7 @@ fn filled(text: &str, what: &str, limit: usize) -> Result<String> {
 }
 
 impl Task {
-    pub fn new(input: &StartInput, budget: u32, turn: &str) -> Result<Self> {
+    pub fn new(input: &StartInput, budget: Option<u32>, turn: &str) -> Result<Self> {
         ensure!(
             (1..=20).contains(&input.criteria.len()),
             "Give 1 to 20 acceptance criteria"
@@ -300,7 +302,21 @@ impl Task {
 
     /// How many model calls the next segment may use.
     pub fn segment_calls(&self, per_check: u32) -> u32 {
-        per_check.min(self.budget.saturating_sub(self.calls_used)).max(1)
+        let left = self.budget.map(|budget| budget.saturating_sub(self.calls_used));
+        left.map_or(per_check, |left| per_check.min(left)).max(1)
+    }
+
+    /// The budget, once it is used up.
+    fn spent(&self) -> Option<u32> {
+        self.budget.filter(|budget| self.calls_used >= *budget)
+    }
+
+    /// `12`, or `12/50` with a budget.
+    pub fn calls_label(&self) -> String {
+        match self.budget {
+            Some(budget) => format!("{}/{budget}", self.calls_used),
+            None => self.calls_used.to_string(),
+        }
     }
 
     pub fn record_segment(&mut self, reason: &str, calls: u32, evidence: Evidence) {
@@ -352,8 +368,8 @@ impl Task {
             );
             if matches!(input.verdict, Verdict::Continue | Verdict::Correct) {
                 self.stalled = 0;
-                if self.calls_used >= self.budget {
-                    self.budget += self.calls_used;
+                if let Some(budget) = self.spent() {
+                    self.budget = Some(budget.saturating_add(self.calls_used));
                 }
             }
         }
@@ -418,8 +434,8 @@ impl Task {
         if self.stalled >= STALL_LIMIT {
             return Ok(self.pause(&format!("{STALL_LIMIT} checks in a row made no progress")));
         }
-        if self.calls_used >= self.budget {
-            let used = format!("the budget of {} Operator model calls is used up", self.budget);
+        if let Some(budget) = self.spent() {
+            let used = format!("the budget of {budget} Operator model calls is used up");
             return Ok(self.pause(&used));
         }
         self.status = TaskStatus::Running;
@@ -467,8 +483,8 @@ impl Task {
         if let Some(check) = self.checks.last() {
             let _ = writeln!(
                 text,
-                "Check {}: {} ({} model calls, {}/{} used)",
-                check.number, check.reason, check.calls, self.calls_used, self.budget
+                "Check {}: {} ({} model calls, {} used in total)",
+                check.number, check.reason, check.calls, self.calls_label()
             );
             text.push_str(&check.evidence.render());
         }

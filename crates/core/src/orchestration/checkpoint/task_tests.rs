@@ -11,7 +11,7 @@ fn start(criteria: &[&str]) -> StartInput {
     }
 }
 
-fn task(budget: u32) -> Task {
+fn task(budget: Option<u32>) -> Task {
     let mut task = Task::new(&start(&["Tests pass", "No API change"]), budget, "t1").unwrap();
     task.record_segment("10 model calls", 10, Evidence::default());
     task
@@ -42,7 +42,7 @@ fn met(id: &str, evidence: &str) -> CriterionResult {
 
 #[test]
 fn every_message_to_the_operator_repeats_the_goal_and_criteria() {
-    let mut task = task(200);
+    let mut task = task(None);
     let mut input = verdict(Verdict::Correct, true);
     assert!(task.clone().check(&input, "t1", false).is_err(), "next and verify are required");
     input.stop = "rewriting the client".into();
@@ -74,7 +74,7 @@ fn every_message_to_the_operator_repeats_the_goal_and_criteria() {
 
 #[test]
 fn passing_needs_evidence_for_every_criterion() {
-    let mut task = task(200);
+    let mut task = task(None);
     let mut input = verdict(Verdict::Pass, true);
     input.criteria = vec![met("C1", "12 passed")];
     let error = task.clone().check(&input, "t1", false).unwrap_err().to_string();
@@ -99,7 +99,7 @@ fn passing_needs_evidence_for_every_criterion() {
 
 #[test]
 fn two_checks_without_progress_pause_until_the_user_acts() {
-    let mut task = task(200);
+    let mut task = task(None);
     let stuck = verdict(Verdict::Continue, false);
     assert!(matches!(task.check(&stuck, "t1", false).unwrap(), Outcome::Run(_)));
     task.record_segment("10 model calls", 10, Evidence::default());
@@ -122,7 +122,7 @@ fn two_checks_without_progress_pause_until_the_user_acts() {
 
 #[test]
 fn progress_resets_the_stall_count() {
-    let mut task = task(200);
+    let mut task = task(None);
     for progress in [false, true, false, true] {
         let outcome = task.check(&verdict(Verdict::Continue, progress), "t1", false).unwrap();
         assert!(matches!(outcome, Outcome::Run(_)));
@@ -132,7 +132,14 @@ fn progress_resets_the_stall_count() {
 
 #[test]
 fn the_budget_bounds_segments_and_pauses_the_task() {
-    let mut task = task(15);
+    let mut unlimited = task(None);
+    unlimited.record_segment("many", 1_000_000, Evidence::default());
+    assert_eq!(unlimited.segment_calls(10), 10);
+    assert!(matches!(
+        unlimited.check(&verdict(Verdict::Continue, true), "t1", false).unwrap(),
+        Outcome::Run(_)
+    ));
+    let mut task = task(Some(15));
     assert_eq!(task.segment_calls(10), 5);
     assert!(matches!(
         task.check(&verdict(Verdict::Continue, true), "t1", false).unwrap(),
@@ -148,12 +155,12 @@ fn the_budget_bounds_segments_and_pauses_the_task() {
         task.check(&verdict(Verdict::Continue, true), "t2", false).unwrap(),
         Outcome::Run(_)
     ));
-    assert_eq!(task.budget, 30);
+    assert_eq!(task.budget, Some(30));
 }
 
 #[test]
 fn a_saved_task_round_trips_and_reminds_the_supervisor() {
-    let mut task = task(200);
+    let mut task = task(None);
     let mut evidence = Evidence {
         report: "STATUS: milestone".into(),
         ..Default::default()

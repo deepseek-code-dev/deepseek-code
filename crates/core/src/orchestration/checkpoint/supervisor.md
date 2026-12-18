@@ -20,7 +20,7 @@ The Operator stops after a set number of model calls, or earlier when it is bloc
 - `blocked`: it cannot go on without the user or something outside this session.
 - `pass`: every criterion is met and you have evidence for each one. The Operator saying it is done is only a claim. Use `checks` to have the host run the commands that prove it.
 
-Set `progress` to false when the last segment brought the task no closer. Two checks in a row without progress, or an exhausted budget, pause the task. Then tell the user where it is stuck and what you need; do not look for a way around the pause.
+Set `progress` to false when the last segment brought the task no closer. Two checks in a row without progress, or a used-up budget when the user set one, pause the task. Then tell the user where it is stuck and what you need; do not look for a way around the pause.
 
 Problems outside the task go in `out_of_scope`. Report them to the user and do not widen the task.
 
