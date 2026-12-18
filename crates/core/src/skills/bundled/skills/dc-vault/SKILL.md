@@ -16,9 +16,18 @@ In the Bash tool's default Brush shell, use the `dc-vault` builtin. These querie
 
 1. Check whether already signed in. If not, run a standalone foreground Bash call with `shell: "brush"` and `dc-vault list cloudflare --json` (replace cloudflare with the intended service). This is a local metadata lookup, not another browser controller. Do it **before** requesting manual login or calling `requestHumanInput`, unless the user disallowed it. Loading this skill, an empty login form and no browser autofill are not evidence that credentials are missing.
 2. Check the actual result. If the name is unknown or not found, use `dc-vault list --json` to find aliases. Use only the correct enabled, unexpired account. If locked, ask the user to unlock `/vault`, then retry. Interactive SSH terminals on the same Mac or Linux host can share an unlock by default; `DEEPSEEK_CODE_VAULT_SHARE=0` opts a process out. A denied or unavailable lookup is not a missing entry. Respect denials; do not search files or environment variables for a fallback. If missing, ask the user to add it in `/vault`, never in chat.
-3. Verify the login page and exact trusted HTTPS origin. Choose the actual username/email and password fields. Write the Browser script yourself, passing references **only** in `args`, e.g. `{"username":"vault://site/username","password":"vault://site/password"}`. Recheck the origin in the script before filling with `browserUse.args.username` and `browserUse.args.password` and before submitting. Use a short non-secret `description`. The runtime resolves the references; do not log, capture or return the arguments, form values or page state.
+3. Verify the login page and exact trusted HTTPS origin. Choose the actual username/email and password fields. Write the Browser script yourself, passing references **only** in `args`, e.g. `{"username":"vault://site/username","password":"vault://site/password"}`. Recheck the origin in the script before filling. Adapt the selectors of this example after one call that lists the form fields:
+
+   ```js
+   if (!page.url().startsWith("https://example.com/")) throw Error("wrong site");
+   await page.locator("#username").fill(browserUse.args.username);
+   await page.locator("#password").fill(browserUse.args.password);
+   await page.locator("button[type=submit]").click();
+   ```
+
+   Keep the slash after the host. If the site asks for the password on a second page, use one call per page. Use a short non-secret `description`. The runtime resolves the references; do not log, capture or return the arguments, form values or page state.
    Do not sign in through a shell command such as `U=vault://site/username dc-vault run -- dsb ... --arg "email=$U"`: the shell expands `$U` before `dc-vault` sets it, so the form receives an empty value. If the browser needs a named profile or display, open it first with a Browser call of `ensure_page: false` and `browserUse.start({profile, display})`.
-4. Verify success separately with a non-secret signed-in indicator. The credential call returns status only. Request human help for MFA, CAPTCHA or a confirmed login failure, not just an empty form. Do not retry an uncertain submission.
+4. Verify success separately with a non-secret signed-in indicator. The credential call returns only the status and, on failure, the line and step that failed. Fix that line instead of probing the arguments. If the failure came after the submit click, check the page first: it may have signed in. A code field often submits itself after the last digit. Fill it, wait, and press Enter only if the field is still there. Request human help for MFA, CAPTCHA or a confirmed login failure, not just an empty form. Do not retry an uncertain submission.
 
 ## Fill a native password on macOS
 

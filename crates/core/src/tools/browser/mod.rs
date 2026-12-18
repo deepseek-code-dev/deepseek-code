@@ -58,18 +58,64 @@ fn script_failure(reply: &Value) -> Option<BrowserFailure> {
         .then_some(BrowserFailure::Busy)
 }
 
+/// Why a script with Vault values failed, from facts that cannot carry a value:
+/// fixed words, a line inside the script, and names the script itself spells
+/// out. The message, frame, logs and page state stay withheld.
+fn withheld_failure(reply: &Value, code: &str) -> String {
+    let data = &reply["data"];
+    let cause = &data["cause"];
+    let step = &data["failedStep"];
+    let spelled = |name: &&str| {
+        !name.is_empty()
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
+            && code.contains(*name)
+    };
+    let kind = cause["type"].as_str().filter(|kind| {
+        matches!(*kind, "SyntaxError" | "ReferenceError" | "TypeError" | "RangeError")
+    });
+    let line = cause["line"].as_u64().filter(|line| (1..=code.split('\n').count() as u64).contains(line));
+    let method = step["method"].as_str().and_then(|method| method.rsplit('.').next()).filter(spelled);
+    let reason = match step["reason"].as_str() {
+        Some("several_matches") => Some("the locator matches several elements"),
+        Some("not_found") => Some("no matching element appeared in time; the page may already have moved on"),
+        Some("page_changed") => Some("the page closed or navigated during the call"),
+        Some("covered") => Some("another element covers the target"),
+        Some("expectation_not_met") => Some("the expected state was not reached"),
+        Some("timeout") => Some("timed out"),
+        _ => None,
+    };
+    let mut parts = Vec::new();
+    if let Some(line) = line {
+        parts.push(format!("line {line}"));
+    }
+    if let Some(method) = method {
+        parts.push(format!("in {method}()"));
+    }
+    if let Some(name) = cause["missing"].as_str().filter(spelled) {
+        parts.push(format!("{name} is not defined in scripts"));
+    } else if let Some(name) = cause["property"].as_str().filter(spelled) {
+        parts.push(format!("the value before .{name} is undefined or null"));
+    } else if let Some(reason) = reason {
+        parts.push(reason.to_owned());
+    } else if let Some(kind) = kind {
+        parts.push(kind.to_owned());
+    }
+    let place = if parts.is_empty() { String::new() } else { format!("Failed: {}\n", parts.join(", ")) };
+    format!("{place}The message is withheld because args used the Vault. Check the page in a separate call without Vault args before any retry.")
+}
+
 pub(crate) fn definition() -> ToolDefinition {
     ToolDefinition {
         name: "Browser".into(),
         summary: Some("Run dsb JavaScript directly (like dsb -e); automatically start the local backend and reuse or open a visible page".into()),
         description: r#"Run JavaScript on the dsb server, like dsb -e. Pass code directly, not a file or method/steps. Use page, context, expect and browserUse. Example: await page.goto(browserUse.args.url); return {title: await page.title(), url: await page.evaluate(() => location.href)};
-The tool waits for the local backend and ensures a visible page if the task is missing. No Bash health check, log read, start or binding probe needed. Omit task_id to reuse the session binding. If unbound, send page code directly; the first call allocates and binds a task. Use one controller at a time. Set ensure_page:false for manual browserUse.start({}), attach, close or help. For a named profile or X display, first send browserUse.start({profile, display}) that way. dsb in this session's shell uses the same task; prefer this tool, since only its args take Vault references.
+The tool waits for the local backend and ensures a visible page if the task is missing, in the browser that is already open when there is one. No Bash health check, log read, start or binding probe needed. Omit task_id to reuse the session binding. If unbound, send page code directly; the first call allocates and binds a task. Use one controller at a time. Set ensure_page:false for manual browserUse.start({}), attach, close or help. For a specific profile or X display, first send browserUse.start({profile, display}) that way. dsb in this session's shell uses the same task; prefer this tool, since only its args take Vault references.
 Each call costs a model turn, so put every step you can predict into one script. First return all the controls you need (role, name, checked). Then fill, select and continue in a single script with getByRole/getByLabel locators, expect between pages and a check of the result at the end. Split only where you must decide: sign-in, CAPTCHA, unknown dialogs, or before submitting. Element indexes go stale when the page changes. Return only the fields you need instead of truncating page dumps.
 Verify business results. Never replay uncertain actions or shut down the shared service."#.into(),
         input_schema: json!({"type":"object","additionalProperties":false,"required":["code"],"properties":{
             "description":{"type":"string","description":"Give the user a short label for what this script does. The label and code are visible; never include secrets in either."},
             "code":{"type":"string","minLength":1,"description":"Async JavaScript body, up to 1 MiB. To save a newly issued credential on a bound HTTPS page use exactly browserUse.saveToVault() with only args {origin,selector,name,field} and optional description. See dc-vault. Never return secrets."},
-            "args":{"type":"object","description":"Values accessible via browserUse.args. On an authorized local foreground turn, put vault://name/field only in args string values, never in keys or code. Vault calls return status only; do not log, capture or return secrets."},
+            "args":{"type":"object","description":"Values accessible via browserUse.args. On an authorized local foreground turn, put vault://name/field only in args string values, never in keys or code. Vault calls return only the status and, on failure, the failed line and step; do not log, capture or return secrets."},
             "state":{"type":"boolean","description":"Include final page state, like --state."},
             "timeout_ms":{"type":"integer","minimum":1,"maximum":900000,"description":"Server script timeout; default 300000."},
             "ensure_page":{"type":"boolean","description":"Open a visible page only if absent (default true)."},
@@ -277,7 +323,12 @@ impl Backend {
             let ok = reply["ok"]
                 .as_bool()
                 .ok_or_else(|| failure(kind, UNKNOWN))?;
-            (json!({"ok":ok}), kind)
+            let note = if ok {
+                "The result is withheld because args used the Vault. Check the page in a separate call without Vault args.".to_owned()
+            } else {
+                withheld_failure(&reply, code)
+            };
+            (json!({"ok":ok,"msg":note}), kind)
         } else {
             let reply = self.command(id, "run_script", params, timeout).await?;
             let kind = script_failure(&reply);

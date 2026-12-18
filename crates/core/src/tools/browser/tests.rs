@@ -163,6 +163,30 @@ async fn only_task_discovery_retries_a_transient_server_error() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn withheld_failures_name_the_step_but_never_a_value() {
+    let code = "const p = page;\nif (new URL(p.url()).origin !== 'x') return;\nawait p.locator('#otp').press('Enter');";
+    let missing = withheld_failure(
+        &json!({"data":{"cause":{"type":"ReferenceError","missing":"URL"},"failedStep":{"method":"script"}}}),
+        code,
+    );
+    assert!(missing.starts_with("Failed: URL is not defined in scripts\n"), "{missing}");
+    let property = withheld_failure(&json!({"data":{"cause":{"type":"TypeError","property":"origin"}}}), code);
+    assert!(property.starts_with("Failed: the value before .origin is undefined or null\n"), "{property}");
+    let press = withheld_failure(
+        &json!({"data":{"cause":{"type":"Error","line":3},"failedStep":{"method":"locator.press","reason":"not_found"}}}),
+        code,
+    );
+    assert!(press.starts_with("Failed: line 3, in press(), no matching element"), "{press}");
+    let hostile = withheld_failure(
+        &json!({"msg":"hunter2","data":{"cause":{"type":"hunter2","line":948271,"missing":"hunter2","property":"hunter2"},
+            "frame":"hunter2","errorCode":"hunter2","failedStep":{"method":"page.hunter2","reason":"hunter2"}}}),
+        code,
+    );
+    assert!(hostile.starts_with("The message is withheld"), "{hostile}");
+    assert!(!hostile.contains("hunter2") && !hostile.contains("948271"), "{hostile}");
+}
+
 #[tokio::test]
 async fn vault_only_expands_script_args_and_withholds_echoes_and_artifacts() -> Result<()> {
     use deepseek_code_vault::{Entry, Fields, Vault, Zeroizing};
@@ -205,8 +229,12 @@ async fn vault_only_expands_script_args_and_withholds_echoes_and_artifacts() -> 
         input["sensitive"] = json!(false);
         let failure = b.execute(root, "V", &input).await.unwrap_err();
         assert_eq!(classify_failure(&failure), Some(BrowserFailure::OutcomeUnknown));
-        assert_eq!(success, format!("run_script OK\n{}", bound(72)));
-        assert_eq!(format!("{failure:#}").trim_end(), format!("run_script FAILED\n{}", bound(72)));
+        assert!(success.starts_with(&format!("run_script OK\n{}\nThe result is withheld", bound(72))), "{success}");
+        let failure = format!("{failure:#}");
+        assert!(failure.starts_with(&format!("run_script FAILED\n{}\nThe message is withheld", bound(72))), "{failure}");
+        for text in [&success, &failure] {
+            assert!(!text.contains("fixture-") && !text.contains("private") && !text.contains("screenshot"), "{text}");
+        }
         Ok::<_, anyhow::Error>(())
     })
     .await?;
