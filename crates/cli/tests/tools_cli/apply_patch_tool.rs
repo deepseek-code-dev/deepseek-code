@@ -272,6 +272,33 @@ async fn bash_rg_missing_command_reminder_uses_the_shell_that_ran() {
     assert!(bash.contains("<system-reminder>rg is not installed."), "{bash}");
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn other_programs_can_run_the_built_in_commands() {
+    let commands = [
+        "timeout 20 rg -l shim-needle .",
+        "echo edit.txt | /usr/bin/xargs rg shim-needle",
+        "env dc-read edit.txt",
+    ];
+    let env = start(
+        commands
+            .iter()
+            .map(|command| ("Bash", json!({"shell":"brush", "command":command})))
+            .collect(),
+    )
+    .await;
+    std::fs::write(env.workspace.join("edit.txt"), "shim-needle\n").unwrap();
+    let output = run(&env, "Run the commands", &["bypassPermissions"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let requests = env.fixture.requests.lock().unwrap();
+    for (index, (command, text)) in
+        commands.iter().zip(["edit.txt", "shim-needle", "shim-needle"]).enumerate()
+    {
+        let shown = last_tool_output(&requests[index + 1]).unwrap();
+        assert!(shown.contains(text) && !shown.contains("Error"), "{command}: {shown}");
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn an_empty_search_or_a_closed_pipe_is_not_recorded_as_an_error() {

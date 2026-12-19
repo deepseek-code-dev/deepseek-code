@@ -7,7 +7,6 @@ fn only_real_commands_targeting_shared_browser_are_protected() {
         "pwd; dsb server restart --force",
         "sudo -n /bin/dsb --no-record server --when-idle stop",
         "dsb server wipe-profile --yes",
-        "dsb close --close-browser",
         "systemctl --user restart dsb.service",
         r#"curl 'http://localhost/playwright/command' -d '{"method":"shutdown"}'"#,
     ] {
@@ -16,6 +15,7 @@ fn only_real_commands_targeting_shared_browser_are_protected() {
     for command in [
         "dsb server status",
         "dsb close",
+        "dsb close --close-browser",
         "dsb start",
         "rg 'dsb server restart'",
         "echo dsb server restart",
@@ -129,7 +129,6 @@ async fn unknown_outcome_requires_a_real_read_before_any_more_actions() -> Resul
     for code in [
         "await browserUse.shutdown()",
         "return browserUse.run('shutdown', {})",
-        "const r = await browserUse.close({closeBrowser: true})",
     ] {
         let (_, output, failed) = ex
             .execute_tool_call("Browser", &json!({"code":code}), "stop")
@@ -141,7 +140,7 @@ async fn unknown_outcome_requires_a_real_read_before_any_more_actions() -> Resul
     }
     assert!(calls.lock().unwrap().is_empty());
     assert!(!closes_shared_browser(
-        "await browserUse.close({closeBrowser:false})"
+        "const r = await browserUse.close({closeBrowser: true})"
     ));
     assert!(!closes_shared_browser("return 'browserUse.shutdown()'"));
     let busy = json!({"code":"busy", "ensure_page":false});

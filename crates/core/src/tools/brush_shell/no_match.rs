@@ -61,7 +61,11 @@ fn stage(command: &Command, status: u8) -> Option<&'static str> {
     let Command::Simple(command) = command else {
         return None;
     };
-    let name = command.word_or_name.as_ref()?.value.as_str();
+    let mut name = command.word_or_name.as_ref()?.value.as_str();
+    // `timeout 10 rg …` passes the status on; its own failures use other ones.
+    if name == "timeout" && !first_argument(command)?.starts_with('-') {
+        name = arguments(command).nth(1)?;
+    }
     let name = name.rsplit('/').next()?;
     match (name, status) {
         ("grep" | "egrep" | "fgrep" | "zgrep" | "rg" | "which", 1) => Some(NO_MATCH),
@@ -76,15 +80,15 @@ fn stage(command: &Command, status: u8) -> Option<&'static str> {
 }
 
 fn first_argument(command: &SimpleCommand) -> Option<&str> {
-    command
-        .suffix
-        .as_ref()?
-        .0
-        .iter()
-        .find_map(|item| match item {
-            CommandPrefixOrSuffixItem::Word(word) => Some(word.value.as_str()),
-            _ => None,
-        })
+    arguments(command).next()
+}
+
+fn arguments(command: &SimpleCommand) -> impl Iterator<Item = &str> {
+    let items = command.suffix.iter().flat_map(|suffix| &suffix.0);
+    items.filter_map(|item| match item {
+        CommandPrefixOrSuffixItem::Word(word) => Some(word.value.as_str()),
+        _ => None,
+    })
 }
 
 fn discards_errors(command: &SimpleCommand) -> bool {
@@ -123,6 +127,10 @@ mod tests {
                 Some(NO_MATCH),
             ),
             ("cat a.txt; which no-such-program-here", Some(NO_MATCH)),
+            #[cfg(target_os = "linux")]
+            ("timeout 5 grep nothing a.txt", Some(NO_MATCH)),
+            #[cfg(target_os = "linux")]
+            ("timeout 5 false", None),
             ("diff a.txt b.txt", Some(DIFFERENT)),
             ("cat a.txt; ls missing 2>/dev/null", Some(UNREADABLE)),
             ("test -f a.txt && grep nothing a.txt", Some(NO_MATCH)),

@@ -45,7 +45,8 @@ as active control, including inside ToolScript. Never stop the shared service.
    per task. IDs do not isolate browser profiles or credentials.
 5. By default check `/playwright/tasks` for that ID and `start` a visible task
    only if absent. Never forward another task's details to the model. Use
-   `ensure_page:false` for manual `browserUse.start`, `attach`, `close` or help.
+   `ensure_page:false` for `attach`, `close` or help. Code that calls
+   `browserUse.start` gets no page opened before it.
    Closing a task preserves the session ID. A subsequent page call can reopen it.
 6. POST the original code once to `/playwright/command` with `method:run_script`
    and envelope-level `responseMode:compact`. Keep results, failed-step info,

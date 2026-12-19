@@ -141,6 +141,27 @@ impl ToolLoopExecutor {
         Ok((root.to_path_buf(), context, skills))
     }
 
+    /// Tells an installed skill that is switched off from one that does not exist.
+    /// Built-in ones are off by default, so only the user's own count here.
+    fn missing_skill(&self, root: &Path, name: &str) -> anyhow::Error {
+        let workspace = Path::new(&self.workspace_cwd);
+        let installed = crate::skills::discovery::discover_unfiltered(root, workspace)
+            .remove(name)
+            .filter(|skill| {
+                skill.model_invocable()
+                    && !skill.path.starts_with(crate::skills::discovery::bundled_dir(root))
+            });
+        let Some(skill) = installed else {
+            return anyhow::anyhow!("Unknown skill");
+        };
+        let mode = crate::modes::active_mode_for_workspace(root, Some(workspace));
+        anyhow::anyhow!(
+            "Skill \"{name}\" is installed but turned off in /skills or left out of the {} mode (/mode). If the user asked for it by name, read {} instead.",
+            mode.name,
+            skill.path.display()
+        )
+    }
+
     /// Whether the model could load `name` with the `Skill` tool now.
     pub(super) fn model_can_load_skill(&self, name: &str) -> bool {
         self.invocable_skills().is_ok_and(|(_, _, skills)| {
@@ -160,8 +181,10 @@ impl ToolLoopExecutor {
             );
             self.ensure_permission_continuation()?;
             let name = input["skill"].as_str().context("skill is required")?;
-            let (_, _, skills) = self.invocable_skills()?;
-            let current = skills.get(name).context("Unknown skill")?;
+            let (root, _, skills) = self.invocable_skills()?;
+            let current = skills
+                .get(name)
+                .ok_or_else(|| self.missing_skill(&root, name))?;
             ensure!(
                 current.model_invocable() && current.context.is_none(),
                 "Skill /{name} is not available for model recall"
@@ -201,7 +224,7 @@ impl ToolLoopExecutor {
                     self.execute_one_skill(name, args, skill, &root, &context)
                         .await
                 }
-                None => Err(anyhow::anyhow!("Unknown skill")),
+                None => Err(self.missing_skill(&root, name)),
             };
             // Store each inline result for compaction, not the batch envelope.
             // Slash commands record theirs with the user message in prepare_user_skill.
@@ -642,6 +665,18 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("disabled for model invocation"));
+        // The user switched this one off, so the model is told where it is.
+        let fixture = skills.join("kept-out");
+        std::fs::create_dir_all(&fixture).unwrap();
+        std::fs::write(fixture.join("SKILL.md"), "---\nname: kept-out\n---\nBody").unwrap();
+        let root = paths.layout().root().to_path_buf();
+        crate::skills::states::set(&root, "kept-out", crate::skills::states::SkillState::Off).unwrap();
+        let error = executor
+            .execute_skill_tool(&json!({"skill":"kept-out"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("installed but turned off") && error.contains("SKILL.md"), "{error}");
         executor.manual_skill_active = true;
         assert!(executor.execute_skill_tool(&batch).await.is_err());
         let result = executor

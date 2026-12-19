@@ -390,6 +390,24 @@ async fn first_script_starts_once_then_reuses_the_saved_task() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_script_that_starts_its_task_finds_none_open() -> Result<()> {
+    let (b, calls) = mock().await;
+    let tmp = tempfile::tempdir()?;
+    let code = "await browserUse.start({profile: 'work'});\nreturn 1";
+    b.execute(tmp.path(), "A", &json!({"code":code})).await?;
+    let sent = |calls: &Vec<Value>| calls.iter().map(|c| c["method"].clone()).collect::<Vec<_>>();
+    assert_eq!(sent(&calls.lock().unwrap()), ["run_script"]);
+    // Only a real call counts, and the caller may still ask for a page.
+    b.execute(tmp.path(), "B", &json!({"code":"return browserUse.startHelp"})).await?;
+    b.execute(tmp.path(), "C", &json!({"code":code,"ensure_page":true})).await?;
+    assert_eq!(
+        sent(&calls.lock().unwrap())[1..],
+        ["start", "run_script", "start", "run_script"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn ownership_stale_binding_and_failed_start() -> Result<()> {
     let (mut b, calls) = mock().await;
     let tmp = tempfile::tempdir()?;

@@ -853,6 +853,20 @@ fn write_shim(dir: &Path, name: &str, exe: &str, args: &str) -> std::io::Result<
     Ok(())
 }
 
+/// Puts the directories in front of PATH and passes on the folders `dc-read` may read.
+pub(crate) fn tool_shim_env(mut paths: Vec<PathBuf>) -> Vec<(&'static str, OsString)> {
+    if let Some(existing) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    let mut env = Vec::new();
+    env.extend(std::env::join_paths(paths).ok().map(|path| ("PATH", path)));
+    let allowed = super::path_scope::allowed_roots();
+    if !allowed.is_empty() {
+        env.extend(std::env::join_paths(allowed).ok().map(|roots| (TOOL_ALLOWED_ROOTS_ENV, roots)));
+    }
+    env
+}
+
 /// Makes the built-in commands available to a system shell. Returns their directory.
 pub fn ensure_non_brush_tool_shims(data_dir: &Path) -> Option<PathBuf> {
     if !internal_role_enabled() {
@@ -1535,6 +1549,20 @@ async fn build_brush_shell(
         "DEEPSEEK_CODE_BRIDGE_TOKEN",
     ] {
         let _ = shell.env_mut().unset(key);
+    }
+    if !standalone {
+        // `timeout`, `xargs` and other programs look commands up in PATH, where the
+        // built-in ones are not. A shell in its own process gets these from its host.
+        if let Some(dir) = crate::runtime::resolve_default_data_dir()
+            .ok()
+            .and_then(|data_dir| ensure_non_brush_tool_shims(&data_dir))
+        {
+            for (name, value) in tool_shim_env(vec![dir]) {
+                let mut variable = brush_core::ShellVariable::new(value.to_string_lossy().into_owned());
+                variable.export();
+                shell.env_mut().set_global(name, variable)?;
+            }
+        }
     }
     if let Some((root, session)) = super::background_shell::owner() {
         for (name, value) in super::browser::shell_env(&root, &session) {

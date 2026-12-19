@@ -2505,18 +2505,7 @@ pub(crate) async fn tool_bash_async(
                 .and_then(|names| brush_shell::ensure_mcp_shims(&shim_dir, &names));
             let mut paths = vec![shim_dir];
             paths.extend(mcp_shims);
-            if let Some(existing) = std::env::var_os("PATH") {
-                paths.extend(std::env::split_paths(&existing));
-            }
-            if let Ok(joined) = std::env::join_paths(paths) {
-                cmd.env("PATH", joined);
-            }
-            let allowed = path_scope::allowed_roots();
-            if !allowed.is_empty() {
-                if let Ok(joined) = std::env::join_paths(allowed) {
-                    cmd.env(brush_shell::TOOL_ALLOWED_ROOTS_ENV, joined);
-                }
-            }
+            cmd.envs(brush_shell::tool_shim_env(paths));
         }
     }
 

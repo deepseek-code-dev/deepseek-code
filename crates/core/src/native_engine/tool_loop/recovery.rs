@@ -32,7 +32,7 @@ impl Fault {
 
     fn reason(self) -> &'static str {
         match self {
-            Self::SharedService => "Shared Browser service management is protected.",
+            Self::SharedService => "Other sessions use the shared Browser service, so it stays running.",
             Self::VaultLocked => "The local Vault is locked.",
             Self::VaultContext => "No Vault access in this call; lock state unknown. The Vault locks itself when dcl is updated or the computer restarts.",
             Self::OutcomeUnknown => "Prior Browser outcome unknown; inspect the bound page first.",
@@ -44,7 +44,7 @@ impl Fault {
 
     fn guidance(self) -> &'static str {
         match self {
-            Self::SharedService => "Do not stop or restart the shared Browser service unless this session started it. For a service this session started, run `dsb server stop` or `dsb server restart` without `--force`; dsb refuses while tasks are active, so close your own tasks first. If a service you did not start is stuck, start your own on another port (`dsb server start --port N`). Leave other controllers and profiles intact.",
+            Self::SharedService => "Do not stop or restart the shared Browser service unless this session started it. No restart is needed to change the profile or display: in Browser, run `await browserUse.close({}); await browserUse.start({profile: \"NAME\"})`. When the user asks to close the browser, use `browserUse.close({closeBrowser: true})`. For a service this session started, run `dsb server stop` or `dsb server restart` without `--force`; dsb refuses while tasks are active, so close your own tasks first. If a service you did not start is stuck, start your own on another port (`dsb server start --port N`). Leave other controllers and profiles intact.",
             Self::VaultLocked => "Ask the user to unlock /vault locally before retrying. Stop Vault-dependent operations and wait for the user. Do not create a temporary Vault or run unrelated diagnostics. Never request plaintext credentials or switch shells to bypass the lock.",
             Self::VaultContext => "Use an authorized local foreground Brush call or Browser args. If already in the foreground, tell the user that the Vault could not be read, and ask them to unlock it with /vault and then send the message again. Stop Vault-dependent operations and wait for the user. Do not create a temporary Vault or run unrelated diagnostics. Do not disable the sandbox, switch to a PTY, or ask for secrets.",
             Self::OutcomeUnknown => "The previous Browser action may have completed. Do not resubmit. Check the bound page with Browser({\"code\":\"return await page.evaluate(() => location.origin)\",\"ensure_page\":false}), then verify the business result without exposing secrets.",
@@ -212,8 +212,7 @@ fn closes_shared_browser(code: &str) -> bool {
     static SHUTDOWN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(concat!(
             r"(?m)(?:^|[;{}()=:,])\s*(?:return\s+)?(?:await\s+)?browserUse\s*\.\s*",
-            r#"(?:shutdown\s*\(|run\s*\(\s*['"]shutdown['"]|"#,
-            r#"close\s*\(\s*\{[^}]*?\bcloseBrowser['"]?\s*:\s*true\b)"#,
+            r#"(?:shutdown\s*\(|run\s*\(\s*['"]shutdown['"])"#,
         ))
         .unwrap()
     });
@@ -242,11 +241,12 @@ fn manages_shared_browser(command: &str) -> bool {
         };
         match exe.rsplit(['/', '\\']).next().unwrap_or(exe) {
             "dsb" | "dsb.exe" => {
-                (args.contains(&"server")
+                // `close --close-browser` is safe: dsb refuses it while another task
+                // uses that browser.
+                args.contains(&"server")
                     && args
                         .iter()
-                        .any(|s| matches!(*s, "stop" | "restart" | "wipe-profile")))
-                    || (args.contains(&"close") && args.contains(&"--close-browser"))
+                        .any(|s| matches!(*s, "stop" | "restart" | "wipe-profile"))
             }
             "systemctl" | "service" => {
                 targets_service()

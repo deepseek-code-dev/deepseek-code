@@ -149,7 +149,7 @@ pub(crate) fn definition() -> ToolDefinition {
         name: "Browser".into(),
         summary: Some("Run dsb JavaScript directly (like dsb -e); automatically start the local backend and reuse or open a visible page".into()),
         description: r#"Run JavaScript on the dsb server, like dsb -e. Pass code directly, not a file or method/steps. Use page, context, expect and browserUse. Example: await page.goto(browserUse.args.url); return {title: await page.title(), url: await page.evaluate(() => location.href)};
-The tool waits for the local backend and ensures a visible page if the task is missing, in the browser that is already open when there is one. No Bash health check, log read, start or binding probe needed. Omit task_id to reuse the session binding. If unbound, send page code directly; the first call allocates and binds a task. Use one controller at a time. Set ensure_page:false for manual browserUse.start({}), attach, close or help. For a specific profile or X display, first send browserUse.start({profile, display}) that way. dsb in this session's shell uses the same task; prefer this tool, since only its args take Vault references.
+The tool waits for the local backend and ensures a visible page if the task is missing, in the browser that is already open when there is one. No Bash health check, log read, start or binding probe needed. Omit task_id to reuse the session binding. If unbound, send page code directly; the first call allocates and binds a task. Use one controller at a time. Set ensure_page:false for attach, close or help. For a specific profile or X display, or to change it, send await browserUse.close({}); await browserUse.start({profile, display}); first, without stopping the service or using another port; browserUse.listProfiles() lists the names. dsb in this session's shell uses the same task; prefer this tool, since only its args take Vault references.
 Each call costs a model turn, so put every step you can predict into one script. First return all the controls you need (role, name, checked). Then fill, select and continue in a single script with getByRole/getByLabel locators, expect between pages and a check of the result at the end. Split only where you must decide: a CAPTCHA, an unknown dialog, or before an irreversible submit. A sign-in can be one script up to the point where it needs a code. When the user sends a one-time code, enter it right away through args. Element indexes go stale when the page changes. Return only the fields you need instead of truncating page dumps.
 Verify business results. Never replay uncertain actions or shut down the shared service."#.into(),
         input_schema: json!({"type":"object","additionalProperties":false,"required":["code"],"properties":{
@@ -158,10 +158,18 @@ Verify business results. Never replay uncertain actions or shut down the shared 
             "args":{"type":"object","description":"Values accessible via browserUse.args. On an authorized local foreground turn, put vault://name/field only in args string values, never in keys or code. Vault calls return only the status, what the sign-in page asks for next and, on failure, the failed line and step; do not log, capture or return secrets."},
             "state":{"type":"boolean","description":"Include final page state, like --state."},
             "timeout_ms":{"type":"integer","minimum":1,"maximum":900000,"description":"Server script timeout; default 300000."},
-            "ensure_page":{"type":"boolean","description":"Open a visible page only if absent (default true)."},
+            "ensure_page":{"type":"boolean","description":"Open a visible page only if absent. Default true, or false when the code calls browserUse.start."},
             "task_id":{"description":"Only for initial handoff of an owned task. Use a decimal string for long IDs.","anyOf":[{"type":"string"},{"type":"integer"}]}
         }}),
     }
+}
+
+/// Whether a script starts its task itself. A task opened for it first would
+/// make that start fail, since a running task cannot be started again.
+fn starts_task(code: &str) -> bool {
+    static START: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\bbrowserUse\s*\.\s*start\s*\(").unwrap());
+    START.is_match(code)
 }
 
 const TASK_ENV: &str = "DSB_TASK_ID";
@@ -315,7 +323,7 @@ impl Backend {
                     .with_context(|| format!("Expected boolean {key}"))
             })
         };
-        let ensure_page = boolean("ensure_page", true)?;
+        let ensure_page = boolean("ensure_page", !starts_task(code))?;
         let state = boolean("state", false)?;
         // Legacy calls may still request dsb diagnostic protection.
         let sensitive = boolean("sensitive", false)?;
