@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
 mod linux_job;
 mod managed_exec;
+mod no_match;
 mod process_builtins;
 mod script_thread;
 mod vault_builtin;
@@ -607,6 +608,15 @@ pub struct BrushOutput {
     pub timed_out: bool,
     pub working_dir: PathBuf,
     pub duration_ms: u64,
+    /// Why a nonzero `exit_code` is a result, such as a search without matches.
+    pub no_failure: Option<&'static str>,
+}
+
+impl BrushOutput {
+    /// 141: a pipeline's reader closed it early, as `head` does.
+    pub fn succeeded(&self) -> bool {
+        !self.timed_out && (matches!(self.exit_code, 0 | 141) || self.no_failure.is_some())
+    }
 }
 
 struct BundledCoreutil {
@@ -1731,7 +1741,7 @@ async fn execute_inner(
     // Only the script watches for a stop: a timeout stops the job too, and its
     // output must still be collected below.
     let run = async {
-        let run = shell.run_dash_c_command(script);
+        let run = shell.run_dash_c_command(script.as_str());
         match &job {
             Some(job) => job.until_stopped(run).await,
             None => Some(run.await),
@@ -1773,6 +1783,11 @@ async fn execute_inner(
         }
     };
 
+    let no_failure = (!exited && matches!(exit_code, 1 | 2))
+        .then(|| shell.parse_string(script.as_str()).ok())
+        .flatten()
+        .and_then(|program| no_match::reason(&program, shell.last_pipeline_statuses()));
+
     // Drop the shell to close write ends of pipes so reader tasks finish cleanly.
     drop(shell);
 
@@ -1804,6 +1819,7 @@ async fn execute_inner(
         timed_out,
         working_dir,
         duration_ms: started.elapsed().as_millis() as u64,
+        no_failure: no_failure.filter(|_| !timed_out),
     })
 }
 

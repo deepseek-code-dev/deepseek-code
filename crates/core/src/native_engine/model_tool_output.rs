@@ -597,9 +597,14 @@ fn render_with_spans(
                 exit_shown = true;
             }
         }
+        // A search without matches also sets a status; name what it means.
+        let no_failure = match fields.remove("no_failure") {
+            Some(Value::String(reason)) => format!(" ({reason})"),
+            _ => String::new(),
+        };
         if let Some(code) = fields.remove("exit_code") {
             if !exit_shown && code.as_i64().is_some_and(|code| code != 0 && code != -1) {
-                parts.push(format!("Exit code: {code}"));
+                parts.push(format!("Exit code: {code}{no_failure}"));
                 exit_shown = true;
             }
         }
@@ -814,7 +819,10 @@ fn web_search_model_content(output: &str) -> Option<String> {
             let body = if let Some(error) = group["error"].as_str() {
                 format!("Error: {error}")
             } else {
-                search_results_text(group["results"].as_array()?, None)
+                search_summary_text(
+                    search_results_text(group["results"].as_array()?, None),
+                    &group["summary"],
+                )
             };
             sections.push(format!("Query: {query}\n{body}"));
         }
@@ -830,9 +838,22 @@ fn web_search_model_content(output: &str) -> Option<String> {
         .filter(|s| !s.is_empty());
     Some(finish_model_text(
         prefix,
-        search_results_text(results, query),
+        search_summary_text(
+            search_results_text(results, query),
+            fields.get("summary").unwrap_or(&Value::Null),
+        ),
         suffix,
     ))
+}
+
+/// The answer the search service wrote about the results, labelled as such.
+fn search_summary_text(results: String, summary: &Value) -> String {
+    match summary.as_str().map(str::trim).filter(|text| !text.is_empty()) {
+        Some(text) => format!(
+            "{results}\n\nSummary written by the search service (check important facts at their source):\n{text}"
+        ),
+        None => results,
+    }
 }
 
 fn search_results_text(results: &[Value], query: Option<&str>) -> String {
@@ -3108,6 +3129,20 @@ mod tests {
             render("WebSearch", &empty, None),
             "No results found for \"nothing here\"."
         );
+
+        let mut answered: Value = serde_json::from_str(&raw).unwrap();
+        answered["summary"] = json!("IPv4 is billed.");
+        let batch = json!({"groups":[answered],"duplicates_dropped":0}).to_string();
+        for text in [
+            render("WebSearch", &answered.to_string(), None),
+            render("WebSearch", &batch, None),
+        ] {
+            assert!(text.contains("at their source):\nIPv4 is billed."), "{text}");
+        }
+
+        let quiet = json!({"stdout":"ok","exit_code":1,"success":true,"no_failure":"no match","shell":"brush"});
+        let text = render("Bash", &quiet.to_string(), None);
+        assert!(text.contains("Exit code: 1 (no match)") && !text.contains("failed"), "{text}");
 
         let with_hook = format!("{empty}\n<system-reminder>hook note</system-reminder>");
         assert_eq!(

@@ -2276,7 +2276,8 @@ pub(crate) async fn tool_bash_async(
                 return Ok(annotate(promoted));
             }
         };
-        let success = !out.timed_out && (out.exit_code == 0 || out.exit_code == 141);
+        let success = out.succeeded();
+        let no_failure = out.no_failure;
         let stderr = if out.timed_out && is_unfiltered_recursive_grep(command) {
             format!(
                 "{} Hint: recursive grep scans ignored build artifacts (target/, node_modules/); use the built-in Grep tool or rg instead.",
@@ -2296,6 +2297,9 @@ pub(crate) async fn tool_bash_async(
             "stderr_truncated": out.stderr_truncated,
             "duration_ms": out.duration_ms,
         }));
+        if let Some(reason) = no_failure {
+            result["no_failure"] = serde_json::json!(reason);
+        }
         if let Some(todos) = brush_todo::take_snapshot() {
             result["todo_snapshot"] = todos;
         }

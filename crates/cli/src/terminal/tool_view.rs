@@ -895,6 +895,9 @@ fn raw_result_text(output: &str) -> String {
                 text.push('\n');
             }
             text.push_str(&format!("Exit code {code}"));
+            if let Some(reason) = fields.get("no_failure").and_then(Value::as_str) {
+                text.push_str(&format!(" ({reason})"));
+            }
         }
         return text;
     }
@@ -2070,6 +2073,8 @@ mod tests {
 
     #[test]
     fn failing_commands_report_stderr_and_exit_code() {
+        let quiet = json!({"exit_code":1,"success":true,"no_failure":"no match","stdout":"ok\n","stderr":""}).to_string();
+        assert!(result_text(&quiet).ends_with("Exit code 1 (no match)"), "{}", result_text(&quiet));
         let output = json!({"exit_code":2,"stdout":"","stderr":"no such file\n"}).to_string();
         assert_eq!(result_text(&output), "no such file\nExit code 2");
         assert_eq!(result_text(&format!("Error: {output}")), "no such file\nExit code 2");

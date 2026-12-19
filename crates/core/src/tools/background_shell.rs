@@ -1254,8 +1254,8 @@ pub(super) async fn run_foreground(
 }
 
 fn brush_output_to_json(out: super::brush_shell::BrushOutput, shell: &str) -> Value {
-    let success = !out.timed_out && (out.exit_code == 0 || out.exit_code == 141);
-    json!({
+    let success = out.succeeded();
+    let mut result = json!({
         "stdout": out.stdout,
         "stderr": out.stderr,
         "exit_code": out.exit_code,
@@ -1265,7 +1265,11 @@ fn brush_output_to_json(out: super::brush_shell::BrushOutput, shell: &str) -> Va
         "stdout_truncated": out.stdout_truncated,
         "stderr_truncated": out.stderr_truncated,
         "duration_ms": out.duration_ms,
-    })
+    });
+    if let Some(reason) = out.no_failure {
+        result["no_failure"] = json!(reason);
+    }
+    result
 }
 
 /// Runs an in-process `brush` foreground command with managed timeout-to-background

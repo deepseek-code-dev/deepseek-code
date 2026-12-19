@@ -11,6 +11,7 @@ use std::{
 
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESULTS: usize = 8;
+const MAX_SUMMARY_CHARS: usize = 6000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Strategy {
@@ -394,6 +395,34 @@ fn parse_gemini(response: &Value) -> Result<Vec<Value>> {
     Ok(results)
 }
 
+/// What the searching model wrote after its last search. It read the pages, so
+/// this often answers the query when the results carry no excerpts.
+fn summary(response: &Value, strategy: Strategy) -> String {
+    let (items, search) = match strategy {
+        Strategy::Anthropic | Strategy::DeepSeek => (&response["content"], "web_search_tool_result"),
+        Strategy::OpenAI => (&response["output"], "web_search_call"),
+        Strategy::Gemini => (&response["candidates"][0]["content"]["parts"], ""),
+    };
+    let items = items.as_array().map(Vec::as_slice).unwrap_or_default();
+    let after = items.iter().rposition(|item| item["type"] == search).map_or(0, |at| at + 1);
+    let mut text = String::new();
+    for item in &items[after..] {
+        if item["type"] == "message" {
+            for part in item["content"].as_array().into_iter().flatten() {
+                text.push_str(part["text"].as_str().unwrap_or_default());
+            }
+        } else if item["thought"] != true {
+            text.push_str(item["text"].as_str().unwrap_or_default());
+        }
+    }
+    let text = text.trim();
+    let mut short = clipped(text, MAX_SUMMARY_CHARS);
+    if short.len() < text.len() {
+        short.push_str(" [cut]");
+    }
+    short
+}
+
 fn normalized_usage(response: &Value, strategy: Strategy) -> Value {
     if strategy == Strategy::Gemini {
         return crate::request_usage::RequestTokens::chat_event(
@@ -556,7 +585,7 @@ pub(crate) async fn search_with_options(
         json!({"query":query, "provider":selected.name(), "provider_id":provider.provider.id,
         "provider_name":provider.provider.name, "model":model,
         "requested_model":provider.model.id, "response_id":response_id, "api_format":selected.api_format(),
-        "results":results, "usage":normalized_usage(&body, selected)}),
+        "results":results, "summary":summary(&body, selected), "usage":normalized_usage(&body, selected)}),
     )
 }
 
@@ -692,6 +721,20 @@ mod tests {
         )
         .is_err());
         assert!(parse_anthropic(&json!({"content":[{"type":"web_search_tool_result", "content":{"type":"web_search_tool_result_error", "error_code":"unavailable"}}]})).is_err());
+    }
+
+    #[test]
+    fn the_search_models_answer_follows_its_last_search() {
+        let deepseek = json!({"content":[{"type":"text", "text":"I'll search."}, {"type":"web_search_tool_result", "content":[]},
+            {"type":"thinking", "thinking":"hidden"}, {"type":"text", "text":"IPv4 is "}, {"type":"text", "text":"billed.\n"}]});
+        assert_eq!(summary(&deepseek, Strategy::DeepSeek), "IPv4 is billed.");
+        let openai = json!({"output":[{"type":"web_search_call"}, {"type":"message", "content":[{"type":"output_text", "text":"Yes."}]}]});
+        assert_eq!(summary(&openai, Strategy::OpenAI), "Yes.");
+        let gemini = json!({"candidates":[{"content":{"parts":[{"text":"hidden", "thought":true}, {"text":"No."}]}}]});
+        assert_eq!(summary(&gemini, Strategy::Gemini), "No.");
+        assert_eq!(summary(&json!({}), Strategy::OpenAI), "");
+        let long = json!({"content":[{"type":"text", "text":"字".repeat(MAX_SUMMARY_CHARS + 1)}]});
+        assert!(summary(&long, Strategy::Anthropic).ends_with("字 [cut]"));
     }
 
     #[test]

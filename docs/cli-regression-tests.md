@@ -3200,3 +3200,11 @@ cargo test --locked -p deepseek-code-core --lib detached_start
 | --- | --- |
 | 随附技能 `android-debug` 只在 `PATH` 中有 `adb` 时默认启用，其他机器不占上下文 | `cargo test -p deepseek-code-core --lib bundled_defaults_enable` |
 | 模型提醒只给名单里的模型，一个会话一份 | `cargo test -p deepseek-code-cli --test tools_cli model_tips` |
+
+## 搜索总结与没有匹配（2026-12-19）
+
+| 行为 | 测试 |
+| --- | --- |
+| 命令最后一步是 `grep`、`rg`、`which`、`diff` 等且没有找到内容时不算失败，写明 `Exit code: 1 (no match)`；其他命令失败仍是错误 | `cargo test -p deepseek-code-core --lib only_an_empty_search` |
+| WebSearch 把搜索服务写的总结（最多 6,000 字）放在结果后面，并注明来源 | `cargo test -p deepseek-code-core --lib search_models_answer`、`web_search_renders` |
+| 这条判断只在内置 shell（brush）中生效；系统 bash 的退出码照旧 | 见上 |
