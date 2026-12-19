@@ -330,19 +330,19 @@ async fn search_one(
         return filter(crate::tools::execute_public_web_search(input).await);
     }
 
-    let independent;
-    let provider = if uses_independent_deepseek_search(provider) {
-        independent = independent_search_provider(search_config_path, provider).await?;
-        &independent
-    } else {
-        provider
-    };
+    let mut provider =
+        crate::tools::provider_search::current_for_search(provider, search_config_path).await?;
+    let gemini = crate::tools::provider_search::uses_gemini_search(&provider);
+    if !gemini && uses_independent_deepseek_search(&provider) {
+        provider = independent_search_provider(search_config_path, &provider).await?;
+    }
 
     let mut trace = RequestTrace::new(json!({
         "id": uuid::Uuid::new_v4().to_string(), "number": 0,
         "startedAt": chrono::Utc::now().timestamp_millis(),
         "model": provider.model.id, "providerId": provider.provider.id,
-        "providerName": provider.provider.name, "apiFormat": provider.provider.api_format,
+        "providerName": provider.provider.name,
+        "apiFormat": if gemini { json!("google-generative-ai") } else { json!(provider.provider.api_format) },
         "source": "web_search", "systemPrompt": null, "systemMessages": [], "tools": [],
         "searchQuery": input["query"]
     }));
@@ -351,7 +351,7 @@ async fn search_one(
         .await;
     let mut options = options.clone().with_purpose("web_search");
     options.model_request_id = trace.started()["id"].as_str().map(str::to_owned);
-    let result = crate::tools::provider_search::search_with_options(input, provider, options).await;
+    let result = crate::tools::provider_search::search_with_options(input, &provider, options).await;
     let snapshot = match &result {
         Ok(value) => {
             trace.observe_openai(&json!({"usage": value["usage"], "model": value["model"], "id": value["response_id"]}));

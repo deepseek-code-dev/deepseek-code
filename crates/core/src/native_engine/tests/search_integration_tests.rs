@@ -18,6 +18,99 @@ fn search_provider(base: &str, id: &str) -> ResolvedProvider {
 }
 
 #[tokio::test]
+async fn antigravity_gemini_search_uses_google_grounding_not_responses() {
+    use axum::{http::HeaderMap, http::Uri, routing::post, Json, Router};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!(
+        "http://{}/tools/antigravity-cli/v1beta",
+        listener.local_addr().unwrap()
+    );
+    let app = Router::new().route(
+        "/tools/antigravity-cli/v1beta/models/{action}",
+        post(|uri: Uri, headers: HeaderMap, Json(body): Json<Value>| async move {
+            let model = uri.path().rsplit('/').next().unwrap().strip_suffix(":generateContent").unwrap();
+            assert_eq!(headers["x-goog-api-key"], "key-chat");
+            assert_eq!(headers["x-dcl-request-kind"], "web-search");
+            assert!(!headers.contains_key("authorization"));
+            assert!(!headers.contains_key("x-api-key"));
+            assert_eq!(body["tools"], json!([{"googleSearch": {}}]));
+            assert_eq!(body["contents"], json!([{"role":"user","parts":[{"text":"武汉天气 今天"}]}]));
+            assert!(body["systemInstruction"]["parts"][0]["text"].is_string());
+            assert_eq!(body["generationConfig"], json!({}));
+            assert!(body.get("stream").is_none() && body.get("model").is_none());
+            Json(json!({"responseId":"google-id", "modelVersion":model,
+                "candidates":[{"content":{"parts":[{"text":"https://invented.example"}]},
+                    "groundingMetadata":{"webSearchQueries":["武汉天气"],"groundingChunks":[
+                        {"web":{"title":"Weather","uri":"https://weather.example/"}},
+                        {"web":{"uri":"javascript:alert(1)"}}, {"web":{"uri":"https://weather.example/"}}],
+                        "groundingSupports":[{"segment":{"text":"晴"},"groundingChunkIndices":[0,99]},
+                            {"segment":{"text":"最高 12℃"},"groundingChunkIndices":[0]}]}}],
+                "usageMetadata":{"promptTokenCount":67,"candidatesTokenCount":146,"totalTokenCount":213}}))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (tx, mut rx) = mpsc::channel(16);
+    let mut provider = search_provider(&base, "chat");
+    provider.provider.builtin_id = Some("google".into());
+    provider.provider.web_search_strategy = None;
+    provider.model.api = Some("google-generative-ai".into());
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("config.json");
+    let default = "gemini-3.1-flash-lite";
+    for (model, override_id, expected) in [
+        ("gemini-4-neon-xhigh", None, default),
+        (
+            "deepseek-v4.1-flash",
+            Some("gemini-custom"),
+            "gemini-custom",
+        ),
+        ("deepseek-v4.1-flash", Some("  "), default),
+    ] {
+        if let Some(id) = override_id {
+            let settings = json!({"providers":[], "deepseek_search":{
+                "antigravity_model":id, "model":"unrelated", "api_key":"other-key"
+            }});
+            std::fs::write(&path, settings.to_string()).unwrap();
+        }
+        provider.model.id = model.into();
+        let value = execute_builtin_tool(
+            "WebSearch",
+            json!({"query":"武汉天气 今天"}),
+            ".",
+            &provider,
+            &tx,
+            Some(&path),
+            false,
+            Default::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            value["results"],
+            json!([{"url":"https://weather.example/","title":"Weather","snippet":"晴\n最高 12℃"}])
+        );
+        assert_eq!(value["response_id"], "google-id");
+        assert_eq!(value["requested_model"], expected);
+        assert_eq!(value["model"], expected);
+        assert_eq!(value["usage"]["prompt_tokens"], 67);
+        assert_eq!(provider.model.id, model);
+    }
+    server.abort();
+    let mut completed = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let EngineEvent::RequestSnapshot(snapshot) = event {
+            if snapshot["status"] == "completed" {
+                assert_eq!(snapshot["totalTokens"], 213);
+                assert_eq!(snapshot["apiFormat"], "google-generative-ai");
+                completed.push(snapshot["model"].clone());
+            }
+        }
+    }
+    assert_eq!(completed, [default, "gemini-custom", default]);
+}
+
+#[tokio::test]
 async fn web_search_rejects_invalid_batches_before_any_provider_request() {
     let schema = get_tool_definitions()
         .into_iter()

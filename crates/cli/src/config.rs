@@ -726,13 +726,13 @@ pub fn run(paths: &RuntimePaths, action: &ConfigCommands) -> Result<()> {
                 return crate::services::print(&config);
             }
             if let Some(field) = key.strip_prefix("search.") {
-                // The independent DeepSeek search service, as in Desktop's web search settings.
                 let mut manager = ConfigManager::new(paths.data_dir.clone());
                 let mut search = manager.get_config().deepseek_search.clone();
                 match field {
                     "api_key" => search.api_key = value.trim().into(),
                     "base_url" => search.base_url = value.trim().into(),
                     "model" => search.model = value.trim().into(),
+                    "antigravity_model" => search.set_antigravity_model(value)?,
                     "provider" => {
                         let provider = value.trim().to_ascii_lowercase();
                         search.provider = (!provider.is_empty()).then_some(provider);
@@ -1290,6 +1290,8 @@ mod search_tests {
         let set = |key: &str, value: &str| run(&paths, &ConfigCommands::Set { key: key.into(), value: value.into() });
         set("search.api_key", " search-key ").unwrap();
         set("search.model", "deepseek-pro").unwrap();
+        set("search.antigravity_model", " gemini-custom ").unwrap();
+        assert!(set("search.antigravity_model", "bad model").is_err());
         set("search.provider", "OpenAI").unwrap();
         assert!(set("search.base_url", "ftp://example.com").is_err());
         assert!(set("search.other", "x").is_err());
@@ -1300,6 +1302,11 @@ mod search_tests {
         .unwrap();
         assert_eq!(saved.deepseek_search.api_key, "search-key");
         assert_eq!(saved.deepseek_search.model, "deepseek-pro");
+        assert_eq!(saved.deepseek_search.antigravity_model(), "gemini-custom");
+        set("search.antigravity_model", "clear").unwrap();
+        let cleared = paths.read_config().unwrap().deepseek_search;
+        assert!(cleared.antigravity_model.is_none());
+        assert_eq!(cleared.antigravity_model(), "gemini-3.1-flash-lite");
         assert_eq!(saved.deepseek_search.provider.as_deref(), Some("openai"));
         assert_eq!(saved.deepseek_search.base_url, "https://api.deepseek.com/anthropic/v1");
         let mut shown = json!({"config": saved});
