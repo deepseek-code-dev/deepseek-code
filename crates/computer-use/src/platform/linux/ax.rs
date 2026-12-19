@@ -9,6 +9,32 @@ const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const ACTION: &str = "org.a11y.atspi.Action";
 type Object = (String, OwnedObjectPath);
 
+/// AtspiRole names in numeric order. AccessKit programs (egui and others) answer
+/// GetRole but not GetRoleName.
+const ROLE_NAMES: &str = "\
+    invalid, accelerator label, alert, animation, arrow, calendar, canvas, check box, check \
+    menu item, color chooser, column header, combo box, date editor, desktop icon, desktop \
+    frame, dial, dialog, directory pane, drawing area, file chooser, filler, focus \
+    traversable, font chooser, frame, glass pane, html container, icon, image, internal \
+    frame, label, layered pane, list, list item, menu, menu bar, menu item, option pane, \
+    page tab, page tab list, panel, password text, popup menu, progress bar, push button, \
+    radio button, radio menu item, root pane, row header, scroll bar, scroll pane, \
+    separator, slider, spin button, split pane, status bar, table, table cell, table column \
+    header, table row header, tearoff menu item, terminal, text, toggle button, tool bar, \
+    tool tip, tree, tree table, unknown, viewport, window, extended, header, footer, \
+    paragraph, ruler, application, autocomplete, editbar, embedded, entry, chart, caption, \
+    document frame, heading, page, section, redundant object, form, link, input method \
+    window, table row, tree item, document spreadsheet, document presentation, document \
+    text, document web, document email, comment, list box, grouping, image map, \
+    notification, info bar, level bar, title bar, block quote, audio, video, definition, \
+    article, landmark, log, marquee, math, rating, timer, static, math fraction, math root, \
+    subscript, superscript, description list, description term, description value, footnote, \
+    content deletion, content insertion, mark, suggestion, push button menu";
+
+fn role_name(role: u32) -> &'static str {
+    ROLE_NAMES.split(", ").nth(role as usize).unwrap_or("unknown")
+}
+
 fn axerr(e: impl std::fmt::Display) -> CuaError {
     CuaError::Platform(format!("AT-SPI2: {e}"))
 }
@@ -110,6 +136,9 @@ async fn window_root(conn: &Connection, win: &X11WindowInfo) -> CuaResult<Object
         return Err(axerr("indistinguishable X11 windows for this PID"));
     }
     let mut matched = None;
+    // AccessKit windows have no name of their own. Their position alone decides,
+    // and only while it fits exactly one window.
+    let mut unnamed = Vec::new();
     let mut registered = false;
     for (pid, app) in applications(conn).await? {
         if pid != s.pid {
@@ -124,17 +153,24 @@ async fn window_root(conn: &Connection, win: &X11WindowInfo) -> CuaResult<Object
             }
             let acc = proxy(conn, &window, ACCESSIBLE).await?;
             let title: String = acc.get_property("Name").await.map_err(axerr)?;
-            if title != s.title {
+            if title != s.title && !title.is_empty() {
                 continue;
             }
             let frame = extents(conn, &window).await?;
             if frame != s.bounds && frame != win.frame {
                 continue;
             }
+            if title != s.title {
+                unnamed.push(window);
+                continue;
+            }
             if matched.replace(window).is_some() {
                 return Err(axerr("multiple matching AT-SPI windows"));
             }
         }
+    }
+    if matched.is_none() && unnamed.len() == 1 && !win.shared_position {
+        matched = unnamed.pop();
     }
     matched.ok_or_else(|| {
         if registered {
@@ -215,6 +251,7 @@ async fn walk(
     let mut probes: JoinSet<(usize, Vec<String>)> = JoinSet::new();
     let mut seen = HashSet::new();
     let mut truncated = false;
+    let mut numeric_roles = false;
     while let Some((obj, depth)) = stack.pop() {
         if nodes.len() >= max_nodes {
             truncated = true;
@@ -238,7 +275,21 @@ async fn walk(
             }
         }
         let acc = proxy(conn, &obj, ACCESSIBLE).await?;
-        let role: String = acc.call("GetRoleName", &()).await.map_err(axerr)?;
+        let mut role = String::new();
+        if !numeric_roles {
+            match acc.call("GetRoleName", &()).await {
+                Ok(name) => role = name,
+                Err(zbus::Error::MethodError(name, ..))
+                    if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod" =>
+                {
+                    numeric_roles = true;
+                }
+                Err(error) => return Err(axerr(error)),
+            }
+        }
+        if numeric_roles {
+            role = role_name(acc.call("GetRole", &()).await.map_err(axerr)?).into();
+        }
         let name: String = acc.get_property("Name").await.map_err(axerr)?;
         let state: Vec<u32> = acc.call("GetState", &()).await.map_err(axerr)?;
         let flags = state.first().copied().unwrap_or_default();
@@ -391,7 +442,17 @@ impl Target {
 
 #[cfg(test)]
 mod tests {
-    use super::select_action;
+    use super::{role_name, select_action};
+
+    #[test]
+    fn numeric_roles_have_the_standard_names() {
+        assert_eq!(role_name(0), "invalid");
+        assert_eq!(role_name(40), "password text");
+        assert_eq!(role_name(43), "push button");
+        assert_eq!(role_name(60), "terminal");
+        assert_eq!(role_name(129), "push button menu");
+        assert_eq!(role_name(999), "unknown");
+    }
 
     #[test]
     fn missing_primary_never_promotes_another_action() {

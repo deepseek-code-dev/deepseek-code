@@ -29,7 +29,10 @@ pub(super) struct X11WindowInfo {
     instance: String,
     pub summary: WindowSummary,
     pub frame: Rect,
+    /// Another window of this process has the same title and position.
     pub ambiguous_geometry: bool,
+    /// Another window of this process has the same position, whatever its title.
+    pub shared_position: bool,
 }
 
 fn wm_class(raw: &str) -> (&str, &str) {
@@ -238,6 +241,7 @@ impl X11 {
             instance: instance.into(),
             frame,
             ambiguous_geometry: false,
+            shared_position: false,
             summary: WindowSummary {
                 window_id: format!("{}/{pid}/0x{win:x}", self.display),
                 pid,
@@ -270,14 +274,17 @@ impl X11 {
         }
         for i in 0..windows.len() {
             let w = &windows[i];
-            windows[i].ambiguous_geometry = windows.iter().any(|other| {
+            let mut same_position = windows.iter().filter(|other| {
                 w.window != other.window
                     && w.summary.pid == other.summary.pid
                     && [w.frame, w.summary.bounds]
                         .iter()
                         .any(|r| *r == other.frame || *r == other.summary.bounds)
-                    && w.summary.title == other.summary.title
             });
+            let shared = same_position.clone().next().is_some();
+            let ambiguous = same_position.any(|other| w.summary.title == other.summary.title);
+            windows[i].shared_position = shared;
+            windows[i].ambiguous_geometry = ambiguous;
         }
         Ok(windows)
     }
@@ -1089,6 +1096,7 @@ mod tests {
             instance: "browser".into(),
             frame: Rect::default(),
             ambiguous_geometry: false,
+            shared_position: false,
             summary: WindowSummary {
                 pid,
                 title: "Duplicate".into(),

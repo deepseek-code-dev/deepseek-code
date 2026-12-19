@@ -80,6 +80,8 @@ nodeRepl.write(shot.settled); // false 表示到 timeoutMs 时画面仍在变
 - 没有控件树：截图存到数据目录，给出路径和画面有没有变化，图片不发给模型。模型需要时自己用 `Read` 打开。
 - `cua.fillFromVault()` 之后，直到模型主动观察窗口前，不自动截图或读取控件。
 
+Linux 按 PID、标题和位置在 AT-SPI 中找窗口。用 AccessKit 的程序（如 egui）不给窗口命名，也没有 `GetRoleName`：此时只接受唯一一个位置吻合的窗口，角色按标准编号取名。
+
 ### Linux：键盘输入
 
 `typeText` 和 `pressKey` 先把目标窗口切到前台，每个按键前在锁住 X 服务器的情况下核对焦点、修饰键和键盘占用，再用 XTEST 发送。中途失去焦点就停，并报告已输入几个字符。键盘布局里没有的字符（如中文）临时借用空闲键码，用完恢复。一次最多 2000 个字符，`\n` 是回车，`\t` 是 Tab。属于桌面的组合键（`Super+…`、`Alt+Tab`、`Ctrl+Alt+F1` 等）会被拒绝。它不使用 `computer_control`：后者向当前焦点全局输入，不核对窗口。
