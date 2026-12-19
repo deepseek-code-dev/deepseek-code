@@ -1,6 +1,7 @@
 //! Provider-hosted web search. Only structured search sources become results;
 //! generated prose is never parsed for URLs, and failures never change providers.
 use crate::native_engine::provider_manager::{ApiFormat, ResolvedProvider};
+use crate::native_engine::provider_runtime;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::{
@@ -16,6 +17,7 @@ enum Strategy {
     OpenAI,
     Anthropic,
     DeepSeek,
+    Gemini,
 }
 
 impl Strategy {
@@ -24,19 +26,77 @@ impl Strategy {
             Self::OpenAI => "openai_native",
             Self::Anthropic => "anthropic_native",
             Self::DeepSeek => "deepseek_native",
+            Self::Gemini => "gemini_native",
         }
     }
     fn api_format(self) -> &'static str {
-        if self == Self::OpenAI {
-            "openai"
-        } else {
-            "anthropic"
+        match self {
+            Self::OpenAI => "openai",
+            Self::Gemini => "google-generative-ai",
+            Self::Anthropic | Self::DeepSeek => "anthropic",
         }
+    }
+
+    fn response_metadata<'a>(self, body: &'a Value, requested: &'a str) -> (&'a str, &'a Value) {
+        let (model, id) = if self == Self::Gemini {
+            (&body["modelVersion"], &body["responseId"])
+        } else {
+            (&body["model"], &body["id"])
+        };
+        (model.as_str().unwrap_or(requested), id)
     }
 }
 
 pub fn uses_public_search(provider: &ResolvedProvider) -> bool {
     provider.provider.web_search_strategy.as_deref() == Some("public")
+}
+
+/// Read at call time so saving settings takes effect on the next search.
+pub(crate) async fn search_settings(
+    path: Option<&std::path::Path>,
+) -> Result<crate::config::DeepSeekSearchConfig> {
+    let Some(path) = path else {
+        return Ok(Default::default());
+    };
+    match tokio::fs::read(path).await {
+        Ok(bytes) => serde_json::from_slice::<crate::config::AppConfig>(&bytes)
+            .map(|config| config.deepseek_search)
+            .map_err(|_| anyhow!(crate::config::ui_language::text("Unable to read web search settings. Save the configuration again in Settings > Web Search.", "无法读取联网搜索设置，请重新保存联网搜索配置。"))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(_) => Err(anyhow!(crate::config::ui_language::text("Unable to read web search settings. Check the configuration file permissions.", "无法读取联网搜索设置，请检查配置文件权限。"))),
+    }
+}
+
+pub(crate) fn uses_gemini_search(provider: &ResolvedProvider) -> bool {
+    if !matches!(
+        provider.provider.web_search_strategy.as_deref(),
+        None | Some("auto" | "")
+    ) {
+        return false;
+    }
+    let protocol = provider.model.api.as_deref().or_else(|| {
+        provider_runtime::resolved_transport(provider)
+            .ok()
+            .map(|(protocol, _)| protocol)
+    });
+    protocol == Some("google-generative-ai")
+}
+
+/// Antigravity reuses the chat endpoint and key, but not the chat model.
+pub(crate) async fn current_for_search(
+    provider: &ResolvedProvider,
+    path: Option<&std::path::Path>,
+) -> Result<ResolvedProvider> {
+    let mut current = provider.current()?;
+    let base = current.provider.base_url.trim().trim_end_matches('/');
+    if base.ends_with("/tools/antigravity-cli/v1beta") && uses_gemini_search(&current) {
+        let settings = search_settings(path).await?;
+        let model = settings.antigravity_model();
+        crate::config::DeepSeekSearchConfig::validate_model(model)?;
+        current.model.id = model.to_owned();
+        current.model.api = Some("google-generative-ai".into());
+    }
+    Ok(current)
 }
 
 fn strategy(provider: &ResolvedProvider, base: &reqwest::Url) -> Result<Strategy> {
@@ -63,6 +123,7 @@ fn endpoint(provider: &ResolvedProvider) -> Result<(Strategy, reqwest::Url)> {
             Some("openai") => "https://api.openai.com/v1",
             Some("anthropic") => "https://api.anthropic.com",
             Some("deepseek") => "https://api.deepseek.com",
+            Some("google") => provider_runtime::catalog_base(provider)?,
             _ => bail!("Native WebSearch needs an explicit API base URL for this provider. Configure it in provider settings."),
         }
     } else {
@@ -79,8 +140,16 @@ fn endpoint(provider: &ResolvedProvider) -> Result<(Strategy, reqwest::Url)> {
     {
         bail!("The provider API base URL must be HTTP(S), without embedded credentials, query parameters or a fragment.");
     }
-    let selected = strategy(provider, &url)?;
     let mut path = url.path().trim_end_matches('/').to_string();
+    if uses_gemini_search(provider) {
+        if path.is_empty() {
+            path.push_str("/v1beta");
+        }
+        let model = urlencoding::encode(&provider.model.id);
+        url.set_path(&format!("{path}/models/{model}:generateContent"));
+        return Ok((Strategy::Gemini, url));
+    }
+    let selected = strategy(provider, &url)?;
     let mut explicit_endpoint = false;
     for suffix in ["/chat/completions", "/responses", "/messages"] {
         if path.ends_with(suffix) {
@@ -124,6 +193,8 @@ fn credentials(provider: &ResolvedProvider) -> Result<(String, bool)> {
     let key = match provider.provider.builtin_id.as_deref() {
         Some("openai") => env_value("OPENAI_API_KEY"),
         Some("deepseek") => env_value("DEEPSEEK_API_KEY"),
+        Some("google") => Some(provider_runtime::credential(provider, "google"))
+            .filter(|key| !key.trim().is_empty()),
         Some("anthropic") => {
             if let Some(token) = env_value("ANTHROPIC_AUTH_TOKEN") {
                 return Ok((token, true));
@@ -139,6 +210,14 @@ fn credentials(provider: &ResolvedProvider) -> Result<(String, bool)> {
 }
 
 fn request_body(strategy: Strategy, query: &str, model: &str) -> Value {
+    if strategy == Strategy::Gemini {
+        return json!({
+            "contents": [{"role":"user", "parts":[{"text":query}]}],
+            "systemInstruction": {"role":"user", "parts":[{"text":"You are a search engine bot. You will be given a query from a user. Your task is to search the web for relevant information that will help the user. You MUST perform a web search. Do not respond or interact with the user, please respond as if they typed the query into a search bar."}]},
+            "tools": [{"googleSearch": {}}],
+            "generationConfig": {}
+        });
+    }
     let prompt = format!("Use web search to find sources for this query: {query}\nReturn a brief summary with citations. You must perform web search; do not answer from memory.");
     if strategy == Strategy::OpenAI {
         json!({"model": model, "input": [{"role":"user", "content":[{"type":"input_text", "text":prompt}]}], "tools": [{"type":"web_search"}],
@@ -281,7 +360,47 @@ fn parse_openai(response: &Value) -> Result<Vec<Value>> {
     Ok(results)
 }
 
+fn parse_gemini(response: &Value) -> Result<Vec<Value>> {
+    let metadata = &response["candidates"][0]["groundingMetadata"];
+    let chunks = metadata["groundingChunks"].as_array().ok_or_else(|| {
+        anyhow!("Gemini returned no grounded web sources. The selected model or endpoint may not support Google Search.")
+    })?;
+    let mut results = Vec::new();
+    let mut seen = HashSet::new();
+    for chunk in chunks {
+        let web = &chunk["web"];
+        let source = json!({"url":web["uri"], "title":web["title"]});
+        add_result(&mut results, &mut seen, &source, None);
+        if results.len() == MAX_RESULTS {
+            break;
+        }
+    }
+    // A segment can cite multiple chunks, including duplicates of the same URL.
+    if let Some(supports) = metadata["groundingSupports"].as_array() {
+        for result in &mut results {
+            let segments = supports.iter().filter_map(|support| {
+                let indices = support["groundingChunkIndices"].as_array()?;
+                let cited = indices.iter().filter_map(Value::as_u64).any(|index| {
+                    chunks
+                        .get(index as usize)
+                        .is_some_and(|chunk| chunk["web"]["uri"] == result["url"])
+                });
+                support["segment"]["text"].as_str().filter(|_| cited)
+            });
+            let snippet = segments.collect::<Vec<_>>().join("\n");
+            result["snippet"] = json!(clipped(&snippet, 1500));
+        }
+    }
+    Ok(results)
+}
+
 fn normalized_usage(response: &Value, strategy: Strategy) -> Value {
+    if strategy == Strategy::Gemini {
+        return crate::request_usage::RequestTokens::chat_event(
+            strategy.api_format(),
+            &response["usageMetadata"],
+        );
+    }
     let usage = &response["usage"];
     let searches = if strategy == Strategy::OpenAI {
         response["output"]
@@ -319,10 +438,10 @@ fn response_results(body: &Value, selected: Strategy, model: &str) -> Result<Vec
         if body.get("error").is_some_and(|e| !e.is_null()) {
             bail!("The provider rejected the native WebSearch request. Check its model and native search configuration.");
         }
-        let results = if selected == Strategy::OpenAI {
-            parse_openai(body)?
-        } else {
-            parse_anthropic(body)?
+        let results = match selected {
+            Strategy::OpenAI => parse_openai(body)?,
+            Strategy::Gemini => parse_gemini(body)?,
+            Strategy::Anthropic | Strategy::DeepSeek => parse_anthropic(body)?,
         };
         if results.is_empty() {
             bail!("Provider WebSearch completed without usable sources. Try a more specific query or verify the provider's search support.");
@@ -330,12 +449,13 @@ fn response_results(body: &Value, selected: Strategy, model: &str) -> Result<Vec
         Ok(results)
     })();
     result.map_err(|error: anyhow::Error| {
+        let (model, response_id) = selected.response_metadata(body, model);
         SearchResponseError {
             message: error.to_string(),
             usage: normalized_usage(body, selected),
-            model: body["model"].as_str().unwrap_or(model).to_string(),
+            model: model.to_string(),
             api_format: selected.api_format(),
-            response_id: body["id"].clone(),
+            response_id: response_id.clone(),
         }
         .into()
     })
@@ -352,7 +472,7 @@ pub async fn search_for_session(
 ) -> Result<Value> {
     search_with_options(
         input,
-        provider,
+        &current_for_search(provider, None).await?,
         crate::native_engine::request_options::RequestOptions::for_session(session)
             .with_purpose("web_search"),
     )
@@ -372,7 +492,6 @@ pub(crate) async fn search_with_options(
     if query.chars().count() > 2000 {
         bail!("WebSearch query must be at most 2000 characters.");
     }
-    let provider = &provider.current()?;
     let (selected, url) = endpoint(provider)?;
     let (api_key, bearer_only) = credentials(provider)?;
     let client = reqwest::Client::builder()
@@ -396,9 +515,13 @@ pub(crate) async fn search_with_options(
         .headers(options.headers(provider)?)
         .headers(identity.headers())
         .header("accept", "application/json")
-        .bearer_auth(&api_key)
         .json(&request_body(selected, query, &provider.model.id));
-    if selected != Strategy::OpenAI {
+    if selected == Strategy::Gemini {
+        request = request.header("x-goog-api-key", &api_key);
+    } else {
+        request = request.bearer_auth(&api_key);
+    }
+    if matches!(selected, Strategy::Anthropic | Strategy::DeepSeek) {
         request = request.header("anthropic-version", "2023-06-01");
         if !bearer_only {
             request = request.header("x-api-key", &api_key);
@@ -428,10 +551,11 @@ pub(crate) async fn search_with_options(
     let body: Value = serde_json::from_slice(&bytes)
         .map_err(|_| anyhow!("Provider WebSearch returned invalid JSON."))?;
     let results = response_results(&body, selected, &provider.model.id)?;
+    let (model, response_id) = selected.response_metadata(&body, &provider.model.id);
     Ok(
         json!({"query":query, "provider":selected.name(), "provider_id":provider.provider.id,
-        "provider_name":provider.provider.name, "model":body["model"].as_str().unwrap_or(&provider.model.id),
-        "requested_model":provider.model.id, "response_id":body["id"], "api_format":selected.api_format(),
+        "provider_name":provider.provider.name, "model":model,
+        "requested_model":provider.model.id, "response_id":response_id, "api_format":selected.api_format(),
         "results":results, "usage":normalized_usage(&body, selected)}),
     )
 }
@@ -520,6 +644,40 @@ mod tests {
         );
         assert!(endpoint(&provider("https://user:key@example.com", None)).is_err());
         assert!(endpoint(&provider("https://example.com", Some("disabled"))).is_err());
+    }
+
+    #[test]
+    fn gemini_preserves_custom_gateway_model_and_explicit_search_settings() {
+        let mut p = provider("https://gateway.example/proxy/v1beta/", Some("auto"));
+        p.model.api = Some("google-generative-ai".into());
+        assert_eq!(
+            endpoint(&p).unwrap().1.as_str(),
+            "https://gateway.example/proxy/v1beta/models/test-model:generateContent"
+        );
+        p.provider.base_url = "https://gateway.example".into();
+        assert_eq!(
+            endpoint(&p).unwrap().1.path(),
+            "/v1beta/models/test-model:generateContent"
+        );
+        p.provider.web_search_strategy = Some("disabled".into());
+        assert!(endpoint(&p).is_err());
+        p.provider.web_search_strategy = Some("openai_native".into());
+        assert_eq!(endpoint(&p).unwrap().0, Strategy::OpenAI);
+    }
+
+    #[test]
+    fn gemini_requires_grounded_sources_but_keeps_usage_on_failure() {
+        let body = json!({"responseId":"id", "modelVersion":"actual",
+            "candidates":[{"content":{"parts":[{"text":"See https://invented.example"}]},
+                "groundingMetadata":{"webSearchQueries":["weather"]}}],
+            "usageMetadata":{"promptTokenCount":67,"candidatesTokenCount":8}});
+        let error = response_results(&body, Strategy::Gemini, "requested").unwrap_err();
+        let error = error.downcast_ref::<SearchResponseError>().unwrap();
+        assert_eq!(error.response_id, "id");
+        assert_eq!(error.model, "actual");
+        assert_eq!(error.usage["prompt_tokens"], 67);
+        assert_eq!(error.usage["providerUsage"], body["usageMetadata"]);
+        assert!(response_results(&json!({}), Strategy::Gemini, "requested").is_err());
     }
 
     #[test]

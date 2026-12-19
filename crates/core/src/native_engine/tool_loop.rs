@@ -497,18 +497,7 @@ async fn independent_search_provider(
     path: Option<&std::path::Path>,
     chat: &ResolvedProvider,
 ) -> Result<ResolvedProvider> {
-    // Read at call time so saving settings takes effect without restarting a turn.
-    let settings = if let Some(path) = path {
-        match tokio::fs::read(path).await {
-            Ok(bytes) => serde_json::from_slice::<crate::config::AppConfig>(&bytes)
-                .map_err(|_| anyhow!(crate::config::ui_language::text("Unable to read web search settings. Save the DeepSeek configuration again in Settings > Web Search.", "无法读取联网搜索设置，请重新保存 DeepSeek 配置。")))?
-                .deepseek_search,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
-            Err(_) => return Err(anyhow!(crate::config::ui_language::text("Unable to read web search settings. Check the configuration file permissions.", "无法读取联网搜索设置，请检查配置文件权限。"))),
-        }
-    } else {
-        Default::default()
-    };
+    let settings = crate::tools::provider_search::search_settings(path).await?;
     let defaults = crate::config::DeepSeekSearchConfig::default();
     if settings.api_key.trim().is_empty()
         && settings

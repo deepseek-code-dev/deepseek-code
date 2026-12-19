@@ -1,4 +1,4 @@
-//! Independent credentials and endpoint for the DeepSeek native search service.
+//! Web search settings for independent providers and Antigravity's search model.
 use crate::native_engine::provider_manager::{ApiFormat, ModelConfig, Provider, ResolvedProvider};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,8 @@ pub struct DeepSeekSearchConfig {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_model: Option<String>,
 }
 
 impl std::fmt::Debug for DeepSeekSearchConfig {
@@ -19,6 +21,7 @@ impl std::fmt::Debug for DeepSeekSearchConfig {
             .field("base_url", &self.base_url)
             .field("model", &self.model)
             .field("provider", &self.provider)
+            .field("antigravity_model", &self.antigravity_model)
             .field("has_api_key", &!self.api_key.is_empty())
             .finish()
     }
@@ -31,11 +34,31 @@ impl Default for DeepSeekSearchConfig {
             api_key: String::new(),
             model: "deepseek-flash".into(),
             provider: None,
+            antigravity_model: None,
         }
     }
 }
 
 impl DeepSeekSearchConfig {
+    pub fn antigravity_model(&self) -> &str {
+        self.antigravity_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .unwrap_or("gemini-3.1-flash-lite")
+    }
+
+    pub fn set_antigravity_model(&mut self, value: &str) -> Result<()> {
+        let value = value.trim();
+        if value.is_empty() || value.eq_ignore_ascii_case("clear") {
+            self.antigravity_model = None;
+        } else {
+            Self::validate_model(value)?;
+            self.antigravity_model = Some(value.into());
+        }
+        Ok(())
+    }
+
     /// Whether the search provider has all required fields configured
     /// (non-empty `base_url`, `model`, and `api_key`).
     pub fn is_configured(&self) -> bool {
@@ -91,15 +114,23 @@ impl DeepSeekSearchConfig {
         if self.base_url.len() > 4096 {
             bail!(crate::config::ui_language::text("The search API base URL is too long", "搜索 API 地址过长"));
         }
-        if self.model.trim().is_empty()
-            || self.model.len() > 256
-            || self.model.chars().any(char::is_whitespace)
-            || self.model.chars().any(char::is_control)
-        {
-            bail!(crate::config::ui_language::text("The search model must be nonempty and contain no whitespace or control characters", "搜索模型不能为空，且不能包含空白或控制字符"));
-        }
+        Self::validate_model(&self.model)?;
         if self.api_key.len() > 8192 || self.api_key.chars().any(char::is_control) {
             bail!(crate::config::ui_language::text("Invalid search API key format", "搜索 API Key 格式无效"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_model(model: &str) -> Result<()> {
+        if model.is_empty()
+            || model.len() > 256
+            || model.chars().any(char::is_whitespace)
+            || model.chars().any(char::is_control)
+        {
+            bail!(crate::config::ui_language::text(
+                "The search model must be nonempty and contain no whitespace or control characters",
+                "搜索模型不能为空，且不能包含空白或控制字符"
+            ));
         }
         Ok(())
     }
