@@ -11,6 +11,7 @@ mod initial_user_message;
 mod magic_docs;
 mod memory_compaction;
 mod memory_files;
+mod model_tips;
 mod node_tool;
 mod output_errors;
 mod peripheral;

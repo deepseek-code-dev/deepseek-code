@@ -46,6 +46,7 @@ mod calls;
 mod catalog;
 mod coaching;
 mod command_patterns;
+mod deploy_record;
 mod dispatch;
 mod events;
 mod openai;
@@ -347,6 +348,7 @@ pub struct ToolLoopExecutor {
     /// Host load monitor. Attached only to main turns, never to summary turns.
     resource_monitor: Option<crate::services::resource_monitor::ResourceMonitor>,
     stop_hook_active: bool,
+    deploy_record: deploy_record::DeployRecord,
     stop_hook_blocks: u64,
     goal_db: Option<Arc<crate::db::session_store::Stores>>,
     skill_shell_active: bool,

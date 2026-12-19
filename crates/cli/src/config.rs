@@ -662,6 +662,7 @@ pub fn run(paths: &RuntimePaths, action: &ConfigCommands) -> Result<()> {
                 )?)?;
             value[assistant_name::KEY] = json!(assistant_name::load(&paths.data_dir)?);
             value["knowledge"] = json!({"enabled": deepseek_code_core::project_knowledge::enabled(&crate::services::context(paths)?)});
+            value["model_tips"] = json!(deepseek_code_core::services::model_tips::ModelTips::load(&crate::services::context(paths)?)?);
             redact(&mut value);
             println!("{}", serde_json::to_string_pretty(&value)?);
         }
@@ -708,6 +709,11 @@ pub fn run(paths: &RuntimePaths, action: &ConfigCommands) -> Result<()> {
                 } else {
                     deepseek_code_core::experience::set_enabled(&context, enabled)?;
                 }
+                eprintln!("Updated {key}");
+                return Ok(());
+            }
+            if let Some(field) = key.strip_prefix("model_tips.") {
+                deepseek_code_core::services::model_tips::ModelTips::set(&crate::services::context(paths)?, field, value)?;
                 eprintln!("Updated {key}");
                 return Ok(());
             }

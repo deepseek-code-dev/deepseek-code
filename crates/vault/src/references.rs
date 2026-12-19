@@ -7,6 +7,9 @@ use std::sync::{Arc, Mutex};
 
 const PREFIX: &str = "vault://";
 const MASK: &[u8] = b"[REDACTED]";
+/// Fields that say who or where, not a secret. A short value such as `root`
+/// would otherwise be masked wherever the word appears in the output.
+const PLAIN_FIELDS: [&str; 6] = ["username", "user", "login", "email", "host", "port"];
 
 /// One tool invocation. Readers share its masks, never a cache of authorizations.
 #[derive(Clone)]
@@ -69,9 +72,11 @@ impl References {
                 "Expected vault://name/field"
             );
             let value = self.vault.resolve_field(name, field)?;
-            self.protect(value.to_string())?;
-            let quoted = Zeroizing::new(serde_json::to_string(&*value)?);
-            self.protect(quoted[1..quoted.len() - 1].to_owned())?;
+            if !PLAIN_FIELDS.contains(&field) {
+                self.protect(value.to_string())?;
+                let quoted = Zeroizing::new(serde_json::to_string(&*value)?);
+                self.protect(quoted[1..quoted.len() - 1].to_owned())?;
+            }
             out.push_str(before);
             out.push_str(&value);
             text = after;

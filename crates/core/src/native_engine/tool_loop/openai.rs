@@ -1243,6 +1243,19 @@ impl ToolLoopExecutor {
                     stop_reason = None;
                     continue;
                 }
+                if let Some(reminder) = can_continue.then(|| self.deploy_record_reminder()).flatten() {
+                    conversation_messages.push(OpenAIMessage {
+                        role: "assistant".into(),
+                        content: assistant_content.unwrap_or(OpenAIContent::Text(String::new())),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        reasoning_content: assistant_reasoning,
+                        provider_content: assistant_provider_content,
+                    });
+                    conversation_messages.push(rendering::openai_user_text(reminder));
+                    stop_reason = None;
+                    continue;
+                }
                 if let Some(follow_up) = self.stop_hook(&full_text[round_text_start..]).await? {
                     anyhow::ensure!(
                         self.max_tool_iterations

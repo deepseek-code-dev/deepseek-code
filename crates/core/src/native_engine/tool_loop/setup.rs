@@ -124,6 +124,7 @@ impl ToolLoopExecutor {
             hooks: None,
             resource_monitor: None,
             stop_hook_active: false,
+            deploy_record: Default::default(),
             stop_hook_blocks: 0,
             goal_db: None,
             skill_shell_active: false,

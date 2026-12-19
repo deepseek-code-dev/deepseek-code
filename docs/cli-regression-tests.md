@@ -3122,3 +3122,20 @@ cargo test --locked -p deepseek-code-core --lib repositories
 cargo test --locked -p deepseek-code-cli --bin dcl repository_commands
 cargo test --locked -p deepseek-code-cli --test tools_cli config_memory_switches
 ```
+
+## Vault 与 SSH、部署记录提醒、模型提示（2026-12-18）
+
+改动范围：`crates/vault/src/references.rs`、`crates/core/src/tools/ssh.rs`、`crates/core/src/tools/ssh/shared.rs`、`crates/core/src/native_engine/tool_loop/deploy_record.rs`、`crates/core/src/services/model_tips.rs`。
+
+1. 引用 `username`、`user`、`login`、`email`、`host`、`port` 字段后，输出不遮盖这些值；`password`、`token` 等其他字段仍显示为 `[REDACTED]`。
+2. `SSH` 的 `save` 接受 `vault://name/field` 作为用户名和密码，只存引用，列表的 `auth` 显示引用。`run` 时才解析；没有 Vault 权限时不执行，并提示用 `/vault` 解锁。
+3. Linux 和 macOS 上，同一登录的连续或并行命令只登录一次，闲置 120 秒后断开。登录被拒绝时只尝试一次。`new_connection: true` 重新登录。控制套接字所在目录权限为 0700，文件名不含密码信息。
+4. 一轮中在远程主机装了软件，或在任一主机启用、部署了服务，而没有写 `memory/deploy/` 时，收尾前提醒一次。只查看状态、单独重启、本机安装软件包不提醒。关闭 Deployment memory 后不提醒。
+5. `model_tips` 只出现在名单内模型的第一条消息中。`/model-tips` 和 `dcl config set model_tips.enabled|models` 可修改。
+6. 替换已安装的 `dcl` 后 Vault 自动锁定，这是有意的设计。此时前台查询报告没有权限，并说明更新或重启电脑后需要重新解锁。
+
+```bash
+cargo test --locked -p deepseek-code-vault
+cargo test --locked -p deepseek-code-core --lib -- tools::ssh deploy_record model_tips vault
+cargo test --locked -p deepseek-code-cli --test tools_cli model_tips
+```

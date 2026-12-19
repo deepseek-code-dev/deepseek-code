@@ -1949,6 +1949,8 @@ impl QueryEngine {
         }
         .ok_or_else(|| anyhow!("No provider found for model: {}", request.model))?;
         crate::services::compaction::native::validate_history(&request.messages, &hook_provider)?;
+        let model_tips =
+            crate::services::model_tips::reminder(&plugin_context, &hook_provider.model.id)?;
         let hooks = crate::services::tool_hooks::HookRunner::load_with_plugins(
             &plugin_context,
             &workspace,
@@ -2102,6 +2104,7 @@ impl QueryEngine {
         let mut context_reminders = crate::prompt::SessionReminders {
             user_instructions,
             environment: Some(environment),
+            model_tips,
             project_instructions,
             resident_indexes,
             profile_memory: crate::services::memory_files::prompt::profile_reminder(

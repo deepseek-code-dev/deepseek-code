@@ -34,7 +34,7 @@ impl Fault {
         match self {
             Self::SharedService => "Shared Browser service management is protected.",
             Self::VaultLocked => "The local Vault is locked.",
-            Self::VaultContext => "No Vault access in this call; lock state unknown.",
+            Self::VaultContext => "No Vault access in this call; lock state unknown. The Vault locks itself when dcl is updated or the computer restarts.",
             Self::OutcomeUnknown => "Prior Browser outcome unknown; inspect the bound page first.",
             Self::BrowserBusy => "A Browser controller is busy.",
             Self::Repeated => "Retry limit reached or another retry is already pending.",
@@ -46,7 +46,7 @@ impl Fault {
         match self {
             Self::SharedService => "Do not stop or restart the shared Browser service unless this session started it. For a service this session started, run `dsb server stop` or `dsb server restart` without `--force`; dsb refuses while tasks are active, so close your own tasks first. If a service you did not start is stuck, start your own on another port (`dsb server start --port N`). Leave other controllers and profiles intact.",
             Self::VaultLocked => "Ask the user to unlock /vault locally before retrying. Stop Vault-dependent operations and wait for the user. Do not create a temporary Vault or run unrelated diagnostics. Never request plaintext credentials or switch shells to bypass the lock.",
-            Self::VaultContext => "Use an authorized local foreground Brush call or Browser args. If already in the foreground, ask the user to check /vault locally and submit a new prompt after unlocking. Stop Vault-dependent operations and wait for the user. Do not create a temporary Vault or run unrelated diagnostics. Do not disable the sandbox, switch to a PTY, or ask for secrets.",
+            Self::VaultContext => "Use an authorized local foreground Brush call or Browser args. If already in the foreground, tell the user that the Vault could not be read, and ask them to unlock it with /vault and then send the message again. Stop Vault-dependent operations and wait for the user. Do not create a temporary Vault or run unrelated diagnostics. Do not disable the sandbox, switch to a PTY, or ask for secrets.",
             Self::OutcomeUnknown => "The previous Browser action may have completed. Do not resubmit. Check the bound page with Browser({\"code\":\"return await page.evaluate(() => location.origin)\",\"ensure_page\":false}), then verify the business result without exposing secrets.",
             Self::BrowserBusy => "The Browser controller is busy. Check the existing task and wait for its owner; do not force a restart or replay a submission.",
             Self::Repeated => "The same operation failed twice. Inspect the cause or change the input instead of retrying unchanged.",

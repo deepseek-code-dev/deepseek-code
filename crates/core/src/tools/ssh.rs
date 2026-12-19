@@ -4,6 +4,7 @@
 //! and a database connection can share a name.
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use deepseek_code_vault::{valid_name, References};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -17,7 +18,11 @@ use super::database::find_on_path;
 use super::database::{optional_non_empty, require_non_empty};
 use super::ToolDefinition;
 
+mod shared;
+
 pub(crate) const SSH_NAME: &str = "SSH";
+
+const VAULT_PREFIX: &str = "vault://";
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
@@ -33,6 +38,7 @@ pub(super) struct Profile {
     username: Option<String>,
     password: Option<String>,
     identity_file: Option<String>,
+    updated_at: String,
 }
 
 impl Profile {
@@ -42,9 +48,36 @@ impl Profile {
             "host": self.host,
             "port": self.port,
             "username": self.username,
-            "auth": if self.password.is_some() { "password" } else { "key" },
+            "auth": match self.password.as_deref() {
+                Some(password) if password.starts_with(VAULT_PREFIX) => password,
+                Some(_) => "password",
+                None => "key",
+            },
             "identity_file": self.identity_file,
         })
+    }
+
+    /// Fills in a login saved as Vault references. The values stay in this call.
+    fn resolve(&mut self) -> Result<Option<References>> {
+        let refs =
+            |value: &Option<String>| value.as_ref().is_some_and(|v| v.starts_with(VAULT_PREFIX));
+        if !refs(&self.username) && !refs(&self.password) {
+            return Ok(None);
+        }
+        let vault = super::vault::current().with_context(|| {
+            format!(
+                "The login of `{}` is in the Vault, which this call cannot read. Ask the user to unlock it with /vault and then send the message again. A subagent or a shell command has no Vault access: call the SSH tool directly in the main conversation.",
+                self.name
+            )
+        })?;
+        for value in [&mut self.username, &mut self.password] {
+            if let Some(text) = value.as_mut().filter(|v| v.starts_with(VAULT_PREFIX)) {
+                *text = vault
+                    .expand(text)
+                    .with_context(|| format!("Reading {text} for `{}`", self.name))?;
+            }
+        }
+        Ok(Some(vault))
     }
 }
 
@@ -61,6 +94,8 @@ then run commands with `{\"name\":\"<profile>\",\"command\":\"...\"}` (defaults 
 Leave out `password` for key login: the SSH agent, the default keys and `~/.ssh/config` are used, and `host` may be an alias from that file. \
 Commands run as written in the remote login shell; use `grep` unless you know `rg` is available there. \
 Each call is a new non-interactive session: the remote directory and variables are not kept. \
+Calls in quick succession share one login, so put independent steps in one `command` or in parallel calls, and do not write your own connection wrapper. \
+When the login is in the Vault, save the references instead of the values: `{\"action\":\"save\",\"name\":\"router\",\"host\":\"192.0.2.1\",\"username\":\"vault://router/username\",\"password\":\"vault://router/password\"}`; they are read at each call. \
 Also supports `action: \"list\"` (pass `host` to look up one host without listing the others) and `action: \"delete\"`; passwords are never echoed back."
             .into(),
         input_schema: json!({
@@ -92,15 +127,19 @@ Also supports `action: \"list\"` (pass `host` to look up one host without listin
                 },
                 "username": {
                     "type": "string",
-                    "description": "Remote user (for action=\"save\"; required with a password)."
+                    "description": "Remote user (for action=\"save\"; required with a password). Can be a `vault://name/field` reference."
                 },
                 "password": {
                     "type": "string",
-                    "description": "Login password (for action=\"save\"; stored locally and never echoed). Leave out for key login."
+                    "description": "Login password (for action=\"save\"; stored locally and never echoed). Prefer a `vault://name/field` reference; only the reference is stored. Leave out for key login."
                 },
                 "identity_file": {
                     "type": "string",
                     "description": "Private key file for key login (for action=\"save\"; only needed when it is not a default key)."
+                },
+                "new_connection": {
+                    "type": "boolean",
+                    "description": "Log in again instead of sharing the open connection (for action=\"run\"). Use it to test a changed SSH server, key or password."
                 },
                 "timeout_ms": {
                     "type": "integer",
@@ -133,7 +172,7 @@ pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS ssh_connections (
     updated_at TEXT NOT NULL
 );";
 
-const COLUMNS: &str = "name, host, port, username, password, identity_file";
+const COLUMNS: &str = "name, host, port, username, password, identity_file, updated_at";
 
 fn read_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
     Ok(Profile {
@@ -143,6 +182,7 @@ fn read_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
         username: row.get(3)?,
         password: row.get(4)?,
         identity_file: row.get(5)?,
+        updated_at: row.get(6)?,
     })
 }
 
@@ -202,6 +242,12 @@ pub(super) fn profile_from_input(input: &Value, cwd: &str) -> Result<Profile> {
         .as_str()
         .filter(|password| !password.is_empty());
     let identity_file = optional_non_empty(input, "identity_file");
+    for value in [username, password].into_iter().flatten() {
+        ensure!(
+            !value.contains(VAULT_PREFIX) || is_reference(value),
+            "Expected one Vault reference, vault://name/field"
+        );
+    }
     ensure!(
         password.is_none() || identity_file.is_none(),
         "Use either `password` or `identity_file`, not both"
@@ -231,10 +277,32 @@ pub(super) fn profile_from_input(input: &Value, cwd: &str) -> Result<Profile> {
                 Path::new(cwd).join(path).to_string_lossy().into_owned()
             }
         }),
+        updated_at: String::new(),
     })
 }
 
-fn ssh_command(ssh: &Path, profile: &Profile, command: &str) -> Result<Command> {
+fn is_reference(value: &str) -> bool {
+    value
+        .strip_prefix(VAULT_PREFIX)
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(name, field)| valid_name(name) && valid_name(field))
+}
+
+fn ssh_command(
+    ssh: &Path,
+    profile: &Profile,
+    control: &[String],
+    command: &str,
+) -> Result<Command> {
+    let mut cmd = client(ssh, profile)?;
+    cmd.args(control);
+    // The client also reads options after the host, so `--` has to follow it.
+    cmd.arg(&profile.host).arg("--").arg(command);
+    Ok(cmd)
+}
+
+/// The client with its login options, up to but not including the host.
+fn client(ssh: &Path, profile: &Profile) -> Result<Command> {
     let mut cmd = Command::new(ssh);
     cmd.args(["-T", "-o", "ConnectTimeout=10"]);
     cmd.args(["-o", "ServerAliveInterval=15"]);
@@ -268,8 +336,6 @@ fn ssh_command(ssh: &Path, profile: &Profile, command: &str) -> Result<Command> 
     if let Some(username) = &profile.username {
         cmd.arg("-l").arg(username);
     }
-    // The client also reads options after the host, so `--` has to follow it.
-    cmd.arg(&profile.host).arg("--").arg(command);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -393,14 +459,34 @@ async fn execute_with_store(store_path: &Path, input: Value, cwd: &str) -> Resul
             Ok(json!({ "name": name, "deleted": deleted > 0 }))
         }
         "run" => {
-            let profile = get(store_path, require_non_empty(&input, "name")?)?;
+            let mut profile = get(store_path, require_non_empty(&input, "name")?)?;
             let command = require_non_empty(&input, "command")?;
             let ssh = find_on_path("ssh").context("ssh client not found on PATH")?;
             let timeout_ms = input["timeout_ms"]
                 .as_u64()
                 .unwrap_or(DEFAULT_TIMEOUT_MS)
                 .clamp(1_000, MAX_TIMEOUT_MS);
-            run(ssh_command(&ssh, &profile, command)?, timeout_ms).await
+            let vault = profile.resolve()?;
+            let fresh = input["new_connection"].as_bool().unwrap_or(false);
+            let mut result = match shared::connect(&ssh, &profile, fresh, timeout_ms).await? {
+                shared::Login::Failed(result) => result,
+                shared::Login::Ready { control, notice } => {
+                    let cmd = ssh_command(&ssh, &profile, &control, command)?;
+                    let mut result = run(cmd, timeout_ms).await?;
+                    if let (Some(text), false) = (result["stderr"].as_str(), notice.is_empty()) {
+                        result["stderr"] = json!(format!("{notice}\n{text}").trim_end());
+                    }
+                    result
+                }
+            };
+            if let Some(vault) = vault {
+                for stream in ["stdout", "stderr"] {
+                    if let Some(text) = result[stream].as_str() {
+                        result[stream] = json!(vault.redact(text));
+                    }
+                }
+            }
+            Ok(result)
         }
         other => bail!("Unknown SSH action `{other}` (expected run, save, list, delete)"),
     }
@@ -481,6 +567,47 @@ mod tests {
         assert!(missing.unwrap_err().to_string().contains("not found"));
     }
 
+    #[tokio::test]
+    async fn vault_logins_store_references_and_need_vault_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("connections.sqlite");
+        let save = json!({"action": "save", "name": "router", "host": "h",
+            "username": "vault://router/username", "password": "vault://router/password"});
+        let saved = execute_with_store(&store, save, "/").await.unwrap();
+        assert_eq!(saved["auth"], "vault://router/password");
+        let run = json!({"name": "router", "command": "id"});
+        let denied = execute_with_store(&store, run, "/").await.unwrap_err();
+        assert!(
+            denied.to_string().contains("unlock it with /vault"),
+            "{denied}"
+        );
+
+        let vault = deepseek_code_vault::Vault::open(dir.path()).unwrap();
+        vault.initialize(Some("fixture password")).unwrap();
+        let fields = [("username", "root"), ("password", "s3cret")];
+        vault
+            .save(
+                &deepseek_code_vault::Entry {
+                    name: "router".into(),
+                    fields: fields.map(|(name, _)| name.into()).into(),
+                    ..Default::default()
+                },
+                &fields
+                    .map(|(name, value)| (name.into(), value.to_owned().into()))
+                    .into(),
+            )
+            .unwrap();
+        let mut profile = get(&store, "router").unwrap();
+        super::super::vault::scope(Some(vault), async {
+            let refs = profile.resolve().unwrap().unwrap();
+            assert_eq!(refs.redact("root s3cret"), "root [REDACTED]");
+        })
+        .await;
+        assert_eq!(profile.username.as_deref(), Some("root"));
+        assert_eq!(profile.password.as_deref(), Some("s3cret"));
+        assert!(!format!("{:?}", get(&store, "router").unwrap()).contains("s3cret"));
+    }
+
     #[test]
     fn unusable_profiles_are_refused() {
         for input in [
@@ -489,6 +616,8 @@ mod tests {
             json!({"name": "a", "host": "h", "password": "p"}),
             json!({"name": "a", "host": "h", "username": "u", "password": "p", "identity_file": "k"}),
             json!({"name": "a", "host": "h", "port": 70000}),
+            json!({"name": "a", "host": "h", "username": "u", "password": "vault://router"}),
+            json!({"name": "a", "host": "h", "username": "x-vault://router/username"}),
             json!({"host": "h"}),
         ] {
             assert!(profile_from_input(&input, "/").is_err(), "{input}");
@@ -504,8 +633,9 @@ mod tests {
             username: Some("root".into()),
             password: Some("s3cret".into()),
             identity_file: None,
+            updated_at: String::new(),
         };
-        let cmd = ssh_command(Path::new("ssh"), &profile, "-oProxyCommand=id").unwrap();
+        let cmd = ssh_command(Path::new("ssh"), &profile, &[], "-oProxyCommand=id").unwrap();
         let shown = args(&cmd);
         assert!(!shown.iter().any(|arg| arg.contains("s3cret")));
         assert!(shown.windows(2).any(|pair| pair == ["-F", "none"]));
@@ -526,7 +656,7 @@ mod tests {
 
         profile.password = None;
         profile.identity_file = Some("/keys/id".into());
-        let cmd = ssh_command(Path::new("ssh"), &profile, "id").unwrap();
+        let cmd = ssh_command(Path::new("ssh"), &profile, &[], "id").unwrap();
         let shown = args(&cmd);
         assert!(shown.contains(&"BatchMode=yes".to_owned()) && !shown.contains(&"-F".to_owned()));
         assert!(shown.windows(2).any(|pair| pair == ["-i", "/keys/id"]));

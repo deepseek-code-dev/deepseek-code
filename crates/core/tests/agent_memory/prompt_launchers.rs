@@ -128,7 +128,7 @@ fn bypasses<'a>(file: &str, source: &'a str) -> Vec<&'a str> {
             ],
             ("batch.rs", "supervisor_command") => &[],
             // This constructor starts ssh, not dcl. Only SSH_ASKPASS names us.
-            ("ssh.rs", "ssh_command")
+            ("ssh.rs", "client")
                 if launch.starts_with("ssh)") && constructors.find_iter(body).count() == 1 =>
             {
                 continue
@@ -198,7 +198,7 @@ fn reviewed_self_lookup(file: &str, function: &str) -> bool {
             | ("pty_supervisor.rs", "supervisor_command")
             | ("conpty.rs", "start")
             | ("sandbox.rs", "bridge_executable")
-            | ("ssh.rs", "ssh_command")
+            | ("ssh.rs", "client")
             | ("executable.rs", "installed")
             | ("main.rs", "main")
             | ("batch.rs", "supervisor_command")

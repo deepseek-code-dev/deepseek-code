@@ -693,6 +693,7 @@ async fn host_rules_are_system_only_and_tagged_user_text_stays_user() {
         available_skills: Some(user_fields[2].into()),
         inline_skills: Some(user_fields[3].into()),
         environment: Some(user_fields[4].into()),
+        model_tips: None,
         resident_indexes: vec![user_fields[5].into()],
         profile_memory: Some(user_fields[6].into()),
         deploy_memory_location: Some(user_fields[11].into()),

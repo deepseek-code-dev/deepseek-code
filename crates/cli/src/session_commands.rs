@@ -662,6 +662,11 @@ pub async fn handle(
             command_println!("{recap}");
         }
         "/persistent" => persistent_mode(session, argument)?,
+        "/model-tips" => {
+            use deepseek_code_core::services::model_tips::ModelTips;
+            let tips = ModelTips::change(&crate::services::context(&session.paths)?, argument)?;
+            command_eprintln!("{}", tips.describe());
+        }
         "/goal" => {
             use deepseek_code_core::services::session_goals as goals;
             migrate_goal(session)?;

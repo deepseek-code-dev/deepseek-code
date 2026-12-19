@@ -1289,6 +1289,7 @@ impl ToolLoopExecutor {
             ),
             knowledge,
             environment: Some(environment),
+            model_tips: crate::services::model_tips::reminder(context, &self.provider.model.id)?,
             date: Some(date),
             git: if self.applied_compaction {
                 None

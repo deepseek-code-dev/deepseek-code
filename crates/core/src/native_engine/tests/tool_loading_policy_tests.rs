@@ -611,6 +611,10 @@ fn vault_requires_a_direct_foreground_shell_browser_or_native_fill_call() {
     let mut script = fill.clone();
     script["code"] = json!("cua.fillFromVault(); nodeRepl.write(1)");
     assert!(executor.vault_for_call("cua_js", &script, id).is_none());
+    let ssh = |action: &str| json!({"action":action, "name":"router", "command":"id"});
+    assert!(executor.vault_for_call("SSH", &ssh("run"), id).is_some());
+    assert!(executor.vault_for_call("SSH", &ssh("run"), None).is_none());
+    assert!(executor.vault_for_call("SSH", &ssh("list"), id).is_none());
     let brush = json!({"shell":"brush", "command":"dc-vault list"});
     assert!(executor.vault_for_call("Bash", &brush, id).is_some());
     let default_shell = json!({"command":"KEY=vault://demo/token client"});

@@ -15,6 +15,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/effort", "Set thinking effort for this and new sessions: default|off|low|medium|high|xhigh|max"),
     ("/recap", "Generate a one-sentence summary of this session"),
     ("/goal", "Set, inspect, or clear a goal checked after each turn"),
+    ("/model-tips", "Choose the models that get extra working tips: [on|off|add <model>|remove <model>]"),
     ("/persistent", "Carry tasks through without asking for the same authorization again: [on|off]"),
     ("/db-config", "Manage saved MySQL, Postgres and SQLite connections"),
     ("/ssh-config", "Manage saved SSH connections"),

@@ -59,7 +59,7 @@ fn references_are_checked_at_each_launch_and_masked_across_reads() -> Result<()>
     ];
     refs.prepare(Path::new("curl"), &mut args, &mut [])?;
     assert_eq!(args[1], "alice:fixture-\"value$()");
-    assert_eq!(refs.redact(&args[1]), "[REDACTED]:[REDACTED]");
+    assert_eq!(refs.redact(&args[1]), "alice:[REDACTED]");
     assert!(refs
         .prepare(
             Path::new("/bin/sh"),

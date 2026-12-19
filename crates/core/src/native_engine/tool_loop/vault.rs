@@ -161,6 +161,11 @@ impl ToolLoopExecutor {
             {
                 return None;
             }
+        } else if name == "SSH" {
+            // Reads only the references the user's saved connection names.
+            if !matches!(input["action"].as_str(), None | Some("run")) {
+                return None;
+            }
         } else if name != "Browser" {
             // Do not let the output of a file read or another command silently
             // request secrets from a tool call that never mentioned the Vault.

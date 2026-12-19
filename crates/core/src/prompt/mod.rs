@@ -715,6 +715,8 @@ pub struct SessionReminders {
     /// Full skill bodies injected on the first request, such as `codegraph`.
     pub inline_skills: Option<String>,
     pub environment: Option<String>,
+    /// Working tips for the models in the `model_tips` set.
+    pub model_tips: Option<String>,
     pub profile_memory: Option<String>,
     /// Only the host-selected path, never a snapshot of deployed services.
     pub deploy_memory_location: Option<String>,
@@ -804,6 +806,7 @@ pub fn first_message_reminders(parts: SessionReminders) -> Vec<String> {
     blocks.extend(parts.available_skills);
     blocks.extend(parts.inline_skills);
     blocks.extend(parts.environment);
+    blocks.extend(parts.model_tips);
     blocks.extend(merge_memory_reminders(
         parts.resident_indexes,
         parts.profile_memory,
@@ -2003,6 +2006,7 @@ mod tests {
                 "<system-reminder>\n# Skill: codegraph\ncodegraph explore marker\n</system-reminder>".into(),
             ),
             environment: Some(environment),
+            model_tips: None,
             profile_memory: Some("<system-reminder>\nprofile marker\n</system-reminder>".into()),
             deploy_memory_location: Some("<system-reminder>\ndeploy location\n</system-reminder>".into()),
             date: Some(date_reminder("2026-11-19")),

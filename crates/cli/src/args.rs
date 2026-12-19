@@ -1089,6 +1089,7 @@ pub enum ConfigCommands {
     /// fetch.proxy (alias web_fetch.proxy) sets or clears the WebFetch HTTP proxy;
     /// shell.toolDefault, shell.terminalDefault, shell.bashPath, shell.wsl.distribution, shell.wsl.bashPath and python.path select interpreters;
     /// experience.enabled, knowledge.enabled, memory.<scope>_enabled and summarize_long_command_output take true or false;
+    /// model_tips.enabled takes true or false; model_tips.models lists the models that get extra working tips (comma-separated);
     /// superAgent.agents.<role>.model selects a coder, reviewer or tester model; superAgent.agents.tester.enabled toggles the tester;
     /// assistant_name sets the assistant's name (an empty value restores the default).
     Set { key: String, value: String },
@@ -1375,7 +1376,7 @@ mod tests {
         use clap::Parser;
         let help = super::Cli::try_parse_from(["dcl", "config", "set", "--help"]).unwrap_err().to_string();
         for key in ["shell.toolDefault", "python.path", "knowledge.enabled", "experience.enabled",
-                    "memory.", "superAgent.agents.", "summarize_long_command_output"] {
+                    "memory.", "model_tips.", "superAgent.agents.", "summarize_long_command_output"] {
             assert!(help.contains(key), "{key}: {help}");
         }
     }

@@ -986,6 +986,15 @@ impl ToolLoopExecutor {
                     stop_reason = None;
                     continue;
                 }
+                if let Some(reminder) = can_continue.then(|| self.deploy_record_reminder()).flatten() {
+                    conversation_messages.push(AnthropicMessage {
+                        role: "assistant".into(),
+                        content: AnthropicContent::Blocks(assistant_blocks),
+                    });
+                    append_anthropic_user_reminder(&mut conversation_messages, reminder);
+                    stop_reason = None;
+                    continue;
+                }
                 if let Some(follow_up) = self.stop_hook(&full_text[round_text_start..]).await? {
                     anyhow::ensure!(
                         self.max_tool_iterations
