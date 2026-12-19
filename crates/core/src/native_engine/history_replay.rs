@@ -305,7 +305,7 @@ impl ToolLoopExecutor {
                 Ok((messages, boundary, context, protection, cut))
             })?;
         let explicit_len = if capture_cut
-            && crate::services::compaction::native::supports(&self.provider)
+            && self.native_compaction()
             && !messages.starts_with(&self.messages)
         {
             Some(self.build_openai_messages()?.len())
@@ -1290,7 +1290,7 @@ impl ToolLoopExecutor {
                 .generate_compaction_snapshot(
                     shard,
                     input,
-                    crate::services::compaction::native::supports(&self.provider),
+                    self.native_compaction(),
                     crate::services::compaction::PROMPT,
                     focus,
                     true,
@@ -1438,7 +1438,7 @@ impl ToolLoopExecutor {
         // already took the stricter uncompressed-capacity path above.
         let mid_turn_managed = mid_turn_managed || !gate.may_start();
         let model = &self.provider.model;
-        let native = crate::services::compaction::native::supports(&self.provider);
+        let native = self.native_compaction();
         let mut cli_overflow = None;
         if gate.first_iteration() && self.standalone_frontend && self.parent_message_id.is_some() {
             if let (Some(context), Some(ExecutorHistory::Session(shard))) =

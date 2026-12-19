@@ -28,7 +28,6 @@ mod export;
 mod engine;
 mod children;
 mod child_reader;
-pub use child_reader::OperatorCall;
 mod worker_directory;
 mod peers;
 

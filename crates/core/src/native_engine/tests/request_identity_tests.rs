@@ -495,22 +495,3 @@ fn anthropic_effort_preserves_schema_and_legacy_thinking() {
     apply_effort(&mut legacy, "off", "claude-sonnet-4-5", 8192).unwrap();
     assert_eq!(legacy["thinking"]["type"], "disabled");
 }
-
-#[tokio::test]
-async fn an_operator_shares_its_supervisors_log_but_not_its_cache_or_route() {
-    let key = || super::prompt_cache_key(None);
-    let supervisor = TurnIdentity::new(Some("main".into()), None)
-        .scope(async { key() })
-        .await;
-    TurnIdentity::new(Some("operator-1".into()), Some("main".into()))
-        .logged_under(Some("main".into()))
-        .scope(async {
-            let headers = RequestIdentity::new(None, true, "subagent").headers();
-            assert_eq!(headers["x-dcl-session-id"], "main");
-            assert_eq!(headers["x-dcl-role"], "operator");
-            assert!(!headers.contains_key("x-parent-session-id"));
-            assert_eq!(headers["x-opencode-session"], "operator-1");
-            assert!(key().is_some() && key() != supervisor);
-        })
-        .await;
-}

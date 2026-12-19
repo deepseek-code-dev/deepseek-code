@@ -3805,9 +3805,13 @@ impl Session {
                             crate::session_commands::save_live_requests(self, &[]),
                         );
                     },
-                    EngineEvent::OperatorCall { parent_tool_use_id, sequence, tool_use_id, tool_name, tool_input, result } => progress.operator_call(
-                        &parent_tool_use_id, sequence, &tool_use_id, &tool_name, &tool_input, result.as_ref().map(|(output, failed)| (output.as_str(), *failed))),
-                    EngineEvent::OperatorThinking { parent_tool_use_id, delta } => progress.operator_thinking(&parent_tool_use_id, &delta),
+                    EngineEvent::CheckpointRole { operator } => {
+                        // The two roles' texts are separate replies.
+                        separate_text = true;
+                        separate_thinking = true;
+                        reply_start = text.len();
+                        progress.checkpoint_role(operator);
+                    }
                     EngineEvent::AgentProgress { session_id, address, agent_type, status, tool_name } => progress.agent_progress(address, &session_id, &agent_type, &status, tool_name.as_deref()),
                     EngineEvent::Usage(value) => {
                         progress.reported_usage(&value);
@@ -4231,7 +4235,7 @@ impl Session {
                         }
                     }
                     EngineEvent::MessageStart { .. } => separate_thinking = true,
-                    EngineEvent::ToolUseStart { .. } => {
+                    EngineEvent::ToolUseStart { .. } | EngineEvent::CheckpointRole { .. } => {
                         separate_text = true;
                         separate_thinking = true;
                         reply_start = text.len();
@@ -5256,18 +5260,9 @@ pub(crate) fn event_json_with(event: &EngineEvent, summaries: bool) -> Option<Va
             }
             value
         }
-        EngineEvent::OperatorCall { parent_tool_use_id, sequence, tool_use_id, tool_name, tool_input, result } => {
-            let mut value = json!({"type":"operator_call","parent_id":parent_tool_use_id,"sequence":sequence,"id":tool_use_id,"name":tool_name,"input":tool_input});
-            if let Some((output, is_error)) = result {
-                value["output"] = json!(output);
-                value["is_error"] = json!(is_error);
-            }
-            value
+        EngineEvent::CheckpointRole { operator } => {
+            json!({"type":"checkpoint_role","role":if *operator { "operator" } else { "supervisor" }})
         }
-        EngineEvent::OperatorThinking {
-            parent_tool_use_id,
-            delta,
-        } => json!({"type":"operator_thinking","parent_id":parent_tool_use_id,"delta":delta}),
         EngineEvent::Error(error) => json!({"type":"error","error":error}),
         EngineEvent::ToolUseStart {
             tool_use_id,

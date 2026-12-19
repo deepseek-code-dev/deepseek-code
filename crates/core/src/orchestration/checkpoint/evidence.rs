@@ -1,18 +1,12 @@
-//! What the host saw during one Operator segment. The Supervisor judges this,
-//! not only the Operator's own report.
+//! What the host itself establishes for a check.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
 use std::time::Duration;
 
-const REPORT_CHARS: usize = 4000;
 const CHANGES_CHARS: usize = 4000;
-const COMMANDS: usize = 20;
 const COMMAND_CHARS: usize = 300;
 const OUTPUT_CHARS: usize = 600;
 
@@ -25,21 +19,14 @@ pub struct CommandRun {
     pub output: String,
 }
 
+/// What `git` shows against the commit the task started from. Everything else
+/// the Operator did is in the conversation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Evidence {
-    /// The end of the Operator's own text.
-    pub report: String,
-    pub commands: Vec<CommandRun>,
-    /// Commands left out of `commands`.
-    #[serde(default)]
-    pub earlier_commands: usize,
-    /// Files the Operator's edit tools wrote.
-    #[serde(default)]
-    pub edited: Vec<String>,
-    /// `git` summary against the commit the task started from.
     #[serde(default)]
     pub changes: String,
     /// Identifies the state of the files, to tell whether a segment moved it.
+    /// `None` outside a repository.
     #[serde(default)]
     pub fingerprint: Option<String>,
     #[serde(default)]
@@ -110,133 +97,18 @@ impl CommandRun {
 
 impl Evidence {
     pub(crate) fn shorten(&mut self) {
-        for command in &mut self.commands {
-            command.output.clear();
-        }
-        self.report = head(&self.report, 500);
         self.changes = head(&self.changes, 500);
     }
 
     pub(crate) fn render(&self) -> String {
-        let mut text = String::new();
-        let report = if self.report.is_empty() { "(none)" } else { &self.report };
-        let _ = write!(text, "\nOperator's report:\n{report}\n");
-        if self.unchanged {
-            text.push_str("\nFiles: nothing changed since the previous check.\n");
-        } else if !self.changes.is_empty() {
-            let _ = write!(text, "\nFiles:\n{}\n", self.changes);
-        } else if !self.edited.is_empty() {
-            let _ = write!(text, "\nFiles edited: {}\n", self.edited.join(", "));
+        if self.fingerprint.is_none() {
+            String::new()
+        } else if self.unchanged {
+            "Files: nothing changed since the previous check.\n".into()
+        } else if self.changes.is_empty() {
+            "Files: no changes.\n".into()
         } else {
-            text.push_str("\nFiles: no changes.\n");
-        }
-        if self.commands.is_empty() {
-            text.push_str("\nCommands: none.\n");
-        } else {
-            text.push_str("\nCommands, oldest first:\n");
-            if self.earlier_commands > 0 {
-                let _ = writeln!(text, "({} earlier ones left out)", self.earlier_commands);
-            }
-            for command in &self.commands {
-                let _ = writeln!(text, "{}", command.render());
-            }
-        }
-        text
-    }
-}
-
-/// Filled while the Operator runs, so an interrupted segment keeps its record.
-#[derive(Debug, Default)]
-pub(crate) struct SegmentLog {
-    /// The Supervisor's tool call that runs the segment.
-    call: String,
-    calls: AtomicU32,
-    tools: Mutex<Tools>,
-}
-
-#[derive(Debug, Default)]
-struct Tools {
-    seen: HashSet<String>,
-    commands: Vec<CommandRun>,
-    edited: BTreeSet<String>,
-    stop: Option<String>,
-    /// Every tool call of the segment in the order it appeared.
-    order: Vec<String>,
-}
-
-impl SegmentLog {
-    pub(crate) fn for_call(id: &str) -> Self {
-        Self {
-            call: id.to_owned(),
-            ..Self::default()
-        }
-    }
-
-    pub(crate) fn call(&self) -> &str {
-        &self.call
-    }
-
-    /// The 1-based position of a call, assigned when it first appears.
-    pub(crate) fn sequence(&self, id: &str) -> usize {
-        let mut tools = self.lock();
-        if let Some(at) = tools.order.iter().position(|seen| seen == id) {
-            return at + 1;
-        }
-        tools.order.push(id.to_owned());
-        tools.order.len()
-    }
-
-    pub(crate) fn model_call(&self, number: usize) {
-        self.calls.store(number as u32, Ordering::Relaxed);
-    }
-
-    pub(crate) fn calls(&self) -> u32 {
-        self.calls.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn stopped(&self, reason: Option<&str>) {
-        self.lock().stop = reason.map(str::to_owned);
-    }
-
-    pub(crate) fn stop_reason(&self) -> Option<String> {
-        self.lock().stop.clone()
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, Tools> {
-        self.tools.lock().unwrap_or_else(|error| error.into_inner())
-    }
-
-    /// A result can be reported twice, so calls are keyed by their ID.
-    pub(crate) fn tool(&self, id: &str, name: &str, input: &Value, output: &str, failed: bool) {
-        let mut tools = self.lock();
-        if !tools.seen.insert(id.to_owned()) {
-            return;
-        }
-        match name {
-            "Bash" | "PowerShell" => {
-                let command = input["command"].as_str().unwrap_or_default();
-                tools.commands.push(CommandRun::new(command, output, failed));
-            }
-            "Write" | "Edit" | "MultiEdit" | "ApplyPatch" | "NotebookEdit" if !failed => {
-                let path = ["file_path", "path", "notebook_path"]
-                    .iter()
-                    .find_map(|key| input[key].as_str())
-                    .unwrap_or("(patch)");
-                tools.edited.insert(path.to_owned());
-            }
-            _ => {}
-        }
-    }
-
-    pub(crate) fn evidence(&self, report: &str) -> Evidence {
-        let tools = self.lock();
-        let earlier = tools.commands.len().saturating_sub(COMMANDS);
-        Evidence {
-            report: tail(report, REPORT_CHARS),
-            commands: tools.commands[earlier..].to_vec(),
-            earlier_commands: earlier,
-            edited: tools.edited.iter().take(100).cloned().collect(),
-            ..Default::default()
+            format!("Files:\n{}\n", self.changes)
         }
     }
 }
@@ -277,15 +149,15 @@ pub(crate) async fn baseline(workspace: &Path) -> (Option<String>, Vec<String>) 
     (commit, changed)
 }
 
-/// Adds what `git` shows. Outside a repository the edited files remain.
-pub(crate) async fn add_changes(
-    evidence: &mut Evidence,
+pub(crate) async fn changes(
     workspace: &Path,
     base: Option<&str>,
     already_changed: &[String],
     previous: Option<&str>,
-) {
-    let Some(base) = base else { return };
+) -> Evidence {
+    let Some(base) = base else {
+        return Evidence::default();
+    };
     let diff = ["diff", "--no-ext-diff", "--no-textconv"];
     let args = |extra: &[&'static str]| -> Vec<String> {
         diff.iter()
@@ -303,7 +175,7 @@ pub(crate) async fn add_changes(
         git(workspace, &stat),
         git(workspace, &untracked_args),
     ) else {
-        return;
+        return Evidence::default();
     };
     let mut hash = Sha256::new();
     hash.update(full.as_bytes());
@@ -317,8 +189,6 @@ pub(crate) async fn add_changes(
         }
     }
     let fingerprint = format!("{:x}", hash.finalize());
-    evidence.unchanged = previous == Some(fingerprint.as_str());
-    evidence.fingerprint = Some(fingerprint);
     let mut changes = head(stat.trim_end(), CHANGES_CHARS);
     let new: Vec<_> = untracked.lines().take(50).collect();
     if !new.is_empty() {
@@ -333,5 +203,9 @@ pub(crate) async fn add_changes(
             shown.join(", ")
         );
     }
-    evidence.changes = changes.trim().to_owned();
+    Evidence {
+        changes: changes.trim().to_owned(),
+        unchanged: previous == Some(fingerprint.as_str()),
+        fingerprint: Some(fingerprint),
+    }
 }

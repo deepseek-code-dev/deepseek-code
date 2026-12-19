@@ -488,8 +488,8 @@ impl ToolLoopExecutor {
             let result = self
                 .execute_ask_user_question(tool_input, _tool_use_id)
                 .await;
-            if let Some(supervisor) = &mut self.supervisor {
-                supervisor.answered |= !result.2 && answered_by_user(&result.1);
+            if let Some(checkpoint) = &mut self.checkpoint {
+                checkpoint.answered |= !result.2 && answered_by_user(&result.1);
             }
             return CallStep::Finished(result);
         }

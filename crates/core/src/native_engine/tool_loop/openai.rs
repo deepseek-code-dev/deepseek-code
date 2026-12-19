@@ -51,7 +51,7 @@ impl ToolLoopExecutor {
         let mut after_tool_results = cursor.after_tools;
         for iteration in cursor.iteration.. {
             gate.begin_iteration(iteration);
-            self.note_operator_call(iteration);
+            self.begin_checkpoint_step(iteration).await;
             self.refresh_provider()?;
             if self.provider.provider.api_format != ApiFormat::OpenAI {
                 let messages = provider_transcript::anthropic(conversation_messages)?;
@@ -240,6 +240,10 @@ impl ToolLoopExecutor {
             {
                 conversation_messages = request_messages.clone();
             }
+            if let Some(role) = self.role_after_compaction()? {
+                self.push_openai_reminder(&mut request_messages, role);
+                conversation_messages = request_messages.clone();
+            }
 
             // Only this request copy changes; saved messages keep their images.
             crate::native_engine::image_context::prepare_openai(
@@ -349,6 +353,7 @@ impl ToolLoopExecutor {
                 if let Some((replaced, _)) = &replacement {
                     snapshot["replacesRequestId"] = json!(replaced);
                 }
+                self.mark_operator_request(&mut snapshot);
                 let mut request_trace = RequestTrace::new(snapshot);
                 let _ = self
                     .event_tx
@@ -1220,6 +1225,24 @@ impl ToolLoopExecutor {
                     conversation_messages = self.build_openai_messages()?;
                     continue;
                 }
+                let report = can_continue.then(|| &full_text[round_text_start..]);
+                if let Some(handover) = match report {
+                    Some(report) => self.operator_handover(Some(report)).await?,
+                    None => None,
+                } {
+                    self.record_after_last_call(&handover);
+                    conversation_messages.push(OpenAIMessage {
+                        role: "assistant".into(),
+                        content: assistant_content.unwrap_or(OpenAIContent::Text(String::new())),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        reasoning_content: assistant_reasoning,
+                        provider_content: assistant_provider_content,
+                    });
+                    conversation_messages.push(rendering::openai_user_text(handover));
+                    stop_reason = None;
+                    continue;
+                }
                 if let Some(follow_up) = self.stop_hook(&full_text[round_text_start..]).await? {
                     anyhow::ensure!(
                         self.max_tool_iterations
@@ -1247,18 +1270,8 @@ impl ToolLoopExecutor {
                 break;
             }
 
-            // A checkpoint is a planned stop after a complete tool batch.
-            if self.operator_segment_over(iteration) {
-                self.finish_deferred_steers(false).await?;
-                stop_reason = Some("checkpoint".to_string());
-                let _ = self
-                    .event_tx
-                    .send(EngineEvent::MessageStop {
-                        full_text: full_text.clone(),
-                        stop_reason: stop_reason.clone(),
-                    })
-                    .await;
-                break;
+            if let Some(handover) = self.operator_handover(None).await? {
+                self.push_openai_reminder(&mut conversation_messages, handover);
             }
 
             if self

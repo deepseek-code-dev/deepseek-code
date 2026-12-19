@@ -418,9 +418,6 @@ impl SessionRead<'_> {
     pub fn step_thinkings(&self, id: &str) -> Result<Vec<messages::StepThinking>> {
         messages::get_step_thinkings(self.0, id)
     }
-    pub(super) fn request_thinkings(&self, id: &str) -> Result<Vec<messages::StepThinking>> {
-        messages::get_request_thinkings(self.0, id)
-    }
     pub fn tool_request_ids(
         &self,
         id: &str,

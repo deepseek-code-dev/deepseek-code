@@ -17,9 +17,6 @@ pub struct Invocation {
     pub mode: String,
     pub status: String,
     pub description: String,
-    /// The child's message that started this attempt.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_message_id: Option<String>,
 }
 
 impl Invocation {
@@ -216,7 +213,6 @@ mod tests {
             mode: "foreground".into(),
             status: "running".into(),
             description: "same description".into(),
-            prompt_message_id: None,
         }
     }
 

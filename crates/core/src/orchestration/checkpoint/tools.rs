@@ -17,16 +17,15 @@ pub fn definitions() -> Vec<ToolDefinition> {
     vec![
         tool(
             START_TOOL,
-            "Give a task to the Operator and wait until its first check. The Operator keeps one session for the whole conversation, so a follow-up task still has its context. Returns its report, the changed files and the commands it ran. Answer with OperatorCheck.",
+            "Open a task and hand the session to the Operator. The next model call is the Operator's; it sees this whole conversation. The session comes back for a check.",
             json!({
                 "type":"object",
                 "properties":{
                     "goal":{"type":"string","description":"What the user wants, with the user's own limits. For a simple task, the request itself, lightly cleaned up."},
                     "criteria":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"string"},"description":"What must be true for the task to be accepted, and how to see it. They get the IDs C1, C2, …"},
-                    "instructions":{"type":"string","description":"What to do first. Leave the implementation details to the Operator."},
+                    "instructions":{"type":"string","description":"What to do first, with the findings it should build on. Leave the implementation details to the Operator."},
                     "constraints":texts("What must not change or be done.", 20),
-                    "stage":{"type":"string","description":"The current stage of a larger task."},
-                    "fresh_operator":{"type":"boolean","description":"Start a new Operator session instead of going on in the earlier one. Use it for unrelated work."}
+                    "stage":{"type":"string","description":"The current stage of a larger task."}
                 },
                 "required":["goal","criteria","instructions"],
                 "additionalProperties":false
@@ -34,7 +33,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
         ),
         tool(
             CHECK_TOOL,
-            "Answer an Operator checkpoint. `continue` and `correct` send the Operator on and wait for the next check. `pass` runs `checks` on the host and accepts the task only if all of them exit with 0. `blocked` stops and leaves the task open.",
+            "Answer an Operator checkpoint. `continue` and `correct` hand the session back to the Operator. `pass` runs `checks` on the host and accepts the task only if all of them exit with 0. `blocked` stops and leaves the task open.",
             json!({
                 "type":"object",
                 "properties":{

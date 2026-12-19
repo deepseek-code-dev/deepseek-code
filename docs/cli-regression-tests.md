@@ -2874,12 +2874,11 @@ cargo check --locked -p deepseek-code-desktop --all-targets
 改动范围：`crates/core/src/orchestration/checkpoint/`、`crates/core/src/native_engine/{delegation,engine_core}.rs`、`crates/core/src/native_engine/tool_loop/`、`crates/core/src/super_agent/role.rs`、`crates/cli/src/orchestration_panel.rs`、`crates/core/src/tools/search.rs`。桌面端多代理编排移到 `crates/core/src/workflow/`，行为不变。
 
 1. **面板**：`/orchestration` 取代 `/role`，三项为 Off、Super Agent、Checkpoint。Super Agent 成员设置从 `/config` 移入此处，`dcl config set superAgent.agents.*` 仍可用。检查模型行 `◂ [模型] ▸` 与强度滑块、模型列表过滤、Ctrl+S、Ctrl+U、Esc 放弃修改，60、80、160 列不换行。
-2. **Supervisor**：使用单独的提示词和工具表，没有任何编辑工具。Bash 不限只读，可以构建、测试和后台运行，并有 `TaskGet`、`TaskStop`；权限规则和沙箱照常生效。保留用户自己的指令。
-3. **检查点**：按 Operator 模型调用计数，等当前工具批次结束再停；纠偏后继续用同一个 Operator 会话，历史中保留之前的调用。
+2. **两个角色**：在同一个会话中轮流工作，见 I81。权限规则和沙箱照常生效。
+3. **检查点**：按 Operator 模型调用计数，等当前工具批次结束再切换。
 4. **验收**：缺少任一标准的证据，或宿主运行的检查命令返回非 0，都不能通过。命令失败时证据要给出退出码和输出，不显示原始 JSON。
 5. **暂停**：默认不限调用次数；连续两次无进展，或用完用户设定的次数后暂停。同一轮内不能继续也不能另开任务，重启进程后用户发话才继续。
-6. **压缩提醒**：Supervisor 为 `gpt-*` 时，Operator 达到 200k tokens 提醒压缩。
-7. **Glob**：只进入模式可能匹配的目录。在大工作区执行 `docs/*.md` 不得遍历其他目录；`**`、花括号和绝对路径模式的结果不变。
+6. **Glob**：只进入模式可能匹配的目录。在大工作区执行 `docs/*.md` 不得遍历其他目录；`**`、花括号和绝对路径模式的结果不变。
 
 验证命令：
 
@@ -2986,19 +2985,14 @@ cargo test --locked -p deepseek-code-core --lib -- prompt skills:: persistent
 cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::steering
 ```
 
-### I73. Checkpoint 中显示 Operator 的步骤，两个角色共用请求记录
+### I73. Checkpoint 两个角色共用请求记录
 
-改动范围：`crates/core/src/native_engine/{child_transcript,request_identity,request_options,request_recording}.rs`、`crates/core/src/db/session_store/child_reader.rs`、`crates/cli/src/{session,worker_frontend,repl}.rs`、`crates/cli/src/terminal/live.rs`。
+改动范围：`crates/core/src/native_engine/{request_identity,request_recording}.rs`。
 
-1. Supervisor 调用 `#9 OperatorStart` 后，Operator 的每次工具调用依次显示为 `#9-1`、`#9-2`，运行中、完成和失败的样式与普通调用相同。下一个 Supervisor 调用仍是 `#10`，Operator 的待办不替换会话的待办。
-2. 退出并恢复会话，步骤和编号与运行时一致。
-3. 两个角色的请求都带 Supervisor 的 `x-dcl-session-id`，Operator 另带 `x-dcl-role: operator`，不带 `x-parent-session-id`。`dcl requests <会话 ID>` 列出全部请求，Operator 的用途为 `operator`。
-4. Operator 的 `x-opencode-session` 和 `prompt_cache_key` 仍用它自己的会话 ID。普通子代理不变。
-5. `stream-json` 输出 `operator_call` 事件：开始时没有 `output`，结束时带 `output` 和 `is_error`。
+两个角色的请求使用同一个 `x-dcl-session-id`，Operator 另带 `x-dcl-role: operator`。`dcl requests <会话 ID>` 列出全部请求，Operator 的用途为 `operator`。
 
 ```bash
 cargo test --locked -p deepseek-code-cli --test super_agent checkpoint
-cargo test --locked -p deepseek-code-cli --bin dcl operator_steps
 cargo test --locked -p deepseek-code-core --lib request_identity
 ```
 
@@ -3079,15 +3073,31 @@ cargo test --locked -p deepseek-code-cli --test sessions_misc -- goal
 cargo test --locked -p deepseek-code-core --lib session_goals
 ```
 
-### I80. Checkpoint 的编号、角色和 Operator 思考
+### I80. Checkpoint 的编号和角色
 
-改动范围：`crates/cli/src/terminal/{live.rs,tool_view.rs}`、`crates/cli/src/repl.rs`、`crates/cli/src/repl/default_history.rs`、`crates/core/src/db/session_store/child_reader.rs`、`crates/core/src/native_engine/child_transcript.rs`。
+改动范围：`crates/cli/src/terminal/{live.rs,tool_view.rs}`、`crates/cli/src/{repl,session,worker_frontend}.rs`、`crates/cli/src/repl/default_history.rs`。
 
-1. Supervisor 和 Operator 的调用共用一个序号，编号后写角色，例如 `#13 Operator Bash`、`#14 Supervisor Bash`。重新打开会话后编号相同。
-2. 运行中的 `OperatorStart`、`OperatorCheck` 始终在各步骤下面，只占一行，没有编号；结束后取下一个号。
-3. Operator 的思考显示为 `Operator thought for 3s`，重新打开会话后仍在它引出的调用前面。它的字数不计入本会话的 token 估算。
+1. 调用按先后顺序共用一个序号，编号后写角色，例如 `#12 Supervisor OperatorStart`、`#13 Operator Bash`。思考显示为 `Operator thought for 3s`。
+2. 重新打开会话后编号和角色相同。没有启用 Checkpoint 的回合不显示角色。
+3. `stream-json` 在每轮开始和每次切换时输出 `{"type":"checkpoint_role","role":"operator"}` 或 `"supervisor"`。
 
 ```bash
-cargo test --locked -p deepseek-code-cli --bin dcl -- operator
+cargo test --locked -p deepseek-code-cli --bin dcl -- calls_and_thoughts_name_the_role
+cargo test --locked -p deepseek-code-cli --test super_agent checkpoint
+```
+
+### I81. Checkpoint 的两个模型共用一个上下文
+
+改动范围：`crates/core/src/orchestration/checkpoint/`、`crates/core/src/native_engine/{engine_core,delegation,history_replay}.rs`、`crates/core/src/native_engine/tool_loop/`、`crates/core/src/services/compaction/native.rs`。
+
+1. 两个模型的系统提示词和工具表逐字相同，后一个请求的消息以前一个请求的消息开头。Supervisor 读过的内容 Operator 直接可见，反之亦然。
+2. `OperatorStart`、`OperatorCheck` 的继续和纠偏结论在下一次模型请求前切换到 Operator。用完约定次数，或 Operator 停下报告时，加一条带改动摘要的说明并切回 Supervisor。Operator 调用这两个工具会被拒绝。
+3. 两个模型可以用不同协议。推理强度、输出上限各按自己的设置，上下文窗口取较小值。
+4. 压缩只产生文字摘要，不用只有一个模型能读的原生压缩。压缩后补发任务和当前角色。
+5. 回合中断时保存已用次数，下一轮由 Supervisor 接手。子代理的提示词不含两个角色的说明。
+6. 新会话的编辑工具按 Operator 的模型选择。
+
+```bash
+cargo test --locked -p deepseek-code-core --lib orchestration::checkpoint
 cargo test --locked -p deepseek-code-cli --test super_agent checkpoint
 ```

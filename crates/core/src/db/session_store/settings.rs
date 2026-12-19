@@ -331,6 +331,9 @@ pub const ROLE: Setting<Role> = Setting::new("super-agent.role");
 /// The open or last task of a Checkpoint Supervisor.
 pub const CHECKPOINT_TASK: Setting<crate::orchestration::checkpoint::Task> =
     Setting::new("orchestration.checkpoint-task");
+/// The model requests of this session that a Checkpoint Operator made.
+pub const OPERATOR_REQUESTS: Setting<Vec<String>> =
+    Setting::new("orchestration.checkpoint-operator-requests");
 /// The model and effort the session had before Checkpoint switched it to the
 /// Supervisor's. Only meaningful while the role is Supervisor.
 pub const CHECKPOINT_SESSION_MODEL: Setting<crate::orchestration::checkpoint::RoleModel> =

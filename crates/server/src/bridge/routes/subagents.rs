@@ -103,7 +103,6 @@ mod tests {
             mode: "foreground".into(),
             status: "running".into(),
             description: "same label".into(),
-            prompt_message_id: None,
         };
         parent.write(|w| w.child_invocation(&child.address(), &invocation))?;
         let first_id = child.write(|w| {

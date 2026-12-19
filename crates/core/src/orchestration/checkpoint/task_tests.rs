@@ -7,7 +7,6 @@ fn start(criteria: &[&str]) -> StartInput {
         criteria: criteria.iter().map(|text| (*text).into()).collect(),
         constraints: vec!["Keep the public API".into()],
         stage: "reproduce".into(),
-        fresh_operator: false,
     }
 }
 
@@ -41,8 +40,12 @@ fn met(id: &str, evidence: &str) -> CriterionResult {
 }
 
 #[test]
-fn every_message_to_the_operator_repeats_the_goal_and_criteria() {
+fn the_operator_gets_the_whole_task_once_and_then_only_the_next_step() {
     let mut task = task(None);
+    let first = task.assignment();
+    for part in ["You are the Operator now", "Fix the login timeout", "Keep the public API", "C1: Tests pass", "C2: No API change", "Reproduce it first"] {
+        assert!(first.contains(part), "{part}: {first}");
+    }
     let mut input = verdict(Verdict::Correct, true);
     assert!(task.clone().check(&input, "t1", false).is_err(), "next and verify are required");
     input.stop = "rewriting the client".into();
@@ -52,16 +55,14 @@ fn every_message_to_the_operator_repeats_the_goal_and_criteria() {
         panic!("the Operator goes on");
     };
     for part in [
-        "Fix the login timeout",
-        "Keep the public API",
-        "C1: Tests pass",
-        "C2: No API change",
+        "You are the Operator now",
         "Stop: rewriting the client",
         "Do next: fix the server timeout",
         "Verify: cargo test login",
     ] {
         assert!(message.contains(part), "{part}: {message}");
     }
+    assert!(!message.contains("C1: Tests pass"), "{message}");
     // On track: the plan is not rewritten.
     task.record_segment("10 model calls", 10, Evidence::default());
     let Outcome::Run(message) = task.check(&verdict(Verdict::Continue, true), "t1", false).unwrap() else {
@@ -161,25 +162,23 @@ fn the_budget_bounds_segments_and_pauses_the_task() {
 #[test]
 fn a_saved_task_round_trips_and_reminds_the_supervisor() {
     let mut task = task(None);
-    let mut evidence = Evidence {
-        report: "STATUS: milestone".into(),
-        ..Default::default()
+    let evidence = Evidence {
+        changes: format!("src/login.rs | 12 ++\n{}", "x".repeat(1000)),
+        fingerprint: Some("f".into()),
+        unchanged: false,
     };
-    evidence.commands.push(crate::orchestration::checkpoint::evidence::CommandRun::new(
-        "cargo test",
-        r#"{"stdout":"ok","stderr":"","exit_code":0}"#,
-        false,
-    ));
     task.record_segment("milestone", 3, evidence);
     let saved: Task = serde_json::from_str(&serde_json::to_string(&task).unwrap()).unwrap();
     assert_eq!(saved, task);
     let reminder = saved.reminder().unwrap();
-    for part in ["waiting for your check", "Fix the login timeout", "C1", "$ cargo test", "[exit 0]", "Reproduce it first"] {
+    for part in ["waiting for your check", "Fix the login timeout", "C1", "src/login.rs", "Reproduce it first"] {
         assert!(reminder.contains(part), "{part}: {reminder}");
     }
-    // Older checks keep the command but not its output.
+    let handover = saved.handover();
+    assert!(handover.contains("You are the Supervisor again") && handover.contains("src/login.rs"));
+    // Older checks keep only the start of the list.
     task.record_segment("next", 3, Evidence::default());
-    assert_eq!(task.checks[1].evidence.commands[0].output, "");
+    assert!(task.checks[1].evidence.changes.len() < 600);
     for _ in 0..40 {
         task.record_segment("next", 1, Evidence::default());
     }
@@ -196,24 +195,18 @@ fn the_operator_status_line_is_read_from_its_last_report() {
 }
 
 #[test]
-fn the_supervisor_prompt_keeps_the_users_instructions_only() {
+fn both_roles_share_the_sessions_prompt_and_tools() {
     let base = crate::prompt::compose_system_prompt(Some("Answer in French"), Default::default());
-    let prompt = supervisor_prompt(&base);
-    assert!(prompt.starts_with(base.lines().next().unwrap()));
-    assert!(prompt.contains("# Supervisor") && prompt.contains("Answer in French"));
-    assert!(!prompt.contains("# Behavior"), "{prompt}");
-    assert!(supervisor_prompt("Custom prompt").starts_with("Custom prompt\n\n# Supervisor"));
-}
-
-#[test]
-fn the_supervisor_never_gets_editing_tools() {
-    let names = supervisor_tools(None);
-    for tool in ["Write", "Edit", "ApplyPatch", "Agent", "Skill", "ToolLoad"] {
-        assert!(!names.iter().any(|name| name == tool), "{tool}");
+    let prompt = system_prompt(&base);
+    assert!(prompt.starts_with(base.trim_end()), "the cached prefix stays");
+    for part in ["# Checkpoint", "## As the Supervisor", "## As the Operator"] {
+        assert!(prompt.contains(part), "{part}");
     }
-    for tool in ["Bash", "TaskGet", "TaskStop"] {
-        assert!(names.iter().any(|name| name == tool), "{tool}");
-    }
-    let limited = supervisor_tools(Some(&["Read".to_owned()]));
-    assert_eq!(limited, ["Read", START_TOOL, CHECK_TOOL]);
+    assert!(system_prompt("").starts_with("# Checkpoint"));
+    assert_eq!(without_roles(&prompt).trim_end(), base.trim_end());
+    assert_eq!(session_tools(None), None);
+    assert_eq!(
+        session_tools(Some(vec!["Read".into()])).unwrap(),
+        ["Read", START_TOOL, CHECK_TOOL]
+    );
 }

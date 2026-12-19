@@ -10,61 +10,39 @@ use std::fmt::Write;
 
 pub const START_TOOL: &str = "OperatorStart";
 pub const CHECK_TOOL: &str = "OperatorCheck";
-/// The agent type an Operator session is bound to.
-pub const OPERATOR_AGENT: &str = "operator";
-pub const OPERATOR_PROMPT: &str = include_str!("operator.md");
-const SUPERVISOR_PROMPT: &str = include_str!("supervisor.md");
+const PROMPT: &str = include_str!("prompt.md");
+const OPERATOR_TURN: &str = "You are the Operator now.";
 /// Checks in a row without progress that pause a task.
 const STALL_LIMIT: u32 = 2;
 const KEPT_CHECKS: usize = 30;
-
-/// The Supervisor's tools: the full shell, reading and asking. File changes
-/// are the Operator's work, so there are no editing tools.
-pub const SUPERVISOR_TOOLS: [&str; 13] = [
-    "AskUserQuestion",
-    "Bash",
-    "CompactContext",
-    "ContextSearch",
-    "Glob",
-    "Grep",
-    "Read",
-    "TaskGet",
-    "TaskStop",
-    "WebFetch",
-    "WebSearch",
-    START_TOOL,
-    CHECK_TOOL,
-];
 
 pub fn handles(tool: &str) -> bool {
     matches!(tool, START_TOOL | CHECK_TOOL)
 }
 
-/// The Supervisor's tools within the limits of an agent bound to the session.
-pub fn supervisor_tools(agent: Option<&[String]>) -> Vec<String> {
-    SUPERVISOR_TOOLS
-        .iter()
-        .filter(|name| {
-            handles(name) || agent.is_none_or(|tools| tools.iter().any(|tool| tool == *name))
-        })
-        .map(|name| (*name).to_owned())
-        .collect()
+/// An agent bound to the session may limit its tools; both roles share the
+/// limit and keep the two tools that move the task.
+pub fn session_tools(agent: Option<Vec<String>>) -> Option<Vec<String>> {
+    let mut tools = agent?;
+    for name in [START_TOOL, CHECK_TOOL] {
+        if !tools.iter().any(|tool| tool == name) {
+            tools.push(name.into());
+        }
+    }
+    Some(tools)
 }
 
-/// The Supervisor's own system prompt: the identity line and the user's
-/// additional instructions stay, the coding guidance does not.
-pub fn supervisor_prompt(base: &str) -> String {
-    let instructions = SUPERVISOR_PROMPT.trim();
-    let Some(blocks) = crate::prompt::cache_blocks(base) else {
-        // The user replaced the built-in prompt.
-        return format!("{}\n\n{instructions}", base.trim_end()).trim().to_owned();
-    };
-    let mut prompt = format!("{}\n\n{instructions}", blocks[0].0);
-    for (text, _) in blocks.iter().filter(|(_, fixed)| !fixed) {
-        prompt.push_str("\n\n");
-        prompt.push_str(text);
-    }
-    prompt
+/// The prompt for a child agent, which has neither role.
+pub fn without_roles(prompt: &str) -> String {
+    prompt.replace(PROMPT.trim(), "")
+}
+
+/// The session's own prompt with the rules of both roles. One text for both
+/// models keeps each one's prompt cache valid across the switches.
+pub fn system_prompt(base: &str) -> String {
+    format!("{}\n\n{}", base.trim_end(), PROMPT.trim())
+        .trim()
+        .to_owned()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,8 +114,6 @@ pub struct Task {
     #[serde(default)]
     pub stage: String,
     pub status: TaskStatus,
-    #[serde(default)]
-    pub operator_session: Option<String>,
     /// HEAD when the task started; changes are reported against it.
     #[serde(default)]
     pub base_commit: Option<String>,
@@ -174,8 +150,6 @@ pub struct StartInput {
     pub constraints: Vec<String>,
     #[serde(default)]
     pub stage: String,
-    #[serde(default)]
-    pub fresh_operator: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -264,7 +238,6 @@ impl Task {
             criteria,
             stage: input.stage.trim().to_owned(),
             status: TaskStatus::Running,
-            operator_session: None,
             base_commit: None,
             already_changed: Vec::new(),
             next_step: filled(&input.instructions, "instructions", 16_000)?,
@@ -283,10 +256,9 @@ impl Task {
         self.status != TaskStatus::Passed
     }
 
-    /// The goal and criteria lead every message, so an Operator whose context
-    /// was compacted still knows why it is changing something.
-    pub fn operator_message(&self) -> String {
-        let mut text = format!("# Goal\n{}\n", self.goal);
+    /// The result of `OperatorStart`: it makes the next model the Operator.
+    pub fn assignment(&self) -> String {
+        let mut text = format!("{OPERATOR_TURN}\n\n# Goal\n{}\n", self.goal);
         if !self.constraints.is_empty() {
             text.push_str("\n# Constraints\n");
             for constraint in &self.constraints {
@@ -295,8 +267,7 @@ impl Task {
         }
         text.push_str("\n# Acceptance criteria\n");
         for criterion in &self.criteria {
-            let met = if criterion.met { " (met)" } else { "" };
-            let _ = writeln!(text, "- {}: {}{met}", criterion.id, criterion.text);
+            let _ = writeln!(text, "- {}: {}", criterion.id, criterion.text);
         }
         if !self.stage.is_empty() {
             let _ = write!(text, "\n# Current stage\n{}\n", self.stage);
@@ -326,7 +297,7 @@ impl Task {
 
     pub fn record_segment(&mut self, reason: &str, calls: u32, evidence: Evidence) {
         self.calls_used = self.calls_used.saturating_add(calls);
-        // Only the latest check needs its command output.
+        // Only the latest check needs the whole list.
         if let Some(check) = self.checks.last_mut() {
             check.evidence.shorten();
         }
@@ -444,7 +415,10 @@ impl Task {
             return Ok(self.pause(&used));
         }
         self.status = TaskStatus::Running;
-        Ok(Outcome::Run(self.operator_message()))
+        Ok(Outcome::Run(format!(
+            "{OPERATOR_TURN}\n\n{}",
+            self.next_step
+        )))
     }
 
     fn correction(&self, input: &CheckInput) -> Result<String> {
@@ -455,7 +429,7 @@ impl Task {
             stop => format!("Stop: {stop}\n"),
         };
         Ok(format!(
-            "The Supervisor checked your work and is correcting the course.\nWhy: {}\n{stop}Do next: {next}\nVerify: {verify}",
+            "The course is corrected.\nWhy: {}\n{stop}Do next: {next}\nVerify: {verify}",
             input.reason.trim()
         ))
     }
@@ -488,7 +462,7 @@ impl Task {
         if let Some(check) = self.checks.last() {
             let _ = writeln!(
                 text,
-                "Check {}: {} ({} model calls, {} used in total)",
+                "Check {}: {} ({} model calls in this stretch, {} in total)",
                 check.number, check.reason, check.calls, self.calls_label()
             );
             text.push_str(&check.evidence.render());
@@ -518,11 +492,19 @@ impl Task {
         text
     }
 
+    /// Sent when the session goes back to the Supervisor.
+    pub fn handover(&self) -> String {
+        format!(
+            "<system-reminder>\nYou are the Supervisor again. Check the work above against the goal and answer with {CHECK_TOOL}.\n\n{}\n</system-reminder>",
+            self.report().trim()
+        )
+    }
+
     /// Sent at the start of a Supervisor turn while a task is open.
     pub fn reminder(&self) -> Option<String> {
         let state = match self.status {
             TaskStatus::Passed => return None,
-            TaskStatus::Running => "The Operator was interrupted before its check. Its session and changes are kept.",
+            TaskStatus::Running => "The Operator was interrupted before its check. Its changes are kept.",
             TaskStatus::AwaitingCheck => "The Operator is waiting for your check.",
             TaskStatus::Blocked => "The task is blocked.",
             TaskStatus::Paused => "The task is paused until the user decides.",

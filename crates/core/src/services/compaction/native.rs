@@ -75,6 +75,25 @@ fn compact_transport(provider: &ResolvedProvider) -> bool {
         })
 }
 
+/// A Checkpoint session alternates between two models, and an opaque window is
+/// readable only by the one that made it, so there the history stays text.
+pub(crate) fn supports_session(
+    shard: &crate::db::session_store::SessionDb,
+    provider: &ResolvedProvider,
+) -> Result<bool> {
+    Ok(supports(provider) && !crate::super_agent::role::load(shard, shard.id())?.is_supervisor())
+}
+
+/// Whether the saved window cannot be used for requests to this provider.
+pub(crate) fn unusable(
+    shard: &crate::db::session_store::SessionDb,
+    native: &Value,
+    provider: &ResolvedProvider,
+) -> Result<bool> {
+    Ok(!matches_provider(native, provider)
+        || crate::super_agent::role::load(shard, shard.id())?.is_supervisor())
+}
+
 pub(crate) fn matches_provider(native: &Value, provider: &ResolvedProvider) -> bool {
     compact_transport(provider)
         && native["provider"] == provider.provider.id

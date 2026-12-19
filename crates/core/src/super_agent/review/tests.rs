@@ -150,7 +150,6 @@ fn review_request_binds_current_versions_sessions_events_and_repo_commits() {
             mode: "background".into(),
             status: "completed".into(),
             description: "child".into(),
-            prompt_message_id: None,
         },
     )
     .unwrap();
@@ -372,7 +371,6 @@ fn session_children_and_events_are_scoped() {
             mode: "background".into(),
             status: "running".into(),
             description: "child".into(),
-            prompt_message_id: None,
         },
     )
     .unwrap();

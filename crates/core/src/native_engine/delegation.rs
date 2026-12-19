@@ -300,42 +300,14 @@ fn agent_memory(
     Ok(memory)
 }
 
-/// What a prepared child is for.
-pub(super) enum ChildKind {
-    Agent,
-    MemoryReview,
-    Operator(OperatorLaunch),
-}
-
-/// The Operator of a Checkpoint task. It does not inherit the Supervisor's
-/// prompt, model or tool limits.
-pub(super) struct OperatorLaunch {
-    /// The Operator session to go on in.
-    pub session: Option<String>,
-    pub provider: crate::native_engine::provider_manager::ResolvedProvider,
-    pub base_prompt: String,
-    pub file_editing_slot: Option<crate::prompt::file_editing::Slot>,
-    pub tools: Option<Vec<String>>,
-    pub read_only_shell: bool,
-    pub run: super::checkpoint::OperatorRun,
-}
-
-pub(super) struct PreparedChild {
+struct PreparedChild {
     context: ServiceContext,
     id: String,
-    /// The stored message that carries the child's prompt.
-    prompt_message: String,
     agent_type: String,
     child: ToolLoopExecutor,
     receiver: tokio::sync::mpsc::Receiver<EngineEvent>,
     policy: Value,
     model: String,
-}
-
-impl PreparedChild {
-    pub(super) fn id(&self) -> &str {
-        &self.id
-    }
 }
 
 pub(super) struct PreparedMemoryReview {
@@ -839,7 +811,6 @@ impl ToolLoopExecutor {
         input: &Value,
         tool_use_id: Option<&str>,
         mode: &str,
-        prompt_message: Option<&str>,
     ) -> Result<Option<crate::native_engine::child_session::InvocationGuard>> {
         let parent = self.conv_id.as_deref().context("Child owner unavailable")?;
         crate::native_engine::child_session::record_child_invocation(
@@ -850,7 +821,6 @@ impl ToolLoopExecutor {
             tool_use_id,
             self.parent_message_id.as_deref(),
             mode,
-            prompt_message,
         )
     }
 
@@ -897,10 +867,9 @@ impl ToolLoopExecutor {
             "Memory review delegation is not authorized"
         );
         let prepared =
-            Box::pin(self.prepare_child(input, Some(schema), Some(vec![]), None, ChildKind::MemoryReview))
-                .await?;
+            Box::pin(self.prepare_child(input, Some(schema), Some(vec![]), None, true)).await?;
         let invocation =
-            self.record_child_invocation(&prepared.context, &prepared.id, input, Some(&id), mode, None)?;
+            self.record_child_invocation(&prepared.context, &prepared.id, input, Some(&id), mode)?;
         let cleanup_root = self
             .search_config_path
             .as_deref()
@@ -995,7 +964,7 @@ impl ToolLoopExecutor {
                 "Child belongs to another owner"
             );
             let mut invocation =
-                self.record_child_invocation(&context, id, &input, tool_use_id, "foreground", None)?;
+                self.record_child_invocation(&context, id, &input, tool_use_id, "foreground")?;
             let result =
                 Box::pin(self.resume_owned_child(id, input["prompt"].as_str(), false)).await;
             if let Some(invocation) = &mut invocation {
@@ -1026,7 +995,6 @@ impl ToolLoopExecutor {
             &input,
             tool_use_id,
             "foreground",
-            Some(&prepared.prompt_message),
         )?;
         if web_research {
             prepared.child.raw_web_fetch = true;
@@ -1356,63 +1324,17 @@ impl ToolLoopExecutor {
         tools: Option<Vec<String>>,
         default_for: Option<&str>,
     ) -> Result<PreparedChild> {
-        Box::pin(self.prepare_child(input, schema, tools, default_for, ChildKind::Agent)).await
+        Box::pin(self.prepare_child(input, schema, tools, default_for, false)).await
     }
 
-    pub(super) fn owns_child(&self, parent: &str, child: &str) -> Result<bool> {
-        let root = self
-            .search_config_path
-            .as_deref()
-            .and_then(crate::data_layout::data_root_of)
-            .context("Runtime directory is unavailable")?;
-        crate::services::session_messages::context(root)?
-            .db
-            .child_of(parent, child)
-    }
-
-    /// Runs a prepared child as one foreground invocation of `tool_use_id`.
-    pub(super) async fn run_prepared(
-        &self,
-        prepared: PreparedChild,
-        input: &Value,
-        tool_use_id: &str,
-    ) -> Result<Value> {
-        let mut invocation = self.record_child_invocation(
-            &prepared.context,
-            &prepared.id,
-            input,
-            Some(tool_use_id),
-            "foreground",
-            Some(&prepared.prompt_message),
-        )?;
-        let result = Box::pin(self.run_owned_child(
-            prepared.context,
-            prepared.id,
-            prepared.agent_type,
-            prepared.child,
-            prepared.receiver,
-            prepared.policy,
-        ))
-        .await;
-        if let Some(invocation) = &mut invocation {
-            invocation.finish(&result)?;
-        }
-        result
-    }
-
-    pub(super) async fn prepare_child(
+    async fn prepare_child(
         &self,
         input: &Value,
         schema: Option<Value>,
         tools: Option<Vec<String>>,
         default_for: Option<&str>,
-        kind: ChildKind,
+        memory_review: bool,
     ) -> Result<PreparedChild> {
-        let memory_review = matches!(kind, ChildKind::MemoryReview);
-        let operator = match kind {
-            ChildKind::Operator(launch) => Some(launch),
-            _ => None,
-        };
         ensure!(self.delegation_depth < 2, "Delegation depth limit reached");
         let prompt = input["prompt"].as_str().context("prompt is required")?;
         let max_prompt = if schema.is_some() {
@@ -1437,7 +1359,7 @@ impl ToolLoopExecutor {
         let runtime = self
             .runtime_agents
             .iter()
-            .find(|agent| !memory_review && operator.is_none() && agent.definition.id == agent_type)
+            .find(|agent| !memory_review && agent.definition.id == agent_type)
             .cloned();
         let mut definition = match &runtime {
             Some(agent) => agent.definition.clone(),
@@ -1449,29 +1371,14 @@ impl ToolLoopExecutor {
                 read_only_shell: true,
                 legacy: None,
             },
-            None => match &operator {
-                Some(launch) => agents::Definition {
-                    id: crate::orchestration::checkpoint::task::OPERATOR_AGENT.into(),
-                    description: "Does the work of a Checkpoint task".into(),
-                    system_prompt: crate::orchestration::checkpoint::task::OPERATOR_PROMPT
-                        .trim()
-                        .into(),
-                    tools: launch.tools.clone(),
-                    read_only_shell: launch.read_only_shell,
-                    legacy: None,
-                },
-                None => agents::resolve(&context, agent_type)?,
-            },
+            None => agents::resolve(&context, agent_type)?,
         };
         let mut provider = match runtime.as_ref().and_then(|agent| agent.provider.as_ref()) {
             Some(selector) => {
                 let manager = self.provider_manager.as_ref().context("Agent provider manager unavailable")?.lock().await;
                 selector.resolve(&manager)?
             }
-            None => operator
-                .as_ref()
-                .map_or(&self.provider, |launch| &launch.provider)
-                .clone(),
+            None => self.provider.clone(),
         };
         if let Some(effort) = runtime.as_ref().and_then(|agent| agent.effort.clone()) {
             provider.model.effort = Some(effort);
@@ -1570,7 +1477,7 @@ impl ToolLoopExecutor {
                 });
             }
         }
-        if let Some(parent) = self.allowed_tools.as_ref().filter(|_| operator.is_none()) {
+        if let Some(parent) = &self.allowed_tools {
             definition.tools = Some(match definition.tools {
                 Some(child) => child
                     .into_iter()
@@ -1589,17 +1496,7 @@ impl ToolLoopExecutor {
             });
         }
         let sessions = SessionStore::new(context.db.clone());
-        let resumed = operator.as_ref().and_then(|launch| launch.session.clone());
-        let id = if let Some(id) = resumed {
-            use crate::db::session_store::SessionAccess;
-            let parent = self.conv_id.as_deref().context("Child owner unavailable")?;
-            crate::native_engine::child_session::check_delegated_memory(&context, parent)?;
-            context
-                .db
-                .select_session(&id)?
-                .initialize_child_model(&provider.model.id, &provider.provider.id)?;
-            id
-        } else if let Some(parent) = self.conv_id.as_deref() {
+        let id = if let Some(parent) = self.conv_id.as_deref() {
             // Preserve the parent's trusted source identity and managed worktree.
             // Creating from actual cwd would incorrectly trust a worktree as a new project.
             let parent_row = context
@@ -1677,7 +1574,7 @@ impl ToolLoopExecutor {
                 &definition.id,
             )
         })?;
-        let prompt_message = sessions.append_prompt(&id, prompt, "delegation")?;
+        sessions.append_prompt(&id, prompt, "delegation")?;
         let (events, receiver) = tokio::sync::mpsc::channel(500);
         let web_fetch = definition.id.eq_ignore_ascii_case(agents::WEB_FETCH);
         // `web-fetch` only has WebFetch and does not need the parent's ~25k
@@ -1689,12 +1586,8 @@ impl ToolLoopExecutor {
             // The parent's base prompt stays the unchanged prefix; the general
             // subagent discipline follows it, and only then this child's role and
             // dispatch metadata.
-            let base = match &operator {
-                Some(launch) => Some(launch.base_prompt.as_str()),
-                None => self.system_prompt.as_deref(),
-            };
-            let mut system = base
-                .unwrap_or_default()
+            let base = self.system_prompt.as_deref().unwrap_or_default();
+            let mut system = crate::orchestration::checkpoint::task::without_roles(base)
                 .trim_end()
                 .to_owned();
             if !system.is_empty() {
@@ -1735,10 +1628,6 @@ impl ToolLoopExecutor {
             .max_tokens
             .min(provider.model.max_tokens.unwrap_or(self.max_tokens));
         let model = provider.model.id.clone();
-        let window = provider.model.context_window.map_or_else(
-            || crate::native_engine::token_counter::TokenCounter::get_model_context_limit(&model) as u64,
-            u64::from,
-        );
         let read_only_shell = definition.read_only_shell;
         let mut child = ToolLoopExecutor::new(
             provider,
@@ -1763,14 +1652,7 @@ impl ToolLoopExecutor {
         .with_search_config_path(self.search_config_path.clone().unwrap());
         child = child.with_response_schema(schema)?;
         if !web_fetch {
-            child.file_editing_slot = match &operator {
-                Some(launch) => launch.file_editing_slot,
-                None => self.file_editing_slot,
-            };
-        }
-        if let Some(launch) = operator {
-            child.operator = Some(launch.run);
-            child.context_usage = Some((0, window));
+            child.file_editing_slot = self.file_editing_slot;
         }
         child.allowed_directories = self.allowed_directories.clone();
         child.delegation_depth = self.delegation_depth + 1;
@@ -1865,7 +1747,6 @@ impl ToolLoopExecutor {
             model,
             context,
             id,
-            prompt_message,
             agent_type: definition.id.clone(),
             child,
             receiver,
@@ -2070,7 +1951,6 @@ impl ToolLoopExecutor {
             let collect_web_evidence = child.response_schema.is_some();
             let mut transcript =
                 child_transcript::ChildTranscript::new(state, receiver, collect_web_evidence)?;
-            transcript.segment = child.operator.as_ref().map(|operator| operator.log.clone());
             child.parent_message_id=Some(transcript.assistant_id.clone());
             // The tool loop scopes the child's shells and monitors to the
             // data root, the parent directory of the search config path.
@@ -2121,9 +2001,6 @@ impl ToolLoopExecutor {
                 }
             };
             let summary = stop_summary(&stop);
-            if let (Some(operator), Ok((_, reason))) = (&child.operator, &result) {
-                operator.log.stopped(reason.as_deref());
-            }
             // Completion (including errors) can queue events in the final execute poll.
             if let Err(error) = transcript.drain().await {
                 return Err(annotate(error, &summary));
@@ -2178,8 +2055,7 @@ impl ToolLoopExecutor {
                             )
                         );
                     }
-                    // An Operator is prepared again for every segment.
-                    if !collect_web_evidence && child.operator.is_none() {
+                    if !collect_web_evidence {
                         if let Some(state) = launch_state {
                             let mut state = (*state).clone();
                             state.provider_id = launch_provider.provider.id.clone();

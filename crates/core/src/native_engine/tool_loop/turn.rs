@@ -111,6 +111,9 @@ impl ToolLoopExecutor {
         };
         self.parent_message_id = next.clone();
         self.replay_snapshots.clear();
+        if let (Some(checkpoint), ContextResetReason::AutoCompact) = (&mut self.checkpoint, &reason) {
+            checkpoint.compacted = true;
+        }
         event.send(EngineEvent::ContextReset {
             session_id: self.conv_id.clone().unwrap_or_default(),
             boundary_id,
@@ -464,7 +467,6 @@ impl ToolLoopExecutor {
         } else if let Some(pool) = self.provider.codex_pool() {
             options.codex_pool = pool;
         }
-        let log_session = options.log_session.clone();
         let mut sockets = super::super::codex_websocket::Turn::new(&options);
         self.openai_client.request_options = options.clone();
         self.anthropic_client.request_options = options;
@@ -475,8 +477,7 @@ impl ToolLoopExecutor {
         self.restore_request_context().await?;
         let identity =
             super::super::request_identity::TurnIdentity::new(self.conv_id.clone(), parent_session)
-                .with_cache_scope(self.prompt_cache_scope.clone())
-                .logged_under(log_session);
+                .with_cache_scope(self.prompt_cache_scope.clone());
         let result = identity
             .scope(crate::performance::retry_events::scope(
                 self.event_tx.clone(),
@@ -544,8 +545,17 @@ impl ToolLoopExecutor {
         alerts
     }
 
+    /// A provider's opaque window is readable only by the model that made it,
+    /// so a Checkpoint session always compacts to text.
+    pub(in crate::native_engine) fn native_compaction(&self) -> bool {
+        self.checkpoint.is_none() && crate::services::compaction::native::supports(&self.provider)
+    }
+
     pub(super) fn refresh_provider(&mut self) -> Result<()> {
-        let (provider, selector) = self.provider.current_selection()?;
+        let (mut provider, selector) = self.provider.current_selection()?;
+        if selector.is_some() {
+            self.keep_operator_limits(&mut provider);
+        }
         self.provider = provider;
         if let Some(selector) = selector {
             self.model_selector = selector;
@@ -613,7 +623,7 @@ impl ToolLoopExecutor {
     /// Durable windows are compressed from the same session view in replay.
     fn compress_history(&mut self) {
         let threshold = crate::config::OrchestrationConfig::token_threshold();
-        if !crate::services::compaction::native::supports(&self.provider)
+        if !self.native_compaction()
             && TokenCounter::exceeds_threshold(&self.messages, threshold)
         {
             self.messages = crate::memory::TieredCompressor::new().compress(&self.messages);
@@ -627,7 +637,7 @@ impl ToolLoopExecutor {
             .unwrap_or_else(|| {
                 TokenCounter::get_safe_limit(&self.provider.model.id, safety_margin)
             });
-        if !crate::services::compaction::native::supports(&self.provider)
+        if !self.native_compaction()
             && TokenCounter::estimate(&self.messages) > safe_limit
         {
             self.messages = crate::memory::TieredCompressor::new().compress_progressive(

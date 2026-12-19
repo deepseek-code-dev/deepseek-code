@@ -656,7 +656,15 @@ impl QueryEngine {
         let shard = self.db_manager.open_session(session)?;
         let (mut history, mut boundary) =
             shard.read(|r| r.model_history_before(&provider.provider.api_format, before))?;
-        if crate::services::compaction::native::has_foreign_window(&history, &provider) {
+        let window = history
+            .iter()
+            .filter_map(|row| row.get("provider_content"))
+            .find(|native| native["compaction"] == true);
+        if window
+            .map(|native| crate::services::compaction::native::unusable(&shard, native, &provider))
+            .transpose()?
+            .unwrap_or(false)
+        {
             (history, boundary) =
                 shard.read(|r| r.readable_history_before(&provider.provider.api_format, before))?;
         } else {
@@ -666,7 +674,7 @@ impl QueryEngine {
                 &mut history,
             )?;
         }
-        let native = crate::services::compaction::native::supports(&provider);
+        let native = crate::services::compaction::native::supports_session(&shard, &provider)?;
         self.generate_replay_compaction(
             shard,
             provider,
@@ -846,9 +854,11 @@ impl QueryEngine {
             .latest_compact_content()?
             .and_then(|(_, _, native, _)| native)
             .filter(|value| value["compaction"] == true)
-            .is_some_and(|native| {
-                !crate::services::compaction::native::matches_provider(&native, &target_provider)
-            });
+            .map(|native| {
+                crate::services::compaction::native::unusable(selected, &native, &target_provider)
+            })
+            .transpose()?
+            .unwrap_or(false);
         if !db_foreign {
             return Ok(None);
         }
@@ -876,7 +886,7 @@ impl QueryEngine {
             "auto",
             &transcript,
         );
-        let native = crate::services::compaction::native::supports(&target_provider);
+        let native = crate::services::compaction::native::supports_session(selected, &target_provider)?;
         let generated = self
             .generate_replay_compaction(
                 selected.clone(),
@@ -1459,13 +1469,23 @@ impl QueryEngine {
                     .unwrap_or_else(|| request.model.clone())
             }
         };
+        let super_agent_role = crate::super_agent::role::load(&selected, &conv_id)?;
         let edit_tool_profile = if replay {
             selected
                 .read(|r| r.edit_tool_profile())?
                 .unwrap_or(crate::services::customization::EditToolProfile::Legacy)
         } else {
+            // The Operator makes most of the edits of a Checkpoint session.
+            let operator = if super_agent_role.is_supervisor() {
+                use crate::orchestration::checkpoint::CheckpointConfig;
+                let saved = selected
+                    .read(|r| r.setting(crate::db::session_store::settings::CHECKPOINT_SESSION_MODEL))?;
+                CheckpointConfig::load(&plugin_context.paths.data_dir)?.operator_model(saved)
+            } else {
+                Default::default()
+            };
             selected.resolve_edit_tool_profile(
-                &effective_model,
+                operator.selector().map_or(effective_model.as_str(), |(_, model)| model),
                 request.assistant_message_id.as_deref(),
             )?
         };
@@ -1671,16 +1691,13 @@ impl QueryEngine {
         // The set of tools ToolLoad can offer and the model-invocable skills
         // are frozen into the first user message. A later discovery only adds a
         // change reminder to the latest message, never an edit to that prefix.
-        let super_agent_role = crate::super_agent::role::load(&selected, &conv_id)?;
         let agent_tools = agent
             .as_ref()
             .and_then(|definition| definition.tools.clone());
         let allowed_tool_names = if super_agent_role.is_supervisor() {
-            Some(crate::orchestration::checkpoint::task::supervisor_tools(
-                agent_tools.as_deref(),
-            ))
+            crate::orchestration::checkpoint::task::session_tools(agent_tools)
         } else {
-            agent_tools.clone()
+            agent_tools
         };
         let tool_load_available = customization.loading("ToolLoad").enabled
             && allowed_tool_names
@@ -2099,7 +2116,7 @@ impl QueryEngine {
             standalone_frontend,
             loadable_tools,
             // The Supervisor has no Skill tool; its Operator loads skills.
-            available_skills: available_skills_listing.filter(|_| !super_agent_role.is_supervisor()),
+            available_skills: available_skills_listing,
             inline_skills,
             date: Some(frozen_date),
             git: git_snapshot
@@ -2294,22 +2311,13 @@ impl QueryEngine {
                 request.system_prompt.as_deref().unwrap_or_default(),
             ))
         } else if super_agent_role.is_supervisor() {
-            Some(crate::orchestration::checkpoint::task::supervisor_prompt(
+            Some(crate::orchestration::checkpoint::task::system_prompt(
                 request.system_prompt.as_deref().unwrap_or_default(),
             ))
         } else {
             request.system_prompt.clone()
         };
         let agent_read_only = agent.as_ref().is_some_and(|d| d.read_only_shell);
-        let supervisor = super_agent_role.is_supervisor().then(|| {
-            super::tool_loop::checkpoint::Supervisor {
-                base_prompt: request.system_prompt.clone().unwrap_or_default(),
-                file_editing_slot,
-                tools: agent_tools,
-                read_only_shell: agent_read_only,
-                answered: false,
-            }
-        });
         let learning = if !replay
             && plugin_context
                 .global_setting::<bool>(GlobalSetting::LearningRecord("learning.enabled"))?
@@ -2408,8 +2416,8 @@ impl QueryEngine {
         });
         executor.compaction_gate = compaction_gate;
         // The Supervisor prompt has no file editing section to fill in.
-        executor.file_editing_slot = file_editing_slot.filter(|_| supervisor.is_none());
-        executor.supervisor = supervisor;
+        executor.file_editing_slot = file_editing_slot;
+        executor.checkpoint = super_agent_role.is_supervisor().then(Default::default);
 
         if let Some(memory) = file_memory {
             executor = executor.with_file_memory(memory);

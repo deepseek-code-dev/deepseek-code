@@ -192,6 +192,14 @@ impl ToolLoopExecutor {
             .map(|(key, _)| key.clone())
     }
 
+    /// Saves a message that follows the model's text. Replay puts it behind the
+    /// last recorded call, the closest position an anchor can name.
+    pub(super) fn record_after_last_call(&mut self, text: &str) {
+        if let Some((key, _)) = self.reminder_anchor.clone() {
+            self.record_anchored(key, vec![text.to_owned()]);
+        }
+    }
+
     /// Sends a host reminder as its own user message and records it for replay.
     pub(super) fn push_openai_reminder(&mut self, window: &mut Vec<OpenAIMessage>, text: String) {
         let anchor = self.live_anchor(window.len());
@@ -330,9 +338,6 @@ impl ToolLoopExecutor {
             .unwrap_or_default();
         let threshold = prefs.compact_reminder_percent(window);
         let percent = used.saturating_mul(100) / window;
-        if let Some(tokens) = self.operator_reminder_tokens(&prefs, window) {
-            return (used >= tokens).then(|| compact_now(percent, used, window, &format!("{tokens}-token")));
-        }
         if percent < u64::from(threshold) {
             let advisory = settings::default_compact_advisory_percent(window)?;
             if prefs.compact_reminder_percent.is_some()

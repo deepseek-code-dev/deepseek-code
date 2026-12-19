@@ -7,10 +7,6 @@ use std::path::Path;
 pub const SETTINGS_KEY: &str = "orchestration";
 /// Levels a role can ask for. `None` keeps the model's default.
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
-/// The Operator's compaction reminder when the Supervisor is a gpt-* model:
-/// those are configured with a 256k window.
-pub const GPT_OPERATOR_REMINDER_TOKENS: u64 = 200_000;
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RoleModel {
@@ -119,14 +115,6 @@ impl CheckpointConfig {
     }
 }
 
-/// Whether the model is one of OpenAI's `gpt-*` models, with or without a
-/// provider or vendor prefix.
-pub fn is_gpt(model: &str) -> bool {
-    let id = model.rsplit("::").next().unwrap_or(model);
-    let id = id.rsplit('/').next().unwrap_or(id);
-    id.to_ascii_lowercase().starts_with("gpt-")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,15 +152,5 @@ mod tests {
         config.max_calls = Some(5);
         config.save(root.path()).unwrap();
         assert_eq!(CheckpointConfig::load(root.path()).unwrap(), config);
-    }
-
-    #[test]
-    fn gpt_models_are_recognised_behind_prefixes() {
-        for id in ["gpt-6.3-astra", "proxy::GPT-6", "openrouter::openai/gpt-6"] {
-            assert!(is_gpt(id), "{id}");
-        }
-        for id in ["deepseek-v4.1-flash", "my-gpt-6", "proxy::gemini-4"] {
-            assert!(!is_gpt(id), "{id}");
-        }
     }
 }

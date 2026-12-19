@@ -36,7 +36,7 @@ impl ToolLoopExecutor {
         let mut after_tool_results = cursor.after_tools;
         for iteration in cursor.iteration.. {
             gate.begin_iteration(iteration);
-            self.note_operator_call(iteration);
+            self.begin_checkpoint_step(iteration).await;
             self.refresh_provider()?;
             if self.provider.provider.api_format != ApiFormat::Anthropic {
                 let messages = provider_transcript::openai(conversation_messages)?;
@@ -215,6 +215,10 @@ impl ToolLoopExecutor {
             {
                 conversation_messages = request_messages.clone();
             }
+            if let Some(role) = self.role_after_compaction()? {
+                self.push_anthropic_reminder(&mut request_messages, role);
+                conversation_messages = request_messages.clone();
+            }
 
             // Only this request copy changes; saved messages keep their images.
             crate::native_engine::image_context::prepare_anthropic(
@@ -256,7 +260,7 @@ impl ToolLoopExecutor {
             self.prepend_session_prefix(&mut request_messages)?;
             self.exposed_tools = Some(tools.iter().map(|tool| tool.name.clone()).collect());
             self.streaming_tool_args.clear();
-            let mut request_trace = RequestTrace::new(json!({
+            let mut snapshot = json!({
                 "id": uuid::Uuid::new_v4().to_string(),
                 "number": iteration + 1,
                 "startedAt": chrono::Utc::now().timestamp_millis(),
@@ -273,7 +277,9 @@ impl ToolLoopExecutor {
                 "tools": tools,
                 "contextBoundary": self.context_boundary(),
                 "source": "native_engine"
-            }));
+            });
+            self.mark_operator_request(&mut snapshot);
+            let mut request_trace = RequestTrace::new(snapshot);
             let _ = self
                 .event_tx
                 .send(EngineEvent::RequestSnapshot(request_trace.started()))
@@ -966,6 +972,20 @@ impl ToolLoopExecutor {
                     conversation_messages = self.build_anthropic_messages()?;
                     continue;
                 }
+                let report = can_continue.then(|| &full_text[round_text_start..]);
+                if let Some(handover) = match report {
+                    Some(report) => self.operator_handover(Some(report)).await?,
+                    None => None,
+                } {
+                    self.record_after_last_call(&handover);
+                    conversation_messages.push(AnthropicMessage {
+                        role: "assistant".into(),
+                        content: AnthropicContent::Blocks(assistant_blocks),
+                    });
+                    append_anthropic_user_reminder(&mut conversation_messages, handover);
+                    stop_reason = None;
+                    continue;
+                }
                 if let Some(follow_up) = self.stop_hook(&full_text[round_text_start..]).await? {
                     anyhow::ensure!(
                         self.max_tool_iterations
@@ -985,18 +1005,8 @@ impl ToolLoopExecutor {
                 break;
             }
 
-            // A checkpoint is a planned stop after a complete tool batch.
-            if self.operator_segment_over(iteration) {
-                self.finish_deferred_steers(false).await?;
-                stop_reason = Some("checkpoint".to_string());
-                let _ = self
-                    .event_tx
-                    .send(EngineEvent::MessageStop {
-                        full_text: full_text.clone(),
-                        stop_reason: stop_reason.clone(),
-                    })
-                    .await;
-                break;
+            if let Some(handover) = self.operator_handover(None).await? {
+                self.push_anthropic_reminder(&mut conversation_messages, handover);
             }
 
             if self
