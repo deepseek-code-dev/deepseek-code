@@ -316,10 +316,13 @@ fn grep_one(input: Value, cwd: &str) -> Result<Value> {
     }
     let forward_slashes = super::uses_brush_shell();
     let mut hits: Vec<(PathBuf, Vec<String>, usize)> = Vec::new();
+    let mut skipped_data = false;
     for entry in builder.build().filter_map(|e| e.ok()) {
-        if !entry.file_type().is_some_and(|t| t.is_file())
-            || super::live_sqlite::in_use(entry.path())
-        {
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        if super::live_sqlite::in_use(entry.path()) {
+            skipped_data = skipped_data || super::live_sqlite::in_data_dir(entry.path());
             continue;
         }
         let file = format_search_path(entry.path(), cwd, forward_slashes);
@@ -382,6 +385,9 @@ fn grep_one(input: Value, cwd: &str) -> Result<Value> {
             page.len(),
             skip + page.len()
         ));
+    }
+    if skipped_data {
+        content.push_str(&format!("\n({})", super::live_sqlite::SKIPPED));
     }
     Ok(
         json!({"mode": options.mode, "content": content, "files": files, "numFiles": num_files, "count": total, "truncated": truncated}),

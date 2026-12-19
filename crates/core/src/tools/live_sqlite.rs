@@ -14,6 +14,11 @@ const EXTENSIONS: [&str; 4] = ["db", "sqlite", "sqlite3", "db3"];
 pub(crate) const REASON: &str =
     "is a SQLite database in use, which cannot be read as a plain file; query it with sqlite3";
 
+/// Said once when a search skipped databases of the data directory, so that no
+/// match there is not taken for proof that a session or setting does not exist.
+pub(crate) const SKIPPED: &str = "Skipped the SQLite databases of DeepSeek Code's data directory \
+(sessions are in data/sessions/ID/session.db). Query them with sqlite3; the dc-docs skill describes their tables.";
+
 /// Whether `path` is a database in use, one of its side files, or any database of
 /// the data directory, since those can be opened at any moment.
 pub(crate) fn in_use(path: &Path) -> bool {
@@ -41,7 +46,7 @@ pub(crate) fn in_use(path: &Path) -> bool {
         && in_data_dir(path)
 }
 
-fn in_data_dir(path: &Path) -> bool {
+pub(crate) fn in_data_dir(path: &Path) -> bool {
     let Ok(root) = crate::runtime::resolve_default_data_dir() else {
         return false;
     };

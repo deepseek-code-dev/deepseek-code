@@ -537,6 +537,7 @@ fn run_inner(
     let mut stderr = String::new();
     let mut had_error = false;
     let mut named = Vec::new();
+    let mut skipped_data = false;
 
     if search_stdin && opts.paths.is_empty() {
         targets.push((None, PathBuf::from("<stdin>")));
@@ -652,6 +653,9 @@ fn run_inner(
             if named.contains(path) {
                 stderr.push_str(&format!("rg: {} {}\n", display_path.display(), super::live_sqlite::REASON));
                 had_error = true;
+            } else if !skipped_data && super::live_sqlite::in_data_dir(path) {
+                skipped_data = true;
+                stderr.push_str(&format!("rg: {}\n", super::live_sqlite::SKIPPED));
             }
             continue;
         }
@@ -794,6 +798,15 @@ mod tests {
         let read = crate::tools::read::execute(serde_json::json!({"file_path":file}), cwd);
         assert!(format!("{read:?}").contains("query it with sqlite3"), "{read:?}");
         assert_eq!(locks(), before);
+        // Only the data directory's own databases are worth a word.
+        let scope = crate::runtime::AccountScope { data_dir: dir.path().to_owned(), confined: false };
+        crate::runtime::with_scope_sync(scope, || {
+            let (out, err, code) = search(&["-l", "needle", "."]);
+            assert_eq!((out.trim().trim_start_matches("./"), code), ("a.txt", 0));
+            assert_eq!(err.matches("data/sessions/ID/session.db").count(), 1, "{err}");
+            let found = crate::tools::search::grep(serde_json::json!({"pattern":"absent"}), cwd).unwrap();
+            assert!(found["content"].as_str().unwrap().contains("data/sessions/ID/session.db"));
+        });
     }
 
     #[test]
