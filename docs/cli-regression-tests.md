@@ -3161,3 +3161,14 @@ eShell 的本地输入面板等终端会把“括号粘贴 + 回车”一次写�
 ```bash
 cargo test --locked -p deepseek-code-cli --bin dcl paste
 ```
+
+## 停止 detach 启动的服务（2026-12-18）
+
+改动范围：`crates/core/src/tools/brush_shell.rs`、`crates/core/src/tools/bash_process.rs`。
+
+`detach: true` 返回的是外层 shell 的 PID。内置 shell 收到 TERM、HUP 或 INT 时，会把信号转发给整个进程组，里面的服务随之结束。结果还会给出停止整组进程的命令：Linux 和 macOS 为 `kill -- -PID`，Windows 为 `taskkill /T /F /PID PID`。
+
+```bash
+cargo test --locked -p deepseek-code-cli --test tools_cli stopping_a_detached_shell
+cargo test --locked -p deepseek-code-core --lib detached_start
+```

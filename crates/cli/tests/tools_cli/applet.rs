@@ -128,3 +128,33 @@ fn ls_warnings_that_read_process_argv0_also_name_ls() {
         );
     }
 }
+
+/// `detach: true` returns the pid of this shell, so stopping that pid must stop
+/// the service as well. The service holds the pipe open for as long as it lives.
+#[cfg(unix)]
+#[test]
+fn stopping_a_detached_shell_stops_its_service() {
+    use std::{io::Read, os::unix::process::CommandExt, time::Duration};
+    for script in ["echo up; sleep 60", "cd / && { echo up; sleep 60 | cat; }"] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dcl"));
+        command
+            .args(["brush", "-o", "pipefail", "-c", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped());
+        unsafe {
+            command.pre_exec(|| match libc::setsid() {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
+        let mut shell = command.spawn().unwrap();
+        let mut output = shell.stdout.take().unwrap();
+        output.read_exact(&mut [0; 3]).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let (done, closed) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(output.read_to_end(&mut Vec::new()).is_ok()));
+        unsafe { libc::kill(shell.id() as i32, libc::SIGTERM) };
+        assert!(!shell.wait().unwrap().success());
+        assert_eq!(closed.recv_timeout(Duration::from_secs(10)), Ok(true), "{script}");
+    }
+}

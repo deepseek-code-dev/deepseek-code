@@ -645,9 +645,15 @@ pub(super) fn start_detached(mut command: Command, directory: &Path, shell: &str
     // Only a real breakaway starts outside the caller's Job Object. Saying the
     // service survives when it does not would be worse than not starting it.
     let message = if breakaway {
-        "Started as an unmanaged service: it outlives this call and is not tracked as a task. Stop it explicitly when it is no longer needed."
+        // Unix commands lead a process group; a bare `kill PID` can miss the rest of it.
+        let stop = if cfg!(windows) {
+            format!("taskkill /T /F /PID {pid}")
+        } else {
+            format!("kill -- -{pid}")
+        };
+        format!("Started as an unmanaged service: it outlives this call and is not tracked as a task. When it is no longer needed, stop it and the programs it started with `{stop}`.")
     } else {
-        "Started, but the host refused to detach it from its process group (the enclosing Job Object does not allow breakaway). It may be terminated together with this call's process tree; run it from a terminal outside that Job Object if it must keep running."
+        "Started, but the host refused to detach it from its process group (the enclosing Job Object does not allow breakaway). It may be terminated together with this call's process tree; run it from a terminal outside that Job Object if it must keep running.".to_owned()
     };
     Ok(json!({
         "detached": true,
@@ -832,6 +838,8 @@ mod tests {
         let isolated = result["isolated"].as_bool().unwrap();
         let message = result["message"].as_str().unwrap();
         assert_eq!(message.contains("outlives this call"), isolated, "{result}");
+        #[cfg(unix)]
+        assert!(message.contains(&format!("`kill -- -{pid}`")), "{result}");
         stop_test_service(pid as u32);
     }
 

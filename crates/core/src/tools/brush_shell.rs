@@ -189,7 +189,31 @@ fn dispatch_applet(args: &[OsString], at_startup: bool) -> i32 {
     })
 }
 
+/// A detached command leads a session of its own, and callers know only the pid
+/// of this shell. Stopping the shell must stop what it runs as well, so pass the
+/// signal on to the whole group, this process included.
+#[cfg(unix)]
+fn stop_with_children() {
+    extern "C" fn stop_group(signal: libc::c_int) {
+        // Only async-signal-safe calls are allowed here.
+        unsafe {
+            libc::signal(signal, libc::SIG_DFL);
+            libc::kill(0, signal);
+        }
+    }
+    let own = unsafe { libc::getpid() };
+    if unsafe { libc::getsid(0) } != own || unsafe { libc::getpgrp() } != own {
+        return;
+    }
+    let handler: extern "C" fn(libc::c_int) = stop_group;
+    for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+        unsafe { libc::signal(signal, handler as libc::sighandler_t) };
+    }
+}
+
 fn run_exec_role(args: &[OsString]) -> i32 {
+    #[cfg(unix)]
+    stop_with_children();
     let mut pipefail = true;
     let mut command: Option<String> = None;
     let mut i = 0;
