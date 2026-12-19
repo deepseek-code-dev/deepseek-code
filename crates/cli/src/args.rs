@@ -1080,6 +1080,7 @@ pub enum ConfigCommands {
     Show,
     /// Set model, base_url, api_format, api_key, max_tokens, tools.<name>.enabled|on_demand, or permissions.auto for the CLI provider;
     /// search.api_key, search.base_url, search.model and search.provider configure web search (provider: deepseek, openai, anthropic);
+    /// search.antigravity_model selects the Antigravity search model (clear restores gemini-3.1-flash-lite);
     /// fetch.proxy (alias web_fetch.proxy) sets or clears the WebFetch HTTP proxy;
     /// shell.toolDefault, shell.terminalDefault, shell.bashPath, shell.wsl.distribution, shell.wsl.bashPath and python.path select interpreters;
     /// experience.enabled, knowledge.enabled, memory.<scope>_enabled and summarize_long_command_output take true or false;

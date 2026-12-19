@@ -2754,13 +2754,14 @@ npx tsc --noEmit
 1. **流读取阶段断连分类与未提交阶段恢复**：响应体读取阶段遇到可恢复传输中断（如 TCP Reset `os error 10054`、`UnexpectedEof`、`BrokenPipe`、`hyper` 未完成消息）分类为 `ErrorClass::Transient` 并置位 `is_stream_body_disconnect()`；当模型尚未输出任何正文（仅在思考或拼接未提交工具参数）时触发一次 `post_content_retry` 安全重放；已输出正文时保持不静默重放并返回 `stream_error`。
 2. **工具图片提示头与省略块**：OpenAI 侧工具图片头携带文件路径 `Image content from tool result <id> (<path>):`；旧图片被省略时将头与 `[An earlier tool image was left out of this request to save context. Read the file or run the tool again to see it.]` 合并为单条 `input_text` 块，避免两张图片展开为四个块。
 3. **`WebSearch` 模型侧纯文本投影**：保留数据库与 UI 的结构化 JSON，发给模型的输出转为简洁纯文本（`Query` + 编号 `title`/`url`/`snippet`），去除 `provider*`/`model`/`response_id`/`usage` 等冗余字段并保留 `Error: ` 前缀与 hook 后缀。
+4. **Gemini 原生搜索**：自动策略下，`google-generative-ai` 使用 `x-goog-api-key` 和非流式 `:generateContent` + `googleSearch`。`/tools/antigravity-cli/v1beta` 默认用 `gemini-3.1-flash-lite` 搜索。用 `dcl config set search.antigravity_model MODEL` 或 `/search-config antigravity_model MODEL` 指定模型，下一次搜索检查 URL 和请求记录，传 `clear` 恢复默认。不得改动会话模型、其他 Gemini 网关或独立搜索的模型和密钥。只接受 `groundingChunks` 网页来源，按 `groundingSupports` 关联片段；只有正文时报告失败并保留用量。
 
 验证命令：
 
 ```bash
 cargo test --offline --no-fail-fast -p deepseek-code-core --test engine_failure
 cargo test --offline --no-fail-fast -p deepseek-code-core --lib -- native_engine::image_context::tests:: native_engine::mcp_output::tests::
-cargo test --offline -p deepseek-code-core --lib -- web_search_renders_as_concise_plain_text
+cargo test --offline -p deepseek-code-core --lib -- web_search_renders_as_concise_plain_text provider_search:: search_integration_tests::
 cargo check --offline -p deepseek-code-cli --all-targets
 ```
 

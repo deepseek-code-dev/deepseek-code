@@ -1194,7 +1194,7 @@ fn frame_end(bytes: &[u8]) -> Option<(usize, usize)> {
     })
 }
 
-fn credential(provider: &ResolvedProvider, id: &str) -> String {
+pub(crate) fn credential(provider: &ResolvedProvider, id: &str) -> String {
     if !provider.provider.api_key.is_empty() {
         return provider.provider.api_key.clone();
     }

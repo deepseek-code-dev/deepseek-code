@@ -1675,7 +1675,7 @@ pub async fn setup(paths: &RuntimePaths, input: &mut TerminalInput) -> Result<co
 /// One-line search state; the API key is never printed.
 pub(crate) fn search_summary(search: &DeepSeekSearchConfig) -> String {
     format!(
-        "Web search: provider {} | base URL {} | model {} | API key {}",
+        "Web search: provider {} | base URL {} | model {} | API key {} | Antigravity model {}",
         search_provider_label(search.effective_provider()),
         search.base_url.trim(),
         search.model.trim(),
@@ -1683,13 +1683,17 @@ pub(crate) fn search_summary(search: &DeepSeekSearchConfig) -> String {
             "[not set]"
         } else {
             "[set]"
-        }
+        },
+        search.antigravity_model()
     )
 }
 
 /// The short value shown for the search row in settings menus.
 pub(crate) fn search_status(search: &DeepSeekSearchConfig) -> String {
     if search.api_key.trim().is_empty() {
+        if search.antigravity_model.is_some() {
+            return format!("Antigravity: {}", search.antigravity_model());
+        }
         "not configured".into()
     } else {
         format!(
@@ -1824,6 +1828,13 @@ pub(crate) async fn search_config(
                 ensure!(!value.is_empty(), "Usage: /config search model MODEL");
                 search.model = value.into();
             }
+            "antigravity_model" => {
+                ensure!(
+                    !value.is_empty(),
+                    "Usage: /config search antigravity_model MODEL|clear"
+                );
+                search.set_antigravity_model(value)?;
+            }
             "provider" => {
                 ensure!(
                     !value.is_empty(),
@@ -1836,7 +1847,7 @@ pub(crate) async fn search_config(
                 search.api_key.clear();
             }
             _ => bail!(
-                "Usage: /config search [provider deepseek|openai|anthropic|api_key KEY|base_url URL|model MODEL|clear]"
+                "Usage: /config search [provider deepseek|openai|anthropic|api_key KEY|base_url URL|model MODEL|antigravity_model MODEL|clear]"
             ),
         }
         search.validate()?;
@@ -1846,6 +1857,7 @@ pub(crate) async fn search_config(
         return Ok(());
     }
     command_eprintln!("{}", search_summary(&search));
+    command_eprintln!("For Antigravity only: /search-config antigravity_model MODEL|clear");
     command_eprintln!("/cancel cancels; blank keeps the current value at each step.");
     let original_provider = search.effective_provider().to_owned();
     let original_model = search.model.clone();
@@ -4375,6 +4387,32 @@ mod tests {
         let cleared = paths.read_config().unwrap().deepseek_search;
         assert!(cleared.api_key.is_empty());
         assert_eq!(search_status(&cleared), "not configured");
+        handle(
+            "/search-config antigravity_model gemini-custom",
+            &paths,
+            &mut session,
+            &mut empty,
+        )
+        .await
+        .unwrap();
+        let saved = paths.read_config().unwrap().deepseek_search;
+        assert!(search_summary(&saved).contains("Antigravity model gemini-custom"));
+        assert_eq!(search_status(&saved), "Antigravity: gemini-custom");
+        assert_eq!(saved.model, "deepseek-pro");
+        handle(
+            "/config search antigravity_model clear",
+            &paths,
+            &mut session,
+            &mut empty,
+        )
+        .await
+        .unwrap();
+        assert!(paths
+            .read_config()
+            .unwrap()
+            .deepseek_search
+            .antigravity_model
+            .is_none());
         session.close().await.unwrap();
     }
 
