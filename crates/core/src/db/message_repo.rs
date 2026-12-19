@@ -705,7 +705,7 @@ pub fn update_message_content(conn: &Connection, id: &str, content: &str) -> Res
 }
 
 /// What the model reads for a call whose process ended before it reported.
-pub const UNFINISHED_TOOL_RESULT: &str = "The tool did not finish: the session ended before a result was recorded, so its outcome is unknown. Check the current state before repeating it.";
+pub const UNFINISHED_TOOL_RESULT: &str = "The tool did not finish: the user interrupted the turn or the session ended before a result was recorded, so its outcome is unknown. Check the current state before repeating it.";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCallRow {

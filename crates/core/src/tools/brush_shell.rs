@@ -108,6 +108,13 @@ fn bundled_utility_names() -> Vec<String> {
             names.push(extra.to_owned());
         }
     }
+    // GNU coreutils' hostname lacks the -I of the one Linux systems install.
+    if ["/bin/hostname", "/usr/bin/hostname"]
+        .iter()
+        .any(|path| std::path::Path::new(path).exists())
+    {
+        names.retain(|name| name != "hostname");
+    }
     names
 }
 

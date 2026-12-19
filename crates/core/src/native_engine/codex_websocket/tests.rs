@@ -453,23 +453,36 @@ async fn wrapped_429_retries_as_api_error_and_401_stops() {
 }
 
 #[tokio::test]
-async fn another_models_reasoning_is_never_continued() {
-    let server = Server::start(None, vec![vec![completed("resp", json!([]))], answer()]).await;
-    let (options, p) = (opts(), provider(&server));
-    let mut first = body();
-    first["input"].as_array_mut().unwrap().push(
-        json!({"type":"reasoning","summary":[{"type":"summary_text","text":"elsewhere"}]}),
-    );
-    run(&p, &options, first.clone()).await;
-    let mut next = first;
-    next["input"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"role":"user","content":"more"}));
-    run(&p, &options, next.clone()).await;
-    let log = server.log.lock().unwrap();
-    assert!(log.sends[1].body.get("previous_response_id").is_none());
-    assert_eq!(log.sends[1].body["input"], next["input"]);
+async fn plain_reasoning_stops_a_continuation_only_for_a_model_that_encrypts() {
+    for encrypts in [true, false] {
+        let own = if encrypts {
+            json!({"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"sealed"})
+        } else {
+            json!({"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":null,
+                "content":[{"type":"reasoning_text","text":"own"}]})
+        };
+        let script = vec![vec![completed("resp", json!([own]))], answer()];
+        let server = Server::start(None, script).await;
+        let (options, p) = (opts(), provider(&server));
+        let mut next = body();
+        next["input"].as_array_mut().unwrap().push(
+            json!({"type":"reasoning","summary":[{"type":"summary_text","text":"elsewhere"}]}),
+        );
+        run(&p, &options, next.clone()).await;
+        let more = json!({"role":"user","content":"more"});
+        let input = next["input"].as_array_mut().unwrap();
+        input.extend([own, more.clone()]);
+        run(&p, &options, next.clone()).await;
+        let log = server.log.lock().unwrap();
+        let sent = &log.sends[1].body;
+        if encrypts {
+            assert!(sent.get("previous_response_id").is_none());
+            assert_eq!(sent["input"], next["input"]);
+        } else {
+            assert_eq!(sent["previous_response_id"], "resp");
+            assert_eq!(sent["input"], json!([more]));
+        }
+    }
 }
 
 #[tokio::test]
