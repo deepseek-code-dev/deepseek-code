@@ -119,7 +119,7 @@ struct Bench {
 }
 
 impl Bench {
-    async fn new(calls_per_check: u32) -> Self {
+    async fn new(calls_per_check: impl Into<Option<u32>>) -> Self {
         let root = tempfile::tempdir().unwrap();
         let fixture = Fixture::default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -160,7 +160,7 @@ impl Bench {
                 model: Some("fixture::worker-model".into()),
                 effort: Some("high".into()),
             },
-            calls_per_check,
+            calls_per_check: calls_per_check.into(),
             ..Default::default()
         }
         .save(&bench.data())
@@ -425,7 +425,7 @@ async fn the_models_may_speak_different_protocols() {
             model: Some("other::claude-worker".into()),
             effort: None,
         },
-        calls_per_check: 2,
+        calls_per_check: Some(2),
         ..Default::default()
     }
     .save(&bench.data())
@@ -471,4 +471,16 @@ async fn a_compaction_keeps_the_task_and_the_role() {
     assert!(last.contains("work so far") && !last.contains("echo big"), "{last}");
     assert!(last.contains("You are the Operator now") && last.contains("C1: a.txt exists"), "{last}");
     assert_eq!(bench.task().calls_used, 2);
+}
+
+#[tokio::test]
+async fn without_checks_the_operator_works_until_it_stops() {
+    let bench = Bench::new(None).await;
+    let look = || Reply::Call("Bash", json!({"command":"echo step"}));
+    let mut work: Vec<_> = (0..12).map(|_| look()).collect();
+    work.push(Reply::Text("STATUS: done"));
+    bench.script(vec![start("make a file"), Reply::Text("looked at it")], work);
+    bench.turn(false, "make a file").await;
+    let task = bench.task();
+    assert_eq!((task.calls_used, task.checks.len()), (13, 1));
 }

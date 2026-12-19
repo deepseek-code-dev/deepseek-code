@@ -276,10 +276,11 @@ impl Task {
         text
     }
 
-    /// How many model calls the next segment may use.
-    pub fn segment_calls(&self, per_check: u32) -> u32 {
+    /// How many model calls the next segment may use. `None` lets the Operator
+    /// go on until it stops by itself.
+    pub fn segment_calls(&self, per_check: Option<u32>) -> Option<u32> {
         let left = self.budget.map(|budget| budget.saturating_sub(self.calls_used));
-        left.map_or(per_check, |left| per_check.min(left)).max(1)
+        per_check.into_iter().chain(left).min().map(|calls| calls.max(1))
     }
 
     /// The budget, once it is used up.

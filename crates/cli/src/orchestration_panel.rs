@@ -75,10 +75,12 @@ fn detail(role: Role, checkpoint: &CheckpointConfig, members: &AgentsConfig) -> 
             )
         }
         Role::Supervisor => format!(
-            "Supervisor {} \u{b7} Operator {} \u{b7} check every {} calls",
+            "Supervisor {} \u{b7} Operator {} \u{b7} {}",
             role_summary(&checkpoint.supervisor),
             role_summary(&checkpoint.operator),
-            checkpoint.calls_per_check
+            checkpoint
+                .calls_per_check
+                .map_or("check when done".into(), |calls| format!("check every {calls} calls"))
         ),
     }
 }
@@ -122,6 +124,19 @@ fn step_number(value: &mut u32, steps: &[u32], forward: bool) {
         steps.iter().rev().find(|step| **step < *value)
     };
     *value = next.copied().unwrap_or(*value);
+}
+
+/// Off lies between the last step and the first.
+fn step_checks(value: &mut Option<u32>, forward: bool) {
+    let (first, last) = (CALL_STEPS[0], CALL_STEPS[CALL_STEPS.len() - 1]);
+    *value = match *value {
+        None => Some(if forward { first } else { last }),
+        Some(calls) if forward && calls >= last || !forward && calls <= first => None,
+        Some(mut calls) => {
+            step_number(&mut calls, &CALL_STEPS, forward);
+            Some(calls)
+        }
+    };
 }
 
 /// The step below the first is no limit.
@@ -280,7 +295,7 @@ impl Panel {
         match cell {
             Cell::SupervisorEffort => step_effort(&mut self.checkpoint.supervisor.effort, forward),
             Cell::OperatorEffort => step_effort(&mut self.checkpoint.operator.effort, forward),
-            Cell::Calls => step_number(&mut self.checkpoint.calls_per_check, &CALL_STEPS, forward),
+            Cell::Calls => step_checks(&mut self.checkpoint.calls_per_check, forward),
             Cell::Budget => step_budget(&mut self.checkpoint.max_calls, forward),
             Cell::TesterEnabled => self.members.tester.enabled = !self.members.tester.enabled,
             _ => {
@@ -536,10 +551,13 @@ impl Panel {
                         let (left, right) = if focused { ("\u{25c2} ", " \u{25b8}") } else { ("  ", "  ") };
                         format!("  Effort {left}{slider}{right} {}", effort.unwrap_or("default"))
                     }
-                    Cell::Calls => format!(
-                        "{} Operator model calls",
-                        Self::framed(&self.checkpoint.calls_per_check.to_string(), focused)
-                    ),
+                    Cell::Calls => match self.checkpoint.calls_per_check {
+                        Some(calls) => format!(
+                            "{} Operator model calls",
+                            Self::framed(&calls.to_string(), focused)
+                        ),
+                        None => format!("{} only when the Operator stops", Self::framed("off", focused)),
+                    },
                     Cell::Budget => match self.checkpoint.max_calls {
                         Some(max) => format!(
                             "{} model calls, then pause",
@@ -872,8 +890,13 @@ mod tests {
         assert_eq!(panel.checkpoint.supervisor.effort.as_deref(), Some("high"));
         press(&mut panel, &[Down, Tab, Left]);
         assert_eq!(panel.checkpoint.operator.model.as_deref(), Some("go::deepseek"));
-        press(&mut panel, &[Down, Right, Down]);
-        assert_eq!((panel.checkpoint.calls_per_check, panel.checkpoint.max_calls), (15, None));
+        press(&mut panel, &[Down, Right, Right, Right, Right, Right]);
+        assert_eq!(panel.checkpoint.calls_per_check, None);
+        assert!(screen(&panel, 120).iter().any(|line| line.contains("◂ [off] ▸ only when the Operator stops")));
+        press(&mut panel, &[Right, Left, Left]);
+        assert_eq!(panel.checkpoint.calls_per_check, Some(50));
+        press(&mut panel, &[Left, Left, Left, Down]);
+        assert_eq!((panel.checkpoint.calls_per_check, panel.checkpoint.max_calls), (Some(15), None));
         assert!(screen(&panel, 120).iter().any(|line| line.contains("◂ [unlimited] ▸")));
         press(&mut panel, &[Left, Right, Right]);
         assert_eq!(panel.checkpoint.max_calls, Some(100));

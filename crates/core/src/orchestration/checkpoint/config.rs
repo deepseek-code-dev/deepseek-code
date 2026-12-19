@@ -47,8 +47,9 @@ impl RoleModel {
 pub struct CheckpointConfig {
     pub supervisor: RoleModel,
     pub operator: RoleModel,
-    /// Operator model calls between two checks.
-    pub calls_per_check: u32,
+    /// Operator model calls between two checks. `None` checks only when the
+    /// Operator stops.
+    pub calls_per_check: Option<u32>,
     /// Operator model calls one task may use before it pauses for the user.
     /// `None` sets no limit.
     pub max_calls: Option<u32>,
@@ -59,7 +60,7 @@ impl Default for CheckpointConfig {
         Self {
             supervisor: RoleModel::default(),
             operator: RoleModel::default(),
-            calls_per_check: 10,
+            calls_per_check: Some(10),
             max_calls: None,
         }
     }
@@ -70,8 +71,8 @@ impl CheckpointConfig {
         self.supervisor.validate("Supervisor")?;
         self.operator.validate("Operator")?;
         ensure!(
-            (1..=100).contains(&self.calls_per_check),
-            "Check every 1 to 100 model calls"
+            self.calls_per_check.is_none_or(|calls| (1..=100).contains(&calls)),
+            "Check every 1 to 100 model calls, or null for no checks along the way"
         );
         ensure!(
             self.max_calls.is_none_or(|max| (1..=100_000).contains(&max)),
@@ -150,7 +151,15 @@ mod tests {
         config.max_calls = Some(0);
         assert!(config.save(root.path()).is_err());
         config.max_calls = Some(5);
+        config.calls_per_check = Some(0);
+        assert!(config.save(root.path()).is_err());
+        config.calls_per_check = None;
         config.save(root.path()).unwrap();
         assert_eq!(CheckpointConfig::load(root.path()).unwrap(), config);
+        // A missing key is the default, not "off".
+        let sparse = serde_json::json!({"orchestration":{"checkpoint":{"maxCalls":5}}});
+        save_document(root.path(), &sparse).unwrap();
+        let loaded = CheckpointConfig::load(root.path()).unwrap();
+        assert_eq!(loaded.calls_per_check, Some(10));
     }
 }

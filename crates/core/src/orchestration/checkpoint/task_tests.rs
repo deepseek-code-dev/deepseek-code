@@ -135,13 +135,15 @@ fn progress_resets_the_stall_count() {
 fn the_budget_bounds_segments_and_pauses_the_task() {
     let mut unlimited = task(None);
     unlimited.record_segment("many", 1_000_000, Evidence::default());
-    assert_eq!(unlimited.segment_calls(10), 10);
+    assert_eq!(unlimited.segment_calls(Some(10)), Some(10));
+    assert_eq!(unlimited.segment_calls(None), None);
     assert!(matches!(
         unlimited.check(&verdict(Verdict::Continue, true), "t1", false).unwrap(),
         Outcome::Run(_)
     ));
     let mut task = task(Some(15));
-    assert_eq!(task.segment_calls(10), 5);
+    assert_eq!(task.segment_calls(Some(10)), Some(5));
+    assert_eq!(task.segment_calls(None), Some(5));
     assert!(matches!(
         task.check(&verdict(Verdict::Continue, true), "t1", false).unwrap(),
         Outcome::Run(_)

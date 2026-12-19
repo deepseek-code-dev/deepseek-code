@@ -403,7 +403,7 @@ pub(super) fn mark_running(line: &mut Line) {
         .filter(|span| span.text == FINISHED_MARKER)
     {
         marker.text = RUNNING_MARKER.into();
-        marker.style = Style::TerminalDefault;
+        marker.style = Style::Muted;
     }
 }
 

@@ -2953,7 +2953,7 @@ cargo test --locked -p deepseek-code-cli --bin dcl status_commands
 
 改动范围：`crates/cli/src/terminal/live.rs`。
 
-1. 执行 `sleep 10`，标题前的 `●` 约每 0.6 秒亮灭一次，文字和输入框不移动。完成后固定为绿色 `●`，失败为红色。
+1. 执行 `sleep 10`，标题前的灰色 `●` 约每 0.6 秒亮灭一次，文字和输入框不移动。完成后固定为绿色 `●`，失败为红色。
 2. 紧凑全屏、普通模式和向上滚动的历史视图都会闪烁。圆点熄灭时点击标题仍能展开命令。
 3. 保存的记录和复制的正文不受闪烁影响。
 
@@ -3092,10 +3092,11 @@ cargo test --locked -p deepseek-code-cli --test super_agent checkpoint
 
 1. 两个模型的系统提示词和工具表逐字相同，后一个请求的消息以前一个请求的消息开头。Supervisor 读过的内容 Operator 直接可见，反之亦然。
 2. `OperatorStart`、`OperatorCheck` 的继续和纠偏结论在下一次模型请求前切换到 Operator。用完约定次数，或 Operator 停下报告时，加一条带改动摘要的说明并切回 Supervisor。Operator 调用这两个工具会被拒绝。
-3. 两个模型可以用不同协议。推理强度、输出上限各按自己的设置，上下文窗口取较小值。
-4. 压缩只产生文字摘要，不用只有一个模型能读的原生压缩。压缩后补发任务和当前角色。
-5. 回合中断时保存已用次数，下一轮由 Supervisor 接手。子代理的提示词不含两个角色的说明。
-6. 新会话的编辑工具按 Operator 的模型选择。
+3. `Check every` 设为 `off`（`callsPerCheck: null`）时中途不检查，只在 Operator 停下或用完预算时切回 Supervisor。
+4. 两个模型可以用不同协议。推理强度、输出上限各按自己的设置，上下文窗口取较小值。
+5. 压缩只产生文字摘要，不用只有一个模型能读的原生压缩。压缩后补发任务和当前角色。
+6. 回合中断时保存已用次数，下一轮由 Supervisor 接手。子代理的提示词不含两个角色的说明。
+7. 新会话的编辑工具按 Operator 的模型选择。
 
 ```bash
 cargo test --locked -p deepseek-code-core --lib orchestration::checkpoint

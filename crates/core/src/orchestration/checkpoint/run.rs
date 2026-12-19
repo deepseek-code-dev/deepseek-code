@@ -41,7 +41,8 @@ struct Side {
 struct Operator {
     segment: Segment,
     side: Side,
-    limit: u32,
+    /// `None` when there are no checks along the way and no budget.
+    limit: Option<u32>,
     /// The loop step last counted. `None` until the Operator's first call, so
     /// the rest of the batch that started it still belongs to the Supervisor.
     step: Option<usize>,
@@ -186,7 +187,7 @@ impl ToolLoopExecutor {
         report: Option<&str>,
     ) -> Result<Option<String>> {
         let due =
-            |operator: &Operator| report.is_some() || operator.segment.calls >= operator.limit;
+            |operator: &Operator| report.is_some() || operator.limit.is_some_and(|limit| operator.segment.calls >= limit);
         if !self.active_operator().is_some_and(due) {
             return Ok(None);
         }
