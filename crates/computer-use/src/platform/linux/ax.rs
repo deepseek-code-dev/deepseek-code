@@ -397,6 +397,13 @@ impl Target {
         let act = proxy(&self.conn, &self.obj, ACTION).await?;
         let available = actions(&act).await?;
         let (index, name) = select_action(&available, action)?;
+        // A pointer click puts the keyboard into a text field; the action alone
+        // does not in every toolkit (egui ignores it). Optional interface.
+        if self.editable && action.is_none() {
+            if let Ok(component) = proxy(&self.conn, &self.obj, "org.a11y.atspi.Component").await {
+                let _: Result<bool, _> = component.call("GrabFocus", &()).await;
+            }
+        }
         let ok: bool = act
             .call("DoAction", &(*index,))
             .await
