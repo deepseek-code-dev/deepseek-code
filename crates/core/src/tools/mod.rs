@@ -28,6 +28,7 @@ pub use read::allow_user_selected_file;
 pub(crate) mod search;
 mod sleep_guard;
 pub mod connections;
+pub mod repositories;
 pub(crate) mod ssh;
 pub mod tasks;
 pub mod cua_repl;
@@ -2043,6 +2044,13 @@ pub(crate) async fn tool_bash_async(
                 "blocked": true
             }));
         }
+    }
+    if let Some(message) = repositories::clone_notice(command, Path::new(cwd)) {
+        return Ok(serde_json::json!({
+            "error": message,
+            "is_error": true,
+            "blocked": true
+        }));
     }
     // A managed stdin pipe is an explicit opt-in and belongs to a background
     // task; ordinary and foreground calls keep their historical null stdin.

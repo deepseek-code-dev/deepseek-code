@@ -485,6 +485,13 @@ pub async fn handle(
             command_println!("{}", serde_json::to_string_pretty(runner.list())?);
             command_eprintln!("Effective command/HTTP/prompt lifecycle hooks from settings.json and .claude/settings[.local].json. PermissionDenied runs only after an auto-classifier rejection; retry:true is advice to the model, never approval.");
         }
+        "/repos" => {
+            let workspace = session
+                .store
+                .workspace(&session.id, &paths.data_dir.join("data/workspaces"))?;
+            let text = crate::repository_commands::run(&paths.data_dir, &workspace, argument)?;
+            command_println!("{}", text.trim_end());
+        }
         "/list-dir" => {
             ensure!(argument.is_empty(), "Usage: /list-dir");
             let workspace = session

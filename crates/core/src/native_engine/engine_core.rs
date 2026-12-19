@@ -1525,6 +1525,7 @@ impl QueryEngine {
                 crate::memory::MemoryConfig {
                     profile_enabled: false,
                     deploy_enabled: false,
+                    repositories_enabled: false,
                     ..Default::default()
                 }
             }

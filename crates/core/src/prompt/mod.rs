@@ -36,13 +36,14 @@ pub fn runtime_assistant_name(root: &Path) -> String {
 
 const BEHAVIOR: &str = include_str!("behavior.md");
 const MEMORY_GUIDANCE: &str = include_str!("memory.md");
-const SCOPE_GUIDANCE: [&str; 6] = [
+const SCOPE_GUIDANCE: [&str; 7] = [
     include_str!("global-memory.md"),
     include_str!("project-memory.md"),
     include_str!("team-memory.md"),
     include_str!("session-memory.md"),
     include_str!("profile-memory.md"),
     include_str!("deploy-memory.md"),
+    include_str!("repositories.md"),
 ];
 const SUBAGENT_GUIDANCE: &str = include_str!("subagent.md");
 
@@ -874,6 +875,7 @@ fn static_sections(memory: &MemoryConfig, name: &str) -> Vec<String> {
         memory.session_enabled,
         memory.profile_enabled,
         memory.deploy_enabled,
+        memory.repositories_enabled,
     ];
     for (template, enabled) in SCOPE_GUIDANCE.iter().zip(enabled) {
         if enabled {
@@ -1898,7 +1900,7 @@ mod tests {
         assert!(blocks[1].1 && blocks[1].0.contains("# Harness"));
         assert!(blocks[2].1 && blocks[2].0.contains("<behavior>"));
         assert!(blocks[3].1 && blocks[3].0.contains("<memory_guidance>"));
-        assert!(blocks[3].0.ends_with(include_str!("deploy-memory.md").trim()));
+        assert!(blocks[3].0.ends_with(include_str!("repositories.md").trim()));
         assert!(!blocks[4].1 && blocks[4].0.starts_with("<additional_instructions>"));
         assert!(blocks[4].0.contains("custom rule") && blocks[4].0.ends_with("Project instructions follow\n"));
         // A prompt without request-specific text has no dynamic tail at all.
@@ -1959,6 +1961,7 @@ mod tests {
                 session_enabled: mask & 8 != 0,
                 profile_enabled: mask & 16 != 0,
                 deploy_enabled: mask & 32 != 0,
+                repositories_enabled: mask & 64 != 0,
                 ..MemoryConfig::default()
             };
             for profile in [PromptProfile::Desktop, PromptProfile::Code] {

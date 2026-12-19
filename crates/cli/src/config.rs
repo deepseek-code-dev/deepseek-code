@@ -527,6 +527,7 @@ pub(crate) fn memory_switches(paths: &RuntimePaths) -> Result<Value> {
         "session_enabled": config.session_enabled,
         "profile_enabled": config.profile_enabled,
         "deploy_enabled": config.deploy_enabled,
+        "repositories_enabled": config.repositories_enabled,
     }))
 }
 
@@ -541,7 +542,8 @@ pub(crate) fn set_memory_switch(paths: &RuntimePaths, scope: &str, enabled: bool
         "session" => config.session_enabled = enabled,
         "profile" => config.profile_enabled = enabled,
         "deploy" => config.deploy_enabled = enabled,
-        _ => bail!("Expected global, project, team, session, profile, or deploy"),
+        "repositories" => config.repositories_enabled = enabled,
+        _ => bail!("Expected global, project, team, session, profile, deploy, or repositories"),
     }
     memory_files::save_config(&context, &config)
 }

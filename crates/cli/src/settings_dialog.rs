@@ -251,6 +251,7 @@ async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut Termina
         ("memory.session", "Session memory", on_off(memory.session_enabled)),
         ("memory.profile", "Profile memory", on_off(memory.profile_enabled)),
         ("memory.deploy", "Deployment memory", on_off(memory.deploy_enabled)),
+        ("memory.repositories", "Repository index", on_off(memory.repositories_enabled)),
         ("experience", "Experience", on_off(experience)),
         ("knowledge", "Project knowledge", on_off(knowledge)),
         ("theme", "Theme", display.theme.clone()),

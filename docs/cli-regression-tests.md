@@ -3104,3 +3104,20 @@ cargo test --locked -p deepseek-code-cli --test super_agent checkpoint
 cargo test --locked -p deepseek-code-core --lib orchestration::checkpoint
 cargo test --locked -p deepseek-code-cli --test super_agent checkpoint
 ```
+
+## 本机仓库列表（2026-12-18）
+
+改动范围：`crates/core/src/tools/repositories.rs`、`crates/core/src/prompt/repositories.md`、`crates/cli/src/repository_commands.rs`。列表存于 `<data_dir>/data/repositories.sqlite`，只有路径和去掉凭据的远程地址；分支、远程和是否存在都在显示时重新读磁盘。
+
+1. `dc-repos TEXT` 在内置 Brush 和系统 shell 中结果相同，可按名称、路径或 clone 地址查找，SSH 与 HTTPS 地址视为同一仓库。找不到时先扫描最多 5 秒，仍没有则退出码为 1。
+2. 已有本地仓库时，`git clone` 或 `gh repo clone` 第一次不执行，并返回本地路径；同一会话再次执行则放行。引号、here-document、`ssh` 参数里的 `git clone` 和克隆到临时目录的命令不受影响。
+3. Bash 结束后记录当前目录、命令中 `cd DIR` 与 `git -C DIR` 指向的仓库，以及新克隆的仓库。距上次扫描超过 6 小时才在后台重扫；临时数据目录不扫描。
+4. 远程地址中的用户名、密码和查询参数不写入数据库，也不显示。
+5. `/repos` 列出仓库；`scan`、`add DIR`、`ignore DIR`、`forget DIR` 分别扫描、添加目录、忽略目录和取消选择。更靠近仓库的选择优先。
+6. `/config` 的 Repository index 默认开启；关闭后提示词没有 `# Local repositories`，`dc-repos` 报告已关闭，`git clone` 不再拦截。
+
+```bash
+cargo test --locked -p deepseek-code-core --lib repositories
+cargo test --locked -p deepseek-code-cli --bin dcl repository_commands
+cargo test --locked -p deepseek-code-cli --test tools_cli config_memory_switches
+```

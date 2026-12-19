@@ -71,6 +71,8 @@ pub struct MemoryConfig {
     pub session_enabled: bool,
     pub profile_enabled: bool,
     pub deploy_enabled: bool,
+    /// The index of Git repositories on this machine.
+    pub repositories_enabled: bool,
     pub search_top_k: usize,
     pub compression_threshold_tokens: usize,
     pub min_importance_threshold: f64,
@@ -97,6 +99,7 @@ impl Default for MemoryConfig {
             session_enabled: true,
             profile_enabled: true,
             deploy_enabled: true,
+            repositories_enabled: true,
             search_top_k: 5,
             compression_threshold_tokens: 2_500_000,
             min_importance_threshold: 0.3,

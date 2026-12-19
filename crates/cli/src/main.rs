@@ -33,6 +33,7 @@ mod server_account;
 mod agent_commands;
 mod alias_panel;
 mod connection_panel;
+mod repository_commands;
 mod alias_submission;
 mod args;
 mod background_commands;

@@ -718,6 +718,17 @@ impl ToolLoopExecutor {
         };
         if let Ok(value) = result.as_mut() {
             if tool_name == "Bash" {
+                if let Some(root) = self
+                    .search_config_path
+                    .as_deref()
+                    .and_then(crate::data_layout::data_root_of)
+                {
+                    crate::tools::repositories::after_command(
+                        root,
+                        tool_input["command"].as_str().unwrap_or_default(),
+                        std::path::Path::new(value["cwd"].as_str().unwrap_or(cwd)),
+                    );
+                }
                 if let Some(ctx) = &brush_mcp_handle {
                     let images = ctx.take_images();
                     if !images.is_empty() {

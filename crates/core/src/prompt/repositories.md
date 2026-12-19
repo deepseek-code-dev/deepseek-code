@@ -1,0 +1,2 @@
+# Local repositories
+DeepSeek Code keeps an index of the Git repositories on this machine. Before cloning a repository, or when you need the source of a dependency or a related project, run `dc-repos TEXT` in Bash, where TEXT is part of a name, path or clone URL. It prints matching local paths with their branch and remotes. Use that checkout and keep its uncommitted work. Clone only when nothing matches, the user asks for a new copy, or the task needs a separate one.

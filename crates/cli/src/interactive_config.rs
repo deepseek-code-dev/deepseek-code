@@ -4749,7 +4749,7 @@ mod tests {
         assert_eq!(memory_status(&paths, &session.id, Some("deploy")).unwrap(), "deploy: false");
         assert!(handle("/config memory team invalid", &paths, &mut session, &mut input).await.is_err());
         assert_eq!(config::memory_switches(&paths).unwrap(), serde_json::json!({
-            "global_enabled": false, "project_enabled": true, "team_enabled": true, "session_enabled": true, "profile_enabled": false, "deploy_enabled": false,
+            "global_enabled": false, "project_enabled": true, "team_enabled": true, "session_enabled": true, "profile_enabled": false, "deploy_enabled": false, "repositories_enabled": true,
         }));
         assert!(memory_status(&paths, &session.id, None).unwrap().contains("no bound team"));
         session.close().await.unwrap();
@@ -5029,7 +5029,7 @@ async fn settings_menu(
             let words = value.split_whitespace().collect::<Vec<_>>();
             match words.as_slice() {
                 [] => command_eprintln!("{}", memory_status(paths, &session.id, None)?),
-                [scope] | [scope, "on" | "off"] if matches!(*scope, "global" | "project" | "team" | "session" | "profile" | "deploy") => {
+                [scope] | [scope, "on" | "off"] if matches!(*scope, "global" | "project" | "team" | "session" | "profile" | "deploy" | "repositories") => {
                     if let Some(state) = words.get(1) {
                         config::set_memory_switch(paths, scope, *state == "on")?;
                     }

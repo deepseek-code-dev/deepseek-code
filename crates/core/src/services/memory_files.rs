@@ -118,6 +118,9 @@ pub fn initialize_startup_indexes(context: &ServiceContext, shard: &SessionDb) -
             tracing::warn!(%error, "Could not initialize deployment memory");
         }
     }
+    if config.repositories_enabled {
+        crate::tools::repositories::refresh_in_background(&root);
+    }
     if config.profile_enabled {
         let path = profile_path(&root);
         if let Err(error) = crate::memory::files::ensure_empty_index(&root, path.parent().unwrap())

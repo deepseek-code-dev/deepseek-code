@@ -747,13 +747,14 @@ pub fn run_dc_tool_from_env(tool: &str, args: &[String]) -> i32 {
 /// under `<data_dir>/state/tool-shims/` forwarding to `<dcl> tool <name>` for
 /// non-`brush` shells (bash, zsh, Git Bash, PowerShell, cmd).
 /// The commands a system shell gets, and the arguments that run them.
-const SHIMS: [(&str, &str); 6] = [
+const SHIMS: [(&str, &str); 7] = [
     ("dc-glob", "tool glob"),
     ("dc-read", "tool read"),
     ("rg", "tool rg"),
     ("dc-todo-read", "brush --command dc-todo-read"),
     ("dc-todo-write", "brush --command dc-todo-write"),
     ("dc-vault", "brush --command dc-vault"),
+    ("dc-repos", "brush --command dc-repos"),
 ];
 
 /// Runs one built-in command: `dcl brush --command NAME [ARGS...]`.
@@ -1158,19 +1159,20 @@ impl<SE: brush_core::ShellExtensions> Builtin<SE> for McpToolBuiltin {
     }
 }
 
-/// In-process `brush` builtin for the session todo list (`dc-todo-read`,
-/// `dc-todo-write`), backed by the same store as `TodoRead`/`TodoWrite`.
-struct DcTodoBuiltin {
+/// In-process `brush` builtin for `dc-repos` and for the session todo list
+/// (`dc-todo-read`, `dc-todo-write`), which uses the store of `TodoRead`/`TodoWrite`.
+struct DcHostBuiltin {
     args: Vec<String>,
 }
 
-impl ParseArgs for DcTodoBuiltin {
+impl ParseArgs for DcHostBuiltin {
     fn content(
         name: &str,
         _content_type: ContentType,
         _options: &ContentOptions,
     ) -> std::result::Result<String, brush_core::Error> {
         Ok(match name {
+            super::repositories::COMMAND => super::repositories::USAGE,
             super::brush_todo::READ_COMMAND => super::brush_todo::READ_USAGE,
             _ => super::brush_todo::WRITE_USAGE,
         }
@@ -1184,7 +1186,7 @@ impl ParseArgs for DcTodoBuiltin {
     }
 }
 
-impl<SE: brush_core::ShellExtensions> Builtin<SE> for DcTodoBuiltin {
+impl<SE: brush_core::ShellExtensions> Builtin<SE> for DcHostBuiltin {
     type Error = brush_core::Error;
 
     async fn execute(
@@ -1192,6 +1194,12 @@ impl<SE: brush_core::ShellExtensions> Builtin<SE> for DcTodoBuiltin {
         context: ExecutionContext<'_, SE>,
     ) -> std::result::Result<ExecutionResult, Self::Error> {
         let name = context.command_name.clone();
+        if name == super::repositories::COMMAND {
+            let (stdout, stderr, code) = super::repositories::run(&self.args);
+            let _ = context.stdout().write_all(stdout.as_bytes());
+            let _ = context.stderr().write_all(stderr.as_bytes());
+            return Ok(ExecutionResult::new(code as u8));
+        }
         let (stdout, stderr, code) = super::brush_todo::run(&name, &self.args, || {
             let mut buf = Vec::new();
             context
@@ -1226,6 +1234,7 @@ fn mcp_command_names_for_shell(
                 && !DC_TOOL_BUILTINS.contains(&name.as_str())
                 && name != vault_builtin::NAME
                 && name != super::brush_rg::COMMAND
+                && name != super::repositories::COMMAND
                 && !super::brush_todo::COMMANDS.contains(&name.as_str())
         })
         .collect()
@@ -1442,10 +1451,11 @@ async fn build_brush_shell(
         builder = builder.builtin(name, Registration::of::<DcToolBuiltin>());
     }
     builder = builder.builtin(super::brush_rg::COMMAND, Registration::of::<RgBuiltin>());
+    builder = builder.builtin(super::repositories::COMMAND, Registration::of::<DcHostBuiltin>());
     // Only a shell running for a session has a todo list to read or replace.
     if super::brush_todo::current().is_some() {
         for name in super::brush_todo::COMMANDS {
-            builder = builder.builtin(name, Registration::of::<DcTodoBuiltin>());
+            builder = builder.builtin(name, Registration::of::<DcHostBuiltin>());
         }
     }
     for name in mcp_command_names_for_shell(&existing, &bundled) {
