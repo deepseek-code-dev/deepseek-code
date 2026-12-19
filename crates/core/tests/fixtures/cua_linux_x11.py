@@ -293,11 +293,14 @@ def desktop(binary, chrome):
             wait_for(lambda: result.exists() and result.stat().st_size)
             actual = result.read_text()
             print('independent Gtk.Entry.get_text', name, actual)
-            assert actual == ('BlueTest42' if not writable and name == 'Beta' else 'Initial' + name)
+            typed = {'NoAX': 'Typed 中文, Ok! 试试'}
+            if not writable:
+                typed['Beta'] = 'BlueTest42'
+            assert actual == typed.get(name, 'Initial' + name)
         for name, expected in [('NoAX', 'Vault-Test_42!'), ('Beta', 'Vault-Test_42!'), ('Alpha', '')]:
             assert Path('secret-' + name).read_text() == expected, name
         print('independent GTK events:', Path('events').read_text().splitlines())
-        assert Path('events').read_text().splitlines() == ['Alpha', 'Alpha', 'Beta']
+        assert Path('events').read_text().splitlines() == ['NoAX', 'Alpha', 'Alpha', 'Beta']
         verify_images(home, chrome)
     finally:
         for p in reversed(processes):

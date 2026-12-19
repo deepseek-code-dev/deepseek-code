@@ -15,6 +15,7 @@ use deepseek_code_toolscript::{
 #[cfg(not(target_os = "linux"))]
 use once_cell::sync::OnceCell;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -303,12 +304,15 @@ struct Screenshots {
     latest: Option<ScreenshotPayload>,
     kept: Vec<ScreenshotPayload>,
     last_frame: Option<(Value, Vec<u8>)>,
+    /// Window arguments of the last input that nothing has looked at since.
+    unseen_input: Option<Value>,
 }
 
 impl Screenshots {
     fn start_call(&mut self) {
         self.latest = None;
         self.kept.clear();
+        self.unseen_input = None;
     }
 
     fn attach(&mut self, shot: ScreenshotPayload, keep: bool) {
@@ -334,6 +338,24 @@ fn without_nulls(value: Value) -> Value {
     }
 }
 
+/// Tools that can change what the window shows.
+const INPUT_TOOLS: [&str; 7] = [
+    "click",
+    "perform_secondary_action",
+    "scroll",
+    "drag",
+    "type_text",
+    "press_key",
+    "set_value",
+];
+/// Longest list of control changes reported after the last input of a call.
+const MAX_AFTER_INPUT_CHARS: usize = 4_000;
+
+/// Set by a Vault fill until the model looks at a window again: the value may
+/// still be readable on screen, so nothing is captured on its own meanwhile.
+static VAULT_FILLED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone)]
 struct CuaToolHandler {
     session: Arc<CuaSession>,
     screenshots: Arc<Mutex<Screenshots>>,
@@ -395,6 +417,74 @@ impl CuaToolHandler {
             shots.attach(shot, keep);
         }
         Ok(value)
+    }
+
+    /// Look at the window after the last input of a call, unless the script did
+    /// so itself: changed controls as text, or the path of a saved screenshot
+    /// for a window without controls. The image itself is never attached.
+    async fn after_input(&self) -> Option<String> {
+        let target = self.screenshots.lock().unwrap().unseen_input.take()?;
+        if VAULT_FILLED.load(Ordering::Relaxed) {
+            return None;
+        }
+        let before = self.screenshots.lock().unwrap().last_frame.clone();
+        let mut args = target;
+        args["include_ax"] = json!(false);
+        args["include_screenshot"] = json!(true);
+        let frame = self
+            .wait_for_still_frame(
+                &args,
+                Duration::from_millis(SETTLE_CHANGE_MS),
+                Duration::from_millis(SETTLE_TIMEOUT_MS),
+            )
+            .await;
+        let (shot, moving) = match frame {
+            Ok((res, still)) => {
+                args["window_id"] = res.value["window_id"].clone();
+                (res.screenshot, !still)
+            }
+            Err(deepseek_code_computer_use::CuaError::PermissionDenied(_)) => (None, false),
+            Err(err) => return Some(format!("[After the last input: {err}]")),
+        };
+        let changed = match (&shot, &before) {
+            (Some(shot), Some((window, png))) if *window == args["window_id"] => {
+                Some(*png != shot.png_bytes)
+            }
+            _ => None,
+        };
+        let state = match (changed, moving) {
+            (_, true) => "still changing",
+            (Some(true), _) => "changed",
+            (Some(false), _) => "no visible change",
+            (None, _) => "settled",
+        };
+        args["include_ax"] = json!(true);
+        args["include_screenshot"] = json!(false);
+        let tree = self.session.dispatch_tool("get_app_state", &args);
+        let tree = tokio::time::timeout(Duration::from_secs(4), tree).await;
+        let controls = match tree {
+            Ok(Ok(res)) if res.value["element_count"].as_u64().unwrap_or(0) > 0 => {
+                res.value["rendered_tree"].as_str().map(str::to_owned)
+            }
+            _ => None,
+        };
+        let report = match controls {
+            Some(tree) if tree.chars().count() <= MAX_AFTER_INPUT_CHARS => {
+                format!("[Window after the last input: {state}. Controls:]\n{}", tree.trim_end())
+            }
+            Some(_) => format!(
+                "[Window after the last input: {state}. Many controls changed; use findElements or getAXState.]"
+            ),
+            None => {
+                let path = save_screenshot(shot.as_ref()?).ok()?.0;
+                format!("[Window after the last input: {state}. Screenshot saved, not attached: {path}. Read it only if you need to see it.]")
+            }
+        };
+        if let Some(shot) = shot {
+            self.screenshots.lock().unwrap().last_frame =
+                Some((args["window_id"].clone(), shot.png_bytes));
+        }
+        Some(report)
     }
 
     /// The frame must differ from the last one shown, unless nothing changes for
@@ -490,8 +580,17 @@ impl ToolCallHandler for CuaToolHandler {
         }
 
         let result = if request.name == "get_app_state" {
+            self.screenshots.lock().unwrap().unseen_input = None;
+            VAULT_FILLED.store(false, Ordering::Relaxed);
             self.observe(request.args).await
         } else {
+            if INPUT_TOOLS.contains(&request.name.as_str()) {
+                let mut target = json!({ "app": request.args["app"] });
+                if let Some(id) = request.args.get("window_id") {
+                    target["window_id"] = id.clone();
+                }
+                self.screenshots.lock().unwrap().unseen_input = Some(target);
+            }
             let res = self.session.dispatch_tool(&request.name, &request.args).await;
             res.map(|res| {
                 if let Some(shot) = res.screenshot {
@@ -519,31 +618,37 @@ impl ToolCallHandler for CuaToolHandler {
     }
 }
 
+/// Save a screenshot and return its path and media type.
+fn save_screenshot(shot: &ScreenshotPayload) -> Result<(String, String)> {
+    let directory = crate::data_layout::DataLayout::from_root(
+        &crate::runtime::resolve_default_data_dir()?,
+    )
+    .screenshots();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&shot.png_bytes);
+    let (path, mime) = super::screenshot_file::save(&directory, &b64)?;
+    Ok((path, mime.to_string()))
+}
+
 pub struct CuaReplRuntime {
-    session: Arc<CuaSession>,
+    handler: CuaToolHandler,
     repl: ReplSession,
-    screenshots: Arc<Mutex<Screenshots>>,
 }
 
 impl CuaReplRuntime {
     pub fn new(session: Arc<CuaSession>) -> Result<Self> {
-        let screenshots = Arc::new(Mutex::new(Screenshots::default()));
-        let handler = Arc::new(CuaToolHandler {
-            session: session.clone(),
-            screenshots: screenshots.clone(),
-        });
-        let limits = ToolScriptLimits::default();
-        let repl = ReplSession::new(handler, limits, Some(CUA_PRELUDE_JS.to_string()))
-            .map_err(|e| anyhow!("failed to initialize CUA QuickJS REPL: {e}"))?;
-        Ok(Self {
+        let handler = CuaToolHandler {
             session,
-            repl,
-            screenshots,
-        })
+            screenshots: Arc::default(),
+        };
+        let limits = ToolScriptLimits::default();
+        let tools = Arc::new(handler.clone());
+        let repl = ReplSession::new(tools, limits, Some(CUA_PRELUDE_JS.to_string()))
+            .map_err(|e| anyhow!("failed to initialize CUA QuickJS REPL: {e}"))?;
+        Ok(Self { handler, repl })
     }
 
     pub async fn eval(&self, code: &str, timeout_ms: Option<u64>) -> Result<Value> {
-        self.screenshots.lock().unwrap().start_call();
+        self.handler.screenshots.lock().unwrap().start_call();
         let timeout = timeout_ms.map(Duration::from_millis);
         match self
             .repl
@@ -552,21 +657,16 @@ impl CuaReplRuntime {
         {
             Ok(outcome) => {
                 let shots: Vec<ScreenshotPayload> = {
-                    let mut shots = self.screenshots.lock().unwrap();
+                    let mut shots = self.handler.screenshots.lock().unwrap();
                     let latest = shots.latest.take();
                     shots.kept.drain(..).chain(latest).collect()
                 };
                 let mut paths: Vec<String> = Vec::new();
                 let mut mime_type: Option<String> = None;
                 for shot in shots {
-                    let directory = crate::data_layout::DataLayout::from_root(
-                        &crate::runtime::resolve_default_data_dir()?,
-                    )
-                    .screenshots();
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(&shot.png_bytes);
-                    let (saved_path, saved_mime) = super::screenshot_file::save(&directory, &b64)?;
+                    let (saved_path, saved_mime) = save_screenshot(&shot)?;
                     paths.push(saved_path);
-                    mime_type = Some(saved_mime.to_string());
+                    mime_type = Some(saved_mime);
                 }
                 let mut result = json!({
                     "success": true,
@@ -585,6 +685,12 @@ impl CuaReplRuntime {
                         result["kept_screenshot_paths"] = json!(paths);
                     }
                 }
+                // A named type keeps the desktop futures out of the caller's `Send` check.
+                let report: futures::future::BoxFuture<'_, Option<String>> =
+                    Box::pin(self.handler.after_input());
+                if let Some(report) = report.await {
+                    result["after_input"] = json!(report);
+                }
                 Ok(result)
             }
             Err(err) => Ok(json!({
@@ -596,8 +702,8 @@ impl CuaReplRuntime {
     }
 
     pub async fn reset(&self) -> Result<Value> {
-        *self.screenshots.lock().unwrap() = Screenshots::default();
-        self.session.reset().await;
+        *self.handler.screenshots.lock().unwrap() = Screenshots::default();
+        self.handler.session.reset().await;
         self.repl
             .reset()
             .await
@@ -703,11 +809,11 @@ pub fn definitions() -> Vec<ToolDefinition> {
             description: "Run stateful JavaScript inside an embedded QuickJS REPL bound to native cross-platform Computer Use (`cua.*`). Load the `computer-use` skill before first use.\n\
 Plain JavaScript (ES2020+, top-level await, JSON/Math/RegExp/data processing) also runs directly inside this isolated sandbox (no filesystem, network, or process access).\n\
 Every call is a model round trip of several seconds, while one UI step takes well under a second. Put all steps you can already predict in one call, such as known clicks, typing and the check at the end; stop to look only when the next step depends on what appears.\n\
-After an action use `await app.getScreenshot({settle:true})`: it waits until the window reacts and stops changing, so do not guess `cua.sleep` times. Raise `changeMs` (default 300) for slow actions and `timeoutMs` (default 2000) for long animations. Add `keep:true` to also attach an intermediate screenshot; otherwise only the last one is attached.\n\
+If the script ends with input and does not look itself, the result reports the window after the last input: changed controls as text, or the path of a saved screenshot (not attached; `Read` it only if you need to see it). When you already know you must see the result, end with `await app.getScreenshot({settle:true})`, which attaches the image: it waits until the window reacts and stops changing, so do not guess `cua.sleep` times. Raise `changeMs` (default 300) for slow actions and `timeoutMs` (default 2000) for long animations. Add `keep:true` to also attach an intermediate screenshot; otherwise only the last one is attached.\n\
 Use `cua.diagnostics()` (check OS permissions & screen lock), `cua.listApps()` (returns `{ apps: [...] }`), `cua.listWindows(app)` (returns `{ windows: [...] }`), `cua.sleep(ms)` (or `setTimeout`), `var app = await cua.getApp(name, { windowId? })`, `await app.listWindows()`, `await app.getAXState(opts?)` (fast, no screenshot; returns `rendered_tree`; options `disableDiffing: true` for the full tree instead of a diff against the last snapshot, `textLimit: <chars>|'max'` to keep long element text such as a terminal's contents, `maxTreeNodes`, `maxTreeDepth`), `await app.findElements(query)` (check enabled and actions), `await app.getScreenshot()` (preserves indexes for the same window; returns `window_id`, `window_bounds`, `screenshot_size`, `notes`), `await app.click(elementIndex)`, `await app.setValue(elementIndex, text)`, `await app.typeText(text)`, `await app.pressKey(key)`, `await app.scroll(dir)`, `await app.drag(...)`, and `await app.waitForSettledState()`.\n\
 If AX cannot target a control, take `await app.getScreenshot()` then `await app.clickScreenshot([x,y])` with pixels of the attached image (`screenshot_size`; pass `{width,height}` only if you read the point at another size). One screenshot serves several clicks while the window keeps its size and position. `click([x,y])` uses window units, not Retina pixels.\n\
 For authorized native passwords on macOS and Linux X11 only, use exactly `cua.fillFromVault()` with top-level vault and target (see dc-vault). This is a fixed host action, not JavaScript. Never type or paste a secret.\n\
-On Linux, pass top-level display (trusted local X11 only, e.g. ':77'). Omit to reuse the selection (initially DISPLAY); changing it clears JS and AX state. Check diagnostics, listWindows(String(pid)), then getApp(String(pid), {windowId: chosen.window_id}). Pointer input brings the window to the front first; the target point must not be covered. No global keyboard fallback. If one step needs `xdotool`, such as typing into an app without controls, return to `cua_js` for the next one.\n\
+On Linux, pass top-level display (trusted local X11 only, e.g. ':77'). Omit to reuse the selection (initially DISPLAY); changing it clears JS and AX state. Check diagnostics, listWindows(String(pid)), then getApp(String(pid), {windowId: chosen.window_id}). Pointer and keyboard input bring the window to the front first and stop if it loses the focus; a target point must not be covered. `typeText` types into the focused control (`\\n` presses Enter) and `pressKey` takes combinations such as 'Ctrl+C', so `xdotool` is not needed.\n\
 On Windows, you can isolate GUI work off-screen without disturbing the user's primary desktop via `await cua.createDesktop()`, `await cua.launchInDesktop('mspaint.exe')`, and `await cua.closeDesktop()`.\n\
 Top-level `var` bindings live in this worker only. After restart, reset or timeout, rebind app variables with `cua.getApp` and refresh AX indexes. For stale targets list windows again. `delivered` means input was sent, not that the UI changed: observe before retrying, and stop on disabled controls. Use `nodeRepl.write(value)` for concise output. The latest screenshot is attached with its saved path.".to_string(),
             input_schema: json!({
@@ -786,6 +892,7 @@ async fn fill_from_vault(input: &Value) -> Result<Value> {
         .as_str()
         .ok_or_else(|| anyhow!("Missing Vault reference"))?;
     let refs = super::vault::current().ok_or_else(|| anyhow!("No foreground Vault access"))?;
+    VAULT_FILLED.store(true, Ordering::Relaxed);
     let filled = fill_secure_field(target, || refs.resolve_exact(reference).ok()).await?;
     #[cfg(target_os = "macos")]
     let message = {
@@ -966,6 +1073,10 @@ pub fn format_cua_result_text(value: &Value, include_screenshot_path: bool) -> O
         }
     }
 
+    if let Some(report) = obj.get("after_input").and_then(Value::as_str) {
+        sections.push(report.to_owned());
+    }
+
     let kept = obj.get("kept_screenshot_paths").and_then(Value::as_array);
     for path in kept
         .into_iter()
@@ -1131,6 +1242,32 @@ mod tests {
         assert!(text.contains("\"delivered\":true"), "{text}");
         assert!(!text.contains("null"), "{text}");
         assert!(!result.as_object().unwrap().contains_key("screenshot_path"), "{result}");
+    }
+
+    #[tokio::test]
+    async fn input_without_a_look_reports_the_controls_and_attaches_no_image() {
+        let rt = CuaReplRuntime::new(Arc::new(CuaSession::new(Arc::new(StubBackend)))).unwrap();
+        let run = |code: &'static str| rt.eval(code, None);
+        let typed = run("var app = await cua.getApp('DemoApp'); await app.typeText('hi');")
+            .await
+            .unwrap();
+        let text = format_cua_result_text(&typed, true).unwrap();
+        assert!(text.contains("[Window after the last input:"), "{text}");
+        assert!(text.contains("button"), "{text}");
+        assert!(typed.get("screenshot_path").is_none(), "{typed}");
+        // The second report only says what changed since the first.
+        let again = run("await app.pressKey('Enter');").await.unwrap();
+        let again = again["after_input"].as_str().unwrap().to_owned();
+        assert!(again.contains("no accessibility tree changes"), "{again}");
+        // A script that looks itself, or sends no input, gets no report.
+        for code in ["await app.click(0); await app.getAXState();", "return 1"] {
+            let looked = run(code).await.unwrap();
+            assert!(looked.get("after_input").is_none(), "{looked}");
+        }
+        // Nothing is captured while a filled password may still be readable.
+        VAULT_FILLED.store(true, Ordering::Relaxed);
+        let hidden = run("await app.pressKey('Enter');").await.unwrap();
+        assert!(hidden.get("after_input").is_none(), "{hidden}");
     }
 
     #[test]

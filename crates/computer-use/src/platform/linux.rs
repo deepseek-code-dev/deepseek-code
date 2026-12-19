@@ -337,16 +337,22 @@ impl PlatformBackend for LinuxBackend {
         .await
     }
 
-    async fn type_text(&self, _: &TypeTextRequest) -> CuaResult<ActionOutcome> {
-        Err(CuaError::Unsupported(
-            "Use setValue on a verified AT-SPI2 editable element".into(),
-        ))
+    async fn type_text(&self, req: &TypeTextRequest) -> CuaResult<ActionOutcome> {
+        let req = req.clone();
+        let typed = req.text.chars().count();
+        self.x11(move |x| x.type_text(&req.app, req.window_id.as_deref(), &req.text))
+            .await?;
+        Ok(delivered(&format!(
+            "typed {typed} characters into the focused control of the window"
+        )))
     }
 
-    async fn press_key(&self, _: &PressKeyRequest) -> CuaResult<ActionOutcome> {
-        Err(CuaError::Unsupported(
-            "Linux global keyboard input is not window-directed".into(),
-        ))
+    async fn press_key(&self, req: &PressKeyRequest) -> CuaResult<ActionOutcome> {
+        let req = req.clone();
+        let summary = format!("pressed {}", req.key);
+        self.x11(move |x| x.press_key(&req.app, req.window_id.as_deref(), &req.key))
+            .await?;
+        Ok(delivered(&summary))
     }
 
     async fn set_value(

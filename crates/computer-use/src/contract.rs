@@ -460,6 +460,21 @@ pub fn truncate_text(text: &str, limit: TextLimit) -> String {
     }
 }
 
+/// A terminal's newest output is at its end, and a screen holds more than a
+/// label: keep the last part, four times the usual length.
+fn terminal_tail(text: &str, limit: TextLimit) -> String {
+    let TextLimit::Chars(limit) = limit else {
+        return text.to_owned();
+    };
+    let limit = limit.saturating_mul(4);
+    let total = text.chars().count();
+    if total <= limit {
+        return text.to_owned();
+    }
+    let tail: String = text.chars().skip(total - limit).collect();
+    format!("(first {} characters left out)…{tail}", total - limit)
+}
+
 pub fn render_ax_tree(elements: &[ElementNode], text_limit: TextLimit, truncated: bool) -> String {
     let mut lines = Vec::with_capacity(elements.len() + 1);
     for node in elements {
@@ -471,7 +486,11 @@ pub fn render_ax_tree(elements: &[ElementNode], text_limit: TextLimit, truncated
         }
         if let Some(val) = &node.value {
             if !node.is_password && !val.is_empty() {
-                let shown = truncate_text(val, text_limit);
+                let shown = if node.role.eq_ignore_ascii_case("terminal") {
+                    terminal_tail(val, text_limit)
+                } else {
+                    truncate_text(val, text_limit)
+                };
                 line.push_str(&format!(" value={shown:?}"));
             }
         }

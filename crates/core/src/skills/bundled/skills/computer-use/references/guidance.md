@@ -9,6 +9,11 @@
   await tap([360, 40]);
   ```
   Stop batching when the next step depends on what appears, or before anything hard to undo.
+- **Type and confirm in one go**:
+  ```js
+  await app.clickScreenshot([300, 650]); await app.typeText('make test\n'); await app.getScreenshot({ settle: true });
+  ```
+- **Terminal contents**: read text instead of a picture. If the terminal runs tmux, `tmux capture-pane -p -t <session>` in Bash returns it. Without tmux (it is not part of Windows and often not installed elsewhere; do not install it for this), try `getAXState({ textLimit: 'max' })`, then a screenshot.
 - **Do not guess delays**: `getScreenshot({ settle: true })` returns as soon as the window has reacted and is still. `settled: false` means it was still changing at `timeoutMs`. For slow work such as a connection, raise `changeMs`.
 - **Prefer AX over screenshots**: `await app.getAXState()` is fast and token-light. Use `getScreenshot()` or `getAXStateAndScreenshot()` only when visual verification or pixel coordinates are needed.
 - **Leverage AX tree diffing**: subsequent `getAXState()` calls on the same window return only added/removed lines (`+`/`-`) or `(no accessibility tree changes)`. A screenshot of that same window preserves indices. On a window change or stale index, request `getAXState({ disableDiffing: true })` on the intended window.
@@ -28,7 +33,7 @@
 ## Linux Specifics
 - **Apps without controls**: many apps expose no AX tree. `getAXState()` then returns `element_count: 0` with a screenshot attached; continue with `clickScreenshot([x, y])`.
 - **Focus**: click, scroll and drag bring the window to the front themselves, so no `xdotool windowactivate` or `wmctrl` is needed. If it reports that the window was not focused, look for a dialog of the same app with `listWindows()`.
-- **Keyboard**: `typeText` and `pressKey` are not available. Use `setValue` on an editable element. Only where there is none, use `xdotool` for that typing step.
+- **Keyboard**: `typeText` and `pressKey` go to the focused control, so click it first in the same call. In `typeText`, `\n` presses Enter and `\t` presses Tab; one call takes up to 2000 characters. Prefer `setValue` for long text in an editable element. Typing stops when the window loses the focus and says how much was typed: look before you continue, and never replay the whole text. Desktop shortcuts such as `Super+…` and `Alt+Tab` are refused.
 
 ## Windows Specifics
 - **Isolated background desktop**: use `await cua.createDesktop()` + `await cua.launchInDesktop('notepad.exe')` to automate classic Win32/WPF apps without disturbing the user's primary desktop, and always clean up with `await cua.closeDesktop({ terminateProcesses: true })`.

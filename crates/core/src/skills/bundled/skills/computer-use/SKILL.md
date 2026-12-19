@@ -10,7 +10,7 @@ Control native desktop apps on macOS, Windows, and Linux using DeepSeek Code's n
 ## Core Rules
 
 1. **Load only if missing**: if `cua_js` is available, call it directly, including after compaction. Otherwise `ToolLoad({"names": ["computer_use"]})` loads `cua_js` and `cua_js_reset`. Only load `computer_control` when legacy global screen-coordinate input or full-screen screenshots are explicitly requested.
-2. **Use `cua_js` for UI actions**: do not bypass `cua_js` with `Bash` (`osascript`, AppleScript, `screencapture`, System Events) unless the user explicitly asks for shell diagnostics. On Linux this includes `xdotool`, `wmctrl`, `import` and `scrot`. If one step does need such a command, for example typing into an app that exposes no controls, return to `cua_js` for the next step.
+2. **Use `cua_js` for UI actions**: do not bypass `cua_js` with `Bash` (`osascript`, AppleScript, `screencapture`, System Events) unless the user explicitly asks for shell diagnostics. On Linux this includes `xdotool`, `wmctrl`, `import` and `scrot`: `typeText`, `pressKey` and screenshots work for every X11 window, also without controls.
 3. **Prefer purpose-built tools first**: if a dedicated CLI, API, or file tool can complete the task directly without GUI interaction, prefer it.
 4. **State belongs to the running worker**: top-level `var` bindings survive calls, not worker restarts (including idle exit), resets or script timeouts. After a fresh start, rebind with `cua.getApp` and refresh the target window's AX tree. Reloading tools does not recover variables.
 
@@ -26,7 +26,8 @@ Control native desktop apps on macOS, Windows, and Linux using DeepSeek Code's n
    - `cua.listApps()` returns `{ apps: AppSummary[], platform: string }` (an object, **not** an array — iterate `res.apps`).
    - `var app = await cua.getApp("TextEdit")` binds the app (and on macOS launches it in the background if not yet open).
 3. **Batch deterministic actions + state observation**:
-   - Combine deterministic actions and the trailing `await app.getAXState()` in one `cua_js` call to minimize round trips.
+   - Put every step you can predict in one `cua_js` call: click, type, press Enter, wait, look. Splitting "type" and "look" into two calls doubles the time.
+   - A script that ends with input needs no separate look: the result lists the controls that changed. For a window without controls it gives the path of a saved screenshot and whether the window changed. That image is not sent to you; `Read` it only if you need to see it.
    - `getAXState()` returns a compact **diff** against the previous AX tree by default; pass `{ disableDiffing: true }` only when you need a fresh full tree (or after a screenshot-only call).
    - Use `await app.findElements("query")` to locate elements. Check `enabled` and `actions`; do not click through a disabled control. If a window disappeared, refresh `app.listWindows()` rather than reusing its ID.
    - Use `await app.getScreenshot()` or `await app.getAXStateAndScreenshot()` for visual confirmation. Reuse the attached screenshot's saved path instead of recapturing or changing settings just to obtain an image.

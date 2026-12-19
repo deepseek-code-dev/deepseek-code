@@ -181,6 +181,20 @@ async fn isolated_linux_x11() {
     let wrong = fill(noax, window, "/usr/bin/other").await.unwrap_err();
     assert!(wrong.contains("executable"), "{wrong}");
     assert!(!fill(noax, window, python).await.unwrap());
+    // Click, type and press keys in one script, in a window without any controls.
+    let script = "var h = s.height; await missing.clickScreenshot([60, h - 46]); await missing.pressKey('Ctrl+A'); \
+        await missing.typeText('Typed 中文, Ok! 试试'); await missing.pressKey('Shift+Tab'); await missing.pressKey('Enter');";
+    let typed = call(None, script).await;
+    assert_eq!(typed["success"], true, "{typed}");
+    assert!(typed.get("screenshot_path").is_none(), "{typed}");
+    let report = typed["after_input"].as_str().unwrap();
+    println!("after input: {report}");
+    assert!(report.contains("changed") && report.contains("not attached"));
+    let path = report.split("attached: ").nth(1).unwrap().split(". Read").next().unwrap();
+    assert!(std::path::Path::new(path).exists(), "{path}");
+    for (key, reason) in [("Super+L", "desktop"), ("Alt+Tab", "desktop"), ("Nope", "unknown key")] {
+        rejected(&format!("await missing.pressKey('{key}')"), reason).await;
+    }
     let mismatch = run(&format!(
         "return await (await cua.getApp('{other}')).getAXState()"
     ))
@@ -322,7 +336,6 @@ async fn isolated_linux_x11() {
     run("return (await alpha.click([2,2])).delivered").await;
     assert!(fill(pid, &beta["window_id"], python).await.unwrap());
     rejected("await beta.click([-1,30])", "outside").await;
-    rejected("await beta.pressKey('Enter')", "keyboard").await;
     if !chrome_edit {
         let field = run("var entries = (await beta.findElements('FixtureTextBeta')).filter(x=>x.enabled && x.editable); return entries").await;
         println!("GTK text target: {field}");

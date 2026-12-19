@@ -235,7 +235,7 @@ async fn compacted_tool_images_keep_the_main_request_budget_and_user_attachment(
         let display = shard.save_mcp(
             &message,
             "screen",
-            &json!({"content":vec![image; 8]}),
+            &json!({"content":vec![image; 13]}),
             false,
         )?;
         shard.write(|w| {
@@ -264,11 +264,11 @@ async fn compacted_tool_images_keep_the_main_request_budget_and_user_attachment(
                 let messages = body["messages"].to_string();
                 assert_eq!(
                     messages.matches("earlier tool image").count(),
-                    2,
+                    9,
                     "{format}"
                 );
-                // Six tool images and the user's original attachment.
-                assert_eq!(messages.matches("iVBORw0KGgo").count(), 7, "{format}");
+                // Four tool images and the user's original attachment.
+                assert_eq!(messages.matches("iVBORw0KGgo").count(), 5, "{format}");
             }
         }
         f.finish().await;

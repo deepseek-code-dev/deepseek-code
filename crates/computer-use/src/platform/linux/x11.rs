@@ -1,6 +1,6 @@
 use crate::contract::{
-    encode_bgra_to_png, is_denied_password_manager, CuaError, CuaResult, Rect, ScreenshotPayload,
-    WindowSummary,
+    encode_bgra_to_png, is_denied_password_manager, parse_key_chord, CuaError, CuaResult, KeyChord,
+    Rect, ScreenshotPayload, WindowSummary,
 };
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
@@ -604,39 +604,70 @@ impl X11 {
 
     /// Type once into whatever holds the keyboard focus of exactly this window.
     pub fn type_secret(&self, win: &X11WindowInfo, text: &str) -> CuaResult<()> {
-        let conn = &self.conn;
-        let setup = conn.setup();
-        let count = setup.max_keycode - setup.min_keycode + 1;
-        let map = conn
-            .get_keyboard_mapping(setup.min_keycode, count)
+        let map = self.keymap()?;
+        let shift = map.modifier(SHIFT)?;
+        let keys = text
+            .chars()
+            .map(|c| map.stroke(char_keysym(c)?))
+            .collect::<Option<Vec<_>>>()
+            .map(Zeroizing::new)
+            .ok_or_else(|| {
+                CuaError::Unsupported(
+                    "the value has a character the current keyboard layout cannot type; nothing was typed"
+                        .into(),
+                )
+            })?;
+        self.guarded_keys(win, || {
+            for &(code, shifted) in keys.iter() {
+                let modifiers: &[u8] = if shifted { &[shift] } else { &[] };
+                self.tap(code, modifiers)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn keymap(&self) -> CuaResult<Keymap> {
+        let setup = self.conn.setup();
+        let min = setup.min_keycode;
+        let map = self
+            .conn
+            .get_keyboard_mapping(min, setup.max_keycode - min + 1)
             .map_err(xerr)?
             .reply()
             .map_err(xerr)?;
-        let modifiers = conn
+        let modifiers = self
+            .conn
             .get_modifier_mapping()
             .map_err(xerr)?
             .reply()
             .map_err(xerr)?;
-        let shift = modifiers
-            .keycodes
-            .iter()
-            .take(modifiers.keycodes_per_modifier().into())
-            .copied()
-            .find(|&code| code != 0)
-            .ok_or_else(|| xerr("no Shift key in the keyboard layout"))?;
-        let keys = key_strokes(
-            setup.min_keycode,
-            map.keysyms_per_keycode.into(),
-            &map.keysyms,
-            text,
-        )
-        .ok_or_else(|| {
-            CuaError::Unsupported(
-                "the value has a character the current keyboard layout cannot type; nothing was typed"
-                    .into(),
-            )
-        })?;
+        let modifier = |row: usize| {
+            let width = usize::from(modifiers.keycodes_per_modifier());
+            modifiers
+                .keycodes
+                .iter()
+                .skip(row * width)
+                .take(width)
+                .copied()
+                .find(|&code| code != 0)
+        };
+        Ok(Keymap {
+            min,
+            per_code: map.keysyms_per_keycode.into(),
+            // The rows are Shift, Lock, Control, Mod1 (Alt) and so on.
+            modifiers: [modifier(0), modifier(2), modifier(3)],
+            keysyms: map.keysyms,
+        })
+    }
 
+    /// Run `send` while the window has the focus, nobody else holds the
+    /// keyboard and no held modifier would change the keys.
+    fn guarded_keys(
+        &self,
+        win: &X11WindowInfo,
+        send: impl FnOnce() -> CuaResult<()>,
+    ) -> CuaResult<()> {
+        let conn = &self.conn;
         self.grab_focused(win)?;
         let held = u16::from(
             conn.query_pointer(win.window)
@@ -668,55 +699,337 @@ impl X11 {
             .map_err(xerr)?
             .check()
             .map_err(xerr)?;
+        send()?;
+        conn.ungrab_server().map_err(xerr)?.check().map_err(xerr)
+    }
+
+    /// Press and release one key. Every modifier that went down comes up again.
+    fn tap(&self, code: u8, modifiers: &[u8]) -> CuaResult<()> {
         let key = |kind, code| {
             self.fake_input(kind, code, 0, 0).map_err(|_| {
                 CuaError::UncertainDelivery("typing not confirmed; do not replay".into())
             })
         };
-        for &(code, shifted) in keys.iter() {
-            if shifted {
-                key(KEY_PRESS, shift)?;
+        let mut sent = Ok(());
+        let mut down = 0;
+        for &modifier in modifiers {
+            sent = key(KEY_PRESS, modifier);
+            if sent.is_err() {
+                break;
             }
-            let typed = key(KEY_PRESS, code).and(key(KEY_RELEASE, code));
-            if shifted {
-                key(KEY_RELEASE, shift)?;
-            }
-            typed?;
+            down += 1;
         }
-        conn.ungrab_server().map_err(xerr)?.check().map_err(xerr)
+        if sent.is_ok() {
+            sent = key(KEY_PRESS, code).and(key(KEY_RELEASE, code));
+        }
+        for &modifier in modifiers[..down].iter().rev() {
+            sent = sent.and(key(KEY_RELEASE, modifier));
+        }
+        sent
+    }
+
+    /// Focus the window and type text. The focus is checked again before every
+    /// key, so nothing lands elsewhere when the user switches windows.
+    pub fn type_text(&self, app: &str, id: Option<&str>, text: &str) -> CuaResult<()> {
+        let total = text.chars().count();
+        if total == 0 || total > MAX_TYPED {
+            return Err(CuaError::InvalidArgument(format!(
+                "text must have 1 to {MAX_TYPED} characters, not {total}; use setValue, a file or several calls for more"
+            )));
+        }
+        let keysyms = text
+            .chars()
+            .map(|c| char_keysym(c).or_else(|| control_keysym(c)))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                CuaError::InvalidArgument(
+                    "text has a control character; use pressKey for keys".into(),
+                )
+            })?;
+        let map = self.keymap()?;
+        let shift = map.modifier(SHIFT)?;
+        let found = self.resolve_x11_window(app, id)?;
+        self.activate(&found)?;
+        let win = self.resolve_x11_window(app, Some(&found.summary.window_id))?;
+        let mut typed = 0;
+        while typed < total {
+            // Characters outside the layout, such as Chinese, borrow unused keys.
+            let (end, borrowed) = map.next_run(&keysyms, typed);
+            if end == typed {
+                return Err(CuaError::Unsupported(partly(
+                    typed,
+                    total,
+                    "the keyboard layout has no unused key for the next character",
+                )));
+            }
+            let extra = BorrowedKeys::map(self, &map, &borrowed)?;
+            for &keysym in &keysyms[typed..end] {
+                let stroke = map.stroke(keysym).or_else(|| {
+                    let (code, _) = borrowed.iter().find(|(_, sym)| *sym == keysym)?;
+                    Some((*code, false))
+                });
+                let (code, shifted) = stroke.ok_or_else(|| xerr("no key for a character"))?;
+                let modifiers: &[u8] = if shifted { &[shift] } else { &[] };
+                // A title may change while typing, for example in a terminal.
+                let sent = self
+                    .refreshed(&win)
+                    .and_then(|live| self.guarded_keys(&live, || self.tap(code, modifiers)));
+                if let Err(err) = sent {
+                    let _ = self.conn.ungrab_server().map(|cookie| cookie.check());
+                    return Err(if typed == 0 {
+                        err
+                    } else {
+                        CuaError::UncertainDelivery(partly(typed, total, &err.to_string()))
+                    });
+                }
+                typed += 1;
+                // Terminal programs take faster input for a paste.
+                std::thread::sleep(KEY_INTERVAL);
+            }
+            drop(extra);
+        }
+        Ok(())
+    }
+
+    /// The same window as it is now.
+    fn refreshed(&self, win: &X11WindowInfo) -> CuaResult<X11WindowInfo> {
+        self.info(win.window, self.active()? == Some(win.window))?
+            .filter(|live| live.summary.window_id == win.summary.window_id)
+            .ok_or_else(|| CuaError::StaleElement("the X11 window is gone".into()))
+    }
+
+    /// Focus the window and press one key or combination.
+    pub fn press_key(&self, app: &str, id: Option<&str>, spec: &str) -> CuaResult<()> {
+        let chord = parse_key_chord(spec)?;
+        refuse_desktop_shortcut(&chord)?;
+        let keysym = named_keysym(&chord.key)
+            .ok_or_else(|| CuaError::InvalidArgument(format!("unknown key '{}'", chord.key)))?;
+        let map = self.keymap()?;
+        let (code, shifted) = map.stroke(keysym).ok_or_else(|| {
+            CuaError::Unsupported(format!("the keyboard layout has no key for '{}'", chord.key))
+        })?;
+        let mut modifiers = Vec::new();
+        for (wanted, which) in [
+            (chord.ctrl, CONTROL),
+            (chord.alt, ALT),
+            (chord.shift || shifted, SHIFT),
+        ] {
+            if wanted {
+                modifiers.push(map.modifier(which)?);
+            }
+        }
+        let found = self.resolve_x11_window(app, id)?;
+        self.activate(&found)?;
+        let win = self.resolve_x11_window(app, Some(&found.summary.window_id))?;
+        self.guarded_keys(&win, || self.tap(code, &modifiers))
     }
 }
 
+/// Longest text typed in one call; at one key per `KEY_INTERVAL` this takes
+/// about half a minute.
+const MAX_TYPED: usize = 2000;
+const KEY_INTERVAL: Duration = Duration::from_millis(12);
+/// How long applications get to pick up, and to finish with, borrowed keys.
+const KEYMAP_SETTLE: Duration = Duration::from_millis(120);
 const KEY_PRESS: u8 = 2;
 const KEY_RELEASE: u8 = 3;
+const SHIFT: usize = 0;
+const CONTROL: usize = 1;
+const ALT: usize = 2;
 
-/// Keycode and Shift state for each character, or `None` if any cannot be typed.
-fn key_strokes(
-    min_keycode: u8,
+fn partly(typed: usize, total: usize, reason: &str) -> String {
+    format!("typed {typed} of {total} characters, then stopped: {reason}. Check the field before continuing; do not replay the whole text")
+}
+
+/// The keyboard layout: `per_code` keysyms for each keycode from `min`.
+struct Keymap {
+    min: u8,
     per_code: usize,
-    keysyms: &[u32],
-    text: &str,
-) -> Option<Zeroizing<Vec<(u8, bool)>>> {
-    if per_code == 0 {
-        return None;
+    keysyms: Vec<u32>,
+    modifiers: [Option<u8>; 3],
+}
+
+impl Keymap {
+    fn modifier(&self, which: usize) -> CuaResult<u8> {
+        self.modifiers[which]
+            .ok_or_else(|| xerr("the keyboard layout lacks a modifier key this needs"))
     }
-    let mut keys = Zeroizing::new(Vec::with_capacity(text.len()));
-    for c in text.chars() {
-        let keysym = match c as u32 {
-            latin @ (0x20..=0x7e | 0xa0..=0xff) => latin,
-            0..=0x9f => return None,
-            other => 0x0100_0000 | other,
+
+    fn rows(&self) -> impl Iterator<Item = (u8, &[u32])> {
+        (self.min..=u8::MAX).zip(self.keysyms.chunks(self.per_code.max(1)))
+    }
+
+    /// Keycode and Shift state for a keysym.
+    fn stroke(&self, keysym: u32) -> Option<(u8, bool)> {
+        [false, true].into_iter().find_map(|shifted| {
+            self.rows()
+                .find(|(_, row)| {
+                    let own = row.get(usize::from(shifted)).copied().unwrap_or(0);
+                    // A letter listed alone stands for both cases.
+                    let implied = shifted && own == 0 && upper(row[0]) == Some(keysym);
+                    own == keysym || implied
+                })
+                .map(|(code, _)| (code, shifted))
+        })
+    }
+
+    /// The end of the longest run from `start` that this layout and its unused
+    /// keys can type, with the keysym each unused key takes.
+    fn next_run(&self, keysyms: &[u32], start: usize) -> (usize, Vec<(u8, u32)>) {
+        let mut free = self
+            .rows()
+            .filter(|(_, row)| row.iter().all(|&sym| sym == 0))
+            .map(|(code, _)| code);
+        let mut borrowed: Vec<(u8, u32)> = Vec::new();
+        for (offset, &keysym) in keysyms[start..].iter().enumerate() {
+            if self.stroke(keysym).is_some() || borrowed.iter().any(|(_, sym)| *sym == keysym) {
+                continue;
+            }
+            match free.next() {
+                Some(code) => borrowed.push((code, keysym)),
+                None => return (start + offset, borrowed),
+            }
+        }
+        (keysyms.len(), borrowed)
+    }
+}
+
+/// Unused keys that carry other characters until this is dropped.
+struct BorrowedKeys<'a> {
+    x: &'a X11,
+    per_code: u8,
+    codes: Vec<u8>,
+}
+
+impl<'a> BorrowedKeys<'a> {
+    fn map(x: &'a X11, map: &Keymap, keys: &[(u8, u32)]) -> CuaResult<Self> {
+        let mut this = Self {
+            x,
+            per_code: map.per_code.try_into().map_err(xerr)?,
+            codes: Vec::new(),
         };
-        let stroke = [false, true].into_iter().find_map(|shifted| {
-            keysyms
-                .chunks(per_code)
-                .position(|row| row.get(usize::from(shifted)) == Some(&keysym))
-                .map(|index| (index, shifted))
-        });
-        let (index, shifted) = stroke?;
-        keys.push((min_keycode.checked_add(index.try_into().ok()?)?, shifted));
+        for &(code, keysym) in keys {
+            this.codes.push(code);
+            this.set(code, keysym)?;
+        }
+        if !keys.is_empty() {
+            std::thread::sleep(KEYMAP_SETTLE);
+        }
+        Ok(this)
     }
-    Some(keys)
+
+    fn set(&self, code: u8, keysym: u32) -> CuaResult<()> {
+        self.x
+            .conn
+            .change_keyboard_mapping(
+                1,
+                code,
+                self.per_code,
+                &vec![keysym; self.per_code.into()],
+            )
+            .map_err(xerr)?
+            .check()
+            .map_err(xerr)
+    }
+}
+
+impl Drop for BorrowedKeys<'_> {
+    fn drop(&mut self) {
+        if self.codes.is_empty() {
+            return;
+        }
+        // The application looks a key up when it gets to the event.
+        std::thread::sleep(KEYMAP_SETTLE);
+        for &code in &self.codes {
+            let _ = self.set(code, 0);
+        }
+    }
+}
+
+fn char_keysym(c: char) -> Option<u32> {
+    match c as u32 {
+        latin @ (0x20..=0x7e | 0xa0..=0xff) => Some(latin),
+        0..=0x9f => None,
+        other => Some(0x0100_0000 | other),
+    }
+}
+
+fn control_keysym(c: char) -> Option<u32> {
+    match c {
+        '\n' => Some(0xff0d),
+        '\t' => Some(0xff09),
+        _ => None,
+    }
+}
+
+fn upper(keysym: u32) -> Option<u32> {
+    let lower = char::from_u32(keysym).filter(char::is_ascii_lowercase)?;
+    Some(lower.to_ascii_uppercase() as u32)
+}
+
+fn named_keysym(key: &str) -> Option<u32> {
+    let lower = key.trim().to_ascii_lowercase();
+    if let Some(n) = lower
+        .strip_prefix('f')
+        .and_then(|n| n.parse::<u32>().ok())
+        .filter(|n| (1..=12).contains(n))
+    {
+        return Some(0xffbd + n);
+    }
+    Some(match lower.as_str() {
+        "return" | "enter" => 0xff0d,
+        "escape" | "esc" => 0xff1b,
+        "tab" => 0xff09,
+        "backspace" | "back" => 0xff08,
+        "delete" | "del" => 0xffff,
+        "insert" | "ins" => 0xff63,
+        "space" => 0x20,
+        "home" => 0xff50,
+        "left" | "arrowleft" => 0xff51,
+        "up" | "arrowup" => 0xff52,
+        "right" | "arrowright" => 0xff53,
+        "down" | "arrowdown" => 0xff54,
+        "page_up" | "pageup" | "prior" => 0xff55,
+        "page_down" | "pagedown" | "next" => 0xff56,
+        "end" => 0xff57,
+        "plus" => 0x2b,
+        "minus" => 0x2d,
+        "equal" => 0x3d,
+        "comma" => 0x2c,
+        "period" => 0x2e,
+        "semicolon" => 0x3b,
+        "slash" => 0x2f,
+        "backslash" => 0x5c,
+        "backquote" | "grave" => 0x60,
+        "quote" => 0x27,
+        "bracketleft" => 0x5b,
+        "bracketright" => 0x5d,
+        _ => {
+            let mut chars = key.chars();
+            let (Some(c), None) = (chars.next(), chars.next()) else {
+                return None;
+            };
+            // Ctrl+C means the C key; Shift is asked for by name.
+            return char_keysym(c.to_ascii_lowercase());
+        }
+    })
+}
+
+/// Combinations that the desktop takes itself never reach the window.
+fn refuse_desktop_shortcut(chord: &KeyChord) -> CuaResult<()> {
+    let key = chord.key.to_ascii_lowercase();
+    let function = key.strip_prefix('f').is_some_and(|n| n.parse::<u8>().is_ok());
+    let console = chord.ctrl
+        && chord.alt
+        && (function || matches!(key.as_str(), "delete" | "del" | "backspace" | "back"));
+    let switcher = chord.alt && matches!(key.as_str(), "tab" | "escape" | "esc" | "space");
+    if chord.meta || console || switcher {
+        return Err(CuaError::SafetyDenied(format!(
+            "'{}' with these modifiers belongs to the desktop, not to the window; nothing was pressed",
+            chord.key
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -823,11 +1136,24 @@ mod tests {
         }
     }
 
+    /// Keycodes 8 to 12: a/A, 1/!, space, and two unused keys. Two columns each.
+    fn keymap() -> Keymap {
+        Keymap {
+            min: 8,
+            per_code: 2,
+            keysyms: vec![0x61, 0x41, 0x31, 0x21, 0x20, 0, 0, 0, 0, 0],
+            modifiers: [Some(50), None, None],
+        }
+    }
+
     #[test]
-    fn secret_is_typed_completely_or_not_at_all() {
-        // Keycodes 8 to 10: a/A, 1/!, space. Two columns each.
-        let map = [0x61, 0x41, 0x31, 0x21, 0x20, 0];
-        let keys = |text: &str| key_strokes(8, 2, &map, text).map(|keys| keys.to_vec());
+    fn characters_map_to_keys_of_the_layout() {
+        let map = keymap();
+        let keys = |text: &str| {
+            text.chars()
+                .map(|c| map.stroke(char_keysym(c)?))
+                .collect::<Option<Vec<_>>>()
+        };
         assert_eq!(
             keys("aA1! ").unwrap(),
             [(8, false), (8, true), (9, false), (9, true), (10, false)]
@@ -835,7 +1161,53 @@ mod tests {
         for text in ["ab", "a\n", "a\t", "\0", "密"] {
             assert!(keys(text).is_none(), "{text:?}");
         }
-        assert!(key_strokes(8, 0, &[], "a").is_none());
+        let empty = Keymap {
+            per_code: 0,
+            keysyms: Vec::new(),
+            ..keymap()
+        };
+        assert!(empty.stroke(0x61).is_none());
+        // Some layouts list a letter once for both cases.
+        let single = Keymap {
+            keysyms: vec![0x61, 0],
+            ..keymap()
+        };
+        assert_eq!(single.stroke(0x41), Some((8, true)));
+        assert!(map.modifier(SHIFT).is_ok() && map.modifier(CONTROL).is_err());
+    }
+
+    #[test]
+    fn characters_outside_the_layout_borrow_unused_keys() {
+        let map = keymap();
+        let syms: Vec<u32> = "a中文中试".chars().filter_map(char_keysym).collect();
+        let (end, borrowed) = map.next_run(&syms, 0);
+        assert_eq!((end, borrowed), (4, vec![(11, syms[1]), (12, syms[2])]));
+        let (end, borrowed) = map.next_run(&syms, end);
+        assert_eq!((end, borrowed), (5, vec![(11, syms[4])]));
+    }
+
+    #[test]
+    fn key_names_and_desktop_shortcuts() {
+        for (key, keysym) in [
+            ("Enter", 0xff0d),
+            ("F12", 0xffc9),
+            ("ArrowUp", 0xff52),
+            ("C", 0x63),
+            ("f", 0x66),
+            ("+", 0x2b),
+        ] {
+            assert_eq!(named_keysym(key), Some(keysym), "{key}");
+        }
+        for key in ["F13", "Ctr", "", "\n"] {
+            assert!(named_keysym(key).is_none(), "{key:?}");
+        }
+        let check = |spec: &str| refuse_desktop_shortcut(&parse_key_chord(spec).unwrap());
+        for spec in ["Super+L", "Alt+Tab", "Ctrl+Alt+F2", "Ctrl+Alt+Delete"] {
+            assert!(check(spec).is_err(), "{spec}");
+        }
+        for spec in ["Ctrl+C", "Shift+Tab", "Alt+F", "Ctrl+Shift+V", "F5"] {
+            assert!(check(spec).is_ok(), "{spec}");
+        }
     }
 
     #[test]

@@ -1137,6 +1137,7 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::
 
 - Linux X11：`cargo test --locked -p deepseek-code-core --test cua_linux_x11` 后，用输出中的测试二进制运行 `/usr/bin/python3 -I crates/core/tests/fixtures/cua_linux_x11.py target/debug/deps/cua_linux_x11-<hash> --chrome`（无 Chrome 可去掉最后一个参数，仅验证 GTK）。不要直接在用户桌面跑 ignored 测试。夹具需要 user namespace、Xtigervnc、xfwm4、xauth、xprop、dbus-run-session 和 Python GTK3/dbus。核对无 DISPLAY、两块私有显示切换、错配和失效窗口、无总线截图、同 PID 双窗、遮挡拒绝与 GTK 单次事件。双 Chrome 另核对独立 PID、同标题窗口的 AX 标记、红蓝截图像素和按钮回读。
   - 对照私有总线 `Action.GetName` 与 `findElements('OfflineBlue')` 的动作顺序。拒绝按钮写入和未知动作，不补点；仅蓝窗变为 `ClickedBlue`。普通文本框只写一次 `BlueTest42`：若 Chrome 没有 `EditableText`，须在交付前拒绝，改在独立 GTK 用例写 `FixtureTextBeta`。用进程内 `Gtk.Entry.get_text()` 和独立 Chrome `Text.GetText` 核对目标与未改动的同名实例，不使用键盘回退。
+  - 键盘：在没有控件树的 `NoAX` 窗口里，一段脚本完成点击、`Ctrl+A`、输入 `Typed 中文, Ok! 试试`、`Shift+Tab` 和回车；`Gtk.Entry.get_text()` 应逐字一致，按钮收到一次点击。结果只含截图路径，不附图片。`Super+L`、`Alt+Tab` 和未知键名在发送前拒绝。
 - macOS：Finder 双击可丢弃的测试文件，核对只打开一次；`AXOpen` 返回 `-25205` 时应提示结果不确定并作废索引，先观察，不能自动补点。双栏窗口分别按元素和窗口内坐标滚动，只有目标栏移动。退出后 `listWindows` 返回空列表，不能重启应用。
 - macOS 真机：在非零原点的测试窗口双击选词，激活后拖动选中指定文本；按关闭按钮触发应用退出，若 `AXPress` 返回 `-25204`，核对提示先检查结果，不补点、不报缺少坐标，并用 `listWindows` 确认窗口已关闭。
 - macOS WebKit：在 DCD 空白会话按 Tab 使输入框失焦，确认 AX 树的 `AXTextArea` 可编辑且没有 `focused`。不先点击，直接用 `cua_js` 的 `setValue` 写中文；回读值应完全一致，发送按钮可用。再在已聚焦时清空草稿，确认发送禁用。不得自动补点、重复写入或发送。
@@ -2582,21 +2583,21 @@ cargo check --locked -p deepseek-code-desktop --all-targets
 2. 选一个 `"input":["text"]` 的模型并将图片处理保持为“自动”，粘贴一张含 `Error E0425` 的截图；请求体只含 OCR 文字块，不含 base64 图片。切到 `preserve` 后恢复原图；切到视觉模型不启动 worker。
 3. 删除 `dc-ocr-worker.exe` 或模型目录后再试：回答说明本机 OCR 不可用，原图未被发送，`dcl` 不崩溃；恢复文件后同一会话可继续识别。
 
-### I50a. 请求中的图片：只带最近的工具图片，看图的模型收到缩小的副本
+### I50a. 请求中的图片：成批省略较早的工具图片，看图的模型收到缩小的副本
 
-压缩回归：`cargo test --locked -p deepseek-code-core --test compaction -- compacted_tool_images compacted_credentials a_compacted_session_calls`。本地模拟网关检查 Chat 与 Anthropic 压缩请求和普通请求：8 张工具图中保留最近 6 张，前 2 张替换为占位文字，另保留 1 张用户图片；用虚构凭据检查压缩输入、生成的文本摘要和下一轮请求。Responses 压缩后首轮可直调先前成功加载的工具，待加载目录不再列出它，仍保留未加载项。`cargo test --locked -p deepseek-code-core --lib -- nested_tool_images quoted_credentials` 另查分段恢复不把图片编码当文本、工具参数脱敏后仍是合法 JSON。
+压缩回归：`cargo test --locked -p deepseek-code-core --test compaction -- compacted_tool_images compacted_credentials a_compacted_session_calls`。本地模拟网关检查 Chat 与 Anthropic 压缩请求和普通请求：13 张工具图中保留最近 4 张，前 9 张替换为占位文字，另保留 1 张用户图片；用虚构凭据检查压缩输入、生成的文本摘要和下一轮请求。Responses 压缩后首轮可直调先前成功加载的工具，待加载目录不再列出它，仍保留未加载项。`cargo test --locked -p deepseek-code-core --lib -- nested_tool_images quoted_credentials` 另查分段恢复不把图片编码当文本、工具参数脱敏后仍是合法 JSON。
 
 改动范围：`crates/core/src/native_engine/image_context.rs`，以及 `tool_loop/anthropic.rs`、`tool_loop/openai.rs` 中调用它的地方。
 
-1. 每个请求只带最近 6 张工具图片（Read 读的图片、MCP 截图等）。更早的工具图片在本次请求里换成一行文字，说明可以重新读取。用户自己附加的图片始终保留。再次处理同一请求时结果不变，所以请求前缀不会被反复改写。
+1. 工具图片（Read 读的图片、MCP 截图等）累积到 12 张后，下一张到来时一次省略到只剩最近 4 张；合计超过约 18 MB（按缩放后的大小估算）也会触发。省略的图片在本次请求里换成一行文字，说明可以重新读取。用户自己附加的图片始终保留。省略哪些只由图片顺序和大小决定，两次清理之间请求前缀不变，缓存不会每次截图都失效。
 2. 模型直接看图（未处于 OCR 模式）时，长边超过 1568 像素或总像素超过约 115 万的 PNG、JPEG、WebP，会按比例缩小后发送。PNG 和 WebP 输出为 PNG，JPEG 仍为 JPEG；GIF 不缩放，以免丢失动画。缩放结果按内容缓存，同一会话的后续请求不再重复解码。
 3. 只改本次请求的副本：保存的消息和工具输出仍是原图。OCR 模式不缩图，本地 OCR 读取原始分辨率（见 I51 第 4 条）。
 
-真实终端：复制 `dev-support/deepseek-code/image-context-20261205/pty_image_check.py`，把副本中 `reads < 4` 改为 `reads < 7`。用 `python3 <脚本副本> <全新临时目录> <dcl 路径>` 让本地假模型连续 7 次 Read 一张 3200×1800 的 PNG。最后一次请求应有 1 个占位符、6 张工具图片，外加用户提示里提到 `big.png` 时自动附上的那张；每张都是 1429×804，磁盘上的原文件不变。
+真实终端：复制 `dev-support/deepseek-code/image-context-20261205/pty_image_check.py`，把副本中 `reads < 4` 改为 `reads < 13`。用 `python3 <脚本副本> <全新临时目录> <dcl 路径>` 让本地假模型连续 13 次 Read 一张 3200×1800 的 PNG。最后一次请求应有 9 个占位符、4 张工具图片，外加用户提示里提到 `big.png` 时自动附上的那张；每张都是 1429×804，磁盘上的原文件不变。
 
 自动回归：`cargo test --locked -p deepseek-code-core --lib native_engine::image_context`。
 
-手工检查：用看图的模型连续 Read 8 张大于 1568 像素的截图，在请求记录（`dcl` 的 request recording）里确认最近 6 张仍是图片且尺寸已缩小，前 2 张换成了占位文字；会话历史中的原图大小不变。
+手工检查：用看图的模型连续 Read 13 张大于 1568 像素的截图，在请求记录（`dcl` 的 request recording）里确认前 12 次请求的图片都在且尺寸已缩小，第 13 张之后只剩最近 4 张，前 9 张换成了占位文字；会话历史中的原图大小不变。
 
 ### I51. 原图留存与按需 `OcrImage` 工具
 

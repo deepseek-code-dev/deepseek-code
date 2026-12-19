@@ -189,6 +189,18 @@ async fn action_names(conn: &Connection, obj: &Object) -> Vec<String> {
     }
 }
 
+/// What a text field or a terminal shows. Optional, like the actions.
+async fn text_content(conn: &Connection, obj: &Object) -> Option<String> {
+    let query = async {
+        let text = proxy(conn, obj, "org.a11y.atspi.Text").await.ok()?;
+        let content: String = text.call("GetText", &(0i32, -1i32)).await.ok()?;
+        Some(content).filter(|content| !content.is_empty())
+    };
+    tokio::time::timeout(Duration::from_millis(300), query)
+        .await
+        .ok()?
+}
+
 async fn walk(
     conn: &Connection,
     win: &X11WindowInfo,
@@ -238,19 +250,26 @@ async fn walk(
                 ..r
             })
             .unwrap_or_default();
+        let is_password = role.eq_ignore_ascii_case("password text");
+        let editable = flags & (1 << 7) != 0;
+        let value = if collect_actions && !is_password && (editable || role == "terminal") {
+            text_content(conn, &obj).await
+        } else {
+            None
+        };
         nodes.push(ElementNode {
             index: nodes.len(),
             depth,
-            is_password: role.eq_ignore_ascii_case("password text"),
+            is_password,
             role,
             name,
-            value: None,
+            value,
             automation_id: String::new(),
             runtime_id: format!("{}:{}", obj.0, obj.1),
             frame,
             actions: Vec::new(),
             // AT-SPI StateType: EDITABLE, ENABLED, FOCUSED, SENSITIVE.
-            editable: flags & (1 << 7) != 0,
+            editable,
             enabled: flags & (1 << 8) != 0 && flags & (1 << 24) != 0,
             focused: flags & (1 << 12) != 0,
         });

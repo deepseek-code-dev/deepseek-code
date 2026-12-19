@@ -14,7 +14,7 @@ DeepSeek Code 内置两套职责分明的桌面自动化 crate，均默认作为
 | 平台 | 实现技术 | 核心能力 | 当前验证状态 |
 | --- | --- | --- | --- |
 | **Windows** | Win32 + COM `IUIAutomation` + `PrintWindow(PW_RENDERFULLCONTENT)` + UIPI 完整性检查 + `CreateDesktopW` 独立后台桌面 | `list_apps`、`list_windows`、`get_app_state`（含 `include_ax` / `include_screenshot`）、`click`、`perform_secondary_action`、`scroll`、`drag`、`type_text`、`press_key`（支持单键与 `Ctrl+S`/`Ctrl+Shift+Z`/`Alt+F4`/`Win+R` 等组合键）、`set_value`（写后 600ms 校验）、`create_desktop`/`launch_in_desktop`/`close_desktop` | 已在本机 Windows 编译并通过跨平台契约单测 + 独立后台桌面真机实测。 |
-| **Linux** | `zbus`（AT-SPI2 D-Bus）+ `x11rb`（本地 X11、EWMH、Composite、XTEST） | 支持按 PID、`list_windows` 和 `window_id` 选窗、AX、窗口截图、控件操作、受限指针输入和 Vault 密码填写。不支持 `press_key`、`type_text` 或原生 Wayland。 | 隔离桌面验收见 `crates/core/tests/cua_linux_x11.rs`。 |
+| **Linux** | `zbus`（AT-SPI2 D-Bus）+ `x11rb`（本地 X11、EWMH、Composite、XTEST） | 支持按 PID、`list_windows` 和 `window_id` 选窗、AX（含文本框和终端的文字）、窗口截图、控件操作、受限的指针与键盘输入和 Vault 密码填写。不支持原生 Wayland。 | 隔离桌面验收见 `crates/core/tests/cua_linux_x11.rs`。 |
 | **macOS** | `ApplicationServices`（`AXUIElement` FFI）+ `CoreGraphics`（`CGWindowListCopyWindowInfo`、`CGWindowListCreateImage`、`CGEvent::post_to_pid`）+ `CGVirtualDisplay` Objective-C shim | 核心 10 工具（`press_key` 支持 `Cmd+C`/`Ctrl+Shift+Z` 等组合键）+ 虚拟显示器独立后台桌面 | 跨平台契约与会话逻辑已验证；**未在 macOS 14+ 真机实测**。 |
 
 ---
@@ -71,6 +71,18 @@ nodeRepl.write(shot.settled); // false 表示到 timeoutMs 时画面仍在变
 如需清空 JS 变量和已缓存的 `element_index` 快照，调用 `cua_js_reset` 即可。
 
 > **TUI 与模型输出格式**：`dcl` 终端中 `cua_js` 折叠标题会预览执行代码（`● #N cua_js(code…) (click to expand)`），点击展开后完整显示多行代码与格式化后的纯文本输出；发送给大模型的 `function_call_output` 也自动转换为干净纯文本（去除 `fresh_vm`、`mime_type: null`、`screenshot_path: null`、`tool_calls` 等冗余元数据字段）。
+
+### 输入后的反馈
+
+一段脚本以点击、打字、按键、滚动、拖动或 `setValue` 结束，且没有自己再观察窗口时，`cua_js` 的结果会附上最后一次输入后的状态（`after_input`）：
+
+- 窗口有控件树：给出变化的控件；超过 4000 字符时只提示用 `findElements` 或 `getAXState` 查看。
+- 没有控件树：截图存到数据目录，给出路径和画面有没有变化，图片不发给模型。模型需要时自己用 `Read` 打开。
+- `cua.fillFromVault()` 之后，直到模型主动观察窗口前，不自动截图或读取控件。
+
+### Linux：键盘输入
+
+`typeText` 和 `pressKey` 先把目标窗口切到前台，每个按键前在锁住 X 服务器的情况下核对焦点、修饰键和键盘占用，再用 XTEST 发送。中途失去焦点就停，并报告已输入几个字符。键盘布局里没有的字符（如中文）临时借用空闲键码，用完恢复。一次最多 2000 个字符，`\n` 是回车，`\t` 是 Tab。属于桌面的组合键（`Super+…`、`Alt+Tab`、`Ctrl+Alt+F1` 等）会被拒绝。它不使用 `computer_control`：后者向当前焦点全局输入，不核对窗口。
 
 ### Linux：选择可信的本机 X11
 

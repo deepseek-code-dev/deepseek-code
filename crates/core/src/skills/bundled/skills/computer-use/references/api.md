@@ -104,6 +104,7 @@ interface AppHandle {
     opts?: { windowId?: string; pages?: number; elementIndex?: number; x?: number; y?: number },
   ): Promise<ActionOutcome>;
   drag(fromX: number, fromY: number, toX: number, toY: number, opts?: { windowId?: string }): Promise<ActionOutcome>;
+  // Input goes to the focused control of the window. Put \n in the text to press Enter (Linux).
   typeText(text: string, opts?: { windowId?: string }): Promise<ActionOutcome>;
   pressKey(key: string, opts?: { windowId?: string }): Promise<ActionOutcome>;
   setValue(elementIndex: number, value: string, opts?: { windowId?: string }): Promise<ActionOutcome>;
