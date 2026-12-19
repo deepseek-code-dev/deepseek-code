@@ -40,7 +40,7 @@ use axum::{
 use std::sync::{Arc, Mutex};
 type Captured = Arc<Mutex<Vec<(HeaderMap, Vec<u8>)>>>;
 const OPENAI: &str = ": raw comment\r\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"字节 🦀\"},\"finish_reason\":null}]}\r\n\r\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
-const ANTHROPIC: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"test\",\"content\":[],\"usage\":{\"input_tokens\":1}}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"字节 🦀\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+const ANTHROPIC: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"test\",\"content\":[],\"usage\":{\"input_tokens\":1}}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"字节 🦀\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
 fn provider(base: &str, builtin: bool) -> ResolvedProvider {
     ResolvedProvider {
         provider: serde_json::from_value(json!({"id":"fixture", "name":"fixture", "base_url":base, "api_key":"sk-secret-fixture", "api_format":"openai", "builtin_id":if builtin { Some("deepseek") } else { None }, "models":[],"enabled":true})).unwrap(),
@@ -171,7 +171,16 @@ async fn three_transports_record_exact_wire_bytes_and_private_files() {
             fs::read(sibling(path, "request.json")).unwrap(),
             seen.lock().unwrap()[0].1
         );
-        assert_eq!(fs::read(sibling(path, "sse.txt")).unwrap(), raw.as_bytes());
+        assert!(!sibling(path, "sse.txt").exists());
+        let response = fs::read(sibling(path, "response.json")).unwrap();
+        let response: Value = serde_json::from_slice(&response).unwrap();
+        let text = if channel == "anthropic" {
+            &response["content"][0]["text"]
+        } else {
+            &response["choices"][0]["message"]["content"]
+        };
+        assert_eq!(text, "字节 🦀");
+        assert!(meta["stream_events"].as_u64().unwrap() >= 2);
         let headers = fs::read_to_string(sibling(path, "headers.json")).unwrap();
         assert!(!headers.contains("sk-secret-fixture"));
         assert!(!headers.contains("authorization"));
@@ -542,6 +551,13 @@ async fn compatible_openai_finish_reason_without_done_is_complete() {
     const RAW: &str =
         "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n";
     let temp = tempfile::tempdir().unwrap();
+    // The setting keeps the stream of a complete answer too.
+    fs::create_dir_all(temp.path().join("config")).unwrap();
+    fs::write(
+        temp.path().join("config/settings.json"),
+        r#"{"requestRecording":{"keepStream":true}}"#,
+    )
+    .unwrap();
     let (base, _, server) = fixture(RAW, false, false).await;
     let mut stream = OpenAIClient::new()
         .with_request_options(options(temp.path()))
@@ -557,6 +573,7 @@ async fn compatible_openai_finish_reason_without_done_is_complete() {
         fs::read(sibling(&rows[0].0, "sse.txt")).unwrap(),
         RAW.as_bytes()
     );
+    assert!(!sibling(&rows[0].0, "response.json").exists());
     server.abort();
 }
 

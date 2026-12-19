@@ -10,6 +10,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+mod merge;
+
 #[derive(Clone, Debug, Default)]
 pub struct Policy {
     pub cli: bool,
@@ -27,19 +29,20 @@ pub fn enabled(cli: bool, env: Option<&str>, setting: Option<bool>, full_access:
         .unwrap_or(full_access)
 }
 
+fn setting(root: &Path, name: &str) -> Option<bool> {
+    let path = crate::data_layout::DataLayout::from_root(root).config_file("settings.json");
+    let settings: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    settings["requestRecording"][name].as_bool()
+}
+
 impl Policy {
     pub fn enabled_at(&self, root: &Path) -> bool {
-        let setting =
-            fs::read(crate::data_layout::DataLayout::from_root(&root).config_file("settings.json"))
-                .ok()
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                .and_then(|v| v["requestRecording"]["enabled"].as_bool());
         enabled(
             self.cli,
             std::env::var("DEEPSEEK_CODE_RECORD_REQUESTS")
                 .ok()
                 .as_deref(),
-            setting,
+            setting(root, "enabled"),
             self.full_access,
         )
     }
@@ -120,9 +123,13 @@ fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 fn save_meta(path: &Path, value: &Value) -> Result<()> {
+    save(path, &serde_json::to_vec_pretty(value)?)
+}
+
+fn save(path: &Path, bytes: &[u8]) -> Result<()> {
     // Atomic replace leaves the initial incomplete metadata intact on interruption.
     let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    write_new(&temp, &serde_json::to_vec_pretty(value)?)?;
+    write_new(&temp, bytes)?;
     if let Err(error) = fs::rename(&temp, path) {
         let _ = fs::remove_file(temp);
         return Err(error.into());
@@ -295,6 +302,8 @@ pub(super) struct Attempt {
     pending: Vec<u8>,
     completed_marker: bool,
     streaming: bool,
+    /// The setting `requestRecording.keepStream`.
+    keep_stream: bool,
     ended: bool,
     started: std::time::Instant,
 }
@@ -417,6 +426,7 @@ impl Attempt {
             pending: Vec::new(),
             completed_marker: false,
             streaming,
+            keep_stream: setting(&context.root, "keepStream") == Some(true),
             ended: false,
             started: std::time::Instant::now(),
         }))
@@ -433,22 +443,12 @@ impl Attempt {
         } else if mime.contains("application/json") || !response.status().is_success() {
             self.streaming = false;
         }
-        let base = self
-            .path
-            .to_string_lossy()
-            .trim_end_matches(".meta.json")
-            .to_string();
-        match file(
-            Path::new(&format!(
-                "{base}.{}",
-                if self.streaming {
-                    "sse.txt"
-                } else {
-                    "response.json"
-                }
-            )),
-            true,
-        ) {
+        let body = self.sibling(if self.streaming {
+            "sse.txt"
+        } else {
+            "response.json"
+        });
+        match file(&body, true) {
             Ok(file) => self.body = Some(file),
             Err(error) => {
                 self.meta["recording_error"] = json!(error.to_string());
@@ -461,7 +461,9 @@ impl Attempt {
     }
     fn chunk(&mut self, bytes: &[u8]) {
         if let Some(file) = &mut self.body {
-            if let Err(error) = file.write_all(bytes).and_then(|_| file.sync_data()) {
+            // Once written it survives a crash of dcl. Waiting for the disk here
+            // would hold up every chunk of the answer.
+            if let Err(error) = file.write_all(bytes) {
                 self.meta["recording_error"] = json!(error.to_string());
                 warn(error);
                 self.body = None;
@@ -500,6 +502,33 @@ impl Attempt {
             }
         }
     }
+    fn sibling(&self, suffix: &str) -> PathBuf {
+        let path = self.path.to_string_lossy();
+        format!("{}.{suffix}", path.trim_end_matches(".meta.json")).into()
+    }
+    /// Replaces the events of a complete stream with the response they make up.
+    /// Returns the stream to delete once the metadata says so.
+    fn merge_stream(&mut self) -> Result<Option<PathBuf>> {
+        if !self.streaming
+            || self.keep_stream
+            || self.meta["stream_completed"] != true
+            || !self.meta["recording_error"].is_null()
+            || self.body.take().is_none()
+        {
+            return Ok(None);
+        }
+        let stream = self.sibling("sse.txt");
+        let Some(merged) = merge::merge(&fs::read(&stream)?) else {
+            return Ok(None);
+        };
+        // The complete file appears at once, so a crash leaves at least the stream.
+        save(&self.sibling("response.json"), &serde_json::to_vec(&merged.response)?)?;
+        self.meta["stream_events"] = json!(merged.events);
+        if !merged.others.is_empty() {
+            self.meta["other_events"] = json!(merged.others);
+        }
+        Ok(Some(stream))
+    }
     fn finish(&mut self, error: Option<&str>, eof: bool) {
         self.ended = true;
         self.meta["ended_at"] = json!(chrono::Utc::now().to_rfc3339());
@@ -522,7 +551,15 @@ impl Attempt {
                 self.meta["error"] = json!(format!("HTTP status {}", self.meta["http_status"]));
             }
         }
-        if let Err(error) = save_meta(&self.path, &self.meta) {
+        let stream = self.merge_stream().unwrap_or_else(|error| {
+            warn(error);
+            None
+        });
+        let saved = save_meta(&self.path, &self.meta);
+        if let Err(error) = saved.and_then(|_| match stream {
+            Some(stream) => Ok(fs::remove_file(stream)?),
+            None => Ok(()),
+        }) {
             warn(error);
         }
     }

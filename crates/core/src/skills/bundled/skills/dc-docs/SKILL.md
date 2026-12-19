@@ -281,8 +281,8 @@ python3 "$SKILL_DIR/scripts/inspect_dcl.py" stream run.jsonl --tail 15
 | --- | --- |
 | `.request.json` | 发给大模型的**逐字节原始请求体**（system prompt、reminders、tools schema、messages、effort/thinking、max_tokens 等）。 |
 | `.headers.json` | 脱敏后的请求头，含关联头 `x-dcl-request-kind`（`turn`/`compaction`/`web-search`）、`x-dcl-session-id`、`x-parent-session-id`、`x-dcl-turn-id`、`x-request-id`、`x-dcl-retry-count`。 |
-| `.sse.txt` | 流式响应的原始 SSE 字节流（按接收顺序保留全部 chunk）。 |
-| `.response.json` | 非流式响应或 HTTP 错误响应原始正文（可能是纯文本/HTML）。 |
+| `.sse.txt` | 中断、出错或无法识别的流式响应的原始 SSE 字节流。正常完成的流合并为 `.response.json` 后删除；`settings.json` 设 `{"requestRecording": {"keepStream": true}}` 时全部保留原始流。 |
+| `.response.json` | 流式响应合并后的完整 JSON（`.meta.json` 的 `stream_events` 为原事件数，`other_events` 为响应以外的事件），或非流式响应、HTTP 错误响应的原始正文（可能是纯文本/HTML）。 |
 | `.meta.json` | `purpose`、`provider`、`model`、`http_status`、`started_at`、`ended_at`、`stream_completed`、`error`、`recording_error`。 |
 | `compaction-NNNN.json` | 上下文压缩元数据（触发原因、压缩前消息与 token 估算、摘要、压缩后边界及关联的 `request_sequences`）。 |
 
