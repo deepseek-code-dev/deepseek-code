@@ -207,7 +207,9 @@ async fn provider_summary_keeps_the_provider_answer() -> anyhow::Result<()> {
 #[tokio::test]
 async fn oversized_required_item_keeps_the_original_window() -> anyhow::Result<()> {
     let mut f = Fixture::new(128_000).await;
-    f.append("user", "Track an outstanding item");
+    // Enough history that it passes the compaction threshold whatever the size
+    // of the system prompt and the tools beside it.
+    f.append("user", &format!("Track an outstanding item {}", "word ".repeat(14_000)));
     let msg = f.store.append(&f.id, "assistant", "")?;
     let item = format!("{} still pending", "長".repeat(6000));
     let output = json!({"todos":[{"status":"pending","content":item}]}).to_string();
