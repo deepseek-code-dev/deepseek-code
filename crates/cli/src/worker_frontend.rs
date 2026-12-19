@@ -504,6 +504,7 @@ async fn run_entry(
     cli: &Cli, session: &Session, input: &mut Option<TerminalInput>, entry: Entry<'_>, shutdown: &Shutdown,
 ) -> Result<Option<String>> {
     let _entry = shutdown.begin_entry()?;
+    let _wal = session.binding.selected_session(&session.id).ok().and_then(|selected| selected.hold_wal());
     let mut view = ForegroundView::default();
     let outcome = async {
         let (target, fresh, main) = match entry {
@@ -737,6 +738,10 @@ async fn observe(
     let mut cursor = 0;
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Text is followed at display speed. Task state and questions need far more
+    // work per look and keep the slower pace.
+    let mut stream = tokio::time::interval(std::time::Duration::from_millis(16));
+    stream.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut answered = std::collections::HashSet::new();
     let mut pending: Option<(String, tokio::sync::oneshot::Receiver<String>)> = None;
     // The plan and its file while a plan review is pending.
@@ -783,6 +788,15 @@ async fn observe(
                 for (id, message) in hooks {
                     display.hook_progress(&id, Some(&message));
                     local_hook_ids.push(id);
+                }
+            },
+            _ = stream.tick(), if display.live.is_some() => {
+                let (data, job) = (root.clone(), id.to_owned());
+                // A failed look is left to the full one below, which reports it.
+                if let Ok((next, events, other)) = display.dispatch(move || jobs::streamed_since(&data, &job, cursor))?.await.context("Worker view stopped")? {
+                    cursor = next;
+                    display.events(events, &mut streamed).await?;
+                    if other { tick.reset_immediately(); }
                 }
             },
             _ = tick.tick() => {

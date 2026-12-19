@@ -6,15 +6,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Weak;
 use std::time::Instant;
 
-// One pool budget for all access modes. A slot closes its old descriptor
-// before switching between an OS read-only connection and a writer.
+// One pool budget for all access modes. A slot keeps at most one OS read-only
+// connection and one writer: reads and writes alternate, and reopening parses
+// the whole schema again.
 struct Slots;
-type Slot = Option<(OpenFlags, Connection)>;
+type Slot = Vec<(OpenFlags, Connection)>;
 impl ManageConnection for Slots {
     type Connection = Slot;
     type Error = rusqlite::Error;
     fn connect(&self) -> rusqlite::Result<Slot> {
-        Ok(None)
+        Ok(Vec::new())
     }
     fn is_valid(&self, _: &mut Slot) -> rusqlite::Result<()> {
         Ok(())
@@ -81,7 +82,7 @@ impl GlobalDb {
         // the UUID on a fresh open of the current pathname.
         #[cfg(not(unix))]
         {
-            *slot = None;
+            slot.clear();
         }
         ensure!(
             std::fs::read_to_string(
@@ -91,14 +92,15 @@ impl GlobalDb {
             )? == self.uuid,
             "Global store UUID changed"
         );
-        if slot.as_ref().map(|(mode, _)| *mode) != Some(flags) {
-            *slot = None;
-            *slot = Some((
-                flags,
-                layout::open_timed(&self.path, flags, if nonblocking { 0 } else { 5000 })?,
-            ));
-        }
-        let conn = &slot.as_ref().unwrap().1;
+        let at = match slot.iter().position(|(mode, _)| *mode == flags) {
+            Some(at) => at,
+            None => {
+                let timeout = if nonblocking { 0 } else { 5000 };
+                slot.push((flags, layout::open_timed(&self.path, flags, timeout)?));
+                slot.len() - 1
+            }
+        };
+        let conn = &slot[at].1;
         conn.busy_timeout(std::time::Duration::from_millis(if nonblocking {
             0
         } else {

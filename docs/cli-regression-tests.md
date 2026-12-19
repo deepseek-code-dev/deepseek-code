@@ -3172,3 +3172,14 @@ cargo test --locked -p deepseek-code-cli --bin dcl paste
 cargo test --locked -p deepseek-code-cli --test tools_cli stopping_a_detached_shell
 cargo test --locked -p deepseek-code-core --lib detached_start
 ```
+
+## 流畅度（2026-12-19）
+
+| 行为 | 测试 |
+| --- | --- |
+| 一次收到的多段文字分到后面几帧显示，不丢字、不乱序；工具、结束等事件到来前先显示完 | `cargo test -p deepseek-code-cli --bin dcl pacer` |
+| 普通按键立即处理；回车后 8 ms 内还有文字才算粘贴，所以脚本看到回显就发回车也能提交 | `… --bin dcl paste_input` |
+| 所有工具（含 MCP）的圆点：成功绿色、失败红色、运行中灰色闪烁，折行后颜色不变 | `… every_tool_marker_shows_its_state_by_color`、`wrapped_calls_keep_their_colors_on_every_row` |
+| 一轮内复用会话库连接：读写各保留一个；执行失败或文件被替换后不再复用；一轮结束后全部关闭，WAL 随之删除 | `cargo test -p deepseek-code-core --lib turn_writes_share_the_wal` |
+
+手工检查：用本地模拟服务每 20 ms 发一个词，屏幕更新间隔的中位数应在 30 ms 以内；第二轮起，按下回车到发出请求应在 200 ms 以内。

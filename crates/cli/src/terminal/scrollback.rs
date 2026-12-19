@@ -2170,7 +2170,7 @@ mod mcp_wrapping_tests {
         assert!(text.ends_with("...) (click to expand)"));
         assert!(text.contains("#4"));
         let full = super::super::tool_view::expanded(name, &input, "ok", false, None);
-        let expanded = rendered(&full[..1]).concat();
+        let expanded = super::super::tool_view::plain_terminal_text(&rendered(&full[..1]).concat());
         assert!(expanded.contains(&format!("{name}({input})")));
     }
 

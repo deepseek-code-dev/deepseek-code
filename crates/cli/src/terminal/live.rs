@@ -40,6 +40,8 @@ pub enum Action {
     /// call to the background so the turn reaches its next boundary.
     SendNow,
 }
+mod pacer;
+
 enum Update {
     PanelClient(tasks_panel::Client),
     GoalProposal(Option<(String, String)>),
@@ -603,6 +605,8 @@ impl Phase {
 }
 
 struct State {
+    /// Streamed text that has arrived but is not on screen yet.
+    pacer: pacer::Pacer,
     goal_proposal: Option<(String, String)>,
     mode: String,
     /// The model and effort, then the session's working directory, at the
@@ -779,6 +783,7 @@ impl State {
     }
     fn new(mode: String) -> Self {
         Self {
+            pacer: Default::default(),
             goal_proposal: None,
             mode,
             model_label: String::new(),
@@ -1775,6 +1780,30 @@ fn streamed_rows(state: &State, width: usize, budget: usize) -> Vec<String> {
             }
         })
         .collect()
+}
+
+fn show_piece(state: &mut State, screen: &mut Frame, piece: pacer::Piece) -> io::Result<()> {
+    match piece {
+        pacer::Piece::Text(text) => {
+            flush_notices(state, screen)?;
+            stream_text(state, screen, &text);
+        }
+        pacer::Piece::Thinking(text, role) => {
+            state.set_phase(Phase::Thinking);
+            let now = Instant::now();
+            if state.thinking_span.is_none() {
+                finish_group(state, screen);
+                finish_answer(state, screen);
+                screen.separate_block();
+                state.thinking_preview.clear();
+                state.thinking_role = role;
+            }
+            state.thinking_span = Some((state.thinking_span.map_or(now, |span| span.0), now));
+            state.thinking_preview.push_str(&text);
+            state.append_thinking(&text);
+        }
+    }
+    Ok(())
 }
 
 fn stream_text(state: &mut State, screen: &mut Frame, text: &str) {
@@ -3066,7 +3095,17 @@ fn run(
             selection_copy_at = None;
         }
         while !selection.retained() {
-            match updates.try_recv() {
+            let update = updates.try_recv();
+            // Anything that can add a row comes after the text sent before it.
+            if !matches!(&update, Err(mpsc::TryRecvError::Empty)
+                | Ok(Update::Text(_) | Update::Thinking(..) | Update::Activity(_) | Update::ContextUsage(_)))
+            {
+                for piece in state.pacer.take_all() {
+                    show_piece(state, screen, piece)?;
+                    dirty = true;
+                }
+            }
+            match update {
                 Ok(Update::Copy(number, command, body)) => {
                     screen.scrollback.bind_tool_copy(number, command, body)
                 }
@@ -3081,11 +3120,7 @@ fn run(
                     dirty = true;
                 },
                 Ok(Update::PermissionMode(mode)) => { state.mode = mode; dirty = true; },
-                Ok(Update::Text(text)) => {
-                    flush_notices(state, screen)?;
-                    stream_text(state, screen, &text);
-                    dirty = true;
-                }
+                Ok(Update::Text(text)) => state.pacer.push(pacer::Piece::Text(text), Instant::now()),
                 Ok(Update::Notice(text)) => {
                     finish_text(state, screen);
                     screen.separate_block();
@@ -3228,21 +3263,7 @@ fn run(
                     state.detail(id, title, body);
                     dirty = true;
                 }
-                Ok(Update::Thinking(text, role)) => {
-                    state.set_phase(Phase::Thinking);
-                    let now = Instant::now();
-                    if state.thinking_span.is_none() {
-                        finish_group(state, screen);
-                        finish_answer(state, screen);
-                        screen.separate_block();
-                        state.thinking_preview.clear();
-                        state.thinking_role = role;
-                    }
-                    state.thinking_span = Some((state.thinking_span.map_or(now, |span| span.0), now));
-                    state.thinking_preview.push_str(&text);
-                    state.append_thinking(&text);
-                    dirty = true;
-                }
+                Ok(Update::Thinking(text, role)) => state.pacer.push(pacer::Piece::Thinking(text, role), Instant::now()),
                 Ok(Update::Group(id, kind, label, step)) => {
                     finish_thought(state, screen);
                     if state.group.is_none() {
@@ -3453,6 +3474,12 @@ fn run(
                 Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
             }
         }
+        if !selection.retained() {
+            for piece in state.pacer.take(Instant::now()) {
+                show_piece(state, screen, piece)?;
+                dirty = true;
+            }
+        }
         if !selection.retained() { dirty |= state.dismiss_closed_question(); }
         if let Some(message) = state.poll_task_panel() {
             screen.log(&message)?;
@@ -3469,7 +3496,7 @@ fn run(
                 }
             }
         }
-        if let Some(event) = input_reader.next(Duration::from_millis(25))? {
+        if let Some(event) = input_reader.next(state.pacer.wait(Instant::now()))? {
             if state.task_panel.is_some() && state.choice.is_none() && state.answer.is_none() {
                 if let Event::Key(key) = event {
                     state.task_panel_key(key);

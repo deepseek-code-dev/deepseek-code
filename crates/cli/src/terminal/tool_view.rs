@@ -162,17 +162,37 @@ pub(super) fn fit_tool_load_label(label: &str, width: usize) -> Option<String> {
     Some(format!("{TOOL_LOAD_PREFIX}{prefix}…){suffix}"))
 }
 
-/// Wrap literal calls without Markdown's whitespace trimming.
+/// Wrap literal calls without Markdown's whitespace trimming. Colors stay, and
+/// each row closes and reopens them.
 pub(super) fn wrap_call(text: &str, width: usize) -> Vec<String> {
     use unicode_width::UnicodeWidthChar;
     let width = width.max(2);
     let mut rows = Vec::new();
     let mut row = String::new();
+    let mut open = String::new();
     let mut cells = 0;
-    for ch in plain_terminal_text(text).chars() {
+    let mut rest = text;
+    while let Some(ch) = rest.chars().next() {
+        if let Some(csi) = rest.strip_prefix("\x1b[") {
+            let end = csi.find(|ch: char| ch.is_ascii_alphabetic()).map_or(rest.len(), |at| at + 3);
+            let (sequence, tail) = rest.split_at(end);
+            rest = tail;
+            if sequence.ends_with('m') {
+                row.push_str(sequence);
+                if matches!(sequence, "\x1b[0m" | "\x1b[m") { open.clear() } else { open.push_str(sequence) }
+            }
+            continue;
+        }
+        rest = &rest[ch.len_utf8()..];
+        if ch.is_control() {
+            continue;
+        }
         let size = ch.width().unwrap_or(0);
-        if cells + size > width && !row.is_empty() {
-            rows.push(std::mem::take(&mut row));
+        if cells + size > width && cells > 0 {
+            if !open.is_empty() {
+                row.push_str("\x1b[0m");
+            }
+            rows.push(std::mem::replace(&mut row, open.clone()));
             cells = 0;
         }
         row.push(ch);
@@ -2331,6 +2351,17 @@ mod mcp_display_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn wrapped_calls_keep_their_colors_on_every_row() {
+        let rows = wrap_call("\x1b[32m\u{25cf} \x1b[0m\x1b[1mmcp__a__b\x1b[0m(\x1b[2mabcdefgh\x1b[0m)", 8);
+        assert_eq!(rows, [
+            "\x1b[32m\u{25cf} \x1b[0m\x1b[1mmcp__a\x1b[0m",
+            "\x1b[1m__b\x1b[0m(\x1b[2mabcd\x1b[0m",
+            "\x1b[2mefgh\x1b[0m)",
+        ]);
+        assert_eq!(wrap_call("a  b界界", 4), ["a  b", "界界"]);
     }
 
     #[test]

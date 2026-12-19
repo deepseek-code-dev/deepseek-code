@@ -186,10 +186,19 @@ pub(super) fn open_timed(path: &Path, flags: OpenFlags, timeout_ms: u64) -> Resu
         flags | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .with_context(|| format!("opening {}", path.display()))?;
-    conn.busy_timeout(std::time::Duration::from_millis(timeout_ms))?;
-    super::panel_access::bound_connection(&conn)?;
-    conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL")?;
+    configure(&conn, timeout_ms)?;
     Ok(conn)
+}
+/// The state every checkout starts from, for a new or a reused connection.
+pub(super) fn configure(conn: &Connection, timeout_ms: u64) -> Result<()> {
+    conn.busy_timeout(std::time::Duration::from_millis(timeout_ms))?;
+    if super::panel_access::active() {
+        super::panel_access::bound_connection(conn)?;
+    } else {
+        conn.progress_handler(0, None::<fn() -> bool>);
+    }
+    conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL")?;
+    Ok(())
 }
 
 pub(super) fn file_identity(path: &Path) -> Result<(u64, u64)> {

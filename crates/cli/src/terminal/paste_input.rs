@@ -631,12 +631,13 @@ impl<S: Source> Reader<S> {
             self.last_esc_origin = first_origin;
             return Ok(Some(first));
         };
+        let enter = piece == "\n";
         let mut events = vec![(first, first_origin)];
         let mut text = piece;
         // Once a burst is confirmed, a long paste may pause between console
         // batches; keep reading across that jitter. A lone keystroke still
         // returns without waiting for one.
-        let mut quiet = BURST_START;
+        let mut quiet = if enter { PASTED_ENTER } else { BURST_START };
         while let Some(event) = self.raw.next(quiet)? {
             let origin = self.raw.take_esc_origin();
             if matches!(&event, Event::Key(key) if key.kind == crossterm::event::KeyEventKind::Release) {
@@ -678,7 +679,11 @@ impl<S: Source> Reader<S> {
         Ok(())
     }
 }
-const BURST_START: Duration = Duration::from_millis(8);
+/// Windows delivers a paste as separate key records. Elsewhere pasted text is
+/// already buffered, so a typed character is not held back to look for more.
+const BURST_START: Duration = Duration::from_millis(if cfg!(windows) { 8 } else { 0 });
+/// An Enter was pasted, not pressed, if more text follows it this closely.
+const PASTED_ENTER: Duration = Duration::from_millis(8);
 const BURST_CONTINUE: Duration = Duration::from_millis(30);
 
 /// The terminal marked where this paste ends, so an Enter right behind it is a
@@ -808,6 +813,19 @@ mod burst_tests {
             assert_eq!(next(), Some(Event::Paste(text.into())));
             assert_eq!(next(), key(KeyCode::Enter));
         }
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn an_enter_right_after_the_echo_submits_unless_more_text_follows() {
+        // A script may answer the echoed draft at once.
+        let mut typed = script(vec![key(KeyCode::Char('a')), None, key(KeyCode::Enter), None]);
+        typed.next(Duration::from_secs(1)).unwrap();
+        assert_eq!(typed.next(Duration::from_secs(1)).unwrap(), key(KeyCode::Enter));
+        let mut pasted =
+            script(vec![key(KeyCode::Char('a')), None, key(KeyCode::Enter), key(KeyCode::Char('b')), None]);
+        pasted.next(Duration::from_secs(1)).unwrap();
+        assert_eq!(pasted.next(Duration::from_secs(1)).unwrap(), Some(Event::Paste("\nb".into())));
     }
 
     #[test]

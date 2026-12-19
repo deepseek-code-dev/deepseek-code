@@ -560,6 +560,7 @@ async fn execute(
     mcp_target: WorkerMcp,
 ) -> Result<()> {
     service::check_turn_start(worker, id)?;
+    let _wal = service::worker_session(worker).ok().and_then(|selected| selected.hold_wal());
     let dir = worker.root.join("tasks/background").join(id);
     service::set_event_sink(Some(dir.join("output.jsonl")));
     std::env::set_var(jobs::CONTROL_ENV, &dir);

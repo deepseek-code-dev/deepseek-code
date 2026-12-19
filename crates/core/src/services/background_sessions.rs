@@ -2079,6 +2079,32 @@ pub fn events_since(
     Ok((job, cursor + end as u64, events))
 }
 
+/// Streamed text that follows `cursor`, and whether some other event is next.
+/// Cheap enough to ask for every frame; `events_since` handles everything else.
+pub fn streamed_since(root: &Path, id: &str, cursor: u64) -> Result<(u64, Vec<serde_json::Value>, bool)> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = fs::File::open(directory(root, id)?.join("output.jsonl"))?;
+    if file.metadata()?.len() <= cursor {
+        return Ok((cursor, Vec::new(), false));
+    }
+    file.seek(SeekFrom::Start(cursor))?;
+    let mut bytes = Vec::new();
+    file.take(256 * 1024).read_to_end(&mut bytes)?;
+    let mut next = cursor;
+    let mut events = Vec::new();
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        if !line.ends_with(b"\n") {
+            break;
+        }
+        match serde_json::from_slice::<serde_json::Value>(line) {
+            Ok(event) if matches!(event["type"].as_str(), Some("text" | "thinking")) => events.push(event),
+            _ => return Ok((next, events, true)),
+        }
+        next += line.len() as u64;
+    }
+    Ok((next, events, false))
+}
+
 /// Append a clearly attributed completion report atomically and exactly once.
 /// A deterministic message ID is also the receipt, so failed transactions never
 /// suppress a future retry and concurrent frontends cannot duplicate reports.

@@ -595,3 +595,60 @@ fn wheel_down_reaches_running_call_after_manual_scroll() {
         "the bottom hint of the running Bash call should be reachable by mouse wheel"
     );
 }
+
+/// Every tool uses the colors of a shell call: green done, red failed, gray running.
+#[test]
+fn every_tool_marker_shows_its_state_by_color() {
+    let temp = tempfile::tempdir().unwrap();
+    let (green, red, gray) = {
+        let mark = |line: &change_view::Line| {
+            let text = change_view::render(line, 80, true);
+            text[..text.find(['\u{25cf}', '\u{25cb}']).unwrap()].to_owned()
+        };
+        (
+            mark(&change_view::tool_call("Bash(ls)", "", false)),
+            mark(&change_view::tool_call("Bash(ls)", "", true)),
+            mark(&change_view::running_tool_call("Bash(ls)", None::<String>)),
+        )
+    };
+    assert!(green != red && red != gray && green != gray);
+    for compact in [false, true] {
+        let _layout = crate::terminal::presentation::scoped(false, compact);
+        for (name, input) in [
+            ("Bash", serde_json::json!({"command":"ls"})),
+            ("Edit", serde_json::json!({"file_path":"a.rs","old_string":"a","new_string":"b"})),
+            ("Write", serde_json::json!({"file_path":"a.rs","content":"b"})),
+            ("Read", serde_json::json!({"file_path":"a.rs"})),
+            ("Agent", serde_json::json!({"description":"look","prompt":"look"})),
+            ("WebFetch", serde_json::json!({"url":"https://example.com"})),
+            ("ToolLoad", serde_json::json!({"names":["X"]})),
+            ("TaskOutput", serde_json::json!({"task_id":"1"})),
+            ("TodoWrite", serde_json::json!({"todos":[{"content":"a","status":"pending"}]})),
+            ("mcp__fixture__list", serde_json::json!({})),
+            ("mcp__fixture__list", serde_json::json!({"q":"long ".repeat(80)})),
+        ] {
+            for failed in [false, true] {
+                let (mut display, receive) = scripted_display(&temp.path().join("keys"));
+                let mut state = State::new("ask".into());
+                let mut frame = Frame::default();
+                display.tool_started("one", name, &input);
+                dispatch(&receive, &mut frame, &mut state);
+                let running = frame.scrollback.all().into_iter().chain(
+                    state.running.iter().map(|call| change_view::render(&call.header, 80, true)),
+                );
+                for row in running.filter(|row| row.contains('\u{25cb}')) {
+                    assert!(row.starts_with(&gray), "running {name} compact={compact}: {row:?}");
+                }
+                display.tool_finished("one", name, &input, "result", failed);
+                dispatch(&receive, &mut frame, &mut state);
+                let rows = frame.scrollback.all();
+                let marked: Vec<_> = rows.iter().filter(|row| row.contains('\u{25cf}')).collect();
+                let expected = if failed { &red } else { &green };
+                assert!(!marked.is_empty(), "{name} compact={compact} failed={failed}: {rows:?}");
+                for row in marked {
+                    assert!(row.starts_with(expected.as_str()), "{name} compact={compact} failed={failed}: {row:?}");
+                }
+            }
+        }
+    }
+}

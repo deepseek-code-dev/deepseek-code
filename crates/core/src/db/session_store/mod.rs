@@ -74,6 +74,7 @@ mod workspace_lock;
 mod worktrees;
 pub use projects::{ProjectEdit,Projects};
 mod repair;
+mod reuse;
 mod runtime;
 pub use runtime::ResumedWorkspace;
 pub mod settings;
@@ -174,14 +175,22 @@ impl Stores {
 
     fn open_existing(path: &Path, mode: OpenMode) -> Result<Self> {
         layout::allow_entry()?;
-        let outcome = crate::data_layout::DataLayout::from_root(&path).migrate_if_needed()?;
-        if !outcome.warnings.is_empty() {
-            tracing::warn!(
-                module = "SessionStore",
-                root = %path.display(),
-                entries = %outcome.warnings.join(", "),
-                "Legacy or unknown entries remain in the data directory root"
-            );
+        // A live root already passed this check, and its scan touches dozens
+        // of paths each time.
+        let live = path.canonicalize().is_ok_and(|path| {
+            let slot = ROOTS.lock().unwrap().get(&path).cloned();
+            slot.is_some_and(|slot| slot.lock().unwrap().strong_count() > 0)
+        });
+        if !live {
+            let outcome = crate::data_layout::DataLayout::from_root(&path).migrate_if_needed()?;
+            if !outcome.warnings.is_empty() {
+                tracing::warn!(
+                    module = "SessionStore",
+                    root = %path.display(),
+                    entries = %outcome.warnings.join(", "),
+                    "Legacy or unknown entries remain in the data directory root"
+                );
+            }
         }
         ensure!(
             path.is_dir(),
@@ -503,12 +512,33 @@ pub struct SessionDb {
 /// Keep SQLite attached to the WAL between the writes of one executing turn.
 /// There is no open transaction. Dropping the last connection checkpoints normally.
 pub(crate) struct TurnWal {
+    _reuse: reuse::Hold,
     _connection: Connection,
     _permit: Permits,
     _lease: Arc<crate::services::session_messages::ExecutionLease>,
 }
 
+/// Keeps this process attached to the session's WAL. Without it every short
+/// transaction is the last connection to close, which checkpoints, syncs and
+/// deletes the WAL that the next one creates again.
+pub struct WalHold {
+    _reuse: reuse::Hold,
+    _connection: Connection,
+    _permit: Permits,
+}
+
 impl SessionDb {
+    /// Speeds up a run of short transactions. `None` only costs that speed.
+    pub fn hold_wal(&self) -> Option<WalHold> {
+        let _locks = self.stores.key_lock(&self.key, false, false).ok()?;
+        let permit = Permits::try_with_reserve(12)?;
+        let path = self.stores.sessions().join(&self.key).join("session.db");
+        let connection = layout::open(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).ok()?;
+        // The first read attaches the connection to the WAL.
+        verify_manifest(&connection, self.stores.global().store_uuid(), &self.id, &self.incarnation).ok()?;
+        Some(WalHold { _reuse: reuse::Hold::new(&path), _connection: connection, _permit: permit })
+    }
+
     pub fn memory_directory(&self) -> PathBuf {
         self.stores.sessions().join(&self.key).join("memory")
     }
@@ -542,6 +572,7 @@ impl SessionDb {
             &self.incarnation,
         )?;
         Ok(TurnWal {
+            _reuse: reuse::Hold::new(&path),
             _connection: conn,
             _permit: permit,
             _lease: lease,
@@ -618,7 +649,13 @@ impl SessionDb {
     ) -> Result<T> {
         let path = self.stores.sessions().join(&self.key).join("session.db");
         let file = layout::file_identity(&path)?;
-        let mut conn = layout::open(&path, mode)?;
+        let mut conn = match reuse::take(&path, mode, file) {
+            Some(conn) => {
+                layout::configure(&conn, 5000)?;
+                conn
+            }
+            None => layout::open(&path, mode)?,
+        };
         let snap = conn.transaction()?;
         let (schema, external_edit) = layout::session_header(&snap)?;
         verify_manifest(
@@ -648,7 +685,11 @@ impl SessionDb {
             }
         }
         snap.commit()?;
-        body(&mut conn)
+        let result = body(&mut conn);
+        if result.is_ok() {
+            reuse::put(&path, mode, file, conn);
+        }
+        result
     }
     /// Use the supplied transaction for the duration of the callback. Nested
     /// store calls that need lifecycle access return an error on this thread.
@@ -833,7 +874,26 @@ mod tests {
             session.read(|tx| tx.last_assistant_report())?.as_deref(),
             Some("saved")
         );
+        let db = stores.sessions().join(&session.key).join("session.db");
+        assert_eq!(reuse::idle(&db), 2, "one reader and one writer stay open");
+        // A failed body may leave anything behind, so its connection is not reused.
+        let failed: Result<()> = session.read(|_| anyhow::bail!("body failed"));
+        assert!(failed.is_err());
+        assert_eq!(reuse::idle(&db), 1);
+        // A connection to a replaced file must not serve the new one.
+        let writer = || reuse::take(&db, OpenFlags::SQLITE_OPEN_READ_WRITE, (0, 0));
+        assert!(writer().is_none());
+        assert_eq!(reuse::idle(&db), 0);
+        session.write(|tx| tx.append("assistant", "saved"))?;
+        // A reused connection starts from the usual settings.
+        for _ in 0..2 {
+            session.read(|tx| {
+                assert_eq!(pragmas(tx.0)?, (1, "wal".into(), 1, 5000));
+                Ok(())
+            })?;
+        }
         drop(guard);
+        assert_eq!(reuse::idle(&db), 0);
         assert!(!wal.exists());
         assert_eq!(
             session.read(|tx| tx.last_assistant_report())?.as_deref(),
