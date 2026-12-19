@@ -536,6 +536,7 @@ fn run_inner(
     let mut targets: Vec<(Option<PathBuf>, PathBuf)> = Vec::new(); // (fs_path, display_path)
     let mut stderr = String::new();
     let mut had_error = false;
+    let mut named = Vec::new();
 
     if search_stdin && opts.paths.is_empty() {
         targets.push((None, PathBuf::from("<stdin>")));
@@ -566,6 +567,7 @@ fn run_inner(
             }
             if path.is_file() {
                 let display = format_display_path(&path, cwd_path);
+                named.push(path.clone());
                 targets.push((Some(path), display));
             } else {
                 let mut walked = Vec::new();
@@ -644,6 +646,14 @@ fn run_inner(
         }
         if opts.output_mode == OutputMode::Quiet && matched_any {
             break;
+        }
+        // Checked right before opening: a database may have come into use since the walk.
+        if let Some(path) = fs_path.as_ref().filter(|path| super::live_sqlite::in_use(path)) {
+            if named.contains(path) {
+                stderr.push_str(&format!("rg: {} {}\n", display_path.display(), super::live_sqlite::REASON));
+                had_error = true;
+            }
+            continue;
         }
 
         let result = match opts.output_mode {
@@ -750,6 +760,40 @@ mod tests {
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// Reading its database in this process would release SQLite's locks, and a
+    /// second process opening it would then end this one with SIGBUS.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_search_leaves_the_locks_of_an_open_database_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("session.db");
+        let db = rusqlite::Connection::open(&file).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES('needle');").unwrap();
+        std::fs::write(dir.path().join("a.txt"), "needle\n").unwrap();
+        let locks = || {
+            use std::os::unix::fs::MetadataExt;
+            let inode = std::fs::metadata(dir.path().join("session.db-shm")).unwrap().ino();
+            let held = std::fs::read_to_string("/proc/locks").unwrap();
+            held.lines().filter(|line| line.contains(&format!(":{inode} "))).count()
+        };
+        let before = locks();
+        assert!(before > 0);
+        let cwd = dir.path().to_str().unwrap();
+        let search = |list: &[&str]| run(&args(list), cwd, false, &|| false, || Ok(Vec::new()));
+        for flags in [&["-a", "-l", "needle"][..], &["-a", "-l", "--no-ignore", "--hidden", "needle", "."]] {
+            let (out, err, code) = search(flags);
+            assert_eq!((out.trim().trim_start_matches("./"), err.as_str(), code), ("a.txt", "", 0));
+        }
+        let (_, err, code) = search(&["needle", "session.db"]);
+        assert_eq!(code, 2);
+        assert!(err.contains("query it with sqlite3"), "{err}");
+        let found = crate::tools::search::grep(serde_json::json!({"pattern":"needle"}), cwd).unwrap();
+        assert_eq!(found["numFiles"], 1);
+        let read = crate::tools::read::execute(serde_json::json!({"file_path":file}), cwd);
+        assert!(format!("{read:?}").contains("query it with sqlite3"), "{read:?}");
+        assert_eq!(locks(), before);
     }
 
     #[test]

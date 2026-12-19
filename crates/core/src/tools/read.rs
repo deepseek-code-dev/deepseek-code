@@ -313,6 +313,12 @@ fn target_problem(path: &Path) -> Option<Value> {
             "is_error": true,
         }));
     }
+    if super::live_sqlite::in_use(path) {
+        return Some(json!({
+            "content": format!("{} {}", path.display(), super::live_sqlite::REASON),
+            "is_error": true,
+        }));
+    }
     None
 }
 

@@ -133,6 +133,8 @@ crates/core/src/db/peripheral_schemas.rs	Connection::open	1	5a83b8af97489da93601
 crates/core/src/db/peripheral_schemas.rs	peripheral_settings	2	fe77bdf80bc7bc68e57032b9581e7d9a69cb86bd0f97848e4a01a90e6ec60131	Unified peripheral DDL and its legacy table-name list for the prefix rename
 crates/cli/tests/terminal_pty/background_panel.rs	Connection::open	1	4e6e9a49eae844f4e1a13d1a0d533b4e7e90bdf5934e70101fa10cebc30f58c2	The /tasks panel test reads and locks its own session task database
 crates/core/src/native_engine/request_recording/parts.rs	Connection::open	2	033e849ec4ab3ba0280dad961529e9e632102a97cabe2360f1bd7594dfdd5a4f	Standalone per-session store of recorded request bodies
+crates/core/src/tools/brush_rg.rs	Connection::open	1	3133c4a4ffb9637d3532ded078889b9826973a961055a3b05f585c952d9e5ead	Test fixture: a database held open while the built-in rg searches beside it
+crates/core/src/tools/live_sqlite.rs	Connection::open	1	9cae8ffe754950e5ce63c88327b30113cc1ac399a82a753e8a5514ce32f4d093	Test fixture: an open WAL database that must be recognised by name
 crates/core/src/tools/repositories.rs	Connection::open	2	8f12f80944d743590dbfd467babd87305c87b6b4c9a4cfed1302b99223cddb88	Standalone index of local Git repositories and a read-only look at session folders
 crates/users/src/lib.rs	Connection::open	2	1d63cf271f780b4b629172269fc200c77340db2d2ca52c751ac59bb53489021c	The account store opens users.db; its credential-storage test inspects a temporary users.db, not conversation storage.
 crates/vault/src/storage.rs	Connection::open	1	f00a1dffd3bc60a37defc7b5dc4cd57ccae8384d06a2064f69e0d59133bd58df	Vault opens its own credentials.db, not conversation storage

@@ -18,6 +18,7 @@ pub(crate) mod brush_rg;
 pub mod brush_shell;
 pub(crate) mod brush_todo;
 pub(crate) mod database;
+mod live_sqlite;
 mod lsp;
 pub mod managed_work;
 mod notebook;

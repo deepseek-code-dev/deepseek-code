@@ -266,6 +266,12 @@ fn grep_one(input: Value, cwd: &str) -> Result<Value> {
     let root = super::resolve_read_path(input["path"].as_str().unwrap_or(cwd), cwd)?;
     let root = Path::new(&root);
     anyhow::ensure!(root.exists(), "Path does not exist: {}", root.display());
+    anyhow::ensure!(
+        !root.is_file() || !super::live_sqlite::in_use(root),
+        "{} {}",
+        root.display(),
+        super::live_sqlite::REASON
+    );
     let mode = input["output_mode"]
         .as_str()
         .unwrap_or("files_with_matches")
@@ -311,7 +317,9 @@ fn grep_one(input: Value, cwd: &str) -> Result<Value> {
     let forward_slashes = super::uses_brush_shell();
     let mut hits: Vec<(PathBuf, Vec<String>, usize)> = Vec::new();
     for entry in builder.build().filter_map(|e| e.ok()) {
-        if !entry.file_type().is_some_and(|t| t.is_file()) {
+        if !entry.file_type().is_some_and(|t| t.is_file())
+            || super::live_sqlite::in_use(entry.path())
+        {
             continue;
         }
         let file = format_search_path(entry.path(), cwd, forward_slashes);
