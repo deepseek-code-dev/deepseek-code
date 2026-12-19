@@ -744,6 +744,13 @@ async fn observe(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Text is followed at display speed. Task state and questions need far more
     // work per look and keep the slower pace.
+    // The worker pushes it; without a worker connection the log is read instead.
+    let mut pushed = if display.live.is_some() {
+        deepseek_code_core::services::session_worker::live::follow(root, &initial_job.session_id, id).await
+    } else {
+        None
+    };
+    let mut batch = Vec::new();
     let mut stream = tokio::time::interval(std::time::Duration::from_millis(16));
     stream.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut answered = std::collections::HashSet::new();
@@ -794,7 +801,22 @@ async fn observe(
                     local_hook_ids.push(id);
                 }
             },
-            _ = stream.tick(), if display.live.is_some() => {
+            count = async { pushed.as_mut().unwrap().recv_many(&mut batch, 256).await }, if pushed.is_some() => {
+                if count == 0 { pushed = None; }
+                let mut events = Vec::new();
+                for item in batch.drain(..) {
+                    if item.next <= cursor { continue; }
+                    // Other events, and text after a gap, take the full look below.
+                    if item.start != cursor || !matches!(item.event["type"].as_str(), Some("text" | "thinking")) {
+                        tick.reset_immediately();
+                        break;
+                    }
+                    cursor = item.next;
+                    events.push(item.event);
+                }
+                if !events.is_empty() { display.events(events, &mut streamed).await?; }
+            },
+            _ = stream.tick(), if pushed.is_none() && display.live.is_some() => {
                 let (data, job) = (root.clone(), id.to_owned());
                 // A failed look is left to the full one below, which reports it.
                 if let Ok((next, events, other)) = display.dispatch(move || jobs::streamed_since(&data, &job, cursor))?.await.context("Worker view stopped")? {

@@ -2,6 +2,7 @@
 //! Provider credentials cross a local IPC stream in memory, never a job file.
 pub(crate) mod mcp_operations;
 pub use mcp_operations::{McpClient, McpReceipts};
+pub mod live;
 mod recovery;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod restart;
@@ -188,6 +189,8 @@ pub enum Request {
         id: uuid::Uuid,
     },
     Ping,
+    /// Keeps the connection open and pushes the turn's events over it.
+    Follow { id: String },
     RuntimeStatus,
     RetainedContext {
         launch: RequestLaunch,
@@ -1695,7 +1698,7 @@ pub fn emit_event(value: &serde_json::Value) -> Result<bool> {
     bytes.push(b'\n');
     let mut file = fs::OpenOptions::new().append(true).open(path)?;
     file.write_all(&bytes)?;
-    file.flush()?;
+    live::publish(path, file.metadata()?.len(), bytes.len(), value);
     Ok(true)
 }
 

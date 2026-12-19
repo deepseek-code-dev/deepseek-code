@@ -411,6 +411,9 @@ pub async fn run_from_env() -> Result<bool> {
                             expected_binding = Some(identity);
                             let _ = service::reply(stream, &Reply::ok(None)).await;
                         },
+                        Request::Follow { id } => {
+                            tokio::spawn(service::live::serve(stream, id));
+                        },
                         Request::Ping => {
                             let mut response = Reply::ok(None);
                             response.binding_supported = Some(true);
