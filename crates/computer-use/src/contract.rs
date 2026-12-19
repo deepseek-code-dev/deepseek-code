@@ -818,6 +818,15 @@ mod chord_tests {
     use super::*;
 
     #[test]
+    fn a_terminal_shows_the_end_of_its_screen() {
+        let text = format!("{}$ make test", "x".repeat(60));
+        let limited = terminal_tail(&text, TextLimit::Chars(5));
+        assert_eq!(limited, "(first 51 characters left out)…xxxxxxxxx$ make test");
+        assert_eq!(terminal_tail(&text, TextLimit::Max), text);
+        assert_eq!(terminal_tail("short", TextLimit::Chars(5)), "short");
+    }
+
+    #[test]
     fn parses_single_keys_and_modifier_chords() {
         let single = parse_key_chord("Enter").unwrap();
         assert!(!single.has_modifiers());
