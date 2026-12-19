@@ -467,7 +467,7 @@ mod tests {
         let child = sessions.fork(&parent).unwrap();
         let stranger = sessions.fork(&parent).unwrap();
         let task = uuid::Uuid::new_v4().to_string();
-        let directory = temp.path().join("tasks/background").join(&task);
+        let directory = crate::services::background_sessions::turn_directory(&temp.path(), &child, &task).unwrap();
         std::fs::create_dir_all(&directory).unwrap();
         let job = crate::services::background_sessions::Job {
             id: task.clone(),

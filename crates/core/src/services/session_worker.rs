@@ -814,7 +814,6 @@ async fn start_worker(
 ) -> Result<Worker> {
     crate::foreground::check()?;
     let id = uuid::Uuid::new_v4().to_string();
-    fs::create_dir_all(root.join("tasks/background"))?;
     let mut claim = SessionClaim::acquire(root, session, &id)?;
     let dir = worker_path(root, session)?.join(&id);
     fs::create_dir_all(&dir)?;
@@ -955,7 +954,7 @@ pub use record_unattached_submit as cancel_pending_submit;
 /// A cancellation racing publication uses the same completion path and
 /// supervisor-visible marker as cancellation of an attached job.
 pub fn check_turn_start(worker: &Worker, id: &str) -> Result<()> {
-    let cancel = jobs::directory(&worker.root, id)?.join("cancel");
+    let cancel = jobs::turn_directory(&worker.root, &worker.session_id, id)?.join("cancel");
     if submit_cancel_path(worker, id)?.try_exists()? {
         fs::write(&cancel, b"cancel")?;
         anyhow::bail!("Foreground submit cancelled before turn start");
@@ -1004,7 +1003,7 @@ pub async fn begin_foreground_job(
     if let Err(error) = confirm_foreground_attachment(stream, &response, id).await {
         // We created this fresh directory under the publication fence. It has
         // never had a state.json, active marker or permission to run.
-        let _ = fs::remove_dir_all(jobs::directory(&worker.root, id)?);
+        let _ = fs::remove_dir_all(jobs::turn_directory(&worker.root, &worker.session_id, id)?);
         return Err(error);
     }
     publish_prepared_job(worker, &job)?;
@@ -1099,12 +1098,12 @@ fn prepare_job(
         let finished = fs::read(&active)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<String>(&bytes).ok())
-            .and_then(|old| jobs::directory(&worker.root, &old).ok())
+            .and_then(|old| jobs::turn_directory(&worker.root, &worker.session_id, &old).ok())
             .and_then(|dir| jobs::read_job(&dir).ok())
             .is_some_and(|job| job.finished_ms.is_some());
         ensure!(finished, "Session worker is already executing a turn");
     }
-    let dir = jobs::directory(&worker.root, id)?;
+    let dir = jobs::turn_directory(&worker.root, &worker.session_id, id)?;
     ensure!(
         !dir.exists(),
         "Turn ID already exists; it will not be executed twice"
@@ -1136,7 +1135,7 @@ fn prepare_job(
 }
 
 fn publish_prepared_job(worker: &Worker, job: &Job) -> Result<()> {
-    let dir = jobs::directory(&worker.root, &job.id)?;
+    let dir = jobs::turn_directory(&worker.root, &worker.session_id, &job.id)?;
     jobs::save(&dir.join("state.json"), job)?;
     jobs::save(&directory(worker).join("active.json"), &job.id)
 }
@@ -1220,7 +1219,7 @@ fn release_active(worker: &Worker, id: &str) -> Result<()> {
     Ok(())
 }
 pub async fn finish_job(worker: &Worker, id: &str, error: Option<String>) -> Result<()> {
-    let dir = jobs::directory(&worker.root, id)?;
+    let dir = jobs::turn_directory(&worker.root, &worker.session_id, id)?;
     jobs::save(&dir.join("completion.json"), &error)?;
     for _ in 0..100 {
         if jobs::read_job(&dir)?.finished_ms.is_some() {
@@ -1435,7 +1434,7 @@ pub fn run_supervisor_from_env() -> Result<bool> {
     worker.heartbeat_ms = jobs::now();
     worker.error = result.err().map(|error| format!("{error:#}"));
     if let (Some(error), Some(id)) = (&worker.error, &worker.active_job) {
-        if let Ok(job_dir) = jobs::directory(&worker.root, id) {
+        if let Ok(job_dir) = jobs::turn_directory(&worker.root, &worker.session_id, id) {
             if let Ok(mut job) = jobs::read_job(&job_dir) {
                 if job.finished_ms.is_none() {
                     job.status = "failed".into();
@@ -1597,7 +1596,7 @@ fn supervise(dir: &Path, worker: &mut Worker) -> Result<()> {
             .map(|bytes| serde_json::from_slice(&bytes))
             .transpose()?;
         if let Some(id) = &worker.active_job {
-            let job_dir = jobs::directory(&worker.root, id)?;
+            let job_dir = jobs::turn_directory(&worker.root, &worker.session_id, id)?;
             let mut job = jobs::read_job(&job_dir)?;
             if job.finished_ms.is_none() {
                 let cancel = job_dir.join("cancel").exists();
@@ -1941,7 +1940,7 @@ mod settle_tests {
 
     fn job(root: &Path, session: &str, pid: u32, status: &str, heartbeat_ms: u64) -> Job {
         let id = uuid::Uuid::new_v4().to_string();
-        let dir = jobs::directory(root, &id).unwrap();
+        let dir = jobs::turn_directory(root, session, &id).unwrap();
         fs::create_dir_all(&dir).unwrap();
         let job = Job {
             id, foreground: false, parent_session_id: session.into(), session_id: session.into(),
@@ -2082,7 +2081,7 @@ mod active_marker_tests {
         worker
     }
     fn finish(worker: &Worker, id: &str) {
-        let dir = jobs::directory(&worker.root, id).unwrap();
+        let dir = jobs::turn_directory(&worker.root, &worker.session_id, id).unwrap();
         let mut job = jobs::read_job(&dir).unwrap();
         job.finished_ms = Some(jobs::now());
         job.status = "completed".into();
@@ -2165,7 +2164,7 @@ mod active_marker_tests {
         record_unattached_submit(&worker, &id)?;
         let (client, server) = tokio::io::duplex(4096);
         let mut server: LocalStream = Box::new(server);
-        let dir = jobs::directory(root.path(), &id)?;
+        let dir = jobs::turn_directory(root.path(), &worker.session_id, &id)?;
         let (begun, client) = tokio::join!(
             begin_foreground_job(&worker, &id, "prompt", &mut server),
             async {

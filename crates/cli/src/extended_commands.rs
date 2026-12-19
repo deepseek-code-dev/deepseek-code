@@ -945,7 +945,7 @@ mod resume_tests {
 
     fn append_job(paths: &RuntimePaths, session: &str) {
         let id = uuid::Uuid::new_v4().to_string();
-        let directory = paths.data_dir.join("tasks/background").join(&id);
+        let directory = deepseek_code_core::services::background_sessions::turn_directory(&paths.data_dir, &session, &id).unwrap();
         std::fs::create_dir_all(&directory).unwrap();
         let now = chrono::Utc::now().timestamp_millis() as u64;
         let job = deepseek_code_core::services::background_sessions::Job {

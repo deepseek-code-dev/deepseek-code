@@ -114,11 +114,8 @@ pub fn display_title(root: &Path, session: &str, input: &Value) -> Option<String
         .or_else(|| input["id"].as_str())
         .or_else(|| input["shell_id"].as_str())?;
     let title = if uuid::Uuid::parse_str(id).is_ok()
-        && root
-            .join("tasks/background")
-            .join(id)
-            .join("state.json")
-            .is_file()
+        && crate::services::background_sessions::directory(root, id)
+            .is_ok_and(|turn| turn.join("state.json").is_file())
     {
         let job = crate::services::background_sessions::get(root, id).ok()?;
         crate::services::background_sessions::authorize_job(root, &job, &session).ok()?;
@@ -230,11 +227,8 @@ pub async fn execute_for_session_async(
                 .await;
             }
             if uuid::Uuid::parse_str(id).is_ok()
-                && root
-                    .join("tasks/background")
-                    .join(id)
-                    .join("state.json")
-                    .exists()
+                && crate::services::background_sessions::directory(root, id)
+                    .is_ok_and(|turn| turn.join("state.json").exists())
             {
                 use crate::services::background_sessions;
                 let (block, timeout) = if name == "TaskStop" {
@@ -1201,7 +1195,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let parent = uuid::Uuid::new_v4().to_string();
         let id = uuid::Uuid::new_v4().to_string();
-        let dir = root.path().join("tasks/background").join(&id);
+        let dir = crate::services::background_sessions::turn_directory(&root.path(), &parent, &id).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         let job = json!({"id":id,"parent_session_id":parent,"session_id":uuid::Uuid::new_v4().to_string(),"title":"Review changes","status":"completed","supervisor_pid":null,"child_pid":null,"started_ms":0,"heartbeat_ms":0,"finished_ms":1,"exit_code":0,"error":null});
         std::fs::write(dir.join("state.json"), job.to_string()).unwrap();
@@ -1721,7 +1715,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let session = uuid::Uuid::new_v4().to_string();
         let id = uuid::Uuid::new_v4().to_string();
-        let dir = root.path().join("tasks/background").join(&id);
+        let dir = crate::services::background_sessions::turn_directory(&root.path(), &session, &id).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         let now = || {
             SystemTime::now()
@@ -1807,7 +1801,7 @@ mod tests {
         let target = stores.create(&child, Default::default())?;
         let turn = insert_turn_message(root.path(), &child, "recorded", "recorded history", 1);
         let job = uuid::Uuid::new_v4().to_string();
-        let dir = crate::services::background_sessions::directory(root.path(), &job)?;
+        let dir = crate::services::background_sessions::turn_directory(root.path(), "child", &job)?;
         std::fs::create_dir_all(&dir)?;
         bind_job_turn(root.path(), &job, &turn);
         std::fs::write(
@@ -1856,7 +1850,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let session = uuid::Uuid::new_v4().to_string();
         let id = uuid::Uuid::new_v4().to_string();
-        let dir = root.path().join("tasks/background").join(&id);
+        let dir = crate::services::background_sessions::turn_directory(&root.path(), &session, &id).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2005,7 +1999,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let session = uuid::Uuid::new_v4().to_string();
         let id = uuid::Uuid::new_v4().to_string();
-        let dir = root.path().join("tasks/background").join(&id);
+        let dir = crate::services::background_sessions::turn_directory(&root.path(), &session, &id).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2319,7 +2313,7 @@ mod tests {
         stderr: Option<&str>,
     ) -> String {
         let id = uuid::Uuid::new_v4().to_string();
-        let directory = crate::services::background_sessions::directory(root, &id).unwrap();
+        let directory = crate::services::background_sessions::turn_directory(root, &session, &id).unwrap();
         std::fs::create_dir_all(&directory).unwrap();
         let job = crate::services::background_sessions::Job {
             id: id.clone(),

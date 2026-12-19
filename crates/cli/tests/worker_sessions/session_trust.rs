@@ -116,11 +116,8 @@ fn repeated_folder_arguments_and_worker_rejection_preserve_scope() {
         "--folder",
         second.to_str().unwrap(),
     ];
-    std::fs::create_dir_all(paths.data_dir.join("tasks/background")).unwrap();
-    let claim = paths
-        .data_dir
-        .join("tasks/background")
-        .join(format!("session-{id}.claim"));
+    let claim = paths.layout().turn_claim(&id);
+    std::fs::create_dir_all(claim.parent().unwrap()).unwrap();
     std::fs::write(&claim, "active-worker-fixture").unwrap();
     let result = cli(&paths.data_dir, &arguments);
     assert!(!result.status.success());

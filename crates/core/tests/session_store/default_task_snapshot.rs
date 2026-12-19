@@ -16,7 +16,7 @@ async fn default_task_snapshot() -> Result<()> {
     let child = db.create(&cid, Default::default())?;
     child.write(|w| w.append("assistant", "committed report"))?;
     let job = Uuid::new_v4().to_string();
-    let dir = root.path().join("tasks/background").join(&job);
+    let dir = deepseek_code_core::services::background_sessions::turn_directory(root.path(), &cid, &job).unwrap();
     fs::create_dir_all(&dir)?;
     fs::write(
         dir.join("state.json"),

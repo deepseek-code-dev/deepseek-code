@@ -19,7 +19,7 @@ pub(super) fn canonical_uuid(id: &str) -> bool {
     Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
 }
 
-pub(super) fn storage_key(id: &str) -> Result<String> {
+pub(crate) fn storage_key(id: &str) -> Result<String> {
     ensure!(
         !id.is_empty() && id.len() <= 256,
         "Expected 1..256 bytes in session ID"

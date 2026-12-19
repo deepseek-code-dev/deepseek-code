@@ -248,9 +248,9 @@ python3 "$SKILL_DIR/scripts/inspect_dcl.py" stream run.jsonl --tail 15
 | `skills/` | 个人技能；内置随附技能位于 `skills/bundled/<name>/`。 |
 | `mcp-servers.json` | 全局 MCP 服务器配置（附 `mcp-servers.lock`）。 |
 | `config/` | 用户与提供商配置：`config.json`（含提供商与 Key）、`settings.json`（hooks、requestRecording、沙箱等）、`providers.json`、`customization.json`（工具常驻/按需开关）、`skill-states.json`、`mcp-states.json`、`agent-models.json`、`startup-prompts.json`、`keybindings.json`、`remote-control.json`、`orchestrator.toml`、`backups/`。 |
-| `data/` | 持久化业务数据：`sessions/<session_id>/session.db`（会话库）、`session-tasks/<session_id>.sqlite3`（会话任务库）、`global-blobs/`、`workspaces/`、`pasted-images/`、`memory.sqlite3`、`memory/`、`teams/`、`agent-messages.sqlite3`、`schedules.sqlite3`、`costs/`、`backups/`。 |
+| `data/` | 持久化业务数据：`sessions/<session_id>/session.db`（会话库）、`sessions/<session_id>/turns/<turn_id>/`（每轮的 `state.json`、`output.jsonl`、`stderr.log`、`detached`、`cancel`；`output.jsonl` 在该轮结束 24 小时后只留最终结果）、`session-tasks/<session_id>.sqlite3`（会话任务库）、`global-blobs/`、`workspaces/`、`pasted-images/`、`memory.sqlite3`、`memory/`、`teams/`、`agent-messages.sqlite3`、`schedules.sqlite3`、`costs/`、`backups/`。 |
 | `state/` | 运行时状态与锁：`shell-cwd/<session_id>`（前台 Shell 持久化目录）、`locks/session/`（会话执行租约等锁）、`presence/`（在线状态）、`workers/`（持久化 Worker 元数据）、`turn-completions/`、`session-env/`、`hook-once/`、`plugin-runs/`、`skill-runs/`。 |
-| `tasks/` | 可恢复任务与运行产物：`background/<job_id>/`（`state.json`、`output.jsonl`、`stderr.log`、`detached`、`cancel`）、`shell/<session_id>/`（后台 Shell 日志）、`detached-shells/`、`turn-context/<session_id>.jsonl`、`checkpoints/`、`plans/`、`workflows/`、`super-agent/`、`toolscript-jobs/`、`wakeups/`。 |
+| `tasks/` | 可恢复任务与运行产物：`shell/<session_id>/`（后台 Shell 日志）、`detached-shells/`、`turn-context/<session_id>.jsonl`、`checkpoints/`、`plans/`、`workflows/`、`super-agent/`、`toolscript-jobs/`、`wakeups/`。 |
 | `cache/` | 可重建缓存：`environment/`、`mcp-tool-snapshots/`、`tool-outputs/`、`tool-output-metadata/`、`git-status/`、`file-state/`、`compactions/`、`screenshots/`、`plugins/`、`updates/`。 |
 | `diagnostics/` | 诊断与抓包：`request-records/<session_id>/`（原始大模型 HTTP 请求与响应）、`logs/request-attempts/<session_id>.jsonl`（重试与耗时日志）、`debug/`、`hook-transcripts/`、`design-conversions/`。 |
 | `resources/` | 托管安装的外部资源：`lsp/`（`/lsp install` 语言服务器）、`linux/rootfs/`。 |

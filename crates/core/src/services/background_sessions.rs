@@ -452,7 +452,6 @@ fn create_worker_claim(dir: &Path, token: &str) -> Result<bool> {
     {
         Ok(mut file) => {
             file.write_all(token.as_bytes())?;
-            file.sync_all()?;
             Ok(true)
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
@@ -480,17 +479,10 @@ fn write_spawn_fact(dir: &Path, fact: &SpawnFact) -> Result<()> {
     let path = dir.join(SPAWN_FACT_FILE);
     let parent = path.parent().context("Missing parent")?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(&mut temporary, fact)?;
-    temporary.flush()?;
-    temporary.as_file().sync_all()?;
+    temporary.write_all(&serde_json::to_vec(fact)?)?;
     for attempt in 0..=20 {
         match temporary.persist_noclobber(&path) {
-            Ok(file) => {
-                file.sync_all()?;
-                #[cfg(unix)]
-                fs::File::open(parent)?.sync_all()?;
-                return Ok(());
-            }
+            Ok(_) => return Ok(()),
             Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
                 let existing: SpawnFact = serde_json::from_slice(&fs::read(&path)?)
                     .with_context(|| format!("Parsing spawn fact {}", path.display()))?;
@@ -543,23 +535,18 @@ pub(crate) fn now() -> u64 {
         .unwrap_or_default()
         .as_millis() as u64
 }
+/// Replaces a state file as a whole. Readers and crashed processes never see a
+/// partial file. It is not flushed to disk: after a power loss the processes it
+/// describes are gone, and the conversation itself is in the session database.
 pub(crate) fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let bytes = serde_json::to_vec(value)?;
     let mut temporary = tempfile::NamedTempFile::new_in(path.parent().context("Missing parent")?)?;
-    serde_json::to_writer(&mut temporary, value)?;
-    temporary.flush()?;
-    // Flush file contents before publishing the name, including after power loss.
-    temporary.as_file().sync_all()?;
+    temporary.write_all(&bytes)?;
     // Windows readers/antivirus can briefly deny replacement of a live state
     // file. Retry the same complete temporary file; never expose partial JSON.
     for attempt in 0..=20 {
         match temporary.persist(path) {
-            Ok(file) => {
-                file.sync_all()?;
-                // Persist the renamed directory entry on Unix as well.
-                #[cfg(unix)]
-                fs::File::open(path.parent().context("Missing parent")?)?.sync_all()?;
-                return Ok(());
-            }
+            Ok(_) => return Ok(()),
             Err(error)
                 if error.error.kind() == std::io::ErrorKind::PermissionDenied && attempt < 20 =>
             {
@@ -571,13 +558,109 @@ pub(crate) fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     }
     unreachable!()
 }
-pub(crate) fn directory(root: &Path, id: &str) -> Result<PathBuf> {
+/// Where a turn of `session` keeps its state and event log. It is inside the
+/// session directory, so deleting the session removes its turns.
+pub fn turn_directory(root: &Path, session: &str, id: &str) -> Result<PathBuf> {
     ensure!(
         uuid::Uuid::parse_str(id).is_ok(),
         "Invalid background task ID"
     );
-    Ok(root.join("tasks/background").join(id))
+    Ok(session_turns(root, session)?.join(id))
 }
+
+fn session_turns(root: &Path, session: &str) -> Result<PathBuf> {
+    Ok(crate::data_layout::DataLayout::from_root(root)
+        .sessions()
+        .join(crate::db::session_store::storage_key(session)?)
+        .join("turns"))
+}
+
+/// Finds a turn by its ID alone. A path that does not exist stands for an
+/// unknown ID, so callers see the same missing file as for an unpublished one.
+pub fn directory(root: &Path, id: &str) -> Result<PathBuf> {
+    static FOUND: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<(PathBuf, String), PathBuf>>,
+    > = std::sync::LazyLock::new(Default::default);
+    ensure!(
+        uuid::Uuid::parse_str(id).is_ok(),
+        "Invalid background task ID"
+    );
+    let key = (root.to_owned(), id.to_owned());
+    let known = FOUND.lock().unwrap().get(&key).cloned();
+    if let Some(path) = known.filter(|path| path.is_dir()) {
+        return Ok(path);
+    }
+    let sessions = crate::data_layout::DataLayout::from_root(root).sessions();
+    let entries = match fs::read_dir(&sessions) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(sessions.join("unknown").join(id))
+        }
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let path = entry?.path().join("turns").join(id);
+        if path.is_dir() {
+            FOUND.lock().unwrap().insert(key, path.clone());
+            return Ok(path);
+        }
+    }
+    Ok(sessions.join("unknown").join(id))
+}
+
+/// Every turn directory, or only those of one session.
+pub fn turn_directories(root: &Path, session: Option<&str>) -> Result<Vec<PathBuf>> {
+    let children = |path: &Path| -> Result<Vec<PathBuf>> {
+        let entries = match fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut found = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                found.push(entry.path());
+            }
+        }
+        Ok(found)
+    };
+    if let Some(session) = session {
+        return children(&session_turns(root, session)?);
+    }
+    let mut turns = Vec::new();
+    for session in children(&crate::data_layout::DataLayout::from_root(root).sessions())? {
+        turns.extend(children(&session.join("turns"))?);
+    }
+    Ok(turns)
+}
+
+/// A child session's turns are also the parent's record of that child: its
+/// report, and the edge that shows which sessions belong to a task. They move to
+/// the parent before the child's directory is deleted.
+pub(crate) fn hand_turns_to_parents(root: &Path, live: &Path, session: &str) {
+    let Ok(turns) = fs::read_dir(live.join("turns")) else {
+        return;
+    };
+    for turn in turns.flatten() {
+        let moved = (|| -> Result<()> {
+            let Ok(job) = read_job(&turn.path()) else {
+                return Ok(());
+            };
+            let parent = session_turns(root, &job.parent_session_id)?;
+            let alive = parent.with_file_name("session.db").try_exists()?;
+            if job.parent_session_id == session || !alive {
+                return Ok(());
+            }
+            fs::create_dir_all(&parent)?;
+            Ok(fs::rename(turn.path(), parent.join(turn.file_name()))?)
+        })();
+        if let Err(error) = moved {
+            tracing::warn!(path = %turn.path().display(), error = format!("{error:#}"), "Could not keep a child's turn for its parent");
+        }
+    }
+}
+
 pub(crate) fn read_job(dir: &Path) -> Result<Job> {
     let path = dir.join("state.json");
     let bytes = read_with_retry(
@@ -653,16 +736,14 @@ impl SessionClaim {
             uuid::Uuid::parse_str(session).is_ok(),
             "Invalid foreground session ID"
         );
-        Ok(root
-            .join("tasks/background")
-            .join(format!("session-{session}.claim")))
+        Ok(crate::data_layout::DataLayout::from_root(root).turn_claim(session))
     }
     pub(crate) fn acquire(root: &Path, session: &str, id: &str) -> Result<Self> {
         let path = Self::path(root, session)?;
+        fs::create_dir_all(path.parent().context("Missing claim parent")?)?;
         let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&path)
             .with_context(||format!("Session already has a worker claim at {}. Inspect its job; an unresponsive owner is never replaced automatically.",path.display()))?;
         file.write_all(id.as_bytes())?;
-        file.sync_all()?;
         Ok(Self {
             path,
             id: id.into(),
@@ -884,7 +965,14 @@ fn spawn_at(
         }
         None => uuid::Uuid::new_v4().to_string(),
     };
-    let dir = directory(root, &id)?;
+    // A reserved ID names one turn wherever it was recorded, so a caller that
+    // names another session is refused below instead of starting a second one.
+    let recorded = directory(root, &id)?;
+    let dir = if recorded.is_dir() {
+        recorded
+    } else {
+        turn_directory(root, session, &id)?
+    };
     fs::create_dir_all(&dir)?;
     // Serialize the spawn decision for a reserved job. The advisory lock is
     // released on process death, which is what makes a crashed host's reserved
@@ -1332,26 +1420,22 @@ pub fn list(root: &Path, parent: Option<&str>) -> Result<Vec<Job>> {
 }
 
 fn list_matching(root: &Path, include: impl Fn(&Job) -> bool) -> Result<Vec<Job>> {
-    try_list_matching(root, |_| Ok(true), |job| Ok(include(job)))
+    try_list_matching(root, None, |_| Ok(true), |job| Ok(include(job)))
 }
 
 fn try_list_matching(
     root: &Path,
+    session: Option<&str>,
     directory_visible: impl Fn(&Path) -> Result<bool>,
     include: impl Fn(&Job) -> Result<bool>,
 ) -> Result<Vec<Job>> {
-    let directory = root.join("tasks/background");
-    if !directory.exists() {
-        return Ok(Vec::new());
-    }
     let mut jobs = Vec::new();
-    for (completed, entry) in fs::read_dir(directory)?.enumerate() {
+    for (completed, path) in turn_directories(root, session)?.into_iter().enumerate() {
         crate::db::session_store::panel_access::scan_progress(completed)?;
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() || !directory_visible(&entry.path())? {
+        if !directory_visible(&path)? {
             continue;
         }
-        let job = match read_job(&entry.path()) {
+        let job = match read_job(&path) {
             Ok(job) => job,
             // A new supervisor creates its directory before publishing state.
             // Another session's discovery must not fail during this window.
@@ -1366,14 +1450,14 @@ fn try_list_matching(
             // Preserve the original bytes and ownership claims for diagnosis; direct
             // reads and control operations still fail instead of guessing task state.
             Err(error) if error.downcast_ref::<serde_json::Error>().is_some() => {
-                tracing::warn!(path = %entry.path().display(), error = %error,
+                tracing::warn!(path = %path.display(), error = %error,
                     "Skipping unreadable background task state; original file preserved");
                 continue;
             }
             Err(error) => return Err(error),
         };
         if include(&job)? {
-            jobs.push(published(&entry.path(), job)?);
+            jobs.push(published(&path, job)?);
         }
     }
     crate::db::session_store::panel_access::checkpoint()?;
@@ -1383,7 +1467,7 @@ fn try_list_matching(
 /// Conservative liveness checks must also block on an active legacy job with
 /// a missing owner marker, while ignoring other sessions' publication files.
 pub(crate) fn possible_executions(root: &Path, session: &str) -> Result<Vec<Job>> {
-    list_matching(root, |job| job.session_id == session)
+    try_list_matching(root, Some(session), |_| Ok(true), |job| Ok(job.session_id == session))
 }
 
 /// Read-only set of sessions whose managed task may still be executing. This
@@ -1457,7 +1541,7 @@ fn owned_matching(
 ) -> Result<Vec<Job>> {
     use crate::db::session_store::panel_access;
     let _guard = parent.hold_incarnation()?;
-    try_list_matching(root, |dir| {
+    try_list_matching(root, None, |dir| {
         if !background_only { return Ok(true); }
         let Some(id) = dir.file_name().and_then(|name| name.to_str()) else { return Ok(false); };
         let Ok(Some(owners)) = JobOwners::load_for_id(root, id) else { return Ok(false); };
@@ -1686,6 +1770,58 @@ fn final_result(root: &Path, id: &str) -> Result<Option<String>> {
         }
     }
     Ok(result)
+}
+
+/// How long a finished turn keeps its whole event log.
+pub const EVENT_LOG_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Cuts the event logs of turns that finished more than `age` ago down to their
+/// final result. Everything else in them is already in the session database.
+pub fn trim_event_logs(root: &Path, age: Duration) -> Result<()> {
+    let before = now().saturating_sub(age.as_millis() as u64);
+    for turn in turn_directories(root, None)? {
+        let finished = read_job(&turn).is_ok_and(|job| job.finished_ms.is_some_and(|at| at <= before));
+        if !finished {
+            continue;
+        }
+        // One unreadable or locked log must not stop the others.
+        if let Err(error) = trim_event_log(&turn.join("output.jsonl")) {
+            tracing::debug!(path = %turn.display(), error = format!("{error:#}"), "Could not trim a turn's event log");
+        }
+    }
+    Ok(())
+}
+
+fn trim_event_log(path: &Path) -> Result<()> {
+    use std::io::BufRead as _;
+    let is_result = |line: &[u8]| {
+        line.windows(8).any(|window| window == b"\"result\"")
+            && serde_json::from_slice::<serde_json::Value>(line)
+                .is_ok_and(|event| event["type"] == "result")
+    };
+    let mut lines = std::io::BufReader::new(fs::File::open(path)?).split(b'\n');
+    let Some(first) = lines.next().transpose()? else {
+        return Ok(());
+    };
+    let mut last = is_result(&first).then_some(first);
+    let mut more = false;
+    for line in lines {
+        let line = line?;
+        more = true;
+        if is_result(&line) {
+            last = Some(line);
+        }
+    }
+    if !more && last.is_some() {
+        return Ok(());
+    }
+    let mut temporary = tempfile::NamedTempFile::new_in(path.parent().context("Missing parent")?)?;
+    if let Some(mut line) = last {
+        line.push(b'\n');
+        temporary.write_all(&line)?;
+    }
+    temporary.persist(path)?;
+    Ok(())
 }
 
 pub fn output(root: &Path, id: &str) -> Result<(String, String)> {
@@ -2235,7 +2371,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let id = uuid::Uuid::new_v4().to_string();
         assert!(ForegroundCancelMarker::reserve(root.path(), &id).is_err());
-        let dir = directory(root.path(), &id)?;
+        let dir = turn_directory(root.path(), "child", &id)?;
         fs::create_dir_all(&dir)?;
         let first = ForegroundCancelMarker::reserve(root.path(), &id)?;
         let other = ForegroundCancelMarker::reserve(root.path(), &id)?;
@@ -2417,7 +2553,7 @@ mod tests {
     fn a_host_interruption_after_spawn_is_adopted_without_a_second_child() {
         let worker = real_worker_fixture();
         let id = uuid::Uuid::new_v4().to_string();
-        let dir = directory(&worker.root, &id).unwrap();
+        let dir = turn_directory(&worker.root, "child", &id).unwrap();
         install_after_spawn_test_hook(|_dir| {
             // Injected host interruption: the supervisor was started, but the
             // host dies before recording the spawn fact or its launch handle.
@@ -2473,7 +2609,7 @@ mod tests {
         ] {
             for mismatch in ["parent", "session", "arguments", "workspace"] {
                 let id = uuid::Uuid::new_v4().to_string();
-                let dir = directory(&worker.root, &id).unwrap();
+                let dir = turn_directory(&worker.root, "child", &id).unwrap();
                 fs::create_dir_all(&dir).unwrap();
                 let stored_launch = Launch {
                     executable: worker.child.clone(),
@@ -2553,7 +2689,7 @@ mod tests {
     fn a_matching_progressed_job_is_adopted_without_spawning() {
         let worker = real_worker_fixture();
         let id = uuid::Uuid::new_v4().to_string();
-        let dir = directory(&worker.root, &id).unwrap();
+        let dir = turn_directory(&worker.root, "child", &id).unwrap();
         fs::create_dir_all(&dir).unwrap();
         let launch = reserved_launch(&worker);
         save(&dir.join("launch.json"), &launch).unwrap();
@@ -2599,7 +2735,7 @@ mod tests {
     fn a_duplicate_supervisor_without_the_claim_token_does_not_execute_the_job() {
         let worker = real_worker_fixture();
         let id = uuid::Uuid::new_v4().to_string();
-        let dir = directory(&worker.root, &id).unwrap();
+        let dir = turn_directory(&worker.root, "child", &id).unwrap();
         spawn_reserved(
             &worker.root,
             &worker.supervisor,
@@ -2688,7 +2824,7 @@ mod tests {
     fn fixture(script: &str) -> (tempfile::TempDir, PathBuf, String) {
         let root = tempfile::tempdir().unwrap();
         let id = uuid::Uuid::new_v4().to_string();
-        let dir = directory(root.path(), &id).unwrap();
+        let dir = turn_directory(root.path(), "child", &id).unwrap();
         fs::create_dir_all(&dir).unwrap();
         let job = Job {
             id: id.clone(),
@@ -2834,7 +2970,7 @@ mod tests {
     fn discovery_tolerates_concurrent_unpublished_jobs_and_bad_state() {
         let (root, dir, id) = fixture("");
         let new_id = uuid::Uuid::new_v4().to_string();
-        let new_dir = directory(root.path(), &new_id).unwrap();
+        let new_dir = turn_directory(root.path(), "child", &new_id).unwrap();
         let (created, ready) = std::sync::mpsc::channel();
         let (publish, allowed) = std::sync::mpsc::channel();
         let mut next = read_job(&dir).unwrap();
@@ -2869,7 +3005,8 @@ mod tests {
     #[test]
     fn discovery_preserves_crash_damaged_records_and_ownership() {
         let (root, dir, id) = fixture("");
-        let claim = root.path().join("tasks/background/session-test.claim");
+        let claim = crate::data_layout::DataLayout::from_root(root.path()).turn_claim("test");
+        fs::create_dir_all(claim.parent().unwrap()).unwrap();
         fs::write(&claim, &id).unwrap();
         for bytes in [
             Vec::new(),
@@ -2917,9 +3054,40 @@ mod tests {
         assert_eq!(read_job(&dir).unwrap().heartbeat_ms, 99);
     }
     #[test]
+    fn old_event_logs_keep_only_their_final_result() {
+        let (root, dir, id) = fixture("");
+        let log = dir.join("output.jsonl");
+        let events = concat!(
+            "{\"type\":\"text\",\"delta\":\"partial\"}\n",
+            "{\"type\":\"result\",\"result\":\"first\"}\n",
+            "{\"type\":\"tool_result\",\"output\":\"\\\"result\\\"\"}\n",
+            "{\"type\":\"result\",\"result\":\"final\"}\n",
+        );
+        let finish = |at: Option<u64>| {
+            let mut job = read_job(&dir).unwrap();
+            job.status = if at.is_some() { "completed" } else { "running" }.into();
+            job.finished_ms = at;
+            save(&dir.join("state.json"), &job).unwrap();
+            fs::write(&log, events).unwrap();
+        };
+        for recent in [None, Some(now())] {
+            finish(recent);
+            trim_event_logs(root.path(), EVENT_LOG_AGE).unwrap();
+            assert_eq!(fs::read_to_string(&log).unwrap(), events);
+        }
+        finish(Some(1));
+        for _ in 0..2 {
+            trim_event_logs(root.path(), EVENT_LOG_AGE).unwrap();
+            assert_eq!(
+                fs::read_to_string(&log).unwrap(),
+                "{\"type\":\"result\",\"result\":\"final\"}\n"
+            );
+        }
+        assert_eq!(final_result(root.path(), &id).unwrap().as_deref(), Some("final"));
+    }
+    #[test]
     fn foreground_claim_is_exclusive_and_released_only_by_owner() {
         let root = tempfile::tempdir().unwrap();
-        fs::create_dir_all(root.path().join("tasks/background")).unwrap();
         let session = uuid::Uuid::new_v4().to_string();
         let mut claim = SessionClaim::acquire(root.path(), &session, "owner").unwrap();
         assert!(SessionClaim::acquire(root.path(), &session, "other").is_err());
@@ -3038,7 +3206,7 @@ mod tests {
         };
         for index in 0..240 {
             job.id = uuid::Uuid::new_v4().to_string();
-            let dir = directory(root.path(), &job.id)?;
+            let dir = turn_directory(root.path(), "child", &job.id)?;
             fs::create_dir(&dir)?;
             save(&dir.join("session-owners.json"), &owners)?;
             if index == 0 {
@@ -3298,7 +3466,7 @@ mod tests {
         child: Option<u32>,
     ) -> String {
         let id = uuid::Uuid::new_v4().to_string();
-        let dir = directory(root, &id).unwrap();
+        let dir = turn_directory(root, &format!("session-{label}"), &id).unwrap();
         fs::create_dir_all(&dir).unwrap();
         let now = now();
         let job = Job {

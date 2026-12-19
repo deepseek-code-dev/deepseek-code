@@ -146,10 +146,7 @@ async fn background_agent_binds_worktree_before_resuming_child() {
     .await
     .unwrap();
     let errors = std::fs::read_to_string(
-        paths
-            .data_dir
-            .join("tasks/background")
-            .join(&job.id)
+        deepseek_code_core::services::background_sessions::directory(&paths.data_dir, &job.id).unwrap()
             .join("stderr.log"),
     )
     .unwrap();

@@ -98,7 +98,11 @@ fn append_job_observation(
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(root.join("tasks/background").join(id).join("stderr.log"))?;
+        .open(
+            jobs::directory(root, id)
+                .map_err(std::io::Error::other)?
+                .join("stderr.log"),
+        )?;
     // Opening the log itself may have consumed the remaining budget.
     if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
         return Err(std::io::ErrorKind::TimedOut.into());
@@ -1838,7 +1842,7 @@ mod failure_tests {
         let stores = paths.open_database().unwrap();
         let parent = stores.open_session(&job.parent_session_id).unwrap();
         let target = stores.open_session(&job.session_id).unwrap();
-        let dir = paths.data_dir.join("tasks/background").join(&job.id);
+        let dir = deepseek_code_core::services::background_sessions::directory(&paths.data_dir, &job.id).unwrap();
         std::fs::write(
             dir.join("session-owners.json"),
             serde_json::json!({
@@ -1925,13 +1929,13 @@ mod failure_tests {
         frontend.decide(&proposal.id, true, &paths.data_dir, &session.workspace, &session.permissions).unwrap();
         drop(frontend);
         let id = uuid::Uuid::new_v4().to_string();
-        let directory = paths.data_dir.join("tasks/background").join(&id);
+        let directory = deepseek_code_core::services::background_sessions::turn_directory(&paths.data_dir, &parent, &id).unwrap();
         std::fs::create_dir_all(&directory).unwrap();
         let mut job = jobs::Job { id: id.clone(), foreground: false, parent_session_id: parent.clone(), session_id: parent.clone(),
             title: "idle child".into(), status: "completed".into(), supervisor_pid: None, child_pid: None,
             started_ms: 1, heartbeat_ms: 2, finished_ms: Some(2), exit_code: Some(0), error: None, launched: true };
         let source_id = uuid::Uuid::new_v4().to_string();
-        let source_directory = paths.data_dir.join("tasks/background").join(&source_id);
+        let source_directory = deepseek_code_core::services::background_sessions::turn_directory(&paths.data_dir, &parent, &source_id).unwrap();
         std::fs::create_dir_all(&source_directory).unwrap();
         let mut source_job = job.clone();
         source_job.id = source_id.clone(); source_job.status = "running".into(); source_job.finished_ms = None;
@@ -2002,7 +2006,7 @@ mod failure_tests {
             error: None,
             launched: true,
         };
-        let directory = paths.data_dir.join("tasks/background").join(&id);
+        let directory = deepseek_code_core::services::background_sessions::turn_directory(&paths.data_dir, &child, &id).unwrap();
         std::fs::create_dir_all(&directory).unwrap();
         let state = serde_json::to_vec(&job).unwrap();
         std::fs::write(directory.join("state.json"), &state).unwrap();
@@ -2123,7 +2127,7 @@ mod failure_tests {
     fn heartbeat_loss_and_disconnection_leave_pending_calls_unsettled() {
         let root = tempfile::tempdir().unwrap();
         let id = uuid::Uuid::new_v4().to_string();
-        let dir = root.path().join("tasks/background").join(&id);
+        let dir = deepseek_code_core::services::background_sessions::turn_directory(root.path(), "worker", &id).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         let state = serde_json::json!({
             "id": id, "parent_session_id": "parent", "session_id": "worker", "title": "Bash",
@@ -2164,7 +2168,7 @@ mod failure_tests {
         .await
         .unwrap();
         let id = uuid::Uuid::new_v4().to_string();
-        let directory = paths.data_dir.join("tasks/background").join(&id);
+        let directory = deepseek_code_core::services::background_sessions::turn_directory(&paths.data_dir, &parent, &id).unwrap();
         std::fs::create_dir_all(&directory).unwrap();
         let job = jobs::Job {
             id: id.clone(),
@@ -2230,11 +2234,7 @@ mod failure_tests {
             return;
         }
         let (temp, cli, session, job) = running_job_fixture().await;
-        let directory = session
-            .paths
-            .data_dir
-            .join("tasks/background")
-            .join(&job.id);
+        let directory = deepseek_code_core::services::background_sessions::directory(&session.paths.data_dir, &job.id).unwrap();
         crate::signals::install().unwrap();
         let marker = directory.join("cancel");
         let (armed, ready) = tokio::sync::oneshot::channel();
@@ -2306,7 +2306,7 @@ mod failure_tests {
         let (_temp, cli, session, job) = running_job_fixture().await;
         let paths = &session.paths;
         let id = job.id;
-        let directory = paths.data_dir.join("tasks/background").join(&id);
+        let directory = deepseek_code_core::services::background_sessions::directory(&paths.data_dir, &id).unwrap();
         std::fs::write(directory.join("output.jsonl"), "broken-json\n").unwrap();
         let error = attach(&cli, &session, &id, &mut None).await.unwrap_err();
         assert!(error.to_string().contains("worker continues"));
@@ -2346,7 +2346,7 @@ mod failure_tests {
         .unwrap();
 
         let id = uuid::Uuid::new_v4().to_string();
-        let directory = paths.data_dir.join("tasks/background").join(&id);
+        let directory = deepseek_code_core::services::background_sessions::turn_directory(&paths.data_dir, &parent, &id).unwrap();
         std::fs::create_dir_all(&directory).unwrap();
         let job = jobs::Job {
             id: id.clone(),
@@ -2478,7 +2478,7 @@ mod failure_tests {
         .await
         .unwrap();
         let id = uuid::Uuid::new_v4().to_string();
-        let directory = paths.data_dir.join("tasks/background").join(&id);
+        let directory = deepseek_code_core::services::background_sessions::turn_directory(&paths.data_dir, &parent, &id).unwrap();
         std::fs::create_dir_all(&directory).unwrap();
         let job = jobs::Job {
             id: id.clone(),
@@ -2846,7 +2846,7 @@ mod failure_tests {
             return;
         }
         let id = uuid::Uuid::new_v4().to_string();
-        let directory = paths.data_dir.join("tasks/background").join(&id);
+        let directory = deepseek_code_core::services::background_sessions::turn_directory(&paths.data_dir, &parent, &id).unwrap();
         std::fs::create_dir_all(&directory).unwrap();
         let job = jobs::Job {
             id: id.clone(),
@@ -3110,7 +3110,7 @@ mod failure_tests {
         std::thread::sleep(std::time::Duration::from_millis(300));
         // SAFETY: sending a signal to the child this test started.
         assert_eq!(unsafe { kill(pid as std::ffi::c_int, SIGINT) }, 0);
-        let cancel = data.join("tasks/background").join(&id).join("cancel");
+        let cancel = deepseek_code_core::services::background_sessions::directory(&data, &id).unwrap().join("cancel");
         assert!(
             signal_wait_for_path(&cancel, 1),
             "a Ctrl-C received during a tick was lost: no {}",
@@ -3145,7 +3145,7 @@ mod failure_tests {
         std::thread::sleep(std::time::Duration::from_millis(500));
         // SAFETY: sending a signal to the child this test started.
         assert_eq!(unsafe { kill(pid as std::ffi::c_int, SIGTERM) }, 0);
-        let cancel = data.join("tasks/background").join(&id).join("cancel");
+        let cancel = deepseek_code_core::services::background_sessions::directory(&data, &id).unwrap().join("cancel");
         assert!(
             signal_wait_for_path(&cancel, 10),
             "SIGTERM did not cancel the worker: no {}",

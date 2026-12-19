@@ -331,10 +331,7 @@ async fn a_crash_after_the_reservation_reuses_the_same_identity() {
     assert_eq!(reserved.state, "reserved");
     assert!(reserved.handle.is_none());
     assert!(fixture.child_sessions().is_empty());
-    assert!(!fixture
-        .data
-        .join("tasks/background")
-        .join(&reserved.job_id)
+    assert!(!crate::services::background_sessions::directory(&fixture.data, &reserved.job_id).unwrap()
         .exists());
     assert_eq!(fixture.child_runs(), 0);
 
@@ -368,10 +365,7 @@ async fn a_crash_after_session_allocation_continues_the_same_session() {
         "the reserved session row was published before the crash"
     );
     assert!(fixture.task().coder.session_id.is_none());
-    assert!(!fixture
-        .data
-        .join("tasks/background")
-        .join(&reserved.job_id)
+    assert!(!crate::services::background_sessions::directory(&fixture.data, &reserved.job_id).unwrap()
         .exists());
     assert_eq!(fixture.child_runs(), 0);
 
@@ -553,7 +547,7 @@ async fn unreadable_reserved_job_state_blocks_and_is_preserved() {
         .await
         .unwrap_err();
     let reserved = fixture.operation(MemberRole::Coder, LaunchKind::Initial, "");
-    let directory = background_sessions::directory(&fixture.data, &reserved.job_id).unwrap();
+    let directory = background_sessions::turn_directory(&fixture.data, "child", &reserved.job_id).unwrap();
     std::fs::create_dir_all(&directory).unwrap();
     std::fs::write(directory.join("state.json"), b"{not-json").unwrap();
 
@@ -1052,7 +1046,10 @@ async fn a_contradictory_delivery_binding_is_never_overwritten() {
 
     // Another record already occupies the job directory's identity file. The
     // retry must refuse instead of overwriting it.
-    let binding = binding_path(&fixture, &operation.job_id);
+    let binding =
+        background_sessions::turn_directory(&fixture.data, &initial.session_id, &operation.job_id)
+            .unwrap()
+            .join("delivery-identity.json");
     std::fs::create_dir_all(binding.parent().unwrap()).unwrap();
     let contradictory = serde_json::to_vec(&DeliveryJobBinding {
         version: 1,
@@ -1647,7 +1644,7 @@ async fn tester_worker(dir: &Path) -> Result<()> {
         },
     };
     let job = background_sessions::read_job(dir)?;
-    let root = dir.ancestors().nth(3).unwrap().to_owned();
+    let root = dir.ancestors().nth(5).unwrap().to_owned();
     let db = RuntimePaths::new(root.clone())?.open_database()?;
     let runtime = ToolRuntime {
         db: db.clone(),

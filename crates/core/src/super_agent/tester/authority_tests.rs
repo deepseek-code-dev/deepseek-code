@@ -47,7 +47,7 @@ impl Turn {
                 last_error: None,
             },
         )?;
-        fs::create_dir_all(background_sessions::directory(f.store.data_dir(), &job.id)?)?;
+        fs::create_dir_all(background_sessions::turn_directory(f.store.data_dir(), &job.session_id, &job.id)?)?;
         JobOwners::publish(f.store.data_dir(), &job)?;
         let binding = Assignment {
             scope: Scope::new(&task, turn)?,
@@ -517,7 +517,7 @@ pub(in crate::super_agent) async fn completion_fixture(
         let job: Job = serde_json::from_value(
             json!({"id":uuid::Uuid::new_v4(),"session_id":id,"parent_session_id":"router","title":"final","status":"completed","started_ms":1,"heartbeat_ms":2,"finished_ms":2,"exit_code":0,"launched":true}),
         )?;
-        let dir = background_sessions::directory(root, &job.id)?;
+        let dir = background_sessions::turn_directory(root, "child", &job.id)?;
         fs::create_dir_all(&dir)?;
         background_sessions::save(&dir.join("state.json"), &job)?;
         JobOwners::publish(root, &job)?;

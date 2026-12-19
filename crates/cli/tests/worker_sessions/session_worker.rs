@@ -584,10 +584,7 @@ async fn added_directory_survives_worker_resume_without_granting_other_sessions(
             .collect();
         assert_eq!(results.len(), 3, "{observed}");
         let event_log = std::fs::read_to_string(
-            paths
-                .data_dir
-                .join("tasks/background")
-                .join(&job)
+            deepseek_code_core::services::background_sessions::directory(&paths.data_dir, &job).unwrap()
                 .join("output.jsonl"),
         )
         .unwrap();
@@ -857,7 +854,9 @@ async fn persistent_engine_reuses_mcp_refreshes_settings_and_recovers_after_cras
     worker::shutdown(&paths.data_dir, &session).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_no_secret(&paths.data_dir.join("state/workers"));
-    assert_no_secret(&paths.data_dir.join("tasks/background"));
+    for turn in deepseek_code_core::services::background_sessions::turn_directories(&paths.data_dir, None).unwrap() {
+        assert_no_secret(&turn);
+    }
     server.abort();
 }
 

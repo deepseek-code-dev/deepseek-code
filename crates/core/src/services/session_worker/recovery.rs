@@ -173,9 +173,7 @@ fn archive(path: &Path, backup: &Path) -> Result<()> {
 
 pub(super) fn repair(root: &Path, session: &str) -> Result<bool> {
     let base = worker_path(root, session)?;
-    let claim_path = root
-        .join("tasks/background")
-        .join(format!("session-{session}.claim"));
+    let claim_path = crate::data_layout::DataLayout::from_root(root).turn_claim(session);
     if !base.join("current.json").exists() && !claim_path.exists() {
         return Ok(false);
     }
@@ -393,7 +391,13 @@ mod tests {
             error: None,
         };
         fs::create_dir_all(directory(&worker)).unwrap();
-        fs::create_dir_all(root.join("tasks/background")).unwrap();
+        fs::create_dir_all(
+            crate::data_layout::DataLayout::from_root(root)
+                .turn_claim("")
+                .parent()
+                .unwrap(),
+        )
+        .unwrap();
         jobs::save(&directory(&worker).join("worker.json"), &worker).unwrap();
         jobs::save(
             &worker_path(root, &worker.session_id)
@@ -556,9 +560,7 @@ mod tests {
             .join("state.json");
         fs::write(&state, [0; 409]).unwrap();
         fs::write(
-            root.path()
-                .join("tasks/background")
-                .join(format!("session-{}.claim", worker.session_id)),
+            crate::data_layout::DataLayout::from_root(root.path()).turn_claim(&worker.session_id),
             [0; 36],
         )
         .unwrap();
@@ -637,10 +639,8 @@ mod tests {
                 .id,
             worker.id
         );
-        assert!(!root
-            .path()
-            .join("tasks/background")
-            .join(format!("session-{}.claim", worker.session_id))
+        assert!(!crate::data_layout::DataLayout::from_root(root.path())
+            .turn_claim(&worker.session_id)
             .exists());
     }
 

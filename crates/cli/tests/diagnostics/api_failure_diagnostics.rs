@@ -809,7 +809,7 @@ async fn an_authentication_error_is_sent_once_and_keeps_its_meaning() {
 /// file, which is exactly what `/tasks cancel ID` writes.
 fn worker_directory(data: &Path, session: &str) -> PathBuf {
     let id = uuid::Uuid::new_v4().to_string();
-    let directory = data.join("tasks/background").join(&id);
+    let directory = deepseek_code_core::services::background_sessions::turn_directory(&data, session, &id).unwrap();
     std::fs::create_dir_all(&directory).unwrap();
     let job = json!({
         "id": id,

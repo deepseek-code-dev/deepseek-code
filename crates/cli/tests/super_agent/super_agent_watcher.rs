@@ -424,7 +424,7 @@ impl Fixture {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let job = self.job();
-        let dir = self.data.join("tasks/background").join(&job.id);
+        let dir = deepseek_code_core::services::background_sessions::directory(&self.data, &job.id).unwrap();
         panic!(
             "mock barrier timed out: {job:?}; stderr: {}; output: {}",
             std::fs::read_to_string(dir.join("stderr.log")).unwrap_or_default(),
@@ -519,9 +519,7 @@ impl Drop for Fixture {
                     settled = false;
                     // Also works for a paused supervisor's stale heartbeat.
                     let _ = std::fs::write(
-                        self.data
-                            .join("tasks/background")
-                            .join(&job.id)
+                        deepseek_code_core::services::background_sessions::directory(&self.data, &job.id).unwrap()
                             .join("cancel"),
                         b"cancel",
                     );
@@ -746,10 +744,7 @@ async fn watcher_stops_stale_old_instance_before_starting_a_replacement() {
     assert_eq!(f.count(EventType::SessionResumed), 0);
     assert_eq!(f.job().id, job.id);
     assert!(process_start(job.child_pid.unwrap()).is_some());
-    assert!(f
-        .data
-        .join("tasks/background")
-        .join(&job.id)
+    assert!(deepseek_code_core::services::background_sessions::directory(&f.data, &job.id).unwrap()
         .join("cancel")
         .exists());
     signal(supervisor, &start, "CONT");
@@ -869,10 +864,8 @@ async fn watcher_cannot_resume_while_another_session_claim_is_held() {
     let f = Fixture::new(false, false).await;
     f.kill_child().await;
     let session = f.task().coder.session_id.unwrap();
-    let claim = f
-        .data
-        .join("tasks/background")
-        .join(format!("session-{session}.claim"));
+    let claim = deepseek_code_core::data_layout::DataLayout::from_root(&f.data).turn_claim(&session);
+    std::fs::create_dir_all(claim.parent().unwrap()).unwrap();
     std::fs::write(&claim, "fixture-existing-owner").unwrap();
     let old = f.job().id;
     let r = watch_once(&f.host, &f.router).await.unwrap();

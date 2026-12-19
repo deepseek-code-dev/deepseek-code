@@ -522,11 +522,8 @@ fn source_job_allows_activation(root: &Path, session: &str, proposal: &Proposal)
             && super::session_worker::recorded_job_target(root, &job)
                 .is_ok_and(|target| target == session)
             && matches!(job.status.as_str(), "starting" | "running" | "completed")
-            && !root
-                .join("tasks/background")
-                .join(id)
-                .join("cancel")
-                .exists()
+            && super::background_sessions::directory(root, id)
+                .is_ok_and(|turn| !turn.join("cancel").exists())
     })
 }
 
@@ -827,7 +824,7 @@ mod tests {
             let proposal = frontend.poll().unwrap().unwrap();
             f.decide(&frontend, &proposal.id, true).unwrap();
             let id = uuid::Uuid::new_v4().to_string();
-            let directory = f.root.path().join("tasks/background").join(&id);
+            let directory = crate::services::background_sessions::turn_directory(&f.root.path(), &f.session, &id).unwrap();
             std::fs::create_dir_all(&directory).unwrap();
             let job = super::super::background_sessions::Job {
                 id: id.clone(),

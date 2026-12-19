@@ -28,8 +28,8 @@ fn child_job(
     job.supervisor_pid = None;
     job.child_pid = None;
     job.status = if active { "running" } else { "completed" }.into();
-    let dir = paths.data_dir.join("tasks/background").join(&job.id);
-    fs::create_dir(&dir).unwrap();
+    let dir = deepseek_code_core::services::background_sessions::turn_directory(&paths.data_dir, &job.session_id, &job.id).unwrap();
+    fs::create_dir_all(&dir).unwrap();
     super::super::super::record_fixture_owners(paths, &job);
     fs::write(dir.join("state.json"), serde_json::to_vec(&job).unwrap()).unwrap();
     job
@@ -78,7 +78,7 @@ async fn held_panel(stop: bool) {
         .into_iter()
         .find(|job| job.foreground)
         .unwrap();
-    let job_dir = data.join("tasks/background").join(&foreground.id);
+    let job_dir = deepseek_code_core::services::background_sessions::turn_directory(&data, &foreground.session_id, &foreground.id).unwrap();
     let active = child_job(&paths, &root.join("work"), &foreground, true);
     let target = if stop {
         active
@@ -164,9 +164,7 @@ async fn held_panel(stop: bool) {
         jobs::get(&data, &foreground.id).unwrap().status,
         "cancelled"
     );
-    assert!(!data
-        .join("tasks/background")
-        .join(target.id)
+    assert!(!deepseek_code_core::services::background_sessions::directory(&data, &target.id).unwrap()
         .join("cancel")
         .exists());
     let before_release = requests.lock().unwrap().len();

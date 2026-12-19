@@ -77,7 +77,7 @@ impl Observer {
                     fs::read_to_string(dir.path().join("child.stderr"))
                 )
             });
-        let job = data.join("tasks/background").join(id);
+        let job = deepseek_code_core::services::background_sessions::directory(&data, &id).unwrap();
         Self {
             dir,
             helper,

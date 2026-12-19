@@ -416,8 +416,9 @@ impl DataLayout {
 
     // ---- named tasks ----------------------------------------------------
 
-    pub fn background_tasks(&self) -> PathBuf {
-        self.task_dir("background")
+    /// Names the worker or job that owns a session's foreground execution.
+    pub fn turn_claim(&self, session: &str) -> PathBuf {
+        self.lock_path("turns").join(format!("session-{session}.claim"))
     }
 
     pub fn shell_tasks(&self) -> PathBuf {
@@ -2003,7 +2004,10 @@ mod tests {
             root.join("config/settings.json")
         );
         assert_eq!(layout.sessions(), root.join("data/sessions"));
-        assert_eq!(layout.background_tasks(), root.join("tasks/background"));
+        assert_eq!(
+            layout.turn_claim("s"),
+            root.join("state/locks/turns/session-s.claim")
+        );
         assert_eq!(
             layout.request_records(),
             root.join("diagnostics/request-records")

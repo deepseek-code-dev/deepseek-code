@@ -856,7 +856,7 @@ async fn background_agent_task_get_reports_real_child_progress_report_and_comple
         "TaskGet did not return the child's report: {completed}"
     );
 
-    let job_directory = fixture.data.join("tasks/background").join(job_id);
+    let job_directory = deepseek_code_core::services::background_sessions::directory(&fixture.data, job_id).unwrap();
     assert!(
         !job_directory.join("cancel").exists(),
         "the TaskGet timeout cancelled the background agent"
@@ -967,9 +967,9 @@ impl Drop for GateRelease {
             .0
             .parent()
             .expect("the gate lives directly in the data directory");
-        if let Ok(entries) = std::fs::read_dir(data.join("tasks/background")) {
-            for entry in entries.flatten() {
-                let _ = std::fs::write(entry.path().join("cancel"), b"1");
+        if let Ok(turns) = deepseek_code_core::services::background_sessions::turn_directories(data, None) {
+            for turn in turns {
+                let _ = std::fs::write(turn.join("cancel"), b"1");
             }
         }
     }
@@ -1054,7 +1054,7 @@ fn child_request_summary(requests: &[Value]) -> String {
 /// the text the pages are expected to observe. This observes actual state; it
 /// is not an elapsed-time guess that can flake under load.
 async fn wait_for_running_progress(data: &std::path::Path, job_id: &str) -> Result<(), String> {
-    let directory = data.join("tasks/background").join(job_id);
+    let directory = deepseek_code_core::services::background_sessions::directory(&data, job_id).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         let status = std::fs::read_to_string(directory.join("state.json"))
@@ -1230,7 +1230,7 @@ async fn background_agent_task_get_pages_while_a_prior_assistant_turn_exists() {
     // Completion still returns the child's final report.
     let completed = state.slot("paged_completed");
     if completed["status"] != "completed" {
-        let directory = fixture.data.join("tasks/background").join(job_id);
+        let directory = deepseek_code_core::services::background_sessions::directory(&fixture.data, job_id).unwrap();
         let job_state = std::fs::read_to_string(directory.join("state.json")).unwrap_or_default();
         let stderr = std::fs::read_to_string(directory.join("stderr.log")).unwrap_or_default();
         let stream = std::fs::read_to_string(directory.join("output.jsonl")).unwrap_or_default();
@@ -1301,10 +1301,7 @@ async fn background_agent_task_get_pages_while_a_prior_assistant_turn_exists() {
 
     // The paged prefix is a prefix of the real append-only event text.
     let raw = std::fs::read_to_string(
-        fixture
-            .data
-            .join("tasks/background")
-            .join(job_id)
+        deepseek_code_core::services::background_sessions::directory(&fixture.data, job_id).unwrap()
             .join("output.jsonl"),
     )
     .unwrap();

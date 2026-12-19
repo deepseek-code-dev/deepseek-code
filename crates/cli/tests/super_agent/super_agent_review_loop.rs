@@ -1542,9 +1542,7 @@ fn proc_state(pid: u32) -> Option<String> {
 /// child's final control-channel read cannot race a missing file.
 #[cfg(target_os = "linux")]
 fn wait_for_republished_state(data: &Path, job_id: &str) {
-    let path = data
-        .join("tasks/background")
-        .join(job_id)
+    let path = deepseek_code_core::services::background_sessions::directory(&data, job_id).unwrap()
         .join("state.json");
     for _ in 0..400 {
         if std::fs::read(&path).is_ok() {
@@ -1651,15 +1649,11 @@ impl FrozenSupervisor {
 /// started no replacement without trusting the discovery list (which ignores
 /// damaged or missing state).
 fn job_directory_ids(data: &Path) -> Vec<String> {
-    let mut ids: Vec<String> = std::fs::read_dir(data.join("tasks/background"))
-        .map(|entries| {
-            entries
-                .filter_map(|entry| entry.ok())
-                .filter(|entry| entry.path().is_dir())
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut ids: Vec<String> = deepseek_code_core::services::background_sessions::turn_directories(data, None)
+        .unwrap_or_default()
+        .iter()
+        .map(|turn| turn.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
     ids.sort();
     ids
 }
@@ -3773,7 +3767,7 @@ async fn run_review_loop_with(
                                 }),
                                 "both current final-delivery reports must be durable: {durable_reports:#?}"
                             );
-                            let job_dir = fixture.data.join("tasks/background").join(&job_id);
+                            let job_dir = deepseek_code_core::services::background_sessions::directory(&fixture.data, &job_id).unwrap();
                             let launch_bytes = std::fs::read(job_dir.join("launch.json")).unwrap();
                             // Reports prove submission, not exit. A tick with
                             // both reports and a live child only waits.

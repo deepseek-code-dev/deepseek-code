@@ -41,7 +41,7 @@ fn a_locked_heartbeat_does_not_kill_the_child_and_exit_is_observable() {
         &[],
     )
     .unwrap();
-    let dir = tmp.path().join("tasks/background").join(job.id);
+    let dir = deepseek_code_core::services::background_sessions::directory(&tmp.path(), &job.id).unwrap();
     let state = dir.join("state.json");
     let read = |path: &Path| -> Option<serde_json::Value> {
         serde_json::from_slice(&fs::read(path).ok()?).ok()

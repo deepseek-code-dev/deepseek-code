@@ -953,7 +953,11 @@ impl Launcher {
         identity: &DeliveryOperationIdentity,
     ) -> Result<()> {
         let directory =
-            background_sessions::directory(&self.context.paths.data_dir, &operation.job_id)?;
+            background_sessions::turn_directory(
+                &self.context.paths.data_dir,
+                &operation.session_id,
+                &operation.job_id,
+            )?;
         std::fs::create_dir_all(&directory)?;
         let binding = DeliveryJobBinding {
             version: DELIVERY_IDENTITY_VERSION,

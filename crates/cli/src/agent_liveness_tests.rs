@@ -20,10 +20,7 @@ impl Fixture {
         let parent = store.create(dir.path(), "test", "cli-runtime").unwrap();
         let child = store.create(dir.path(), "test", "cli-runtime").unwrap();
         let id = uuid::Uuid::new_v4().to_string();
-        let path = paths
-            .data_dir
-            .join("tasks/background")
-            .join(&id)
+        let path = deepseek_code_core::services::background_sessions::turn_directory(&paths.data_dir, &child, &id).unwrap()
             .join("state.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         context.db.directory_sql(|c|c.execute("INSERT INTO deepseek_code_background_agents(job,parent_incarnation,child_incarnation,agent_type,description,started_at) SELECT ?1,p.incarnation,c.incarnation,'general','ACTIVE_AGENT_SENTINEL',datetime('now') FROM deepseek_code_conversations p, deepseek_code_conversations c WHERE p.id=?2 AND c.id=?3", (&id,&parent,&child))).unwrap().unwrap();

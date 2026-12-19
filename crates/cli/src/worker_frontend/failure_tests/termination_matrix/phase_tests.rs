@@ -300,8 +300,9 @@ async fn pty_phase(startup: bool, order: Order, held: bool) {
     );
     let session = fs::read_to_string(root.join("session-id")).unwrap();
     let writer = lock_writer(&data, &session, held);
-    let jobs = data.join("tasks/background");
-    let job = (!startup).then(|| jobs.join(fs::read_to_string(root.join("job-id")).unwrap()));
+    let job = (!startup).then(|| {
+        deepseek_code_core::services::background_sessions::directory(&data, &fs::read_to_string(root.join("job-id")).unwrap()).unwrap()
+    });
     if startup {
         assert!(no_jobs(&data));
     }
@@ -357,10 +358,10 @@ async fn pty_phase(startup: bool, order: Order, held: bool) {
 }
 
 fn no_jobs(data: &Path) -> bool {
-    !fs::read_dir(data.join("tasks/background"))
+    !deepseek_code_core::services::background_sessions::turn_directories(data, None)
         .unwrap()
-        .flatten()
-        .any(|entry| entry.path().join("state.json").exists())
+        .iter()
+        .any(|turn| turn.join("state.json").exists())
 }
 
 async fn check_released_worker(root: &Path, data: &Path, session: &str) {
@@ -567,13 +568,13 @@ impl Drop for ReplProbe<'_> {
                 eprintln!("worker {file}: {:?}", fs::read_to_string(dir.join(file)));
             }
         }
-        if let Ok(jobs) = fs::read_dir(data.join("tasks/background")) {
-            for job in jobs.flatten() {
+        if let Ok(turns) = deepseek_code_core::services::background_sessions::turn_directories(&data, None) {
+            for turn in turns {
                 for file in ["state.json", "completion.json", "stderr.log"] {
                     eprintln!(
                         "{} {file}: {:?}",
-                        job.file_name().to_string_lossy(),
-                        fs::read_to_string(job.path().join(file))
+                        turn.display(),
+                        fs::read_to_string(turn.join(file))
                     );
                 }
             }
@@ -666,7 +667,7 @@ async fn repl_blocked_stderr(stage: ReplWriter) {
         .await;
     let jobs = jobs::list(&data, Some(&session)).unwrap();
     assert_eq!(jobs.len(), 1);
-    let directory = data.join("tasks/background").join(&jobs[0].id);
+    let directory = deepseek_code_core::services::background_sessions::directory(&data, &jobs[0].id).unwrap();
     let mut writer = lock_writer(&data, &session, stage == ReplWriter::DuringCancellation);
     probe.filled = true;
     for bytes in [&[b'x'; 4096][..], &[b'x']] {

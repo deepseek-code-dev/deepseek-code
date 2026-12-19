@@ -205,9 +205,7 @@ async fn run(foreground: bool) {
             .unwrap()
             .executable
     } else {
-        let path = data
-            .join("tasks/background")
-            .join(&job.id)
+        let path = deepseek_code_core::services::background_sessions::directory(&data, &job.id).unwrap()
             .join("launch.json");
         let launch: jobs::Launch = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         launch.executable

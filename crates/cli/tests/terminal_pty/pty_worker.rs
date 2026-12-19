@@ -851,6 +851,7 @@ async fn model_pty_denials_and_invalid_launches_have_no_effects() {
 #[tokio::test]
 async fn model_pty_initialization_failure_leaves_no_running_task_or_child() {
     let mut h = Harness::new().await;
+    std::fs::create_dir_all(h.data.join("tasks")).unwrap();
     std::fs::write(h.data.join("tasks/shell"), b"not a directory").unwrap();
     h.turn(
         "bypass",

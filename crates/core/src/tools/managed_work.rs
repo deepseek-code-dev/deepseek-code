@@ -191,7 +191,7 @@ mod tests {
         let session = uuid::Uuid::new_v4().to_string();
         turn.parent_session_id = session.clone();
         turn.session_id = session.clone();
-        let jobs = root.path().join("tasks/background").join(&turn.id);
+        let jobs = crate::services::background_sessions::turn_directory(&root.path(), &session, &turn.id).unwrap();
         std::fs::create_dir_all(&jobs).unwrap();
         let save = |job: &crate::services::background_sessions::Job| {
             std::fs::write(jobs.join("state.json"), serde_json::to_vec(job).unwrap()).unwrap()

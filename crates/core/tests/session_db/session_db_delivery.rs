@@ -1471,7 +1471,7 @@ async fn task_get_parent_admission_uses_the_wait_budget() -> Result<()> {
         Ok(turn)
     })?;
     let job = uuid::Uuid::new_v4().to_string();
-    let directory = root.path().join("tasks/background").join(&job);
+    let directory = deepseek_code_core::services::background_sessions::turn_directory(root.path(), &child_id, &job).unwrap();
     std::fs::create_dir_all(&directory)?;
     std::fs::write(directory.join("report-turns.json"), json!([turn]).to_string())?;
     std::fs::write(

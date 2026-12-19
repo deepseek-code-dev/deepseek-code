@@ -1606,7 +1606,7 @@ fn a_malformed_or_unreadable_delivery_job_blocks_without_binding() {
 
     // An unreadable state file is blocked too, and its bytes are preserved.
     let job_id = uuid::Uuid::new_v4().to_string();
-    let directory = fixture.data.join("tasks/background").join(&job_id);
+    let directory = crate::services::background_sessions::turn_directory(&fixture.data, "coder-session", &job_id).unwrap();
     std::fs::create_dir_all(&directory).unwrap();
     let state = directory.join("state.json");
     let broken = b"{not-json";
@@ -1773,14 +1773,13 @@ fn legacy_operation(
     operation
 }
 
-fn binding_path(data: &Path, job_id: &str) -> PathBuf {
-    data.join("tasks/background")
-        .join(job_id)
+fn binding_path(data: &Path, session: &str, job_id: &str) -> PathBuf {
+    crate::services::background_sessions::turn_directory(data, session, job_id).unwrap()
         .join("delivery-identity.json")
 }
 
 fn write_binding(data: &Path, job_id: &str, identity: &DeliveryOperationIdentity) {
-    let path = binding_path(data, job_id);
+    let path = binding_path(data, &identity.coder_session_id, job_id);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(
         &path,
@@ -1881,7 +1880,7 @@ fn a_bound_receipt_must_name_its_own_job_operation_and_durable_identity() {
         &identity_a.purpose_key(),
     );
     let stored: Value = launcher.context.db.task_state(&key_a).unwrap().unwrap();
-    let stored_binding = std::fs::read(binding_path(&fixture.data, &job_a)).unwrap();
+    let stored_binding = std::fs::read(binding_path(&fixture.data, "coder-session", &job_a)).unwrap();
 
     // A bound receipt whose operation record is missing has no proof.
     launcher
@@ -1936,7 +1935,7 @@ fn a_bound_receipt_must_name_its_own_job_operation_and_durable_identity() {
 
     // The job's own durable binding must match the operation, not only the
     // Coder session.
-    std::fs::remove_file(binding_path(&fixture.data, &job_a)).unwrap();
+    std::fs::remove_file(binding_path(&fixture.data, "coder-session", &job_a)).unwrap();
     let reason = orchestrator
         .bound_delivery_mismatch(&task, &plan, &dispatch_a, &job_a)
         .unwrap()
@@ -1948,7 +1947,7 @@ fn a_bound_receipt_must_name_its_own_job_operation_and_durable_identity() {
         .unwrap()
         .expect("a job bound to another identity must be refused");
     assert!(reason.contains("carries delivery identity"), "{reason}");
-    std::fs::write(binding_path(&fixture.data, &job_a), &stored_binding).unwrap();
+    std::fs::write(binding_path(&fixture.data, "coder-session", &job_a), &stored_binding).unwrap();
 
     // The handle must point at the same reserved job as the operation.
     let mut moved = stored.clone();
@@ -1966,7 +1965,7 @@ fn a_bound_receipt_must_name_its_own_job_operation_and_durable_identity() {
         json!(task.task_id)
     );
     assert_eq!(
-        std::fs::read(binding_path(&fixture.data, &job_a)).unwrap(),
+        std::fs::read(binding_path(&fixture.data, "coder-session", &job_a)).unwrap(),
         stored_binding
     );
 }
@@ -2006,7 +2005,7 @@ fn a_bound_legacy_receipt_is_only_adopted_through_its_genuine_job() {
         .unwrap()
         .expect("a legacy receipt cannot adopt a typed job");
     assert!(reason.contains("mix identities"), "{reason}");
-    std::fs::remove_file(binding_path(&fixture.data, &legacy_job)).unwrap();
+    std::fs::remove_file(binding_path(&fixture.data, "coder-session", &legacy_job)).unwrap();
 
     let typed_dispatch = bound_dispatch(&plan, &plan.repositories[0], &identity, &typed_job);
     let reason = orchestrator
@@ -4250,7 +4249,7 @@ mod two_repository_delivery {
 
         let foreign = uuid::Uuid::new_v4().to_string();
         let directory =
-            crate::services::background_sessions::directory(&fixture.data, &foreign).unwrap();
+            crate::services::background_sessions::turn_directory(&fixture.data, "child", &foreign).unwrap();
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join("state.json"), b"{not json").unwrap();
 
@@ -4599,7 +4598,7 @@ mod two_repository_delivery {
         // this can never wait on, adopt or resume unrelated work.
         let other = uuid::Uuid::new_v4().to_string();
         let directory =
-            crate::services::background_sessions::directory(&fixture.data, &other).unwrap();
+            crate::services::background_sessions::turn_directory(&fixture.data, "other-session", &other).unwrap();
         std::fs::create_dir_all(&directory).unwrap();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

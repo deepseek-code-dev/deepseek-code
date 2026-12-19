@@ -476,8 +476,9 @@ impl Stores {
 
     // The lifecycle lock fences normal creators. Check the filesystem outside G.
     fn check_destination(&self, id: &str) -> Result<()> {
+        let live = self.sessions().join(storage_key(id)?);
         ensure!(
-            !self.sessions().join(storage_key(id)?).try_exists()?,
+            !live.try_exists()? || holds_only_turns(&live)?,
             "Session directory already exists"
         );
         Ok(())
@@ -661,7 +662,10 @@ impl Stores {
         op.validate(self)?;
         let stage = op.stage(self);
         let live = op.live(self);
-        let dir = if stage.try_exists()? { &stage } else { &live };
+        // A crash after the database moved can leave its empty stage behind.
+        let installed = !stage.join("session.db").try_exists()?
+            && live.join("session.db").try_exists()?;
+        let dir = if stage.try_exists()? && !installed { &stage } else { &live };
         if let Some(meta) = op.metadata.as_deref() {
             let value: serde_json::Value = serde_json::from_str(meta)?;
             if let Some(disposition) = value.get("quarantine") {
@@ -706,7 +710,7 @@ impl Stores {
             }
         };
         if unsealed {
-            if dir == &live && live.try_exists()? {
+            if dir == &live && live.try_exists()? && !holds_only_turns(&live)? {
                 return self.quarantine(&op, &live, "Missing or unsealed installed database");
             }
             // Only discard our private, unsealed stage. Never remove a final
@@ -895,13 +899,26 @@ impl Stores {
 
         self.step(Phase::Checkpointed)?;
         if dir != live {
-            if live.try_exists()? {
+            if !live.try_exists()? {
+                layout::rename(dir, &live)?;
+            } else if holds_only_turns(&live)? {
+                // A background turn can be recorded before its session exists.
+                // The database moves last, so a directory with one is complete.
+                let mut entries = fs::read_dir(dir)?
+                    .map(|entry| entry.map(|entry| entry.file_name()))
+                    .collect::<std::io::Result<Vec<_>>>()?;
+                entries.sort_by_key(|name| name == "session.db");
+                for name in entries {
+                    layout::rename(&dir.join(&name), &live.join(&name))?;
+                }
+                sync_dir(&live)?;
+            } else {
                 self.quarantine(op, dir, "occupied destination")?;
                 bail!("Session destination occupied");
             }
-            layout::rename(dir, &live)?;
             self.step(Phase::Renamed)?;
         }
+        let _ = fs::remove_dir(op.stage(self));
         // Also repeat both barriers on replay after the rename.
         sync_dir(&self.sessions())?;
         sync_dir(&self.sessions().join(".staging"))?;
@@ -1075,6 +1092,11 @@ impl Stores {
         }
         if live.try_exists()? {
             ensure!(!trash.try_exists()?, "Retired destination occupied");
+            crate::services::background_sessions::hand_turns_to_parents(
+                self.root.layout().root(),
+                &live,
+                &op.id,
+            );
             layout::rename(&live, &trash)?;
             self.step(Phase::TrashRenamed)?;
         }
@@ -1301,12 +1323,30 @@ impl Stores {
                 tracing::warn!(path = %entry.path().display(), "Leaving unrelated sessions entry in place");
                 continue;
             }
-            if !self.owns_live_directory(key)? {
+            if !self.owns_live_directory(key)? && !holds_only_turns(&entry.path())? {
                 self.move_proven_orphan(&entry.path(), key, false)?;
             }
         }
         Ok(())
     }
+}
+
+/// Whether `dir` is an existing session directory without a session: background
+/// turns can be recorded before the session is created.
+fn holds_only_turns(dir: &Path) -> Result<bool> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let mut found = false;
+    for entry in entries {
+        if entry?.file_name() != "turns" {
+            return Ok(false);
+        }
+        found = true;
+    }
+    Ok(found)
 }
 
 const INSPECTION_PREFIX: &str = ".orphan-inspection-";

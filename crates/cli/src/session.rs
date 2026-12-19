@@ -7638,7 +7638,7 @@ mod request_usage_tests {
 
         // A managed task that a real `/exit` would cancel.
         let job_id = uuid::Uuid::new_v4().to_string();
-        let job_dir = paths.data_dir.join("tasks/background").join(&job_id);
+        let job_dir = deepseek_code_core::services::background_sessions::turn_directory(&paths.data_dir, &id, &job_id).unwrap();
         std::fs::create_dir_all(&job_dir).unwrap();
         let job = deepseek_code_core::services::background_sessions::Job {
             id: job_id.clone(),

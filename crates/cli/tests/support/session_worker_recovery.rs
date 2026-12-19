@@ -248,10 +248,7 @@ async fn power_loss_metadata_damage_allows_new_request_without_replay() {
     std::fs::write(dir.join("worker.json"), [0; 478]).unwrap();
     std::fs::write(dir.join("active.json"), [0; 38]).unwrap();
     std::fs::write(
-        paths
-            .data_dir
-            .join("tasks/background")
-            .join(&old_job)
+        deepseek_code_core::services::background_sessions::directory(&paths.data_dir, &old_job).unwrap()
             .join("state.json"),
         [0; 409],
     )

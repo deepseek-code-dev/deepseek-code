@@ -33,9 +33,7 @@ fn call(id: &str, name: &str, input: Value, index: usize) -> Value {
 }
 
 async fn wait_for_job(data: &Path, job_id: &str) -> String {
-    let state_path = data
-        .join("tasks/background")
-        .join(job_id)
+    let state_path = deepseek_code_core::services::background_sessions::directory(&data, job_id).unwrap()
         .join("state.json");
     for _ in 0..480 {
         if let Ok(jobs) = deepseek_code_core::services::background_sessions::list(data, None) {
@@ -268,8 +266,7 @@ async fn real_child_runs_in_the_prepared_workspace_and_resumes_there() {
     wait_for_job(&data, &second.job_id).await;
     if let Err(error) = std::fs::read_to_string(&second_out) {
         let state = std::fs::read_to_string(
-            data.join("tasks/background")
-                .join(&second.job_id)
+            deepseek_code_core::services::background_sessions::directory(&data, &second.job_id).unwrap()
                 .join("state.json"),
         )
         .unwrap_or_default();

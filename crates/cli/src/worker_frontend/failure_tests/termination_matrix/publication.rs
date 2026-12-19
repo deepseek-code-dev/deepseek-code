@@ -185,9 +185,7 @@ async fn submit_with_publication_held(scenario: Scenario) {
         let jobs = jobs::list(&data, Some(&session)).unwrap();
         assert_eq!(jobs.len(), 1);
         assert!(!intent.try_exists().unwrap());
-        let output = data
-            .join("tasks/background")
-            .join(&jobs[0].id)
+        let output = deepseek_code_core::services::background_sessions::directory(&data, &jobs[0].id).unwrap()
             .join("output.jsonl");
         assert!(fs::read_to_string(output)
             .unwrap()

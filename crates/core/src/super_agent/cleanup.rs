@@ -686,20 +686,16 @@ fn descendants_stopped(
     let mut descendants = std::collections::BTreeMap::<_, Vec<_>>::new();
     let mut idle_children = std::collections::BTreeMap::<_, Vec<_>>::new();
     let mut records = Vec::new();
-    let jobs = context.paths.data_dir.join("tasks/background");
-    if jobs.try_exists()? {
-        for entry in fs::read_dir(&jobs)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
-            let id = entry
+    {
+        for turn in background_sessions::turn_directories(&context.paths.data_dir, None)? {
+            let id = turn
                 .file_name()
-                .into_string()
-                .map_err(|_| anyhow::anyhow!("Invalid job directory"))?;
+                .and_then(|name| name.to_str())
+                .context("Invalid job directory")?
+                .to_owned();
             let identity: BackgroundIdentity = (|| -> Result<_> {
                 Ok(serde_json::from_slice(&fs::read(
-                    entry.path().join("state.json"),
+                    turn.join("state.json"),
                 )?)?)
             })()
             .with_context(|| {

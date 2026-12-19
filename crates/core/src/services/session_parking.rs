@@ -239,7 +239,7 @@ mod tests {
         let (_temp, context, parent, child) = fixture();
         assert!(validate_idle(&context, &parent, &child).is_ok());
         let id = uuid::Uuid::new_v4().to_string();
-        let directory = context.paths.data_dir.join("tasks/background").join(&id);
+        let directory = crate::services::background_sessions::turn_directory(&context.paths.data_dir, &child, &id).unwrap();
         std::fs::create_dir_all(&directory).unwrap();
         let job = jobs::Job {
             id: id.clone(),

@@ -561,7 +561,7 @@ async fn execute(
 ) -> Result<()> {
     service::check_turn_start(worker, id)?;
     let _wal = service::worker_session(worker).ok().and_then(|selected| selected.hold_wal());
-    let dir = worker.root.join("tasks/background").join(id);
+    let dir = jobs::turn_directory(&worker.root, &worker.session_id, id)?;
     service::set_event_sink(Some(dir.join("output.jsonl")));
     std::env::set_var(jobs::CONTROL_ENV, &dir);
     let mut current = sessions.lock().await;

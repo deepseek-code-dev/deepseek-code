@@ -1023,7 +1023,7 @@ mod tests {
             error: None,
             launched: true,
         };
-        let dir = paths.data_dir.join("tasks/background").join(&id);
+        let dir = deepseek_code_core::services::background_sessions::turn_directory(&paths.data_dir, &child, &id).unwrap();
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join("state.json"), serde_json::to_vec(&job)?)?;
         std::fs::write(

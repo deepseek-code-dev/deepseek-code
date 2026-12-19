@@ -952,7 +952,7 @@ mod tests {
 
     fn launch_arguments(root: &Path, job: &str) -> Vec<String> {
         let launch =
-            std::fs::read_to_string(root.join("tasks/background").join(job).join("launch.json"))
+            std::fs::read_to_string(crate::services::background_sessions::directory(&root, job).unwrap().join("launch.json"))
                 .unwrap();
         let launch: Value = serde_json::from_str(&launch).unwrap();
         launch["arguments"]
@@ -1274,8 +1274,7 @@ mod tests {
             canonical.canonicalize().unwrap()
         );
         let launch = std::fs::read_to_string(
-            data.join("tasks/background")
-                .join(&handle.job_id)
+            crate::services::background_sessions::directory(&data, &handle.job_id).unwrap()
                 .join("launch.json"),
         )
         .unwrap();

@@ -120,11 +120,8 @@ async fn interrupt_at_plain_permission_prompt_cancels_the_worker() {
         assert_eq!(jobs.len(), 1, "{mode:?}");
         let job = &jobs[0];
         assert_eq!(job.status, "cancelled", "{mode:?}");
-        assert!(!fixture
-            .paths
-            .layout()
-            .background_tasks()
-            .join(&job.id)
+        assert!(!jobs::directory(&fixture.paths.data_dir, &job.id)
+            .unwrap()
             .join("pending-question.json")
             .exists());
         assert!(!fixture.temp.path().join("work/gated.txt").exists());

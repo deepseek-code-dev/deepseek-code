@@ -319,7 +319,13 @@ pub fn create_engine(
     let _ = std::thread::Builder::new()
         .name("session-file-prune".to_owned())
         .spawn(move || {
-            crate::prompt::prune_session_files(&prune_root, crate::prompt::SESSION_FILE_MAX_AGE)
+            crate::prompt::prune_session_files(&prune_root, crate::prompt::SESSION_FILE_MAX_AGE);
+            // Reading every turn's state can wait until the first answer is out.
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            use crate::services::background_sessions as turns;
+            if let Err(error) = turns::trim_event_logs(&prune_root, turns::EVENT_LOG_AGE) {
+                tracing::debug!(error = format!("{error:#}"), "Could not trim old event logs");
+            }
         });
     engine
 }

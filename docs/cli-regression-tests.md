@@ -3209,3 +3209,16 @@ cargo test --locked -p deepseek-code-core --lib detached_start
 | WebSearch 把搜索服务写的总结（最多 6,000 字）放在结果后面，并注明来源 | `cargo test -p deepseek-code-core --lib search_models_answer`、`web_search_renders` |
 | 上面两种情况和 `seq … \| head` 提前关闭管道（141），会话记录和发给模型的内容都不带错误标记 | `cargo test -p deepseek-code-cli --test tools_cli an_empty_search_or_a_closed_pipe` |
 | 这条判断只在内置 shell（brush）中生效；系统 bash 的退出码照旧 | 见上 |
+
+## 轮次目录（2026-12-19）
+
+每一轮的状态和事件日志放在 `data/sessions/<会话>/turns/<轮次>/`，删除会话时一起删除。会话的占用标记在 `state/locks/turns/`。只知道轮次 ID 时扫描各会话的 `turns` 目录，并在进程内记住位置。
+
+| 行为 | 测试 |
+| --- | --- |
+| 结束超过 24 小时的轮次，`output.jsonl` 只留最后一条结果；运行中和刚结束的不动 | `core --lib old_event_logs_keep_only_their_final_result` |
+| 后台轮次可以先于会话写入；会话建好后原有轮次不丢 | `core --test session_db a_session_is_created_around_turns` |
+| 删除子会话时，它的轮次记录移到仍在的父会话下，报告仍会送达，清理工作树前仍能找到更下层的子会话 | `core --test session_db retired_owned_child`、`core --lib cleanup_checks_grandchild` |
+| 同一会话只能有一个占用者，只有占用者能释放 | `core --lib foreground_claim_is_exclusive` |
+
+任务状态先在内存里生成再一次写入临时文件，然后改名替换，不强制落盘。突然断电可能丢失最后几秒的任务状态，该轮会显示为中断；用户消息仍在请求发出前写入 `session.db`。

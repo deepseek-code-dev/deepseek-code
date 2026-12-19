@@ -56,7 +56,6 @@ pub fn repair(
             .map(|p| p.to_string_lossy().into_owned())
             .collect::<Vec<_>>(),
     )?;
-    std::fs::create_dir_all(data_root.join("tasks/background"))?;
     // The same exclusive claim used by the worker prevents a concurrent launch.
     // Idle persistent workers also own this claim and must be shut down first.
     let _claim = super::background_sessions::SessionClaim::acquire(data_root, id, &uuid::Uuid::new_v4().to_string())
@@ -299,18 +298,13 @@ mod tests {
         let error = repair(&store.db, &paths.data_dir, &id, &[source]).unwrap_err();
         assert!(format!("{error:#}").contains("source folder changed"));
         assert_eq!(inspect(&store.db, &id).unwrap().id, original.id);
-        assert!(!paths
-            .data_dir
-            .join("tasks/background")
-            .join(format!("session-{id}.claim"))
-            .exists());
+        assert!(!paths.layout().turn_claim(&id).exists());
     }
 
     #[test]
     fn worker_claim_blocks_repair_and_is_never_removed() {
         let (_root, paths, store, id, source) = fixture();
         distrust(&store, &id);
-        std::fs::create_dir_all(paths.data_dir.join("tasks/background")).unwrap();
         let owner = super::super::background_sessions::SessionClaim::acquire(
             &paths.data_dir,
             &id,
@@ -320,13 +314,7 @@ mod tests {
         let error = repair(&store.db, &paths.data_dir, &id, &[source]).unwrap_err();
         assert!(error.to_string().contains("worker owns"));
         assert_eq!(
-            std::fs::read_to_string(
-                paths
-                    .data_dir
-                    .join("tasks/background")
-                    .join(format!("session-{id}.claim"))
-            )
-            .unwrap(),
+            std::fs::read_to_string(paths.layout().turn_claim(&id)).unwrap(),
             "worker-owner"
         );
         drop(owner);

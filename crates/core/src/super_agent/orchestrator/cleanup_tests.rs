@@ -567,8 +567,8 @@ async fn cleanup_active_and_unknown_descendant_jobs_preserve_worktree() {
         f.context.db.save_child_owner(&f.context.db.worker_pair(&parent, &child).unwrap(), &owner)
             .unwrap();
         if status != "missing" {
-            let directory = f.data.join("tasks/background").join(&job_id);
-            std::fs::create_dir(&directory).unwrap();
+            let directory = crate::services::background_sessions::turn_directory(&f.data, &child, &job_id).unwrap();
+            std::fs::create_dir_all(&directory).unwrap();
             let job = crate::services::background_sessions::Job {
                 id: job_id.clone(),
                 foreground: false,
@@ -869,8 +869,8 @@ async fn cleanup_unknown_jobs_are_filtered_by_readable_identity() {
         for damage in ["unknown", "lifecycle", "publication"] {
             let f = cleanup_fixture(1).await;
             let id = uuid::Uuid::new_v4().to_string();
-            let directory = f.data.join("tasks/background").join(&id);
-            std::fs::create_dir(&directory).unwrap();
+            let directory = crate::services::background_sessions::turn_directory(&f.data, "unrelated-session", &id).unwrap();
+            std::fs::create_dir_all(&directory).unwrap();
             let coder = f.task().coder.session_id.unwrap();
             let job = crate::services::background_sessions::Job {
                 id: if relation == "conflicting" {
@@ -1017,8 +1017,8 @@ async fn cleanup_finishes_after_retirement_of_a_previous_coder() {
         .db
         .save_child_owner(&f.context.db.worker_pair(&former, &child).unwrap(), &owner)
         .unwrap();
-    let job_dir = f.data.join("tasks/background").join(&job_id);
-    std::fs::create_dir(&job_dir).unwrap();
+    let job_dir = crate::services::background_sessions::turn_directory(&f.data, &child, &job_id).unwrap();
+    std::fs::create_dir_all(&job_dir).unwrap();
     let state = json!({"id":job_id,"session_id":child,"parent_session_id":former,
         "title":"descendant","status":"completed","started_ms":1,"heartbeat_ms":1,"finished_ms":2,"exit_code":0});
     std::fs::write(job_dir.join("state.json"), state.to_string()).unwrap();
@@ -1028,8 +1028,8 @@ async fn cleanup_finishes_after_retirement_of_a_previous_coder() {
     // A live job of the replacement is unrelated. An unfinished job of the
     // surviving child still blocks this cleanup even after its parent retires.
     let other_job = uuid::Uuid::new_v4().to_string();
-    let directory = f.data.join("tasks/background").join(&other_job);
-    std::fs::create_dir(&directory).unwrap();
+    let directory = crate::services::background_sessions::turn_directory(&f.data, &former, &other_job).unwrap();
+    std::fs::create_dir_all(&directory).unwrap();
     std::fs::write(
         directory.join("session-owners.json"),
         json!({
@@ -1096,8 +1096,8 @@ async fn cleanup_checks_grandchild_after_intermediate_retirement() {
         };
         let pair = f.context.db.worker_pair(parent.id(), child.id()).unwrap();
         f.context.db.save_child_owner(&pair, &owner).unwrap();
-        let path = f.data.join("tasks/background").join(&job);
-        std::fs::create_dir(&path).unwrap();
+        let path = crate::services::background_sessions::turn_directory(&f.data, child.id(), &job).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
         let now = chrono::Utc::now().timestamp_millis();
         let state = json!({"id":job,"session_id":child.id(),"parent_session_id":parent.id(),
             "title":"owned descendant","status":status,"started_ms":now,"heartbeat_ms":now,
@@ -1131,10 +1131,7 @@ async fn cleanup_checks_grandchild_after_intermediate_retirement() {
         after.is_err() && wt.is_dir(),
         "Cleanup must wait for the active descendant"
     );
-    let path = f
-        .data
-        .join("tasks/background")
-        .join(leaf_job.unwrap())
+    let path = crate::services::background_sessions::directory(&f.data, &leaf_job.unwrap()).unwrap()
         .join("state.json");
     let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     state["status"] = json!("completed");

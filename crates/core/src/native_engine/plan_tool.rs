@@ -886,7 +886,7 @@ mod tests {
             )
             .unwrap();
             let id = uuid::Uuid::new_v4().to_string();
-            let directory = background_sessions::directory(root.path(), &id).unwrap();
+            let directory = background_sessions::turn_directory(root.path(), "file-session", &id).unwrap();
             std::fs::create_dir_all(&directory).unwrap();
             let job = background_sessions::Job {
                 id,

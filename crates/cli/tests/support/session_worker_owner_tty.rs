@@ -1184,7 +1184,7 @@ async fn editor_action_after_stop(action: &str) {
             String::from_utf8_lossy(&tty.transcript)
         )
     });
-    let dir = root.join("tasks/background").join(&job.id);
+    let dir = deepseek_code_core::services::background_sessions::directory(&root, &job.id).unwrap();
     tty.clear_output();
     tty.send(b"\x03");
     tokio::time::timeout(Duration::from_secs(8), async {
@@ -1414,7 +1414,7 @@ async fn resume_after_ungranted_submit(fault: CancelFault) {
         .await
         .unwrap();
     let mut stream = worker::acknowledge_attachment(stream, &id).await.unwrap();
-    let dir = root.join("tasks/background").join(&id);
+    let dir = deepseek_code_core::services::background_sessions::directory(&root, &id).unwrap();
     let active = worker::directory(&host).join("active.json");
     assert_eq!(
         serde_json::from_slice::<String>(&fs::read(&active).unwrap()).unwrap(),

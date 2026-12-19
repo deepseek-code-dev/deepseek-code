@@ -104,7 +104,8 @@ pub use lifecycle::{
 };
 
 use anyhow::{ensure, Context, Result};
-use layout::{lock_keys, storage_key, Permits, SESSION};
+use layout::{lock_keys, Permits, SESSION};
+pub(crate) use layout::storage_key;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
