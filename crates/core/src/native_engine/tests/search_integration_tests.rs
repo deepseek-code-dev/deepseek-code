@@ -479,11 +479,7 @@ async fn web_search_recording_matches_wire_and_existing_trace_id() {
     assert_eq!(value["model_request_id"], trace["id"]);
     assert_eq!(value["request_id"], trace["id"]);
     assert_eq!(
-        std::fs::read(
-            meta.to_string_lossy()
-                .replace(".meta.json", ".request.json")
-        )
-        .unwrap(),
+        crate::native_engine::request_recording::request_body(&meta).unwrap(),
         *captured.lock().unwrap()
     );
     assert!(value["stream_completed"] == true);

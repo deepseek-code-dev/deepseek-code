@@ -307,10 +307,9 @@ impl SdkUsageFormat {
     }
 }
 
-/// Usage members that break one request down by its input items. Their keys
-/// are item ids, so a turn-wide sum would only collect every id of every
-/// request: one subagent turn reached 0.5 MB this way and its result event no
-/// longer fit the background report window.
+/// Usage members that break one request down by its input items, so they grow
+/// with the history and were half of a long session's database. Nothing reads
+/// them, and the totals beside them are complete.
 const PER_ITEM_BREAKDOWNS: [&str; 1] = ["attribution"];
 
 // Merge accumulated physical requests, distinct from patching one cumulative stream report.
@@ -529,6 +528,9 @@ pub fn merge_report(current: &mut Value, reported: &Value) {
             *current = json!({});
         }
         for (key, value) in fields {
+            if PER_ITEM_BREAKDOWNS.contains(&key.as_str()) {
+                continue;
+            }
             if !value.is_null() || current.get(key).is_none() {
                 merge_report(&mut current[key], value);
             }
@@ -569,6 +571,14 @@ mod tests {
             );
         }
         assert_eq!(raw, json!({"input_tokens":20}));
+    }
+
+    #[test]
+    fn per_item_breakdowns_are_dropped_from_one_report() {
+        let update = json!({"input_tokens":10,"details":{"cached":null},"attribution":{"items":{"fc_1":{"input_tokens":10}}}});
+        let mut raw = Value::Null;
+        merge_transport_report(&mut raw, &update);
+        assert_eq!(raw, json!({"input_tokens":10,"details":{"cached":null}}));
     }
 
     #[test]

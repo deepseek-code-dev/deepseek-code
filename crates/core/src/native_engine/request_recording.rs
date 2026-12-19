@@ -11,6 +11,7 @@ use std::{
 };
 
 mod merge;
+mod parts;
 
 #[derive(Clone, Debug, Default)]
 pub struct Policy {
@@ -412,7 +413,10 @@ impl Attempt {
             .body()
             .and_then(reqwest::Body::as_bytes)
             .context("Request body is not replayable bytes")?;
-        write_new(&dir.join(format!("{base}.request.json")), body)?;
+        if let Err(error) = parts::save(&dir, &base, body) {
+            warn(error);
+            write_new(&dir.join(format!("{base}.request.json")), body)?;
+        }
         write_new(
             &dir.join(format!("{base}.headers.json")),
             &serde_json::to_vec_pretty(&headers(request))?,
@@ -738,6 +742,33 @@ pub(super) async fn send_with_transport(
         .into())
 }
 
+/// The exact body of the request that the `.meta.json` file at `meta` describes.
+pub fn request_body(meta: &Path) -> Result<Vec<u8>> {
+    let name = meta.file_name().unwrap_or_default().to_string_lossy();
+    let name = name.trim_end_matches(".meta.json");
+    let dir = meta.parent().context("Invalid record path")?;
+    match parts::load(dir, name)? {
+        Some(body) => Ok(body),
+        // Written when the shared store was not available.
+        None => fs::read(dir.join(format!("{name}.request.json")))
+            .with_context(|| format!("No recorded body for request {name}")),
+    }
+}
+
+/// The body of the request numbered `sequence` in `list`.
+pub fn show(root: &Path, session: &str, sequence: u64) -> Result<Vec<u8>> {
+    anyhow::ensure!(valid_component(session), "Invalid session ID");
+    let dir = root.join("diagnostics/request-records").join(session);
+    let prefix = format!("{sequence:04}-");
+    for entry in fs::read_dir(&dir).with_context(|| format!("No request records for session {session}"))? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&prefix) && name.ends_with(".meta.json") {
+            return request_body(&dir.join(name));
+        }
+    }
+    anyhow::bail!("No request {sequence} in session {session}")
+}
+
 /// Read-only plain-text inspection, also works after the conversation is deleted.
 pub fn list(root: &Path, session: &str) -> Result<String> {
     anyhow::ensure!(valid_component(session), "Invalid session ID");
@@ -785,6 +816,12 @@ pub fn list(root: &Path, session: &str) -> Result<String> {
             meta["transport"].as_str().unwrap_or("http")
         ));
         let base = name.trim_end_matches(".meta.json");
+        if let Some(bytes) = parts::size(&dir, base).unwrap_or_default() {
+            result.push_str(&format!(
+                "  {bytes} bytes: request body; print it with dcl requests {session} --show {}\n",
+                meta["sequence"]
+            ));
+        }
         for suffix in [
             "request.json",
             "headers.json",

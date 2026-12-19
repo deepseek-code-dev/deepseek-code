@@ -168,7 +168,7 @@ async fn three_transports_record_exact_wire_bytes_and_private_files() {
         assert_eq!(rows.len(), 1);
         let (path, meta) = &rows[0];
         assert_eq!(
-            fs::read(sibling(path, "request.json")).unwrap(),
+            request_body(path).unwrap(),
             seen.lock().unwrap()[0].1
         );
         assert!(!sibling(path, "sse.txt").exists());
@@ -293,7 +293,7 @@ async fn retries_get_two_attempts_and_raw_error_response() {
             .to_string_lossy()
             .contains(&format!("-a{}.", index + 1)));
         assert_eq!(
-            fs::read(sibling(path, "request.json")).unwrap(),
+            request_body(path).unwrap(),
             seen.lock().unwrap()[index].1
         );
     }

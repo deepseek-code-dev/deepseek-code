@@ -416,7 +416,7 @@ fn normalized_usage(response: &Value, strategy: Strategy) -> Value {
     };
     reported["web_search_requests"] = json!(searches);
     if usage.is_object() {
-        reported["providerUsage"] = usage.clone();
+        crate::request_usage::merge_report(&mut reported["providerUsage"], usage);
     }
     reported
 }

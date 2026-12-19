@@ -612,9 +612,38 @@ def cmd_stream(args):
     return 0
 
 
+def query_requests(rec_dir, sql, *args):
+    """Bodies are kept in requests.sqlite, where requests share equal parts."""
+    path = rec_dir / "requests.sqlite"
+    if not path.is_file():
+        return []
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5)
+    try:
+        return conn.execute(sql, args).fetchall()
+    finally:
+        conn.close()
+
+
+def request_text(record):
+    path = record["request_path"]
+    if path:
+        return path.read_text(encoding="utf-8")
+    rows = query_requests(record["dir"], "SELECT parts FROM deepseek_code_recorded_requests WHERE name=?", record["base"])
+    if not rows:
+        return None
+    body = b""
+    for run in filter(None, rows[0][0].split(",")):
+        first, _, last = run.partition("-")
+        found = query_requests(record["dir"], "SELECT body FROM deepseek_code_request_parts WHERE id BETWEEN ? AND ? ORDER BY id",
+                               int(first), int(last or first))
+        body += b"".join(part for (part,) in found)
+    return body.decode("utf-8")
+
+
 def load_request_records(rec_dir):
     metas = sorted(rec_dir.glob("*.meta.json"))
     records = []
+    sizes = dict(query_requests(rec_dir, "SELECT name, bytes FROM deepseek_code_recorded_requests"))
     for meta_path in metas:
         base = meta_path.name[: -len(".meta.json")]
         seq = int(base.split("-", 1)[0]) if base.split("-", 1)[0].isdigit() else None
@@ -630,7 +659,9 @@ def load_request_records(rec_dir):
             {
                 "seq": seq,
                 "base": base,
+                "dir": rec_dir,
                 "meta": meta,
+                "request_bytes": sizes.get(base) or (req_path.stat().st_size if req_path.is_file() else 0),
                 "request_path": req_path if req_path.is_file() else None,
                 "headers_path": headers_path if headers_path.is_file() else None,
                 "sse_path": sse_path if sse_path.is_file() else None,
@@ -825,9 +856,10 @@ def read_request(records, seq):
         candidates = (r for r in reversed(records) if r["seq"] == seq)
         label = f"request #{seq}"
     record = next(candidates, None)
-    if not record or not record["request_path"]:
+    text = record and request_text(record)
+    if not text:
         raise ValueError(f"No recorded body for {label}")
-    body = json.loads(record["request_path"].read_text(encoding="utf-8"))
+    body = json.loads(text)
     if not isinstance(body, dict):
         raise ValueError(f"Invalid request body for {label}")
     return record, body
@@ -927,7 +959,7 @@ def cmd_requests(args):
                 "http_status": m.get("http_status"),
                 "completed": m.get("stream_completed"),
                 "duration_s": round(dur_s, 2) if dur_s is not None else None,
-                "req_bytes": r["request_path"].stat().st_size if r["request_path"] else 0,
+                "req_bytes": r["request_bytes"],
                 "error": m.get("error") or m.get("recording_error"),
             }
         )

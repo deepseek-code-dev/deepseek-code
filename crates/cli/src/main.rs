@@ -757,14 +757,15 @@ async fn run(cli: &mut Cli) -> Result<()> {
         }
         return Ok(());
     }
-    if let Some(Commands::Requests { session_id }) = &cli.command {
-        print!(
-            "{}",
-            deepseek_code_core::native_engine::request_recording::list(
-                &paths.data_dir,
-                session_id
-            )?
-        );
+    if let Some(Commands::Requests { session_id, show }) = &cli.command {
+        use deepseek_code_core::native_engine::request_recording;
+        match show {
+            Some(number) => {
+                let body = request_recording::show(&paths.data_dir, session_id, *number)?;
+                std::io::Write::write_all(&mut std::io::stdout(), &body)?;
+            }
+            None => print!("{}", request_recording::list(&paths.data_dir, session_id)?),
+        }
         return Ok(());
     }
     let _resource_sampler = resource_sampling::start(&paths.data_dir);

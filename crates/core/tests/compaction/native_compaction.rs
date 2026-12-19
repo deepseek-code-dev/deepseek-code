@@ -1002,10 +1002,8 @@ async fn running_responses_turn_uses_native_compaction_before_local_truncation()
         .unwrap()
         .unwrap();
     assert_eq!(measured, (150, 112));
-    let body_path = meta_path
-        .to_string_lossy()
-        .replace(".meta.json", ".request.json");
-    let body: Value = serde_json::from_slice(&std::fs::read(body_path).unwrap()).unwrap();
+    let body = deepseek_code_core::native_engine::request_recording::request_body(&meta_path);
+    let body: Value = serde_json::from_slice(&body.unwrap()).unwrap();
     assert_eq!(body, requests[0]);
     let response: Value = serde_json::from_slice(
         &std::fs::read(

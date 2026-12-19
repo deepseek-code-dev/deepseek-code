@@ -132,6 +132,25 @@ class ReplayTests(unittest.TestCase):
                 expected = inspect.reasoning_report((RESPONSES, CHAT, ANTHROPIC)[seq - 1])
                 self.assertEqual(replay["sequence"], expected["sequence"])
 
+    def test_bodies_in_shared_parts(self):
+        with tempfile.TemporaryDirectory() as d:
+            text = json.dumps(CHAT, ensure_ascii=False)
+            parts = [text[:10], text[10:40], text[40:]]
+            conn = sqlite3.connect(str(Path(d) / "requests.sqlite"))
+            with conn:
+                conn.execute("CREATE TABLE deepseek_code_request_parts(id INTEGER PRIMARY KEY, hash BLOB, body BLOB)")
+                conn.execute("CREATE TABLE deepseek_code_recorded_requests(name TEXT PRIMARY KEY, bytes INTEGER, parts TEXT)")
+                for number, part in zip((4, 5, 2), parts):
+                    conn.execute("INSERT INTO deepseek_code_request_parts VALUES (?, ?, ?)", (number, bytes([number]), part.encode()))
+                conn.execute("INSERT INTO deepseek_code_recorded_requests VALUES ('0001-x-a1', ?, '4-5,2')", (len(text.encode()),))
+            conn.close()
+            (Path(d) / "0001-x-a1.meta.json").write_text(json.dumps({"purpose": "main", "attempt": 1}))
+            result = run_cli("requests", d, "--reasoning", "1", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["sequence"], inspect.reasoning_report(CHAT)["sequence"])
+            listed = json.loads(run_cli("requests", d, "--json").stdout)
+            self.assertEqual(listed["requests"][0]["req_bytes"], len(text.encode()))
+
     def test_missing_optional_tables(self):
         with tempfile.TemporaryDirectory() as d:
             db = Path(d) / "session.db"

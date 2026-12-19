@@ -120,7 +120,7 @@ async fn actual_cli_switches_and_requests_listing() {
             assert!(listing.contains("fixture-model"));
             assert!(listing.contains("HTTP=200"));
             assert!(listing.contains("bytes:"));
-            for suffix in ["request.json", "headers.json", "response.json", "meta.json"] {
+            for suffix in ["request body", "headers.json", "response.json", "meta.json"] {
                 assert!(listing.contains(suffix));
             }
         } else {

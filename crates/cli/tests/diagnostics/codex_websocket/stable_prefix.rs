@@ -4,6 +4,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use deepseek_code_core::native_engine::request_recording::request_body;
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -195,12 +196,12 @@ async fn exercise(mode: &str) {
     let mut records = fs::read_dir(dir)
         .unwrap()
         .map(|p| p.unwrap().path())
-        .filter(|p| p.to_string_lossy().ends_with(".request.json"))
+        .filter(|p| p.to_string_lossy().ends_with(".meta.json"))
         .collect::<Vec<_>>();
     records.sort();
     let full: Vec<Value> = records
         .iter()
-        .map(|p| serde_json::from_slice(&fs::read(p).unwrap()).unwrap())
+        .map(|p| serde_json::from_slice(&request_body(p).unwrap()).unwrap())
         .collect();
     let log = session.server.log.lock().unwrap();
     assert_eq!(log.sends.len(), steps.len());

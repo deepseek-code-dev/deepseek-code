@@ -453,7 +453,12 @@ pub enum Commands {
         action: DoctorCommands,
     },
     /// List recorded HTTP requests and logical WebSocket exchanges for a session (plain text).
-    Requests { session_id: String },
+    Requests {
+        session_id: String,
+        /// Print the body of the request with this number instead of the list.
+        #[arg(long, value_name = "NUMBER")]
+        show: Option<u64>,
+    },
     /// Sign in to an account on a dc-server and chat with it: server login URL | status | logout | chat [PROMPT].
     Server {
         #[command(subcommand)]

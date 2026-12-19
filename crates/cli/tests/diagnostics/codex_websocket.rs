@@ -1,4 +1,5 @@
 //! Exercise the actual replay/projection, tool runner, billing and recorder.
+use deepseek_code_core::native_engine::request_recording::request_body;
 use serde_json::{json, Value};
 use std::{fs, path::Path, process::Stdio, time::Duration};
 use tokio::process::Command;
@@ -654,8 +655,11 @@ async fn exercise(root: &Path, mode: &str) -> Value {
     let mut prefix = Vec::new();
     for (i, (path, send)) in records.iter().zip(&log.sends).enumerate() {
         let read = |suffix: &str| {
-            let path = path.to_string_lossy().replace(".meta.json", suffix);
-            let text = fs::read_to_string(path).unwrap();
+            let text = if suffix == ".request.json" {
+                String::from_utf8(request_body(path).unwrap()).unwrap()
+            } else {
+                fs::read_to_string(path.to_string_lossy().replace(".meta.json", suffix)).unwrap()
+            };
             assert!(
                 !text.contains("fixture-key-not-for-records")
                     && !text.contains("\"authorization\"")

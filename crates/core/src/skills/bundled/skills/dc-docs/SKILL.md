@@ -279,7 +279,7 @@ python3 "$SKILL_DIR/scripts/inspect_dcl.py" stream run.jsonl --tail 15
 
 | 文件 | 内容与用途 |
 | --- | --- |
-| `.request.json` | 发给大模型的**逐字节原始请求体**（system prompt、reminders、tools schema、messages、effort/thinking、max_tokens 等）。 |
+| `requests.sqlite` | 本会话所有**逐字节原始请求体**（system prompt、reminders、tools schema、messages、effort/thinking、max_tokens 等），各请求相同的部分只存一份。用 `"$DCL" requests "$SESSION_ID" --show "$SEQ"` 输出某一次的完整内容，可接 `jq`；`inspect_dcl.py` 直接读取。数据库不可用时改存 `.request.json`。 |
 | `.headers.json` | 脱敏后的请求头，含关联头 `x-dcl-request-kind`（`turn`/`compaction`/`web-search`）、`x-dcl-session-id`、`x-parent-session-id`、`x-dcl-turn-id`、`x-request-id`、`x-dcl-retry-count`。 |
 | `.sse.txt` | 中断、出错或无法识别的流式响应的原始 SSE 字节流。正常完成的流合并为 `.response.json` 后删除；`settings.json` 设 `{"requestRecording": {"keepStream": true}}` 时全部保留原始流。 |
 | `.response.json` | 流式响应合并后的完整 JSON（`.meta.json` 的 `stream_events` 为原事件数，`other_events` 为响应以外的事件），或非流式响应、HTTP 错误响应的原始正文（可能是纯文本/HTML）。 |
