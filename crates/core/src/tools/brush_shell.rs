@@ -1401,6 +1401,12 @@ async fn build_brush_shell(
     pipefail: bool,
 ) -> Result<Shell<BrushExtensions>> {
     let standalone = matches!(mode, LaunchMode::Standalone);
+    if matches!(mode, LaunchMode::Embedded(_)) {
+        // The other modes are processes of their own, without databases to protect.
+        brush_core::set_open_guard(|path| {
+            super::live_sqlite::in_use(path).then_some(super::live_sqlite::REASON)
+        });
+    }
     let job = match &mode {
         LaunchMode::Embedded(job) => job.clone(),
         _ => None,

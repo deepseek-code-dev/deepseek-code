@@ -12,6 +12,17 @@ use crate::{
     variables,
 };
 
+/// Returns why a file must not be opened, if it must not.
+pub type OpenGuard = fn(&Path) -> Option<&'static str>;
+
+static OPEN_GUARD: std::sync::OnceLock<OpenGuard> = std::sync::OnceLock::new();
+
+/// Lets the host keep this process from opening certain files for redirections
+/// and `source`. Applies to every shell of the process; later calls are ignored.
+pub fn set_open_guard(refuse: OpenGuard) {
+    let _ = OPEN_GUARD.set(refuse);
+}
+
 impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     /// Sets the shell's current working directory to the given path.
     ///
@@ -257,6 +268,10 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
             && let Some(open_file) = params.try_fd(self, fd_num)
         {
             return Ok(open_file);
+        }
+
+        if let Some(reason) = OPEN_GUARD.get().and_then(|refuse| refuse(&path_to_open)) {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, reason));
         }
 
         Ok(options.open(path_to_open)?.into())

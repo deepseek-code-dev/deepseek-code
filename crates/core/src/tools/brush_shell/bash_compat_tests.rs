@@ -129,6 +129,37 @@ async fn scripts_behave_as_in_bash() {
 }
 
 /// Each of these aborted the whole process, or would use up its memory or threads.
+/// A redirection opens its file in this process, and closing a database here
+/// would release the locks SQLite holds on it. Programs open it by themselves.
+#[tokio::test(flavor = "multi_thread")]
+async fn redirections_leave_a_database_in_use_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("live.db")).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES(1);")
+        .unwrap();
+    std::fs::write(dir.path().join("plain.db"), "text\n").unwrap();
+    for script in [
+        "cat < live.db",
+        "echo x > live.db",
+        "echo x >> live.db-wal",
+        "cat <> live.db",
+        "echo x &> live.db",
+        "while read -r l; do :; done < live.db-shm",
+        ". ./live.db",
+    ] {
+        let (status, _, err) = run(script, dir.path(), 20).await;
+        assert_ne!(status, 0, "{script}");
+        // `source` only says that it failed.
+        let reason = if script.starts_with('.') { "failed to source" } else { "query it with sqlite3" };
+        assert!(err.contains(reason), "{script}: {err}");
+    }
+    let (status, out, err) = run("wc -c live.db && cat < plain.db", dir.path(), 20).await;
+    assert_eq!(status, 0, "{err}");
+    assert!(out.ends_with("text\n"), "{out}");
+    let rows: i64 = db.query_row("SELECT count(*) FROM t", [], |row| row.get(0)).unwrap();
+    assert_eq!(rows, 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn runaway_scripts_fail_alone() {
     let dir = tempfile::tempdir().unwrap();

@@ -19,6 +19,9 @@ scripts behave as in bash there, and keeps them from taking the host down.
   or exhaust memory, which aborts the process. The limits shrink with the device's memory.
 - **Language**: `select` (with the patched `brush-parser`), `globstar`, and substitution
   output that isn't UTF-8.
+- **Files** (`src/shell/fs.rs`): the host can refuse to let redirections and `source`
+  open a file (`set_open_guard`). Closing a SQLite database in the host process would
+  release the locks the host itself holds on it.
 - **Windows**: `read -t` works on pipes; a substitution's output is read on the shell's
   own thread, since nested ones used up tokio's blocking pool and then hung every script;
   `trap` knows the usual signal names, and a program ended by `kill` has the status

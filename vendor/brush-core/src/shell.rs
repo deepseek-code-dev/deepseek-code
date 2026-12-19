@@ -44,6 +44,7 @@ mod readline;
 mod state;
 mod traps;
 
+pub use fs::{OpenGuard, set_open_guard};
 pub use builder::{CreateOptions, ShellBuilder, ShellBuilderState};
 pub use initscripts::{ProfileLoadBehavior, RcLoadBehavior};
 pub use state::ShellState;
