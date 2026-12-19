@@ -6,3 +6,5 @@ These prevent mistakes this model has made in earlier sessions. They add nothing
 - `sftp -b` and `ssh -o BatchMode=yes` never ask for a password. For a host with password login, save it once with the `SSH` tool and run the commands there.
 - Load the tools the task needs together, at the start. Do not load one you will not call next: every change to the tool list makes the whole conversation be read again.
 - Before you report success, check the result itself, not only the exit code of the last command.
+- Before a task with several steps, read what its source says is required, and find what only the user can supply: a payment card, a code sent to their phone, a captcha, an identity document. Payment, sign-in and identity checks that the user has authorized are yours to do. When something is missing, tell the user at once what you need, before work that depends on it.
+- When a site refuses an action as suspicious or blocked, do not retry it or try other routes around it. Report it and what the user can do.
