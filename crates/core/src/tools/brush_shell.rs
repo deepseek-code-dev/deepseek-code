@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
 mod linux_job;
 mod managed_exec;
-mod no_match;
+pub(super) mod no_match;
 mod process_builtins;
 mod script_thread;
 mod vault_builtin;
@@ -216,6 +216,7 @@ fn run_exec_role(args: &[OsString]) -> i32 {
     #[cfg(unix)]
     stop_with_children();
     let mut pipefail = true;
+    let mut report = false;
     let mut command: Option<String> = None;
     let mut i = 0;
     // A shim that a system shell runs: one command, with its arguments as they are.
@@ -234,6 +235,9 @@ fn run_exec_role(args: &[OsString]) -> i32 {
                 if let Some(opt) = args.get(i + 1).and_then(|v| v.to_str()) {
                     if opt == "pipefail" {
                         pipefail = true;
+                    }
+                    if opt == no_match::REPORT {
+                        report = true;
                     }
                     i += 2;
                     continue;
@@ -301,7 +305,15 @@ fn run_exec_role(args: &[OsString]) -> i32 {
                 }
             };
             match shell.run_dash_c_command(script).await {
-                Ok(res) => vault_builtin::exit_code(&shell, res),
+                Ok(res) => {
+                    let exited = res.is_exit();
+                    let code = vault_builtin::exit_code(&shell, res);
+                    if report && !exited {
+                        no_match::encode(code, no_match::reason(&shell))
+                    } else {
+                        code
+                    }
+                }
                 Err(err) => {
                     eprintln!("brush: {err}");
                     1
@@ -1741,7 +1753,7 @@ async fn execute_inner(
     // Only the script watches for a stop: a timeout stops the job too, and its
     // output must still be collected below.
     let run = async {
-        let run = shell.run_dash_c_command(script.as_str());
+        let run = shell.run_dash_c_command(script);
         match &job {
             Some(job) => job.until_stopped(run).await,
             None => Some(run.await),
@@ -1784,9 +1796,8 @@ async fn execute_inner(
     };
 
     let no_failure = (!exited && matches!(exit_code, 1 | 2))
-        .then(|| shell.parse_string(script.as_str()).ok())
-        .flatten()
-        .and_then(|program| no_match::reason(&program, shell.last_pipeline_statuses()));
+        .then(|| no_match::reason(&shell))
+        .flatten();
 
     // Drop the shell to close write ends of pipes so reader tasks finish cleanly.
     drop(shell);
@@ -1810,9 +1821,6 @@ async fn execute_inner(
         }
     }
 
-    // A failed `cd DIR && grep ...` never reached the search.
-    let no_failure = no_failure.filter(|_| !timed_out && !stderr.contains("error: cd: "));
-
     Ok(BrushOutput {
         stdout,
         stderr,
@@ -1822,7 +1830,7 @@ async fn execute_inner(
         timed_out,
         working_dir,
         duration_ms: started.elapsed().as_millis() as u64,
-        no_failure,
+        no_failure: no_failure.filter(|_| !timed_out),
     })
 }
 

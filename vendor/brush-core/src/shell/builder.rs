@@ -271,6 +271,7 @@ impl<SE: extensions::ShellExtensions> Default for Shell<SE> {
             last_exit_status: 0,
             last_exit_status_change_count: 0,
             last_pipeline_statuses: vec![0],
+            last_failed_pipeline: None,
             depth: 0,
             command_number: 1,
             name: None,

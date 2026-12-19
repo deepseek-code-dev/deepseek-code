@@ -118,6 +118,10 @@ pub struct Shell<SE: extensions::ShellExtensions = extensions::DefaultShellExten
     /// The status of each of the commands in the last pipeline.
     last_pipeline_statuses: Vec<u8>,
 
+    /// The pipeline that set the last exit status and the statuses of its commands,
+    /// kept only while one of them failed.
+    last_failed_pipeline: Option<(brush_parser::ast::Pipeline, Vec<u8>)>,
+
     /// Clone depth from the original ancestor shell.
     depth: usize,
 
@@ -192,6 +196,7 @@ impl<SE: extensions::ShellExtensions> Clone for Shell<SE> {
             last_exit_status: self.last_exit_status,
             last_exit_status_change_count: self.last_exit_status_change_count,
             last_pipeline_statuses: self.last_pipeline_statuses.clone(),
+            last_failed_pipeline: None,
             name: self.name.clone(),
             args: self.args.clone(),
             version: self.version.clone(),
@@ -375,6 +380,20 @@ impl<SE: extensions::ShellExtensions> Shell<SE> {
             pipeline_statuses: self.last_pipeline_statuses.clone(),
             last_arg: self.env_str("_").map(|value| value.into_owned()),
         }
+    }
+
+    /// Returns the pipeline that set the last exit status, with the status of each of its
+    /// commands, if one of them failed. For a loop or a group this is the last one inside.
+    pub const fn last_failed_pipeline(&self) -> Option<&(brush_parser::ast::Pipeline, Vec<u8>)> {
+        self.last_failed_pipeline.as_ref()
+    }
+
+    /// Records the last pipeline if one of its commands failed, and forgets it otherwise.
+    pub(crate) fn set_last_failed_pipeline(
+        &mut self,
+        pipeline: Option<(brush_parser::ast::Pipeline, Vec<u8>)>,
+    ) {
+        self.last_failed_pipeline = pipeline;
     }
 
     /// Reapplies a snapshot, exit-status change counter included. Consumes it; `clone` it to

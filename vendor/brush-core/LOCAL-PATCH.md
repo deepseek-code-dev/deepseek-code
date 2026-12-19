@@ -17,6 +17,8 @@ scripts behave as in bash there, and keeps them from taking the host down.
 - **Limits** (`src/limits.rs`): recursion, nesting, live subshells, and the size of
   values, arrays and brace expansions end in an error. They used to overflow the stack
   or exhaust memory, which aborts the process. The limits shrink with the device's memory.
+- **Failed pipeline** (`Shell::last_failed_pipeline`): the host can tell which command
+  set the script's status, so a search without matches is not reported as a failure.
 - **Language**: `select` (with the patched `brush-parser`), `globstar`, and substitution
   output that isn't UTF-8.
 - **Files** (`src/shell/fs.rs`): the host can refuse to let redirections and `source`

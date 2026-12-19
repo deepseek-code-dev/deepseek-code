@@ -428,6 +428,15 @@ pub(super) async fn run_logged_with_capture(
         let mut result =
             json!({"success":status.success() || cut_short,"pipeline_sigpipe":cut_short});
         record_status(&mut result, Some(status));
+        // A brush child names a search without matches through a reserved code.
+        if let Some((code, reason)) = code
+            .filter(|_| shell == "brush")
+            .and_then(super::brush_shell::no_match::decode)
+        {
+            result["exit_code"] = json!(code);
+            result["success"] = json!(true);
+            result["no_failure"] = json!(reason);
+        }
         result
     };
     let capture = shell_metadata(

@@ -2742,12 +2742,18 @@ pub(crate) async fn tool_bash_async(
         if pipeline_failure_flag(&flag, &shell_name, resolved.wsl.is_some()) {
             cmd.args(["-o", "pipefail"]);
         }
+        if brush_role_arg.is_some() {
+            cmd.args(["-o", brush_shell::no_match::REPORT]);
+        }
         cmd.arg(&flag).arg(&command);
     }
     #[cfg(not(windows))]
     {
         if pipeline_failure_flag(&flag, &shell_name, resolved.wsl.is_some()) {
             cmd.args(["-o", "pipefail"]);
+        }
+        if brush_role_arg.is_some() {
+            cmd.args(["-o", brush_shell::no_match::REPORT]);
         }
         cmd.arg(&flag).arg(&command);
     }

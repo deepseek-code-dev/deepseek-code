@@ -1,45 +1,29 @@
 //! Tells "found nothing" apart from a failed command. `grep`, `which` or `diff`
 //! at the end of a script set a nonzero status although everything ran.
+use super::BrushExtensions;
 use brush_core::parser::ast::{
-    AndOr, Command, CommandPrefixOrSuffixItem, CompoundListItem, IoFileRedirectTarget, IoRedirect,
-    Pipeline, Program, SeparatorOperator, SimpleCommand,
+    Command, CommandPrefixOrSuffixItem, IoFileRedirectTarget, IoRedirect, SimpleCommand,
 };
+use brush_core::Shell;
+use std::sync::atomic::Ordering;
 
 const NO_MATCH: &str = "no match";
 const DIFFERENT: &str = "the files differ";
 const UNREADABLE: &str = "a path is missing or unreadable; the command discarded the message";
 
-/// Why the last pipeline of `program` ended with `statuses`, when that is a
-/// result rather than a failure. `None` whenever another command may have
-/// set the status.
-pub(super) fn reason(program: &Program, statuses: &[u8]) -> Option<&'static str> {
-    let CompoundListItem(list, separator) = program.complete_commands.last()?.0.last()?;
-    if matches!(separator, SeparatorOperator::Async) {
+/// Why the script's last pipeline ended with a nonzero status, when that is a
+/// result rather than a failure.
+pub(super) fn reason(shell: &Shell<BrushExtensions>) -> Option<&'static str> {
+    if shell
+        .process_launcher()
+        .vault_failed
+        .load(Ordering::Relaxed)
+    {
         return None;
     }
-    let mut found = None;
-    let rest = list.additional.iter().map(|next| match next {
-        AndOr::And(pipeline) | AndOr::Or(pipeline) => pipeline,
-    });
-    // Any pipeline of an `&&`/`||` list can be the one that ran last, so each one
-    // with this shape must explain the statuses or be unable to fail silently.
-    for pipeline in std::iter::once(&list.first).chain(rest) {
-        if pipeline.seq.len() != statuses.len() {
-            continue;
-        }
-        match explain(pipeline, statuses) {
-            Some(reason) => found = Some(reason),
-            None if reports_its_failures(pipeline) => {}
-            None => return None,
-        }
-    }
-    found
-}
-
-fn explain(pipeline: &Pipeline, statuses: &[u8]) -> Option<&'static str> {
-    if pipeline.bang {
-        return None;
-    }
+    let (pipeline, statuses) = shell
+        .last_failed_pipeline()
+        .filter(|(pipeline, _)| !pipeline.bang)?;
     let mut reason = None;
     for (command, status) in pipeline.seq.iter().zip(statuses) {
         // 141: a later stage such as `head` closed the pipe.
@@ -48,6 +32,29 @@ fn explain(pipeline: &Pipeline, statuses: &[u8]) -> Option<&'static str> {
         }
     }
     reason
+}
+
+/// Option of `dcl brush` that makes it report a reason through its exit code.
+pub(in crate::tools) const REPORT: &str = "report-results";
+/// Exit codes of such a process, and what they stand for.
+const REPORTED: [(i32, i32, &str); 4] = [
+    (231, 1, NO_MATCH),
+    (232, 1, DIFFERENT),
+    (233, 1, UNREADABLE),
+    (234, 2, UNREADABLE),
+];
+
+pub(super) fn encode(code: i32, reason: Option<&str>) -> i32 {
+    REPORTED
+        .iter()
+        .find(|(_, status, text)| *status == code && Some(*text) == reason)
+        .map_or(code, |(reported, ..)| *reported)
+}
+
+/// The script's own exit code, and why it is not a failure.
+pub(in crate::tools) fn decode(code: i32) -> Option<(i32, &'static str)> {
+    let (_, status, reason) = REPORTED.iter().find(|(reported, ..)| *reported == code)?;
+    Some((*status, reason))
 }
 
 fn stage(command: &Command, status: u8) -> Option<&'static str> {
@@ -66,18 +73,6 @@ fn stage(command: &Command, status: u8) -> Option<&'static str> {
         ) if discards_errors(command) => Some(UNREADABLE),
         _ => None,
     }
-}
-
-/// `cd` and the like fail only with a message of their own, or never. The caller
-/// checks for the message of `cd`.
-fn reports_its_failures(pipeline: &Pipeline) -> bool {
-    pipeline.seq.iter().all(|command| match command {
-        Command::Simple(command) => command.word_or_name.as_ref().is_none_or(|name| {
-            matches!(name.value.as_str(), "echo" | "printf" | "true" | ":")
-                || (name.value == "cd" && !discards_errors(command))
-        }),
-        _ => false,
-    })
 }
 
 fn first_argument(command: &SimpleCommand) -> Option<&str> {
@@ -130,6 +125,15 @@ mod tests {
             ("cat a.txt; which no-such-program-here", Some(NO_MATCH)),
             ("diff a.txt b.txt", Some(DIFFERENT)),
             ("cat a.txt; ls missing 2>/dev/null", Some(UNREADABLE)),
+            ("test -f a.txt && grep nothing a.txt", Some(NO_MATCH)),
+            (
+                "for f in a.txt b.txt; do grep nothing $f; done",
+                Some(NO_MATCH),
+            ),
+            ("{ grep nothing a.txt | sort; }", Some(NO_MATCH)),
+            ("for f in a.txt; do grep nothing $f | false; done", None),
+            ("{ grep nothing a.txt; ((0)); }", None),
+            ("grep nothing a.txt; { ((0)); }", None),
             // Another command failed, or may have.
             ("ls missing", None),
             ("cat missing | grep one", None),

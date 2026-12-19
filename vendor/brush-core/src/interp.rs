@@ -427,6 +427,9 @@ impl Execute for ast::Pipeline {
             params.suppress_errexit = true;
         }
 
+        // A compound command records its own last pipeline while it runs.
+        shell.set_last_failed_pipeline(None);
+
         // Spawn all the processes required for the pipeline, connecting outputs/inputs with pipes
         // as needed.
         let spawn_results = spawn_pipeline_processes(self, shell, &params).await?;
@@ -655,6 +658,13 @@ async fn wait_for_pipeline_processes_and_update_status(
                 stopped_children.push(jobs::JobTask::External(child));
             }
         }
+    }
+
+    if last_failure_exit_code.is_none() {
+        shell.set_last_failed_pipeline(None);
+    } else if !matches!(pipeline.seq.as_slice(), [ast::Command::Compound(..)]) {
+        let statuses = shell.last_pipeline_statuses().to_vec();
+        shell.set_last_failed_pipeline(Some((pipeline.clone(), statuses)));
     }
 
     // Apply pipefail semantics if enabled
