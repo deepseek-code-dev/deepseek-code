@@ -68,7 +68,8 @@ fn stage(command: &Command, status: u8) -> Option<&'static str> {
     }
 }
 
-/// `cd` and the like fail only with a message of their own, or never.
+/// `cd` and the like fail only with a message of their own, or never. The caller
+/// checks for the message of `cd`.
 fn reports_its_failures(pipeline: &Pipeline) -> bool {
     pipeline.seq.iter().all(|command| match command {
         Command::Simple(command) => command.word_or_name.as_ref().is_none_or(|name| {

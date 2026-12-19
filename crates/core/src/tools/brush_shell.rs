@@ -1810,6 +1810,9 @@ async fn execute_inner(
         }
     }
 
+    // A failed `cd DIR && grep ...` never reached the search.
+    let no_failure = no_failure.filter(|_| !timed_out && !stderr.contains("error: cd: "));
+
     Ok(BrushOutput {
         stdout,
         stderr,
@@ -1819,7 +1822,7 @@ async fn execute_inner(
         timed_out,
         working_dir,
         duration_ms: started.elapsed().as_millis() as u64,
-        no_failure: no_failure.filter(|_| !timed_out),
+        no_failure,
     })
 }
 
