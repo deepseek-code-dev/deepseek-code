@@ -624,6 +624,9 @@ impl<S: Source> Reader<S> {
             return Ok(None);
         };
         let first_origin = self.raw.take_esc_origin();
+        if complete_paste(&first) {
+            return Ok(Some(first));
+        }
         let Some(piece) = paste_text(&first) else {
             self.last_esc_origin = first_origin;
             return Ok(Some(first));
@@ -639,7 +642,7 @@ impl<S: Source> Reader<S> {
             if matches!(&event, Event::Key(key) if key.kind == crossterm::event::KeyEventKind::Release) {
                 continue;
             }
-            let Some(piece) = paste_text(&event) else {
+            let Some(piece) = paste_text(&event).filter(|_| !complete_paste(&event)) else {
                 self.pending.push_back((event, origin));
                 break;
             };
@@ -677,6 +680,13 @@ impl<S: Source> Reader<S> {
 }
 const BURST_START: Duration = Duration::from_millis(8);
 const BURST_CONTINUE: Duration = Duration::from_millis(30);
+
+/// The terminal marked where this paste ends, so an Enter right behind it is a
+/// key press: some terminals send a whole line and its Enter in one write. A
+/// lone line feed is different, the Windows reader reports one per pasted line.
+fn complete_paste(event: &Event) -> bool {
+    matches!(event, Event::Paste(text) if text != "\n")
+}
 
 fn paste_text(event: &Event) -> Option<String> {
     use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
@@ -782,6 +792,22 @@ mod burst_tests {
             reader.next(Duration::from_secs(1)).unwrap(),
             Some(Event::Paste("a\nb".into()))
         );
+    }
+
+    #[test]
+    fn enter_right_after_a_marked_paste_is_a_key_press() {
+        for text in ["hi", "a long message", "one\ntwo"] {
+            let mut reader = script(vec![
+                key(KeyCode::Char('x')),
+                Some(Event::Paste(text.into())),
+                key(KeyCode::Enter),
+                None,
+            ]);
+            let mut next = || reader.next(Duration::from_secs(1)).unwrap();
+            assert_eq!(next(), key(KeyCode::Char('x')));
+            assert_eq!(next(), Some(Event::Paste(text.into())));
+            assert_eq!(next(), key(KeyCode::Enter));
+        }
     }
 
     #[test]

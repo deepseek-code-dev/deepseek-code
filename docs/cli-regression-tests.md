@@ -3151,3 +3151,13 @@ cargo test --locked -p deepseek-code-cli --test tools_cli model_tips
 ```bash
 cargo test --locked -p deepseek-code-core --lib -- tools::node
 ```
+
+## 粘贴后紧跟回车（2026-12-18）
+
+改动范围：`crates/cli/src/terminal/paste_input.rs`。
+
+eShell 的本地输入面板等终端会把“括号粘贴 + 回车”一次写入。粘贴结束标记之后的回车是按键，应当发送消息。没有标记的连续字符仍按粘贴处理，其中的回车不发送。
+
+```bash
+cargo test --locked -p deepseek-code-cli --bin dcl paste
+```
