@@ -139,6 +139,9 @@ pub fn bundled_default_state(name: &str) -> SkillState {
         | "paddle-ocr-docs"
         | "project-docs" => SkillState::User,
         "codegraph" if codegraph_installed() => SkillState::Always,
+        "android-debug" if program_on_path("adb", std::env::var_os("PATH").as_deref()) => {
+            SkillState::User
+        }
         "model-tool" if program_on_path(name, std::env::var_os("PATH").as_deref()) => {
             SkillState::User
         }
@@ -455,7 +458,7 @@ mod tests {
         ] {
             assert_eq!(bundled_default_state(name), SkillState::User, "{name}");
         }
-        for name in ["codegraph", "docx", "task-template", "translate-zh-en"] {
+        for name in ["android-debug", "codegraph", "docx", "task-template", "translate-zh-en"] {
             assert_eq!(bundled_default_state(name), SkillState::Off, "{name}");
         }
         // The same names outside the built-in tree keep the old defaults.
@@ -477,6 +480,10 @@ mod tests {
             std::fs::set_permissions(&codegraph, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         assert_eq!(bundled_default_state("codegraph"), SkillState::Always);
+
+        // The Android guide is listed only where adb is installed.
+        std::fs::copy(&codegraph, codegraph.with_file_name(if cfg!(windows) { "adb.exe" } else { "adb" })).unwrap();
+        assert_eq!(bundled_default_state("android-debug"), SkillState::User);
     }
 
     #[test]

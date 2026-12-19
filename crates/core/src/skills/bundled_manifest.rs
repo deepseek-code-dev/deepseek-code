@@ -6,6 +6,7 @@ pub(crate) const FILES: &[(&str, &str, &[u8])] = &[
     ("algorithmic-art", "SKILL.md", include_bytes!("bundled/skills/algorithmic-art/SKILL.md")),
     ("algorithmic-art", "templates/generator_template.js", include_bytes!("bundled/skills/algorithmic-art/templates/generator_template.js")),
     ("algorithmic-art", "templates/viewer.html", include_bytes!("bundled/skills/algorithmic-art/templates/viewer.html")),
+    ("android-debug", "SKILL.md", include_bytes!("bundled/skills/android-debug/SKILL.md")),
     ("auto-mode-setup", "SKILL.md", include_bytes!("bundled/skills/auto-mode-setup/SKILL.md")),
     ("canvas-design", "LICENSE.txt", include_bytes!("bundled/skills/canvas-design/LICENSE.txt")),
     ("canvas-design", "NOTICE.md", include_bytes!("bundled/skills/canvas-design/NOTICE.md")),

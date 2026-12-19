@@ -3193,3 +3193,10 @@ cargo test --locked -p deepseek-code-core --lib detached_start
 | `--max-turns 1` 让第一轮做完，不再为后台通知开始第二轮 | `worker_sessions background_wakeup::max_turns_stops` |
 | `--max-requests` 到达上限后不再请求模型，结果为 `error_max_requests` | `worker_sessions background_wakeup::max_requests_stops`、`sessions_misc sdk::max_requests_executes` |
 | 一次提交运行多轮时，最后一条结果的 `num_turns`、`num_requests` 为总数 | `worker_sessions background_wakeup::print_json_defers` |
+
+## 安卓调试说明与模型提醒（2026-12-19）
+
+| 行为 | 测试 |
+| --- | --- |
+| 随附技能 `android-debug` 只在 `PATH` 中有 `adb` 时默认启用，其他机器不占上下文 | `cargo test -p deepseek-code-core --lib bundled_defaults_enable` |
+| 模型提醒只给名单里的模型，一个会话一份 | `cargo test -p deepseek-code-cli --test tools_cli model_tips` |
