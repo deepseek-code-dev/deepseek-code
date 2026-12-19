@@ -113,6 +113,13 @@ impl<'a> Create<'a> {
             .collect();
         let (input, previous_response_id, full_reason) = match previous
             .ok_or(reason)
+            .and_then(|prev| {
+                if holds_foreign_reasoning(body) {
+                    Err("foreign reasoning")
+                } else {
+                    Ok(prev)
+                }
+            })
             .and_then(|prev| prev.delta(body).map(|delta| (delta, prev.id.as_str())))
         {
             Ok((delta, id)) => (delta, Some(id), None),
@@ -132,6 +139,17 @@ impl<'a> Create<'a> {
             full_reason,
         )
     }
+}
+
+/// Another model's reasoning is sent as plain text. The server accepts it in a
+/// full request but cannot continue a response that was given it.
+fn holds_foreign_reasoning(body: &Value) -> bool {
+    body["input"].as_array().is_some_and(|items| {
+        items.iter().any(|item| {
+            item["type"] == "reasoning"
+                && item["encrypted_content"].as_str().is_none_or(str::is_empty)
+        })
+    })
 }
 
 fn same_output(item: &Value, replay: &Value) -> bool {

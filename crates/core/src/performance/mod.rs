@@ -380,7 +380,11 @@ fn validated_request_id(raw: &str) -> Option<String> {
 pub(crate) fn continuation_reset(code: Option<&str>) -> bool {
     matches!(
         code,
-        Some("previous_response_not_found" | "websocket_connection_limit_reached")
+        Some(
+            "previous_response_not_found"
+                | "unsupported_persisted_item_context"
+                | "websocket_connection_limit_reached"
+        )
     )
 }
 
@@ -517,8 +521,9 @@ fn lookup<'a>(value: &'a serde_json::Value, path: &[&str]) -> Option<&'a str> {
 
 /// Project error identifiers, shared by the major providers. A value that is not
 /// on this list is treated as free text and never reproduced.
-const KNOWN_ERROR_IDENTIFIERS: [&str; 39] = [
+const KNOWN_ERROR_IDENTIFIERS: [&str; 40] = [
     "previous_response_not_found",
+    "unsupported_persisted_item_context",
     "websocket_connection_limit_reached",
     "websocket_error",
     "server_is_overloaded",

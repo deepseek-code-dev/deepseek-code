@@ -1056,7 +1056,7 @@ mod tests {
     #[test]
     fn proxy_loss_remote_status_and_code_priority() {
         use ErrorClass::*;
-        for code in ["websocket_connection_limit_reached", "previous_response_not_found"] {
+        for code in ["websocket_connection_limit_reached", "previous_response_not_found", "unsupported_persisted_item_context"] {
             for status in [400, 401, 403, 429, 502] {
                 let event = json!({"type":"error", "status":status,
                     "error":{"code":code,"type":"invalid_request_error","message":"private echo"}});
