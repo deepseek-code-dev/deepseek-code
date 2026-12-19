@@ -4511,7 +4511,7 @@ mod tests {
         frame.start_call(
             &mut state,
             id.into(),
-            change_view::running_tool_call("Read(notes)", None),
+            change_view::running_tool_call("Read(notes)", None::<String>),
             false,
         );
         assert!(
@@ -4644,7 +4644,7 @@ mod tests {
         assert_eq!(state.phase, Phase::Idle);
         assert_eq!(state.activity, "Composing");
         for id in ["one", "two"] {
-            frame.start_call(&mut state, id.into(), change_view::running_tool_call(id, None), false);
+            frame.start_call(&mut state, id.into(), change_view::running_tool_call(id, None::<String>), false);
             assert!(state.status_line().ends_with("· executing)"));
         }
         state.end_call("two");
@@ -4670,7 +4670,7 @@ mod tests {
             frame.start_call(
                 &mut state,
                 id.into(),
-                change_view::running_tool_call(id, None),
+                change_view::running_tool_call(id, None::<String>),
                 false,
             );
         }
@@ -5840,14 +5840,14 @@ mod tests {
         let mut state = State::new("ask".into());
         let mut frame = Frame::default();
         state.detail("one".into(), "Node".into(), "console.log(42)".into());
-        frame.start_call(&mut state, "one".into(), change_view::running_tool_call("Node", None), true);
+        frame.start_call(&mut state, "one".into(), change_view::running_tool_call("Node", None::<String>), true);
         state.activity = "Working".into();
         assert!(state.running_command());
         assert!(!state.status_line().contains("console.log"));
         state.end_call("one");
         assert!(!state.running_command());
         state.detail("two".into(), "NodeInfo".into(), "query".into());
-        frame.start_call(&mut state, "two".into(), change_view::running_tool_call("Node", None), false);
+        frame.start_call(&mut state, "two".into(), change_view::running_tool_call("Node", None::<String>), false);
         assert!(!state.running_command());
     }
 
