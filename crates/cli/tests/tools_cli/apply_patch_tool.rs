@@ -272,6 +272,37 @@ async fn bash_rg_missing_command_reminder_uses_the_shell_that_ran() {
     assert!(bash.contains("<system-reminder>rg is not installed."), "{bash}");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn an_empty_search_or_a_closed_pipe_is_not_recorded_as_an_error() {
+    let commands = [
+        ("echo seen; grep nothing edit.txt", false, "(no match)"),
+        ("seq 1000000 | head -1", false, "141"),
+        ("cd missing && grep one edit.txt", true, "cd:"),
+        ("false", true, "Exit code: 1"),
+    ];
+    let env = start(
+        commands
+            .iter()
+            .map(|(command, ..)| ("Bash", json!({"shell":"brush", "command":command})))
+            .collect(),
+    )
+    .await;
+    std::fs::write(env.workspace.join("edit.txt"), "one\n").unwrap();
+    let output = run(&env, "Run the searches", &["bypassPermissions"]).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let calls = persisted_tool_calls(&env.data, &session_id(&output, &env.data));
+    assert_eq!(calls.len(), commands.len());
+    let requests = env.fixture.requests.lock().unwrap();
+    for (index, (command, failed, text)) in commands.iter().enumerate() {
+        let call = &calls[index];
+        assert_eq!(call.is_error, *failed, "{command}: {:?}", call.output);
+        let shown = last_tool_output(&requests[index + 1]).unwrap();
+        assert!(shown.contains(text), "{command}: {shown}");
+        assert_eq!(shown.contains("Error"), *failed, "{command}: {shown}");
+    }
+}
+
 const MIXED_PATCH: &str = "\
 *** Begin Patch
 *** Add File: sub/added.txt

@@ -284,7 +284,10 @@ pub(super) async fn execute_builtin_tool(
         if result["is_error"] == true
             || result["isError"] == true
             || result["success"] == false
-            || result["exit_code"].as_i64().is_some_and(|code| code != 0)
+            // The shell knows which nonzero codes are results, such as 141 or a
+            // search without matches, and says so in `success`.
+            || (result["success"] != true
+                && result["exit_code"].as_i64().is_some_and(|code| code != 0))
         {
             let text = serde_json::to_string_pretty(&result)?;
             if unscoped_status && result["shell"] == "brush" && result["exit_code"] == 1 {

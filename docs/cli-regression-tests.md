@@ -3207,4 +3207,5 @@ cargo test --locked -p deepseek-code-core --lib detached_start
 | --- | --- |
 | 命令最后一步是 `grep`、`rg`、`which`、`diff` 等且没有找到内容时不算失败，写明 `Exit code: 1 (no match)`；其他命令失败仍是错误 | `cargo test -p deepseek-code-core --lib only_an_empty_search` |
 | WebSearch 把搜索服务写的总结（最多 6,000 字）放在结果后面，并注明来源 | `cargo test -p deepseek-code-core --lib search_models_answer`、`web_search_renders` |
+| 上面两种情况和 `seq … \| head` 提前关闭管道（141），会话记录和发给模型的内容都不带错误标记 | `cargo test -p deepseek-code-cli --test tools_cli an_empty_search_or_a_closed_pipe` |
 | 这条判断只在内置 shell（brush）中生效；系统 bash 的退出码照旧 | 见上 |
