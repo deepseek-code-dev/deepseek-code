@@ -3139,3 +3139,15 @@ cargo test --locked -p deepseek-code-vault
 cargo test --locked -p deepseek-code-core --lib -- tools::ssh deploy_record model_tips vault
 cargo test --locked -p deepseek-code-cli --test tools_cli model_tips
 ```
+
+## Node 加载 Playwright（2026-12-18）
+
+改动范围：`crates/core/src/tools/node.rs`、`crates/core/src/tools/node/playwright.rs`。
+
+1. `Node` 能加载这个 Node.js 的全局包，排在项目自己的包之后。
+2. 加载 `playwright-core`、`playwright` 或 `@playwright/test` 失败时，结果的 `hint` 给出安装命令，以及本机 Chrome 或 Chromium 的路径。其他模块缺失时没有 `hint`。
+3. 工具说明不写本机是否已安装，只要求直接 `require`。
+
+```bash
+cargo test --locked -p deepseek-code-core --lib -- tools::node
+```

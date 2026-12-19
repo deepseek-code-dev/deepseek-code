@@ -15,6 +15,7 @@ use std::{
 };
 use tokio::process::Command;
 
+mod playwright;
 #[cfg(unix)]
 mod saved;
 #[cfg(unix)]
@@ -45,7 +46,7 @@ pub(crate) fn definition() -> super::ToolDefinition {
     super::ToolDefinition {
         summary: Some("Run JavaScript with the host Node.js runtime and workspace packages. Prefer Node for standalone inline Node.js snippets.".into()),
         name: "Node".into(),
-        description: "Run JavaScript from a real file with the host Node.js executable. Use this tool for standalone Node.js snippets, Node APIs and installed project packages. Print results with `console.log`. Temporary snippets use CommonJS. To keep the source, pass a relative `save_name` ending in `.cjs`, `.mjs` or `.js` under the workspace `temp/` directory. Node uses the saved file's native module format. The working directory defaults to the session workspace and stdin is at EOF. `env` is applied before Node starts. Long runs can return a task ID for `TaskGet` and `TaskStop`. Use Bash for shell commands, script arguments, package-manager commands and Node CLI flags. Use ToolScript for bounded JavaScript that calls other tools.".into(),
+        description: "Run JavaScript from a real file with the host Node.js executable. Use this tool for standalone Node.js snippets, Node APIs and installed project packages. Print results with `console.log`. Temporary snippets use CommonJS. To keep the source, pass a relative `save_name` ending in `.cjs`, `.mjs` or `.js` under the workspace `temp/` directory. Node uses the saved file's native module format. The working directory defaults to the session workspace and stdin is at EOF. `env` is applied before Node starts. Long runs can return a task ID for `TaskGet` and `TaskStop`. Use Bash for shell commands, script arguments, package-manager commands and Node CLI flags. Use ToolScript for bounded JavaScript that calls other tools. To test a local page, write one Playwright script for the whole check, including starting the server, and call `require('playwright-core')` directly: do not look for it first, because a failed load says what to do. For a website that needs the user's sign-in, use Browser.".into(),
         input_schema: json!({
             "type": "object",
             "additionalProperties": false,
@@ -249,6 +250,11 @@ pub(crate) async fn execute(input: Value, cwd: &str) -> Result<Value> {
         Ok(result)
     };
     let mut result = result?;
+    if let Some(hint) = result["stderr"].as_str().and_then(|stderr| {
+        playwright::hint(stderr, &playwright::global_modules(&interpreter.program))
+    }) {
+        result["hint"] = json!(hint);
+    }
     result["interpreter"] = json!(display_script_path(&interpreter.program).to_string_lossy());
     result["interpreter_source"] = json!(interpreter.source);
     result["interpreter_changed"] = json!(interpreter_changed);
@@ -1000,7 +1006,13 @@ fn build_command(
     env: &[(String, String)],
 ) -> Result<(Command, Option<sandbox::Placeholders>)> {
     let inherited = std::env::var_os("NODE_PATH");
-    let node_path = merged_node_path(workspace, workdir, env, inherited.as_deref())?;
+    let mut node_path = merged_node_path(workspace, workdir, env, inherited.as_deref())?;
+    // Last, so that a project's own packages always win.
+    let global = playwright::global_modules(&interpreter.program);
+    if !global.is_empty() {
+        let known = std::env::split_paths(&node_path).collect::<Vec<_>>();
+        node_path = std::env::join_paths(known.into_iter().chain(global))?;
+    }
     let mut placeholders = sandbox::Placeholders::default();
     let mut command = match policy {
         Some(policy) => {
@@ -1700,6 +1712,10 @@ mod tests {
             .unwrap();
         assert_eq!(output["exit_code"], 141, "{output}");
         assert_eq!(output["success"], false, "{output}");
+
+        let missing = json!({"code": "require('@playwright/test')"});
+        let output = execute(missing, cwd).await.unwrap();
+        assert!(output["hint"].as_str().unwrap().contains("playwright-core"), "{output}");
 
         let output = execute(json!({"code": "const value = 1;"}), cwd)
             .await
