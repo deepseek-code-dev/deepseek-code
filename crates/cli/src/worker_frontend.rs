@@ -1681,9 +1681,9 @@ fn failure_message(id: &str, status: &str, diagnostic: &str) -> String {
             compaction_failure_reason(diagnostic)
         );
     }
-    if lower.contains("max tool iterations") {
+    if lower.contains("maximum model requests") {
         return format!(
-            "Stopped at the --max-turns limit; send a follow-up to continue. Details: /tasks show {id}"
+            "Stopped at the --max-requests limit; send a follow-up to continue. Details: /tasks show {id}"
         );
     }
     // Host-generated structured diagnostics carry the stage, class and the
@@ -2579,8 +2579,8 @@ mod failure_tests {
             ("cancelled", "output token limit", "Interrupted"),
             (
                 "failed",
-                "Max tool iterations reached (session s-1)",
-                "Stopped at the --max-turns limit; send a follow-up to continue. Details: /tasks show id",
+                "Maximum model requests reached (session s-1)",
+                "Stopped at the --max-requests limit; send a follow-up to continue. Details: /tasks show id",
             ),
             (
                 "failed",

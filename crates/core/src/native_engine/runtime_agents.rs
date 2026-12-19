@@ -24,7 +24,7 @@ pub struct RuntimeAgent {
     pub definition: Definition,
     pub provider: Option<AgentModel>,
     pub disallowed_tools: Vec<String>,
-    pub max_turns: Option<u32>,
+    pub max_requests: Option<u32>,
     /// Named MCP servers this agent may use; `mcpServers` string entries.
     pub mcp_servers: Vec<String>,
     /// Skill instructions preloaded into the child system prompt.

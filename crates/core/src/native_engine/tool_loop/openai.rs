@@ -1296,7 +1296,7 @@ impl ToolLoopExecutor {
                 let _ = self
                     .event_tx
                     .send(EngineEvent::Error(
-                        "Max tool iterations reached".to_string(),
+                        "Maximum model requests reached".to_string(),
                     ))
                     .await;
                 let _ = self

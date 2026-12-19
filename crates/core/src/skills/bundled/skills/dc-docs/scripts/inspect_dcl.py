@@ -523,6 +523,7 @@ def cmd_stream(args):
         summary_result = {
             "duration_s": round((result_event.get("duration_ms") or 0) / 1000.0, 1),
             "num_turns": result_event.get("num_turns"),
+            "num_requests": result_event.get("num_requests"),
             "cost_usd": result_event.get("total_cost_usd"),
             "stop_reason": result_event.get("stop_reason"),
             "permission_denials": len(result_event.get("permission_denials") or []),
@@ -579,7 +580,7 @@ def cmd_stream(args):
         )
     if summary_result:
         print(
-            f"Result: duration={summary_result['duration_s']}s, turns={summary_result['num_turns']}, "
+            f"Result: duration={summary_result['duration_s']}s, turns={summary_result['num_turns']}, requests={summary_result['num_requests']}, "
             f"cost=${summary_result['cost_usd']}, stop={summary_result['stop_reason']}, "
             f"denials={summary_result['permission_denials']}, "
             f"cache_hit={summary_result['cache_hit_pct']}%, "

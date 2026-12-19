@@ -47,7 +47,7 @@ async fn stream_json_emits_init_assistant_tool_result_and_full_result() {
         let result = of_type(&frames, "result");
         assert_eq!(result.len(), 1);
         assert_eq!(result[0]["subtype"], "success");
-        assert_eq!(result[0]["num_turns"], 2);
+        assert_eq!(result[0]["num_requests"], 2);
         assert_eq!(result[0]["result"], "reply-2");
         assert!(result[0]["duration_ms"].is_u64());
         assert!(result[0]["total_cost_usd"].is_number());
@@ -87,7 +87,7 @@ async fn repeated_role_chunks_stay_one_assistant_message() {
     assert_eq!(text[0]["message"]["content"][0]["text"], "reply-1");
     let result = of_type(&frames, "result");
     assert_eq!(result.len(), 1, "{frames:?}");
-    assert_eq!(result[0]["num_turns"], 1);
+    assert_eq!(result[0]["num_requests"], 1);
 }
 
 #[tokio::test]

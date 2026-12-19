@@ -229,9 +229,7 @@ impl Translator {
 pub fn result_subtype(error: Option<&str>) -> &'static str {
     match error {
         None => "success",
-        Some(error) if error.contains("max_iterations") || error.contains("aximum turns") => {
-            "error_max_turns"
-        }
+        Some(error) if error.contains("Maximum model requests") => "error_max_requests",
         Some(_) => "error_during_execution",
     }
 }
@@ -246,7 +244,7 @@ pub(crate) fn is_permission_denial(output: &str) -> bool {
 /// A failed turn's result when the turn ended before producing its own result.
 pub fn error_result(session_id: &str, error: &str) -> Value {
     json!({"type":"result","subtype":"error_during_execution","is_error":true,"session_id":session_id,
-        "error":error,"result":"","num_turns":0,"duration_ms":0,"permission_denials":[],
+        "error":error,"result":"","num_turns":0,"num_requests":0,"duration_ms":0,"permission_denials":[],
         "uuid":uuid::Uuid::new_v4().to_string()})
 }
 

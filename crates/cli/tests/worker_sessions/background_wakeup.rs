@@ -78,7 +78,7 @@ async fn respond(State(fixture): State<Fixture>, Json(body): Json<Value>) -> axu
     }
     if last_role == "tool" {
         // Let the managed shell finish first: the wake-up path (or its
-        // suppression under --max-turns) then sees a ready completion.
+        // suppression under --max-requests) then sees a ready completion.
         tokio::time::sleep(Duration::from_millis(700)).await;
         return chat_stream(json!({"content":"background started"}), "stop");
     }
@@ -261,12 +261,15 @@ async fn print_json_defers_the_document_until_the_wakeup_turn_finishes() {
     });
     assert_eq!(document["type"], "result");
     assert_eq!(document["result"], "read NOTIFY_READY");
+    // One document covers both turns and all four requests.
+    assert_eq!(document["num_turns"], 2);
+    assert_eq!(document["num_requests"], 4);
     assert_eq!(fixture.requests.lock().unwrap().len(), 4);
     task.abort();
 }
 
 #[tokio::test]
-async fn max_turns_stops_without_spending_a_notification_request() {
+async fn max_requests_stops_without_spending_a_notification_request() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("data");
     std::fs::create_dir_all(data.join("config")).unwrap();
@@ -277,7 +280,7 @@ async fn max_turns_stops_without_spending_a_notification_request() {
         "--print",
         "--output-format",
         "stream-json",
-        "--max-turns",
+        "--max-requests",
         "2",
         "start the background job",
     ]);
@@ -300,6 +303,47 @@ async fn max_turns_stops_without_spending_a_notification_request() {
         String::from_utf8_lossy(&output.stdout)
     );
     assert_eq!(results[0]["result"], "background started");
+    assert_eq!(fixture.requests.lock().unwrap().len(), 2);
+    task.abort();
+}
+
+#[tokio::test]
+async fn max_turns_stops_before_the_notification_turn() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    std::fs::create_dir_all(data.join("config")).unwrap();
+    let (url, fixture, task) = server(Script::Wake).await;
+    write_settings(&data);
+    let mut cli = command(&data, temp.path(), &url);
+    cli.args([
+        "--print",
+        "--output-format",
+        "stream-json",
+        "--max-turns",
+        "1",
+        "start the background job",
+    ]);
+    let output = tokio::time::timeout(Duration::from_secs(20), cli.output())
+        .await
+        .expect("print mode did not exit")
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // The limit counts whole turns: the first one may make both requests, and
+    // the finished shell must not start a second turn.
+    let results = results(&output.stdout);
+    assert_eq!(
+        results.len(),
+        1,
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(results[0]["result"], "background started");
+    assert_eq!(results[0]["num_turns"], 1);
+    assert_eq!(results[0]["num_requests"], 2);
     assert_eq!(fixture.requests.lock().unwrap().len(), 2);
     task.abort();
 }

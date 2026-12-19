@@ -265,7 +265,7 @@ async fn sdk_callback_registration_is_inherited_by_owned_child_with_child_identi
         enable_delegation_tools(&root.path().join("data"));
         let mut client = Client::start(root.path(), &server, &[]);
         client.send(initialize_request("child", json!({
-            "agents":{"sdk-child":{"description":"Callback child","prompt":"CHILD_CALLBACK_PROMPT","tools":["Read","Write"],"model":"inherit","maxTurns":3}},
+            "agents":{"sdk-child":{"description":"Callback child","prompt":"CHILD_CALLBACK_PROMPT","tools":["Read","Write"],"model":"inherit","maxRequests":3}},
             "hooks":{"PreToolUse":[{"matcher":"^(Agent|Write)$","hookCallbackIds":["pre"]}]}
         }))).await;
         assert_eq!(

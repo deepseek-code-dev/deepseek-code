@@ -1418,7 +1418,7 @@ impl AgentPort for CliAgentPort {
         });
 
         let chat_req = ChatRequest {
-            max_turns: None,
+            max_requests: None,
             response_schema: None,
             provider_id,
             effort,

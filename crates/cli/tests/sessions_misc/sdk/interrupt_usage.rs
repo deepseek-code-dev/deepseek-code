@@ -383,7 +383,7 @@ async fn interrupt_preserves_reported_usage_and_finalizes_each_turn_once() {
             assert_eq!(result["is_error"], true);
             assert_eq!(result["subtype"], "error_during_execution");
             assert!(result["duration_ms"].as_u64().unwrap() >= 120, "{result}");
-            assert_eq!(result["num_turns"], 1);
+            assert_eq!(result["num_requests"], 1);
             for key in [
                 "total_cost_usd",
                 "permission_denials",

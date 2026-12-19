@@ -3183,3 +3183,13 @@ cargo test --locked -p deepseek-code-core --lib detached_start
 | 一轮内复用会话库连接：读写各保留一个；执行失败或文件被替换后不再复用；一轮结束后全部关闭，WAL 随之删除 | `cargo test -p deepseek-code-core --lib turn_writes_share_the_wal` |
 
 手工检查：用本地模拟服务每 20 ms 发一个词，屏幕更新间隔的中位数应在 30 ms 以内；第二轮起，按下回车到发出请求应在 200 ms 以内。
+
+## 轮数与模型请求次数（2026-12-19）
+
+一轮（turn）是从提交消息到回答结束；一轮里每调用一次模型算一次请求（request）。目标或后台任务自动继续的轮次计入同一次提交。
+
+| 行为 | 测试 |
+| --- | --- |
+| `--max-turns 1` 让第一轮做完，不再为后台通知开始第二轮 | `worker_sessions background_wakeup::max_turns_stops` |
+| `--max-requests` 到达上限后不再请求模型，结果为 `error_max_requests` | `worker_sessions background_wakeup::max_requests_stops`、`sessions_misc sdk::max_requests_executes` |
+| 一次提交运行多轮时，最后一条结果的 `num_turns`、`num_requests` 为总数 | `worker_sessions background_wakeup::print_json_defers` |

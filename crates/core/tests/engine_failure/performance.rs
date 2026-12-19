@@ -224,7 +224,7 @@ async fn shared_engine_routes_opt_in_and_preserves_explicit_provider() {
         let conversation_id = sessions.create(dir.path(), "primary", "local").unwrap();
         let mut events = engine
             .send_message(ChatRequest {
-                max_turns: None,
+                max_requests: None,
                 response_schema: None,
                 conversation_id,
                 assistant_message_id: None,

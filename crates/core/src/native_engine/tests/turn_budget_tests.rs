@@ -45,7 +45,7 @@ async fn check_budget(format: ApiFormat, budget: u32) {
         dir.path().to_string_lossy().into_owned(),
         ReasoningMode::Standard,
     )
-    .with_max_turns(Some(budget))
+    .with_max_requests(Some(budget))
     .unwrap();
     let result = tokio::time::timeout(Duration::from_secs(10), async {
         if anthropic {
@@ -75,7 +75,7 @@ async fn check_budget(format: ApiFormat, budget: u32) {
                 assert_eq!(tool_input["file_path"], "fixture.txt");
                 complete_starts += 1;
             }
-            EngineEvent::Error(message) if message.contains("Max tool iterations") => {
+            EngineEvent::Error(message) if message.contains("Maximum model requests") => {
                 limited = true
             }
             EngineEvent::ToolUseDone {
@@ -245,7 +245,7 @@ async fn check_output_limit_recovery(anthropic: bool) {
         dir.path().to_string_lossy().into_owned(),
         ReasoningMode::Standard,
     )
-    .with_max_turns(Some(5))
+    .with_max_requests(Some(5))
     .unwrap();
     let result = tokio::time::timeout(Duration::from_secs(10), async {
         if anthropic {

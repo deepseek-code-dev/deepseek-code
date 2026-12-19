@@ -143,7 +143,7 @@ async fn sdk_interrupt_during_recovery_preserves_usage_and_committed_summary() {
                 result["turn"]["status"], "cancelled",
                 "{anthropic} {committed}: {result}"
             );
-            assert_eq!(result["num_turns"], 1);
+            assert_eq!(result["num_requests"], 1);
             let (input, output) = if anthropic {
                 ("input_tokens", "output_tokens")
             } else {

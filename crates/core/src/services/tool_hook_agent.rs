@@ -9,7 +9,7 @@ use crate::tools::ToolDefinition;
 use std::sync::{LazyLock, Mutex};
 use tokio::io::AsyncReadExt;
 
-const MAX_TURNS: usize = 50;
+const MAX_REQUESTS: usize = 50;
 const MAX_TOKENS: u32 = 1024;
 const SYSTEM: &str = "Verify the hook condition using Read to inspect workspace files. Tools run in an isolated read-only permission context. Other tools are unavailable. Be efficient. Finish by calling StructuredOutput with {\"ok\":true} or {\"ok\":false,\"reason\":\"explanation\"}.";
 type Registrations = Vec<(String, uuid::Uuid, tokio::sync::watch::Sender<bool>)>;
@@ -132,7 +132,7 @@ async fn evaluate(
         .min(MAX_TOKENS);
     ensure!(budget > 0, "Agent hook token budget must be positive");
     // Each request is capped, hence the total generation budget is <= 50 * 1024.
-    for turn in 0..MAX_TURNS {
+    for turn in 0..MAX_REQUESTS {
         let native = provider.provider.builtin_id.is_some()
             || matches!(provider.provider.api_format, ApiFormat::OpenAI);
         let size = if native {
@@ -205,7 +205,7 @@ async fn evaluate(
             });
         }
         // Upstream counts assistant turns before processing structured attachments.
-        if turn + 1 == MAX_TURNS {
+        if turn + 1 == MAX_REQUESTS {
             return Ok(None);
         }
         if calls.is_empty() {

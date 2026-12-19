@@ -1155,7 +1155,7 @@ async fn builtin_chat_retry_reports_one_logical_response_and_known_attempts() {
         .collect();
     assert_eq!(results.len(), 1, "{text}");
     assert_eq!(results[0]["is_error"], false, "{}", results[0]);
-    assert_eq!(results[0]["num_turns"], 1, "{}", results[0]);
+    assert_eq!(results[0]["num_requests"], 1, "{}", results[0]);
     let deltas: String = events
         .iter()
         .filter(|event| event["type"] == "text")

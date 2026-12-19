@@ -66,7 +66,7 @@ async fn executor(
         },
         provider: None,
         disallowed_tools: Vec::new(),
-        max_turns: Some(2),
+        max_requests: Some(2),
         mcp_servers: Vec::new(),
         skill_context: Some("# Preloaded skill\nSKILL_SENTINEL".into()),
         memory: Some("user".into()),

@@ -1977,11 +1977,11 @@ async fn malformed_frame_or_wrong_session_produces_one_failure() {
 }
 
 #[tokio::test]
-async fn max_turns_executes_tool_then_fails_once_without_another_model_request() {
+async fn max_requests_executes_tool_then_fails_once_without_another_model_request() {
     for anthropic in [false, true] {
         let server = Server::start(anthropic, Mode::Tool).await;
         let root = tempfile::tempdir().unwrap();
-        let mut client = Client::start(root.path(), &server, &["--max-turns", "1"]);
+        let mut client = Client::start(root.path(), &server, &["--max-requests", "1"]);
         client.send(user("Read fixture.txt then answer")).await;
         let (status, results, transcript) = client.finish_with_transcript().await;
         assert!(
@@ -1994,7 +1994,9 @@ async fn max_turns_executes_tool_then_fails_once_without_another_model_request()
         assert!(results[0]["error"]
             .as_str()
             .unwrap()
-            .contains("Max tool iterations"));
+            .contains("Maximum model requests"));
+        assert_eq!(results[0]["subtype"], "error_max_requests");
+        assert_eq!(results[0]["num_turns"], 1);
         assert_eq!(server.fixture.requests.lock().unwrap().len(), 1);
     }
 }
@@ -2801,7 +2803,7 @@ async fn sdk_initialize_agents_execute_with_bounded_tools_and_run_local_catalog(
             };
             let mut client = Client::start(root.path(), &server, extra);
             let mut definition = json!({"description":"SDK_CHILD_DESCRIPTION","prompt":"SDK_CHILD_PROMPT_SENTINEL",
-                "tools":["Read","Write"],"disallowedTools":if disallow {vec!["Write"]}else{vec![]},"model":if disallow {"inherit"}else{"fixture-second"},"maxTurns":if case == "turn-limit" {1}else{3}});
+                "tools":["Read","Write"],"disallowedTools":if disallow {vec!["Write"]}else{vec![]},"model":if disallow {"inherit"}else{"fixture-second"},"maxRequests":if case == "turn-limit" {1}else{3}});
             if case == "inherit-deny" {
                 definition.as_object_mut().unwrap().remove("tools");
             }
@@ -2930,7 +2932,7 @@ async fn sdk_agent_initialization_rejects_entire_invalid_batch_before_publicatio
         json!({"description":"bad","prompt":"bad","model":"unknown-model"}),
         json!({"description":"bad","prompt":"bad","tools":"Write"}),
         json!({"description":"bad","prompt":"bad","permissionMode":"bypassPermissions"}),
-        json!({"description":"bad","prompt":"bad","maxTurns":0}),
+        json!({"description":"bad","prompt":"bad","maxRequests":0}),
         json!({"description":"bad","prompt":"bad","mcpServers":[""]}),
         json!({"description":"bad","prompt":"bad","skills":["missing-skill"]}),
         json!({"description":"bad","prompt":"bad","background":true}),

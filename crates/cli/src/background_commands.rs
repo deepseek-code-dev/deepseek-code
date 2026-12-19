@@ -1127,21 +1127,26 @@ impl BackgroundCounts {
     }
 }
 
-/// Whether `--max-turns` exhausted this user-submitted run or paused its goal.
-/// Reaching the limit ends the run even when managed work is still running: a
-/// notification turn must not spend another request past it.
-pub(crate) fn max_turns_reached(session: &Session, limit: Option<u32>) -> bool {
-    let Some(limit) = limit else {
+/// Goal pause reasons that mean the submitted run used up its budget.
+pub(crate) const TURN_LIMIT: &str = "Maximum turns reached";
+pub(crate) const REQUEST_LIMIT: &str = "Maximum model requests reached";
+
+/// Whether `--max-turns` or `--max-requests` ended this user-submitted run or
+/// paused its goal. Reaching a limit ends the run even when managed work is
+/// still running: a notification turn must not spend more past it.
+pub(crate) fn run_limit_reached(session: &Session, cli: &crate::args::Cli) -> bool {
+    if cli.max_requests.is_none() && cli.max_turns.is_none() {
         return false;
-    };
-    if session.run_requests() >= u64::from(limit) {
+    }
+    if session.run_limit(cli).is_some() {
         return true;
     }
     deepseek_code_core::services::session_goals::status(&session.store.db, &session.id)
         .ok()
         .flatten()
         .is_some_and(|goal| {
-            goal.state == "paused" && goal.reason.as_deref() == Some("Maximum turns reached")
+            goal.state == "paused"
+                && matches!(goal.reason.as_deref(), Some(TURN_LIMIT | REQUEST_LIMIT))
         })
 }
 
@@ -1171,7 +1176,7 @@ pub(crate) async fn wait_for_managed_background(
         let mut input = None;
         let mut scope = crate::signals::interrupt_scope();
         loop {
-            if crate::signals::terminating() || max_turns_reached(session, cli.max_turns) {
+            if crate::signals::terminating() || run_limit_reached(session, cli) {
                 break;
             }
             collect_completed(session)?;
@@ -1314,6 +1319,9 @@ pub(crate) fn turn_arguments(
     // request cap is separate and still applies to an auto-routed request.
     if let Some(value) = session.admitted_launch_options(cli).and_then(|args| args.max_tokens) {
         args.extend(["--max-tokens".into(), value.to_string()]);
+    }
+    if let Some(value) = cli.max_requests {
+        args.extend(["--max-requests".into(), value.to_string()]);
     }
     if let Some(value) = cli.max_turns {
         args.extend(["--max-turns".into(), value.to_string()]);

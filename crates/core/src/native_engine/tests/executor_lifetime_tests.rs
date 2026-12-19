@@ -99,7 +99,7 @@ impl Fixture {
             system_prompt: Some("You are a fixture.".into()),
             standalone_frontend: false,
             max_tokens: Some(64),
-            max_turns: Some(1),
+            max_requests: Some(1),
             response_schema: None,
             workspace_path: Some(self._temp.path().to_string_lossy().into_owned()),
             temperature: None,

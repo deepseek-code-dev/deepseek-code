@@ -189,8 +189,12 @@ pub struct Session {
     waiting_for_continue: std::sync::atomic::AtomicBool,
     /// Claimed notices may arrive just after a resumed screen displayed their committed rows.
     pub(crate) replayed_peer_notices: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    /// Model requests spent in the current user-submitted run, for `--max-turns`.
+    /// Model requests spent in the current user-submitted run, for `--max-requests`.
     run_model_requests: std::sync::atomic::AtomicU64,
+    /// Turns started in that run, for `--max-turns` and the result's `num_turns`.
+    run_turns: std::sync::atomic::AtomicU64,
+    /// Model requests already reported by that run's earlier results.
+    run_reported_requests: std::sync::atomic::AtomicU64,
     /// `-p --output-format json` holds each result until no managed work can
     /// wake another turn, so stdout stays one JSON document.
     defer_json_result: std::sync::atomic::AtomicBool,
@@ -439,7 +443,7 @@ fn final_reply(text: &str, start: usize) -> &str {
 }
 
 fn complete_sdk_result(payload: Option<Value>, cost: f64) -> Value {
-    let mut result = json!({"type":"result", "result":"", "usage":{}, "num_turns":0,
+    let mut result = json!({"type":"result", "result":"", "usage":{}, "num_turns":0, "num_requests":0,
         "permission_denials":[], "structured_output":null, "stop_reason":null,
         "uuid":uuid::Uuid::new_v4().to_string()});
     if let Some(Value::Object(mut fields)) = payload {
@@ -457,10 +461,10 @@ fn complete_sdk_result(payload: Option<Value>, cost: f64) -> Value {
 fn merge_attempt_results(previous: Option<Value>, next: Option<Value>) -> Value {
     let previous = complete_sdk_result(previous, 0.0);
     let mut next = complete_sdk_result(next, 0.0);
-    next["num_turns"] = json!(next["num_turns"]
+    next["num_requests"] = json!(next["num_requests"]
         .as_u64()
         .unwrap_or(0)
-        .saturating_add(previous["num_turns"].as_u64().unwrap_or(0)));
+        .saturating_add(previous["num_requests"].as_u64().unwrap_or(0)));
     let mut denials = previous["permission_denials"]
         .as_array()
         .cloned()
@@ -1389,6 +1393,8 @@ impl Session {
             waiting_for_continue: std::sync::atomic::AtomicBool::new(resumed_id.is_some()),
             replayed_peer_notices: Default::default(),
             run_model_requests: Default::default(),
+            run_turns: Default::default(),
+            run_reported_requests: Default::default(),
             defer_json_result: Default::default(),
             pending_json_result: Default::default(),
             background_counts: Default::default(),
@@ -2442,7 +2448,7 @@ impl Session {
             system_prompt: Some(system),
             standalone_frontend: true,
             max_tokens: launch.max_tokens,
-            max_turns: None,
+            max_requests: None,
             response_schema,
             workspace_path: Some(self.workspace.to_string_lossy().into_owned()),
             temperature: None,
@@ -2495,11 +2501,31 @@ impl Session {
             .store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// A user-submitted prompt starts a fresh `--max-turns` budget. Notification
-    /// wake-ups keep counting against the run that produced the managed work.
-    fn begin_run_requests(&self) {
+    /// A user-submitted prompt starts fresh `--max-turns` and `--max-requests`
+    /// budgets. Notification wake-ups keep counting against the run that
+    /// produced the managed work.
+    fn begin_run(&self) {
         self.run_model_requests
             .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.run_turns
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.run_reported_requests
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The budget this run has used up, as the reason shown to the user.
+    pub(crate) fn run_limit(&self, cli: &Cli) -> Option<&'static str> {
+        let turns = self.run_turns.load(std::sync::atomic::Ordering::Relaxed);
+        if cli.max_turns.is_some_and(|limit| turns >= u64::from(limit)) {
+            Some(crate::background_commands::TURN_LIMIT)
+        } else if cli
+            .max_requests
+            .is_some_and(|limit| self.run_requests() >= u64::from(limit))
+        {
+            Some(crate::background_commands::REQUEST_LIMIT)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn run_requests(&self) -> u64 {
@@ -2555,9 +2581,9 @@ impl Session {
         if !self.auto_route || self.binding_state().observation_only {
             self.selected_provider().await?.ensure_current()?;
         }
-        // A new user prompt owns a new `--max-turns` budget; queued notification
+        // A new user prompt owns new run budgets; queued notification
         // turns run from `dispatch_input` and keep counting against this run.
-        self.begin_run_requests();
+        self.begin_run();
         self.apply_settings_permissions(cli)?;
         // Idle callers must check the resume gate before submitting a turn.
         self.allow_automatic_wake();
@@ -2626,17 +2652,24 @@ impl Session {
         loop {
             let goal =
                 deepseek_code_core::services::session_goals::active(&self.store.db, &self.id)?;
-            if let (Some(goal), Some(limit)) = (&goal, cli.max_turns) {
-                if goal.model_requests.saturating_sub(goal.run_start_requests) >= u64::from(limit) {
+            if let Some(goal) = &goal {
+                let spent = goal.model_requests.saturating_sub(goal.run_start_requests);
+                let limit = if cli.max_requests.is_some_and(|limit| spent >= u64::from(limit)) {
+                    Some(crate::background_commands::REQUEST_LIMIT)
+                } else {
+                    self.run_limit(cli)
+                };
+                if let Some(limit) = limit {
                     deepseek_code_core::services::session_goals::pause(
                         &self.store.db,
                         &self.id,
                         &goal.id,
-                        "Maximum turns reached",
+                        limit,
                     )?;
-                    crate::session_commands::goal_notice(
-                        "Goal paused: maximum turns reached. Send a message to continue.",
-                    );
+                    crate::session_commands::goal_notice(&format!(
+                        "Goal paused: {}. Send a message to continue.",
+                        limit.to_lowercase()
+                    ));
                     break;
                 }
             }
@@ -2925,6 +2958,8 @@ impl Session {
             let _mcp_init = self.mcp_gate.lock().await;
             self.ensure_mcp().await?;
         }
+        self.run_turns
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut turn = match &completion.queued {
             Some(item) => self.store.db.start_desktop_input(&self.id,turn_lease.clone().context("Missing queue execution lease")?,item)?,
             None=>self.store.db.start_turn_timer(&self.id)?,
@@ -3030,6 +3065,14 @@ impl Session {
                 .selected_session()?
                 .repository()
                 .turn_usage(&record.turn_id, sdk_usage_format)?;
+            // Both counts cover the submitted prompt so far, so the last result
+            // of a run that continued by itself has the totals.
+            let requests = payload["num_requests"].as_u64().unwrap_or(0);
+            let earlier = self
+                .run_reported_requests
+                .fetch_add(requests, std::sync::atomic::Ordering::Relaxed);
+            payload["num_requests"] = json!(earlier + requests);
+            payload["num_turns"] = json!(self.run_turns.load(std::sync::atomic::Ordering::Relaxed));
             payload["session_id"] = json!(self.id);
             payload["subtype"] = json!(crate::sdk_messages::result_subtype(error.as_deref()));
             payload["is_error"] = json!(result.is_err());
@@ -3244,7 +3287,7 @@ impl Session {
         chat_request.context_boundary = context_boundary;
         chat_request.assistant_message_id = Some(assistant_id.clone());
         chat_request.messages = history;
-        chat_request.max_turns = cli.max_turns.map(|limit| {
+        chat_request.max_requests = cli.max_requests.map(|limit| {
             let spent = turn_goal.as_ref().map_or_else(
                 || self.run_requests(),
                 |g| g.model_requests.saturating_sub(g.run_start_requests),
@@ -3547,7 +3590,7 @@ impl Session {
             crate::sdk_messages::Translator::new(&self.id, cli.include_partial_messages)
                 .with_database(self.selected_session()?))
         } else { None };
-        // num_turns and permission_denials for the json result, as stream-json reports them.
+        // num_requests and permission_denials for the json result, as stream-json reports them.
         let (mut model_rounds, mut round_open, mut denials) = (0u32, false, Vec::<Value>::new());
         // A worker publishes progress for its frontend. A direct print/json owner
         // does too, so a resumed terminal can observe the turn while it runs;
@@ -4468,7 +4511,7 @@ impl Session {
                     .unwrap_or(0.0);
                     completion.sdk_result = Some(
                         json!({"type":"result","subtype":crate::sdk_messages::result_subtype(error.as_deref()),"session_id":self.id,"result":final_reply(&text, reply_start),"is_error":error.is_some(),"error":error,"usage":{},
-                            "num_turns":sdk_messages.as_ref().map_or(model_rounds, |t| t.turns),"total_cost_usd":cost,
+                            "num_requests":sdk_messages.as_ref().map_or(model_rounds, |t| t.turns),"total_cost_usd":cost,
                             "stop_reason":stop,"permission_denials":sdk_messages.as_ref().map_or_else(|| denials.clone(), |t| t.denials.clone()),"uuid":uuid::Uuid::new_v4().to_string(),
                             "structured_output":if error.is_none() && structured_output {serde_json::from_str::<Value>(&text).ok()} else {None}}),
                     );
@@ -7544,14 +7587,14 @@ mod recovery_result_tests {
     #[test]
     fn recovery_result_keeps_reported_statistics_and_denials_without_summing_session_cost() {
         let previous = json!({"usage":{"input_tokens":17,"output_tokens":3,"details":{"cached_tokens":4}},
-            "num_turns":2,"permission_denials":[{"tool_name":"Bash","tool_use_id":"first"}],"total_cost_usd":5});
-        let next = json!({"usage":{"input_tokens":11,"output_tokens":null},"num_turns":1,
+            "num_requests":2,"permission_denials":[{"tool_name":"Bash","tool_use_id":"first"}],"total_cost_usd":5});
+        let next = json!({"usage":{"input_tokens":11,"output_tokens":null},"num_requests":1,
             "permission_denials":[{"tool_name":"Edit","tool_use_id":"second"}],"total_cost_usd":7});
         let payload = complete_sdk_result(
             Some(merge_attempt_results(Some(previous.clone()), Some(next))),
             7.0,
         );
-        assert_eq!(payload["num_turns"], 3);
+        assert_eq!(payload["num_requests"], 3);
         assert_eq!(payload["permission_denials"].as_array().unwrap().len(), 2);
         assert_eq!(payload["total_cost_usd"], 7.0);
         let failed = complete_sdk_result(Some(previous), 5.0);
@@ -7559,7 +7602,7 @@ mod recovery_result_tests {
         assert_eq!(payload["usage"], json!({}));
         for key in [
             "usage",
-            "num_turns",
+            "num_requests",
             "total_cost_usd",
             "permission_denials",
             "structured_output",

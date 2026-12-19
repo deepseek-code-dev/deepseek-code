@@ -1061,7 +1061,7 @@ async fn run_inner(
             background_wake = !turn_failed;
             continue;
         }
-        if background_wake && !crate::background_commands::max_turns_reached(session, cli.max_turns)
+        if background_wake && !crate::background_commands::run_limit_reached(session, cli)
         {
             // Finished managed work becomes a durable task notification; a
             // queued item starts the next turn with the same frame pump.
@@ -1090,7 +1090,7 @@ async fn run_inner(
             }
         }
         let managed = background_wake
-            && !crate::background_commands::max_turns_reached(session, cli.max_turns)
+            && !crate::background_commands::run_limit_reached(session, cli)
             && crate::background_commands::has_managed_background(session);
         if eof && suggestions.is_empty() && !managed {
             break;

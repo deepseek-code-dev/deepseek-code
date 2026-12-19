@@ -119,7 +119,7 @@ fn emit_result(cli: &Cli, session: &Session, message: &str) -> Result<()> {
     } else {
         emit_json(
             &json!({"type":"result","subtype":"success","is_error":false,
-            "session_id":session.id,"result":message,"num_turns":0,"permission_denials":[],
+            "session_id":session.id,"result":message,"num_turns":0,"num_requests":0,"permission_denials":[],
             "uuid":uuid::Uuid::new_v4().to_string()}),
         )?;
     }

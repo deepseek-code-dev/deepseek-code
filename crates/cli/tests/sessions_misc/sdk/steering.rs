@@ -594,7 +594,7 @@ async fn interrupt_manual_compact_reports_whether_the_boundary_was_saved() {
         client.send(json!({"type":"control_request","request_id":"stop","request":{"subtype":"interrupt"}})).await;
         let result = client.result().await;
         assert_eq!(result["is_error"], !committed, "{hook}: {result}");
-        assert_eq!(result["num_turns"], 0);
+        assert_eq!(result["num_requests"], 0);
         let count = deepseek_code_core::services::compaction::count(&store.db, id)
             .unwrap()
             .proven();
@@ -628,8 +628,8 @@ async fn stats_doctor_aliases_return_identical_local_reports() {
         client.send(user(alias)).await;
         let second = client.result().await;
         assert_eq!(second["result"], first["result"], "{alias}");
-        assert_eq!(first["num_turns"], 0);
-        assert_eq!(second["num_turns"], 0);
+        assert_eq!(first["num_requests"], 0);
+        assert_eq!(second["num_requests"], 0);
     }
     assert!(client.finish().await.0.success());
     assert!(server.fixture.requests.lock().unwrap().is_empty());
@@ -664,7 +664,7 @@ async fn headless_commands_cannot_logout_export_or_switch_models() {
         client.send(user(command)).await;
         let result = client.result().await;
         assert_eq!(result["is_error"], false, "{command}: {result}");
-        assert_eq!(result["num_turns"], 0);
+        assert_eq!(result["num_requests"], 0);
     }
     assert_eq!(
         std::fs::read(credentials).unwrap(),

@@ -143,7 +143,7 @@ async fn recovery_results_keep_the_sdk_contract_and_logging_is_nonfatal() {
         let result = results[0];
         for key in [
             "usage",
-            "num_turns",
+            "num_requests",
             "total_cost_usd",
             "permission_denials",
             "structured_output",

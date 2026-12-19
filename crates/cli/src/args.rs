@@ -106,9 +106,13 @@ pub struct Cli {
     /// Route tool approvals to the SDK host; only `stdio` is supported.
     #[arg(long, global = true, value_parser = ["stdio"])]
     pub permission_prompt_tool: Option<String>,
-    /// Maximum model/tool-loop iterations for each submitted user message (default: unlimited).
+    /// Maximum turns for each submitted user message, counting the ones that
+    /// continue automatically for a goal or finished background work (default: unlimited).
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..), global = true)]
     pub max_turns: Option<u32>,
+    /// Maximum model requests for each submitted user message (default: unlimited).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..), global = true)]
+    pub max_requests: Option<u32>,
     /// Require a provider-enforced JSON result matching this JSON Schema string.
     #[arg(long, global = true)]
     pub json_schema: Option<String>,
@@ -1448,15 +1452,18 @@ mod tests {
             "initial",
             "--input-format",
             "stream-json",
-            "--max-turns",
+            "--max-requests",
             "2",
+            "--max-turns",
+            "3",
         ])
         .unwrap();
         assert_eq!(cli.prompt.as_deref(), Some("initial"));
         assert!(cli.print_short);
         assert_eq!(cli.input_format, InputFormat::StreamJson);
-        assert_eq!(cli.max_turns, Some(2));
+        assert_eq!((cli.max_requests, cli.max_turns), (Some(2), Some(3)));
         assert!(Cli::try_parse_from(["dcl", "--max-turns", "0"]).is_err());
+        assert!(Cli::try_parse_from(["dcl", "--max-requests", "0"]).is_err());
         assert!(Cli::try_parse_from(["dcl", "--input-format", "invalid"]).is_err());
     }
 

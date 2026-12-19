@@ -230,7 +230,7 @@ async fn distinct_requests_accumulate_once_without_compaction_and_new_turns_star
             } else {
                 assert_eq!(usage, &json!({}), "unknown usage must remain unreported");
             }
-            assert_eq!(result["num_turns"], if followup { 1 } else { 3 });
+            assert_eq!(result["num_requests"], if followup { 1 } else { 3 });
             assert_eq!(
                 result["permission_denials"].as_array().unwrap().len(),
                 if followup { 0 } else { 2 }

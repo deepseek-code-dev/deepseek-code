@@ -291,7 +291,7 @@ async fn limits_invalid_timeout_cancel_and_close_do_not_consume_once() {
     bounded.hooks[0].timeout = 30;
     let out = run(&bounded, &session).await;
     assert!(!out.blocked && !out.allow_permission);
-    assert_eq!(state.requests.lock().unwrap().len(), before + MAX_TURNS);
+    assert_eq!(state.requests.lock().unwrap().len(), before + MAX_REQUESTS);
     state.reads.store(0, Ordering::Relaxed);
     state.delay.store(3000, Ordering::Relaxed);
     let out = run(&runner, &session).await;
@@ -397,7 +397,7 @@ fn reject_events_and_unsupported_options() {
     for extra in [
         json!({"async":false}),
         json!({"shell":"bash"}),
-        json!({"maxTurns":3}),
+        json!({"maxRequests":3}),
         json!({"tools":["Bash"]}),
         json!({"timeout":0}),
         json!({"timeout":0.5}),

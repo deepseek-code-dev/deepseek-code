@@ -18,7 +18,7 @@ struct Agent {
     #[serde(default)]
     disallowed_tools: Vec<String>,
     model: Option<String>,
-    max_turns: Option<u32>,
+    max_requests: Option<u32>,
     #[serde(default)]
     mcp_servers: Vec<Value>,
     #[serde(default)]
@@ -120,8 +120,8 @@ pub async fn prepare(session: &Session, value: Option<&Value>) -> Result<Catalog
             "Invalid SDK agent disallowedTools"
         );
         ensure!(
-            agent.max_turns.is_none_or(|turns| turns > 0),
-            "SDK agent maxTurns must be positive"
+            agent.max_requests.is_none_or(|turns| turns > 0),
+            "SDK agent maxRequests must be positive"
         );
         if let Some(tools) = &agent.tools {
             ensure!(
@@ -188,7 +188,7 @@ pub async fn prepare(session: &Session, value: Option<&Value>) -> Result<Catalog
             definition,
             provider,
             disallowed_tools: agent.disallowed_tools,
-            max_turns: agent.max_turns,
+            max_requests: agent.max_requests,
             mcp_servers,
             skill_context,
             memory,

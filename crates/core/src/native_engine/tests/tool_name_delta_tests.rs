@@ -52,7 +52,7 @@ async fn empty_name_deltas_keep_the_accumulated_tool_name() {
         dir.path().to_string_lossy().into_owned(),
         ReasoningMode::Standard,
     )
-    .with_max_turns(Some(4))
+    .with_max_requests(Some(4))
     .unwrap();
     let result = tokio::time::timeout(
         Duration::from_secs(10),

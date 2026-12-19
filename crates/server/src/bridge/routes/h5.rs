@@ -73,7 +73,7 @@ async fn h5_chat_handler(
         system_prompt: None,
         standalone_frontend: false,
         max_tokens: None,
-        max_turns: None,
+        max_requests: None,
         response_schema: None,
         workspace_path: None,
         temperature: None,

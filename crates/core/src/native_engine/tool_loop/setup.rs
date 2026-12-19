@@ -12,10 +12,10 @@ impl ToolLoopExecutor {
         Ok(self)
     }
 
-    pub fn with_max_turns(mut self, max_turns: Option<u32>) -> Result<Self> {
-        if let Some(max_turns) = max_turns {
-            anyhow::ensure!(max_turns > 0, "max_turns must be greater than zero");
-            self.max_tool_iterations = Some(max_turns as usize);
+    pub fn with_max_requests(mut self, max_requests: Option<u32>) -> Result<Self> {
+        if let Some(max_requests) = max_requests {
+            anyhow::ensure!(max_requests > 0, "max_requests must be greater than zero");
+            self.max_tool_iterations = Some(max_requests as usize);
         }
         Ok(self)
     }

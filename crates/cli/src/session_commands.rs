@@ -976,7 +976,7 @@ pub fn goal_notice(message: &str) {
 }
 
 /// This collector survives transcript context resets within a turn. Search
-/// contributes execution usage, but only the primary loop consumes --max-turns.
+/// contributes execution usage, but only the primary loop consumes --max-requests.
 /// Owned children do not forward their request snapshots to this collector.
 #[derive(Default)]
 pub struct GoalRequests(

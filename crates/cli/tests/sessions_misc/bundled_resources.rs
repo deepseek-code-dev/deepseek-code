@@ -129,7 +129,7 @@ async fn manual_and_model_invocations_read_resources_and_preserve_custom_overrid
                 "--print",
                 "--output-format",
                 "json",
-                "--max-turns",
+                "--max-requests",
                 "5",
                 "--",
                 prompt,

@@ -80,7 +80,7 @@ Get-FileHash -Algorithm SHA256 -Path $ARTIFACT, $DCL
 | `--provider`、`-m, --model`、`--effort` | 按用户选择设置平台、模型和强度。可分别指定（如已配置的 `--provider opencode-go --model deepseek-v4.1-flash`），也可用 `provider::model`。effort 可选 `off/low/medium/high/xhigh/max`；委派回合未指定时推荐 `max`。 |
 | `--output-format` | 纯文本用 `text`，机器读取结果用 `json`，观察过程用 `stream-json --verbose`。按实际结构解析；stdout 是结果或 NDJSON，stderr 是引擎的 INFO/WARN/ERROR。 |
 | `--permission-mode`、`--allowed-tools` | 非交互模式无人审批，`ask` 下需要审批的写操作会被拒。按已有授权精确放行工具（匹配格式查帮助），或使用交互终端。不要为消除提示自行开启 `--permission-mode bypass`、`--full-access`、`--yolo` 或 `--dangerously-skip-permissions`；显式 deny 仍生效。 |
-| `--max-turns N` | 每条用户消息的模型／工具迭代上限，默认无限制。一般编码省略，只在用户要求或有界测试中设置。达到上限仍要核对任务结果。 |
+| `--max-turns N`、`--max-requests N` | 每条用户消息最多运行几轮、最多请求模型几次，默认都不限。一轮是从提交到回答结束，目标或后台任务自动继续的轮次也算；一轮里每调用一次模型算一次请求。一般编码省略，只在用户要求或有界测试中设置。达到上限仍要核对任务结果。 |
 | `--data-dir` | 隔离实验状态；目录选择见 §7，测试配置见 §9。 |
 
 ## 3. 定位、续接与分叉会话
@@ -189,7 +189,7 @@ python "$SKILL_DIR/scripts/launch_round.py" --dcl "$DCL" --worktree "$PROJECT" -
   - `system`（`subtype: init`）：确认 `session_id`、`cwd`、`model`、`tools`（当前常驻工具列表）。
   - `assistant` / `tool_start` / `tool_result`：检查每轮思考、工具参数、错误及返回；双向流中的调用位于 assistant 消息的 `tool_use` 块，解析时也兼容 `tool_start`。
   - `request_attempt`：发现网络重试（`retry_wait`）、内容后超时恢复（`post_content_retry`）与单次连接耗时（`elapsedMs`）。
-  - `result` / `turn_timing`：查看 `num_turns`、`duration_ms`、`usage`、`total_cost_usd`、`permission_denials`、`stop_reason`。
+  - `result` / `turn_timing`：查看 `num_turns`（轮数）、`num_requests`（模型请求次数）、`duration_ms`、`usage`、`total_cost_usd`、`permission_denials`、`stop_reason`。
 - **查看引擎日志 `run.err`**：定位 HTTP 异常、MCP 启动失败、数据目录告警与配置加载问题。
 - **只读观察运行中的会话**：在另一终端执行 `"$DCL" --resume "$SESSION_ID"` 进入只读观察（查看已发布的文本和工具行，不抢占执行租约）；或用 `"$DCL" sessions show "$SESSION_ID"` / `"$DCL" sessions export "$SESSION_ID" --output session.jsonl` 导出当前已提交快照。
 

@@ -310,7 +310,7 @@ async fn codex_pressure_after_native_boundary_uses_reported_input_and_delivers_n
         let request = serde_json::from_value(json!({
             "conversation_id":id, "messages":store.model_history(&id, &ApiFormat::OpenAI).unwrap(),
             "assistant_message_id":turn.ensure_segment().unwrap(), "provider_id":"gateway",
-            "model":"gpt-6-astra", "workspace_path":dir.path(), "max_tokens":12000, "max_turns":5
+            "model":"gpt-6-astra", "workspace_path":dir.path(), "max_tokens":12000, "max_requests":5
         }))
         .unwrap();
         let mut events = engine
@@ -476,7 +476,7 @@ async fn pressure_fallback_summarizes_only_the_cut_and_preserves_explicit_input(
         }
         let request = serde_json::from_value(json!({
             "conversation_id":id,"messages":messages,"model":"gpt-6-astra",
-            "provider_id":"gateway","workspace_path":dir.path(),"max_tokens":1000,"max_turns":5,
+            "provider_id":"gateway","workspace_path":dir.path(),"max_tokens":1000,"max_requests":5,
         }))
         .unwrap();
         if !steer.is_empty() {
@@ -609,7 +609,7 @@ async fn host_pressure_previews_oversized_fresh_output_and_delivers_the_short_st
     let request = serde_json::from_value(json!({
         "conversation_id":id, "messages":[{"role":"user","content":format!("HOST_ORIGINAL {}", "a".repeat(185_000))}],
         "provider_id":"gateway", "model":"gpt-6-astra", "workspace_path":dir.path(),
-        "max_tokens":PRESSURE_OUTPUT, "max_turns":5
+        "max_tokens":PRESSURE_OUTPUT, "max_requests":5
     })).unwrap();
     let mut rx = engine.send_message(request).await.unwrap();
     let mut done = false;
@@ -661,7 +661,7 @@ async fn durable_pressure_previews_fresh_output_but_stops_for_oversized_input() 
         let request = serde_json::from_value(json!({
             "conversation_id":id, "messages":store.model_history(&id, &ApiFormat::OpenAI).unwrap(),
             "assistant_message_id":assistant, "provider_id":"gateway", "model":"gpt-6-astra",
-            "workspace_path":dir.path(), "max_tokens":PRESSURE_OUTPUT, "max_turns":5
+            "workspace_path":dir.path(), "max_tokens":PRESSURE_OUTPUT, "max_requests":5
         }))
         .unwrap();
         let mut rx = engine
@@ -728,7 +728,7 @@ async fn oversized_steer_after_host_compaction_stops_before_another_summary() {
     let request = serde_json::from_value(json!({
         "conversation_id": id, "messages":[{"role":"user","content":prefix}],
         "provider_id":"gateway", "model":"gpt-6-astra", "workspace_path":dir.path(),
-        "max_tokens":PRESSURE_OUTPUT, "max_turns":5
+        "max_tokens":PRESSURE_OUTPUT, "max_requests":5
     }))
     .unwrap();
     let mut rx = engine.send_message(request).await.unwrap();
@@ -779,7 +779,7 @@ async fn protected_exchange_must_fit_with_the_host_boundary_and_request_overhead
     let request = serde_json::from_value(json!({
         "conversation_id":id, "messages":[{"role":"user","content":prefix}],
         "provider_id":"gateway", "model":"gpt-6-astra", "workspace_path":dir.path(),
-        "max_tokens":PRESSURE_OUTPUT, "max_turns":5,
+        "max_tokens":PRESSURE_OUTPUT, "max_requests":5,
         "response_schema":{"type":"object","properties":{"result":{"type":"string"}},"required":["result"],"additionalProperties":false}
     })).unwrap();
     // Admitted after Read zero. These rows fit within the 95,000-token input

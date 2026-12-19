@@ -128,7 +128,7 @@ async fn run_case(cancel: bool, team: bool) {
     .unwrap();
     let mut events = engine
         .send_message(ChatRequest {
-            max_turns: None,
+            max_requests: None,
             response_schema: None,
             conversation_id: id.clone(),
             assistant_message_id: None,
@@ -338,7 +338,7 @@ async fn web_fetch_agent_gets_only_web_fetch_and_answers_in_the_same_turn() {
         .unwrap();
     let mut events = engine
         .send_message(ChatRequest {
-            max_turns: None,
+            max_requests: None,
             response_schema: None,
             conversation_id: id,
             assistant_message_id: None,

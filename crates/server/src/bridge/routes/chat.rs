@@ -194,7 +194,7 @@ pub(super) async fn start_authorized_chat(
                 };
 
             let chat_req = crate::native_engine::engine_core::ChatRequest {
-                max_turns: None,
+                max_requests: None,
                 response_schema: None,
                 provider_id: selected.explicit_provider.then_some(selected.provider_id), effort: req.effort.clone(),
                 conversation_id: conv_id.clone(),

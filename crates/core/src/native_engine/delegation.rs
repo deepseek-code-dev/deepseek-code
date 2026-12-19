@@ -1720,7 +1720,7 @@ impl ToolLoopExecutor {
                 tracing::warn!("SubagentStart hook: {warning}");
             }
         }
-        child.max_tool_iterations = runtime.as_ref().and_then(|agent| agent.max_turns).map_or(
+        child.max_tool_iterations = runtime.as_ref().and_then(|agent| agent.max_requests).map_or(
             self.max_tool_iterations,
             |limit| {
                 Some(

@@ -534,7 +534,7 @@ async fn manual_native_compaction(sdk: bool, outcome: ProviderOutcome) {
         let result = frames.last().unwrap();
         assert_eq!(result["type"], "result", "{diagnostic}");
         assert_eq!(result["is_error"], persistent, "{diagnostic}");
-        assert_eq!(result["num_turns"], 0);
+        assert_eq!(result["num_requests"], 0);
         assert_eq!(frames.iter().filter(|f| f["type"] == "result").count(), 1);
         assert!(frames.iter().any(|f| f["type"] == "compaction_notice"));
         let boundaries: Vec<_> = frames

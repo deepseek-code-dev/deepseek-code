@@ -97,7 +97,7 @@ pub struct ChatRequest {
     pub max_tokens: Option<u32>,
     /// Per-request model/tool-loop budget. None keeps the configured default.
     #[serde(default)]
-    pub max_turns: Option<u32>,
+    pub max_requests: Option<u32>,
     #[serde(default)]
     pub response_schema: Option<Value>,
     pub workspace_path: Option<String>,
@@ -747,7 +747,7 @@ impl QueryEngine {
             workspace_path: host.workspace_path,
             response_schema: host.response_schema,
             assistant_message_id: None,
-            max_turns: None,
+            max_requests: None,
             temperature: None,
             top_p: None,
             session_origin: host.session_origin,
@@ -2364,7 +2364,7 @@ impl QueryEngine {
         .with_allowed_directories(allowed_directories)
         .with_hook_wake(hook_wake)
         .with_user_skill(pending_user_skill)
-        .with_max_turns(request.max_turns)?
+        .with_max_requests(request.max_requests)?
         .with_response_schema(request.response_schema)?
         .with_learning_tools(learning.as_ref().map(|l| l.tools.clone()))
         .with_hooks(hooks)

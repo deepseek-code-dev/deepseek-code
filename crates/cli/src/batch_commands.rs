@@ -109,6 +109,9 @@ async fn launch(
     for rule in &cli.disallowed_tools {
         arguments.push(format!("--disallowed-tools={rule}"));
     }
+    if let Some(requests) = cli.max_requests {
+        arguments.extend(["--max-requests".into(), requests.to_string()]);
+    }
     if let Some(turns) = cli.max_turns {
         arguments.extend(["--max-turns".into(), turns.to_string()]);
     }

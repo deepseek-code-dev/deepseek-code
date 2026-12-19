@@ -3,7 +3,7 @@
 //! OpenAI-compatible providers commonly repeat `model` on every frame and
 //! `role: "assistant"` in every delta. Those repeats describe one response, so
 //! they must not create extra starts, extra tool-loop rounds, or an inflated
-//! SDK `num_turns`. Anthropic's native stream also gets exactly one start per
+//! SDK `num_requests`. Anthropic's native stream also gets exactly one start per
 //! request even though its `message_start` frame is handled separately.
 use axum::{extract::State, response::IntoResponse, routing::post, Json, Router};
 use serde_json::{json, Value};
@@ -297,7 +297,7 @@ fn text_of(events: &[Value]) -> String {
 }
 
 /// The exact accounting the supervisor's run lost: duplicate starts inflated
-/// `num_turns` far past the number of provider responses.
+/// `num_requests` far past the number of provider responses.
 fn assert_one_start_per_response(run: &Run, logical: u64) {
     assert_eq!(
         count(&run.events, "message_start"),
@@ -312,7 +312,7 @@ fn assert_one_start_per_response(run: &Run, logical: u64) {
         .collect();
     assert_eq!(results.len(), 1, "exactly one final SDK result");
     assert_eq!(
-        results[0]["num_turns"], logical,
+        results[0]["num_requests"], logical,
         "starts must not inflate round accounting: {}",
         results[0]
     );
