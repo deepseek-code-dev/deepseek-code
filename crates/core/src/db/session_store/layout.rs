@@ -1058,10 +1058,12 @@ pub(super) fn initialize(
 ) -> Result<Connection> {
     File::create_new(path)?;
     let mut conn = open(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    conn.execute_batch("PRAGMA journal_mode=WAL")?;
     if kind == SESSION {
-        conn.pragma_update(None, "synchronous", "FULL")?;
+        // Nothing refers to a staged file yet: `checkpoint` makes it durable
+        // once, before it is installed. A torn one fails verification.
+        conn.pragma_update(None, "synchronous", "OFF")?;
     }
+    conn.execute_batch("PRAGMA journal_mode=WAL")?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.pragma_update(None, "application_id", kind)?;
     tx.pragma_update(None, "user_version", schema_version(kind))?;
@@ -1073,7 +1075,7 @@ pub(super) fn initialize(
     }
     populate(&tx)?;
     if kind == SESSION {
-        super::admission::install(path)?;
+        super::admission::stage(path)?;
         super::history::flush_summary(&tx)?;
     }
     tx.commit()?;

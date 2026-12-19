@@ -1723,6 +1723,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 }
             }
         }
+        session.finish_startup();
         let mut ran_turn = false;
         if let Some(item) = queued {
             Box::pin(session.dispatch_input(cli, item, &mut input)).await?;

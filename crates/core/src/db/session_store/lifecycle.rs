@@ -555,7 +555,6 @@ impl Stores {
             Some(config),
         )?
         .staged_session(stage.join("memory"));
-        sync_dir(stage.parent().unwrap())?;
         self.step(Phase::StageDirectory)?;
         {
             let _permit = Permits::take(if matches!(seed, Seed::Fork(..)) { 2 } else { 1 })?;
@@ -1266,7 +1265,6 @@ impl Stores {
         )?;
         let quarantine = self.sessions().join(".quarantine");
         // The sweep lock also serializes cleanup after a killed WAL inspection.
-        let mut has_quarantine = false;
         for entry in fs::read_dir(&quarantine)? {
             let entry = entry?;
             if entry
@@ -1282,14 +1280,6 @@ impl Stores {
                 }
                 tracing::warn!(path = %entry.path().display(), "Leaving unverified inspection directory in place");
             }
-            has_quarantine = true;
-        }
-        // Unjournaled orphans have no G intent to drive replay after rename.
-        // A surviving destination can come from either the live or staging parent.
-        if has_quarantine {
-            sync_dir(&quarantine)?;
-            sync_dir(&self.sessions())?;
-            sync_dir(&self.sessions().join(".staging"))?;
         }
         for entry in fs::read_dir(self.sessions().join(".staging"))? {
             let entry = entry?;

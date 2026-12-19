@@ -100,7 +100,7 @@ pub fn normalized_name(name: &str) -> String {
 
 pub(crate) fn ensure_empty_index(root: &Path, directory: &Path) -> Result<()> {
     let dir = scoped_directory(root, directory, false)?;
-    match dir.create("MEMORY.md", b"") {
+    match dir.create_empty("MEMORY.md") {
         Err(MemoryFileError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         other => other,
     }

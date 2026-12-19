@@ -204,6 +204,15 @@ impl SafeDir {
         self.sync()
     }
 
+    /// Creates an empty file without waiting for the disk: one that a power
+    /// failure takes away is simply created again.
+    pub fn create_empty(&self, name: &str) -> Result<()> {
+        safe_component(name)?;
+        self.verify()?;
+        platform::validate_file(&platform::open_file(self, name, true, true)?)?;
+        self.verify()
+    }
+
     /// Used for control files. Data transactions stage files before publishing
     /// the journal and then use replace(), so recovery has a durable payload.
     pub fn atomic_write(&self, name: &str, bytes: &[u8]) -> Result<()> {

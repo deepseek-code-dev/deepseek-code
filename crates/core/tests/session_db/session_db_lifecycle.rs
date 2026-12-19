@@ -1340,12 +1340,15 @@ fn fix_round_rename_recovery_retries_both_parent_barriers() -> Result<()> {
     Stores::open(&root)?.create(ID, first())?;
     global(&root).execute("DELETE FROM deepseek_code_conversations", [])?;
     let quarantine = root.join("data/sessions/.quarantine");
-    for parent in [&quarantine, &quarantine, &root.join("data/sessions")] {
-        reject(&root, parent, &root.join("global.db"))?;
-        assert_eq!(count(&root, "data/sessions/.quarantine"), 1);
-        assert!(!shard(&root).exists());
-    }
+    reject(&root, &quarantine, &root.join("global.db"))?;
+    assert_eq!(count(&root, "data/sessions/.quarantine"), 1);
+    // No record waits for this move, so a power failure that undoes it only
+    // brings the orphan back for the next start to move again.
+    let moved = fs::read_dir(&quarantine)?.next().unwrap()?.path();
+    fs::rename(moved, shard(&root).parent().unwrap())?;
     assert!(Stores::open(&root)?.open_session(ID).is_err());
+    assert_eq!(count(&root, "data/sessions/.quarantine"), 1);
+    assert!(!shard(&root).exists());
     Ok(())
 }
 

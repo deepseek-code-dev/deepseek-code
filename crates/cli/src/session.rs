@@ -179,6 +179,7 @@ impl TryFrom<&Cli> for RequestLaunch {
 }
 
 pub struct Session {
+    startup_wal: std::sync::Mutex<Option<deepseek_code_core::db::session_store::WalHold>>,
     launch_tool_rules:
         std::collections::HashMap<String, deepseek_code_core::permissions::rules::PermissionAction>,
     request_launch: std::sync::Mutex<RequestLaunch>,
@@ -940,6 +941,18 @@ impl Session {
             McpHost::Local,
         )
         .await
+        .map(|mut session| {
+            session.startup_wal = Default::default();
+            session
+        })
+    }
+
+    /// Startup is over. Closing the session file checkpoints it, which the
+    /// prompt does not wait for.
+    pub(crate) fn finish_startup(&mut self) {
+        if let Some(wal) = self.startup_wal.get_mut().unwrap().take() {
+            std::thread::spawn(move || drop(wal));
+        }
     }
 
     /// Interactive startup may open a saved session whose directory is gone.
@@ -1050,18 +1063,24 @@ impl Session {
                 )
                 .context("Creating CLI session")?
         };
-        if resumed_id.is_none() && cli.effort.is_none() {
-            use deepseek_code_core::db::session_store::settings::{Preferences, PREFERENCES};
-            if let Some(effort) = crate::config::default_effort(paths)? {
-                let prefs = Preferences { effort: Some(effort), ..Default::default() };
-                store.db.open_session(&id)?.repository().set_preference(PREFERENCES, Some(&prefs))?;
-            }
-        }
         let id = if cli.fork_session {
             store.fork(&id)?
         } else {
             id
         };
+        // Startup saves a handful of settings, one transaction each.
+        let selected = store.db.open_session(&id)?;
+        let startup_wal = match missing_workspace {
+            None => selected.hold_wal(),
+            Some(_) => None,
+        };
+        if resumed_id.is_none() && cli.effort.is_none() {
+            use deepseek_code_core::db::session_store::settings::{Preferences, PREFERENCES};
+            if let Some(effort) = crate::config::default_effort(paths)? {
+                let prefs = Preferences { effort: Some(effort), ..Default::default() };
+                selected.repository().set_preference(PREFERENCES, Some(&prefs))?;
+            }
+        }
         if missing_workspace.is_none() {
             store
                 .db
@@ -1088,7 +1107,6 @@ impl Session {
         if host_binding.is_none() && (internal_worker || workflow_snapshot) {
             selection.apply_worker_model_snapshot(workflow_snapshot)?;
         }
-        let selected = store.db.open_session(&id)?;
         // The role is durable per session; an explicit --role on a resume
         // updates it, otherwise the stored role is kept. A missing directory
         // is read-only, so its session row is never changed.
@@ -1387,6 +1405,7 @@ impl Session {
         });
         let startup_provider=took_launch_selection.then(|| crate::config::StartupProvider::new(&binding.snapshot().provider_id,cli));
         Ok(Self {
+            startup_wal: startup_wal.into(),
             binding_requester,
             request_launch: std::sync::Mutex::new(request_launch),
             launch_binding_rejected,

@@ -13,7 +13,13 @@ fn path_for(shard: &Path) -> PathBuf {
     shard.with_added_extension("admission")
 }
 
-// Called only under the exclusive lifecycle lock, during initial build or pre-v8 upgrade.
+/// Creates the lock of a staged session, which is synced as a whole before its installation.
+pub(super) fn stage(shard: &Path) -> Result<()> {
+    File::create_new(path_for(shard))?;
+    Ok(())
+}
+
+// Called only under the exclusive lifecycle lock, during a pre-v8 upgrade.
 pub(super) fn install(shard: &Path) -> Result<()> {
     let path = path_for(shard);
     match File::create_new(&path) {

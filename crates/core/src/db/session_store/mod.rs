@@ -925,8 +925,9 @@ mod tests {
             Ok(())
         })?;
         let _permit = Permits::take(1)?;
+        // A staged session is synced once, by the checkpoint before its installation.
         layout::initialize(&tmp.path().join("stage.db"), SESSION, |tx| {
-            assert_eq!(pragmas(tx)?, (2, "wal".into(), 1, 5000));
+            assert_eq!(pragmas(tx)?, (0, "wal".into(), 1, 5000));
             Ok(())
         })?;
         drop(_permit);

@@ -1,4 +1,5 @@
-//! Idle session connections, kept only while a turn holds the session's WAL.
+//! Idle session connections, kept only while a turn holds the session's WAL or
+//! a host is starting.
 //! Opening one parses the whole schema again, and a turn runs hundreds of
 //! short transactions. Every checkout still verifies the file and manifest.
 use rusqlite::{Connection, OpenFlags};
