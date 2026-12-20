@@ -37,6 +37,32 @@ fn dingtalk_requires_a_complete_app_or_webhook() {
 }
 
 #[test]
+fn login_reads_each_channels_secrets_from_its_own_variables() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dcl"))
+            .env("DCL_IM_DINGTALK_APP_SECRET", "ding-env-secret")
+            .env("DCL_IM_LARK_APP_SECRET", "lark-env-secret")
+            .env("DCL_IM_TELEGRAM_TOKEN", "456:env-token")
+            .env("LC_ALL", "C")
+            .arg("--data-dir")
+            .arg(dir.path())
+            .args(["im", "login"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(run(&["dingtalk", "--app-id", "ding-env"]).status.success());
+    assert!(run(&["telegram"]).status.success());
+    let state = std::fs::read_to_string(dir.path().join("state/im/state.json")).unwrap();
+    assert!(state.contains("ding-env-secret") && state.contains("456:env-token"));
+    assert!(!state.contains("lark-env-secret"));
+    // Another channel's secret is never used.
+    let feishu = run(&["feishu", "--app-id", "cli_fixture"]);
+    assert!(String::from_utf8_lossy(&feishu.stderr).contains("--app-secret"));
+}
+
+#[test]
 fn login_persists_explicit_dingtalk_and_telegram_display_names() {
     let dir = tempfile::tempdir().unwrap();
     im(dir.path(), &["login", "dingtalk", "--app-id", "fixture", "--app-secret", "fixture-secret", "--name", "My Ding"], None);

@@ -718,13 +718,13 @@ pub enum ImCommands {
         /// App ID (`feishu` / `lark` / `qq`) or App Key (`dingtalk`).
         #[arg(long)]
         app_id: Option<String>,
-        /// App Secret (`feishu` / `lark` / `dingtalk` / `qq`).
+        /// App Secret (`feishu` / `lark` / `dingtalk` / `qq`). Better set DCL_IM_<CHANNEL>_APP_SECRET, e.g. DCL_IM_LARK_APP_SECRET: arguments are visible to other local processes.
         #[arg(long)]
         app_secret: Option<String>,
-        /// Bot token (`telegram`; `slack`: the xoxb- Bot User OAuth Token).
+        /// Bot token (`telegram`; `slack`: the xoxb- Bot User OAuth Token). Or set DCL_IM_TELEGRAM_TOKEN / DCL_IM_SLACK_TOKEN.
         #[arg(long)]
         token: Option<String>,
-        /// App-Level Token with connections:write (`slack`, xapp-).
+        /// App-Level Token with connections:write (`slack`, xapp-). Or set DCL_IM_SLACK_APP_TOKEN.
         #[arg(long)]
         app_token: Option<String>,
         /// Optional bot username (`telegram`) or robot code (`dingtalk`).

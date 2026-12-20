@@ -102,9 +102,10 @@ Desktop 设置面板（`IMIntegrationPanel.tsx`）已接入上述接口，在微
 - **回复窗口配额**：微信每个 `context_token` 窗口最多允许 10 条出站消息。系统在第 8 条发送提醒，主动推送在窗口关闭后自动进入 `pending_notifications` 队列（保留 24 小时，最多 20 条）。
 - **长回复分段发送**：当回复长度超过渠道单条字数上限（如微信 4,000 字）时，`ImHub` 会按空行段落（`\n\n`）拆分并逐条发送（单段超限时降级按行/字符边界拆分），不再生成手机端难以打开的 `.md` 文件附件。
 - **同会话串行排队**：同一会话连续收到多条消息时，`ImHub` 会按 `session_id` 自动串行排队执行（`/cancel`、审批与提问回复不受阻塞），避免触发 `Session is already executing in another owner`。
+- **即时回复**：收到普通问题后，`ImHub` 立即从 `WORKING_ACKS` 随机选一句短消息（如「思考中…」「处理中…」）单独发出，再开始处理；同会话已有任务时改发「已排队」。指令、审批和提问的回复不发。它在后台发送，失败只记日志，不影响回合；正式回答最多等它 3 秒以保证先后顺序。在有回复条数限制的渠道（微信、QQ）占用一条中途消息名额，为正式回答留足条数。
 - **模型、推理强度与上下文压缩**：
   - `/new [title]` 返回完整会话 ID，方便直接用于 `dcl --resume <session_id>`。
-  - `/model [number|name]` 以 `provider:model (effort)` 格式展示模型列表（仅当前生效模型标记 `*` 与当前会话 effort），并与 `dcl` 的 `cli.json` 和 `session.db` 双向同步。
+  - `/model [编号|关键字] [page N]` 以 `provider:model (effort)` 格式展示模型，每页 20 个，编号是模型在整个目录中的位置，翻页和搜索时不变。关键字只匹配一个模型时直接切换，匹配多个时列出供选择；不存在的名称不会切换。仅当前生效模型标记 `*` 与当前会话 effort，并与 `dcl` 的 `cli.json` 和 `session.db` 双向同步。
   - `/effort [default|off|low|medium|high|xhigh|max]` 查看或设置当前会话模型的推理强度，并同步持久化到 `session.db` 与 `cli.json`。
   - `/compact` 获取会话执行租约并调用核心压缩服务生成摘要与压缩边界。
   - IM 回合会实时持久化 `thinking` 与 `RequestSnapshot`，使用 `dcl --resume` 观察或回放时可完整查看 Thinking 块。

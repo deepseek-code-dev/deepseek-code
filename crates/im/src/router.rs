@@ -5,7 +5,7 @@
 //! - `/new [title]`       Create and bind a new session in the current workspace
 //! - `/list`              List sessions in the current workspace (frozen numbered list)
 //! - `/switch <n|id>`     Switch the bound session by list number or ID prefix
-//! - `/model [n|name]`    List or switch the model for the bound session
+//! - `/model [n|keyword]` List, search or switch the model for the bound session
 //! - `/effort [level]`    Show or set the reasoning effort for the bound session
 //! - `/workspace [path]`  Show or switch the workspace for this chat (`realpath` validated)
 //! - `/current`           Show current bound session & workspace
@@ -14,7 +14,7 @@
 
 use crate::i18n::t;
 use crate::agent_port::{
-    AgentPort, ImRestartRequest, ModelSelection, PromptMode, RestartSupport, SessionSummary,
+    AgentPort, ImRestartRequest, ModelCatalog, ModelInfo, ModelSelection, PromptMode, RestartSupport, SessionSummary,
 };
 use crate::channel::ChatTarget;
 use crate::state::{ImStateStore, SessionBinding};
@@ -596,72 +596,74 @@ impl SessionRouter {
             .and_then(|m| m.reasoning_effort.as_deref())
             .filter(|e| !e.trim().is_empty());
 
-        if arg.is_empty() {
-            let current_provider = catalog
-                .current
-                .as_ref()
-                .and_then(|m| m.provider_id.as_deref());
-            let current_model_id = catalog.current.as_ref().map(|m| m.model_id.as_str());
-            let current = current_model_id.unwrap_or(t("(default)", "(默认)"));
-            let current_effort_label = current_effort.unwrap_or("default");
-            let mut out = crate::tf!(
-                "Current model: {current} ({current_effort_label})\nAvailable models (reply `/model NUMBER` to switch):\n",
-                "当前模型：{current}（{current_effort_label}）\n可用模型（回复 `/model 编号` 切换）：\n"
-            );
-            let mut index = Vec::new();
-            for (i, m) in catalog.models.iter().take(20).enumerate() {
-                let is_current = current_model_id == Some(m.model_id.as_str())
-                    && current_provider
-                        .map(|pid| pid == m.provider_id.as_str())
-                        .unwrap_or(true);
-                let effort = if is_current {
-                    current_effort
-                        .or_else(|| m.effort.as_deref().filter(|e| !e.trim().is_empty()))
-                        .unwrap_or("default")
-                } else {
-                    m.effort
-                        .as_deref()
-                        .filter(|e| !e.trim().is_empty())
-                        .unwrap_or("default")
-                };
-                let mark = if is_current { " *" } else { "" };
-                out.push_str(&format!("\n{}. {} ({}){}", i + 1, m.display_name, effort, mark));
-                index.push((m.provider_id.clone(), m.model_id.clone()));
-            }
-            self.cache
-                .lock()
-                .await
-                .models
-                .insert(conv_key.to_string(), index);
-            return Ok(out);
+        let preserved_effort = current_effort.map(str::to_string);
+        let (query, page) = split_page(arg);
+        if page.is_none() && !query.is_empty() && catalog.models.is_empty() {
+            // Nothing to check the name against: let the host resolve it.
+            let selection = ModelSelection {
+                provider_id: None,
+                model_id: query.to_string(),
+                reasoning_effort: preserved_effort,
+            };
+            let applied = self.agent.select_model(&binding.session_id, selection).await?;
+            return Ok(crate::tf!("✅ Switched model to: {}", "✅ 已切换模型为：{}", applied.model_id));
         }
 
-        let preserved_effort = current_effort.map(str::to_string);
-        let selection = if let Ok(idx) = arg.parse::<usize>() {
-            let cached = self
-                .cache
-                .lock()
-                .await
-                .models
-                .get(conv_key)
-                .cloned()
-                .unwrap_or_default();
-            if idx >= 1 && idx <= cached.len() {
-                let (provider_id, model_id) = &cached[idx - 1];
-                ModelSelection {
-                    provider_id: Some(provider_id.clone()),
-                    model_id: model_id.clone(),
-                    reasoning_effort: preserved_effort,
-                }
-            } else {
-                return Ok(crate::tf!("Model number `{idx}` is invalid; send /model to see the list.", "模型编号 `{idx}` 无效，请先发送 /model 查看列表。"));
+        // A number refers to the list the user saw last; `/model` shows every
+        // model's position in the whole catalog, so pages and searches agree.
+        let chosen = if page.is_some() || query.is_empty() {
+            None
+        } else if let Ok(number) = query.parse::<usize>() {
+            let shown = self.cache.lock().await.models.get(conv_key).cloned();
+            let key = match &shown {
+                Some(list) => number.checked_sub(1).and_then(|i| list.get(i)).cloned(),
+                None => number
+                    .checked_sub(1)
+                    .and_then(|i| catalog.models.get(i))
+                    .map(|m| (m.provider_id.clone(), m.model_id.clone())),
+            };
+            let found = key.and_then(|(provider, model)| {
+                catalog
+                    .models
+                    .iter()
+                    .find(|m| m.provider_id == provider && m.model_id == model)
+            });
+            if found.is_none() {
+                return Ok(crate::tf!(
+                    "Model number `{query}` is invalid; send /model to see the list.",
+                    "模型编号 `{query}` 无效，请先发送 /model 查看列表。"
+                ));
             }
+            found
         } else {
-            ModelSelection {
-                provider_id: None,
-                model_id: arg.to_string(),
-                reasoning_effort: preserved_effort,
+            match matching_models(&catalog.models, query).as_slice() {
+                [only] => Some(&catalog.models[*only]),
+                _ => None,
             }
+        };
+
+        let Some(model) = chosen else {
+            let found = matching_models(&catalog.models, query);
+            if found.is_empty() && !query.is_empty() {
+                return Ok(crate::tf!(
+                    "No model matches `{query}`; send /model to see the list.",
+                    "没有匹配 `{query}` 的模型，请发送 /model 查看列表。"
+                ));
+            }
+            self.cache.lock().await.models.insert(
+                conv_key.to_string(),
+                catalog
+                    .models
+                    .iter()
+                    .map(|m| (m.provider_id.clone(), m.model_id.clone()))
+                    .collect(),
+            );
+            return Ok(model_page(&catalog, &found, query, page.unwrap_or(1)));
+        };
+        let selection = ModelSelection {
+            provider_id: Some(model.provider_id.clone()),
+            model_id: model.model_id.clone(),
+            reasoning_effort: preserved_effort,
         };
 
         let applied = self
@@ -879,6 +881,118 @@ pub fn validate_workspace_path(path: &Path) -> ImResult<PathBuf> {
     Ok(canonical)
 }
 
+/// Models per `/model` message; more than this is hard to read on a phone.
+const MODELS_PER_PAGE: usize = 20;
+
+/// Split a trailing `page N` (or `第N页`) off a `/model` argument.
+fn split_page(arg: &str) -> (&str, Option<usize>) {
+    let arg = arg.trim();
+    let (head, last) = match arg.rsplit_once(char::is_whitespace) {
+        Some((head, last)) => (head.trim_end(), last),
+        None => ("", arg),
+    };
+    if let Some(page) = last
+        .strip_prefix('第')
+        .and_then(|rest| rest.strip_suffix('页'))
+        .and_then(|n| n.parse().ok())
+    {
+        return (head, Some(page));
+    }
+    let Ok(page) = last.parse() else {
+        return (arg, None);
+    };
+    let (query, word) = match head.rsplit_once(char::is_whitespace) {
+        Some((query, word)) => (query.trim_end(), word),
+        None => ("", head),
+    };
+    if word.eq_ignore_ascii_case("page") || word == "页" {
+        (query, Some(page))
+    } else {
+        (arg, None)
+    }
+}
+
+/// Catalog positions matching `query`: exact IDs or names win, otherwise every
+/// word must occur in the provider, name or ID. An empty query matches all.
+fn matching_models(models: &[ModelInfo], query: &str) -> Vec<usize> {
+    let query = query.to_lowercase();
+    let exact: Vec<usize> = (0..models.len())
+        .filter(|&i| {
+            let m = &models[i];
+            let id = m.model_id.to_lowercase();
+            let provider = m.provider_id.to_lowercase();
+            query == id
+                || query == format!("{provider}::{id}")
+                || query == format!("{provider}:{id}")
+                || query == m.display_name.to_lowercase()
+        })
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    (0..models.len())
+        .filter(|&i| {
+            let m = &models[i];
+            let text = format!("{} {} {}", m.provider_id, m.display_name, m.model_id).to_lowercase();
+            query.split_whitespace().all(|word| text.contains(word))
+        })
+        .collect()
+}
+
+fn model_page(catalog: &ModelCatalog, found: &[usize], query: &str, page: usize) -> String {
+    let current = catalog.current.as_ref();
+    let current_effort = current
+        .and_then(|m| m.reasoning_effort.as_deref())
+        .filter(|e| !e.trim().is_empty());
+    let name = current.map_or(t("(default)", "(默认)"), |m| m.model_id.as_str());
+    let effort = current_effort.unwrap_or("default");
+    let mut out = if query.is_empty() {
+        crate::tf!(
+            "Current model: {name} ({effort})\nAvailable models (reply `/model NUMBER` to switch):\n",
+            "当前模型：{name}（{effort}）\n可用模型（回复 `/model 编号` 切换）：\n"
+        )
+    } else {
+        crate::tf!(
+            "Models matching `{query}` (reply `/model NUMBER` to switch):\n",
+            "匹配 `{query}` 的模型（回复 `/model 编号` 切换）：\n"
+        )
+    };
+    let pages = found.len().div_ceil(MODELS_PER_PAGE).max(1);
+    let page = page.clamp(1, pages);
+    for &i in found.iter().skip((page - 1) * MODELS_PER_PAGE).take(MODELS_PER_PAGE) {
+        let m = &catalog.models[i];
+        let is_current = current.is_some_and(|c| {
+            c.model_id == m.model_id
+                && c.provider_id.as_deref().map_or(true, |p| p == m.provider_id)
+        });
+        let effort = current_effort
+            .filter(|_| is_current)
+            .or_else(|| m.effort.as_deref().filter(|e| !e.trim().is_empty()))
+            .unwrap_or("default");
+        let mark = if is_current { " *" } else { "" };
+        out.push_str(&format!("\n{}. {} ({}){}", i + 1, m.display_name, effort, mark));
+    }
+    if pages > 1 {
+        let total = found.len();
+        out.push_str(&crate::tf!(
+            "\n\nPage {page}/{pages}, {total} models.",
+            "\n\n第 {page}/{pages} 页，共 {total} 个。"
+        ));
+        if page < pages {
+            let prefix = if query.is_empty() { String::new() } else { format!("{query} ") };
+            let next = page + 1;
+            out.push_str(&crate::tf!(
+                "\nNext page: `/model {prefix}page {next}`",
+                "\n下一页：`/model {prefix}page {next}`"
+            ));
+        }
+        if query.is_empty() {
+            out.push_str(t("\nSearch: `/model KEYWORD`", "\n搜索：`/model 关键字`"));
+        }
+    }
+    out
+}
+
 fn short_id(id: &str) -> &str {
     let end = id.char_indices().nth(6).map(|(i, _)| i).unwrap_or(id.len());
     &id[..end]
@@ -895,7 +1009,7 @@ fn help_text_in(chinese: bool) -> String {
             "/new [title]       New session",
             "/list              List sessions",
             "/switch <number>   Switch session",
-            "/model [number]    Show or switch model",
+            "/model [number|keyword] Show, find or switch model",
             "/effort [level]    Show or set reasoning effort",
             "/workspace <path>  Switch workspace",
             "/current           Show current session",
@@ -911,7 +1025,7 @@ fn help_text_in(chinese: bool) -> String {
         "/new [标题]      新建会话",
         "/list            查看会话列表",
         "/switch <编号>   切换会话",
-        "/model [编号]    查看或切换模型",
+        "/model [编号|关键字] 查看、搜索或切换模型",
         "/effort [强度]   查看或设置推理强度",
         "/workspace <路径> 切换工作区",
         "/current         查看当前会话",
@@ -936,7 +1050,7 @@ mod tests {
         assert!(!en.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)), "{en}");
     }
     use crate::agent_port::{
-        AgentTurnEvent, ModelCatalog, ModelInfo, PermissionDecision, PromptInput, QuestionAnswer,
+        AgentTurnEvent, PermissionDecision, PromptInput, QuestionAnswer,
         WorkspaceInfo,
     };
     use async_trait::async_trait;
@@ -1154,6 +1268,82 @@ mod tests {
         assert!(reset.contains("default"), "{reset}");
         let sel = agent.selected.lock().await.get("sess-0001").cloned().unwrap();
         assert_eq!(sel.reasoning_effort, None);
+    }
+
+    #[tokio::test]
+    async fn every_model_is_reachable_by_page_number_and_keyword() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(ImStateStore::open(dir.path().join("state.json")).unwrap());
+        let agent = Arc::new(MockAgent::default());
+        let model = |provider: &str, id: String| ModelInfo {
+            provider_id: provider.to_lowercase(),
+            display_name: format!("{provider}:{id}"),
+            model_id: id,
+            supports_reasoning: true,
+            effort: None,
+        };
+        {
+            let mut models = agent.models.lock().await;
+            models.extend((1..=30).map(|n| model("Go", format!("go-{n:02}"))));
+            models.extend((1..=25).map(|n| model("Zen", format!("zen-{n:02}"))));
+            models.push(model("Go", "shared".into()));
+            models.push(model("Zen", "shared".into()));
+        }
+        let router = SessionRouter::new(agent.clone(), state);
+        let user = ChatTarget {
+            channel_id: "lark".into(),
+            account_id: "bot".into(),
+            chat_id: "u1".into(),
+            thread_id: None,
+        };
+        let send = |text: &'static str| {
+            let (router, user) = (&router, &user);
+            async move {
+                match router.route(user, text, false).await.unwrap() {
+                    RouteOutcome::Reply(reply) => reply,
+                    other => panic!("expected reply, got {other:?}"),
+                }
+            }
+        };
+        let selected = || async {
+            let sel = agent.selected.lock().await.get("sess-0001").cloned().unwrap();
+            format!("{}::{}", sel.provider_id.unwrap(), sel.model_id)
+        };
+
+        // A number works before any list was shown (e.g. after a restart).
+        send("/model 31").await;
+        assert_eq!(selected().await, "zen::zen-01");
+
+        let first = send("/model").await;
+        assert!(first.contains("\n20. Go:go-20 ") && !first.contains("\n21. "), "{first}");
+        assert!(first.contains("1/3") && first.contains("57") && first.contains("/model page 2"), "{first}");
+        let last = send("/model page 3").await;
+        assert!(last.contains("\n57. Zen:shared ") && !last.contains("page 4"), "{last}");
+        assert_eq!(send("/model 第3页").await, last);
+        assert_eq!(send("/model page 99").await, last);
+
+        // Search keeps catalog numbers, and its pages keep the keyword.
+        let zen = send("/model zen").await;
+        assert!(zen.contains("\n31. Zen:zen-01 ") && zen.contains("/model zen page 2"), "{zen}");
+        assert!(!zen.contains("Go:"), "{zen}");
+        assert!(send("/model zen page 2").await.contains("\n55. Zen:zen-25 "));
+        send("/model 55").await;
+        assert_eq!(selected().await, "zen::zen-25");
+
+        // One match switches; the same ID at two providers asks which one.
+        send("/model GO-07").await;
+        assert_eq!(selected().await, "go::go-07");
+        let both = send("/model shared").await;
+        assert!(both.contains("56. Go:shared") && both.contains("57. Zen:shared"), "{both}");
+        assert_eq!(selected().await, "go::go-07");
+        send("/model zen::shared").await;
+        assert_eq!(selected().await, "zen::shared");
+
+        // Typos and bad numbers change nothing.
+        for bad in ["/model no-such-model", "/model 0", "/model 58"] {
+            assert!(!send(bad).await.contains('✅'), "{bad}");
+        }
+        assert_eq!(selected().await, "zen::shared");
     }
 
     #[tokio::test]

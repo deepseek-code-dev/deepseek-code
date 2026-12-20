@@ -403,6 +403,10 @@ python "$SKILL_DIR/scripts/drive_dcl.py" --bin "$DCL" --cwd "$PROJECT" --mock-pr
 
 要使用 `LSP` 工具、安装语言服务器或排查其结果，先加载 `dc-lsp-docs` 技能：`Skill({"skill":"dc-lsp-docs"})`。
 
+### Lark/飞书机器人接入
+
+要创建 Lark/飞书机器人并接入 `dcl im`、配置长连接或排查重启/自启，先加载 `dc-im-larksuite-bot-docs` 技能：`Skill({"skill":"dc-im-larksuite-bot-docs"})`。
+
 ### 配置 MCP 服务
 
 全局配置位于 §7 数据目录根的 `mcp-servers.json`，CLI 与 Desktop 共用。用 `"$DCL" mcp --help` 查 `hosts/list/add/remove/restart` 及相应子命令帮助。优先用 CLI 修改；`mcp add` 只写配置。修改后在下一轮检查加载情况，不支持热加载的构建需重开会话。`/doctor` 仅在 REPL 内可用。

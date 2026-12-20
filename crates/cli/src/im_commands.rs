@@ -66,6 +66,16 @@ pub async fn run(paths: &RuntimePaths, action: &ImCommands) -> Result<()> {
     result
 }
 
+/// A login secret from its flag, else from the channel's own variable such as
+/// `DCL_IM_LARK_APP_SECRET`.
+fn or_channel_env(flag: &Option<String>, channel: &str, name: &str) -> Option<String> {
+    flag.clone().or_else(|| {
+        std::env::var(format!("DCL_IM_{}_{name}", channel.to_uppercase()))
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    })
+}
+
 async fn run_command(paths: &RuntimePaths, action: &ImCommands) -> Result<()> {
     let im_dir = resolve_im_dir(paths);
     let state = Arc::new(ImStateStore::open(im_dir.join("state.json"))?);
@@ -83,6 +93,15 @@ async fn run_command(paths: &RuntimePaths, action: &ImCommands) -> Result<()> {
             name,
         } => {
             let ch = normalize_channel_id(channel);
+            // The app secret's variable only counts next to --app-id: `dcl im
+            // login qq` without one scans a QR code, dingtalk may use a webhook.
+            let app_secret = &if app_id.is_some() {
+                or_channel_env(app_secret, &ch, "APP_SECRET")
+            } else {
+                app_secret.clone()
+            };
+            let token = &or_channel_env(token, &ch, "TOKEN");
+            let app_token = &or_channel_env(app_token, &ch, "APP_TOKEN");
             let required = |value: &Option<String>, flag: &str| {
                 value.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
                     .ok_or_else(|| anyhow::anyhow!("{ch}: {} {flag}", t("missing", "缺少参数")))

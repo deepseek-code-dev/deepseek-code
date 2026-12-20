@@ -144,6 +144,13 @@ async fn check_replies(id: &'static str) {
         hub.inject_event(InboundEvent::Message(inbound))
             .await
             .unwrap();
+        // A short text goes out before the answer's cards.
+        let (kind, ack) = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("no acknowledgement")
+            .unwrap();
+        assert_eq!(kind, "text");
+        assert!(ack["text"].as_str().unwrap().ends_with('…'), "{ack}");
         let mut actual = String::new();
         while actual.len() < expected.len() {
             let (kind, card) = tokio::time::timeout(Duration::from_secs(3), rx.recv())
@@ -189,6 +196,10 @@ async fn check_replies(id: &'static str) {
         ))
         .await
         .unwrap();
+        if prompt == "fail" {
+            let ack = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
+            ack.expect("no acknowledgement").unwrap();
+        }
         let (kind, content) = tokio::time::timeout(Duration::from_secs(3), rx.recv())
             .await
             .expect("no command/error reply")

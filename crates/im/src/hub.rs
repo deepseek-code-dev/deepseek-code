@@ -34,6 +34,25 @@ use tokio_util::sync::CancellationToken;
 
 const TYPING_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const STREAM_EDIT_MIN_INTERVAL: Duration = Duration::from_millis(600);
+/// How long a turn's first reply waits for the acknowledgement to go out first.
+const ACK_MAX_WAIT: Duration = Duration::from_secs(3);
+
+/// Short replies sent as soon as a question arrives: (English, Chinese).
+const WORKING_ACKS: [(&str, &str); 8] = [
+    ("💭 Thinking…", "💭 思考中…"),
+    ("⚙️ Processing…", "⚙️ 处理中…"),
+    ("🔍 Looking into it…", "🔍 正在查看…"),
+    ("🛠️ Working on it…", "🛠️ 正在处理…"),
+    ("👀 Got it, one moment…", "👀 收到，稍等…"),
+    ("👌 On it…", "👌 这就来…"),
+    ("🧠 Let me think…", "🧠 让我想想…"),
+    ("🚀 Getting started…", "🚀 开始处理…"),
+];
+
+fn working_ack() -> &'static str {
+    let (en, zh) = WORKING_ACKS[rand::random::<usize>() % WORKING_ACKS.len()];
+    t(en, zh)
+}
 
 pub struct ImHub {
     agent: Arc<dyn AgentPort>,
@@ -375,6 +394,24 @@ impl ImHub {
                         .await;
                 }
 
+                // Answer at once; the model may need minutes. Sent in the
+                // background so it neither delays nor fails the turn.
+                let busy = self.session_lock(&session_id).await.try_lock().is_err();
+                let ack = if busy {
+                    t(
+                        "⏳ Queued, starting after the current reply…",
+                        "⏳ 已排队，当前回复完成后开始处理…",
+                    )
+                } else {
+                    working_ack()
+                };
+                let (ack_ch, ack_target) = (ch.clone(), msg.target.clone());
+                let ack = tokio::spawn(async move {
+                    if let Err(err) = ack_ch.send(&ack_target, OutboundMessage::text(ack)).await {
+                        tracing::warn!(module = "IM_Hub", "Failed to send acknowledgement: {err}");
+                    }
+                });
+
                 // Resolve quote text if channel only gave us quote_message_id
                 let quote_text = match (&msg.quote_text, &msg.quote_message_id) {
                     (Some(t), _) if !t.is_empty() => Some(t.clone()),
@@ -407,6 +444,7 @@ impl ImHub {
                         origin: Some(prompt_origin),
                     },
                     max_reply_chars,
+                    Some(ack),
                 )
                 .await
             }
@@ -431,6 +469,7 @@ impl ImHub {
         session_id: String,
         input: PromptInput,
         max_reply_chars: usize,
+        ack: Option<tokio::task::JoinHandle<()>>,
     ) -> ImResult<()> {
         let lock = self.session_lock(&session_id).await;
         let _session_guard = lock.lock_owned().await;
@@ -463,7 +502,13 @@ impl ImHub {
         }
 
         let workspace_for_restart = input.workspace_path.clone();
-        let mut stream = match self.agent.prompt(&session_id, input).await {
+        // The acknowledgement counts against limited reply windows (QQ: 4).
+        let mut intermediate_sent = usize::from(ack.is_some() && caps.reply_window_quota.is_some());
+        let started = self.agent.prompt(&session_id, input).await;
+        if let Some(ack) = ack {
+            let _ = tokio::time::timeout(ACK_MAX_WAIT, ack).await;
+        }
+        let mut stream = match started {
             Ok(s) => s,
             Err(err) => {
                 typing_cancel.cancel();
@@ -481,7 +526,6 @@ impl ImHub {
         let mut last_edit = Instant::now() - STREAM_EDIT_MIN_INTERVAL;
         // Mid-turn intermediate progress budget (bounded on quota-limited channels like WeChat).
         let max_intermediate = if caps.reply_window_quota.is_some() { 3usize } else { 12usize };
-        let mut intermediate_sent = 0usize;
         let mut flushed_any_intermediate = false;
 
         while let Some(ev) = stream.next().await {
@@ -737,6 +781,7 @@ impl ImHub {
                             origin: None,
                         },
                         max_reply_chars,
+                        None,
                     )
                     .await;
             }
@@ -1094,5 +1139,16 @@ mod tests {
         assert!(texts.iter().any(|t| t.contains("ok:first")), "{texts:?}");
         assert!(texts.iter().any(|t| t.contains("ok:second")), "{texts:?}");
         assert!(!texts.iter().any(|t| t.contains("another owner")), "{texts:?}");
+
+        // Each question is acknowledged before its answer, the waiting one as queued.
+        let at = |part: &str| texts.iter().position(|t| t.contains(part)).unwrap();
+        assert!(WORKING_ACKS.iter().any(|(_, zh)| *zh == texts[0]), "{texts:?}");
+        assert!(at("已排队") < at("ok:first"), "{texts:?}");
+        assert_eq!(texts.len(), 4, "{texts:?}");
+
+        // Commands answer directly.
+        hub.inject_event(make_msg("id-3", "/help")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(ch.sent.lock().await.len(), 5);
     }
 }
