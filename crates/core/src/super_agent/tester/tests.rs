@@ -452,7 +452,7 @@ async fn pinned_run_evidence_matrix() -> Result<()> {
         let f = Fixture::new(repos, snapshot)?;
         let task = f.record()?;
         let mut e = engine(&f, crate::permissions::rules::PermissionAction::Allow)?;
-        let timeout = Duration::from_secs(15);
+        let timeout = Duration::from_secs(90);
         let c=check(&task,&script("cmp expected.txt tests/existing.py && printf 'verified\\n'",
             "if ((Get-Content -Raw expected.txt) -ceq (Get-Content -Raw tests/existing.py)) { 'verified' } else { exit 1 }"));
         if snapshot {
@@ -987,7 +987,7 @@ async fn powershell_native_pipeline_cannot_mask_a_failed_stage() -> Result<()> {
             let mut c = check(&task, cmd);
             c.plan_id = format!("{shell}-{}", c.plan_id);
             c.shell = Some(shell.into());
-            let r = run(&f, &mut e, &c, Duration::from_secs(15)).await?;
+            let r = run(&f, &mut e, &c, Duration::from_secs(90)).await?;
             assert_eq!(r.outcome, RunOutcome::Failed);
             if let Some(code) = status {
                 assert_eq!(r.exit_code, Some(code));
@@ -1028,7 +1028,7 @@ pub(in crate::super_agent) async fn cleanup_promoted_checkout_matrix() -> Result
         ),
     );
     let mut e = engine(&f, crate::permissions::rules::PermissionAction::Allow)?;
-    let receipt = run(&f, &mut e, &c, Duration::from_secs(15)).await?;
+    let receipt = run(&f, &mut e, &c, Duration::from_secs(90)).await?;
     let log = &receipt.log_path;
     let original = fs::read(log)?;
     assert_eq!(receipt.exit_code, Some(0));

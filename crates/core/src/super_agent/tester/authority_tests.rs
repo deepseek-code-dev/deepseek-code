@@ -268,7 +268,7 @@ async fn snapshot_patch_runs_only_its_versioned_sources() -> Result<()> {
     ));
     assert_eq!(fs::read(artifact)?, [0, 255]);
     let mut e = engine(&t.f, crate::permissions::rules::PermissionAction::Allow)?;
-    // Starting PowerShell can take over 15 s on a busy Windows runner.
+    // Windows runners can need over 15 s to run one PowerShell command.
     let r = run(&t.f, &mut e, &c, Duration::from_secs(90)).await?;
     assert_eq!(r.outcome, RunOutcome::ExitedZero, "{r:?}");
     assert_eq!(fs::read_to_string(&r.log_path)?.trim(), "matched");
@@ -284,7 +284,7 @@ async fn snapshot_patch_runs_only_its_versioned_sources() -> Result<()> {
                 c.snapshot_files["tests/extra.py"]
             ));
     fs::write(path, "changed")?;
-    assert!(run(&t.f, &mut e, &c, Duration::from_secs(15))
+    assert!(run(&t.f, &mut e, &c, Duration::from_secs(90))
         .await
         .is_err());
     Ok(())
@@ -376,7 +376,7 @@ async fn failed_receipt_explains_a_dependent_check_not_run() -> Result<()> {
         &task.task_id,
         binding.job,
         &checks[0],
-        Duration::from_secs(15),
+        Duration::from_secs(90),
     )
     .await?;
     let response = submission::run_output(&receipt)?;
@@ -566,7 +566,7 @@ pub(in crate::super_agent) async fn completion_fixture(
         &f.task,
         binding.job,
         &checks[0],
-        Duration::from_secs(15),
+        Duration::from_secs(90),
     )
     .await?;
     assert_eq!(
