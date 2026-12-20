@@ -3,15 +3,17 @@
 
 use anyhow::{bail, Result};
 use chrono::Utc;
-use deepseek_code_im::channel::{Attachment, AttachmentKind, ChatTarget, ImChannel, OutboundMessage};
+use deepseek_code_im::channel::{
+    Attachment, AttachmentKind, ChatTarget, ImChannel, OutboundMessage,
+};
 use deepseek_code_im::channels::dingtalk::DingTalkChannel;
 use deepseek_code_im::channels::feishu::FeishuChannel;
 use deepseek_code_im::channels::qq::{QqAccount, QqChannel};
 use deepseek_code_im::channels::slack::SlackChannel;
 use deepseek_code_im::channels::telegram::TelegramChannel;
-use deepseek_code_im::channels::{is_builtin, normalize_channel_id, BUILTIN_CHANNELS};
 use deepseek_code_im::channels::wechat::{WeChatAccount, WeChatChannel};
-use deepseek_code_im::state::{ImStateStore, PendingNotification};
+use deepseek_code_im::channels::{is_builtin, normalize_channel_id, BUILTIN_CHANNELS};
+use deepseek_code_im::state::{ImStateSnapshot, ImStateStore, PendingNotification};
 use deepseek_code_im::ImError;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -35,15 +37,19 @@ pub(super) fn definition() -> super::ToolDefinition {
                 },
                 "channel": {
                     "type": "string",
-                    "description": "Target IM channel ID (e.g. 'wechat'). Optional if only one channel is connected."
+                    "description": "Filter or select the IM channel (e.g. 'lark', 'feishu', 'wechat'). For send, omit only if one channel is configured."
                 },
                 "account_id": {
                     "type": "string",
-                    "description": "Target bot account_id (required when multiple accounts are logged in on the same channel)."
+                    "description": "Filter or select the bot by account_id. Specify it when there are multiple accounts on the channel."
                 },
                 "chat_id": {
                     "type": "string",
-                    "description": "Target user/chat ID (e.g. WeChat ilink_user_id). Optional if only one recipient exists for the account."
+                    "description": "Filter or select the recipient chat ID. Use an explicit verified ID, especially for group chats."
+                },
+                "thread_id": {
+                    "type": "string",
+                    "description": "Known thread from list_targets. Specify its chat_id too. Supported for Lark, Feishu, Slack and Telegram."
                 },
                 "text": {
                     "type": "string",
@@ -51,7 +57,7 @@ pub(super) fn definition() -> super::ToolDefinition {
                 },
                 "file_path": {
                     "type": "string",
-                    "description": "Optional path to a local file (image, video, or document) to send."
+                    "description": "One local file to send on a supported channel. Lark/Feishu: image, Opus audio, MP4 video or downloadable file, up to 30 MB. Optional text is sent separately."
                 }
             },
             "required": ["action"]
@@ -81,25 +87,52 @@ pub(super) async fn execute(input: Value, cwd: &str) -> Result<Value> {
         .trim()
         .to_ascii_lowercase();
 
+    for field in ["channel", "account_id", "chat_id", "thread_id", "file_path"] {
+        if let Some(value) = input.get(field) {
+            if !value.as_str().is_some_and(|v| !v.trim().is_empty()) {
+                bail!("{field} must be a non-empty string when provided");
+            }
+        }
+    }
     let im_dir = resolve_im_dir()?;
     let state = Arc::new(ImStateStore::open(im_dir.join("state.json"))?);
     let _ = state.sync_accounts_from_disk().await;
 
     match action.as_str() {
-        "list_targets" => list_targets(&state).await,
+        "list_targets" => state.read(|s| list_targets(s, &input)).await,
         "send" => send_message(&state, &im_dir.join("media"), &input, cwd).await,
         other => bail!("Unknown ImNotify action '{other}'; expected 'list_targets' or 'send'"),
     }
 }
 
-async fn list_targets(state: &Arc<ImStateStore>) -> Result<Value> {
-    let snapshot = state.read(|s| s.clone()).await;
+fn channel_filter(input: &Value) -> Result<Option<String>> {
+    let channel = input["channel"].as_str().map(normalize_channel_id);
+    if let Some(id) = &channel {
+        if !is_builtin(id) {
+            bail!(
+                "Unsupported channel '{id}'. Built-in channels: {}.",
+                BUILTIN_CHANNELS.join(", ")
+            );
+        }
+    }
+    Ok(channel)
+}
 
+fn list_targets(snapshot: &ImStateSnapshot, input: &Value) -> Result<Value> {
+    let channel = channel_filter(input)?;
+    let account = input["account_id"].as_str().map(str::trim);
+    let mut selected = BTreeSet::new();
     let mut accounts = Vec::new();
     let mut recipients = Vec::new();
     let mut seen_targets = BTreeSet::new();
 
     for acc in snapshot.accounts.values() {
+        if channel.as_ref().is_some_and(|id| id != &acc.channel_id)
+            || account.is_some_and(|id| id != acc.account_id)
+        {
+            continue;
+        }
+        selected.insert((acc.channel_id.as_str(), acc.account_id.as_str()));
         accounts.push(json!({
             "channel": acc.channel_id,
             "account_id": acc.account_id,
@@ -134,17 +167,36 @@ async fn list_targets(state: &Arc<ImStateStore>) -> Result<Value> {
         if !seen_targets.insert(conv_key.clone()) {
             continue;
         }
-        let parts: Vec<&str> = conv_key.splitn(4, ':').collect();
-        if parts.len() >= 3 {
-            recipients.push(json!({
-                "channel": parts[0],
-                "account_id": parts[1],
-                "chat_id": parts[2],
-                "thread_id": parts.get(3).copied(),
-                "has_reply_window": snapshot.context_tokens.contains_key(conv_key),
-            }));
+        let mut parts = conv_key.splitn(3, ':');
+        let (Some(channel), Some(account), Some(chat)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if !selected.contains(&(channel, account)) {
+            continue;
         }
+        // QQ chat IDs themselves contain a colon (user:..., group:...).
+        let (chat, thread) = if channel == "qq" {
+            (chat, None)
+        } else {
+            chat.split_once(':')
+                .map_or((chat, None), |(id, root)| (id, Some(root)))
+        };
+        recipients.push(json!({
+            "channel": channel,
+            "account_id": account,
+            "chat_id": chat,
+            "thread_id": thread,
+            "has_reply_window": snapshot.context_tokens.contains_key(conv_key),
+        }));
     }
+    recipients.retain(|target| {
+        ["chat_id", "thread_id"].iter().all(|&key| {
+            input[key]
+                .as_str()
+                .is_none_or(|id| target[key] == id.trim())
+        })
+    });
 
     Ok(json!({
         "connected_accounts": accounts,
@@ -168,22 +220,32 @@ async fn send_message(
         bail!("ImNotify(send) requires at least 'text' or 'file_path'");
     }
 
-    let channel_id = normalize_channel_id(
-        input["channel"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("wechat"),
-    );
+    let channel_id = match channel_filter(input)? {
+        Some(channel) => channel,
+        None => {
+            let mut channels = state
+                .read(|s| {
+                    s.accounts
+                        .values()
+                        .map(|a| a.channel_id.clone())
+                        .collect::<BTreeSet<_>>()
+                })
+                .await;
+            match channels.len() {
+                0 => bail!("No IM accounts are configured"),
+                1 => channels.pop_first().unwrap(),
+                _ => {
+                    return Ok(json!({
+                        "status": "ambiguous_target",
+                        "message": "Multiple IM channels are configured. Please specify 'channel'.",
+                        "channels": channels,
+                    }))
+                }
+            }
+        }
+    };
 
-    if !is_builtin(&channel_id) {
-        bail!(
-            "Unsupported channel '{channel_id}'. Built-in channels: {}.",
-            BUILTIN_CHANNELS.join(", ")
-        );
-    }
-
-    let accounts = state.list_channel_accounts(&channel_id).await;
+    let mut accounts = state.list_channel_accounts(&channel_id).await;
     if accounts.is_empty() {
         bail!("No {channel_id} account is configured. Run `dcl im login {channel_id}` first.");
     }
@@ -193,13 +255,17 @@ async fn send_message(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let account_record = match requested_account {
-        Some(id) => accounts
-            .into_iter()
-            .find(|a| a.account_id == id || a.display_name.as_deref() == Some(id))
-            .ok_or_else(|| anyhow::anyhow!("{channel_id} account '{id}' not found"))?,
-        None if accounts.len() == 1 => accounts.into_iter().next().unwrap(),
-        None => {
+    if let Some(id) = requested_account {
+        let exact = accounts.iter().any(|a| a.account_id == id);
+        accounts
+            .retain(|a| a.account_id == id || (!exact && a.display_name.as_deref() == Some(id)));
+        if accounts.is_empty() {
+            bail!("{channel_id} account '{id}' not found");
+        }
+    }
+    let account_record = match accounts.len() {
+        1 => accounts.pop().unwrap(),
+        _ => {
             let choices: Vec<_> = accounts
                 .iter()
                 .map(|a| json!({ "account_id": a.account_id, "user": a.display_name }))
@@ -212,6 +278,10 @@ async fn send_message(
         }
     };
 
+    let thread = input["thread_id"].as_str().map(str::trim);
+    if thread.is_some() && input["chat_id"].is_null() {
+        bail!("thread_id requires an explicit chat_id");
+    }
     let default_chat_id = match channel_id.as_str() {
         "wechat" => serde_json::from_value::<WeChatAccount>(account_record.data.clone())
             .ok()
@@ -221,6 +291,22 @@ async fn send_message(
             .ok()
             .and_then(|account| account.owner_openid)
             .map(|openid| format!("user:{openid}")),
+        "lark" | "feishu" if input["chat_id"].is_null() => {
+            let filter = json!({"channel":channel_id, "account_id":account_record.account_id});
+            let targets = state.read(|s| list_targets(s, &filter)).await?;
+            let recipients = targets["recipients"].as_array().unwrap();
+            match recipients.as_slice() {
+                [one] if one["thread_id"].is_null() => one["chat_id"].as_str().map(str::to_owned),
+                [] => None,
+                _ => {
+                    return Ok(json!({
+                        "status": "ambiguous_target",
+                        "message": "Please specify 'chat_id' and, for a thread, 'thread_id'.",
+                        "recipients": recipients,
+                    }))
+                }
+            }
+        }
         _ => None,
     };
 
@@ -236,8 +322,22 @@ async fn send_message(
         channel_id: channel_id.clone(),
         account_id: account_record.account_id.clone(),
         chat_id: chat_id.clone(),
-        thread_id: None,
+        thread_id: thread.map(str::to_owned),
     };
+    if let Some(id) = thread {
+        match channel_id.as_str() {
+            "lark" | "feishu" | "slack" => {}
+            "telegram" if id.parse::<i64>().is_ok_and(|n| n > 0) => {}
+            _ => bail!("Invalid or unsupported thread_id for {channel_id}"),
+        }
+        let key = target.conversation_key();
+        if !state
+            .read(|s| s.bindings.contains_key(&key) || s.context_tokens.contains_key(&key))
+            .await
+        {
+            bail!("Unknown thread for this account and chat; check list_targets");
+        }
+    }
 
     let mut msg = OutboundMessage {
         text: text.clone(),
@@ -253,6 +353,7 @@ async fn send_message(
         } else {
             Path::new(cwd).join(p)
         };
+        crate::runtime::ensure_account_allows(&full)?;
         if !full.is_file() {
             bail!("Attachment file not found: {}", full.display());
         }
@@ -279,14 +380,18 @@ async fn send_message(
         "telegram" => Box::new(TelegramChannel::new(state.clone())?),
         "slack" => Box::new(SlackChannel::new(state.clone())?),
         "qq" => Box::new(QqChannel::new(state.clone())?),
-        _ => unreachable!(),
+        _ => bail!("Unsupported channel '{channel_id}'"),
     };
+    if !msg.attachments.is_empty() && !sender.capabilities().supports_media_send {
+        bail!("{channel_id} does not support file uploads; nothing was sent");
+    }
     match sender.send(&target, msg).await {
         Ok(receipt) => Ok(json!({
             "status": "sent",
             "channel": channel_id,
             "account_id": target.account_id,
             "chat_id": target.chat_id,
+            "thread_id": target.thread_id,
             "message_id": receipt.message_id,
             "sent_at": receipt.sent_at.to_rfc3339(),
         })),
@@ -310,5 +415,82 @@ async fn send_message(
             }))
         }
         Err(e) => bail!("Failed to send IM message: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deepseek_code_im::state::AccountRecord;
+
+    fn account(channel: &str, id: &str) -> AccountRecord {
+        AccountRecord {
+            channel_id: channel.into(),
+            account_id: id.into(),
+            display_name: Some("same name".into()),
+            data: Value::Null,
+            updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn list_filters_channels_accounts_chats_and_threads() {
+        let mut s = ImStateSnapshot::default();
+        for (channel, id) in [("lark", "one"), ("lark", "two"), ("qq", "bot")] {
+            s.accounts
+                .insert(format!("{channel}:{id}"), account(channel, id));
+        }
+        for key in [
+            "lark:one:oc_a",
+            "lark:one:oc_b:om_root",
+            "lark:two:oc_c",
+            "qq:bot:user:abc",
+        ] {
+            s.context_tokens.insert(key.into(), String::new());
+        }
+        let input = json!({"channel":"LARK", "account_id":"one", "chat_id":"oc_b"});
+        let result = list_targets(&s, &input).unwrap();
+        assert_eq!(result["connected_accounts"].as_array().unwrap().len(), 1);
+        assert_eq!(result["recipients"].as_array().unwrap().len(), 1);
+        assert_eq!(result["recipients"][0]["thread_id"], "om_root");
+        let qq = list_targets(&s, &json!({"channel":"qqbot"})).unwrap();
+        assert_eq!(qq["recipients"][0]["chat_id"], "user:abc");
+        assert!(qq["recipients"][0]["thread_id"].is_null());
+        assert!(list_targets(&s, &json!({"channel":"typo"})).is_err());
+    }
+
+    #[tokio::test]
+    async fn ambiguous_or_invalid_destinations_stop_before_sending() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(ImStateStore::open(dir.path().join("state.json")).unwrap());
+        let mut input = json!({"text":"test"});
+        for id in ["a", "b"] {
+            state.save_account(account("lark", id)).await.unwrap();
+        }
+        input["account_id"] = json!("same name");
+        let result = send_message(&state, dir.path(), &input, "").await.unwrap();
+        assert_eq!(result["accounts"].as_array().unwrap().len(), 2);
+        state.save_account(account("wechat", "w")).await.unwrap();
+        let result = send_message(&state, dir.path(), &input, "").await.unwrap();
+        assert_eq!(result["status"], "ambiguous_target");
+        assert_eq!(result["channels"], json!(["lark", "wechat"]));
+        let input = json!({"channel":"lark", "account_id":"a", "chat_id":"oc_a",
+            "thread_id":"om_wrong", "text":"test"});
+        let err = send_message(&state, dir.path(), &input, "")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Unknown thread"));
+    }
+
+    #[tokio::test]
+    async fn missing_attachment_never_degrades_to_a_caption() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(ImStateStore::open(dir.path().join("state.json")).unwrap());
+        state.save_account(account("lark", "bot")).await.unwrap();
+        let input = json!({"chat_id":"oc_a", "file_path":"missing.txt", "text":"caption"});
+        let err = send_message(&state, dir.path(), &input, dir.path().to_str().unwrap())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Attachment file not found"));
     }
 }

@@ -1331,6 +1331,16 @@ mod tests {
         assert!(instructions.contains("dc-vault list cloudflare --json"));
         assert!(instructions.contains("dc-vault set NAME FIELD --stdin"));
         assert!(instructions.contains("browserUse.saveToVault()"));
+        let lark = &found["dc-im-larksuite-docs"];
+        assert!(lark.listed() && lark.model_invocable() && lark.user_invocable);
+        assert!(!found.contains_key("dc-im-larksuite-bot-docs"));
+        assert!(found["dc-docs"]
+            .content
+            .contains(r#"Skill({"skill":"dc-im-larksuite-docs"})"#));
+        let guide = lark.render("", "session").unwrap();
+        assert!(guide.contains(r#"ImNotify({"action":"list_targets","channel":"lark"})"#));
+        assert!(guide.contains(r#"ImNotify({"action":"send","channel":"lark""#));
+        assert!(guide.contains(r#""file_path":"#));
         // The generated legacy skills stay gone. `commit` is now a bundled
         // skill under its real name, so only its old `legacy-commit`
         // directory remains forbidden.

@@ -174,10 +174,14 @@ async fn check_replies(id: &'static str) {
             let file = dir.path().join("note.txt");
             std::fs::write(&file, "fixture attachment").unwrap();
             let caption = "随附说明";
+            // This server has no upload endpoint. A failed upload must not
+            // silently turn into a successful caption-only notification.
             assert!(hub
                 .notify(&target, caption.into(), Some(file))
                 .await
-                .unwrap());
+                .is_err());
+            assert!(rx.try_recv().is_err());
+            assert!(hub.notify(&target, caption.into(), None).await.unwrap());
             assert_eq!(
                 rx.try_recv().unwrap(),
                 (json!("text"), json!({"text": caption}))

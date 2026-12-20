@@ -133,7 +133,7 @@ pub fn bundled_default_state(name: &str) -> SkillState {
         "skill-creator"
         | "computer-use"
         | "dc-docs"
-        | "dc-im-larksuite-bot-docs"
+        | "dc-im-larksuite-docs"
         | "dc-lsp-docs"
         | "dc-vault"
         | "llm-proxy-data-troubleshooting"
@@ -191,13 +191,19 @@ pub fn effective_in(
     name: &str,
     bundled: bool,
 ) -> SkillState {
-    states.get(name).copied().unwrap_or_else(|| {
-        if bundled {
-            bundled_default_state(name)
-        } else {
-            default_state(name)
+    if let Some(&state) = states.get(name) {
+        return state;
+    }
+    if !bundled {
+        return default_state(name);
+    }
+    // Honor an existing choice after the rename without registering a second skill.
+    if name == "dc-im-larksuite-docs" {
+        if let Some(&state) = states.get("dc-im-larksuite-bot-docs") {
+            return state;
         }
-    })
+    }
+    bundled_default_state(name)
 }
 
 pub fn get(data_dir: &Path, name: &str) -> SkillState {
@@ -444,6 +450,16 @@ mod tests {
     }
 
     #[test]
+    fn renamed_larksuite_guide_respects_existing_builtin_choice() {
+        let name = "dc-im-larksuite-docs";
+        let mut states = BTreeMap::from([("dc-im-larksuite-bot-docs".to_owned(), SkillState::Off)]);
+        assert_eq!(effective_in(&states, name, true), SkillState::Off);
+        assert_eq!(effective_in(&states, name, false), SkillState::User);
+        states.insert(name.to_owned(), SkillState::UserOnly);
+        assert_eq!(effective_in(&states, name, true), SkillState::UserOnly);
+    }
+
+    #[test]
     fn bundled_defaults_enable_the_always_available_toolkit() {
         let Some(empty) = crate::test_env::temp_dir("PATH") else {
             return;
@@ -452,7 +468,7 @@ mod tests {
         for name in [
             "skill-creator",
             "dc-docs",
-            "dc-im-larksuite-bot-docs",
+            "dc-im-larksuite-docs",
             "dc-lsp-docs",
             "dc-vault",
             "llm-proxy-data-troubleshooting",

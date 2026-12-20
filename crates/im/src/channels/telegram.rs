@@ -259,7 +259,7 @@ impl ImChannel for TelegramChannel {
             stream_mode: StreamMode::EditInPlace,
             buttons: ButtonMode::NativeCallback,
             supports_typing: true,
-            supports_media_send: true,
+            supports_media_send: false,
             supports_quote: true,
             supports_qr_login: false,
             max_text_chars: 4_096,
