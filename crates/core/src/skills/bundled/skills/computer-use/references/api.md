@@ -108,6 +108,10 @@ interface AppHandle {
   typeText(text: string, opts?: { windowId?: string }): Promise<ActionOutcome>;
   pressKey(key: string, opts?: { windowId?: string }): Promise<ActionOutcome>;
   setValue(elementIndex: number, value: string, opts?: { windowId?: string }): Promise<ActionOutcome>;
+  // Linux X11 only. Empty focused non-password Text field without EditableText,
+  // unowned clipboard, 1–65536 UTF-8 bytes. Preserves newlines; never sends Enter.
+  // A failure may leave a draft. Observe again, never replay or paste secrets.
+  pasteText(elementIndex: number, value: string, opts?: { windowId?: string }): Promise<ActionOutcome>;
   waitForSettledState(opts?: { windowId?: string; settleMs?: number; timeoutMs?: number }): Promise<ActionOutcome>;
 }
 

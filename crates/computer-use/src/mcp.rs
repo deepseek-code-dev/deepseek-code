@@ -172,6 +172,21 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "paste_text",
+            "description": "Linux X11: paste non-secret text once into a focused empty entry lacking EditableText. Requires an unowned clipboard and verifies exact readback. Never retry on failure.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "app": { "type": "string" },
+                    "window_id": { "type": "string" },
+                    "element_index": { "type": "integer", "minimum": 0 },
+                    "value": { "type": "string" }
+                },
+                "required": ["app", "element_index", "value"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "create_desktop",
             "description": "Create and attach to an isolated Win32 background desktop (Windows) so GUI apps run off-screen without disturbing the user's primary desktop.",
             "inputSchema": {

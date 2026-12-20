@@ -657,6 +657,17 @@ pub trait PlatformBackend: Send + Sync {
         target: &ElementIdentity,
     ) -> CuaResult<ActionOutcome>;
 
+    /// Explicit, verified paste, never an automatic fallback from set_value.
+    async fn paste_text(
+        &self,
+        _req: &SetValueRequest,
+        _target: &ElementIdentity,
+    ) -> CuaResult<ActionOutcome> {
+        Err(CuaError::Unsupported(
+            "directed paste requires Linux X11".into(),
+        ))
+    }
+
     /// Reads back the current value of an element for `set_value` verification.
     /// Returns `Ok(None)` if the element is a password field or cannot be read back.
     async fn read_element_value(

@@ -8,6 +8,7 @@ use zbus::{proxy::CacheProperties, zvariant::OwnedObjectPath, Connection, Proxy}
 
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const ACTION: &str = "org.a11y.atspi.Action";
+const EDITABLE_TEXT: &str = "org.a11y.atspi.EditableText";
 type Object = (String, OwnedObjectPath);
 
 /// AtspiRole names in numeric order. AccessKit programs (egui and others) answer
@@ -439,6 +440,7 @@ pub(super) async fn walk_atspi_app(
 pub(super) struct Target {
     conn: Connection,
     obj: Object,
+    root: Object,
     editable: bool,
 }
 
@@ -483,13 +485,47 @@ pub(super) async fn verify(
             CuaError::StaleElement("AT-SPI2 element changed or disabled; refresh AX".into())
         })?;
     Ok(Target {
+        root: bound_object(&nodes[0].runtime_id, bus.conn.server_guid().as_str())?,
         conn: bus.conn,
         obj,
         editable: node.editable,
     })
 }
 
+fn paste_state(state: &[u32]) -> bool {
+    // Editable, enabled, focused, sensitive, showing and visible. Reject busy,
+    // defunct, stale and read-only (state 43 is in the second word).
+    const REQUIRED: u32 = (1 << 7) | (1 << 8) | (1 << 12) | (1 << 24) | (1 << 25) | (1 << 30);
+    const UNSAFE: u32 = (1 << 3) | (1 << 6) | (1 << 27);
+    matches!(state, [low, high, ..] if low & (REQUIRED | UNSAFE) == REQUIRED && high & (1 << 11) == 0)
+}
+
 impl Target {
+    /// Recheck the same live objects before each conversion. A popup can own
+    /// AT-SPI focus even while X11 still reports the main window as active.
+    pub(super) async fn paste_value(&self) -> CuaResult<String> {
+        let frame = proxy(&self.conn, &self.root, ACCESSIBLE).await?;
+        let root: Vec<u32> = frame.call("GetState", &()).await.map_err(axerr)?;
+        let acc = proxy(&self.conn, &self.obj, ACCESSIBLE).await?;
+        let state: Vec<u32> = acc.call("GetState", &()).await.map_err(axerr)?;
+        let role: u32 = acc.call("GetRole", &()).await.map_err(axerr)?;
+        if !root.first().is_some_and(|flags| flags & (1 << 1) != 0) {
+            return Err(CuaError::SafetyDenied(
+                "paste requires focus on the active AT-SPI2 frame".into(),
+            ));
+        }
+        if !self.editable || !paste_state(&state) || !matches!(role_name(role), "entry" | "text") {
+            return Err(CuaError::SafetyDenied(
+                "paste requires a focused editable entry".into(),
+            ));
+        }
+        let interfaces: Vec<String> = acc.call("GetInterfaces", &()).await.map_err(axerr)?;
+        if interfaces.iter().any(|s| s == EDITABLE_TEXT) {
+            return Err(CuaError::Unsupported("use setValue for EditableText".into()));
+        }
+        self.read().await
+    }
+
     pub async fn invoke(&self, action: Option<&str>) -> CuaResult<ActionOutcome> {
         let act = proxy(&self.conn, &self.obj, ACTION).await?;
         let available = actions(&act).await?;
@@ -519,7 +555,6 @@ impl Target {
         }
         // EDITABLE describes user interaction. Chrome may expose that state
         // and Text for reading, but not the programmatic write interface.
-        const EDITABLE_TEXT: &str = "org.a11y.atspi.EditableText";
         let acc = proxy(&self.conn, &self.obj, ACCESSIBLE).await?;
         let interfaces: Vec<String> = acc.call("GetInterfaces", &()).await.map_err(axerr)?;
         if !interfaces.iter().any(|name| name == EDITABLE_TEXT) {
@@ -547,6 +582,17 @@ impl Target {
 #[cfg(test)]
 mod tests {
     use super::{bound_object, local_address, role_name, select_action, CuaError};
+
+    #[test]
+    fn paste_requires_live_focused_writable_state() {
+        let flags = [7, 8, 12, 24, 25, 30].iter().fold(0, |n, i| n | (1 << i));
+        assert!(super::paste_state(&[flags, 0]));
+        for bit in [3, 6, 7, 8, 12, 24, 25, 27, 30] {
+            assert!(!super::paste_state(&[flags ^ (1 << bit), 0]));
+        }
+        assert!(!super::paste_state(&[flags, 1 << 11]));
+        assert!(!super::paste_state(&[flags]));
+    }
 
     #[test]
     fn only_single_local_bus_addresses_are_accepted() {

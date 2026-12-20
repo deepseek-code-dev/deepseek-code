@@ -53,8 +53,9 @@ def launch(binary, chrome):
 def gtk(names):
     import gi
     gi.require_version('Gtk', '3.0')
+    gi.require_version('Gdk', '3.0')
     gi.require_version('Atk', '1.0')
-    from gi.repository import Atk, Gtk, GLib
+    from gi.repository import Atk, Gdk, Gtk, GLib
     windows = []
     fields = {}
     secrets_ = {}
@@ -100,6 +101,16 @@ def gtk(names):
     GLib.timeout_add(50, read_fields)
 
     def respond():
+        if Path('hold').exists():
+            Path('hold').unlink()
+            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text('KeepMe', -1)
+            Path('held').touch()
+        if Path('release').exists():
+            Path('release').unlink()
+            clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            assert clipboard.wait_for_text() == 'KeepMe'
+            clipboard.clear()
+            Path('released').touch()
         if Path('present').exists():
             Path('present').unlink()
             windows[1].present()
@@ -134,14 +145,14 @@ def prop(*args, env=None):
 
 
 def chrome_controls(ax, app, pid, marker, after):
-    """Independent AT-SPI readback, limited to the two labelled fixture controls."""
+    """Independent AT-SPI readback of the labelled fixture controls."""
     import dbus
     acc = 'org.a11y.atspi.Accessible'
     button = 'ClickedBlue' if after and marker == 'Blue' else 'Offline' + marker
     field = 'FixtureText' + marker
     pending = list(dbus.Interface(app, acc).GetChildren())
     seen = set()
-    actions, values = [], []
+    actions, values, pasted = [], [], []
     writable = False
     while pending:
         owner, path = pending.pop()
@@ -162,10 +173,15 @@ def chrome_controls(ax, app, pid, marker, after):
             writable = 'org.a11y.atspi.EditableText' in node.GetInterfaces()
             text = dbus.Interface(obj, 'org.a11y.atspi.Text')
             values.append(str(text.GetText(dbus.Int32(0), dbus.Int32(-1))))
+        if name == 'Paste' + marker and node.GetState()[0] & (1 << 7):
+            text = dbus.Interface(obj, 'org.a11y.atspi.Text')
+            pasted.append(str(text.GetText(dbus.Int32(0), dbus.Int32(-1))))
         pending.extend(node.GetChildren())
     print('direct AX', 'after' if after else 'before', pid, button, field, values, 'EditableText', writable)
     assert len(actions) == 1 and actions[0] and all(actions[0]), actions
     assert values == ['BlueTest42' if after and writable and marker == 'Blue' else 'Initial' + marker], values
+    assert pasted == ['测试\nLine 2' if after and not writable and marker == 'Blue' else ''], pasted
+    print('independent paste readback', marker, repr(pasted[0]))
     return actions[0], writable
 
 
@@ -263,7 +279,10 @@ def desktop(binary, chrome):
                 html.write_text(f'''<title>LocalFixture</title><body style="background:{marker}">
                     <button onclick="this.textContent=this.dataset.done?'Repeated{marker}':'Clicked{marker}';this.dataset.done=1">Offline{marker}</button>
                     <label for="entry">FixtureText{marker}</label>
-                    <input id="entry" type="text" value="Initial{marker}">''')
+                    <input id="entry" type="text" value="Initial{marker}">
+                    <textarea aria-label="Paste{marker}" onpaste="pastes++"
+                        oninput="counter.textContent='PasteEvents:'+pastes+':'+(++inputs)"></textarea>
+                    <span id="counter"></span><script>let pastes=0,inputs=0</script>''')
                 browser = start('google-chrome', '--user-data-dir=' + str(home / marker), '--no-first-run',
                                 '--no-default-browser-check', '--disable-background-networking', '--disable-sync',
                                 '--disable-component-update', '--force-renderer-accessibility', '--ozone-platform=x11',
@@ -276,6 +295,15 @@ def desktop(binary, chrome):
         pid = fixture('Alpha', 'Beta')
         time.sleep(.7)
         print('private X11', display, 'no TCP; GTK pair', pid, 'other', other, 'noax', noax, 'chrome', browsers)
+        if browsers:
+            # Chrome's ATK bridge needs an event subscriber to track ACTIVE
+            # on the frame, independently of the web entry's FOCUSED state.
+            import gi
+            gi.require_version('Atspi', '2.0')
+            from gi.repository import Atspi
+            listener = Atspi.EventListener.new(lambda *args: None)
+            for event in ('window:activate', 'window:deactivate', 'object:state-changed:focused', 'focus'):
+                assert listener.register(event)
         blue_actions, writable = probe_ax({pid, other, *browsers}, browsers)
         env = dict(os.environ, CUA_TEST_DISPLAY=display, CUA_PAIR=pid, CUA_OTHER=other,
                    CUA_CHROME_EDIT=str(int(writable)),

@@ -390,6 +390,34 @@ impl PlatformBackend for LinuxBackend {
             .await
     }
 
+    async fn paste_text(
+        &self,
+        req: &SetValueRequest,
+        target: &ElementIdentity,
+    ) -> CuaResult<ActionOutcome> {
+        if req.value.is_empty() || req.value.len() > 65536 || req.value.contains('\0') {
+            return Err(CuaError::InvalidArgument(
+                "paste requires 1–65536 UTF-8 bytes without NUL".into(),
+            ));
+        }
+        let (win, addr) = self.resolve(&req.app, req.window_id.as_deref()).await?;
+        let field = ax::verify(&win, addr.as_deref(), target).await?;
+        let value = req.value.clone();
+        // Dropping the caller cancels the transaction even in a blocking X11 task.
+        let (_cancel, mut cancelled) = tokio::sync::oneshot::channel::<()>();
+        self.x11(move |x| {
+            tokio::runtime::Handle::current().block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => Err(CuaError::UncertainDelivery("paste cancelled; inspect the entry".into())),
+                    result = tokio::time::timeout(Duration::from_secs(4), x.paste(&win, &field, &value)) =>
+                        result.map_err(|_| CuaError::UncertainDelivery("paste timed out; inspect the entry".into()))?,
+                }
+            })
+        }).await?;
+        Ok(delivered("pasted once and verified the AT-SPI2 entry"))
+    }
+
     async fn read_element_value(
         &self,
         app: &str,

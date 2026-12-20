@@ -215,6 +215,7 @@ async fn isolated_linux_x11() {
     );
     println!("mismatched AX: {}", mismatch["notes"]);
 
+    let home = std::path::PathBuf::from(env::var_os("HOME").unwrap());
     let chrome = env::var("CUA_CHROME").unwrap_or_default();
     let chrome_edit = env::var("CUA_CHROME_EDIT").as_deref() == Ok("1");
     if !chrome.is_empty() {
@@ -300,9 +301,40 @@ async fn isolated_linux_x11() {
             assert_eq!(written["delivered"], true);
         } else {
             rejected(write, "lacks EditableText").await;
+            rejected(
+                "var pasteBox = (await browser.findElements('PasteBlue')).find(x=>x.editable); await browser.pasteText(pasteBox.index,'wrong focus')",
+                "focus",
+            ).await;
+            // An AX activate action can focus a web node without activating its frame.
+            run("var rect = (await browser.findElements('PasteBlue')).find(x=>x.editable).frame;
+                await browser.click([rect.x + (rect.width >> 1), rect.y + (rect.height >> 1)]);
+                var freshBox = (await browser.findElements('PasteBlue')).find(x=>x.editable);
+                if (!freshBox.line.includes(' focused')) throw Error(freshBox.line);").await;
+            for (command, ack) in [("hold", "held"), ("release", "released")] {
+                std::fs::write(home.join(command), b"").unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    while !home.join(ack).exists() {
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                if command == "hold" {
+                    rejected("await browser.pasteText(freshBox.index,'blocked')", "clipboard occupied").await;
+                }
+            }
+            let paste = run("var emptyBox = (await browser.findElements('PasteBlue')).find(x=>x.editable);
+                return await browser.pasteText(emptyBox.index,'测试\\nLine 2')").await;
+            assert_eq!(paste["delivered"], true, "{paste}");
+            let events = run("return await browser.findElements('PasteEvents:1:1')").await;
+            assert!(!events.as_array().unwrap().is_empty(), "{events}");
+            println!("Chrome one paste, one input: {paste}");
+            rejected(
+                "var draft = (await browser.findElements('PasteBlue')).find(x=>x.editable); await browser.pasteText(draft.index,'overwrite')",
+                "empty entry",
+            ).await;
         }
     }
-    let home = std::path::PathBuf::from(env::var_os("HOME").unwrap());
     std::fs::write(home.join("present"), b"").unwrap();
     let focused = run("await cua.sleep(350); return (await pair.listWindows()).windows.filter(w=>w.focused).map(w=>w.title)").await;
     assert_eq!(focused, json!(["Beta"]));

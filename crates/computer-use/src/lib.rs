@@ -434,7 +434,9 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 14);
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 15);
+        assert!(tools.iter().any(|tool| tool["name"] == "paste_text"));
 
         let call = mcp::handle_jsonrpc_message(
             &session,

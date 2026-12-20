@@ -419,6 +419,22 @@ impl CuaSession {
         self.backend.press_key(&req).await
     }
 
+    pub async fn paste_text(&self, mut req: SetValueRequest) -> CuaResult<ActionOutcome> {
+        Self::check_safety(&req.app)?;
+        let (target, wid, _) = self
+            .resolve_cached_element(&req.app, req.element_index, req.window_id.as_deref())
+            .await?;
+        if target.is_password || !matches!(target.role.as_str(), "entry" | "text") {
+            return Err(CuaError::SafetyDenied(
+                "expected a non-password text entry".into(),
+            ));
+        }
+        req.window_id = Some(wid);
+        // Even a cancelled paste can leave a draft. Require a fresh observation.
+        self.invalidate_app(&req.app).await;
+        self.backend.paste_text(&req, &target).await
+    }
+
     pub async fn set_value(&self, mut req: SetValueRequest) -> CuaResult<ActionOutcome> {
         Self::check_safety(&req.app)?;
         let (target, wid, _) = self
@@ -695,13 +711,16 @@ impl CuaSession {
                 };
                 outcome_to_dispatch(self.press_key(req).await?)
             }
-            "set_value" => {
+            "set_value" | "paste_text" => {
                 let req = SetValueRequest {
                     app: req_str(args, "app")?.to_string(),
                     window_id: opt_str(args, "window_id"),
                     element_index: req_usize(args, "element_index")?,
                     value: req_str(args, "value")?.to_string(),
                 };
+                if name == "paste_text" {
+                    return outcome_to_dispatch(self.paste_text(req).await?);
+                }
                 outcome_to_dispatch(self.set_value(req).await?)
             }
             "wait_for_settled_state" => {

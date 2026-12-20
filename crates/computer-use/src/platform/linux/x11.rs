@@ -1,3 +1,5 @@
+mod paste;
+
 use crate::contract::{
     encode_bgra_to_png, is_denied_password_manager, parse_key_chord, CuaError, CuaResult, KeyChord,
     Rect, ScreenshotPayload, WindowSummary,
@@ -623,11 +625,15 @@ impl X11 {
     /// The process that owns the window's connection, as the X server sees it.
     /// `_NET_WM_PID` is only what the application says about itself.
     pub fn client_pid(&self, win: &X11WindowInfo) -> CuaResult<u32> {
+        self.resource_pid(win.window)
+    }
+
+    fn resource_pid(&self, window: Window) -> CuaResult<u32> {
         self.conn.res_query_version(1, 2).map_err(xerr)?;
         let reply = self
             .conn
             .res_query_client_ids(&[ClientIdSpec {
-                client: win.window,
+                client: window,
                 mask: ClientIdMask::LOCAL_CLIENT_PID.into(),
             }])
             .map_err(xerr)?
