@@ -1,6 +1,8 @@
 //! CPU decoding for the pinned 0.6B checkpoint. Both transformers
 //! have the same layer shapes, but only the predictor shares a position.
 
+mod native;
+
 use super::projection::Projection;
 use anyhow::{Context, Result};
 use candle_core::{DType, Device, Layout, Storage, Tensor, D};
@@ -88,6 +90,7 @@ impl TalkerDecoder {
 }
 
 pub(super) struct Predictor {
+    native: Option<native::Decoder>,
     model: CodePredictor,
     prefill_mask: Option<Tensor>,
     rope: RoPEType,
@@ -115,6 +118,7 @@ impl Predictor {
         let width = config.hidden_size;
         let norm = vb.get(width, "model.norm.weight")?;
         let mut predictor = Self {
+            native: None,
             model: CodePredictor::new(config, vb)?,
             prefill_mask: None,
             rope,
@@ -136,6 +140,7 @@ impl Predictor {
             Ok(values.into_iter().map(f32::to_bits))
         };
         if bits(actual)?.eq(bits(reference)?) {
+            predictor.native = native::Decoder::load(&predictor, weights)?;
             predictor.prefill_mask = Some(mask);
         }
         Ok(predictor)
@@ -146,12 +151,24 @@ impl Predictor {
     }
 
     fn prefill(&self, input: &Tensor, mask: &Tensor, cache: &mut [AnyKVCache]) -> Result<Tensor> {
+        self.prefill_with(input, mask, |i, k, v| {
+            cache[i].update(k, v)?;
+            Ok(())
+        })
+    }
+
+    fn prefill_with(
+        &self,
+        input: &Tensor,
+        mask: &Tensor,
+        mut store: impl FnMut(usize, &Tensor, &Tensor) -> Result<()>,
+    ) -> Result<Tensor> {
         let mut hidden = input.clone();
-        for (layer, kv) in self.layers.iter().zip(cache) {
+        for (i, layer) in self.layers.iter().enumerate() {
             hidden = layer.step(&hidden, Phase::Prefill, |q, k, v| {
                 let (q, k) = self.rope.apply(q, k, 0)?;
-                let (k, v) = kv.update(&k, v)?;
-                prefill_attention(&q, &k, &v, mask)
+                store(i, &k, v)?;
+                prefill_attention(&q, &k, v, mask)
             })?;
         }
         Ok(ops::rms_norm(&hidden, &self.norm, EPS)?)
@@ -159,6 +176,18 @@ impl Predictor {
 
     // Return all 15 codes per passage and the sum of the 16 embeddings.
     pub(super) fn frame(&self, input: &[Tensor]) -> Result<(Vec<Vec<u32>>, Tensor)> {
+        if let (Some(decoder), Some(mask)) = (&self.native, &self.prefill_mask) {
+            match input.len() {
+                8 => return decoder.frame::<8>(self, input, mask),
+                9 => return decoder.frame::<9>(self, input, mask),
+                10 => return decoder.frame::<10>(self, input, mask),
+                _ => (),
+            }
+        }
+        self.tensor_frame(input)
+    }
+
+    fn tensor_frame(&self, input: &[Tensor]) -> Result<(Vec<Vec<u32>>, Tensor)> {
         let mut cache = self.model.new_kv_caches();
         let input = Tensor::cat(input, 0)?;
         let prefill = match &self.prefill_mask {

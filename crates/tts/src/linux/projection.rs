@@ -1,4 +1,4 @@
-//! One weight scan for up to ten independent passages.
+//! Share each projection row across up to ten independent passages.
 //! Only checkpoint weights are BF16; neither activations nor sums are rounded.
 
 use anyhow::{ensure, Context, Result};
@@ -139,9 +139,20 @@ impl Projection {
         Ok(Tensor::from_vec(data, (batch, 1, rows), &Device::Cpu)?)
     }
 
-    fn gated_rows<const N: usize>(&self, x: &[f32], gate: &Self, up: &Self) -> Result<Vec<f32>> {
+    pub(super) fn gated_rows<const N: usize>(
+        &self,
+        x: &[f32],
+        gate: &Self,
+        up: &Self,
+    ) -> Result<Vec<f32>> {
         let (rows, inner) = self.weights.dims2()?;
         let (_, width) = gate.weights.dims2()?;
+        ensure!(
+            x.len() == N * width
+                && gate.weights.dims() == [inner, width]
+                && up.weights.dims() == [inner, width],
+            "invalid gated rows"
+        );
         let tiles = pack::<N>(x, width);
         let (gs, gl) = gate.weights.storage_and_layout();
         let (us, ul) = up.weights.storage_and_layout();
@@ -173,6 +184,12 @@ impl Projection {
                 }
             });
         self.apply_tiles(&product, rows, inner)
+    }
+
+    pub(super) fn decode<const N: usize>(&self, input: &[f32]) -> Result<Vec<f32>> {
+        let (rows, width) = self.weights.dims2()?;
+        ensure!(input.len() == N * width, "invalid packed decode input");
+        self.apply::<N>(input, rows, width)
     }
 
     fn apply<const N: usize>(&self, input: &[f32], rows: usize, width: usize) -> Result<Vec<f32>> {
@@ -302,7 +319,7 @@ fn project_rows<T: Copy, const N: usize>(
 }
 
 // At nine or ten passages, four 16-lane sums per passage no longer fit in
-// 32 registers. Accumulate half of each 64-element block at a time instead.
+// 32 registers. Split the work without changing the 64-element reduction.
 #[target_feature(enable = "avx512f")]
 fn project_wide<T: Copy, const N: usize>(
     weights: &[T],
@@ -312,6 +329,24 @@ fn project_wide<T: Copy, const N: usize>(
     unpack: impl Fn(T) -> f32,
 ) {
     for (row, dst) in weights.chunks_exact(width).zip(output) {
+        if N == 10 {
+            // Two groups of five keep 20 accumulators live and consume each
+            // passage's full tile before moving to the next input block.
+            for part in 0..2 {
+                let start = part * 5;
+                let mut sums = [[0f32; 64]; 5];
+                for (tile, block) in tiles.iter().zip(row.as_chunks::<64>().0) {
+                    for j in 0..64 {
+                        let w = unpack(block[j]);
+                        for b in 0..5 {
+                            sums[b][j] = w.mul_add(tile[start + b][j], sums[b][j]);
+                        }
+                    }
+                }
+                dst[start..start + 5].copy_from_slice(&sums.map(reduce));
+            }
+            continue;
+        }
         let mut sums = [[0f32; 64]; N];
         // The bounded range lets LLVM prove both halves fit and keep the
         // accumulators in registers; iterating [0, 32] can spill them.
@@ -467,7 +502,10 @@ mod tests {
                 project_rows(&weights, width, &tiles, &mut expected, |x| x);
                 project_wide(&weights, width, &tiles, &mut actual, |x| x);
             }
-            assert_eq!(actual, expected);
+            assert_eq!(
+                actual.map(|row| row.map(f32::to_bits)),
+                expected.map(|row| row.map(f32::to_bits))
+            );
         }
         check::<9>();
         check::<10>();

@@ -2,8 +2,11 @@
 //! time-major: Candle's CPU conv1d otherwise transposes back to channel-major
 //! after each GEMM, only to unfold the same samples again for the next layer.
 
+mod panels;
+
 use anyhow::{ensure, Context, Result};
 use candle_core::{CpuStorage, DType, Device, Storage, Tensor, D};
+use panels::Panels;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use talechime_qwen3_tts::models::codec::{
@@ -14,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 pub(super) struct Waveform {
     config: Decoder12HzConfig,
     weights: HashMap<String, Tensor>,
+    panels: HashMap<String, Panels>,
     books: Vec<Tensor>,
     pre: CausalConv1d,
     stages: Vec<UpsampleStage>,
@@ -65,8 +69,21 @@ impl Waveform {
                 ratio,
             )?);
         }
+        // Streaming workers still need the original tensors. Only duplicate
+        // residual kernels that pass the local GEMM reduction-order check.
+        let mut panels = HashMap::new();
+        for (key, w) in weights {
+            if key.starts_with("decoder.decoder.")
+                && (key.ends_with(".conv1.conv.weight") || key.ends_with(".conv2.conv.weight"))
+            {
+                if let Some(packed) = Panels::new(w)? {
+                    panels.insert(key.clone(), packed);
+                }
+            }
+        }
         Ok(Self {
             config,
+            panels,
             weights: weights
                 .iter()
                 .filter(|(k, _)| {
@@ -204,7 +221,13 @@ impl Waveform {
             ensure!(!cancel.is_cancelled(), "synthesis cancelled");
             let block = format!("decoder.decoder.{}.block", i + 1);
             x = self.snake(&x, &format!("{block}.0"))?;
-            x = self.upsample(&x, &format!("{block}.1.conv"), stride)?;
+            x = upsample(
+                &x,
+                self.weight(&format!("{block}.1.conv.weight"))?,
+                self.weight(&format!("{block}.1.conv.bias"))?,
+                stride,
+                cancel,
+            )?;
             for (j, dilation) in [1, 3, 9].into_iter().enumerate() {
                 ensure!(!cancel.is_cancelled(), "synthesis cancelled");
                 let unit = format!("{block}.{}", j + 2);
@@ -257,38 +280,6 @@ impl Waveform {
         Ok(Tensor::from_vec(out, (n, channels), &Device::Cpu)?)
     }
 
-    fn upsample(&self, x: &Tensor, key: &str, stride: usize) -> Result<Tensor> {
-        let w = self.weight(&format!("{key}.weight"))?;
-        let bias = self.weight(&format!("{key}.bias"))?.to_vec1::<f32>()?;
-        let (_, channels, kernel) = w.dims3()?;
-        ensure!(
-            kernel == stride * 2 && bias.len() == channels,
-            "invalid upsampler weights"
-        );
-        let n = x.dim(0)? * stride;
-        let col = x.matmul(&w.flatten_from(1)?)?;
-        let (storage, layout) = col.storage_and_layout();
-        let col = samples(&storage, layout)?;
-        let mut out = vec![0f32; n * channels];
-        // Exactly two overlapping windows, with the final right tail cropped.
-        let width = channels * kernel;
-        out.par_chunks_mut(channels)
-            .enumerate()
-            .for_each(|(t, row)| {
-                let start = (t / stride) * width + t % stride;
-                for c in 0..channels {
-                    let i = start + c * kernel;
-                    let prev = if t >= stride {
-                        col[i - width + stride]
-                    } else {
-                        0.
-                    };
-                    row[c] = prev + col[i] + bias[c];
-                }
-            });
-        Ok(Tensor::from_vec(out, (n, channels), &Device::Cpu)?)
-    }
-
     fn residual(
         &self,
         x: &Tensor,
@@ -298,7 +289,9 @@ impl Waveform {
     ) -> Result<Tensor> {
         let channels = x.dim(1)?;
         let h = self.snake(x, &format!("{key}.act1"))?;
-        let w = self.weight(&format!("{key}.conv2.conv.weight"))?;
+        let causal = format!("{key}.conv1.conv.weight");
+        let pointwise = format!("{key}.conv2.conv.weight");
+        let w = self.weight(&pointwise)?;
         let bias = self.weight(&format!("{key}.conv2.conv.bias"))?;
         ensure!(
             w.dims3()? == (channels, channels, 1),
@@ -308,6 +301,8 @@ impl Waveform {
         let (skip, skip_layout) = x.storage_and_layout();
         let residual = Residual {
             activation: self.activation(&format!("{key}.act2"), channels)?,
+            causal: self.panels.get(&causal),
+            pointwise: self.panels.get(&pointwise),
             weights: samples(&weights, layout)?,
             bias: bias.to_vec1()?,
             skip: samples(&skip, skip_layout)?,
@@ -317,7 +312,7 @@ impl Waveform {
         let tile = (24 * 1024 / channels).min(128);
         causal_tiles(
             &h,
-            self.weight(&format!("{key}.conv1.conv.weight"))?,
+            self.weight(&causal)?,
             self.weight(&format!("{key}.conv1.conv.bias"))?,
             dilation,
             tile,
@@ -325,6 +320,90 @@ impl Waveform {
             cancel,
         )
     }
+}
+
+fn upsample(
+    x: &Tensor,
+    w: &Tensor,
+    bias: &Tensor,
+    stride: usize,
+    cancel: &CancellationToken,
+) -> Result<Tensor> {
+    ensure!(!cancel.is_cancelled(), "synthesis cancelled");
+    let (rows, k) = x.dims2()?;
+    let (inputs, channels, kernel) = w.dims3()?;
+    ensure!(
+        k > 0
+            && k == inputs
+            && channels > 0
+            && stride > 0
+            && stride.checked_mul(2) == Some(kernel)
+            && bias.dims1()? == channels,
+        "invalid upsampler weights"
+    );
+    let bias = bias.to_vec1::<f32>()?;
+    let n = rows.checked_mul(stride).context("upsampler too long")?;
+    let mut out = vec![0f32; n.checked_mul(channels).context("upsampler too large")?];
+    let width = channels * kernel;
+    // Two overlapping windows. Crop the right tail, never the left history.
+    let overlap = |col: &[f32], t: usize, row: &mut [f32]| {
+        let start = (t / stride) * width + t % stride;
+        for c in 0..channels {
+            let i = start + c * kernel;
+            let prev = if t >= stride {
+                col[i - width + stride]
+            } else {
+                0.
+            };
+            row[c] = prev + col[i] + bias[c];
+        }
+    };
+    const TILE: usize = 128;
+    // The last two stages fit in a single GEMM depth block. At most 129
+    // rows of column data (774 KiB) are live per job instead of a full map.
+    if matches!((k, channels, stride), (384, 192, 4) | (192, 96, 3))
+        && rows > TILE
+        && x.is_contiguous()
+        && w.is_contiguous()
+        && is_x86_feature_detected!("avx512f")
+    {
+        let (data, layout) = x.storage_and_layout();
+        let x = samples(&data, layout)?;
+        let (storage, layout) = w.storage_and_layout();
+        let weights = samples(&storage, layout)?;
+        out.par_chunks_mut(TILE * stride * channels)
+            .enumerate()
+            .try_for_each_init(
+                || Vec::with_capacity((TILE + 1) * width),
+                |col, (index, dst)| -> Result<()> {
+                    ensure!(!cancel.is_cancelled(), "synthesis cancelled");
+                    let history = usize::from(index > 0);
+                    let start = index * TILE - history;
+                    let count = history + dst.len() / (stride * channels);
+                    col.resize(count * width, 0.);
+                    project(
+                        &x[start * k..(start + count) * k],
+                        weights,
+                        col,
+                        k,
+                        width,
+                        Rhs::Upsample,
+                    )?;
+                    for (t, row) in dst.chunks_exact_mut(channels).enumerate() {
+                        overlap(col, t + history * stride, row);
+                    }
+                    Ok(())
+                },
+            )?;
+    } else {
+        let col = x.matmul(&w.flatten_from(1)?)?;
+        let (storage, layout) = col.storage_and_layout();
+        let col = samples(&storage, layout)?;
+        out.par_chunks_mut(channels)
+            .enumerate()
+            .for_each(|(t, row)| overlap(col, t, row));
+    }
+    Ok(Tensor::from_vec(out, (n, channels), &Device::Cpu)?)
 }
 
 struct SnakeBeta {
@@ -341,6 +420,8 @@ impl SnakeBeta {
 
 struct Residual<'a> {
     activation: SnakeBeta,
+    causal: Option<&'a Panels>,
+    pointwise: Option<&'a Panels>,
     weights: &'a [f32],
     bias: Vec<f32>,
     skip: &'a [f32],
@@ -356,7 +437,14 @@ impl Residual<'_> {
         }
         // The seven-tap input is no longer needed. Reuse its storage.
         let projected = &mut scratch[..tile.len()];
-        project(tile, self.weights, projected, channels, channels)?;
+        project(
+            tile,
+            self.weights,
+            projected,
+            channels,
+            channels,
+            Rhs::Conv(self.pointwise),
+        )?;
         let skip = &self.skip[start * channels..];
         for ((dst, src), x) in tile
             .chunks_mut(channels)
@@ -425,7 +513,14 @@ fn causal_tiles(
                     }
                 }
             }
-            project(col, weights, dst, width, outputs)?;
+            project(
+                col,
+                weights,
+                dst,
+                width,
+                outputs,
+                Rhs::Conv(residual.and_then(|r| r.causal)),
+            )?;
             for row in dst.chunks_mut(outputs) {
                 for (v, b) in row.iter_mut().zip(&bias) {
                     *v += b;
@@ -439,9 +534,22 @@ fn causal_tiles(
     Ok(Tensor::from_vec(out, (n, outputs), &Device::Cpu)?)
 }
 
-// Match Candle's F32 matmul with transposed weights, but parallelize over
+#[derive(Clone, Copy)]
+enum Rhs<'a> {
+    Conv(Option<&'a Panels>), // [n,k], optionally also packed in 32-column panels
+    Upsample,                 // [k,n]
+}
+
+// Match Candle's F32 matmul, but parallelize over
 // independent time tiles instead of dispatching a second Rayon job per GEMM.
-fn project(x: &[f32], weights: &[f32], dst: &mut [f32], k: usize, n: usize) -> Result<()> {
+fn project(
+    x: &[f32],
+    weights: &[f32],
+    dst: &mut [f32],
+    k: usize,
+    n: usize,
+    rhs: Rhs<'_>,
+) -> Result<()> {
     ensure!(
         n > 0 && k > 0 && !dst.is_empty() && dst.len() % n == 0,
         "invalid projection shape"
@@ -451,7 +559,12 @@ fn project(x: &[f32], weights: &[f32], dst: &mut [f32], k: usize, n: usize) -> R
         m.checked_mul(k) == Some(x.len()) && n.checked_mul(k) == Some(weights.len()),
         "invalid projection inputs"
     );
-    // SAFETY: the checks above cover the full contiguous [m,k], [n,k] and
+    let (cs, rs) = match rhs {
+        Rhs::Conv(Some(panels)) if panels.apply(x, dst, k, n) => return Ok(()),
+        Rhs::Conv(_) => (k, 1),
+        Rhs::Upsample => (1, n),
+    };
+    // SAFETY: the checks above cover the full contiguous [m,k], k*n and
     // [m,n] slices. Only the disjoint output is writable; the transposed
     // weight view swaps strides, not the underlying bounds.
     unsafe {
@@ -467,8 +580,8 @@ fn project(x: &[f32], weights: &[f32], dst: &mut [f32], k: usize, n: usize) -> R
             1,
             k as isize,
             weights.as_ptr(),
-            k as isize,
-            1,
+            cs as isize,
+            rs as isize,
             0.,
             1.,
             false,
@@ -500,11 +613,103 @@ mod tests {
     #[test]
     fn rejects_mismatched_slices_before_gemm() {
         let mut dst = [0.; 6];
-        assert!(project(&[1.; 8], &[1.; 12], &mut dst, 4, 0).is_err());
-        assert!(project(&[1.; 8], &[1.; 12], &mut dst, 4, 4).is_err());
-        assert!(project(&[1.; 7], &[1.; 12], &mut dst, 4, 3).is_err());
-        assert!(project(&[1.; 8], &[1.; 11], &mut dst, 4, 3).is_err());
-        assert!(project(&[], &[], &mut dst, usize::MAX, 3).is_err());
+        for rhs in [Rhs::Conv(None), Rhs::Upsample] {
+            assert!(project(&[1.; 8], &[1.; 12], &mut dst, 4, 0, rhs).is_err());
+            assert!(project(&[1.; 8], &[1.; 12], &mut dst, 4, 4, rhs).is_err());
+            assert!(project(&[1.; 7], &[1.; 12], &mut dst, 4, 3, rhs).is_err());
+            assert!(project(&[1.; 8], &[1.; 11], &mut dst, 4, 3, rhs).is_err());
+            assert!(project(&[], &[], &mut dst, usize::MAX, 3, rhs).is_err());
+        }
+    }
+
+    #[test]
+    fn panels_match_gemm_and_fall_back_on_partial_tiles() -> Result<()> {
+        let cpu = &Device::Cpu;
+        let odd = Tensor::zeros((97, 97, 7), DType::F32, cpu)?;
+        assert!(Panels::new(&odd)?.is_none());
+        let n = 96;
+        for taps in [1, 7] {
+            let k = n * taps;
+            let data: Vec<_> = (0..(n + 1) * k).map(|i| (i as f32 * 0.13).cos()).collect();
+            let w = Tensor::from_slice(&data, (n + 1, n, taps), cpu)?.narrow(0, 1, n)?;
+            let panels = Panels::new(&w)?;
+            if taps == 1 {
+                assert_eq!(panels.is_some(), is_x86_feature_detected!("avx512f"));
+            }
+            for m in [1, 7, 8, 9, 16, 32] {
+                let x: Vec<_> = (0..m * k).map(|i| (i as f32 * 0.73).sin()).collect();
+                let mut expected = vec![0.; m * n];
+                let mut actual = vec![f32::NAN; m * n];
+                if let Some(p) = &panels {
+                    assert_eq!(p.apply(&x, &mut actual, k, n), m % 8 == 0);
+                }
+                project(&x, &data[k..], &mut expected, k, n, Rhs::Conv(None))?;
+                project(
+                    &x,
+                    &data[k..],
+                    &mut actual,
+                    k,
+                    n,
+                    Rhs::Conv(panels.as_ref()),
+                )?;
+                assert!(
+                    actual
+                        .iter()
+                        .zip(expected)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{m} rows, {taps} taps"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn upsample_preserves_overlap_at_tile_boundaries() -> Result<()> {
+        let cpu = &Device::Cpu;
+        let cancel = CancellationToken::new();
+        for (channels, stride) in [(96, 3), (192, 4)] {
+            let k = channels * 2;
+            let kernel = stride * 2;
+            let w = Tensor::arange(0f32, (k * channels * kernel) as f32, cpu)?
+                .cos()?
+                .reshape((k, channels, kernel))?;
+            let bias = Tensor::arange(0f32, channels as f32, cpu)?.sin()?;
+            let b = bias.to_vec1::<f32>()?;
+            let x = Tensor::arange(0f32, (258 * k) as f32, cpu)?
+                .sin()?
+                .reshape((258, k))?;
+            for rows in [128, 129, 256, 257] {
+                let x = x.narrow(0, 1, rows)?;
+                let actual = upsample(&x, &w, &bias, stride, &cancel)?.to_vec2::<f32>()?;
+                let col = x.matmul(&w.flatten_from(1)?)?.to_vec2::<f32>()?;
+                assert_eq!(actual.len(), rows * stride);
+                for (t, row) in actual.iter().enumerate() {
+                    let r = t / stride;
+                    for c in 0..channels {
+                        let offset = c * kernel + t % stride;
+                        let prev = if r == 0 {
+                            0.
+                        } else {
+                            col[r - 1][offset + stride]
+                        };
+                        let expected = prev + col[r][offset] + b[c];
+                        assert_eq!(row[c].to_bits(), expected.to_bits(), "{t}, {c}");
+                    }
+                }
+            }
+            assert!(upsample(&x, &w, &bias, stride + 1, &cancel).is_err());
+            assert!(upsample(&x.narrow(1, 0, k - 1)?, &w, &bias, stride, &cancel).is_err());
+            let stopped = cancel.child_token();
+            stopped.cancel();
+            assert_eq!(
+                upsample(&x, &w, &bias, stride, &stopped)
+                    .unwrap_err()
+                    .to_string(),
+                "synthesis cancelled"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -515,6 +720,8 @@ mod tests {
         let w = (Tensor::arange(0f32, 28., cpu)?.reshape((2, 2, 7))? / 128.)?;
         let bias = Tensor::new(&[0.25f32, -0.5], cpu)?;
         let residual = Residual {
+            causal: None,
+            pointwise: None,
             activation: SnakeBeta {
                 alpha: vec![0.5, 2.],
                 beta: vec![0.75, 0.25],
@@ -568,6 +775,7 @@ mod tests {
         w.retain(|key, _| key.starts_with("decoder."));
         let original = Decoder12Hz::from_weights(&w, Default::default())?;
         let waveform = Waveform::load(&w)?;
+        eprintln!("{} packed residual projections", waveform.panels.len());
         let cancel = CancellationToken::new();
         assert!(waveform.decode(&[], &cancel).is_err());
         assert!(waveform.decode(&[vec![0; 15]], &cancel).is_err());
