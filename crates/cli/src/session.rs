@@ -3592,10 +3592,6 @@ impl Session {
         let mut observed_plan_boundary =
             deepseek_code_core::services::plan_approval::latest_boundary(&self.store.db, &self.id)?;
         let mut tool_started = std::collections::HashMap::<String, std::time::Instant>::new();
-        let mut tool_durations = std::collections::HashMap::<
-            String,
-            deepseek_code_core::db::message_repo::ToolTiming,
-        >::new();
         let mut tools = Vec::<message_repo::ToolCallRow>::new();
         // Notes added to approvals reach the model after the result and are
         // saved apart from it, as the user's words.
@@ -3737,7 +3733,7 @@ impl Session {
                         crate::compaction::emit_completion(cli.output_format, report)?;
                     } else if let Some(mut value) = event_json_with(&event, self.sdk_overrides.agent_progress_summaries) {
                         if let EngineEvent::ToolUseDone { tool_use_id, .. } = &event {
-                            if let Some(timing) = tool_durations.get(tool_use_id) { value["duration_ms"] = json!(timing.duration_ms); }
+                            if let Some(timing) = live_transcript.durations.get(tool_use_id) { value["duration_ms"] = json!(timing.duration_ms); }
                         }
                         emit_json(&value)?;
                     }
@@ -3820,7 +3816,7 @@ impl Session {
                         transcript.save_segment(&assistant_id, SegmentUpdate {
                             placement: SegmentPlacement::Before(&boundary_id), text: Some(&text), thinking: Some(&thinking_text),
                             tools: &tools, origins: Some(&live_transcript.origins), request_links: Some(&live_transcript.request_links),
-                            inputs: Some(&queued_inputs_by_tool),
+                            durations: Some(&live_transcript.durations), inputs: Some(&queued_inputs_by_tool), notes: Some(&approval_notes),
                             snapshots: Some(&Value::Array(snapshots.for_storage())), ..Default::default()
                         })?;
                         assistant_id = turn.resume_reset_segment(reserved)?;
@@ -3846,7 +3842,7 @@ impl Session {
                             tools: &tools,
                             origins: Some(&live_transcript.origins),
                             request_links: Some(&live_transcript.request_links),
-                            durations: Some(&tool_durations),
+                            durations: Some(&live_transcript.durations),
                             inputs: Some(&queued_inputs_by_tool),
                             notes: Some(&approval_notes),
                             snapshots: Some(&Value::Array(snapshots.for_storage())),
@@ -3858,7 +3854,6 @@ impl Session {
                         thinking_text.clear();
                         tools.clear();
                         snapshots.clear();
-                        tool_durations.clear();
                         approval_notes.clear();
                         queued_inputs_by_tool.clear();
                         live_transcript = BackgroundTranscript::default();
@@ -4152,9 +4147,6 @@ impl Session {
                         if let Some(index) = pending_inputs.iter().position(|pending| *pending == text) { pending_inputs.remove(index); }
                         progress.queued_delivered(&text);
                     },
-                    EngineEvent::ToolBodyDuration { tool_use_id, started_at_ms, duration_ms } => {
-                        tool_durations.insert(tool_use_id, deepseek_code_core::db::message_repo::ToolTiming { started_at_ms: Some(started_at_ms), duration_ms });
-                    },
                     EngineEvent::ToolUseStart { tool_use_id, tool_name, tool_input, display_title, .. } => {
                         tool_started.entry(tool_use_id.clone()).or_insert_with(std::time::Instant::now);
                         separate_text = true;
@@ -4180,8 +4172,8 @@ impl Session {
                         if matches!(tool_name.as_str(), "EnterPlanMode" | "ExitPlanMode") {
                             progress.set_permission_mode(self.permission_mode());
                         }
-                        let body_duration = tool_durations.get(&tool_use_id).map(|timing| std::time::Duration::from_millis(timing.duration_ms));
-                        if let Some(start) = tool_started.remove(&tool_use_id) { tool_durations.entry(tool_use_id.clone()).or_insert_with(|| {
+                        let body_duration = live_transcript.durations.get(&tool_use_id).map(|timing| std::time::Duration::from_millis(timing.duration_ms));
+                        if let Some(start) = tool_started.remove(&tool_use_id) { live_transcript.durations.entry(tool_use_id.clone()).or_insert_with(|| {
                             let elapsed = start.elapsed().as_millis() as u64;
                             deepseek_code_core::db::message_repo::ToolTiming { started_at_ms: Some(chrono::Utc::now().timestamp_millis() - elapsed as i64), duration_ms: elapsed }
                         }); }
@@ -4322,7 +4314,7 @@ impl Session {
                         transcript.save_segment(&assistant_id, SegmentUpdate {
                             placement: SegmentPlacement::Before(&boundary_id), text: Some(&text), thinking: Some(&thinking_text),
                             tools: &tools, origins: Some(&live_transcript.origins), request_links: Some(&live_transcript.request_links),
-                            inputs: Some(&queued_inputs_by_tool),
+                            durations: Some(&live_transcript.durations), inputs: Some(&queued_inputs_by_tool), notes: Some(&approval_notes),
                             snapshots: Some(&Value::Array(snapshots.for_storage())), ..Default::default()
                         })?;
                         assistant_id = turn.resume_reset_segment(reserved)?;
@@ -4351,7 +4343,7 @@ impl Session {
                             tools: &tools,
                             origins: Some(&live_transcript.origins),
                             request_links: Some(&live_transcript.request_links),
-                            durations: Some(&tool_durations),
+                            durations: Some(&live_transcript.durations),
                             inputs: Some(&queued_inputs_by_tool),
                             notes: Some(&approval_notes),
                             snapshots: Some(&Value::Array(snapshots.for_storage())),
@@ -4363,7 +4355,6 @@ impl Session {
                         thinking_text.clear();
                         tools.clear();
                         snapshots.clear();
-                        tool_durations.clear();
                         approval_notes.clear();
                         queued_inputs_by_tool.clear();
                         live_transcript = BackgroundTranscript::default();
@@ -4479,7 +4470,7 @@ impl Session {
             thinking: (!thinking_text.is_empty()).then_some(thinking_text.as_str()),
             tools: &tools, origins: Some(&live_transcript.origins),
             request_links: Some(&live_transcript.request_links),
-            durations: Some(&tool_durations), inputs: Some(&queued_inputs_by_tool),
+            durations: Some(&live_transcript.durations), inputs: Some(&queued_inputs_by_tool),
             notes: Some(&approval_notes), snapshots: Some(&Value::Array(snapshots.for_storage())),
             ..Default::default()
         })?;
@@ -4828,6 +4819,8 @@ struct BackgroundTranscript {
     origins: deepseek_code_core::services::tool_history::ToolOrigins,
     /// `tool_use_id -> (model_request_id, provider_call_id)` observed in this turn.
     request_links: deepseek_code_core::services::tool_history::ToolRequestLinks,
+    /// When each call's body ran. It arrives before the call's result.
+    durations: std::collections::HashMap<String, message_repo::ToolTiming>,
 }
 
 impl BackgroundTranscript {
@@ -4843,6 +4836,21 @@ impl BackgroundTranscript {
                 (request_id.clone(), Some(provider_call_id.clone())),
             );
             self.dirty = true;
+            return;
+        }
+        if let EngineEvent::ToolBodyDuration {
+            tool_use_id,
+            started_at_ms,
+            duration_ms,
+        } = event
+        {
+            self.durations.insert(
+                tool_use_id.clone(),
+                message_repo::ToolTiming {
+                    started_at_ms: Some(*started_at_ms),
+                    duration_ms: *duration_ms,
+                },
+            );
             return;
         }
         if matches!(
@@ -4882,11 +4890,21 @@ impl BackgroundTranscript {
         thinking: &str,
         tools: &[message_repo::ToolCallRow],
     ) -> Result<()> {
-        if !self.dirty { return Ok(()); }
-        history.save_live_segment(assistant_id, SegmentUpdate {
-            text: Some(text), thinking: Some(thinking), tools,
-            origins: Some(&self.origins), request_links: Some(&self.request_links), ..Default::default()
-        })?;
+        if !self.dirty {
+            return Ok(());
+        }
+        history.save_live_segment(
+            assistant_id,
+            SegmentUpdate {
+                text: Some(text),
+                thinking: Some(thinking),
+                tools,
+                origins: Some(&self.origins),
+                request_links: Some(&self.request_links),
+                durations: Some(&self.durations),
+                ..Default::default()
+            },
+        )?;
         self.dirty = false;
         Ok(())
     }
@@ -4988,6 +5006,14 @@ mod background_transcript_tests {
             output: "complete".into(),
             is_error: false,
         };
+        live.observe(
+            &EngineEvent::ToolBodyDuration {
+                tool_use_id: "call".into(),
+                started_at_ms: 5,
+                duration_ms: 7,
+            },
+            &mut tools,
+        );
         live.observe(&done, &mut tools);
         live.observe(&done, &mut tools);
         live.flush(&history,
@@ -5000,6 +5026,8 @@ mod background_transcript_tests {
         assert!(!live.dirty);
         shard.read(|r| {
                 let calls = r.tools(&assistant)?;
+                // Stored with the result: a killed worker never reaches turn end.
+                assert_eq!(r.tool_duration(&format!("{assistant}:call"))?, Some(7));
                 assert_eq!(calls.len(), 1);
                 assert_eq!(calls[0].id, format!("{assistant}:call"));
                 assert_eq!(calls[0].output.as_deref(), Some("complete"));

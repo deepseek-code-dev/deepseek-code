@@ -2,6 +2,9 @@
 #[path = "../support/tool_loading.rs"]
 mod tool_loading;
 
+#[path = "../../../core/tests/support/session_sql.rs"]
+mod fixture_sql;
+use fixture_sql::FixtureSql;
 use axum::{extract::State, routing::post, Json, Router};
 use deepseek_code_core::{
     runtime::{RuntimePaths, SessionStore},
@@ -1023,6 +1026,102 @@ fn request_tool_names(body: &Value) -> Vec<String> {
                 .map(str::to_owned)
         })
         .collect()
+}
+
+/// A compaction inside a turn closes the assistant message. The calls made
+/// before it keep their timing like those of a message that ends normally.
+#[tokio::test]
+async fn calls_before_a_compaction_inside_the_turn_keep_their_timing() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let paths = RuntimePaths::new(temp.path().join("data")).unwrap();
+    let store = SessionStore::new(paths.open_database().unwrap());
+    let session = store.create(&workspace, "fixture", "cli-runtime").unwrap();
+    let main = Arc::new(Mutex::new(0));
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post({
+            let main = main.clone();
+            move |Json(body): Json<Value>| async move {
+                // Summary requests may carry the turn's tools; their last
+                // message tells them apart.
+                let last = body["messages"].as_array().unwrap().last().unwrap().to_string();
+                let summary = last.contains("Summarize the supplied conversation")
+                    || last.contains("continuation summary");
+                let step = if summary {
+                    0
+                } else {
+                    let mut main = main.lock().unwrap();
+                    *main += 1;
+                    *main
+                };
+                let call = |name: &str, args: Value| {
+                    json!({"tool_calls":[{"index":0,"id":format!("call-{step}"),"type":"function","function":{"name":name,"arguments":args.to_string()}}]})
+                };
+                let (delta, reason) = match step {
+                    0 => (json!({"content":"SUMMARY"}), "stop"),
+                    1 => (call("Glob", json!({"pattern":"*"})), "tool_calls"),
+                    2 => (call("Glob", json!({"pattern":"*.md"})), "tool_calls"),
+                    _ => (json!({"content":"finished"}), "stop"),
+                };
+                let used = if step == 1 { 990_000 } else { 1_000 };
+                (
+                    [("content-type", "text/event-stream")],
+                    format!(
+                        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                        json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]}),
+                        json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}],
+                            "usage":{"prompt_tokens":used,"completion_tokens":5,"total_tokens":used + 5}})
+                    ),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let executable = temp.path().join(if cfg!(windows) {
+        "compact-timing.exe"
+    } else {
+        "compact-timing"
+    });
+    crate::test_executable::copy(test_cli_executable(), &executable).unwrap();
+    let host = worker::ensure_worker(&paths.data_dir, &executable, &session, &workspace)
+        .await
+        .unwrap();
+    let _cleanup = Cleanup(vec![host.supervisor_pid.unwrap()]);
+    let id = submit(&host, &endpoint, "finish the task", "deepseek-flash", 256).await;
+    let job = completed(&paths.data_dir, &id).await;
+    assert_eq!(job.status, "completed", "{:?}", job.error);
+    let (boundaries, calls): (i64, Vec<(String, Option<i64>)>) = store
+        .db
+        .shard_sql(&session, |conn| -> rusqlite::Result<_> {
+            let boundaries = conn.query_row(
+                "SELECT COUNT(*) FROM deepseek_code_messages WHERE is_compact_boundary=1",
+                [],
+                |row| row.get(0),
+            )?;
+            let mut rows = conn.prepare(
+                "SELECT c.name,t.duration_ms FROM deepseek_code_tool_calls c
+                 LEFT JOIN deepseek_code_tool_call_timings t ON t.tool_call_id=c.id ORDER BY c.rowid",
+            )?;
+            let calls = rows
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((boundaries, calls))
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(boundaries, 1, "{calls:?}");
+    let names: Vec<_> = calls.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["Glob", "Glob"]);
+    assert!(
+        calls.iter().all(|(_, duration)| duration.is_some()),
+        "{calls:?}"
+    );
+    worker::shutdown(&paths.data_dir, &session).await.unwrap();
+    server.abort();
 }
 
 /// A live terminal does not run the turn itself: `worker_frontend::turn`

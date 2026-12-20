@@ -4,7 +4,7 @@ use std::time::Instant;
 
 /// When one tool body ran.
 #[derive(Clone, Copy)]
-pub(super) struct BodyTime {
+pub(in crate::native_engine) struct BodyTime {
     started_at_ms: i64,
     elapsed: Duration,
 }
@@ -25,7 +25,7 @@ impl BodyTime {
     }
 }
 
-async fn timed<T>(run: impl std::future::Future<Output = T>) -> (T, BodyTime) {
+pub(in crate::native_engine) async fn timed<T>(run: impl std::future::Future<Output = T>) -> (T, BodyTime) {
     let start = Instant::now();
     let result = run.await;
     (result, BodyTime::since(start))
@@ -243,7 +243,7 @@ impl ToolLoopExecutor {
         results
     }
 
-    async fn emit_tool_body_duration(&self, id: &str, time: BodyTime) {
+    pub(in crate::native_engine) async fn emit_tool_body_duration(&self, id: &str, time: BodyTime) {
         let _ = self
             .event_tx
             .send(EngineEvent::ToolBodyDuration {

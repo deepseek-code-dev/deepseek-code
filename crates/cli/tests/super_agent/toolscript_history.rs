@@ -97,9 +97,10 @@ fn snapshot(data: &Path, session: &str) -> Vec<Value> {
     .unwrap();
     conn.busy_timeout(Duration::from_secs(5)).unwrap();
     let mut stmt = conn.prepare(
-        "SELECT t.id, t.message_id, t.name, t.input, t.output, t.is_error, o.parent_tool_call_id, o.sequence \
+        "SELECT t.id, t.message_id, t.name, t.input, t.output, t.is_error, o.parent_tool_call_id, o.sequence, d.duration_ms \
          FROM deepseek_code_tool_calls t JOIN deepseek_code_messages m ON m.id=t.message_id \
          LEFT JOIN deepseek_code_tool_call_origins o ON o.tool_call_id=t.id \
+         LEFT JOIN deepseek_code_tool_call_timings d ON d.tool_call_id=t.id \
          WHERE m.conversation_id=?1 ORDER BY t.id",
     ).unwrap();
     let rows = stmt.query_map([session], |row| {
@@ -107,7 +108,8 @@ fn snapshot(data: &Path, session: &str) -> Vec<Value> {
             "id": row.get::<_, String>(0)?, "assistant": row.get::<_, String>(1)?,
             "name": row.get::<_, String>(2)?, "input": row.get::<_, Option<String>>(3)?,
             "output": row.get::<_, Option<String>>(4)?, "is_error": row.get::<_, bool>(5)?,
-            "parent": row.get::<_, Option<String>>(6)?, "sequence": row.get::<_, Option<i64>>(7)?
+            "parent": row.get::<_, Option<String>>(6)?, "sequence": row.get::<_, Option<i64>>(7)?,
+            "duration_ms": row.get::<_, Option<i64>>(8)?
         }))
     }).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
     let violations: usize = conn
@@ -319,6 +321,7 @@ async fn cli_toolscript_repeated_calls_keep_history_across_model_rounds_and_reop
         for (index, child) in children.iter().enumerate() {
             assert_eq!(child["assistant"], parent["assistant"]);
             assert_eq!(child["sequence"], index + 1);
+            assert!(child["duration_ms"].is_i64(), "{child}");
             let inner = child["id"].as_str().unwrap().split_once(':').unwrap().1;
             let args: Value = serde_json::from_str(child["input"].as_str().unwrap()).unwrap();
             assert!(starts.contains(

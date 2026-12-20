@@ -1075,7 +1075,8 @@ async fn run_script(directory: &Path, spec: &JobSpec, state: &mut JobState) -> R
         let mut rows: Vec<crate::db::message_repo::ToolCallRow> = Vec::new();
         let mut origins = ToolOrigins::new();
         let mut arguments: HashMap<String, String> = HashMap::new();
-        let mut flushed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut durations = HashMap::new();
+        let mut flushed = HashMap::new();
         // A history or log write that fails must stop further side effects and
         // make the job fail; it must never be reported as a success.
         let fail = |message: String| {
@@ -1107,10 +1108,30 @@ async fn run_script(directory: &Path, spec: &JobSpec, state: &mut JobState) -> R
                 fail(format!("Could not write the job log: {error}"));
             }
             tool_history::apply_event(&mut rows, &mut origins, &mut arguments, &event);
+            // Arrives before the call's result, which writes both.
+            if let EngineEvent::ToolBodyDuration {
+                tool_use_id,
+                started_at_ms,
+                duration_ms,
+            } = &event
+            {
+                durations.insert(
+                    tool_use_id.clone(),
+                    crate::db::message_repo::ToolTiming {
+                        started_at_ms: Some(*started_at_ms),
+                        duration_ms: *duration_ms,
+                    },
+                );
+            }
             if let Some((history, assistant)) = &persist {
-                if let Err(error) =
-                    flush_rows(history, assistant, &rows, &origins, &mut flushed)
-                {
+                if let Err(error) = flush_rows(
+                    history,
+                    assistant,
+                    &rows,
+                    &origins,
+                    &durations,
+                    &mut flushed,
+                ) {
                     fail(format!("Could not persist nested tool history: {error:#}"));
                 }
             }
@@ -1626,14 +1647,35 @@ fn render(event: &EngineEvent) -> String {
 fn flush_rows(
     history:&crate::db::session_store::ExecutorHistory,
     assistant:&str,rows:&[crate::db::message_repo::ToolCallRow],origins:&ToolOrigins,
-    flushed:&mut std::collections::HashSet<String>,
-)->Result<()>{
-    let pending:Vec<_>=rows.iter().filter(|r|origins.contains_key(&r.id) && (!flushed.contains(&r.id)||r.output.is_some())).cloned().collect();
-    if !pending.is_empty(){
-        history.save_segment(assistant,crate::db::session_store::SegmentUpdate {
-            tools:&pending,origins:Some(origins),..Default::default()
-        })?;
-        flushed.extend(pending.into_iter().map(|r|r.id));
+    durations:&HashMap<String,crate::db::message_repo::ToolTiming>,
+    // Whether the stored row already has its result. A finished row is written
+    // once; rewriting every result on each event grows with the square of the calls.
+    flushed: &mut HashMap<String, bool>,
+) -> Result<()> {
+    let pending: Vec<_> = rows
+        .iter()
+        .filter(|r| {
+            origins.contains_key(&r.id)
+                && flushed
+                    .get(&r.id)
+                    .is_none_or(|finished| !finished && r.output.is_some())
+        })
+        .cloned()
+        .collect();
+    if !pending.is_empty() {
+        history.save_segment(
+            assistant,
+            crate::db::session_store::SegmentUpdate {
+                tools: &pending,
+                origins: Some(origins),
+                durations: Some(durations),
+                ..Default::default()
+            },
+        )?;
+        flushed.extend(pending.into_iter().map(|r| {
+            let finished = r.output.is_some();
+            (r.id, finished)
+        }));
     }
     Ok(())
 }
@@ -2191,20 +2233,58 @@ mod j2_tests {
             w.set_setting(PERMISSIONS,&HashMap::from([("Bash".into(),crate::permissions::rules::PermissionAction::Deny)]))?;
             w.append("assistant","")
         })?;
-        let address=selected.address();
-        let history=stores.job_history(selected.id(),Some(&address))?;
-        assert_eq!(read_permission_snapshot(root.path(),root.path(),&history,selected.id())?.rules.get("Bash"),Some(&crate::permissions::rules::PermissionAction::Deny));
-        let mut flushed=Default::default();
-        let mut origins=ToolOrigins::new();
-        origins.insert("nested".into(),("parent".into(),0));
-        let rows=[crate::db::message_repo::ToolCallRow{id:"nested".into(),message_id:message.clone(),name:"Read".into(),input:None,output:Some("done".into()),is_error:false,sort_order:0}];
-        flush_rows(&history,&message,&rows,&origins,&mut flushed)?;
+        let address = selected.address();
+        let history = stores.job_history(selected.id(), Some(&address))?;
+        assert_eq!(
+            read_permission_snapshot(root.path(), root.path(), &history, selected.id())?
+                .rules
+                .get("Bash"),
+            Some(&crate::permissions::rules::PermissionAction::Deny)
+        );
+        let mut flushed = HashMap::new();
+        let durations = HashMap::from([(
+            "nested".to_owned(),
+            crate::db::message_repo::ToolTiming {
+                started_at_ms: Some(5),
+                duration_ms: 7,
+            },
+        )]);
+        let mut origins = ToolOrigins::new();
+        origins.insert("nested".into(), ("parent".into(), 0));
+        let rows = [crate::db::message_repo::ToolCallRow {
+            id: "nested".into(),
+            message_id: message.clone(),
+            name: "Read".into(),
+            input: None,
+            output: Some("done".into()),
+            is_error: false,
+            sort_order: 0,
+        }];
+        flush_rows(
+            &history,
+            &message,
+            &rows,
+            &origins,
+            &durations,
+            &mut flushed,
+        )?;
+        let call = format!("{message}:nested");
+        assert_eq!(selected.read(|r| Ok(r.tool_duration(&call)?))?, Some(7));
+        assert_eq!(flushed.get("nested"), Some(&true));
         selected.delete()?;
-        stores.create("original",Default::default())?;
-        assert!(stores.job_history("original",Some(&address)).is_err());
-        assert!(stores.job_history("original",None).is_err());
-        assert!(read_permission_snapshot(root.path(),root.path(),&history,"original").is_err());
-        assert!(flush_rows(&history,&message,&rows,&origins,&mut flushed).is_err());
+        stores.create("original", Default::default())?;
+        assert!(stores.job_history("original", Some(&address)).is_err());
+        assert!(stores.job_history("original", None).is_err());
+        assert!(read_permission_snapshot(root.path(), root.path(), &history, "original").is_err());
+        assert!(flush_rows(
+            &history,
+            &message,
+            &rows,
+            &origins,
+            &durations,
+            &mut HashMap::new()
+        )
+        .is_err());
         Ok(())
     }
 

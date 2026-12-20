@@ -139,7 +139,9 @@ pub(crate) async fn with_summary_fallback<T>(
     if !eligible {
         return Err(error);
     }
-    tracing::info!(%error, "Trying summary compaction on the same provider");
+    tracing::warn!(
+        "Native compaction failed, trying summary compaction on the same provider: {error:#}"
+    );
     summary.await.map_err(|summary| {
         let reason = |error: &anyhow::Error| match find_failure(error).and_then(|f| f.status()) {
             Some(status) => format!("HTTP {status}"),

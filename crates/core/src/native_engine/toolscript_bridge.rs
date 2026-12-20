@@ -13,6 +13,7 @@
 //! bounded channels; no QuickJS handle leaves its thread and there is no
 //! `unsafe Send/Sync`.
 
+use super::calls::{timed, BodyTime};
 use super::*;
 use crate::toolscript::{
     Cancellation, ToolCallError, ToolCallHandler, ToolCallRequest, ToolScriptEngine,
@@ -167,6 +168,8 @@ struct Slot {
     /// known, e.g. a PreToolUse rewrite that turns Bash into a managed
     /// background task.
     rejected: Option<String>,
+    /// When a call answered during prepare ran; other bodies report their own.
+    inline_time: Option<BodyTime>,
     /// The JS promise disappeared (settled script, per-call timeout or
     /// cancellation) before this slot reached its body.
     abandoned: bool,
@@ -174,7 +177,7 @@ struct Slot {
 
 enum BodyResult {
     Finished(Value, String, bool),
-    Ran(Result<Value>),
+    Ran(Result<Value>, BodyTime),
     Abandoned,
 }
 
@@ -182,8 +185,8 @@ impl std::fmt::Debug for BodyResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             BodyResult::Finished(_, output, failed) => write!(f, "Finished({failed}: {output})"),
-            BodyResult::Ran(Ok(value)) => write!(f, "Ran(ok: {value})"),
-            BodyResult::Ran(Err(error)) => write!(f, "Ran(err: {error})"),
+            BodyResult::Ran(Ok(value), _) => write!(f, "Ran(ok: {value})"),
+            BodyResult::Ran(Err(error), _) => write!(f, "Ran(err: {error})"),
             BodyResult::Abandoned => write!(f, "Abandoned"),
         }
     }
@@ -475,6 +478,7 @@ impl ToolLoopExecutor {
                 concurrent,
                 step: None,
                 rejected: None,
+                inline_time: None,
                 abandoned: false,
             });
         }
@@ -621,6 +625,7 @@ impl ToolLoopExecutor {
                         }
                     }
                     slot.pre_contexts = prepared.pre_contexts;
+                    slot.inline_time = Some(prepared.inline_duration);
                     slot.step = Some(prepared.step);
                     // A PreToolUse hook may rewrite the input after the initial
                     // name/argument check. Revalidate the effective arguments
@@ -688,7 +693,7 @@ impl ToolLoopExecutor {
                         // produces any effect.
                         biased;
                         _ = &mut alive => BodyResult::Abandoned,
-                        result = run => BodyResult::Ran(result),
+                        (result, time) = timed(run) => BodyResult::Ran(result, time),
                     }
                 }),
             ));
@@ -756,7 +761,7 @@ impl ToolLoopExecutor {
                     BodyResult::Finished(result.0, result.1, result.2)
                 }
                 Some(CallStep::Builtin(..)) => match bodies[index].take() {
-                    Some(body @ BodyResult::Ran(_)) => body,
+                    Some(body @ BodyResult::Ran(..)) => body,
                     _ => BodyResult::Abandoned,
                 },
                 None => BodyResult::Abandoned,
@@ -771,6 +776,9 @@ impl ToolLoopExecutor {
                         .send(Err(ToolCallError::new("cancelled", message)));
                 }
                 BodyResult::Finished(actual, output, failed) => {
+                    if let Some(time) = slot.inline_time {
+                        self.emit_tool_body_duration(&slot.occurrence, time).await;
+                    }
                     let contexts = slot.pre_contexts.take();
                     let (actual, output, failed) = self
                         .complete_tool_call_with(
@@ -783,7 +791,8 @@ impl ToolLoopExecutor {
                     self.reply_after_completion(slot, actual, output, failed)
                         .await;
                 }
-                BodyResult::Ran(result) => {
+                BodyResult::Ran(result, time) => {
+                    self.emit_tool_body_duration(&slot.occurrence, time).await;
                     let (output, failed) =
                         self.finish_builtin(&slot.name, &slot.effective, &slot.occurrence, result);
                     let contexts = slot.pre_contexts.take();
@@ -892,6 +901,7 @@ mod abandoned_body_tests {
             concurrent: false,
             step: Some(CallStep::Builtin(input, true)),
             rejected: None,
+            inline_time: None,
             abandoned: false,
         }];
         let (bodies, interrupted) = executor.run_bodies(&mut slots, &Cancellation::new()).await;
@@ -969,6 +979,7 @@ mod abandoned_body_tests {
             concurrent: false,
             step: Some(CallStep::Builtin(input, true)),
             rejected: None,
+            inline_time: None,
             abandoned: false,
         }];
         let barrier_root = root.to_path_buf();
