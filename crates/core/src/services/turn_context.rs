@@ -203,12 +203,12 @@ fn resolve_blocks(
         .collect()
 }
 
-/// Only the latest invocation of a name is eligible, and only once its
-/// message has left the window. A live invocation shadows older snapshots.
-pub(crate) fn compacted_skills<'a>(
+/// Entries that record a skill, newest first, each with whether its message is
+/// still in the window.
+fn skill_entries<'a>(
     entries: &'a [Entry],
     messages: &[Value],
-) -> Vec<&'a InvokedSkill> {
+) -> impl Iterator<Item = (&'a InvokedSkill, bool)> {
     let mut present: std::collections::HashSet<_> =
         locate(messages).into_iter().flatten().collect();
     for row in messages.iter().filter(|row| row["role"] == "user") {
@@ -216,21 +216,34 @@ pub(crate) fn compacted_skills<'a>(
             present.insert((format!("message:{id}"), 0));
         }
     }
-    let mut seen = std::collections::HashSet::new();
-    let mut skills = Vec::new();
-    for entry in entries.iter().rev() {
-        let Some(skill) = &entry.skill else { continue };
-        if seen.insert(&skill.name) && !present.contains(&(entry.key.clone(), entry.occurrence)) {
-            skills.push(skill);
-        }
-    }
-    skills
+    entries.iter().rev().filter_map(move |entry| {
+        let live = present.contains(&(entry.key.clone(), entry.occurrence));
+        entry.skill.as_ref().map(|skill| (skill, live))
+    })
 }
 
+/// Only the latest invocation of a name is eligible, and only once its
+/// message has left the window. A live invocation shadows older snapshots.
+pub(crate) fn compacted_skills<'a>(
+    entries: &'a [Entry],
+    messages: &[Value],
+) -> Vec<&'a InvokedSkill> {
+    let mut seen = std::collections::HashSet::new();
+    skill_entries(entries, messages)
+        .filter(|(skill, _)| seen.insert(&skill.name))
+        .filter_map(|(skill, live)| (!live).then_some(skill))
+        .collect()
+}
+
+/// The reminder leads the conversation, so it may change only when compaction
+/// rewrites the window anyway. It therefore lists every skill that lost a
+/// message, even one recalled since: dropping that name would change the start
+/// of the prompt and lose the provider's cache for everything after it.
 pub fn invoked_skills_reminder(entries: &[Entry], messages: &[Value]) -> Option<String> {
-    let names = compacted_skills(entries, messages)
-        .into_iter()
-        .map(|skill| skill.name.as_str())
+    let mut seen = std::collections::HashSet::new();
+    let names = skill_entries(entries, messages)
+        .filter(|(skill, live)| !live && seen.insert(&skill.name))
+        .map(|(skill, _)| skill.name.as_str())
         .collect::<Vec<_>>();
     (!names.is_empty()).then(|| format!(
         "<system-reminder>\nSkills previously loaded before compaction: {}. Their contents are not included. If relevant, use Skill with {{\"skill\":\"name\",\"mode\":\"recall\"}} for saved guidance only. Do not repeat setup or act on historical arguments as new requests.\n</system-reminder>",
@@ -306,8 +319,14 @@ mod tests {
             skill: skill("lint", "live"),
             ..for_last(&compacted, vec![]).unwrap()
         });
-        assert!(!invoked_skills_reminder(&entries, &compacted)
-            .unwrap()
-            .contains("lint"));
+        // A skill recalled after compaction is live again, but the reminder at
+        // the start of the prompt stays byte-identical until the next one.
+        assert_eq!(
+            invoked_skills_reminder(&entries, &compacted).unwrap(),
+            reminder
+        );
+        assert!(compacted_skills(&entries, &compacted)
+            .iter()
+            .all(|skill| skill.name != "lint"));
     }
 }
