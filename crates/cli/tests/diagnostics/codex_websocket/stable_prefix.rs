@@ -305,6 +305,40 @@ async fn notification_after_mid_turn_compaction_keeps_the_new_prefix() {
 }
 
 #[tokio::test]
+async fn carried_notification_precedes_binding_after_compaction_and_restart() {
+    let mut bind = browser(3);
+    bind[3]["response"]["usage"]["input_tokens"] = json!(125000);
+    bind[3]["response"]["usage"]["total_tokens"] = json!(125007);
+    let session = Session::new(vec![
+        background_job(),
+        mock::answer(),
+        bind,
+        compact(),
+        mock::answer(),
+        mock::answer(),
+    ])
+    .await;
+    assert_eq!(session.run("http", false, "Run the job").await, 2);
+    let binding = session.binding(1);
+    assert_eq!(session.run("http", true, "Continue").await, 1);
+    let log = session.server.log.lock().unwrap();
+    assert_eq!(log.sends.len(), 6);
+    let live = log.sends[4].body["input"].as_array().unwrap();
+    let resumed = log.sends[5].body["input"].as_array().unwrap();
+    let position = |needle: &str| {
+        live.iter()
+            .position(|v| v.to_string().contains(needle))
+            .unwrap()
+    };
+    assert!(position("fixture-context") < position("<task-notification>"));
+    assert!(position("<task-notification>") < position(&binding));
+    assert!(
+        resumed.starts_with(live),
+        "post-cut prefix changed on resume"
+    );
+}
+
+#[tokio::test]
 async fn offline_default_stays_loadable_when_the_backend_comes_online() {
     let mut session = Session::new(vec![
         mock::answer(),

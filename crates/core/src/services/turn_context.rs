@@ -105,6 +105,20 @@ pub const AFTER_MESSAGE: &str = "after-message:";
 /// Key prefix for the continuation sent right after a native compaction
 /// window, by the boundary message id.
 pub const AFTER_BOUNDARY: &str = "after-boundary:";
+/// A carried notification can survive multiple cuts. Only replay reminders
+/// that followed this copy of the notification, not those at earlier cuts.
+pub const AFTER_DELIVERY: &str = "after-delivery:";
+
+pub(crate) fn user_anchor(messages: &[Value], row: &Value) -> Option<String> {
+    if row["role"] != "user" {
+        return None;
+    }
+    if let Some(id) = row["_delivery_id"].as_str() {
+        let boundary = messages.first()?["id"].as_str()?;
+        return Some(format!("{AFTER_DELIVERY}{boundary}:{id}"));
+    }
+    row["id"].as_str().map(|id| format!("{AFTER_MESSAGE}{id}"))
+}
 
 /// An entry recording host reminders that a request carried after one row.
 /// Replaying it puts the same reminders back in the same place, so the next

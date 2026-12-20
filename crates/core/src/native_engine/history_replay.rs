@@ -906,22 +906,19 @@ impl ToolLoopExecutor {
         *window = self
             .render_canonical_history(&self.messages, encode)?
             .wire_rows;
-        // A binding reminder after the cut belongs to the new window, not
-        // the now-compacted tool batch. Replay it after the continuation cue.
+        // The continuation precedes carried notifications. A binding sent
+        // now follows the entire rebuilt window, including those notices.
         let anchor = self
             .messages
             .iter()
             .rev()
-            .find(|row| row["origin"] != "compaction_git" && row["_delivery_id"].is_null())
+            .find(|row| row["origin"] != "compaction_git")
             .and_then(|row| {
-                use crate::services::turn_context::{AFTER_BOUNDARY, AFTER_MESSAGE};
-                let id = row["id"].as_str()?;
+                use crate::services::turn_context::{user_anchor, AFTER_BOUNDARY};
                 if row["provider_content"]["compaction"] == true {
-                    Some(format!("{AFTER_BOUNDARY}{id}"))
-                } else if row["role"] == "user" {
-                    Some(format!("{AFTER_MESSAGE}{id}"))
+                    row["id"].as_str().map(|id| format!("{AFTER_BOUNDARY}{id}"))
                 } else {
-                    None
+                    user_anchor(&self.messages, row)
                 }
             });
         self.anchor_reminders(anchor, window.len());

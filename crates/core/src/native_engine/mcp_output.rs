@@ -148,14 +148,27 @@ impl McpOutput {
     }
 
     pub fn load(conn: &Connection, session: &str, id: &str, display: &str) -> Result<Option<Self>> {
+        Ok(Self::load_with_message(conn, session, id, display)?.map(|(output, _)| output))
+    }
+
+    fn load_with_message(
+        conn: &Connection,
+        session: &str,
+        id: &str,
+        display: &str,
+    ) -> Result<Option<(Self, Option<String>)>> {
         // The caller can be holding the durable provider preview or the display
         // text. Bind either spelling to this occurrence's original sidecar.
-        let row=conn.query_row("SELECT coalesce(s.model_content_json,s.content_json),s.metadata_json,s.model_content_json IS NOT NULL,t.name
+        let row = conn.query_row(
+            "SELECT coalesce(s.model_content_json,s.content_json),s.metadata_json,s.model_content_json IS NOT NULL,t.name,t.message_id
             FROM deepseek_code_mcp_tool_outputs s LEFT JOIN deepseek_code_tool_calls t ON t.id=s.tool_use_id AND t.output=s.display_text
               AND EXISTS (SELECT 1 FROM deepseek_code_messages m WHERE m.id=t.message_id AND m.conversation_id=s.conversation_id)
             WHERE s.conversation_id=?1 AND s.tool_use_id=?2 AND (s.display_text=?3 OR t.model_output=?3)",
-            params![session,id,display],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,bool>(2)?,r.get::<_,Option<String>>(3)?))).optional()?;
-        row.map(|(content, metadata, stored, name)| {
+            params![session, id, display],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?,
+                r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?)),
+        ).optional()?;
+        row.map(|(content, metadata, stored, name, message_id)| {
             let mut content = serde_json::from_str(&content)?;
             if !stored {
                 if let Some(name) = name {
@@ -168,12 +181,13 @@ impl McpOutput {
                 }
             }
             repair_images(&mut content);
-            Ok(Self {
+            let output = Self {
                 content,
                 metadata: serde_json::from_str(&metadata)?,
                 model_content: None,
                 display_body: Some(display.to_owned()),
-            })
+            };
+            Ok((output, message_id))
         })
         .transpose()
     }
@@ -420,10 +434,19 @@ pub(crate) fn restore_history(
                 crate::db::model_results::result_occurrence(&message, "tool_call_id"),
                 message["content"].as_str(),
             ) {
-                if let Some(content) = McpOutput::load(conn, session, id, display)? {
-                    let parts = content.openai_images(id);
+                if let Some((content, message_id)) =
+                    McpOutput::load_with_message(conn, session, id, display)?
+                {
+                    // The live loop labels images with the invocation, before
+                    // storage qualifies it with the owning message's ID.
+                    let invocation = message_id
+                        .as_deref()
+                        .and_then(|owner| id.strip_prefix(owner)?.strip_prefix(':'))
+                        .filter(|suffix| suffix.starts_with("inv-"))
+                        .unwrap_or(id);
+                    let parts = content.openai_images(invocation);
                     if !parts.is_empty() {
-                        images.push((id.to_owned(), parts));
+                        images.push((invocation.to_owned(), parts));
                     }
                     message["content"] = json!(content.openai_text());
                 }
@@ -580,6 +603,32 @@ mod tests {
         )
         .unwrap();
         conn
+    }
+
+    #[test]
+    fn qualified_tool_images_keep_the_live_invocation_label() {
+        let conn = setup_sidecar_db();
+        conn.execute_batch(
+            "INSERT INTO deepseek_code_messages VALUES ('owner','session');
+             INSERT INTO deepseek_code_tool_calls VALUES ('owner:inv-turn-1','owner','Read','image',NULL);",
+        )
+        .unwrap();
+        let output = McpOutput::from_transport(
+            &json!({"content":[{"type":"image","mimeType":"image/png","data":PNG}]}),
+        )
+        .unwrap();
+        output
+            .save(&conn, "session", "owner:inv-turn-1", "image", false)
+            .unwrap();
+        let mut history = vec![json!({"role":"tool", "tool_call_id":"wire",
+            "_tool_occurrence_id":"owner:inv-turn-1", "content":"image"})];
+        restore_history(&mut history, &conn, "session").unwrap();
+        assert_eq!(
+            history[1]["content"],
+            json!(output.openai_images("inv-turn-1"))
+        );
+        restore_history(&mut history, &conn, "session").unwrap();
+        assert_eq!(history.len(), 2);
     }
 
     #[test]

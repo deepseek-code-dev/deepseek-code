@@ -671,6 +671,8 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 
 `cargo test --locked -p deepseek-code-cli --test diagnostics stable_prefix::`：用真实 dcl、模拟 dsb 和 Responses 服务检查首次绑定及后台任务唤醒。WebSocket 后续请求只发新增输入和 `previous_response_id`；HTTP 发送完整历史，已有前缀不变。比较 `instructions`、工具定义、Deep 规则和已有输入；另查恢复及原生压缩后绑定提示在末尾，只有一次 `start`。
 
+后台通知唤醒的回合内触发原生压缩，再重启 `--resume`，逐项核对压缩后首个 HTTP 请求的完整 `input` 仍为前缀。续接提示在保留通知前，绑定在通知后。core `--lib -- reminder_follows_the_last_delivery qualified_tool_images` 验证新到通知后的提醒不丢、同一通知跨两次压缩不带回旧提醒，图片标题不增加数据库消息 ID。
+
 ### H2. web-fetch 子代理
 
 1. `cargo test --locked -p deepseek-code-core --lib -- services::agents customization web_fetch` 和 `cargo test --locked -p deepseek-code-core --test agent_memory delegation::web_fetch_agent`：主会话默认请求直接带 `WebFetch`，也可选择委派；`explore`、`plan`、`guide`、`web-fetch` 的首个请求直接带有它；`web-fetch` 只有这一个工具，未传 `run_in_background` 时在同一轮返回答案，传 `true` 时仍在后台运行。

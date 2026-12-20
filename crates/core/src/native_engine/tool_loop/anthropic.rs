@@ -88,7 +88,7 @@ impl ToolLoopExecutor {
                     );
                 }
                 // The rebuilt window ends at the saved history's last row.
-                let anchor = (iteration == 0).then(|| self.turn_start_anchor()).flatten();
+                let anchor = self.turn_start_anchor();
                 self.anchor_reminders(anchor, conversation_messages.len());
             } else if !queued.is_empty() || !peers.is_empty() {
                 // Append queued/background notifications and peer messages in place
@@ -109,9 +109,13 @@ impl ToolLoopExecutor {
                 for peer in &peers {
                     conversation_messages.push(AnthropicMessage {
                         role: "user".into(),
-                        content: AnthropicContent::Text(peer.clone()),
+                        content: AnthropicContent::Text(peer.text.clone()),
                     });
                 }
+                self.anchor_after_input(
+                    peers.last().or(queued.last()),
+                    conversation_messages.len(),
+                );
             }
             let durable_len = conversation_messages.len();
             for notice in cwd_notices {

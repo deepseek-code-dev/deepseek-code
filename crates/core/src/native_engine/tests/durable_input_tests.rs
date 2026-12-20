@@ -1,5 +1,49 @@
 use super::*;
 
+#[test]
+fn reminder_follows_the_last_delivery_without_leaking_across_cuts() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut executor, _events, _) =
+        auto_permission_tests::executor(root.path(), "http://127.0.0.1:1");
+    executor.messages = vec![
+        json!({"role":"user","id":"cut-1","origin":"compaction","content":"summary"}),
+        json!({"role":"user","_delivery_id":"notice","content":"carried"}),
+    ];
+    let anchor = executor.turn_start_anchor();
+    executor.anchor_reminders(anchor, 2);
+    let mut live = executor.build_openai_messages().unwrap();
+    executor.push_openai_reminder(&mut live, "first binding".into());
+    assert_eq!(
+        json!(executor.build_openai_messages().unwrap()),
+        json!(live)
+    );
+
+    executor.messages[0]["id"] = json!("cut-2");
+    let mut live = executor.build_openai_messages().unwrap();
+    assert_eq!(live.len(), 2);
+    let mut input = crate::services::input_queue::DeliveredInput::resolve(None, "s", "late".into());
+    input.message_id = Some("late-id".into());
+    input.prompt_origin = Some("task_notification".into());
+    executor.messages.push(input.model_message());
+    live.push(rendering::openai_user_text(input.text.clone()));
+    executor.anchor_after_input(Some(&input), live.len());
+    executor.push_openai_reminder(&mut live, "new binding".into());
+    assert_eq!(
+        json!(executor.build_openai_messages().unwrap()),
+        json!(live)
+    );
+    let anthropic = json!(executor.build_anthropic_messages().unwrap());
+    assert!(anthropic[2].to_string().contains("new binding"));
+    assert!(!anthropic.to_string().contains("first binding"));
+
+    input.message_id = None;
+    executor.anchor_after_input(Some(&input), live.len());
+    executor.push_openai_reminder(&mut live, "temporary".into());
+    assert!(!json!(executor.build_openai_messages().unwrap())
+        .to_string()
+        .contains("temporary"));
+}
+
 #[tokio::test(start_paused = true)]
 async fn durable_permission_survives_detach_delay_and_cancels_without_execution() {
     crate::config::OrchestrationConfig::init_global().unwrap();

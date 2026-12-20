@@ -295,16 +295,15 @@ impl ToolLoopExecutor {
         )
     }
 
-    pub(super) fn drain_peer_messages(&mut self) -> Result<Vec<String>> {
+    pub(super) fn drain_peer_messages(
+        &mut self,
+    ) -> Result<Vec<crate::services::input_queue::DeliveredInput>> {
         let limit = 32usize.saturating_sub(self.message_deliveries);
         let messages = if let Some(owner) = self.turn_delivery.upgrade() {
             owner
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .poll_turn(true, limit)?
-                .into_iter()
-                .map(|input| input.text)
-                .collect()
         } else {
             Vec::new()
         };

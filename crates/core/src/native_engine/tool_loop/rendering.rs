@@ -244,17 +244,26 @@ impl ToolLoopExecutor {
         Some(index)
     }
 
+    /// An input appended in place supersedes the previous tool/boundary anchor.
+    /// Without a durable ID there is no safe row to replay a reminder after.
+    pub(super) fn anchor_after_input(
+        &mut self,
+        input: Option<&crate::services::input_queue::DeliveredInput>,
+        window_len: usize,
+    ) {
+        let key = input
+            .and_then(|input| input.message_id.as_deref())
+            .map(|id| format!("{}{id}", crate::services::turn_context::AFTER_MESSAGE));
+        self.anchor_reminders(key, window_len);
+    }
+
     /// The anchor for reminders sent at turn start: the last saved user message
     /// when the window was rendered from saved history and ends with it.
     pub(super) fn turn_start_anchor(&self) -> Option<String> {
         if self.in_flight_window.is_some() {
             return None;
         }
-        let last = self.messages.last()?;
-        (last["role"] == "user")
-            .then(|| last["id"].as_str())
-            .flatten()
-            .map(|id| format!("{}{id}", crate::services::turn_context::AFTER_MESSAGE))
+        crate::services::turn_context::user_anchor(&self.messages, self.messages.last()?)
     }
 
     /// Puts recorded reminders back after the rows they followed. `push` is the
@@ -266,12 +275,14 @@ impl ToolLoopExecutor {
         built: Vec<M>,
         push: impl Fn(&mut Vec<M>, String),
     ) -> Vec<M> {
-        use crate::services::turn_context::{anchored_blocks, AFTER_CALL, AFTER_MESSAGE};
-        if !self
-            .turn_context
-            .iter()
-            .any(|entry| entry.key.starts_with(AFTER_CALL) || entry.key.starts_with(AFTER_MESSAGE))
-        {
+        use crate::services::turn_context::{
+            anchored_blocks, user_anchor, AFTER_CALL, AFTER_DELIVERY, AFTER_MESSAGE,
+        };
+        if !self.turn_context.iter().any(|entry| {
+            entry.key.starts_with(AFTER_CALL)
+                || entry.key.starts_with(AFTER_MESSAGE)
+                || entry.key.starts_with(AFTER_DELIVERY)
+        }) {
             return built;
         }
         let mut out = Vec::with_capacity(built.len());
@@ -298,10 +309,8 @@ impl ToolLoopExecutor {
                     }
                 }
             }
-            if msg["role"] == "user" {
-                if let Some(id) = msg["id"].as_str() {
-                    keys.push(format!("{AFTER_MESSAGE}{id}"));
-                }
+            if let Some(key) = user_anchor(messages, msg) {
+                keys.push(key);
             }
             for key in &keys {
                 for block in anchored_blocks(&self.turn_context, key) {
