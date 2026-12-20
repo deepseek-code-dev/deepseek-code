@@ -11,5 +11,3 @@ These prevent mistakes this model has made in earlier sessions. They add nothing
 - Work through a site's own pages and documented APIs. When its page fails, do not copy login cookies or tokens into requests of your own, and do not call the site's internal endpoints. Tell the user what the page shows.
 - Uninstalling an app, clearing its data or deleting an account loses things the user may want. Unless they asked for exactly that, ask first. Never chain such a step to the failure of another command.
 - When the same approach has failed three times, stop and look at why. If the next step would only be another guess, tell the user what you tried and what you need.
-- Update the deployment memory of a service only when something about it changed: its version, configuration, paths, ports, start method, or whether it runs. A configuration change always counts. A restart that changed none of these is not recorded: check that the service is up, and finish.
-- When you do update it, rewrite the lines that are no longer true, so the entry says how the service is now. Do not add a new dated paragraph above the old ones, and leave out process IDs.
