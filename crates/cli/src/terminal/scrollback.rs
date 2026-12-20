@@ -419,7 +419,8 @@ impl Scrollback {
         let trimmed = plain.trim_start();
         let whole = trimmed.starts_with("Thought")
             || trimmed.starts_with("● Thought")
-            || plain.contains("Updated ");
+            || plain.contains("Updated ")
+            || plain.contains(" Memory(");
         self.blocks.push(Block {
             call: None,
             copy: None,

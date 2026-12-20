@@ -570,12 +570,24 @@ pub fn change_in_workspace(
     let path = change["path"].as_str()?;
     let display_path = super::display_path::label(path, workspace);
     // As in the reference CLI: `● Updated src/a.rs (+7 -0)`, the diff below.
+    let (verb, target, style) = match memory_change(&output) {
+        Some((saved, file)) => (
+            if saved {
+                "Update Memory"
+            } else {
+                "Delete Memory"
+            },
+            format!("({file})"),
+            Style::ToolName,
+        ),
+        None => ("Updated", format!(" {display_path}"), Style::TerminalDefault),
+    };
     let mut result = vec![Line(vec![
         span("\u{25cf} ", Style::Success),
-        span("Updated", Style::TerminalDefault),
+        span(verb, style),
         span(
             format!(
-                " {display_path} (+{} -{})",
+                "{target} (+{} -{})",
                 change["added"].as_u64().unwrap_or(0),
                 change["removed"].as_u64().unwrap_or(0)
             ),
@@ -662,7 +674,27 @@ pub fn details(name: &str, output: &str, failed: bool) -> Option<String> {
     matches!(name, "Write" | "Edit" | "MultiEdit" | "ApplyPatch")
         .then(|| change(output, failed))
         .flatten()
-        .map(|lines| plain(&lines))
+        .map(|lines| {
+            // The call's own header already says "Update Memory".
+            let text = plain(&lines);
+            match text.strip_prefix("\u{25cf} Update Memory(") {
+                Some(rest) => format!("\u{25cf} Updated {}", rest.replacen(')', "", 1)),
+                None => match text.strip_prefix("\u{25cf} Delete Memory(") {
+                    Some(rest) => format!("\u{25cf} Deleted {}", rest.replacen(')', "", 1)),
+                    None => text,
+                },
+            }
+        })
+}
+
+/// The memory file a result saved (`true`) or deleted. Such a file goes by its
+/// name: its storage path is long and says nothing to the user.
+pub(super) fn memory_change(output: &Value) -> Option<(bool, &str)> {
+    if !output["file_change"].is_object() {
+        return None;
+    }
+    let saved = output["saved"].as_str().map(|file| (true, file));
+    saved.or_else(|| output["deleted"].as_str().map(|file| (false, file)))
 }
 
 /// Tabs as a terminal shows them, to the next multiple of eight columns, so
@@ -869,6 +901,45 @@ mod tests {
         assert!(plain(&collapsed[..1]).ends_with("Updated a.rs (+6 -0) (click to expand)"));
         // The full form keeps its plain heading.
         assert!(plain(&lines[..1]).ends_with("Updated a.rs (+6 -0)"));
+    }
+
+    #[test]
+    fn a_memory_write_names_the_memory_file_above_its_diff() {
+        let output = |key: &str| {
+            serde_json::json!({"success":true,key:"notes.md","content":"Saved memory notes.md.","file_change":{
+                "version":1,"verified":true,"path":"/data/memory/deploy/notes.md","added":1,"removed":0,
+                "rows":[{"kind":"added","text":"new fact","old_line":null,"new_line":2}]}})
+            .to_string()
+        };
+        let lines = change(&output("saved"), false).unwrap();
+        assert_eq!(
+            plain(&lines),
+            "\u{25cf} Update Memory(notes.md) (+1 -0)\n      2 +new fact"
+        );
+        let numbered = super::super::tool_view::numbered(lines, Some(24));
+        assert!(plain(&numbered).starts_with("\u{25cf} #24 Update Memory(notes.md) (+1 -0)"));
+        assert!(plain(&change(&output("deleted"), false).unwrap())
+            .starts_with("\u{25cf} Delete Memory(notes.md)"));
+        // The other layouts put the name in the call's header and the change below.
+        let input = serde_json::json!({"patch":"*** Begin Patch"});
+        let rows = plain(&super::super::tool_view::expanded(
+            "ApplyPatch",
+            &input,
+            &output("saved"),
+            false,
+            None,
+        ));
+        assert!(
+            rows.starts_with("\u{25cf} Update Memory(notes.md)"),
+            "{rows}"
+        );
+        assert!(
+            !rows.contains("ApplyPatch") && rows.contains("new fact"),
+            "{rows}"
+        );
+        assert!(details("ApplyPatch", &output("saved"), false)
+            .unwrap()
+            .starts_with("\u{25cf} Updated notes.md (+1 -0)"));
     }
 
     #[test]

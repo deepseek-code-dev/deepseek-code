@@ -1182,6 +1182,14 @@ fn result_label(name: &str, input: &Value, output: &str, workspace: Option<&std:
             }
         }
     }
+    if matches!(name, "Write" | "Edit" | "MultiEdit" | "ApplyPatch") {
+        if let Ok(value) = serde_json::from_str::<Value>(output) {
+            if let Some((saved, file)) = change_view::memory_change(&value) {
+                let verb = if saved { "Update" } else { "Delete" };
+                return format!("{verb} Memory({})", printable(file));
+            }
+        }
+    }
     if matches!(name, "TaskGet" | "TaskOutput" | "TaskStop") {
         if let Ok(value) = serde_json::from_str::<Value>(output) {
             if let Some(subject) = value["subject"].as_str() {

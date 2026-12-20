@@ -9,6 +9,7 @@ use super::{
 };
 use crate::db::session_store::{settings, GlobalSetting, Projects, SessionDb};
 use crate::memory::files::{profile, ExpectedVersion, FileMemoryStore, MemoryScope};
+use crate::tools::file_change::completed_text;
 use crate::tools::apply_patch::{
     parse_patch, plan_patch, ParsedPatch, PatchInputs, PatchOperation, PlannedChange,
 };
@@ -1016,6 +1017,11 @@ impl FileMemory {
             }
             return Ok(json!({"success":true,"content":shown,"file_path":target,"version":hash}));
         }
+        // Absent reads as empty; unreadable text leaves the diff out.
+        let previous = match &before {
+            None => Some(String::new()),
+            Some(bytes) => String::from_utf8(bytes.clone()).ok(),
+        };
         let expected = match &before {
             None => ExpectedVersion::Absent,
             Some(bytes) => {
@@ -1055,7 +1061,12 @@ impl FileMemory {
                     store
                         .context("Missing writable memory store")?
                         .delete(filename, expected)?;
-                    return Ok(json!({"success":true,"deleted":filename}));
+                    let change =
+                        completed_text(&directory.join(filename), previous, Some(String::new()));
+                    return Ok(
+                        json!({"success":true,"deleted":filename,"file_change":change,
+                        "content":format!("Deleted memory {filename}. {INDEX_UPDATED}")}),
+                    );
                 }
                 _ => unreachable!("single_file_patch requires one add, update or delete"),
             }
@@ -1125,13 +1136,24 @@ impl FileMemory {
                 &version,
             )
         })?;
+        let change = completed_text(&directory.join(filename), previous, Some(text));
         if is_index || is_profile {
-            return Ok(json!({"success":true,"saved":filename,"version":version}));
+            return Ok(
+                json!({"success":true,"saved":filename,"version":version,"file_change":change,
+                "content":format!("Saved memory {filename}.")}),
+            );
         }
         let snapshot = store.context("Missing writable memory store")?.snapshot()?;
         let index = snapshot.index_context(&directory.join("MEMORY.md").to_string_lossy());
+        let mut content = format!("Saved memory {filename}. {INDEX_UPDATED}");
+        if index.truncated {
+            content.push_str(&format!(
+                " The index is over its budget: {} entries are left out of it.",
+                index.omitted
+            ));
+        }
         Ok(
-            json!({"success":true,"saved":filename,"version":version,"index":INDEX_UPDATED,"index_over_budget":index.truncated,"omitted":index.omitted}),
+            json!({"success":true,"saved":filename,"version":version,"content":content,"file_change":change}),
         )
     }
 }
@@ -1349,7 +1371,19 @@ mod tests {
         assert!(patch(&add, true).is_err());
         assert!(!file.exists());
         assert!(patch(&update, false).is_err());
-        assert_eq!(patch(&add, false)?["saved"], "progress.md");
+        let added = patch(&add, false)?;
+        assert_eq!(added["saved"], "progress.md");
+        let change = &added["file_change"];
+        assert_eq!(
+            (&change["added"], &change["removed"]),
+            (&json!(7), &json!(0))
+        );
+        // The model reads the status line, never the diff.
+        for tool in ["ApplyPatch", "Write"] {
+            let shown =
+                crate::native_engine::tool_loop::model_tool_output(tool, &added.to_string());
+            assert_eq!(shown, format!("Saved memory progress.md. {INDEX_UPDATED}"));
+        }
         let original = std::fs::read_to_string(&file)?;
         let rows = std::fs::read_to_string(&index)?;
         assert!(rows.contains("First stage"));
@@ -1882,7 +1916,10 @@ mod tests {
         assert!(memory.tool("Write", &input, &entry, true).is_err());
         assert!(!path.exists());
         let receipt = memory.tool("Write", &input, &entry, false)?;
-        assert_eq!(receipt["index"], INDEX_UPDATED);
+        assert!(receipt["content"]
+            .as_str()
+            .unwrap()
+            .ends_with(INDEX_UPDATED));
         let edit = json!({"file_path":path,"old_string":"api-v1","new_string":"api-v2"});
         memory.tool("Edit", &edit, &entry, false)?;
         let saved = std::fs::read_to_string(&index)?;

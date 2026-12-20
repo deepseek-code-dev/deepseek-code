@@ -404,11 +404,11 @@ async fn scenario(protocol: &'static str, plan: bool) {
             .contains("unique-body-recall-marker"));
         let last = requests.last().unwrap().to_string();
         assert!(
-            last.contains(if plan { "Plan mode" } else { "deleted" }),
+            last.contains(if plan { "Plan mode" } else { "Deleted memory" }),
             "{last}"
         );
         if !plan {
-            assert!(last.contains("saved"), "{last}");
+            assert!(last.contains("Saved memory"), "{last}");
         }
     }
     assert!(!workspace.join("outside.txt").exists());
@@ -608,7 +608,7 @@ async fn gpt_adds_and_updates_session_memory_with_only_apply_patch() {
     for step in [1, 3] {
         let result = tool_result(&requests, step);
         assert!(
-            result.contains("progress.md") && result.contains("version"),
+            result.contains("Saved memory progress.md.") && !result.contains("file_change"),
             "{result}"
         );
     }

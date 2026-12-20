@@ -6709,7 +6709,9 @@ impl TurnDisplay {
         if !failed {
             if let Ok(value) = serde_json::from_str::<Value>(output) {
                 let change = &value["file_change"];
-                if let Some(path) = change["path"].as_str() {
+                // The summary lists the user's files, not the assistant's memory.
+                let path = change["path"].as_str();
+                if let Some(path) = path.filter(|_| change_view::memory_change(&value).is_none()) {
                     let entry = self.changes.entry(path.to_owned()).or_default();
                     entry.0 += change["added"].as_u64().unwrap_or(0);
                     entry.1 += change["removed"].as_u64().unwrap_or(0);
