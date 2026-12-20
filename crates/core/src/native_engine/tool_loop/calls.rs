@@ -2,10 +2,33 @@
 use super::*;
 use std::time::Instant;
 
-async fn timed<T>(run: impl std::future::Future<Output = T>) -> (T, Duration) {
+/// When one tool body ran.
+#[derive(Clone, Copy)]
+pub(super) struct BodyTime {
+    started_at_ms: i64,
+    elapsed: Duration,
+}
+
+impl BodyTime {
+    /// A call that ended just now.
+    fn since(start: Instant) -> Self {
+        let elapsed = start.elapsed();
+        Self {
+            started_at_ms: chrono::Utc::now().timestamp_millis() - elapsed.as_millis() as i64,
+            elapsed,
+        }
+    }
+
+    /// A call that never reached its body.
+    fn none() -> Self {
+        Self::since(Instant::now())
+    }
+}
+
+async fn timed<T>(run: impl std::future::Future<Output = T>) -> (T, BodyTime) {
     let start = Instant::now();
     let result = run.await;
-    (result, start.elapsed())
+    (result, BodyTime::since(start))
 }
 
 /// Consecutive concurrency-safe calls form one batch; any other call is a batch of its own.
@@ -74,7 +97,7 @@ impl ToolLoopExecutor {
         input: &Value,
         id: &str,
         provider_id: &str,
-    ) -> ((Value, String, bool), Duration) {
+    ) -> ((Value, String, bool), BodyTime) {
         let prepared = Box::pin(self.prepare_tool_call_with(name, input, id, provider_id)).await;
         let (ran, elapsed) = match prepared.step {
             CallStep::Builtin(input, _) if name == "CrpRunTest" => {
@@ -95,7 +118,7 @@ impl ToolLoopExecutor {
                             .unwrap_or_else(|e| format!("Error: {e:#}")),
                         failed,
                     ),
-                    start.elapsed(),
+                    BodyTime::since(start),
                 )
             }
             CallStep::Finished(result) => (result, prepared.inline_duration),
@@ -220,12 +243,13 @@ impl ToolLoopExecutor {
         results
     }
 
-    async fn emit_tool_body_duration(&self, id: &str, elapsed: Duration) {
+    async fn emit_tool_body_duration(&self, id: &str, time: BodyTime) {
         let _ = self
             .event_tx
             .send(EngineEvent::ToolBodyDuration {
                 tool_use_id: id.to_owned(),
-                duration_ms: elapsed.as_millis() as u64,
+                started_at_ms: time.started_at_ms,
+                duration_ms: time.elapsed.as_millis() as u64,
             })
             .await;
     }
@@ -236,7 +260,7 @@ impl ToolLoopExecutor {
         input: &Value,
         id: &str,
         approved: bool,
-    ) -> ((Value, String, bool), Duration) {
+    ) -> ((Value, String, bool), BodyTime) {
         let cwd = self.get_workspace_cwd().to_owned();
         let (result, elapsed) = timed(self.run_builtin(name, input, id, &cwd, approved)).await;
         let (output, failed) = self.finish_builtin(name, input, id, result);
@@ -454,7 +478,7 @@ impl ToolLoopExecutor {
         let finished = |input: Value, output: String| PreparedCall {
             pre_contexts: None,
             step: CallStep::Finished((input, output, true)),
-            inline_duration: Duration::ZERO,
+            inline_duration: BodyTime::none(),
         };
         // The retired duplicate plan entry fails before hooks, permission
         // prompts or dispatch, even if stale settings still enable it.
@@ -498,7 +522,7 @@ impl ToolLoopExecutor {
             return PreparedCall {
                 pre_contexts: None,
                 step,
-                inline_duration: start.map_or(Duration::ZERO, |s| s.elapsed()),
+                inline_duration: start.map_or_else(BodyTime::none, BodyTime::since),
             };
         };
         let session = self.conv_id.clone().unwrap_or_else(|| "unknown".into());
@@ -587,7 +611,7 @@ impl ToolLoopExecutor {
         let mut start = None;
         let step =
             Box::pin(self.dispatch_tool_call(name, &input, id, provider_id, &mut start)).await;
-        let inline_duration = start.map_or(Duration::ZERO, |s| s.elapsed());
+        let inline_duration = start.map_or_else(BodyTime::none, BodyTime::since);
         self.approved_call = None;
         for warning in pre.warnings {
             tracing::warn!("PreToolUse hook: {warning}");
@@ -758,12 +782,14 @@ impl ToolLoopExecutor {
     ) -> Result<String> {
         self.record_tool_usage(&call.name);
         let cwd = std::path::Path::new(self.get_workspace_cwd());
+        let preview = self.ordinary_preview(&call.name, output, Some(&call.id));
         let view = if let (Some(history), Some(message)) = (
             self.session_search_storage(),
             self.parent_message_id.as_deref(),
         ) {
-            history
-                .complete_model_result(message, &call.id, &call.name, input, output, failed, cwd)?
+            history.complete_model_result(
+                message, &call.id, &call.name, input, output, failed, &preview, cwd,
+            )?
         } else {
             self.unsaved_override(&call.name, output, Some(&call.id))
         };
@@ -772,7 +798,7 @@ impl ToolLoopExecutor {
                 .record(&call.provider_id, &Value::String(text.clone()));
             text
         } else {
-            self.ordinary_preview(&call.name, output, Some(&call.id))
+            preview
         };
         if !failed && is_foreground_bash_call(&call.name, input) && text.contains("**Source Code**")
         {

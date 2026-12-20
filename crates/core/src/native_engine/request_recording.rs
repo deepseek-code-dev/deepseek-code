@@ -12,6 +12,7 @@ use std::{
 
 mod merge;
 mod parts;
+mod timeline;
 
 #[derive(Clone, Debug, Default)]
 pub struct Policy {
@@ -307,6 +308,7 @@ pub(super) struct Attempt {
     keep_stream: bool,
     ended: bool,
     started: std::time::Instant,
+    timeline: timeline::Timeline,
 }
 impl Attempt {
     pub(super) fn transport(
@@ -384,11 +386,15 @@ impl Attempt {
         let _ = url.set_username("");
         let _ = url.set_password(None);
         let role = request.headers().get("x-dcl-role");
+        let turn = request
+            .headers()
+            .get("x-dcl-turn-id")
+            .and_then(|id| id.to_str().ok());
         let purpose = role
             .and_then(|role| role.to_str().ok())
             .unwrap_or(&options.purpose);
         let meta = json!({"sequence":sequence,"request_id":request_id,"model_request_id":options.model_request_id,
-            "session_id":session,"parent_session_id":context.parent_session_id,"provider":provider.provider.id,
+            "session_id":session,"turn_id":turn,"parent_session_id":context.parent_session_id,"provider":provider.provider.id,
             "model":provider.model.id,"api_format":api,"method":request.method().as_str(),"url":url.as_str(),"purpose":purpose,
             "compaction_stage":options.compaction_stage,"compaction_label":options.compaction_label,"attempt":attempt,"http_status":null,
             "started_at":chrono::Utc::now().to_rfc3339(),"ended_at":null,"error":null,"stream_completed":false,"sends":[]});
@@ -433,6 +439,7 @@ impl Attempt {
             keep_stream: setting(&context.root, "keepStream") == Some(true),
             ended: false,
             started: std::time::Instant::now(),
+            timeline: Default::default(),
         }))
     }
     fn status(&mut self, response: &reqwest::Response) {
@@ -473,20 +480,30 @@ impl Attempt {
                 self.body = None;
             }
         }
-        // Only completion recognition is buffered; the on-disk bytes are untouched.
-        if self.streaming && !self.completed_marker {
-            self.pending.extend_from_slice(bytes);
+        // Only event recognition is buffered; the on-disk bytes are untouched.
+        if self.streaming {
+            let at = self.started.elapsed().as_millis() as u64;
             if self.meta["api_format"] == "bedrock-converse-stream" {
-                self.completed_marker =
-                    super::provider_runtime::recorded_binary_completion(&mut self.pending);
+                self.timeline.add("chunk", at);
+                if !self.completed_marker {
+                    self.pending.extend_from_slice(bytes);
+                    self.completed_marker =
+                        super::provider_runtime::recorded_binary_completion(&mut self.pending);
+                }
                 return;
             }
+            self.pending.extend_from_slice(bytes);
             while let Some(end) = self.pending.iter().position(|b| *b == b'\n') {
                 let line = String::from_utf8_lossy(&self.pending[..end]);
                 let data = line.trim().strip_prefix("data:").map(str::trim);
                 if let Some(data) = data {
+                    let event = serde_json::from_str::<Value>(data).ok();
+                    if let Some(event) = &event {
+                        self.timeline
+                            .add(event["type"].as_str().unwrap_or("chunk"), at);
+                    }
                     self.completed_marker |= data == "[DONE]"
-                        || serde_json::from_str::<Value>(data).ok().is_some_and(|v| {
+                        || event.is_some_and(|v| {
                             matches!(
                                 v["type"].as_str(),
                                 Some("message_stop" | "response.completed")
@@ -528,6 +545,9 @@ impl Attempt {
         // The complete file appears at once, so a crash leaves at least the stream.
         save(&self.sibling("response.json"), &serde_json::to_vec(&merged.response)?)?;
         self.meta["stream_events"] = json!(merged.events);
+        if !merged.echoes.is_empty() {
+            self.meta["omitted_echoes"] = json!(merged.echoes);
+        }
         if !merged.others.is_empty() {
             self.meta["other_events"] = json!(merged.others);
         }
@@ -536,6 +556,10 @@ impl Attempt {
     fn finish(&mut self, error: Option<&str>, eof: bool) {
         self.ended = true;
         self.meta["ended_at"] = json!(chrono::Utc::now().to_rfc3339());
+        self.meta["duration_ms"] = json!(self.started.elapsed().as_millis() as u64);
+        if let Some(timing) = self.timeline.report() {
+            self.meta["event_timing"] = timing;
+        }
         self.meta["stream_completed"] =
             json!(eof && error.is_none() && (!self.streaming || self.completed_marker));
         self.meta["error"] =

@@ -111,6 +111,7 @@ impl ExecutorHistory {
 
     /// Finish the occurrence before publishing its display event. A later host
     /// flush can update ordering or input while reusing these exact bytes.
+    /// `preview` is what the model gets unless the result has an override.
     pub(crate) fn complete_model_result(
         &self,
         message: &str,
@@ -119,6 +120,7 @@ impl ExecutorHistory {
         input: &Value,
         output: &str,
         failed: bool,
+        preview: &str,
         cwd: &std::path::Path,
     ) -> Result<Option<String>> {
         use rusqlite::params;
@@ -147,6 +149,7 @@ impl ExecutorHistory {
                 order,
                 cwd,
             )?;
+            crate::db::message_repo::save_sent_output(conn, &id, preview)?;
             Ok(conn.query_row(
                 "SELECT model_output FROM deepseek_code_tool_calls WHERE id=?",
                 [&id],

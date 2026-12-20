@@ -57,7 +57,7 @@ pub struct RequestOptions {
     pub(super) codex_pool: std::sync::Arc<super::codex_websocket::Pool>,
     pub(super) settings_root: Option<std::path::PathBuf>,
     pub(crate) compaction_wire: Option<CompactionWire>,
-    pub(crate) compaction_metrics: Option<super::compaction_metrics::MetricsStore>,
+    pub(crate) side_metrics: Option<super::side_metrics::MetricsStore>,
     pub(crate) suggestion_guard: Option<(
         std::sync::Arc<crate::session_files::suggestion::SuggestionGuard>,
         std::time::Instant,
@@ -113,6 +113,15 @@ impl RequestOptions {
             });
         }
         (options,parent)
+    }
+
+    /// Count requests made with these options in the session's usage.
+    pub(crate) fn with_metrics(
+        mut self,
+        session: Option<crate::db::session_store::SessionDb>,
+    ) -> Self {
+        self.side_metrics = session.map(super::side_metrics::MetricsStore);
+        self
     }
 
     pub fn with_purpose(mut self, purpose: &str) -> Self {

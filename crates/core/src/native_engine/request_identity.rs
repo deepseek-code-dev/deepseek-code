@@ -29,6 +29,15 @@ impl TurnIdentity {
         }
     }
 
+    /// Use the ID the session database gave this turn, so wire headers, request
+    /// records and stored turns name the same thing.
+    pub(crate) fn with_turn(mut self, turn: Option<String>) -> Self {
+        if let Some(turn) = turn {
+            self.turn = turn;
+        }
+        self
+    }
+
     pub(crate) fn with_cache_scope(mut self, scope: Option<String>) -> Self {
         self.cache_scope = scope.filter(|value| !value.trim().is_empty());
         self

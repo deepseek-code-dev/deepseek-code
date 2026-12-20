@@ -28,7 +28,7 @@ pub struct SegmentUpdate<'a> {
     pub tools: &'a [ToolCallRow],
     pub origins: Option<&'a ToolOrigins>,
     pub request_links: Option<&'a ToolRequestLinks>,
-    pub durations: Option<&'a HashMap<String, u64>>,
+    pub durations: Option<&'a HashMap<String, messages::ToolTiming>>,
     pub notes: Option<&'a HashMap<String, Vec<String>>>,
     pub inputs: Option<&'a HashMap<String, Vec<DeliveredInput>>>,
     pub snapshots: Option<&'a Value>,
@@ -101,8 +101,8 @@ impl SegmentUpdate<'_> {
                     i64::try_from(*seq)?,
                 )?;
             }
-            if let Some(ms) = self.durations.and_then(|map| map.get(&tool.id)) {
-                messages::set_tool_duration(c, &occurrence, *ms)?;
+            if let Some(timing) = self.durations.and_then(|map| map.get(&tool.id)) {
+                messages::set_tool_timing(c, &occurrence, *timing)?;
             }
             if let Some(notes) = self.notes.and_then(|map| map.get(&tool.id)) {
                 messages::set_tool_call_note(c, &occurrence, &notes.join("\n\n"))?;

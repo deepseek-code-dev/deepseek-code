@@ -1,5 +1,7 @@
-//! Compaction has no assistant segment of its own. Attach its numeric metrics
-//! to the existing history row and keep its HTTP request ID for recording.
+//! Usage of the requests beside a conversation's own steps: compaction, page
+//! summaries, titles, suggestions, permission checks and prompt hooks. None has
+//! an assistant segment, so attach the numbers to the latest history row and
+//! keep the HTTP request ID for recording.
 use super::{provider_manager::ResolvedProvider, request_options::RequestOptions};
 use crate::db::session_store::SessionDb;
 use anyhow::Result;
@@ -14,40 +16,73 @@ impl std::fmt::Debug for MetricsStore {
     }
 }
 
-pub(crate) struct CompactionMetrics {
+pub(crate) struct SideMetrics {
     store: SessionDb,
     snapshot: Value,
     message: String,
+    required: bool,
+    clock: std::time::Instant,
 }
 
-impl CompactionMetrics {
+/// The stored status for a finish reason.
+pub(crate) fn completed(reason: &str) -> &'static str {
+    match reason {
+        "stop" | "end_turn" | "stop_sequence" | "tool_calls" | "tool_use" => "completed",
+        _ => "incomplete",
+    }
+}
+
+impl SideMetrics {
+    /// Only compaction depends on its own accounting. Any other request goes on
+    /// without it when the store cannot take the row.
     pub(crate) fn start(
         options: &mut RequestOptions,
         provider: &ResolvedProvider,
         api: &str,
     ) -> Result<Option<Self>> {
-        let Some(store) = &options.compaction_metrics else {
+        let Some(MetricsStore(store)) = options.side_metrics.clone() else {
             return Ok(None);
         };
+        let required = options.compaction_stage.is_some();
         let id = uuid::Uuid::new_v4().to_string();
         options.model_request_id = Some(id.clone());
         let snapshot = json!({
             "id":id, "providerId":provider.provider.id, "model":provider.model.id,
             "apiFormat":api, "startedAt":chrono::Utc::now().timestamp_millis(), "status":"started"
         });
-        let metadata = json!({
-            "kind": "compaction",
-            "stage": options.compaction_stage,
-            "label": options.compaction_label,
-        });
-        let message = store
-            .0
-            .write(|w| w.start_compaction_metrics(&snapshot, &metadata))?;
+        let metadata = if required {
+            json!({
+                "kind": "compaction",
+                "stage": options.compaction_stage,
+                "label": options.compaction_label,
+            })
+        } else {
+            json!({"kind": options.purpose})
+        };
+        let message = match store.write(|w| w.start_side_metrics(&snapshot, &metadata)) {
+            Err(error) if !required => {
+                tracing::warn!(%error, purpose = %options.purpose, "Could not record a side request");
+                None
+            }
+            message => message?,
+        };
         Ok(message.map(|message| Self {
-            store: store.0.clone(),
+            store,
             snapshot,
             message,
+            required,
+            clock: std::time::Instant::now(),
         }))
+    }
+
+    /// Finish a request whose whole response is at hand.
+    pub(crate) fn finish_response(mut self, usage: Option<&Value>, reason: Option<&str>) {
+        if let Some(usage) = usage {
+            self.observe_usage(usage);
+        }
+        let reason = reason.unwrap_or_default();
+        // Failures here never reach the request: `finish` only reports them.
+        let _ = self.finish(reason, completed(reason));
     }
 
     pub(crate) fn observe_usage(&mut self, usage: &Value) {
@@ -72,26 +107,33 @@ impl CompactionMetrics {
     }
 
     pub(crate) fn finish(mut self, reason: &str, status: &str) -> Result<()> {
-        self.snapshot["status"] = json!(status);
         self.snapshot["finishReason"] = json!(reason);
+        let saved = self.end(status);
+        if self.required {
+            return saved;
+        }
+        if let Err(error) = saved {
+            tracing::warn!(%error, "Could not finalize side request metrics");
+        }
+        Ok(())
+    }
+
+    fn end(&mut self, status: &str) -> Result<()> {
+        self.snapshot["status"] = json!(status);
         self.snapshot["endedAt"] = json!(chrono::Utc::now().timestamp_millis());
+        self.snapshot["totalDurationMs"] = json!(self.clock.elapsed().as_millis() as u64);
         self.store
-            .write(|w| w.finish_compaction_metrics(&self.message, &self.snapshot))
+            .write(|w| w.finish_side_metrics(&self.message, &self.snapshot))
     }
 }
 
-impl Drop for CompactionMetrics {
+impl Drop for SideMetrics {
     fn drop(&mut self) {
         // Cancellation or transport failure can end the operation before a
         // provider reports usage. Leave both counters nullable.
         if self.snapshot["status"] == "started" {
-            self.snapshot["status"] = json!("incomplete");
-            self.snapshot["endedAt"] = json!(chrono::Utc::now().timestamp_millis());
-            if let Err(error) = self
-                .store
-                .write(|w| w.finish_compaction_metrics(&self.message, &self.snapshot))
-            {
-                tracing::warn!(%error, "Could not finalize compaction request metrics");
+            if let Err(error) = self.end("incomplete") {
+                tracing::warn!(%error, "Could not finalize side request metrics");
             }
         }
     }

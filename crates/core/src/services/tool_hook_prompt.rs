@@ -164,7 +164,7 @@ async fn evaluate(
     config: &PromptHook,
     current: Option<&ResolvedProvider>,
     input: &Value,
-    options: crate::native_engine::request_options::RequestOptions,
+    mut options: crate::native_engine::request_options::RequestOptions,
 ) -> Result<Value> {
     let provider = select_provider(
         config,
@@ -185,6 +185,11 @@ async fn evaluate(
     let schema = json!({"type":"object","properties":{"ok":{"type":"boolean"},"reason":{"type":"string"}},"required":["ok"],"additionalProperties":false});
     // Like generation, all built-ins use the native protocol router. Its transport
     // retries remain inside execute_prompt's deadline; there is no evaluation loop.
+    let metrics = crate::native_engine::side_metrics::SideMetrics::start(
+        &mut options,
+        &provider,
+        crate::native_engine::generation::wire_api(&provider)?,
+    )?;
     let text = match (
         provider.provider.builtin_id.is_some(),
         &provider.provider.api_format,
@@ -209,6 +214,13 @@ async fn evaluate(
                     budget,
                 )
                 .await?;
+            if let Some(metrics) = metrics {
+                let choice = response.choices.first();
+                metrics.finish_response(
+                    response.usage.as_ref(),
+                    choice.and_then(|choice| choice.finish_reason.as_deref()),
+                );
+            }
             let choice = response
                 .choices
                 .into_iter()
@@ -240,6 +252,9 @@ async fn evaluate(
                     budget,
                 )
                 .await?;
+            if let Some(metrics) = metrics {
+                metrics.finish_response(response.usage.as_ref(), response.stop_reason.as_deref());
+            }
             ensure!(
                 matches!(
                     response.stop_reason.as_deref(),

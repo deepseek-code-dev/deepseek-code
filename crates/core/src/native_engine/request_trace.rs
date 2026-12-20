@@ -11,6 +11,8 @@ pub struct RequestTrace {
     anthropic_indices: BTreeMap<u64, usize>,
     tool_indices: BTreeMap<u64, usize>,
     arguments: BTreeMap<usize, String>,
+    /// The adapter saw a long tool call arrive in one piece, not as it was generated.
+    unstreamed_arguments: bool,
     usage: Value,
     tokens: crate::request_usage::RequestTokens,
     finish_reason: Option<String>,
@@ -42,6 +44,7 @@ impl RequestTrace {
             anthropic_indices: BTreeMap::new(),
             tool_indices: BTreeMap::new(),
             arguments: BTreeMap::new(),
+            unstreamed_arguments: false,
             usage: json!({}),
             tokens: Default::default(),
             finish_reason: None,
@@ -230,6 +233,7 @@ impl RequestTrace {
         if event["response_content_started"] == true {
             self.first_content();
         }
+        self.unstreamed_arguments |= event["unstreamed_arguments"] == true;
         if let Some(id) = event["id"].as_str() {
             self.response_id = Some(id.to_string());
         }
@@ -466,8 +470,12 @@ impl RequestTrace {
             self.snapshot["failure"] = failure.as_json();
         }
         let duration_ms = self.clock.elapsed().as_millis() as u64;
+        // Some providers finish tool arguments before they send any of them. The
+        // time from the first content to the end then measures the delivery, so
+        // leave the rate unknown instead of reporting thousands of tokens a second.
         let generation_ms = self
             .first_content_ms
+            .filter(|_| !self.unstreamed_arguments)
             .map(|first| duration_ms.saturating_sub(first));
         for (position, args) in &self.arguments {
             self.blocks[*position]["arguments"] = json!(args);
@@ -518,6 +526,22 @@ impl RequestTrace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arguments_sent_in_one_piece_leave_the_generation_rate_unknown() {
+        for unstreamed in [false, true] {
+            let mut trace = RequestTrace::new(json!({"id":"request"}));
+            trace.observe_openai(&json!({"unstreamed_arguments":unstreamed,"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}}]}));
+            trace.observe_openai(&json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"completion_tokens":500}}));
+            let result = trace.finish("completed", None);
+            assert!(result["ttftMs"].is_number());
+            assert_eq!(result["generationMs"].is_null(), unstreamed);
+            if unstreamed {
+                assert!(result["throughputTokensPerSecond"].is_null());
+            }
+        }
+    }
+
     #[test]
     fn later_null_usage_does_not_erase_reported_request_or_cache_counters() {
         let mut trace = RequestTrace::new(json!({"id":"request"}));

@@ -105,6 +105,11 @@ impl std::fmt::Debug for SuggestionGuard {
 }
 
 impl SuggestionGuard {
+    /// The turn the suggestion follows.
+    pub(crate) fn turn_id(&self) -> &str {
+        &self.turn.turn_id
+    }
+
     fn matches(&self, conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
         conn.query_row(
             "SELECT (SELECT CASE WHEN status='completed' THEN id END FROM deepseek_code_execution_turns WHERE conversation_id=?1 ORDER BY rowid DESC LIMIT 1) IS ?2

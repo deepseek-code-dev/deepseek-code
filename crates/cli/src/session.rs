@@ -3592,7 +3592,10 @@ impl Session {
         let mut observed_plan_boundary =
             deepseek_code_core::services::plan_approval::latest_boundary(&self.store.db, &self.id)?;
         let mut tool_started = std::collections::HashMap::<String, std::time::Instant>::new();
-        let mut tool_durations = std::collections::HashMap::<String, u64>::new();
+        let mut tool_durations = std::collections::HashMap::<
+            String,
+            deepseek_code_core::db::message_repo::ToolTiming,
+        >::new();
         let mut tools = Vec::<message_repo::ToolCallRow>::new();
         // Notes added to approvals reach the model after the result and are
         // saved apart from it, as the user's words.
@@ -3734,7 +3737,7 @@ impl Session {
                         crate::compaction::emit_completion(cli.output_format, report)?;
                     } else if let Some(mut value) = event_json_with(&event, self.sdk_overrides.agent_progress_summaries) {
                         if let EngineEvent::ToolUseDone { tool_use_id, .. } = &event {
-                            if let Some(ms) = tool_durations.get(tool_use_id) { value["duration_ms"] = json!(ms); }
+                            if let Some(timing) = tool_durations.get(tool_use_id) { value["duration_ms"] = json!(timing.duration_ms); }
                         }
                         emit_json(&value)?;
                     }
@@ -4149,8 +4152,8 @@ impl Session {
                         if let Some(index) = pending_inputs.iter().position(|pending| *pending == text) { pending_inputs.remove(index); }
                         progress.queued_delivered(&text);
                     },
-                    EngineEvent::ToolBodyDuration { tool_use_id, duration_ms } => {
-                        tool_durations.insert(tool_use_id, duration_ms);
+                    EngineEvent::ToolBodyDuration { tool_use_id, started_at_ms, duration_ms } => {
+                        tool_durations.insert(tool_use_id, deepseek_code_core::db::message_repo::ToolTiming { started_at_ms: Some(started_at_ms), duration_ms });
                     },
                     EngineEvent::ToolUseStart { tool_use_id, tool_name, tool_input, display_title, .. } => {
                         tool_started.entry(tool_use_id.clone()).or_insert_with(std::time::Instant::now);
@@ -4177,8 +4180,11 @@ impl Session {
                         if matches!(tool_name.as_str(), "EnterPlanMode" | "ExitPlanMode") {
                             progress.set_permission_mode(self.permission_mode());
                         }
-                        let body_duration = tool_durations.get(&tool_use_id).copied().map(std::time::Duration::from_millis);
-                        if let Some(start) = tool_started.remove(&tool_use_id) { tool_durations.entry(tool_use_id.clone()).or_insert_with(|| start.elapsed().as_millis().min(u64::MAX as u128) as u64); }
+                        let body_duration = tool_durations.get(&tool_use_id).map(|timing| std::time::Duration::from_millis(timing.duration_ms));
+                        if let Some(start) = tool_started.remove(&tool_use_id) { tool_durations.entry(tool_use_id.clone()).or_insert_with(|| {
+                            let elapsed = start.elapsed().as_millis() as u64;
+                            deepseek_code_core::db::message_repo::ToolTiming { started_at_ms: Some(chrono::Utc::now().timestamp_millis() - elapsed as i64), duration_ms: elapsed }
+                        }); }
                         progress.tool_finished_with_duration(&tool_use_id, &tool_name, &tool_input, &output, is_error, body_duration);
                         if let Some((plan_tool, mode)) = plan_mode_after.take() {
                             if plan_tool == tool_use_id && !is_error {

@@ -467,6 +467,9 @@ impl ToolLoopExecutor {
         } else if let Some(pool) = self.provider.codex_pool() {
             options.codex_pool = pool;
         }
+        if let Some(ExecutorHistory::Session(shard)) = &history {
+            options = options.with_metrics(Some(shard.clone()));
+        }
         let mut sockets = super::super::codex_websocket::Turn::new(&options);
         self.openai_client.request_options = options.clone();
         self.anthropic_client.request_options = options;
@@ -477,6 +480,7 @@ impl ToolLoopExecutor {
         self.restore_request_context().await?;
         let identity =
             super::super::request_identity::TurnIdentity::new(self.conv_id.clone(), parent_session)
+                .with_turn(self.stored_turn())
                 .with_cache_scope(self.prompt_cache_scope.clone());
         let result = identity
             .scope(crate::performance::retry_events::scope(
@@ -513,6 +517,19 @@ impl ToolLoopExecutor {
             sockets.completed();
         }
         result
+    }
+
+    /// The turn this executor runs, as the host recorded it. Without one (a
+    /// child or an embedded run) the request identity makes up its own.
+    fn stored_turn(&self) -> Option<String> {
+        self.executor_history
+            .as_ref()?
+            .read(|conn, id| Ok(crate::db::turn_repo::running_turn(conn, id)?))
+            .unwrap_or_else(|error| {
+                tracing::debug!(module = "ToolLoop", %error, "Could not read the running turn");
+                None
+            })
+            .map(|turn| turn.turn_id)
     }
 
     pub(super) fn drain_async_hook_messages(&self) -> Vec<String> {

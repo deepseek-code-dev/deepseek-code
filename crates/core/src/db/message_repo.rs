@@ -1205,11 +1205,58 @@ mod stream_tool_tests {
     }
 }
 
-/// Persist observed execution time independently of provider result payloads.
-pub fn set_tool_duration(conn: &Connection, id: &str, duration_ms: u64) -> Result<()> {
-    conn.execute("INSERT INTO deepseek_code_tool_call_timings(tool_call_id,duration_ms) VALUES (?1,?2) ON CONFLICT(tool_call_id) DO UPDATE SET duration_ms=excluded.duration_ms", params![id, duration_ms.min(i64::MAX as u64) as i64])?;
+/// When a tool's body ran, without permission prompts or ordered delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolTiming {
+    /// Unix milliseconds. `None` when only the length is known.
+    pub started_at_ms: Option<i64>,
+    pub duration_ms: u64,
+}
+
+/// Columns and tables that stores created by earlier builds do not have.
+pub(crate) fn migrate_tool_records(conn: &Connection) -> Result<()> {
+    if !conn
+        .prepare("SELECT 1 FROM pragma_table_info('deepseek_code_tool_call_timings') WHERE name='started_at_ms'")?
+        .exists([])?
+    {
+        conn.execute_batch(
+            "ALTER TABLE deepseek_code_tool_call_timings ADD COLUMN started_at_ms INTEGER;",
+        )?;
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS deepseek_code_tool_sent_outputs (
+            tool_call_id TEXT PRIMARY KEY REFERENCES deepseek_code_tool_calls(id) ON DELETE CASCADE,
+            output TEXT NOT NULL
+        );",
+    )?;
     Ok(())
 }
+
+/// Persist observed execution time independently of provider result payloads.
+pub fn set_tool_timing(conn: &Connection, id: &str, timing: ToolTiming) -> Result<()> {
+    conn.execute(
+        "INSERT INTO deepseek_code_tool_call_timings(tool_call_id,duration_ms,started_at_ms) VALUES (?1,?2,?3)
+         ON CONFLICT(tool_call_id) DO UPDATE SET duration_ms=excluded.duration_ms,
+            started_at_ms=coalesce(excluded.started_at_ms,started_at_ms)",
+        params![id, timing.duration_ms.min(i64::MAX as u64) as i64, timing.started_at_ms],
+    )?;
+    Ok(())
+}
+
+/// Keep the text the model got, for a result whose stored form differs: a long
+/// output was shortened, or a structured one was rendered. It is a record only;
+/// replay still renders the stored result.
+pub(crate) fn save_sent_output(conn: &Connection, id: &str, sent: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO deepseek_code_tool_sent_outputs(tool_call_id,output)
+         SELECT id,?2 FROM deepseek_code_tool_calls
+         WHERE id=?1 AND output IS NOT ?2 AND model_output IS NULL
+         ON CONFLICT(tool_call_id) DO UPDATE SET output=excluded.output",
+        params![id, sent],
+    )?;
+    Ok(())
+}
+
 pub fn tool_duration(conn: &Connection, id: &str) -> Result<Option<u64>> {
     use rusqlite::OptionalExtension;
     Ok(conn
@@ -1228,10 +1275,26 @@ mod duration_tests {
     fn duration_roundtrips_and_legacy_rows_stay_unknown() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE deepseek_code_tool_call_timings(tool_call_id TEXT PRIMARY KEY, duration_ms INTEGER NOT NULL)").unwrap();
+        migrate_tool_records(&conn).unwrap();
+        migrate_tool_records(&conn).unwrap();
         assert_eq!(tool_duration(&conn, "legacy").unwrap(), None);
-        set_tool_duration(&conn, "call", 2050).unwrap();
-        assert_eq!(tool_duration(&conn, "call").unwrap(), Some(2050));
-        set_tool_duration(&conn, "zero", 0).unwrap();
+        let timing = |started_at_ms, duration_ms| ToolTiming {
+            started_at_ms,
+            duration_ms,
+        };
+        set_tool_timing(&conn, "call", timing(Some(1_000), 2050)).unwrap();
+        // A later write that only knows the length keeps the start.
+        set_tool_timing(&conn, "call", timing(None, 2051)).unwrap();
+        assert_eq!(tool_duration(&conn, "call").unwrap(), Some(2051));
+        let started: Option<i64> = conn
+            .query_row(
+                "SELECT started_at_ms FROM deepseek_code_tool_call_timings WHERE tool_call_id='call'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(started, Some(1_000));
+        set_tool_timing(&conn, "zero", timing(None, 0)).unwrap();
         assert_eq!(tool_duration(&conn, "zero").unwrap(), Some(0));
     }
 }

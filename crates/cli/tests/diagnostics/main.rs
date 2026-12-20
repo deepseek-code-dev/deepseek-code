@@ -10,5 +10,6 @@ mod context_accounting;
 mod deepseek_harness_headers;
 mod request_recording;
 mod resource_monitor;
+mod session_log_details;
 mod stream_starts;
 mod usage_accounting;

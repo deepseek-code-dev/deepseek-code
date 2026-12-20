@@ -856,6 +856,24 @@ fn responses_marks_tool_start_once_even_without_an_added_item() {
 }
 
 #[test]
+fn arguments_sent_in_one_part_are_marked() {
+    let arguments = json!({"command": "x".repeat(300)}).to_string();
+    let done = |index: u64, text: &str| json!({"type":"response.output_item.done","output_index":index,"item":{"type":"function_call","call_id":format!("call_{index}"),"name":"Bash","arguments":text}});
+    let part =
+        json!({"type":"response.function_call_arguments.delta","output_index":1,"delta":"x"});
+    let mut state = events::State::default();
+    let mut marked = |event: Value| {
+        let out = state.convert("openai-responses", event).unwrap();
+        out.iter().any(|c| c["unstreamed_arguments"] == true)
+    };
+    // No delta at all, then a streamed call, then a call too short to tell.
+    assert!(marked(done(0, &arguments)));
+    assert!(!marked(part.clone()) && !marked(part));
+    assert!(!marked(done(1, &arguments)));
+    assert!(!marked(done(2, "{}")));
+}
+
+#[test]
 fn responses_preserves_output_and_reports_failure() {
     let mut state = events::State::default();
     let call = json!({"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":"{}"});

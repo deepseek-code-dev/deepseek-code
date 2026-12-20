@@ -335,7 +335,7 @@ pub(super) async fn start_authorized_chat(
                     let content=full_text.clone();
                     let origin=origins.get(tool_use_id).map(|o|(tool_use_id.clone(),o.clone())).into_iter().collect();
                     let link=request_links.get(tool_use_id).map(|l|(tool_use_id.clone(),l.clone())).into_iter().collect();
-                    let duration=durations.get(tool_use_id).map(|ms|(tool_use_id.clone(),*ms)).into_iter().collect();
+                    let duration=durations.get(tool_use_id).map(|timing|(tool_use_id.clone(),*timing)).into_iter().collect();
                     let saved=tokio::task::spawn_blocking(move || writer.save_segment(&message,SegmentUpdate {
                         text:Some(&content),tools:std::slice::from_ref(&tool),origins:Some(&origin),request_links:Some(&link),durations:Some(&duration),..Default::default()
                     })).await;
@@ -514,8 +514,8 @@ pub(super) async fn start_authorized_chat(
                         "delta": delta,
                     }))
                 }
-                EngineEvent::ToolBodyDuration { tool_use_id, duration_ms } => {
-                    durations.insert(tool_use_id, duration_ms);
+                EngineEvent::ToolBodyDuration { tool_use_id, started_at_ms, duration_ms } => {
+                    durations.insert(tool_use_id, crate::db::message_repo::ToolTiming { started_at_ms: Some(started_at_ms), duration_ms });
                     None
                 }
                 crate::native_engine::tool_loop::EngineEvent::ToolUseDone { tool_use_id, tool_name, tool_input, output, is_error } => {
@@ -529,7 +529,7 @@ pub(super) async fn start_authorized_chat(
                         "content": output,
                         "is_error": is_error,
                     });
-                    if let Some(ms) = durations.get(&tool_use_id) { done["duration_ms"] = serde_json::json!(ms); }
+                    if let Some(timing) = durations.get(&tool_use_id) { done["duration_ms"] = serde_json::json!(timing.duration_ms); }
                     Some(done)
                 }
                 crate::native_engine::tool_loop::EngineEvent::MessageDelta { stop_reason } => {

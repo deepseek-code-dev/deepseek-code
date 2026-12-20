@@ -591,7 +591,13 @@ CREATE TABLE IF NOT EXISTS deepseek_code_tool_call_origins (
 
 CREATE TABLE IF NOT EXISTS deepseek_code_tool_call_timings (
     tool_call_id TEXT PRIMARY KEY REFERENCES deepseek_code_tool_calls(id) ON DELETE CASCADE,
-    duration_ms INTEGER NOT NULL CHECK(duration_ms >= 0)
+    duration_ms INTEGER NOT NULL CHECK(duration_ms >= 0),
+    started_at_ms INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS deepseek_code_tool_sent_outputs (
+    tool_call_id TEXT PRIMARY KEY REFERENCES deepseek_code_tool_calls(id) ON DELETE CASCADE,
+    output TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS deepseek_code_tool_calls (

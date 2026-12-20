@@ -45,5 +45,5 @@ pub mod request_recording;
 
 pub mod suggestion;
 
-pub(crate) mod compaction_metrics;
+pub(crate) mod side_metrics;
 mod followup;

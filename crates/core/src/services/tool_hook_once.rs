@@ -22,6 +22,12 @@ impl HookRunner {
                         Some(session),
                         "hook",
                     )
+                    .with_metrics(match db.clone().hook_history(session) {
+                        Ok(Some(crate::db::session_store::ExecutorHistory::Session(shard))) => {
+                            Some(shard)
+                        }
+                        _ => None,
+                    })
                 })
                 .unwrap_or_else(|| {
                     crate::native_engine::request_options::RequestOptions::from_root(

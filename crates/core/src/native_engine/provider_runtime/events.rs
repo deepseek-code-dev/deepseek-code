@@ -17,7 +17,12 @@ pub(super) struct State {
     tool_index: usize,
     tool_ids: BTreeSet<String>,
     responses_tool_started: bool,
+    /// Argument parts received for each Responses output item.
+    argument_deltas: BTreeMap<u64, usize>,
 }
+
+/// No provider sends this much of a tool's arguments in one streamed part.
+const UNSTREAMED_ARGUMENTS: usize = 200;
 
 fn chunk(delta: Value) -> Value {
     json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]})
@@ -200,6 +205,10 @@ impl State {
 
     fn responses(&mut self, event: Value) -> Result<Vec<Value>> {
         let mut out = Vec::new();
+        let output = event["output_index"].as_u64().unwrap_or(0);
+        if event["type"] == "response.function_call_arguments.delta" {
+            *self.argument_deltas.entry(output).or_default() += 1;
+        }
         match event["type"].as_str().unwrap_or_default() {
             "response.created" => {
                 self.id = event["response"]["id"].clone();
@@ -227,16 +236,18 @@ impl State {
             "response.output_item.done" => {
                 let item = &event["item"];
                 if item["type"] == "function_call" {
-                    out.push(
-                        self.tool(
-                            item["call_id"].clone(),
-                            item["name"].clone(),
-                            item["arguments"]
-                                .as_str()
-                                .context("Responses tool call has no arguments")?
-                                .to_owned(),
-                        ),
-                    );
+                    let arguments = item["arguments"]
+                        .as_str()
+                        .context("Responses tool call has no arguments")?
+                        .to_owned();
+                    let parts = self.argument_deltas.remove(&output).unwrap_or(0);
+                    let unstreamed = parts < 2 && arguments.len() >= UNSTREAMED_ARGUMENTS;
+                    let mut call =
+                        self.tool(item["call_id"].clone(), item["name"].clone(), arguments);
+                    if unstreamed {
+                        call["unstreamed_arguments"] = json!(true);
+                    }
+                    out.push(call);
                 }
             }
             "response.failed" | "response.completed" | "response.incomplete" => {

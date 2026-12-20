@@ -1182,9 +1182,7 @@ impl ToolLoopExecutor {
             |rows, _, notices| Ok((rows, notices)),
         )?;
         let selected = shard.scoped_stores();
-        options.compaction_metrics = Some(super::super::compaction_metrics::MetricsStore(
-            shard.clone(),
-        ));
+        options.side_metrics = Some(super::super::side_metrics::MetricsStore(shard.clone()));
         let (mut rows, mut wire, native_result) = if !native_transport {
             let (rows, wire) = match self.provider.provider.api_format {
                 ApiFormat::Anthropic => {

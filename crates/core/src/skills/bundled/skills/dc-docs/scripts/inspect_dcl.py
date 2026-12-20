@@ -166,6 +166,7 @@ def cmd_session(args):
         t_model_requests = resolve_table("model_requests")
         t_tool_calls = resolve_table("tool_calls")
         t_tool_call_timings = resolve_table("tool_call_timings")
+        t_request_metadata = resolve_table("request_metadata")
 
         missing = {
             name
@@ -188,6 +189,14 @@ def cmd_session(args):
             if "origin_session" in request_columns:
                 sql = f"SELECT * FROM {t_model_requests} WHERE origin_session IS NULL ORDER BY rowid"
             reqs = [dict(r) for r in conn.execute(sql)]
+        # A request beside the conversation's own steps carries its kind.
+        kinds = {}
+        if t_request_metadata:
+            for request_id, value in conn.execute(f"SELECT request_id, value FROM {t_request_metadata}"):
+                try:
+                    kinds[request_id] = json.loads(value).get("kind")
+                except (ValueError, AttributeError):
+                    pass
         if t_tool_calls:
             sql = f"SELECT * FROM {t_tool_calls} ORDER BY rowid"
             if t_tool_call_timings:
@@ -228,6 +237,20 @@ def cmd_session(args):
             request["input_including_cache"] = request.get("input_tokens") or 0
             request["cache_read"] = request.get("cache_read_tokens") or 0
             request["output"] = request.get("output_tokens") or 0
+
+    # Titles, page summaries, compactions and the like have no tools and no
+    # shared prefix, so they would distort the figures of the main steps.
+    side_requests = {}
+    for request in reqs:
+        kind = kinds.get(request.get("id"))
+        if kind:
+            side = side_requests.setdefault(kind, {"count": 0, "model_s": 0.0, "input": 0, "cache_read": 0, "output": 0})
+            side["count"] += 1
+            side["model_s"] = round(side["model_s"] + (request.get("total_duration_ms") or 0) / 1000.0, 1)
+            for key, field in (("input", "input_including_cache"), ("cache_read", "cache_read"), ("output", "output")):
+                side[key] += request[field] or 0
+    reqs = [r for r in reqs if not kinds.get(r.get("id"))]
+    tot_model_ms = sum((r.get("total_duration_ms") or 0) for r in reqs)
 
     tot_in = sum(r["input_including_cache"] for r in reqs)
     tot_cache = sum(r["cache_read"] or 0 for r in reqs)
@@ -293,6 +316,7 @@ def cmd_session(args):
         "saved_shell_cwd": saved_cwd,
         "messages": len(msgs),
         "model_requests": len(reqs),
+        "side_requests": side_requests,
         "tool_calls": len(tcs),
         "models": dict(Counter(r.get("model") for r in reqs)),
         "efforts": dict(Counter(str(r.get("effort")) for r in reqs)),
@@ -355,6 +379,10 @@ def cmd_session(args):
         f"Tokens: in={tk['input']:,} (cache_hit={tk['cache_hit_pct']}%, misses<50%={tk['cache_miss_spikes']}) "
         f"| out={tk['output']:,} (reasoning={tk['reasoning']:,}, {tk['reasoning_pct']}%)"
     )
+
+    for kind, side in side_requests.items():
+        print(f"Side {kind}: {side['count']} requests, {side['model_s']}s, in={side['input']:,} "
+              f"(cached={side['cache_read']:,}), out={side['output']:,}")
 
     print(f"\n--- Tool Breakdown ({len(tcs)} calls across {len(reqs)} requests) ---")
     for name, info in report["tools"].items():
@@ -955,6 +983,8 @@ def cmd_requests(args):
             {
                 "seq": r["seq"],
                 "purpose": m.get("purpose"),
+                "turn_id": m.get("turn_id"),
+                "first_event_ms": (m.get("event_timing") or {}).get("first_event_ms"),
                 "attempt": m.get("attempt"),
                 "model": m.get("model"),
                 "http_status": m.get("http_status"),
@@ -972,6 +1002,8 @@ def cmd_requests(args):
     print(f"=== Request Records: {rec_dir} ({len(rows)} attempts, {len(compactions)} compactions) ===")
     for row in rows:
         dur = f"{row['duration_s']:6.2f}s" if row["duration_s"] is not None else "    n/a"
+        first = row["first_event_ms"]
+        dur += f" (first {first / 1000:.2f}s)" if first is not None else ""
         err = f" ERR={row['error']}" if row["error"] else ""
         print(
             f"  #{row['seq']:04d} a{row['attempt']} | {str(row['purpose']):10s} | "

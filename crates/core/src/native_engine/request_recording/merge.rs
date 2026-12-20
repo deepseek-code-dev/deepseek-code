@@ -11,14 +11,39 @@ pub(super) struct Merged {
     pub events: usize,
     /// Events beside the response, such as the rate limits a WebSocket sends.
     pub others: Vec<Value>,
+    /// Fields left out because they only repeat the request, which is recorded too.
+    pub echoes: Vec<&'static str>,
+}
+
+/// What the Responses API returns of its own request. In an agent the tools are
+/// nearly all of the response's size.
+const ECHOES: [&str; 2] = ["instructions", "tools"];
+
+fn drop_echoes(response: &mut Value) -> Vec<&'static str> {
+    let Some(fields) = response.as_object_mut() else {
+        return Vec::new();
+    };
+    ECHOES
+        .into_iter()
+        .filter(|name| {
+            let repeats = fields.get(*name).is_some_and(|value| {
+                value.as_str().is_some_and(|text| !text.is_empty())
+                    || value.as_array().is_some_and(|list| !list.is_empty())
+            });
+            repeats && fields.remove(*name).is_some()
+        })
+        .collect()
 }
 
 pub(super) fn merge(stream: &[u8]) -> Option<Merged> {
     let events = events(std::str::from_utf8(stream).ok()?)?;
     let count = events.len();
     let has = |test: fn(&Value) -> bool| events.iter().any(test);
+    let mut echoes = Vec::new();
     let (response, others) = if has(|event| kind(event).starts_with("response.")) {
-        responses(events)?
+        let (mut response, others) = responses(events)?;
+        echoes = drop_echoes(&mut response);
+        (response, others)
     } else if has(|event| kind(event) == "message_start") {
         (anthropic(events)?, Vec::new())
     } else if has(|event| event["choices"].is_array()) {
@@ -32,6 +57,7 @@ pub(super) fn merge(stream: &[u8]) -> Option<Merged> {
         response,
         events: count,
         others,
+        echoes,
     })
 }
 
@@ -445,7 +471,7 @@ mod tests {
                 json!({"type":"response.output_text.delta","delta":"x"}),
                 json!({"type":"response.output_item.done","output_index":1,"item":item("b")}),
                 json!({"type":"response.output_item.done","output_index":0,"item":item("a")}),
-                json!({"type":"response.completed","response":{"id":"r","output":output,"usage":{"input_tokens":3}}}),
+                json!({"type":"response.completed","response":{"id":"r","output":output,"tools":["big"],"instructions":"long","usage":{"input_tokens":3}}}),
             ]
         };
         let whole = json!({"id":"r","output":[item("a"),item("b")],"usage":{"input_tokens":3}});
@@ -453,6 +479,7 @@ mod tests {
             let merged = merge(&stream(&events(output))).unwrap();
             assert_eq!(merged.response, whole);
             assert_eq!((merged.events, &merged.others[..]), (6, &[limits.clone()][..]));
+            assert_eq!(merged.echoes, ["instructions", "tools"]);
         }
         assert!(merge(&stream(&events(json!([]))[..5])).is_none(), "no final event");
         for kind in ["response.failed", "error"] {

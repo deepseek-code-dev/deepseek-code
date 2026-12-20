@@ -784,8 +784,9 @@ impl super::SessionRepository<'_> {
             Ok(None)
         })
     }
-    /// Every physical request belongs to one turn. Compactions can attach to a
-    /// history message from an earlier turn, so their explicit turn ID wins.
+    /// Every physical request belongs to one turn. A side request, such as a
+    /// compaction, can attach to a history message from an earlier turn, so its
+    /// explicit turn ID wins.
     pub fn turn_usage(
         &self,
         turn: &str,
@@ -797,7 +798,7 @@ impl super::SessionRepository<'_> {
                 LEFT JOIN deepseek_code_message_turns t ON t.message_id=r.message_id
                 LEFT JOIN deepseek_code_request_metadata m ON m.request_id=r.id
                 WHERE r.conversation_id=?1 AND r.origin_session IS NULL
-                AND CASE WHEN json_extract(m.value,'$.kind')='compaction'
+                AND CASE WHEN json_extract(m.value,'$.kind') IS NOT NULL
                     THEN json_extract(m.value,'$.turnId') ELSE t.turn_id END=?2 ORDER BY r.started_at_ms,r.rowid",
             )?;
             let mut rows = query.query([session, turn])?;

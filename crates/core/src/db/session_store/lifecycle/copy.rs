@@ -564,7 +564,12 @@ impl Copier<'_> {
             None,
             &[("parent_tool_call_id", "tool")],
         )?;
-        for table in ["tool_queued_inputs", "tool_call_notes", "tool_call_timings"] {
+        for table in [
+            "tool_queued_inputs",
+            "tool_call_notes",
+            "tool_call_timings",
+            "tool_sent_outputs",
+        ] {
             self.rows(table, tool, None, &[])?
         }
         self.rows("mcp_tool_outputs", Some(("tool_use_id", "tool")), None, &[])?;

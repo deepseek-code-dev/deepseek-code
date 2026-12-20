@@ -226,6 +226,27 @@ class ReplayTests(unittest.TestCase):
             self.assertNotIn("missing_tables", summary)
             self.assertAlmostEqual(summary["timing"]["tool_total_s"], 1.2, places=1)
 
+    def test_side_requests_stay_out_of_the_main_figures(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = Path(d) / "session.db"
+            conn = sqlite3.connect(str(db))
+            with conn:
+                conn.execute("CREATE TABLE deepseek_code_model_requests(id TEXT, request_number INTEGER, "
+                             "total_duration_ms INTEGER, input_tokens INTEGER, output_tokens INTEGER, "
+                             "response_blocks_json TEXT)")
+                conn.execute("INSERT INTO deepseek_code_model_requests VALUES ('main', 1, 1000, 100, 10, '[]')")
+                conn.execute("INSERT INTO deepseek_code_model_requests VALUES ('side', NULL, 2000, 50, 5, NULL)")
+                conn.execute("CREATE TABLE deepseek_code_request_metadata(request_id TEXT, value TEXT)")
+                conn.execute("INSERT INTO deepseek_code_request_metadata VALUES ('side', '{\"kind\":\"title\"}')")
+            conn.close()
+            summary = json.loads(run_cli("session", db, "--json").stdout)
+            self.assertEqual(summary["model_requests"], 1)
+            self.assertEqual(summary["tokens"]["input"], 100)
+            self.assertEqual(summary["batching"]["tools_per_request"], {"0": 1})
+            self.assertEqual(summary["side_requests"],
+                             {"title": {"count": 1, "model_s": 2.0, "input": 50, "cache_read": 0, "output": 5}})
+            self.assertIn("Side title: 1 requests", run_cli("session", db).stdout)
+
     def test_stream_legacy_result_usage(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "run.jsonl"

@@ -527,7 +527,8 @@ impl QueryEngine {
             provider,
             system,
             input,
-            super::request_options::RequestOptions::from_db(&self.db_manager, session, purpose),
+            super::request_options::RequestOptions::from_db(&self.db_manager, session, purpose)
+                .with_metrics(session.and_then(|id| self.db_manager.open_session(id).ok())),
         )
         .await
     }
@@ -605,11 +606,11 @@ impl QueryEngine {
             })
             .transpose()?;
         if let Some(checkpoint) = &mut checkpoint {
-            checkpoint.options = options;
-            checkpoint.options.compaction_metrics = session
-                .map(|id| self.db_manager.open_session(id))
-                .transpose()?
-                .map(super::compaction_metrics::MetricsStore);
+            checkpoint.options = options.with_metrics(
+                session
+                    .map(|id| self.db_manager.open_session(id))
+                    .transpose()?,
+            );
         }
         super::generation::summarize(provider, system, input, checkpoint.as_mut()).await
     }
@@ -2723,10 +2724,16 @@ impl QueryEngine {
                     let title_conv_id = conv_id_clone.clone();
                     let title_binding = state.binding.clone();
                     let pm = provider_manager_title.clone();
+                    let title_turn = title_history
+                        .read(|conn, id| Ok(crate::db::turn_repo::latest_turn(conn, id)?))
+                        .ok()
+                        .flatten()
+                        .map(|turn| turn.turn_id);
                     let title_identity = super::request_identity::TurnIdentity::new(
                         Some(title_conv_id.clone()),
                         None,
-                    );
+                    )
+                    .with_turn(title_turn);
                     tokio::spawn(crate::foreground::inherit(title_identity.scope(async move {
                         tracing::info!(module = "EngineCore", "Auto-generating title for conv_id={}", title_conv_id);
                         let source = title_history.clone();
@@ -2770,10 +2777,19 @@ impl QueryEngine {
                                     user_msg.clone()
                                 };
 
+                                let mut title_options = super::request_options::RequestOptions::from_db(&db_title, Some(&title_conv_id), "title")
+                                    .with_metrics(match &title_history {
+                                        crate::db::session_store::ExecutorHistory::Session(shard) => Some(shard.clone()),
+                                        _ => None,
+                                    });
+                                let title_metrics = super::generation::wire_api(&resolved)
+                                    .and_then(|api| super::side_metrics::SideMetrics::start(&mut title_options, &resolved, api))
+                                    .ok()
+                                    .flatten();
                                 let title_result: Result<String, anyhow::Error> = match resolved.provider.api_format {
                                     crate::native_engine::provider_manager::ApiFormat::OpenAI => {
                                         let client = crate::native_engine::openai_client::OpenAIClient::new()
-                                            .with_request_options(super::request_options::RequestOptions::from_db(&db_title, Some(&title_conv_id), "title"));
+                                            .with_request_options(title_options.clone());
                                         let msgs = vec![
                                             crate::native_engine::openai_client::OpenAIMessage {
                                                 role: "user".to_string(),
@@ -2785,6 +2801,9 @@ impl QueryEngine {
                                         ];
                                         match client.send_message(&resolved, msgs, None, vec![], 100).await {
                                             Ok(resp) => {
+                                                if let Some(metrics) = title_metrics {
+                                                    metrics.finish_response(resp.usage.as_ref(), resp.choices.first().and_then(|c| c.finish_reason.as_deref()));
+                                                }
                                                 let t = resp.choices.first()
                                                     .map(|c| match &c.message.content {
                                                         crate::native_engine::openai_client::OpenAIContent::Text(t) => t.trim().to_string(),
@@ -2801,7 +2820,7 @@ impl QueryEngine {
                                     }
                                     crate::native_engine::provider_manager::ApiFormat::Anthropic => {
                                         let client = crate::native_engine::anthropic_client::AnthropicClient::new()
-                                            .with_request_options(super::request_options::RequestOptions::from_db(&db_title, Some(&title_conv_id), "title"));
+                                            .with_request_options(title_options.clone());
                                         let msgs = vec![
                                             crate::native_engine::anthropic_client::AnthropicMessage {
                                                 role: "user".to_string(),
@@ -2810,6 +2829,9 @@ impl QueryEngine {
                                         ];
                                         match client.send_message(&resolved, msgs, None, vec![], 100).await {
                                             Ok(resp) => {
+                                                if let Some(metrics) = title_metrics {
+                                                    metrics.finish_response(resp.usage.as_ref(), resp.stop_reason.as_deref());
+                                                }
                                                 let t = resp.content.iter()
                                                     .filter_map(|block| if let crate::native_engine::anthropic_client::ContentBlock::Text { text } = block { Some(text.as_str()) } else { None })
                                                     .collect::<Vec<_>>()

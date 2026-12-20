@@ -63,6 +63,8 @@ pub enum EngineEvent {
     /// Time spent running this occurrence's body, before ordered result delivery.
     ToolBodyDuration {
         tool_use_id: String,
+        /// Unix milliseconds.
+        started_at_ms: i64,
         duration_ms: u64,
     },
     ToolUseDone {

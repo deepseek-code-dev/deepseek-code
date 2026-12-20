@@ -320,6 +320,7 @@ impl DbManager {
             write_tx(conn, "schema init", deadline, |tx| {
                 tx.execute_batch(schema::SCHEMA_SQL)?;
                 context_search_index::migrate(tx)?;
+                message_repo::migrate_tool_records(tx)?;
                 crate::services::migrate(tx)?;
                 crate::services::input_queue::migrate(tx)?;
                 conversation_repo::migrate_workspace_mode(tx)?;

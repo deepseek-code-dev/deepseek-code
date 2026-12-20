@@ -1443,8 +1443,7 @@ async fn generate_followup(
 ) -> Result<(String, Option<u64>)> {
     use futures::StreamExt;
     let direct_anthropic = wire.direct_anthropic();
-    let mut metrics =
-        super::compaction_metrics::CompactionMetrics::start(&mut options, provider, &wire.api)?;
+    let mut metrics = super::side_metrics::SideMetrics::start(&mut options, provider, &wire.api)?;
     let mut stream = wire.stream(provider, options).await?;
     let mut trace = super::request_trace::RequestTrace::new(serde_json::json!({}));
     let mut pending = String::new();
@@ -1511,6 +1510,17 @@ async fn generate_followup(
     Ok((text, input_tokens))
 }
 
+/// The protocol a request to this provider is sent in.
+pub(crate) fn wire_api(provider: &ResolvedProvider) -> Result<&str> {
+    Ok(if provider.provider.builtin_id.is_some() {
+        super::provider_runtime::resolved_transport(provider)?.1
+    } else if provider.provider.api_format == super::provider_manager::ApiFormat::Anthropic {
+        "anthropic-messages"
+    } else {
+        "openai-completions"
+    })
+}
+
 async fn generate_request(
     provider: ResolvedProvider,
     system: &str,
@@ -1554,18 +1564,12 @@ async fn generate_request(
     let operation = async {
         let started = std::time::Instant::now();
         let mut options = options;
-        let mut metrics = if options.compaction_metrics.is_some() {
-            let api = if provider.provider.builtin_id.is_some() {
-                super::provider_runtime::resolved_transport(&provider)?.1
-            } else if provider.provider.api_format == super::provider_manager::ApiFormat::Anthropic
-            {
-                "anthropic-messages"
-            } else {
-                "openai-completions"
-            };
-            super::compaction_metrics::CompactionMetrics::start(&mut options, &provider, api)?
-        } else {
-            None
+        let mut metrics = match options.side_metrics {
+            Some(_) => {
+                let api = wire_api(&provider)?;
+                super::side_metrics::SideMetrics::start(&mut options, &provider, api)?
+            }
+            None => None,
         };
         let (text, finish, completion, measured) = if provider.provider.builtin_id.is_some()
             || matches!(
@@ -1601,13 +1605,7 @@ async fn generate_request(
                 .context("Model returned no choices")?;
             let finish = choice.finish_reason.unwrap_or_default();
             if let Some(metrics) = metrics {
-                let status = match finish.as_str() {
-                    "stop" | "end_turn" | "stop_sequence" | "tool_calls" | "tool_use" => {
-                        "completed"
-                    }
-                    _ => "incomplete",
-                };
-                metrics.finish(&finish, status)?;
+                metrics.finish(&finish, super::side_metrics::completed(&finish))?;
             }
             log_request(
                 label,
@@ -1658,13 +1656,7 @@ async fn generate_request(
             let finish = response.stop_reason.unwrap_or_default();
             if let Some(mut metrics) = metrics {
                 metrics.record(raw, usage);
-                let status = match finish.as_str() {
-                    "stop" | "end_turn" | "stop_sequence" | "tool_calls" | "tool_use" => {
-                        "completed"
-                    }
-                    _ => "incomplete",
-                };
-                metrics.finish(&finish, status)?;
+                metrics.finish(&finish, super::side_metrics::completed(&finish))?;
             }
             log_request(
                 label,

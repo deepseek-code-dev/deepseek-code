@@ -208,10 +208,12 @@ python3 "$SKILL_DIR/scripts/inspect_dcl.py" stream run.jsonl --tail 15
 | 表名 | 关键字段与用途 |
 | --- | --- |
 | `deepseek_code_messages` | `role`、`content`、`created_at`：核对用户指令、最终交付与后台 `<task-notification>`。 |
-| `deepseek_code_model_requests` | `request_number`、`model`、`effort`、`total_duration_ms`、`ttft_ms`、`generation_ms`、`throughput_tokens_per_second`、`normalized_usage`、`origin_session`、`reasoning_tokens`、`finish_reason`、`response_blocks_json`。 |
+| `deepseek_code_model_requests` | `request_number`、`model`、`effort`、`total_duration_ms`、`ttft_ms`、`generation_ms`、`throughput_tokens_per_second`、`normalized_usage`、`origin_session`、`reasoning_tokens`、`finish_reason`、`response_blocks_json`。工具参数没有逐段返回时 `generation_ms` 与吞吐量为空。对话步骤以外的请求 `request_number` 为空。 |
+| `deepseek_code_request_metadata` | `value` 的 `$.kind` 标明对话步骤以外的请求：`compaction`、`web_fetch`、`title`、`suggestion`、`classifier`、`hook` 等；`$.turnId` 是所属回合（标题和建议没有）。 |
 | `deepseek_code_message_trajectory_requests` | 按 `(message_id, seq)` 拆行的请求轨迹表：头部通过 `system_prompt_ref`/`tools_ref`/`system_messages_ref` 引用 `deepseek_code_request_blobs`，`provider_reasoning_json` 独立成列，`responseBlocks` 复用 `deepseek_code_model_requests`。 |
-| `deepseek_code_tool_calls` + `deepseek_code_tool_call_timings` | `name`、`input`、`output`、`is_error`、`duration_ms`：统计各类工具次数、耗时排行、错误率与命令内容。 |
-| `deepseek_code_execution_turns` | 回合起止时间与终态（`completed` / `cancelled` / `interrupted` / `failed`）。 |
+| `deepseek_code_tool_calls` + `deepseek_code_tool_call_timings` | `name`、`input`、`output`、`is_error`、`duration_ms`、`started_at_ms`：统计各类工具次数、耗时排行、起止时间、错误率与命令内容。 |
+| `deepseek_code_tool_sent_outputs` | `tool_call_id`、`output`：实际发给模型的工具结果，只在与 `tool_calls.output` 不同时保存（如截断或改写后的文本）。 |
+| `deepseek_code_execution_turns` | 回合起止时间与终态（`completed` / `cancelled` / `interrupted` / `failed`）。`id` 与请求头 `x-dcl-turn-id`、`.meta.json` 的 `turn_id` 一致。 |
 
 定位耗时和偏离时检查以下三项：
 
@@ -282,8 +284,8 @@ python3 "$SKILL_DIR/scripts/inspect_dcl.py" stream run.jsonl --tail 15
 | `requests.sqlite` | 本会话所有**逐字节原始请求体**（system prompt、reminders、tools schema、messages、effort/thinking、max_tokens 等），各请求相同的部分只存一份。用 `"$DCL" requests "$SESSION_ID" --show "$SEQ"` 输出某一次的完整内容，可接 `jq`；`inspect_dcl.py` 直接读取。数据库不可用时改存 `.request.json`。 |
 | `.headers.json` | 脱敏后的请求头，含关联头 `x-dcl-request-kind`（`turn`/`compaction`/`web-search`）、`x-dcl-session-id`、`x-parent-session-id`、`x-dcl-turn-id`、`x-request-id`、`x-dcl-retry-count`。 |
 | `.sse.txt` | 中断、出错或无法识别的流式响应的原始 SSE 字节流。正常完成的流合并为 `.response.json` 后删除；`settings.json` 设 `{"requestRecording": {"keepStream": true}}` 时全部保留原始流。 |
-| `.response.json` | 流式响应合并后的完整 JSON（`.meta.json` 的 `stream_events` 为原事件数，`other_events` 为响应以外的事件），或非流式响应、HTTP 错误响应的原始正文（可能是纯文本/HTML）。 |
-| `.meta.json` | `purpose`、`provider`、`model`、`http_status`、`started_at`、`ended_at`、`stream_completed`、`error`、`recording_error`。 |
+| `.response.json` | 流式响应合并后的完整 JSON（`.meta.json` 的 `stream_events` 为原事件数，`other_events` 为响应以外的事件）。服务端回显的 `instructions`、`tools` 与请求体重复，不再保存，名称列在 `.meta.json` 的 `omitted_echoes`。也可能是非流式响应、HTTP 错误响应的原始正文（可能是纯文本/HTML）。 |
+| `.meta.json` | `purpose`、`provider`、`model`、`turn_id`、`http_status`、`started_at`、`ended_at`、`duration_ms`、`stream_completed`、`error`、`recording_error`；`event_timing` 按到达顺序列出各段事件的类型、数量和起止毫秒，可看出停顿在哪一段。 |
 | `compaction-NNNN.json` | 上下文压缩元数据（触发原因、压缩前消息与 token 估算、摘要、压缩后边界及关联的 `request_sequences`）。 |
 
 配套文件 `<DATA_DIR>/diagnostics/logs/request-attempts/<session_id>.jsonl` 按时间线记录每次请求的 `elapsedMs`、`retries`、`waitMs`、`outcome` 与 `failure`。

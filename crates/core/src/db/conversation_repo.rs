@@ -73,7 +73,8 @@ pub fn branch_conversation(conn: &Connection, source_id: &str, message_id: Optio
                     transaction.execute("INSERT INTO deepseek_code_mcp_tool_outputs (conversation_id,tool_use_id,content_json,metadata_json,display_text,is_error,model_content_json) SELECT ?1,?2,content_json,metadata_json,display_text,is_error,model_content_json FROM deepseek_code_mcp_tool_outputs WHERE conversation_id=?3 AND tool_use_id=?4", params![new_id,new_tool_id,source_id,tool.id])?;
                     transaction.execute("INSERT INTO deepseek_code_tool_call_notes (tool_call_id, note) SELECT ?1, note FROM deepseek_code_tool_call_notes WHERE tool_call_id = ?2", params![new_tool_id, tool.id])?;
                     transaction.execute("INSERT INTO deepseek_code_tool_queued_inputs (tool_call_id, inputs_json) SELECT ?1, inputs_json FROM deepseek_code_tool_queued_inputs WHERE tool_call_id = ?2", params![new_tool_id, tool.id])?;
-                    if let Some(duration) = message_repo::tool_duration(&transaction, &tool.id)? { message_repo::set_tool_duration(&transaction, &new_tool_id, duration)?; }
+                    transaction.execute("INSERT INTO deepseek_code_tool_call_timings (tool_call_id, duration_ms, started_at_ms) SELECT ?1, duration_ms, started_at_ms FROM deepseek_code_tool_call_timings WHERE tool_call_id = ?2", params![new_tool_id, tool.id])?;
+                    transaction.execute("INSERT INTO deepseek_code_tool_sent_outputs (tool_call_id, output) SELECT ?1, output FROM deepseek_code_tool_sent_outputs WHERE tool_call_id = ?2", params![new_tool_id, tool.id])?;
                     tool_ids.insert(tool.id, new_tool_id);
                 }
                 // Nested ToolScript origins follow their tool rows into the branch,

@@ -234,7 +234,7 @@ pub(crate) async fn generate_messages_with_options(
     let capture =
         crate::native_engine::request_options::CompactionWire::new(previous_window.map(Into::into));
     options.compaction_wire = Some(capture.clone());
-    let mut metrics = crate::native_engine::compaction_metrics::CompactionMetrics::start(
+    let mut metrics = crate::native_engine::side_metrics::SideMetrics::start(
         &mut options,
         provider,
         "openai-responses-compact",

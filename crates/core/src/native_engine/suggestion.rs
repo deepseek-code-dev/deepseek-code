@@ -149,9 +149,12 @@ impl SuggestionCapture {
             request.append_assistant_text(&reply)?;
         }
         request.append_instruction(INSTRUCTION)?;
-        let identity = TurnIdentity::new(options.session_id.clone(), None);
+        let identity = TurnIdentity::new(options.session_id.clone(), None)
+            .with_turn(Some(guard.turn_id().to_owned()));
         let operation = async {
             let direct_anthropic = request.direct_anthropic();
+            let metrics =
+                super::side_metrics::SideMetrics::start(&mut options, &provider, &request.api)?;
             let mut stream = request.stream(&provider, options).await?;
             let mut response = String::new();
             while let Some(chunk) = stream.next().await {
@@ -174,7 +177,16 @@ impl SuggestionCapture {
                     trace.observe_openai(&event);
                 }
             }
+            let usage = trace.measurement().0.clone();
+            let tokens = trace.measurement().1;
             let snapshot = trace.finish("completed", None);
+            if let Some(mut metrics) = metrics {
+                metrics.record(&usage, tokens);
+                metrics.finish(
+                    snapshot["finishReason"].as_str().unwrap_or_default(),
+                    snapshot["status"].as_str().unwrap_or("incomplete"),
+                )?;
+            }
             let blocks = snapshot["responseBlocks"]
                 .as_array()
                 .context("Missing response blocks")?;

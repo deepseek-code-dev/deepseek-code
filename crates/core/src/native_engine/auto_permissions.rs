@@ -292,7 +292,8 @@ pub async fn authorize(
         &context.db,
         Some(&tool.conversation_id),
         "classifier",
-    );
+    )
+    .with_metrics(context.db.open_session(&tool.conversation_id).ok());
     let outcome = classifier
         .classify_started(
             &authorized_messages,
@@ -465,15 +466,24 @@ impl AutoClassifier {
         payload: String,
     ) -> anyhow::Result<(Result<Verdict, Failure>, Option<ClassifierUsage>)> {
         let provider = self.provider.current()?;
+        let direct = provider.provider.builtin_id.is_none()
+            && provider.model.api.as_deref() == Some("openai-responses");
+        let api = if direct && provider.provider.api_format == ApiFormat::OpenAI {
+            "openai-responses"
+        } else {
+            super::generation::wire_api(&provider)?
+        };
+        let mut options = self.request_options.clone();
+        let metrics = super::side_metrics::SideMetrics::start(&mut options, &provider, api)?;
         match provider.provider.api_format {
             ApiFormat::OpenAI => {
-                if provider.provider.builtin_id.is_none()
-                    && provider.model.api.as_deref() == Some("openai-responses")
-                {
-                    return self.request_responses(&provider, payload).await;
+                if direct {
+                    return self
+                        .request_responses(&provider, payload, options, metrics)
+                        .await;
                 }
                 let response = OpenAIClient::new()
-                    .with_request_options(self.request_options.clone())
+                    .with_request_options(options)
                     .without_retries()
                     .with_classifier_bound()
                     .with_response_schema(Some(schema()))
@@ -492,6 +502,13 @@ impl AutoClassifier {
                         256,
                     )
                     .await?;
+                if let Some(metrics) = metrics {
+                    let reason = response.choices.first();
+                    metrics.finish_response(
+                        response.usage.as_ref(),
+                        reason.and_then(|choice| choice.finish_reason.as_deref()),
+                    );
+                }
                 let usage = response
                     .usage
                     .map(|u| ClassifierUsage::reported("openai", &u));
@@ -516,7 +533,7 @@ impl AutoClassifier {
             }
             ApiFormat::Anthropic => {
                 let response = AnthropicClient::new()
-                    .with_request_options(self.request_options.clone())
+                    .with_request_options(options)
                     .without_retries()
                     .with_response_schema(Some(schema()))
                     .send_message(
@@ -530,6 +547,10 @@ impl AutoClassifier {
                         256,
                     )
                     .await?;
+                if let Some(metrics) = metrics {
+                    metrics
+                        .finish_response(response.usage.as_ref(), response.stop_reason.as_deref());
+                }
                 let usage = response
                     .usage
                     .map(|u| ClassifierUsage::reported("anthropic", &u));
@@ -558,6 +579,8 @@ impl AutoClassifier {
         &self,
         provider: &ResolvedProvider,
         payload: String,
+        options: super::request_options::RequestOptions,
+        metrics: Option<super::side_metrics::SideMetrics>,
     ) -> anyhow::Result<(Result<Verdict, Failure>, Option<ClassifierUsage>)> {
         let body = json!({
             "model": provider.model.id,
@@ -584,15 +607,14 @@ impl AutoClassifier {
             )
             .header("content-type", "application/json")
             .json(&body);
-        let response = super::request_recording::send(
-            request,
-            &self.request_options,
-            provider,
-            "openai-responses",
-            false,
-        )
-        .await?;
+        let response =
+            super::request_recording::send(request, &options, provider, "openai-responses", false)
+                .await?;
         let value: Value = bounded_response(response).await?;
+        if let Some(metrics) = metrics {
+            let reason = (value["status"] == "completed").then_some("stop");
+            metrics.finish_response(value.get("usage"), reason);
+        }
         let usage = value
             .get("usage")
             .map(|usage| ClassifierUsage::reported("openai-responses", usage));

@@ -237,7 +237,7 @@ impl CompactionClaim {
 }
 
 impl SessionWrite<'_> {
-    pub(crate) fn start_compaction_metrics(
+    pub(crate) fn start_side_metrics(
         &self,
         snapshot: &Value,
         metadata: &Value,
@@ -247,9 +247,14 @@ impl SessionWrite<'_> {
             [self.1], |row| row.get(0),
         ).optional()?;
         if let Some(message) = &message {
-            self.finish_compaction_metrics(message, snapshot)?;
+            self.finish_side_metrics(message, snapshot)?;
             let mut metadata = metadata.clone();
-            if let Some(turn) = crate::db::turn_repo::running_turn(self.0, self.1)? {
+            // A title or a suggestion follows a turn. It belongs to the session's
+            // usage, not to the turn that may already be running next.
+            let within = !matches!(metadata["kind"].as_str(), Some("title" | "suggestion"));
+            if let Some(turn) =
+                crate::db::turn_repo::running_turn(self.0, self.1)?.filter(|_| within)
+            {
                 metadata["turnId"] = serde_json::json!(turn.turn_id);
             }
             self.set_request_metadata(
@@ -260,7 +265,7 @@ impl SessionWrite<'_> {
         Ok(message)
     }
 
-    pub(crate) fn finish_compaction_metrics(&self, message: &str, snapshot: &Value) -> Result<()> {
+    pub(crate) fn finish_side_metrics(&self, message: &str, snapshot: &Value) -> Result<()> {
         crate::db::request_repo::save_request(self.0, message, snapshot)
     }
 

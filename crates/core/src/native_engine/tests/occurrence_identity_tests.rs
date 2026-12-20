@@ -88,6 +88,7 @@ pub(super) async fn run_fixture_in(
             if let EngineEvent::ToolBodyDuration {
                 tool_use_id,
                 duration_ms,
+                ..
             } = &event
             {
                 durations.insert(tool_use_id.clone(), *duration_ms);

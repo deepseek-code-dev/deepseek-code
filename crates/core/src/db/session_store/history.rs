@@ -789,7 +789,14 @@ impl SessionWrite<'_> {
         messages::set_tool_call_note(self.0, id, note)
     }
     pub fn tool_duration(&self, id: &str, millis: u64) -> Result<()> {
-        messages::set_tool_duration(self.0, id, millis)
+        messages::set_tool_timing(
+            self.0,
+            id,
+            messages::ToolTiming {
+                started_at_ms: None,
+                duration_ms: millis,
+            },
+        )
     }
     pub fn attachment(
         &self,
