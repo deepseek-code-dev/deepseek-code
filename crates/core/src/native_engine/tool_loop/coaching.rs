@@ -186,6 +186,7 @@ Combine multiple changes to the same file into a single `Edit` call using `edits
 #[derive(Debug, Default)]
 pub(super) struct BashCoachingState {
     missing_commands: std::collections::HashSet<String>,
+    rustup_notice_sent: bool,
     redundant_cd_cooldown: usize,
     foreground_sleep_cooldown: usize,
     inline_python_count: usize,
@@ -224,11 +225,24 @@ impl BashCoachingState {
         session: Option<&crate::db::session_store::SessionDb>,
         output: &mut String,
     ) {
-        if !error.contains("command not found") {
+        if !error.contains("command not found")
+            && !error.contains("rustup could not choose")
+            && !error.contains("is not installed for the toolchain")
+        {
             return;
         }
         let Ok(value) = serde_json::from_str::<Value>(error) else { return };
         let Some(stderr) = value["stderr"].as_str() else { return };
+        if !self.rustup_notice_sent
+            && stderr.lines().any(|line| {
+                line.starts_with("error: rustup could not choose a version of ")
+                    || (line.starts_with("error: '")
+                        && line.contains("' is not installed for the toolchain '"))
+            })
+        {
+            self.rustup_notice_sent = true;
+            output.push_str("\n<system-reminder>Rustup is present. Check RUSTUP_HOME, RUSTUP_TOOLCHAIN, project overrides and installed toolchains/components before installing anything. Use the intended toolchain in each Bash call; exports do not persist. Verify and retry the failed step.</system-reminder>");
+        }
         for name in stderr.lines().filter_map(missing_command_name) {
             // Use the shell that actually ran this call, not the session default:
             // an explicit external shell has no access to Brush's built-in rg.
@@ -252,7 +266,7 @@ impl BashCoachingState {
                     continue;
                 }
             }
-            output.push_str(&format!("\n<system-reminder>{name} is not installed. Install it first (user-local, no sudo), then rerun; do not retry the same command before installing.</system-reminder>"));
+            output.push_str(&format!("\n<system-reminder>{name} was not found by this shell. Check the spelling, PATH and active toolchain. If required and authorized, repair the setup or install the verified dependency (user-local, no sudo), then verify and retry.</system-reminder>"));
         }
     }
 

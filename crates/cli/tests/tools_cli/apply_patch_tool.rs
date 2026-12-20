@@ -232,7 +232,11 @@ async fn bash_missing_command_reminder_survives_resume_and_ignores_other_failure
     assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
     let id = session_id(&first, &env.data);
     let first_reply = last_tool_output(&env.fixture.requests.lock().unwrap()[1]).unwrap();
-    assert!(first_reply.contains("<system-reminder>b3-absent-first is not installed."), "{first_reply}");
+    assert!(
+        first_reply.contains("<system-reminder>b3-absent-first was not found"),
+        "{first_reply}"
+    );
+    assert!(first_reply.contains("PATH") && first_reply.contains("user-local, no sudo"));
 
     // A fresh process, same session shard. Exercise both real shell wordings.
     let next = start(vec![
@@ -246,9 +250,48 @@ async fn bash_missing_command_reminder_survives_resume_and_ignores_other_failure
     let requests = resumed_env.fixture.requests.lock().unwrap();
     let outputs: Vec<_> = requests.iter().skip(1).map(|r| last_tool_output(r).unwrap()).collect();
     assert_eq!(outputs.len(), 3, "{outputs:?}");
-    assert!(outputs[0].contains("command not found") && !outputs[0].contains("is not installed"), "{}", outputs[0]);
-    assert!(outputs[1].contains("<system-reminder>b3-absent-second is not installed."), "{}", outputs[1]);
-    assert!(!outputs[2].contains("is not installed"), "{}", outputs[2]);
+    assert!(
+        outputs[0].contains("command not found")
+            && !outputs[0].contains("was not found by this shell"),
+        "{}",
+        outputs[0]
+    );
+    assert!(
+        outputs[1].contains("<system-reminder>b3-absent-second was not found"),
+        "{}",
+        outputs[1]
+    );
+    assert!(
+        !outputs[2].contains("was not found by this shell"),
+        "{}",
+        outputs[2]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rustup_recovery_notice_only_uses_failed_stderr() {
+    for diagnostic in [
+        "error: rustup could not choose a version of rustc to run, because no default is configured.",
+        "error: 'cargo-fmt' is not installed for the toolchain 'stable'.",
+    ] {
+        let call = |stream| {
+            let command = format!("echo \"{diagnostic}\" >&{stream}; exit 1");
+            ("Bash", json!({"shell":"bash", "command":command}))
+        };
+        let env = start(vec![call(1), call(2), call(2)]).await;
+        let output = run(&env, "Check the toolchain", &["bypass"]).await;
+        assert!(output.status.success());
+        let requests = env.fixture.requests.lock().unwrap();
+        for (i, expected) in [(1, false), (2, true), (3, false)] {
+            let reply = last_tool_output(&requests[i]).unwrap();
+            assert_eq!(
+                reply.contains("Check RUSTUP_HOME, RUSTUP_TOOLCHAIN"),
+                expected,
+                "{reply}"
+            );
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -268,8 +311,8 @@ async fn bash_rg_missing_command_reminder_uses_the_shell_that_ran() {
     let brush = last_tool_output(&requests[1]).unwrap();
     let bash = last_tool_output(&requests[2]).unwrap();
     assert!(brush.contains("rg: command not found"), "{brush}");
-    assert!(!brush.contains("rg is not installed"), "{brush}");
-    assert!(bash.contains("<system-reminder>rg is not installed."), "{bash}");
+    assert!(!brush.contains("rg was not found"), "{brush}");
+    assert!(bash.contains("<system-reminder>rg was not found"), "{bash}");
 }
 
 #[cfg(target_os = "linux")]

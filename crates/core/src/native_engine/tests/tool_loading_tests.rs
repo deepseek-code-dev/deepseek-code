@@ -282,6 +282,18 @@ fn deep_confirmation_rule_matches_each_permission_mode_and_host() {
                     ("Avoid unnecessary destructive operations", deep && !ask),
                     ("Work autonomously", autonomous),
                     ("reasonable defaults", autonomous),
+                    (
+                        "check PATH and toolchain selection",
+                        mode == BypassPermissions,
+                    ),
+                    (
+                        "trusted dependency user-locally (no sudo)",
+                        mode == BypassPermissions,
+                    ),
+                    (
+                        "Verify and retry the failed step",
+                        mode == BypassPermissions,
+                    ),
                     ("Ask only", host && autonomous),
                     ("do not call AskUserQuestion", !host),
                     ("Do not ask for confirmation or assume authorization", !host),

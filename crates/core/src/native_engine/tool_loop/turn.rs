@@ -683,6 +683,11 @@ impl ToolLoopExecutor {
             policy.push_str(
                 "\n- Work autonomously within the task. Investigate, use reasonable defaults and finish what you can instead of handing it back to the user.",
             );
+            if mode == BypassPermissions {
+                policy.push_str(
+                    "\n- If a required command is unavailable, check PATH and toolchain selection yourself. Repair or reuse an existing installation first. If necessary and in scope, install the trusted dependency user-locally (no sudo). Verify and retry the failed step. Reapply required environment settings in each Bash call.",
+                );
+            }
             if self.permission_host_available {
                 policy.push_str(
                     "\n- Ask only when essential information is unobtainable, the user must participate personally, an irreversible action lacks authorization, or the next step exceeds scope.",

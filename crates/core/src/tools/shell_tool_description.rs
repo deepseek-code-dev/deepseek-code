@@ -9,7 +9,7 @@ use super::background_shell;
 use crate::services::shell_settings::{self, ResolvedShell, ShellSettings};
 use std::sync::Mutex;
 
-const BASH_DESCRIPTION: &str = "Run a command and read its output. Each call spawns a new process; foreground calls start in the workspace and keep their directory across calls, so do not repeat a leading `cd` to the workspace. Explicit background tasks start in the workspace.
+const BASH_DESCRIPTION: &str = "Run a command and read its output. Each call spawns a new process; exports do not persist. Foreground calls keep their directory; do not repeat a leading `cd`. Explicit background tasks start at the workspace root, not the foreground cwd. For a nested project, `cd` into it in every background command.
 
 For local files use `Read`, `Grep`, and `Glob` in parallel; for chained file searches use `rg` if available, never recursive `grep`. Combine dependent steps with `&&` and independent checks with `;` or `&&` in one compound command, and batch independent read-only checks (logcat, DB/Redis, browser state) in parallel in one turn; fix all errors before re-running.
 
@@ -613,6 +613,8 @@ mod tests {
     #[test]
     fn bash_description_reinforces_efficiency_rules() {
         assert!(BASH_DESCRIPTION.contains("do not repeat a leading `cd`"));
+        assert!(BASH_DESCRIPTION.contains("not the foreground cwd"));
+        assert!(BASH_DESCRIPTION.contains("exports do not persist"));
         assert!(BASH_DESCRIPTION.contains("For local files use `Read`, `Grep`, and `Glob`"));
         assert!(BASH_DESCRIPTION.contains("chained file searches use `rg` if available"));
         assert!(BASH_DESCRIPTION.contains("never recursive `grep`"));
