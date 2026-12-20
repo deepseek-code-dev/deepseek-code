@@ -1,19 +1,19 @@
 ---
 name: dc-im-larksuite-docs
-description: "用 ImNotify 通过 Lark/飞书机器人推送文本、图片、音视频和文件，核对发送账号、单聊、群聊或话题及发送结果。也用于创建机器人、接入 dcl im、配置长连接和开机自启、排查收不到消息或不回复。"
-whenToUse: "用户要求通过 Lark/飞书机器人给本人、指定用户或群聊发通知或附件，查询 ImNotify 推送目标，或配置、排查 dcl im 的 Lark/飞书账号和监听时使用。"
+description: "用 ImNotify 通过国际版 Lark 机器人推送文本、图片、音视频和文件，核对发送账号、单聊、群聊或话题及发送结果。也用于创建机器人、接入 dcl im、配置长连接和开机自启、排查收不到消息或不回复。"
+whenToUse: "用户要求通过国际版 Lark 机器人给本人、指定用户或群聊发通知或附件，查询 ImNotify 推送目标，或配置、排查 dcl im 的 Lark 账号和监听时使用。"
 user-invocable: true
 ---
 
-# Lark/飞书消息推送与机器人接入
+# 国际版 Lark 消息推送与机器人接入
 
-国际 Lark 用控制台 `open.larksuite.com` 和渠道 `lark`；国内飞书用 `open.feishu.cn` 和渠道 `feishu`，其余步骤相同，命令和控制台里的渠道名要一致。机器人名称、工作区由用户指定。
+国际 Lark 用控制台 `open.larksuite.com` 和渠道 `lark`。国内飞书用 `open.feishu.cn` 和渠道 `feishu`，请改用 `Skill({"skill":"dc-im-feishu-docs"})`。机器人名称、工作区由用户指定。
 
 ## 用 ImNotify 主动推送消息
 
 已有机器人时直接查目标，不用新建应用、重新登录或重启监听。以下是工具调用，不是终端命令。
 
-1. 如果工具尚未加载，调用 `ToolLoad({"names":["ImNotify"]})`。再调用 `ImNotify({"action":"list_targets","channel":"lark"})`。国内飞书用 `feishu`。已知账号时可再传 `account_id` 缩小范围。
+1. 如果工具尚未加载，调用 `ToolLoad({"names":["ImNotify"]})`。再调用 `ImNotify({"action":"list_targets","channel":"lark"})`。已知账号时可再传 `account_id` 缩小范围。`reply_only: true` 表示仅有回复记录（例如 `/help`），不能省略 `chat_id`。
 2. 在 `connected_accounts` 中用 `display_name` 找到用户指定的**发送机器人**，记下 `account_id`。在 `recipients` 中匹配同一 `channel` 和 `account_id`，再核对目标 `chat_id`。机器人名称不是收件人姓名，只有一个会话也不能据此认定是本人单聊。
 3. 只向用户指定且已核实的会话发送。把下面的占位符换成查到的值，正文换成用户要发的内容。显式传渠道、机器人账号和会话 ID；要发到已有话题，再传同一会话返回的 `thread_id`，不要改投群主会话。
 

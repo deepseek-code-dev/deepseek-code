@@ -407,9 +407,12 @@ python "$SKILL_DIR/scripts/drive_dcl.py" --bin "$DCL" --cwd "$PROJECT" --mock-pr
 
 要代用户展示微信 iLink 登录二维码、核对微信账号和回复窗口，或用 `ImNotify` 向已绑定的微信会话发送文字和附件，先加载 `dc-im-wechat-docs` 技能：`Skill({"skill":"dc-im-wechat-docs"})`。
 
-### Lark/飞书消息推送与机器人接入
+### 飞书与 Lark 消息推送和机器人接入
 
-要用 `ImNotify` 通过 Lark/飞书机器人推送消息或文件、核对收件人，或要接入 `dcl im`、配置长连接、排查重启/自启，先加载 `dc-im-larksuite-docs` 技能：`Skill({"skill":"dc-im-larksuite-docs"})`。
+要用 `ImNotify` 推送消息或附件、核对收件人，或接入 `dcl im`、配置长连接、排查机器人不回复，按应用所在平台加载技能：
+
+- 国内飞书（`feishu`，`open.feishu.cn`）：`Skill({"skill":"dc-im-feishu-docs"})`。
+- 国际版 Lark（`lark`，`open.larksuite.com`）：`Skill({"skill":"dc-im-larksuite-docs"})`。
 
 ### 配置 MCP 服务
 

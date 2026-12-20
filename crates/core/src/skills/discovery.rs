@@ -1331,6 +1331,17 @@ mod tests {
         assert!(instructions.contains("dc-vault list cloudflare --json"));
         assert!(instructions.contains("dc-vault set NAME FIELD --stdin"));
         assert!(instructions.contains("browserUse.saveToVault()"));
+        let feishu = &found["dc-im-feishu-docs"];
+        assert!(feishu.listed() && feishu.model_invocable() && feishu.user_invocable);
+        assert!(found["dc-docs"]
+            .content
+            .contains(r#"Skill({"skill":"dc-im-feishu-docs"})"#));
+        let guide = feishu.render("", "session").unwrap();
+        assert!(guide.contains("DCL_IM_FEISHU_APP_SECRET="));
+        assert!(guide.contains("dcl im login feishu"));
+        assert!(guide.contains(r#"ImNotify({"action":"list_targets","channel":"feishu"})"#));
+        assert!(guide.contains(r#"ImNotify({"action":"send","channel":"feishu""#));
+        assert!(guide.contains(r#""file_path":"#));
         let lark = &found["dc-im-larksuite-docs"];
         assert!(lark.listed() && lark.model_invocable() && lark.user_invocable);
         assert!(!found.contains_key("dc-im-larksuite-bot-docs"));
