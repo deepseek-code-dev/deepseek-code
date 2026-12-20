@@ -277,7 +277,17 @@ pub(crate) enum Occupancy {
 /// takes the execution lease.
 pub(crate) fn occupancy(session: &Session) -> Result<Option<Occupancy>> {
     if let Some(job) = settle_session(session)? {
-        return Ok(Some(Occupancy::Job(job)));
+        // A supervised child is itself a one-shot CLI. Its job stays active
+        // across notification turns, but does not compete with its own PID.
+        // Keep the lease check below, even for this job's executor.
+        let own_child_job = !job.foreground
+            && job.parent_session_id != session.id
+            && job.child_pid == Some(std::process::id())
+            && jobs::worker_directory(&session.paths.data_dir, &session.id)?
+                .is_some_and(|dir| dir.file_name() == Some(job.id.as_ref()));
+        if !own_child_job {
+            return Ok(Some(Occupancy::Job(job)));
+        }
     }
     if crate::observe::execution_lease_active(session)? {
         return Ok(Some(Occupancy::Lease));

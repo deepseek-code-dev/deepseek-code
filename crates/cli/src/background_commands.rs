@@ -1194,6 +1194,7 @@ pub(crate) async fn wait_for_managed_background(
             tokio::select! {
                 biased;
                 _ = scope.interrupted() => break,
+                _ = background_sessions::wait_for_cancellation() => break,
                 _ = tokio::time::sleep(std::time::Duration::from_millis(150)) => {}
             }
         }

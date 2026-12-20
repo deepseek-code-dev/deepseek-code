@@ -443,6 +443,8 @@ python3 dev-support/deepseek-code/super-agent-20261110/harness-fix/h1_pty_accept
 
 另一个进程持有执行租约时，恢复的 REPL 必须保持只读，并且所有会自动开回合的入口都必须先检查占用。
 
+同一子作业不算另一个进程：`cargo test --locked -p deepseek-code-cli --test worker_sessions background_wakeup::agent_resume::background_child_` 让后台 Agent 启动两条托管 Bash，等首回合返回后才放行。两条日志均须写完，每个任务只唤醒一次，父会话只收最终报告；等待中取消时应协作退出，不发新请求。
+
 1. **后台任务占用**：`/resume` 显示 `✻ Task … is executing this session since …`，普通消息提示未提交；输入框上方常驻 `● Read-only · occupied by Task … (partial features: observe, /status, /tasks, /resume, /clear, /exit; prompts disabled)`；`/continue` 接回任务，`/tasks attach ID` 打开完整视图，`Esc` 退出完整视图。一次性横幅明确说明被另一个 worker 占用、普通提示词和启动回合的命令已禁用，并以 `/exit` 或 `Ctrl+C` 离开只读视图（不再声称 `Esc exits`）。
 2. **直接执行占用**：显示 `A turn is still running in another process since …`，继续以富文本显示已发布文本和工具行，并常驻 `● Read-only · occupied by another worker (partial features: …)`；不得出现原始的 `lock acquisition failed`。观察端 `/exit`、`Ctrl+C`、EOF 或信号退出只关闭本地资源，不打断 owner。
 3. **自动入口**：占用期间 task notification、`/loop`、cron、hook wake、remote deferred prompt 都不得创建新 turn；通知留在队列中，占用结束后也不自动提交，直到用户显式输入或 `/continue`。`dispatch_input` 自身也必须再次检查，不能消费队列项。
