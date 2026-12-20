@@ -209,6 +209,8 @@ pub(crate) const FILES: &[(&str, &str, &[u8])] = &[
     ("dc-docs", "scripts/steer_run.py", include_bytes!("bundled/skills/dc-docs/scripts/steer_run.py")),
     ("dc-docs", "scripts/test_inspect_dcl.py", include_bytes!("bundled/skills/dc-docs/scripts/test_inspect_dcl.py")),
     ("dc-im-larksuite-docs", "SKILL.md", include_bytes!("bundled/skills/dc-im-larksuite-docs/SKILL.md")),
+    ("dc-im-wechat-docs", "SKILL.md", include_bytes!("bundled/skills/dc-im-wechat-docs/SKILL.md")),
+    ("dc-im-wechat-docs", "scripts/terminal_qr.py", include_bytes!("bundled/skills/dc-im-wechat-docs/scripts/terminal_qr.py")),
     ("dc-lsp-docs", "SKILL.md", include_bytes!("bundled/skills/dc-lsp-docs/SKILL.md")),
     ("dc-vault", "SKILL.md", include_bytes!("bundled/skills/dc-vault/SKILL.md")),
     ("debug", "SKILL.md", include_bytes!("bundled/skills/debug/SKILL.md")),

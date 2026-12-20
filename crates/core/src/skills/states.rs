@@ -134,6 +134,7 @@ pub fn bundled_default_state(name: &str) -> SkillState {
         | "computer-use"
         | "dc-docs"
         | "dc-im-larksuite-docs"
+        | "dc-im-wechat-docs"
         | "dc-lsp-docs"
         | "dc-vault"
         | "llm-proxy-data-troubleshooting"
@@ -469,6 +470,7 @@ mod tests {
             "skill-creator",
             "dc-docs",
             "dc-im-larksuite-docs",
+            "dc-im-wechat-docs",
             "dc-lsp-docs",
             "dc-vault",
             "llm-proxy-data-troubleshooting",

@@ -403,6 +403,10 @@ python "$SKILL_DIR/scripts/drive_dcl.py" --bin "$DCL" --cwd "$PROJECT" --mock-pr
 
 要使用 `LSP` 工具、安装语言服务器或排查其结果，先加载 `dc-lsp-docs` 技能：`Skill({"skill":"dc-lsp-docs"})`。
 
+### 微信消息推送与扫码接入
+
+要代用户展示微信 iLink 登录二维码、核对微信账号和回复窗口，或用 `ImNotify` 向已绑定的微信会话发送文字和附件，先加载 `dc-im-wechat-docs` 技能：`Skill({"skill":"dc-im-wechat-docs"})`。
+
 ### Lark/飞书消息推送与机器人接入
 
 要用 `ImNotify` 通过 Lark/飞书机器人推送消息或文件、核对收件人，或要接入 `dcl im`、配置长连接、排查重启/自启，先加载 `dc-im-larksuite-docs` 技能：`Skill({"skill":"dc-im-larksuite-docs"})`。

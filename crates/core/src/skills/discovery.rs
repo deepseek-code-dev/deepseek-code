@@ -1341,6 +1341,19 @@ mod tests {
         assert!(guide.contains(r#"ImNotify({"action":"list_targets","channel":"lark"})"#));
         assert!(guide.contains(r#"ImNotify({"action":"send","channel":"lark""#));
         assert!(guide.contains(r#""file_path":"#));
+        let wechat = &found["dc-im-wechat-docs"];
+        assert!(wechat.listed() && wechat.model_invocable() && wechat.user_invocable);
+        assert!(found["dc-docs"]
+            .content
+            .contains(r#"Skill({"skill":"dc-im-wechat-docs"})"#));
+        let guide = wechat.render("", "session").unwrap();
+        assert!(guide.contains("dcl im login wechat"));
+        assert!(guide.contains(r#"ImNotify({"action":"list_targets","channel":"wechat"})"#));
+        assert!(guide.contains(r#"ImNotify({"action":"send","channel":"wechat""#));
+        assert!(guide.contains(r#""file_path":"#));
+        assert!(data
+            .join("skills/bundled/dc-im-wechat-docs/scripts/terminal_qr.py")
+            .is_file());
         // The generated legacy skills stay gone. `commit` is now a bundled
         // skill under its real name, so only its old `legacy-commit`
         // directory remains forbidden.
