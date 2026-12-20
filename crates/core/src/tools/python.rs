@@ -69,7 +69,7 @@ pub(crate) fn definition() -> super::ToolDefinition {
                     "type": "boolean"
                 },
                 "description": {
-                    "description": "Short label for the user, such as \"Inspect session table\".",
+                    "description": super::SCRIPT_LABEL_DESCRIPTION,
                     "type": "string"
                 }
             },

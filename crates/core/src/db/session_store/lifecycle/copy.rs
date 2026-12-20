@@ -752,12 +752,12 @@ pub(super) fn copy_snapshot(
         if part==crate::services::compaction::Part::UpTo {
             dst.execute("UPDATE deepseek_code_messages SET sort_order=sort_order+1 WHERE sort_order>=?1",[order])?;
         }
-        let heading = if boundary {
-            "Conversation summary — earlier transcript retained in session history"
+        let prefix = if boundary {
+            crate::services::compaction::SUMMARY_PREFIX
         } else {
-            "Summary of the later conversation — full transcript retained in session history"
+            "[Summary of the later conversation — full transcript retained in session history]\n"
         };
-        let content = format!("[{heading}]\n{text}");
+        let content = format!("{prefix}{text}");
         if boundary {
             use super::super::boundary;
             boundary::create(

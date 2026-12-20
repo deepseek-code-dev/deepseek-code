@@ -225,7 +225,7 @@ async fn queued_compaction(autocompact: bool) -> Result<()> {
         assert_eq!(rows[boundary + 1].content, "saffron QUEUED_INPUT_7F03");
         assert_eq!(calls.len(), 1);
         let body = calls[0]["messages"].to_string();
-        assert!(body.contains("earlier transcript retained"));
+        assert!(body.contains(r#"can be found with ContextSearch (range \"before\")"#));
         assert!(body.contains("QUEUED_INPUT_7F03") && !body.contains("NOTIFICATION-MATCH"));
         return Ok(());
     }

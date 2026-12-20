@@ -1664,6 +1664,36 @@ mod tests {
     }
 
     #[test]
+    fn replay_hides_the_summary_prefix_in_both_layouts() -> anyhow::Result<()> {
+        use deepseek_code_core::services::compaction;
+
+        let dir = tempfile::tempdir()?;
+        let paths = RuntimePaths::new(dir.path().join("data"))?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let owner =
+            paths
+                .open_database()?
+                .create_code_session(dir.path(), "model", "provider", &id)?;
+        owner.write(|history| {
+            history.append("user", "Run checks")?;
+            history.append("assistant", "Checks passed")?;
+            Ok(())
+        })?;
+        let prepared = compaction::prepare(&owner, &id)?;
+        compaction::commit(&owner, prepared, "Verification complete")?;
+        let source =
+            TranscriptSource::from_owner(owner, paths.data_dir, dir.path().into(), "model".into());
+        for compact in [false, true] {
+            let _layout = crate::terminal::presentation::scoped(false, compact);
+            let lines = read_conversation(&source, false, None, false, None, None)?;
+            let text = crate::terminal::change_view::plain(&lines);
+            assert!(text.contains("Verification complete"), "{text}");
+            assert!(!text.contains("ContextSearch"), "{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn replay_keeps_each_turn_own_bash_todo_snapshot_in_both_layouts() {
         use deepseek_code_core::db::message_repo::ToolCallRow;
 

@@ -31,7 +31,7 @@ pub(crate) fn definition() -> ToolDefinition {
         input_schema: json!({
             "type": "object",
             "properties": {
-                "query": {"type":"string","minLength":1,"maxLength":QUERY_BYTES,"description":"Case-sensitive literal substring, up to 512 UTF-8 bytes. Set regex to true for a Rust regular expression, including (?i) for case-insensitive matching."},
+                "query": {"type":"string","minLength":1,"maxLength":QUERY_BYTES,"description":"Case-sensitive literal substring, up to 512 UTF-8 bytes. Set regex to true for a Rust regular expression, including (?i) for case-insensitive matching. To look for any of several terms in one call, set regex to true and join them with |, for example \"timeout|refused\"."},
                 "scope": {"type":"string","enum":["session","project","global"],"default":"session","description":"Search scope: \"session\" (default, current session only), \"project\" (all sessions in the current project/workspace), or \"global\" (all saved sessions)."},
                 "regex": {"type":"boolean","default":false},
                 "role": {"type":"string","enum":["user","assistant","tool"]},
@@ -1382,6 +1382,22 @@ mod tests {
         let result = f.search(json!({"query":long}));
         assert_eq!(result["matches"][0]["match_truncated"], true);
         assert_eq!(result["matches"][0]["excerpt"], "字".repeat(128) + "…");
+    }
+
+    #[test]
+    fn context_search_matches_either_term_before_compaction() {
+        let f = Fixture::new();
+        let timeout = f.append("user", "Investigate the request timeout");
+        f.append("assistant", "Trying the local endpoint");
+        let refused = f.append("assistant", "Connection refused");
+        f.compact();
+        f.append("user", "Has the timeout changed?");
+
+        let result = f.search(json!({"query":"timeout|refused","regex":true,"range":"before"}));
+        let hits = result["matches"].as_array().unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0]["message_id"], refused);
+        assert_eq!(hits[1]["message_id"], timeout);
     }
 
     #[test]

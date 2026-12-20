@@ -184,6 +184,7 @@ pub struct ToolDefinition {
 }
 
 pub(crate) const MAX_SKILLS_PER_CALL: usize = 20;
+const SCRIPT_LABEL_DESCRIPTION: &str = "Short label for the user: what this does, in 3-8 words or at most 20 Chinese characters. Leave out reasons, conditions and methods.";
 
 pub fn get_tool_definitions() -> Vec<ToolDefinition> {
     let bash_tool = shell_tool_description::bash_tool();
@@ -302,7 +303,7 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "command": { "description": "Supply the script in the syntax of the selected shell.", "type": "string" },
                     "timeout": { "description": "Allow 1–600000 ms for a foreground wait (default 120000 ms; uploads and downloads move to the background after 30000 ms) or 1–86400000 ms for a background run (unlimited by default).", "type": "number", "minimum": 1, "maximum": 86400000 },
-                    "description": { "description": "Give the command a short label for the user, such as “Check archive integrity”.", "type": "string" },
+                    "description": { "description": SCRIPT_LABEL_DESCRIPTION, "type": "string" },
                     "run_in_background": { "description": "Enable this to get a managed task ID immediately (default false).", "type": "boolean" },
                     "interaction": { "description": "For background input via TaskInput, choose pipe on Unix or pty on Linux or Windows (default closed stdin).", "type": "string", "enum": ["pipe", "pty"] },
                     "rows": { "description": "Set the opening PTY height to 1–500 rows (default 24).", "type": "integer", "minimum": 1, "maximum": 500, "default": 24 },

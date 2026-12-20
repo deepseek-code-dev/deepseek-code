@@ -1018,6 +1018,8 @@ cargo test --locked -p deepseek-code-core --lib performance::tests::typed_tls_ca
 
 全部使用本地模拟接口和临时数据库，不发真实请求。
 
+- `native_compaction::native_retry_`：首次在 120 秒内断开且未收到 HTTP 状态码时，换连接重试一次。一次断开后成功只保存原生结果，两次断开后改用文字摘要。核对两条记录的请求 ID 相同、尝试编号为 1 和 2，用量不重复。收到 503 或等到 600 秒超时都只发一次原生请求。
+- `replay_hides_the_summary_prefix_in_both_layouts` 和 `memory_autocompaction_protects_queued_human_input`：核对续接请求含 `ContextSearch` 的 `before` 提示，两种终端布局都只显示摘要正文。
 - 输入和输出共享窗口：`cargo test --locked -p deepseek-code-cli --test sessions_misc -- compaction_summary_stream::completion::shared_window_`。本地 Chat 网关把 `max_tokens` 和 `context_window` 都设成 4,194,304。首次请求报告 110,000 输入后，Read 结果直接进入第二次主请求，输出预算随输入增长而下降，不发摘要请求；手动 `/compact` 时核对实际发送的预算、唯一边界和续接内容。两者都改为 128,000 后，同一用量应触发一次轮内压缩，摘要请求包含工具结果并使用 32,768 输出预算。`cargo test --locked -p deepseek-code-core --lib native_engine::generation::tests` 覆盖上限略小于、等于和超过窗口，只有原预算放不下最小输入时才缩减摘要预算。
 - 轮前自动压缩：`cargo test --locked -p deepseek-code-cli --bin dcl --test sessions_misc -- pre_turn_context_uses_cached_input pre_turn_and_native_compaction_keep_the_taskget_preview`。最近同模型、同提供方、同边界的主请求输入（含缓存）为 133,591 时，状态栏和轮前判断都只加之后的增量，不因历史原文超过 206,400 就压缩。续接包含长 TaskGet 的历史，先发两次主请求，再手动 `/compact`，核对三次请求中同一工具的预览完全一致且数据库原文未变。`cargo test --locked -p deepseek-code-core --lib active_history` 验证同一消息内多步工具、缺少用量、切换配置及微压缩后的计数。
 - 首次请求和超限恢复：`cargo test --locked -p deepseek-code-cli --test sessions_misc -- first_replay_respects_the_cli_threshold partial_wire_counts_use_reported_input compact_replays_cleared_results overflow_reports_compact_usage`。已通过轮前检查的历史不因旧的 63% 回放门槛再次压缩。历史含不可估算分项时，以服务端实测输入加可计量的文本增量判断。手动压缩不得重新展开已清理的工具结果；关闭自动阈值后，真实超预算的工具历史仍在本地拦截，先压缩再发送当前输入，核对旧结果恢复文件和最近 10 条输出。另模拟主接口返回 400、压缩接口报告 312,554 输入，确保显示的是压缩请求的用量，不加主请求开销，也不截到主窗口上限。
@@ -1911,6 +1913,8 @@ ToolScript 保持按需加载。Router 可以加载它来组合允许的工具�
 9. 同一测试的 `ReminderAfterSteer`：第一次请求期间通过队列追加用户指令，后四次主请求均只包含一份该指令。模型先执行 `Read` 再调用 `CompactContext`，紧接着必须用首次调用的 `keep` 压缩一次，不能因已送达的指令仍标为待发送而再次提醒。`queued_images_replay_after_file_removal_without_becoming_approval_notes` 同时验证待确认列表只含用户指令，不含任务通知。
 
 ### 压缩后检索当前会话（ContextSearch）
+
+`context_search_matches_either_term_before_compaction`：分别保存含 `timeout` 和 `refused` 的消息，压缩后再写一条含 `timeout` 的消息。用 `{"query":"timeout|refused","regex":true,"range":"before"}` 一次只查到压缩前的两条消息。
 
 `context_search_compiles_bounded_unicode_wildcards_and_distinguishes_errors`：跨行搜索 `(?s).{0,180}model-tool.{0,250}`，核对中文摘录和消息 ID。`[` 应报告正则语法错误，`(?s).{0,100000}` 应报告 1 MiB 编译上限并提示使用字面量搜索；查询仍限制为 512 字节。
 

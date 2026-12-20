@@ -545,8 +545,7 @@ impl From<CommittedCompaction> for CompactionResult {
     }
 }
 
-pub const SUMMARY_PREFIX: &str =
-    "[Conversation summary — earlier transcript retained in session history]\n";
+pub const SUMMARY_PREFIX: &str = "[Conversation summary — the conversation was compacted here. Details left out below, such as exact commands, scripts, paths and errors, can be found with ContextSearch (range \"before\").]\n";
 pub const TRANSCRIPT_NOTICE: &str = "The original transcript remains in /history.";
 
 impl CompactionResult {
@@ -2157,7 +2156,7 @@ mod part_tests {
         assert_eq!(count, 2);
         let rows = contents(&branch);
         assert_eq!(rows.len(), 5);
-        assert!(rows[2].1 && rows[2].0.ends_with("\nS"), "{rows:?}");
+        assert_eq!(rows[2], (format!("{SUMMARY_PREFIX}S"), true));
         assert_eq!(rows[3].0, "two");
         // The history the model sees starts at the summary.
         let anthropic = crate::native_engine::provider_manager::ApiFormat::Anthropic;

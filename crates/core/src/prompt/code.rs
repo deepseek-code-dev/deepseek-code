@@ -42,6 +42,28 @@ mod tests {
     }
 
     #[test]
+    fn script_labels_are_guidance_not_length_limits() {
+        let tools = adapt_tools(crate::tools::get_tool_definitions(), PromptProfile::Code);
+        // PowerShell is a shell choice on Bash, not a separate schema.
+        for name in ["Bash", "Browser", "Python", "Node", "ToolScript"] {
+            let tool = tools.iter().find(|tool| tool.name == name).unwrap();
+            let label = &tool.input_schema["properties"]["description"];
+            let hint = label["description"].as_str().unwrap();
+            assert!(
+                hint.contains("3-8 words or at most 20 Chinese characters"),
+                "{name}"
+            );
+            assert!(label.get("maxLength").is_none(), "{name}");
+            if name == "Browser" {
+                assert!(hint.contains("never include secrets in either"));
+                assert!(tool
+                    .description
+                    .contains(r#"await page.screenshot({path:"name.png"})"#));
+            }
+        }
+    }
+
+    #[test]
     fn core_tool_descriptions_include_batching_and_efficiency_guidance() {
         let adapted = adapt_tools(crate::tools::get_tool_definitions(), PromptProfile::Code);
         let desc = |name: &str| {

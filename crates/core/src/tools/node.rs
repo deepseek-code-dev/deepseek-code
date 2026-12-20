@@ -91,7 +91,7 @@ pub(crate) fn definition() -> super::ToolDefinition {
                 },
                 "description": {
                     "type": "string",
-                    "description": "Short user-facing label for the run."
+                    "description": super::SCRIPT_LABEL_DESCRIPTION
                 }
             }
         }),

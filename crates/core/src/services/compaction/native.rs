@@ -212,6 +212,8 @@ pub(crate) async fn generate_messages_with_options(
     session: Option<&str>,
     root: Option<&std::path::Path>,
 ) -> Result<GeneratedSummary> {
+    use crate::performance::{ErrorClass, RequestFailure, RequestStage};
+
     let provider = &provider.current()?;
     let previous_window = messages
         .iter()
@@ -223,11 +225,6 @@ pub(crate) async fn generate_messages_with_options(
     let (protocol, _) = provider_runtime::resolved_transport(provider)?;
     let body = crate::media::expand(body, &provider.model, protocol).await;
     let (url, headers) = provider_runtime::compact_endpoint(provider)?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(600))
-        .connect_timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
     let mut options = options;
     let previous_pruning = previous_window
         .as_ref()
@@ -251,50 +248,57 @@ pub(crate) async fn generate_messages_with_options(
             .and_then(|context| context.parent_session_id.as_deref()),
         options.model_request_id.as_deref(),
     );
-    let url_key = url.as_str().to_owned();
-    let request = client
-        .post(url)
-        .headers(headers)
-        .headers(options.headers(provider)?)
-        .headers(identity.headers())
-        .json(&body);
-    // Use a single fast attempt on `/responses/compact` so 404/405/503
-    // immediately fall back to prompt-based summary compaction instead of
-    // hammering an unsupported or degraded compact endpoint.
-    let budget = crate::performance::AttemptBudget::new(1);
-    let bytes = crate::performance::retry_with_backoff_budget(
-        || async {
-            let attempt = request
-                .try_clone()
-                .context("Cannot replay native compaction request")?;
-            let response = crate::native_engine::request_recording::send(
-                attempt,
-                &options,
-                provider,
-                "openai-responses-compact",
-                false,
-            )
-            .await?;
-            let status = response.status().as_u16();
-            if matches!(status, 404 | 405) {
-                mark_compact_endpoint_unsupported(&url_key);
-            }
-            let mut response = crate::performance::checked_response(response).await?;
-            const LIMIT: usize = 32 * 1024 * 1024;
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await? {
-                ensure!(
-                    bytes.len() + chunk.len() <= LIMIT,
-                    "Native compaction response exceeds 32 MiB"
-                );
-                bytes.extend_from_slice(&chunk);
-            }
-            Ok(bytes)
-        },
-        &budget,
-    )
-    .await
-    .context("Native compaction gateway request failed")?;
+    // Only a short transport failure before response headers warrants a replay.
+    // The general backoff policy would also retry HTTP 429 and 5xx responses.
+    let mut attempt = 1;
+    let response = loop {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(600))
+            .connect_timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()?;
+        let request = client
+            .post(url.clone())
+            .headers(headers.clone())
+            .headers(options.headers(provider)?)
+            .headers(identity.headers())
+            .json(&body);
+        let sent = tokio::time::Instant::now();
+        let error = match crate::native_engine::request_recording::send(
+            request,
+            &options,
+            provider,
+            "openai-responses-compact",
+            false,
+        )
+        .await
+        {
+            Ok(response) => break response,
+            Err(error) => error,
+        };
+        let elapsed = sent.elapsed();
+        let failure = RequestFailure::from_error(&error, attempt);
+        if attempt != 1
+            || elapsed > Duration::from_secs(120)
+            || failure.status().is_some()
+            || failure.class() != ErrorClass::Transient
+            || !matches!(failure.stage(), RequestStage::Connect | RequestStage::Send)
+        {
+            return Err(failure).context("Native compaction gateway request failed");
+        }
+        tracing::warn!(
+            "Native compaction transport failed before HTTP status after {elapsed:?}, retrying once on a new connection: {failure:#}"
+        );
+        attempt += 1;
+    };
+    if matches!(response.status().as_u16(), 404 | 405) {
+        mark_compact_endpoint_unsupported(url.as_str());
+    }
+    let bytes = read_compact_response(response)
+        .await
+        .map_err(|error| RequestFailure::from_error(&error, attempt))
+        .context("Native compaction gateway request failed")?;
     let result: Value = serde_json::from_slice(&bytes).context("Invalid native compaction JSON")?;
     if let Some(metrics) = &mut metrics {
         metrics.observe_usage(&result["usage"]);
@@ -343,6 +347,20 @@ pub(crate) async fn generate_messages_with_options(
         input: capture.input(result["usage"]["input_tokens"].as_u64()),
         native: Some(native),
     })
+}
+
+async fn read_compact_response(response: reqwest::Response) -> Result<Vec<u8>> {
+    let mut response = crate::performance::checked_response(response).await?;
+    const LIMIT: usize = 32 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            bytes.len() + chunk.len() <= LIMIT,
+            "Native compaction response exceeds 32 MiB"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 // Retain references, not the wire bytes echoed by the compact endpoint.

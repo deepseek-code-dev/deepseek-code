@@ -39,7 +39,7 @@ The script cannot call ToolScript, Agent, Workflow, or a managed background Bash
                 },
                 "description": {
                     "type": "string",
-                    "description": "What the script does, in a few words, shown to the user."
+                    "description": super::SCRIPT_LABEL_DESCRIPTION
                 },
                 "args": {
                     "type": "object",

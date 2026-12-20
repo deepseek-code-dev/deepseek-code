@@ -57,6 +57,16 @@ async fn fixture(mode: u8) -> Fixture {
 }
 
 async fn fixture_with_steer(mode: u8, steer: Option<String>) -> Fixture {
+    serve_fixture(mode, steer, None).await
+}
+
+#[derive(Clone, Copy)]
+enum CompactFault {
+    Drop(usize),
+    Unavailable,
+}
+
+async fn serve_fixture(mode: u8, steer: Option<String>, fault: Option<CompactFault>) -> Fixture {
     deepseek_code_core::config::OrchestrationConfig::init_global().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let paths = RuntimePaths::new(dir.path().join("data")).unwrap();
@@ -114,6 +124,17 @@ async fn fixture_with_steer(mode: u8, steer: Option<String>) -> Fixture {
             }
             seen.lock().unwrap().push(body);
             arrived.notify_one();
+            match fault {
+                Some(CompactFault::Drop(n)) if seen.lock().unwrap().len() <= n => {
+                    // Fail the first body poll before hyper flushes any response headers.
+                    let dropped = futures::stream::once(async {
+                        Err::<axum::body::Bytes, _>(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+                    });
+                    return axum::body::Body::from_stream(dropped).into_response();
+                }
+                Some(CompactFault::Unavailable) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                _ => {}
+            }
             if mode == 2 { std::future::pending::<()>().await; }
             if mode == 6 && seen.lock().unwrap().len() == 1 { released.notified().await; }
             if mode == 8 {
@@ -1211,6 +1232,103 @@ fn opaque_state_count(store: &SessionStore,id:&str) -> i64 {
         })
         .unwrap()
         .unwrap()
+}
+
+async fn check_native_retry(fault: CompactFault, statuses: &[Option<u16>], native: bool) {
+    let f = serve_fixture(0, None, Some(fault)).await;
+    let data = f.dir.path().join("data");
+    deepseek_code_core::data_layout::write_config_file(
+        data.join("config/settings.json"),
+        r#"{"requestRecording":{"enabled":true}}"#,
+    )
+    .unwrap();
+    let report = compaction::compact(&f.engine, &f.store.db, &f.id, "gateway", "gpt-6-astra", "")
+        .await
+        .unwrap();
+    f.server.abort();
+    let requests = f.seen.lock().unwrap();
+    let (compact, summaries) = requests.split_at(statuses.len());
+    assert!(compact
+        .iter()
+        .all(|r| r == &compact[0] && r.get("stream").is_none()));
+    assert_eq!(summaries.len(), usize::from(!native));
+    assert!(summaries.iter().all(|r| r["stream"] == true));
+    assert_eq!(opaque_state_count(&f.store, &f.id), i64::from(native));
+    if !native {
+        assert_eq!(report.summary.as_deref(), Some("done"));
+    }
+
+    let records = data.join("diagnostics/request-records").join(&f.id);
+    let mut attempts: Vec<Value> = std::fs::read_dir(records)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.to_string_lossy().ends_with(".meta.json"))
+        .map(|p| serde_json::from_slice::<Value>(&std::fs::read(p).unwrap()).unwrap())
+        .filter(|m| m["compaction_stage"] == "native")
+        .collect();
+    attempts.sort_by_key(|m| m["sequence"].as_u64());
+    assert_eq!(attempts.len(), statuses.len());
+    for (i, meta) in attempts.iter().enumerate() {
+        assert_eq!(meta["attempt"], i + 1);
+        assert_eq!(meta["http_status"], json!(statuses[i]));
+        assert_eq!(meta["request_id"], attempts[0]["request_id"]);
+        assert_eq!(meta["model_request_id"], attempts[0]["model_request_id"]);
+    }
+    let tokens = f.store.db.shard_sql(&f.id, |c| {
+        c.query_row(
+            "SELECT input_tokens FROM deepseek_code_model_requests WHERE id=?1",
+            [attempts[0]["model_request_id"].as_str().unwrap()],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+    }).unwrap().unwrap();
+    assert_eq!(tokens, native.then_some(150));
+}
+
+#[tokio::test]
+async fn native_retry_uses_window_after_one_drop() {
+    check_native_retry(CompactFault::Drop(1), &[None, Some(200)], true).await;
+}
+
+#[tokio::test]
+async fn native_retry_falls_back_after_two_drops() {
+    check_native_retry(CompactFault::Drop(2), &[None, None], false).await;
+}
+
+#[tokio::test]
+async fn native_retry_skips_http_503() {
+    check_native_retry(CompactFault::Unavailable, &[Some(503)], false).await;
+}
+
+#[tokio::test]
+async fn native_retry_skips_the_full_request_timeout() {
+    use tokio::time::{advance, pause, resume, timeout, Duration};
+
+    let f = fixture(2).await;
+    let mut request = Box::pin(compaction::compact(
+        &f.engine,
+        &f.store.db,
+        &f.id,
+        "gateway",
+        "gpt-6-astra",
+        "",
+    ));
+    tokio::select! {
+        result = &mut request => panic!("expected a stalled request, got {result:?}"),
+        _ = f.arrived.notified() => {}
+    }
+    pause();
+    advance(Duration::from_secs(601)).await;
+    resume();
+    let report = timeout(Duration::from_secs(10), request)
+        .await
+        .unwrap()
+        .unwrap();
+    f.server.abort();
+    assert_eq!(report.summary.as_deref(), Some("done"));
+    let requests = f.seen.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].get("stream").is_none());
+    assert_eq!(requests[1]["stream"], true);
 }
 
 #[tokio::test]
