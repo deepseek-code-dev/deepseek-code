@@ -4,8 +4,12 @@ mod child_transcript;
 use super::{EngineEvent, ToolLoopExecutor};
 use crate::{
     db::session_store::ExecutorHistory,
+    native_engine::child_session::{
+        self, ChildHandle, ChildInvocation, ChildLaunchConfig, ChildSpawn, ChildWorkspace,
+    },
+    permissions::PermissionResult,
     runtime::{RuntimePaths, SessionStore},
-    services::{agents, EnvironmentCredentials, ServiceContext},
+    services::{agents, background_sessions, EnvironmentCredentials, ServiceContext},
     tools::{background_shell::SessionStop, ToolDefinition},
 };
 use anyhow::{ensure, Context, Result};
@@ -18,6 +22,19 @@ use std::{
 };
 
 pub(crate) type OwnedChildren = Arc<Mutex<HashMap<String, OwnedChild>>>;
+
+const BACKGROUND_NOTE: &str = "The agent is running in the background. You will be notified when it finishes; do not wait or poll for it.";
+
+struct BackgroundAgent {
+    agent_type: String,
+    description: String,
+    prompt: String,
+    workspace: ChildWorkspace,
+    model: Option<String>,
+    effort: Option<String>,
+    resume_session: Option<String>,
+}
+
 pub(crate) struct OwnedChild {
     executor: Box<ToolLoopExecutor>,
     owner_provider: crate::native_engine::provider_manager::ResolvedProvider,
@@ -604,6 +621,17 @@ impl ToolLoopExecutor {
         }
     }
 
+    fn reserve_child_resume(&self) -> Result<()> {
+        self.child_resumes
+            .fetch_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |count| (count < 8).then_some(count + 1),
+            )
+            .map_err(|_| anyhow::anyhow!("Owned child resume budget exhausted"))?;
+        Ok(())
+    }
+
     pub(in crate::native_engine) async fn resume_owned_child(
         &self,
         id: &str,
@@ -681,13 +709,7 @@ impl ToolLoopExecutor {
             );
             registry.remove(id).unwrap()
         };
-        self.child_resumes
-            .fetch_update(
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-                |count| (count < 8).then_some(count + 1),
-            )
-            .map_err(|_| anyhow::anyhow!("Owned child resume budget exhausted"))?;
+        self.reserve_child_resume()?;
         // Original provider/model, tool bounds, permissions and hooks stay with this executor.
         // Only event routing and durable transcript are refreshed for the current owner turn.
         let child_history=entry.executor.executor_history.clone().context("Missing retained child history")?;
@@ -936,7 +958,6 @@ impl ToolLoopExecutor {
         let mut input = if preapproved {
             input.clone()
         } else {
-            use crate::permissions::PermissionResult;
             let invocation_id = uuid::Uuid::new_v4().to_string();
             match self.check_permission("Agent", input, &invocation_id).await {
                 PermissionResult::Denied(reason) => {
@@ -1045,35 +1066,11 @@ impl ToolLoopExecutor {
         input: &Value,
         tool_use_id: Option<&str>,
     ) -> Result<Value> {
-        // The Agent tool is a model entry point. The reusable child-session
-        // launcher deliberately has no depth rule of its own.
-        ensure!(
-            self.delegation_depth == 0,
-            "Background agents start from the main session only"
-        );
         let prompt = input["prompt"].as_str().context("prompt is required")?;
         ensure!(
             !prompt.trim().is_empty() && prompt.len() <= 64_000,
             "Child prompt must contain 1–64000 bytes"
         );
-        let parent = self.conv_id.clone().context("Child owner unavailable")?;
-        let root = self
-            .search_config_path
-            .as_deref()
-            .and_then(crate::data_layout::data_root_of)
-            .context("Runtime directory is unavailable")?
-            .to_path_buf();
-        let context = ServiceContext::open(
-            RuntimePaths::new(root.clone())?,
-            Arc::new(EnvironmentCredentials),
-        )?;
-        let fork = is_fork(input);
-        if fork {
-            ensure!(
-                !context.db.is_agent_fork(&parent)?,
-                "A fork cannot start another fork"
-            );
-        }
         let description = input["description"]
             .as_str()
             .filter(|text| !text.trim().is_empty())
@@ -1088,11 +1085,188 @@ impl ToolLoopExecutor {
                     .collect()
             });
         let workspace = match input["isolation"].as_str() {
-            None => crate::native_engine::child_session::ChildWorkspace::Directory(
-                std::path::PathBuf::from(&self.workspace_cwd),
-            ),
-            Some("worktree") => crate::native_engine::child_session::ChildWorkspace::Worktree,
+            None => ChildWorkspace::Directory(PathBuf::from(&self.workspace_cwd)),
+            Some("worktree") => ChildWorkspace::Worktree,
             Some(other) => anyhow::bail!("Unsupported isolation mode: {other}"),
+        };
+        let agent = BackgroundAgent {
+            agent_type: input["agent_type"].as_str().unwrap_or("general").into(),
+            description,
+            prompt: prompt.into(),
+            workspace,
+            model: input["model"]
+                .as_str()
+                .filter(|model| !model.trim().is_empty())
+                .map(str::to_owned),
+            effort: input["effort"].as_str().map(str::to_owned),
+            resume_session: None,
+        };
+        let root = self
+            .search_config_path
+            .as_deref()
+            .and_then(crate::data_layout::data_root_of)
+            .context("Runtime directory is unavailable")?;
+        let context = crate::services::session_messages::context(root)?;
+        let handle = self
+            .launch_background_agent(&context, agent, tool_use_id)
+            .await?;
+        Ok(json!({
+            "agent_id": handle.job_id,
+            "session_id": handle.session_id,
+            "to": handle.session_id,
+            "status": "running",
+            "backgrounded": true,
+            "description": handle.description,
+            "message": BACKGROUND_NOTE
+        }))
+    }
+
+    /// The inbox is the only source of the follow-up. A generated directive
+    /// starts the CLI turn without repeating or acknowledging the message.
+    pub(super) async fn resume_background_agent(
+        &self,
+        context: &ServiceContext,
+        tool_use_id: &str,
+        receipt: &mut Value,
+    ) -> Result<()> {
+        let recipient = receipt["to"]
+            .as_str()
+            .context("Missing message recipient")?;
+        let root = &context.paths.data_dir;
+        let parent = self.conv_id.as_deref().context("Child owner unavailable")?;
+        let jobs = background_sessions::owned_jobs(root, parent)?;
+        // Job aliases address a session, not a particular run. Never fall back
+        // to an earlier success after the most recent run was stopped.
+        let Some(job) = jobs
+            .iter()
+            .rev()
+            .find(|job| !job.foreground && job.session_id == recipient)
+        else {
+            return Ok(());
+        };
+        if crate::services::teams::team_for_session(root, recipient)?.is_some() {
+            return Ok(());
+        }
+        if matches!(job.status.as_str(), "cancelled" | "stopped") {
+            receipt["note"] = json!("The agent was stopped. The message stays queued; do not restart it without the user's permission.");
+            return Ok(());
+        }
+        // SendMessage calls are serialized in the owner turn. The launcher
+        // publishes 'starting' before returning, ahead of the receiver lease.
+        // Check the execution session too: a foreground worker need not be
+        // owned by this parent and may not have opened its inbox yet.
+        let executions = background_sessions::possible_executions(root, recipient)?;
+        if executions
+            .iter()
+            .any(|j| matches!(j.status.as_str(), "starting" | "running"))
+        {
+            receipt["delivery"] = json!("next_safe_model_boundary");
+            receipt["note"] = json!(BACKGROUND_NOTE);
+            return Ok(());
+        }
+        ensure!(
+            !executions.iter().any(|j| j.status == "unresponsive"),
+            "The session has an unresponsive worker; check its task status before retrying"
+        );
+        ensure!(
+            matches!(job.status.as_str(), "completed" | "failed"),
+            "Child job is {}",
+            job.status
+        );
+        let binding = context
+            .db
+            .background_agent(&job.id)?
+            .context("Missing background agent binding")?;
+        ensure!(
+            binding["parent"] == parent && binding["session_id"] == recipient,
+            "Background agent ownership changed"
+        );
+        let launch = background_sessions::launch_of(root, &job.id)?
+            .context("Missing background agent launch record")?;
+        // Recover only the child's selections. Never replay the old command,
+        // authority, environment, or user-supplied prompt.
+        let argument = |flag: &str| {
+            launch
+                .arguments
+                .windows(2)
+                .take_while(|pair| pair[0] != "--")
+                .find(|pair| pair[0] == flag)
+                .map(|pair| pair[1].as_str())
+        };
+        ensure!(
+            argument("--provider") == Some(&self.provider.provider.id),
+            "Child provider binding changed"
+        );
+        let model = argument("--model").context("Missing child model binding")?;
+        let agent = BackgroundAgent {
+            agent_type: binding["agent_type"]
+                .as_str()
+                .context("Missing child agent type")?
+                .into(),
+            description: binding["description"]
+                .as_str()
+                .context("Missing child description")?
+                .into(),
+            prompt: "Continue your task using the queued message from your parent session.".into(),
+            workspace: ChildWorkspace::Directory(launch.cwd),
+            model: (model != self.provider.model.id).then(|| model.to_owned()),
+            effort: argument("--effort").map(str::to_owned),
+            resume_session: Some(recipient.into()),
+        };
+        let permission = json!({
+            "resume":recipient, "agent_type":agent.agent_type, "description":agent.description,
+            "prompt":receipt["message"]["content"], "run_in_background":true
+        });
+        if let Some(reason) = self.permission_hard_denial("Agent", &permission) {
+            anyhow::bail!("Delegation permission denied: {reason}");
+        }
+        match self
+            .check_permission("Agent", &permission, tool_use_id)
+            .await
+        {
+            PermissionResult::Granted => {}
+            PermissionResult::Denied(reason) => {
+                anyhow::bail!("Delegation permission denied: {reason}")
+            }
+            PermissionResult::RequiresConfirmation(_) => {
+                anyhow::bail!("Resuming this agent requires approval")
+            }
+        }
+        self.reserve_child_resume()?;
+        let handle = self
+            .launch_background_agent(context, agent, Some(tool_use_id))
+            .await?;
+        receipt["delivery"] = json!("resumed_in_background");
+        receipt["agent_id"] = json!(handle.job_id);
+        receipt["session_id"] = json!(handle.session_id);
+        receipt["status"] = json!("running");
+        receipt["note"] = json!(BACKGROUND_NOTE);
+        Ok(())
+    }
+
+    async fn launch_background_agent(
+        &self,
+        context: &ServiceContext,
+        agent: BackgroundAgent,
+        tool_use_id: Option<&str>,
+    ) -> Result<ChildHandle> {
+        ensure!(
+            self.delegation_depth == 0,
+            "Background agents start from the main session only"
+        );
+        let parent = self.conv_id.as_deref().context("Child owner unavailable")?;
+        let fork = agent.agent_type == "fork" && agent.resume_session.is_none();
+        if fork {
+            ensure!(
+                !context.db.is_agent_fork(parent)?,
+                "A fork cannot start another fork"
+            );
+        }
+        let description = agent.description;
+        let label = if agent.agent_type == "fork" {
+            "Fork"
+        } else {
+            "Agent"
         };
         let mode = self
             .permission_manager
@@ -1100,42 +1274,33 @@ impl ToolLoopExecutor {
             .map(|manager| crate::services::session_permission_mode::name(manager.get_mode()))
             .unwrap_or("ask")
             .to_owned();
-        let handle = crate::native_engine::child_session::spawn_child_session(
-            crate::native_engine::child_session::ChildLaunchConfig {
+        let handle = child_session::spawn_child_session(
+            ChildLaunchConfig {
                 provider: self.provider.clone(),
                 permission_mode: mode,
             },
-            crate::native_engine::child_session::ChildSpawn {
-                data_dir: root.clone(),
-                parent_session_id: parent.clone(),
-                parent_workspace: std::path::PathBuf::from(&self.workspace_cwd),
-                workspace,
-                prompt: prompt.into(),
+            ChildSpawn {
+                data_dir: context.paths.data_dir.clone(),
+                parent_session_id: parent.into(),
+                parent_workspace: PathBuf::from(&self.workspace_cwd),
+                workspace: agent.workspace,
+                prompt: agent.prompt,
                 description: description.clone(),
-                agent_type: input["agent_type"].as_str().unwrap_or("general").into(),
-                model: input["model"]
-                    .as_str()
-                    .filter(|model| !model.trim().is_empty())
-                    .map(str::to_owned),
-                effort: input["effort"].as_str().map(str::to_owned),
+                agent_type: agent.agent_type,
+                model: agent.model,
+                effort: agent.effort,
                 system_prompt_append: None,
-                title: if fork {
-                    format!("Fork: {description}")
-                } else {
-                    format!("Agent: {description}")
-                },
-                resume_session: None,
+                title: format!("{label}: {description}"),
+                resume_session: agent.resume_session,
                 reserved_session_id: None,
                 reserved_job_id: None,
                 extra_env: Vec::new(),
                 executable_override: None,
-                invocation: tool_use_id.map(|tool_use_id| {
-                    crate::native_engine::child_session::ChildInvocation {
-                        parent_message_id:self.parent_message_id.clone(),
-                        tool_use_id: tool_use_id.into(),
-                        description: description.clone(),
-                        mode: "background".into(),
-                    }
+                invocation: tool_use_id.map(|tool_use_id| ChildInvocation {
+                    parent_message_id: self.parent_message_id.clone(),
+                    tool_use_id: tool_use_id.into(),
+                    description,
+                    mode: "background".into(),
                 }),
                 member_binding: None,
                 allow_workspace_move: false,
@@ -1149,15 +1314,7 @@ impl ToolLoopExecutor {
             &handle.job_id,
             &json!({"agent_type":handle.agent_type,"description":handle.description,"parent":parent,"session_id":handle.session_id,"started_at":chrono::Utc::now().to_rfc3339()}),
         )?;
-        Ok(json!({
-            "agent_id": handle.job_id,
-            "session_id": handle.session_id,
-            "to": handle.session_id,
-            "status": "running",
-            "backgrounded": true,
-            "description": handle.description,
-            "message": "The agent is running in the background. You will be notified when it finishes; do not wait or poll for it."
-        }))
+        Ok(handle)
     }
 
     async fn load_foreground_child_context(

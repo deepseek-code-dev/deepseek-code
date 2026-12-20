@@ -47,6 +47,32 @@ fn answered_by_user(output: &str) -> bool {
 }
 
 impl ToolLoopExecutor {
+    async fn route_session_message(&self, input: &Value, tool_use_id: &str) -> Result<Value> {
+        let (Some(root), Some(session)) = (
+            self.search_config_path.as_deref().and_then(crate::data_layout::data_root_of),
+            self.conv_id.as_deref(),
+        ) else {
+            anyhow::bail!("Session-local message routing is unavailable");
+        };
+        let context = crate::services::session_messages::context(root)?;
+        let mut receipt =
+            crate::tools::agent_messages::execute_live(&context, session, input.clone())?;
+        if input["operation"] == "send"
+            && input["to"] != "*"
+            && receipt["delivery"] == "next_resume"
+        {
+            // The send is already durable. A failed wake must not invite a duplicate send.
+            if let Err(error) = self
+                .resume_background_agent(&context, tool_use_id, &mut receipt)
+                .await
+            {
+                receipt["reason"] = json!(format!("{error:#}"));
+                receipt["note"] = json!("The message is queued but the agent could not start. Resolve the issue and send a short follow-up, or start a new Agent if needed. Do not resend the original message.");
+            }
+        }
+        Ok(receipt)
+    }
+
     #[cfg(test)]
     pub(super) fn execute_tool_call_inner<'a>(
         &'a mut self,
@@ -392,26 +418,8 @@ impl ToolLoopExecutor {
                 PermissionResult::Granted => {}
             }
             *body_start = Some(std::time::Instant::now());
-            let result = match (
-                self.search_config_path
-                    .as_deref()
-                    .and_then(crate::data_layout::data_root_of),
-                self.conv_id.as_deref(),
-            ) {
-                (Some(root), Some(session)) => crate::services::session_messages::context(root)
-                    .and_then(|context| {
-                        crate::tools::agent_messages::execute_live(
-                            &context,
-                            session,
-                            tool_input.clone(),
-                        )
-                    }),
-                _ => Err(anyhow::anyhow!(
-                    "Session-local message routing is unavailable"
-                )),
-            };
+            let mut result = Box::pin(self.route_session_message(tool_input, _tool_use_id)).await;
             let failed = result.is_err();
-            let mut result = result;
             if matches!(
                 tool_input["operation"].as_str(),
                 Some("send" | "shutdown_request" | "shutdown_response" | "plan_approval_response")

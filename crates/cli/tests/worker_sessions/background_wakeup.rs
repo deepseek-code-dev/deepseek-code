@@ -14,12 +14,15 @@ use tokio::{
     process::Command,
 };
 
+mod agent_resume;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Script {
     /// Start a managed shell, then read its output after the notification.
     Wake,
     /// Start an unmanaged service that must not keep the process alive.
     Detach,
+    Agent(agent_resume::Scenario),
 }
 
 #[derive(Clone)]
@@ -53,6 +56,9 @@ async fn respond(State(fixture): State<Fixture>, Json(body): Json<Value>) -> axu
         .into_response();
     }
     let messages = body["messages"].as_array().cloned().unwrap_or_default();
+    if let Script::Agent(scenario) = fixture.script {
+        return agent_resume::respond(scenario, &messages).await;
+    }
     let last = messages.last().cloned().unwrap_or_default();
     let last_role = last["role"].as_str().unwrap_or("");
     let last_content = last["content"].to_string();

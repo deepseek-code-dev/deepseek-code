@@ -90,6 +90,128 @@ fn fixture() -> (
     (temp, context, store, parent, cwd)
 }
 
+fn failed_background_job(context: &ServiceContext, parent: &str, child: &str) -> String {
+    let root = &context.paths.data_dir;
+    let task = uuid::Uuid::new_v4().to_string();
+    let dir = background_sessions::turn_directory(root, child, &task).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let job = background_sessions::Job {
+        id: task.clone(),
+        parent_session_id: parent.into(),
+        session_id: child.into(),
+        foreground: false,
+        title: "failed agent".into(),
+        status: "failed".into(),
+        supervisor_pid: None,
+        child_pid: None,
+        started_ms: 1,
+        heartbeat_ms: 1,
+        finished_ms: Some(2),
+        exit_code: Some(1),
+        error: None,
+        launched: true,
+    };
+    background_sessions::JobOwners::publish(root, &job).unwrap();
+    std::fs::write(dir.join("state.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+    task
+}
+
+#[tokio::test]
+async fn closed_background_child_without_a_binding_keeps_mail_queued() {
+    let (_temp, context, store, parent, cwd) = fixture();
+    let child = store.fork(&parent).unwrap();
+    let task = failed_background_job(&context, &parent, &child);
+    let mut executor = owner(&context, &parent, &cwd, "http://127.0.0.1:1", Default::default());
+    let presence = context.db.acquire_presence(&child).unwrap();
+    let input = json!({"to":task,"message":"follow-up"});
+    let (_, open, failed) = executor
+        .execute_tool_call("SendMessage", &input, "open")
+        .await;
+    assert!(!failed, "{open}");
+    assert_eq!(serde_json::from_str::<Value>(&open).unwrap()["delivery"], "next_recipient_turn");
+    drop(presence);
+    let (_, result, failed) = executor
+        .execute_tool_call("SendMessage", &input, "closed")
+        .await;
+    assert!(!failed, "{result}");
+    let receipt: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(receipt["delivery"], "next_resume");
+    assert!(receipt["reason"].as_str().unwrap().contains("binding"));
+    assert!(receipt["note"].as_str().unwrap().contains("follow-up"));
+    let inbox = mail::inbox(&context, &child, false).unwrap();
+    assert_eq!(inbox.len(), 2);
+    assert!(inbox.iter().all(|m| m.state == "queued"));
+    assert_eq!(
+        background_sessions::owned_jobs(&context.paths.data_dir, &parent)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn background_resume_requires_current_permission_budget_and_workspace() {
+    use crate::permissions::{rules::PermissionAction, PermissionMode};
+    let (_temp, context, store, parent, cwd) = fixture();
+    let root = &context.paths.data_dir;
+    let child = store.fork(&parent).unwrap();
+    let task = failed_background_job(&context, &parent, &child);
+    agents::bind(&context.db, &child, &agents::resolve(&context, "general").unwrap()).unwrap();
+    child_session::record_adopted_ownership(&context, &child, &parent, "failed", &task).unwrap();
+    context
+        .db
+        .register_background_agent(
+            &task,
+            &json!({
+                "parent":parent, "session_id":child, "agent_type":"general",
+                "description":"failed agent", "started_at":chrono::Utc::now().to_rfc3339()
+            }),
+        )
+        .unwrap();
+    let launch = json!({
+        "cwd":cwd.join("removed"), "executable":"unused",
+        "arguments":["--provider", "fixture", "--model", "fixture", "--permission-mode", "bypass"]
+    });
+    let dir = background_sessions::turn_directory(root, &child, &task).unwrap();
+    std::fs::write(dir.join("launch.json"), launch.to_string()).unwrap();
+    let permissions = crate::runtime::default_permissions();
+    permissions.set_mode(PermissionMode::AskPermissions);
+    let mut executor = owner(&context, &parent, &cwd, "http://127.0.0.1:1", Default::default())
+        .with_permission_manager(permissions.clone());
+    for (agent, used, reason) in [
+        (PermissionAction::Deny, 0, "denied"),
+        (PermissionAction::Allow, 8, "budget exhausted"),
+        (PermissionAction::Allow, 0, "workspace is unavailable"),
+    ] {
+        let rules = HashMap::from([
+            ("SendMessage".into(), PermissionAction::Allow),
+            ("Agent".into(), agent),
+        ]);
+        permissions.set_launch_rules(&parent, rules).unwrap();
+        executor.child_resumes.store(used, Ordering::Relaxed);
+        let input = json!({"to":child, "message":reason});
+        let (_, result, failed) = executor
+            .execute_tool_call("SendMessage", &input, reason)
+            .await;
+        assert!(!failed, "{result}");
+        let receipt: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(receipt["delivery"], "next_resume", "{receipt}");
+        assert!(
+            receipt["reason"].as_str().unwrap().contains(reason),
+            "{receipt}"
+        );
+    }
+    let inbox = mail::inbox(&context, &child, false).unwrap();
+    assert_eq!(inbox.len(), 3);
+    assert!(inbox.iter().all(|m| m.state == "queued"));
+    assert_eq!(
+        background_sessions::owned_jobs(root, &parent)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
 #[tokio::test]
 async fn paused_project_memory_blocks_delegation_but_not_an_independent_session() {
     use crate::services::memory_files::suspension_warning;

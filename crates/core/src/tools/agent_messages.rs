@@ -4,7 +4,7 @@ use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
 pub(super) fn definition() -> super::ToolDefinition {
-    super::ToolDefinition { summary: Some("Post a message to another agent or session queue".into()),name:"SendMessage".into(),description:"Post a message to another agent's or session's queue. to takes a teammate name, \"*\" for the team (without a team: your running background agents), \"parent\" for the session that started you, or a `to` value from ListAgents. Messages are queued: a running recipient reads one at its next model boundary, an idle open session on its next turn, and a closed one when resumed. Messages for you arrive on their own; you never check an inbox. operation selects a team-protocol action (default send), such as shutdown_request, shutdown_response or plan_approval_response. Lead message with the point.".into(),input_schema:json!({"type":"object","properties":{
+    super::ToolDefinition { summary: Some("Post a message to another agent or session queue".into()),name:"SendMessage".into(),description:"Message a teammate, a `to` from ListAgents, \"parent\", or \"*\" (your team or running background agents). A direct message to one of your finished background agents starts it again with its context. Running recipients read messages at the next model boundary, idle ones on their next turn, and other closed sessions when resumed. Incoming messages arrive automatically. Lead with the point.".into(),input_schema:json!({"type":"object","properties":{
         "to":{"description":"Recipient: a teammate name, \"*\" for your team or running background agents, \"parent\", or the `to` value from a ListAgents row","type":"string","maxLength":300},
         "summary":{"description":"Short label (5-10 words) shown only in your transcript; the recipient sees message.","type":"string","maxLength":200},
         "message":{"default":"","description":"Body text, or a structured team-protocol payload. The recipient sees the sender, delivery state and full text, so begin with one self-contained sentence.","type":["string","object"]},
@@ -24,12 +24,16 @@ pub(super) fn list_agents_definition() -> super::ToolDefinition {
 /// Rows for ListAgents: owned background agents, then the current session family.
 pub fn list_agents(context: &crate::services::ServiceContext, session: &str) -> Result<Value> {
     let mut rows = Vec::new();
-    for job in crate::services::background_sessions::list(&context.paths.data_dir, Some(session))? {
-        if job.foreground {
+    // A resumed agent keeps its address. Show the latest job at that address.
+    let jobs = crate::services::background_sessions::owned_jobs(&context.paths.data_dir, session)?;
+    let mut seen = std::collections::HashSet::new();
+    for job in jobs.iter().rev() {
+        if job.foreground || !seen.insert(&job.session_id) {
             continue;
         }
         rows.push(json!({"to":job.session_id,"agent_id":job.id,"name":job.title,"kind":"background agent","status":job.status}));
     }
+    rows.reverse();
     for peer in crate::services::session_messages::session_peers(context, session)? {
         if peer["current"] == true || rows.iter().any(|row| row["to"] == peer["id"]) {
             continue;

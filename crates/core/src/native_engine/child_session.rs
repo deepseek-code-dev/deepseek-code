@@ -137,7 +137,7 @@ pub struct ChildOwnership {
 /// Launches or resumes one child session in the background.
 ///
 /// The parent is validated first, but no delegation-depth check happens here:
-/// the orchestrator is a program, not a model tool call. `spawn_background_agent`
+/// the orchestrator is a program, not a model tool call. `launch_background_agent`
 /// keeps its own `delegation_depth == 0` rule before calling this function.
 pub async fn spawn_child_session(
     config: ChildLaunchConfig,
@@ -237,10 +237,27 @@ pub(crate) async fn prepare_child_session(
     };
     // A fork keeps the parent's binding: the branch copies it, so no agent
     // definition is resolved, bound or appended to the child's system prompt.
-    let definition = if spawn.fork {
-        None
-    } else {
-        Some(agents::resolve(&context, requested_type)?)
+    let definition = match spawn.resume_session.as_deref() {
+        // A SendMessage invocation continues the role bound at creation, not
+        // a possibly edited catalog entry. A fork must not branch a second time.
+        Some(child) if spawn.invocation.is_some() => {
+            ensure!(
+                !context.db.session_present(child)?
+                    && !context.db.message_receiver_active(child)?,
+                "Child session opened while checking resume permissions"
+            );
+            if requested_type == "fork" {
+                ensure!(context.db.is_agent_fork(child)?, "Missing fork binding");
+                None
+            } else {
+                let bound = agents::for_session(&context.db, child)?
+                    .context("Missing child agent binding")?;
+                ensure!(bound.id == requested_type, "Child agent binding changed");
+                Some(bound)
+            }
+        }
+        _ if spawn.fork => None,
+        _ => Some(agents::resolve(&context, requested_type)?),
     };
     let agent_type = definition
         .as_ref()

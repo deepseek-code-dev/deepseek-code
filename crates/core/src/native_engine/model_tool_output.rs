@@ -443,7 +443,7 @@ fn render_with_spans(
     }
     if !matches!(
         name,
-        "Bash" | "PowerShell" | "Python" | "Node" | "SSH" | "Read" | "ListDir"
+        "Bash" | "PowerShell" | "Python" | "Node" | "SSH" | "Read" | "ListDir" | "SendMessage"
     ) {
         return output.into();
     }
@@ -456,6 +456,22 @@ fn render_with_spans(
         return output.into();
     };
     let suffix = &json[stream.byte_offset()..];
+    if name == "SendMessage" {
+        // The TUI and SDK keep the complete receipt. Only send acknowledgements
+        // echo the model's own input; inbox and sent-mail queries need the body.
+        if let Some(message) = fields.get_mut("message").and_then(Value::as_object_mut) {
+            message.remove("content");
+        } else if fields.get("broadcast") == Some(&Value::Bool(true)) {
+            if let Some(messages) = fields.get_mut("messages").and_then(Value::as_array_mut) {
+                for message in messages.iter_mut().filter_map(Value::as_object_mut) {
+                    message.remove("content");
+                }
+            }
+        } else {
+            return output.into();
+        }
+        return format!("{prefix}{}{suffix}", Value::Object(fields));
+    }
     if name == "ListDir" {
         let Some(entries) = fields.get("entries").and_then(Value::as_array) else {
             return output.into();
@@ -1987,6 +2003,22 @@ mod tests {
     use super::super::*;
     use super::*;
     use crate::tools::bash_process::ShellCapture;
+
+    #[test]
+    fn send_message_omits_echoes_only_from_model_receipts() {
+        let message = json!({"id":"m", "content":"full text", "state":"queued"});
+        let raw = json!({"message":message, "delivery":"next_resume"});
+        let output = format!("{raw}\nhook context");
+        let view = render("SendMessage", &output, None);
+        let receipt: Value =
+            serde_json::from_str(view.strip_suffix("\nhook context").unwrap()).unwrap();
+        assert_eq!(receipt["message"], json!({"id":"m", "state":"queued"}));
+        assert_eq!(receipt["delivery"], "next_resume");
+        let broadcast = json!({"broadcast":true,"messages":[message,message]}).to_string();
+        assert!(!render("SendMessage", &broadcast, None).contains("full text"));
+        let inbox = json!({"messages":[message]}).to_string();
+        assert_eq!(render("SendMessage", &inbox, None), inbox);
+    }
 
     #[test]
     fn apply_patch_keeps_paths_and_counts_but_not_per_file_diffs() {
