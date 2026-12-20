@@ -225,6 +225,7 @@ pub struct ToolLoopExecutor {
     toolscript_hosts: Vec<toolscript_approval::HostTask>,
     local_goal_frontend: bool,
     vault_frontend: bool,
+    vault_waits_for_user: bool,
     /// Input tokens and window, seeded by the interactive host and refreshed
     /// during the tool loop. `None` keeps CompactContext unavailable.
     context_usage: Option<(u64, u64)>,

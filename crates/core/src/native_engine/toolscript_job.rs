@@ -112,6 +112,12 @@ pub struct JobSpec {
     pub edit_tool_profile: crate::services::customization::EditToolProfile,
     pub reasoning: ReasoningMode,
     pub permission_mode: String,
+    /// Full Access of the launching session. It counts only in bypass mode.
+    #[serde(default)]
+    pub full_access: bool,
+    /// Folders added to the launching session beside its workspace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directories: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub member_launch_rules: HashMap<String, crate::permissions::rules::PermissionAction>,
     pub allowed_tools: Option<Vec<String>>,
@@ -968,6 +974,11 @@ async fn run_script(directory: &Path, spec: &JobSpec, state: &mut JobState) -> R
     std::env::remove_var(BINDING_ENV);
     let provider = resolve_provider(&data_dir, spec, frozen.as_deref())?;
     let permissions = crate::runtime::default_permissions();
+    if spec.full_access {
+        // Every user of these flags also checks the live permission mode.
+        permissions.set_plan_launch_permissions(false, true);
+        crate::permissions::set_full_access(true);
+    }
     let db = crate::runtime::RuntimePaths::new(data_dir.clone())?.open_database()?;
     // The durable snapshot is read *before* the first call, never after one
     // already ran with a stale admission snapshot. Any required source that
@@ -989,6 +1000,7 @@ async fn run_script(directory: &Path, spec: &JobSpec, state: &mut JobState) -> R
     // The same manager is refreshed below while the job runs, so a revocation
     // applied by the host takes effect on the next nested call.
     let policy = permissions.clone();
+    let roots = permissions.clone();
 
     let (tx, mut rx) = mpsc::channel::<EngineEvent>(1024);
     let mut executor = ToolLoopExecutor::new(
@@ -1016,6 +1028,7 @@ async fn run_script(directory: &Path, spec: &JobSpec, state: &mut JobState) -> R
     .with_search_config_path(PathBuf::from(&spec.settings_path))
     .with_edit_tool_profile(spec.edit_tool_profile)
     .with_permission_manager(permissions)
+    .with_allowed_directories(spec.directories.clone())
     .with_loaded_tools(spec.loaded_tools.iter().cloned());
     if let Some(allowed) = &spec.allowed_tools {
         executor = executor.with_allowed_tools(Some(allowed.clone()));
@@ -1146,14 +1159,18 @@ async fn run_script(directory: &Path, spec: &JobSpec, state: &mut JobState) -> R
         })
     };
 
-    let outcome = executor
-        .run_toolscript(
+    let mut directories = spec.directories.clone();
+    directories.extend(roots.session_directories(&spec.session));
+    let outcome = crate::tools::path_scope::scope(
+        directories,
+        executor.run_toolscript(
             &spec.source,
             &spec.args,
             &spec.parent_tool_use_id,
             &cancellation,
-        )
-        .await;
+        ),
+    )
+    .await;
     watcher.abort();
     refresher.abort();
     drop(executor);
@@ -1675,6 +1692,8 @@ mod j1_tests {
             edit_tool_profile: Default::default(),
             reasoning: ReasoningMode::Standard,
             permission_mode: "ask".into(),
+            full_access: false,
+            directories: Vec::new(),
             member_launch_rules: Default::default(),
             allowed_tools: None,
             exposed_tools: None,

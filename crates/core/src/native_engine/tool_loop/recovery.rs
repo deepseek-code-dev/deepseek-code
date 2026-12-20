@@ -11,6 +11,7 @@ pub(super) enum Fault {
     SharedService,
     VaultLocked,
     VaultContext,
+    VaultTurn,
     OutcomeUnknown,
     BrowserBusy,
     Repeated,
@@ -23,6 +24,7 @@ impl Fault {
             Self::SharedService => "PROTECTED_BROWSER_SERVICE",
             Self::VaultLocked => "VAULT_LOCKED",
             Self::VaultContext => "VAULT_CONTEXT_UNAVAILABLE",
+            Self::VaultTurn => "VAULT_NEEDS_USER_MESSAGE",
             Self::OutcomeUnknown => "OUTCOME_UNKNOWN",
             Self::BrowserBusy => "BROWSER_BUSY",
             Self::Repeated => "REPEATED_FAILURE",
@@ -35,6 +37,7 @@ impl Fault {
             Self::SharedService => "Other sessions use the shared Browser service, so it stays running.",
             Self::VaultLocked => "The local Vault is locked.",
             Self::VaultContext => "No Vault access in this call; lock state unknown. The Vault locks itself when dcl is updated or the computer restarts.",
+            Self::VaultTurn => "The Vault is unlocked, but the user did not start this turn (a finished task or a schedule did), so it cannot use the Vault.",
             Self::OutcomeUnknown => "Prior Browser outcome unknown; inspect the bound page first.",
             Self::BrowserBusy => "A Browser controller is busy.",
             Self::Repeated => "Retry limit reached or another retry is already pending.",
@@ -47,6 +50,7 @@ impl Fault {
             Self::SharedService => "Do not stop or restart the shared Browser service unless this session started it. No restart is needed to change the profile or display: in Browser, run `await browserUse.close({}); await browserUse.start({profile: \"NAME\"})`. When the user asks to close the browser, use `browserUse.close({closeBrowser: true})`. For a service this session started, run `dsb server stop` or `dsb server restart` without `--force`; dsb refuses while tasks are active, so close your own tasks first. If a service you did not start is stuck, start your own on another port (`dsb server start --port N`). Leave other controllers and profiles intact.",
             Self::VaultLocked => "Ask the user to unlock /vault locally before retrying. Stop Vault-dependent operations and wait for the user. Do not create a temporary Vault or run unrelated diagnostics. Never request plaintext credentials or switch shells to bypass the lock.",
             Self::VaultContext => "Use an authorized local foreground Brush call or Browser args. If already in the foreground, tell the user that the Vault could not be read, and ask them to unlock it with /vault and then send the message again. Stop Vault-dependent operations and wait for the user. Do not create a temporary Vault or run unrelated diagnostics. Do not disable the sandbox, switch to a PTY, or ask for secrets.",
+            Self::VaultTurn => "Do not ask the user to unlock the Vault: it is unlocked. Finish the work that does not need it, then ask the user to send any message here, such as \"continue\"; the Vault works in that turn. Do not create a temporary Vault, run unrelated diagnostics or ask for secrets.",
             Self::OutcomeUnknown => "The previous Browser action may have completed. Do not resubmit. Check the bound page with Browser({\"code\":\"return await page.evaluate(() => location.origin)\",\"ensure_page\":false}), then verify the business result without exposing secrets.",
             Self::BrowserBusy => "The Browser controller is busy. Check the existing task and wait for its owner; do not force a restart or replay a submission.",
             Self::Repeated => "The same operation failed twice. Inspect the cause or change the input instead of retrying unchanged.",
@@ -464,6 +468,9 @@ impl ToolLoopExecutor {
         queued: &[crate::services::input_queue::DeliveredInput],
         tools: &[crate::tools::ToolDefinition],
     ) -> Result<Option<String>> {
+        if self.recovery.pending.remove(&Fault::VaultContext) {
+            self.recovery.pending.insert(self.vault_context_fault());
+        }
         let route = self.task_route(iteration, queued);
         let state = &mut self.recovery;
         state.retry_reserved.clear();

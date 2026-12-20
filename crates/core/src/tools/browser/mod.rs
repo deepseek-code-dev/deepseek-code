@@ -156,7 +156,7 @@ Verify business results. Never replay uncertain actions or shut down the shared 
             "description":{"type":"string","description":"Give the user a short label for what this script does. The label and code are visible; never include secrets in either."},
             "code":{"type":"string","minLength":1,"description":"Async JavaScript body, up to 1 MiB. To save a newly issued credential on a bound HTTPS page use exactly browserUse.saveToVault() with only args {origin,selector,name,field} and optional description. See dc-vault. Never return secrets."},
             "args":{"type":"object","description":"Values accessible via browserUse.args. On an authorized local foreground turn, put vault://name/field only in args string values, never in keys or code. Vault calls return only the status, what the sign-in page asks for next and, on failure, the failed line and step; do not log, capture or return secrets."},
-            "state":{"type":"boolean","description":"Include final page state, like --state."},
+            "state":{"type":"boolean","description":"Return the final page state. Set it on a script that clicks, fills or navigates, so no second call is needed to see the result."},
             "timeout_ms":{"type":"integer","minimum":1,"maximum":900000,"description":"Server script timeout; default 300000."},
             "ensure_page":{"type":"boolean","description":"Open a visible page only if absent. Default true, or false when the code calls browserUse.start."},
             "task_id":{"description":"Only for initial handoff of an owned task. Use a decimal string for long IDs.","anyOf":[{"type":"string"},{"type":"integer"}]}

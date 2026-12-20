@@ -33,12 +33,30 @@ pub fn is_read_only(command: &str) -> bool {
 /// The first part of `command` that is not known to only read, or `None` for a
 /// read-only command.
 pub fn refused_part(command: &str) -> Option<String> {
+    refused_by(command, segment_read_only)
+}
+
+/// Like [`refused_part`] for a read-only agent, which may also look up this
+/// machine's repositories and read GitHub. These are not free of approval
+/// elsewhere: they leave the workspace and use the user's sign-in.
+pub fn refused_for_agent(command: &str) -> Option<String> {
+    refused_by(command, |words| {
+        segment_read_only(words)
+            || match words.split_first() {
+                Some((program, _)) if program == "dc-repos" => true,
+                Some((program, arguments)) if program == "gh" => gh_read_only(arguments),
+                _ => false,
+            }
+    })
+}
+
+fn refused_by(command: &str, read_only: impl Fn(&Vec<String>) -> bool) -> Option<String> {
     let segments = match segments(command) {
         Ok(segments) if segments.is_empty() => return Some("an empty command".into()),
         Ok(segments) => segments,
         Err(reason) => return Some(reason.into()),
     };
-    segments.iter().find(|words| !segment_read_only(words)).map(|words| words.join(" "))
+    segments.iter().find(|words| !read_only(words)).map(|words| words.join(" "))
 }
 
 /// Splits a command line into simple commands and their unquoted words. Anything
@@ -237,6 +255,50 @@ fn sed_prints_lines(arguments: &[String]) -> bool {
         })
 }
 
+fn gh_read_only(arguments: &[String]) -> bool {
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    match arguments.as_slice() {
+        ["api", rest @ ..] => gh_api_read_only(rest),
+        ["search", _, rest @ ..]
+        | ["repo" | "issue" | "pr" | "release" | "run" | "workflow", "view" | "list", rest @ ..]
+        | ["pr", "diff" | "checks", rest @ ..] => {
+            // `--web` opens a browser. `-w` also filters runs, but not worth telling apart.
+            !rest.iter().any(|option| {
+                option.starts_with("--web")
+                    || (option.starts_with('-') && !option.starts_with("--") && option.contains('w'))
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Every option must be known: `gh api` sends a POST as soon as it has a field.
+fn gh_api_read_only(arguments: &[&str]) -> bool {
+    let (mut get, mut fields, mut endpoints) = (false, false, 0);
+    let mut rest = arguments.iter();
+    while let Some(argument) = rest.next() {
+        let (name, inline) = match argument.split_once('=') {
+            Some((name, value)) if name.starts_with("--") => (name, Some(value)),
+            _ => (*argument, None),
+        };
+        let mut value = || inline.or_else(|| rest.next().copied()).unwrap_or_default();
+        match name {
+            "--paginate" | "--slurp" | "--include" | "-i" if inline.is_none() => {}
+            "--jq" | "-q" | "--template" | "-t" => drop(value()),
+            "--method" | "-X" if value() == "GET" => get = true,
+            "--header" | "-H" if value().to_ascii_lowercase().starts_with("accept:") => {}
+            "--raw-field" | "-f" => {
+                value();
+                fields = true;
+            }
+            // The sign-in goes to the host in a full address.
+            endpoint if !endpoint.starts_with('-') && !argument.contains("://") => endpoints += 1,
+            _ => return false,
+        }
+    }
+    endpoints == 1 && (get || !fields) && !arguments.contains(&"graphql")
+}
+
 fn git_read_only(arguments: &[String]) -> bool {
     let mut rest = arguments.iter().map(String::as_str);
     // Other global options can change the configuration and so run programs.
@@ -327,6 +389,52 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn an_agent_may_look_up_repositories_and_read_github() {
+        let jq = r#"'.[] | select(.name|test("^(a|b)$")) | [.name] | @tsv'"#;
+        for command in [
+            "dc-repos io-nexus | rg 'tio-boot'",
+            &format!("gh api 'orgs/x/repos?type=public&per_page=100' --paginate --jq {jq}"),
+            &format!("gh api --method GET 'orgs/x/repos' --jq {jq}"),
+            "gh api -X GET search/code -f q=foo",
+            "gh api repos/x/y/readme -H 'Accept: application/vnd.github.raw' 2>/dev/null",
+            "gh repo view x/y --json name,description",
+            "gh search repos moss-kb --limit 20 --json fullName",
+            "gh pr diff 3 && gh run view 5 --log-failed",
+        ] {
+            let refused = super::refused_for_agent(command);
+            assert_eq!(refused, None, "{command}");
+            assert!(!is_read_only(command), "asks elsewhere: {command}");
+        }
+        for command in [
+            "gh api repos/x/y -X DELETE",
+            "gh api repos/x/y -XDELETE",
+            "gh api repos/x/y -iX DELETE",
+            "gh api --method=PATCH repos/x/y",
+            "gh api repos/x/y/issues -f title=x",
+            "gh api repos/x/y/issues --field title=x",
+            "gh api repos/x/y --input body.json",
+            "gh api repos/x/y -H 'X-HTTP-Method-Override: DELETE'",
+            "gh api graphql -f query=x",
+            "gh api --method GET graphql -f query=x",
+            "gh api https://example.org/x",
+            "gh api --hostname example.org x",
+            "gh api",
+            "gh repo delete x/y",
+            "gh repo view x/y --web",
+            "gh repo clone x/y",
+            "gh auth token",
+            "gh release download v1",
+            "/tmp/gh api x",
+            "/tmp/dc-repos",
+            "GH_PAGER=./run gh repo view",
+            "gh api x > out.json",
+            "gh api x | sh",
+        ] {
+            assert!(super::refused_for_agent(command).is_some(), "{command}");
+        }
+    }
 
     #[test]
     fn inspection_commands_and_pipelines_are_read_only() {

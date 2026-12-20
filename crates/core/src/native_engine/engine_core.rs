@@ -382,6 +382,7 @@ pub struct QueryEngine {
     permission_host_available: std::sync::atomic::AtomicBool,
     local_goal_frontend: std::sync::atomic::AtomicBool,
     vault_frontend: std::sync::atomic::AtomicBool,
+    vault_waits_for_user: std::sync::atomic::AtomicBool,
     /// The active history's estimated tokens and the model window, snapshotted
     /// by an interactive host. `None` keeps CompactContext unavailable.
     context_usage: std::sync::Mutex<Option<(u64, u64)>>,
@@ -997,6 +998,7 @@ impl QueryEngine {
             permission_host_available: std::sync::atomic::AtomicBool::new(true),
             local_goal_frontend: std::sync::atomic::AtomicBool::new(false),
             vault_frontend: std::sync::atomic::AtomicBool::new(false),
+            vault_waits_for_user: std::sync::atomic::AtomicBool::new(false),
             context_usage: std::sync::Mutex::new(None),
             bundled_resources: Arc::default(),
             owned_children: Default::default(),
@@ -1075,6 +1077,11 @@ impl QueryEngine {
     pub fn set_vault_frontend(&self, enabled: bool) {
         self.vault_frontend
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// The Vault is unlocked, but the user did not start this turn.
+    pub fn set_vault_waits_for_user(&self, waits: bool) {
+        self.vault_waits_for_user
+            .store(waits, std::sync::atomic::Ordering::Relaxed);
     }
     /// Only an interactive host that can show the next prompt sets this.
     pub fn set_context_usage(&self, usage: Option<(u64, u64)>) {
@@ -2403,6 +2410,10 @@ impl QueryEngine {
                 .load(std::sync::atomic::Ordering::Relaxed),
         )
         .with_vault_frontend(vault_frontend)
+        .with_vault_waits_for_user(
+            self.vault_waits_for_user
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
         .with_context_usage(
             *self
                 .context_usage

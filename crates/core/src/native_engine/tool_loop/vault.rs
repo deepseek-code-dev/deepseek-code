@@ -112,12 +112,20 @@ impl ToolLoopExecutor {
         }
         let Some(root) = self.vault_root_for_call(name, input, Some(id)) else {
             // No foreground capability says nothing about the Vault's lock state.
-            return Some(Fault::VaultContext);
+            return Some(self.vault_context_fault());
         };
         Vault::frontend(root)
             .ok()?
             .is_locally_locked()
             .then_some(Fault::VaultLocked)
+    }
+
+    pub(super) fn vault_context_fault(&self) -> Fault {
+        if self.vault_waits_for_user {
+            Fault::VaultTurn
+        } else {
+            Fault::VaultContext
+        }
     }
 
     /// Called only for prepared builtin bodies, after normal tool permissions.
@@ -263,6 +271,12 @@ mod tests {
             json!({"code":"return 1", "args":{"nested":[{"header":"Bearer vault://demo/token"}]}});
         let guard = |ex: &ToolLoopExecutor| ex.vault_guard("Bash", &query, "call");
         assert!(matches!(guard(&executor), Some(Fault::VaultContext)));
+        executor.vault_waits_for_user = true;
+        assert!(matches!(guard(&executor), Some(Fault::VaultTurn)));
+        let denied = executor.recovery_denial("Bash", &query, "call").unwrap();
+        assert!(denied.contains("is unlocked"), "{denied}");
+        executor.vault_waits_for_user = false;
+        executor.recovery = Default::default();
         executor.vault_frontend = true;
         assert!(guard(&executor).is_none());
         let vault = Vault::open(root.path())?;

@@ -3295,14 +3295,13 @@ impl Session {
             && !cli.print_short
             && !crate::display_commands::load(self)?.focus;
         let local_terminal = self.prepare_request_host(input.is_some()).await?;
-        self.engine.set_vault_frontend(
-            self.local_vault_input
-                && matches!(origin, TurnOrigin::User(_))
-                && input.as_ref().is_some_and(|reader| !reader.is_fixture())
-                && self.sdk_permissions.is_none()
-                && self.remote_relay().is_none()
-                && Self::local_vault(&self.paths),
-        );
+        let vault = input.as_ref().is_some_and(|reader| !reader.is_fixture())
+            && self.sdk_permissions.is_none()
+            && self.remote_relay().is_none()
+            && Self::local_vault(&self.paths);
+        let from_user = self.local_vault_input && matches!(origin, TurnOrigin::User(_));
+        self.engine.set_vault_frontend(vault && from_user);
+        self.engine.set_vault_waits_for_user(vault && !from_user);
         chat_request.context_boundary = context_boundary;
         chat_request.assistant_message_id = Some(assistant_id.clone());
         chat_request.messages = history;

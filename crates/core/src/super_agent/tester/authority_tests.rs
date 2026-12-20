@@ -268,7 +268,8 @@ async fn snapshot_patch_runs_only_its_versioned_sources() -> Result<()> {
     ));
     assert_eq!(fs::read(artifact)?, [0, 255]);
     let mut e = engine(&t.f, crate::permissions::rules::PermissionAction::Allow)?;
-    let r = run(&t.f, &mut e, &c, Duration::from_secs(15)).await?;
+    // Starting PowerShell can take over 15 s on a busy Windows runner.
+    let r = run(&t.f, &mut e, &c, Duration::from_secs(90)).await?;
     assert_eq!(r.outcome, RunOutcome::ExitedZero, "{r:?}");
     assert_eq!(fs::read_to_string(&r.log_path)?.trim(), "matched");
     assert!(!target.join("tests/extra.py").exists());
@@ -316,7 +317,7 @@ async fn exit_quote_count_table() -> Result<()> {
             &f,
             &mut executor,
             &check(&task, cmd),
-            Duration::from_secs(20),
+            Duration::from_secs(90),
         )
         .await?;
         assert_eq!(r.exit_code, Some(exit), "{r:?}");

@@ -329,6 +329,11 @@ impl ToolLoopExecutor {
             edit_tool_profile: self.edit_tool_profile,
             reasoning: self.reasoning_mode.clone(),
             permission_mode: crate::services::session_permission_mode::name(mode).to_owned(),
+            full_access: self
+                .permission_manager
+                .as_ref()
+                .is_some_and(|manager| manager.full_access_available()),
+            directories: self.allowed_directories.clone(),
             member_launch_rules: self
                 .member_router
                 .as_ref()
