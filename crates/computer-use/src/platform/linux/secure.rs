@@ -74,20 +74,21 @@ pub async fn fill_secure_field(
         .ok_or_else(|| CuaError::InvalidArgument("invalid Vault fill target".into()))?;
     let backend = LinuxBackend::for_display(display)?;
     let wanted = target.clone();
-    let win = backend
+    let (win, addr) = backend
         .x11(move |x| {
             let find = || x.resolve_x11_window(&wanted.app, Some(&wanted.window_id));
             let win = find()?;
             wanted.check_program(x.client_pid(&win)?)?;
             // Answering the approval prompt may have moved focus to the terminal.
             x.activate(&win)?;
-            find()
+            Ok((find()?, x.atspi_address()))
         })
         .await?;
     let tree = tokio::time::timeout(
         Duration::from_secs(5),
         ax::walk_atspi_app(
             &win,
+            addr.as_deref(),
             crate::DEFAULT_MAX_TREE_NODES,
             crate::DEFAULT_MAX_TREE_DEPTH,
         ),

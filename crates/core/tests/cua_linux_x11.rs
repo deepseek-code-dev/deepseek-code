@@ -128,6 +128,9 @@ async fn isolated_linux_x11() {
         return;
     }
     assert_eq!(diag["value"]["atspi_bus"], true);
+    if env::var_os("AT_SPI_BUS_ADDRESS").is_some() {
+        assert_eq!(diag["value"]["atspi_source"], "environment");
+    }
     let apps = run("return (await cua.listApps()).apps").await;
     assert!(apps
         .as_array()
@@ -139,6 +142,12 @@ async fn isolated_linux_x11() {
     )).await;
     assert_eq!(wins.as_array().unwrap().len(), 2);
     println!("pair windows: {wins}");
+    if env::var_os("CUA_X11_ONLY").is_some() {
+        assert_eq!(diag["value"]["atspi_source"], "x11");
+        let tree = run("return (await pair.getAXState({windowId:wins.find(w=>w.title==='Alpha').window_id})).rendered_tree").await;
+        assert!(tree.as_str().unwrap().contains("Press-Alpha"));
+        return;
+    }
     assert_eq!(
         run("return (await cua.listWindows('cua-instance')).windows.length").await,
         4

@@ -1,6 +1,7 @@
 use super::{delivered, X11WindowInfo};
 use crate::contract::{ActionOutcome, CuaError, CuaResult, ElementIdentity, ElementNode, Rect};
 use std::collections::HashSet;
+use std::os::unix::fs::MetadataExt;
 use std::time::Duration;
 use tokio::task::JoinSet;
 use zbus::{proxy::CacheProperties, zvariant::OwnedObjectPath, Connection, Proxy};
@@ -39,20 +40,33 @@ fn axerr(e: impl std::fmt::Display) -> CuaError {
     CuaError::Platform(format!("AT-SPI2: {e}"))
 }
 
-async fn connect_atspi_bus() -> CuaResult<Connection> {
+async fn session_address() -> CuaResult<String> {
     let session = Connection::session().await.map_err(axerr)?;
     let bus = Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus")
         .await
         .map_err(axerr)?;
-    let addr: String = bus.call("GetAddress", &()).await.map_err(axerr)?;
-    if !addr.starts_with("unix:") {
-        return Err(axerr("expected local accessibility bus"));
+    bus.call("GetAddress", &()).await.map_err(axerr)
+}
+
+// X11 properties can be written by other clients. Accept only one local socket,
+// never a transport list, a launcher or a relative path.
+fn local_address(addr: &str) -> CuaResult<zbus::Address> {
+    let invalid = || axerr("expected one local Unix accessibility bus");
+    let options = addr.strip_prefix("unix:").ok_or_else(invalid)?;
+    if addr.len() > 4096 || addr.contains(';') || addr.chars().any(char::is_control) {
+        return Err(invalid());
     }
-    zbus::connection::Builder::address(addr.as_str())
-        .map_err(axerr)?
-        .build()
-        .await
-        .map_err(axerr)
+    let mut socket = false;
+    let mut guid = false;
+    for opt in options.split(',') {
+        match opt.split_once('=') {
+            Some(("path", val)) if !socket && val.starts_with('/') => socket = true,
+            Some(("abstract", val)) if !socket && !val.is_empty() => socket = true,
+            Some(("guid", _)) if !guid => guid = true,
+            _ => return Err(invalid()),
+        }
+    }
+    addr.parse().map_err(|_| invalid())
 }
 
 async fn proxy<'a>(
@@ -107,12 +121,71 @@ async fn applications(conn: &Connection) -> CuaResult<Vec<(u32, Object)>> {
     Ok(apps)
 }
 
-pub(super) async fn registered(wins: &[X11WindowInfo]) -> CuaResult<bool> {
-    let conn = connect_atspi_bus().await?;
-    Ok(applications(&conn)
-        .await?
-        .iter()
-        .any(|(pid, _)| wins.iter().any(|w| w.summary.pid == *pid)))
+struct Registry {
+    conn: Connection,
+    apps: Vec<(u32, Object)>,
+    source: &'static str,
+}
+
+async fn open_registry(addr: &str, source: &'static str) -> CuaResult<Registry> {
+    let conn = zbus::connection::Builder::address(local_address(addr)?)
+        .map_err(axerr)?
+        .build()
+        .await
+        .map_err(|_| axerr(format!("cannot connect to {source} accessibility bus")))?;
+    let uid = std::fs::metadata("/proc/self").map_err(axerr)?.uid();
+    if conn.peer_creds().await.map_err(axerr)?.unix_user_id() != Some(uid) {
+        return Err(axerr("accessibility bus belongs to another user"));
+    }
+    let apps = applications(&conn).await?;
+    Ok(Registry { conn, apps, source })
+}
+
+async fn registry(x11: Option<&str>, matches: impl Fn(u32) -> bool) -> CuaResult<Registry> {
+    // An explicit override is a boundary, not a hint. Never try another bus if
+    // it is invalid, unreachable or does not contain this process.
+    if let Some(addr) = std::env::var_os("AT_SPI_BUS_ADDRESS") {
+        let addr = addr
+            .to_str()
+            .ok_or_else(|| axerr("invalid AT_SPI_BUS_ADDRESS"))?;
+        return open_registry(addr, "environment").await;
+    }
+
+    // GTK and Electron may use the display's registry instead of the user's
+    // session registry. Only fall back during discovery, never after selecting
+    // a PID (even if its title or geometry subsequently fails to match).
+    let mut display = None;
+    if let Some(addr) = x11 {
+        if let Ok(Ok(bus)) =
+            tokio::time::timeout(Duration::from_secs(1), open_registry(addr, "x11")).await
+        {
+            if bus.apps.iter().any(|(pid, _)| matches(*pid)) {
+                return Ok(bus);
+            }
+            display = Some(bus);
+        }
+    }
+    let addr = match session_address().await {
+        Ok(addr) => addr,
+        Err(err) => return display.ok_or(err),
+    };
+    if x11 == Some(addr.as_str()) {
+        if let Some(bus) = display {
+            return Ok(bus);
+        }
+    }
+    open_registry(&addr, "session")
+        .await
+        .or_else(|err| display.ok_or(err))
+}
+
+pub(super) async fn registered(
+    wins: &[X11WindowInfo],
+    x11: Option<&str>,
+) -> CuaResult<(bool, &'static str)> {
+    let matches = |pid| wins.iter().any(|w| w.summary.pid == pid);
+    let bus = registry(x11, matches).await?;
+    Ok((bus.apps.iter().any(|(pid, _)| matches(*pid)), bus.source))
 }
 
 async fn extents(conn: &Connection, obj: &Object) -> CuaResult<Rect> {
@@ -130,7 +203,8 @@ async fn extents(conn: &Connection, obj: &Object) -> CuaResult<Rect> {
     })
 }
 
-async fn window_root(conn: &Connection, win: &X11WindowInfo) -> CuaResult<Object> {
+async fn window_root(bus: &Registry, win: &X11WindowInfo) -> CuaResult<Object> {
+    let conn = &bus.conn;
     let s = &win.summary;
     if win.ambiguous_geometry {
         return Err(axerr("indistinguishable X11 windows for this PID"));
@@ -140,12 +214,12 @@ async fn window_root(conn: &Connection, win: &X11WindowInfo) -> CuaResult<Object
     // and only while it fits exactly one window.
     let mut unnamed = Vec::new();
     let mut registered = false;
-    for (pid, app) in applications(conn).await? {
-        if pid != s.pid {
+    for (pid, app) in &bus.apps {
+        if *pid != s.pid {
             continue;
         }
         registered = true;
-        let acc = proxy(conn, &app, ACCESSIBLE).await?;
+        let acc = proxy(conn, app, ACCESSIBLE).await?;
         let windows: Vec<Object> = acc.call("GetChildren", &()).await.map_err(axerr)?;
         for window in windows {
             if window.0 != app.0 {
@@ -179,7 +253,10 @@ async fn window_root(conn: &Connection, win: &X11WindowInfo) -> CuaResult<Object
                 s.pid, s.window_id
             ))
         } else {
-            axerr(format!("PID {} is not registered", s.pid))
+            axerr(format!(
+                "PID {} is not registered on the {} accessibility bus",
+                s.pid, bus.source
+            ))
         }
     })
 }
@@ -238,13 +315,14 @@ async fn text_content(conn: &Connection, obj: &Object) -> Option<String> {
 }
 
 async fn walk(
-    conn: &Connection,
+    bus: &Registry,
     win: &X11WindowInfo,
     max_nodes: usize,
     max_depth: usize,
     collect_actions: bool,
 ) -> CuaResult<(Vec<ElementNode>, bool)> {
-    let root = window_root(conn, win).await?;
+    let root = window_root(bus, win).await?;
+    let conn = &bus.conn;
     let bounds = win.summary.bounds;
     let mut stack = vec![(root, 0)];
     let mut nodes: Vec<ElementNode> = Vec::new();
@@ -316,7 +394,7 @@ async fn walk(
             name,
             value,
             automation_id: String::new(),
-            runtime_id: format!("{}:{}", obj.0, obj.1),
+            runtime_id: format!("{}|{}:{}", conn.server_guid().as_str(), obj.0, obj.1),
             frame,
             actions: Vec::new(),
             // AT-SPI StateType: EDITABLE, ENABLED, FOCUSED, SENSITIVE.
@@ -350,10 +428,12 @@ async fn walk(
 
 pub(super) async fn walk_atspi_app(
     win: &X11WindowInfo,
+    x11: Option<&str>,
     max_nodes: usize,
     max_depth: usize,
 ) -> CuaResult<(Vec<ElementNode>, bool)> {
-    walk(&connect_atspi_bus().await?, win, max_nodes, max_depth, true).await
+    let bus = registry(x11, |pid| pid == win.summary.pid).await?;
+    walk(&bus, win, max_nodes, max_depth, true).await
 }
 
 pub(super) struct Target {
@@ -362,12 +442,34 @@ pub(super) struct Target {
     editable: bool,
 }
 
-pub(super) async fn verify(win: &X11WindowInfo, target: &ElementIdentity) -> CuaResult<Target> {
-    let conn = connect_atspi_bus().await?;
+fn bound_object(runtime_id: &str, guid: &str) -> CuaResult<Object> {
+    // A unique name like :1.42 and its object paths may recur on another bus.
+    let (_, object) = runtime_id
+        .split_once('|')
+        .filter(|(id, _)| *id == guid)
+        .ok_or_else(|| CuaError::StaleElement("AT-SPI2 bus changed; refresh AX".into()))?;
+    let (name, path) = object
+        .rsplit_once(':')
+        .ok_or_else(|| axerr("invalid AX runtime ID"))?;
+    Ok((name.into(), OwnedObjectPath::try_from(path).map_err(axerr)?))
+}
+
+pub(super) async fn verify(
+    win: &X11WindowInfo,
+    x11: Option<&str>,
+    target: &ElementIdentity,
+) -> CuaResult<Target> {
+    let bus = tokio::time::timeout(
+        Duration::from_secs(3),
+        registry(x11, |pid| pid == win.summary.pid),
+    )
+    .await
+    .map_err(|_| axerr("registry timed out"))??;
+    let obj = bound_object(&target.runtime_id, bus.conn.server_guid().as_str())?;
     // Re-resolve on the same bus used for delivery. A cached object path alone
     // is not evidence that the control still belongs to this window.
     let (nodes, _) = walk(
-        &conn,
+        &bus,
         win,
         target.index + 1,
         crate::DEFAULT_MAX_TREE_DEPTH,
@@ -380,14 +482,9 @@ pub(super) async fn verify(win: &X11WindowInfo, target: &ElementIdentity) -> Cua
         .ok_or_else(|| {
             CuaError::StaleElement("AT-SPI2 element changed or disabled; refresh AX".into())
         })?;
-    // Unique names begin with ':', e.g. :1.42:/org/a11y/atspi/accessible/5.
-    let (bus, path) = node
-        .runtime_id
-        .rsplit_once(':')
-        .ok_or_else(|| axerr("invalid AX runtime ID"))?;
     Ok(Target {
-        conn,
-        obj: (bus.into(), OwnedObjectPath::try_from(path).map_err(axerr)?),
+        conn: bus.conn,
+        obj,
         editable: node.editable,
     })
 }
@@ -449,7 +546,47 @@ impl Target {
 
 #[cfg(test)]
 mod tests {
-    use super::{role_name, select_action};
+    use super::{bound_object, local_address, role_name, select_action, CuaError};
+
+    #[test]
+    fn only_single_local_bus_addresses_are_accepted() {
+        for valid in [
+            "unix:path=/run/user/1000/at-spi/bus",
+            "unix:abstract=/tmp/dbus-abc,guid=0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(local_address(valid).is_ok(), "{valid}");
+        }
+        for invalid in [
+            "",
+            "tcp:host=localhost,port=1",
+            "unixexec:path=/bin/false",
+            "unix:path=relative",
+            "unix:abstract=",
+            "unix:dir=/tmp",
+            "unix:path=/a;unix:path=/b",
+            "unix:path=/a,path=/b",
+            "unix:path=/a,abstract=b",
+            "unix:path=/a,guid=bad",
+            "unix:path=/a\0b",
+        ] {
+            assert!(local_address(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn element_identity_is_bound_to_the_observed_bus() {
+        let object = ":1.42:/org/a11y/atspi/accessible/5";
+        let id = format!("first|{object}");
+        let (owner, path) = bound_object(&id, "first").unwrap();
+        assert_eq!(owner, ":1.42");
+        assert_eq!(path.as_str(), "/org/a11y/atspi/accessible/5");
+        for stale in [id.as_str(), object] {
+            assert!(matches!(
+                bound_object(stale, "second"),
+                Err(CuaError::StaleElement(_))
+            ));
+        }
+    }
 
     #[test]
     fn numeric_roles_have_the_standard_names() {

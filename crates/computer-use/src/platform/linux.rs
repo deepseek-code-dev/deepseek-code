@@ -55,11 +55,20 @@ impl LinuxBackend {
             .map_err(|e| CuaError::Platform(format!("X11 task failed: {e}")))?
     }
 
-    async fn resolve(&self, app: &str, id: Option<&str>) -> CuaResult<X11WindowInfo> {
+    async fn resolve(
+        &self,
+        app: &str,
+        id: Option<&str>,
+    ) -> CuaResult<(X11WindowInfo, Option<String>)> {
         let app = app.to_owned();
         let id = id.map(str::to_owned);
-        self.x11(move |x| x.resolve_x11_window(&app, id.as_deref()))
-            .await
+        self.x11(move |x| {
+            Ok((
+                x.resolve_x11_window(&app, id.as_deref())?,
+                x.atspi_address(),
+            ))
+        })
+        .await
     }
 
     async fn element(
@@ -68,8 +77,8 @@ impl LinuxBackend {
         id: Option<&str>,
         target: &ElementIdentity,
     ) -> CuaResult<ax::Target> {
-        let win = self.resolve(app, id).await?;
-        ax::verify(&win, target).await
+        let (win, addr) = self.resolve(app, id).await?;
+        ax::verify(&win, addr.as_deref(), target).await
     }
 
     async fn pointer(
@@ -127,38 +136,48 @@ impl PlatformBackend for LinuxBackend {
 
     async fn diagnostics(&self) -> CuaResult<serde_json::Value> {
         let mut hints = Vec::new();
-        let windows = self.x11(X11::list_x11_windows).await;
+        let windows = self
+            .x11(|x| Ok((x.list_x11_windows()?, x.atspi_address())))
+            .await;
         let mut ax_available = None;
+        let mut source = None;
         let mut matching_process = None;
         match &windows {
             Err(err) => hints.push(format!(
                 "{err}. Check local display, Xauthority and EWMH window manager."
             )),
-            Ok(wins) => {
-                match tokio::time::timeout(Duration::from_secs(3), ax::registered(wins)).await {
-                    Ok(Ok(registered)) => {
+            Ok((wins, addr)) => {
+                match tokio::time::timeout(
+                    Duration::from_secs(3),
+                    ax::registered(wins, addr.as_deref()),
+                )
+                .await
+                {
+                    Ok(Ok((registered, selected))) => {
                         ax_available = Some(true);
+                        source = Some(selected);
                         matching_process = Some(registered);
                         if !registered {
-                            hints.push("No matching AT-SPI2 process; enable the application's accessibility bridge. Screenshots may still work.".into());
+                            hints.push("No matching AT-SPI2 process; check the application's accessibility bridge and AT_SPI_BUS_ADDRESS. Screenshots may still work.".into());
                         }
                     }
                     Ok(Err(err)) => {
                         ax_available = Some(false);
                         hints.push(format!(
-                            "{err}; check the session D-Bus. Screenshots may still work."
+                            "{err}; check AT_SPI_BUS_ADDRESS and the session D-Bus. Screenshots may still work."
                         ));
                     }
                     Err(_) => {
                         ax_available = Some(false);
-                        hints.push("AT-SPI2 registry timed out; check the session D-Bus.".into());
+                        hints.push("AT-SPI2 registry timed out; check AT_SPI_BUS_ADDRESS and the session D-Bus.".into());
                     }
                 }
             }
         }
         Ok(
             json!({"platform":"linux", "display":self.display, "ready":windows.is_ok(),
-            "x11_ready":windows.is_ok(), "atspi_bus":ax_available, "atspi_matching_process":matching_process, "hints":hints}),
+            "x11_ready":windows.is_ok(), "atspi_bus":ax_available, "atspi_source":source,
+            "atspi_matching_process":matching_process, "hints":hints}),
         )
     }
 
@@ -189,12 +208,17 @@ impl PlatformBackend for LinuxBackend {
     }
 
     async fn get_app_state(&self, req: &ObserveRequest) -> CuaResult<AppSnapshot> {
-        let win = self.resolve(&req.app, req.window_id.as_deref()).await?;
+        let (win, addr) = self.resolve(&req.app, req.window_id.as_deref()).await?;
         let mut notes = Vec::new();
         let (elements, tree_truncated) = if req.include_ax {
             match tokio::time::timeout(
                 Duration::from_secs(10),
-                ax::walk_atspi_app(&win, req.effective_max_nodes(), req.max_tree_depth),
+                ax::walk_atspi_app(
+                    &win,
+                    addr.as_deref(),
+                    req.effective_max_nodes(),
+                    req.max_tree_depth,
+                ),
             )
             .await
             {
@@ -204,7 +228,7 @@ impl PlatformBackend for LinuxBackend {
                         Ok(Err(err)) => err.to_string(),
                         _ => "timed out".into(),
                     };
-                    notes.push(format!("AT-SPI2 tree unavailable: {reason}. Check the session bus and application accessibility bridge."));
+                    notes.push(format!("AT-SPI2 tree unavailable: {reason}. Check AT_SPI_BUS_ADDRESS, the session bus and application accessibility bridge."));
                     (Vec::new(), false)
                 }
             }

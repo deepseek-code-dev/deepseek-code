@@ -79,6 +79,17 @@ fn xerr(e: impl std::fmt::Display) -> CuaError {
     CuaError::Platform(format!("X11: {e}"))
 }
 
+fn bus_property(reply: GetPropertyReply) -> Option<String> {
+    if reply.type_ != u32::from(AtomEnum::STRING) || reply.format != 8 || reply.bytes_after != 0 {
+        return None;
+    }
+    let mut addr = String::from_utf8(reply.value).ok()?;
+    if addr.ends_with('\0') {
+        addr.pop();
+    }
+    (!addr.is_empty() && !addr.chars().any(char::is_control)).then_some(addr)
+}
+
 fn client_ids(
     root: Window,
     client_list: u32,
@@ -161,6 +172,27 @@ impl X11 {
                 .trim_end_matches('\0')
                 .to_owned(),
         )
+    }
+
+    /// Use this connection's screen, not the host process's DISPLAY.
+    pub fn atspi_address(&self) -> Option<String> {
+        let atom = self
+            .conn
+            .intern_atom(true, b"AT_SPI_BUS")
+            .ok()?
+            .reply()
+            .ok()?
+            .atom;
+        if atom == 0 {
+            return None;
+        }
+        let reply = self
+            .conn
+            .get_property(false, self.root, atom, AtomEnum::STRING, 0, 1024)
+            .ok()?
+            .reply()
+            .ok()?;
+        bus_property(reply)
     }
 
     fn active(&self) -> CuaResult<Option<Window>> {
@@ -1042,6 +1074,42 @@ fn refuse_desktop_shortcut(chord: &KeyChord) -> CuaResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atspi_root_property_requires_one_complete_string() {
+        let reply = GetPropertyReply {
+            type_: AtomEnum::STRING.into(),
+            format: 8,
+            value: b"unix:path=/bus\0".to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(
+            bus_property(reply.clone()).as_deref(),
+            Some("unix:path=/bus")
+        );
+        for value in [b"".as_slice(), b"a\0b", b"a\n", b"\xff"] {
+            assert!(bus_property(GetPropertyReply {
+                value: value.to_vec(),
+                ..reply.clone()
+            })
+            .is_none());
+        }
+        assert!(bus_property(GetPropertyReply {
+            bytes_after: 1,
+            ..reply.clone()
+        })
+        .is_none());
+        assert!(bus_property(GetPropertyReply {
+            format: 32,
+            ..reply.clone()
+        })
+        .is_none());
+        assert!(bus_property(GetPropertyReply {
+            type_: AtomEnum::ATOM.into(),
+            ..reply
+        })
+        .is_none());
+    }
 
     fn property32(kind: AtomEnum, values: &[u32]) -> GetPropertyReply {
         GetPropertyReply {

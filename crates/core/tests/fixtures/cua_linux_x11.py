@@ -282,8 +282,16 @@ def desktop(binary, chrome):
                    CUA_NOAX=noax, CUA_CHROME=','.join(browsers), CUA_BLUE_ACTIONS='\n'.join(blue_actions))
         del env['DISPLAY']
         cmd = [binary, 'isolated_linux_x11', '--ignored', '--nocapture']
-        sp.run(cmd, env=dict(env, CUA_MISSING_BUS='1', DBUS_SESSION_BUS_ADDRESS='unix:path=' + str(home / 'absent')),
-               check=True, timeout=20)
+        # Publish a known good bus on the private screen. A broken explicit
+        # override must not fall through to either working discovery source.
+        bus = dbus.SessionBus().get_object('org.a11y.Bus', '/org/a11y/bus')
+        address = str(dbus.Interface(bus, 'org.a11y.Bus').GetAddress())
+        prop('-root', '-f', 'AT_SPI_BUS', '8s', '-set', 'AT_SPI_BUS', address)
+        absent = 'unix:path=' + str(home / 'absent')
+        sp.run(cmd, env=dict(env, CUA_MISSING_BUS='1', AT_SPI_BUS_ADDRESS=absent), check=True, timeout=20)
+        x11 = dict(env, CUA_X11_ONLY='1', DBUS_SESSION_BUS_ADDRESS=absent)
+        x11.pop('AT_SPI_BUS_ADDRESS', None)
+        sp.run(cmd, env=x11, check=True, timeout=20)
         sp.run(cmd, env=env, check=True, timeout=90)
         if browsers:
             assert probe_ax(set(browsers), browsers, after=True)[1] == writable
