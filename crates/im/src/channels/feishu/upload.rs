@@ -1,4 +1,6 @@
 //! Lark and Feishu IM v1: upload resources, then send their keys to the chat.
+mod duration;
+
 use super::FeishuChannel;
 use crate::channel::{Attachment, ChatTarget, DeliveryReceipt};
 use crate::{ImError, ImResult};
@@ -62,13 +64,14 @@ impl FeishuChannel {
         if filename.trim().is_empty() || filename.contains(['\r', '\n', '\0']) {
             return Err(ImError::Protocol("invalid attachment filename".into()));
         }
-        let file = tokio::fs::File::open(&attachment.path).await?;
+        let mut file = tokio::fs::File::open(&attachment.path).await?;
         let meta = file.metadata().await?;
         if !meta.is_file() {
             return Err(ImError::Protocol("attachment is not a regular file".into()));
         }
         let len = meta.len();
         let (upload_type, msg_type) = upload_types(filename, len)?;
+        let duration = duration::milliseconds(&mut file, upload_type, len).await?;
         let stream = reqwest::Body::wrap_stream(ReaderStream::new(file.take(len)));
         let part = Part::stream_with_length(stream, len)
             .file_name(filename.clone())
@@ -77,15 +80,17 @@ impl FeishuChannel {
         let content = if msg_type == "image" {
             json!({"image_key": self.upload_image(token, part).await?})
         } else {
-            let form = Form::new()
+            let mut form = Form::new()
                 .text("file_type", upload_type)
-                .text("file_name", filename.clone())
-                .part("file", part);
+                .text("file_name", filename.clone());
+            if let Some(ms) = duration {
+                form = form.text("duration", ms.to_string());
+            }
             let request = self
                 .client
                 .post(format!("{}/im/v1/files", self.api_base))
                 .timeout(Duration::from_secs(120))
-                .multipart(form);
+                .multipart(form.part("file", part));
             let file_key = self.request_key(request, token, "file_key").await?;
             if msg_type == "media" {
                 let cover = BASE64
