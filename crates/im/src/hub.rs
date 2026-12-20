@@ -205,20 +205,26 @@ impl ImHub {
             ..Default::default()
         };
         if let Some(ref p) = file_path {
-            if p.exists() {
-                let filename = p
+            if !ch.capabilities().supports_media_send {
+                return Err(ImError::Unsupported);
+            }
+            if !p.is_file() {
+                return Err(ImError::Protocol(format!(
+                    "attachment not found: {}",
+                    p.display()
+                )));
+            }
+            msg.attachments.push(Attachment {
+                kind: AttachmentKind::from_path(p),
+                path: p.clone(),
+                filename: p
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("file")
-                    .to_string();
-                msg.attachments.push(Attachment {
-                    kind: AttachmentKind::from_path(p),
-                    path: p.clone(),
-                    filename,
-                    mime_type: None,
-                    transcript: None,
-                });
-            }
+                    .to_string(),
+                mime_type: None,
+                transcript: None,
+            });
         }
 
         match ch.send(target, msg).await {

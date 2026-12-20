@@ -1331,6 +1331,40 @@ mod tests {
         assert!(instructions.contains("dc-vault list cloudflare --json"));
         assert!(instructions.contains("dc-vault set NAME FIELD --stdin"));
         assert!(instructions.contains("browserUse.saveToVault()"));
+        let feishu = &found["dc-im-feishu-docs"];
+        assert!(feishu.listed() && feishu.model_invocable() && feishu.user_invocable);
+        assert!(found["dc-docs"]
+            .content
+            .contains(r#"Skill({"skill":"dc-im-feishu-docs"})"#));
+        let guide = feishu.render("", "session").unwrap();
+        assert!(guide.contains("DCL_IM_FEISHU_APP_SECRET="));
+        assert!(guide.contains("dcl im login feishu"));
+        assert!(guide.contains(r#"ImNotify({"action":"list_targets","channel":"feishu"})"#));
+        assert!(guide.contains(r#"ImNotify({"action":"send","channel":"feishu""#));
+        assert!(guide.contains(r#""file_path":"#));
+        let lark = &found["dc-im-larksuite-docs"];
+        assert!(lark.listed() && lark.model_invocable() && lark.user_invocable);
+        assert!(!found.contains_key("dc-im-larksuite-bot-docs"));
+        assert!(found["dc-docs"]
+            .content
+            .contains(r#"Skill({"skill":"dc-im-larksuite-docs"})"#));
+        let guide = lark.render("", "session").unwrap();
+        assert!(guide.contains(r#"ImNotify({"action":"list_targets","channel":"lark"})"#));
+        assert!(guide.contains(r#"ImNotify({"action":"send","channel":"lark""#));
+        assert!(guide.contains(r#""file_path":"#));
+        let wechat = &found["dc-im-wechat-docs"];
+        assert!(wechat.listed() && wechat.model_invocable() && wechat.user_invocable);
+        assert!(found["dc-docs"]
+            .content
+            .contains(r#"Skill({"skill":"dc-im-wechat-docs"})"#));
+        let guide = wechat.render("", "session").unwrap();
+        assert!(guide.contains("dcl im login wechat"));
+        assert!(guide.contains(r#"ImNotify({"action":"list_targets","channel":"wechat"})"#));
+        assert!(guide.contains(r#"ImNotify({"action":"send","channel":"wechat""#));
+        assert!(guide.contains(r#""file_path":"#));
+        assert!(data
+            .join("skills/bundled/dc-im-wechat-docs/scripts/terminal_qr.py")
+            .is_file());
         // The generated legacy skills stay gone. `commit` is now a bundled
         // skill under its real name, so only its old `legacy-commit`
         // directory remains forbidden.

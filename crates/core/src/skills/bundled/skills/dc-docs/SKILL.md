@@ -405,9 +405,16 @@ python "$SKILL_DIR/scripts/drive_dcl.py" --bin "$DCL" --cwd "$PROJECT" --mock-pr
 
 要使用 `LSP` 工具、安装语言服务器或排查其结果，先加载 `dc-lsp-docs` 技能：`Skill({"skill":"dc-lsp-docs"})`。
 
-### Lark/飞书机器人接入
+### 微信消息推送与扫码接入
 
-要创建 Lark/飞书机器人并接入 `dcl im`、配置长连接或排查重启/自启，先加载 `dc-im-larksuite-bot-docs` 技能：`Skill({"skill":"dc-im-larksuite-bot-docs"})`。
+要代用户展示微信 iLink 登录二维码、核对微信账号和回复窗口，或用 `ImNotify` 向已绑定的微信会话发送文字和附件，先加载 `dc-im-wechat-docs` 技能：`Skill({"skill":"dc-im-wechat-docs"})`。
+
+### 飞书与 Lark 消息推送和机器人接入
+
+要用 `ImNotify` 推送消息或附件、核对收件人，或接入 `dcl im`、配置长连接、排查机器人不回复，按应用所在平台加载技能：
+
+- 国内飞书（`feishu`，`open.feishu.cn`）：`Skill({"skill":"dc-im-feishu-docs"})`。
+- 国际版 Lark（`lark`，`open.larksuite.com`）：`Skill({"skill":"dc-im-larksuite-docs"})`。
 
 ### 配置 MCP 服务
 

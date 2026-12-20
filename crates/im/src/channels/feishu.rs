@@ -25,6 +25,7 @@ mod long_connection;
 pub(crate) mod markdown;
 #[cfg(test)]
 mod reply_tests;
+mod upload;
 
 pub const FEISHU_API_BASE: &str = "https://open.feishu.cn/open-apis";
 pub const LARK_API_BASE: &str = "https://open.larksuite.com/open-apis";
@@ -284,11 +285,11 @@ impl ImChannel for FeishuChannel {
                 ButtonMode::NativeCallback
             },
             supports_typing: false,
-            supports_media_send: !self.long_connection,
+            supports_media_send: true,
             supports_quote: true,
             supports_qr_login: false,
             max_text_chars: 30_000,
-            max_file_bytes: 30 * 1024 * 1024,
+            max_file_bytes: upload::MAX_FILE_BYTES,
             reply_window_quota: None,
         }
     }
@@ -381,46 +382,39 @@ impl ImChannel for FeishuChannel {
             ("text", json!({ "text": msg.text }).to_string())
         };
 
-        let url = format!("{}/im/v1/messages?receive_id_type=chat_id", self.api_base);
-        let resp: Value = self
-            .client
-            .post(&url)
-            .bearer_auth(&token)
-            .json(&json!({
-                "receive_id": target.chat_id,
-                "msg_type": msg_type,
-                "content": content,
-            }))
-            .send()
-            .await
-            .map_err(|e| ImError::Transport(format!("{} send failed: {e}", self.channel_id)))?
-            .json()
-            .await
-            .map_err(|e| {
-                ImError::Protocol(format!("{} send decode failed: {e}", self.channel_id))
-            })?;
-
-        if resp["code"].as_i64().unwrap_or(-1) != 0 {
-            return Err(ImError::Protocol(format!(
-                "{} send refused: {}",
-                self.channel_id,
-                resp["msg"].as_str().unwrap_or("unknown")
-            )));
+        // Upload everything before posting to the chat. Never send a caption in
+        // place of a failed attachment, or an empty text for a file-only send.
+        let mut parts = Vec::with_capacity(msg.attachments.len());
+        for attachment in &msg.attachments {
+            parts.push(self.upload(&token, attachment).await?);
         }
-
-        let message_id = resp
-            .pointer("/data/message_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        Ok(DeliveryReceipt {
-            message_id: if message_id.is_empty() {
-                uuid::Uuid::new_v4().to_string()
-            } else {
-                message_id
-            },
-            sent_at: Utc::now(),
-        })
+        let mut receipt = None;
+        for (index, (kind, payload)) in parts.iter().enumerate() {
+            let result = self.post_message(target, &token, kind, payload).await;
+            receipt = Some(match result {
+                Err(e) if index > 0 => {
+                    return Err(ImError::Protocol(format!(
+                        "{index} attachment(s) already sent; attachment {} failed: {e}",
+                        index + 1
+                    )))
+                }
+                other => other?,
+            });
+        }
+        if let Some(receipt) = receipt {
+            if !msg.text.trim().is_empty() || !msg.buttons.is_empty() {
+                self.post_message(target, &token, msg_type, &content)
+                    .await
+                    .map_err(|e| {
+                        ImError::Protocol(format!(
+                            "attachment(s) already sent (last message_id={}); caption failed: {e}",
+                            receipt.message_id
+                        ))
+                    })?;
+            }
+            return Ok(receipt);
+        }
+        self.post_message(target, &token, msg_type, &content).await
     }
 
     async fn edit(
