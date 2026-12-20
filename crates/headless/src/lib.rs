@@ -1,7 +1,11 @@
 //! Engine boundary shared by ACP and app-server. No process or storage backend.
 use anyhow::{bail, Result};
 use serde_json::Value;
-use std::{future::Future, path::PathBuf, sync::Arc};
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt},
     sync::{mpsc, oneshot},
@@ -42,7 +46,30 @@ pub trait Engine: Send + Sync + 'static {
         Models::default()
     }
 
-    // Optional app-server storage operations. Never report a write that did not happen.
+    // Optional app-server storage operations.
+    fn thread_metadata(&self, _id: &str) -> Result<Option<(PathBuf, Value)>> {
+        Ok(None)
+    }
+    fn save_thread_metadata(&self, _id: &str, _cwd: &Path, _git_info: &Value) -> Result<()> {
+        Ok(())
+    }
+    /// The live protocol ids of stored user messages. Never match by content:
+    /// several consecutive turns can have exactly the same input.
+    fn thread_inputs(&self, _id: &str) -> Result<Value> {
+        Ok(Value::Null)
+    }
+    fn save_thread_input(&self, _id: &str, _message: &str, _identity: &Value) -> Result<()> {
+        Ok(())
+    }
+    /// None selects the connection-local queue. Durable engines return revision
+    /// zero and null for an empty thread, even before its first user message.
+    fn thread_queue(&self, _id: &str) -> Result<Option<(i64, Value)>> {
+        Ok(None)
+    }
+    /// Commit only if no other app-server has changed or claimed this queue.
+    fn save_thread_queue(&self, _id: &str, _revision: i64, _queue: &Value) -> Result<()> {
+        bail!("Cannot save thread queue")
+    }
     fn projects(&self) -> Result<Vec<Project>> {
         Ok(Vec::new())
     }
@@ -216,6 +243,12 @@ pub struct TurnRequest {
 }
 
 pub enum TurnEvent {
+    /// A durable input row. `steer` indexes this turn's delivered Control::Steer
+    /// requests in submission order, not the order of their acknowledgements.
+    InputStored {
+        message_id: String,
+        steer: Option<usize>,
+    },
     Text(String),
     Thinking(String),
     ToolStart {

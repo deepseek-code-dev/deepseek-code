@@ -1,4 +1,4 @@
-//! The Codex app-server protocol over a pair of asynchronous streams.
+//! The Codex app-server protocol over one or more pairs of asynchronous streams.
 //!
 //! Clients written for `codex app-server` (for example ds-harness-remote's
 //! CodeX backend) can drive dcl by pointing their codex command at `dcl`.
@@ -17,7 +17,8 @@
 //! `thread/name/set`, `thread/archive`, `thread/unarchive`,
 //! `thread/unsubscribe`, `thread/settings/update`, `thread/goal/get`,
 //! `thread/goal/set`, `thread/goal/clear`, `turn/start`, `turn/steer` and
-//! `turn/interrupt`.
+//! `turn/interrupt`, `thread/loaded/list`, `thread/metadata/update`,
+//! `thread/compact/start`, and the `thread/queue/*` operations.
 //!
 //! Setting a goal on an idle thread starts a turn on it. After each completed
 //! turn the engine checks an active goal, and a goal not met yet starts the
@@ -46,6 +47,10 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader},
     sync::{mpsc, oneshot},
 };
+
+mod connections;
+mod queue;
+pub use connections::SharedServer;
 
 /// Reasoning efforts a turn may pick, by Codex name; `none` turns thinking off.
 const EFFORTS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
@@ -105,6 +110,8 @@ struct ThreadState {
     name: Option<String>,
     /// A name set before the first turn saved the session.
     name_pending: bool,
+    git_info: Value,
+    queue: queue::Queue,
     active: Option<Active>,
     /// Approvals the client has not answered yet.
     waiting: usize,
@@ -124,17 +131,31 @@ struct Active {
     turn_id: String,
     started_at: i64,
     control: mpsc::UnboundedSender<Control>,
+    steers: Vec<Value>,
+}
+
+struct Runtime<E: Engine> {
+    engine: Arc<E>,
+    options: Options,
+    threads: Mutex<HashMap<String, Arc<Thread<E::Session>>>>,
+    routes: Mutex<connections::Routes>,
+    next_id: AtomicI64,
+    disconnected: AtomicBool,
 }
 
 struct Server<E: Engine> {
-    engine: Arc<E>,
-    options: Options,
-    out: mpsc::UnboundedSender<Value>,
-    threads: Mutex<HashMap<String, Arc<Thread<E::Session>>>>,
-    /// Responses to requests this server sent to the client (approvals).
-    pending: Mutex<HashMap<i64, oneshot::Sender<Value>>>,
-    next_id: AtomicI64,
-    disconnected: AtomicBool,
+    runtime: Arc<Runtime<E>>,
+    connection: i64,
+    // Only the original stdio transport drains output after EOF.
+    out: Option<mpsc::UnboundedSender<Value>>,
+}
+
+impl<E: Engine> std::ops::Deref for Server<E> {
+    type Target = Runtime<E>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.runtime
+    }
 }
 
 /// A turn accepted by `turn/start`, started once its response is sent.
@@ -144,6 +165,7 @@ struct NewTurn<S> {
     started_at: i64,
     content: Value,
     input: Value,
+    client_user_message_id: Option<String>,
     control: mpsc::UnboundedReceiver<Control>,
     goal: Option<GoalTurn>,
 }
@@ -157,13 +179,9 @@ pub async fn serve<E: Engine>(
 ) -> Result<()> {
     let (out, rx) = mpsc::unbounded_channel();
     let server = Arc::new(Server {
-        engine: Arc::new(engine),
-        options,
-        out,
-        threads: Mutex::default(),
-        pending: Mutex::default(),
-        next_id: AtomicI64::new(1),
-        disconnected: AtomicBool::new(false),
+        runtime: SharedServer::new(engine, options).runtime,
+        connection: 0,
+        out: Some(out),
     });
     tokio::join!(read(server, input), headless::write_lines(output, rx)).0
 }
@@ -194,15 +212,20 @@ async fn read<E: Engine>(server: Arc<Server<E>>, input: impl AsyncRead) -> Resul
                 tokio::spawn(async move { server.dispatch(request).await });
             }
         } else if let Some(id) = message["id"].as_i64() {
-            let waiter = server.pending.lock().unwrap().remove(&id);
-            if let Some(waiter) = waiter {
-                let _ = waiter.send(message);
-            }
+            server
+                .routes
+                .lock()
+                .unwrap()
+                .answer(server.connection, id, message);
         }
     };
+    if server.out.is_none() {
+        return result;
+    }
     // The client disconnected: interrupt running turns; the writer ends after
     // they have reported their completion.
     server.disconnected.store(true, Ordering::Release);
+    server.routes.lock().unwrap().pending.clear();
     for thread in server.threads.lock().unwrap().values() {
         if let Some(active) = &thread.state.lock().unwrap().active {
             let _ = active.control.send(Control::Cancel);
@@ -253,10 +276,6 @@ fn thread_id(params: &Value) -> Result<String, (i64, String)> {
 }
 
 impl<E: Engine> Server<E> {
-    fn send(&self, value: Value) {
-        let _ = self.out.send(value);
-    }
-
     fn notify(&self, method: &str, params: Value) {
         self.send(notification(method, params));
     }
@@ -264,10 +283,27 @@ impl<E: Engine> Server<E> {
     async fn dispatch(self: Arc<Self>, request: Request) {
         let Request { id, method, params } = request;
         let respond = |result: RpcResult| json!(Response::new(id, result));
-        if method == method::TURN_START {
-            match self.accept_turn(&params).await {
+        if method.starts_with("thread/queue/") {
+            match self.queue(&method, &params).await {
                 Ok((response, turn)) => {
                     self.send(respond(Ok(response)));
+                    if let Some(turn) = turn {
+                        self.run_turn(turn).await;
+                    }
+                }
+                Err(error) => self.send(respond(Err(error))),
+            }
+            return;
+        }
+        if method == method::TURN_START || method == method::THREAD_COMPACT_START {
+            let compact = method == method::THREAD_COMPACT_START;
+            let mut params = params;
+            if compact && params.is_object() {
+                params["input"] = json!([{"type":"text", "text":"/compact"}]);
+            }
+            match self.accept_turn(&params).await {
+                Ok((response, turn)) => {
+                    self.send(respond(Ok(if compact { json!({}) } else { response })));
                     self.run_turn(turn).await;
                 }
                 Err(error) => self.send(respond(Err(error))),
@@ -321,6 +357,8 @@ impl<E: Engine> Server<E> {
             method::THREAD_RESUME => self.thread_resume(&params).await,
             method::THREAD_FORK => self.thread_fork(&params).await,
             method::THREAD_LIST => self.thread_list(&params).await,
+            method::THREAD_LOADED_LIST => self.loaded_list(&params),
+            method::THREAD_METADATA_UPDATE => self.metadata_update(&params).await,
             method::THREAD_READ => self.thread_read(&params).await,
             method::THREAD_TURNS_LIST => self.thread_turns_list(&params).await,
             method::THREAD_NAME_SET => self.thread_name_set(&params).await,
@@ -333,7 +371,15 @@ impl<E: Engine> Server<E> {
             method::TURN_INTERRUPT => self.turn_interrupt(&params),
             other => Err((METHOD_NOT_FOUND, format!("method not found: {other}"))),
         };
+        let resume = method == method::THREAD_RESUME && result.is_ok();
         self.send(respond(result));
+        if resume {
+            if let Some(thread) = params["threadId"].as_str().and_then(|id| self.loaded(id)) {
+                if let Some(turn) = self.resume_queued_turn(&thread) {
+                    self.run_turn(turn).await;
+                }
+            }
+        }
     }
 
     fn initialize(&self) -> Value {
@@ -447,6 +493,7 @@ impl<E: Engine> Server<E> {
 
     fn register(&self, thread: Thread<E::Session>) -> Arc<Thread<E::Session>> {
         let thread = Arc::new(thread);
+        self.subscribe(&thread.id);
         self.threads
             .lock()
             .unwrap()
@@ -473,6 +520,8 @@ impl<E: Engine> Server<E> {
             sandbox_mode: None,
             name,
             name_pending: false,
+            git_info: Value::Null,
+            queue: Default::default(),
             active: None,
             waiting: 0,
             subscribed: true,
@@ -492,10 +541,17 @@ impl<E: Engine> Server<E> {
         if !cwd.is_absolute() || !cwd.is_dir() {
             return Err(invalid("cwd must be an existing absolute directory"));
         }
-        let default_model = self.blocking(|engine| Ok(engine.models().default)).await?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let (target, directory) = (id.clone(), cwd.clone());
+        let default_model = self
+            .blocking(move |engine| {
+                engine.save_thread_metadata(&target, &directory, &Value::Null)?;
+                Ok(engine.models().default)
+            })
+            .await?;
         let state = self.new_state(&cwd, params, None);
         let thread = self.register(Thread {
-            id: uuid::Uuid::new_v4().to_string(),
+            id,
             cwd,
             created_at: now_secs(),
             default_model,
@@ -513,7 +569,95 @@ impl<E: Engine> Server<E> {
     /// The saved session with its messages, if it exists.
     async fn saved(&self, id: &str) -> Result<Option<(Conversation, Vec<Value>)>, (i64, String)> {
         let id = id.to_owned();
-        self.blocking(move |engine| engine.history(&id)).await
+        let shared = self.out.is_none();
+        self.blocking(move |engine| {
+            if let Some((row, mut messages)) = engine.history(&id)? {
+                if shared {
+                    let inputs = engine.thread_inputs(&id)?;
+                    for message in messages.iter_mut().filter(|m| m["role"] == "user") {
+                        if let Some(input) = message["id"].as_str().and_then(|id| inputs.get(id)) {
+                            message["app_input"] = input.clone();
+                        }
+                    }
+                }
+                return Ok(Some((row, messages)));
+            }
+            // A client may bind an empty thread before the SDK has created its
+            // conversation. This is not a reason to pass --resume to the SDK.
+            Ok(engine.thread_metadata(&id)?.map(|(cwd, _)| {
+                (
+                    Conversation {
+                        id,
+                        workspace_path: Some(cwd.to_string_lossy().into_owned()),
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                )
+            }))
+        })
+        .await
+    }
+
+    async fn git_info(&self, id: &str) -> RpcResult {
+        let id = id.to_owned();
+        self.blocking(move |engine| {
+            Ok(engine
+                .thread_metadata(&id)?
+                .map(|(_, git)| git)
+                .unwrap_or_default())
+        })
+        .await
+    }
+
+    fn loaded_list(&self, params: &Value) -> RpcResult {
+        let (offset, limit) = page(params)?;
+        let mut ids: Vec<_> = self
+            .threads
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|thread| {
+                let state = thread.state.lock().unwrap();
+                (state.subscribed || state.active.is_some()).then(|| thread.id.clone())
+            })
+            .collect();
+        ids.sort_unstable();
+        let end = offset.saturating_add(limit).min(ids.len());
+        Ok(
+            json!({"data": ids.get(offset..end).unwrap_or_default(), "nextCursor": (end < ids.len()).then(|| end.to_string())}),
+        )
+    }
+
+    async fn metadata_update(&self, params: &Value) -> RpcResult {
+        let id = thread_id(params)?;
+        let patch = params["gitInfo"]
+            .as_object()
+            .ok_or_else(|| invalid("gitInfo is required"))?
+            .clone();
+        for (key, value) in &patch {
+            if !matches!(key.as_str(), "sha" | "branch" | "originUrl")
+                || !(value.is_null() || value.as_str().is_some_and(|s| !s.trim().is_empty()))
+            {
+                return Err(invalid(format!("invalid gitInfo.{key}")));
+            }
+        }
+        let (thread, _) = self.thread_or_load(&id, &Value::Null).await?;
+        let target = thread.clone();
+        self.blocking(move |engine| {
+            let mut state = target.state.lock().unwrap();
+            let mut git = state.git_info.clone();
+            if git.is_null() {
+                git = json!({"sha":null,"branch":null,"originUrl":null});
+            }
+            for (key, value) in patch {
+                git[key] = value;
+            }
+            engine.save_thread_metadata(&id, &target.cwd, &git)?;
+            state.git_info = git;
+            Ok(())
+        })
+        .await?;
+        Ok(json!({"thread": self.thread_value(&thread, Vec::new(), None)}))
     }
 
     /// A loaded thread, or the saved session loaded with `params` applied.
@@ -527,6 +671,7 @@ impl<E: Engine> Server<E> {
             apply_settings(&mut state, params, &thread.cwd);
             state.subscribed = true;
             drop(state);
+            self.subscribe(id);
             return Ok((thread, None));
         }
         let (row, messages) = self
@@ -540,7 +685,8 @@ impl<E: Engine> Server<E> {
             .filter(|p| p.is_absolute())
             .ok_or_else(|| invalid("the thread has no working directory"))?;
         let saved_model = row.model;
-        let state = self.new_state(&cwd, params, row.title.filter(|t| !t.trim().is_empty()));
+        let mut state = self.new_state(&cwd, params, row.title.filter(|t| !t.trim().is_empty()));
+        state.git_info = self.git_info(id).await?;
         // Another request may have loaded it meanwhile; keep that one.
         let mut threads = self.threads.lock().unwrap();
         let thread = threads
@@ -556,6 +702,8 @@ impl<E: Engine> Server<E> {
                 })
             })
             .clone();
+        drop(threads);
+        self.subscribe(id);
         Ok((thread, Some(messages)))
     }
 
@@ -583,6 +731,9 @@ impl<E: Engine> Server<E> {
     }
 
     async fn thread_fork(&self, params: &Value) -> RpcResult {
+        if !params["beforeTurnId"].is_null() || !params["lastTurnId"].is_null() {
+            return Err(invalid("only whole-thread forks are supported"));
+        }
         let source = thread_id(params)?;
         let (row, _) = self
             .saved(&source)
@@ -628,6 +779,9 @@ impl<E: Engine> Server<E> {
         let Some(thread) = self.loaded(id) else {
             return ("notLoaded", false);
         };
+        if self.out.is_none() {
+            return self.routes.lock().unwrap().unsubscribe(self.connection, id);
+        }
         let mut state = thread.state.lock().unwrap();
         let idle = state.active.is_none();
         match (std::mem::take(&mut state.subscribed), idle) {
@@ -640,6 +794,10 @@ impl<E: Engine> Server<E> {
     /// Clients that unsubscribed wait for `thread/closed` before they use the
     /// thread again.
     fn notify_closed(&self, id: &str) {
+        if self.out.is_none() {
+            self.reply(notification(method::THREAD_CLOSED, json!({"threadId": id})));
+            return;
+        }
         self.notify(
             method::THREAD_STATUS_CHANGED,
             json!({"threadId": id, "status": {"type": "notLoaded"}}),
@@ -656,6 +814,11 @@ impl<E: Engine> Server<E> {
     }
 
     async fn thread_list(&self, params: &Value) -> RpcResult {
+        // The session store doesn't assign parentage to independent conversations.
+        // Never expose unrelated sessions as descendants of this thread.
+        if params["ancestorThreadId"].is_string() {
+            return Ok(json!({"data": [], "nextCursor": null, "backwardsCursor": null}));
+        }
         let rows = self.blocking(Engine::sessions).await?;
         let archived = params["archived"].as_bool().unwrap_or(false);
         let cwds: Option<Vec<PathBuf>> = match &params["cwd"] {
@@ -727,19 +890,21 @@ impl<E: Engine> Server<E> {
         let model = row.model.clone();
         let name = row.title.as_deref().filter(|t| !t.trim().is_empty());
         let loaded = self.loaded(&row.id);
-        let (model, effort, name) = match &loaded {
+        let (model, effort, name, git_info) = match &loaded {
             Some(thread) => {
                 let state = thread.state.lock().unwrap();
                 (
                     state.model.clone().or(model),
                     state.effort.clone(),
                     state.name.clone().or(name.map(str::to_owned)),
+                    state.git_info.clone(),
                 )
             }
-            None => (model, None, name.map(str::to_owned)),
+            None => (model, None, name.map(str::to_owned), Value::Null),
         };
         thread_json(&ThreadView {
             id: &row.id,
+            git_info: &git_info,
             cwd: Path::new(row.workspace_path.as_deref().unwrap_or_default()),
             name: name.as_deref(),
             model: model.as_deref(),
@@ -762,7 +927,11 @@ impl<E: Engine> Server<E> {
                     (true, Some(thread)) => self.turns(&thread, &messages),
                     (true, None) => history_turns(&messages),
                 };
-                Ok(json!({"thread": self.row_thread(&row, turns)}))
+                let mut value = self.row_thread(&row, turns);
+                if self.loaded(&id).is_none() {
+                    value["gitInfo"] = self.git_info(&id).await?;
+                }
+                Ok(json!({"thread": value}))
             }
             // Started in this process but not saved by a first turn yet.
             None => match self.loaded(&id) {
@@ -848,8 +1017,11 @@ impl<E: Engine> Server<E> {
     async fn thread_archive(&self, params: &Value, archived: bool) -> RpcResult {
         let id = thread_id(params)?;
         let target = id.clone();
-        self.blocking(move |engine| engine.archive(&target, archived))
-            .await?;
+        // An empty registered thread has no SDK conversation to archive yet.
+        if self.loaded(&id).is_none() || headless::saved(&self.engine, &id).await {
+            self.blocking(move |engine| engine.archive(&target, archived))
+                .await?;
+        }
         self.notify(
             if archived {
                 method::THREAD_ARCHIVED
@@ -875,8 +1047,10 @@ impl<E: Engine> Server<E> {
             let state = thread.state.lock().unwrap();
             json!({
                 "approvalPolicy": state.approval,
+                "approvalsReviewer": "user",
                 "sandboxPolicy": state.sandbox,
-                "model": state.model.clone().or_else(|| thread.default_model.clone()),
+                "model": state.model.clone().or_else(|| thread.default_model.clone()).unwrap_or_default(),
+                "effort": state.effort.as_deref().map(codex_effort),
                 "reasoningEffort": state.effort.as_deref().map(codex_effort),
             })
         };
@@ -897,6 +1071,7 @@ impl<E: Engine> Server<E> {
         let model = state.model.clone().or_else(|| thread.default_model.clone());
         thread_json(&ThreadView {
             id: &thread.id,
+            git_info: &state.git_info,
             cwd: &thread.cwd,
             name: state.name.as_deref(),
             model: model.as_deref(),
@@ -944,9 +1119,10 @@ impl<E: Engine> Server<E> {
             return Err(invalid("input must not be empty"));
         }
         let (thread, _) = self.thread_or_load(&id, params).await?;
-        let turn = self
+        let mut turn = self
             .begin_turn(&thread, input, content, None)
             .ok_or_else(|| invalid("thread already has an active turn"))?;
+        turn.client_user_message_id = params["clientUserMessageId"].as_str().map(str::to_owned);
         let started = turn_json(
             &turn.turn_id,
             Vec::new(),
@@ -967,11 +1143,22 @@ impl<E: Engine> Server<E> {
         content: Value,
         goal: Option<GoalTurn>,
     ) -> Option<NewTurn<E::Session>> {
+        let mut state = thread.state.lock().unwrap();
+        self.begin_turn_locked(thread, &mut state, input, content, goal)
+    }
+
+    fn begin_turn_locked(
+        &self,
+        thread: &Arc<Thread<E::Session>>,
+        state: &mut ThreadState,
+        input: Value,
+        content: Value,
+        goal: Option<GoalTurn>,
+    ) -> Option<NewTurn<E::Session>> {
         let (control_tx, control) = mpsc::unbounded_channel();
         let turn_id = uuid::Uuid::new_v4().to_string();
         let started_at = now_secs();
         {
-            let mut state = thread.state.lock().unwrap();
             if state.active.is_some() {
                 return None;
             }
@@ -985,6 +1172,7 @@ impl<E: Engine> Server<E> {
                 turn_id: turn_id.clone(),
                 started_at,
                 control: control_tx,
+                steers: Vec::new(),
             });
         }
         Some(NewTurn {
@@ -993,6 +1181,7 @@ impl<E: Engine> Server<E> {
             started_at,
             content,
             input,
+            client_user_message_id: None,
             control,
             goal,
         })
@@ -1002,6 +1191,10 @@ impl<E: Engine> Server<E> {
     async fn run_turn(self: &Arc<Self>, mut turn: NewTurn<E::Session>) {
         let thread = turn.thread.clone();
         while self.run_one_turn(turn).await {
+            if let Some(next) = self.next_queued_turn(&thread) {
+                turn = next;
+                continue;
+            }
             let Some(step) = self.next_goal_step(&thread).await else {
                 return;
             };
@@ -1132,9 +1325,8 @@ impl<E: Engine> Server<E> {
             {
                 let mut state = thread.state.lock().unwrap();
                 let stored = state.starting_goal.as_ref().is_none_or(|starting| {
-                    goal.as_ref().is_some_and(|goal| {
-                        goal.started_ms >= starting.started_ms
-                    })
+                    goal.as_ref()
+                        .is_some_and(|goal| goal.started_ms >= starting.started_ms)
                 });
                 if stored || state.active.is_none() {
                     state.starting_goal = None;
@@ -1281,6 +1473,7 @@ impl<E: Engine> Server<E> {
             started_at,
             content,
             input,
+            client_user_message_id,
             control,
             goal,
         } = turn;
@@ -1294,8 +1487,12 @@ impl<E: Engine> Server<E> {
             json!({"threadId": tid, "status": {"type": "active", "activeFlags": []}}),
         );
         let mut projector = Projector::new(&tid, &turn_id, &thread.cwd);
-        if goal != Some(GoalTurn::Step) {
-            let user = json!({"type": "userMessage", "id": format!("{turn_id}-user"), "clientId": null, "content": input});
+        projector.client_id = client_user_message_id.clone();
+        let compact = content == "/compact";
+        if compact {
+            self.notify("item/started", json!({"threadId":tid,"turnId":turn_id,"item":{"type":"contextCompaction","id":format!("{turn_id}-compact")}}));
+        } else if goal != Some(GoalTurn::Step) {
+            let user = json!({"type": "userMessage", "id": format!("{turn_id}-user"), "clientId": client_user_message_id, "content": input});
             for note in projector.whole(user) {
                 self.send(note);
             }
@@ -1326,12 +1523,18 @@ impl<E: Engine> Server<E> {
         for note in projector.finish() {
             self.send(note);
         }
+        if compact {
+            self.notify("item/completed", json!({"threadId":tid,"turnId":turn_id,"item":{"type":"contextCompaction","id":format!("{turn_id}-compact")}}));
+        }
         if status != "completed" && self.goal_is_active(&thread).await {
             let _ = self.change_goal(&thread, GoalUpdate::Pause).await;
         }
         self.announce_goal(&thread).await;
         let (pending_name, closed) = {
             let mut state = thread.state.lock().unwrap();
+            if status != "completed" {
+                self.pause_queue(&thread, &mut state);
+            }
             state.active = None;
             state.starting_goal = None;
             state.waiting = 0;
@@ -1379,6 +1582,31 @@ impl<E: Engine> Server<E> {
     ) {
         projector.declined = declined.lock().unwrap().clone();
         let notes = match event {
+            TurnEvent::InputStored { message_id, steer } => {
+                if self.out.is_some() {
+                    return;
+                }
+                let identity = match steer {
+                    None => {
+                        json!({"turn":projector.turn,"id":format!("{}-user",projector.turn),"clientId":projector.client_id})
+                    }
+                    Some(index) => {
+                        let state = thread.state.lock().unwrap();
+                        let Some(input) = state.active.as_ref().and_then(|a| a.steers.get(index))
+                        else {
+                            return;
+                        };
+                        input.clone()
+                    }
+                };
+                if let Err(error) =
+                    self.engine
+                        .save_thread_input(&thread.id, &message_id, &identity)
+                {
+                    eprintln!("Saving shared thread input identity: {error:#}");
+                }
+                return;
+            }
             TurnEvent::Text(delta) => projector.text(TextKind::Agent, &delta),
             TurnEvent::Thinking(delta) => projector.text(TextKind::Reasoning, &delta),
             TurnEvent::ToolStart { id, name, input } => projector.tool_start(&id, &name, &input),
@@ -1403,7 +1631,7 @@ impl<E: Engine> Server<E> {
                         decision = server.ask(&thread, request_id, method, params) => decision,
                         // The turn ended before the client answered.
                         _ = reply.closed() => {
-                            server.pending.lock().unwrap().remove(&request_id);
+                            server.routes.lock().unwrap().pending.remove(&request_id);
                             server.notify(method::REQUEST_RESOLVED, json!({"threadId": thread.id, "requestId": request_id}));
                             return;
                         }
@@ -1441,9 +1669,13 @@ impl<E: Engine> Server<E> {
         params: Value,
     ) -> String {
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(request_id, tx);
         self.set_waiting(thread, 1);
-        self.send(json!(Request::new(request_id, method, params)));
+        self.request_approval(
+            &thread.id,
+            request_id,
+            json!(Request::new(request_id, method, params)),
+            tx,
+        );
         let decision = rx
             .await
             .ok()
@@ -1477,10 +1709,10 @@ impl<E: Engine> Server<E> {
             .loaded(&id)
             .ok_or_else(|| invalid("no active turn to steer"))?;
         let content = sdk_content(&self.options, &params["input"])?;
-        let state = thread.state.lock().unwrap();
+        let mut state = thread.state.lock().unwrap();
         let active = state
             .active
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| invalid("no active turn to steer"))?;
         if let Some(expected) = params["expectedTurnId"].as_str() {
             if expected != active.turn_id {
@@ -1495,8 +1727,12 @@ impl<E: Engine> Server<E> {
             .send(Control::Steer(content))
             .map_err(|_| invalid("no active turn to steer"))?;
         let turn_id = active.turn_id.clone();
+        let item_id = uuid::Uuid::new_v4().to_string();
+        active
+            .steers
+            .push(json!({"turn":turn_id,"id":item_id,"clientId":params["clientUserMessageId"]}));
         drop(state);
-        let item = json!({"type": "userMessage", "id": uuid::Uuid::new_v4().to_string(), "clientId": null, "content": params["input"]});
+        let item = json!({"type": "userMessage", "id": item_id, "clientId": params["clientUserMessageId"], "content": params["input"]});
         for note in Projector::new(&id, &turn_id, &thread.cwd).whole(item) {
             self.send(note);
         }
@@ -1710,6 +1946,7 @@ fn model_entries(models: &Models) -> Vec<Value> {
 
 struct ThreadView<'a> {
     id: &'a str,
+    git_info: &'a Value,
     cwd: &'a Path,
     name: Option<&'a str>,
     model: Option<&'a str>,
@@ -1729,7 +1966,7 @@ fn thread_json(view: &ThreadView) -> Value {
         "reasoningEffort": view.effort.map(codex_effort), "createdAt": view.created_at, "updatedAt": view.updated_at,
         "recencyAt": null, "status": view.status, "path": null, "cwd": view.cwd,
         "cliVersion": VERSION, "originator": null, "source": "appServer", "threadSource": null,
-        "agentNickname": null, "agentRole": null, "gitInfo": null, "name": view.name, "turns": view.turns,
+        "agentNickname": null, "agentRole": null, "gitInfo": view.git_info, "name": view.name, "turns": view.turns,
     })
 }
 
@@ -1819,10 +2056,12 @@ fn user_inputs(content: &Value) -> Vec<Value> {
     }
 }
 
-/// Codex turns for a saved conversation: each user message starts a turn
-/// with the message id as the turn id.
+/// Native history uses the message id. Shared clients need the same ids as
+/// the live projection, including any steered inputs in the same turn.
 fn history_turns(messages: &[Value]) -> Vec<Value> {
     let mut turns: Vec<Value> = Vec::new();
+    let mut live = None;
+    let mut sequence = 0;
     for message in messages {
         let id = message["id"].as_str().unwrap_or("");
         let created = message["created_at"].as_str().map(secs);
@@ -1837,16 +2076,27 @@ fn history_turns(messages: &[Value]) -> Vec<Value> {
         }
         let role = message["role"].as_str().unwrap_or("");
         if role == "user" {
+            let input = &message["app_input"];
+            live = input["turn"].as_str();
+            let item_id = input["id"].as_str().unwrap_or(id);
             // The engine wrote a goal's next step, so it is no user message.
             let items = if message["goal_step"] == true {
                 Vec::new()
             } else {
                 vec![
-                    json!({"type": "userMessage", "id": id, "clientId": null, "content": user_inputs(&message["content"])}),
+                    json!({"type": "userMessage", "id": item_id, "clientId": input["clientId"], "content": user_inputs(&message["content"])}),
                 ]
             };
+            if let Some(last) = turns
+                .last_mut()
+                .filter(|turn| live.is_some() && turn["id"] == input["turn"])
+            {
+                last["items"].as_array_mut().unwrap().extend(items);
+                continue;
+            }
+            sequence = 0;
             turns.push(turn_json(
-                id,
+                live.unwrap_or(id),
                 items,
                 "full",
                 "completed",
@@ -1873,12 +2123,19 @@ fn history_turns(messages: &[Value]) -> Vec<Value> {
         let turn = turns.last_mut().unwrap();
         let items = turn["items"].as_array_mut().unwrap();
         let mut thoughts = 0;
+        let mut text_id = |fallback: String| match live {
+            Some(turn) => {
+                sequence += 1;
+                format!("{turn}-{sequence}")
+            }
+            None => fallback,
+        };
         for part in answer_parts(message) {
             let call = match part {
                 AnswerPart::Call(call) => call,
                 AnswerPart::Thinking(text) => {
                     thoughts += 1;
-                    items.push(json!({"type": "reasoning", "id": format!("{id}-reasoning-{thoughts}"), "summary": [], "content": [text]}));
+                    items.push(json!({"type": "reasoning", "id": text_id(format!("{id}-reasoning-{thoughts}")), "summary": [], "content": [text]}));
                     continue;
                 }
             };
@@ -1897,7 +2154,7 @@ fn history_turns(messages: &[Value]) -> Vec<Value> {
         }
         let text = content_text(&message["content"]);
         if !text.trim().is_empty() {
-            items.push(json!({"type": "agentMessage", "id": id, "text": text, "phase": null, "memoryCitation": null}));
+            items.push(json!({"type": "agentMessage", "id": text_id(id.to_owned()), "text": text, "phase": null, "memoryCitation": null}));
         }
         if let Some(record) = message.get("turn").filter(|record| record.is_object()) {
             turn["status"] = json!(match record["status"].as_str() {
@@ -2141,6 +2398,7 @@ struct OpenTool {
 struct Projector {
     thread: String,
     turn: String,
+    client_id: Option<String>,
     cwd: PathBuf,
     open: Option<OpenText>,
     tools: HashMap<String, OpenTool>,
@@ -2154,6 +2412,7 @@ impl Projector {
         Self {
             thread: thread.to_owned(),
             turn: turn.to_owned(),
+            client_id: None,
             cwd: cwd.to_owned(),
             open: None,
             tools: HashMap::new(),
@@ -2516,6 +2775,30 @@ mod tests {
         let (method, params) = projector.approval("f", "WebFetch", &json!({"url":"u"}));
         assert_eq!(method, "item/commandExecution/requestApproval");
         assert!(params["command"].as_str().unwrap().starts_with("WebFetch "));
+    }
+
+    #[test]
+    fn replay_reuses_live_ids_without_merging_identical_native_prompts() {
+        let messages = json!([
+            {"id":"u1","role":"user","content":"same", "app_input":{"turn":"live","id":"live-user","clientId":"phone"}},
+            {"id":"a1","role":"assistant","thinking":"think"},
+            {"id":"u2","role":"user","content":"same", "app_input":{"turn":"live","id":"steer","clientId":"web"}},
+            {"id":"a2","role":"assistant","content":"done"},
+            {"id":"u3","role":"user","content":"same"},
+            {"id":"a3","role":"assistant","content":"done"}
+        ]);
+        let turns = history_turns(messages.as_array().unwrap());
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0]["id"], "live");
+        let items = &turns[0]["items"];
+        assert_eq!(items[0]["id"], "live-user");
+        assert_eq!(items[0]["clientId"], "phone");
+        assert_eq!(items[1]["id"], "live-1");
+        assert_eq!(items[2]["id"], "steer");
+        assert_eq!(items[2]["clientId"], "web");
+        assert_eq!(items[3]["id"], "live-2");
+        assert_eq!(turns[1]["id"], "u3");
+        assert_eq!(turns[1]["items"][1]["id"], "a3");
     }
 
     #[test]

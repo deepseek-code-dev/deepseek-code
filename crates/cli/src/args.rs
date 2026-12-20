@@ -44,6 +44,15 @@ pub struct Cli {
     pub maintenance: bool,
     /// Initial prompt; piped stdin is appended in non-interactive mode.
     pub prompt: Option<String>,
+    /// Attach to an app-server: --remote ENDPOINT [--remote-auth-token-env NAME] resume THREAD_ID.
+    #[arg(long, requires = "remote_thread", conflicts_with_all = ["resume", "continue_session"])]
+    pub remote: Option<String>,
+    /// Environment variable containing the loopback WebSocket bearer token.
+    #[arg(long, requires = "remote", value_name = "NAME")]
+    pub remote_auth_token_env: Option<String>,
+    // Keep `dcl resume` a local prompt, not a new top-level command.
+    #[arg(hide = true, requires = "remote")]
+    pub remote_thread: Option<String>,
     /// Origin of the positional prompt forwarded to this process.
     #[arg(long, default_value = "typed")]
     pub prompt_origin: deepseek_code_core::services::background_sessions::PromptOrigin,
@@ -639,8 +648,16 @@ pub enum Commands {
     },
     /// Serve the Agent Client Protocol (ACP) over stdio for editors and remote clients.
     Acp,
-    /// Serve the Codex app-server protocol over stdio for clients built for `codex app-server`.
+    /// Serve the app-server protocol over stdio (default) or a local WebSocket.
     AppServer {
+        /// unix:///absolute/path in a private directory, or ws://127.0.0.1:PORT with token auth.
+        #[arg(long)]
+        listen: Option<String>,
+        #[arg(long, value_parser = ["capability-token"], requires_all = ["listen", "ws_token_sha256"])]
+        ws_auth: Option<String>,
+        /// Hex SHA-256 of the bearer token, never the token itself.
+        #[arg(long, requires = "ws_auth")]
+        ws_token_sha256: Option<String>,
         /// Accepted for Codex CLI compatibility (e.g. `-c thread_unload_delay_secs=0` from ds-harness-remote).
         #[arg(short = 'c', long = "config", value_name = "KEY=VALUE")]
         config_overrides: Vec<String>,

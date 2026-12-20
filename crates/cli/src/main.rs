@@ -35,6 +35,8 @@ mod alias_panel;
 mod connection_panel;
 mod repository_commands;
 mod alias_submission;
+mod app_server_remote;
+mod app_server_transport;
 mod args;
 mod background_commands;
 mod batch_commands;
@@ -639,6 +641,18 @@ fn single_command(cli: &Cli) -> bool {
 }
 
 async fn run(cli: &mut Cli) -> Result<()> {
+    if let Some(endpoint) = &cli.remote {
+        ensure!(
+            cli.command.is_none() && cli.prompt.as_deref() == Some("resume"),
+            "Use dcl --remote ENDPOINT [--remote-auth-token-env NAME] resume THREAD_ID"
+        );
+        let thread = cli
+            .remote_thread
+            .as_deref()
+            .context("Missing remote thread ID")?;
+        return app_server_remote::run(endpoint, cli.remote_auth_token_env.as_deref(), thread)
+            .await;
+    }
     if let Some(Commands::Help { topic, command }) = &cli.command {
         return help::show(topic.as_deref(), command);
     }
@@ -903,15 +917,33 @@ async fn run(cli: &mut Cli) -> Result<()> {
                     };
                     deepseek_code_acp::serve(engine, options, input, output).await
                 }
-                _ => {
+                Commands::AppServer {
+                    listen,
+                    ws_token_sha256,
+                    ..
+                } => {
                     let options = deepseek_code_app_server::Options {
                         home: paths.data_dir.clone(),
                         permission_mode: mode,
                         local_image: deepseek_code_core::runtime::image_block_from_file,
                         normalize_images: deepseek_code_core::runtime::normalize_user_content,
                     };
-                    deepseek_code_app_server::serve(engine, options, input, output).await
+                    if let Some(endpoint) = listen {
+                        let server = deepseek_code_app_server::SharedServer::new(engine, options);
+                        app_server_transport::listen(
+                            endpoint,
+                            ws_token_sha256.as_deref(),
+                            move |input, output| {
+                                let server = server.clone();
+                                async move { server.serve(input, output).await }
+                            },
+                        )
+                        .await
+                    } else {
+                        deepseek_code_app_server::serve(engine, options, input, output).await
+                    }
                 }
+                _ => unreachable!(),
             };
         }
         Some(Commands::InitEnv { target, dry_run }) => {

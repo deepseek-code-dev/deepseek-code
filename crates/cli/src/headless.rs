@@ -44,6 +44,8 @@ const IDLE: Duration = Duration::from_secs(10 * 60);
 
 pub struct DclEngine(pub RuntimePaths);
 
+mod queue_store;
+
 /// Each request's reasoning with the first shown call that request or a later
 /// one made, so steps keep their order even when a request made no call.
 fn thinking_steps(
@@ -92,6 +94,35 @@ impl Engine for DclEngine {
             .open_stores()
             .and_then(|stores| stores.global().conversation(id))
             .is_ok_and(|row| row.is_some())
+    }
+
+    fn thread_metadata(&self, id: &str) -> Result<Option<(PathBuf, Value)>> {
+        self.queue_store()?.metadata(id)
+    }
+
+    fn save_thread_metadata(
+        &self,
+        id: &str,
+        cwd: &std::path::Path,
+        git_info: &Value,
+    ) -> Result<()> {
+        self.queue_store()?.save_metadata(id, cwd, git_info)
+    }
+
+    fn thread_queue(&self, id: &str) -> Result<Option<(i64, Value)>> {
+        self.queue_store()?.queue(id).map(Some)
+    }
+
+    fn thread_inputs(&self, id: &str) -> Result<Value> {
+        self.queue_store()?.inputs(id)
+    }
+
+    fn save_thread_input(&self, id: &str, message: &str, identity: &Value) -> Result<()> {
+        self.queue_store()?.save_input(id, message, identity)
+    }
+
+    fn save_thread_queue(&self, id: &str, revision: i64, queue: &Value) -> Result<()> {
+        self.queue_store()?.save_queue(id, revision, queue)
     }
 
     fn history(&self, id: &str) -> Result<Option<(Conversation, Vec<Value>)>> {
@@ -336,6 +367,7 @@ impl Process {
                 "stream-json",
                 "--output-format",
                 "stream-json",
+                "--replay-user-messages",
             ])
             .args(["--permission-prompt-tool", "stdio", "-C"])
             .arg(&launch.cwd);
@@ -554,6 +586,8 @@ async fn turn(
     // before then waits for the turn to start, so the message is recorded
     // with the interrupted turn.
     let mut started = false;
+    let mut steers = HashMap::new();
+    let mut submitted = 0;
     let mut cancel_asked: Option<Instant> = None;
     let mut interrupted: Option<Instant> = None;
     loop {
@@ -569,7 +603,14 @@ async fn turn(
                         interrupted = cancel_asked;
                     }
                 }
-                Some(Control::Steer(content)) => write_frame(stdin, &user_frame(content, None)).await.map_err(broken)?,
+                Some(Control::Steer(content)) => {
+                    let mut input = user_frame(content, None);
+                    let uuid = uuid::Uuid::new_v4().to_string();
+                    input["uuid"] = json!(uuid);
+                    steers.insert(uuid, submitted);
+                    submitted += 1;
+                    write_frame(stdin, &input).await.map_err(broken)?;
+                }
                 None => control_open = false,
             },
             // An interrupted turn that does not end in time takes its child with it.
@@ -591,10 +632,23 @@ async fn turn(
                 let Ok(frame) = serde_json::from_str::<Value>(&line) else { continue };
                 match frame["type"].as_str().unwrap_or("") {
                     "turn_timing" if frame["turn"]["status"] == "running" => {
+                        if !started {
+                            if let Some(id) = frame["user_message_id"].as_str() {
+                                let _ = events.send(TurnEvent::InputStored { message_id: id.to_owned(), steer: None });
+                            }
+                        }
                         started = true;
                         if cancel_asked.is_some() && interrupted.is_none() {
                             interrupt(stdin).await.map_err(broken)?;
                             interrupted = Some(Instant::now());
+                        }
+                    }
+                    "user" => {
+                        // Only the SDK's actual handoff replay has a stored id.
+                        if let (Some(id), Some(uuid)) = (frame["user_message_id"].as_str(), frame["uuid"].as_str()) {
+                            if let Some(index) = steers.remove(uuid) {
+                                let _ = events.send(TurnEvent::InputStored { message_id: id.to_owned(), steer: Some(index) });
+                            }
                         }
                     }
                     "text" => {

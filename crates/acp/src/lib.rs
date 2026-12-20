@@ -385,6 +385,7 @@ impl<E: Engine> Server<E> {
     /// Streams one turn event to the client as a `session/update`.
     fn forward(self: &Arc<Self>, id: &str, event: TurnEvent, announced: &mut HashSet<String>) {
         match event {
+            TurnEvent::InputStored { .. } => {}
             TurnEvent::Text(delta) => self.notify(id, text_update("agent_message_chunk", &delta)),
             TurnEvent::Thinking(delta) => {
                 self.notify(id, text_update("agent_thought_chunk", &delta))

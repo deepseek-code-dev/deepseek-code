@@ -3285,9 +3285,11 @@ impl Session {
         };
         let mut assistant_id = turn.ensure_segment()?;
         if cli.output_format == OutputFormat::StreamJson {
-            emit_json(
-                &json!({"type":"turn_timing","turn":turn.record(),"assistant_id":assistant_id}),
-            )?;
+            let mut timing = json!({"type":"turn_timing","turn":turn.record(),"assistant_id":assistant_id});
+            if cli.replay_user_messages {
+                timing["user_message_id"] = json!(completion.admitted_message);
+            }
+            emit_json(&timing)?;
         }
         let interactive_display = input.is_some()
             && cli.output_format == OutputFormat::Text
@@ -4125,6 +4127,7 @@ impl Session {
                         if cli.replay_user_messages {
                             if let Some(mut envelope) = replay {
                                 envelope["session_id"] = json!(self.id);
+                                envelope["user_message_id"] = json!(delivered.message_id);
                                 emit_json(&envelope)?;
                             }
                         }

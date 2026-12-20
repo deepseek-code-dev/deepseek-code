@@ -22,6 +22,16 @@ pub mod method {
     pub const THREAD_RESUME: &str = "thread/resume";
     pub const THREAD_FORK: &str = "thread/fork";
     pub const THREAD_LIST: &str = "thread/list";
+    pub const THREAD_LOADED_LIST: &str = "thread/loaded/list";
+    pub const THREAD_METADATA_UPDATE: &str = "thread/metadata/update";
+    pub const THREAD_COMPACT_START: &str = "thread/compact/start";
+    pub const THREAD_QUEUE_LIST: &str = "thread/queue/list";
+    pub const THREAD_QUEUE_ADD: &str = "thread/queue/add";
+    pub const THREAD_QUEUE_UPDATE: &str = "thread/queue/update";
+    pub const THREAD_QUEUE_DELETE: &str = "thread/queue/delete";
+    pub const THREAD_QUEUE_REORDER: &str = "thread/queue/reorder";
+    pub const THREAD_QUEUE_START: &str = "thread/queue/start";
+    pub const THREAD_QUEUE_CHANGED: &str = "thread/queue/changed";
     pub const THREAD_READ: &str = "thread/read";
     pub const THREAD_TURNS_LIST: &str = "thread/turns/list";
     pub const THREAD_NAME_SET: &str = "thread/name/set";
@@ -138,6 +148,15 @@ pub struct TurnParams {
     pub input: Vec<Value>,
     #[serde(flatten)]
     pub options: serde_json::Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedSubmission {
+    pub id: String,
+    pub input: Vec<Value>,
+    pub client_user_message_id: String,
+    pub responsesapi_client_metadata: Option<std::collections::HashMap<String, String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
