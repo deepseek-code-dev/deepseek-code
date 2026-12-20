@@ -19,7 +19,10 @@ impl std::fmt::Debug for MetricsStore {
 pub(crate) struct SideMetrics {
     store: SessionDb,
     snapshot: Value,
-    message: String,
+    metadata: Value,
+    /// None while the session has no message to attach to: a title is asked for
+    /// before its prompt is stored. The row is then added when the reply ends.
+    message: Option<String>,
     required: bool,
     clock: std::time::Instant,
 }
@@ -66,9 +69,13 @@ impl SideMetrics {
             }
             message => message?,
         };
-        Ok(message.map(|message| Self {
+        if required && message.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
             store,
             snapshot,
+            metadata,
             message,
             required,
             clock: std::time::Instant::now(),
@@ -122,8 +129,12 @@ impl SideMetrics {
         self.snapshot["status"] = json!(status);
         self.snapshot["endedAt"] = json!(chrono::Utc::now().timestamp_millis());
         self.snapshot["totalDurationMs"] = json!(self.clock.elapsed().as_millis() as u64);
-        self.store
-            .write(|w| w.finish_side_metrics(&self.message, &self.snapshot))
+        self.store.write(|w| match &self.message {
+            Some(message) => w.finish_side_metrics(message, &self.snapshot),
+            None => w
+                .start_side_metrics(&self.snapshot, &self.metadata)
+                .map(|_| ()),
+        })
     }
 }
 

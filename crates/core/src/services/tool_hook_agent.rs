@@ -4,6 +4,7 @@ use crate::native_engine::{
     anthropic_client::{AnthropicClient, AnthropicContent, AnthropicMessage, ContentBlock},
     openai_client::{OpenAIClient, OpenAIContent, OpenAIMessage},
     provider_manager::{ApiFormat, ResolvedProvider},
+    side_metrics::SideMetrics,
 };
 use crate::tools::ToolDefinition;
 use std::sync::{LazyLock, Mutex};
@@ -146,9 +147,11 @@ async fn evaluate(
             "Agent hook context budget exceeded"
         );
         let mut calls = Vec::new();
+        let mut options = options.clone();
+        let metrics = SideMetrics::start(&mut options, &provider, wire_api(&provider)?)?;
         if native {
             let response = OpenAIClient::new()
-                .with_request_options(options.clone())
+                .with_request_options(options)
                 .without_retries()
                 .send_message(
                     &provider,
@@ -158,6 +161,13 @@ async fn evaluate(
                     budget,
                 )
                 .await?;
+            if let Some(metrics) = metrics {
+                let choice = response.choices.first();
+                metrics.finish_response(
+                    response.usage.as_ref(),
+                    choice.and_then(|choice| choice.finish_reason.as_deref()),
+                );
+            }
             let choice = response
                 .choices
                 .into_iter()
@@ -177,7 +187,7 @@ async fn evaluate(
             messages.push(choice.message);
         } else {
             let response = AnthropicClient::new()
-                .with_request_options(options.clone())
+                .with_request_options(options)
                 .without_retries()
                 .send_message(
                     &provider,
@@ -187,6 +197,9 @@ async fn evaluate(
                     budget,
                 )
                 .await?;
+            if let Some(metrics) = metrics {
+                metrics.finish_response(response.usage.as_ref(), response.stop_reason.as_deref());
+            }
             ensure!(
                 matches!(
                     response.stop_reason.as_deref(),
