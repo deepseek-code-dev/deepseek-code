@@ -405,6 +405,8 @@ impl PermissionManager {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone(),
             ),
+            // Counts only while this manager is in bypass mode.
+            full_access_available: self.full_access_available().into(),
             ..Self::new(self.audit_logger.clone())
         }
     }
@@ -2433,6 +2435,11 @@ mod policy_tests {
                 .fork_session("session", "child")
                 .edit_session_allowed("child"));
             assert!(!crate::runtime::default_permissions().edit_session_allowed("session"));
+            for full in [true, false] {
+                manager.set_plan_launch_permissions(false, full);
+                let child = manager.fork_session("session", "child");
+                assert_eq!(child.full_access_available(), full);
+            }
             manager.set_mode(PermissionMode::PlanMode);
             assert!(matches!(
                 manager.check_permission(&context("Write")),

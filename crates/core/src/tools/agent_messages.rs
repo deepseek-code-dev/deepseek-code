@@ -194,12 +194,19 @@ pub fn execute_live(
                 }
                 use crate::db::session_store::WorkerDirectory as _;
                 let owner = if to == "parent" {
-                    let owner = context.db.child_owner(session)?;
+                    // A child in its own process has an owner record, one inside
+                    // the parent's process only its progress record.
+                    let owner = match context.db.child_owner(session)? {
+                        Some(owner) => Some(owner.parent_session_id),
+                        None => context
+                            .child_progress(session)?
+                            .and_then(|saved| saved["parent_session_id"].as_str().map(str::to_owned)),
+                    };
                     Some(owner.context("This session was not started by another one, so it has no parent")?)
                 } else {
                     None
                 };
-                let to = owner.as_ref().map_or(to, |owner| owner.parent_session_id.as_str());
+                let to = owner.as_deref().unwrap_or(to);
                 let alias = jobs.iter().find(|job| job.id == to);
                 let to = alias.map_or(to, |job| job.session_id.as_str());
                 ensure!(
@@ -573,6 +580,15 @@ mod tests {
         assert!(error.contains("No running background agents"), "{error}");
         let error = send(&parent, "parent").unwrap_err().to_string();
         assert!(error.contains("no parent"), "{error}");
+        context
+            .db
+            .executor_history(&child)
+            .unwrap()
+            .save_child_state(&serde_json::json!({
+                "session_id":child,"parent_session_id":parent,"status":"running"
+            }))
+            .unwrap();
+        assert_eq!(send(&child, "parent").unwrap()["to"], parent);
         let error = send(&parent, "reviewer").unwrap_err().to_string();
         assert!(error.contains("Unknown recipient: reviewer"), "{error}");
         let mut running = job.clone();
