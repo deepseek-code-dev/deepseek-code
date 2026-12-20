@@ -118,6 +118,10 @@ fn channel_filter(input: &Value) -> Result<Option<String>> {
     Ok(channel)
 }
 
+fn has_session_or_token(snapshot: &ImStateSnapshot, key: &str) -> bool {
+    snapshot.bindings.contains_key(key) || snapshot.context_tokens.contains_key(key)
+}
+
 fn list_targets(snapshot: &ImStateSnapshot, input: &Value) -> Result<Value> {
     let channel = channel_filter(input)?;
     let account = input["account_id"].as_str().map(str::trim);
@@ -158,11 +162,17 @@ fn list_targets(snapshot: &ImStateSnapshot, input: &Value) -> Result<Value> {
         }
     }
 
-    // Also surface any chats seen in bindings or context_tokens.
+    // A command like /help can receive a reply without creating a model session.
+    // Only use the conversation keys, never expose the cached message bodies.
+    let replied = snapshot
+        .sent_messages
+        .iter()
+        .filter_map(|(key, replies)| (!replies.is_empty()).then_some(key));
     for conv_key in snapshot
         .bindings
         .keys()
         .chain(snapshot.context_tokens.keys())
+        .chain(replied)
     {
         if !seen_targets.insert(conv_key.clone()) {
             continue;
@@ -188,6 +198,7 @@ fn list_targets(snapshot: &ImStateSnapshot, input: &Value) -> Result<Value> {
             "chat_id": chat,
             "thread_id": thread,
             "has_reply_window": snapshot.context_tokens.contains_key(conv_key),
+            "reply_only": !has_session_or_token(snapshot, conv_key),
         }));
     }
     recipients.retain(|target| {
@@ -296,7 +307,10 @@ async fn send_message(
             let targets = state.read(|s| list_targets(s, &filter)).await?;
             let recipients = targets["recipients"].as_array().unwrap();
             match recipients.as_slice() {
-                [one] if one["thread_id"].is_null() => one["chat_id"].as_str().map(str::to_owned),
+                // A cached reply alone must never create a new automatic destination.
+                [one] if one["thread_id"].is_null() && one["reply_only"] == false => {
+                    one["chat_id"].as_str().map(str::to_owned)
+                }
                 [] => None,
                 _ => {
                     return Ok(json!({
@@ -332,7 +346,10 @@ async fn send_message(
         }
         let key = target.conversation_key();
         if !state
-            .read(|s| s.bindings.contains_key(&key) || s.context_tokens.contains_key(&key))
+            .read(|s| {
+                has_session_or_token(s, &key)
+                    || s.sent_messages.get(&key).is_some_and(|v| !v.is_empty())
+            })
             .await
         {
             bail!("Unknown thread for this account and chat; check list_targets");
@@ -457,6 +474,42 @@ mod tests {
         assert_eq!(qq["recipients"][0]["chat_id"], "user:abc");
         assert!(qq["recipients"][0]["thread_id"].is_null());
         assert!(list_targets(&s, &json!({"channel":"typo"})).is_err());
+    }
+
+    #[tokio::test]
+    async fn command_replies_are_discoverable_but_never_implicit_destinations() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(ImStateStore::open(dir.path().join("state.json")).unwrap());
+        state.save_account(account("feishu", "bot")).await.unwrap();
+        let key = "feishu:bot:oc_a";
+        for chat in [key, "feishu:other:oc_b", "lark:bot:oc_c"] {
+            state
+                .record_sent(chat, "om_test".into(), "private reply".into())
+                .await
+                .unwrap();
+        }
+        let input = json!({"channel":"feishu", "account_id":"bot", "text":"test"});
+        let listed = state.read(|s| list_targets(s, &input)).await.unwrap();
+        let targets = listed["recipients"].as_array().unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0]["chat_id"], "oc_a");
+        assert_eq!(targets[0]["reply_only"], true);
+        assert!(!listed.to_string().contains("private reply"));
+        let result = send_message(&state, dir.path(), &input, "").await.unwrap();
+        assert_eq!(result["status"], "ambiguous_target");
+
+        state
+            .update(|s| {
+                s.context_tokens.insert(key.into(), String::new());
+                s.sent_messages
+                    .entry("feishu:bot:oc_empty".into())
+                    .or_default();
+            })
+            .await
+            .unwrap();
+        let listed = state.read(|s| list_targets(s, &input)).await.unwrap();
+        assert_eq!(listed["recipients"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["recipients"][0]["reply_only"], false);
     }
 
     #[tokio::test]
