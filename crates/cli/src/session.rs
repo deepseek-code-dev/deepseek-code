@@ -136,7 +136,7 @@ pub(crate) fn missing_workspace_rejected_action(line: &str) -> Option<String> {
     if line.starts_with('!') {
         return Some("shell commands".into());
     }
-    if line.starts_with("# ") {
+    if is_memory_note(line) {
         return Some("memory notes".into());
     }
     let (command, argument) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
@@ -4795,14 +4795,17 @@ pub(crate) fn emit_json(value: &Value) -> Result<()> {
     Ok(())
 }
 
+/// `# text` on one line saves a memory note. Pasted Markdown that opens with a
+/// heading has more lines and is an ordinary prompt.
+pub(crate) fn is_memory_note(prompt: &str) -> bool {
+    prompt.trim_start().starts_with("# ") && !prompt.contains(['\n', '\r'])
+}
+
 /// Plain text typed during a turn goes to the model at its next tool
 /// boundary; commands, shell and memory input wait for the turn to end.
 pub(crate) fn queues_mid_turn(prompt: &str) -> bool {
-    let prompt = prompt.trim_start();
-    !prompt.is_empty()
-        && !prompt.starts_with('/')
-        && !prompt.starts_with('!')
-        && !prompt.starts_with("# ")
+    let text = prompt.trim_start();
+    !text.is_empty() && !text.starts_with('/') && !text.starts_with('!') && !is_memory_note(prompt)
 }
 
 /// A live copy (request accounting or the streaming transcript) is best effort:
@@ -5410,6 +5413,10 @@ mod event_tests {
         for waits in ["/compact", "!ls", "# note", "   "] {
             assert!(!super::queues_mid_turn(waits), "{waits}");
         }
+        // A pasted document is a prompt even when it opens with a heading.
+        assert!(super::queues_mid_turn(
+            "# Skill: codegraph\nUse it first.\n\nFix the search"
+        ));
     }
 
     use super::*;

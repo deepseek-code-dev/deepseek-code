@@ -109,10 +109,11 @@ pub(in crate::terminal) fn expanded_shell_header(
     let command = match name {
         "Bash" | "PowerShell" | "SSH" => input["command"].as_str(),
         "Python" | "Node" | "cua_js" | "Browser" => input["code"].as_str(),
+        "ToolScript" => input["source"].as_str(),
         _ => None,
     }?;
     let mut label = format!("{name}({}", command_prefix(name, input));
-    if matches!(name, "Python" | "Node") {
+    if matches!(name, "Python" | "Node" | "ToolScript") {
         for value in ["description", "save_name"]
             .iter()
             .filter_map(|key| input[*key].as_str())
@@ -132,6 +133,11 @@ pub(in crate::terminal) fn expanded_shell_header(
     let mut rows = label.lines();
     let mut lines = vec![change_view::tool_call(rows.next()?, "", failed)];
     lines.extend(rows.map(|row| change_view::styled(row, change_view::Style::CommandContinuation)));
+    if name == "ToolScript" {
+        lines.extend(script_options(input).iter().map(|row| {
+            change_view::styled(&format!("  {row}"), change_view::Style::CommandContinuation)
+        }));
+    }
     Some(lines)
 }
 

@@ -127,11 +127,19 @@ pub(super) fn is_shell_header(line: &Line) -> bool {
         && line.0.iter().any(|span| {
             matches!(
                 span.text.as_str(),
-                "Bash" | "PowerShell" | "Python" | "Node" | "SSH" | "cua_js" | "Browser"
+                "Bash"
+                    | "PowerShell"
+                    | "Python"
+                    | "Node"
+                    | "SSH"
+                    | "cua_js"
+                    | "Browser"
+                    | "ToolScript"
             ) || span.text.starts_with("Bash(")
                 || span.text.starts_with("PowerShell(")
                 || span.text.starts_with("Python(")
                 || span.text.starts_with("Node(")
+                || span.text.starts_with("ToolScript(")
                 || span.text.starts_with("SSH(")
                 || span.text.starts_with("cua_js(")
                 || span.text.starts_with("Browser(")
@@ -490,6 +498,11 @@ pub fn result_text(output: &str) -> String {
 
 /// Tool-specific presentation; stored history and model results stay structured.
 pub fn named_result_text(name: &str, output: &str) -> String {
+    if name == "ToolScript" {
+        if let Some(text) = script_result(output) {
+            return plain_terminal_text(&text);
+        }
+    }
     if name == "Node" {
         let json = output.strip_prefix("Error: ").unwrap_or(output);
         if let Ok(value) = serde_json::from_str::<Value>(json) {
@@ -999,6 +1012,97 @@ fn browser_references(value: &Value, prefix: &mut String) {
 }
 
 /// Shared by the one-line preview and the expanded multiline command.
+/// A ToolScript call's options besides its source: `args` and background mode.
+fn script_options(input: &Value) -> Vec<String> {
+    const ARGS_CHARS: usize = 2_000;
+    let mut rows = Vec::new();
+    let args = &input["args"];
+    if !args.is_null() && args.as_object().is_none_or(|args| !args.is_empty()) {
+        let args = args.to_string();
+        let shown: String = args.chars().take(ARGS_CHARS).collect();
+        let more = if shown.len() < args.len() {
+            "\u{2026}"
+        } else {
+            ""
+        };
+        rows.push(format!("args: {}{more}", printable(&shown)));
+    }
+    if input["run_in_background"] == true {
+        rows.push("run_in_background: true".into());
+    }
+    rows
+}
+
+/// A ToolScript result as its calls, log, value and error instead of the raw
+/// job record. `None` when the output has another shape.
+fn script_result(output: &str) -> Option<String> {
+    let value: Value =
+        serde_json::from_str(output.strip_prefix("Error: ").unwrap_or(output)).ok()?;
+    let status = value["status"].as_str()?;
+    if let Some(id) = value["task_id"].as_str().filter(|_| status == "running") {
+        return Some(format!("Running in background: {id}"));
+    }
+    // A job nests the script's outcome; a script run in process returns it flat.
+    let outcome = if value["result"].is_object() {
+        &value["result"]
+    } else {
+        &value
+    };
+    let count = |key: &str| {
+        outcome[key]
+            .as_u64()
+            .or_else(|| value[key].as_u64())
+            .unwrap_or(0)
+    };
+    let mut rows = Vec::new();
+    if status != "completed" {
+        let mut title = status.to_owned();
+        if let Some(first) = title.get_mut(..1) {
+            first.make_ascii_uppercase();
+        }
+        rows.push(title);
+    }
+    let started = count("calls_started");
+    if started > 0 {
+        let mut calls = format!(
+            "{started} tool call{}, {} succeeded",
+            if started == 1 { "" } else { "s" },
+            count("calls_succeeded")
+        );
+        for (key, word) in [
+            ("calls_failed", "failed"),
+            ("calls_cancelled", "cancelled"),
+            ("abandoned_calls", "abandoned"),
+        ] {
+            if count(key) > 0 {
+                calls.push_str(&format!(", {} {word}", count(key)));
+            }
+        }
+        if count("peak_concurrency") > 1 {
+            calls.push_str(&format!(", up to {} at once", count("peak_concurrency")));
+        }
+        rows.push(calls);
+    }
+    if let Some(logs) = outcome["logs"]
+        .as_str()
+        .filter(|logs| !logs.trim().is_empty())
+    {
+        rows.push(logs.trim_end().to_owned());
+    }
+    match &outcome["value"] {
+        Value::Null => {}
+        Value::String(text) => rows.push(format!("Result: {text}")),
+        other => rows.push(format!("Result: {other}")),
+    }
+    if let Some(error) = outcome["error"]
+        .as_str()
+        .or_else(|| value["error"].as_str())
+    {
+        rows.push(format!("Error: {error}"));
+    }
+    Some(rows.join("\n"))
+}
+
 pub(super) fn command_prefix(name: &str, input: &Value) -> String {
     match name {
         "Bash" | "Browser" => {
@@ -1555,7 +1659,7 @@ pub fn approval(
                 ("Browser", _) => {
                     lines.extend(expanded_header(name, input, "", false, workspace));
                 }
-                ("Python" | "Node", _) => {
+                ("Python" | "Node" | "ToolScript", _) => {
                     let width = crate::terminal::size().0.saturating_sub(1).max(20) as usize;
                     let rule = change_view::muted(&"\u{254c}".repeat(width));
                     lines.push(change_view::heading(&format!("{name} code")));
@@ -1563,10 +1667,20 @@ pub fn approval(
                         lines.push(change_view::muted(&printable(description)));
                     }
                     lines.push(rule.clone());
-                    for line in input["code"].as_str().unwrap_or_default().lines() {
+                    let code = if name == "ToolScript" {
+                        &input["source"]
+                    } else {
+                        &input["code"]
+                    };
+                    for line in code.as_str().unwrap_or_default().lines() {
                         lines.push(change_view::body(&printable(line)));
                     }
                     lines.push(rule);
+                    if name == "ToolScript" {
+                        lines.extend(
+                            script_options(input).iter().map(|row| change_view::muted(&format!("  {row}"))),
+                        );
+                    }
                     if let Some(conda) = input["conda"].as_str().filter(|_| name == "Python") {
                         lines.push(change_view::muted(&format!("  Conda environment: {}", printable(conda))));
                     } else if let Some(interpreter) = input["interpreter"].as_str() {
@@ -1588,8 +1702,13 @@ pub fn approval(
                     if let Some(ms) = input["timeout"].as_u64() {
                         lines.push(change_view::muted(&format!("  Timeout: {ms} ms")));
                     }
-                    if let Some(background) = input["run_in_background"].as_bool() {
-                        lines.push(change_view::muted(&format!("  Run in background: {background}")));
+                    if let Some(background) = input["run_in_background"]
+                        .as_bool()
+                        .filter(|_| name != "ToolScript")
+                    {
+                        lines.push(change_view::muted(&format!(
+                            "  Run in background: {background}"
+                        )));
                     }
                     if let Some(save_name) = input["save_name"].as_str() {
                         let resolved = workspace.map(|workspace| {
@@ -1627,7 +1746,7 @@ pub fn approval(
                 "Do you want to allow DeepSeek Code to fetch this content?".to_owned()
             } else if name == "SandboxNetwork" {
                 "Do you want to allow this connection?".to_owned()
-            } else if matches!(name, "Python" | "Node") {
+            } else if matches!(name, "Python" | "Node" | "ToolScript") {
                 format!("Do you want to run this {name} code?")
             } else {
                 "Do you want to proceed?".to_owned()
@@ -1686,6 +1805,72 @@ mod tests {
     }
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn toolscript_shows_its_input_and_a_readable_result() {
+        let _presentation = crate::terminal::presentation::scoped(false, true);
+        let input = json!({
+            "description": "Merge the staged files",
+            "source": "const files = args.files;\nreturn files.length",
+            "args": {"files": ["a.txt"]},
+            "run_in_background": true,
+        });
+        let output = json!({
+            "calls_started": 20, "calls_succeeded": 19, "error": null, "status": "completed",
+            "task_id": "2cb23fb7-aef9-46fc-bfc1-b64999cbfead", "termination": "script_completed",
+            "result": {"abandoned_calls": 0, "calls_cancelled": 0, "calls_failed": 1, "calls_started": 20,
+                "calls_succeeded": 19, "logs": "9 applied\n42 applied", "peak_concurrency": 4, "value": 42},
+        })
+        .to_string();
+        let short = change_view::plain(&super::finished(
+            "ToolScript",
+            &input,
+            &output,
+            false,
+            None,
+            None,
+        ));
+        assert!(
+            short.contains("ToolScript(Merge the staged files | const files = args.files;"),
+            "{short}"
+        );
+        let full = change_view::plain(&compact::expanded(
+            "ToolScript",
+            &input,
+            &output,
+            false,
+            None,
+        ));
+        for shown in [
+            "ToolScript(Merge the staged files | const files = args.files;",
+            "return files.length)",
+            r#"args: {"files":["a.txt"]}"#,
+            "run_in_background: true",
+            "20 tool calls, 19 succeeded, 1 failed, up to 4 at once",
+            "9 applied",
+            "Result: 42",
+        ] {
+            assert!(full.contains(shown), "{shown}\n{full}");
+        }
+        assert!(
+            !full.contains("calls_started") && !full.contains("task_id"),
+            "{full}"
+        );
+
+        let failed = json!({"calls_started": 0, "status": "failed", "termination": "script_error",
+            "error": "script failed: too big", "result": {"cancelled": false, "error": "script failed: too big"}});
+        assert_eq!(
+            super::named_result_text("ToolScript", &failed.to_string()),
+            "Failed\nError: script failed: too big"
+        );
+        let menu = approval("ToolScript", &input, None, false);
+        let shown = change_view::plain(&menu.lines);
+        assert!(
+            shown.contains("return files.length") && shown.contains("args: {"),
+            "{shown}"
+        );
+        assert_eq!(menu.question, "Do you want to run this ToolScript code?");
+    }
 
     #[test]
     fn plan_result_shows_content_or_explicit_pending_state() {

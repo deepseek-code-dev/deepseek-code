@@ -690,6 +690,7 @@ fn interpreter_preview(input: &Value) -> Option<String> {
         .or_else(|| {
             input["code"]
                 .as_str()
+                .or_else(|| input["source"].as_str())
                 .map(single_line)
                 .filter(|code| !code.is_empty())
         });
@@ -737,7 +738,7 @@ pub(crate) fn tool_preview_in_workspace(name: &str, input: &Value, workspace: Op
             parts.push(limit.to_string());
         }
         (!parts.is_empty()).then(|| parts.join(","))
-    } else if matches!(name.as_str(), "Python" | "Node") {
+    } else if matches!(name.as_str(), "Python" | "Node" | "ToolScript") {
         interpreter_preview(input)
     } else if name == "CompactContext" {
         input["keep"]

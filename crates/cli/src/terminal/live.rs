@@ -1435,12 +1435,10 @@ impl State {
         if text.trim().starts_with('/') && !(self.goal_proposal.is_some() && self.activity.starts_with("Task complete")) {
             return Some("While working, use /btw QUESTION, /mcp, /status, /tasks, /tasks show ID or type a prompt to queue; other commands are available after completion.".into());
         }
-        let _ = actions.send(Action::Submit(text.clone()));
-        // Plain text waits under the work until the model reads it.
-        if crate::session::queues_mid_turn(&text) {
-            return None;
-        }
-        Some(format!("\n{text}\n\nPrompt queued for after this turn."))
+        // Plain text waits under the work until the model reads it; the turn's
+        // owner says when anything else runs.
+        let _ = actions.send(Action::Submit(text));
+        None
     }
 }
 /// The prompt's editing shortcuts in the input during a turn, as in the
@@ -6188,6 +6186,12 @@ mod tests {
         state.draft.insert("next task");
         state.submit(&send);
         assert!(matches!(receive.try_recv().unwrap(), Action::Submit(_)));
+        // Text that waits for the turn to end is not printed back.
+        for waits in ["# use pnpm", "!ls", "# Heading\nbody"] {
+            state.draft.insert(waits);
+            assert!(state.submit(&send).is_none(), "{waits}");
+            assert!(matches!(receive.try_recv().unwrap(), Action::Submit(text) if text == waits));
+        }
         state.draft.insert("/permissions bypass");
         state.submit(&send);
         assert!(receive.try_recv().is_err());

@@ -896,6 +896,9 @@ pub async fn live_inspection(session: &Session, prompt: &str) -> Option<String> 
 /// A command that was queued for the next prompt says so instead of looking
 /// ignored.
 pub(crate) fn queued_notice(prompt: &str) -> Option<String> {
+    if crate::session::is_memory_note(prompt) {
+        return Some("Memory note queued; it is saved once this turn finishes.".into());
+    }
     let prompt = prompt.trim();
     (prompt.starts_with('/') || prompt.starts_with('!')).then(|| {
         format!(
@@ -1444,6 +1447,11 @@ mod tests {
             Some("!ls queued; it runs once this turn finishes.")
         );
         assert_eq!(queued_notice("fix the tests").as_deref(), None);
+        assert_eq!(
+            queued_notice("# use pnpm").as_deref(),
+            Some("Memory note queued; it is saved once this turn finishes.")
+        );
+        assert_eq!(queued_notice("# Heading\nbody").as_deref(), None);
     }
 
     #[test]

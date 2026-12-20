@@ -2578,7 +2578,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 }
                 continue;
             }
-            if let Some(note) = line.trim_start().strip_prefix("# ").filter(|_| !line.contains(['\n', '\r'])) {
+            if let Some(note) = line.trim_start().strip_prefix("# ").filter(|_| crate::session::is_memory_note(&line)) {
                 match memory_shortcut::save(&session.workspace, note) {
                     Ok(path) => command_eprintln!("Saved to {}: - {}", path.display(), note.trim()),
                     Err(error) => command_eprintln!("Error: {error:#}"),
