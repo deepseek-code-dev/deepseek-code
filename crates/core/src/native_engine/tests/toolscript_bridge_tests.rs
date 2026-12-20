@@ -590,17 +590,22 @@ async fn script_error_propagates_and_history_keeps_the_terminal_outcome() {
     std::fs::write(root.join("a.txt"), "alpha\n").unwrap();
     let mut h = harness(root, PermissionMode::BypassPermissions);
 
-    let error = run(
-        &mut h,
-        r#"
-        await tools.call("Read", { file_path: "a.txt" });
-        throw new Error("script blew up");
-        "#,
-        json!(null),
-        "parent-error",
-    )
-    .await
-    .expect_err("the script throw must propagate");
+    let cancellation = Cancellation::new();
+    let error = h
+        .executor
+        .run_toolscript(
+            r#"
+            await tools.call("Read", { file_path: "a.txt" });
+            throw new Error("script blew up");
+            "#,
+            &json!(null),
+            "parent-error",
+            &cancellation,
+        )
+        .await
+        .expect_err("the script throw must propagate");
+    // The job records a set flag as "cancelled", so a script's own failure must not set it.
+    assert!(!cancellation.is_cancelled());
     assert!(format!("{error}").contains("script blew up"), "{error}");
 
     let seen = observed(&take_events(&h));

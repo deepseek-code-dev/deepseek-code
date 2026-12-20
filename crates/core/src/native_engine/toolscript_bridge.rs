@@ -218,8 +218,12 @@ impl Drop for VmThread {
     fn drop(&mut self) {
         // The bridge future itself was dropped (turn cancellation). Stop the
         // script; the VM thread exits through the interrupt hook and is
-        // detached. No completion is reported on this path.
-        self.cancellation.cancel();
+        // detached. No completion is reported on this path. A joined thread has
+        // already reported its result: cancelling then would make the caller
+        // record a script that failed by itself as cancelled.
+        if self.handle.is_some() {
+            self.cancellation.cancel();
+        }
     }
 }
 

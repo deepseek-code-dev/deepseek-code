@@ -23,7 +23,8 @@ that can perform pure JS / data-processing tasks or orchestrate real tools with 
 - Does NOT support `npm` or external `node_modules`. For file writes/edits, call an available file editing tool with `await tools.call(name, args)`; \
 for shell commands, use `Bash`.\n\
 - Each `tools.call` runs with the same permissions, hooks, and history records as a direct tool call, and supports \
-sequential, conditional, or `Promise.all` fan-out (mutations still run one at a time).\n\
+sequential, conditional, or `Promise.all` fan-out (mutations still run one at a time). \
+One call's arguments are limited to 32 KiB; split larger patches or file contents across calls.\n\
 - On desktop, set `run_in_background: true` to return a durable task id immediately (use TaskGet / TaskStop). \
 The script cannot call ToolScript, Agent, Workflow, or a managed background Bash."
             .into(),
@@ -33,6 +34,10 @@ The script cannot call ToolScript, Agent, Workflow, or a managed background Bash
                 "source": {
                     "type": "string",
                     "description": "JavaScript source. Top-level await and `return` are supported; `args` is the JSON value passed alongside."
+                },
+                "description": {
+                    "type": "string",
+                    "description": "What the script does, in a few words, shown to the user."
                 },
                 "args": {
                     "type": "object",
