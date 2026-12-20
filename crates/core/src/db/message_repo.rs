@@ -911,7 +911,10 @@ pub fn set_tool_call_request_link(
     request_id: Option<&str>,
     provider_call_id: Option<&str>,
 ) -> Result<()> {
-    conn.execute(
+    use rusqlite::OptionalExtension;
+    // A provider ID may arrive after the request link. Use the link actually
+    // stored, not the optional request ID from this particular update.
+    let request = conn.query_row(
         "UPDATE deepseek_code_tool_calls
          SET request_id = CASE
                  WHEN ?2 IS NOT NULL AND EXISTS (SELECT 1 FROM deepseek_code_model_requests WHERE id = ?2)
@@ -919,9 +922,15 @@ pub fn set_tool_call_request_link(
                  ELSE request_id
              END,
              provider_call_id = COALESCE(?3, provider_call_id)
-         WHERE id = ?1",
+         WHERE id = ?1 AND ((?2 IS NOT NULL AND request_id IS NOT ?2)
+                         OR (?3 IS NOT NULL AND provider_call_id IS NOT ?3))
+         RETURNING request_id",
         params![tool_call_id, request_id, provider_call_id],
-    )?;
+        |row| row.get::<_, Option<String>>(0),
+    ).optional()?.flatten();
+    if let Some(request) = request {
+        super::context_search_index::index_request_inputs(conn, &request)?;
+    }
     Ok(())
 }
 

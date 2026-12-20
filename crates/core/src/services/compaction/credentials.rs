@@ -29,7 +29,7 @@ pub(crate) fn redact(text: &str) -> String {
     masked(text, &[])
 }
 
-pub(super) fn masked(text: &str, secrets: &[String]) -> String {
+pub(crate) fn masked(text: &str, secrets: &[String]) -> String {
     // Remove bearer tokens before assignment matching (Authorization: Bearer ...).
     let mut result = crate::services::feedback::redact_tokens(text, secrets);
     let ranges: Vec<_> = credentials(&result).map(|v| v.range()).collect();
@@ -37,6 +37,12 @@ pub(super) fn masked(text: &str, secrets: &[String]) -> String {
         result.replace_range(range, "[REDACTED]");
     }
     result
+}
+
+pub(crate) fn user_credentials(text: &str) -> impl Iterator<Item = &str> {
+    credentials(text)
+        .map(|v| v.as_str())
+        .filter(|v| v.len() >= 6 && !v.eq_ignore_ascii_case("bearer"))
 }
 
 pub(super) fn user_secrets(rows: &[Value]) -> Vec<String> {
@@ -52,12 +58,7 @@ pub(super) fn user_secrets(rows: &[Value]) -> Vec<String> {
                 .flatten()
                 .filter_map(|p| p["text"].as_str()),
         ) {
-            secrets.extend(
-                credentials(text)
-                    .map(|v| v.as_str())
-                    .filter(|v| v.len() >= 6 && !v.eq_ignore_ascii_case("bearer"))
-                    .map(str::to_owned),
-            );
+            secrets.extend(user_credentials(text).map(str::to_owned));
         }
     }
     secrets.sort_unstable();

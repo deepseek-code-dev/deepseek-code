@@ -56,6 +56,24 @@ pub(super) fn redact_tokens(text: &str, secrets: &[String]) -> String {
     result
 }
 
+pub(crate) fn credential_key(key: &str) -> bool {
+    let key: String = key
+        .chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    [
+        "apikey",
+        "accesstoken",
+        "refreshtoken",
+        "password",
+        "secret",
+        "authorization",
+    ]
+    .iter()
+    .any(|s| key.contains(s))
+}
+
 fn redact_value(value: &mut Value, secrets: &[String]) {
     match value {
         Value::String(text) => *text = redact(text, secrets),
@@ -64,22 +82,7 @@ fn redact_value(value: &mut Value, secrets: &[String]) {
             .for_each(|value| redact_value(value, secrets)),
         Value::Object(values) => {
             for (key, value) in values {
-                let key: String = key
-                    .chars()
-                    .filter(|ch| ch.is_alphanumeric())
-                    .flat_map(char::to_lowercase)
-                    .collect();
-                if [
-                    "apikey",
-                    "accesstoken",
-                    "refreshtoken",
-                    "password",
-                    "secret",
-                    "authorization",
-                ]
-                .iter()
-                .any(|s| key.contains(s))
-                {
+                if credential_key(key) {
                     *value = json!("[REDACTED]");
                 } else {
                     redact_value(value, secrets);

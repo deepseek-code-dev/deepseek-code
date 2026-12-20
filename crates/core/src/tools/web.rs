@@ -93,7 +93,7 @@ fn upgrade_failure(error: &anyhow::Error, url: &reqwest::Url) -> Option<HttpFall
     Some(HttpFallbackRequired(reason))
 }
 
-fn sensitive_query(url: &reqwest::Url) -> bool {
+pub(super) fn sensitive_query(url: &reqwest::Url) -> bool {
     url.query_pairs().any(|(name, _)| {
         let key = name.to_ascii_lowercase().replace('-', "_");
         matches!(

@@ -73,6 +73,7 @@ use command_patterns::*;
 pub use events::*;
 use questions::*;
 pub use shell_cwd::*;
+pub(crate) use streaming::canonical_provider_id;
 use streaming::*;
 use todo_reminder::*;
 use turn::*;
@@ -199,7 +200,7 @@ struct InFlightWindow {
 type MessageAdditions = (Vec<String>, Vec<String>);
 
 /// Strip the wire namespace once, before loading, hooks or permission checks.
-fn unqualified_tool_name(name: &str) -> &str {
+pub(crate) fn unqualified_tool_name(name: &str) -> &str {
     name.strip_prefix("functions.").unwrap_or(name)
 }
 

@@ -85,12 +85,17 @@ pub fn branch_conversation(conn: &Connection, source_id: &str, message_id: Optio
                     }
                 }
                 let mut snapshots = message_repo::get_request_snapshots(&transaction, &message.id)?;
+                let mut request_ids = std::collections::HashMap::new();
                 if let Some(requests) = snapshots.as_array_mut() {
                     for request in requests {
                         if request["originSession"].is_null() {
                             request["originSession"] = serde_json::json!(source_id);
                         }
-                        request["id"] = serde_json::json!(uuid::Uuid::new_v4().to_string());
+                        let new_request = uuid::Uuid::new_v4().to_string();
+                        if let Some(old) = request["id"].as_str() {
+                            request_ids.insert(old.to_owned(), new_request.clone());
+                        }
+                        request["id"] = serde_json::json!(new_request);
                         if let Some(blocks) = request.get_mut("responseBlocks").and_then(|value| value.as_array_mut()) {
                             for block in blocks {
                                 if let Some(new_tool_id) = block.get("id").and_then(|id| id.as_str()).and_then(|id| tool_ids.get(id)) {
@@ -101,6 +106,15 @@ pub fn branch_conversation(conn: &Connection, source_id: &str, message_id: Optio
                     }
                 }
                 message_repo::save_request_snapshots(&transaction, &new_message_id, &snapshots)?;
+                let mut links = transaction.prepare_cached(
+                    "SELECT id,request_id,provider_call_id FROM deepseek_code_tool_calls WHERE message_id=? AND request_id IS NOT NULL"
+                )?;
+                let mut rows = links.query([&message.id])?;
+                while let Some(row) = rows.next()? {
+                    if let (Some(tool), Some(request)) = (tool_ids.get(&row.get::<_, String>(0)?), request_ids.get(&row.get::<_, String>(1)?)) {
+                        message_repo::set_tool_call_request_link(&transaction, tool, Some(request), row.get::<_, Option<String>>(2)?.as_deref())?;
+                    }
+                }
                 transaction.execute("INSERT INTO deepseek_code_message_user_content (message_id, content_json) SELECT ?1, content_json FROM deepseek_code_message_user_content WHERE message_id = ?2", params![new_message_id, message.id])?;
                 transaction.execute("INSERT INTO deepseek_code_peripheral_settings(key,value) SELECT ?1,value FROM deepseek_code_peripheral_settings WHERE key=?2",
                     params![crate::services::compaction::native::key(&new_message_id), crate::services::compaction::native::key(&message.id)])?;

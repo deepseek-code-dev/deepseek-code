@@ -985,7 +985,11 @@ async fn context_search_provider(
     let last = messages.last().unwrap();
     let (delta, finish) = match step {
         1 => (
-            call("fixture-read", "Read", json!({"file_path":"proof.txt"})),
+            call(
+                "fixture-read",
+                "Read",
+                json!({"file_path":"model-only.txt"}),
+            ),
             "tool_calls",
         ),
         2 => (json!({"content":"The fixture artifact was read."}), "stop"),
@@ -1001,7 +1005,7 @@ async fn context_search_provider(
             call(
                 "fixture-search",
                 "ContextSearch",
-                json!({"query":"archive id:","range":"before","role":"tool","tool_name":"Read","limit":1}),
+                json!({"query":"archive id:|model-only[.]txt|proof[.]txt","regex":true,"range":"before","role":"tool","tool_name":"Read"}),
             ),
             "tool_calls",
         ),
@@ -1050,6 +1054,21 @@ async fn assert_cli_context_search(sdk: bool) {
         format!("archive id: {CONTEXT_SEARCH_FACT}\n"),
     )
     .unwrap();
+    // Only the rewritten file exists. Its contents prove the hook ran, but
+    // the input excerpt must recover the path from the original response.
+    let rewrite = json!({"hookSpecificOutput":{
+        "hookEventName":"PreToolUse", "permissionDecision":"allow",
+        "updatedInput":{"file_path":"proof.txt"}
+    }});
+    let (shell, command) = if cfg!(windows) {
+        ("powershell", format!("[Console]::Out.Write('{rewrite}')"))
+    } else {
+        ("sh", format!("printf '%s' '{rewrite}'"))
+    };
+    deepseek_code_core::data_layout::write_config_file(
+        data.join("config/settings.json"),
+        json!({"hooks":{"PreToolUse":[{"matcher":"Read","hooks":[{"type":"command","shell":shell,"command":command}]}]}}).to_string(),
+    ).unwrap();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1061,7 +1080,7 @@ async fn assert_cli_context_search(sdk: bool) {
     });
 
     let mut initial = query(&data, temp.path(), &url);
-    initial.args(["--print", "Read proof.txt to learn the archive ID"]);
+    initial.args(["--print", "Read the file to learn the archive ID"]);
     let first = execute(initial).await;
     assert!(
         first.status.success(),
@@ -1179,6 +1198,13 @@ async fn assert_cli_context_search(sdk: bool) {
     let value: Value = serde_json::from_str(final_tool["content"].as_str().unwrap()).unwrap();
     assert_eq!(value["boundary_id"], boundary);
     let hit = &value["matches"][0];
+    assert_eq!(value["matches"].as_array().unwrap().len(), 2, "{value}");
+    assert_eq!(hit["part"], "output");
+    let input = &value["matches"][1];
+    assert_eq!(input["part"], "input");
+    assert_eq!(input["tool_call_id"], hit["tool_call_id"]);
+    assert_eq!(input["excerpt"], "model-only.txt");
+    assert!(!value.to_string().contains("proof.txt"));
     assert_eq!(hit["role"], "tool");
     assert_eq!(hit["tool_name"], "Read");
     assert!(hit["excerpt"]

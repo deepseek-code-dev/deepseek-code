@@ -27,7 +27,17 @@ pub fn save_request(conn: &Connection, message_id: &str, request: &Value) -> Res
             response_id = excluded.response_id, timing_source = excluded.timing_source, error = excluded.error,
             response_blocks_json = excluded.response_blocks_json, usage_json = excluded.usage_json,
             normalized_usage = excluded.normalized_usage",
-    )
+    )?;
+    // A streaming link can precede the final response blocks.
+    if let Some(id) = request["id"].as_str() {
+        if request["responseBlocks"]
+            .as_array()
+            .is_some_and(|blocks| !blocks.is_empty())
+        {
+            super::context_search_index::index_request_inputs(conn, id)?;
+        }
+    }
+    Ok(())
 }
 
 /// Anonymous entries have no conflict key. Remove one normalized copy of the

@@ -167,7 +167,7 @@ fn load(path: &Path) -> Result<Value> {
     ensure!(value.is_object(), "Configuration must be an object");
     Ok(value)
 }
-fn redacted(value: &Value) -> Value {
+pub(super) fn redacted(value: &Value) -> Value {
     // Only schema-known noncredential fields leave the tool. MCP/environment/hooks may carry
     // credentials under arbitrary names, so redact whole sections instead of guessing secrets.
     let mut output = serde_json::Map::new();

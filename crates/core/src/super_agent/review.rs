@@ -154,7 +154,7 @@ fn cursor(input: &Value) -> Result<u64> {
     }
 }
 
-pub(super) fn redact_text(text: &str) -> String {
+pub(crate) fn redact_text(text: &str) -> String {
     let secrets: Vec<String> = [
         "DEEPSEEK_API_KEY",
         "ANTHROPIC_API_KEY",

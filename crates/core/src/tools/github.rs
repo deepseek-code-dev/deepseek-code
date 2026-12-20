@@ -1040,7 +1040,7 @@ fn looks_like_transport_failure(stderr: &str) -> bool {
 }
 
 /// Removes credential-shaped tokens from anything returned to the model.
-fn redact(text: &str) -> String {
+pub(crate) fn redact(text: &str) -> String {
     const PREFIXES: &[&str] = &["gho_", "ghp_", "ghu_", "ghs_", "ghr_", "github_pat_"];
     let mut out = String::with_capacity(text.len());
     let mut rest = text;

@@ -35,8 +35,21 @@ pub(crate) struct Position {
 #[derive(Clone, Deserialize, Serialize)]
 enum Part {
     Start,
-    Tool { key: Key, offset: usize },
-    Text { offset: usize },
+    Tool {
+        key: Key,
+        part: ToolPart,
+        offset: usize,
+    },
+    Text {
+        offset: usize,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ToolPart {
+    Output,
+    Input,
 }
 
 #[derive(Serialize)]
@@ -49,6 +62,8 @@ pub(crate) struct Location {
     pub tool_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    part: Option<ToolPart>,
 }
 
 pub(crate) struct Source {
@@ -210,7 +225,8 @@ fn read_page(
     ])?;
     let tools_available = selection.role.is_none_or(|role| role == "tool");
     const TOOL_ROWS: &str = "SELECT sort_order,sequence,id,label,size,chunked,
-                    EXISTS(SELECT 1 FROM deepseek_code_tool_call_origins o WHERE o.tool_call_id=s.id),materialized,recovery
+                    EXISTS(SELECT 1 FROM deepseek_code_tool_call_origins o WHERE o.tool_call_id=s.id),materialized,recovery,
+                    (SELECT i.size FROM deepseek_code_context_search_sources i WHERE i.kind='input' AND i.id=s.id)
              FROM deepseek_code_context_search_sources s INDEXED BY context_search_order WHERE kind='tool' AND owner=?1";
     const TOOL_ORDER: &str = "ORDER BY sort_order DESC,sequence DESC LIMIT ?4";
     let mut tools = if tools_available {
@@ -250,21 +266,22 @@ fn read_page(
         let id: String = row.get(2)?;
         let role: String = row.get(3)?;
         let timestamp: String = row.get(4)?;
-        let mut location = |tool: Option<(String, String)>| -> Result<Location> {
+        let mut location = |tool: Option<(&str, &str, ToolPart)>| -> Result<Location> {
             let turn_id = turn
                 .query_row(params![id, session], |row| row.get(0))
                 .optional()?;
-            let (role, tool_name, tool_call_id) = match tool {
-                Some((name, id)) => ("tool".to_owned(), Some(name), Some(id)),
-                None => (role.clone(), None, None),
-            };
             Ok(Location {
                 message_id: id.clone(),
                 turn_id,
                 timestamp: timestamp.clone(),
-                role,
-                tool_name,
-                tool_call_id,
+                role: if tool.is_some() {
+                    "tool".into()
+                } else {
+                    role.clone()
+                },
+                tool_name: tool.map(|(name, _, _)| name.to_owned()),
+                tool_call_id: tool.map(|(_, id, _)| id.to_owned()),
+                part: tool.map(|(_, _, part)| part),
             })
         };
 
@@ -285,25 +302,23 @@ fn read_page(
                     order: tool.get(0)?,
                     sequence: tool.get(1)?,
                 };
-                let offset = match start {
-                    Part::Tool {
-                        key: anchor,
-                        offset,
-                    } if &key == anchor => *offset,
-                    _ => 0,
+                let (resume, offset) = match start {
+                    Part::Tool { key: anchor, part, offset } if &key == anchor => (*part, *offset),
+                    _ => (ToolPart::Output, 0),
                 };
-                let position = || Position {
+                let position = |part| Position {
                     message: message.clone(),
                     part: Part::Tool {
                         key: key.clone(),
-                        offset,
+                        part,
+                        offset: if part == resume { offset } else { 0 },
                     },
                 };
-                if !page.visit_row(conn, position) {
+                if !page.visit_row(conn, || position(resume)) {
                     return Ok(());
                 }
                 let name: String = tool.get(3)?;
-                if name == "ContextSearch"
+                if name.eq_ignore_ascii_case("ContextSearch")
                     || selection
                         .tool_name
                         .is_some_and(|filter| !name.eq_ignore_ascii_case(filter))
@@ -311,25 +326,29 @@ fn read_page(
                 {
                     continue;
                 }
-                let size: i64 = tool.get(4)?;
-                if size < 0 {
+                // Newest first within a call too. A cursor on the input must
+                // not replay its output, even when both contain the query.
+                let call: String = tool.get(2)?;
+                if resume == ToolPart::Output {
+                    let size: i64 = tool.get(4)?;
                     if size == -2 {
                         page.transcript.skipped_structured_sources += 1;
+                    } else if size >= 0 && !page.read_source(
+                        conn, session, size as usize, tool.get(5)?, tool.get(7)?, tool.get(8)?,
+                        position(ToolPart::Output), location(Some((&name, &call, ToolPart::Output)))?,
+                    )? {
+                        return Ok(());
                     }
-                    continue;
                 }
-                let location = location(Some((name, tool.get(2)?)))?;
-                if !page.read_source(
-                    conn,
-                    session,
-                    tool.get(4)?,
-                    tool.get(5)?,
-                    tool.get(7)?,
-                    tool.get(8)?,
-                    position(),
-                    location,
-                )? {
-                    return Ok(());
+                if let Some(size) = tool.get::<_, Option<usize>>(9)? {
+                    if (resume != ToolPart::Input
+                        && !page.visit_row(conn, || position(ToolPart::Input)))
+                        || !page.read_source(
+                            conn, session, size, true, 1, None,
+                            position(ToolPart::Input), location(Some((&name, &call, ToolPart::Input)))?,
+                        )? {
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -424,7 +443,8 @@ impl Page {
         location: Location,
     ) -> Result<bool> {
         let (kind, offset) = match position.part {
-            Part::Tool { offset, .. } => ("tool", offset),
+            Part::Tool { part: ToolPart::Input, offset, .. } => ("input", offset),
+            Part::Tool { part: ToolPart::Output, offset, .. } => ("tool", offset),
             Part::Text { offset } => ("message", offset),
             Part::Start => unreachable!("source has a selected part"),
         };
@@ -524,8 +544,9 @@ impl Page {
         if truncated {
             let offset = start + end;
             let part = match &position.part {
-                Part::Tool { key, .. } => Part::Tool {
+                Part::Tool { key, part, .. } => Part::Tool {
                     key: key.clone(),
+                    part: *part,
                     offset,
                 },
                 Part::Text { .. } => Part::Text { offset },

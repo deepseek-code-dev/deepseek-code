@@ -4,7 +4,7 @@ use super::*;
 /// Give every call in one response a distinct provider id, even when a
 /// provider repeats or omits the raw id. Both sides of the outgoing
 /// call/result pair use this canonical id.
-pub(super) fn canonical_provider_id(
+pub(crate) fn canonical_provider_id(
     raw: &str,
     used: &mut std::collections::HashSet<String>,
     ordinal: usize,

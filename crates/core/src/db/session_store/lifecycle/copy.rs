@@ -592,9 +592,11 @@ impl Copier<'_> {
                     self.mapped("tool", &old_tool)?,
                     self.mapped("request", &old_req)?,
                 ) {
-                    self.dst.execute(
-                        "UPDATE deepseek_code_tool_calls SET request_id=?1 WHERE id=?2",
-                        [&new_req, &new_tool],
+                    message_repo::set_tool_call_request_link(
+                        self.dst,
+                        &new_tool,
+                        Some(&new_req),
+                        None,
                     )?;
                 }
             }

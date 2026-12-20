@@ -4,6 +4,9 @@
 use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, DatabaseName};
 
+mod inputs;
+pub(super) use inputs::index_request_inputs;
+
 pub(super) const BLOCK: usize = 64 * 1024;
 pub(super) const PROJECTED_TOOLS: [&str; 6] =
     ["Bash", "Read", "Write", "Edit", "MultiEdit", "ApplyPatch"];
@@ -182,6 +185,22 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
              CREATE TRIGGER context_search_{base}_delete AFTER DELETE ON {table} BEGIN {old} END;"
         ))?;
     }
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER IF NOT EXISTS context_search_input_unlink
+         AFTER UPDATE OF id,message_id,name,request_id,provider_call_id ON {t_tool_calls}
+         WHEN (OLD.id,OLD.message_id,OLD.name,OLD.request_id,OLD.provider_call_id)
+           IS NOT (NEW.id,NEW.message_id,NEW.name,NEW.request_id,NEW.provider_call_id)
+         BEGIN DELETE FROM {t_sources} WHERE kind='input' AND id=OLD.id; END;
+         CREATE TRIGGER IF NOT EXISTS context_search_input_delete AFTER DELETE ON {t_tool_calls}
+         BEGIN DELETE FROM {t_sources} WHERE kind='input' AND id=OLD.id; END;
+         CREATE TRIGGER IF NOT EXISTS context_search_input_replace AFTER INSERT ON {t_tool_calls}
+         BEGIN DELETE FROM {t_sources} WHERE kind='input' AND id=NEW.id; END;
+         CREATE TRIGGER IF NOT EXISTS context_search_input_response
+         AFTER UPDATE OF response_blocks_json ON {t_model_requests}
+         WHEN OLD.response_blocks_json IS NOT NEW.response_blocks_json
+         BEGIN DELETE FROM {t_sources} WHERE kind='input' AND id IN
+           (SELECT id FROM {t_tool_calls} WHERE request_id=OLD.id); END;"
+    ))?;
     conn.execute_batch(&format!(
         "CREATE TRIGGER invalidate_model_tool AFTER UPDATE OF output,name ON {t_tool_calls}
          WHEN (OLD.output IS NOT NEW.output OR OLD.name IS NOT NEW.name) AND NEW.model_checked IS OLD.model_checked AND NEW.model_output IS OLD.model_output AND NEW.model_search IS OLD.model_search AND NEW.model_recovery IS OLD.model_recovery
