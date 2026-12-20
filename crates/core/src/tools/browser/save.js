@@ -1,16 +1,29 @@
 return await page.evaluate(async ({ origin, selector, publicKey }) => {
-  if (window !== window.top || location.origin !== origin || !crypto.subtle) return null;
+  const refuse = refused => ({ refused });
+  if (window !== window.top || location.origin !== origin || !crypto.subtle) return refuse('origin');
   const matches = document.querySelectorAll(selector);
-  if (matches.length !== 1) return null;
+  if (matches.length !== 1) return refuse('selector');
   const el = matches[0];
-  if (!el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return null;
-  const input = el.matches('input, textarea') && el.readOnly && ['text', 'textarea'].includes(el.type);
-  if (!input && !el.matches('code, pre')) return null;
-  const value = input ? el.value : el.innerText.trim();
-  if (!value || value.length > 65536 || value.includes('\0')) return null;
+  if (!el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return refuse('hidden');
+  let value;
+  if (el.matches('input, textarea')) {
+    if (!el.readOnly || !['text', 'textarea'].includes(el.type)) return refuse('editable');
+    value = el.value;
+  } else if (el.matches('code, pre')) {
+    value = el.innerText.trim();
+  } else {
+    // Some consoles show the secret in a plain element. Take it only when the
+    // element holds one word and nothing else, so a wide selector cannot pass.
+    if (el.isContentEditable) return refuse('editable');
+    value = el.innerText.trim();
+    if (el.childElementCount || !/^\S+$/.test(value)) return refuse('text');
+  }
+  if (!value || value.length > 65536 || value.includes('\0')) return refuse('text');
+  // A hidden value is drawn as stars or dots, sometimes with its ends in clear.
+  if (/[*\u2022\u25cf\u2b24\u2219\u00b7\u2217\uff0a]{3,}/.test(value)) return refuse('masked');
   const bytes = new TextEncoder().encode(value);
   try {
-    if (bytes.length > 65536) return null;
+    if (bytes.length > 65536) return refuse('text');
     const curve = { name: 'ECDH', namedCurve: 'P-256' };
     const pair = await crypto.subtle.generateKey(curve, false, ['deriveBits']);
     const peer = await crypto.subtle.importKey('raw', Uint8Array.from(atob(publicKey), c => c.charCodeAt(0)), curve, false, []);

@@ -68,7 +68,9 @@ verifying issuance by a non-secret indicator on a trusted HTTPS page:
 This is a DCL operation, not a dsb method. Only `description` may be added.
 It reuses an active bound loopback task without startup, navigation or retry.
 The fixed script checks the top-level origin and one visible read-only text
-input, read-only textarea, `code` or `pre`. It seals the value in the page
+input, read-only textarea, `code`, `pre`, or a plain element that holds nothing
+but one word. It refuses a masked value (`****`, `••••`) and says which check
+failed. It seals the value in the page
 with an ephemeral P-256 exchange and AES-GCM before returning through dsb.
 The host decrypts and inserts a new field without overwriting an existing one.
 Only the reference and binding are returned. Neither the selector nor encryption

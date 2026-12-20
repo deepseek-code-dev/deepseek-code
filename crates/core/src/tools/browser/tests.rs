@@ -57,7 +57,12 @@ pub(crate) async fn mock() -> (Backend, Calls) {
         assert_eq!(body["method"], "run_script");
         let data = match body["params"]["code"].as_str().unwrap() {
             include_str!("save.js") => {
-                let result = encrypted_fixture(&body["params"]["args"]);
+                let args = &body["params"]["args"];
+                let result = match args["selector"].as_str() {
+                    Some("#masked") => json!({"refused":"masked"}),
+                    Some("#spoof") => json!({"refused":"issued-fixture"}),
+                    _ => encrypted_fixture(args),
+                };
                 json!({"result":result,"logs":["issued-fixture".repeat(1000)]})
             }
             // Only known flags may pass. The rest stands for page text.
@@ -320,6 +325,15 @@ async fn vault_save_requires_bound_page_and_authenticated_ciphertext() -> Result
         let err = b.execute(root, "V", &input).await.unwrap_err();
         assert!(!format!("{err:#}").contains("issued-fixture"));
         assert!(vault.list()?.is_empty());
+        for (selector, reason) in [
+            ("#masked", "value is masked"),
+            ("#spoof", "Vault save failed"),
+        ] {
+            input["args"]["selector"] = json!(selector);
+            let error = format!("{:#}", b.execute(root, "V", &input).await.unwrap_err());
+            assert!(error.contains(reason), "{error}");
+            assert!(!error.contains("issued-fixture"));
+        }
         input["args"]["selector"] = json!("#new");
         let saved = b.execute(root, "V", &input).await?;
         assert_eq!(saved, format!("Saved vault://demo/token\n{}", bound(72)));
@@ -330,7 +344,7 @@ async fn vault_save_requires_bound_page_and_authenticated_ciphertext() -> Result
     })
     .await?;
     let calls = calls.lock().unwrap();
-    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.len(), 4);
     for call in calls.iter() {
         assert_eq!(call["params"]["sensitive"], true);
         assert_eq!(call["params"]["state"], false);

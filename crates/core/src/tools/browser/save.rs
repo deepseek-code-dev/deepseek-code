@@ -42,6 +42,22 @@ fn decrypt(private: agreement::EphemeralPrivateKey, result: &Value) -> Option<Ze
     Some(Zeroizing::new(std::str::from_utf8(plain).ok()?.to_owned()))
 }
 
+/// What the fixed script may say about a field it did not take. The page could
+/// put anything in its reply, so only these words are passed on.
+fn refusal(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "origin" => "the page is not at the given HTTPS origin",
+        "selector" => "the selector must match exactly one element",
+        "hidden" => "the matched element is not visible",
+        "masked" => "the value is masked; reveal it on the page first",
+        "editable" => {
+            "the matched field can be edited; use the read-only field that shows the new value"
+        }
+        "text" => "the matched element must hold only the value, as one word or in a code block",
+        _ => return None,
+    })
+}
+
 impl Backend {
     pub(super) async fn save_to_vault(
         &self,
@@ -105,7 +121,11 @@ impl Backend {
         if reply["ok"] != true {
             return Err(failure(script_failure(&reply), FAILED));
         }
-        let value = decrypt(private, &reply["data"]["result"]).context(FAILED)?;
+        let result = &reply["data"]["result"];
+        if let Some(reason) = result["refused"].as_str().and_then(refusal) {
+            anyhow::bail!("Vault save failed: {reason}. Nothing was saved");
+        }
+        let value = decrypt(private, result).context(FAILED)?;
         self.vault_access()?
             .vault()
             .insert_field(&name, &field, value)
