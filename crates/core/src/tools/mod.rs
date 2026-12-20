@@ -11,6 +11,7 @@ use tokio::process::Command;
 use tokio::sync::RwLock;
 
 pub(crate) mod base64_collapse;
+pub(crate) mod command_kind;
 pub(crate) mod bash_spill;
 pub(crate) mod browser;
 pub(crate) mod brush_mcp;
@@ -300,7 +301,7 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {
                     "command": { "description": "Supply the script in the syntax of the selected shell.", "type": "string" },
-                    "timeout": { "description": "Allow 1–600000 ms for a foreground wait (default 120000 ms) or 1–86400000 ms for a background run (unlimited by default).", "type": "number", "minimum": 1, "maximum": 86400000 },
+                    "timeout": { "description": "Allow 1–600000 ms for a foreground wait (default 120000 ms; uploads and downloads move to the background after 30000 ms) or 1–86400000 ms for a background run (unlimited by default).", "type": "number", "minimum": 1, "maximum": 86400000 },
                     "description": { "description": "Give the command a short label for the user, such as “Check archive integrity”.", "type": "string" },
                     "run_in_background": { "description": "Enable this to get a managed task ID immediately (default false).", "type": "boolean" },
                     "interaction": { "description": "For background input via TaskInput, choose pipe on Unix or pty on Linux or Windows (default closed stdin).", "type": "string", "enum": ["pipe", "pty"] },
@@ -928,6 +929,9 @@ fn same_directory(a: &str, b: &str) -> bool {
         _ => normalize_path_for_compare(a) == normalize_path_for_compare(b),
     }
 }
+
+/// How long a file transfer may hold the foreground, whatever timeout it asks for.
+const TRANSFER_FOREGROUND_MS: u64 = 30_000;
 
 /// Internal field on an engine-run foreground `Bash` result naming the shell
 /// directory when the command began with a redundant `cd` into it. The tool
@@ -2094,9 +2098,23 @@ pub(crate) async fn tool_bash_async(
         );
         timeout_ms
     };
+    let pinned = bash_process::OBSERVATION.try_with(|_| ()).is_ok();
+    // A long transfer goes on in the background, where the user can follow it
+    // and the model can do other work. Vault access ends with the foreground
+    // call, so a command that uses it has to finish there.
+    let timeout_ms = if !background
+        && !detach
+        && !pinned
+        && background_shell::has_managed_session()
+        && !command.contains("vault")
+        && command_kind::is_file_transfer(command)
+    {
+        timeout_ms.min(TRANSFER_FOREGROUND_MS)
+    } else {
+        timeout_ms
+    };
     let timeout = std::time::Duration::from_millis(timeout_ms);
     let settings = background_shell::shell_settings()?;
-    let pinned = bash_process::OBSERVATION.try_with(|_| ()).is_ok();
     // Built-in brush serves plain commands. A PTY needs a real shell as its
     // session leader and a pinned test command a real process tree to
     // observe, so when brush is only the default those use Bash.

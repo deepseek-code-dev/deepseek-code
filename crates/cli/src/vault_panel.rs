@@ -497,21 +497,27 @@ impl Panel {
                 if rows.is_empty() {
                     rows.push("No credentials".into());
                 }
-                "↑↓ select · H audit · L lock all · Lock and unlock here to edit · Esc close"
+                "↑↓ select · C copy · H audit · L lock all · Lock and unlock here to edit · Esc close"
             } else if rows.is_empty() {
                 rows.push("+ Add credential".into());
                 "Enter add · H audit · L lock · Esc close"
             } else {
-                "↑↓ select · Enter edit · A add · D delete · H audit · L lock · Esc close"
+                "↑↓ select · Enter edit · C copy · A add · D delete · H audit · L lock · Esc close"
             };
             index = index.min(rows.len() - 1);
+            let mut notice = None;
             loop {
                 let title = if vault.is_peer() {
                     "Credentials · Shared until reboot or lock (L locks all)"
                 } else {
                     "Credentials"
                 };
-                let Some(event) = self.next(title, &rows, (index, 0), &[WARNING, actions])? else {
+                let Some(event) = self.next(
+                    title,
+                    &rows,
+                    (index, 0),
+                    &[notice.take().as_deref().unwrap_or(WARNING), actions],
+                )? else {
                     return Ok(());
                 };
                 let Event::Key(key) = event else { continue };
@@ -534,6 +540,9 @@ impl Panel {
                     KeyCode::Char('d' | 'D') if !entries.is_empty() => {
                         self.delete(vault, &entries[index])?;
                         break;
+                    }
+                    KeyCode::Char('c' | 'C') if !entries.is_empty() => {
+                        notice = self.copy(vault, &entries[index])?;
                     }
                     KeyCode::Char('h' | 'H') => {
                         let mut audit = vault.audit()?;
@@ -561,6 +570,37 @@ impl Panel {
                 }
             }
         }
+    }
+
+    /// Puts one field on the clipboard. The value is never drawn.
+    fn copy(&mut self, vault: &Vault, entry: &Entry) -> Result<Option<String>> {
+        let mut index = 0;
+        while entry.fields.len() > 1 {
+            let Some(event) = self.next(
+                &format!("Copy from {}", entry.name),
+                &entry.fields,
+                (index, 0),
+                &["↑↓ select · Enter copy · Esc back"],
+            )?
+            else {
+                return Ok(None);
+            };
+            let Event::Key(key) = event else { continue };
+            match key.code {
+                KeyCode::Up => index = index.saturating_sub(1),
+                KeyCode::Down => index = (index + 1).min(entry.fields.len() - 1),
+                KeyCode::Enter => break,
+                _ => {}
+            }
+        }
+        let Some(field) = entry.fields.get(index) else {
+            return Ok(None);
+        };
+        let copied = copy_field(vault, &entry.name, field, crate::extended_commands::copy_text);
+        Ok(Some(match copied {
+            Ok(()) => format!("Copied {field}. Clear the clipboard after use."),
+            Err(message) => message.into(),
+        }))
     }
 
     fn add(&mut self, vault: &Vault, name: Option<&str>) -> Result<()> {
@@ -638,6 +678,18 @@ impl Panel {
         }
         Ok(())
     }
+}
+
+fn copy_field(
+    vault: &Vault,
+    name: &str,
+    field: &str,
+    copy: impl FnOnce(&str) -> Result<()>,
+) -> Result<(), &'static str> {
+    let value = vault
+        .resolve_field(name, field)
+        .map_err(|_| "Not copied. The credential is disabled, expired or locked.")?;
+    copy(&value).map_err(|_| "Not copied. No clipboard is available in this terminal.")
 }
 
 fn masked_input(label: &str, text: &str, focused: bool) -> String {

@@ -4,9 +4,11 @@ use anyhow::{bail, Context};
 use deepseek_code_vault::{valid_name, Zeroizing};
 
 pub(super) const NAME: &str = "dc-vault";
-const HELP: &str = "dc-vault status | list [NAME] | get NAME FIELD | exists NAME [FIELD] | audit [NAME]  [--json]\ndc-vault set NAME FIELD --stdin (pipe only, no overwrite)\ndc-vault run [--env-file FILE] -- PROGRAM [ARGS...]\nget prints only a vault://NAME/FIELD reference. Use /vault locally to edit credentials.";
+const HELP: &str = "dc-vault status | list [NAME] | get NAME FIELD | exists NAME [FIELD] | audit [NAME]  [--json]\ndc-vault set NAME FIELD --stdin (pipe only, no overwrite)\ndc-vault generate NAME FIELD [--length N] (random password, prints only its reference)\ndc-vault run [--env-file FILE] -- PROGRAM [ARGS...]\nget prints only a vault://NAME/FIELD reference. Use /vault locally to edit credentials.";
 const SET_FAILED: &str =
     "Cannot insert Vault field. Use a pipe and a new field in an unlocked Vault.";
+const GENERATE_FAILED: &str =
+    "Cannot save a new password. Use a new field in an unlocked Vault and a length of 12 to 128.";
 const FIELD_LIMIT: usize = 65536;
 const LOCAL: &str = "No Vault access in this call; lock state unknown. A locked Vault can route even an interactive prompt to a worker. After unlocking, submit a new foreground Brush request.";
 const STANDALONE: &str = "This separate process cannot reach the session's Vault; that says nothing about its lock state. Run `dc-vault` directly by name in the built-in shell, not through a path or another program.";
@@ -72,6 +74,17 @@ fn read_value(pipe: impl Read) -> Result<Zeroizing<String>> {
     Ok(Zeroizing::new(value.to_owned()))
 }
 
+fn insert(launcher: &LaunchMode, name: &str, field: &str, value: Zeroizing<String>) -> Result<()> {
+    match launcher {
+        LaunchMode::Sandboxed(client) => client.insert_field(name, field, value),
+        LaunchMode::Embedded(_) => vault::current()
+            .context(LOCAL)?
+            .vault()
+            .insert_field(name, field, value),
+        LaunchMode::Standalone => bail!(STANDALONE),
+    }
+}
+
 impl ParseArgs for DcVault {
     fn content(_: &str, _: ContentType, _: &ContentOptions) -> Result<String, brush_core::Error> {
         Ok(HELP.into())
@@ -122,7 +135,7 @@ impl DcVault {
             return Ok(ExecutionResult::success());
         }
         let launcher = &context.shell.process_launcher().mode;
-        if verb != "run" && verb != "set" {
+        if !matches!(verb.as_str(), "run" | "set" | "generate") {
             let (text, status) = match launcher {
                 LaunchMode::Sandboxed(client) => client.query(&self.0)?,
                 LaunchMode::Embedded(_) => {
@@ -138,6 +151,23 @@ impl DcVault {
         }
         if matches!(launcher, LaunchMode::Embedded(_)) && vault::current().is_none() {
             bail!(LOCAL);
+        }
+        if verb == "generate" {
+            let (name, field, length) = match args {
+                [name, field] => (name, field, 24),
+                [name, field, flag, length] if flag == "--length" => {
+                    (name, field, length.parse().context(GENERATE_FAILED)?)
+                }
+                _ => bail!(HELP),
+            };
+            if ![name, field].iter().all(|s| valid_name(s) && !s.starts_with("--")) {
+                bail!(GENERATE_FAILED);
+            }
+            let value = deepseek_code_vault::generate_password(length)
+                .map_err(|_| anyhow!(GENERATE_FAILED))?;
+            insert(launcher, name, field, value).map_err(|_| anyhow!(GENERATE_FAILED))?;
+            writeln!(context.stdout(), "vault://{name}/{field}")?;
+            return Ok(ExecutionResult::success());
         }
         if verb == "set" {
             let [name, field, flag] = args else {
@@ -166,15 +196,7 @@ impl DcVault {
                 .map_err(|_| anyhow!(SET_FAILED))?
                 .map_err(|_| anyhow!(SET_FAILED))?;
             // A pending pipe read must not keep a foreground capability alive.
-            match launcher {
-                LaunchMode::Sandboxed(client) => client.insert_field(name, field, value),
-                LaunchMode::Embedded(_) => vault::current()
-                    .context(LOCAL)?
-                    .vault()
-                    .insert_field(name, field, value),
-                LaunchMode::Standalone => bail!(STANDALONE),
-            }
-            .map_err(|_| anyhow!(SET_FAILED))?;
+            insert(launcher, name, field, value).map_err(|_| anyhow!(SET_FAILED))?;
             writeln!(context.stdout(), "vault://{name}/{field}")?;
             return Ok(ExecutionResult::success());
         }
@@ -278,6 +300,43 @@ mod tests {
             let out = run("/bin/cat input | dc-vault set new token --stdin").await?;
             assert_ne!(out.exit_code, 0);
             assert!(out.stdout.is_empty() && !out.stderr.contains("fixture-"));
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn vault_generate_saves_a_password_and_prints_only_its_reference() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path())?;
+        vault.initialize(Some("mock passphrase"))?;
+        let run = |cmd| execute(cmd, dir.path(), Duration::from_secs(6), None);
+        assert_ne!(run("dc-vault generate zip password").await?.exit_code, 0);
+        vault::scope(Some(vault.clone()), async {
+            let out = run("dc-vault generate zip password && dc-vault generate zip long --length 64").await?;
+            assert_eq!(out.exit_code, 0, "{}", out.stderr);
+            assert_eq!(out.stdout, "vault://zip/password\nvault://zip/long\n");
+            let value = |field| vault::current().unwrap().expand(&format!("vault://zip/{field}"));
+            let first = value("password")?;
+            assert!(first.len() == 24 && first.bytes().all(|b| b.is_ascii_alphanumeric()));
+            assert_eq!(value("long")?.len(), 64);
+            // A program gets the value inside one argument, as `7z -p` needs it.
+            let out = run("/bin/sh -c 'test \"$1\" != \"${1#-p}\" && printf %s \"${#1}\"' sh -pvault://zip/password").await?;
+            assert_eq!(out.stdout, "26", "{}", out.stderr);
+            for invalid in [
+                "dc-vault generate zip password",
+                "dc-vault generate zip short --length 4",
+                "dc-vault generate zip huge --length 4096",
+                "dc-vault generate bad/name password",
+                "dc-vault generate zip",
+            ] {
+                let out = run(invalid).await?;
+                assert_ne!(out.exit_code, 0, "{invalid}");
+                assert!(out.stdout.is_empty(), "{invalid}");
+            }
+            assert_eq!(value("password")?, first);
+            vault.lock();
+            assert_ne!(run("dc-vault generate other password").await?.exit_code, 0);
             Ok(())
         })
         .await

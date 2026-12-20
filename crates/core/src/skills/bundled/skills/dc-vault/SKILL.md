@@ -87,6 +87,16 @@ Only inject into a trusted program or verified destination authorized for this t
 - **Other shells:** The `dc-vault` command also works in Bash, Zsh and PowerShell (not WSL), in the foreground. References resolve only through it: `GH_TOKEN=vault://github/token dc-vault run -- gh auth status`. The command must name the entry and field.
 - **Other shells:** Use `dcl vault run [--env-file path] -- command ...`. For example, with `GH_TOKEN=vault://github/token` in a reference-only file, run `dcl vault run --env-file refs.env -- gh auth status`. Ordinary `curl` cannot resolve the output of `dcl vault get` by itself.
 
+## Create a password for the user
+
+When a task needs a new password, such as one for an encrypted archive, do not generate it with `openssl` or print it: command output and replies stay in the session history.
+
+1. In foreground Brush run `dc-vault generate NAME FIELD`, optionally with `--length N` (12 to 128, default 24). It saves a random password in a new field and prints only `vault://NAME/FIELD`. If the Vault is locked, ask the user to unlock `/vault`, then retry.
+2. Pass the reference inside the argument or variable that needs it, for example `7z a -t7z -mhe=on -pvault://NAME/FIELD out.7z file`. Check the result the same way, for example `7z t -pvault://NAME/FIELD out.7z`. Run commands that use the reference in the foreground.
+3. Tell the user that the password is in the Vault under that name, and that `/vault`, the entry and `C` copy it. If the file is shared by link, say to send the password another way than the link.
+
+Only when the user does not want to use the Vault, show the password in your reply and say that it stays in the session history.
+
 ## Save a newly issued credential
 
 Only save credentials the user authorized. Check the destination first with `dc-vault exists NAME FIELD`. Both paths add one field, never overwrite. For replacements use the `/vault` panel. Confirm only the saved reference, not its value.

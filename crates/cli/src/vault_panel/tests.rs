@@ -382,3 +382,25 @@ fn edit_preserves_blank_values_by_name_and_only_saves_remaining_fields() -> Resu
     assert!(vault.list()?.is_empty());
     Ok(())
 }
+
+#[test]
+fn copying_a_field_respects_disabled_credentials_and_reports_no_value() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vault = Vault::open(dir.path())?;
+    vault.initialize(Some("mock passphrase"))?;
+    vault.insert_field("zip", "password", Zeroizing::new("fixture-secret".into()))?;
+    let mut copied = String::new();
+    copy_field(&vault, "zip", "password", |text| {
+        copied = text.into();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(copied, "fixture-secret");
+    let failed = copy_field(&vault, "zip", "password", |text| anyhow::bail!("{text}")).unwrap_err();
+    assert!(failed.contains("No clipboard") && !failed.contains("fixture"));
+    let mut entry = vault.list()?.remove(0);
+    entry.enabled = false;
+    vault.save(&entry, &Fields::new())?;
+    assert!(copy_field(&vault, "zip", "password", |_| unreachable!()).is_err());
+    Ok(())
+}

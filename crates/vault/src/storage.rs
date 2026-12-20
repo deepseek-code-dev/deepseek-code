@@ -57,6 +57,21 @@ pub(super) fn random<const N: usize>() -> Result<[u8; N]> {
     Ok(bytes)
 }
 
+/// A random password of letters and digits, safe in any shell or form.
+pub fn generate_password(length: usize) -> Result<Zeroizing<String>> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    ensure!((12..=128).contains(&length), "Unsupported password length");
+    let mut text = Zeroizing::new(String::with_capacity(length));
+    while text.len() < length {
+        // Skip the bytes that would make some characters more likely.
+        let byte = random::<1>()?[0] as usize;
+        if byte < 256 / ALPHABET.len() * ALPHABET.len() {
+            text.push(ALPHABET[byte % ALPHABET.len()] as char);
+        }
+    }
+    Ok(text)
+}
+
 fn derive(password: &str, salt: &[u8]) -> Result<Key> {
     let mut key = Key::default();
     let params = Params::new(64 * 1024, 3, 1, Some(32)).expect("valid Argon2id parameters");
@@ -677,7 +692,8 @@ impl Vault {
         Ok(lines)
     }
 
-    pub(crate) fn resolve_field(&self, name: &str, field: &str) -> Result<Zeroizing<String>> {
+    /// The value of an enabled, unexpired field. Logged as a use.
+    pub fn resolve_field(&self, name: &str, field: &str) -> Result<Zeroizing<String>> {
         ensure!(valid_name(name) && valid_name(field), "Invalid Vault name");
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(peer) = &self.peer {

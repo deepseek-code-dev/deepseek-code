@@ -20,7 +20,7 @@ fn direct_query(command: &str) -> bool {
     args.iter().all(|s| valid_name(s) && !s.starts_with("--"))
         && matches!(
             (verb, args.len()),
-            (Some("list" | "audit"), 0 | 1) | (Some("get"), 2) | (Some("exists"), 1 | 2)
+            (Some("list" | "audit"), 0 | 1) | (Some("get" | "generate"), 2) | (Some("exists"), 1 | 2)
         )
 }
 

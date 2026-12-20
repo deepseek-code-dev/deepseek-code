@@ -3611,6 +3611,38 @@ setInterval(() => {}, 10000);
         );
     }
 
+    /// An upload leaves the foreground early although the model allowed ten minutes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_long_transfer_moves_to_the_background_before_its_own_timeout() {
+        crate::config::OrchestrationConfig::init_global().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let session = uuid::Uuid::new_v4().to_string();
+        let script = root.path().join("rsync");
+        std::fs::write(&script, "#!/bin/sh\necho started\nsleep 32\necho sent\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let moved = scope(
+            Some((root.path().into(), session.clone())),
+            crate::tools::tool_bash_async(
+                json!({"command": "./rsync a host:b", "shell": "brush", "timeout": 600_000}),
+                &root.path().to_string_lossy(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(moved["timed_out_to_background"], true, "{moved}");
+        assert_eq!(moved["timeout_ms"], 30_000, "{moved}");
+        assert!(mentions(&moved, "stdout", "started"), "{moved}");
+        let id = moved["task_id"].as_str().unwrap();
+        let finished = wait_until(root.path(), &session, id, "transfer", |value| {
+            value["status"] != "running"
+        })
+        .await;
+        assert_eq!(finished["status"], "completed", "{finished}");
+        assert!(mentions(&finished, "stdout", "sent"), "{finished}");
+    }
+
     /// The foreground timeout hands the still-running process to the model as
     /// a background task instead of killing it.
     #[tokio::test]

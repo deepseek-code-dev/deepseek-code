@@ -52,6 +52,8 @@ pub(super) struct ShellTurn {
     pub(super) foreground_bash: usize,
     /// Foreground `Bash` calls that only read or search files.
     pub(super) read_only_bash: usize,
+    /// The turn's only call is a `Bash` lookup: a read, a help page, a listing.
+    pub(super) single_query: bool,
     pub(super) alternatives: ReadAlternatives,
 }
 
@@ -70,6 +72,10 @@ impl ShellTurn {
             calls: calls.len(),
             foreground_bash: count_foreground_bash_calls(calls),
             read_only_bash,
+            single_query: matches!(calls, [call] if is_foreground_bash_call(&call.name, &call.input)
+                && call.input["command"]
+                    .as_str()
+                    .is_some_and(crate::tools::command_kind::is_query)),
             alternatives: if read_only_bash > 0 {
                 alternatives()
             } else {
@@ -79,7 +85,7 @@ impl ShellTurn {
     }
 
     fn single_read_only_bash(&self) -> bool {
-        self.calls == 1 && self.read_only_bash == 1
+        self.single_query || (self.calls == 1 && self.read_only_bash == 1)
     }
 }
 
