@@ -672,27 +672,15 @@ async fn run(cli: &mut Cli) -> Result<()> {
     }) = &cli.command
     {
         if paths.data_dir.join("global.db").is_file() || paths.data_dir.join("sessions").is_dir() {
-            let outcome = paths.layout().migrate_if_needed()?;
-            if !outcome.warnings.is_empty() {
-                eprintln!(
-                    "Data layout warning: unexpected entries remain in {}: {}",
-                    paths.data_dir.display(),
-                    outcome.warnings.join(", ")
-                );
-            }
+            paths.layout().migrate_if_needed()?;
         }
         return session_export::run(&paths.data_dir, id, output.as_deref());
     }
     // The layout must be settled before logs, resource samples or databases are
     // opened: every one of them writes into a category directory.
-    let outcome = paths.layout().migrate_if_needed()?;
-    if !outcome.warnings.is_empty() {
-        eprintln!(
-            "Data layout warning: unexpected entries remain in {}: {}",
-            paths.data_dir.display(),
-            outcome.warnings.join(", ")
-        );
-    }
+    // Unknown root entries stay where they are. `/doctor` lists them; a line on
+    // every start would end up in the output of each tool that runs dcl.
+    paths.layout().migrate_if_needed()?;
     // The coordination root resolves against the launch directory, before `-C`,
     // and the same absolute root is exported for every host child later.
     let launch_cwd = std::env::current_dir().ok();
