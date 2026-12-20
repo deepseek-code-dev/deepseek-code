@@ -389,6 +389,16 @@ pub(crate) async fn prepare_child_session(
         }
     };
 
+    // A child in the parent's own folder also works in the folders the parent
+    // was given. One in a worktree or another folder stays there.
+    let parent_folder = canonical_directory(&spawn.parent_workspace)?;
+    if !resumed && !spawn.fork && requested_workspace.as_ref() == Some(&parent_folder) {
+        context
+            .db
+            .select_session(&session_id)?
+            .inherit_added_folders(&spawn.parent_session_id, &parent_folder)?;
+    }
+
     if let Some(definition) = &definition {
         if !resumed {
             context.db.open_session(&session_id)?.write(|w| {
@@ -710,6 +720,22 @@ pub(crate) fn child_cli_arguments(
     permission_mode: &str,
     data_dir: &Path,
 ) -> (Vec<String>, Vec<(String, String)>) {
+    child_arguments(
+        provider,
+        model_selector,
+        permission_mode,
+        crate::permissions::full_access(),
+        data_dir,
+    )
+}
+
+fn child_arguments(
+    provider: &ResolvedProvider,
+    model_selector: &str,
+    permission_mode: &str,
+    full_access: bool,
+    data_dir: &Path,
+) -> (Vec<String>, Vec<(String, String)>) {
     let mut arguments = vec![
         "--data-dir".to_owned(),
         data_dir.to_string_lossy().into_owned(),
@@ -720,6 +746,11 @@ pub(crate) fn child_cli_arguments(
         "--permission-mode".into(),
         permission_mode.to_owned(),
     ];
+    // Bypass alone keeps the sandbox and the workspace boundary, so a child of
+    // a Full Access session could not do the work it is given.
+    if full_access && permission_mode == "bypass" {
+        arguments.push("--full-access".into());
+    }
     arguments.extend(provider.provider.child_transport_arguments());
     let mut environment = vec![(
         background_sessions::WORKER_MODEL_ENV.to_owned(),
@@ -1232,6 +1263,66 @@ mod tests {
         assert!(names.contains(&background_sessions::WORKER_MODEL_ENV));
         assert!(names.contains(&"DEEPSEEK_CODE_CHILD_API_KEY"));
         assert!(!names.contains(&background_sessions::WORKER_AUTO_ROUTE_ENV));
+    }
+
+    #[test]
+    fn a_child_gets_full_access_only_from_a_full_access_parent_in_bypass_mode() {
+        let has = |mode, full| {
+            child_arguments(&provider(), "fixture", mode, full, Path::new("/tmp/data"))
+                .0
+                .contains(&"--full-access".to_owned())
+        };
+        assert!(has("bypass", true));
+        assert!(!has("bypass", false));
+        for mode in ["ask", "auto", "plan", "accept-edits"] {
+            assert!(!has(mode, true), "{mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_child_in_the_parent_folder_inherits_the_added_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let [root, added, gone, other] = ["project", "added", "gone", "other"].map(|name| {
+            let path = temp.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            path.canonicalize().unwrap()
+        });
+        let context = service_context(&data);
+        let parent = SessionStore::new(context.db.clone())
+            .create(&root, "fixture", "fixture")
+            .unwrap();
+        for folder in [&added, &gone] {
+            crate::services::session_workspace::change(
+                &context.db, &parent, &root, &folder.to_string_lossy(), true,
+            )
+            .unwrap();
+        }
+        std::fs::remove_dir(&gone).unwrap();
+        let folders = |session: &str| -> Vec<PathBuf> {
+            crate::services::session_trust::inspect(&context.db, session)
+                .unwrap()
+                .folders
+                .iter()
+                .map(|folder| PathBuf::from(&folder.path))
+                .collect()
+        };
+        for (workspace, expected) in [
+            (root.clone(), vec![root.clone(), added.clone()]),
+            (other.clone(), vec![other.clone()]),
+        ] {
+            let mut request = spawn(&data, &parent, "inspect");
+            request.parent_workspace = root.clone();
+            request.workspace = ChildWorkspace::Directory(workspace);
+            request.executable_override = Some(quiet_executable());
+            let config = ChildLaunchConfig {
+                provider: provider(),
+                permission_mode: "bypass".into(),
+            };
+            let handle = spawn_child_session(config, request).await.unwrap();
+            assert_eq!(folders(&handle.session_id), expected);
+        }
+        assert_eq!(folders(&parent).len(), 3);
     }
 
     #[tokio::test]

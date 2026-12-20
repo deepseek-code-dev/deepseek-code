@@ -4,8 +4,8 @@ use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
 pub(super) fn definition() -> super::ToolDefinition {
-    super::ToolDefinition { summary: Some("Post a message to another agent or session queue".into()),name:"SendMessage".into(),description:"Post a message to another agent's or session's queue. to takes a teammate name, \"*\" for the team, or a `to` value from ListAgents. Messages are queued: a running recipient reads one at its next model boundary, an idle open session on its next turn, and a closed one when resumed. Messages for you arrive on their own; you never check an inbox. operation selects a team-protocol action (default send), such as shutdown_request, shutdown_response or plan_approval_response. Lead message with the point.".into(),input_schema:json!({"type":"object","properties":{
-        "to":{"description":"Recipient: a teammate name, \"*\" for your team, or the `to` value from a ListAgents row","type":"string","maxLength":300},
+    super::ToolDefinition { summary: Some("Post a message to another agent or session queue".into()),name:"SendMessage".into(),description:"Post a message to another agent's or session's queue. to takes a teammate name, \"*\" for the team (without a team: your running background agents), \"parent\" for the session that started you, or a `to` value from ListAgents. Messages are queued: a running recipient reads one at its next model boundary, an idle open session on its next turn, and a closed one when resumed. Messages for you arrive on their own; you never check an inbox. operation selects a team-protocol action (default send), such as shutdown_request, shutdown_response or plan_approval_response. Lead message with the point.".into(),input_schema:json!({"type":"object","properties":{
+        "to":{"description":"Recipient: a teammate name, \"*\" for your team or running background agents, \"parent\", or the `to` value from a ListAgents row","type":"string","maxLength":300},
         "summary":{"description":"Short label (5-10 words) shown only in your transcript; the recipient sees message.","type":"string","maxLength":200},
         "message":{"default":"","description":"Body text, or a structured team-protocol payload. The recipient sees the sender, delivery state and full text, so begin with one self-contained sentence.","type":["string","object"]},
         "notify_when_idle":{"description":"Not supported by this runtime yet; leave unset.","type":"boolean"},
@@ -130,6 +130,46 @@ fn delivery(result: &mut Value, active: bool, open: bool) {
     }
 }
 
+/// Sends one message to every background agent this session is running. One
+/// that ends meanwhile does not keep the others from getting it.
+fn broadcast_to_agents(
+    context: &crate::services::ServiceContext,
+    session: &str,
+    content: &str,
+) -> Result<Value> {
+    use crate::services::background_sessions as jobs;
+    let root = &context.paths.data_dir;
+    let sender = context.db.open_session(session)?;
+    let (mut messages, mut targets, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+    for job in jobs::owned_running_jobs(root, session)? {
+        if job.foreground || job.session_id == session {
+            continue;
+        }
+        let sent = jobs::owned_execution(root, &sender, &job).and_then(|target| {
+            sender.send_peer_message(&target, &uuid::Uuid::new_v4().to_string(), content)
+        });
+        match sent {
+            Ok(message) => {
+                messages.push(message);
+                targets.push(delivered(Some(&job.title), &job.session_id));
+            }
+            Err(error) => failed.push(json!({"to":job.session_id,"error":format!("{error:#}")})),
+        }
+    }
+    ensure!(
+        !targets.is_empty() || !failed.is_empty(),
+        "No running background agents to broadcast to"
+    );
+    Ok(json!({
+        "success":failed.is_empty(),
+        "broadcast":true,
+        "message":format!("Broadcast to {} background agent(s)", targets.len()),
+        "messages":messages,
+        "delivered":targets,
+        "failed":failed
+    }))
+}
+
 /// Live routing uses the private runtime DB; legacy cwd mail is explicitly separate.
 pub fn execute_live(
     context: &crate::services::ServiceContext,
@@ -149,8 +189,23 @@ pub fn execute_live(
             let Some(team) = teams::team_for_session(root, session)? else {
                 // Resolve only this sender's owned background task aliases.
                 let jobs = crate::services::background_sessions::owned_jobs(root, session)?;
+                if to == "*" {
+                    return broadcast_to_agents(context, session, &content);
+                }
+                use crate::db::session_store::WorkerDirectory as _;
+                let owner = if to == "parent" {
+                    let owner = context.db.child_owner(session)?;
+                    Some(owner.context("This session was not started by another one, so it has no parent")?)
+                } else {
+                    None
+                };
+                let to = owner.as_ref().map_or(to, |owner| owner.parent_session_id.as_str());
                 let alias = jobs.iter().find(|job| job.id == to);
                 let to = alias.map_or(to, |job| job.session_id.as_str());
+                ensure!(
+                    alias.is_some() || uuid::Uuid::parse_str(to).is_ok(),
+                    "Unknown recipient: {to}. Use \"parent\", \"*\" for your running background agents, or a `to` value from ListAgents"
+                );
                 let message = if let Some(job) = alias {
                     let sender = context.db.open_session(session)?;
                     let target = crate::services::background_sessions::owned_execution(root, &sender, job)?;
@@ -506,6 +561,36 @@ mod tests {
             serde_json::json!({"operation":"send","to":task,"message":"unowned"})
         )
         .is_err());
+        let send = |from: &str, to: &str| {
+            super::execute_live(
+                &context,
+                from,
+                serde_json::json!({"operation":"send","to":to,"message":"note"}),
+            )
+        };
+        // The agent above has ended, so nobody is left to hear a broadcast.
+        let error = send(&parent, "*").unwrap_err().to_string();
+        assert!(error.contains("No running background agents"), "{error}");
+        let error = send(&parent, "parent").unwrap_err().to_string();
+        assert!(error.contains("no parent"), "{error}");
+        let error = send(&parent, "reviewer").unwrap_err().to_string();
+        assert!(error.contains("Unknown recipient: reviewer"), "{error}");
+        let mut running = job.clone();
+        running.status = "running".into();
+        running.finished_ms = None;
+        running.exit_code = None;
+        running.supervisor_pid = Some(std::process::id());
+        running.started_ms = chrono::Utc::now().timestamp_millis() as u64;
+        running.heartbeat_ms = running.started_ms;
+        std::fs::write(
+            directory.join("state.json"),
+            serde_json::to_vec(&running).unwrap(),
+        )
+        .unwrap();
+        let broadcast = send(&parent, "*").unwrap();
+        assert_eq!(broadcast["delivered"][0]["session_id"], child, "{broadcast}");
+        assert_eq!(live::inbox(&context, &child, false).unwrap().len(), 2);
+        assert!(live::inbox(&context, &stranger, false).unwrap().is_empty());
         context.db.open_session(&child).unwrap().delete().unwrap();
         sessions
             .create_with_id(temp.path(), "fixture", "fixture", &child)

@@ -151,6 +151,12 @@ impl SessionRepository<'_> {
             crate::services::session_workspace::change_in(tx, id, base, target, add)
         })
     }
+    /// Gives this session the folders that were added to `parent`.
+    pub(crate) fn inherit_added_folders(&self, parent: &str, base: &Path) -> Result<()> {
+        self.update_workspace("inherit session folders", |tx, id| {
+            crate::services::session_workspace::inherit_in(tx, parent, id, base)
+        })
+    }
     pub(crate) fn inspect_project_trust(&self) -> Result<crate::db::project_repo::ProjectRow> {
         self.directory_snapshot(crate::services::session_trust::project)
     }

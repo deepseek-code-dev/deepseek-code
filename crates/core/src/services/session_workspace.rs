@@ -97,6 +97,36 @@ pub(crate) fn change_in(
     Ok(managed_workspace.unwrap_or_else(|| PathBuf::from(&folders[0])))
 }
 
+/// Adds the folders of `parent` after its main one. A folder that is gone is
+/// left out: it must not stop the child from starting.
+pub(crate) fn inherit_in(
+    tx: &rusqlite::Connection,
+    parent: &str,
+    id: &str,
+    base: &Path,
+) -> Result<()> {
+    // Read as stored: the checked lookup refuses the whole list when one folder
+    // is gone, so each folder is checked here instead.
+    let project = crate::db::conversation_repo::conversation_metadata(tx, parent)?
+        .and_then(|session| session.project_id);
+    let Some(project) = project
+        .map(|project| project_repo::get_project(tx, &project))
+        .transpose()?
+        .flatten()
+    else {
+        return Ok(());
+    };
+    for folder in project.folders.iter().skip(1) {
+        // Only the folder that was trusted, not one a link now leads to.
+        let path = Path::new(&folder.path);
+        if folder.trusted
+            && path.is_dir() && path.canonicalize().is_ok_and(|current| current == path) {
+            change_in(tx, id, base, path, true)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
