@@ -2,6 +2,7 @@
 use super::*;
 use crate::native_engine::{
     anthropic_client::{AnthropicClient, AnthropicContent, AnthropicMessage, ContentBlock},
+    generation::wire_api,
     openai_client::{OpenAIClient, OpenAIContent, OpenAIMessage},
     provider_manager::{ApiFormat, ResolvedProvider},
     side_metrics::SideMetrics,
