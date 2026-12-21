@@ -958,7 +958,7 @@ impl State {
             call.shell
                 && matches!(call.execution, Execution::Running(_))
                 && self.detail_entries.iter().rev().any(|(id, name, _)| {
-                    id == &call.id && matches!(name.as_str(), "Bash" | "Node")
+                    id == &call.id && matches!(name.as_str(), "Bash" | "Node" | "SSH")
                 })
         })
     }
@@ -2508,7 +2508,12 @@ impl Frame {
         if state.running.iter().any(|call| call.id == id) {
             return;
         }
-        if super::presentation::current().compact && !shell {
+        // Code disclosures already have a live row, even for tools without
+        // shell controls. Don't log a second copy of their input in compact mode.
+        if super::presentation::current().compact
+            && !shell
+            && !state.shell_commands.contains_key(&id)
+        {
             let short = change_view::disclosure_header(header.clone(), change_view::EXPAND_HINT);
             let mut full = vec![header.clone()];
             if let Some((_, _, input)) = state.detail_entries.iter().find(|entry| entry.0 == id) {
@@ -6772,9 +6777,7 @@ impl TurnDisplay {
             String::new()
         };
         if let Some(live) = &self.live {
-            if (name == "Bash" || super::presentation::current().compact)
-                && !self.finished.contains_key(id)
-            {
+            if !self.finished.contains_key(id) {
                 if let Some(mut lines) =
                     super::tool_view::compact::expanded_shell_header(name, input, false)
                 {
@@ -6790,7 +6793,10 @@ impl TurnDisplay {
             }
             self.tools
                 .insert(id.to_owned(), (Instant::now(), name.to_owned()));
-            let shell = matches!(name, "Bash" | "PowerShell" | "Python" | "Node");
+            let shell = matches!(name, "Bash" | "PowerShell" | "Python" | "Node")
+                || (name == "SSH" && input["command"].is_string()
+                    && matches!(input["action"].as_str(), None | Some("run"))
+                    && input["run_in_background"] != true);
             if super::presentation::current().compact && !shell {
                 let _ = live.updates.send(Update::Detail(
                     id.into(),

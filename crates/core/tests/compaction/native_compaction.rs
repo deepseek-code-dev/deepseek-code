@@ -528,10 +528,10 @@ async fn pressure_fallback_summarizes_only_the_cut_and_preserves_explicit_input(
         }
         let after_fragments =
             assert_pressure_fragments(&calls, &included, &["KEEP_CURRENT_INPUT", "# gitStatus"]);
-        let [merge, final_summary, after_summary @ ..] = after_fragments else {
-            panic!("expected merge and final summary");
+        let [final_summary, after_summary @ ..] = after_fragments else {
+            panic!("expected one final summary after both fragments");
         };
-        assert!(summary_prompt(merge).starts_with("Merge these summaries"));
+        assert!(summary_prompt(final_summary).contains("Combine these fragment summaries"));
         assert!(summary_prompt(final_summary).starts_with("Write one continuation summary"));
         let main = calls.last().unwrap()["input"].to_string();
         if in_flight {
@@ -540,7 +540,7 @@ async fn pressure_fallback_summarizes_only_the_cut_and_preserves_explicit_input(
             };
             let remaining = if repeats_compaction {
                 // The first exchange and steer now fit in the cut. Both fragment
-                // replies match the first compaction, so merge and final are cached.
+                // replies match the first compaction, so the final is cached.
                 assert_pressure_fragments(
                     rest,
                     &["HOST_SNAPSHOT_SUMMARY", steer, "HOST_READ_ZERO"],
@@ -841,12 +841,12 @@ async fn protected_exchange_must_fit_with_the_host_boundary_and_request_overhead
     assert_eq!(reads, ["Read"]);
     eprintln!("protected exchange stopped locally: {error}");
     let calls = seen.lock().unwrap();
-    let [merge, final_summary, main] =
+    let [final_summary, main] =
         assert_pressure_fragments(&calls, &[&prefix], &["PROTECTED_STEER"])
     else {
         panic!("expected one main request after the host boundary was installed");
     };
-    assert!(summary_prompt(merge).starts_with("Merge these summaries"));
+    assert!(summary_prompt(final_summary).contains("Combine these fragment summaries"));
     assert!(summary_prompt(final_summary).starts_with("Write one continuation summary"));
     let rows = main["input"].as_array().unwrap();
     assert_eq!(rows.len(), 4);

@@ -5,7 +5,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use deepseek_code_core::{
-    db::session_store::settings::{Preferences, PREFERENCES},
+    db::session_store::settings::{Effort, Preferences, PREFERENCES},
     native_engine::request_context::ContextUsage,
 };
 
@@ -46,6 +46,7 @@ struct Mock {
     measured: bool,
 }
 const READ: &str = "Read evidence.txt and finish.";
+const REQUEST_COMPACT: &str = "Compact from inside this tool loop.";
 
 fn prompt_schema(body: &Value) -> bool {
     body["messages"]
@@ -71,9 +72,16 @@ async fn reply(
         && !requests
             .iter()
             .any(|(_, prior)| prior.to_string().contains(OVERFLOW));
+    let reject = reject
+        || (kind == "compaction"
+            && body.to_string().contains("reject full summary")
+            && !requests.iter().any(|(kind, _)| kind == "compaction"));
     let tool_call = kind == "turn"
         && body.to_string().contains(READ)
         && !requests.iter().any(|(kind, _)| kind == "turn");
+    let compact_call = kind == "turn"
+        && requests.iter().filter(|(kind, _)| kind == "turn").count() == 1
+        && body.to_string().contains(REQUEST_COMPACT);
     requests.push((kind.to_string(), body.clone()));
     if reject {
         return (
@@ -85,7 +93,11 @@ async fn reply(
         )
             .into_response();
     }
-    let input = if tool_call {
+    let input = if compact_call {
+        140_904
+    } else if kind == "turn" && body.to_string().contains("measured history baseline") {
+        83_000
+    } else if tool_call {
         110_000
     } else if kind == "compaction" && body.to_string().contains("large compact usage") {
         312_554
@@ -115,15 +127,23 @@ async fn reply(
     } else {
         "Finished."
     };
+    if kind == "compaction" && body["stream"] != true && !uri.path().ends_with("/responses") {
+        return Json(json!({"id":"fragment","object":"chat.completion","created":0,"model":"chat",
+            "choices":[{"index":0,"message":{"role":"assistant","content":answer},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":input,"completion_tokens":5,"total_tokens":input+5}})).into_response();
+    }
     let events = if uri.path().ends_with("/responses") {
-        let output = if tool_call {
+        let output = if compact_call {
+            let args = json!({"keep":format!("{}保留末尾", "甲".repeat(2113))});
+            json!([{"type":"function_call","id":"fc-compact","call_id":"compact1","name":"CompactContext","arguments":args.to_string()}])
+        } else if tool_call {
             json!([{"type":"function_call","id":"fc-read","call_id":"read1","name":"Read","arguments":r#"{"file_path":"evidence.txt"}"#}])
         } else {
             json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":answer}]}])
         };
         let done = json!({"type":"response.completed","response":{"id":"r","status":"completed","output":output,"usage":usage}});
         let mut frames = String::new();
-        if !tool_call {
+        if !tool_call && !compact_call {
             let delta = json!({"type":"response.output_text.delta","delta":answer});
             frames.push_str(&format!("data: {delta}\n\n"));
         }
@@ -349,9 +369,147 @@ async fn shared_window_still_compacts_at_the_real_threshold() {
         calls.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
         ["turn", "compaction", "turn"]
     );
-    assert_eq!(calls[1].1["max_tokens"], 32_768);
+    assert_eq!(calls[1].1["max_tokens"], 8_192);
     assert!(calls[1].1.to_string().contains("evidence line"));
     assert!(calls[2].1.to_string().contains(SUMMARY_TEXT));
+}
+
+#[tokio::test]
+async fn measured_history_prefers_one_request_and_recovers_when_the_provider_rejects_it() {
+    for (protocol, overflow) in [
+        (Protocol::Chat, false),
+        (Protocol::Responses, false),
+        (Protocol::Chat, true),
+        (Protocol::Responses, true),
+    ] {
+        let g = Gateway::with_limits(protocol, "/v1", true, 196_000, 32_000).await;
+        let config = g.paths.data_dir.join("config/providers.json");
+        let mut providers: Value =
+            serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        providers[0]["models"][0]["reasoning"] = json!(true);
+        deepseek_code_core::data_layout::write_config_file(config, providers.to_string()).unwrap();
+        g.store
+            .db
+            .open_session(&g.id)
+            .unwrap()
+            .write(|w| {
+                w.set_setting(
+                    PREFERENCES,
+                    &Preferences {
+                        effort: Some(Effort::Xhigh),
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap();
+        let first = format!("measured history baseline {}", "a".repeat(330_000));
+        g.store.append(&g.id, "user", &first).unwrap();
+        g.store.append(&g.id, "assistant", "Reviewed.").unwrap();
+        g.print(FOLLOW, false).await;
+        // Locally >180k, but 83k measured plus ~70k of new material fits 167184.
+        let end = if overflow {
+            "reject full summary"
+        } else {
+            "latest note"
+        };
+        g.store
+            .append(&g.id, "user", &format!("{} {end}", "b".repeat(210_000)))
+            .unwrap();
+        g.store.append(&g.id, "assistant", "Noted.").unwrap();
+        g.print("/compact", false).await;
+        g.boundary();
+        g.print(FOLLOW, false).await;
+        let calls = g.requests.lock().unwrap();
+        let summaries = calls
+            .iter()
+            .filter(|(k, _)| k == "compaction")
+            .map(|(_, body)| body)
+            .collect::<Vec<_>>();
+        let (cap, effort) = match protocol {
+            Protocol::Chat => ("max_tokens", "/reasoning_effort"),
+            _ => ("max_output_tokens", "/reasoning/effort"),
+        };
+        assert_eq!(calls[0].1.pointer(effort), Some(&json!("xhigh")));
+        assert_eq!(
+            summaries.len(),
+            if overflow { 4 } else { 1 },
+            "{protocol:?} overflow={overflow}"
+        );
+        let full = summaries[0];
+        assert!(ContextUsage::from_body(protocol.api(), full, None, 0).text_subtotal() > 167_184);
+        assert!(full.to_string().contains(&first) && full.to_string().contains(end));
+        for body in &summaries {
+            assert_eq!(body[cap], 8192, "{protocol:?}");
+            assert_eq!(body.pointer(effort), Some(&json!("medium")), "{protocol:?}");
+        }
+        if overflow {
+            assert!(summaries[1..3]
+                .iter()
+                .all(|b| b.to_string().contains("Conversation fragment:")));
+            assert_eq!(summaries[3].to_string().matches(SUMMARY_TEXT).count(), 2);
+        }
+        let follow = &calls.last().unwrap().1;
+        assert!(follow.to_string().contains(SUMMARY_TEXT));
+        assert_eq!(follow.pointer(effort), Some(&json!("xhigh")));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn measured_history_mid_turn_keeps_a_long_focus_in_one_responses_request() {
+    use deepseek_code_core::db::message_repo::insert_tool_call;
+    let g = Gateway::with_limits(Protocol::Responses, "/v1", true, 196_000, 32_000).await;
+    let first = "measured history baseline";
+    // Large tool results stay collapsed on terminal restore, but are present
+    // in the model history. Avoid painting half a megabyte of Markdown.
+    let batch = |prompt: &str, count| {
+        g.store.append(&g.id, "user", prompt).unwrap();
+        let message = g.store.append(&g.id, "assistant", "").unwrap();
+        let evidence = "evidence line\n".repeat(1800);
+        g.store
+            .db
+            .shard_sql(&g.id, |db| -> anyhow::Result<()> {
+                for i in 0..count {
+                    insert_tool_call(
+                        db,
+                        &format!("read-{message}-{i}"),
+                        &message,
+                        "Read",
+                        Some(r#"{"file_path":"evidence.txt"}"#),
+                        Some(&evidence),
+                        false,
+                        i,
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        g.store.append(&g.id, "assistant", "Reviewed.").unwrap();
+    };
+    batch(first, 14);
+    g.print(FOLLOW, false).await;
+    batch("More evidence?", 7);
+    // Only the interactive terminal exposes CompactContext to the model.
+    g.terminal_case(Entry::WorkerMidTurn, REQUEST_COMPACT).await;
+    let calls = g.requests.lock().unwrap();
+    let calls: Vec<_> = calls
+        .iter()
+        .filter(|(k, _)| matches!(k.as_str(), "turn" | "compaction"))
+        .collect();
+    assert_eq!(
+        calls.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        ["turn", "turn", "compaction", "turn"]
+    );
+    let full = &calls[2].1;
+    let usage = ContextUsage::from_body(Protocol::Responses.api(), full, None, 0);
+    assert!(usage.text_subtotal() > 167_184, "{usage:?}");
+    assert_eq!(full["max_output_tokens"], 8192);
+    let text = full.to_string();
+    assert!(text.contains(first) && text.contains("CompactContext instructions:"));
+    assert!(text.contains(&format!("{}保留末尾", "甲".repeat(2113))));
+    assert!(calls[3].1.to_string().contains(SUMMARY_TEXT));
+    g.boundary();
 }
 
 #[tokio::test]
@@ -615,7 +773,7 @@ impl Gateway {
     }
 
     #[cfg(target_os = "linux")]
-    async fn terminal_case(&self, entry: Entry) {
+    async fn terminal_case(&self, entry: Entry, tool_prompt: &str) {
         let mut cmd = portable_pty::CommandBuilder::new(env!("CARGO_BIN_EXE_dcl"));
         cmd.cwd(self.root.path());
         cmd.env_clear();
@@ -626,6 +784,8 @@ impl Gateway {
         cmd.arg(&self.paths.data_dir);
         let mut terminal = linux_terminal::Terminal::spawn(cmd);
         terminal.wait_output(linux_terminal::PROMPT, true).await;
+        // A resumed transcript also contains prompt glyphs before the editor opens.
+        terminal.wait_output(b"code |", true).await;
         if entry == Entry::Terminal {
             Self::submit(&mut terminal, "Seed a completed turn.").await;
             terminal.wait_output(b"Finished.", true).await;
@@ -644,7 +804,7 @@ impl Gateway {
             terminal.wait_output_since(offset, b"code |", true).await;
             Self::submit(&mut terminal, FOLLOW).await;
         } else {
-            Self::submit(&mut terminal, READ).await;
+            Self::submit(&mut terminal, tool_prompt).await;
         }
         terminal.wait_output(b"Finished.", true).await;
         terminal.wait_output(b"done", true).await;
@@ -661,7 +821,7 @@ impl Gateway {
     async fn exercise(&self, entry: Entry) -> Vec<Value> {
         if matches!(entry, Entry::Terminal | Entry::WorkerMidTurn) {
             #[cfg(target_os = "linux")]
-            self.terminal_case(entry).await;
+            self.terminal_case(entry, READ).await;
             return Vec::new();
         }
         if entry == Entry::SdkMidTurn {

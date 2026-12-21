@@ -429,7 +429,7 @@ impl ToolLoopExecutor {
         let spill_cap = is_foreground_bash_call(tool_name, tool_input)
             .then_some(crate::tools::bash_spill::DISK_CAP);
         let run = self.retain_command_metadata(tool_name, id, spill_cap, run);
-        if matches!(tool_name, "Bash" | "PowerShell" | "Python" | "Node") {
+        if matches!(tool_name, "Bash" | "PowerShell" | "Python" | "Node" | "SSH") {
             let execution = |started_at_ms| {
                 self.event_tx.send(EngineEvent::BashExecution {
                     tool_use_id: id.to_owned(),

@@ -468,7 +468,7 @@ fn split_in_half<'a>(system: &str, input: &'a str) -> Option<(&'a str, &'a str)>
 
 /// Where a compaction request's generation budget came from, for diagnostics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BudgetSource {
+pub(super) enum BudgetSource {
     /// The selected provider/model carries an explicit positive `max_tokens`.
     Configured,
     /// The output ceiling would crowd out the summary input.
@@ -491,10 +491,70 @@ impl BudgetSource {
     }
 }
 
+/// A continuation needs the final summary plus reasoning room, not the main
+/// turn's entire output allowance. Cold imports keep their configured budgets.
+pub(super) fn summary_provider(main: &ResolvedProvider, has_main_turn: bool) -> ResolvedProvider {
+    let mut provider = main.clone();
+    if has_main_turn {
+        let cap = 2 * FINAL_SUMMARY_TARGET;
+        provider.model.max_tokens = Some(
+            main.model
+                .max_tokens
+                .filter(|&n| n > 0)
+                .unwrap_or(cap)
+                .min(cap),
+        );
+    }
+    let model = &main.model;
+    if model.effort.as_deref() != Some("off")
+        && (model.reasoning == Some(true)
+            || model.thinking_level_map.is_some()
+            || model.effort.is_some())
+    {
+        provider.model.effort = main
+            .effort_policy()
+            .resolve(Some("medium"))
+            .map(str::to_owned);
+    }
+    provider
+}
+
+/// Compare like components after appending the summary instruction. Removing
+/// the main system prompt must not buy space for new tool results or focus.
+fn measured_input(
+    usage: &super::request_context::ContextUsage,
+    (reported, last): &(u64, super::request_context::ContextUsage),
+) -> Option<u64> {
+    if *reported == 0
+        || last.history.estimated_tokens == 0
+        || last.unknown_parts() != 0
+        || usage.unknown_parts() != 0
+        || last.configured_context_window != usage.configured_context_window
+    {
+        return None;
+    }
+    Some(
+        [
+            (&usage.history, &last.history),
+            (&usage.instructions, &last.instructions),
+            (&usage.tools, &last.tools),
+            (&usage.output_schema, &last.output_schema),
+        ]
+        .into_iter()
+        .fold(*reported, |sum, (current, prior)| {
+            sum.saturating_add(
+                current
+                    .estimated_tokens
+                    .saturating_sub(prior.estimated_tokens),
+            )
+        }),
+    )
+}
+
 /// Keep a fitting cap intact. When the model shares its entire window with
 /// output, leave at least half the usable space for history and avoid reserving
 /// more than the normal fallback for a concise summary.
-fn output_budget(provider: &ResolvedProvider) -> (u32, BudgetSource) {
+pub(super) fn output_budget(provider: &ResolvedProvider) -> (u32, BudgetSource) {
     let (cap, source) = match provider.model.max_tokens {
         Some(cap) if cap > 0 => (cap, BudgetSource::Configured),
         _ => (FALLBACK_OUTPUT, BudgetSource::Fallback),
@@ -585,6 +645,8 @@ struct Summarizer<'a, 'b> {
     merge_pool: Option<usize>,
     /// Completed requests answered from the checkpoint in this compaction.
     reused: usize,
+    requests: usize,
+    split_reason: Option<String>,
     checkpoint: Option<&'a mut Checkpoint<'b>>,
     // Only the complete-history request uses this body. Split and merge nodes
     // must consume their own reduced input.
@@ -729,12 +791,15 @@ impl<'a, 'b> Summarizer<'a, 'b> {
             self.reuse(label, output);
             return Ok(saved);
         }
+        self.requests += 1;
         let session = self.session();
         let _progress = session.as_deref().map(|session| {
-            crate::services::hook_progress::Running::start(
-                session,
-                Some(&self.progress(label)),
-            )
+            let stage = format!("{label} (request {})", self.requests);
+            let stage = match &self.split_reason {
+                Some(reason) => format!("{reason} · {stage}"),
+                None => stage,
+            };
+            crate::services::hook_progress::Running::start(session, Some(&self.progress(&stage)))
         });
         self.last_budget = output;
         let mut options = self
@@ -872,6 +937,14 @@ impl<'a, 'b> Summarizer<'a, 'b> {
                     && crate::performance::classify(&error)
                         == crate::performance::ErrorClass::ContextLimit;
                 if error.is::<Truncated>() || context_limit {
+                    self.split_reason = Some(
+                        if context_limit {
+                            "Provider context limit"
+                        } else {
+                            "Summary output truncated"
+                        }
+                        .into(),
+                    );
                     self.recover(stage, body, output, label, depth, quota).await
                 } else if let Some(invalid) = invalid_result(&error) {
                     self.recover_invalid(stage, body, invalid, output, label, depth, quota)
@@ -1186,12 +1259,15 @@ async fn summarize_history(
     let targets = Targets::new(fragment_output, final_output);
     let mut media = Vec::new();
     let mut previous_window = None;
+    let mut split_reason = None;
+    let live_summary = request.as_ref().is_some_and(|replay| replay.has_main_turn);
     let whole_request = if let Some(replay) = request {
         let retains_images = replay.retains_images();
         let replay::Replay {
             mut wire,
             focus,
-            has_main_turn,
+            has_main_turn: _,
+            baseline,
             source_tokens,
             previous_window: native,
             media: rows,
@@ -1199,7 +1275,6 @@ async fn summarize_history(
         previous_window = native.map(Arc::new);
         media = rows;
         let limit = input_budget_for(u64::from(window), final_output);
-        let _ = has_main_turn;
         let prompt = targets.prompt(Stage::Final);
         let focus = focus.trim();
         let instruction = if focus.is_empty() {
@@ -1209,15 +1284,25 @@ async fn summarize_history(
         };
         wire.append_instruction(&instruction)?;
         wire.set_output_budget(final_output);
-        let estimate = super::request_context::ContextUsage::with_native_window(
+        let usage = super::request_context::ContextUsage::with_native_window(
             &wire.api,
             &wire.body,
             Some(window),
             final_output,
             previous_window.as_deref(),
-        )
-        .text_subtotal();
-        (retains_images && source_tokens <= limit && estimate <= limit).then(|| WholeRequest {
+        );
+        let local = usage.text_subtotal().max(source_tokens);
+        let measured = baseline
+            .as_ref()
+            .filter(|_| media.is_empty() && previous_window.is_none())
+            .and_then(|last| measured_input(&usage, last));
+        let estimate = measured.map_or(local, |tokens| tokens.min(local));
+        if !retains_images {
+            split_reason = Some("Separate image recovery".into());
+        } else if estimate > limit {
+            split_reason = Some(format!("Estimated input {estimate} > safe budget {limit}"));
+        }
+        (retains_images && estimate <= limit).then(|| WholeRequest {
             has_media: !media.is_empty(),
             checkpoint_key: Checkpoint::request_key(
                 &wire.api,
@@ -1270,6 +1355,8 @@ async fn summarize_history(
         last_budget: fragment_output,
         merge_pool: None,
         reused: 0,
+        requests: 0,
+        split_reason: None,
         checkpoint: checkpoint.as_deref_mut(),
         whole_request,
         previous_window,
@@ -1315,6 +1402,9 @@ async fn summarize_history(
         }
     }
     summarizer.whole_request = None;
+    if summarizer.split_reason.is_none() {
+        summarizer.split_reason = split_reason.or_else(|| Some("Segmented recovery".into()));
+    }
     let window_fallback = summarizer.fallback.clone();
     let sections = replay::recovery_sections(input, media, &summarizer)?;
     let prompt = summarizer.targets.prompt(Stage::Fragment);
@@ -1401,6 +1491,18 @@ async fn summarize_history(
     let merge_limit = summarizer.planning_limit(fragment_output);
     let mut layer_index = 0usize;
     while layer.len() > 1 {
+        // Live continuations can synthesize the last group directly. Cold
+        // imports keep the separate, independently checkpointed merge stage.
+        if live_summary && layer.len() <= MAX_MERGE_GROUP {
+            let body = format!(
+                "Combine these fragment summaries in chronological order:\n\n{}",
+                layer.join("\n\n")
+            );
+            if input_tokens(system, &summarizer.text(Stage::Final, &body)) <= final_limit {
+                layer = vec![body];
+                break;
+            }
+        }
         layer_index += 1;
         let groups = summarizer.merge_groups(&layer, merge_limit)?;
         let total = groups.len();
@@ -1939,6 +2041,55 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn live_summary_uses_its_own_budget_and_supported_effort() {
+        let mut main = provider(196_000, Some(32_000));
+        main.model.effort = Some("xhigh".into());
+        let summary = summary_provider(&main, true);
+        assert_eq!(output_budget(&summary).0, 8192);
+        assert_eq!(summary.model.effort.as_deref(), Some("medium"));
+        assert_eq!(main.model.effort.as_deref(), Some("xhigh"));
+        assert_eq!(main.model.max_tokens, Some(32_000));
+        main.model.thinking_level_map =
+            Some(serde_json::from_value(serde_json::json!({"low":"low", "high":"high"})).unwrap());
+        main.model.max_tokens = Some(1500);
+        let summary = summary_provider(&main, true);
+        assert_eq!(summary.model.effort.as_deref(), Some("low"));
+        assert_eq!(output_budget(&summary).0, 1500);
+        main.model.effort = Some("off".into());
+        assert_eq!(
+            summary_provider(&main, true).model.effort.as_deref(),
+            Some("off")
+        );
+    }
+
+    #[test]
+    fn measured_summary_counts_only_positive_deltas_and_rejects_partial_baselines() {
+        let mut last = crate::native_engine::request_context::ContextUsage::from_body(
+            "openai-completions",
+            &serde_json::json!({"messages":[]}),
+            Some(196_000),
+            32_000,
+        );
+        last.history.estimated_tokens = 199_333;
+        last.instructions.estimated_tokens = 6000;
+        let mut current = last.clone();
+        current.instructions.estimated_tokens = 0;
+        current.history.estimated_tokens += 2000;
+        current.tools.estimated_tokens += 10;
+        let mut baseline = (140_904, last);
+        let limit = input_budget_for(196_000, 8192);
+        assert!(current.text_subtotal() > limit);
+        assert_eq!(measured_input(&current, &baseline), Some(142_914));
+        current.history.estimated_tokens += 30_000;
+        assert!(measured_input(&current, &baseline).unwrap() > limit);
+        current.history.unknown_parts = 1;
+        assert_eq!(measured_input(&current, &baseline), None);
+        current.history.unknown_parts = 0;
+        baseline.1.configured_context_window = Some(128_000);
+        assert_eq!(measured_input(&current, &baseline), None);
+    }
+
     fn summarizer(window: u32, max_tokens: Option<u32>) -> Summarizer<'static, 'static> {
         let (fragment, budget_source) = output_budget(&provider(window, max_tokens));
         let final_output = fragment;
@@ -1951,6 +2102,8 @@ mod tests {
             last_budget: fragment,
             merge_pool: None,
             reused: 0,
+            requests: 0,
+            split_reason: None,
             checkpoint: None,
             whole_request: None,
             previous_window: None,

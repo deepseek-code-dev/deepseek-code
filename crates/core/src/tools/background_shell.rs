@@ -1069,10 +1069,12 @@ fn tail_or_empty(path: &Path) -> String {
 
 /// Why a foreground call stopped waiting in the foreground.
 enum Reason {
+    /// An explicit background launch does not start before task admission.
+    Background,
     /// The user asked for it, as Ctrl+B does.
     UserRequest,
     /// The foreground timeout elapsed; the process keeps running.
-    Timeout,
+    Timeout(Duration),
 }
 
 /// Managed foreground session context `(data_root, session_id, uuid)` when running
@@ -1114,11 +1116,11 @@ impl Drop for TerminateBrushOnDrop {
 /// waits up to `timeout` (or Ctrl+B `background-now`), and either returns the
 /// finished payload `T` or promotes the still-running task into a durable
 /// background task (`timed_out_to_background: true`).
-async fn run_foreground_managed<T, Spawn, FormatBg>(
+pub(super) async fn run_foreground_managed<T, Spawn, FormatBg>(
     root: PathBuf,
     session: String,
     session_uuid: uuid::Uuid,
-    timeout: Duration,
+    timeout: Option<Duration>,
     description: &str,
     command_text: &str,
     spawn_runner: Spawn,
@@ -1137,10 +1139,12 @@ where
     std::fs::create_dir_all(&directory)?;
     std::fs::write(directory.join("command.txt"), command_text)?;
     let marker = directory.join("foreground-active");
-    std::fs::write(
-        &marker,
-        FOREGROUND_CALL.try_with(Clone::clone).unwrap_or_default(),
-    )?;
+    if timeout.is_some() {
+        std::fs::write(
+            &marker,
+            FOREGROUND_CALL.try_with(Clone::clone).unwrap_or_default(),
+        )?;
+    }
     let _foreground_marker = ForegroundMarker(marker);
     let signal = session_directory.join("background-now");
     let call_signal = directory.join("background-now");
@@ -1149,8 +1153,15 @@ where
     let started_at = std::time::Instant::now();
     let started_ms = chrono::Utc::now().timestamp_millis();
     let logs = (directory.join("stdout.log"), directory.join("stderr.log"));
-    let mut running = AbortOnDrop(Some(spawn_runner(logs)));
+    let (mut running, start) = if timeout.is_some() {
+        (AbortOnDrop(Some(spawn_runner(logs))), None)
+    } else {
+        (AbortOnDrop(None), Some(move || spawn_runner(logs)))
+    };
     let reason = loop {
+        let Some(timeout) = timeout else {
+            break Reason::Background;
+        };
         let handle = running.0.as_mut().context("Shell task missing")?;
         tokio::select! {
             result = handle => {
@@ -1167,7 +1178,7 @@ where
                     break Reason::UserRequest;
                 }
                 if started_at.elapsed() >= timeout {
-                    break Reason::Timeout;
+                    break Reason::Timeout(timeout);
                 }
             }
         }
@@ -1196,7 +1207,10 @@ where
         id: id.clone(),
         done: false,
     };
-    let mut handle = running.0.take().context("Shell task missing")?;
+    let mut handle = match start {
+        Some(start) => start(),
+        None => running.0.take().context("Shell task missing")?,
+    };
     let log_directory = directory.clone();
     tokio::spawn(async move {
         let _lease = lease;
@@ -1220,7 +1234,14 @@ where
         };
         completion.finish(status, output);
     });
-    if matches!(reason, Reason::Timeout) {
+    if matches!(reason, Reason::Background) {
+        return Ok(Err(json!({
+            "task_id":id, "subject":description, "status":"running", "backgrounded":true,
+            "stdout_file":log_directory.join("stdout.log"), "stderr_file":log_directory.join("stderr.log"),
+            "message":"Running in the background. Continue other work or end your turn; completion will notify you with an <output-file>. Do not poll or wait. Use TaskStop to cancel."
+        })));
+    }
+    if let Reason::Timeout(timeout) = reason {
         let millis = timeout.as_millis() as u64;
         let stdout = super::limit_output(&tail_or_empty(&log_directory.join("stdout.log")));
         let stderr = super::limit_output(&tail_or_empty(&log_directory.join("stderr.log")));
@@ -1261,7 +1282,7 @@ pub(super) async fn run_foreground(
         root,
         session,
         id,
-        timeout,
+        Some(timeout),
         description,
         command_text,
         move |logs| {
@@ -1331,7 +1352,7 @@ pub(super) async fn run_foreground_brush(
         root,
         session,
         id,
-        timeout,
+        Some(timeout),
         description,
         command,
         move |logs| {

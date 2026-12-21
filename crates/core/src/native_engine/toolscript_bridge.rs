@@ -136,7 +136,7 @@ fn unsupported_nested_tool(name: &str, input: &Value) -> Option<String> {
                 .to_owned(),
         );
     }
-    if matches!(name, "Bash" | "Node") && input["run_in_background"] == true {
+    if matches!(name, "Bash" | "Node" | "SSH") && input["run_in_background"] == true {
         return Some(format!(
             "{name} run_in_background is not supported inside a ToolScript; the managed shell would outlive the script."
         ));

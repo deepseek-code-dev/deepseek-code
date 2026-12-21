@@ -382,22 +382,41 @@ impl ToolLoopExecutor {
         response_schema: Option<&Value>,
         prefix: &[Value],
     ) -> Result<super::super::followup::WireRequest> {
+        self.history_wire_for(
+            &self.provider,
+            self.max_tokens,
+            window,
+            prepared,
+            response_schema,
+            prefix,
+        )
+    }
+
+    fn history_wire_for<M: serde::Serialize>(
+        &self,
+        provider: &super::super::provider_manager::ResolvedProvider,
+        output: u32,
+        window: &[M],
+        prepared: PreparedRequest,
+        response_schema: Option<&Value>,
+        prefix: &[Value],
+    ) -> Result<super::super::followup::WireRequest> {
         let mut raw = prefix.to_vec();
         for row in window {
             raw.push(serde_json::to_value(row)?);
         }
-        let mut wire = match self.provider.provider.api_format {
+        let mut wire = match provider.provider.api_format {
             ApiFormat::Anthropic => {
                 let messages: Vec<AnthropicMessage> = raw
                     .into_iter()
                     .map(serde_json::from_value)
                     .collect::<serde_json::Result<_>>()?;
                 let body = AnthropicClient::request_body(
-                    &self.provider,
+                    provider,
                     messages,
                     prepared.system_prompt.as_deref(),
                     prepared.tools,
-                    self.max_tokens,
+                    output,
                     matches!(self.reasoning_mode, ReasoningMode::Deep),
                     response_schema,
                 )?;
@@ -413,11 +432,11 @@ impl ToolLoopExecutor {
                     .map(serde_json::from_value)
                     .collect::<serde_json::Result<_>>()?;
                 OpenAIClient::request_body(
-                    &self.provider,
+                    provider,
                     messages,
                     prepared.system_prompt.as_deref(),
                     prepared.tools,
-                    self.max_tokens,
+                    output,
                     self.conv_id.as_deref(),
                     response_schema,
                 )?
@@ -476,6 +495,7 @@ impl ToolLoopExecutor {
 
     fn opaque_responses_window(
         &self,
+        provider: &super::super::provider_manager::ResolvedProvider,
         history: &[Value],
         system: &str,
         session: &str,
@@ -486,7 +506,7 @@ impl ToolLoopExecutor {
             .map(|boundary| -> Result<_> {
                 let mut body = super::super::provider_runtime::messages::request(
                     "openai-responses",
-                    &self.provider,
+                    provider,
                     &Value::Null,
                     vec![serde_json::from_value(boundary.clone())?],
                     Some(system),
@@ -1060,13 +1080,16 @@ impl ToolLoopExecutor {
 
     fn text_summary_input<M: serde::Serialize>(
         &self,
+        provider: &super::super::provider_manager::ResolvedProvider,
         rows: Vec<Value>,
         encode: WireRowEncoder<M>,
         prepared: PreparedRequest,
     ) -> Result<(Vec<Value>, super::super::followup::WireRequest)> {
         let additions = self.turn_additions(&rows);
         let rendered = self.render_with_additions(rows, additions, encode, true)?;
-        let wire = self.build_history_wire(&rendered.wire_rows, prepared, None, &[])?;
+        let output = super::super::generation::output_budget(provider).0;
+        let wire =
+            self.history_wire_for(provider, output, &rendered.wire_rows, prepared, None, &[])?;
         Ok((rendered.normalized, wire))
     }
 
@@ -1186,14 +1209,21 @@ impl ToolLoopExecutor {
         )?;
         let selected = shard.scoped_stores();
         options.side_metrics = Some(super::super::side_metrics::MetricsStore(shard.clone()));
+        let provider = super::super::generation::summary_provider(&self.provider, has_main_turn);
         let (mut rows, mut wire, native_result) = if !native_transport {
             let (rows, wire) = match self.provider.provider.api_format {
-                ApiFormat::Anthropic => {
-                    self.text_summary_input(canonical, Self::render_anthropic_rows, prepared)?
-                }
-                ApiFormat::OpenAI => {
-                    self.text_summary_input(canonical, Self::render_openai_rows, prepared)?
-                }
+                ApiFormat::Anthropic => self.text_summary_input(
+                    &provider,
+                    canonical,
+                    Self::render_anthropic_rows,
+                    prepared,
+                )?,
+                ApiFormat::OpenAI => self.text_summary_input(
+                    &provider,
+                    canonical,
+                    Self::render_openai_rows,
+                    prepared,
+                )?,
             };
             (rows, wire, None)
         } else {
@@ -1233,7 +1263,8 @@ impl ToolLoopExecutor {
                 generated.input.notices = notices.replay;
                 return Ok(generated);
             }
-            let wire = self.build_history_wire(&rows, prepared, None, &[])?;
+            let output = super::super::generation::output_budget(&provider).0;
+            let wire = self.history_wire_for(&provider, output, &rows, prepared, None, &[])?;
             (rows, wire, Some(result))
         };
         let summary = async {
@@ -1242,18 +1273,36 @@ impl ToolLoopExecutor {
                 // Keep the cached tool definitions, but only request text.
                 wire.body["tool_choice"] = "none".into();
             }
-            let opaque = self.opaque_responses_window(&rows, &system, shard.id())?;
+            let opaque = self.opaque_responses_window(&provider, &rows, &system, shard.id())?;
             let previous_window = opaque
                 .as_ref()
                 .map(|_| rows.remove(0)["provider_content"].take());
-            let mut checkpoint = Checkpoint::open(&selected, shard.id(), &self.provider, &system)?;
+            let baseline = if has_main_turn
+                && !options.is_source_handoff()
+                && previous_window.is_none()
+                && self.in_flight_window.is_none()
+            {
+                crate::services::context_usage::last_request_for(
+                    shard,
+                    shard.id(),
+                    self.context_boundary_id.as_deref(),
+                    &provider.model.id,
+                    Some(&provider.provider.id),
+                )?
+                .filter(|last| last.status == "completed")
+                .and_then(|last| Some((last.reported_input_tokens?, last.usage?)))
+            } else {
+                None
+            };
+            let mut checkpoint = Checkpoint::open(&selected, shard.id(), &provider, &system)?;
             checkpoint.options = options;
             super::super::generation::replay::summarize_replay(
-                self.provider.clone(),
+                provider,
                 &system,
                 rows,
                 &focus,
                 has_main_turn,
+                baseline,
                 wire,
                 opaque,
                 previous_window,

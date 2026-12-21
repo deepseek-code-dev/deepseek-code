@@ -116,6 +116,22 @@ mod tests {
     }
 
     #[test]
+    fn segmented_progress_keeps_request_number_and_explains_the_split() {
+        let label =
+            "Compacting: Estimated input 180000 > safe budget 167184 · fragment 1/2 (request 1)";
+        let work = ContextWork::parse(label).unwrap();
+        assert_eq!(
+            work.hints(65, 3, "Esc"),
+            [
+                "  ⎿  Estimated input 180000 > safe budget 167184",
+                "     fragment 1/2 (request 1)",
+                "     Esc to cancel",
+            ]
+        );
+        assert_eq!(work.hints(34, 1, "Esc"), ["fragment 1/2 (request 1) · Esc"]);
+    }
+
+    #[test]
     fn ordinary_compaction_clips_to_cells_and_leaves_other_hooks_alone() {
         let msg = "Compacting: 模型 → kimi · merge layer 1 group 1/1";
         let work = ContextWork::parse(msg).unwrap();

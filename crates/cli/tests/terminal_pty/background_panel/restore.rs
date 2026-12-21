@@ -2,6 +2,9 @@
 use super::*;
 use crate::linux_terminal::CURSOR_QUERY;
 
+#[path = "../../support/tool_loading.rs"]
+mod tool_loading;
+
 struct Display {
     tty: Terminal,
     vt: vt100::Parser,
@@ -84,6 +87,82 @@ impl Display {
         self.tty
             .send(format!("\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m").as_bytes());
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn running_node_clicks_and_added_path_use_the_live_terminal() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let work = temp.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    write_provider(&data, &format!("http://{}", listener.local_addr().unwrap()));
+    tool_loading::enable(&data, &["ApplyPatch"]);
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            if !body["tools"].is_array() {
+                return stream(json!({"content":"Code preview"}), "stop");
+            }
+            let count = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["role"] == "tool")
+                .count();
+            let (name, input) = match count {
+                0 => ("ToolLoad", json!({"names":["Node","ApplyPatch"]})),
+                1 => ("ApplyPatch", json!({"patch":"*** Begin Patch\n*** Add File: notes.md\n+fixture\n*** End Patch"})),
+                2 => ("Node", json!({"description":"Inspect fixture", "code":"const fs = require('node:fs');\nconst timer = setInterval(() => { if (fs.existsSync('release')) clearInterval(timer); }, 50);\n// END_OF_CODE", "timeout":30000})),
+                _ => return stream(json!({"content":"PREVIEW_DONE"}), "stop"),
+            };
+            stream(
+                json!({"tool_calls":[{"index":0,"id":format!("fixture-{count}"),"type":"function",
+                    "function":{"name":name,"arguments":input.to_string()}}]}),
+                "tool_calls",
+            )
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut d = Display {
+        tty: launch(&temp, &work, &data, 80),
+        vt: vt100::Parser::new(40, 80, 0),
+        consumed: 0,
+    };
+    d.see("❯").await;
+    d.submit("check the code preview").await;
+    let rows = d
+        .wait("running Node", |rows| {
+            rows.iter().any(|r| {
+                r.contains("Node(Inspect fixture") && r.ends_with("...) (click to expand)")
+            })
+        })
+        .await;
+    let row = rows
+        .iter()
+        .position(|r| r.contains("Added notes.md"))
+        .unwrap_or_else(|| panic!("missing added path in {}", rows.join("\n")));
+    let col = rows[row].split_once("notes.md").unwrap().0.chars().count();
+    assert_eq!(
+        d.vt.screen()
+            .cell(row as u16, col as u16)
+            .unwrap()
+            .fgcolor(),
+        vt100::Color::Default
+    );
+    d.click("Node(Inspect fixture");
+    d.see("END_OF_CODE").await;
+    d.click("click to collapse");
+    d.wait("collapsed Node", |rows| {
+        !rows.iter().any(|r| r.contains("END_OF_CODE"))
+    })
+    .await;
+    std::fs::write(work.join("release"), "").unwrap();
+    d.see("PREVIEW_DONE").await;
+    d.see("· done").await;
+    d.submit("exit").await;
+    d.tty.wait_success().await;
+    server.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -6,6 +6,8 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+const KEEP_LIMIT: usize = 8000;
+
 /// The stored request. Overwriting the row replaces an earlier request.
 #[derive(Serialize, Deserialize)]
 struct Request {
@@ -41,7 +43,7 @@ pub fn definition() -> ToolDefinition {
         summary: Some("Compact the conversation now and continue this turn".into()),
         name: "CompactContext".into(),
         description: "Compact the conversation immediately after this tool batch, before the next model request. This turn continues from the summary without waiting for user input. Use `keep` to specify what to preserve: the user's goal and constraints, decisions, file paths, verification results, and next steps. Refused below the configured minimum usage (default 10% of the window). Use when earlier details are no longer needed or a context-usage reminder requests it. Do not retry in a loop.".into(),
-        input_schema: json!({"type":"object","properties":{"keep":{"type":"string","minLength":1,"maxLength":2000}},"required":["keep"],"additionalProperties":false}),
+        input_schema: json!({"type":"object","properties":{"keep":{"type":"string","description":"Aim for 2000 characters or fewer; include extra detail only when necessary.","minLength":1,"maxLength":KEEP_LIMIT}},"required":["keep"],"additionalProperties":false}),
     }
 }
 
@@ -65,9 +67,10 @@ pub(crate) fn validate(
     window: u64,
     min_percent: u8,
 ) -> Result<()> {
+    let length = keep.chars().count();
     ensure!(
-        !keep.trim().is_empty() && keep.chars().count() <= 2000,
-        "keep must contain 1 to 2000 characters"
+        !keep.trim().is_empty() && length <= KEEP_LIMIT,
+        "keep must contain non-blank text, 1 to {KEEP_LIMIT} characters (received {length})"
     );
     let pct = if window == 0 {
         0
@@ -141,6 +144,20 @@ mod tests {
             },
         )?;
         Ok(Some(claim.keep))
+    }
+
+    #[test]
+    fn keep_limit_counts_characters_without_truncating_the_focus() {
+        let schema = definition().input_schema;
+        assert_eq!(schema["properties"]["keep"]["maxLength"], 8000);
+        for n in [1, 2000, 2117, 2467, 8000] {
+            validate(&"留".repeat(n), 71, 100, 10).unwrap();
+        }
+        assert!(validate("  \n", 71, 100, 10).is_err());
+        let error = validate(&"留".repeat(8001), 71, 100, 10)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("8001") && error.contains("8000"));
     }
 
     #[test]

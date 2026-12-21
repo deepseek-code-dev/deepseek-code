@@ -527,10 +527,10 @@ pub fn change_in_workspace(
                 _ => "Updated",
             };
             let display = super::display_path::label(path, workspace);
-            let (verb_style, path_style) = if verb == "Updated" {
-                (Style::TerminalDefault, Style::TerminalDefault)
+            let verb_style = if verb == "Updated" {
+                Style::TerminalDefault
             } else {
-                (Style::ToolName, Style::TranscriptBody)
+                Style::ToolName
             };
             result.push(Line(vec![
                 span("\u{25cf} ", Style::Success),
@@ -541,7 +541,7 @@ pub fn change_in_workspace(
                         file_change["added"].as_u64().unwrap_or(0),
                         file_change["removed"].as_u64().unwrap_or(0)
                     ),
-                    path_style,
+                    Style::TerminalDefault,
                 ),
             ]));
             if let Some(notice) = file_change["notice"].as_str() {
@@ -838,6 +838,27 @@ mod tests {
             assert!(!plain.contains('\x1b'));
         }
     }
+    #[test]
+    fn patch_paths_use_the_terminal_foreground_in_every_theme() {
+        for action in ["added", "updated", "moved", "deleted"] {
+            let output = serde_json::json!({"success":true, "changes":[{
+                "action":action, "path":"notes.md",
+                "file_change":{"version":1, "verified":true, "added":20, "removed":0, "rows":[]}
+            }]});
+            let full = change(&output.to_string(), false).unwrap();
+            let short = collapsed_change(&full);
+            for line in [&full[0], &short[0]] {
+                for theme in 0..6 {
+                    let title = render_with_theme(line, 100, true, theme);
+                    assert!(
+                        title.contains("\x1b[0;39;49m notes.md (+20 -0)"),
+                        "{title:?}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn workspace_diff_title_keeps_full_detail_and_styling() {
         let workspace = std::env::temp_dir().join("diff workspace");

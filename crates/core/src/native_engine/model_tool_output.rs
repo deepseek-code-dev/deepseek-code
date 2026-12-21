@@ -540,7 +540,7 @@ fn render_with_spans(
         bodies.push(content);
     } else {
         let interpreter = matches!(name, "Python" | "Node");
-        let running = name == "Node"
+        let running = matches!(name, "Node" | "SSH")
             && fields.get("task_id").is_some_and(Value::is_string)
             && fields.get("status").and_then(Value::as_str) == Some("running");
         if !running

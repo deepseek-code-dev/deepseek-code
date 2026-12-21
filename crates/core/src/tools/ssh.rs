@@ -7,7 +7,8 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use deepseek_code_vault::{valid_name, References};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -24,7 +25,8 @@ pub(crate) const SSH_NAME: &str = "SSH";
 
 const VAULT_PREFIX: &str = "vault://";
 
-const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+const FOREGROUND_MS: u64 = 60_000;
+const DEFAULT_TIMEOUT_MS: u64 = MAX_TIMEOUT_MS;
 const MAX_TIMEOUT_MS: u64 = 600_000;
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 /// Set only on the `ssh` process, which starts this executable to ask for it.
@@ -94,6 +96,7 @@ then run commands with `{\"name\":\"<profile>\",\"command\":\"...\"}` (defaults 
 Leave out `password` for key login: the SSH agent, the default keys and `~/.ssh/config` are used, and `host` may be an alias from that file. \
 Commands run as written in the remote login shell; use `grep` unless you know `rg` is available there. \
 Each call is a new non-interactive session: the remote directory and variables are not kept. \
+In a managed session the same command moves to the background after 60 seconds, or immediately with run_in_background. Continue independent work or end the turn; completion notifies you. Do not poll, wait or rerun it. Timeout and TaskStop close the local client; the remote command may still run. \
 Calls in quick succession share one login, so put independent steps in one `command` or in parallel calls, and do not write your own connection wrapper. \
 When the login is in the Vault, save the references instead of the values: `{\"action\":\"save\",\"name\":\"router\",\"host\":\"192.0.2.1\",\"username\":\"vault://router/username\",\"password\":\"vault://router/password\"}`; they are read at each call. \
 Also supports `action: \"list\"` (pass `host` to look up one host without listing the others) and `action: \"delete\"`; passwords are never echoed back."
@@ -141,12 +144,16 @@ Also supports `action: \"list\"` (pass `host` to look up one host without listin
                     "type": "boolean",
                     "description": "Log in again instead of sharing the open connection (for action=\"run\"). Use it to test a changed SSH server, key or password."
                 },
+                "run_in_background": {
+                    "type": "boolean",
+                    "description": "For run: return a managed task ID immediately. The total timeout still applies."
+                },
                 "timeout_ms": {
                     "type": "integer",
                     "minimum": 1000,
                     "maximum": MAX_TIMEOUT_MS,
                     "default": DEFAULT_TIMEOUT_MS,
-                    "description": "Command timeout in milliseconds (default 120000)."
+                    "description": "Total time including login and background execution in milliseconds (default and maximum 600000)."
                 }
             },
             "additionalProperties": false
@@ -349,23 +356,60 @@ fn client(ssh: &Path, profile: &Profile) -> Result<Command> {
 struct Captured {
     bytes: Vec<u8>,
     truncated: bool,
+    written: usize,
+    log: Option<std::fs::File>,
 }
 
 impl Captured {
+    fn open(path: Option<&Path>) -> Result<Self> {
+        Ok(Self {
+            log: path.map(std::fs::File::create).transpose()?,
+            ..Self::default()
+        })
+    }
+
+    // A live preview is an append-only log. Never publish a partial line
+    // (a credential or UTF-8 character may span two pipe reads).
+    fn publish(&mut self, end: usize, secrets: &[String]) -> std::io::Result<()> {
+        if let Some(file) = &mut self.log {
+            let raw = String::from_utf8_lossy(&self.bytes[self.written..end]);
+            let safe = crate::services::compaction::credentials::masked(&raw, secrets);
+            file.write_all(safe.as_bytes())?;
+            self.written = end;
+        }
+        Ok(())
+    }
+
     /// Reads to the end so the remote command is never blocked, and keeps the start.
-    async fn fill(&mut self, reader: Option<impl AsyncRead + Unpin>) -> std::io::Result<()> {
+    async fn fill(
+        &mut self,
+        reader: Option<impl AsyncRead + Unpin>,
+        vault: Option<&References>,
+        secrets: &[String],
+    ) -> std::io::Result<()> {
         let Some(mut reader) = reader else {
             return Ok(());
         };
         let mut chunk = [0u8; 8192];
+        let (mut pending, mut masked) = (Vec::new(), Vec::new());
         loop {
             let read = reader.read(&mut chunk).await?;
+            let data = if let Some(vault) = vault {
+                vault.mask_chunk(&mut pending, &chunk[..read], &mut masked);
+                &masked[..]
+            } else {
+                &chunk[..read]
+            };
+            let room = MAX_OUTPUT_BYTES - self.bytes.len();
+            let kept = &data[..data.len().min(room)];
+            self.bytes.extend_from_slice(kept);
+            self.truncated |= data.len() > room;
+            if let Some(at) = kept.iter().rposition(|&b| b == b'\n') {
+                self.publish(self.bytes.len() - kept.len() + at + 1, secrets)?;
+            }
             if read == 0 {
                 return Ok(());
             }
-            let room = MAX_OUTPUT_BYTES - self.bytes.len();
-            self.bytes.extend_from_slice(&chunk[..read.min(room)]);
-            self.truncated |= read > room;
         }
     }
 
@@ -374,12 +418,45 @@ impl Captured {
     }
 }
 
-async fn run(mut cmd: Command, timeout_ms: u64) -> Result<Value> {
+async fn run(cmd: Command, timeout_ms: u64) -> Result<Value> {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    run_until(
+        cmd,
+        deadline,
+        timeout_ms,
+        &mut Captured::default(),
+        &mut Captured::default(),
+        None,
+        &[],
+    )
+    .await
+}
+
+fn timeout_error(timeout_ms: u64) -> String {
+    format!("No result after {timeout_ms}ms; the connection was closed, but the remote command may still be running")
+}
+
+async fn run_until(
+    mut cmd: Command,
+    deadline: tokio::time::Instant,
+    timeout_ms: u64,
+    out: &mut Captured,
+    err: &mut Captured,
+    vault: Option<&References>,
+    secrets: &[String],
+) -> Result<Value> {
+    ensure!(
+        tokio::time::Instant::now() < deadline,
+        "SSH login timed out before the command started"
+    );
     let mut child = cmd.spawn().context("Starting the ssh client")?;
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-    let (mut out, mut err) = (Captured::default(), Captured::default());
-    let finished = tokio::time::timeout(Duration::from_millis(timeout_ms), async {
-        tokio::try_join!(child.wait(), out.fill(stdout), err.fill(stderr))
+    let finished = tokio::time::timeout_at(deadline, async {
+        tokio::try_join!(
+            child.wait(),
+            out.fill(stdout, vault, secrets),
+            err.fill(stderr, vault, secrets)
+        )
     })
     .await;
     let mut result = json!({
@@ -402,16 +479,133 @@ async fn run(mut cmd: Command, timeout_ms: u64) -> Result<Value> {
             let _ = child.kill().await;
             result["success"] = json!(false);
             result["timed_out"] = json!(true);
-            result["error"] = json!(format!(
-                "No result after {timeout_ms}ms; the connection was closed, but the remote command may still be running"
-            ));
+            result["error"] = json!(timeout_error(timeout_ms));
         }
     }
     Ok(result)
 }
 
-pub(crate) async fn execute(input: Value, cwd: &str) -> Result<Value> {
-    execute_with_store(&default_store_path()?, input, cwd).await
+struct RemoteCommand {
+    ssh: PathBuf,
+    profile: Profile,
+    command: String,
+    fresh: bool,
+    timeout_ms: u64,
+    vault: Option<References>,
+}
+
+impl RemoteCommand {
+    async fn execute(self, background: bool) -> Result<Value> {
+        use super::background_shell::{managed_session_context, run_foreground_managed};
+        let Some((root, session, id)) = managed_session_context() else {
+            ensure!(
+                !background,
+                "Background SSH requires an owning engine session"
+            );
+            return self.run(None).await;
+        };
+        // Never put a remote command, resolved username or login in task metadata.
+        let label = format!("SSH({})", self.profile.name);
+        let total = self.timeout_ms;
+        let wait = (!background).then_some(if total > FOREGROUND_MS {
+            Duration::from_millis(FOREGROUND_MS)
+        } else {
+            Duration::MAX // the shorter SSH deadline ends the call, not a promotion
+        });
+        match run_foreground_managed(
+            root,
+            session,
+            id,
+            wait,
+            &label,
+            &label,
+            move |logs| tokio::spawn(self.run(Some(logs))),
+            std::convert::identity,
+        )
+        .await?
+        {
+            Ok(value) => Ok(value),
+            Err(mut receipt) => {
+                receipt["total_timeout_ms"] = json!(total);
+                receipt["message"] = json!(format!("{} SSH has a {total} ms total deadline including login. Stopping the local client may leave the remote command running.", receipt["message"].as_str().unwrap_or_default()));
+                Ok(receipt)
+            }
+        }
+    }
+
+    async fn run(self, logs: Option<(PathBuf, PathBuf)>) -> Result<Value> {
+        let timeout = self.timeout_ms;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout);
+        let mut out = Captured::open(logs.as_ref().map(|p| p.0.as_path()))?;
+        let mut err = Captured::open(logs.as_ref().map(|p| p.1.as_path()))?;
+        let secrets = self.profile.password.as_slice();
+        let redact = |text: &str| {
+            let clean = self
+                .vault
+                .as_ref()
+                .map_or_else(|| text.to_owned(), |v| v.redact(text));
+            crate::services::compaction::credentials::masked(&clean, secrets)
+        };
+        let login = shared::connect(&self.ssh, &self.profile, self.fresh, timeout);
+        let mut command_started = false;
+        let mut result = match tokio::time::timeout_at(deadline, login).await {
+            Err(_) => {
+                json!({"success":false,"timed_out":true,"error":"SSH login timed out before the command started"})
+            }
+            Ok(Err(error)) => return Err(error),
+            Ok(Ok(shared::Login::Failed(value))) => value,
+            Ok(Ok(shared::Login::Ready { control, notice })) => {
+                let cmd = ssh_command(&self.ssh, &self.profile, &control, &self.command)?;
+                command_started = true;
+                if !notice.is_empty() {
+                    if let Some(file) = &mut err.log {
+                        writeln!(file, "{}", redact(&notice))?;
+                    }
+                }
+                let mut result = run_until(
+                    cmd,
+                    deadline,
+                    timeout,
+                    &mut out,
+                    &mut err,
+                    self.vault.as_ref(),
+                    secrets,
+                )
+                .await?;
+                if !notice.is_empty() {
+                    result["stderr"] = json!(format!("{notice}\n{}", err.text()).trim_end());
+                }
+                result
+            }
+        };
+        for (key, stream) in [("stdout", &mut out), ("stderr", &mut err)] {
+            if let Some(text) = result[key].as_str() {
+                result[key] = json!(redact(text));
+            }
+            stream.publish(stream.bytes.len(), secrets)?;
+            if let Some(file) = &mut stream.log {
+                if stream.truncated {
+                    writeln!(file, "\n[output truncated]")?;
+                }
+                if !command_started {
+                    if let Some(text) = result[key].as_str().filter(|s| !s.is_empty()) {
+                        writeln!(file, "{text}")?;
+                    }
+                }
+                if key == "stderr" {
+                    if let Some(error) = result["error"].as_str() {
+                        writeln!(file, "\n{error}")?;
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+}
+
+// Keep the login, pipes and task-owner futures out of the engine's Send proof.
+pub(crate) fn execute(input: Value, cwd: &str) -> futures::future::BoxFuture<'_, Result<Value>> {
+    Box::pin(async move { execute_with_store(&default_store_path()?, input, cwd).await })
 }
 
 pub(crate) fn execute_blocking(input: Value, cwd: &str) -> Result<Value> {
@@ -468,25 +662,16 @@ async fn execute_with_store(store_path: &Path, input: Value, cwd: &str) -> Resul
                 .clamp(1_000, MAX_TIMEOUT_MS);
             let vault = profile.resolve()?;
             let fresh = input["new_connection"].as_bool().unwrap_or(false);
-            let mut result = match shared::connect(&ssh, &profile, fresh, timeout_ms).await? {
-                shared::Login::Failed(result) => result,
-                shared::Login::Ready { control, notice } => {
-                    let cmd = ssh_command(&ssh, &profile, &control, command)?;
-                    let mut result = run(cmd, timeout_ms).await?;
-                    if let (Some(text), false) = (result["stderr"].as_str(), notice.is_empty()) {
-                        result["stderr"] = json!(format!("{notice}\n{text}").trim_end());
-                    }
-                    result
-                }
-            };
-            if let Some(vault) = vault {
-                for stream in ["stdout", "stderr"] {
-                    if let Some(text) = result[stream].as_str() {
-                        result[stream] = json!(vault.redact(text));
-                    }
-                }
+            RemoteCommand {
+                ssh,
+                profile,
+                command: command.to_owned(),
+                fresh,
+                timeout_ms,
+                vault,
             }
-            Ok(result)
+            .execute(input["run_in_background"] == true)
+            .await
         }
         other => bail!("Unknown SSH action `{other}` (expected run, save, list, delete)"),
     }
@@ -661,6 +846,123 @@ mod tests {
         assert!(shown.contains(&"BatchMode=yes".to_owned()) && !shown.contains(&"-F".to_owned()));
         assert!(shown.windows(2).any(|pair| pair == ["-i", "/keys/id"]));
         assert_eq!(env(&cmd, ASKPASS_ENV), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_ssh_runs_once_and_preserves_deadline_redaction_and_cancellation() {
+        use crate::tools::{background_shell as bg, tasks};
+        use std::os::unix::fs::PermissionsExt;
+        crate::config::OrchestrationConfig::init_global().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let session = uuid::Uuid::new_v4().to_string();
+        let ssh = root.path().join("ssh");
+        std::fs::write(
+            &ssh,
+            r#"#!/bin/sh
+echo started >> "$0.starts"
+printf 'first\npassword=redac'
+sleep 0.05
+printf 'tion-test\n'
+echo warning >&2
+exec sleep 30
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let command = |timeout_ms| RemoteCommand {
+            ssh: ssh.clone(),
+            profile: Profile {
+                name: "fixture".into(),
+                host: "localhost".into(),
+                ..Default::default()
+            },
+            command: "sensitive-command".into(),
+            fresh: true,
+            timeout_ms,
+            vault: None,
+        };
+        assert!(command(1000).execute(true).await.is_err());
+        assert!(!ssh.with_extension("starts").exists());
+        let owner = Some((root.path().to_owned(), session.clone()));
+        let task = |name, id: &str| {
+            tasks::execute_for_session(name, json!({"task_id":id}), root.path(), &session).unwrap()
+        };
+        for background in [false, true] {
+            let timeout = if background {
+                DEFAULT_TIMEOUT_MS
+            } else {
+                1_000
+            };
+            let run = bg::scope(
+                owner.clone(),
+                bg::FOREGROUND_CALL
+                    .scope("fixture-call".into(), command(timeout).execute(background)),
+            );
+            let promote = async {
+                if !background {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    bg::request_background_call(root.path(), &session, "fixture-call").unwrap();
+                }
+            };
+            let (receipt, ()) = tokio::join!(run, promote);
+            let receipt = receipt.unwrap();
+            assert_eq!(receipt["status"], "running");
+            assert_eq!(receipt["total_timeout_ms"], timeout);
+            let id = receipt["task_id"].as_str().unwrap();
+            assert_eq!(task("TaskGet", id)["status"], "running");
+            let finished = tokio::time::timeout(Duration::from_secs(5), async {
+                let mut stopped = false;
+                loop {
+                    // A terminal TaskGet consumes the notification we want to check.
+                    let snapshot = bg::inspect(root.path(), &session, id).unwrap();
+                    assert!(!snapshot.to_string().contains("redaction-test"));
+                    assert!(!snapshot.to_string().contains("sensitive-command"));
+                    if snapshot["status"] != "running" {
+                        break snapshot;
+                    }
+                    if background
+                        && !stopped
+                        && snapshot["stderr"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .contains("warning")
+                    {
+                        task("TaskStop", id);
+                        stopped = true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(finished["stdout"]
+                .as_str()
+                .unwrap()
+                .contains("first\npassword=[REDACTED]"));
+            if background {
+                assert_eq!(finished["status"], "cancelled");
+            } else {
+                assert_eq!(finished["status"], "failed");
+                assert!(finished["stderr"]
+                    .as_str()
+                    .unwrap()
+                    .contains("remote command may still be running"));
+            }
+            let notices = bg::collect_completed(root.path(), &session).unwrap();
+            assert_eq!(notices.len(), 1);
+            assert!(notices[0].contains(id));
+            assert!(bg::collect_completed(root.path(), &session)
+                .unwrap()
+                .is_empty());
+        }
+        assert_eq!(
+            std::fs::read_to_string(ssh.with_extension("starts"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
     }
 
     #[cfg(unix)]

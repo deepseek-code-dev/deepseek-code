@@ -248,7 +248,11 @@ impl ToolLoopExecutor {
                         snapshot["handledTaskFailures"] = json!(handled);
                     }
                 }
-                TokenCounter::estimate(&rows) as u64
+                // Replay and the post-tool threshold compare the live window,
+                // without the fixed pair prepended only to the send copy. The
+                // provider already counted that pair in its reported input.
+                let history = rows.get(self.session_prefix.len()..).unwrap_or(&rows);
+                TokenCounter::estimate(history) as u64
             });
         if let Some(cu) = snapshot.get("contextUsage").filter(|v| v.is_object()) {
             let overhead = cu["instructions"]["estimated_tokens"]

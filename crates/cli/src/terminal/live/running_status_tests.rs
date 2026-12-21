@@ -290,6 +290,57 @@ fn running_bash_disclosure_tracks_each_call_across_views_and_resizes() {
 }
 
 #[test]
+fn running_code_disclosures_do_not_duplicate_headers_and_only_manage_supported_calls() {
+    let temp = tempfile::tempdir().unwrap();
+    for compact in [false, true] {
+        let _layout = crate::terminal::presentation::scoped(false, compact);
+        for (name, key) in [
+            ("SSH", "command"),
+            ("PowerShell", "command"),
+            ("Python", "code"),
+            ("Node", "code"),
+            ("Browser", "code"),
+            ("cua_js", "code"),
+            ("ToolScript", "source"),
+        ] {
+            let (mut display, receive) = scripted_display(&temp.path().join("keys"));
+            let mut frame = Frame::default();
+            let mut state = State::new("ask".into());
+            let mut input = serde_json::json!({key: format!("{}\n\nend-{name}", "x".repeat(100))});
+            if name == "SSH" {
+                input["name"] = "build-host".into();
+            }
+            display.tool_started("call", name, &input);
+            dispatch(&receive, &mut frame, &mut state);
+            assert_eq!(state.running_command(), matches!(name, "Node" | "SSH"));
+            frame.refresh_history(&state, 64, 24);
+            let rows = frame.history_view.document_rows();
+            let text = super::super::markdown::plain_rendered(&rows.join("\n"));
+            assert_eq!(text.matches("#1 ").count(), 1, "{name}: {text}");
+            assert!(text.contains("...) (click to expand)"), "{name}: {text}");
+            let row = rows
+                .iter()
+                .position(|r| r.contains("click to expand"))
+                .unwrap();
+            assert!(frame.shell_rows.click(&mut state, row));
+            frame.refresh_history(&state, 64, 24);
+            let rows = frame.history_view.document_rows();
+            let text = super::super::markdown::plain_rendered(&rows.join("\n"));
+            assert!(text.contains(&format!("\n\nend-{name})")), "{text}");
+            if name == "SSH" {
+                assert!(text.contains("SSH(build-host,"), "{text}");
+            }
+            let row = rows
+                .iter()
+                .position(|r| r.contains("click to collapse"))
+                .unwrap();
+            assert!(frame.shell_rows.click(&mut state, row));
+            assert!(state.inspected_shell.is_none());
+        }
+    }
+}
+
+#[test]
 fn tool_markers_follow_results_errors_and_interrupts_in_both_layouts() {
     let temp = tempfile::tempdir().unwrap();
     for compact in [false, true] {

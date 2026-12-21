@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) fn result_note(name: &str, output: &str, failed: bool) -> Option<String> {
-    if !failed && matches!(name, "Bash" | "PowerShell" | "Python" | "Node" | "Agent") {
+    if !failed && matches!(name, "Bash" | "PowerShell" | "Python" | "Node" | "SSH" | "Agent") {
         if let Ok(value) = serde_json::from_str::<Value>(output) {
             if value["timed_out_to_background"] == true {
                 let timeout = timeout_label(value["timeout_ms"].as_u64().unwrap_or(0));
@@ -16,7 +16,7 @@ pub(super) fn result_note(name: &str, output: &str, failed: bool) -> Option<Stri
                 }
                 return Some(note);
             }
-            if matches!(name, "Bash" | "PowerShell" | "Python" | "Node")
+            if matches!(name, "Bash" | "PowerShell" | "Python" | "Node" | "SSH")
                 && value["task_id"].is_string()
                 && value["status"] == "running"
             {

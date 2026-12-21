@@ -680,7 +680,7 @@ pub(crate) struct ShellReceipt {
 }
 
 pub(crate) fn shell_receipt(name: &str, output: &str, failed: bool) -> Option<ShellReceipt> {
-    if failed || !matches!(name, "Bash" | "PowerShell" | "Python" | "Node") { return None; }
+    if failed || !matches!(name, "Bash" | "PowerShell" | "Python" | "Node" | "SSH") { return None; }
     let value: Value = serde_json::from_str(output).ok()?;
     if value["status"] != "running"
         && value["backgrounded"] != true
@@ -909,6 +909,20 @@ fn raw_result_text(output: &str) -> String {
                 text.push('\n');
             }
             text.push_str(stderr.trim_end());
+        }
+        // SSH timeouts can leave both streams empty. Keep the remote-process
+        // warning above any partial output so it survives the summary limit.
+        if fields.get("timed_out").and_then(Value::as_bool) == Some(true) {
+            if let Some(reason) = fields.get("error").and_then(Value::as_str) {
+                let reason = reason.trim();
+                if !reason.is_empty() && !text.contains(reason) {
+                    text = if text.is_empty() {
+                        reason.to_owned()
+                    } else {
+                        format!("{reason}\n{text}")
+                    };
+                }
+            }
         }
         if let Some(code) = fields
             .get("exit_code")
@@ -2111,6 +2125,29 @@ mod tests {
         assert_eq!(text(&approval.lines), ["Network request outside of sandbox", "  Host: pypi.org"]);
         assert_eq!(approval.options, ["Yes", "Always allow in this project: SandboxNetwork(domain:pypi.org)", "No"]);
         assert!(matches!(&approval.remember, Some(Remember::Rule(rule)) if rule == "SandboxNetwork(domain:pypi.org)"));
+    }
+
+    #[test]
+    fn ssh_timeout_keeps_the_remote_warning_with_empty_or_partial_streams() {
+        let input = json!({"name":"build-host", "command":"bash build.sh"});
+        let reason = "No result after 600000ms; the connection was closed, but the remote command may still be running";
+        for stdout in ["", "one\ntwo\nthree\nfour\nfive"] {
+            let value = json!({"success":false, "stdout":stdout, "stderr":"", "timed_out":true, "error":reason});
+            for output in [value.to_string(), format!("Error: {value}")] {
+                for compact in [false, true] {
+                    let _view = crate::terminal::presentation::scoped(false, compact);
+                    if !compact {
+                        let rows = text(&finished("SSH", &input, &output, true, None, None));
+                        assert!(rows[1].contains(reason), "{rows:?}");
+                    }
+                    let rows = text(&expanded("SSH", &input, &output, true, None));
+                    assert_eq!(rows.iter().filter(|row| row.contains(reason)).count(), 1);
+                    if !stdout.is_empty() {
+                        assert!(rows.last().unwrap().contains("five"));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

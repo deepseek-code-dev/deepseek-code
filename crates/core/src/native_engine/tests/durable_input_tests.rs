@@ -1,6 +1,28 @@
 use super::*;
 
 #[test]
+fn measured_growth_uses_the_same_prefix_free_window_as_tool_replay() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut executor, _events, _) =
+        auto_permission_tests::executor(root.path(), "http://127.0.0.1:1");
+    executor.session_prefix = vec![
+        json!({"role":"user", "content":"fixed reminder ".repeat(1000)}),
+        json!({"role":"assistant", "content":"Ready."}),
+    ];
+    let history = vec![json!({"role":"user", "content":"Inspect evidence."})];
+    let mut sent = executor.session_prefix.clone();
+    sent.extend_from_slice(&history);
+    let mut snapshot = json!({"normalizedUsage":{"input_uncached":500,"cache_read":9500}});
+    executor.record_request_usage(&mut snapshot, &sent);
+    assert_eq!(executor.last_reported_input_tokens, Some(10_000));
+    assert_eq!(
+        executor.last_request_message_tokens,
+        Some(TokenCounter::estimate(&history) as u64)
+    );
+    Ok(())
+}
+
+#[test]
 fn live_inputs_record_only_sampled_deliveries_and_explicit_failures() -> Result<()> {
     use crate::services::input_queue::DeliveredInput;
     let failure = "<task-notification><task-id>old</task-id><status>failed</status><summary>build</summary></task-notification>";
