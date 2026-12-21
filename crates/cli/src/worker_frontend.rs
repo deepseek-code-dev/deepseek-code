@@ -1241,7 +1241,12 @@ async fn observe(
                             }
                         } else { restore(input, Action::Submit(prompt)); }
                     },
-                    Some(Action::BackgroundShell | Action::SendNow) => {
+                    Some(Action::BackgroundShell(call)) => {
+                        if child_target.is_none() {
+                            deepseek_code_core::tools::background_shell::request_background_call(root, &session.id, &call)?;
+                        }
+                    },
+                    Some(Action::SendNow) => {
                         if child_target.is_none() {
                             deepseek_code_core::tools::background_shell::request_background(root, &session.id)?;
                         }
@@ -1626,6 +1631,7 @@ fn render(display: &mut TurnDisplay, event: &Value) -> Result<()> {
             display.response_started();
         }
         "tool_start" => display.tool_started_named(text("id"), text("name"), &event["input"], event["display_title"].as_str()),
+        "bash_execution" => display.bash_execution(text("id"), event["started_at_ms"].as_i64()),
         "tool_result" => display.tool_finished_with_duration(
             text("id"),
             text("name"),

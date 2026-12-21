@@ -430,9 +430,22 @@ impl ToolLoopExecutor {
             .then_some(crate::tools::bash_spill::DISK_CAP);
         let run = self.retain_command_metadata(tool_name, id, spill_cap, run);
         if matches!(tool_name, "Bash" | "PowerShell" | "Python" | "Node") {
-            crate::tools::background_shell::FOREGROUND_CALL
+            let execution = |started_at_ms| {
+                self.event_tx.send(EngineEvent::BashExecution {
+                    tool_use_id: id.to_owned(),
+                    started_at_ms,
+                })
+            };
+            if tool_name == "Bash" {
+                let _ = execution(Some(chrono::Utc::now().timestamp_millis())).await;
+            }
+            let result = crate::tools::background_shell::FOREGROUND_CALL
                 .scope(id.to_owned(), run)
-                .await
+                .await;
+            if tool_name == "Bash" {
+                let _ = execution(None).await;
+            }
+            result
         } else {
             run.await
         }

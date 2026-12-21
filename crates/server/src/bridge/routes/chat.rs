@@ -514,6 +514,7 @@ pub(super) async fn start_authorized_chat(
                         "delta": delta,
                     }))
                 }
+                EngineEvent::BashExecution { .. } => None,
                 EngineEvent::ToolBodyDuration { tool_use_id, started_at_ms, duration_ms } => {
                     durations.insert(tool_use_id, crate::db::message_repo::ToolTiming { started_at_ms: Some(started_at_ms), duration_ms });
                     None

@@ -60,6 +60,12 @@ pub enum EngineEvent {
         tool_use_id: String,
         delta: String,
     },
+    /// Bash is announced before scheduling. Some marks actual execution (Unix ms),
+    /// None releases live controls even if ordered result delivery is still pending.
+    BashExecution {
+        tool_use_id: String,
+        started_at_ms: Option<i64>,
+    },
     /// Time spent running this occurrence's body, before ordered result delivery.
     ToolBodyDuration {
         tool_use_id: String,

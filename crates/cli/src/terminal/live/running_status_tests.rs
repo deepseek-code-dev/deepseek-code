@@ -22,6 +22,7 @@ fn dispatch(receive: &mpsc::Receiver<Update>, frame: &mut Frame, state: &mut Sta
                 state.thinking_preview = text;
             }
             Update::ToolStarted(id, header, shell) => frame.start_call(state, id, header, shell),
+            Update::BashExecution(id, execution) => state.bash_execution(&id, execution),
             Update::Detail(id, title, body) => state.detail(id, title, body),
             Update::ShellCommand(id, lines) => {
                 state.shell_commands.insert(id, lines);
@@ -94,7 +95,7 @@ fn mock_turn(count: usize, height: u16) {
     dispatch(&receive, &mut frame, &mut state);
     for seconds in [2, 3] {
         for call in &mut state.running {
-            call.started = Instant::now() - Duration::from_secs(seconds);
+            call.execution = Execution::Running(Instant::now() - Duration::from_secs(seconds));
         }
         frame.draw_at(&mut state, size).unwrap();
         let rows = rendered(&frame);
@@ -185,6 +186,45 @@ fn two_parallel_calls_after_thought() {
 #[test]
 fn three_parallel_calls_after_thought() {
     mock_turn(3, 24);
+}
+
+#[test]
+fn queued_bash_has_no_timer_or_controls_and_does_not_steal_output() {
+    let _layout = crate::terminal::presentation::scoped(false, false);
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut display, receive) = scripted_display(&tmp.path().join("keys"));
+    let mut state = State::new("ask".into());
+    let mut frame = Frame::default();
+    for id in ["first", "second"] {
+        display.tool_started(
+            id,
+            "Bash",
+            &serde_json::json!({"command":format!("cat {id}")}),
+        );
+    }
+    dispatch(&receive, &mut frame, &mut state);
+    assert!(!state.running_command());
+    let now = chrono::Utc::now().timestamp_millis();
+    display.bash_execution("first", Some(now - 48_000));
+    dispatch(&receive, &mut frame, &mut state);
+    let (rows, hits) = running_lines(&state, 80, 4, false, 5, false);
+    assert!(rows[1].contains("Running… (48s)"), "{rows:?}");
+    assert!(rows[2].contains("Ctrl+B"));
+    assert_eq!(rows[4].trim(), "⎿  Queued…");
+    assert!(!hits.click(&mut state, 4));
+    assert!(hits.click(&mut state, 2));
+    assert!(running_lines(&state, 80, 4, false, 2, false).0[0].contains("#1"));
+    display.bash_execution("second", Some(now));
+    dispatch(&receive, &mut frame, &mut state);
+    assert!(!state.shell_expanded);
+    assert_eq!(state.active_command().unwrap().id, "second");
+    display.bash_execution("second", None);
+    dispatch(&receive, &mut frame, &mut state);
+    assert_eq!(state.active_command().unwrap().id, "first");
+    assert!(running_lines(&state, 80, 4, false, 5, false).0[4].contains("Finishing…"));
+    display.finish_interrupted_calls();
+    dispatch(&receive, &mut frame, &mut state);
+    assert!(state.running.is_empty());
 }
 
 #[test]
@@ -501,7 +541,7 @@ impl CompactTurn {
 
     fn draw(&mut self) {
         for call in &mut self.state.running {
-            call.started = Instant::now() - Duration::from_secs(3);
+            call.execution = Execution::Running(Instant::now() - Duration::from_secs(3));
         }
         self.frame.draw_at(&mut self.state, self.size).unwrap();
     }

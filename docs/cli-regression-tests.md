@@ -34,6 +34,8 @@ Windows 调试构建需要较大的栈：工具调用会嵌套很深的 future�
 
 内置工具执行路径改动后，运行 `env -u RUST_MIN_STACK -u DEEPSEEK_CODE_SANDBOX_MODE cargo test --locked -p deepseek-code-core --lib -- coaching`。确认 `bash_coaching_is_a_separate_reminder_on_both_protocols` 在仓库默认的 16 MiB 栈上跑完两个协议，不能通过增大测试栈避开溢出。
 
+部署提醒和请求重放：用 `cargo test --locked -p deepseek-code-cli --test tools_cli --test sessions_misc -- turn_reminder_replay:: model_tips:: memory_files::gpt_deployment responses_resume_preserves_answer_reminder`。未保存记录才应触发追加请求。重启后逐项比较 Chat、Anthropic 和 Responses 的请求前缀，首个答复应在提醒之前，补充文字或后续工具在提醒之后。模拟安装命令用 `true ||` 短路，不访问外部主机。
+
 同一改动还要运行 `env -u DEEPSEEK_CODE_SANDBOX_MODE cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::`。确认子代理完成回调继承、请求字段传递和工具限制检查，ToolScript 的独立进程实际执行常驻 ApplyPatch 和获准的 Write。若子代理用例报 `CLI ended before a result`，先看 `dcl-worker` 的 stderr；若 ToolScript 已发出第一次审批却等不到后续帧，私有进程的 stderr 默认去了空设备。可仅在测试环境用 `DEEPSEEK_CODE_TOOLSCRIPT_WORKER_EXE` 指向转存 stderr 后 `exec` 同一待测 CLI 的脚本，以区别栈溢出与审批协议错误，不要放宽等待期限。
 
 同一宿主环境还会带出 `DEEPSEEK_CODE_WORKER_MODEL`、`DEEPSEEK_CODE_WORKER_AUTO_ROUTE` 和 `DEEPSEEK_CODE_CHILD_API_KEY`。`batch` 用例启动的 Worker 会继承这些变量，宿主的模型快照与用例自己指定的 `--model` 不一致，Worker 直接报 `Worker model snapshot does not match the selected model` 退出，表现为 `status: "failed"` 而不是 `cancelled`/`completed`。跑测试时连同这三个变量一起清除：`env -u DEEPSEEK_CODE_WORKER_MODEL -u DEEPSEEK_CODE_WORKER_AUTO_ROUTE -u DEEPSEEK_CODE_CHILD_API_KEY ...`。
@@ -346,6 +348,7 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions prompt_submit_st
 4. `--resume` 后，修改行的显示和点击效果与上面相同。
 5. 思考内容 `Thought ... (click to expand)` 和较长的用户消息也能展开、收起。
 6. 在工具返回前按 `Ctrl+O` 并保持详细记录打开。详细记录保留打开时的 `○`，调整宽度或按 `[` 打印时仍使用这份记录。调用返回后重新打开，标题应为 `●`。
+   Linux 上运行 `cargo test --locked -p deepseek-code-cli --test terminal_pty running_bash_`。串行命令中尚未调度的调用只显示 `Queued…`，不计时；展开输出和 Ctrl+B 只作用于同一个已执行的调用。转后台后下一条命令才开始计时。并行的两个只读命令均显示运行中，切换历史视图后仍能独立展开。
 7. `cargo test --locked -p deepseek-code-cli --bin dcl running_status_tests -- --nocapture --test-threads=1`：本地模拟一段 11 行思考，然后分别启动 1、2、3 个调用，最后一个为 Bash。对比第 2 秒和第 3 秒（出现 Ctrl+B 提示）的渲染行；80×15 的两个调用和 80×24 的三个调用都应各有一个 `⎿  Running…`，紧跟自己的空心圆编号标题（如 `○ #2 Bash(ls)`），不能挂在 `Thought for …` 下。缩到 12 行时只能隐藏整个调用；逆序完成后，对应标题变为 `●`，仍在运行的调用保持 `○`。失败、拒绝、中断或命令转入后台时也要核对实心圆；两种工具布局中展开、收起和调整宽度后标记均应正确。
 
 8. 白底终端上检查编号 Todo 的复选框和文字、Edit 标题的路径与计数、Python 输出和展开的后台 Bash 日志。六种主题下均应可读，TodoWrite 未完成项与 Updated 的动词、路径和计数使用终端前景色。进行中的 Todo 保持粗体，已完成项仍有删除线。展开及默认预览的 diff 不铺整行底色，仍显示行号、`+` / `-` 和替换字符高亮。用 TodoRead 读取三个状态的清单，在默认预览、点击展开和历史中核对 `[ ]`、`[~]`、`[x]` 和任务文字，而不是 JSON；空清单显示 `No todos.`。用多行脚本分别运行 Python、Bash 和 PowerShell，点击折叠标题应先看到含空行和缩进的完整命令，再看到输出；再点标题或收起提示，标题回到一行。自动检查：`cargo test --locked -p deepseek-code-cli --bin dcl terminal::scrollback::transcript_tests`。

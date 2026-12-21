@@ -88,11 +88,20 @@ impl Display {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn running_bash_clicks_keep_one_blue_header_per_call() {
+    bash_pair(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn running_bash_skips_queued_call_for_output_and_ctrl_b() {
+    bash_pair(true).await;
+}
+
+async fn bash_pair(serial: bool) {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("data");
     let work = temp.path().join("work");
     std::fs::create_dir(&work).unwrap();
-    // Two read-only calls run concurrently. Hold their FIFOs open until the clicks finish.
+    // A write forces a scheduling boundary. FIFOs keep the actual processes alive.
     let mut gates = Vec::new();
     let mut calls = Vec::new();
     for (index, id) in ["alpha", "beta"].into_iter().enumerate() {
@@ -111,8 +120,13 @@ async fn running_bash_clicks_keep_one_blue_header_per_call() {
                 .open(path)
                 .unwrap(),
         );
+        let suffix = if serial && index == 1 {
+            "; echo done > done.txt"
+        } else {
+            ""
+        };
         let args = json!({
-            "command":format!("cat {id} {gate}"), "description":format!("Inspect {id}"),
+            "command":format!("cat {id} {gate}{suffix}"), "description":format!("Inspect {id}"),
             "shell":"bash", "timeout":30000,
         });
         calls.push(json!({
@@ -153,7 +167,7 @@ async fn running_bash_clicks_keep_one_blue_header_per_call() {
             d.see("Compact").await;
         }
         let rows = d
-            .wait("two running calls", |rows| {
+            .wait("active command controls", |rows| {
                 rows.iter().any(|r| r.contains("click to show output"))
             })
             .await;
@@ -163,7 +177,12 @@ async fn running_bash_clicks_keep_one_blue_header_per_call() {
                 .position(|r| r.contains(&format!("Bash(Inspect {id},cat")))
                 .unwrap();
             assert!(rows[i].ends_with("...) (click to expand)"), "{}", rows[i]);
-            assert!(rows[i + 1].contains("⎿  Running…"));
+            if serial && id == "beta" {
+                assert_eq!(rows[i + 1].trim(), "⎿  Queued…");
+                assert!(rows[..i].iter().any(|r| r.contains("Ctrl+B")));
+            } else {
+                assert!(rows[i + 1].contains("⎿  Running…"));
+            }
             let col = rows[i][..rows[i].find("Bash").unwrap()].chars().count();
             assert_eq!(
                 d.vt.screen().cell(i as u16, col as u16).unwrap().fgcolor(),
@@ -174,23 +193,55 @@ async fn running_bash_clicks_keep_one_blue_header_per_call() {
         d.click("click to expand");
         d.see("end-alpha)").await;
         d.click("Inspect beta");
-        d.see("end-beta)").await;
+        d.see("end-beta").await;
         assert!(!d.vt.screen().contents().contains("end-alpha)"));
         d.click("click to collapse");
         d.wait("collapsed commands", |rows| {
-            !rows.iter().any(|r| r.contains("end-beta)"))
+            !rows.iter().any(|r| r.contains("end-beta"))
         })
         .await;
         d.click("click to show output");
-        d.see("line-from-beta").await;
-        assert!(!d.vt.screen().contents().contains("line-from-alpha"));
+        let (active, other) = if serial {
+            ("alpha", "beta")
+        } else {
+            ("beta", "alpha")
+        };
+        d.see(&format!("line-from-{active}")).await;
+        assert!(!d
+            .vt
+            .screen()
+            .contents()
+            .contains(&format!("line-from-{other}")));
         d.click("click to hide output");
         d.see("click to show output").await;
     }
     assert!(!String::from_utf8_lossy(&d.tty.transcript).contains("Running Bash("));
-    drop(gates);
+    if serial {
+        d.tty.send(b"\x02");
+        d.wait("second shell after promotion", |rows| {
+            // Compact history folds the promoted call. The footer still reports it.
+            rows.iter().any(|r| r.contains("1 shell ·"))
+                && rows
+                    .windows(2)
+                    .any(|pair| pair[0].contains("Inspect beta") && pair[1].contains("⎿  Running…"))
+        })
+        .await;
+        d.see("click to show output").await;
+        d.click("click to show output");
+        d.see("line-from-beta").await;
+    }
+    // Keep the promoted call alive until the editor is idle. Otherwise its
+    // completion can open a notification turn just as we submit `exit`.
+    gates.truncate(usize::from(serial));
     d.see("CLICK_FIXTURE_DONE").await;
     d.see("done").await;
+    if serial {
+        d.idle().await;
+        d.tty.send(b"\x1b[B");
+        d.see("1 active shell").await;
+        d.tty.send(b"x");
+        d.see("was stopped").await;
+    }
     d.submit("exit").await;
     d.tty.wait_success().await;
     server.abort();

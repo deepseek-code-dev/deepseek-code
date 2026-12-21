@@ -3627,7 +3627,10 @@ impl Session {
                                 if let Some(reader) = input.as_mut() { reader.queue_prompt(prompt); }
                             }
                         },
-                        crate::terminal::live::Action::BackgroundShell | crate::terminal::live::Action::SendNow => {
+                        crate::terminal::live::Action::BackgroundShell(id) => {
+                            deepseek_code_core::tools::background_shell::request_background_call(&self.paths.data_dir, &self.id, &id)?;
+                        },
+                        crate::terminal::live::Action::SendNow => {
                             deepseek_code_core::tools::background_shell::request_background(&self.paths.data_dir, &self.id)?;
                         },
                         crate::terminal::live::Action::EditQueued => {
@@ -3798,7 +3801,10 @@ impl Session {
                                     if let Some(reader)=input.as_mut() { reader.queue_prompt(prompt); }
                                 }
                             },
-                            crate::terminal::live::Action::BackgroundShell | crate::terminal::live::Action::SendNow => {
+                            crate::terminal::live::Action::BackgroundShell(id) => {
+                                deepseek_code_core::tools::background_shell::request_background_call(&self.paths.data_dir, &self.id, &id)?;
+                            },
+                            crate::terminal::live::Action::SendNow => {
                                 deepseek_code_core::tools::background_shell::request_background(&self.paths.data_dir, &self.id)?;
                             },
                             crate::terminal::live::Action::EditQueued => {
@@ -4271,6 +4277,9 @@ impl Session {
                         if cli.verbose && !progress.is_live() { eprintln!("\n[{tool_name}]"); }
                         progress.tool_started_named(&tool_use_id, &tool_name, &tool_input, display_title.as_deref());
                     },
+                    EngineEvent::BashExecution { tool_use_id, started_at_ms } => {
+                        progress.bash_execution(&tool_use_id, started_at_ms);
+                    },
                     EngineEvent::ToolUseDone { tool_use_id, tool_name, tool_input, output, is_error }
                     | EngineEvent::PipelineToolResult { tool_use_id, tool_name, tool_input, output, is_error, .. } => {
                         // The baseline is captured before the turn. Attribute changed paths to
@@ -4704,7 +4713,7 @@ impl Session {
                     | crate::terminal::live::Action::GoalDecision { .. }
                     | crate::terminal::live::Action::McpMenu(_)
                     | crate::terminal::live::Action::EditQueued
-                    | crate::terminal::live::Action::BackgroundShell
+                    | crate::terminal::live::Action::BackgroundShell(_)
                     | crate::terminal::live::Action::SendNow => {}
                 }
             }
@@ -4875,7 +4884,7 @@ async fn wait_answer(
                     Some(crate::terminal::live::Action::Resume(_))=>progress.notice("Answer the pending question before switching sessions."),
                     Some(crate::terminal::live::Action::Detach)=>progress.notice("Answer the pending question before detaching."),
                     Some(crate::terminal::live::Action::GoalDecision { .. })=>progress.notice("Answer the pending question first."),
-                    Some(crate::terminal::live::Action::McpMenu(_)|crate::terminal::live::Action::EditQueued|crate::terminal::live::Action::BackgroundShell|crate::terminal::live::Action::SendNow)=>{},
+                    Some(crate::terminal::live::Action::McpMenu(_)|crate::terminal::live::Action::EditQueued|crate::terminal::live::Action::BackgroundShell(_)|crate::terminal::live::Action::SendNow)=>{},
                     Some(crate::terminal::live::Action::Submit(prompt) | crate::terminal::live::Action::Queue(prompt))=>if let Some(reader)=input.as_mut(){reader.queue_prompt(prompt);},
                     Some(crate::terminal::live::Action::SideQuestion(question))=>if let Some(reader)=input.as_mut(){reader.queue_prompt(format!("/btw {question}"));},
                     Some(crate::terminal::live::Action::Draft(draft))=>if let Some(reader)=input.as_ref(){reader.restore_draft(draft);},
@@ -5477,6 +5486,12 @@ pub(crate) fn event_json_with(event: &EngineEvent, summaries: bool) -> Option<Va
             json!({"type":"checkpoint_role","role":if *operator { "operator" } else { "supervisor" }})
         }
         EngineEvent::Error(error) => json!({"type":"error","error":error}),
+        EngineEvent::BashExecution {
+            tool_use_id,
+            started_at_ms,
+        } => {
+            json!({"type":"bash_execution","id":tool_use_id,"started_at_ms":started_at_ms})
+        }
         EngineEvent::ToolUseStart {
             tool_use_id,
             tool_name,

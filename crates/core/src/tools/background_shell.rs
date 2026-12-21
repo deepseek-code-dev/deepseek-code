@@ -950,15 +950,51 @@ fn prepare_stdin_pipe(_directory: &Path, _id: &str) -> Result<(std::fs::File, st
     anyhow::bail!("Bash interaction:\"pipe\" needs a POSIX stdin pipe; interactive stdin is not implemented on this platform yet (Windows named pipes arrive with the PTY increment)")
 }
 
-/// Asks this session's running foreground Bash calls to continue in the
-/// background, as Ctrl+B does in the reference CLI. Calls started later
-/// ignore the request.
+/// Send Now promotes all current foreground calls. Later calls ignore the request.
 pub fn request_background(root: &Path, session: &str) -> Result<()> {
     let directory = root
         .join("tasks/shell")
         .join(uuid::Uuid::parse_str(session)?.to_string());
     std::fs::create_dir_all(&directory)?;
     std::fs::write(directory.join("background-now"), b"1")?;
+    Ok(())
+}
+
+/// Ctrl+B targets the same live occurrence as the output preview. A stale
+/// click must neither promote a sibling nor recreate a completed task's files.
+pub fn request_background_call(root: &Path, session: &str, call: &str) -> Result<()> {
+    let base = root
+        .join("tasks/shell")
+        .join(uuid::Uuid::parse_str(session)?.to_string());
+    let entries = match std::fs::read_dir(base) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with("fg-")
+            || !entry.file_type().is_ok_and(|ty| ty.is_dir())
+        {
+            continue;
+        }
+        let dir = entry.path();
+        if std::fs::read_to_string(dir.join("foreground-active"))
+            .ok()
+            .as_deref()
+            != Some(call)
+        {
+            continue;
+        }
+        match std::fs::File::create_new(dir.join("background-now")) {
+            Ok(_) => (),
+            Err(e) if matches!(
+                e.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound
+            ) => (),
+            Err(e) => return Err(e.into()),
+        }
+        break;
+    }
     Ok(())
 }
 
@@ -1107,6 +1143,7 @@ where
     )?;
     let _foreground_marker = ForegroundMarker(marker);
     let signal = session_directory.join("background-now");
+    let call_signal = directory.join("background-now");
     let started = std::time::SystemTime::now();
     // Taken before the spawn: the foreground timeout is measured from here.
     let started_at = std::time::Instant::now();
@@ -1126,7 +1163,7 @@ where
                 let requested = std::fs::metadata(&signal)
                     .and_then(|metadata| metadata.modified())
                     .is_ok_and(|time| time >= started);
-                if requested {
+                if requested || call_signal.exists() {
                     break Reason::UserRequest;
                 }
                 if started_at.elapsed() >= timeout {
@@ -6917,6 +6954,27 @@ mod foreground_output_tests {
         assert!(output.contains("fixture"), "{output}");
         assert!(output.contains("diagnostic"), "{output}");
         assert!(!output.contains("[stdout]"), "{output}");
+    }
+
+    #[test]
+    fn foreground_inspection_promotes_only_the_live_target() {
+        let root = tempfile::tempdir().unwrap();
+        let session = uuid::Uuid::new_v4().to_string();
+        let base = root.path().join("tasks/shell").join(&session);
+        let [first, second] = ["first", "second"].map(|call| {
+            let dir = base.join(format!("fg-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("foreground-active"), call).unwrap();
+            dir
+        });
+        for id in ["queued", "second", "second"] {
+            request_background_call(root.path(), &session, id).unwrap();
+        }
+        assert!(second.join("background-now").exists());
+        std::fs::remove_file(first.join("foreground-active")).unwrap();
+        request_background_call(root.path(), &session, "first").unwrap();
+        assert!(!first.join("background-now").exists());
+        assert!(!base.join("background-now").exists());
     }
 
     #[test]

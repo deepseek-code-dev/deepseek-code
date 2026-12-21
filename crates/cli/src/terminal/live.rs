@@ -35,7 +35,7 @@ pub enum Action {
     /// Up in an empty input while messages wait: take them back to edit.
     EditQueued,
     /// Ctrl+B during a Bash call: it continues in the background.
-    BackgroundShell,
+    BackgroundShell(String),
     /// ctrl+x ctrl+s: deliver waiting messages now, moving a running Bash
     /// call to the background so the turn reaches its next boundary.
     SendNow,
@@ -60,6 +60,7 @@ enum Update {
     /// A call started: its header, shown as `○ Bash(ls)  ⎿  Running…`, and
     /// whether it runs a shell command.
     ToolStarted(String, change_view::Line, bool),
+    BashExecution(String, Execution),
     ShellCommand(String, Vec<change_view::Line>),
     /// A call finished: its result replaces the running form in one frame,
     /// with the full form a click shows when there is one.
@@ -698,8 +699,33 @@ struct State {
 struct Running {
     id: String,
     header: change_view::Line,
-    started: Instant,
+    execution: Execution,
     shell: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Execution {
+    Queued,
+    Running(Instant),
+    Finishing,
+}
+
+impl Execution {
+    fn status(self) -> change_view::Line {
+        match self {
+            Self::Queued => change_view::muted("  ⎿  Queued…"),
+            Self::Finishing => change_view::muted("  ⎿  Finishing…"),
+            Self::Running(start) => {
+                let elapsed = start.elapsed().as_secs();
+                let detail = if elapsed >= 2 {
+                    format!(" ({})", short_duration(elapsed))
+                } else {
+                    String::new()
+                };
+                change_view::running(&detail)
+            }
+        }
+    }
 }
 
 /// Rows of reasoning shown under `● Thinking for 2s…` while it streams.
@@ -905,6 +931,9 @@ impl State {
     }
 
     fn end_call(&mut self, id: &str) {
+        if self.active_command().is_some_and(|call| call.id == id) {
+            self.shell_expanded = false;
+        }
         let count = self.running.len();
         self.running.retain(|call| call.id != id);
         if self.running.len() != count && self.running.is_empty() {
@@ -912,15 +941,30 @@ impl State {
         }
     }
 
-    fn running_command(&self) -> bool {
-        self.activity.starts_with("Running Bash")
-            // Answering an approval resets the activity text to "Working".
-            // Keep command controls bound to the call, not its display label.
-            || self.running.last().is_some_and(|call| {
-                call.shell && self.detail_entries.iter().rev().any(|(id, name, _)| {
+    fn bash_execution(&mut self, id: &str, execution: Execution) {
+        let previous = self.active_command().map(|c| c.id.clone());
+        if let Some(call) = self.running.iter_mut().find(|call| call.id == id) {
+            call.execution = execution;
+        }
+        if previous.as_ref() != self.active_command().map(|c| &c.id) {
+            self.shell_expanded = false;
+        }
+    }
+
+    // Announcements and permission prompts can change the activity label before
+    // any process runs. Output and Ctrl+B share the same executing occurrence.
+    fn active_command(&self) -> Option<&Running> {
+        self.running.iter().rev().find(|call| {
+            call.shell
+                && matches!(call.execution, Execution::Running(_))
+                && self.detail_entries.iter().rev().any(|(id, name, _)| {
                     id == &call.id && matches!(name.as_str(), "Bash" | "Node")
                 })
-            })
+        })
+    }
+
+    fn running_command(&self) -> bool {
+        self.active_command().is_some()
     }
 
     fn status_line(&self) -> String {
@@ -930,7 +974,8 @@ impl State {
             hook.clone()
         } else if !self.foreground_agents.is_empty() {
             "Waiting for foreground agent".to_owned()
-        } else if self.running_command()
+        } else if self.activity.starts_with("Running Bash")
+            || self.running_command()
             || (self.activity.starts_with("Running") && !self.running.is_empty())
         {
             // The call itself shows above, in its transcript form.
@@ -1644,16 +1689,19 @@ fn running_lines(
                     ));
                 }
                 hits.commands.push((first..rows.len(), call.id.clone()));
+                if !matches!(call.execution, Execution::Running(_)) {
+                    rows.push(change_view::render(&call.execution.status(), width, color));
+                }
             } else if call.shell {
                 if index != 0 || !first_header_logged {
                     rows.push(change_view::render(&call.header, width, color));
                 }
-                rows.push(change_view::render(&change_view::running(""), width, color));
+                rows.push(change_view::render(&call.execution.status(), width, color));
             }
         }
         return (rows, hits);
     }
-    let foreground = state.running_command();
+    let foreground = state.active_command();
     let calls = &state.running[..];
     // Reserve one header/status pair per call before spending rows on gaps,
     // output or the background hint. If the screen is too short, omit whole calls.
@@ -1661,10 +1709,18 @@ fn running_lines(
     let (calls, first_header_logged) = if required <= room {
         (calls, first_header_logged)
     } else {
-        (&calls[calls.len() - room / 2..], false)
+        let count = room / 2;
+        let tail = calls.len() - count;
+        let start = foreground
+            .and_then(|active| calls.iter().position(|call| call.id == active.id))
+            .unwrap_or(tail)
+            .min(tail);
+        (&calls[start..start + count], false)
     };
     let needed = (2 * calls.len()).saturating_sub(usize::from(first_header_logged));
-    let hint = foreground && calls.last().is_some_and(|call| call.shell && call.started.elapsed() >= Duration::from_secs(3));
+    let hint = foreground.is_some_and(|call| {
+        matches!(call.execution, Execution::Running(start) if start.elapsed() >= Duration::from_secs(3))
+    });
     let gaps = needed + calls.len().saturating_sub(1) + usize::from(hint) <= room;
     for (index, call) in calls.iter().enumerate() {
         if index > 0 && gaps {
@@ -1685,12 +1741,11 @@ fn running_lines(
             }
         }
         let first = rows.len();
-        let elapsed = call.started.elapsed().as_secs();
-        let detail = if elapsed >= 2 { format!(" ({})", short_duration(elapsed)) } else { String::new() };
-        rows.push(change_view::render(&change_view::running(&detail), width, color));
-        if !(call.shell && foreground && index + 1 == calls.len()) {
+        rows.push(change_view::render(&call.execution.status(), width, color));
+        if !foreground.is_some_and(|active| active.id == call.id) {
             continue;
         }
+        let reserved = (calls.len() - index - 1) * (2 + usize::from(gaps));
         if state.shell_expanded {
             let output = state
                 .shell_context
@@ -1704,7 +1759,7 @@ fn running_lines(
                 .unwrap_or_default();
             let output = terminal_text(&output);
             let lines: Vec<_> = output.trim_end().lines().map(|row| clip(row, width.saturating_sub(5))).collect();
-            let output_room = room.saturating_sub(rows.len() + usize::from(hint));
+            let output_room = room.saturating_sub(rows.len() + reserved + usize::from(hint));
             if lines.is_empty() {
                 if output_room > 0 {
                     rows.push("     Waiting for command output\u{2026}".into());
@@ -1715,7 +1770,7 @@ fn running_lines(
             }
         }
         // A long command can continue in the background, as in the reference CLI.
-        if hint && rows.len() < room {
+        if hint && rows.len() + reserved < room {
             let hint = if state.shell_expanded { "     Ctrl+B to run in background \u{b7} click to hide output" } else { "     Ctrl+B to run in background \u{b7} click to show output" };
             rows.push(if color { change_view::render(&change_view::muted(hint), width, true) } else { clip(hint, width) });
         }
@@ -2463,7 +2518,23 @@ impl Frame {
             let block = self.log_block(vec![header.clone()], vec![header.clone()]);
             self.tool_blocks.insert(id.clone(), block);
         }
-        state.running.push(Running { id, header, started: Instant::now(), shell });
+        let execution = if shell
+            && state
+                .detail_entries
+                .iter()
+                .rev()
+                .any(|(key, name, _)| key == &id && name == "Bash")
+        {
+            Execution::Queued
+        } else {
+            Execution::Running(Instant::now())
+        };
+        state.running.push(Running {
+            id,
+            header,
+            execution,
+            shell,
+        });
         state.set_phase(Phase::Executing);
     }
 
@@ -3229,6 +3300,10 @@ fn run(
                     screen.start_call(state, id, header, shell);
                     dirty = true;
                 }
+                Ok(Update::BashExecution(id, execution)) => {
+                    state.bash_execution(&id, execution);
+                    dirty = true;
+                }
                 Ok(Update::BackgroundFinished(id, name, failed, short, full, task)) => {
                     state.shell_commands.remove(&id);
                     screen.completed_calls.insert(id.clone());
@@ -3722,12 +3797,14 @@ fn run(
                         continue;
                     } else if control && key.code == KeyCode::Char('s') && state.chord.take().is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
                         let _ = actions.send(Action::SendNow);
-                    } else if control && key.code == KeyCode::Char('b') && state.running_command() {
-                        // As in the reference CLI, a running command can continue
-                        // in the background; otherwise Ctrl+B detaches the session.
-                        let _ = actions.send(Action::BackgroundShell);
                     } else if control && key.code == KeyCode::Char('b') {
-                        let _ = actions.send(Action::Detach);
+                        if let Some(call) = state.active_command() {
+                            let _ = actions.send(Action::BackgroundShell(call.id.clone()));
+                        } else if !state.running.iter().any(|c| {
+                            matches!(c.execution, Execution::Queued | Execution::Finishing)
+                        }) {
+                            let _ = actions.send(Action::Detach);
+                        }
                     } else if control && key.code == KeyCode::Char('o') {
                         // As at the prompt: the transcript so far, this turn's
                         // calls included, in the full-screen pager.
@@ -4503,7 +4580,7 @@ mod tests {
             id: "call".into(),
             header: full[0].clone(),
             shell: true,
-            started: Instant::now(),
+            execution: Execution::Running(Instant::now()),
         });
         state.shell_commands.insert("call".into(), full);
         let (closed, _) = running_lines(&state, 40, 4, false, 4, false);
@@ -4522,7 +4599,7 @@ mod tests {
             id: "call".into(),
             header: change_view::running_tool_call("Bash(echo \u{25cb})", Some(1)),
             shell: true,
-            started: Instant::now(),
+            execution: Execution::Running(Instant::now()),
         });
         state.shell_commands.insert("call".into(), vec![state.running[0].header.clone()]);
         for color in [false, true] {
@@ -6635,6 +6712,24 @@ impl TurnDisplay {
     }
     pub fn tool_started(&mut self, id: &str, name: &str, input: &Value) {
         self.tool_started_named(id, name, input, None);
+    }
+    pub fn bash_execution(&self, id: &str, started_at_ms: Option<i64>) {
+        if let Some(live) = &self.live {
+            let execution = started_at_ms.map_or(Execution::Finishing, |ms| {
+                let lag = chrono::Utc::now()
+                    .timestamp_millis()
+                    .saturating_sub(ms)
+                    .max(0);
+                let now = Instant::now();
+                Execution::Running(
+                    now.checked_sub(Duration::from_millis(lag as u64))
+                        .unwrap_or(now),
+                )
+            });
+            let _ = live
+                .updates
+                .send(Update::BashExecution(id.into(), execution));
+        }
     }
     pub fn tool_started_named(&mut self, id: &str, name: &str, input: &Value, title: Option<&str>) {
         if let Some(title) = title { self.tool_titles.insert(id.into(), title.into()); }
