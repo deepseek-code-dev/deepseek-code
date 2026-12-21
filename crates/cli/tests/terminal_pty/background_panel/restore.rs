@@ -216,9 +216,25 @@ async fn patch_mismatch_clicks_show_original_context_without_editing() {
     d.see("Expected: <meta>").await;
     d.see("Actual:   <title>noVNC</title>").await;
     d.click("No files changed. (click to expand)");
-    d.see("src/pages/vnc_lite.html:17").await;
+    // The transcript is printed before the pinned editor re-queries the cursor.
+    // Wait for the new viewport before deriving the footer's click coordinates.
+    d.wait("expanded patch and editor", |rows| {
+        rows.iter()
+            .any(|r| r.contains("src/pages/vnc_lite.html:17"))
+            && rows.iter().any(|r| r.contains("click to collapse"))
+            && rows.iter().rev().take(5).any(|r| r.trim() == "❯")
+    })
+    .await;
     d.click("click to collapse");
-    d.see("No files changed. (click to expand)").await;
+    d.wait("collapsed patch and editor", |rows| {
+        rows.iter()
+            .any(|r| r.contains("No files changed. (click to expand)"))
+            && !rows
+                .iter()
+                .any(|r| r.contains("src/pages/vnc_lite.html:17"))
+            && rows.iter().rev().take(5).any(|r| r.trim() == "❯")
+    })
+    .await;
     assert_eq!(std::fs::read_to_string(file).unwrap(), original);
     d.submit("exit").await;
     d.tty.wait_success().await;
