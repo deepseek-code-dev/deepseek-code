@@ -87,6 +87,7 @@ impl Default for Options {
 
 struct Thread<S> {
     id: String,
+    instance: Option<String>,
     cwd: PathBuf,
     created_at: i64,
     /// The model reported when the client chose none: the saved model of a
@@ -131,7 +132,6 @@ struct Active {
     turn_id: String,
     started_at: i64,
     control: mpsc::UnboundedSender<Control>,
-    steers: Vec<Value>,
 }
 
 struct Runtime<E: Engine> {
@@ -166,6 +166,7 @@ struct NewTurn<S> {
     content: Value,
     input: Value,
     client_user_message_id: Option<String>,
+    claim: Option<queue::Delivery>,
     control: mpsc::UnboundedReceiver<Control>,
     goal: Option<GoalTurn>,
 }
@@ -543,15 +544,18 @@ impl<E: Engine> Server<E> {
         }
         let id = uuid::Uuid::new_v4().to_string();
         let (target, directory) = (id.clone(), cwd.clone());
-        let default_model = self
+        let (instance, default_model) = self
             .blocking(move |engine| {
-                engine.save_thread_metadata(&target, &directory, &Value::Null)?;
-                Ok(engine.models().default)
+                Ok((
+                    engine.create_thread(&target, &directory)?,
+                    engine.models().default,
+                ))
             })
             .await?;
         let state = self.new_state(&cwd, params, None);
         let thread = self.register(Thread {
             id,
+            instance,
             cwd,
             created_at: now_secs(),
             default_model,
@@ -568,34 +572,28 @@ impl<E: Engine> Server<E> {
 
     /// The saved session with its messages, if it exists.
     async fn saved(&self, id: &str) -> Result<Option<(Conversation, Vec<Value>)>, (i64, String)> {
-        let id = id.to_owned();
-        let shared = self.out.is_none();
-        self.blocking(move |engine| {
-            if let Some((row, mut messages)) = engine.history(&id)? {
-                if shared {
-                    let inputs = engine.thread_inputs(&id)?;
-                    for message in messages.iter_mut().filter(|m| m["role"] == "user") {
-                        if let Some(input) = message["id"].as_str().and_then(|id| inputs.get(id)) {
-                            message["app_input"] = input.clone();
-                        }
-                    }
-                }
-                return Ok(Some((row, messages)));
+        let target = id.to_owned();
+        let saved = self.blocking(move |engine| engine.history(&target)).await?;
+        if let Some(thread) = self.loaded(id).filter(|t| t.instance.is_some()) {
+            if saved.as_ref().and_then(|(row, _)| row.instance.as_ref()) != thread.instance.as_ref()
+            {
+                return Err(invalid(format!("thread deleted or replaced: {id}")));
             }
-            // A client may bind an empty thread before the SDK has created its
-            // conversation. This is not a reason to pass --resume to the SDK.
-            Ok(engine.thread_metadata(&id)?.map(|(cwd, _)| {
-                (
-                    Conversation {
-                        id,
-                        workspace_path: Some(cwd.to_string_lossy().into_owned()),
-                        ..Default::default()
-                    },
-                    Vec::new(),
-                )
-            }))
-        })
-        .await
+        }
+        Ok(saved)
+    }
+
+    async fn check_instance(&self, thread: &Thread<E::Session>) -> Result<(), (i64, String)> {
+        if let Some(instance) = &thread.instance {
+            let id = thread.id.clone();
+            let current = self
+                .blocking(move |engine| engine.thread_instance(&id))
+                .await?;
+            if current.as_ref() != Some(instance) {
+                return Err(invalid("thread deleted or replaced"));
+            }
+        }
+        Ok(())
     }
 
     async fn git_info(&self, id: &str) -> RpcResult {
@@ -652,7 +650,7 @@ impl<E: Engine> Server<E> {
             for (key, value) in patch {
                 git[key] = value;
             }
-            engine.save_thread_metadata(&id, &target.cwd, &git)?;
+            engine.save_thread_metadata(&id, target.instance.as_deref(), &git)?;
             state.git_info = git;
             Ok(())
         })
@@ -667,6 +665,7 @@ impl<E: Engine> Server<E> {
         params: &Value,
     ) -> Result<(Arc<Thread<E::Session>>, Option<Vec<Value>>), (i64, String)> {
         if let Some(thread) = self.loaded(id) {
+            self.check_instance(&thread).await?;
             let mut state = thread.state.lock().unwrap();
             apply_settings(&mut state, params, &thread.cwd);
             state.subscribed = true;
@@ -694,6 +693,7 @@ impl<E: Engine> Server<E> {
             .or_insert_with(|| {
                 Arc::new(Thread {
                     id: id.to_owned(),
+                    instance: row.instance,
                     cwd,
                     created_at: secs(&row.created_at),
                     default_model: saved_model,
@@ -740,7 +740,13 @@ impl<E: Engine> Server<E> {
             .await?
             .ok_or_else(|| invalid(format!("no rollout found for thread id {source}")))?;
         let from = source.clone();
-        let id = self.blocking(move |engine| engine.fork(&from)).await?;
+        let (id, instance) = self
+            .blocking(move |engine| {
+                let id = engine.fork(&from)?;
+                let instance = engine.thread_instance(&id)?;
+                Ok((id, instance))
+            })
+            .await?;
         let cwd = params["cwd"]
             .as_str()
             .or(row.workspace_path.as_deref())
@@ -751,6 +757,7 @@ impl<E: Engine> Server<E> {
         let state = self.new_state(&cwd, params, row.title.filter(|t| !t.trim().is_empty()));
         let thread = self.register(Thread {
             id: id.clone(),
+            instance,
             cwd,
             created_at: now_secs(),
             default_model: saved_model,
@@ -969,6 +976,7 @@ impl<E: Engine> Server<E> {
         let state = thread.state.lock().unwrap();
         if let Some(active) = &state.active {
             match turns.last_mut() {
+                Some(last) if last["id"] == active.turn_id => last["status"] = json!("inProgress"),
                 Some(last) if last["status"] == "inProgress" => last["id"] = json!(active.turn_id),
                 _ => turns.push(turn_json(
                     &active.turn_id,
@@ -998,6 +1006,7 @@ impl<E: Engine> Server<E> {
             return Err(invalid(format!("thread not found: {id}")));
         }
         if let Some(thread) = &loaded {
+            self.check_instance(thread).await?;
             let mut state = thread.state.lock().unwrap();
             state.name = Some(name.clone());
             state.name_pending = !saved;
@@ -1017,7 +1026,10 @@ impl<E: Engine> Server<E> {
     async fn thread_archive(&self, params: &Value, archived: bool) -> RpcResult {
         let id = thread_id(params)?;
         let target = id.clone();
-        // An empty registered thread has no SDK conversation to archive yet.
+        if let Some(thread) = self.loaded(&id) {
+            self.check_instance(&thread).await?;
+        }
+        // In-memory engines may not save until the first turn.
         if self.loaded(&id).is_none() || headless::saved(&self.engine, &id).await {
             self.blocking(move |engine| engine.archive(&target, archived))
                 .await?;
@@ -1144,7 +1156,7 @@ impl<E: Engine> Server<E> {
         goal: Option<GoalTurn>,
     ) -> Option<NewTurn<E::Session>> {
         let mut state = thread.state.lock().unwrap();
-        self.begin_turn_locked(thread, &mut state, input, content, goal)
+        self.begin_turn_locked(thread, &mut state, input, content, goal, None)
     }
 
     fn begin_turn_locked(
@@ -1154,9 +1166,13 @@ impl<E: Engine> Server<E> {
         input: Value,
         content: Value,
         goal: Option<GoalTurn>,
+        claim: Option<queue::Delivery>,
     ) -> Option<NewTurn<E::Session>> {
         let (control_tx, control) = mpsc::unbounded_channel();
-        let turn_id = uuid::Uuid::new_v4().to_string();
+        let turn_id = claim
+            .as_ref()
+            .map(|c| c.id.clone())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let started_at = now_secs();
         {
             if state.active.is_some() {
@@ -1172,7 +1188,6 @@ impl<E: Engine> Server<E> {
                 turn_id: turn_id.clone(),
                 started_at,
                 control: control_tx,
-                steers: Vec::new(),
             });
         }
         Some(NewTurn {
@@ -1182,6 +1197,7 @@ impl<E: Engine> Server<E> {
             content,
             input,
             client_user_message_id: None,
+            claim,
             control,
             goal,
         })
@@ -1224,12 +1240,13 @@ impl<E: Engine> Server<E> {
         headless::TurnRequest {
             cwd: thread.cwd.clone(),
             session_id: thread.id.clone(),
-            resume: headless::saved(&self.engine, &thread.id).await,
+            resume: thread.instance.is_some() || headless::saved(&self.engine, &thread.id).await,
             model,
             effort,
             permission_mode: Some(mode),
             sandbox,
             content,
+            app_input: None,
             goal,
         }
     }
@@ -1474,6 +1491,7 @@ impl<E: Engine> Server<E> {
             content,
             input,
             client_user_message_id,
+            claim,
             control,
             goal,
         } = turn;
@@ -1487,7 +1505,6 @@ impl<E: Engine> Server<E> {
             json!({"threadId": tid, "status": {"type": "active", "activeFlags": []}}),
         );
         let mut projector = Projector::new(&tid, &turn_id, &thread.cwd);
-        projector.client_id = client_user_message_id.clone();
         let compact = content == "/compact";
         if compact {
             self.notify("item/started", json!({"threadId":tid,"turnId":turn_id,"item":{"type":"contextCompaction","id":format!("{turn_id}-compact")}}));
@@ -1497,7 +1514,15 @@ impl<E: Engine> Server<E> {
                 self.send(note);
             }
         }
-        let request = self.turn_request(&thread, content, goal).await;
+        let mut request = self.turn_request(&thread, content, goal).await;
+        if self.out.is_none() || claim.is_some() {
+            request.app_input = thread.instance.as_ref().map(|instance| {
+                json!({
+                    "incarnation":instance, "turn":turn_id, "id":format!("{turn_id}-user"),
+                    "clientId":client_user_message_id, "claim":claim.as_ref().map(|c| &c.receipt)
+                })
+            });
+        }
         let declined = Arc::new(Mutex::new(HashSet::new()));
         let (events_tx, mut events) = mpsc::unbounded_channel();
         let run = self
@@ -1515,6 +1540,12 @@ impl<E: Engine> Server<E> {
             self.forward(&thread, &mut projector, event, &declined);
         }
         projector.declined = declined.lock().unwrap().clone();
+        let outcome = outcome.and_then(|stop| {
+            if let Some(delivery) = &claim {
+                self.check_delivery(&thread, delivery)?;
+            }
+            Ok(stop)
+        });
         let (status, error) = match &outcome {
             Ok(Stop::EndTurn | Stop::MaxTokens) => ("completed", None),
             Ok(Stop::Cancelled) => ("interrupted", None),
@@ -1530,11 +1561,13 @@ impl<E: Engine> Server<E> {
             let _ = self.change_goal(&thread, GoalUpdate::Pause).await;
         }
         self.announce_goal(&thread).await;
+        let notify_queue = claim.is_some() && status != "completed";
         let (pending_name, closed) = {
             let mut state = thread.state.lock().unwrap();
             if status != "completed" {
-                self.pause_queue(&thread, &mut state);
+                self.pause_queue(&thread, &mut state, claim.as_ref());
             }
+            drop(claim);
             state.active = None;
             state.starting_goal = None;
             state.waiting = 0;
@@ -1543,6 +1576,9 @@ impl<E: Engine> Server<E> {
                 .flatten();
             (name, !state.subscribed)
         };
+        if notify_queue {
+            self.notify(method::THREAD_QUEUE_CHANGED, json!({"threadId":tid}));
+        }
         if let Some(name) = pending_name {
             let id = tid.clone();
             let _ = self.blocking(move |engine| engine.rename(&id, &name)).await;
@@ -1582,31 +1618,6 @@ impl<E: Engine> Server<E> {
     ) {
         projector.declined = declined.lock().unwrap().clone();
         let notes = match event {
-            TurnEvent::InputStored { message_id, steer } => {
-                if self.out.is_some() {
-                    return;
-                }
-                let identity = match steer {
-                    None => {
-                        json!({"turn":projector.turn,"id":format!("{}-user",projector.turn),"clientId":projector.client_id})
-                    }
-                    Some(index) => {
-                        let state = thread.state.lock().unwrap();
-                        let Some(input) = state.active.as_ref().and_then(|a| a.steers.get(index))
-                        else {
-                            return;
-                        };
-                        input.clone()
-                    }
-                };
-                if let Err(error) =
-                    self.engine
-                        .save_thread_input(&thread.id, &message_id, &identity)
-                {
-                    eprintln!("Saving shared thread input identity: {error:#}");
-                }
-                return;
-            }
             TurnEvent::Text(delta) => projector.text(TextKind::Agent, &delta),
             TurnEvent::Thinking(delta) => projector.text(TextKind::Reasoning, &delta),
             TurnEvent::ToolStart { id, name, input } => projector.tool_start(&id, &name, &input),
@@ -1722,15 +1733,15 @@ impl<E: Engine> Server<E> {
                 )));
             }
         }
-        active
-            .control
-            .send(Control::Steer(content))
-            .map_err(|_| invalid("no active turn to steer"))?;
         let turn_id = active.turn_id.clone();
         let item_id = uuid::Uuid::new_v4().to_string();
+        let identity = thread.instance.as_ref().filter(|_| self.out.is_none()).map(|instance| {
+            json!({"incarnation":instance,"turn":turn_id,"id":item_id,"clientId":params["clientUserMessageId"]})
+        });
         active
-            .steers
-            .push(json!({"turn":turn_id,"id":item_id,"clientId":params["clientUserMessageId"]}));
+            .control
+            .send(Control::Steer(content, identity))
+            .map_err(|_| invalid("no active turn to steer"))?;
         drop(state);
         let item = json!({"type": "userMessage", "id": item_id, "clientId": params["clientUserMessageId"], "content": params["input"]});
         for note in Projector::new(&id, &turn_id, &thread.cwd).whole(item) {
@@ -2061,6 +2072,7 @@ fn user_inputs(content: &Value) -> Vec<Value> {
 fn history_turns(messages: &[Value]) -> Vec<Value> {
     let mut turns: Vec<Value> = Vec::new();
     let mut live = None;
+    let mut native_turn = None;
     let mut sequence = 0;
     for message in messages {
         let id = message["id"].as_str().unwrap_or("");
@@ -2077,6 +2089,7 @@ fn history_turns(messages: &[Value]) -> Vec<Value> {
         let role = message["role"].as_str().unwrap_or("");
         if role == "user" {
             let input = &message["app_input"];
+            native_turn = None;
             live = input["turn"].as_str();
             let item_id = input["id"].as_str().unwrap_or(id);
             // The engine wrote a goal's next step, so it is no user message.
@@ -2109,6 +2122,20 @@ fn history_turns(messages: &[Value]) -> Vec<Value> {
         if role != "assistant" {
             continue;
         }
+        // TurnTimer records an empty assistant even if setup failed before
+        // admitting a user row. Do not invent a turn or fail the previous one.
+        let record = &message["turn"];
+        let execution = record["turnId"].as_str();
+        let parts = answer_parts(message);
+        let text = content_text(&message["content"]);
+        if (turns.is_empty() || native_turn.is_some() && native_turn != execution)
+            && matches!(record["status"].as_str(), Some("failed" | "cancelled"))
+            && parts.is_empty()
+            && text.trim().is_empty()
+        {
+            continue;
+        }
+        native_turn = execution;
         if turns.is_empty() {
             turns.push(turn_json(
                 id,
@@ -2130,7 +2157,7 @@ fn history_turns(messages: &[Value]) -> Vec<Value> {
             }
             None => fallback,
         };
-        for part in answer_parts(message) {
+        for part in parts {
             let call = match part {
                 AnswerPart::Call(call) => call,
                 AnswerPart::Thinking(text) => {
@@ -2151,12 +2178,17 @@ fn history_turns(messages: &[Value]) -> Vec<Value> {
                 call["result"].as_str(),
                 None,
             ));
+            for input in call["app_steers"].as_array().into_iter().flatten() {
+                items.push(
+                    json!({"type":"userMessage", "id":input["id"], "clientId":input["clientId"],
+                    "content": user_inputs(&input["content"])}),
+                );
+            }
         }
-        let text = content_text(&message["content"]);
         if !text.trim().is_empty() {
             items.push(json!({"type": "agentMessage", "id": text_id(id.to_owned()), "text": text, "phase": null, "memoryCitation": null}));
         }
-        if let Some(record) = message.get("turn").filter(|record| record.is_object()) {
+        if record.is_object() {
             turn["status"] = json!(match record["status"].as_str() {
                 Some("failed") => "failed",
                 Some("cancelled") => "interrupted",
@@ -2398,7 +2430,6 @@ struct OpenTool {
 struct Projector {
     thread: String,
     turn: String,
-    client_id: Option<String>,
     cwd: PathBuf,
     open: Option<OpenText>,
     tools: HashMap<String, OpenTool>,
@@ -2412,7 +2443,6 @@ impl Projector {
         Self {
             thread: thread.to_owned(),
             turn: turn.to_owned(),
-            client_id: None,
             cwd: cwd.to_owned(),
             open: None,
             tools: HashMap::new(),
@@ -2799,6 +2829,22 @@ mod tests {
         assert_eq!(items[3]["id"], "live-2");
         assert_eq!(turns[1]["id"], "u3");
         assert_eq!(turns[1]["items"][1]["id"], "a3");
+    }
+
+    #[test]
+    fn empty_setup_failures_do_not_create_or_relabel_replayed_turns() {
+        let messages = json!([
+            {"id":"a0","role":"assistant","turn":{"turnId":"before","status":"failed"}},
+            {"id":"u1","role":"user","content":"accepted"},
+            {"id":"a1","role":"assistant","content":"ok","turn":{"turnId":"ok","status":"completed"}},
+            {"id":"a2","role":"assistant","turn":{"turnId":"between","status":"failed"}},
+            {"id":"u2","role":"user","content":"also accepted"},
+            {"id":"a3","role":"assistant","turn":{"turnId":"after","status":"failed"}}
+        ]);
+        let turns = history_turns(messages.as_array().unwrap());
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0]["status"], "completed");
+        assert_eq!(turns[1]["status"], "failed");
     }
 
     #[test]

@@ -22,6 +22,8 @@ pub struct UserMessage {
     pub(crate) source: UserSource,
     pub session_id: Option<String>,
     pub uuid: Option<String>,
+    /// Private App Server metadata must never be part of SDK replay.
+    pub(crate) app_input: Option<Value>,
     pub envelope: Value,
     pub content: Value,
     /// Sent by `dcl app-server`, see `headless::GoalTurn`.
@@ -75,7 +77,7 @@ fn optional_string(value: &Value, field: &str) -> Result<Option<String>> {
 }
 
 pub fn parse_line(line: &str) -> Result<UserMessage> {
-    let frame: Value = serde_json::from_str(line.trim_start_matches('\u{feff}'))
+    let mut frame: Value = serde_json::from_str(line.trim_start_matches('\u{feff}'))
         .context("Invalid stream-json input")?;
     ensure!(frame["type"]=="user","stream-json input currently accepts only SDK user messages (type: user); control messages are not supported");
     let message = frame
@@ -101,6 +103,26 @@ pub fn parse_line(line: &str) -> Result<UserMessage> {
         }
         _ => bail!("SDK message.content must be a string or an array of text blocks"),
     };
+    let uuid = optional_string(&frame, "uuid")?;
+    let app_input = frame.as_object_mut().and_then(|o| o.remove("app_input"));
+    if let Some(input) = &app_input {
+        let valid = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+        let claim = &input["claim"];
+        ensure!(
+            valid(&input["incarnation"])
+                && valid(&input["turn"])
+                && valid(&input["id"])
+                && (input["clientId"].is_null() || input["clientId"].is_string())
+                && (claim.is_null() || (valid(&claim["id"]) && valid(&claim["token"]))),
+            "Invalid App Server input"
+        );
+        if let Some(request) = uuid.as_deref().and_then(|id| id.strip_prefix("app-steer:")) {
+            ensure!(
+                claim.is_null() && uuid::Uuid::parse_str(request).is_ok(),
+                "Invalid App Server steer"
+            );
+        }
+    }
     Ok(UserMessage {
         action: crate::worker_frontend::Shutdown::explicit_action(),
         source: UserSource::Frame,
@@ -110,7 +132,8 @@ pub fn parse_line(line: &str) -> Result<UserMessage> {
             .map(|goal| GoalTurn::parse(&goal).context("Unknown SDK goal action"))
             .transpose()?,
         session_id: optional_string(&frame, "session_id")?,
-        uuid: optional_string(&frame, "uuid")?,
+        uuid,
+        app_input,
         envelope: frame,
     })
 }
@@ -167,6 +190,7 @@ pub fn frames_from_reader(
                         text: String::new(),
                         session_id: None,
                         uuid: None,
+                        app_input: None,
                         envelope: Value::Null,
                         content: Value::Null,
                         goal: None,
@@ -198,6 +222,20 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::io::Write;
+
+    #[test]
+    fn app_input_is_private_and_rejects_invalid_claims() {
+        let mut frame = json!({
+            "type":"user", "message":{"role":"user","content":"hello"},
+            "app_input":{"incarnation":"s","turn":"t","id":"i","clientId":null,
+                         "claim":{"id":"q","token":"token"}}
+        });
+        let parsed = parse_line(&frame.to_string()).unwrap();
+        assert!(parsed.envelope.get("app_input").is_none());
+        assert_eq!(parsed.app_input.as_ref(), frame.get("app_input"));
+        frame["app_input"]["claim"]["token"] = Value::Null;
+        assert!(parse_line(&frame.to_string()).is_err());
+    }
 
     #[test]
     fn supports_official_text_envelopes_without_dropping_unknown_content() {

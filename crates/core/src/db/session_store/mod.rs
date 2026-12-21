@@ -7,6 +7,7 @@ mod plugins;
 pub use plugins::{PluginCatalog,PluginInstall};
 pub use agents::AgentCatalog;
 mod admission;
+mod app_server;
 mod binding;
 pub(crate) mod boundary;
 mod compaction;

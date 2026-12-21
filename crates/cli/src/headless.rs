@@ -44,7 +44,13 @@ const IDLE: Duration = Duration::from_secs(10 * 60);
 
 pub struct DclEngine(pub RuntimePaths);
 
+mod migrate_app_server;
 mod queue_store;
+use queue_store::create_app_session;
+
+pub fn migrate_app_server(paths: &RuntimePaths) -> Result<()> {
+    migrate_app_server::migrate(paths)
+}
 
 /// Each request's reasoning with the first shown call that request or a later
 /// one made, so steps keep their order even when a request made no call.
@@ -96,58 +102,124 @@ impl Engine for DclEngine {
             .is_ok_and(|row| row.is_some())
     }
 
-    fn thread_metadata(&self, id: &str) -> Result<Option<(PathBuf, Value)>> {
-        self.queue_store()?.metadata(id)
+    fn create_thread(&self, id: &str, cwd: &std::path::Path) -> Result<Option<String>> {
+        let session = create_app_session(&self.0, id, cwd)?;
+        Ok(Some(session.incarnation().to_owned()))
     }
 
-    fn save_thread_metadata(
+    fn thread_instance(&self, id: &str) -> Result<Option<String>> {
+        let session = self.0.open_stores()?.open_session(id)?;
+        Ok(Some(session.incarnation().to_owned()))
+    }
+
+    fn thread_metadata(&self, id: &str) -> Result<Option<(PathBuf, Value)>> {
+        let stores = self.0.open_stores()?;
+        let Some(cwd) = stores
+            .global()
+            .conversation(id)?
+            .and_then(|row| row.workspace_path)
+        else {
+            return Ok(None);
+        };
+        Ok(Some((
+            PathBuf::from(cwd),
+            stores.open_session(id)?.app_git_info()?,
+        )))
+    }
+
+    fn save_thread_metadata(&self, id: &str, instance: Option<&str>, git: &Value) -> Result<()> {
+        self.bound_session(id, instance)?.save_app_git_info(git)
+    }
+
+    fn lock_thread_queue(&self, instance: &str) -> Result<std::fs::File> {
+        self.claim_lock(instance)
+    }
+
+    fn thread_queue(&self, id: &str, instance: Option<&str>) -> Result<Option<(i64, Value)>> {
+        self.bound_session(id, instance)?.app_queue().map(Some)
+    }
+
+    fn save_thread_queue(
         &self,
         id: &str,
-        cwd: &std::path::Path,
-        git_info: &Value,
+        instance: &str,
+        revision: i64,
+        queue: &Value,
     ) -> Result<()> {
-        self.queue_store()?.save_metadata(id, cwd, git_info)
+        self.bound_session(id, Some(instance))?
+            .save_app_queue(revision, queue)
     }
 
-    fn thread_queue(&self, id: &str) -> Result<Option<(i64, Value)>> {
-        self.queue_store()?.queue(id).map(Some)
-    }
-
-    fn thread_inputs(&self, id: &str) -> Result<Value> {
-        self.queue_store()?.inputs(id)
-    }
-
-    fn save_thread_input(&self, id: &str, message: &str, identity: &Value) -> Result<()> {
-        self.queue_store()?.save_input(id, message, identity)
-    }
-
-    fn save_thread_queue(&self, id: &str, revision: i64, queue: &Value) -> Result<()> {
-        self.queue_store()?.save_queue(id, revision, queue)
+    fn pause_thread_queue(&self, id: &str, instance: &str, claim: Option<&Value>) -> Result<()> {
+        self.bound_session(id, Some(instance))?
+            .pause_app_queue(claim)
     }
 
     fn history(&self, id: &str) -> Result<Option<(Conversation, Vec<Value>)>> {
         let stores = self.0.open_stores()?;
-        let (row, mut messages) = stores.conversation_history(id)?;
+        if stores.global().conversation(id)?.is_none() {
+            return Ok(None);
+        }
+        // Pin before reading: never combine old messages with a replacement
+        // instance or its identities during delete/recreate.
+        let session = stores.open_session(id)?;
+        let (row, mut messages) = session.scoped_stores().conversation_history(id)?;
         let Some(row) = row else {
             return Ok(None);
         };
-        let session = stores.open_session(id)?;
-        for message in messages.iter_mut().filter(|m| m["role"] == "user") {
-            let id = message["id"].as_str().unwrap_or_default().to_owned();
-            let metadata = session.read(|history| history.message_metadata(&id))?;
-            if metadata.is_some_and(|data| data["promptOrigin"] == "goal_continuation") {
-                message["goal_step"] = json!(true);
+        session.read(|history| {
+            for message in &mut messages {
+                let Some(id) = message["id"].as_str().map(str::to_owned) else {
+                    continue;
+                };
+                if message["role"] == "user" {
+                    if history
+                        .message_metadata(&id)?
+                        .is_some_and(|data| data["promptOrigin"] == "goal_continuation")
+                    {
+                        message["goal_step"] = json!(true);
+                    }
+                    if let Some(identity) = history.app_input(&id)? {
+                        message["app_input"] = identity;
+                    }
+                } else if message["role"] == "assistant" {
+                    let steps = history.step_thinkings(&id)?;
+                    let requests = history.tool_request_ids(&id)?;
+                    message["thinking_steps"] = thinking_steps(&steps, &requests, message);
+                    for call in message
+                        .get_mut("tool_calls")
+                        .and_then(Value::as_array_mut)
+                        .into_iter()
+                        .flatten()
+                    {
+                        let Some(key) = call["id"].as_str() else {
+                            continue;
+                        };
+                        let mut delivered = history.delivered_inputs(&format!("{id}:{key}"))?;
+                        if delivered.is_empty() {
+                            delivered = history.delivered_inputs(key)?;
+                        }
+                        let mut steers = Vec::new();
+                        for input in delivered {
+                            let Some(message_id) = input.message_id else {
+                                continue;
+                            };
+                            if let Some(mut identity) = history.app_input(&message_id)? {
+                                identity["content"] = input.content;
+                                steers.push(identity);
+                            }
+                        }
+                        if !steers.is_empty() {
+                            call["app_steers"] = Value::Array(steers);
+                        }
+                    }
+                }
             }
-        }
-        for message in messages.iter_mut().filter(|m| m["role"] == "assistant") {
-            let Some(id) = message["id"].as_str().map(str::to_owned) else {
-                continue;
-            };
-            let (steps, requests) = session
-                .read(|history| Ok((history.step_thinkings(&id)?, history.tool_request_ids(&id)?)))?;
-            message["thinking_steps"] = thinking_steps(&steps, &requests, message);
-        }
-        Ok(Some((conversation(row), messages)))
+            Ok(())
+        })?;
+        let mut row = conversation(row);
+        row.instance = Some(session.incarnation().to_owned());
+        Ok(Some((row, messages)))
     }
 
     fn sessions(&self) -> Result<Vec<Conversation>> {
@@ -305,6 +377,7 @@ impl Engine for DclEngine {
 fn conversation(row: ConversationRow) -> Conversation {
     Conversation {
         id: row.id,
+        instance: None,
         title: row.title,
         workspace_path: row.workspace_path,
         model: row
@@ -440,10 +513,12 @@ impl Worker {
         control: mpsc::UnboundedReceiver<Control>,
     ) -> Result<Stop> {
         let mut slot = self.0.lock().await;
-        let content = request.content.clone();
-        let goal = request.goal;
+        let mut frame = user_frame(request.content.clone(), request.goal);
+        if let Some(identity) = &request.app_input {
+            frame["app_input"] = identity.clone();
+        }
         let process = Self::ready(&mut slot, data_dir, request).await?;
-        let outcome = turn(process, user_frame(content, goal), events, control).await;
+        let outcome = turn(process, frame, events, control).await;
         match &outcome {
             // The child keeps serving the session; close it once it idles.
             Ok(_) | Err(TurnError::Failed(_)) => {
@@ -586,8 +661,6 @@ async fn turn(
     // before then waits for the turn to start, so the message is recorded
     // with the interrupted turn.
     let mut started = false;
-    let mut steers = HashMap::new();
-    let mut submitted = 0;
     let mut cancel_asked: Option<Instant> = None;
     let mut interrupted: Option<Instant> = None;
     loop {
@@ -603,12 +676,15 @@ async fn turn(
                         interrupted = cancel_asked;
                     }
                 }
-                Some(Control::Steer(content)) => {
+                Some(Control::Steer(content, identity)) => {
                     let mut input = user_frame(content, None);
-                    let uuid = uuid::Uuid::new_v4().to_string();
-                    input["uuid"] = json!(uuid);
-                    steers.insert(uuid, submitted);
-                    submitted += 1;
+                    let uuid = uuid::Uuid::new_v4();
+                    if let Some(identity) = identity {
+                        input["uuid"] = json!(format!("app-steer:{uuid}"));
+                        input["app_input"] = identity;
+                    } else {
+                        input["uuid"] = json!(uuid.to_string());
+                    }
                     write_frame(stdin, &input).await.map_err(broken)?;
                 }
                 None => control_open = false,
@@ -632,23 +708,10 @@ async fn turn(
                 let Ok(frame) = serde_json::from_str::<Value>(&line) else { continue };
                 match frame["type"].as_str().unwrap_or("") {
                     "turn_timing" if frame["turn"]["status"] == "running" => {
-                        if !started {
-                            if let Some(id) = frame["user_message_id"].as_str() {
-                                let _ = events.send(TurnEvent::InputStored { message_id: id.to_owned(), steer: None });
-                            }
-                        }
                         started = true;
                         if cancel_asked.is_some() && interrupted.is_none() {
                             interrupt(stdin).await.map_err(broken)?;
                             interrupted = Some(Instant::now());
-                        }
-                    }
-                    "user" => {
-                        // Only the SDK's actual handoff replay has a stored id.
-                        if let (Some(id), Some(uuid)) = (frame["user_message_id"].as_str(), frame["uuid"].as_str()) {
-                            if let Some(index) = steers.remove(uuid) {
-                                let _ = events.send(TurnEvent::InputStored { message_id: id.to_owned(), steer: Some(index) });
-                            }
                         }
                     }
                     "text" => {
@@ -783,7 +846,9 @@ fn session_rule(tool: &str, input: &Value) -> Option<Value> {
         // allow rule for a file tool would also cover protected paths (`.git`,
         // shell profiles), which must keep asking; ordinary edits do not ask
         // in auto mode anyway.
-        "Python" | "Node" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "ApplyPatch" | "" => None,
+        "Python" | "Node" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "ApplyPatch" | "" => {
+            None
+        }
         _ if tool.contains(['(', ')']) => None,
         _ => Some(json!({"toolName":tool})),
     }

@@ -19,7 +19,7 @@ impl Engine for Fake {
         while let Some(command) = control.recv().await {
             match command {
                 Control::Cancel => return Ok(Stop::Cancelled),
-                Control::Steer(value) => {
+                Control::Steer(value, _) => {
                     let _ = events.send(TurnEvent::Text(value.to_string()));
                 }
             }
@@ -39,11 +39,12 @@ async fn main() -> Result<()> {
         permission_mode: None,
         sandbox: None,
         content: json!("hello"),
+        app_input: None,
         goal: None,
     };
     let (events, mut stream) = mpsc::unbounded_channel();
     let (tx, control) = mpsc::unbounded_channel();
-    tx.send(Control::Steer(json!("more")))?;
+    tx.send(Control::Steer(json!("more"), None))?;
     tx.send(Control::Cancel)?;
     assert_eq!(
         Fake.turn(&(), request, events, control).await?,

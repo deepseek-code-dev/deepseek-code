@@ -515,6 +515,18 @@ async fn idle_control(
 struct SteeredFrame {
     item_id: i64,
     message: UserMessage,
+    app_shard: Option<deepseek_code_core::db::session_store::SessionDb>,
+}
+
+impl SteeredFrame {
+    // A claimed item still owns its binding, even if the host has gone away.
+    fn discard_identity(&self) {
+        if let (Some(shard), Some(uuid)) = (&self.app_shard, &self.message.uuid) {
+            if let Err(error) = shard.discard_app_steer(uuid) {
+                eprintln!("Could not discard App Server steer: {error:#}");
+            }
+        }
+    }
 }
 
 /// A failed check pauses the goal, as it does in the terminal.
@@ -537,6 +549,9 @@ async fn next_goal_step(session: &Session) -> Result<Option<String>> {
 /// keep their previous next-turn behavior.
 fn steers_mid_turn(message: &UserMessage, session: &str) -> bool {
     message.source != UserSource::SessionStartHook
+        // A first frame can arrive while a SessionStart hook is running.
+        && (message.app_input.is_none()
+            || message.uuid.as_deref().is_some_and(|id| id.starts_with("app-steer:")))
         && message.goal.is_none()
         && crate::session::queues_mid_turn(&message.text)
         && message
@@ -571,6 +586,7 @@ fn cancel_steered(
         }
         match input_queue::remove(db, session, item.id, item.revision) {
             Ok(_) => {
+                frame.discard_identity();
                 cancelled = true;
                 false
             }
@@ -591,8 +607,15 @@ fn discard_steered(
         return;
     }
     let ids: Vec<i64> = steered.iter().map(|frame| frame.item_id).collect();
-    if let Err(error) = input_queue::cancel_undelivered(db, session, &ids) {
-        eprintln!("Could not discard steered messages: {error:#}");
+    match input_queue::cancel_undelivered(db, session, &ids) {
+        Ok(cancelled) => {
+            for frame in steered.iter() {
+                if cancelled.iter().any(|item| item.id == frame.item_id) {
+                    frame.discard_identity();
+                }
+            }
+        }
+        Err(error) => eprintln!("Could not discard steered messages: {error:#}"),
     }
     steered.clear();
 }
@@ -623,7 +646,7 @@ fn reconcile_steered(
             }
             Some(QueueState::Queued | QueueState::Claimed) => undelivered.push(frame),
             // Cancelled by the host or another reader: the frame is gone.
-            Some(QueueState::Cancelled) | None => {}
+            Some(QueueState::Cancelled) | None => frame.discard_identity(),
         }
     }
     if !undelivered.is_empty() {
@@ -637,11 +660,48 @@ fn reconcile_steered(
         // before frames that were never eligible for steering.
         for frame in undelivered.into_iter().rev() {
             if cancelled.contains(&frame.item_id) {
+                frame.discard_identity();
                 queue.push_front(frame.message);
             }
         }
     }
     Ok(delivered)
+}
+
+#[test]
+fn unclaimed_app_steer_keeps_private_identity_for_the_next_turn() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let stores = deepseek_code_core::db::session_store::Stores::open(root.path())?;
+    let shard = stores.create("sdk-steer", Default::default())?;
+    let uuid = format!("app-steer:{}", uuid::Uuid::new_v4());
+    let identity = json!({"incarnation":shard.incarnation(),"turn":"t","id":"i","claim":null});
+    let message = crate::sdk_input::parse_line(
+        &json!({"type":"user", "uuid":uuid, "app_input":identity,
+                "message":{"role":"user", "content":"update"}})
+        .to_string(),
+    )?;
+    assert!(steers_mid_turn(&message, shard.id()));
+    shard.prepare_app_steer(&uuid, &identity)?;
+    let item = input_queue::enqueue(
+        &shard,
+        shard.id(),
+        &uuid,
+        message.content.clone(),
+        QueueMode::Steer,
+        input_queue::QueueOrigin::User,
+    )?;
+    let mut steered = vec![SteeredFrame {
+        item_id: item.id,
+        message,
+        app_shard: Some(shard.clone()),
+    }];
+    let mut queue = VecDeque::new();
+    assert!(reconcile_steered(&shard, shard.id(), &mut steered, &mut queue)?.is_empty());
+    assert_eq!(shard.queue_items()?[0].state, QueueState::Cancelled);
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].app_input.as_ref(), Some(&identity));
+    assert!(queue[0].envelope.get("app_input").is_none());
+    Ok(())
 }
 
 pub async fn run(
@@ -807,6 +867,12 @@ async fn run_inner(
                 continue;
             }
             // Every accepted message gets a UUID so hosts can address it later.
+            if let Some(identity) = &message.app_input {
+                ensure!(
+                    identity["incarnation"] == session.selected_session()?.incarnation(),
+                    "Stale App Server session"
+                );
+            }
             let message_uuid = message.uuid.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             if cli.replay_user_messages {
                 let mut envelope = std::mem::take(&mut message.envelope);
@@ -834,6 +900,9 @@ async fn run_inner(
                 session.sdk_interrupt = Some(cancelled.clone());
                 let run = async {
                     let compact = command.is_compaction();
+                    if let Some(identity) = &message.app_input {
+                        session.selected_session()?.accept_app_command(identity)?;
+                    }
                     let result = Box::pin(crate::headless_commands::run(cli, session, command));
                     // Compaction handles cancellation itself, including the interval
                     // between saving the boundary and finishing post-compact hooks.
@@ -925,34 +994,30 @@ async fn run_inner(
             // this message handled rather than whatever else saw the signal.
             session.goal_turn.store(message.goal.is_some(), std::sync::atomic::Ordering::Relaxed);
             let turn = Box::pin(crate::signals::capture_turn_interrupt(async {
-                if let Some(literal) = alias? {
-                    return session
-                        .turn(
-                            cli,
-                            &text,
-                            &mut terminal,
-                            crate::session::TurnOrigin::Alias(&literal),
-                        )
-                        .await;
-                }
-                let origin = match message.source {
+                let literal = alias?;
+                let origin = match (literal.as_deref(), message.source) {
+                    (Some(raw), _) => crate::session::TurnOrigin::Alias(raw),
                     _ if message.goal == Some(GoalTurn::Step) => {
                         crate::session::TurnOrigin::GoalContinuation
                     }
                     _ if message.goal == Some(GoalTurn::Resume) => {
                         crate::session::TurnOrigin::Continuation
                     }
-                    UserSource::SessionStartHook => {
+                    (_, UserSource::SessionStartHook) => {
                         return session
                             .turn_initial_hook(cli, &text, &mut terminal, true)
                             .await
                     }
-                    UserSource::CommandLine => {
+                    (_, UserSource::CommandLine) => {
                         crate::session::TurnOrigin::command_line(cli, &message.text)
                     }
-                    UserSource::Frame => crate::session::TurnOrigin::User(&message.text),
+                    (_, UserSource::Frame) => crate::session::TurnOrigin::User(&message.text),
                 };
-                session.turn(cli, &text, &mut terminal, origin).await
+                let submitted = match &message.app_input {
+                    Some(identity) => crate::session::TurnOrigin::App(&origin, identity),
+                    None => origin,
+                };
+                session.turn(cli, &text, &mut terminal, submitted).await
             }));
             tokio::pin!(turn);
             let mut turn_failed = false;
@@ -982,16 +1047,40 @@ async fn run_inner(
                                 let mut user=user;
                                 let uuid=user.uuid.clone().unwrap_or_else(||uuid::Uuid::new_v4().to_string());
                                 user.uuid=Some(uuid.clone());
-                                match input_queue::enqueue(&steer_db,&steer_session,&uuid,user.content.clone(),QueueMode::Steer, input_queue::QueueOrigin::User) {
+                                let app_shard = if let Some(identity) = &user.app_input {
+                                    if steered.iter().any(|frame| frame.message.uuid.as_ref() == Some(&uuid)) {
+                                        continue;
+                                    }
+                                    let shard = session.selected_session()?;
+                                    shard.prepare_app_steer(&uuid, identity)?;
+                                    Some(shard)
+                                } else {
+                                    None
+                                };
+                                // Use the same incarnation-bound handle as preparation.
+                                let enqueued = match &app_shard {
+                                    Some(shard) => input_queue::enqueue(shard, &steer_session, &uuid, user.content.clone(), QueueMode::Steer, input_queue::QueueOrigin::User),
+                                    None => input_queue::enqueue(&steer_db, &steer_session, &uuid, user.content.clone(), QueueMode::Steer, input_queue::QueueOrigin::User),
+                                };
+                                match enqueued {
                                     Ok(item) if !steered.iter().any(|frame|frame.item_id==item.id) => {
+                                        if matches!(item.state, QueueState::Cancelled | QueueState::Handoff) {
+                                            if let Some(shard) = &app_shard {
+                                                shard.discard_app_steer(&uuid)?;
+                                                continue;
+                                            }
+                                        }
                                         let mut envelope=user.envelope.clone();
                                         envelope["uuid"]=json!(uuid);
                                         replays.lock().unwrap_or_else(|error|error.into_inner()).insert(format!("queue-input-{}",item.id),envelope);
-                                        steered.push(SteeredFrame{item_id:item.id,message:user});
+                                        steered.push(SteeredFrame{item_id:item.id,message:user,app_shard});
                                     },
                                     // The same frame sent twice stays one queue item.
                                     Ok(_)=>{},
                                     Err(error)=>{
+                                        if let Some(shard) = &app_shard {
+                                            shard.discard_app_steer(&uuid)?;
+                                        }
                                         // Steering needs the durable queue; otherwise the
                                         // frame keeps its long-standing next-turn behavior.
                                         eprintln!("Steering unavailable; the message runs after this turn: {error:#}");

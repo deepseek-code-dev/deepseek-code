@@ -33,7 +33,7 @@ fn export(root: &Path, id: &str) -> Command {
     c
 }
 
-fn stdout(root: &Path, id: &str) -> Result<Vec<u8>> {
+pub(crate) fn stdout(root: &Path, id: &str) -> Result<Vec<u8>> {
     let out = export(root, id).output()?;
     ensure!(
         out.status.success(),
@@ -43,7 +43,7 @@ fn stdout(root: &Path, id: &str) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
-fn decode(bytes: &[u8]) -> Result<Vec<Value>> {
+pub(crate) fn decode(bytes: &[u8]) -> Result<Vec<Value>> {
     let mut counts = BTreeMap::<String, usize>::new();
     let mut records = Vec::new();
     let mut parts = HashMap::<(String, String), Vec<Vec<u8>>>::new();

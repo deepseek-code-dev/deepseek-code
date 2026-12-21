@@ -12,8 +12,8 @@ use tokio::{
 };
 
 /// One engine per connection. Each registered session gets its own `Session`
-/// (use `()` for stateless engines), dropped on unload or disconnect. The first
-/// input creates the conversation; subsequent inputs resume the saved ID.
+/// (use `()` for stateless engines), dropped on unload or disconnect. A durable
+/// App Server can create the conversation before its first input.
 /// Synchronous catalog and history methods run on the blocking pool.
 pub trait Engine: Send + Sync + 'static {
     type Session: Default + Send + Sync;
@@ -47,28 +47,46 @@ pub trait Engine: Send + Sync + 'static {
     }
 
     // Optional app-server storage operations.
+    fn create_thread(&self, _id: &str, _cwd: &Path) -> Result<Option<String>> {
+        Ok(None)
+    }
+    /// An immutable session instance, distinct even if the public ID is reused.
+    fn thread_instance(&self, _id: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
     fn thread_metadata(&self, _id: &str) -> Result<Option<(PathBuf, Value)>> {
         Ok(None)
     }
-    fn save_thread_metadata(&self, _id: &str, _cwd: &Path, _git_info: &Value) -> Result<()> {
+    fn save_thread_metadata(
+        &self,
+        _id: &str,
+        _instance: Option<&str>,
+        _git_info: &Value,
+    ) -> Result<()> {
         Ok(())
     }
-    /// The live protocol ids of stored user messages. Never match by content:
-    /// several consecutive turns can have exactly the same input.
-    fn thread_inputs(&self, _id: &str) -> Result<Value> {
-        Ok(Value::Null)
-    }
-    fn save_thread_input(&self, _id: &str, _message: &str, _identity: &Value) -> Result<()> {
-        Ok(())
+    /// The owner keeps this guard until the turn ends. A dead process loses it;
+    /// the next owner must still fence a surviving worker via the claim token.
+    fn lock_thread_queue(&self, _instance: &str) -> Result<std::fs::File> {
+        bail!("Cannot lock thread queue")
     }
     /// None selects the connection-local queue. Durable engines return revision
     /// zero and null for an empty thread, even before its first user message.
-    fn thread_queue(&self, _id: &str) -> Result<Option<(i64, Value)>> {
+    fn thread_queue(&self, _id: &str, _instance: Option<&str>) -> Result<Option<(i64, Value)>> {
         Ok(None)
     }
     /// Commit only if no other app-server has changed or claimed this queue.
-    fn save_thread_queue(&self, _id: &str, _revision: i64, _queue: &Value) -> Result<()> {
+    fn save_thread_queue(
+        &self,
+        _id: &str,
+        _instance: &str,
+        _revision: i64,
+        _queue: &Value,
+    ) -> Result<()> {
         bail!("Cannot save thread queue")
+    }
+    fn pause_thread_queue(&self, _id: &str, _instance: &str, _claim: Option<&Value>) -> Result<()> {
+        bail!("Cannot pause thread queue")
     }
     fn projects(&self) -> Result<Vec<Project>> {
         Ok(Vec::new())
@@ -207,6 +225,8 @@ pub struct Model {
 #[derive(Default)]
 pub struct Conversation {
     pub id: String,
+    /// Bound by durable history reads, not exposed on the wire.
+    pub instance: Option<String>,
     pub title: Option<String>,
     /// Qualified model ID, if known.
     pub model: Option<String>,
@@ -239,16 +259,12 @@ pub struct TurnRequest {
     pub sandbox: Option<String>,
     /// SDK user message content: a string or text/`image_url` blocks.
     pub content: Value,
+    /// Private admission data, committed atomically with the native input.
+    pub app_input: Option<Value>,
     pub goal: Option<GoalTurn>,
 }
 
 pub enum TurnEvent {
-    /// A durable input row. `steer` indexes this turn's delivered Control::Steer
-    /// requests in submission order, not the order of their acknowledgements.
-    InputStored {
-        message_id: String,
-        steer: Option<usize>,
-    },
     Text(String),
     Thinking(String),
     ToolStart {
@@ -285,7 +301,7 @@ pub enum Control {
     /// Interrupt the turn so it is recorded as cancelled.
     Cancel,
     /// Add a user message to the running turn.
-    Steer(Value),
+    Steer(Value, Option<Value>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

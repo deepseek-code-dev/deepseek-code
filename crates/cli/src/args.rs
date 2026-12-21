@@ -1274,6 +1274,11 @@ pub enum SessionCommands {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+    /// Restore only missing App Server state from a matching export. Pending work stays paused.
+    RestoreAppServer {
+        id: String,
+        file: PathBuf,
+    },
     /// Summarize a saved conversation while preserving its original transcript.
     Compact {
         id: String,

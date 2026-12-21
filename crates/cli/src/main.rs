@@ -695,6 +695,18 @@ async fn run(cli: &mut Cli) -> Result<()> {
     // Unknown root entries stay where they are. `/doctor` lists them; a line on
     // every start would end up in the output of each tool that runs dcl.
     paths.layout().migrate_if_needed()?;
+    if let Some(Commands::Sessions {
+        action: SessionCommands::RestoreAppServer { id, file },
+    }) = &cli.command
+    {
+        let archive = std::fs::File::open(file).context("Cannot open session export")?;
+        paths
+            .open_database()?
+            .open_session(id)?
+            .restore_app_server(archive)?;
+        println!("App Server state restored. Any pending submissions are paused.");
+        return Ok(());
+    }
     // The coordination root resolves against the launch directory, before `-C`,
     // and the same absolute root is exported for every host child later.
     let launch_cwd = std::env::current_dir().ok();
@@ -922,6 +934,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
                     ws_token_sha256,
                     ..
                 } => {
+                    headless::migrate_app_server(&paths)?;
                     let options = deepseek_code_app_server::Options {
                         home: paths.data_dir.clone(),
                         permission_mode: mode,
@@ -1103,6 +1116,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
             let value = match action {
                 SessionCommands::List
                 | SessionCommands::Export { .. }
+                | SessionCommands::RestoreAppServer { .. }
                 | SessionCommands::Live { .. }
                 | SessionCommands::ShutdownWorker { .. }
                 | SessionCommands::StopTask { .. } => unreachable!(),

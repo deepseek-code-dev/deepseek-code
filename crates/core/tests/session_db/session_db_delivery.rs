@@ -265,6 +265,70 @@ fn tool(id: &str, message: &str, n: i64) -> ToolCallRow {
     }
 }
 #[test]
+fn app_steer_identity_commits_with_the_frozen_delivery_before_ack() -> Result<()> {
+    for target in [None, Some("frozen")] {
+        let root = tempdir()?;
+        let stores = Stores::open(root.path())?;
+        let session = stores.create(B, Default::default())?;
+        if let Some(id) = target {
+            session.write(|w| {
+                let message = w.append("assistant", "using tool")?;
+                w.tool(&tool(id, &message, 0), None)
+            })?;
+        }
+        let request = format!("app-steer:{}", uuid::Uuid::new_v4());
+        let identity = json!({"turn":"t","id":"i","clientId":"c"});
+        let mut prepared = identity.clone();
+        prepared["incarnation"] = json!(session.incarnation());
+        session.prepare_app_steer(&request, &prepared)?;
+        session.enqueue(
+            &request,
+            &json!("update"),
+            QueueMode::Steer,
+            deepseek_code_core::services::input_queue::QueueOrigin::User,
+        )?;
+
+        // The replacement owner does not supply the original tool target.
+        for (stop, tool) in [
+            (Phase::DeliveryClaimed, target),
+            (Phase::DeliveryCommitted, None),
+        ] {
+            let hooked = stores.with_fault_hook(move |phase| {
+                ensure!(phase != stop, "interrupted delivery");
+                Ok(())
+            });
+            let mut owner = hooked.open_session(B)?.delivery_owner()?;
+            let error = owner.next_queue(QueueMode::Steer, tool).unwrap_err();
+            assert_eq!(error.to_string(), "interrupted delivery");
+            assert_eq!(
+                session.read(|r| r.receipt_count())?,
+                i64::from(stop == Phase::DeliveryCommitted)
+            );
+        }
+        let message = session.read(|r| {
+            let messages = r.messages()?;
+            assert_eq!(messages.len(), 1);
+            let id = if let Some(tool) = target {
+                let inputs = r.delivered_inputs(tool)?;
+                assert_eq!(inputs.len(), 1);
+                inputs[0].message_id.clone().unwrap()
+            } else {
+                messages[0].id.clone()
+            };
+            assert_eq!(r.app_input(&id)?.as_ref(), Some(&identity));
+            Ok(id)
+        })?;
+        let mut owner = session.delivery_owner()?;
+        let replay = owner.next_queue(QueueMode::Steer, None)?.unwrap();
+        assert!(!replay.applied);
+        assert_eq!(replay.id, message);
+        assert_eq!(session.read(|r| r.app_input(&message))?, Some(identity));
+        assert!(owner.next_queue(QueueMode::Steer, None)?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn queue_revision_pause_tool_delivery_and_peer_revocation() -> Result<()> {
     let root = tempdir()?;
     let s = Stores::open(root.path())?;

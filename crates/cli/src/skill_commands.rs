@@ -118,6 +118,7 @@ pub async fn prepare_invocation(
     session: &crate::session::Session,
     line: &str,
     terminal: &mut Option<crate::terminal::input::TerminalInput>,
+    accept_command: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<PreparedInvocation> {
     use anyhow::{ensure, Context};
     use deepseek_code_core::{
@@ -181,6 +182,9 @@ pub async fn prepare_invocation(
         .set_session_rules(&session.id, crate::permission_commands::load(session)?);
     let hooks = HookRunner::load_with_plugins(&context, &session.workspace)?
         .with_prompt_provider(session.sdk_resolve_model(&session.binding_state().model).await?)?;
+    // Only forked or shell-expanding skills reach this point. Accept before
+    // any tool hook, shell command or child process can perform work.
+    accept_command()?;
     let mut expanded = String::new();
     for segment in segments {
         match segment {
@@ -514,7 +518,8 @@ mod tests {
         session
             .permissions
             .set_always_allow_checker(Box::new(|_, _| true));
-        let result = prepare_invocation(&cli, &session, "/permission-fixture", &mut None).await;
+        let result = prepare_invocation(&cli, &session, "/permission-fixture", &mut None, || Ok(()))
+            .await;
         let error = match result {
             Err(error) => error.to_string(),
             Ok(_) => panic!("hook ask must be denied"),
@@ -546,7 +551,21 @@ mod tests {
             "PreToolUse":[{"matcher":"^Bash$","hooks":[{"type":"command","shell":shell,"command":command("pre.json",&pre_output)}]}],
             "PostToolUse":[{"matcher":"^Bash$","hooks":[{"type":"command","shell":shell,"command":command("post.json","{}") }]}]
         }}).to_string()).unwrap();
-        assert!(matches!(prepare_invocation(&cli,&session,"/permission-fixture",&mut None).await.unwrap(), PreparedInvocation::Inline(_)));
+        let stale = || anyhow::bail!("stale claim");
+        assert!(matches!(
+            prepare_invocation(&cli, &session, "plain input", &mut None, stale).await,
+            Ok(PreparedInvocation::NotHandled)
+        ));
+        let rejected = prepare_invocation(&cli, &session, "/permission-fixture", &mut None, stale)
+            .await;
+        assert!(matches!(rejected, Err(e) if e.to_string() == "stale claim"));
+        assert!(!temp.path().join("pre.json").exists());
+        assert!(matches!(
+            prepare_invocation(&cli, &session, "/permission-fixture", &mut None, || Ok(()))
+                .await
+                .unwrap(),
+            PreparedInvocation::Inline(_)
+        ));
         let read=|name:&str|serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(temp.path().join(name)).unwrap()).unwrap();
         let pre=read("pre.json");let post=read("post.json");
         assert_eq!(pre["tool_use_id"],post["tool_use_id"]);

@@ -508,7 +508,7 @@ impl super::SessionDb {
         content: Option<&Value>,
         origin: &str,
     ) -> Result<String> {
-        self.admit_prompt_with_literal(display, content, origin, None)
+        self.admit_prompt_with_identity(display, content, origin, None, None)
     }
 
     /// Admit the expanded message and its literal permission authority in one transaction.
@@ -518,15 +518,18 @@ impl super::SessionDb {
         content: Option<&Value>,
         literal: &str,
     ) -> Result<String> {
-        self.admit_prompt_with_literal(display, content, "typed", Some(literal))
+        self.admit_prompt_with_identity(display, content, "typed", Some(literal), None)
     }
 
-    fn admit_prompt_with_literal(
+    /// App Server inputs must retire their claim and save the live identity in
+    /// the same transaction as the user row, before any model request.
+    pub fn admit_prompt_with_identity(
         &self,
         display: &str,
         content: Option<&Value>,
         origin: &str,
         literal: Option<&str>,
+        identity: Option<&Value>,
     ) -> Result<String> {
         let _guard = self.hold_incarnation()?;
         let memory = crate::services::memory_files::prompt::Admission::session(self)?;
@@ -552,6 +555,9 @@ impl super::SessionDb {
                     permission_authority::Source::User,
                     &Value::from(literal),
                 )?;
+            }
+            if let Some(identity) = identity {
+                w.accept_app_input(self.incarnation(), identity, Some(&id))?;
             }
             Ok(id)
         })

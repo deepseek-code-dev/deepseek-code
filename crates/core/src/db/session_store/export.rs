@@ -3,6 +3,7 @@
 //! Such an mcp_output retains its scoped tool_use_id and carries occurrence_pending=true.
 //! Once its tool_call is present in the snapshot the marker is omitted.
 mod references;
+mod restore;
 mod source;
 
 use super::{history::activity_time, layout, Stores};

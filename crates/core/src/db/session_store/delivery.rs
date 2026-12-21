@@ -851,6 +851,7 @@ pub struct Handoff {
 struct Claim {
     origin: String,
     prompt_origin: String,
+    request_id: Option<String>,
     id: String,
     hash: String,
     target: Option<String>,
@@ -1032,6 +1033,7 @@ impl DeliveryOwner {
                 Ok(Claim {
                     origin,
                     prompt_origin,
+                    request_id: Some(request),
                     id: r.get(0)?,
                     hash: r.get(1)?,
                     target: r.get(2)?,
@@ -1089,6 +1091,7 @@ impl DeliveryOwner {
                         claim: Claim {
                             origin: "peer".into(),
                             prompt_origin: "peer".into(),
+                            request_id: None,
                             id: r.get(0)?,
                             hash: r.get(1)?,
                             target: None,
@@ -1430,6 +1433,10 @@ impl DeliveryOwner {
                          SELECT ?1 WHERE NOT (?2 AND EXISTS(SELECT 1 FROM deepseek_code_execution_turns WHERE status='running'))",
                         params![claim.id, claim.steer],
                     )?;
+                }
+                // Receipt-only replay skips this transaction, so bind the identity with the effect.
+                if let Some(request) = &claim.request_id {
+                    tx.accept_app_steer(request, &claim.id)?;
                 }
                 Ok(true)
             })?;

@@ -5,6 +5,10 @@
 use super::acp::{project, write_provider};
 use super::*;
 
+#[cfg(unix)]
+#[path = "app_server/recovery.rs"]
+mod recovery;
+
 struct AppServer {
     child: Child,
     input: ChildStdin,

@@ -11,16 +11,32 @@ enum Claim<'a> {
     Start(Option<&'a str>),
 }
 
+/// Kept until the turn exits, even after its input has been committed. The
+/// submission ID is stable; each attempt has a fresh fence for late workers.
+pub(super) struct Delivery {
+    pub id: String,
+    pub receipt: Value,
+    _lock: std::fs::File,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Queue {
     items: Vec<QueuedSubmission>,
     paused: bool,
     revision: Option<i64>,
+    instance: Option<String>,
+    claim: Value,
 }
 
 impl Queue {
-    fn load(engine: &impl Engine, id: &str, local: Option<&Self>) -> QueueResult<Self> {
-        let Some((revision, mut data)) = engine.thread_queue(id).map_err(internal)? else {
+    fn load(
+        engine: &impl Engine,
+        id: &str,
+        instance: Option<&str>,
+        local: Option<&Self>,
+    ) -> QueueResult<Self> {
+        let Some((revision, mut data)) = engine.thread_queue(id, instance).map_err(internal)?
+        else {
             return local
                 .cloned()
                 .ok_or_else(|| invalid("resume the thread first"));
@@ -33,14 +49,23 @@ impl Queue {
             },
             paused: data["paused"].as_bool().unwrap_or(false),
             revision: Some(revision),
+            instance: instance.map(str::to_owned),
+            claim: data["claim"].clone(),
         })
     }
 
     fn commit(self, engine: &impl Engine, id: &str, local: Option<&mut Self>) -> QueueResult<()> {
         if let Some(revision) = self.revision {
-            let data = json!({"items": self.items, "paused": self.paused});
+            let instance = self
+                .instance
+                .as_deref()
+                .ok_or_else(|| invalid("missing queue instance"))?;
+            let mut data = json!({"items": self.items, "paused": self.paused});
+            if !self.claim.is_null() {
+                data["claim"] = self.claim;
+            }
             engine
-                .save_thread_queue(id, revision, &data)
+                .save_thread_queue(id, instance, revision, &data)
                 .map_err(internal)?;
         } else if let Some(local) = local {
             *local = self;
@@ -111,7 +136,7 @@ impl Queue {
                     serde_json::from_value(params["responsesapiClientMetadata"].clone())
                         .map_err(|_| invalid("invalid responsesapiClientMetadata"))?;
                 let item = if method == method::THREAD_QUEUE_ADD {
-                    if self.items.len() >= 100 {
+                    if self.items.len() + usize::from(!self.claim.is_null()) >= 100 {
                         return Err(invalid("queue cannot contain more than 100 submissions"));
                     }
                     let client = params["clientUserMessageId"]
@@ -194,14 +219,41 @@ impl<E: Engine> Server<E> {
                     .map(PathBuf::from)
                     .ok_or_else(|| invalid(format!("no rollout found for thread id {id}")))?
             };
+            let instance = match &thread {
+                Some(t) => t.instance.clone(),
+                None => server.engine.thread_instance(&id).map_err(internal)?,
+            };
             let mut state = thread.as_ref().map(|t| t.state.lock().unwrap());
-            let mut queue = Queue::load(&*server.engine, &id, state.as_ref().map(|s| &s.queue))?;
+            let mut queue = Queue::load(
+                &*server.engine,
+                &id,
+                instance.as_deref(),
+                state.as_ref().map(|s| &s.queue),
+            )?;
+            // Hide an in-flight submission from list/edit, but keep its slot in
+            // the durable order. An orphan is editable again; revision CAS fences
+            // a concurrent recovery or the original worker's late admission.
+            let mut in_flight = None;
+            if let Some(claimed) = queue.claim["id"].as_str() {
+                let index = queue.index(claimed)?;
+                let instance = instance
+                    .as_deref()
+                    .ok_or_else(|| invalid("missing queue instance"))?;
+                if server.engine.lock_thread_queue(instance).is_ok() {
+                    queue.claim = Value::Null;
+                } else {
+                    in_flight = Some((index, queue.items.remove(index)));
+                }
+            }
             if method == method::THREAD_QUEUE_LIST {
                 return Ok((queue.list(&params)?, None));
             }
             let result = queue.edit(&method, &params, &cwd, &server.options)?;
             if result["deleted"] == false {
                 return Ok((result, None));
+            }
+            if let Some((index, item)) = in_flight {
+                queue.items.insert(index.min(queue.items.len()), item);
             }
             queue.commit(&*server.engine, &id, state.as_mut().map(|s| &mut s.queue))?;
             drop(state);
@@ -215,16 +267,40 @@ impl<E: Engine> Server<E> {
         .map_err(internal)?
     }
 
-    pub(super) fn pause_queue(&self, thread: &Thread<E::Session>, state: &mut ThreadState) {
-        let result =
-            Queue::load(&*self.engine, &thread.id, Some(&state.queue)).and_then(|mut queue| {
-                queue.paused = true;
-                queue.commit(&*self.engine, &thread.id, Some(&mut state.queue))
-            });
-        if let Err((_, message)) = result {
-            state.queue.paused = true;
-            eprintln!("Cannot persist queue pause: {message}");
+    pub(super) fn check_delivery(
+        &self,
+        thread: &Thread<E::Session>,
+        delivery: &Delivery,
+    ) -> Result<()> {
+        let Some((_, data)) = self
+            .engine
+            .thread_queue(&thread.id, thread.instance.as_deref())?
+        else {
+            anyhow::bail!("Missing durable queue");
+        };
+        anyhow::ensure!(
+            data["claim"] != delivery.receipt,
+            "Worker finished without accepting the queued input"
+        );
+        Ok(())
+    }
+
+    pub(super) fn pause_queue(
+        &self,
+        thread: &Thread<E::Session>,
+        state: &mut ThreadState,
+        delivery: Option<&Delivery>,
+    ) {
+        if let Some(instance) = &thread.instance {
+            match self
+                .engine
+                .pause_thread_queue(&thread.id, instance, delivery.map(|d| &d.receipt))
+            {
+                Ok(()) => return,
+                Err(error) => eprintln!("Cannot persist queue pause: {error:#}"),
+            }
         }
+        state.queue.paused = true;
     }
 
     pub(super) fn resume_queued_turn(
@@ -270,9 +346,23 @@ impl<E: Engine> Server<E> {
         if !state.subscribed || self.disconnected.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let mut queue = Queue::load(&*self.engine, &thread.id, Some(&state.queue))?;
+        let mut queue = Queue::load(
+            &*self.engine,
+            &thread.id,
+            thread.instance.as_deref(),
+            Some(&state.queue),
+        )?;
         let index = match mode {
             Claim::Idle if queue.paused || state.queue.paused => return Ok(None),
+            _ if !queue.claim.is_null() => {
+                let claimed = queue.claim["id"]
+                    .as_str()
+                    .ok_or_else(|| invalid("invalid queue claim"))?;
+                if matches!(mode, Claim::Start(Some(id)) if id != claimed) {
+                    return Err(invalid("another submission is already claimed"));
+                }
+                queue.index(claimed)?
+            }
             Claim::Start(Some(id)) => queue.index(id)?,
             Claim::Start(None) if queue.items.is_empty() => return Err(invalid("queue is empty")),
             _ => 0,
@@ -285,7 +375,19 @@ impl<E: Engine> Server<E> {
             state.queue.paused = false;
             return Ok(None);
         }
-        let item = queue.items.remove(index);
+        let (item, delivery) = if let Some(instance) = queue.instance.as_deref() {
+            let guard = self.engine.lock_thread_queue(instance).map_err(internal)?;
+            let item = queue.items[index].clone();
+            queue.claim = json!({"id":item.id,"token":uuid::Uuid::new_v4().to_string()});
+            let delivery = Delivery {
+                id: item.id.clone(),
+                receipt: queue.claim.clone(),
+                _lock: guard,
+            };
+            (item, Some(delivery))
+        } else {
+            (queue.items.remove(index), None)
+        };
         let input = Value::Array(item.input);
         let content = queue_content(&self.options, &input)?;
         // The thread lock keeps begin_turn infallible after the durable claim.
@@ -293,7 +395,7 @@ impl<E: Engine> Server<E> {
         queue.commit(&*self.engine, &thread.id, Some(&mut state.queue))?;
         state.queue.paused = false;
         let mut turn = self
-            .begin_turn_locked(thread, &mut state, input, content, None)
+            .begin_turn_locked(thread, &mut state, input, content, None, delivery)
             .expect("idle thread under lock");
         turn.client_user_message_id = Some(item.client_user_message_id);
         drop(state);

@@ -1,131 +1,77 @@
-//! The worker drains session input_queue itself. App-server submissions must
-//! stay editable until claimed here, including before a session DB exists.
-use super::{DclEngine, Result, Value};
-use rusqlite::{params, Connection, OptionalExtension};
-use std::path::{Path, PathBuf};
+//! Editable submissions live in the native shard, not the Worker input queue.
+use super::{DclEngine, Result, RuntimePaths};
+use clap::Parser;
+use deepseek_code_core::db::session_store::SessionDb;
+use std::{fs::File, path::Path};
 
-pub(super) struct Store(Connection);
-
-impl DclEngine {
-    pub(super) fn queue_store(&self) -> Result<Store> {
-        let dir = self.0.data_dir.join("data");
-        std::fs::create_dir_all(&dir)?;
-        let db = Connection::open(dir.join("app-server.sqlite3"))?;
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS threads (
-                id TEXT PRIMARY KEY, cwd TEXT, git_info TEXT,
-                revision INTEGER NOT NULL DEFAULT 0, queue TEXT NOT NULL DEFAULT 'null'
-            );
-            CREATE TABLE IF NOT EXISTS thread_inputs (
-                thread TEXT NOT NULL, message TEXT NOT NULL, identity TEXT NOT NULL,
-                PRIMARY KEY(thread, message)
-            )",
-        )?;
-        Ok(Store(db))
-    }
+pub(super) fn create_app_session(paths: &RuntimePaths, id: &str, cwd: &Path) -> Result<SessionDb> {
+    let cli = crate::args::Cli::try_parse_from(["dcl"])?;
+    let (model, provider) = crate::config::select(&cli, paths, None, None)
+        .map(|selection| (selection.model, selection.provider_id))
+        .unwrap_or_default();
+    paths
+        .open_stores()?
+        .create_code_session(cwd, &model, &provider, id)
 }
 
-impl Store {
-    pub(super) fn inputs(&self, id: &str) -> Result<Value> {
-        let mut statement = self
-            .0
-            .prepare("SELECT message, identity FROM thread_inputs WHERE thread=?1")?;
-        let mut rows = statement.query([id])?;
-        let mut inputs = serde_json::Map::new();
-        while let Some(row) = rows.next()? {
-            inputs.insert(
-                row.get(0)?,
-                serde_json::from_str(&row.get::<_, String>(1)?)?,
-            );
-        }
-        Ok(Value::Object(inputs))
+impl DclEngine {
+    pub(super) fn bound_session(&self, id: &str, instance: Option<&str>) -> Result<SessionDb> {
+        let instance = instance.ok_or_else(|| anyhow::anyhow!("No session for thread {id}"))?;
+        self.0.open_stores()?.open_recorded(id, instance)
     }
 
-    pub(super) fn save_input(&self, id: &str, message: &str, identity: &Value) -> Result<()> {
-        self.0.execute(
-            "INSERT OR IGNORE INTO thread_inputs(thread, message, identity) VALUES (?1, ?2, ?3)",
-            params![id, message, identity.to_string()],
-        )?;
-        Ok(())
-    }
-
-    pub(super) fn metadata(&self, id: &str) -> Result<Option<(PathBuf, Value)>> {
-        let row = self
-            .0
-            .query_row(
-                "SELECT cwd, git_info FROM threads WHERE id=?1 AND cwd IS NOT NULL",
-                [id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()?;
-        row.map(|(cwd, git)| Ok((PathBuf::from(cwd), serde_json::from_str(&git)?)))
-            .transpose()
-    }
-
-    pub(super) fn save_metadata(&self, id: &str, cwd: &Path, git: &Value) -> Result<()> {
-        self.0.execute(
-            "INSERT INTO threads(id, cwd, git_info) VALUES (?1, ?2, ?3)
-             ON CONFLICT(id) DO UPDATE SET cwd=excluded.cwd, git_info=excluded.git_info",
-            params![id, cwd.to_string_lossy(), git.to_string()],
-        )?;
-        Ok(())
-    }
-
-    pub(super) fn queue(&self, id: &str) -> Result<(i64, Value)> {
-        let row = self
-            .0
-            .query_row(
-                "SELECT revision, queue FROM threads WHERE id=?1",
-                [id],
-                |row| Ok((row.get(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()?;
-        match row {
-            Some((revision, queue)) => Ok((revision, serde_json::from_str(&queue)?)),
-            None => Ok((0, Value::Null)),
-        }
-    }
-
-    pub(super) fn save_queue(&self, id: &str, revision: i64, queue: &Value) -> Result<()> {
-        let changed = self.0.execute(
-            "INSERT INTO threads(id, revision, queue) VALUES (?1, 1, ?2)
-             ON CONFLICT(id) DO UPDATE SET revision=revision+1, queue=excluded.queue
-             WHERE revision=?3",
-            params![id, queue.to_string(), revision],
-        )?;
-        anyhow::ensure!(
-            changed == 1,
-            "queue changed in another app-server; refresh and retry"
-        );
-        Ok(())
+    pub(super) fn claim_lock(&self, instance: &str) -> Result<File> {
+        let key = uuid::Uuid::parse_str(instance)?;
+        let dir = self.0.layout().lock_path("app-server");
+        std::fs::create_dir_all(&dir)?;
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(key.to_string()))?;
+        deepseek_code_core::fs::try_lock_file(&file)?;
+        Ok(file)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::headless::{Engine, RuntimePaths};
-    use serde_json::json;
+    use crate::headless::Engine;
+    use serde_json::{json, Value};
 
     #[test]
     fn queue_before_first_turn_survives_reopen_and_rejects_stale_claims() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let open = || DclEngine(RuntimePaths::new(dir.path().to_owned()).unwrap());
+        let id = uuid::Uuid::new_v4().to_string();
+        let instance = open().create_thread(&id, dir.path())?.unwrap();
         let git = json!({"branch":"main"});
         let queue = json!({"paused":true,"items":[{"id":"queued"}]});
-        open().save_thread_queue("t", 0, &queue)?;
-        let identity = json!({"turn":"live","id":"live-user","clientId":"phone"});
-        open().save_thread_input("t", "row", &identity)?;
-        assert_eq!(open().thread_inputs("t")?["row"], identity);
-        assert_eq!(open().thread_inputs("other")?, json!({}));
-        open().save_thread_metadata("t", dir.path(), &git)?;
-        assert_eq!(open().thread_queue("t")?, Some((1, queue)));
-        open().save_thread_queue("t", 1, &Value::Null)?;
-        assert!(open().save_thread_queue("t", 1, &Value::Null).is_err());
-        assert_eq!(open().thread_queue("t")?, Some((2, Value::Null)));
+        open().save_thread_queue(&id, &instance, 0, &queue)?;
+        open().save_thread_metadata(&id, Some(&instance), &git)?;
+        assert_eq!(open().thread_queue(&id, Some(&instance))?, Some((1, queue)));
+        assert!(open()
+            .save_thread_queue(&id, &instance, 0, &Value::Null)
+            .is_err());
         assert_eq!(
-            open().thread_metadata("t")?,
-            Some((dir.path().to_owned(), git))
+            open().thread_metadata(&id)?,
+            Some((dir.path().canonicalize()?, git))
+        );
+        let guard = open().lock_thread_queue(&instance)?;
+        assert!(open().lock_thread_queue(&instance).is_err());
+        drop(guard);
+        drop(open().lock_thread_queue(&instance)?);
+        open().bound_session(&id, Some(&instance))?.delete()?;
+        assert!(open().thread_metadata(&id)?.is_none());
+        let new = open().create_thread(&id, dir.path())?.unwrap();
+        assert!(open()
+            .save_thread_queue(&id, &instance, 0, &Value::Null)
+            .is_err());
+        assert_eq!(
+            open().thread_queue(&id, Some(&new))?,
+            Some((0, Value::Null))
         );
         Ok(())
     }

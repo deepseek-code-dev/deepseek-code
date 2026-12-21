@@ -311,6 +311,8 @@ pub(crate) fn recall_queued(
 /// The producer supplies the provenance and the original human text, if any.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TurnOrigin<'a> {
+    /// Scoped to the submitted frame, not a later hook, retry or goal step.
+    App(&'a TurnOrigin<'a>, &'a Value),
     User(&'a str),
     Alias(&'a str),
     Generated,
@@ -326,6 +328,17 @@ pub(crate) enum TurnOrigin<'a> {
 }
 
 impl<'a> TurnOrigin<'a> {
+    fn has_app_claim(self) -> bool {
+        matches!(self, Self::App(_, identity) if !identity["claim"].is_null())
+    }
+
+    fn source(self) -> Self {
+        match self {
+            Self::App(origin, _) => *origin,
+            _ => self,
+        }
+    }
+
     pub(crate) fn command_line(cli: &'a Cli, text: &'a str) -> Self {
         if let Some(literal) = cli.project_alias_input.as_deref() {
             return Self::Alias(literal);
@@ -385,6 +398,20 @@ impl<'a> TurnOrigin<'a> {
         content: Option<&Value>,
     ) -> Result<String> {
         match self {
+            Self::App(origin, identity) => {
+                let literal = match *origin {
+                    Self::Alias(raw) => Some(raw),
+                    Self::User(raw) if self.has_app_claim() && content.is_none() => Some(raw),
+                    _ => None,
+                };
+                shard.admit_prompt_with_identity(
+                    display,
+                    content,
+                    origin.tag(),
+                    literal,
+                    Some(identity),
+                )
+            }
             Self::Alias(literal) => shard.admit_alias(display, content, literal),
             Self::Queue(tag, payload) => shard.admit_prompt(display, Some(payload), tag),
             _ => shard.admit_prompt(display, content, self.tag()),
@@ -393,6 +420,7 @@ impl<'a> TurnOrigin<'a> {
 
     fn tag(self) -> &'a str {
         match self {
+            Self::App(origin, _) => origin.tag(),
             Self::User(_) | Self::Alias(_) => "typed",
             Self::Generated => "generated",
             Self::Delegation => "delegation",
@@ -2617,16 +2645,20 @@ impl Session {
         }
         // Frontends record original human input before skill expansion/worker handoff.
         // A worker receives synthesized context and must never re-label it as user intent.
-        if let (true, TurnOrigin::User(raw)) = (frontend, origin) {
+        if let (true, TurnOrigin::User(raw)) = (frontend, origin.source()) {
             // A prompt from the command line was not typed at the prompt.
             if input.is_some() && !crate::terminal::sent_lines().iter().any(|line| line == raw) {
                 crate::terminal::remember_line(raw);
             }
-            deepseek_code_core::services::permission_authority::record_user(
-                &self.store.db,
-                &self.id,
-                self.sdk_content.as_ref().unwrap_or(&json!(raw)),
-            )?;
+            // A stale claim must not grant authority. Record the original input
+            // with the message, or after accepting an executable skill below.
+            if !origin.has_app_claim() {
+                deepseek_code_core::services::permission_authority::record_user(
+                    &self.store.db,
+                    &self.id,
+                    self.sdk_content.as_ref().unwrap_or(&json!(raw)),
+                )?;
+            }
         }
         // Keep engine/goal futures out of the outer host stack. Debug builds on
         // Windows otherwise exhaust the process stack before a worker can run.
@@ -2635,13 +2667,38 @@ impl Session {
         }
         let hook_session = self.id.clone();
         let hook_interactive = input.is_some() && cli.output_format == OutputFormat::Text;
-        let prepared = if matches!(origin, TurnOrigin::Alias(_)) {
+        let mut accepted_skill = None;
+        let prepared = if matches!(origin.source(), TurnOrigin::Alias(_)) {
             crate::skill_commands::PreparedInvocation::NotHandled
         } else {
+            let accept = || -> Result<()> {
+                if let TurnOrigin::App(source, identity) = origin {
+                    let shard = self.selected_session()?;
+                    shard.accept_app_command(identity)?;
+                    if let (true, TurnOrigin::User(raw)) =
+                        (frontend && origin.has_app_claim(), *source)
+                    {
+                        deepseek_code_core::services::permission_authority::record_user(
+                            &shard,
+                            &self.id,
+                            &json!(raw),
+                        )?;
+                    }
+                    // An inline shell skill still gets a user row after expansion.
+                    let mut accepted = identity.clone();
+                    accepted["claim"] = Value::Null;
+                    accepted_skill = Some(accepted);
+                }
+                Ok(())
+            };
             tokio::select! {
-                prepared = crate::hook_progress::during(&hook_session, hook_interactive, crate::skill_commands::prepare_invocation(cli, self, prompt, input)) => prepared?,
+                prepared = crate::hook_progress::during(&hook_session, hook_interactive, crate::skill_commands::prepare_invocation(cli, self, prompt, input, accept)) => prepared?,
                 _ = crate::signals::interrupted() => bail!("Skill invocation cancelled"),
             }
+        };
+        let origin = match (origin, &accepted_skill) {
+            (TurnOrigin::App(source, _), Some(identity)) => TurnOrigin::App(source, identity),
+            _ => origin,
         };
         let expanded;
         let prompt = match prepared {
@@ -2659,7 +2716,7 @@ impl Session {
         // up again here would undo a pause that came in meanwhile, and reset the
         // count that ends a goal making no progress.
         if !self.goal_turn.swap(false, std::sync::atomic::Ordering::Relaxed)
-            && !matches!(origin, TurnOrigin::GoalContinuation)
+            && !matches!(origin.source(), TurnOrigin::GoalContinuation)
         {
             deepseek_code_core::services::session_goals::begin_input(&self.store.db, &self.id)?;
         }
@@ -2681,7 +2738,7 @@ impl Session {
         loop {
             let goal =
                 deepseek_code_core::services::session_goals::active(&self.store.db, &self.id)?;
-            if matches!(origin, TurnOrigin::GoalContinuation)
+            if matches!(origin.source(), TurnOrigin::GoalContinuation)
                 && !goal.as_ref().is_some_and(|g| g.state == "active")
             {
                 break;
@@ -3356,7 +3413,7 @@ impl Session {
             && self.sdk_permissions.is_none()
             && self.remote_relay().is_none()
             && Self::local_vault(&self.paths);
-        let from_user = self.local_vault_input && matches!(origin, TurnOrigin::User(_));
+        let from_user = self.local_vault_input && matches!(origin.source(), TurnOrigin::User(_));
         self.engine.set_vault_frontend(vault && from_user);
         self.engine.set_vault_waits_for_user(vault && !from_user);
         chat_request.context_boundary = context_boundary;
