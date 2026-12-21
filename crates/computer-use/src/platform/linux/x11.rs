@@ -1,4 +1,5 @@
 mod paste;
+mod xdnd;
 
 use crate::contract::{
     encode_bgra_to_png, is_denied_password_manager, parse_key_chord, CuaError, CuaResult, KeyChord,
@@ -436,7 +437,7 @@ impl X11 {
         Ok(false)
     }
 
-    fn visible_point(&self, win: &X11WindowInfo, p: Point) -> CuaResult<(i16, i16)> {
+    pub(super) fn visible_point(&self, win: &X11WindowInfo, p: Point) -> CuaResult<(i16, i16)> {
         let (x, y) = absolute(win.summary.bounds, p)?;
         // Walk the actual topmost child chain, including WM frames and override-redirect popups.
         let mut parent = self.root;

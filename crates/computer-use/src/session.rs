@@ -434,7 +434,7 @@ impl CuaSession {
         self.backend.press_key(&req).await
     }
 
-    pub async fn paste_text(&self, mut req: SetValueRequest) -> CuaResult<ActionOutcome> {
+    async fn prepare_text_entry(&self, req: &mut SetValueRequest) -> CuaResult<ElementIdentity> {
         Self::check_safety(&req.app)?;
         let (target, wid, _) = self
             .resolve_cached_element(&req.app, req.element_index, req.window_id.as_deref())
@@ -445,8 +445,18 @@ impl CuaSession {
             ));
         }
         req.window_id = Some(wid);
-        // Even a cancelled paste can leave a draft. Require a fresh observation.
+        // Even cancelled input can leave a draft. Require a fresh observation.
         self.invalidate_app(&req.app).await;
+        Ok(target)
+    }
+
+    pub async fn insert_text(&self, mut req: SetValueRequest) -> CuaResult<ActionOutcome> {
+        let target = self.prepare_text_entry(&mut req).await?;
+        self.backend.insert_text(&req, &target).await
+    }
+
+    pub async fn paste_text(&self, mut req: SetValueRequest) -> CuaResult<ActionOutcome> {
+        let target = self.prepare_text_entry(&mut req).await?;
         self.backend.paste_text(&req, &target).await
     }
 
@@ -754,17 +764,18 @@ impl CuaSession {
                 };
                 outcome_to_dispatch(self.press_key(req).await?)
             }
-            "set_value" | "paste_text" => {
+            "set_value" | "insert_text" | "paste_text" => {
                 let req = SetValueRequest {
                     app: req_str(args, "app")?.to_string(),
                     window_id: opt_str(args, "window_id"),
                     element_index: req_usize(args, "element_index")?,
                     value: req_str(args, "value")?.to_string(),
                 };
-                if name == "paste_text" {
-                    return outcome_to_dispatch(self.paste_text(req).await?);
-                }
-                outcome_to_dispatch(self.set_value(req).await?)
+                outcome_to_dispatch(match name {
+                    "insert_text" => self.insert_text(req).await?,
+                    "paste_text" => self.paste_text(req).await?,
+                    _ => self.set_value(req).await?,
+                })
             }
             "wait_for_settled_state" => {
                 let app = req_str(args, "app")?;

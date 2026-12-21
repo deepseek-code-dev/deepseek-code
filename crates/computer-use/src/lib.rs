@@ -108,7 +108,7 @@ mod tests {
                 vec![ElementNode {
                     index: 0,
                     depth: 0,
-                    role: "edit".into(),
+                    role: "entry".into(),
                     name: "Editor".into(),
                     value: Some(self.value_state.lock().unwrap().clone()),
                     automation_id: "main-editor".into(),
@@ -123,7 +123,7 @@ mod tests {
                     focused: true,
                     enabled: true,
                     editable: true,
-                    is_password: false,
+                    is_password: req.app == "SecureEntry",
                 }]
             } else {
                 Vec::new()
@@ -378,6 +378,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn insert_text_denies_passwords_and_never_falls_back_on_unsupported_backends() {
+        let backend = Arc::new(MockBackend::new(""));
+        let session = CuaSession::new(backend.clone());
+        for app in ["SecureEntry", "Notepad"] {
+            session
+                .dispatch_tool(
+                    "get_app_state",
+                    &json!({"app": app, "include_screenshot": false}),
+                )
+                .await
+                .unwrap();
+            let args = json!({"app": app, "element_index": 0, "value": "中文\ntext"});
+            let err = session
+                .dispatch_tool("insert_text", &args)
+                .await
+                .unwrap_err();
+            if app == "SecureEntry" {
+                assert!(matches!(err, CuaError::SafetyDenied(_)));
+            } else {
+                assert!(matches!(err, CuaError::Unsupported(msg) if msg.contains("insertion")));
+                assert!(matches!(
+                    session.dispatch_tool("insert_text", &args).await,
+                    Err(CuaError::StaleElement(_))
+                ));
+            }
+        }
+        assert!(backend.value_state.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn set_value_verifies_readback_and_fails_on_mismatch() {
         let session = CuaSession::new(Arc::new(MockBackend::new("old")));
         session
@@ -435,8 +465,16 @@ mod tests {
         .await
         .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 15);
-        assert!(tools.iter().any(|tool| tool["name"] == "paste_text"));
+        assert_eq!(tools.len(), 16);
+        let paste = tools
+            .iter()
+            .find(|tool| tool["name"] == "paste_text")
+            .unwrap();
+        let insert = tools
+            .iter()
+            .find(|tool| tool["name"] == "insert_text")
+            .unwrap();
+        assert_eq!(insert["inputSchema"], paste["inputSchema"]);
 
         let call = mcp::handle_jsonrpc_message(
             &session,

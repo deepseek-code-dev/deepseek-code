@@ -321,6 +321,45 @@ async fn isolated_linux_x11() {
                 .unwrap();
                 if command == "hold" {
                     rejected("await browser.pasteText(freshBox.index,'blocked')", "clipboard occupied").await;
+                    rejected(
+                        "var box = (await browser.findElements('InsertBlue')).find(x=>x.editable); await browser.insertText(box.index,'wrong focus')",
+                        "focus",
+                    ).await;
+                    let inserted = run(r#"
+                        var pos = box.frame;
+                        await browser.click([pos.x + (pos.width >> 1), pos.y + (pos.height >> 1)]);
+                        var editor = (await browser.getAXTree()).nodes.find(n=>n.name==='InsertBlue' && n.focused);
+                        var result = await browser.insertText(editor.index,'中文🌏\nLine 2');
+                        var changed = await browser.waitForAX(t=>t.nodes.some(n=>n.name==='InsertEvents:0:0:1:1'));
+                        return [result.delivered,changed.nodes.find(n=>n.id===editor.id).text];
+                    "#).await;
+                    assert_eq!(inserted, json!([true, "中文🌏\nLine 2"]));
+                    println!("Chrome one drop and input, no keys or paste: {inserted}");
+                    rejected(
+                        "var filled = (await browser.findElements('InsertBlue')).find(x=>x.editable); await browser.insertText(filled.index,'overwrite')",
+                        "empty entry",
+                    ).await;
+                    run(r#"
+                        var focusBox = async name => {
+                            const a = (await browser.findElements(name)).find(x=>x.editable).frame;
+                            await browser.click([a.x + (a.width >> 1), a.y + (a.height >> 1)]);
+                            const t = await browser.waitForAX(s=>s.nodes.some(n=>n.name===name && n.focused));
+                            return t.nodes.find(n=>n.name===name && n.focused).index;
+                        };
+                    "#).await;
+                    rejected(
+                        "await browser.insertText(await focusBox('CoveredBlue'),'blocked')",
+                        "does not hit",
+                    )
+                    .await;
+                    rejected(
+                        "await browser.insertText(await focusBox('MismatchBlue'),'test')",
+                        "readback mismatch",
+                    )
+                    .await;
+                    let actual = run("return (await browser.getAXTree()).nodes.find(n=>n.name==='MismatchBlue').text").await;
+                    assert_eq!(actual, "Changed:1");
+                    run("await focusBox('PasteBlue')").await;
                 }
             }
             let structure = run(r#"
@@ -452,8 +491,12 @@ async fn isolated_linux_x11() {
         println!("GTK text target: {field}");
         assert_eq!(field.as_array().unwrap().len(), 1);
         assert_eq!(field[0]["role"], "text");
-        let written = run("return await beta.setValue(entries[0].index,'BlueTest42')").await;
-        println!("GTK setValue: {written}");
+        let written = run("return await beta.setValue(entries[0].index,'')").await;
+        println!("GTK clear with setValue: {written}");
+        assert_eq!(written["delivered"], true);
+        assert_eq!(run(&from_bottom(46)).await, true);
+        let written = run("var empty = (await beta.findElements('FixtureTextBeta')).find(x=>x.editable); return await beta.insertText(empty.index,'BlueTest42中文🌏')").await;
+        println!("GTK insertText: {written}");
         assert_eq!(written["delivered"], true);
     }
     assert_eq!(

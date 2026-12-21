@@ -670,6 +670,18 @@ pub trait PlatformBackend: Send + Sync {
         target: &ElementIdentity,
     ) -> CuaResult<ActionOutcome>;
 
+    /// Insert once into a focused, empty editable entry without clipboard or
+    /// Enter. The backend must verify exact readback and never retry.
+    async fn insert_text(
+        &self,
+        _req: &SetValueRequest,
+        _target: &ElementIdentity,
+    ) -> CuaResult<ActionOutcome> {
+        Err(CuaError::Unsupported(
+            "directed text insertion requires Linux X11".into(),
+        ))
+    }
+
     /// Explicit, verified paste, never an automatic fallback from set_value.
     async fn paste_text(
         &self,

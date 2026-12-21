@@ -34,7 +34,7 @@ impl Conversion {
 }
 
 impl X11 {
-    fn grab_paste_target(&self, win: &X11WindowInfo) -> CuaResult<()> {
+    pub(super) fn grab_paste_target(&self, win: &X11WindowInfo) -> CuaResult<()> {
         self.grab_focused(win)?;
         if self.client_pid(win)? != win.summary.pid
             || self

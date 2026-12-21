@@ -246,6 +246,15 @@ const CUA_PRELUDE_JS: &str = r#"
           value: String(value),
         }));
       },
+      async insertText(elementIndex, value, opts = {}) {
+        if (typeof value !== 'string') throw new TypeError('insertText requires a string');
+        return await call('insert_text', compact({
+          app: appName,
+          window_id: resolveWid(opts),
+          element_index: elementIndex,
+          value,
+        }));
+      },
       async pasteText(elementIndex, value, opts = {}) {
         if (typeof value !== 'string') throw new TypeError('pasteText requires a string');
         return await call('paste_text', compact({
@@ -383,7 +392,7 @@ fn without_nulls(value: Value) -> Value {
 }
 
 /// Tools that can change what the window shows.
-const INPUT_TOOLS: [&str; 8] = [
+const INPUT_TOOLS: [&str; 9] = [
     "click",
     "perform_secondary_action",
     "scroll",
@@ -391,6 +400,7 @@ const INPUT_TOOLS: [&str; 8] = [
     "type_text",
     "press_key",
     "set_value",
+    "insert_text",
     "paste_text",
 ];
 /// Longest list of control changes reported after the last input of a call.
@@ -863,6 +873,7 @@ Use `cua.diagnostics()` (check OS permissions & screen lock), `cua.listApps()` (
 If AX cannot target a control, take `await app.getScreenshot()` then `await app.clickScreenshot([x,y])` with pixels of the attached image (`screenshot_size`; pass `{width,height}` only if you read the point at another size). One screenshot serves several clicks while the window keeps its size and position. `click([x,y])` uses window units, not Retina pixels.\n\
 For authorized native passwords on macOS and Linux X11 only, use exactly `cua.fillFromVault()` with top-level vault and target (see dc-vault). This is a fixed host action, not JavaScript. Never type or paste a secret.\n\
 On Linux, pass top-level display (trusted local X11 only, e.g. ':77'). Omit to reuse the selection (initially DISPLAY); changing it clears JS and AX state. Check diagnostics, listWindows(String(pid)), then getApp(String(pid), {windowId: chosen.window_id}). Pointer and keyboard input bring the window to the front first and stop if it loses the focus; a target point must not be covered. `typeText` types into the focused control (`\\n` presses Enter) and `pressKey` takes combinations such as 'Ctrl+C', so `xdotool` is not needed.\n\
+On Linux X11 only, `await app.insertText(elementIndex, text)` inserts non-secret UTF-8 once into a focused empty editable non-password entry via AT-SPI EditableText or a directed plain-text drop on supported Chromium. Only for trusted editors where a drop is authorized; the page may act on it. No clipboard or Enter. Verifies exact readback. Observe on failure, never replay.\n\
 On Linux X11 only, `await app.pasteText(elementIndex, text)` pastes non-secret UTF-8 once into a focused empty text entry without EditableText. Requires an unowned clipboard; verifies exact readback. Observe on failure, never replay. `await app.getAXTree({textLimit:'max'})` returns structured nodes with stable id, parent index, states and safe web routes. `await app.waitForAX(tree => condition, {timeoutMs,intervalMs})` observes until true. For a trusted installed user skill specifying its own digest, use exactly `cua.runSkill()` with top-level skill, sha256 and JSON args; no secrets.\n\
 On Windows, you can isolate GUI work off-screen without disturbing the user's primary desktop via `await cua.createDesktop()`, `await cua.launchInDesktop('mspaint.exe')`, and `await cua.closeDesktop()`.\n\
 Top-level `var` bindings live in this worker only. After restart, reset or timeout, rebind app variables with `cua.getApp` and refresh AX indexes. For stale targets list windows again. `delivered` means input was sent, not that the UI changed: observe before retrying, and stop on disabled controls. Use `nodeRepl.write(value)` for concise output. The latest screenshot is attached with its saved path.".to_string(),
@@ -1686,6 +1697,7 @@ mod tests {
         for code in [
             "await app.click(0);",
             "await app.setValue(0,'x');",
+            "await app.insertText(0,'x');",
             "await app.performSecondaryAction(0,'Invoke');",
         ] {
             let result = rt.eval(code, None).await.unwrap();

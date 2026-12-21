@@ -152,7 +152,7 @@ def chrome_controls(ax, app, pid, marker, after):
     field = 'FixtureText' + marker
     pending = list(dbus.Interface(app, acc).GetChildren())
     seen = set()
-    actions, values, pasted = [], [], []
+    actions, values, pasted, inserted = [], [], [], []
     writable = False
     while pending:
         owner, path = pending.pop()
@@ -176,12 +176,16 @@ def chrome_controls(ax, app, pid, marker, after):
         if name == 'Paste' + marker and node.GetState()[0] & (1 << 7):
             text = dbus.Interface(obj, 'org.a11y.atspi.Text')
             pasted.append(str(text.GetText(dbus.Int32(0), dbus.Int32(-1))))
+        if name == 'Insert' + marker and node.GetState()[0] & (1 << 7):
+            text = dbus.Interface(obj, 'org.a11y.atspi.Text')
+            inserted.append(str(text.GetText(dbus.Int32(0), dbus.Int32(-1))))
         pending.extend(node.GetChildren())
     print('direct AX', 'after' if after else 'before', pid, button, field, values, 'EditableText', writable)
     assert len(actions) == 1 and actions[0] and all(actions[0]), actions
     assert values == ['BlueTest42' if after and writable and marker == 'Blue' else 'Initial' + marker], values
     assert pasted == ['测试\nLine 2' if after and not writable and marker == 'Blue' else ''], pasted
-    print('independent paste readback', marker, repr(pasted[0]))
+    assert inserted == ['中文🌏\nLine 2' if after and not writable and marker == 'Blue' else ''], inserted
+    print('independent paste and insert readback', marker, repr(pasted[0]), repr(inserted[0]))
     return actions[0], writable
 
 
@@ -283,6 +287,16 @@ def desktop(binary, chrome):
                     <textarea aria-label="Paste{marker}" onpaste="pastes++"
                         oninput="counter.textContent='PasteEvents:'+pastes+':'+(++inputs)"></textarea>
                     <span id="counter"></span><script>let pastes=0,inputs=0</script>
+                    <div role="textbox" aria-label="Insert{marker}" contenteditable="true" aria-multiline="true"
+                        style="white-space:pre-wrap;width:280px;height:48px;background:white"
+                        onkeydown="keys++" onpaste="clip++" ondrop="drops++"
+                        oninput="stats.textContent='InsertEvents:'+keys+':'+clip+':'+drops+':'+(++writes)"></div>
+                    <span id="stats"></span><script>let keys=0,clip=0,drops=0,writes=0</script>
+                    <div style="position:relative;width:220px">
+                    <textarea aria-label="Covered{marker}" onfocus="cover.hidden=false"></textarea>
+                    <button id="cover" hidden style="position:absolute;inset:0">Cover{marker}</button></div>
+                    <textarea aria-label="Mismatch{marker}" ondrop="count++"
+                        oninput="this.value='Changed:'+count"></textarea><script>let count=0</script>
                     <div role="feed" aria-label="Updates"><article aria-posinset="1" aria-setsize="1">
                     <a aria-current="page" href="https://example.org/messages/123?private=1#frag">Route{marker}</a>
                     </article></div><input type="password" value="Hidden{marker}">''')
@@ -334,7 +348,7 @@ def desktop(binary, chrome):
             print('independent Gtk.Entry.get_text', name, actual)
             typed = {'NoAX': 'Typed 中文, Ok! 试试'}
             if not writable:
-                typed['Beta'] = 'BlueTest42'
+                typed['Beta'] = 'BlueTest42中文🌏'
             assert actual == typed.get(name, 'Initial' + name)
         for name, expected in [('NoAX', 'Vault-Test_42!'), ('Beta', 'Vault-Test_42!'), ('Alpha', '')]:
             assert Path('secret-' + name).read_text() == expected, name

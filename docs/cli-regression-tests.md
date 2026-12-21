@@ -1160,11 +1160,12 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::
 ### N3. 原生 Rust Computer Use（`cua_js` / `dcl cua mcp`）与 `computer_control`
 
 - Linux X11：下方 `--chrome` 用例核对 `getAXTree` 的焦点、空文本、父索引、feed 位置、URL 去查询与片段、密码隐藏；一次粘贴后用 `waitForAX` 比较稳定节点身份并回读中文和换行。超时、树被裁剪必须拒绝。`tools::cua_repl::skill` 检查用户脚本的路径、摘要和 JSON 数据边界。
+- Linux `insertText`：下方 `--chrome` 用例在 GTK 持有 `KeepMe` 时，先拒绝失焦编辑器，再向蓝窗空白 contenteditable 投递一次中文、emoji 和换行。核对一次 drop、一次 input、无键盘和 paste 事件、独立回读一致、红窗未改动、原剪贴板仍为 `KeepMe`，且不能覆盖已有草稿。焦点不变但同页按钮遮挡时须拒绝；页面改写文字时须报告回读不符，计数仍为一次。GTK 输入框走 `EditableText`，不触发拖放。
 - Linux `pasteText`：下方 `--chrome` 隔离夹具需要 GI Atspi 2.0 订阅窗口激活和焦点事件。先验证未聚焦时拒绝、GTK 占用剪贴板时拒绝且原内容不变。没有 `EditableText` 的蓝窗空文本框显式粘贴一次中文和换行，页面计数 `PasteEvents:1:1`，独立 AT-SPI 回读逐字相同，红窗仍为空。再次写入已有草稿必须拒绝。`setValue` 不自动转为粘贴；超时或读回异常时不要重放。
 
 - Linux X11：`cargo test --locked -p deepseek-code-core --test cua_linux_x11` 后，用输出中的测试二进制运行 `/usr/bin/python3 -I crates/core/tests/fixtures/cua_linux_x11.py target/debug/deps/cua_linux_x11-<hash> --chrome`（无 Chrome 可去掉最后一个参数，仅验证 GTK）。不要直接在用户桌面跑 ignored 测试。夹具需要 user namespace、Xtigervnc、xfwm4、xauth、xprop、dbus-run-session 和 Python GTK3/dbus。核对无 DISPLAY、两块私有显示切换、错配和失效窗口、无总线截图、同 PID 双窗、遮挡拒绝与 GTK 单次事件。双 Chrome 另核对独立 PID、同标题窗口的 AX 标记、红蓝截图像素和按钮回读。
   - AT-SPI：显式 `AT_SPI_BUS_ADDRESS` 不可用时不能换总线，截图仍可用；未设置且会话 D-Bus 断开时，从所选屏幕的 `AT_SPI_BUS` 读到 `Press-Alpha`。双注册表另验：两个 GTK 进程分别只注册在 X11 和会话总线，按 PID 均可读取和点击；在同一 MCP 会话观察后切换私有屏幕总线，旧索引应报过期，按钮不触发。
-  - 对照私有总线 `Action.GetName` 与 `findElements('OfflineBlue')` 的动作顺序。拒绝按钮写入和未知动作，不补点；仅蓝窗变为 `ClickedBlue`。普通文本框只写一次 `BlueTest42`：若 Chrome 没有 `EditableText`，须在交付前拒绝，改在独立 GTK 用例写 `FixtureTextBeta`。用进程内 `Gtk.Entry.get_text()` 和独立 Chrome `Text.GetText` 核对目标与未改动的同名实例，不使用键盘回退。
+  - 对照私有总线 `Action.GetName` 与 `findElements('OfflineBlue')` 的动作顺序。拒绝按钮写入和未知动作，不补点；仅蓝窗变为 `ClickedBlue`。普通文本框只写一次 `BlueTest42`：若 Chrome 没有 `EditableText`，`setValue` 须在交付前拒绝；在独立 GTK 用例对 `FixtureTextBeta` 用 `setValue` 清空并聚焦，再用 `insertText` 写入 `BlueTest42中文🌏`。用进程内 `Gtk.Entry.get_text()` 和独立 Chrome `Text.GetText` 核对目标与未改动的同名实例，不使用键盘回退。
   - 键盘：在没有控件树的 `NoAX` 窗口里，一段脚本完成点击、`Ctrl+A`、输入 `Typed 中文, Ok! 试试`、`Shift+Tab` 和回车；`Gtk.Entry.get_text()` 应逐字一致，按钮收到一次点击。结果只含截图路径，不附图片。`Super+L`、`Alt+Tab` 和未知键名在发送前拒绝。
 - macOS：Finder 双击可丢弃的测试文件，核对只打开一次；`AXOpen` 返回 `-25205` 时应提示结果不确定并作废索引，先观察，不能自动补点。双栏窗口分别按元素和窗口内坐标滚动，只有目标栏移动。退出后 `listWindows` 返回空列表，不能重启应用。
 - macOS 真机：在非零原点的测试窗口双击选词，激活后拖动选中指定文本；按关闭按钮触发应用退出，若 `AXPress` 返回 `-25204`，核对提示先检查结果，不补点、不报缺少坐标，并用 `listWindows` 确认窗口已关闭。

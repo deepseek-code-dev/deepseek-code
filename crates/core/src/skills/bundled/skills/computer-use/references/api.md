@@ -131,6 +131,12 @@ interface AppHandle {
   typeText(text: string, opts?: { windowId?: string }): Promise<ActionOutcome>;
   pressKey(key: string, opts?: { windowId?: string }): Promise<ActionOutcome>;
   setValue(elementIndex: number, value: string, opts?: { windowId?: string }): Promise<ActionOutcome>;
+  // Linux X11 only. Insert non-secret UTF-8 once into a focused, empty, editable
+  // non-password entry via AT-SPI EditableText or a directed plain-text drop on
+  // supported Chromium. Use only with trusted editors: the page receives a drop
+  // event and may act on it. No clipboard or Enter. Verifies exact readback.
+  // A failure may leave a draft. Observe again, never retry or fall back.
+  insertText(elementIndex: number, value: string, opts?: { windowId?: string }): Promise<ActionOutcome>;
   // Linux X11 only. Empty focused non-password Text field without EditableText,
   // unowned clipboard, 1–65536 UTF-8 bytes. Preserves newlines; never sends Enter.
   // A failure may leave a draft. Observe again, never replay or paste secrets.

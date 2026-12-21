@@ -553,7 +553,7 @@ fn paste_state(state: &[u32]) -> bool {
 impl Target {
     /// Recheck the same live objects before each conversion. A popup can own
     /// AT-SPI focus even while X11 still reports the main window as active.
-    pub(super) async fn paste_value(&self) -> CuaResult<String> {
+    async fn focused_entry(&self) -> CuaResult<bool> {
         let frame = proxy(&self.conn, &self.root, ACCESSIBLE).await?;
         let root: Vec<u32> = frame.call("GetState", &()).await.map_err(axerr)?;
         let acc = proxy(&self.conn, &self.obj, ACCESSIBLE).await?;
@@ -561,19 +561,92 @@ impl Target {
         let role: u32 = acc.call("GetRole", &()).await.map_err(axerr)?;
         if !root.first().is_some_and(|flags| flags & (1 << 1) != 0) {
             return Err(CuaError::SafetyDenied(
-                "paste requires focus on the active AT-SPI2 frame".into(),
+                "text input requires focus on the active AT-SPI2 frame".into(),
             ));
         }
         if !self.editable || !paste_state(&state) || !matches!(role_name(role), "entry" | "text") {
             return Err(CuaError::SafetyDenied(
-                "paste requires a focused editable entry".into(),
+                "text input requires a focused editable entry".into(),
             ));
         }
         let interfaces: Vec<String> = acc.call("GetInterfaces", &()).await.map_err(axerr)?;
-        if interfaces.iter().any(|s| s == EDITABLE_TEXT) {
-            return Err(CuaError::Unsupported("use setValue for EditableText".into()));
+        Ok(interfaces.iter().any(|s| s == EDITABLE_TEXT))
+    }
+
+    pub(super) async fn paste_value(&self) -> CuaResult<String> {
+        if self.focused_entry().await? {
+            return Err(CuaError::Unsupported(
+                "use setValue for EditableText".into(),
+            ));
         }
         self.read().await
+    }
+
+    pub(super) async fn check_drop_point(&self, bounds: Rect) -> CuaResult<()> {
+        // A different web element can cover the editor without moving it or
+        // changing AX focus. Require an exact hit from the top-level frame.
+        let frame = proxy(&self.conn, &self.root, "org.a11y.atspi.Component").await?;
+        let (x, y) = bounds.center();
+        let (hit,): (Object,) = frame
+            .call("GetAccessibleAtPoint", &(x, y, 0u32))
+            .await
+            .map_err(axerr)?;
+        if hit != self.obj {
+            return Err(CuaError::SafetyDenied(
+                "drop point does not hit the focused entry".into(),
+            ));
+        }
+        if extents(&self.conn, &self.obj).await? != bounds || !self.paste_value().await?.is_empty()
+        {
+            return Err(CuaError::SafetyDenied(
+                "entry moved or changed before drop".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// False means Chromium lacks EditableText; never switch after a write.
+    pub(super) async fn insert_if_supported(
+        &self,
+        value: &str,
+        check_window: impl FnOnce() -> CuaResult<()>,
+    ) -> CuaResult<bool> {
+        let direct = self.focused_entry().await?;
+        if !self.read().await?.is_empty() {
+            return Err(CuaError::SafetyDenied(
+                "insert requires an empty entry".into(),
+            ));
+        }
+        if !direct {
+            let acc = proxy(&self.conn, &self.obj, ACCESSIBLE).await?;
+            let (app,): (Object,) = acc.call("GetApplication", &()).await.map_err(axerr)?;
+            if app.0 != self.obj.0
+                || proxy(&self.conn, &app, "org.a11y.atspi.Application")
+                    .await?
+                    .get_property::<String>("ToolkitName")
+                    .await
+                    .map_err(axerr)?
+                    != "Chromium"
+            {
+                return Err(CuaError::Unsupported("text drop requires Chromium".into()));
+            }
+            return Ok(false);
+        }
+        let editable = proxy(&self.conn, &self.obj, EDITABLE_TEXT).await?;
+        check_window()?;
+        let inserted: bool = editable
+            .call("InsertText", &(0i32, value, value.len() as i32))
+            .await
+            .map_err(|e| CuaError::UncertainDelivery(e.to_string()))?;
+        if !inserted
+            || !matches!(self.focused_entry().await, Ok(true))
+            || self.read().await.as_deref().ok() != Some(value)
+        {
+            return Err(CuaError::UncertainDelivery(
+                "could not verify insertion; inspect the entry, do not repeat".into(),
+            ));
+        }
+        Ok(true)
     }
 
     pub async fn invoke(&self, action: Option<&str>) -> CuaResult<ActionOutcome> {

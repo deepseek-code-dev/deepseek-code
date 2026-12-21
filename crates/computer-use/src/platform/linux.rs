@@ -429,6 +429,52 @@ impl PlatformBackend for LinuxBackend {
             .await
     }
 
+    async fn insert_text(
+        &self,
+        req: &SetValueRequest,
+        target: &ElementIdentity,
+    ) -> CuaResult<ActionOutcome> {
+        if req.value.is_empty() || req.value.len() > 65536 || req.value.contains('\0') {
+            return Err(CuaError::InvalidArgument(
+                "insert requires 1–65536 UTF-8 bytes without NUL".into(),
+            ));
+        }
+        let (win, addr) = self.resolve(&req.app, req.window_id.as_deref()).await?;
+        let field = ax::verify(&win, addr.as_deref(), target).await?;
+        let bounds = target.bounds;
+        let value = req.value.clone();
+        let (_cancel, mut cancelled) = tokio::sync::oneshot::channel::<()>();
+        self.x11(move |x| {
+            tokio::runtime::Handle::current().block_on(async {
+                let insert = async {
+                    let check_window = || {
+                        x.recheck(&win)?;
+                        if !x.foreground(&win)? || !bounds.is_valid() {
+                            return Err(CuaError::SafetyDenied("insert requires a focused window and visible entry".into()));
+                        }
+                        x.visible_point(&win, bounds.center())?;
+                        Ok(())
+                    };
+                    check_window()?;
+                    if field.insert_if_supported(&value, check_window).await? {
+                        if !x.foreground(&win).unwrap_or(false) {
+                            return Err(CuaError::UncertainDelivery("focus changed during insertion".into()));
+                        }
+                        return Ok(());
+                    }
+                    x.drop_text(&win, &field, bounds, &value).await
+                };
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => Err(CuaError::UncertainDelivery("insert cancelled; inspect the entry".into())),
+                    result = tokio::time::timeout(Duration::from_secs(4), insert) =>
+                        result.map_err(|_| CuaError::UncertainDelivery("insert timed out; inspect the entry".into()))?,
+                }
+            })
+        }).await?;
+        Ok(delivered("inserted once and verified the AT-SPI2 entry"))
+    }
+
     async fn paste_text(
         &self,
         req: &SetValueRequest,

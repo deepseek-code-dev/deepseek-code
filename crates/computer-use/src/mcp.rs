@@ -173,6 +173,21 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "insert_text",
+            "description": "Linux X11: insert non-secret UTF-8 once into a focused empty editable non-password entry via AT-SPI EditableText or directed plain-text drop on supported Chromium. Only for trusted editors where a drop is authorized; the page may act on it. No clipboard or Enter. Verifies exact readback. Never retry on failure.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "app": { "type": "string" },
+                    "window_id": { "type": "string" },
+                    "element_index": { "type": "integer", "minimum": 0 },
+                    "value": { "type": "string" }
+                },
+                "required": ["app", "element_index", "value"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "paste_text",
             "description": "Linux X11: paste non-secret text once into a focused empty entry lacking EditableText. Requires an unowned clipboard and verifies exact readback. Never retry on failure.",
             "inputSchema": {
