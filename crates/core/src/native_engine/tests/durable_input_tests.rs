@@ -23,6 +23,28 @@ fn measured_growth_uses_the_same_prefix_free_window_as_tool_replay() -> Result<(
 }
 
 #[test]
+fn handled_failures_rejects_foreground_results_and_unknown_ids() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut executor, _events, _) =
+        auto_permission_tests::executor(root.path(), "http://127.0.0.1:1");
+    executor.messages = vec![json!({
+        "role":"tool", "tool_call_id":"script",
+        "content":json!({"task_id":"job", "status":"failed", "execution":"foreground",
+            "requires_acknowledgement":false}).to_string()
+    })];
+    for id in ["job", "unknown"] {
+        let error = executor
+            .stage_handled_failures(&json!({"handledFailures":[id]}))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("failed <task-notification>"), "{error}");
+        assert!(error.contains("Foreground failures need no acknowledgement"));
+        assert!(executor.handled_failures.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn live_inputs_record_only_sampled_deliveries_and_explicit_failures() -> Result<()> {
     use crate::services::input_queue::DeliveredInput;
     let failure = "<task-notification><task-id>old</task-id><status>failed</status><summary>build</summary></task-notification>";

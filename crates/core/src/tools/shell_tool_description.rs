@@ -9,15 +9,15 @@ use super::background_shell;
 use crate::services::shell_settings::{self, ResolvedShell, ShellSettings};
 use std::sync::Mutex;
 
-const BASH_DESCRIPTION: &str = "Run a command and read its output. Each call spawns a new process; exports do not persist. Foreground calls keep their directory; do not repeat a leading `cd`. Explicit background tasks start at the workspace root, not the foreground cwd. For a nested project, `cd` into it in every background command.
+const BASH_DESCRIPTION: &str = "Run a command in a new process; exports do not persist. Foreground calls normally keep their directory; do not repeat a leading `cd`. Explicit background tasks start at the workspace root, not the foreground cwd. For nested projects, `cd` in each background command.
 
-For local files use `Read`, `Grep`, and `Glob` in parallel; for chained file searches use `rg` if available, never recursive `grep`. Combine dependent steps with `&&` and independent checks with `;` or `&&` in one compound command, and batch independent read-only checks (logcat, DB/Redis, browser state) in parallel in one turn; fix all errors before re-running.
+For local files use `Read`, `Grep`, and `Glob` in parallel; for chained file searches use `rg` if available, never recursive `grep`. Combine dependent steps with `&&` and independent checks with `;` or `&&` in one compound command. Batch independent reads in parallel; fix all errors before re-running.
 
-Background tasks (`run_in_background: true`) and timed-out managed foreground commands notify and wake you on completion. Never poll with foreground `sleep` loops or repeated TaskGet calls: continue other work or end your turn. `<task-notification>` names the task and `<output-file>`; read it with `Read`, `Grep` or a pipeline. While this session has managed background work, a foreground `sleep` wait is refused. Without a managed session, a foreground timeout stops the process tree.
+Background tasks and timed-out managed foreground commands wake you on completion. Never poll with foreground `sleep` loops or repeated TaskGet calls; continue other work or end your turn. Read the `<output-file>` in `<task-notification>`. During managed background work a foreground `sleep` wait is refused. Unmanaged foreground timeouts stop the process tree.
 
-After verifying a fix or successful retry, acknowledge the original failed task IDs with `TaskUpdate` (`handledFailures` only) so the notices need not survive future compactions. Leave unresolved failures alone.
+After verifying a fix or retry, use `TaskUpdate` (`handledFailures` only) for resolved failure IDs from `<task-notification>`. Foreground errors need no acknowledgement.
 
-When a call ends, every process it started is stopped, including background children and auto-spawned helper daemons. To start a long-running service that must survive across calls (e.g. `vite`, `pnpm dev`, API/browser/DB daemon), always set `detach: true` (returns PID and log paths; stop it explicitly when done). Use `run_in_background: true` only for finite tasks, not persistent services.
+When a call ends, every process it started is stopped, including background children and auto-spawned helper daemons. For services that must survive across calls, set `detach: true` (returns PID and log paths; stop explicitly). Use `run_in_background: true` only for finite tasks.
 
 Capture keeps up to 1 MiB per stream; long results show head and tail (100 KiB default). Permission checks apply outside the sandbox.";
 
@@ -125,7 +125,10 @@ fn build(
         } else {
             description.push_str(&format!("The default is {}.", shell.name));
         }
-        if shell.name != "brush" && shell.wsl.is_none() {
+        if shell.name == "brush" {
+            description.push_str(" `sudo` cannot run Brush builtins; it searches its own PATH. Run `rg` directly, without sudo.");
+            description.push_str(" In Brush `git grep`, `grep` and `rg`, use `vault-literal://NAME/FIELD` to search for the literal `vault://NAME/FIELD` without accessing the Vault. Do not mix search literals and credential references.");
+        } else if shell.wsl.is_none() {
             description.push_str(HOST_COMMANDS_NOTE);
         }
         append_execution_note(&mut description, shell, host_os);
@@ -610,6 +613,19 @@ mod tests {
     fn cached_description_is_stable_for_the_process() {
         assert_eq!(bash_tool(), bash_tool());
         assert!(!bash_tool().shell_parameter().is_empty());
+    }
+
+    #[test]
+    fn brush_describes_literal_searches_and_the_sudo_boundary() {
+        let brush = resolved("brush", "brush");
+        let tool = build(&settings("brush", None), Some(&brush), "linux", &|_| true);
+        assert!(tool.description().contains("vault-literal://NAME/FIELD"));
+        assert!(tool
+            .description()
+            .contains("`sudo` cannot run Brush builtins"));
+        assert!(tool
+            .description()
+            .contains("Foreground errors need no acknowledgement"));
     }
 
     #[test]

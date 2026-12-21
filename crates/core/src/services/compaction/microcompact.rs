@@ -546,7 +546,7 @@ pub(crate) fn failure_deliveries<'a>(
         }
         anyhow::ensure!(
             ids.len() > before,
-            "No visible failure for handledFailures[{i}]"
+            "No failed <task-notification> delivered for handledFailures[{i}] in this session. Foreground failures need no acknowledgement. Only use IDs from delivered failure notices after verifying a fix."
         );
     }
     Ok(ids)

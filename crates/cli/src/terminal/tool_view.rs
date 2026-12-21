@@ -1349,6 +1349,37 @@ fn reported_cwd(name: &str, output: &str) -> Option<String> {
     Some(printable(name))
 }
 
+/// Keep the useful part of a rejected hunk visible even when its full path
+/// would fill a terminal row. Expansion still uses the complete diagnostic.
+fn patch_mismatch(output: &str) -> Option<Vec<Line>> {
+    let body = output.strip_prefix("Error: ").unwrap_or(output);
+    let value: Value = serde_json::from_str(body).ok()?;
+    let error = &value["error"];
+    if error["kind"] != "context_mismatch" {
+        return None;
+    }
+    let clean = |text: &str| printable(&plain_terminal_text(text));
+    let file = clean(error["path"].as_str()?.rsplit(['/', '\\']).next()?);
+    let line = error["line"].as_u64()?;
+    let hunk = error["hunk"].as_u64()?;
+    let location = format!("Context mismatch: {file}:{line} (hunk {hunk})");
+    if super::presentation::current().compact {
+        return Some(vec![change_view::disclosure_header(
+            change_view::tool_call("ApplyPatch", &location, true),
+            change_view::EXPAND_HINT,
+        )]);
+    }
+    let expected = clean(error["expected"].as_str()?);
+    let actual = clean(error["actual"].as_str()?);
+    Some(vec![
+        change_view::tool_call("ApplyPatch", "", true),
+        change_view::tool_output(&location, true, true),
+        change_view::tool_output(&format!("Expected: {expected}"), false, true),
+        change_view::tool_output(&format!("Actual:   {actual}"), false, true),
+        change_view::muted("     No files changed. (click to expand)"),
+    ])
+}
+
 /// Build the closed inline block in the user's tool display mode.
 pub fn finished(
     name: &str,
@@ -1360,6 +1391,11 @@ pub fn finished(
 ) -> Vec<Line> {
     if let Some(lines) = sent_message(name, input, output, failed) {
         return lines;
+    }
+    if failed && name == "ApplyPatch" {
+        if let Some(lines) = patch_mismatch(output) {
+            return lines;
+        }
     }
     if name == "McpInstall" || super::presentation::current().compact {
         compact::finished(name, input, output, failed, _elapsed, workspace)
@@ -1838,6 +1874,33 @@ mod tests {
     }
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn patch_mismatch_shows_location_and_keeps_the_full_error_for_expansion() {
+        let full = "ApplyPatch failed: Context mismatch: src/pages/vnc_lite.html:17 (hunk 1)\nExpected: <meta>\nActual: <title>\nNo files changed. Retry with the actual context.";
+        let value = json!({"content":full,"error":{
+            "kind":"context_mismatch", "path":"src/pages/vnc_lite.html", "line":17, "hunk":1,
+            "expected":"<meta>", "actual":"\u{1b}[31m<title>\u{1b}[0m"
+        }});
+        for compact in [false, true] {
+            let _presentation = crate::terminal::presentation::scoped(false, compact);
+            let output = format!("Error: {value}");
+            let short = finished("ApplyPatch", &Value::Null, &output, true, None, None);
+            let text = change_view::plain(&short);
+            assert!(
+                text.contains("Context mismatch: vnc_lite.html:17 (hunk 1)"),
+                "{text}"
+            );
+            assert!(text.contains("click to expand") && !text.contains("src/pages"));
+            if !compact {
+                assert!(text.contains("Expected: <meta>") && text.contains("Actual:   <title>"));
+                assert!(text.contains("No files changed."));
+            }
+            let open = expanded("ApplyPatch", &Value::Null, &output, true, None);
+            assert!(change_view::plain(&open).contains("src/pages/vnc_lite.html:17"));
+        }
+        assert!(patch_mismatch(r#"{"error":{"kind":"context_mismatch"}}"#).is_none());
+    }
 
     #[test]
     fn toolscript_shows_its_input_and_a_readable_result() {

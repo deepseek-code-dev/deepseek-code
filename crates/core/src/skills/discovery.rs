@@ -146,50 +146,119 @@ pub fn discover_runtime_from(
     data_dir: &Path,
     workspace: &Path,
 ) -> (BTreeMap<String, SkillCommand>, Vec<PathBuf>) {
-    let mut commands = BTreeMap::new();
-    let mut invalid = Vec::new();
+    let (commands, skipped) = discover_for_tool(data_dir, workspace, std::iter::empty());
+    (commands, skipped.invalid)
+}
+
+/// Diagnose only requested names, from the same snapshot used for dispatch.
+/// Unfiltered definitions never leave this resolver.
+pub(crate) fn discover_for_tool<'a>(
+    data_dir: &Path,
+    workspace: &Path,
+    requested: impl Iterator<Item = &'a str>,
+) -> (BTreeMap<String, SkillCommand>, SkippedSkills) {
+    use super::states::{self, SkillState};
+    let (mut commands, mut skipped) = scan_workspace(data_dir, workspace);
+    let stored = states::load(data_dir);
+    let mode = crate::modes::active_mode_for_workspace(data_dir, Some(workspace));
     let bundled_root = bundled_dir(data_dir);
-    let _ = scan_bundled_dir(&bundled_root, &mut commands, Some(&mut invalid));
-    let _ = scan_data_dir(&data_dir.join("skills"), &mut commands, Some(&mut invalid));
-    let _ = scan_config_impl(
-        &workspace.join(".claude"),
-        &mut commands,
-        Some(&mut invalid),
-    );
-    let _ = scan_config_impl(
-        &workspace.join(".agents"),
-        &mut commands,
-        Some(&mut invalid),
-    );
-    super::states::apply_in_for_mode(
-        &mut commands,
-        &super::states::load(data_dir),
-        Some(&bundled_root),
-        &crate::modes::active_mode_for_workspace(data_dir, Some(workspace)),
-    );
-    log_invalid(&invalid);
-    (commands, invalid)
+    for name in requested {
+        let Some(command) = commands.get(name) else {
+            continue;
+        };
+        let bundled = command.path.starts_with(&bundled_root);
+        if crate::modes::effective_skill_state(&mode, &stored, name, bundled) != SkillState::Off {
+            continue;
+        }
+        let state = states::effective_in(&stored, name, bundled);
+        let reason = if state == SkillState::Off {
+            format!("Skill \"{name}\" is installed but turned off in /skills.")
+        } else {
+            format!(
+                "Skill \"{name}\" is installed (state: {}) but not enabled in {} mode. Check /mode.",
+                state.label(), mode.name
+            )
+        };
+        skipped.filtered.insert(name.to_owned(), reason);
+    }
+    states::apply_in_for_mode(&mut commands, &stored, Some(&bundled_root), &mode);
+    log_invalid(&skipped.invalid);
+    (commands, skipped)
 }
 
 /// Discover all skills before applying `skill-states.json` or active mode filtering.
 /// Used by configuration panels (such as `/mode` and `/skills`) to list every available skill.
 pub fn discover_unfiltered(data_dir: &Path, workspace: &Path) -> BTreeMap<String, SkillCommand> {
+    scan_workspace(data_dir, workspace).0
+}
+
+#[derive(Default)]
+pub(crate) struct SkippedSkills {
+    invalid: Vec<PathBuf>,
+    disabled: Vec<PathBuf>,
+    filtered: BTreeMap<String, String>,
+}
+
+impl SkippedSkills {
+    /// Match only paths actually seen by discovery. Never probe a model-supplied
+    /// path, echo parser errors or guess names from malformed frontmatter.
+    pub(crate) fn reason(&self, data_dir: &Path, workspace: &Path, name: &str) -> &str {
+        if let Some(reason) = self.filtered.get(name) {
+            return reason;
+        }
+        let matches = |path: &PathBuf| {
+            if path.ends_with("SKILL.md") {
+                let Some(dir) = path.parent() else {
+                    return false;
+                };
+                let Some(base) = dir.file_name().and_then(|s| s.to_str()) else {
+                    return false;
+                };
+                if is_bundled_path(path, data_dir) {
+                    return base == name;
+                }
+                if path.starts_with(data_dir.join("skills")) {
+                    return legacy_data_dir_name(base) == name;
+                }
+            }
+            [".claude", ".agents"].iter().any(|scope| {
+                let config = workspace.join(scope);
+                let stem = if let Ok(relative) = path.strip_prefix(config.join("skills")) {
+                    if !relative.ends_with("SKILL.md") {
+                        return false;
+                    }
+                    relative.parent().map(Path::to_path_buf)
+                } else {
+                    path.strip_prefix(config.join("commands"))
+                        .ok()
+                        .filter(|p| p.extension().is_some_and(|ext| ext == "md"))
+                        .map(|p| p.with_extension(""))
+                };
+                stem.is_some_and(|p| p.to_string_lossy().replace(['/', '\\'], ":") == name)
+            })
+        };
+        if self.disabled.iter().any(matches) {
+            "Skill is disabled in its definition (enabled: false)."
+        } else if self.invalid.iter().any(matches) {
+            "Invalid skill definition or unreadable file. Check /skills → Errors."
+        } else {
+            "Unknown skill"
+        }
+    }
+}
+
+fn scan_workspace(
+    data_dir: &Path,
+    workspace: &Path,
+) -> (BTreeMap<String, SkillCommand>, SkippedSkills) {
     let mut commands = BTreeMap::new();
-    let mut invalid = Vec::new();
-    let bundled_root = bundled_dir(data_dir);
-    let _ = scan_bundled_dir(&bundled_root, &mut commands, Some(&mut invalid));
-    let _ = scan_data_dir(&data_dir.join("skills"), &mut commands, Some(&mut invalid));
-    let _ = scan_config_impl(
-        &workspace.join(".claude"),
-        &mut commands,
-        Some(&mut invalid),
-    );
-    let _ = scan_config_impl(
-        &workspace.join(".agents"),
-        &mut commands,
-        Some(&mut invalid),
-    );
-    commands
+    let mut skipped = SkippedSkills::default();
+    let _ = scan_bundled_dir(&bundled_dir(data_dir), &mut commands, Some(&mut skipped));
+    let _ = scan_data_dir(&data_dir.join("skills"), &mut commands, Some(&mut skipped));
+    for scope in [".claude", ".agents"] {
+        let _ = scan_config_impl(&workspace.join(scope), &mut commands, Some(&mut skipped));
+    }
+    (commands, skipped)
 }
 
 /// Tolerant runtime discovery without a data directory (diagnostics only).
@@ -199,19 +268,12 @@ pub fn discover_available_from(
     workspace: &Path,
 ) -> (BTreeMap<String, SkillCommand>, Vec<PathBuf>) {
     let mut commands = BTreeMap::new();
-    let mut invalid = Vec::new();
-    let _ = scan_config_impl(
-        &workspace.join(".claude"),
-        &mut commands,
-        Some(&mut invalid),
-    );
-    let _ = scan_config_impl(
-        &workspace.join(".agents"),
-        &mut commands,
-        Some(&mut invalid),
-    );
-    log_invalid(&invalid);
-    (commands, invalid)
+    let mut skipped = SkippedSkills::default();
+    for scope in [".claude", ".agents"] {
+        let _ = scan_config_impl(&workspace.join(scope), &mut commands, Some(&mut skipped));
+    }
+    log_invalid(&skipped.invalid);
+    (commands, skipped.invalid)
 }
 
 fn log_invalid(invalid: &[PathBuf]) {
@@ -363,7 +425,7 @@ fn scan_config(config: &Path, commands: &mut BTreeMap<String, SkillCommand>) -> 
 fn scan_config_impl(
     config: &Path,
     commands: &mut BTreeMap<String, SkillCommand>,
-    mut invalid: Option<&mut Vec<PathBuf>>,
+    mut skipped: Option<&mut SkippedSkills>,
 ) -> Result<()> {
     // Skills win over legacy commands in the same scope.
     for (directory, skill_format) in [("commands", false), ("skills", true)] {
@@ -371,16 +433,20 @@ fn scan_config_impl(
         if !root.exists() {
             continue;
         }
-        for path in collect_paths(&root, skill_format, invalid.as_deref_mut(), |_| true)? {
-            let invalid_path = path.clone();
+        let invalid = skipped.as_deref_mut().map(|s| &mut s.invalid);
+        for path in collect_paths(&root, skill_format, invalid, |_| true)? {
             match parse_definition(&root, &path, skill_format, false) {
                 Ok(Some(command)) => {
                     commands.insert(command.name.clone(), command);
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    if let Some(skipped) = skipped.as_mut() {
+                        skipped.disabled.push(path);
+                    }
+                }
                 Err(error) => {
-                    if let Some(invalid) = invalid.as_mut() {
-                        invalid.push(invalid_path);
+                    if let Some(skipped) = skipped.as_mut() {
+                        skipped.invalid.push(path);
                     } else {
                         return Err(error);
                     }
@@ -397,7 +463,7 @@ fn scan_config_impl(
 fn scan_bundled_dir(
     root: &Path,
     commands: &mut BTreeMap<String, SkillCommand>,
-    mut invalid: Option<&mut Vec<PathBuf>>,
+    mut skipped: Option<&mut SkippedSkills>,
 ) -> Result<()> {
     if !root.exists() {
         return Ok(());
@@ -407,8 +473,8 @@ fn scan_bundled_dir(
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
-                if let Some(invalid) = invalid.as_mut() {
-                    invalid.push(root.to_path_buf());
+                if let Some(skipped) = skipped.as_mut() {
+                    skipped.invalid.push(root.to_path_buf());
                     continue;
                 }
                 return Err(error).with_context(|| format!("Scanning {}", root.display()));
@@ -438,15 +504,18 @@ fn scan_bundled_dir(
             Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
             _ => continue,
         }
-        let invalid_path = path.clone();
         match parse_bundled_definition(&path, &name) {
             Ok(Some(command)) => {
                 commands.insert(command.name.clone(), command);
             }
-            Ok(None) => {}
+            Ok(None) => {
+                if let Some(skipped) = skipped.as_mut() {
+                    skipped.disabled.push(path);
+                }
+            }
             Err(error) => {
-                if let Some(invalid) = invalid.as_mut() {
-                    invalid.push(invalid_path);
+                if let Some(skipped) = skipped.as_mut() {
+                    skipped.invalid.push(path);
                 } else {
                     return Err(error);
                 }
@@ -464,7 +533,7 @@ fn scan_bundled_dir(
 fn scan_data_dir(
     root: &Path,
     commands: &mut BTreeMap<String, SkillCommand>,
-    mut invalid: Option<&mut Vec<PathBuf>>,
+    mut skipped: Option<&mut SkippedSkills>,
 ) -> Result<()> {
     if !root.exists() {
         return Ok(());
@@ -473,13 +542,12 @@ fn scan_data_dir(
     for path in collect_paths(
         root,
         true,
-        invalid.as_deref_mut(),
+        skipped.as_deref_mut().map(|s| &mut s.invalid),
         |entry| {
             super::bundled_install::visible_entry(entry)
                 && !(entry.depth() == 1 && entry.file_name() == "bundled")
         },
     )? {
-        let invalid_path = path.clone();
         let first = path
             .strip_prefix(root)
             .ok()
@@ -491,10 +559,14 @@ fn scan_data_dir(
         let managed = first.is_some_and(|component| component.as_os_str() == "mcp");
         match parse_definition(root, &path, true, true) {
             Ok(Some(command)) => entries.push((command, managed)),
-            Ok(None) => {}
+            Ok(None) => {
+                if let Some(skipped) = skipped.as_mut() {
+                    skipped.disabled.push(path);
+                }
+            }
             Err(error) => {
-                if let Some(invalid) = invalid.as_mut() {
-                    invalid.push(invalid_path);
+                if let Some(skipped) = skipped.as_mut() {
+                    skipped.invalid.push(path);
                 } else {
                     return Err(error);
                 }

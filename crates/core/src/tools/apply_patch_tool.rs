@@ -74,7 +74,7 @@ pub(crate) fn definition() -> super::ToolDefinition {
         name: "ApplyPatch".into(),
         description: "Apply one multi-file text patch in the workspace. First call `Read` on every existing file to be updated, deleted, moved, or overwritten in this session. Wait for the read before patching; skip this step only for new files. If a file has changed since the read, read it again and rebuild the patch.\n\n\
 The patch is line-oriented and must start with `*** Begin Patch` and end with `*** End Patch`:\n\
-- `*** Add File: path` supplies the whole file, with one `+` line per line (final newline; no lines means empty). It creates a missing file or replaces an existing file you have read. `*** Delete File: path` immediately followed by `*** Add File: path` requires the file to exist and replaces it in one update.\n\
+- `*** Add File: path` supplies the whole file, with one `+` line per line (final newline; no lines means empty). To omit the final newline, put `\\ No newline at end of file` on its own line immediately after the last `+` line. Add creates a missing file or replaces an existing file you have read. `*** Delete File: path` immediately followed by `*** Add File: path` requires the file to exist and replaces it in one update.\n\
 - `*** Update File: path` followed by hunks: context lines start with a space, removals with `-`, insertions with `+`. A hunk may start with `@@` or `@@ <context>`; `*** End of File` anchors it to the end. Context and removal lines must match the current file exactly and uniquely. Include a distinctive neighboring line, not just a repeated `}` or blank line.\n\
 - `*** Delete File: path`.\n\
 - `*** Move to: path` immediately after an Update header to rename the file (optionally with hunks).\n\n\
@@ -128,6 +128,39 @@ pub(crate) fn execute_bound(
 
     let plan = match apply_patch_fs::preflight_patch(&roots, &parsed) {
         Ok(plan) => plan,
+        Err(apply_patch_fs::FsPatchError::Plan(apply_patch::PatchError::Update {
+            path,
+            hunk,
+            message,
+            mismatch,
+        })) => {
+            let detail = mismatch.and_then(|(line, expected)| {
+                let actual = checked_line(&roots, cwd, session?, &path, line)?;
+                Some((line, expected, actual))
+            });
+            let reason = match &detail {
+                Some((line, expected, actual)) => format!(
+                    "Context mismatch: {path}:{line} (hunk {hunk})\nExpected: {expected}\nActual: {actual}"
+                ),
+                None => format!("Context mismatch: {path} (hunk {hunk}): {message}"),
+            };
+            let mut result = failure(
+                "context_mismatch",
+                format!("{reason}\nNo files changed. Call Read to verify the context and retry the whole patch."),
+                None,
+                Vec::new(),
+                Vec::new(),
+            );
+            let error = &mut result["error"];
+            error["path"] = json!(path);
+            error["hunk"] = json!(hunk);
+            if let Some((line, expected, actual)) = detail {
+                error["line"] = json!(line);
+                error["expected"] = json!(expected);
+                error["actual"] = json!(actual);
+            }
+            return Ok(result);
+        }
         Err(error) => {
             return Ok(failure(
                 "path",
@@ -181,6 +214,46 @@ pub(crate) fn execute_bound(
     }
     let report = apply_patch_apply::apply_plan(&roots, &plan, ApplyHooks::default());
     Ok(result(&plan, &report))
+}
+
+/// A failed preflight has no authorized plan. Never use its error as an
+/// alternate Read of an unread, changed or restricted file.
+fn checked_line(
+    roots: &TrustedRoots,
+    cwd: &str,
+    session: &crate::db::session_store::SessionDb,
+    raw: &str,
+    line: usize,
+) -> Option<String> {
+    use crate::permissions::{PermissionContext, PermissionResult};
+
+    let (path, _) = roots.revalidate_existing(raw).ok()?;
+    let name = path.to_str()?;
+    let manager = path_scope::permission_manager()?;
+    let decision = manager.evaluate_permission(&PermissionContext {
+        mcp_read_only: false,
+        tool_name: "Read".into(),
+        tool_input: json!({"file_path": name}),
+        conversation_id: session.id().to_owned(),
+        user_id: None,
+        workspace_path: Some(cwd.into()),
+    });
+    if decision.result != PermissionResult::Granted
+        || path_scope::explicit_path_rule(name, Path::new(cwd)).is_some()
+        || (!path_scope::bypass_permissions()
+            && crate::permissions::file_requires_explicit_approval(name, Path::new(cwd)))
+    {
+        return None;
+    }
+    session.check_file_write(&path).ok()?;
+    let (bytes, stamp) = session.capture_tracked_file(&path).ok()?;
+    if stamp.path != path || roots.revalidate_existing(raw).ok()?.0 != path {
+        return None;
+    }
+    session.check_file_write(&path).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    Some(apply_patch::diagnostic_line(body.lines().nth(line - 1)?))
 }
 
 /// Resolve the effective patch's canonical paths and aggregate the explicit
@@ -586,6 +659,9 @@ mod tests {
             json!(false)
         );
         assert!(matches[0].description.contains("*** Begin Patch"));
+        assert!(matches[0]
+            .description
+            .contains(r"\ No newline at end of file"));
         let loading = crate::services::customization::default_loading("ApplyPatch");
         assert!(!loading.enabled);
         assert!(loading.on_demand);
@@ -686,7 +762,9 @@ mod tests {
             cwd,
         );
         assert_eq!(result["success"], false, "{result}");
-        assert_eq!(result["error"]["kind"], "path");
+        assert_eq!(result["error"]["kind"], "context_mismatch");
+        assert!(result["error"]["actual"].is_null());
+        assert!(!result.to_string().contains("two"));
         assert!(result["error"]["message"]
             .as_str()
             .unwrap()

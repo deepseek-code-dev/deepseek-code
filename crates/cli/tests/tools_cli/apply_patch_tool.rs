@@ -448,6 +448,49 @@ async fn unread_patch_tells_the_model_to_read_the_file_before_retrying() {
 }
 
 #[tokio::test]
+async fn mismatch_shows_only_tracked_context_and_retry_writes_exact_bytes() {
+    let patch = "*** Begin Patch\n*** Add File: new.json\n+{}\n\\ No newline at end of file\n*** Update File: vnc_lite.html\n@@\n     <meta charset=\"utf-8\">\n+    <base>\n \n     <style>\n*** End Patch";
+    let retry = patch.replace("<meta charset=\"utf-8\">", "<title>noVNC</title>");
+    let env = start(vec![
+        ("ApplyPatch", json!({"patch":patch})),
+        ("Read", json!({"file_path":"vnc_lite.html"})),
+        ("ApplyPatch", json!({"patch":patch})),
+        ("ApplyPatch", json!({"patch":retry})),
+    ])
+    .await;
+    let path = env.workspace.join("vnc_lite.html");
+    let source = format!(
+        "{}    <title>noVNC</title>\n\n    <style>\n",
+        "<!-- -->\n".repeat(16)
+    );
+    std::fs::write(&path, &source).unwrap();
+    tool_loading::enable(&env.data, &["ApplyPatch"]);
+    let output = run(&env, "update both files", &["accept-edits"]).await;
+    assert!(output.status.success());
+    let requests = env.fixture.requests.lock().unwrap();
+    let unread = last_tool_output(&requests[1]).unwrap();
+    assert!(!unread.contains("noVNC"), "{unread}");
+    let error = last_tool_output(&requests[3]).unwrap();
+    assert_eq!(error.matches("Context mismatch").count(), 1, "{error}");
+    for part in [
+        "vnc_lite.html:17 (hunk 1)",
+        "Expected:     <meta charset=\"utf-8\">",
+        "Actual:     <title>noVNC</title>",
+        "No files changed.",
+    ] {
+        assert!(error.contains(part), "{error}");
+    }
+    assert_eq!(
+        std::fs::read(env.workspace.join("new.json")).unwrap(),
+        b"{}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        source.replace("</title>", "</title>\n    <base>")
+    );
+}
+
+#[tokio::test]
 async fn ambiguous_hunk_reports_read_positions_and_allows_a_whole_patch_retry() {
     let mut lines = vec![""; 293];
     lines[261..265].copy_from_slice(&["function a() {", "old", "}", "function b() {"]);
@@ -651,7 +694,8 @@ async fn a_mismatch_in_a_later_file_changes_nothing_and_reports_an_error() {
     assert_eq!(result["is_error"], true, "{result}");
     let value = tool_json(&result["output"]);
     assert_eq!(value["success"], false);
-    assert_eq!(value["error"]["kind"], "path");
+    assert_eq!(value["error"]["kind"], "context_mismatch");
+    assert!(value["error"]["actual"].is_null());
     assert!(value["error"]["message"].as_str().unwrap().contains("b.txt"));
     assert!(value["applied"].as_array().unwrap().is_empty());
 }

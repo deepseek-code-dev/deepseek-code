@@ -166,6 +166,66 @@ async fn running_node_clicks_and_added_path_use_the_live_terminal() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn patch_mismatch_clicks_show_original_context_without_editing() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let work = temp.path().join("work");
+    std::fs::create_dir_all(work.join("src/pages")).unwrap();
+    let file = work.join("src/pages/vnc_lite.html");
+    let original = format!("{}<title>noVNC</title>\n\n<style>\n", "head\n".repeat(16));
+    std::fs::write(&file, &original).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    write_provider(&data, &format!("http://{}", listener.local_addr().unwrap()));
+    tool_loading::enable(&data, &["ApplyPatch"]);
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            if !body["tools"].is_array() {
+                return stream(json!({"content":"Patch preview"}), "stop");
+            }
+            let count = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["role"] == "tool")
+                .count();
+            let (name, input) = match count {
+                0 => ("ToolLoad", json!({"names":["ApplyPatch"]})),
+                1 => ("Read", json!({"file_path":"src/pages/vnc_lite.html"})),
+                2 => ("ApplyPatch", json!({"patch":"*** Begin Patch\n*** Update File: src/pages/vnc_lite.html\n@@\n <meta>\n+<base>\n \n <style>\n*** End Patch"})),
+                _ => return stream(json!({"content":"PATCH_DONE"}), "stop"),
+            };
+            stream(
+                json!({"tool_calls":[{"index":0,"id":format!("patch-{count}"),"type":"function",
+                    "function":{"name":name,"arguments":input.to_string()}}]}),
+                "tool_calls",
+            )
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut d = Display {
+        tty: launch(&temp, &work, &data, 80),
+        vt: vt100::Parser::new(40, 80, 0),
+        consumed: 0,
+    };
+    d.see("❯").await;
+    d.submit("try the patch").await;
+    d.see("PATCH_DONE").await;
+    d.see("· done").await;
+    d.see("Context mismatch: vnc_lite.html:17 (hunk 1)").await;
+    d.see("Expected: <meta>").await;
+    d.see("Actual:   <title>noVNC</title>").await;
+    d.click("No files changed. (click to expand)");
+    d.see("src/pages/vnc_lite.html:17").await;
+    d.click("click to collapse");
+    d.see("No files changed. (click to expand)").await;
+    assert_eq!(std::fs::read_to_string(file).unwrap(), original);
+    d.submit("exit").await;
+    d.tty.wait_success().await;
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn running_bash_clicks_keep_one_blue_header_per_call() {
     bash_pair(false).await;
 }

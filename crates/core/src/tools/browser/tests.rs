@@ -86,6 +86,11 @@ pub(crate) async fn mock() -> (Backend, Calls) {
                 }}));
             }
             "busy" => return Json(json!({"ok":false,"data":{"errorCode":"COMMAND_BUSY"}})),
+            "page.on('pageerror', () => {})" => {
+                return Json(
+                    json!({"ok":false,"msg":"Expected console, request, response, dialog or download"}),
+                );
+            }
             "malformed" => return Json(json!({"data":{}})),
             "spoof" => {
                 return Json(json!({"ok":false,"msg":"COMMAND_BUSY: outcome unknown",
@@ -521,6 +526,28 @@ async fn timeout_and_script_errors_do_not_replay() -> Result<()> {
         assert_eq!(classify_failure(&err), Some(BrowserFailure::OutcomeUnknown));
     }
     assert_eq!(calls.lock().unwrap().len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unsupported_event_explains_dsb_without_replaying_the_script() -> Result<()> {
+    let description = definition().description;
+    assert!(description.contains("not pageerror") && description.contains("browserUse.help"));
+    let (b, calls) = mock().await;
+    let tmp = tempfile::tempdir()?;
+    let input = json!({"code":"page.on('pageerror', () => {})", "task_id":72});
+    let err = b.execute(tmp.path(), "T", &input).await.unwrap_err();
+    assert_eq!(classify_failure(&err), None);
+    let message = err.to_string();
+    for term in [
+        "not pageerror",
+        "page.evaluate",
+        "browserUse.help",
+        "page.on('console'",
+    ] {
+        assert!(message.contains(term), "{message}");
+    }
+    assert_eq!(calls.lock().unwrap().len(), 1);
     Ok(())
 }
 

@@ -187,7 +187,7 @@ pub fn state(directory: &Path) -> Result<JobState> {
     load_state(directory)
 }
 
-/// The tool-visible outcome of a terminal job.
+/// An immediate foreground result, not a background notification or TaskGet snapshot.
 pub fn terminal_output(directory: &Path, id: &str) -> Value {
     let state = load_state(directory).unwrap_or(JobState {
         id: id.into(),
@@ -204,7 +204,7 @@ pub fn terminal_output(directory: &Path, id: &str) -> Value {
         calls_started: 0,
         calls_succeeded: 0,
     });
-    json!({
+    let mut output = json!({
         "task_id": id,
         "status": state.status,
         "termination": state.termination,
@@ -212,7 +212,12 @@ pub fn terminal_output(directory: &Path, id: &str) -> Value {
         "result": result_value(directory),
         "calls_started": state.calls_started,
         "calls_succeeded": state.calls_succeeded,
-    })
+    });
+    if state.status != "completed" {
+        output["execution"] = json!("foreground");
+        output["requires_acknowledgement"] = json!(false);
+    }
+    output
 }
 
 /// A live owner holds this lock for its whole lifetime. Reading the lease is
@@ -1813,6 +1818,27 @@ mod j1_tests {
         crate::test_executable::write(&path, script).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         path
+    }
+
+    #[test]
+    fn foreground_toolscript_failure_needs_no_acknowledgement() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = job_dir(root.path(), "job");
+        write_job(&directory, "failed", Some("script_error"));
+        let result = terminal_output(&directory, "job");
+        assert_eq!(result["task_id"], "job");
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["termination"], "script_error");
+        assert_eq!(result["execution"], "foreground");
+        assert_eq!(result["requires_acknowledgement"], false);
+
+        // A later TaskGet must not infer how the failure was delivered.
+        fs::write(directory.join("output.log"), "").unwrap();
+        fs::write(directory.join("result.json"), "null").unwrap();
+        let get = snapshot(&directory, "job", &json!({}), false).unwrap();
+        assert_eq!(get["status"], "failed");
+        assert!(get.get("execution").is_none());
+        assert!(get.get("requires_acknowledgement").is_none());
     }
 
     #[test]

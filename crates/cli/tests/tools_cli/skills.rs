@@ -786,6 +786,51 @@ fn run_skills(data: &std::path::Path, args: &[&str]) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+#[test]
+fn skills_list_distinguishes_installed_state_from_mode_and_model_access() {
+    use deepseek_code_core::{modes, skills::states};
+
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let personal = data.join("skills/cf-cli");
+    std::fs::create_dir_all(&personal).unwrap();
+    std::fs::write(personal.join("SKILL.md"), "Personal fixture").unwrap();
+    states::set(&data, "skill-creator", states::SkillState::UserOnly).unwrap();
+    modes::set_mode_skill_enabled(
+        &data,
+        &std::env::current_dir().unwrap(),
+        "project-docs",
+        false,
+        &["skill-creator".into(), "task-template".into()],
+    )
+    .unwrap();
+    let list = run_skills(&data, &["list"]);
+    let row = |name: &str| {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap()
+    };
+    for (name, source) in [("project-docs", "bundled"), ("cf-cli", "user")] {
+        let item = row(name);
+        assert_eq!(item["installed"], true);
+        assert_eq!(item["source"], source);
+        assert_eq!(item["state"], "user");
+        assert_eq!(item["enabled"], true);
+        assert_eq!(item["activeMode"], "code");
+        assert_eq!(item["modeEnabled"], false);
+        assert_eq!(item["modelInvocable"], false);
+    }
+    assert_eq!(row("skill-creator")["modeEnabled"], true);
+    assert_eq!(row("skill-creator")["modelInvocable"], false);
+    // Explicit mode selection can enable an otherwise off built-in.
+    assert_eq!(row("task-template")["enabled"], false);
+    assert_eq!(row("task-template")["modelInvocable"], true);
+    // Tool guides are not listed, but remain callable in Code mode.
+    assert_eq!(row("dc-vault")["modelInvocable"], true);
+}
+
 #[tokio::test]
 async fn skills_list_honors_personal_enablement_and_command_state() {
     use deepseek_code_core::skills::{discovery::discover, states, SkillsManager};

@@ -6,10 +6,26 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 const PREFIX: &str = "vault://";
+const SEARCH_ESCAPE: &str = "vault-literal://";
+const INVALID: &str = "Expected vault://name/field";
 const MASK: &[u8] = b"[REDACTED]";
 /// Fields that say who or where, not a secret. A short value such as `root`
 /// would otherwise be masked wherever the word appears in the output.
 const PLAIN_FIELDS: [&str; 6] = ["username", "user", "login", "email", "host", "port"];
+
+fn parse_reference(rest: &str) -> Result<(&str, &str, &str)> {
+    let (name, rest) = rest.split_once('/').context(INVALID)?;
+    let end = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
+        .count();
+    let (field, after) = rest.split_at(end);
+    ensure!(
+        valid_name(name) && valid_name(field) && !after.starts_with('/'),
+        INVALID
+    );
+    Ok((name, field, after))
+}
 
 /// One tool invocation. Readers share its masks, never a cache of authorizations.
 #[derive(Clone)]
@@ -59,18 +75,7 @@ impl References {
         while let Some((before, rest)) = text.split_once(PREFIX) {
             count += 1;
             ensure!(count <= 64, "Too many Vault references in one value");
-            let (name, rest) = rest
-                .split_once('/')
-                .context("Expected vault://name/field")?;
-            let end = rest
-                .bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
-                .count();
-            let (field, after) = rest.split_at(end);
-            ensure!(
-                valid_name(name) && valid_name(field) && !after.starts_with('/'),
-                "Expected vault://name/field"
-            );
+            let (name, field, after) = parse_reference(rest)?;
             let value = self.vault.resolve_field(name, field)?;
             if !PLAIN_FIELDS.contains(&field) {
                 self.protect(value.to_string())?;
@@ -83,6 +88,66 @@ impl References {
         }
         out.push_str(text);
         Ok(out)
+    }
+
+    /// Only a bare scheme at a search boundary, never a partial name or field.
+    pub fn search_prefix_only(text: &str) -> bool {
+        text.match_indices(PREFIX).all(|(i, _)| {
+            let rest = &text[i + PREFIX.len()..];
+            rest.is_empty() || rest.starts_with(['|', ')', '$', '['])
+        })
+    }
+
+    pub fn decode_search_literals(args: &mut [String]) {
+        for arg in args {
+            if arg.contains(SEARCH_ESCAPE) {
+                *arg = arg.replace(SEARCH_ESCAPE, PREFIX);
+            }
+        }
+    }
+
+    /// Check syntax before asking for a foreground capability. Decode search
+    /// literals only when the *entire* launch needs no expansion: a second scan
+    /// could otherwise consume an escaped field as a live credential.
+    pub fn needs_access(
+        program: &Path,
+        args: &mut [String],
+        env: &[(String, String)],
+    ) -> Result<bool> {
+        let search = match program.file_stem().and_then(|s| s.to_str()) {
+            Some("git") => args.first().is_some_and(|s| s == "grep"),
+            Some("grep" | "rg") => true,
+            _ => false,
+        };
+        let mut literal = false;
+        let mut reference = false;
+        for arg in args.iter() {
+            if search && Self::search_prefix_only(arg) {
+                literal |= arg.contains(PREFIX) || arg.contains(SEARCH_ESCAPE);
+                continue;
+            }
+            for (i, _) in arg.match_indices(PREFIX) {
+                parse_reference(&arg[i + PREFIX.len()..])?;
+                reference = true;
+            }
+            literal |= search && arg.contains(SEARCH_ESCAPE);
+        }
+        for (key, value) in env {
+            if !key.starts_with("BASH_FUNC_") {
+                for (i, _) in value.match_indices(PREFIX) {
+                    parse_reference(&value[i + PREFIX.len()..])?;
+                    reference = true;
+                }
+            }
+        }
+        if literal {
+            ensure!(
+                !reference,
+                "Cannot mix Vault search literals and credential references"
+            );
+            Self::decode_search_literals(args);
+        }
+        Ok(reference)
     }
 
     /// Operate on the final argument vector, never program names, shell source or keys.

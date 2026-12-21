@@ -149,6 +149,7 @@ pub(crate) fn definition() -> ToolDefinition {
         name: "Browser".into(),
         summary: Some("Run dsb JavaScript directly (like dsb -e); automatically start the local backend and reuse or open a visible page".into()),
         description: r#"Run JavaScript on the dsb server, like dsb -e. Pass code directly, not a file or method/steps. Use page, context, expect and browserUse. Example: await page.goto(browserUse.args.url); return {title: await page.title(), url: await page.evaluate(() => location.href)};
+dsb exposes a subset of Playwright. For live members use `return browserUse.help("playwright")` with ensure_page:false. page.on/once/off events: console, request, response, dialog, download (not pageerror); listeners last one script.
 Take page screenshots here too: return await page.screenshot({path:"name.png"}) saves the file and returns an object whose path field Read can open; only what is outside the page, such as a phone's status bar or a native dialog, needs another tool.
 The tool waits for the local backend and ensures a visible page if the task is missing, in the browser that is already open when there is one. No Bash health check, log read, start or binding probe needed. Omit task_id to reuse the session binding. If unbound, send page code directly; the first call allocates and binds a task. Use one controller at a time. Set ensure_page:false for attach, close or help. For a specific profile or X display, or to change it, send await browserUse.close({}); await browserUse.start({profile, display}); first, without stopping the service or using another port; browserUse.listProfiles() lists the names. dsb in this session's shell uses the same task; prefer this tool, since only its args take Vault references.
 Each call costs a model turn, so put every step you can predict into one script. First return all the controls you need (role, name, checked). Then fill, select and continue in a single script with getByRole/getByLabel locators, expect between pages and a check of the result at the end. Split only where you must decide: a CAPTCHA, an unknown dialog, or before an irreversible submit. A sign-in can be one script up to the point where it needs a code. When the user sends a one-time code, enter it right away through args. Element indexes go stale when the page changes. Return only the fields you need instead of truncating page dumps.
@@ -387,8 +388,16 @@ impl Backend {
             }
             (json!({"ok":ok,"msg":note}), kind)
         } else {
-            let reply = self.command(id, "run_script", params, timeout).await?;
+            let mut reply = self.command(id, "run_script", params, timeout).await?;
             let kind = script_failure(&reply);
+            // Add advice only to a rejected event registration, not to text in
+            // page state, logs, successful results or withheld Vault replies.
+            if kind.is_none()
+                && reply["ok"] == false
+                && reply["msg"] == "Expected console, request, response, dialog or download"
+            {
+                reply["msg"] = json!("dsb page.on/once/off supports console, request, response, dialog and download, not pageerror. For uncaught errors in the current document, register a window 'error' listener via page.evaluate before the action. For console messages use page.on('console', ...). Check supported members with browserUse.help(\"playwright\").");
+            }
             (reply, kind)
         };
         output::render(root, id, &value).map_err(|e| failure(kind, e.to_string()))

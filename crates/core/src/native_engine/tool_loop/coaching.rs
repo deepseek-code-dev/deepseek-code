@@ -244,20 +244,27 @@ impl BashCoachingState {
             self.rustup_notice_sent = true;
             output.push_str("\n<system-reminder>Rustup is present. Check RUSTUP_HOME, RUSTUP_TOOLCHAIN, project overrides and installed toolchains/components before installing anything. Use the intended toolchain in each Bash call; exports do not persist. Verify and retry the failed step.</system-reminder>");
         }
-        for name in stderr.lines().filter_map(missing_command_name) {
+        for line in stderr.lines() {
+            let Some(name) = missing_command_name(line) else {
+                continue;
+            };
+            // sudo searches its own PATH, even when the caller is Brush. Keep
+            // this notice independent of a missing rg in an external shell.
+            let sudo_rg = name == "rg" && line.trim() == "sudo: rg: command not found";
             // Use the shell that actually ran this call, not the session default:
             // an explicit external shell has no access to Brush's built-in rg.
-            if name == "rg" && value["shell"] == "brush" {
+            if !sudo_rg && name == "rg" && value["shell"] == "brush" {
                 continue;
             }
-            if !self.missing_commands.insert(name.to_owned()) {
+            let key = if sudo_rg { "sudo:rg" } else { name };
+            if !self.missing_commands.insert(key.to_owned()) {
                 continue;
             }
             if let Some(session) = session {
                 use crate::db::session_store::settings::MISSING_COMMAND_NOTICES;
                 let first = session.write(|w| {
                     let mut seen = w.setting(MISSING_COMMAND_NOTICES)?.unwrap_or_default();
-                    let first = seen.insert(name.to_owned());
+                    let first = seen.insert(key.to_owned());
                     if first {
                         w.set_setting(MISSING_COMMAND_NOTICES, &seen)?;
                     }
@@ -267,7 +274,11 @@ impl BashCoachingState {
                     continue;
                 }
             }
-            output.push_str(&format!("\n<system-reminder>{name} was not found by this shell. Check the spelling, PATH and active toolchain. If required and authorized, repair the setup or install the verified dependency (prefer user-local installs), then verify and retry.</system-reminder>"));
+            if sudo_rg {
+                output.push_str("\n<system-reminder>`rg` is a Brush builtin. `sudo rg` needs a separate executable on sudo's PATH. Run `rg` directly in Brush. If an authorized read requires elevated access, elevate only that read and pipe its output to unprivileged `rg`.</system-reminder>");
+            } else {
+                output.push_str(&format!("\n<system-reminder>{name} was not found by this shell. Check the spelling, PATH and active toolchain. If required and authorized, repair the setup or install the verified dependency (prefer user-local installs), then verify and retry.</system-reminder>"));
+            }
         }
     }
 
@@ -674,6 +685,24 @@ mod bash_coaching_tests {
         tools: true,
         shell: true,
     };
+
+    #[test]
+    fn sudo_rg_coaching_is_distinct_from_missing_external_rg() {
+        let mut state = BashCoachingState::default();
+        let mut notice = |shell: &str, stderr: &str| {
+            let mut out = String::new();
+            let error =
+                json!({"shell":shell, "stderr":stderr, "stdout":"sudo: rg: command not found"});
+            state.append_missing_command_notice(&error.to_string(), "sudo rg x", None, &mut out);
+            out
+        };
+        assert!(notice("brush", "bash: rg: command not found").is_empty());
+        let sudo = notice("brush", "sudo: rg: command not found\n");
+        assert!(sudo.contains("Brush builtin") && sudo.contains("unprivileged"));
+        assert!(!sudo.contains("install"));
+        assert!(notice("brush", "sudo: rg: command not found").is_empty());
+        assert!(notice("bash", "bash: rg: command not found").contains("PATH and active toolchain"));
+    }
 
     /// Records one turn of calls and returns that turn's reminder.
     fn shell_turn(

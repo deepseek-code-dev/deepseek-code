@@ -1214,21 +1214,45 @@ async fn run(cli: &mut Cli) -> Result<()> {
             match action {
                 SkillsCommands::ImportLegacy { .. } => unreachable!(),
                 SkillsCommands::List => {
-                    let states =
-                        deepseek_code_core::skills::states::load(&paths.data_dir);
+                    use deepseek_code_core::skills::{discovery, states, SkillSource};
+                    let workspace = std::env::current_dir()?;
+                    let mode = deepseek_code_core::modes::active_mode_for_workspace(
+                        &paths.data_dir,
+                        Some(&workspace),
+                    );
+                    let stored = states::load(&paths.data_dir);
+                    // Match by path, not display name: slash names can be normalized,
+                    // and a project command may shadow an installed skill.
+                    let commands = discovery::discover_unfiltered(&paths.data_dir, &workspace);
+                    let by_dir: std::collections::HashMap<_, _> = commands
+                        .values()
+                        .filter_map(|cmd| Some((cmd.path.parent()?, cmd)))
+                        .collect();
                     let listed = skills
                         .iter()
                         .map(|skill| {
-                            let bundled = skill.source
-                                == deepseek_code_core::skills::SkillSource::Bundled;
-                            let state = deepseek_code_core::skills::states::effective_in(
-                                &states,
-                                &skill.name,
-                                bundled,
+                            let bundled = skill.source == SkillSource::Bundled;
+                            let command = skill
+                                .source_dir
+                                .as_deref()
+                                .and_then(|dir| by_dir.get(std::path::Path::new(dir)));
+                            let name = command.map_or(&skill.name, |cmd| &cmd.name);
+                            let state = states::effective_in(&stored, name, bundled);
+                            let effective = deepseek_code_core::modes::effective_skill_state(
+                                &mode, &stored, name, bundled,
                             );
+                            let enabled = command.is_some() && effective.enables(skill.enabled);
+                            let callable = enabled
+                                && mode.tools.allows_exact("Skill")
+                                && effective != states::SkillState::UserOnly
+                                && command.is_some_and(|cmd| cmd.model_invocable());
                             let mut value = serde_json::to_value(skill)?;
+                            value["installed"] = true.into();
                             value["state"] = serde_json::Value::String(state.label().into());
-                            value["enabled"] = serde_json::Value::Bool(state.enables(skill.enabled));
+                            value["enabled"] = state.enables(skill.enabled).into();
+                            value["activeMode"] = mode.id.as_str().into();
+                            value["modeEnabled"] = enabled.into();
+                            value["modelInvocable"] = callable.into();
                             Ok(value)
                         })
                         .collect::<Result<Vec<_>>>()?;

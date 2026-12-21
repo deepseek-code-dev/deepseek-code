@@ -806,6 +806,7 @@ mod tests {
                 path,
                 hunk,
                 message,
+                ..
             })) => {
                 assert_eq!(path, "b.txt");
                 assert_eq!(hunk, 1);

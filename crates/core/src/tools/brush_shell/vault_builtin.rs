@@ -1,7 +1,7 @@
 use super::*;
 use crate::tools::vault;
 use anyhow::{bail, Context};
-use deepseek_code_vault::{valid_name, Zeroizing};
+use deepseek_code_vault::{valid_name, References, Zeroizing};
 
 pub(super) const NAME: &str = "dc-vault";
 const HELP: &str = "dc-vault status | list [NAME] | get NAME FIELD | exists NAME [FIELD] | audit [NAME]  [--json]\ndc-vault set NAME FIELD --stdin (pipe only, no overwrite)\ndc-vault generate NAME FIELD [--length N] (random password, prints only its reference)\ndc-vault run [--env-file FILE] -- PROGRAM [ARGS...]\nget prints only a vault://NAME/FIELD reference. Use /vault locally to edit credentials.";
@@ -13,18 +13,34 @@ const FIELD_LIMIT: usize = 65536;
 const LOCAL: &str = "No Vault access in this call; lock state unknown. This call lacks an authorized foreground Vault connection, even if the terminal is unlocked.";
 const STANDALONE: &str = "This separate process cannot reach the session's Vault; that says nothing about its lock state. Run `dc-vault` directly by name in the built-in shell, not through a path or another program.";
 
+// Only retain fixed diagnostics from the Vault call, never command text, shell
+// output or arbitrary I/O errors. The first failure also wins over a failed
+// get's deliberately invalid substitution in a later launch.
+fn diagnostic(message: &str) -> Option<&'static str> {
+    Some(match message {
+        LOCAL | "No Vault access" | "Vault foreground access ended" => {
+            "VAULT_CONTEXT_UNAVAILABLE: No Vault access in this call; lock state unknown. Check the foreground connection, not the /vault lock."
+        }
+        STANDALONE => STANDALONE,
+        "Vault locked" | "Vault locked; use /vault locally" | "Vault locked. Unlock in the local /vault panel, not in chat." => {
+            "VAULT_LOCKED: Vault locked. Unlock locally with /vault."
+        }
+        "Expected vault://name/field" => "VAULT_INVALID_REFERENCE: Expected vault://name/field. For literal searches use vault-literal://name/field.",
+        "Vault entry or field not found" => "Vault entry or field not found",
+        "Vault entry not found" => "Vault entry not found",
+        _ => return None,
+    })
+}
+
 pub(super) fn exit_code(shell: &Shell<BrushExtensions>, result: ExecutionResult) -> i32 {
     let code = i32::from(u8::from(result.exit_code));
     let launcher = shell.process_launcher();
-    if !launcher.vault_failed.load(Ordering::Relaxed) {
+    let Some(reason) = launcher.vault_failure.get() else {
         return code;
-    }
+    };
     // Report outside the failing command's redirections, without replaying its arguments.
     if let Some(mut stderr) = shell.open_files().try_stderr().cloned() {
-        let _ = writeln!(
-            stderr,
-            "dc-vault: Vault operation failed. Check /vault in the interactive terminal."
-        );
+        let _ = writeln!(stderr, "dc-vault: {reason}");
     }
     code.max(1)
 }
@@ -33,14 +49,31 @@ pub(super) fn prepare(
     launcher: &JobProcessLauncher,
     request: &mut LaunchRequest,
 ) -> std::io::Result<()> {
-    if !request.args.iter().any(|s| s.contains("vault://"))
+    if !request
+        .args
+        .iter()
+        .any(|s| s.contains("vault://") || s.contains("vault-literal://"))
         && !request.env.iter().any(|(_, v)| v.contains("vault://"))
     {
         return Ok(());
     }
-    resolve(&launcher.mode, request).inspect_err(|_| {
-        launcher.vault_failed.store(true, Ordering::Relaxed);
-    })
+    References::needs_access(&request.program, &mut request.args, &request.env)
+        .map_err(std::io::Error::other)
+        .and_then(|needed| {
+            if needed {
+                resolve(&launcher.mode, request)?;
+            }
+            Ok(())
+        })
+        .map_err(|error| {
+            if let Some(reason) = diagnostic(&error.to_string()) {
+                let _ = launcher.vault_failure.set(reason);
+                std::io::Error::other("Vault prevented program launch")
+            } else {
+                let _ = launcher.vault_failure.set("Vault prevented program launch");
+                error
+            }
+        })
 }
 
 fn resolve(mode: &LaunchMode, request: &mut LaunchRequest) -> std::io::Result<()> {
@@ -108,13 +141,18 @@ impl Builtin<BrushExtensions> for DcVault {
             Ok(result) => Ok(result),
             Err(error) => {
                 let launcher = context.shell.process_launcher();
-                launcher.vault_failed.store(true, Ordering::Relaxed);
-                let _ = writeln!(context.stderr(), "dc-vault: {error}");
+                if let Some(reason) = diagnostic(&error.to_string()) {
+                    let _ = launcher.vault_failure.set(reason);
+                } else {
+                    let _ = launcher.vault_failure.set("Vault command failed");
+                    let _ = writeln!(context.stderr(), "dc-vault: {error}");
+                }
                 // A failed command substitution must not start a request with an
                 // empty credential. This invalid reference fails before spawn.
                 let verb = self.0.iter().find(|s| *s != "--json");
                 if verb.is_some_and(|s| s == "get") {
-                    let _ = writeln!(context.stdout(), "vault://");
+                    // Never a bare scheme, which may be a literal grep pattern.
+                    let _ = writeln!(context.stdout(), "vault:///");
                 }
                 Ok(ExecutionResult::new(1))
             }
@@ -421,6 +459,69 @@ mod tests {
         let (code, out, _) = run(&bridge, use_demo).await?;
         assert_ne!(code, 0);
         assert!(!out.contains("fixture-"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn vault_search_literals_do_not_require_a_capability() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("text"), "vault://demo/token\n")?;
+        let run = |cmd| execute(cmd, dir.path(), Duration::from_secs(6), None);
+        for command in [
+            "git init -q && git add text && git grep --cached -Il -E '(private|vault://)'",
+            "git grep --cached -Fl 'vault-literal://demo/token'",
+            "grep -Fl 'vault://' text",
+            "grep -Fl 'vault-literal://demo/token' text",
+            "rg -l 'vault://|private' text",
+            "rg -l 'vault-literal://demo/token' text",
+        ] {
+            let out = run(command).await?;
+            assert_eq!(out.exit_code, 0, "{command}: {}", out.stderr);
+            assert_eq!(out.stdout.trim(), "text", "{command}");
+        }
+        for command in [
+            "git grep --cached -Fl 'vault://demo/token'",
+            "grep 'vault:///token' text",
+            "grep 'vault://demo/' text",
+            "KEY=vault://demo/token grep 'vault-literal://demo/token' text",
+        ] {
+            let out = run(command).await?;
+            assert_ne!(out.exit_code, 0, "{command}");
+            assert!(out.stdout.is_empty() && out.stderr.contains("dc-vault:"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn vault_compound_errors_preserve_the_first_cause_and_block_launch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path())?;
+        vault.initialize(Some("mock passphrase"))?;
+        vault.lock();
+        let get = r#"/bin/sh -c ': >marker' "$(dc-vault get demo token 2>/dev/null)"; true"#;
+        for (access, command, reason) in [
+            (None, get, "VAULT_CONTEXT_UNAVAILABLE"),
+            (Some(vault.clone()), get, "VAULT_LOCKED"),
+            (
+                Some(vault),
+                "/bin/sh -c ': >marker' vault://demo; true",
+                "VAULT_INVALID_REFERENCE",
+            ),
+        ] {
+            let out = vault::scope(
+                access,
+                execute(command, dir.path(), Duration::from_secs(6), None),
+            )
+            .await?;
+            assert_ne!(out.exit_code, 0);
+            assert!(!dir.path().join("marker").exists());
+            assert!(out.stderr.contains(reason), "{}", out.stderr);
+            assert_eq!(out.stderr.matches("VAULT_").count(), 1, "{}", out.stderr);
+            assert!(!out.stderr.contains("Vault operation failed"));
+            if command == get {
+                assert!(!out.stderr.contains("Expected vault://name/field"));
+            }
+        }
         Ok(())
     }
 

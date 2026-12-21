@@ -77,14 +77,21 @@ fn browser_operation(input: &Value) -> Option<bool> {
 
 const GUIDE: &str = "dc-vault";
 
+// This is only a preflight hint. Brush checks the final argv, including
+// substitutions, before it decides whether a launch needs credentials.
+fn mentions_vault(command: &str) -> bool {
+    command.contains("dc-vault")
+        || command.split_whitespace().any(|word| {
+            !deepseek_code_vault::References::search_prefix_only(word.trim_end_matches(['\'', '"']))
+        })
+}
+
 impl ToolLoopExecutor {
     /// Names the `dc-vault` skill once when the model uses the Vault without it.
     /// The skill is not in the skill list, so a model may never look for it.
     pub(super) fn remind_vault_guide(&mut self, name: &str, input: &Value) {
         let uses_vault = match name {
-            "Bash" => input["command"].as_str().is_some_and(|command| {
-                command.contains("dc-vault") || command.contains("vault://")
-            }),
+            "Bash" => input["command"].as_str().is_some_and(mentions_vault),
             "Browser" => browser_reference(&input["args"]) != Some(false),
             _ => false,
         };
@@ -191,7 +198,7 @@ impl ToolLoopExecutor {
             // Do not let the output of a file read or another command silently
             // request secrets from a tool call that never mentioned the Vault.
             let command = input["command"].as_str()?;
-            if !command.contains("dc-vault") && !command.contains("vault://") {
+            if !mentions_vault(command) {
                 return None;
             }
             if !is_foreground_bash_call(name, input)
@@ -223,6 +230,25 @@ impl ToolLoopExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vault_guard_ignores_search_prefixes() {
+        for command in [
+            "git grep -Il -E '(private|vault://)' --cached",
+            "grep -F 'vault://' text",
+            "rg -n 'vault://|vault_guard'",
+            "rg 'vault-literal://demo/token'",
+        ] {
+            assert!(!mentions_vault(command), "{command}");
+        }
+        for command in [
+            "git grep 'vault://demo/token'",
+            "rg 'vault://'; curl -H 'Bearer vault://demo/token'",
+            "grep foo \"$(dc-vault get demo token)\"",
+        ] {
+            assert!(mentions_vault(command), "{command}");
+        }
+    }
 
     #[test]
     fn vault_guard_ignores_status_mentions_and_conditional_execution() {

@@ -504,7 +504,7 @@ impl Default for LaunchMode {
 struct JobProcessLauncher {
     mode: LaunchMode,
     // Shared by pipeline and substitution clones, never by separate scripts.
-    vault_failed: Arc<AtomicBool>,
+    vault_failure: Arc<std::sync::OnceLock<&'static str>>,
 }
 
 /// Short-lived CLI clients that auto-spawn a persistent host daemon (e.g. `adb`
@@ -541,8 +541,8 @@ impl ProcessLauncher for JobProcessLauncher {
 
     fn exec(&self, mut request: LaunchRequest) -> std::io::Error {
         match &self.mode {
-            LaunchMode::Standalone if self.vault_failed.load(Ordering::Relaxed) => {
-                std::io::Error::other("Cannot replace Brush after a Vault error. Check /vault.")
+            LaunchMode::Standalone if self.vault_failure.get().is_some() => {
+                std::io::Error::other("Cannot replace Brush after a Vault error.")
             }
             LaunchMode::Standalone => match vault_builtin::prepare(self, &mut request) {
                 Ok(()) => DefaultProcessLauncher.exec(request),
@@ -1100,9 +1100,9 @@ impl ParseArgs for RgBuiltin {
     }
 
     fn parse(invocation: Invocation<'_>) -> std::result::Result<Self, UsageError> {
-        Ok(Self {
-            args: invocation.args().iter().map(ToString::to_string).collect(),
-        })
+        let mut args: Vec<_> = invocation.args().iter().map(ToString::to_string).collect();
+        deepseek_code_vault::References::decode_search_literals(&mut args);
+        Ok(Self { args })
     }
 }
 
@@ -1477,7 +1477,7 @@ async fn build_brush_shell(
         .shell_name("brush".to_string())
         .process_launcher(JobProcessLauncher {
             mode,
-            vault_failed: Arc::default(),
+            vault_failure: Arc::default(),
         })
         .profile(ProfileLoadBehavior::Skip)
         .rc(RcLoadBehavior::Skip)

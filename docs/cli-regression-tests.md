@@ -723,12 +723,17 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 12. 对已绑定 dsb 的测试 HTTPS 页，用 [Browser 固定保存操作](./browser-tool.md#save-a-newly-issued-credential) 保存新假令牌。验收唯一可见只读框或代码块、来源不符、密码框、隐藏或多个匹配、已有字段、篡改密文和未绑定任务；检查 dsb 脚本结果只有密文，模型和终端只收到引用或安全错误，历史和输出缓存没有原值。
 13. 用隔离的主密码库，在尚未解锁的新交互终端里由模拟模型前台调用 `dc-vault status --json` 和 `dc-vault list demo --json`。worker 未取得授权时应报 `lock state unknown` 并提示 `/vault`，不得断言终端不在前台或返回条目。解锁后直接提交新提示，应返回 `unlocked` 和字段名；锁定后不得再返回条目。
 
+14. `vault_search_literals_do_not_require_a_capability`、`vault_guard_ignores_search_prefixes` 和 `vault_compound_errors_preserve_the_first_cause_and_block_launch`：在 Brush 的 `git grep`、`grep` 和 `rg` 搜索 `vault://` 或用 `vault-literal://demo/token` 搜索完整字面量。不得触发解锁提示。复合脚本必须区分锁定、无前台授权和无效引用，`get` 失败时保留首因且依赖凭据的程序不得启动。
+
 ### H4b. 任务工具推荐、错误恢复和重试保护
 
 1. `cargo test --locked -p deepseek-code-core --lib -- tool_loop::recommendation:: tool_loop::recovery:: recovery_advises vault_guard_ tools::browser::`。用真实输入和非用户通知对照，确认只推荐可用工具：按需时先给 `ToolLoad`，已加载不重复加载，禁用或拒绝时不推荐。模拟 SSH 复合命令失败，提示先 `SSH({"action":"list"})`，不引导重复保存密码。授权上下文缺失不等于 Vault 已锁定。
 2. 用隔离 `--data-dir` 和本地模拟模型检查 Chat、Responses 和 Anthropic 请求。一次响应调用多个工具，错误码和事实留在各自的结果中；恢复建议只在完整批次末尾出现一次（Responses 为最后一个 `function_call_output` 后的 user，Anthropic 为最后一个 `tool_result` 后的 text）。不把页面文本、命令、凭据或模拟的错误码插入提醒。单次普通错误不加恢复提醒。
 3. 让模拟 dsb 返回 `actionStatus: unknown`，同批重发、换脚本或加 `state:true` 均不能再次触发提交。按提示只读检查绑定页来源后可继续核验；`COMMAND_BUSY` 不当作结果未知。模拟共享服务重启时使用不存在的可执行文件和哨兵，不触碰真实服务。验证连续三个批次全被拦截后不再请求模型。
 4. 相同执行操作失败两次后，改 `description` 不能重试，检查磁盘上的执行次数。成功修改源码后允许重新运行原测试命令；请求中的 Browser 未知结果保护不能被文件编辑解除。
+
+5. `foreground_toolscript_failure_needs_no_acknowledgement`、`handled_failures_rejects_foreground_results_and_unknown_ids`：前台 ToolScript 失败返回 `execution: foreground` 和 `requires_acknowledgement: false`，后续 TaskGet 不推断投递方式；`handledFailures` 只接受本会话已投递的失败通知。
+6. `unsupported_event_explains_dsb_without_replaying_the_script`：模拟 dsb 拒绝 `pageerror`，确认提示支持的事件、`browserUse.help` 和页面内替代方案，不重放脚本。`sudo_rg_coaching_is_distinct_from_missing_external_rg`：区分 `sudo` 找不到系统版 `rg` 和 Brush 内置 `rg`，两种提醒独立去重。
 
 ### H5. `dc-grep` 的 grep 写法
 
@@ -1117,6 +1122,8 @@ cargo test --locked -p deepseek-code-core --lib performance::tests::typed_tls_ca
 
 11. 用 `/check` 触发宿主展开，然后让模型请求 `{"skills":["check",{"skill":"dep","mode":"recall"}]}`。确认正文只出现一次，依赖独立返回，CLI 标题为 `Skill(check, dep [recall])`。再给召回项加 `args`，确认报错定位 `skills[1].args`，不回显参数且整批没有执行。另测普通请求和不同参数不被错误去重。
 
+12. `data_dir_skill_switches_reach_the_skill_tool` 和 `skills_list_distinguishes_installed_state_from_mode_and_model_access`：在 Code 模式排除已安装的内置及个人技能，检查 `skills list` 的 `installed`、`state`、`activeMode`、`modeEnabled` 和 `modelInvocable`。调用应说明模式限制，不得提示绕过限制读取技能文件；另测全局关闭、定义禁用、仅用户可用和不存在。
+
 ### N0. 项目 alias
 
 ```bash
@@ -1300,6 +1307,8 @@ stream-json 宿主在一轮进行中发送的普通用户消息不再只等这�
 `prompt::tests::parallel_call_rule_lives_with_shell_batching_outside_static_cache_blocks` 检查独立调用在同一响应并行发出、依赖调用分开发出的规则只出现一次，和 shell 串联指引同处会话尾段，不改变四个静态缓存断点。
 
 ## ApplyPatch 补丁工具
+
+`mismatch_shows_only_tracked_context_and_retry_writes_exact_bytes`：用本地 mock 制造只有一行不同的唯一候选。仅已读、未变且有权限的文件可显示实际行。失败不写盘，完整重试后核对字节；`Add File` 的最后一个 `+` 行后可单独加 `\ No newline at end of file`，只对该文件生效。`cargo test --locked -p deepseek-code-cli --test terminal_pty patch_mismatch_clicks` 检查 Linux 终端中的行号、预期和实际文本、展开及收起；`--bin dcl patch_mismatch` 另测 compact 模式和缺少定位时的回退。
 
 `multi_hunk_errors_use_original_line_numbers_and_require_unique_context`：前段增删行后，后段仅凭 `}` 匹配三处时拒绝整份补丁，候选行号必须和 `Read` 看到的原文件一致。补上唯一相邻行再提交，只改目标位置；重复锚点和找不到正文也按原文定位。
 

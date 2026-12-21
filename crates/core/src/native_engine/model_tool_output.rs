@@ -1121,7 +1121,7 @@ fn apply_patch_model_content(output: &str) -> Option<String> {
         if let Some(obj) = error.as_object() {
             let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("");
             let msg = obj.get("message").and_then(Value::as_str).unwrap_or("");
-            if !msg.is_empty() {
+            if !msg.is_empty() && content.strip_prefix("ApplyPatch failed: ") != Some(msg) {
                 if kind.is_empty() {
                     lines.push(format!("Error: {msg}"));
                 } else {
@@ -2019,6 +2019,26 @@ mod tests {
         assert!(!render("SendMessage", &broadcast, None).contains("full text"));
         let inbox = json!({"messages":[message]}).to_string();
         assert_eq!(render("SendMessage", &inbox, None), inbox);
+    }
+
+    #[test]
+    fn apply_patch_does_not_repeat_preflight_errors_or_drop_commit_errors() {
+        let mut result = json!({
+            "success": false,
+            "content": "ApplyPatch failed: Context mismatch: a:17 (hunk 1)",
+            "error": {"kind":"context_mismatch", "message":"Context mismatch: a:17 (hunk 1)"}
+        });
+        let text = render(
+            "ApplyPatch",
+            &format!("Error: {result}\nhook context"),
+            None,
+        );
+        assert_eq!(text.matches("Context mismatch").count(), 1, "{text}");
+        assert!(text.contains("hook context"));
+        result["content"] = json!("Applied 0 change(s)");
+        result["error"] = json!({"kind":"commit", "message":"disk full"});
+        let text = render("ApplyPatch", &result.to_string(), None);
+        assert!(text.contains("Error (commit): disk full"), "{text}");
     }
 
     #[test]

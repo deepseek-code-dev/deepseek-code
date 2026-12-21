@@ -5,7 +5,6 @@ use brush_core::parser::ast::{
     Command, CommandPrefixOrSuffixItem, IoFileRedirectTarget, IoRedirect, SimpleCommand,
 };
 use brush_core::Shell;
-use std::sync::atomic::Ordering;
 
 const NO_MATCH: &str = "no match";
 const DIFFERENT: &str = "the files differ";
@@ -14,11 +13,7 @@ const UNREADABLE: &str = "a path is missing or unreadable; the command discarded
 /// Why the script's last pipeline ended with a nonzero status, when that is a
 /// result rather than a failure.
 pub(super) fn reason(shell: &Shell<BrushExtensions>) -> Option<&'static str> {
-    if shell
-        .process_launcher()
-        .vault_failed
-        .load(Ordering::Relaxed)
-    {
+    if shell.process_launcher().vault_failure.get().is_some() {
         return None;
     }
     let (pipeline, statuses) = shell

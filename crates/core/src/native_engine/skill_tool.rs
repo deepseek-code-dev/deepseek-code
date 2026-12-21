@@ -151,10 +151,12 @@ impl ToolLoopExecutor {
     /// project skills of the active mode.
     fn invocable_skills(
         &self,
+        calls: &[(&str, Action<'_>)],
     ) -> Result<(
         std::path::PathBuf,
         ServiceContext,
         std::collections::BTreeMap<String, crate::skills::discovery::SkillCommand>,
+        crate::skills::discovery::SkippedSkills,
     )> {
         let root = self
             .search_config_path
@@ -170,37 +172,18 @@ impl ToolLoopExecutor {
             Some(Path::new(&self.workspace_cwd)),
         )?;
         crate::skills::SkillsManager::with_path(root.join("skills")).ensure_installed()?;
-        skills.extend(crate::skills::discovery::discover(
+        let (commands, skipped) = crate::skills::discovery::discover_for_tool(
             root,
             Path::new(&self.workspace_cwd),
-        )?);
-        Ok((root.to_path_buf(), context, skills))
-    }
-
-    /// Tells an installed skill that is switched off from one that does not exist.
-    /// Built-in ones are off by default, so only the user's own count here.
-    fn missing_skill(&self, root: &Path, name: &str) -> anyhow::Error {
-        let workspace = Path::new(&self.workspace_cwd);
-        let installed = crate::skills::discovery::discover_unfiltered(root, workspace)
-            .remove(name)
-            .filter(|skill| {
-                skill.model_invocable()
-                    && !skill.path.starts_with(crate::skills::discovery::bundled_dir(root))
-            });
-        let Some(skill) = installed else {
-            return anyhow::anyhow!("Unknown skill");
-        };
-        let mode = crate::modes::active_mode_for_workspace(root, Some(workspace));
-        anyhow::anyhow!(
-            "Skill \"{name}\" is installed but turned off in /skills or left out of the {} mode (/mode). If the user asked for it by name, read {} instead.",
-            mode.name,
-            skill.path.display()
-        )
+            calls.iter().map(|(name, _)| *name),
+        );
+        skills.extend(commands);
+        Ok((root.to_path_buf(), context, skills, skipped))
     }
 
     /// Whether the model could load `name` with the `Skill` tool now.
     pub(super) fn model_can_load_skill(&self, name: &str) -> bool {
-        self.invocable_skills().is_ok_and(|(_, _, skills)| {
+        self.invocable_skills(&[]).is_ok_and(|(_, _, skills, _)| {
             skills
                 .get(name)
                 .is_some_and(|skill| !skill.disable_model_invocation)
@@ -249,7 +232,7 @@ impl ToolLoopExecutor {
             );
             vec![call]
         };
-        let (root, context, skills) = self.invocable_skills()?;
+        let (root, context, skills, skipped) = self.invocable_skills(&calls)?;
         let mut results = Vec::with_capacity(calls.len());
         for (name, action) in calls {
             self.ensure_permission_continuation()?;
@@ -259,7 +242,10 @@ impl ToolLoopExecutor {
                     self.execute_one_skill(name, args, skill, &root, &context)
                         .await
                 }
-                (None, _) => Err(self.missing_skill(&root, name)),
+                (None, _) => {
+                    let reason = skipped.reason(&root, Path::new(&self.workspace_cwd), name);
+                    Err(anyhow::anyhow!("{reason}"))
+                }
             };
             // Store each inline result for compaction, not the batch envelope.
             // Slash commands record theirs with the user message in prepare_user_skill.
@@ -749,6 +735,7 @@ mod tests {
         let data = temp.path().join("data");
         let skills = data.join("skills");
         for (name, body) in [
+            ("data-fixture", "Hidden by Code mode"),
             (
                 "disabled-fixture",
                 "---\nname: disabled-fixture\nenabled: false\n---\nHidden",
@@ -780,7 +767,7 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(error.contains("Unknown skill"), "{error}");
+        assert!(error.contains("enabled: false"), "{error}");
         let error = executor
             .execute_skill_tool(&json!({"skill":"manual-fixture","args":"target"}))
             .await
@@ -790,12 +777,15 @@ mod tests {
         let batch = json!({"skills":["disabled-fixture", "manual-fixture"]});
         let output = executor.execute_skill_tool(&batch).await.unwrap();
         assert_eq!(output["is_error"], true);
-        assert_eq!(output["results"][0]["error"], "Unknown skill");
+        assert!(output["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("enabled: false"));
         assert!(output["results"][1]["error"]
             .as_str()
             .unwrap()
             .contains("disabled for model invocation"));
-        // The user switched this one off, so the model is told where it is.
+        // The model must not be advised to bypass /skills by reading the file.
         let fixture = skills.join("kept-out");
         std::fs::create_dir_all(&fixture).unwrap();
         std::fs::write(fixture.join("SKILL.md"), "---\nname: kept-out\n---\nBody").unwrap();
@@ -806,7 +796,45 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(error.contains("installed but turned off") && error.contains("SKILL.md"), "{error}");
+        assert!(
+            error.contains("installed but turned off in /skills"),
+            "{error}"
+        );
+        assert!(!error.contains("SKILL.md"), "{error}");
+        let invalid = skills.join("broken");
+        std::fs::create_dir_all(&invalid).unwrap();
+        std::fs::write(
+            invalid.join("SKILL.md"),
+            "---\nenabled: [private\n---\nBody",
+        )
+        .unwrap();
+        crate::modes::set_mode_skill_enabled(
+            &root,
+            &workspace,
+            "project-docs",
+            false,
+            &["manual-fixture".into()],
+        )
+        .unwrap();
+        let result = executor
+            .execute_skill_tool(
+                &json!({"skills":["project-docs", "data-fixture", "broken", "missing"]}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["is_error"], true);
+        let errors = &result["results"];
+        for (i, name) in ["project-docs", "data-fixture"].iter().enumerate() {
+            assert_eq!(errors[i]["error"], format!(
+                "Skill \"{name}\" is installed (state: user) but not enabled in Code mode. Check /mode."
+            ));
+        }
+        assert!(errors[2]["error"]
+            .as_str()
+            .unwrap()
+            .contains("Invalid skill definition"));
+        assert!(!result.to_string().contains("private"));
+        assert_eq!(errors[3]["error"], "Unknown skill");
         executor.manual_skill_active = true;
         assert!(executor.execute_skill_tool(&batch).await.is_err());
         let result = executor

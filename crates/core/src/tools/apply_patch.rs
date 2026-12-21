@@ -22,7 +22,7 @@
 //! with these operations:
 //!
 //! ```text
-//! add     := "*** Add File: " path LF ("+" line LF)*
+//! add     := "*** Add File: " path LF (("+" line LF)+ ("\ No newline at end of file" LF)?)?
 //! delete  := "*** Delete File: " path LF
 //! update  := "*** Update File: " path LF ("*** Move to: " path LF)? hunk*
 //! hunk    := ("@@" | "@@ " context) LF change+ ("*** End of File" LF)?
@@ -49,8 +49,8 @@
 //! line is structural:
 //!
 //! - Add File joins its `+` lines with `\n` and appends one final `\n` when at
-//!   least one line exists. No `+` lines creates an empty file. The format has
-//!   no way to create a file whose last line lacks a newline.
+//!   least one line exists, unless a final `\ No newline at end of file`
+//!   marker follows it. No `+` lines creates an empty file.
 //! - Update matches whole logical lines after removing their terminators.
 //!   Context and untouched lines keep their exact original bytes. Inserted
 //!   lines use the first existing line terminator in the file (`\n` when the
@@ -71,6 +71,7 @@ const DELETE_FILE_PREFIX: &str = "*** Delete File: ";
 const UPDATE_FILE_PREFIX: &str = "*** Update File: ";
 const MOVE_TO_PREFIX: &str = "*** Move to: ";
 const END_OF_FILE_MARKER: &str = "*** End of File";
+const NO_NEWLINE_MARKER: &str = r"\ No newline at end of file";
 const BOM: &str = "\u{feff}";
 
 impl ParsedPatch {
@@ -202,7 +203,15 @@ pub(crate) fn parse_patch(patch: &str) -> Result<ParsedPatch, PatchError> {
                 index += 1;
             }
             let mut contents = added.join("\n");
-            if !added.is_empty() {
+            if let Some(&(NO_NEWLINE_MARKER, line)) = lines.get(index) {
+                if added.is_empty() {
+                    return Err(PatchError::Syntax {
+                        line,
+                        message: format!("'{NO_NEWLINE_MARKER}' requires a preceding '+' line"),
+                    });
+                }
+                index += 1;
+            } else if !added.is_empty() {
                 contents.push('\n');
             }
             let contents = contents.into_bytes();
@@ -605,6 +614,7 @@ fn apply_update(path: &str, contents: &[u8], hunks: &[UpdateHunk]) -> Result<Vec
                 return Err(PatchError::Update {
                     path: path.to_string(),
                     hunk: hunk_number,
+                    mismatch: None,
                     message: "insertion-only hunk needs an unambiguous location: an empty file, a unique '@@ context' anchor, or '*** End of File'".into(),
                 });
             };
@@ -731,6 +741,7 @@ fn find_context_anchor(
         [] => Err(PatchError::Update {
             path: path.to_string(),
             hunk,
+            mismatch: None,
             message: format!(
                 "context line {context:?} was not found at or after line {}",
                 original_start + 1
@@ -740,6 +751,7 @@ fn find_context_anchor(
         _ => Err(PatchError::Update {
             path: path.to_string(),
             hunk,
+            mismatch: None,
             message: format!(
                 "context line {context:?} matches {} locations (lines {}); use a unique `@@` anchor or include adjacent lines as context instead",
                 matches.len(),
@@ -775,6 +787,7 @@ fn find_unique_match(
             return Err(PatchError::Update {
                 path: path.to_string(),
                 hunk,
+                mismatch: None,
                 message: format!(
                     "end-of-file hunk did not match the last {} line(s); searched from line {}",
                     pattern.len(),
@@ -788,16 +801,18 @@ fn find_unique_match(
         [] => Err(PatchError::Update {
             path: path.to_string(),
             hunk,
+            mismatch: single_difference(lines, pattern, original_start),
             message: format!(
                 "context/removal lines were not found (searched from line {}); first expected line: {:?}",
                 original_start + 1,
-                pattern[0]
+                diagnostic_line(pattern[0])
             ),
         }),
         [at] => Ok(*at),
         _ => Err(PatchError::Update {
             path: path.to_string(),
             hunk,
+            mismatch: None,
             message: format!(
                 "context/removal lines match {} locations (lines {}); include distinctive adjacent lines from the original file as space-prefixed context, then retry the whole patch",
                 matches.len(),
@@ -805,6 +820,53 @@ fn find_unique_match(
             ),
         }),
     }
+}
+
+/// Diagnostic only. Require one unique window differing in exactly one line;
+/// report only its original line number and the caller's expected text. File
+/// contents must not escape preflight before access and Read are checked.
+fn single_difference(
+    lines: &[SourceLine],
+    pattern: &[&str],
+    original_start: usize,
+) -> Option<(usize, String)> {
+    // Bound the extra comparison work on repetitive input.
+    if pattern.len() > 64 {
+        return None;
+    }
+    let mut candidate = None;
+    for (at, window) in lines.windows(pattern.len()).enumerate() {
+        let mut differences = window
+            .iter()
+            .zip(pattern)
+            .enumerate()
+            .filter(|(_, (line, text))| line.text != **text);
+        let Some((offset, (_, expected))) = differences.next() else {
+            continue;
+        };
+        if differences.next().is_some() {
+            continue;
+        }
+        if candidate.is_some() {
+            return None;
+        }
+        candidate = Some((original_start + at + offset + 1, diagnostic_line(expected)));
+    }
+    candidate
+}
+
+pub(super) fn diagnostic_line(text: &str) -> String {
+    let redacted = crate::services::compaction::credentials::redact(text);
+    let mut chars = redacted.chars();
+    let mut snippet: String = chars
+        .by_ref()
+        .take(160)
+        .map(|c| if c.is_control() { '�' } else { c })
+        .collect();
+    if chars.next().is_some() {
+        snippet.push('…');
+    }
+    snippet
 }
 
 fn line_list(matches: &[usize], original_start: usize) -> String {
@@ -828,6 +890,7 @@ pub(crate) enum PatchError {
     Update {
         path: String,
         hunk: usize,
+        mismatch: Option<(usize, String)>,
         message: String,
     },
     #[error("cannot use '{path}' in the patch: {message}")]
@@ -884,6 +947,7 @@ mod tests {
                 path,
                 hunk,
                 message,
+                ..
             }) => (path, hunk, message),
             other => panic!("expected an update error, got {other:?}"),
         }
@@ -1298,6 +1362,45 @@ mod tests {
             planned_update(&plan, "f.txt"),
             "\u{feff}CAFÉ\r\none\r\ntwo\r\n三\nkeep".as_bytes()
         );
+    }
+
+    #[test]
+    fn add_file_no_newline_marker_is_final_and_local_to_one_file() {
+        let patch = format!(
+            "*** Begin Patch\n*** Add File: a\n+one\n+二\n{NO_NEWLINE_MARKER}\n*** Add File: b\n+{NO_NEWLINE_MARKER}\n*** End Patch"
+        );
+        let plan = plan_text(&patch.replace('\n', "\r\n"), &[("a", "old"), ("b", "")]).unwrap();
+        assert_eq!(planned_update(&plan, "a"), "one\n二".as_bytes());
+        assert_eq!(
+            planned_update(&plan, "b"),
+            b"\\ No newline at end of file\n"
+        );
+        for block in [
+            format!("*** Add File: a\n{NO_NEWLINE_MARKER}"),
+            format!("*** Add File: a\n+x\n{NO_NEWLINE_MARKER}\n+y"),
+            format!("*** Add File: a\n+x\n{NO_NEWLINE_MARKER}\n{NO_NEWLINE_MARKER}"),
+            format!("*** Update File: a\n@@\n+x\n{NO_NEWLINE_MARKER}"),
+        ] {
+            syntax_message(&format!("*** Begin Patch\n{block}\n*** End Patch"));
+        }
+    }
+
+    #[test]
+    fn mismatch_diagnostic_requires_unique_context_and_uses_original_positions() {
+        let patch = "*** Begin Patch\n*** Update File: f\n@@\n-old\n+a\n+b\n@@\n start\n-bad\n+new\n end\n*** End Patch";
+        for (source, expected) in [
+            ("old\nstart\nother\nend", Some((3, "bad".to_owned()))),
+            ("old\nstart\nx\nend\nstart\ny\nend", None),
+            ("old\nstart\nx\nunrelated", None),
+        ] {
+            let error = plan_text(patch, &[("f", source)]).unwrap_err();
+            let PatchError::Update { mismatch, .. } = error else {
+                panic!("unexpected error: {error}");
+            };
+            assert_eq!(mismatch, expected);
+        }
+        assert!(!diagnostic_line("api_key=mock_secret").contains("mock_secret"));
+        assert_eq!(diagnostic_line(&"中".repeat(500)).chars().count(), 161);
     }
 
     #[test]
