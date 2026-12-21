@@ -598,6 +598,18 @@ impl CuaSession {
                     screenshot: None,
                 })
             }
+            "activate_window" => {
+                let app = req_str(args, "app")?;
+                let id = req_str(args, "window_id")?;
+                if app.trim().is_empty() || id.trim().is_empty() {
+                    return Err(CuaError::InvalidArgument(
+                        "app and window_id are required".into(),
+                    ));
+                }
+                Self::check_safety(app)?;
+                self.invalidate_app(app).await;
+                outcome_to_dispatch(self.backend.activate_window(app, id).await?)
+            }
             "get_app_state" => {
                 let structured = args.get("structured") == Some(&Value::Bool(true));
                 let req = ObserveRequest {

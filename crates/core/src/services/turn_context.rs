@@ -304,8 +304,17 @@ fn skill_entries<'a>(
     })
 }
 
-/// Only the latest invocation of a name is eligible, and only once its
-/// message has left the window. A live invocation shadows older snapshots.
+/// Check the newest invocation before matching its path: a different skill
+/// with the same name must not expose an older snapshot.
+pub(crate) fn latest_skill<'a>(
+    entries: &'a [Entry],
+    messages: &[Value],
+    name: &str,
+) -> Option<(&'a InvokedSkill, bool)> {
+    skill_entries(entries, messages).find(|(skill, _)| skill.name == name)
+}
+
+#[cfg(test)]
 pub(crate) fn compacted_skills<'a>(
     entries: &'a [Entry],
     messages: &[Value],

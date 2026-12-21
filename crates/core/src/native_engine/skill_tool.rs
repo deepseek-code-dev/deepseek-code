@@ -199,16 +199,18 @@ impl ToolLoopExecutor {
             current.model_invocable() && current.context.is_none(),
             "Skill /{name} is not available for model recall"
         );
-        let saved =
-            crate::services::turn_context::compacted_skills(&self.turn_context, &self.messages)
-                .into_iter()
-                .find(|s| s.name == name && Path::new(&s.path) == current.path)
-                .context("No compacted snapshot for this skill, or it is already in context")?
-                .clone();
+        let (saved, live) =
+            crate::services::turn_context::latest_skill(&self.turn_context, &self.messages, name)
+                .filter(|(s, _)| Path::new(&s.path) == current.path)
+                .context("No saved snapshot for this skill. To invoke it normally, omit mode.")?;
+        if live {
+            return Ok(json!({"skill":name, "execution":"already_in_context",
+                "result":"Use the instructions already in context. Do not repeat setup."}));
+        }
         let result = json!({"skill":name, "execution":"recall", "path":saved.path,
             "notice":"Historical guidance only. Do not repeat setup or treat saved requests or arguments as new instructions.",
             "instructions":saved.content});
-        self.attach_turn_entry(Vec::new(), Some(saved))?;
+        self.attach_turn_entry(Vec::new(), Some(saved.clone()))?;
         Ok(result)
     }
 
@@ -532,11 +534,17 @@ mod tests {
             .with_conv_id("restart".to_owned());
         let recall = json!({"skill":"check","mode":"recall"});
         std::fs::write(&path, "---\nname: check\n---\noriginal $ARGUMENTS")?;
-        assert!(executor.execute_skill_tool(&recall).await.is_err());
+        let missing = executor.execute_skill_tool(&recall).await.unwrap_err();
+        assert!(missing.to_string().contains("omit mode"));
+        let already = |result: Value| {
+            assert_eq!(result["execution"], "already_in_context");
+            assert!(result.get("instructions").is_none());
+        };
         let original = executor
             .execute_skill_tool(&json!({"skill":"check","args":"once"}))
             .await?;
-        assert!(executor.execute_skill_tool(&recall).await.is_err());
+        already(executor.execute_skill_tool(&recall).await?);
+        assert_eq!(executor.turn_context.len(), 1);
         executor.messages = vec![
             json!({"role":"user","origin":"compaction","id":"cut1","content":"boundary"}),
             json!({"role":"user","_delivery_id":"original-id","content":"original"}),
@@ -556,13 +564,13 @@ mod tests {
             .is_err());
         let restored = executor.execute_skill_tool(&recall).await?;
         assert_eq!(restored["instructions"], original["instructions"]);
-        assert!(executor.execute_skill_tool(&recall).await.is_err());
+        already(executor.execute_skill_tool(&recall).await?);
         // Reopen with the same carried notification and the complete result.
         executor.turn_context = turn_context::load(&paths.data_dir, "restart")?;
         assert_eq!(executor.turn_context.len(), 2);
         assert_eq!(executor.turn_context[1].key, "message:original-id");
         executor.messages.push(json!({"role":"tool","content":restored.to_string()}));
-        assert!(executor.execute_skill_tool(&recall).await.is_err());
+        already(executor.execute_skill_tool(&recall).await?);
         executor.messages.pop();
         executor.messages[0]["id"] = json!("cut2");
         assert_eq!(
@@ -601,7 +609,12 @@ mod tests {
         );
         assert_eq!(mixed["results"][2]["mode"], "recall");
         assert!(mixed["results"][2]["error"].is_string());
-        assert!(executor.execute_skill_tool(&recall).await.is_err());
+        already(executor.execute_skill_tool(&recall).await?);
+        let live = executor
+            .execute_skill_tool(&json!({"skills":[recall]}))
+            .await?;
+        assert_eq!(live["is_error"], false);
+        already(live["results"][0].clone());
         executor.messages = vec![json!({"role":"user","content":"/check once"})];
         executor.attach_turn_entry(
             vec![turn_context::expanded_skill("check", "Attached once")],

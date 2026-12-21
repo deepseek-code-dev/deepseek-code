@@ -626,6 +626,12 @@ pub trait PlatformBackend: Send + Sync {
 
     async fn list_windows(&self, app: &str) -> CuaResult<Vec<WindowSummary>>;
 
+    async fn activate_window(&self, _app: &str, _id: &str) -> CuaResult<ActionOutcome> {
+        Err(CuaError::Unsupported(
+            "window activation requires Linux X11".into(),
+        ))
+    }
+
     async fn get_app_state(&self, req: &ObserveRequest) -> CuaResult<AppSnapshot>;
 
     async fn get_ax_tree(&self, _req: &ObserveRequest) -> CuaResult<StructuredSnapshot> {

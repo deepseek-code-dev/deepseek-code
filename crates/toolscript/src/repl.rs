@@ -360,10 +360,13 @@ fn format_caught_error(err: CaughtError<'_>) -> ToolScriptError {
             call_id: None,
         },
         CaughtError::Value(v) => ToolScriptError::Script {
-            message: format!("{v:?}"),
-            name: "Error".to_string(),
+            message: format!(
+                "JavaScript threw or rejected with {} instead of an Error",
+                crate::engine::describe_thrown_value(&v)
+            ),
+            name: "ThrownValue".to_string(),
             stack: None,
-            code: None,
+            code: (v.is_null() || v.is_undefined()).then(|| "empty_exception".to_owned()),
             tool: None,
             call_id: None,
         },
@@ -787,6 +790,27 @@ mod tests {
             _cancellation: Cancellation,
         ) -> Result<Value, ToolCallError> {
             Ok(json!({ "echo_tool": request.name, "echo_args": request.args }))
+        }
+    }
+
+    #[tokio::test]
+    async fn repl_describes_missing_exception_values_without_debug_tags() {
+        let session =
+            ReplSession::new(Arc::new(EchoHandler), ToolScriptLimits::default(), None).unwrap();
+        for (script, value) in [
+            ("throw null", "null"),
+            ("await Promise.reject()", "undefined"),
+        ] {
+            let err = session
+                .eval(script, None, Cancellation::new())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, ToolScriptError::Script { code: Some(code), .. } if code == "empty_exception")
+            );
+            assert!(err
+                .to_string()
+                .contains(&format!("with {value} instead of an Error")));
         }
     }
 

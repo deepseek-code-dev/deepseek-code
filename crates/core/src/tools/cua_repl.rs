@@ -68,6 +68,11 @@ const CUA_PRELUDE_JS: &str = r#"
       async listWindows() {
         return await call('list_windows', { app: appName });
       },
+      async activateWindow() {
+        if (!defaultWindowId) throw TypeError('activateWindow requires a bound windowId');
+        screenshot = undefined;
+        return await call('activate_window', { app: appName, window_id: defaultWindowId });
+      },
       async getState(opts = {}) {
         const state = await call('get_app_state', compact({
           app: appName,
@@ -106,9 +111,13 @@ const CUA_PRELUDE_JS: &str = r#"
       },
       async waitForAX(predicate, opts = {}) {
         const { timeoutMs = 5000, intervalMs = 150 } = opts;
-        if (typeof predicate !== 'function' || !Number.isInteger(timeoutMs) ||
-            timeoutMs < 1 || timeoutMs > 120000 || !Number.isInteger(intervalMs) ||
-            intervalMs < 50 || intervalMs > 5000) throw TypeError('Invalid AX wait');
+        if (typeof predicate !== 'function') throw TypeError('waitForAX requires a predicate function');
+        for (const [key, value, min, max] of [['timeoutMs', timeoutMs, 1, 120000], ['intervalMs', intervalMs, 50, 5000]]) {
+          if (!Number.isInteger(value) || value < min || value > max) {
+            const received = typeof value === 'number' ? `${value} ms` : typeof value;
+            throw RangeError(`waitForAX ${key}: received ${received}; expected an integer in ${min}..${max} ms`);
+          }
+        }
         const deadline = Date.now() + timeoutMs;
         let identity;
         while (Date.now() < deadline) {
@@ -392,7 +401,8 @@ fn without_nulls(value: Value) -> Value {
 }
 
 /// Tools that can change what the window shows.
-const INPUT_TOOLS: [&str; 9] = [
+const INPUT_TOOLS: [&str; 10] = [
+    "activate_window",
     "click",
     "perform_secondary_action",
     "scroll",
@@ -752,11 +762,15 @@ impl CuaReplRuntime {
                 }
                 Ok(result)
             }
-            Err(err) => Ok(json!({
-                "success": false,
-                "is_error": true,
-                "error": err.to_string(),
-            })),
+            Err(err) => {
+                use deepseek_code_toolscript::ToolScriptError;
+                let mut error = err.to_string();
+                if matches!(&err, ToolScriptError::Script { code: Some(code), .. } if code == "empty_exception")
+                {
+                    error.push_str(". Check the window read-only. If observations keep failing, use cua_js_reset, rebind with cua.getApp() and refresh the AX tree. Do not replay uncertain actions.");
+                }
+                Ok(json!({"success": false, "is_error": true, "error": error}))
+            }
         }
     }
 
@@ -874,7 +888,7 @@ If AX cannot target a control, take `await app.getScreenshot()` then `await app.
 For authorized native passwords on macOS and Linux X11 only, use exactly `cua.fillFromVault()` with top-level vault and target (see dc-vault). This is a fixed host action, not JavaScript. Never type or paste a secret.\n\
 On Linux, pass top-level display (trusted local X11 only, e.g. ':77'). Omit to reuse the selection (initially DISPLAY); changing it clears JS and AX state. Check diagnostics, listWindows(String(pid)), then getApp(String(pid), {windowId: chosen.window_id}). Pointer and keyboard input bring the window to the front first and stop if it loses the focus; a target point must not be covered. `typeText` types into the focused control (`\\n` presses Enter) and `pressKey` takes combinations such as 'Ctrl+C', so `xdotool` is not needed.\n\
 On Linux X11 only, `await app.insertText(elementIndex, text)` inserts non-secret UTF-8 once into a focused empty editable non-password entry via AT-SPI EditableText or a directed plain-text drop on supported Chromium. Only for trusted editors where a drop is authorized; the page may act on it. No clipboard or Enter. Verifies exact readback. Observe on failure, never replay.\n\
-On Linux X11 only, `await app.pasteText(elementIndex, text)` pastes non-secret UTF-8 once into a focused empty text entry without EditableText. Requires an unowned clipboard; verifies exact readback. Observe on failure, never replay. `await app.getAXTree({textLimit:'max'})` returns structured nodes with stable id, parent index, states and safe web routes. `await app.waitForAX(tree => condition, {timeoutMs,intervalMs})` observes until true. For a trusted installed user skill specifying its own digest, use exactly `cua.runSkill()` with top-level skill, sha256 and JSON args; no secrets.\n\
+On Linux X11 only, `await app.activateWindow()` requests focus for an explicitly bound windowId without clicking; verify the same target again before input. `await app.pasteText(elementIndex, text)` pastes non-secret UTF-8 once into a focused empty text entry without EditableText. Requires an unowned clipboard; verifies exact readback. Observe on failure, never replay. `await app.getAXTree({textLimit:'max'})` returns structured nodes with stable id, parent index, states and safe web routes. `await app.waitForAX(tree => condition, {timeoutMs,intervalMs})` observes until true (timeout 1..120000 ms, interval 50..5000 ms). For a trusted installed user skill specifying its own digest, use exactly `cua.runSkill()` with top-level skill, sha256 and JSON args; no secrets.\n\
 On Windows, you can isolate GUI work off-screen without disturbing the user's primary desktop via `await cua.createDesktop()`, `await cua.launchInDesktop('mspaint.exe')`, and `await cua.closeDesktop()`.\n\
 Top-level `var` bindings live in this worker only. After restart, reset or timeout, rebind app variables with `cua.getApp` and refresh AX indexes. For stale targets list windows again. `delivered` means input was sent, not that the UI changed: observe before retrying, and stop on disabled controls. Use `nodeRepl.write(value)` for concise output. The latest screenshot is attached with its saved path.".to_string(),
             input_schema: json!({
@@ -1440,6 +1454,52 @@ mod tests {
         }
         async fn read_element_value(&self, _: &str, _: Option<&str>, _: &ElementIdentity) -> CuaResult<Option<String>> {
             Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn cua_repl_reports_empty_exceptions_and_ax_limits_without_replaying() {
+        let rt = CuaReplRuntime::new(Arc::new(CuaSession::new(Arc::new(StubBackend)))).unwrap();
+        let err = rt
+            .eval("var attempts = 1; throw null;", None)
+            .await
+            .unwrap();
+        let text = format_cua_result_text(&err, true).unwrap();
+        assert!(
+            text.contains("with null")
+                && text.contains("cua_js_reset")
+                && text.contains("Do not replay")
+        );
+        let ok = rt
+            .eval(
+                "var app = await cua.getApp('DemoApp'); return attempts;",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok["value"], 1);
+        for (script, expected) in [
+            ("await app.waitForAX(null)", "predicate function"),
+            (
+                "await app.waitForAX(() => true, {timeoutMs:140000})",
+                "timeoutMs: received 140000 ms; expected an integer in 1..120000 ms",
+            ),
+            (
+                "await app.waitForAX(() => true, {intervalMs:49})",
+                "intervalMs: received 49 ms; expected an integer in 50..5000 ms",
+            ),
+            ("await app.activateWindow()", "bound windowId"),
+            (
+                "await (await cua.getApp('DemoApp', {windowId:'abc'})).activateWindow()",
+                "window activation requires Linux X11",
+            ),
+        ] {
+            let error = rt.eval(script, None).await.unwrap();
+            let text = error["error"].as_str().unwrap();
+            assert!(
+                text.contains(expected) && !text.contains("cua_js_reset"),
+                "{text}"
+            );
         }
     }
 

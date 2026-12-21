@@ -830,7 +830,7 @@ impl FileMemory {
                 "Memory patches must affect exactly one file; mixed patches are refused"
             );
             ensure!(
-                matches!(tool, "Read" | "Write" | "Edit" | "ApplyPatch"),
+                matches!(tool, "Read" | "Write" | "Edit" | "MultiEdit" | "ApplyPatch"),
                 "Indexed memory accepts only single-file reads, whole-file writes, text replacements or single-entry patches"
             );
             if tool == "ApplyPatch" {
@@ -850,7 +850,7 @@ impl FileMemory {
             "Deployment memory is disabled"
         );
         ensure!(
-            matches!(tool, "Read" | "Write" | "Edit" | "ApplyPatch"),
+            matches!(tool, "Read" | "Write" | "Edit" | "MultiEdit" | "ApplyPatch"),
             "Unsupported deployment memory tool"
         );
         ensure!(
@@ -1038,12 +1038,14 @@ impl FileMemory {
                 .as_str()
                 .context("content required")?
                 .to_owned()
-        } else if is_profile {
+        } else {
             let mut text = String::from_utf8(before.context("Memory file not found")?)?;
             let edits = if tool == "MultiEdit" || !input["edits"].is_null() {
                 ensure!(
-                    input["old_string"].is_null() && input["new_string"].is_null(),
-                    "Provide either edits or old_string/new_string, not both"
+                    input["old_string"].is_null()
+                        && input["new_string"].is_null()
+                        && input["replace_all"].is_null(),
+                    "Provide either edits or old_string/new_string, not both; put replace_all inside each edit"
                 );
                 input["edits"]
                     .as_array()
@@ -1053,35 +1055,24 @@ impl FileMemory {
             } else {
                 std::slice::from_ref(input)
             };
+            // Validate against the previous edit's result, then commit once with the Read receipt.
             for edit in edits {
-                text = crate::tools::text_edit::replace(
-                    &text,
-                    edit["old_string"].as_str().context("old_string required")?,
-                    edit["new_string"].as_str().context("new_string required")?,
-                    edit["replace_all"] == true,
-                )?
-                .0;
+                let old = edit["old_string"].as_str().context("old_string required")?;
+                let new = edit["new_string"].as_str().context("new_string required")?;
+                let all = edit["replace_all"] == true;
+                if is_profile {
+                    text = crate::tools::text_edit::replace(&text, old, new, all)?.0;
+                } else {
+                    ensure!(!old.is_empty(), "old_string must be nonempty");
+                    let count = text.matches(old).count();
+                    ensure!(
+                        count > 0 && (count == 1 || all),
+                        "old_string must match exactly and uniquely"
+                    );
+                    text = text.replace(old, new);
+                }
             }
             text
-        } else {
-            let original = String::from_utf8(before.context("Memory file not found")?)?;
-            let old = input["old_string"]
-                .as_str()
-                .context("old_string required")?;
-            let new = input["new_string"]
-                .as_str()
-                .context("new_string required")?;
-            ensure!(!old.is_empty(), "old_string must be nonempty");
-            let count = original.matches(old).count();
-            ensure!(
-                count > 0 && (count == 1 || input["replace_all"] == true),
-                "old_string must match exactly and uniquely"
-            );
-            if input["replace_all"] == true {
-                original.replace(old, new)
-            } else {
-                original.replacen(old, new, 1)
-            }
         };
         let version = if is_profile {
             profile::write(root, filename, &text, expected)?
@@ -1903,6 +1894,63 @@ mod tests {
         assert!(memory.tool("Read", &read, &target, false).is_err());
         assert!(memory.tool("Write", &input, &entry, false).is_err());
         assert!(std::fs::read_to_string(path)?.contains("api-v2"));
+        Ok(())
+    }
+
+    #[test]
+    fn memory_batches_are_ordered_atomic_and_version_checked() -> Result<()> {
+        let (_tmp, memory) = fixture();
+        for dir in [
+            memory.directory.clone(),
+            deploy_directory(&memory.context.paths.data_dir),
+        ] {
+            let file = dir.join("service.md");
+            let write = json!({"file_path":file,"content":note("api-v1").replace("type: user", "type: reference")});
+            let target = memory.target("Write", &write, "")?.unwrap();
+            memory.tool("Write", &write, &target, false)?;
+            let mut batch = json!({"file_path":file,"edits":[
+                {"old_string":"api-v1","new_string":"v2 v2"},
+                {"old_string":"v2","new_string":"v3"}
+            ]});
+            let original = std::fs::read(&file)?;
+            let index = dir.join("MEMORY.md");
+            let before = std::fs::read(&index)?;
+            for invalid in [
+                batch.clone(),
+                json!({"edits":[]}),
+                json!({"edits":batch["edits"], "old_string":"api-v1"}),
+                json!({"edits":batch["edits"], "replace_all":true}),
+            ] {
+                assert!(memory.tool("Edit", &invalid, &target, false).is_err());
+                assert_eq!(std::fs::read(&file)?, original);
+                assert_eq!(std::fs::read(&index)?, before);
+            }
+            batch["edits"][1]["replace_all"] = json!(true);
+            assert!(memory.tool("Edit", &batch, &target, true).is_err());
+            assert_eq!(
+                memory.target("MultiEdit", &batch, "")?.as_deref(),
+                Some(target.as_str())
+            );
+            let saved = memory.tool("Edit", &batch, &target, false)?;
+            assert_eq!(saved["success"], true);
+            assert!(std::fs::read_to_string(&file)?.contains("v3 v3"));
+            let second =
+                json!({"file_path":file,"edits":[{"old_string":"v3 v3","new_string":"api-v4"}]});
+            memory.tool("MultiEdit", &second, &target, false)?;
+            assert!(std::fs::read_to_string(&file)?.contains("api-v4"));
+            assert_eq!(
+                std::fs::read_to_string(index)?
+                    .matches("service.md")
+                    .count(),
+                1
+            );
+            std::fs::write(&file, &original)?;
+            let err = memory
+                .tool("MultiEdit", &batch, &target, false)
+                .unwrap_err();
+            assert!(err.to_string().contains("Conflict"));
+            assert_eq!(std::fs::read(&file)?, original);
+        }
         Ok(())
     }
 

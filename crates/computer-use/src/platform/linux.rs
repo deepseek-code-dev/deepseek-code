@@ -207,6 +207,25 @@ impl PlatformBackend for LinuxBackend {
             .collect())
     }
 
+    async fn activate_window(&self, app: &str, id: &str) -> CuaResult<ActionOutcome> {
+        let app = app.to_owned();
+        let id = id.to_owned();
+        self.x11(move |x| {
+            let win = x.resolve_x11_window(&app, Some(&id))?;
+            // Verify the owner even if the window isn't currently focused.
+            if !x.foreground(&win)? {
+                x.activate(&win)?;
+            }
+            x.recheck(&win)?;
+            let live = x.resolve_x11_window(&app, Some(&id))?;
+            if !x.foreground(&live)? {
+                return Err(CuaError::SafetyDenied("X11 focus not confirmed".into()));
+            }
+            Ok(delivered("Window activated; refresh state before input"))
+        })
+        .await
+    }
+
     async fn get_app_state(&self, req: &ObserveRequest) -> CuaResult<AppSnapshot> {
         let (win, addr) = self.resolve(&req.app, req.window_id.as_deref()).await?;
         let mut notes = Vec::new();

@@ -97,6 +97,7 @@ impl ToolLoopExecutor {
         };
         let call = format!("Skill({{\"skill\": \"{GUIDE}\"}})");
         if !uses_vault
+            || self.on_vaultless_worker()
             || self.turn_context.iter().any(|entry| {
                 entry.skill.as_ref().is_some_and(|skill| skill.name == GUIDE)
                     || entry.blocks.iter().any(|block| block.contains(&call))
@@ -125,6 +126,10 @@ impl ToolLoopExecutor {
             .ok()?
             .is_locally_locked()
             .then_some(Fault::VaultLocked)
+    }
+
+    pub(super) fn on_vaultless_worker(&self) -> bool {
+        !self.vault_frontend && self.vault_context_fault() == Fault::VaultWorker
     }
 
     pub(super) fn vault_context_fault(&self) -> Fault {
@@ -345,11 +350,19 @@ mod tests {
         assert!(jobs::worker_directory(db.data_dir(), "auto-session")?.is_some());
         let mut ex = ex.with_goal_state(db);
         let query = json!({"command":"dc-vault list mockalias --json", "shell":"brush"});
+        ex.apply_reasoning_prompt();
+        let prompt = ex.prepare_request()?.system_prompt.unwrap();
+        assert!(prompt.contains("Vault is unavailable on this worker; lock state unknown"));
+        assert!(prompt.contains("Skip dc-vault"));
+        assert!(prompt.contains("Restore reversible prerequisites"));
+        assert!(prompt.contains("never blindly replay"));
+        ex.remind_vault_guide("Bash", &query);
+        assert!(ex.pending_tool_load_reminders.is_empty());
         let denial = ex.recovery_denial("Bash", &query, "first").unwrap();
         assert!(denial.contains("VAULT_WORKER_ROUTE") && denial.contains("lock state unknown"));
         assert!(ex.vault_for_call("Bash", &query, Some("first")).is_none());
         let first = ex.recovery_reminder(1, &[], &[])?.unwrap();
-        assert!(first.contains("/vault") && first.contains("worker"));
+        assert!(first.contains("worker") && !first.contains("/vault"));
         assert!(!denial.contains("mockalias") && !first.contains("mockalias"));
         ex.record_anchored("call:first".into(), vec![first]);
         ex.recovery = Default::default();
@@ -357,7 +370,13 @@ mod tests {
         assert!(ex.recovery_denial("Bash", &query, "next").is_some());
         let next = ex.recovery_reminder(1, &[], &[])?.unwrap();
         assert!(next.contains("Do not ask for another unlock") && !next.contains("/vault"));
+        ex.vault_frontend = true;
+        ex.apply_reasoning_prompt();
+        assert!(!ex.execution_policy.contains("unavailable on this worker"));
+        ex.vault_frontend = false;
         ex.conv_id = Some("different-session".into());
+        ex.apply_reasoning_prompt();
+        assert!(!ex.execution_policy.contains("unavailable on this worker"));
         assert_eq!(ex.vault_context_fault(), Fault::VaultContext);
         ex.recovery = Default::default();
         ex.turn_context.clear();

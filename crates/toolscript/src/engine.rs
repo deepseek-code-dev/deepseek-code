@@ -488,7 +488,7 @@ fn classify_caught<'js>(caught: CaughtError<'js>, state: &HostState) -> ToolScri
     }
 }
 
-fn describe_thrown_value(value: &JsValue<'_>) -> String {
+pub(crate) fn describe_thrown_value(value: &JsValue<'_>) -> String {
     if value.is_null() {
         "null".to_owned()
     } else if value.is_undefined() {

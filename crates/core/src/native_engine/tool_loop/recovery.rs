@@ -56,7 +56,8 @@ impl Fault {
         match self {
             Self::SharedService => "Do not stop or restart the shared Browser service unless this session started it. No restart is needed to change the profile or display: in Browser, run `await browserUse.close({}); await browserUse.start({profile: \"NAME\"})`. When the user asks to close the browser, use `browserUse.close({closeBrowser: true})`. For a service this session started, run `dsb server stop` or `dsb server restart` without `--force`; dsb refuses while tasks are active, so close your own tasks first. If a service you did not start is stuck, start your own on another port (`dsb server start --port N`). Leave other controllers and profiles intact.",
             Self::VaultLocked => "Ask the user to unlock /vault locally before retrying. Stop Vault-dependent operations and wait for the user. Do not create a temporary Vault or run unrelated diagnostics. Never request plaintext credentials or switch shells to bypass the lock.",
-            Self::VaultContext | Self::VaultWorker => "Stop Vault-dependent operations and wait for the user. If the user already unlocked, report the access problem without asking again. Otherwise have them check /vault once in the same local terminal and submit a direct prompt. Do not bypass permissions, create a temporary Vault or ask for secrets.",
+            Self::VaultWorker => "This worker cannot use the Vault. Stop credential-dependent operations until an authorized local foreground turn. Do not retry, request an unlock, bypass permissions or ask for secrets. Continue independent work.",
+            Self::VaultContext => "Stop Vault-dependent operations and wait for the user. If the user already unlocked, report the access problem without asking again. Otherwise have them check /vault once in the same local terminal and submit a direct prompt. Do not bypass permissions, create a temporary Vault or ask for secrets.",
             Self::VaultTurn => "Do not ask the user to unlock the Vault: it is unlocked. Finish the work that does not need it, then ask the user to send any message here, such as \"continue\"; the Vault works in that turn. Do not create a temporary Vault, run unrelated diagnostics or ask for secrets.",
             Self::OutcomeUnknown => "The previous Browser action may have completed. Do not resubmit. Check the bound page with Browser({\"code\":\"return await page.evaluate(() => location.origin)\",\"ensure_page\":false}), then verify the business result without exposing secrets.",
             Self::BrowserBusy => "The Browser controller is busy. Check the existing task and wait for its owner; do not force a restart or replay a submission.",
@@ -483,9 +484,10 @@ impl ToolLoopExecutor {
         let context_seen = self.recovery.pending.iter().any(|f| f.is_vault_context())
             && self.turn_context.iter().any(|entry| {
                 entry.blocks.iter().any(|block| {
-                    block
-                        .lines()
-                        .any(|line| line == Fault::VaultContext.guidance())
+                    block.lines().any(|line| {
+                        line == Fault::VaultContext.guidance()
+                            || line == Fault::VaultWorker.guidance()
+                    })
                 })
             });
         let advice = |fault: &Fault| {

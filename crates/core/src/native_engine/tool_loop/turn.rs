@@ -731,9 +731,13 @@ impl ToolLoopExecutor {
             "# Execution Policy\n\
              - Handle the app's own confirmation dialogs directly for expected, authorized actions. \
              A dialog neither requires asking the user again nor grants more authority. Never bypass permissions or denials.\n\
+             - Authorization covers the requested action, not just one tool call. Restore reversible prerequisites (open the app, focus the intended window) yourself. If a tool confirms it stopped before submission with no other side effect, continue without asking again when the target and scope are unchanged and tool and skill rules allow it. Respect cancellation. If submission is uncertain, verify read-only; never blindly replay it.\n\
              - Use credentials for authorized work without printing them. Omit or mask secrets in URLs, log excerpts, tool output and replies; filter before display.\n\
              - For explanation-only requests, inspect read-only. Do not change or restart services just to answer a question.",
         );
+        if self.on_vaultless_worker() {
+            policy.push_str("\n- Vault is unavailable on this worker; lock state unknown. Skip dc-vault, credential references and unlock requests. Leave credential-dependent steps to an authorized local foreground turn. Never request plaintext secrets; continue independent work.");
+        }
         let confirm = self.permission_host_available
             && matches!(mode, AskPermissions | AcceptEdits | PlanMode);
         if matches!(mode, Auto | BypassPermissions) {

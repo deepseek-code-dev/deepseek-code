@@ -146,6 +146,22 @@ async fn isolated_linux_x11() {
         assert_eq!(diag["value"]["atspi_source"], "x11");
         let tree = run("return (await pair.getAXState({windowId:wins.find(w=>w.title==='Alpha').window_id})).rendered_tree").await;
         assert!(tree.as_str().unwrap().contains("Press-Alpha"));
+        rejected("await pair.activateWindow()", "bound windowId").await;
+        rejected(
+            &format!("await (await cua.getApp('{other}',{{windowId:wins[0].window_id}})).activateWindow()"),
+            "windowId",
+        )
+        .await;
+        let activated = run("const titles = [];
+             for (const title of ['Alpha','Beta']) {
+               const win = wins.find(w => w.title === title);
+               const bound = await cua.getApp(pair.app, {windowId:win.window_id});
+               if (!(await bound.activateWindow()).delivered) throw Error('not delivered');
+               titles.push((await bound.waitForAX(t => t.window_focused)).window_title);
+             }
+             return titles;")
+        .await;
+        assert_eq!(activated, json!(["Alpha", "Beta"]));
         return;
     }
     assert_eq!(
