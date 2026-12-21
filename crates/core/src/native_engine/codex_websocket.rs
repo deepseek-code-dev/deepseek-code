@@ -32,8 +32,8 @@ mod capability;
 use capability::{Endpoint, Probe};
 
 pub(super) const MAX_MESSAGE: usize = 64 * 1024 * 1024;
-// Allow the proxy's five-second first-event deadline to send its decline.
-const FIRST_EVENT: Duration = Duration::from_millis(5250);
+// Allow the proxy's 30-second first-event deadline to send its decline.
+const FIRST_EVENT: Duration = Duration::from_millis(30_500);
 const KEEP_ALIVE: Duration = Duration::from_secs(300);
 // Leave room for an in-flight response before the upstream's one-hour cutoff.
 const MAX_CONNECTION_AGE: Duration = Duration::from_secs(55 * 60);

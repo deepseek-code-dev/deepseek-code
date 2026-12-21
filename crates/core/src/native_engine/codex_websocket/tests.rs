@@ -965,7 +965,7 @@ async fn silence_is_bounded_even_with_telemetry() {
         "silent + POST: {elapsed:?}; cached POST: {:?}",
         next.elapsed()
     );
-    assert!((FIRST_EVENT..Duration::from_secs(6)).contains(&elapsed));
+    assert!((FIRST_EVENT..FIRST_EVENT + Duration::from_secs(1)).contains(&elapsed));
     assert!(next.elapsed() < Duration::from_secs(1));
     assert_eq!(server.log.lock().unwrap().gets.len(), 1);
 }

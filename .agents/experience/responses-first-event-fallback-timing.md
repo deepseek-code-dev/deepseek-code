@@ -5,7 +5,7 @@ description: Diagnose five-second delays with zero model retries by checking Web
 
 ## Symptom
 
-Responses calls finish with HTTP 200, a high cache hit rate and zero retries, yet some have an extra five seconds before the HTTP request starts. The final transport alone makes them look like ordinary HTTP calls.
+Responses calls finish with HTTP 200, a high cache hit rate and zero retries, yet some have an extra delay before the HTTP request starts: five seconds with the former deadlines, or approximately 30 seconds with the current 30-second proxy and 30.5-second DCL budgets. The final transport alone makes them look like ordinary HTTP calls.
 
 ## Cause
 
