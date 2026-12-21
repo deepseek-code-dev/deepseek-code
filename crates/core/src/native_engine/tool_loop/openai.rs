@@ -1241,11 +1241,13 @@ impl ToolLoopExecutor {
                     continue;
                 }
                 let report = can_continue.then(|| &full_text[round_text_start..]);
-                if let Some(handover) = match report {
+                let handover = match report {
                     Some(report) => self.operator_handover(Some(report)).await?,
                     None => None,
-                } {
-                    self.record_after_last_call(&handover);
+                };
+                if let Some(reminder) =
+                    handover.or_else(|| report.and_then(|_| self.deploy_record_reminder()))
+                {
                     conversation_messages.push(OpenAIMessage {
                         role: "assistant".into(),
                         content: assistant_content.unwrap_or(OpenAIContent::Text(String::new())),
@@ -1254,20 +1256,8 @@ impl ToolLoopExecutor {
                         reasoning_content: assistant_reasoning,
                         provider_content: assistant_provider_content,
                     });
-                    conversation_messages.push(rendering::openai_user_text(handover));
-                    stop_reason = None;
-                    continue;
-                }
-                if let Some(reminder) = can_continue.then(|| self.deploy_record_reminder()).flatten() {
-                    conversation_messages.push(OpenAIMessage {
-                        role: "assistant".into(),
-                        content: assistant_content.unwrap_or(OpenAIContent::Text(String::new())),
-                        tool_calls: None,
-                        tool_call_id: None,
-                        reasoning_content: assistant_reasoning,
-                        provider_content: assistant_provider_content,
-                    });
-                    conversation_messages.push(rendering::openai_user_text(reminder));
+                    self.anchor_response(step_request_id.as_deref(), conversation_messages.len());
+                    self.push_openai_reminder(&mut conversation_messages, reminder);
                     stop_reason = None;
                     continue;
                 }

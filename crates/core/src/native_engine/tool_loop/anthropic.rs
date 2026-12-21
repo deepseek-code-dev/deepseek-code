@@ -980,25 +980,19 @@ impl ToolLoopExecutor {
                     continue;
                 }
                 let report = can_continue.then(|| &full_text[round_text_start..]);
-                if let Some(handover) = match report {
+                let handover = match report {
                     Some(report) => self.operator_handover(Some(report)).await?,
                     None => None,
-                } {
-                    self.record_after_last_call(&handover);
+                };
+                if let Some(reminder) =
+                    handover.or_else(|| report.and_then(|_| self.deploy_record_reminder()))
+                {
                     conversation_messages.push(AnthropicMessage {
                         role: "assistant".into(),
                         content: AnthropicContent::Blocks(assistant_blocks),
                     });
-                    append_anthropic_user_reminder(&mut conversation_messages, handover);
-                    stop_reason = None;
-                    continue;
-                }
-                if let Some(reminder) = can_continue.then(|| self.deploy_record_reminder()).flatten() {
-                    conversation_messages.push(AnthropicMessage {
-                        role: "assistant".into(),
-                        content: AnthropicContent::Blocks(assistant_blocks),
-                    });
-                    append_anthropic_user_reminder(&mut conversation_messages, reminder);
+                    self.anchor_response(step_request_id.as_deref(), conversation_messages.len());
+                    self.push_anthropic_reminder(&mut conversation_messages, reminder);
                     stop_reason = None;
                     continue;
                 }

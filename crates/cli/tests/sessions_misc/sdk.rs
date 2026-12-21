@@ -3316,6 +3316,61 @@ async fn sdk_cli_resumes_a_searched_tool_in_the_responses_protocol() {
 }
 
 #[tokio::test]
+async fn responses_resume_preserves_answer_reminder_and_followup_tool_prefix() {
+    let root = tempfile::tempdir().unwrap();
+    let server = ResponsesServer::scripted(|step| match step {
+        // Short circuit before ssh: exercise deployment detection without network access.
+        1 => responses_tool_call(
+            "deploy",
+            "Bash",
+            json!({"command":"true || ssh fixture 'opkg install fixture'"}),
+        ),
+        2 => responses_text("Initial deployment answer"),
+        3 => responses_tool_call("check", "Bash", json!({"command":"printf verified"})),
+        4 => responses_text("Supplement only"),
+        _ => responses_text("Done"),
+    })
+    .await;
+    write_responses_provider(root.path(), &server.url);
+    let mut args = vec![
+        "--permission-mode",
+        "bypass",
+        "--provider",
+        "responses-fixture",
+        "--model",
+        "fixture-model",
+    ];
+    let mut client = Client::start_configured(root.path(), &args);
+    client.send(user("Deploy the fixture")).await;
+    let result = client.result().await;
+    assert_eq!(result["is_error"], false, "{result}");
+    assert!(client.finish().await.0.success());
+
+    args.extend(["--resume", result["session_id"].as_str().unwrap()]);
+    let mut client = Client::start_configured(root.path(), &args);
+    client.send(user("Continue")).await;
+    assert_eq!(client.result().await["is_error"], false);
+    assert!(client.finish().await.0.success());
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    let sent = requests[3]["input"].as_array().unwrap();
+    let next = requests[4]["input"].as_array().unwrap();
+    let reminder = sent
+        .iter()
+        .position(|row| row.to_string().contains("no deployment record was updated"))
+        .unwrap();
+    assert!(sent[reminder - 1]
+        .to_string()
+        .contains("Initial deployment answer"));
+    assert_eq!(sent[reminder + 1]["type"], "function_call");
+    assert!(next.len() > sent.len());
+    for (i, item) in sent.iter().enumerate() {
+        assert_eq!(item, &next[i], "Responses changed prefix at {i}");
+    }
+    assert!(next[sent.len()].to_string().contains("Supplement only"));
+}
+
+#[tokio::test]
 async fn responses_offline_browser_loads_with_binding_hint() {
     let root = tempfile::tempdir().unwrap();
     let server = ResponsesServer::scripted(|step| match step {

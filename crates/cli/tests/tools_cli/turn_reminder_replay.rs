@@ -68,13 +68,22 @@ async fn respond(
     State(state): State<Arc<Fixture>>,
     Json(body): Json<Value>,
 ) -> impl axum::response::IntoResponse {
+    let deployment = body["messages"].to_string().contains("deploy fixture");
     let index = {
         let mut requests = state.requests.lock().unwrap();
         requests.push(body);
         requests.len() - 1
     };
-    let calls: &[(&str, &str)] = if index == 0 {
-        &[("replay-call-0", "ls"), ("replay-call-1", "cat file.txt")]
+    let calls: &[(&str, &str)] = if index == 0 && deployment {
+        &[(
+            "fixture-install",
+            "true || ssh fixture 'opkg install fixture'",
+        )]
+    } else if index == 0 {
+        &[
+            ("replay-call-0", "printf a > out.txt"),
+            ("replay-call-1", "cat file.txt"),
+        ]
     } else {
         &[]
     };
@@ -215,6 +224,31 @@ fn mentions_reminder(rows: &[Value]) -> bool {
         row.to_string()
             .contains("split shell work across several Bash calls")
     })
+}
+
+#[tokio::test]
+async fn post_answer_reminder_stays_between_replies_after_resume() {
+    for format in ["openai", "anthropic"] {
+        let env = start(format).await;
+        let first = run(&env, "deploy fixture", &[]).await;
+        let session = session_id(&first);
+        run(&env, "Follow up", &["--resume", &session]).await;
+        let requests = env.fixture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4, "{format}");
+        let sent = history(format, &requests[2]);
+        let next = history(format, &requests[3]);
+        let n = sent.len();
+        assert!(sent[n - 2].to_string().contains("Reply 1"));
+        assert!(sent[n - 1]
+            .to_string()
+            .contains("no deployment record was updated"));
+        assert!(next.len() > n, "{format}");
+        for (index, row) in sent.iter().enumerate() {
+            assert_eq!(row, &next[index], "{format} changed prefix at {index}");
+        }
+        assert!(next[n].to_string().contains("Reply 2"));
+        assert!(!next[n].to_string().contains("Reply 1"));
+    }
 }
 
 #[tokio::test]

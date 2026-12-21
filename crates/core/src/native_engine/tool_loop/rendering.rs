@@ -199,12 +199,12 @@ impl ToolLoopExecutor {
             .map(|(key, _)| key.clone())
     }
 
-    /// Saves a message that follows the model's text. Replay puts it behind the
-    /// last recorded call, the closest position an anchor can name.
-    pub(super) fn record_after_last_call(&mut self, text: &str) {
-        if let Some((key, _)) = self.reminder_anchor.clone() {
-            self.record_anchored(key, vec![text.to_owned()]);
-        }
+    /// A text answer can be followed by another request in the same segment.
+    /// Both the reminder and any subsequent notices follow that answer.
+    pub(super) fn anchor_response(&mut self, request: Option<&str>, window_len: usize) {
+        let key =
+            request.map(|id| format!("{}{id}", crate::services::turn_context::AFTER_RESPONSE));
+        self.anchor_reminders(key, window_len);
     }
 
     /// Sends a host reminder as its own user message and records it for replay.
@@ -283,9 +283,12 @@ impl ToolLoopExecutor {
         goals: bool,
         push: impl Fn(&mut Vec<M>, String, bool),
     ) -> Vec<M> {
-        use crate::services::turn_context::{user_anchor, AFTER_CALL, AFTER_DELIVERY, AFTER_MESSAGE};
+        use crate::services::turn_context::{
+            user_anchor, AFTER_CALL, AFTER_DELIVERY, AFTER_MESSAGE, AFTER_RESPONSE,
+        };
         if !self.turn_context.iter().any(|entry| {
             entry.key.starts_with(AFTER_CALL)
+                || entry.key.starts_with(AFTER_RESPONSE)
                 || entry.key.starts_with(AFTER_MESSAGE)
                 || entry.key.starts_with(AFTER_DELIVERY)
                 || (goals && entry.key.starts_with(GOAL_ANCHOR))
@@ -306,6 +309,9 @@ impl ToolLoopExecutor {
             let Some(row) = rows.next() else { break };
             out.push(row);
             let mut keys = Vec::new();
+            if let Some(id) = msg["_response_id"].as_str() {
+                keys.push(format!("{AFTER_RESPONSE}{id}"));
+            }
             if let Some(id) = msg["tool_call_id"].as_str() {
                 keys.push(format!("{AFTER_CALL}{id}"));
             }

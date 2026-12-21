@@ -456,6 +456,12 @@ struct ModelRequestStep {
     provider_output: Option<Value>,
 }
 
+// A host may join text deltas directly or separate replies with a blank line.
+fn after_step<'a>(tail: &'a str, text: &str) -> Option<&'a str> {
+    tail.strip_prefix(text)
+        .or_else(|| tail.strip_prefix("\n\n")?.strip_prefix(text))
+}
+
 /// New envelopes carry the complete native output. Older ones carry only replayable reasoning.
 pub(crate) fn valid_trajectory_provider_output(value: &Value) -> bool {
     if value["api"] != "openai-responses"
@@ -803,9 +809,20 @@ pub(crate) fn replay_rows(
         let mut final_step_provider_output: Option<Value> = None;
         if message.role == "assistant" {
             let steps = load_model_request_steps(conn, &message.id)?;
-            if !calls.is_empty() {
+            // A host continuation can put a complete answer *before* later tools
+            // or another answer in one stored segment. Only split exact, unedited
+            // text. Each response keeps its own native items and reasoning.
+            let last = steps.len().saturating_sub(1);
+            let split = include_provenance
+                && steps[..last]
+                    .iter()
+                    .any(|s| s.calls.is_empty() && !s.text.is_empty())
+                && steps.iter().try_fold(message.content.as_str(), |tail, s| {
+                    after_step(tail, &s.text)
+                }) == Some("");
+            if !calls.is_empty() || split {
                 let mut remaining = calls;
-                for step in steps {
+                for (index, step) in steps.into_iter().enumerate() {
                     let mut step_calls = Vec::new();
                     // Priority 1: exact `request_id` link from `tool_calls.request_id`.
                     // Preserve `step.calls` (`provider_call_id` / `id`) order first, then
@@ -870,10 +887,7 @@ pub(crate) fn replay_rows(
                         final_step_provider_output = None;
                         // Hosts keep either joined text deltas or paragraphs in
                         // the segment. Count only text this step actually emits.
-                        segment_tail = segment_tail.and_then(|tail| {
-                            tail.strip_prefix(&step.text)
-                                .or_else(|| tail.strip_prefix("\n\n")?.strip_prefix(&step.text))
-                        });
+                        segment_tail = segment_tail.and_then(|tail| after_step(tail, &step.text));
                         if emit_tool_step(
                             conn,
                             id,
@@ -886,6 +900,27 @@ pub(crate) fn replay_rows(
                         )? {
                             thinking_replayed = true;
                         }
+                    } else if split
+                        && index < last
+                        && step.calls.is_empty()
+                        && !step.text.is_empty()
+                    {
+                        segment_tail = segment_tail.and_then(|tail| after_step(tail, &step.text));
+                        let content = match format {
+                            ApiFormat::Anthropic => json!([{"type":"text", "text":step.text}]),
+                            ApiFormat::OpenAI => json!(step.text),
+                        };
+                        let mut row = json!({"role":"assistant", "content":content, "_response_id":step.request_id});
+                        if matches!(format, ApiFormat::OpenAI) {
+                            if let Some(reasoning) = step.thinking {
+                                thinking_replayed = true;
+                                row["reasoning_content"] = json!(reasoning);
+                            }
+                            if let Some(native) = step.provider_output {
+                                row["provider_content"] = native;
+                            }
+                        }
+                        history.push(row);
                     } else {
                         ended_on_tool_step = false;
                         final_step_thinking = step.thinking;

@@ -626,6 +626,40 @@ async fn gpt_adds_and_updates_session_memory_with_only_apply_patch() {
 }
 
 #[tokio::test]
+async fn gpt_deployment_record_acknowledges_only_a_successful_managed_save() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let file = data.join("data/memory/deploy/fixture.md");
+    let patch = format!(
+        "*** Begin Patch\n*** Add File: {}\n+---\n+name: Fixture\n+description: Local fixture\n+metadata:\n+  type: reference\n+---\n+Saved endpoint\n*** End Patch",
+        file.display()
+    );
+    let (mock, base, _server) = serve(
+        "openai",
+        vec![
+            ("Read", json!({"file_path":file.with_file_name("MEMORY.md")})),
+            (
+                "Bash",
+                json!({"command":"true || ssh fixture 'opkg install fixture'"}),
+            ),
+            ("ApplyPatch", json!({"patch":patch})),
+        ],
+    )
+    .await;
+    let mut command = cli_command(&data, root.path(), &base, "openai", "bypass", "gpt-5");
+    command.args(["--", "Save the deployment record."]);
+    finish(command).await;
+    let requests = mock.requests.lock().unwrap();
+    assert!(std::fs::read_to_string(file)
+        .unwrap()
+        .contains("Saved endpoint"));
+    assert_eq!(requests.len(), 4, "no extra request after the answer");
+    assert!(!requests[3]
+        .to_string()
+        .contains("no deployment record was updated"));
+}
+
+#[tokio::test]
 async fn gpt_deployment_memory_is_shared_across_projects_only_on_explicit_read() {
     use std::fs;
 

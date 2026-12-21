@@ -950,7 +950,10 @@ impl ToolLoopExecutor {
                     self.memory_read_only(),
                 );
                 return CallStep::Finished(match result {
-                    Ok(value) => (tool_input.clone(), value.to_string(), false),
+                    Ok(value) => {
+                        self.deploy_record.observe_memory_receipt(&value);
+                        (tool_input.clone(), value.to_string(), false)
+                    }
                     Err(error) => (tool_input.clone(), format!("Memory error: {error:#}"), true),
                 });
             }

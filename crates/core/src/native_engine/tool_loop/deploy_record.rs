@@ -69,22 +69,19 @@ fn lasting_change(name: &str, input: &Value) -> bool {
         || (remote && PACKAGES.is_match(&text))
 }
 
-fn writes_record(name: &str, input: &Value) -> bool {
-    (name == "Bash" || crate::permissions::PermissionManager::is_file_edit_tool(name))
-        && input
-            .to_string()
-            .replace("\\\\", "/")
-            .contains("memory/deploy/")
-}
-
 impl DeployRecord {
-    pub(super) fn observe(&mut self, name: &str, input: &Value, ok: bool) {
-        if !ok {
-            return;
-        }
-        if writes_record(name, input) {
+    /// Trust the scope resolved by the memory store, not paths in tool arguments.
+    pub(super) fn observe_memory_receipt(&mut self, receipt: &Value) {
+        if receipt["scope"] == "deploy"
+            && receipt["success"] == true
+            && receipt["saved"].is_string()
+        {
             self.changed = None;
-        } else if lasting_change(name, input) {
+        }
+    }
+
+    pub(super) fn observe(&mut self, name: &str, input: &Value, ok: bool) {
+        if ok && lasting_change(name, input) {
             let text = input["description"].as_str().or(input["command"].as_str());
             self.changed = text.map(|text| {
                 let line = text.lines().next().unwrap_or_default();
@@ -105,9 +102,7 @@ impl DeployRecord {
 impl ToolLoopExecutor {
     pub(super) fn deploy_record_reminder(&mut self) -> Option<String> {
         self.session_reminders.deploy_memory_location.as_ref()?;
-        let reminder = self.deploy_record.take()?;
-        self.record_after_last_call(&reminder);
-        Some(reminder)
+        self.deploy_record.take()
     }
 }
 
@@ -162,16 +157,28 @@ mod tests {
         state.observe("SSH", &install, true);
         state.observe("Write", &record, false);
         state.observe("Read", &record, true);
+        state.observe(
+            "Bash",
+            &json!({"command":"cat /d/data/memory/deploy/MEMORY.md"}),
+            true,
+        );
+        state.observe_memory_receipt(&json!({"scope":"deploy","success":true,"content":"index"}));
+        state
+            .observe_memory_receipt(&json!({"scope":"project","success":true,"saved":"router.md"}));
+        state
+            .observe_memory_receipt(&json!({"scope":"deploy","success":false,"saved":"router.md"}));
         assert!(state.take().unwrap().contains("(last: Install OpenSSH)"));
         state.observe("SSH", &install, true);
         assert_eq!(state.take(), None);
 
         let mut state = DeployRecord::default();
-        state.observe("Write", &record, true);
+        let receipt = json!({"scope":"deploy","success":true,"saved":"router.md"});
+        state.observe_memory_receipt(&receipt);
         state.observe("SSH", &install, true);
-        state.observe("Write", &record, true);
+        assert!(state.changed.is_some());
+        state.observe_memory_receipt(&receipt);
         assert_eq!(state.take(), None);
-        let windows = json!({"file_path": "C:\\d\\data\\memory\\deploy\\router.md"});
-        assert!(writes_record("Edit", &windows));
+        state.observe("SSH", &install, true);
+        assert!(state.take().is_some());
     }
 }

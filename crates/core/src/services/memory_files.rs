@@ -1116,7 +1116,7 @@ impl FileMemory {
             ));
         }
         Ok(
-            json!({"success":true,"saved":filename,"version":version,"content":content,"file_change":change}),
+            json!({"success":true,"scope":scope,"saved":filename,"version":version,"content":content,"file_change":change}),
         )
     }
 }
@@ -1879,12 +1879,16 @@ mod tests {
         assert!(memory.tool("Write", &input, &entry, true).is_err());
         assert!(!path.exists());
         let receipt = memory.tool("Write", &input, &entry, false)?;
+        assert_eq!(receipt["scope"], "deploy");
         assert!(receipt["content"]
             .as_str()
             .unwrap()
             .ends_with(INDEX_UPDATED));
         let edit = json!({"file_path":path,"old_string":"api-v1","new_string":"api-v2"});
-        memory.tool("Edit", &edit, &entry, false)?;
+        assert_eq!(
+            memory.tool("Edit", &edit, &entry, false)?["scope"],
+            "deploy"
+        );
         let saved = std::fs::read_to_string(&index)?;
         assert_eq!(saved.matches("api-local.md").count(), 1);
         let frozen = prompt::Admission::session(session)?
@@ -1920,7 +1924,7 @@ mod tests {
         assert!(!file.exists());
         let p = file.display();
         let add = format!("*** Add File: {p}\n+---\n+name: Service\n+description: Local service\n+metadata:\n+  type: reference\n+---\n+v1");
-        patch(&add)?;
+        assert_eq!(patch(&add)?["scope"], "deploy");
         let original = std::fs::read_to_string(&file)?;
         let original_index = std::fs::read(&index)?;
         for body in [

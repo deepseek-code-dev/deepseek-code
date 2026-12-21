@@ -106,7 +106,9 @@ pub(super) fn append_anthropic_user_reminder(messages: &mut Vec<AnthropicMessage
     }
     messages.push(AnthropicMessage {
         role: "user".into(),
-        content: AnthropicContent::Text(reminder),
+        // The cache breakpoint turns trailing strings into blocks. Keep that
+        // shape after the breakpoint moves to the next request's last row.
+        content: AnthropicContent::Blocks(vec![ContentBlock::Text { text: reminder }]),
     });
 }
 
