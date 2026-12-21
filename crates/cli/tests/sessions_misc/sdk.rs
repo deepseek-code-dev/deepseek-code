@@ -3316,6 +3316,99 @@ async fn sdk_cli_resumes_a_searched_tool_in_the_responses_protocol() {
 }
 
 #[tokio::test]
+async fn responses_resume_keeps_reminders_after_their_parallel_tool_batch() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("second.txt"), "another fixture").unwrap();
+    let server = ResponsesServer::scripted(|step| {
+        if step > 2 {
+            return responses_text("Done");
+        }
+        // The first reply earns Read coaching at Grep_2. In the next reply
+        // the provider reuses that ID, but Grep_3 still needs its output.
+        let calls = [
+            ("Read_0", "Read", json!({"file_path":"fixture.txt"})),
+            ("Read_1", "Read", json!({"file_path":"second.txt"})),
+            (
+                "Grep_2",
+                "Grep",
+                json!({"path":"fixture.txt","pattern":"SDK"}),
+            ),
+            (
+                "Grep_3",
+                "Grep",
+                json!({"path":"second.txt","pattern":"fixture"}),
+            ),
+        ];
+        let mut output = Vec::new();
+        let mut stream = String::new();
+        for (i, (id, name, args)) in calls.iter().take(step + 2).enumerate() {
+            let item = json!({"type":"function_call", "id":format!("fc-{step}-{i}"),
+                "call_id":id, "name":name, "arguments":args.to_string()});
+            stream += &responses_frame(json!({"type":"response.output_item.done",
+                "output_index":i, "item":item}));
+            output.push(item);
+        }
+        stream += &responses_frame(json!({"type":"response.completed","response":{
+            "id":format!("r-{step}"),"model":"fixture-model","status":"completed","output":output,
+            "usage":{"input_tokens":20,"output_tokens":10,"total_tokens":30}}}));
+        stream
+    })
+    .await;
+    write_responses_provider(root.path(), &server.url);
+    let mut args = vec![
+        "--permission-mode",
+        "bypass",
+        "--provider",
+        "responses-fixture",
+        "--model",
+        "fixture-model",
+    ];
+    let mut client = Client::start_configured(root.path(), &args);
+    client.send(user("Inspect both fixtures")).await;
+    let result = client.result().await;
+    assert_eq!(result["is_error"], false, "{result}");
+    assert!(client.finish().await.0.success());
+    args.extend(["--resume", result["session_id"].as_str().unwrap()]);
+    let mut client = Client::start_configured(root.path(), &args);
+    client.send(user("Continue")).await;
+    assert_eq!(client.result().await["is_error"], false);
+    assert!(client.finish().await.0.success());
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    let sent = requests[2]["input"].as_array().unwrap();
+    let resumed = requests[3]["input"].as_array().unwrap();
+    for rows in [sent, resumed] {
+        let last = rows
+            .iter()
+            .rposition(|r| r["type"] == "function_call")
+            .unwrap();
+        for (i, id) in ["Read_0", "Read_1", "Grep_2", "Grep_3"].iter().enumerate() {
+            let result = &rows[last + 1 + i];
+            assert_eq!(
+                result["type"], "function_call_output",
+                "expected {id}, got {result}"
+            );
+            assert_eq!(result["call_id"], *id);
+        }
+        let mut coaching = rows.iter().filter(|r| {
+            r["role"] == "user"
+                && r.to_string()
+                    .contains("Read multiple files in a single `Read` call")
+        });
+        let first_end = rows
+            .iter()
+            .position(|r| r["type"] == "function_call_output" && r["call_id"] == "Grep_2")
+            .unwrap();
+        assert_eq!(coaching.next(), Some(&rows[first_end + 1]));
+        assert!(coaching.next().is_none());
+    }
+    for (i, item) in sent.iter().enumerate() {
+        assert_eq!(item, &resumed[i], "Responses changed prefix at {i}");
+    }
+}
+
+#[tokio::test]
 async fn responses_resume_preserves_answer_reminder_and_followup_tool_prefix() {
     let root = tempfile::tempdir().unwrap();
     let server = ResponsesServer::scripted(|step| match step {

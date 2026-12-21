@@ -623,6 +623,7 @@ fn emit_tool_step(
     step_thinking: Option<&str>,
     step_text: &str,
     step_provider_output: Option<&Value>,
+    response_id: Option<&str>,
     history: &mut Vec<Value>,
 ) -> Result<bool> {
     let mut thinking_replayed = false;
@@ -661,12 +662,6 @@ fn emit_tool_step(
                     "content": tool.text.as_deref().unwrap_or(message_repo::UNFINISHED_TOOL_RESULT)
                 })));
             }
-            for tool in step_calls {
-                if let Some(note) = message_repo::tool_call_note(conn, &tool.id)? {
-                    history
-                        .push(json!({"role": "user", "content": note, "origin": "approval_note"}));
-                }
-            }
         }
         ApiFormat::Anthropic => {
             let mut blocks = Vec::new();
@@ -703,6 +698,18 @@ fn emit_tool_step(
                 }
             }
             history.push(json!({"role": "user", "content": results, "origin": "tool_result"}));
+        }
+    }
+    // The local request owns the entire exchange. Its reminders precede
+    // subsequent user input, never any of the response's tool results.
+    if let (Some(id), Some(last)) = (response_id, history.last_mut()) {
+        last["_response_id"] = json!(id);
+    }
+    if matches!(format, ApiFormat::OpenAI) {
+        for tool in step_calls {
+            if let Some(note) = message_repo::tool_call_note(conn, &tool.id)? {
+                history.push(json!({"role": "user", "content": note, "origin": "approval_note"}));
+            }
         }
     }
     for tool in step_calls {
@@ -898,6 +905,7 @@ pub(crate) fn replay_rows(
                             step.thinking.as_deref(),
                             &step.text,
                             step.provider_output.as_ref(),
+                            include_provenance.then_some(step.request_id.as_str()),
                             &mut history,
                         )? {
                             thinking_replayed = true;
@@ -958,6 +966,7 @@ pub(crate) fn replay_rows(
                         &remaining,
                         fallback_thinking,
                         "",
+                        None,
                         None,
                         &mut history,
                     )? {

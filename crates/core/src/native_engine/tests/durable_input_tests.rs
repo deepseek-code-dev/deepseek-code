@@ -74,6 +74,87 @@ fn live_inputs_record_only_sampled_deliveries_and_explicit_failures() -> Result<
 }
 
 #[test]
+fn legacy_reminders_wait_for_all_parallel_tool_outputs() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut executor, _events, _) =
+        auto_permission_tests::executor(root.path(), "http://127.0.0.1:1");
+    let ids = ["Read_0", "Read_1", "Grep_2", "Grep_3"];
+    let calls = ids.map(|id| {
+        let name = id.split('_').next().unwrap();
+        json!({"type":"function","id":id,"function":{"name":name,"arguments":"{}"}})
+    });
+    executor.messages = vec![json!({"role":"assistant","content":"","tool_calls":calls})];
+    executor.messages.extend(
+        ids.map(|id| json!({"role":"tool","tool_call_id":id,"content":format!("result {id}")})),
+    );
+    executor
+        .messages
+        .push(json!({"role":"user","content":"Continue"}));
+    let reminder = "<system-reminder>Read multiple files in a single `Read` call</system-reminder>";
+    executor.record_anchored("after-call:Grep_2".into(), vec![reminder.into()]);
+    executor.record_anchored("after-call:Grep_3".into(), vec!["second notice".into()]);
+
+    let rows = json!(executor.build_openai_messages()?);
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(rows[i + 1]["tool_call_id"], *id, "{}", rows[i + 1]);
+        assert_eq!(rows[i + 1]["content"], format!("result {id}"));
+    }
+    assert_eq!(rows[5]["role"], "user");
+    assert_eq!(rows[5]["content"], reminder);
+    assert_eq!(rows[6]["content"], "second notice");
+    assert_eq!(rows[7]["content"], "Continue");
+
+    // When the wire ID was also a real batch end, replay there only.
+    executor.messages.splice(
+        ..0,
+        [
+            json!({"role":"assistant","content":"","tool_calls":[calls[2]]}),
+            json!({"role":"tool","tool_call_id":"Grep_2","content":"earlier"}),
+        ],
+    );
+    let rows = json!(executor.build_openai_messages()?);
+    assert_eq!(rows[2]["content"], reminder);
+    assert_eq!(rows[7]["tool_call_id"], "Grep_3");
+    assert_eq!(rows[8]["content"], "second notice");
+    assert_eq!(rows[9]["content"], "Continue");
+
+    // Anthropic stores a batch in a single user row, even across a switch.
+    executor.messages = vec![json!({"role":"user","content":[
+        {"type":"tool_result","tool_use_id":"Grep_2","content":"2"},
+        {"type":"tool_result","tool_use_id":"Grep_3","content":"3"}
+    ]})];
+    let rows = json!(executor.build_anthropic_messages()?);
+    assert_eq!(rows[0]["content"][1]["tool_use_id"], "Grep_3");
+    assert_eq!(rows[0]["content"][2]["text"], reminder);
+    assert_eq!(rows[0]["content"][3]["text"], "second notice");
+    Ok(())
+}
+
+#[test]
+fn batch_reminders_are_scoped_to_the_response_even_when_tail_ids_repeat() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut executor, _events, _) =
+        auto_permission_tests::executor(root.path(), "http://127.0.0.1:1");
+    executor.messages.clear();
+    for request in ["first", "second"] {
+        executor.messages.extend([
+            json!({"role":"assistant","content":"","tool_calls":[
+                {"id":"Grep_2","type":"function","function":{"name":"Grep","arguments":"{}"}}
+            ]}),
+            json!({"role":"tool","tool_call_id":"Grep_2","content":"ok","_response_id":request}),
+        ]);
+    }
+    let mut live = executor.build_openai_messages()?;
+    executor.anchor_response(Some("second"), live.len());
+    executor.push_openai_reminder(&mut live, "second batch only".into());
+    let replay = json!(executor.build_openai_messages()?);
+    assert_eq!(replay, json!(live));
+    assert_eq!(replay[4]["content"], "second batch only");
+    assert!(replay[3].get("_response_id").is_none());
+    Ok(())
+}
+
+#[test]
 fn reminder_follows_the_last_delivery_without_leaking_across_cuts() {
     let root = tempfile::tempdir().unwrap();
     let (mut executor, _events, _) =

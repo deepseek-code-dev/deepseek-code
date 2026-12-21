@@ -140,10 +140,9 @@ pub(crate) fn replay_at(
     Ok((index, saved))
 }
 
-/// Key prefix for host reminders sent right after a tool batch. The rest of the
-/// key is the wire id of the batch's last call.
+/// Legacy batch anchor: a provider call ID, which can recur in other responses.
 pub const AFTER_CALL: &str = "after-call:";
-/// A host reminder after a text response, keyed by the local model request id.
+/// After a text answer or its complete tool batch, keyed by local model request ID.
 pub const AFTER_RESPONSE: &str = "after-response:";
 /// Key prefix for host reminders sent right after a user message, by its id.
 pub const AFTER_MESSAGE: &str = "after-message:";

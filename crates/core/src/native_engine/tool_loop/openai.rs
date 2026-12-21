@@ -1139,14 +1139,8 @@ impl ToolLoopExecutor {
                     provider_content: assistant_provider_content,
                 });
 
-                let batch_anchor = tool_results
-                    .last()
-                    .and_then(|message| message.tool_call_id.as_deref())
-                    .map(|id| format!("{}{id}", crate::services::turn_context::AFTER_CALL));
-                for tool_result_msg in tool_results {
-                    conversation_messages.push(tool_result_msg);
-                }
-                self.anchor_reminders(batch_anchor, conversation_messages.len());
+                conversation_messages.extend(tool_results);
+                self.anchor_response(step_request_id.as_deref(), conversation_messages.len());
                 if !tool_images.is_empty() {
                     conversation_messages.push(OpenAIMessage {
                         role: "user".into(),

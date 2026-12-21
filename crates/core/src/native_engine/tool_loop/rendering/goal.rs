@@ -71,17 +71,27 @@ impl ToolLoopExecutor {
 
     // Preserve ordering with other reminders on the same anchor. Only the
     // dedicated host key, never a match on user or tool text, grants the role.
+    pub(super) fn host_entries(
+        &self,
+        goals: bool,
+    ) -> impl Iterator<Item = (&str, &[String], bool)> {
+        self.turn_context.iter().filter_map(move |entry| {
+            let (key, goal) = match entry.key.strip_prefix(GOAL_ANCHOR) {
+                Some(key) if goals => (key, true),
+                Some(_) => return None,
+                None => (entry.key.as_str(), false),
+            };
+            Some((key, entry.blocks.as_slice(), goal))
+        })
+    }
+
     pub(super) fn host_blocks<'a>(
         &'a self,
         key: &'a str,
         goals: bool,
     ) -> impl Iterator<Item = (String, bool)> + 'a {
-        self.turn_context
-            .iter()
-            .filter_map(move |entry| {
-                let goal = goals && entry.key.strip_prefix(GOAL_ANCHOR) == Some(key);
-                (goal || entry.key == key).then_some((&entry.blocks, goal))
-            })
-            .flat_map(|(blocks, goal)| blocks.iter().cloned().map(move |text| (text, goal)))
+        self.host_entries(goals)
+            .filter(move |(anchor, _, _)| *anchor == key)
+            .flat_map(|(_, blocks, goal)| blocks.iter().cloned().map(move |text| (text, goal)))
     }
 }

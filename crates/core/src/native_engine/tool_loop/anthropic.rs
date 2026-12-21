@@ -929,19 +929,11 @@ impl ToolLoopExecutor {
 
                 // All results for one assistant turn belong in a single user
                 // message; the host reminders follow them inside it.
-                let batch_anchor = tool_results
-                    .iter()
-                    .rev()
-                    .find_map(|block| match block {
-                        ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.clone()),
-                        _ => None,
-                    })
-                    .map(|id| format!("{}{id}", crate::services::turn_context::AFTER_CALL));
                 conversation_messages.push(AnthropicMessage {
                     role: "user".to_string(),
                     content: AnthropicContent::Blocks(tool_results),
                 });
-                self.anchor_reminders(batch_anchor, conversation_messages.len());
+                self.anchor_response(step_request_id.as_deref(), conversation_messages.len());
                 for reminder in reminders {
                     self.push_anthropic_reminder(&mut conversation_messages, reminder);
                 }

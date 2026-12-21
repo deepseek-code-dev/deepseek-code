@@ -12,6 +12,41 @@ fn compact_now(percent: u64, used: u64, window: u64, limit: &str) -> String {
 /// Follows a message the user typed while the model was working.
 pub(in crate::native_engine) const MID_TURN_INPUT: &str = "<system-reminder>\nThe user sent the message above while you were still working on an earlier request. Unless it cancels or changes that request, do both: your reply must also answer the earlier request. The user sees only the text you write, so state anything you found but have not told them yet.\n</system-reminder>";
 
+/// Old anchors name the final provider call, not a unique request. Prefer
+/// the first batch ending in that ID. If the saved order changed, still
+/// place the reminder at the end of the batch containing the result.
+fn legacy_batch_ends(messages: &[Value]) -> HashMap<&str, usize> {
+    let mut ends = HashMap::new();
+    let mut fallback = HashMap::new();
+    let mut batch = Vec::new();
+    for (i, msg) in messages.iter().enumerate() {
+        if msg["role"] == "tool" {
+            batch.extend(msg["tool_call_id"].as_str());
+            if messages
+                .get(i + 1)
+                .is_some_and(|next| next["role"] == "tool")
+            {
+                continue;
+            }
+        } else if let Some(blocks) = msg["content"].as_array() {
+            batch.extend(
+                blocks
+                    .iter()
+                    .filter(|block| block["type"] == "tool_result")
+                    .filter_map(|block| block["tool_use_id"].as_str()),
+            );
+        }
+        if let Some(last) = batch.pop() {
+            ends.entry(last).or_insert(i);
+        }
+        for id in batch.drain(..) {
+            fallback.entry(id).or_insert(i);
+        }
+    }
+    fallback.extend(ends);
+    fallback
+}
+
 impl ToolLoopExecutor {
     /// Split before restoring archived ToolLoad results. Memory receipts, Git
     /// and invoked skills belong to a particular window, not the session.
@@ -199,8 +234,8 @@ impl ToolLoopExecutor {
             .map(|(key, _)| key.clone())
     }
 
-    /// A text answer can be followed by another request in the same segment.
-    /// Both the reminder and any subsequent notices follow that answer.
+    /// Anchor after the answer or *all* its tool results. A provider call ID
+    /// need only be unique within a single response, not across the session.
     pub(super) fn anchor_response(&mut self, request: Option<&str>, window_len: usize) {
         let key =
             request.map(|id| format!("{}{id}", crate::services::turn_context::AFTER_RESPONSE));
@@ -295,9 +330,35 @@ impl ToolLoopExecutor {
         }) {
             return built;
         }
+        let mut anchors = HashMap::new();
+        for (i, msg) in messages.iter().enumerate() {
+            if let Some(id) = msg["_response_id"].as_str() {
+                anchors.insert(format!("{AFTER_RESPONSE}{id}"), i);
+            }
+            if let Some(key) = user_anchor(messages, msg) {
+                anchors.insert(key, i);
+            }
+        }
+        // Resolve in record order when several keys land on the same row.
+        let mut legacy = None;
+        let mut after = HashMap::new();
+        for (key, blocks, goal) in self.host_entries(goals) {
+            let target = match key.strip_prefix(AFTER_CALL) {
+                Some(id) => legacy
+                    .get_or_insert_with(|| legacy_batch_ends(messages))
+                    .get(id),
+                None => anchors.get(key),
+            };
+            if let Some(&index) = target {
+                after
+                    .entry(index)
+                    .or_insert_with(Vec::new)
+                    .push((blocks, goal));
+            }
+        }
         let mut out = Vec::with_capacity(built.len());
         let mut rows = built.into_iter();
-        for msg in messages {
+        for (i, msg) in messages.iter().enumerate() {
             // The encoders skip exactly these rows.
             let encoded = msg.get("role").and_then(Value::as_str).is_some()
                 && msg
@@ -308,26 +369,9 @@ impl ToolLoopExecutor {
             }
             let Some(row) = rows.next() else { break };
             out.push(row);
-            let mut keys = Vec::new();
-            if let Some(id) = msg["_response_id"].as_str() {
-                keys.push(format!("{AFTER_RESPONSE}{id}"));
-            }
-            if let Some(id) = msg["tool_call_id"].as_str() {
-                keys.push(format!("{AFTER_CALL}{id}"));
-            }
-            for block in msg["content"].as_array().into_iter().flatten() {
-                if block["type"] == "tool_result" {
-                    if let Some(id) = block["tool_use_id"].as_str() {
-                        keys.push(format!("{AFTER_CALL}{id}"));
-                    }
-                }
-            }
-            if let Some(key) = user_anchor(messages, msg) {
-                keys.push(key);
-            }
-            for key in &keys {
-                for (block, goal) in self.host_blocks(key, goals) {
-                    push(&mut out, block, goal);
+            for (blocks, goal) in after.remove(&i).into_iter().flatten() {
+                for block in blocks {
+                    push(&mut out, block.clone(), goal);
                 }
             }
         }
