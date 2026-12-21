@@ -309,6 +309,84 @@ async fn rejected_launch_drops_its_prompt_before_dispatch_in_both_modes() {
 }
 
 #[tokio::test]
+async fn startup_effort_survives_model_switch_without_changing_global_default() {
+    use crate::session_commands::{session_effort, status_bar};
+    let dir = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::new(dir.path().into()).unwrap();
+    let flag = cli(&["--effort", "xhigh"]);
+    let mut session = Session::open(&flag, &paths, selection(4096), None).await.unwrap();
+    assert_eq!(status_bar(&session).await.effort, "xhigh");
+    assert_eq!(crate::session_commands::effective_effort(&session, None).unwrap().as_deref(), Some("xhigh"));
+    let mut next = selection(4096);
+    next.model = "limited".into();
+    let model = &mut next.providers[0].models[0];
+    model.id = next.model.clone();
+    model.thinking_level_map = Some(serde_json::from_value(json!({"high":"high"})).unwrap());
+    let catalog = crate::config::Selection {
+        providers: next.providers.clone(),
+        model: next.model.clone(),
+        ..selection(4096)
+    };
+    session.switch(&paths, next).await.unwrap();
+    assert_eq!(status_bar(&session).await.effort, "high");
+    assert_eq!(session_effort(&session).unwrap().as_deref(), Some("xhigh"));
+    assert_eq!(crate::config::default_effort(&paths).unwrap(), None);
+    let id = session.id.clone();
+    session.close().await.unwrap();
+    let resumed = Session::open(&cli(&[]), &paths, catalog, Some(&id)).await.unwrap();
+    assert_eq!(status_bar(&resumed).await.effort, "high");
+    resumed.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn step_effort_starts_from_launch_option() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::new(dir.path().into()).unwrap();
+    let flag = cli(&["--effort", "xhigh"]);
+    let session = Session::open(&flag, &paths, selection(4096), None).await.unwrap();
+    crate::session_commands::step_effort(&session, false).await.unwrap();
+    assert_eq!(crate::session_commands::status_bar(&session).await.effort, "high");
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn model_effort_updates_requests_and_status_without_overwriting_preferences() {
+    use crate::session_commands::{handle, session_effort, status_bar, step_effort};
+    use deepseek_code_core::db::session_store::settings::Effort;
+    assert_eq!(cli(&["--effort", "minimal"]).effort.as_deref(), Some("minimal"));
+    let dir = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::new(dir.path().into()).unwrap();
+    let mut session = Session::open(&cli(&[]), &paths, selection(4096), None).await.unwrap();
+    handle("/effort", "xhigh", &paths, &mut session).await.unwrap();
+    for (name, reasoning, expected) in [("limited", true, "high"), ("plain", false, ""), ("test-model", true, "xhigh")] {
+        let mut next = selection(4096);
+        next.model = name.into();
+        let model = &mut next.providers[0].models[0];
+        model.id = name.into();
+        model.reasoning = Some(reasoning);
+        if name == "limited" {
+            model.thinking_level_map = Some(serde_json::from_value(json!({"minimal":"minimal", "high":"high"})).unwrap());
+        }
+        session.switch(&paths, next).await.unwrap();
+        let bar = status_bar(&session).await;
+        assert_eq!(bar.model, name);
+        assert_eq!(bar.effort, expected);
+        let request = session.request_template(session.admitted_request_launch()).await.unwrap();
+        assert_eq!(request.effort.as_deref(), (!expected.is_empty()).then_some(expected));
+        if name == "limited" {
+            assert!(handle("/effort", "xhigh", &paths, &mut session).await.is_err());
+            step_effort(&session, true).await.unwrap(); // Already at this model's maximum.
+        } else if !reasoning {
+            assert!(step_effort(&session, true).await.is_err());
+        }
+        assert_eq!(session_effort(&session).unwrap().as_deref(), Some("xhigh"));
+        assert_eq!(crate::config::default_effort(&paths).unwrap(), Some(Effort::Xhigh));
+    }
+    assert!(handle("/effort", "minimal", &paths, &mut session).await.is_err());
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn interactive_effort_is_remembered_only_for_new_sessions_without_a_flag() {
     use crate::session_commands::{effective_effort, handle, session_effort, set_effort};
     let dir = tempfile::tempdir().unwrap();

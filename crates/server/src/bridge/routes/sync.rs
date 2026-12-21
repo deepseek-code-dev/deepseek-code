@@ -34,6 +34,7 @@ fn sync_model(m: &serde_json::Value) -> crate::config::ModelConfig {
     let list = |key: &str| {
         crate::native_engine::model_listing::parse_input(&serde_json::json!({"input":m[key]}))
     };
+    let (reasoning, thinking_level_map) = crate::native_engine::model_listing::parse_reasoning(m);
     crate::config::ModelConfig {
         id,
         name: m
@@ -60,6 +61,8 @@ fn sync_model(m: &serde_json::Value) -> crate::config::ModelConfig {
         context_window: None,
         cost_per_1k_input: None,
         cost_per_1k_output: None,
+        reasoning,
+        thinking_level_map,
         reasoning_replay: None,
     }
 }
@@ -133,6 +136,12 @@ async fn sync_push(
                                 model.image_mode =
                                     old.image_mode.clone().or(model.image_mode.take());
                                 model.pdf_text_only |= old.pdf_text_only;
+                                if old.thinking_level_map.is_some() || old.reasoning == Some(false) {
+                                    model.reasoning = old.reasoning;
+                                    model.thinking_level_map = old.thinking_level_map.clone();
+                                } else {
+                                    model.reasoning = old.reasoning.or(model.reasoning);
+                                }
                             }
                         }
                     }
@@ -243,6 +252,7 @@ async fn sync_pull(
                             "input": m.input, "inputTypes": m.catalog_input,
                             "pdfTextOnly": m.pdf_text_only, "api": m.api,
                             "imageMode": m.image_mode,
+                            "reasoning": m.reasoning, "thinkingLevelMap": m.thinking_level_map,
                         })
                     }).collect::<Vec<_>>(),
                     "enabled": p.enabled,
@@ -323,7 +333,11 @@ mod tests {
             "id": "deepseek-v4-pro",
             "inputTypes": ["text"],
             "imageMode": "ocr_text",
+            "reasoning": true,
+            "thinkingLevelMap": {"high":"high", "xhigh":null},
         }));
+        assert_eq!(model.reasoning, Some(true));
+        assert_eq!(model.thinking_level_map.unwrap()["xhigh"], None);
         assert_eq!(model.catalog_input.unwrap(), ["text"]);
         assert_eq!(model.image_mode.as_deref(), Some("ocr_text"));
 

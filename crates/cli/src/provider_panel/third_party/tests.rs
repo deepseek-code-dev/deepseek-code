@@ -15,7 +15,8 @@ fn provider(i: usize) -> ThirdPartyProvider {
             context: Some(128000),
             max_output: Some(8192),
             input: Some(vec!["text".into(), "image".into()]),
-            reasoning: false,
+            reasoning: Some(false),
+            thinking_level_map: None,
             tool_call: true,
         }],
     }

@@ -1,6 +1,7 @@
 import { readChatResponseError, formatChatStreamError } from '../utils/chatErrors';
 import { pendingMarkerLength } from '../utils/streamMarkers';
 import { getErrorMessage } from '../utils/errorHelpers';
+import { chatModelFields } from '../features/model-catalog/chatModelFields';
 import { hasNativeDesktop } from '../services/bridgeConnection';
 import { API_BASE, getToken, detectBridgePort, isTauriApp, isBridgeReachable, resetBridgeReachableCache, getUserModeForConversation, resolveEnvCreds } from './client';
 
@@ -356,11 +357,10 @@ export async function sendMessageNative(
       body: JSON.stringify({
         conversation_id: conversationId,
         messages,
-        model,
+        ...chatModelFields(model, reasoningMode),
         ...resolveEnvCreds(getUserModeForConversation(conversationId)),
         user_mode: getUserModeForConversation(conversationId),
         permission_mode: permissionMode,
-        reasoning_mode: reasoningMode || undefined,
         session_origin: resolveFrontendSessionOrigin(),
       }),
     });
@@ -620,13 +620,12 @@ export async function sendMessage(
         body: JSON.stringify({
           conversation_id: conversationId,
           message,
-          model: model || undefined,
+          ...(model && chatModelFields(model, reasoningMode)),
           messages: messages && messages.length > 0 ? messages : undefined,
           attachments: attachments || undefined,
           ...resolveEnvCreds(getUserModeForConversation(conversationId)),
           user_mode: getUserModeForConversation(conversationId),
           permission_mode: permissionMode,
-          reasoning_mode: reasoningMode || undefined,
           session_origin: resolveFrontendSessionOrigin(),
           user_profile: (() => {
             try {

@@ -10,6 +10,10 @@ import type { ThirdPartyProvider } from '../api';
 import { useI18n } from '../hooks/useI18n';
 
 const inputClass = 'field-control';
+// Builtin effort maps can be partial. Don't turn them into explicit user overrides on save.
+function presetModel({ thinkingLevelMap, reasoning, ...model }: ProviderModel): ProviderModel {
+  return model;
+}
 const buttonClass = 'btn btn-secondary';
 const API_OPTIONS = [
   { value: 'openai-responses', label: 'OpenAI Responses (openai-responses)' },
@@ -102,7 +106,7 @@ export default function ProviderSettings() {
     const entry = catalog.providers.find(p => p.id === id)!;
     setCatalogOpen(false); setSearch('');
     setBuiltinId(id);
-    setDraft({ ...emptyProvider(), id: entry.id, name: entry.name, baseUrl: entry.baseUrl, category: 'builtin', builtinId: id, format: 'harness', models: entry.models.map(m => ({ ...m, maxTokens: Math.min(m.maxTokens, m.contextWindow) })) as ProviderModel[] });
+    setDraft({ ...emptyProvider(), id: entry.id, name: entry.name, baseUrl: entry.baseUrl, category: 'builtin', builtinId: id, format: 'harness', models: entry.models.map(m => ({ ...presetModel(m as ProviderModel), maxTokens: Math.min(m.maxTokens, m.contextWindow) })) });
     setPage(0);
   };
   const resetCatalog = () => { setCatalogOpen(false); setCatalogKeyHint(null); };
@@ -141,7 +145,7 @@ export default function ProviderSettings() {
     setBusy(true); setError('');
     try {
       const models = draft.category === 'builtin'
-        ? (catalog.providers.find(p => p.id === draft.builtinId)?.models || []) as ProviderModel[]
+        ? ((catalog.providers.find(p => p.id === draft.builtinId)?.models || []) as ProviderModel[]).map(presetModel)
         : await fetchProviderModels(selectedId!);
       edit({ models: models.map(m => mergeDiscoveredModel(m, draft.models.find(old => old.id === m.id))) }); setPage(0);
       setNotice(t('providerSettings.modelsLoaded'));

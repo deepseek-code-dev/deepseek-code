@@ -1,8 +1,8 @@
 import { create } from 'zustand';
 import { subscribeWithSelector } from 'zustand/middleware';
+import type { EffortModel } from '../features/model-catalog/effort';
 
-export interface ModelInfo {
-  id: string;
+export interface ModelInfo extends EffortModel {
   name: string;
   provider?: string;
   max_tokens?: number;

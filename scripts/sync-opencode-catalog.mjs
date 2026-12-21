@@ -38,10 +38,14 @@ function inputTypes(model) {
 }
 
 function thinkingLevelMap(model) {
-  const effort = model.capabilities?.reasoning?.effort;
-  if (!Array.isArray(effort) || effort.length === 0) return undefined;
+  let effort = model.capabilities?.reasoning?.effort;
+  if (!Array.isArray(effort) || effort.length === 0) {
+    // Go omits MiMo's list but rejects xhigh: anomalyco/opencode#60868.
+    if (PROVIDER_ID !== 'opencode-go' || !['mimo-v2.6-pro', 'mimo-v2.6-flash'].includes(model.id)) return undefined;
+    effort = ['none', 'low', 'medium', 'high'];
+  }
   return Object.fromEntries(
-    EFFORT_LEVELS.map(level => [level, effort.includes(level) ? level : null]),
+    EFFORT_LEVELS.map(level => [level, level === 'off' && effort.includes('none') ? 'none' : effort.includes(level) ? level : null]),
   );
 }
 

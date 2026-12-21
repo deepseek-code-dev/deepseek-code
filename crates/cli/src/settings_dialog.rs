@@ -200,7 +200,12 @@ fn boolean_choices(key: &str) -> &'static [&'static str] {
 async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut TerminalInput, selected: usize, notice: Option<&str>, frame: &mut Screen) -> Result<ConfigOutcome> {
     let display = crate::display_commands::load(session)?;
     let presentation = crate::terminal::presentation::Presentation::load(paths)?;
-    let effort = crate::session_commands::session_effort(session)?.unwrap_or_else(|| "default".into());
+    let levels = session.binding_state().active().ok().map(|p| p.effort_policy().levels()).unwrap_or_default();
+    let effort = if levels.len() > 1 {
+        crate::session_commands::effective_effort(session, None)?.unwrap_or_else(|| "default".into())
+    } else {
+        String::new()
+    };
     let autocompact = crate::session_commands::autocompact_label(session)?;
     let compact_reminder = crate::session_commands::compact_reminder_label(session)?;
     let compact_min = crate::session_commands::compact_min_label(session)?;
@@ -216,7 +221,7 @@ async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut Termina
     let knowledge = deepseek_code_core::project_knowledge::enabled(&context);
     let saved = paths.read_config()?;
     let language = ui_language::display_value(saved.language.as_deref());
-    let settings: Vec<(&str, &str, String)> = vec![
+    let mut settings: Vec<(&str, &str, String)> = vec![
         ("model", "Model", session.binding_state().model.clone()),
         ("provider", "Provider", session.binding_state().provider_id.clone()),
         (
@@ -285,6 +290,7 @@ async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut Termina
         ("shell", "Shell", crate::interactive_config::shell_status(&paths.data_dir)),
         ("statusline", "Status line", "configure \u{203a}".into()),
     ];
+    settings.retain(|(key, _, _)| *key != "effort" || levels.len() > 1);
     let rows: Vec<TableRow> = settings
         .iter()
         .map(|(key, label, value)| {
@@ -318,7 +324,7 @@ async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut Termina
         "responses-transport" => deepseek_code_core::config::responses_transport::CHOICES,
         "permissions" => &["ask", "accept-edits", "plan", "auto", "dont-ask"],
         "sandbox" => &["read-only", "workspace-write", "danger-full-access"],
-        "effort" => &crate::session_commands::EFFORTS,
+        "effort" => &levels,
         "autocompact" => &["default", "off", "70%", "80%", "90%"],
         "compact-reminder" => &["default", "30%", "40%", "50%", "60%", "70%", "80%", "90%"],
         "compact-min" => &["default", "5%", "10%", "20%", "30%", "40%", "50%"],

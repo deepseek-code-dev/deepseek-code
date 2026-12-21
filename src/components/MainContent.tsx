@@ -1324,6 +1324,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
     setMessages(prev => [...prev, added]);
 
     let conversationId = activeId;
+    let submissionModel = currentModelString;
 
     // If no ID, create conversation first
     if (!conversationId) {
@@ -1362,9 +1363,8 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
         // Use React Router navigate so useParams stays in sync with the URL
         // isCreatingRef prevents the activeId effect from reloading during streaming
         navigate(`/chat/${conversationId}`, { replace: true });
-        if (newConv.model) {
-          setCurrentModelString(newConv.model);
-        }
+        submissionModel = resolveConversationModel(newConv.model || modelForCreate) ?? modelForCreate;
+        setCurrentModelString(submissionModel);
         setConversationTitle(newConv.title || 'New Chat');
 
         openTab({
@@ -1397,7 +1397,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
     setLoading(true);
     addStreaming(conversationId!);
     activeRequestCountRef.current += 1;
-    trackMessageSent(isModelSelectable(currentModelString) ? currentModelString : undefined);
+    trackMessageSent(isModelSelectable(submissionModel) ? submissionModel : undefined);
     const cb = createStreamCallbacks({
       conversationId: conversationId!,
       streamRequestId,
@@ -1442,7 +1442,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
       cb.onCodeExecution,
       cb.onToolUse,
       controller.signal,
-      currentModelString,
+      submissionModel,
       [...messages, tempUserMsg],
       reasoningMode,
     );

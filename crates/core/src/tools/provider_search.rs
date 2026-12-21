@@ -622,6 +622,8 @@ mod tests {
                 api: None,
                 effort: None,
                 fast: false,
+                reasoning: None,
+                thinking_level_map: None,
                 reasoning_replay: None,
             },
         }

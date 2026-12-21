@@ -86,7 +86,7 @@ fn retains_all_text_models_sorted_by_id_and_optional_limits() {
         models[1].input.as_ref().unwrap(),
         &["text", "image", "video"]
     );
-    assert!(models[1].reasoning && models[1].tool_call);
+    assert!(models[1].reasoning == Some(true) && models[1].tool_call);
     let mut fixture: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
     fixture["google"]["api"] = serde_json::json!("https://example.invalid");
     let all = parse::providers(&serde_json::to_vec(&fixture).unwrap()).unwrap();
@@ -102,7 +102,7 @@ fn retains_all_text_models_sorted_by_id_and_optional_limits() {
     assert_eq!(get("nvidia").models.len(), 1);
     assert_eq!(get("nvidia").models[0].id, "moonshotai/kimi-k3.1-pro");
     let model = &get("openrouter").models[0];
-    assert!(!model.tool_call && !model.reasoning);
+    assert!(!model.tool_call && model.reasoning == Some(false));
     assert_eq!((model.context, model.max_output), (None, None));
 }
 

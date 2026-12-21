@@ -292,6 +292,8 @@ pub fn provider_from_config(p: &ProviderConfig) -> Provider {
                 effort: None,
                 fast: false,
                 supports_web_search: false,
+                reasoning: m.reasoning,
+                thinking_level_map: m.thinking_level_map.clone(),
                 reasoning_replay: m.reasoning_replay,
             })
             .collect(),

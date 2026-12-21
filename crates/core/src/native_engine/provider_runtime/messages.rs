@@ -103,9 +103,10 @@ pub(in crate::native_engine) fn request(
         &provider.model.id,
         provider.model.reasoning_replay(),
     )?;
-    let effort = provider.model.effort.as_deref();
+    let policy = provider.effort_policy();
+    let effort = policy.wire(provider.model.effort.as_deref());
     if api == "bedrock-converse-stream" {
-        return bedrock(provider, input, &system, tools, max_tokens);
+        return bedrock(provider, input, &system, tools, max_tokens, effort);
     }
     if api == "openai-completions" {
         if !system.is_empty() {
@@ -122,42 +123,25 @@ pub(in crate::native_engine) fn request(
         if !tools.is_empty() {
             body["tools"] = tools.iter().map(|t| json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.input_schema}})).collect();
         }
-        if let Some(effort) = effort {
-            let mapped = metadata["thinkingLevelMap"][effort]
-                .as_str()
-                .unwrap_or(effort);
-            match metadata["compat"]["thinkingFormat"].as_str() {
-                Some("deepseek") => {
-                    body["thinking"] =
-                        json!({"type":if effort == "off" {"disabled"} else {"enabled"}});
-                    if effort != "off" {
-                        body["reasoning_effort"] = json!(mapped);
-                    }
-                }
-                Some("qwen") => {
-                    body["enable_thinking"] = json!(effort != "off");
-                }
-                Some("zai") => {
-                    body["thinking"] =
-                        json!({"type":if effort == "off" {"disabled"} else {"enabled"}});
-                }
-                _ => {
-                    body["reasoning_effort"] = json!(if effort == "off" { "none" } else { mapped });
-                }
-            }
-        }
+        super::super::openai_client::apply_chat_effort(
+            &mut body,
+            effort,
+            metadata["compat"]["thinkingFormat"].as_str(),
+        );
         super::super::tool_call_ids::normalize_chat(&mut body);
         return Ok(body);
     }
     let mut body = match api {
         "openai-responses" => {
-            let mut body = json!({"model":provider.model.id,"input":input,"instructions":system,"stream":true,"store":false,"max_output_tokens":max_tokens,"include":["reasoning.encrypted_content"]});
+            let mut body = json!({"model":provider.model.id,"input":input,"instructions":system,"stream":true,"store":false,"max_output_tokens":max_tokens});
+            if policy.enabled() {
+                body["include"] = json!(["reasoning.encrypted_content"]);
+            }
             if !tools.is_empty() {
                 body["tools"] = tools.iter().map(|t| json!({"type":"function","name":t.name,"description":t.description,"parameters":t.input_schema,"strict":false})).collect();
             }
             if let Some(effort) = effort {
-                body["reasoning"] =
-                    json!({"effort":if effort == "off" {"none"} else {effort},"summary":"auto"});
+                body["reasoning"] = json!({"effort":effort,"summary":"auto"});
             }
             body
         }
@@ -176,9 +160,9 @@ pub(in crate::native_engine) fn request(
                     .id
                     .contains("gemini-3")
                 {
-                    json!({"thinkingLevel":if effort == "off" {"minimal"} else {effort},"includeThoughts":true})
+                    json!({"thinkingLevel":if matches!(effort, "none" | "off") {"minimal"} else {effort},"includeThoughts":true})
                 } else {
-                    json!({"thinkingBudget":match effort {"off"=>0,"low"=>1024,"medium"=>8192,_=>16384},"includeThoughts":true})
+                    json!({"thinkingBudget":match effort {"off"|"none"=>0,"minimal"|"low"=>1024,"medium"=>8192,_=>16384},"includeThoughts":true})
                 };
             }
             body
@@ -220,6 +204,7 @@ fn bedrock(
     system: &str,
     tools: Vec<ToolDefinition>,
     max_tokens: u32,
+    effort: Option<&str>,
 ) -> Result<Value> {
     let mut body = json!({"messages":input,"inferenceConfig":{"maxTokens":max_tokens}});
     if !system.is_empty() {
@@ -228,7 +213,7 @@ fn bedrock(
     if !tools.is_empty() {
         body["toolConfig"] = json!({"tools":tools.iter().map(|t|json!({"toolSpec":{"name":t.name,"description":t.description,"inputSchema":{"json":t.input_schema}}})).collect::<Vec<_>>()});
     }
-    if let Some(effort) = provider.model.effort.as_deref().filter(|v| *v != "off") {
+    if let Some(effort) = effort.filter(|v| !matches!(*v, "off" | "none")) {
         if provider.model.id.contains("anthropic") || provider.model.id.contains("claude") {
             if max_tokens < 2048 {
                 bail!("Bedrock Claude thinking requires at least 2048 output tokens");

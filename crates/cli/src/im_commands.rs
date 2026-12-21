@@ -1879,6 +1879,12 @@ impl AgentPort for CliAgentPort {
 mod tests {
     use super::*;
 
+    #[test]
+    fn minimal_effort_survives_im_selection() {
+        use deepseek_code_core::db::session_store::settings::Effort;
+        assert_eq!(effort_to_string(Effort::Minimal), "minimal");
+    }
+
     #[tokio::test]
     async fn daemon_workspace_matches_the_persisted_default() {
         let dir = tempfile::tempdir().unwrap();

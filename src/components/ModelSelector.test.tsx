@@ -1,8 +1,34 @@
+import type { ComponentProps } from 'react';
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
 import ModelSelector from './ModelSelector';
 import { useUIStore } from '../stores/useUIStore';
 import en from '../locales/en.json';
+
+it('shows the closest logical effort on switch and hides the picker if reasoning is disabled', () => {
+  useUIStore.getState().setLanguage('en');
+  const models: ComponentProps<typeof ModelSelector>['models'] = [
+    { id: 'provider::a', name: 'A', enabled: 1, thinkingLevelMap: { xhigh: 'xhigh' } },
+    { id: 'provider::b', name: 'B', enabled: 1, thinkingLevelMap: { minimal: 'MINIMAL', high: 'HIGH', xhigh: null, max: 'MAX' } },
+    { id: 'provider::c', name: 'C', enabled: 1, reasoning: false },
+  ];
+  const onEffortChange = vi.fn();
+  const selector = (index: number) => <ModelSelector models={models} currentModelString={models[index].id}
+    onModelChange={vi.fn()} effort="xhigh" onEffortChange={onEffortChange} />;
+  const { rerender } = render(selector(0));
+  rerender(selector(1));
+  expect(screen.getByRole('status')).toHaveTextContent('B · Effort: xhigh → high');
+  expect(onEffortChange).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: en.models.modelAndEffort }));
+  const menu = within(screen.getByRole('dialog'));
+  fireEvent.click(menu.getByRole('button', { name: /Effort high/i }));
+  expect(menu.getAllByRole('button').slice(1).map(b => b.textContent)).toEqual(['minimal', 'high', 'max']);
+  fireEvent.click(menu.getByRole('button', { name: 'minimal' }));
+  expect(onEffortChange).toHaveBeenCalledWith('minimal');
+  rerender(selector(2));
+  fireEvent.click(screen.getByRole('button', { name: en.models.selectModel }));
+  expect(within(screen.getByRole('dialog')).queryByText(en.chatChrome.effort)).toBeNull();
+});
 
 it('fits the model list and search inside the taller side of the landing pane', () => {
   useUIStore.getState().setLanguage('en');

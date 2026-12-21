@@ -34,6 +34,8 @@ impl Entry {
                 context_window: m.context,
                 max_tokens: m.max_output,
                 input: m.input.clone(),
+                reasoning: m.reasoning,
+                thinking_level_map: m.thinking_level_map.clone(),
                 capabilities: Vec::new(),
             })
             .collect();

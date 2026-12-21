@@ -39,7 +39,15 @@ pub struct ThirdPartyModel {
     pub context: Option<u32>,
     pub max_output: Option<u32>,
     pub input: Option<Vec<String>>,
-    pub reasoning: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<bool>,
+    #[serde(
+        default,
+        rename = "thinkingLevelMap",
+        alias = "thinking_level_map",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub thinking_level_map: Option<crate::config::ThinkingLevelMap>,
     pub tool_call: bool,
 }
 

@@ -14001,6 +14001,15 @@
           "api": "openai-responses",
           "reasoning": true,
           "baseUrl": "https://opencode.ai/inference/go/openai/v1",
+          "thinkingLevelMap": {
+            "off": "none",
+            "minimal": null,
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": null,
+            "max": null
+          },
           "compat": {
             "supportsStore": false,
             "supportsDeveloperRole": false,
@@ -14020,6 +14029,15 @@
           "api": "openai-responses",
           "reasoning": true,
           "baseUrl": "https://opencode.ai/inference/go/openai/v1",
+          "thinkingLevelMap": {
+            "off": "none",
+            "minimal": null,
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": null,
+            "max": null
+          },
           "compat": {
             "supportsStore": false,
             "supportsDeveloperRole": false,

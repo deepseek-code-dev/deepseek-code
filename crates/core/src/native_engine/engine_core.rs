@@ -2121,12 +2121,16 @@ impl QueryEngine {
         }
 
         if let Some(effort) = request.effort.as_deref() {
-            if !["off", "low", "medium", "high", "xhigh", "max"].contains(&effort) {
+            if !super::effort::LEVELS.contains(&effort) {
                 anyhow::bail!("Invalid effort");
             }
         }
         provider.ensure_current()?;
-        provider.model.effort = request.effort.clone();
+        provider.model.effort = provider
+            .effort_policy()
+            .resolve(request.effort.as_deref())
+            .map(str::to_owned);
+        options.effort = provider.model.effort.clone();
         validate_model_input(&provider.model, &request.messages)?;
         let configured_max = match provider.model.max_tokens {
             Some(0) if replay => super::generation::FALLBACK_OUTPUT,

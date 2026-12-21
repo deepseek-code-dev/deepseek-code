@@ -4,6 +4,7 @@ use anyhow::{ensure, Context, Result};
 use deepseek_code_core::db::session_store::{settings, SessionAccess, Stores};
 #[cfg(test)]
 use deepseek_code_core::db::DbManager;
+use deepseek_code_core::native_engine::provider_manager::ResolvedProvider;
 use deepseek_code_core::runtime::RuntimePaths;
 use deepseek_code_core::services::compaction::{
     AutoCompactionGate, CompactionTracker, GenerationFailure,
@@ -98,9 +99,12 @@ fn save(db: &impl SessionAccess, id: &str, value: &Settings) -> Result<()> {
 }
 
 pub fn effective_effort(session: &Session, fallback: Option<&str>) -> Result<Option<String>> {
-    Ok(load(&session.store.db, &session.id)?
-        .effort
-        .or_else(|| fallback.map(str::to_owned)))
+    let provider = session.binding_state().active()?;
+    let requested = session_effort(session)?
+        .or_else(|| fallback.map(str::to_owned))
+        .or_else(|| session.admitted_request_launch().effort)
+        .or(provider.model.effort.clone());
+    Ok(provider.effort_policy().resolve(requested.as_deref()).map(str::to_owned))
 }
 
 /// Session effort chosen by an SDK host; `None` restores the default.
@@ -111,27 +115,35 @@ pub fn set_effort(session: &Session, effort: Option<&str>) -> Result<()> {
 }
 
 fn remember_effort(session: &Session, level: &str) -> Result<()> {
+    let binding = session.binding_state();
+    let levels = binding.active()?.effort_policy().levels();
+    ensure!(
+        levels.contains(&level),
+        "Unsupported effort '{level}' for {}. Available: {}",
+        binding.model, levels.join(", ")
+    );
     set_effort(session, Some(level))?;
     crate::config::save_default_effort(&session.paths, (level != "default").then_some(level))
 }
 
 /// Adjust the persisted effort for subsequent model requests.
 pub async fn step_effort(session: &Session, up: bool) -> Result<String> {
-    let current = effective_effort(
-        session,
-        session.selected_provider().await?.model.effort.as_deref(),
-    )?;
-    let index = EFFORTS
+    let levels = session.binding_state().active()?.effort_policy().levels();
+    ensure!(levels.len() > 1, "This model does not support reasoning effort");
+    let current = effective_effort(session, None)?;
+    let index = levels
         .iter()
         .position(|level| Some(*level) == current.as_deref())
         .unwrap_or(0);
     let index = if up {
-        (index + 1).min(EFFORTS.len() - 1)
+        (index + 1).min(levels.len() - 1)
     } else {
         index.saturating_sub(1)
     };
-    remember_effort(session, EFFORTS[index])?;
-    Ok(format!("Reasoning effort: {} (next turn)", EFFORTS[index]))
+    if levels[index] != current.as_deref().unwrap_or("default") {
+        remember_effort(session, levels[index])?;
+    }
+    Ok(format!("Reasoning effort: {} (next turn)", levels[index]))
 }
 
 /// Share request accounting with a separate attached frontend during a turn.
@@ -163,30 +175,30 @@ pub fn copy_settings(db: &Stores, from: &str, to: &str) -> Result<()> {
         .copy_preferences_to(&db.open_session(to)?)
 }
 
-/// The levels /effort and the model picker offer, in order.
-pub(crate) const EFFORTS: [&str; 7] = ["default", "off", "low", "medium", "high", "xhigh", "max"];
-
 /// The session's effort setting, None for the model default.
 pub(crate) fn session_effort(session: &Session) -> Result<Option<String>> {
     Ok(load(&session.store.db, &session.id)?.effort)
+}
+
+/// Keep the preferred level independent of temporary per-model restrictions.
+pub(crate) fn preferred_effort(session: &Session) -> Result<Option<String>> {
+    Ok(session_effort(session)?
+        .or_else(|| session.admitted_request_launch().effort)
+        .or_else(|| session.binding_state().active().ok()?.model.effort))
 }
 
 /// Structured status bar snapshot shared by the idle prompt and live turn footer.
 pub(crate) async fn status_bar(session: &Session) -> crate::terminal::status_bar::StatusBarData {
     let missing_workspace = session.is_missing_workspace();
     let preferences = load(&session.store.db, &session.id).ok();
-    let effort = match preferences.as_ref().and_then(|prefs| prefs.effort.clone()) {
-        Some(effort) => Some(effort),
-        _ if missing_workspace => None,
-        _ => session
-            .selected_provider()
-            .await
-            .ok()
-            .and_then(|provider| provider.model.effort),
-    };
-    let effort = effort
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "default".into());
+    let launch = session.admitted_request_launch();
+    let preferred = preferences.as_ref()
+        .and_then(|prefs| prefs.effort.as_deref())
+        .or(launch.effort.as_deref());
+    let effort = session.binding_state().active().map_or_else(
+        |_| preferred.unwrap_or("default").to_owned(),
+        |provider| effort_label(&provider, preferred),
+    );
     let thread_name = session
         .store
         .db
@@ -286,6 +298,14 @@ pub(crate) async fn status_bar(session: &Session) -> crate::terminal::status_bar
     bar
 }
 
+fn effort_label(provider: &ResolvedProvider, preferred: Option<&str>) -> String {
+    let policy = provider.effort_policy();
+    if !policy.enabled() {
+        return String::new();
+    }
+    policy.resolve(preferred.or(provider.model.effort.as_deref())).unwrap_or("default").into()
+}
+
 /// The model segment of the status line and the effort shown after it. A
 /// Checkpoint session names both roles:
 /// `Checkpoint gpt-6.3-astra [high] deepseek-v4.1-flash [high]`.
@@ -306,23 +326,25 @@ fn status_bar_model(session: &Session, effort: String) -> (String, String) {
     let operator = CheckpointConfig::load(&session.paths.data_dir)
         .unwrap_or_default()
         .operator_model(own);
-    let (operator_model, default_effort) = match operator.selector() {
+    let (operator_model, operator_effort) = match operator.selector() {
         Some((provider, id)) => {
             let found = binding.resolve(provider, id);
             (
                 found.as_ref().map_or_else(|| id.to_owned(), |found| found.model.id.clone()),
-                found.and_then(|found| found.model.effort),
+                found.as_ref().map_or_else(
+                    || operator.effort.clone().unwrap_or_else(|| "default".into()),
+                    |p| effort_label(p, operator.effort.as_deref()),
+                ),
             )
         }
-        None => (model.clone(), Some(effort.clone())),
+        None => (model.clone(), binding.active().map_or_else(
+            |_| effort.clone(),
+            |p| effort_label(&p, operator.effort.as_deref().or(Some(&effort))),
+        )),
     };
-    let operator_effort = operator
-        .effort
-        .or(default_effort)
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "default".into());
+    let suffix = if effort.is_empty() { String::new() } else { format!(" [{effort}]") };
     (
-        format!("Checkpoint {model} [{effort}] {operator_model}"),
+        format!("Checkpoint {model}{suffix} {operator_model}"),
         operator_effort,
     )
 }
@@ -353,6 +375,7 @@ fn status_bar_context_used(session: &Session) -> Option<u64> {
 }
 
 /// The shared status fields following the permission mode.
+#[cfg(test)]
 pub(crate) async fn model_label(session: &Session) -> String {
     status_bar(session)
         .await
@@ -416,8 +439,8 @@ pub(crate) fn compact_min_label(session: &Session) -> Result<String> {
 
 fn parse_effort(argument: &str) -> Result<Option<String>> {
     ensure!(
-        EFFORTS.contains(&argument),
-        "Usage: /effort default|off|low|medium|high|xhigh|max (model support varies)"
+        argument == "default" || deepseek_code_core::native_engine::effort::LEVELS.contains(&argument),
+        "Usage: /effort default|off|minimal|low|medium|high|xhigh|max (model support varies)"
     );
     Ok((argument != "default").then(|| argument.to_owned()))
 }
@@ -565,9 +588,13 @@ pub async fn handle(
                 return Ok(true);
             }
             if argument.is_empty() {
-                let fallback = session.selected_provider().await?.model.effort;
-                let effort = effective_effort(session, fallback.as_deref())?;
-                command_eprintln!("Session effort: {}", effort.as_deref().unwrap_or("default"));
+                let policy = session.binding_state().active()?.effort_policy();
+                if policy.enabled() {
+                    let effort = effective_effort(session, None)?;
+                    command_eprintln!("Session effort: {} (available: {})", effort.as_deref().unwrap_or("default"), policy.levels().join(", "));
+                } else {
+                    command_eprintln!("This model does not support reasoning effort");
+                }
             } else {
                 remember_effort(session, argument)?;
                 command_eprintln!("Session effort: {argument} (also saved for new sessions)");
@@ -1814,7 +1841,7 @@ mod tests {
         for value in ["29", "96", "off", "abc"] {
             assert!(parse_compact_reminder_threshold(value).is_err());
         }
-        for value in ["off", "low", "medium", "high", "xhigh", "max"] {
+        for value in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] {
             assert_eq!(parse_effort(value).unwrap().as_deref(), Some(value));
         }
         assert_eq!(parse_effort("default").unwrap(), None);

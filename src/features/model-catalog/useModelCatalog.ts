@@ -52,7 +52,7 @@ export function useModelCatalog(viewingIdRef: React.MutableRefObject<string | nu
         const providers = await getProviders();
         if (cancelled) return;
         setProvidersCache(providers);
-        const all = providers.filter(p => p.enabled).flatMap(p => p.models.filter(m => m.enabled !== false).map(m => ({ ...m, id: modelKey(p.id, m.id), modelId: m.id, providerId: p.id, providerName: p.name, enabled: 1 })));
+        const all = providers.filter(p => p.enabled).flatMap(p => p.models.filter(m => m.enabled !== false).map(m => ({ ...m, id: modelKey(p.id, m.id), modelId: m.id, providerId: p.id, builtinId: p.builtinId, providerName: p.name, enabled: 1 })));
         const sharedProvider = providers.find(provider => provider.enabled && provider.defaultModel && provider.models.some(model => model.id === provider.defaultModel && model.enabled !== false));
         const sharedModel = sharedProvider ? modelKey(sharedProvider.id, sharedProvider.defaultModel!) : '';
         setModelCatalog({ all, common: all, fallback_model: all[0]?.id || null });

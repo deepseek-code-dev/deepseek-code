@@ -12,7 +12,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/add-dir", "Add an additional working directory: PATH"),
     ("/list-dir", "List this session's working and added directories"),
     ("/cd", "Change this session's working directory: PATH"),
-    ("/effort", "Set thinking effort for this and new sessions: default|off|low|medium|high|xhigh|max"),
+    ("/effort", "Show the model's available effort levels or set one for this and new sessions"),
     ("/recap", "Generate a one-sentence summary of this session"),
     ("/goal", "Set, inspect, or clear a goal checked after each turn"),
     ("/model-tips", "Choose the models that get extra working tips: [on|off|add <model>|remove <model>]"),

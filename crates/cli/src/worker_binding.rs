@@ -92,6 +92,8 @@ pub(crate) fn display_snapshot(
         api: None,
         effort: None,
         fast: false,
+        reasoning: None,
+        thinking_level_map: None,
         reasoning_replay: None,
     };
     match providers.iter_mut().find(|entry| entry.id == provider_id) {

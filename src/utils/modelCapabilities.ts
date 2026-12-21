@@ -74,6 +74,8 @@ export function mergeDiscoveredModel(fetched: ProviderModel, previous?: Provider
     ...fetched,
     name: previous?.name || fetched.name,
     enabled: previous?.enabled ?? fetched.enabled,
+    reasoning: previous?.reasoning ?? (previous?.thinkingLevelMap ? undefined : fetched.reasoning),
+    thinkingLevelMap: previous?.thinkingLevelMap ?? fetched.thinkingLevelMap,
     contextWindow: fetched.contextWindow ?? inferred.contextWindow ?? previous?.contextWindow,
     maxTokens: fetched.maxTokens ?? inferred.maxTokens ?? previous?.maxTokens,
     input: previous?.input,

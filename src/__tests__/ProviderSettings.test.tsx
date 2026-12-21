@@ -43,6 +43,21 @@ describe('provider web search settings', () => {
     expect(await screen.findByLabelText('联网搜索')).toHaveValue('public');
   });
 
+  it('keeps manual effort mappings and saves newly discovered reasoning capabilities', async () => {
+    const user = userEvent.setup();
+    const model = { id: 'custom', name: 'Custom', thinkingLevelMap: { high: 'HIGH', xhigh: null } };
+    vi.mocked(getProviders).mockResolvedValue([{ ...provider, models: [model] }]);
+    const discovered = { id: 'new', name: 'New', reasoning: true, thinkingLevelMap: { minimal: 'low' } };
+    vi.mocked(fetchProviderModels).mockResolvedValue([{ ...model, reasoning: false, thinkingLevelMap: {} }, discovered]);
+    render(<ProviderSettings />);
+    await user.click(await screen.findByRole('button', { name: '获取模型列表' }));
+    await user.click(screen.getAllByRole('button', { name: '保存' })[0]);
+    const saved = vi.mocked(updateProvider).mock.calls[0][1].models!;
+    expect(saved[0]).toMatchObject(model);
+    expect(saved[0].reasoning).toBeUndefined();
+    expect(saved[1]).toMatchObject(discovered);
+  });
+
   it('identifies an edited model and saves a subsequent manual override', async () => {
     const user = userEvent.setup();
     render(<ProviderSettings />);

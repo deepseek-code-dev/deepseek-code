@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { sendMessage as sendDesktopMessage, reconnectStream as reconnectDesktop } from '../api';
+import { sendMessage as sendDesktopMessage, sendMessageNative as desktopNative, reconnectStream as reconnectDesktop } from '../api';
 import { reconnectStream as reconnectModular } from './conversations';
-import { sendMessage as sendModularMessage } from './chat';
+import { sendMessage as sendModularMessage, sendMessageNative as modularNative } from './chat';
+import { useChatStore } from '../stores/useChatStore';
 
 vi.mock('../services/bridgeConnection', async importOriginal => ({
   ...await importOriginal<typeof import('../services/bridgeConnection')>(),
@@ -16,6 +17,29 @@ vi.mock('./client', () => ({
 }));
 
 afterEach(() => vi.unstubAllGlobals());
+
+it.each([['desktop', sendDesktopMessage, desktopNative], ['modular', sendModularMessage, modularNative]] as const)(
+  '%s sends only supported logical effort for the submitted provider and model', async (_name, send, native) => {
+    const fetchMock = vi.fn().mockImplementation(async () => new Response(null));
+    vi.stubGlobal('fetch', fetchMock);
+    const all = [
+      { id: 'a::same', name: 'A', thinkingLevelMap: { medium: 'MEDIUM' } },
+      { id: 'b::same', name: 'B', reasoning: false },
+    ];
+    useChatStore.setState({ modelCatalog: { common: all, all, fallback_model: null } });
+    try {
+      for (const id of ['a::same', 'b::same', 'opencode-go::mimo-v2.6-pro']) {
+        await send('test', 'test', null, vi.fn(), vi.fn(), vi.fn(), undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, id, [], 'xhigh');
+        await native('test', [], id, vi.fn(), vi.fn(), vi.fn(), undefined, undefined, undefined, 'xhigh');
+      }
+      const bodies = fetchMock.mock.calls.map(([, options]) => JSON.parse(options.body));
+      expect(bodies.map(body => body.effort)).toEqual(['medium', 'medium', undefined, undefined, 'high', 'high']);
+      expect(bodies[0]).toMatchObject({ provider_id: 'a', model: 'same' });
+      expect(bodies[3]).not.toHaveProperty('effort');
+    } finally {
+      useChatStore.setState({ modelCatalog: null });
+    }
+  });
 
 describe.each([['desktop', sendDesktopMessage], ['modular', sendModularMessage]] as const)('%s streaming text', (_name, sendMessage) => {
   it('forwards terminal turn timing before completion and preserves structured image history', async () => {

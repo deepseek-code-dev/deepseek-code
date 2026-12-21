@@ -1,4 +1,5 @@
-export type Effort = 'off' | 'low' | 'high' | 'max';
+export const EFFORTS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+export type Effort = typeof EFFORTS[number];
 
 const modelNameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 export function compareModelNames(a: { name: string; id: string }, b: { name: string; id: string }): number {

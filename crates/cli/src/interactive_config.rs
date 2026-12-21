@@ -393,7 +393,7 @@ async fn choose_models(
     protocol: &str,
     url: &str,
     api_key: Option<&str>,
-    declarations: &mut std::collections::HashMap<String, Vec<String>>,
+    declarations: &mut std::collections::HashMap<String, deepseek_code_core::native_engine::model_listing::ListedModel>,
 ) -> Result<Vec<String>> {
     let mut listing_failed = false;
     let listed = match api_key.filter(|key| !key.is_empty()) {
@@ -413,10 +413,9 @@ async fn choose_models(
                 Ok(Ok(models)) => models
                     .into_iter()
                     .map(|m| {
-                        if let Some(types) = m.input {
-                            declarations.insert(m.id.clone(), types);
-                        }
-                        m.id
+                        let id = m.id.clone();
+                        declarations.insert(id.clone(), m);
+                        id
                     })
                     .collect(),
                 Ok(Err(error)) => {
@@ -633,8 +632,9 @@ pub async fn wizard(
                 .find(|m| m.id == *id)
                 .cloned()
                 .unwrap_or_else(|| config::provider_template(id).models.remove(0));
-            if let Some(types) = declarations.remove(id) {
-                model.catalog_input = Some(types);
+            if let Some(m) = declarations.remove(id) {
+                m.merge_reasoning_into(&mut model);
+                model.catalog_input = m.input.or(model.catalog_input);
             }
             model.id = id.clone();
             model.name = id.clone();
@@ -1052,12 +1052,11 @@ async fn refresh_provider(
     );
 
     for model in &mut models {
-        if let Some(input) = listed
-            .iter()
-            .find(|m| m.id == model.id)
-            .and_then(|m| m.input.clone())
-        {
-            model.catalog_input = Some(input);
+        if let Some(m) = listed.iter().find(|m| m.id == model.id) {
+            m.merge_reasoning_into(model);
+            if let Some(input) = &m.input {
+                model.catalog_input = Some(input.clone());
+            }
         }
     }
     let enabled: std::collections::HashSet<&str> = models
@@ -1164,6 +1163,9 @@ async fn refresh_provider(
             ));
         }
         command_eprintln!("Switched to {replacement}; conversation history preserved.");
+    } else if let Err(error) = session.refresh_model_efforts(&updated).await {
+        restore_provider(&mut manager, &target, &updated, &provider)?;
+        return Err(error.context("Could not refresh model reasoning levels; restored the previous list"));
     }
 
     if let Some(default_model) = default_to_write.as_deref() {
@@ -2523,33 +2525,38 @@ pub async fn handle(
             .context("Provider has no enabled models")?;
         (provider.id.clone(), model.id.clone())
     } else {
-        let mut candidates: Vec<(&ProviderConfig, &deepseek_code_core::config::ModelConfig)> =
-            Vec::new();
-        let current_provider_id = session.binding_state().provider_id.clone();
-        let current_model_id = session.binding_state().model.clone();
-        // Put the active provider's models first, followed by other saved providers.
-        if let Some(active) = providers.iter().find(|p| p.id == current_provider_id) {
-            for model in active.models.iter().filter(|m| m.enabled) {
-                candidates.push((*active, model));
-            }
-        }
-        for provider in &providers {
-            if provider.id == current_provider_id {
-                continue;
-            }
-            for model in provider.models.iter().filter(|m| m.enabled) {
-                candidates.push((*provider, model));
-            }
-        }
-        if argument.is_none() && crate::terminal::picker::available() && !candidates.is_empty() {
+        if argument.is_none() && crate::terminal::picker::available()
+            && providers.iter().any(|p| p.models.iter().any(|m| m.enabled))
+        {
             use crate::terminal::input::editor::Screen;
             use crate::terminal::picker::{Key, Picked, Picker};
-            let efforts = crate::session_commands::EFFORTS;
-            let current_effort = crate::session_commands::session_effort(session)?;
-            let mut effort = efforts
-                .iter()
-                .position(|level| Some(*level) == current_effort.as_deref())
-                .unwrap_or(0);
+            use deepseek_code_core::native_engine::effort::EffortPolicy;
+            let preferred = crate::session_commands::preferred_effort(session)?;
+            let current_provider_id = session.binding_state().provider_id.clone();
+            let current_model_id = session.binding_state().model.clone();
+            let mut candidates = Vec::new();
+            let mut levels = Vec::new();
+            // Put the active provider's models first, followed by other saved providers.
+            let mut ordered = providers.clone();
+            ordered.sort_by_key(|p| p.id != current_provider_id);
+            for p in ordered {
+                let runtime = deepseek_code_core::runtime::provider_from_config(p);
+                for (model, resolved) in p.models.iter().zip(&runtime.models) {
+                    if !model.enabled {
+                        continue;
+                    }
+                    let policy = EffortPolicy::new(&runtime, resolved);
+                    let initial = policy.resolve(preferred.as_deref()).unwrap_or("default");
+                    candidates.push((p, model));
+                    levels.push((policy.levels(), initial));
+                }
+            }
+            let mut selected_levels: Vec<_> = levels.iter().map(|(_, initial)| *initial).collect();
+            let hint = if levels.iter().any(|(choices, _)| choices.len() > 1) {
+                "Enter to switch · Esc to cancel · ←/→ to adjust effort"
+            } else {
+                "Enter to switch · Esc to cancel"
+            };
             let mut selected_entry = candidates
                 .iter()
                 .position(|(p, m)| p.id == current_provider_id && m.id == current_model_id)
@@ -2557,10 +2564,11 @@ pub async fn handle(
             let mut query = String::new();
             let mut screen = Screen::top_anchored();
             loop {
-                let level = efforts[effort];
                 let entries: Vec<_> = candidates
                     .iter()
-                    .map(|(p, m)| {
+                    .enumerate()
+                    .map(|(index, (p, m))| {
+                        let level = if levels[index].0.len() > 1 { selected_levels[index] } else { "" };
                         format_model_picker_entry(
                             &p.id,
                             m,
@@ -2575,28 +2583,24 @@ pub async fn handle(
                     subtitle: None,
                     entries: &entries,
                     search: true,
-                    hint: "Enter to switch \u{b7} Esc to cancel \u{b7} \u{2190}/\u{2192} to adjust effort",
+                    hint,
                     selected,
                 };
                 match picker.run_keys_with_query(&[Key::Left, Key::Right], &mut screen, &mut query)?
                 {
-                    Picked::Key(Key::Left, index) => {
-                        if let Some(index) = index {
-                            selected_entry = index;
-                        }
-                        effort = (effort + efforts.len() - 1) % efforts.len();
-                    }
-                    Picked::Key(Key::Right, index) => {
-                        if let Some(index) = index {
-                            selected_entry = index;
-                        }
-                        effort = (effort + 1) % efforts.len();
+                    Picked::Key(key @ (Key::Left | Key::Right), index) => {
+                        let Some(index) = index else { continue };
+                        selected_entry = index;
+                        let choices = &levels[index].0;
+                        let current = choices.iter().position(|&v| v == selected_levels[index]).unwrap_or(0);
+                        let step = if matches!(key, Key::Left) { choices.len() - 1 } else { 1 };
+                        selected_levels[index] = choices[(current + step) % choices.len()];
                     }
                     Picked::Entry(index) => {
                         let (chosen_provider, chosen_model) = candidates[index];
-                        let chosen =
-                            (efforts[effort] != "default").then(|| efforts[effort].to_owned());
-                        let effort_change = (chosen != current_effort).then_some(chosen.as_deref());
+                        let chosen = selected_levels[index];
+                        let effort_change = (chosen != levels[index].1)
+                            .then_some((chosen != "default").then_some(chosen));
                         let change_model = chosen_provider.id != current_provider_id
                             || chosen_model.id != current_model_id;
                         if change_model || effort_change.is_some() {
@@ -3430,7 +3434,7 @@ mod tests {
     #[tokio::test]
     async fn refresh_adds_and_removes_models_and_keeps_same_id_settings() {
         let (base, server) = listing_fixture(json!({
-            "data": [{"id": "keep"}, {"id": "new"}],
+            "data": [{"id": "keep", "thinkingLevelMap": {"minimal":"minimal", "high":"high"}}, {"id": "new", "reasoning": false}],
         }))
         .await;
         let dir = tempfile::tempdir().unwrap();
@@ -3462,6 +3466,11 @@ mod tests {
         );
         assert_eq!(provider.models[0].name, "Local keep");
         assert_eq!(provider.models[0].context_window, Some(1234));
+        assert_eq!(provider.models[1].reasoning, Some(false));
+        let active = session.binding_state().active().unwrap();
+        assert_eq!(active.effort_policy().levels(), ["default", "minimal", "high"]);
+        crate::session_commands::step_effort(&session, true).await.unwrap();
+        assert_eq!(crate::session_commands::status_bar(&session).await.effort, "minimal");
         assert!(provider.models[1].enabled, "a new model starts enabled");
         assert_eq!(session.binding_state().provider_id, "one");
         assert_eq!(
@@ -4925,7 +4934,12 @@ async fn settings_menu(
                 presentation.color_scheme(),
                 presentation.tool_display()
             );
-            command_eprintln!("Settings | {}\nProvider: {} | Model: {}\nSearch: {} | WebFetch proxy: {} | Shell: {}\nPermissions: {} | Theme: {} | Color: {} | Focus: {} | Renderer: {}\nprovider | model | language | permissions | theme | color | color-scheme | tool-display | focus | output-style | statusline | tui | effort | autocompact | compact-reminder | search | fetch-proxy | shell\nChoose a setting, or enter done to return.", paths.data_dir.display(), session.binding_state().provider_id, session.binding_state().model, search_status(&saved.deepseek_search), fetch_proxy_status(&saved.web_fetch), shell_status(&paths.data_dir), session.permission_mode(), display.theme, display.color, display.focus, display.tui);
+            let effort = if session.binding_state().active().is_ok_and(|p| p.effort_policy().enabled()) {
+                " | effort"
+            } else {
+                ""
+            };
+            command_eprintln!("Settings | {}\nProvider: {} | Model: {}\nSearch: {} | WebFetch proxy: {} | Shell: {}\nPermissions: {} | Theme: {} | Color: {} | Focus: {} | Renderer: {}\nprovider | model | language | permissions | theme | color | color-scheme | tool-display | focus | output-style | statusline | tui{effort} | autocompact | compact-reminder | search | fetch-proxy | shell\nChoose a setting, or enter done to return.", paths.data_dir.display(), session.binding_state().provider_id, session.binding_state().model, search_status(&saved.deepseek_search), fetch_proxy_status(&saved.web_fetch), shell_status(&paths.data_dir), session.permission_mode(), display.theme, display.color, display.focus, display.tui);
             command_eprintln!("Assistant name: {}\n{} [NAME|clear]", assistant_name::load(&paths.data_dir)?, assistant_name::KEY);
             command_eprintln!(
                 "Responses transport: {} · responses-transport [auto|http]",
@@ -5086,7 +5100,10 @@ fn format_model_picker_entry(
     effort: &str,
     is_current: bool,
 ) -> crate::terminal::picker::Entry {
-    let base = format!("{provider_id}:{}({effort})", model.id);
+    let mut base = format!("{provider_id}:{}", model.id);
+    if !effort.is_empty() {
+        base.push_str(&format!("({effort})"));
+    }
     crate::terminal::picker::Entry {
         title: if is_current {
             format!("{base} \u{2714}")
@@ -5149,6 +5166,7 @@ mod model_picker_tests {
         let other = format_model_picker_entry("deepseek", &named, "medium", false);
         assert_eq!(other.title, "deepseek:deepseek-chat(medium)");
         assert_eq!(other.detail, "DeepSeek Chat");
+        assert_eq!(format_model_picker_entry("deepseek", &named, "", false).title, "deepseek:deepseek-chat");
     }
 
     #[test]

@@ -271,6 +271,9 @@ impl ReasoningReplay {
     }
 }
 
+/// Logical effort name to protocol value. A null value marks an unsupported level.
+pub type ThinkingLevelMap = std::collections::BTreeMap<String, Option<String>>;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelConfig {
     pub id: String,
@@ -295,10 +298,28 @@ pub struct ModelConfig {
     pub cost_per_1k_input: Option<f64>,
     pub cost_per_1k_output: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<bool>,
+    #[serde(
+        default,
+        rename = "thinkingLevelMap",
+        alias = "thinking_level_map",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub thinking_level_map: Option<ThinkingLevelMap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_replay: Option<ReasoningReplay>,
 }
 
 impl ModelConfig {
+    /// A saved map is a complete override. A refresh must not add levels or
+    /// disable it just because the endpoint returned a different declaration.
+    pub fn merge_reasoning(&mut self, reasoning: Option<bool>, levels: Option<&ThinkingLevelMap>) {
+        if self.thinking_level_map.is_none() && self.reasoning != Some(false) {
+            self.reasoning = self.reasoning.or(reasoning);
+            self.thinking_level_map = levels.cloned();
+        }
+    }
+
     /// Explicit configuration wins; otherwise the model family decides.
     pub fn reasoning_replay(&self) -> ReasoningReplay {
         self.reasoning_replay

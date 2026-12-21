@@ -841,6 +841,33 @@ impl Session {
         self.binding.install(next)
     }
 
+    pub(crate) async fn refresh_model_efforts(
+        &mut self,
+        provider: &deepseek_code_core::config::ProviderConfig,
+    ) -> Result<()> {
+        let mut next = (*self.binding_state()).clone();
+        if next.observation_only || next.provider_id != provider.id {
+            return Ok(());
+        }
+        let active = next.providers.iter_mut()
+            .find(|p| p.id == provider.id)
+            .context("Selected provider missing")?;
+        let mut changed = false;
+        for model in &mut active.models {
+            let Some(updated) = provider.models.iter().find(|m| m.id == model.id) else { continue };
+            if model.reasoning != updated.reasoning || model.thinking_level_map != updated.thinking_level_map {
+                model.reasoning = updated.reasoning;
+                model.thinking_level_map.clone_from(&updated.thinking_level_map);
+                changed = true;
+            }
+        }
+        if changed {
+            self.publish_selection(next, None).await?;
+            self.real_providers = Some(self.binding_state().providers.clone());
+        }
+        Ok(())
+    }
+
     pub(crate) async fn refresh_model_context(
         &mut self,
         provider_id: &str,
@@ -1503,7 +1530,23 @@ impl Session {
             return self.publish_selection((*self.binding_state()).clone(), effort).await;
         };
         let state = crate::worker_binding::snapshot(paths, selection, false)?;
-        self.apply_selection(state, effort).await?;
+        let saved = crate::session_commands::session_effort(self)?;
+        let startup = self.admitted_request_launch().effort;
+        let requested = effort.unwrap_or(saved.as_deref().or(startup.as_deref()));
+        let policy = state.active()?.effort_policy();
+        let effective = policy.resolve(requested);
+        // A model switch drops startup overrides. Carry --effort as a session
+        // preference only; never persist an automatic fallback as a default.
+        let carry = effort.or_else(|| startup.as_deref().filter(|_| saved.is_none()).map(Some));
+        self.apply_selection(state, carry).await?;
+        if let Some(level) = requested.filter(|_| effective != requested) {
+            if self.coordination_mode == crate::local_coordination::RegistrationMode::Automatic {
+                command_eprintln!(
+                    "{} does not support {level} effort; using {}.",
+                    self.binding_state().model, effective.unwrap_or("no reasoning effort")
+                );
+            }
+        }
         self.has_saved_providers |= paths.layout().config_file("config.json").is_file()
             || paths.layout().config_file("providers.json").is_file();
         self.startup_provider = None;
@@ -3609,12 +3652,12 @@ impl Session {
                                 }
                             } else if let Some(message) = crate::session_commands::live_goal_command(self, &prompt)? {
                                 progress.notice(&message);
-                                progress.set_model_label(&crate::session_commands::model_label(self).await);
+                                progress.set_status_bar(crate::session_commands::status_bar(self).await);
                             } else if let Some(message) = crate::session_commands::live_inspection(self, &prompt).await {
                                 if !matches!(prompt.trim(), "/effort +" | "/effort -") || !message.starts_with("Reasoning effort:") {
                                     progress.inspection(&prompt, &message);
                                 }
-                                progress.set_model_label(&crate::session_commands::model_label(self).await);
+                                progress.set_status_bar(crate::session_commands::status_bar(self).await);
                             } else if queues_mid_turn(&prompt) {
                                 crate::images::share(&self.id, &prompt);
                                 self.selected_session()?.enqueue_cli_input(deepseek_code_core::services::input_queue::QueueOrigin::User, &prompt)?;
@@ -3785,9 +3828,9 @@ impl Session {
                                     } else {
                                         pending_mcp.push_back(action);
                                     }
-                                } else if let Some(message) = crate::session_commands::live_goal_command(self, &prompt)? { progress.notice(&message); progress.set_model_label(&crate::session_commands::model_label(self).await); }
+                                } else if let Some(message) = crate::session_commands::live_goal_command(self, &prompt)? { progress.notice(&message); progress.set_status_bar(crate::session_commands::status_bar(self).await); }
                                 // Answered here so status never waits for a long tool call.
-                                else if let Some(message) = crate::session_commands::live_inspection(self, &prompt).await { if !matches!(prompt.trim(), "/effort +" | "/effort -") || !message.starts_with("Reasoning effort:") { progress.inspection(&prompt, &message); } progress.set_model_label(&crate::session_commands::model_label(self).await); }
+                                else if let Some(message) = crate::session_commands::live_inspection(self, &prompt).await { if !matches!(prompt.trim(), "/effort +" | "/effort -") || !message.starts_with("Reasoning effort:") { progress.inspection(&prompt, &message); } progress.set_status_bar(crate::session_commands::status_bar(self).await); }
                                 else if queues_mid_turn(&prompt) {
                                     // As in the reference CLI the model reads it after its next
                                     // tool results, or as the next prompt.

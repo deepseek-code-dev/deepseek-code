@@ -237,6 +237,8 @@ Windows 另跑 `cargo test --locked -p deepseek-code-cli --test worker_sessions 
 
 用独立数据目录和本地模拟提供商启动 `dcl`。输入 `/effort high` 后退出，不带参数重开新会话：`/effort` 和状态栏都应显示 `high`，主请求也应携带该档位。另起 `dcl --effort low` 只覆盖本次；下一次普通启动仍为 `high`。用快捷键或 `/model` 调整强度后，新会话应沿用确认的档位。执行 `/effort default` 后再新开会话，应回到模型默认；恢复之前设为 `high` 的会话应仍是 `high`。
 
+`cargo test --locked -p deepseek-code-cli --test terminal_pty model_effort_switch`：用本地模拟的 OpenCode Go 从 `xhigh` 切到 `mimo-v2.6-pro`，选择器显示 `high`，确认后提示自动调整，未发消息前及发送中的状态栏都应显示 `mimo-v2.6-pro [high]`，首个 Responses 请求应发送 `high`。再切到 `reasoning: false` 模型不显示等级，切回原模型恢复 `xhigh`。`cargo test --locked -p deepseek-code-core --lib native_engine::effort::` 另验 Chat、Responses、用户映射优先和禁用时省略推理字段。
+
 ### Profile 画像：写入、冻结和关闭
 
 在隔离的 `--data-dir ROOT` 中准备 `memory/profile/MEMORY.md`，正文使用测试标记，末尾链接到含不同标记的 `extra.md`。使用本地模拟提供商与 `--record-requests`，核对记录的请求正文，而不是从模型回复推断：首次请求在 Session memory 说明之后有 Profile memory 说明，首条用户消息在日期提醒正前方有画像正文，不包含 `extra.md` 正文。模型用 Read、Edit 修改画像后，同一会话的工具续请求及重启后 `--resume` 仍带旧快照，新会话带新正文。`/config memory profile off` 后下一次请求不再带画像提醒，但文件不被删除。用多字节字符验证 2000 个字符及 200 行的等号边界，两类超限都不能覆盖原文。

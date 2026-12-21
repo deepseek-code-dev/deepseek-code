@@ -3,6 +3,7 @@ pub mod provider_runtime;
 pub mod anthropic_client;
 pub mod openai_client;
 pub mod engine_core;
+pub mod effort;
 pub mod handoff_approval;
 pub mod provider_manager;
 pub mod session_binding;

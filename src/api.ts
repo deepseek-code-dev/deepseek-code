@@ -5,6 +5,7 @@ import { pendingMarkerLength } from './utils/streamMarkers';
 import { processMetadata, restoreProcessMetadata } from './features/trajectory/model';
 import { useWorkspaceModeStore, conversationWorkspaceMode } from './stores/useWorkspaceModeStore';
 import { splitModelKey } from './utils/modelConfig';
+import { chatModelFields } from './features/model-catalog/chatModelFields';
 import { getErrorMessage } from './utils/errorHelpers';
 import { getSecure, setSecure, removeSecure } from './services/secureStorage';
 
@@ -1834,12 +1835,10 @@ export async function sendMessageNative(
       body: JSON.stringify({
         conversation_id: conversationId,
         messages,
-        model: splitModelKey(model).modelId,
-        provider_id: splitModelKey(model).providerId,
+        ...chatModelFields(model, reasoningMode),
         ...resolveEnvCreds(getUserModeForConversation(conversationId)),
         user_mode: getUserModeForConversation(conversationId),
         permission_mode: permissionMode,
-        effort: ['off', 'low', 'high', 'max'].includes(reasoningMode || '') ? reasoningMode : 'off',
         session_origin: resolveFrontendSessionOrigin(),
       }),
     });
@@ -2070,14 +2069,12 @@ export async function sendMessage(
         body: JSON.stringify({
           conversation_id: conversationId,
           message,
-          model: splitModelKey(model || '').modelId,
-          provider_id: splitModelKey(model || '').providerId,
+          ...chatModelFields(model || '', reasoningMode),
           messages: messages && messages.length > 0 ? messages : undefined,
           attachments: attachments || undefined,
           ...resolveEnvCreds(getUserModeForConversation(conversationId)),
           user_mode: getUserModeForConversation(conversationId),
           permission_mode: permissionMode,
-          effort: ['off', 'low', 'high', 'max'].includes(reasoningMode || '') ? reasoningMode : 'off',
           session_origin: resolveFrontendSessionOrigin(),
           user_profile: (() => {
             try {

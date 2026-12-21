@@ -363,7 +363,7 @@ impl OpenAIClient {
             body["tools"] = json!(tool_defs);
         }
 
-        apply_effort(&mut body, provider.model.effort.as_deref(), &provider.provider.base_url);
+        apply_provider_effort(&mut body, provider);
         if let Some(schema) = &self.response_schema {
             if crate::structured_output::provider_enforces_schema(&provider.provider.base_url) {
                 body["response_format"] = json!({"type":"json_schema","json_schema":{"name":"structured_response","strict":true,"schema":schema}});
@@ -601,7 +601,7 @@ impl OpenAIClient {
             body["tools"] = json!(tool_defs);
         }
 
-        apply_effort(&mut body, provider.model.effort.as_deref(), &provider.provider.base_url);
+        apply_provider_effort(&mut body, provider);
         if let Some(schema) = response_schema {
             if crate::structured_output::provider_enforces_schema(&provider.provider.base_url) {
                 body["response_format"] = json!({"type":"json_schema","json_schema":{"name":"structured_response","strict":true,"schema":schema}});
@@ -674,11 +674,29 @@ impl Default for OpenAIClient {
 }
 
 pub fn apply_effort(body: &mut Value, effort: Option<&str>, base_url: &str) {
-    if let Some(effort) = effort {
-        if base_url.contains("deepseek.com") {
-            body["thinking"] = json!({"type": if effort == "off" { "disabled" } else { "enabled" }});
-            if effort != "off" { body["reasoning_effort"] = json!(effort); }
-        } else { body["reasoning_effort"] = json!(if effort == "off" { "none" } else { effort }); }
+    let wire = effort.map(|e| if e == "off" { "none" } else { e });
+    apply_chat_effort(body, wire, base_url.contains("deepseek.com").then_some("deepseek"));
+}
+
+fn apply_provider_effort(body: &mut Value, provider: &ResolvedProvider) {
+    let policy = provider.effort_policy();
+    let wire = policy.wire(provider.model.effort.as_deref());
+    let format = provider.provider.base_url.contains("deepseek.com").then_some("deepseek");
+    apply_chat_effort(body, wire, format);
+}
+
+pub(super) fn apply_chat_effort(body: &mut Value, wire: Option<&str>, format: Option<&str>) {
+    let Some(wire) = wire else { return };
+    let enabled = !matches!(wire, "off" | "none");
+    match format {
+        Some("deepseek" | "zai") => {
+            body["thinking"] = json!({"type": if enabled { "enabled" } else { "disabled" }});
+            if enabled && format == Some("deepseek") {
+                body["reasoning_effort"] = json!(wire);
+            }
+        }
+        Some("qwen") => body["enable_thinking"] = json!(enabled),
+        _ => body["reasoning_effort"] = json!(wire),
     }
 }
 

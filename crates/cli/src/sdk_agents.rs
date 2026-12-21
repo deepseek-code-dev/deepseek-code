@@ -38,7 +38,7 @@ fn effort(value: &Value) -> Result<String> {
         .as_str()
         .context("SDK agent effort must be a named level; numeric effort is not supported")?;
     ensure!(
-        matches!(text, "low" | "medium" | "high" | "xhigh" | "max" | "off"),
+        deepseek_code_core::native_engine::effort::LEVELS.contains(&text),
         "Invalid SDK agent effort"
     );
     Ok(text.into())

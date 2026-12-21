@@ -1203,9 +1203,11 @@ async fn observe(
                         }
                         if crate::session_commands::is_live_inspection(&prompt) {
                             if let Some(message) = crate::session_commands::live_inspection(session, &prompt).await {
-                                display.inspection(&prompt, &message);
-                                let label = crate::session_commands::model_label(session).await;
-                                display.update(move |view| view.set_model_label(&label));
+                                if !matches!(prompt.trim(), "/effort +" | "/effort -") || !message.starts_with("Reasoning effort:") {
+                                    display.inspection(&prompt, &message);
+                                }
+                                let bar = crate::session_commands::status_bar(session).await;
+                                display.update(move |view| view.set_status_bar(bar));
                             }
                             continue;
                         }
@@ -1215,8 +1217,8 @@ async fn observe(
                             } else if let Some(message) = crate::session_commands::live_inspection(session, &prompt).await {
                                 // Answered here so status never waits for a long tool call.
                                 if !matches!(prompt.trim(), "/effort +" | "/effort -") || !message.starts_with("Reasoning effort:") { display.inspection(&prompt, &message); }
-                                let label = crate::session_commands::model_label(session).await;
-                                display.update(move |view| view.set_model_label(&label));
+                                let bar = crate::session_commands::status_bar(session).await;
+                                display.update(move |view| view.set_status_bar(bar));
                             } else {
                                 let waiting_goal = deepseek_code_core::services::session_goals::active(&session.store.db, &session.id)?.filter(|g|g.state == "waiting");
                                 if child_target.is_none() && crate::session::queues_mid_turn(&prompt) && display.live.is_some() {

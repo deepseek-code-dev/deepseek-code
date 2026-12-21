@@ -1,5 +1,5 @@
 //! Discovery of the model IDs an endpoint advertises.
-use crate::config::ModelConfig;
+use crate::config::{ModelConfig, ThinkingLevelMap};
 use anyhow::{bail, Context, Result};
 use reqwest::Client;
 use serde_json::Value;
@@ -126,14 +126,22 @@ fn model_id(entry: &Value, field: IdField, index: usize) -> Result<String> {
 
 /// One model entry returned by an endpoint's model-listing API, including any
 /// context/output limits or vision capabilities the endpoint declared.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ListedModel {
     pub id: String,
     pub name: Option<String>,
     pub context_window: Option<u32>,
     pub max_tokens: Option<u32>,
     pub input: Option<Vec<String>>,
+    pub reasoning: Option<bool>,
+    pub thinking_level_map: Option<ThinkingLevelMap>,
     pub capabilities: Vec<String>,
+}
+
+impl ListedModel {
+    pub fn merge_reasoning_into(&self, model: &mut ModelConfig) {
+        model.merge_reasoning(self.reasoning, self.thinking_level_map.as_ref());
+    }
 }
 
 fn positive_u32(value: Option<&Value>) -> Option<u32> {
@@ -204,8 +212,52 @@ fn parse_vision_hint(entry: &Value) -> Option<bool> {
     None
 }
 
-fn parse_capabilities(entry: &Value) -> Vec<String> {
+/// Preserve wire spellings (including `none` for logical `off`). A missing or
+/// empty list is not evidence that the endpoint does not support reasoning.
+pub fn parse_reasoning(entry: &Value) -> (Option<bool>, Option<ThinkingLevelMap>) {
+    let reasoning = [
+        "/reasoning",
+        "/supports_reasoning",
+        "/supportsReasoning",
+        "/capabilities/reasoning",
+    ]
+    .iter()
+    .filter_map(|path| entry.pointer(path))
+    .find_map(|value| value.as_bool().or_else(|| value["supported"].as_bool()));
+    let levels = [
+        "/thinkingLevelMap",
+        "/thinking_level_map",
+        "/capabilities/reasoning/thinkingLevelMap",
+        "/capabilities/reasoning/effort",
+        "/supported_reasoning_efforts",
+        "/supportedReasoningEfforts",
+        "/reasoning/effort",
+    ]
+    .iter()
+    .filter_map(|path| entry.pointer(path))
+    .find_map(|value| {
+        if value.is_object() {
+            return serde_json::from_value::<ThinkingLevelMap>(value.clone()).ok();
+        }
+        let mut levels = ThinkingLevelMap::new();
+        for wire in value.as_array()?.iter().filter_map(Value::as_str) {
+            let wire = wire.trim();
+            let logical = wire.to_ascii_lowercase();
+            let level = if logical == "none" { "off" } else { &logical };
+            if super::effort::LEVELS.contains(&level) {
+                levels.insert(level.to_owned(), Some(wire.to_owned()));
+            }
+        }
+        (!levels.is_empty()).then_some(levels)
+    });
+    (reasoning, levels)
+}
+
+fn parse_capabilities(entry: &Value, reasoning: Option<bool>) -> Vec<String> {
     let mut caps = Vec::new();
+    if reasoning == Some(true) {
+        caps.push("reasoning".into());
+    }
     let Some(obj) = entry.get("capabilities").and_then(Value::as_object) else {
         return caps;
     };
@@ -215,9 +267,6 @@ fn parse_capabilities(entry: &Value) -> Vec<String> {
                 || value.get("supported").and_then(Value::as_bool) == Some(true)
         })
     };
-    if flag("reasoning") {
-        caps.push("reasoning".into());
-    }
     if flag("tool_use") || flag("tools") || flag("tool_call") || flag("function_calling") {
         caps.push("tools".into());
     }
@@ -263,13 +312,16 @@ fn listed_model(entry: &Value, field: IdField, index: usize) -> Result<ListedMod
             )
         });
     let input = parse_input(entry);
-    let capabilities = parse_capabilities(entry);
+    let (reasoning, thinking_level_map) = parse_reasoning(entry);
+    let capabilities = parse_capabilities(entry, reasoning);
     Ok(ListedModel {
         id,
         name,
         context_window,
         max_tokens,
         input,
+        reasoning,
+        thinking_level_map,
         capabilities,
     })
 }
@@ -1382,6 +1434,8 @@ mod tests {
             context_window: context,
             cost_per_1k_input: None,
             cost_per_1k_output: None,
+            reasoning: None,
+            thinking_level_map: None,
             reasoning_replay: None,
         }
     }
@@ -1423,6 +1477,68 @@ mod tests {
         );
     }
 
+    #[test]
+    fn reasoning_declarations_roundtrip_without_overwriting_user_choices() {
+        use serde_json::json;
+        let mut config = template("custom");
+        let mut raw = serde_json::to_value(&config).unwrap();
+        assert!(raw.get("reasoning").is_none() && raw.get("thinkingLevelMap").is_none());
+        raw["thinking_level_map"] = json!({"high": "strong", "xhigh": null});
+        config = serde_json::from_value(raw).unwrap();
+        let listing = listed_model(
+            &json!({"id":"custom", "reasoning":false, "supported_reasoning_efforts":["low"]}),
+            IdField::Exact,
+            0,
+        )
+        .unwrap();
+        listing.merge_reasoning_into(&mut config);
+        assert_eq!(config.reasoning, None);
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            saved["thinkingLevelMap"],
+            json!({"high":"strong", "xhigh":null})
+        );
+        assert!(saved.get("thinking_level_map").is_none());
+        let provider: crate::config::ProviderConfig = serde_json::from_value(json!({
+            "id":"p", "name":"provider", "provider_type":"openai", "base_url":"",
+            "models":[saved], "enabled":true, "is_default":false, "settings":{},
+            "supports_web_search":false
+        }))
+        .unwrap();
+        let runtime = crate::runtime::provider_from_config(&provider);
+        let wire = serde_json::to_value(&runtime.models[0]).unwrap();
+        let restored: super::super::provider_manager::ModelConfig =
+            serde_json::from_value(wire).unwrap();
+        assert_eq!(restored.thinking_level_map, config.thinking_level_map);
+        let mut disabled = template("custom");
+        listing.merge_reasoning_into(&mut disabled);
+        assert_eq!(disabled.reasoning, Some(false));
+        assert_eq!(
+            disabled.thinking_level_map.unwrap()["low"].as_deref(),
+            Some("low")
+        );
+    }
+
+    #[test]
+    fn reasoning_lists_distinguish_unknown_disabled_and_explicit_mappings() {
+        use serde_json::json;
+        assert_eq!(
+            parse_reasoning(&json!({"supported_reasoning_efforts":[]})),
+            (None, None)
+        );
+        assert_eq!(
+            parse_reasoning(&json!({"capabilities":{"reasoning":false}})),
+            (Some(false), None)
+        );
+        let (_, levels) =
+            parse_reasoning(&json!({"supported_reasoning_efforts":["none", "LOW", "bogus", 1]}));
+        assert_eq!(json!(levels), json!({"off":"none", "low":"LOW"}));
+        let (_, levels) = parse_reasoning(
+            &json!({"thinkingLevelMap":{"high":"strong", "max":null}, "supported_reasoning_efforts":["max"]}),
+        );
+        assert_eq!(json!(levels), json!({"high":"strong", "max":null}));
+    }
+
     #[tokio::test]
     async fn detailed_listing_parses_limits_modalities_and_capabilities() {
         let body = serde_json::json!({
@@ -1440,7 +1556,7 @@ mod tests {
                     "id": "claude-haiku-5-5",
                     "limit": { "context": 1_000_000, "output": 128_000 },
                     "modalities": { "input": ["text", "image"] },
-                    "capabilities": { "reasoning": { "supported": true }, "tool_use": true }
+                    "capabilities": { "reasoning": { "supported": true, "effort": ["none", "minimal", "high"] }, "tool_use": true }
                 }
             ]
         });
@@ -1465,6 +1581,11 @@ mod tests {
             .iter()
             .any(|t| t == "image"));
         assert_eq!(models[1].capabilities, ["reasoning", "tools"]);
+        assert_eq!(models[1].reasoning, Some(true));
+        assert_eq!(
+            serde_json::json!(models[1].thinking_level_map),
+            serde_json::json!({"off":"none", "minimal":"minimal", "high":"high"})
+        );
 
         assert_eq!(models[2].id, "deepseek-v4-pro");
         assert_eq!(models[2].name.as_deref(), Some("DeepSeek V4 Pro"));

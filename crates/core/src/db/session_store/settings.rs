@@ -85,6 +85,7 @@ impl SessionWrite<'_> {
 #[serde(rename_all = "lowercase")]
 pub enum Effort {
     Off,
+    Minimal,
     Low,
     Medium,
     High,

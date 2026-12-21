@@ -72,6 +72,10 @@ pub type ProviderStream = Pin<Box<dyn Stream<Item = Result<String>> + Send>>;
 /// Outer `None`: unknown model (the caller may probe). Inner `None`: known
 /// model without a declared effort floor; omit the parameter rather than guess.
 pub(crate) fn auxiliary_effort(provider: &ResolvedProvider) -> Option<Option<&'static str>> {
+    let policy = provider.effort_policy();
+    if !policy.enabled() || provider.model.thinking_level_map.is_some() {
+        return Some(policy.resolve(Some("off")));
+    }
     let id = super::opencode_catalog::normalize(&provider.model.id);
     let lookup = |vendor: &str, id: &str| {
         catalog_entry(vendor)?["models"]
@@ -117,7 +121,7 @@ pub(crate) fn auxiliary_effort(provider: &ResolvedProvider) -> Option<Option<&'s
     if !map["off"].is_string() && !map["minimal"].is_string() && map.get("low").is_none() {
         return Some(None);
     }
-    let floor = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+    let floor = super::effort::LEVELS
         .into_iter()
         .find_map(|key| map[key].as_str())
         .and_then(|wire| match wire {
@@ -592,10 +596,11 @@ pub(super) fn request_body(
                 }
             }
         }
-        if provider.model.effort.as_deref() == Some("off") {
+        let effort = provider.effort_policy().resolve(provider.model.effort.as_deref());
+        if effort == Some("off") {
             body.as_object_mut().unwrap().remove("reasoning_effort");
         }
-        if provider.model.effort.as_deref().is_some_and(|e| e != "off")
+        if effort.is_some_and(|e| e != "off")
             && !matches!(
                 provider.model.id.as_str(),
                 "mistral-small-2603" | "mistral-small-latest" | "mistral-medium-3.5"

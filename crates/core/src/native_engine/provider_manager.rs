@@ -230,6 +230,15 @@ pub struct ModelConfig {
     pub api: Option<String>,
     #[serde(skip)]
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<bool>,
+    #[serde(
+        default,
+        rename = "thinkingLevelMap",
+        alias = "thinking_level_map",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub thinking_level_map: Option<crate::config::ThinkingLevelMap>,
     #[serde(default)]
     pub fast: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

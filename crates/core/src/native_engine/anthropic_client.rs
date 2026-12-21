@@ -262,8 +262,11 @@ impl AnthropicClient {
             body["tools"] = json!(tool_defs);
         }
 
-        if let Some(effort) = provider.model.effort.as_deref() { apply_effort(&mut body, effort, &provider.model.id, max_tokens)?; }
-        if self.plain_text && body.get("thinking").is_none() {
+        let policy = provider.effort_policy();
+        if let Some(effort) = policy.wire(provider.model.effort.as_deref()) {
+            apply_effort(&mut body, effort, &provider.model.id, max_tokens)?;
+        }
+        if self.plain_text && policy.enabled() && body.get("thinking").is_none() {
             body["thinking"] = json!({"type":"disabled"});
         }
         Self::apply_options(&mut body, provider, self.response_schema.as_ref())?;
@@ -350,7 +353,9 @@ impl AnthropicClient {
             body["tools"] = json!(tool_defs);
         }
 
-        if let Some(effort) = provider.model.effort.as_deref() { apply_effort(&mut body, effort, &provider.model.id, max_tokens)?; }
+        if let Some(effort) = provider.effort_policy().wire(provider.model.effort.as_deref()) {
+            apply_effort(&mut body, effort, &provider.model.id, max_tokens)?;
+        }
         Self::apply_options(&mut body, provider, self.response_schema.as_ref())?;
         crate::performance::apply_prompt_cache(&mut body);
         let body = crate::media::expand(body, &provider.model, "anthropic-messages").await;
@@ -478,9 +483,10 @@ impl AnthropicClient {
             body["tools"] = json!(tool_defs);
         }
 
-        if let Some(effort) = provider.model.effort.as_deref() {
+        let policy = provider.effort_policy();
+        if let Some(effort) = policy.wire(provider.model.effort.as_deref()) {
             apply_effort(&mut body, effort, &provider.model.id, max_tokens)?;
-        } else if enable_thinking {
+        } else if enable_thinking && policy.enabled() {
             body["thinking"] = json!({"type":"enabled", "budget_tokens": 10000u32.min(max_tokens.saturating_sub(1))});
         }
 
@@ -561,14 +567,11 @@ impl Default for AnthropicClient {
 }
 
 pub fn apply_effort(body: &mut Value, effort: &str, model: &str, max_tokens: u32) -> Result<()> {
-    anyhow::ensure!(
-        ["off", "low", "medium", "high", "xhigh", "max"].contains(&effort),
-        "Invalid effort"
-    );
-    if effort == "off" {
+    if matches!(effort, "off" | "none") {
         body["thinking"] = json!({"type":"disabled"});
         return Ok(());
     }
+    anyhow::ensure!(super::effort::LEVELS.contains(&effort), "Invalid effort");
     let model = model.to_ascii_lowercase();
     let adaptive =
         model.contains("opus-4-6") || model.contains("opus-4-7") || model.contains("sonnet-4-6");
@@ -589,6 +592,7 @@ pub fn apply_effort(body: &mut Value, effort: &str, model: &str, max_tokens: u32
             anyhow::bail!("Thinking requires max output tokens greater than 1024");
         }
         let budget = match effort {
+            "minimal" => 1024,
             "low" => 2048,
             "medium" => 5000,
             "high" => 10000,

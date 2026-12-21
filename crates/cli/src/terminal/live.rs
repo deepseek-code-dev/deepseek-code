@@ -87,8 +87,6 @@ enum Update {
         Option<deepseek_code_core::db::session_store::SessionDb>,
         Option<crate::background_commands::BackgroundCounts>,
     ),
-    /// The model and reasoning effort, shown in the footer.
-    ModelLabel(String),
     StatusBar(super::status_bar::StatusBarData),
     ContextUsage(u64),
     Activity(String),
@@ -3372,10 +3370,6 @@ fn run(
                     state.workspace = path;
                     dirty = true;
                 }
-                Ok(Update::ModelLabel(label)) => {
-                    state.model_label = label;
-                    dirty = true;
-                }
                 Ok(Update::StatusBar(data)) => {
                     state.status_bar = Some(data);
                     dirty = true;
@@ -6645,12 +6639,6 @@ impl TurnDisplay {
         self.workspace = Some(workspace.to_owned());
         self.fallback.set_workspace(workspace);
         self
-    }
-    /// The footer's `deepseek-flash · ● high`.
-    pub fn set_model_label(&self, label: &str) {
-        if let Some(live) = &self.live {
-            let _ = live.updates.send(Update::ModelLabel(label.to_owned()));
-        }
     }
     pub fn set_status_bar(&self, data: super::status_bar::StatusBarData) {
         if let Some(live) = &self.live {

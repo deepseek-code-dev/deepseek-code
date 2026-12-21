@@ -213,7 +213,7 @@ pub struct Cli {
     /// Append redacted diagnostics to this UTF-8 log file.
     #[arg(long)]
     pub debug_file: Option<PathBuf>,
-    #[arg(long, value_parser = ["off", "low", "medium", "high", "xhigh", "max"], global = true)]
+    #[arg(long, value_parser = deepseek_code_core::native_engine::effort::LEVELS, global = true)]
     pub effort: Option<String>,
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..), global = true)]
     pub max_tokens: Option<u32>,

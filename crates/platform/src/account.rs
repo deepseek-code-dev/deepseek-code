@@ -841,6 +841,8 @@ fn account_model(id: &str, name: &str, context_window: u32, max_tokens: u32) -> 
         api: None,
         effort: None,
         fast: false,
+        reasoning: None,
+        thinking_level_map: None,
         reasoning_replay: None,
     }
 }

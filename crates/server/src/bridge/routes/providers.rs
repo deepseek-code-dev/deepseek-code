@@ -24,7 +24,14 @@ fn model_json(m: &ModelConfig) -> Value {
     let catalog = m.catalog_input.clone().or_else(|| {
         crate::native_engine::provider_manager::catalog_input_for(&m.id, m.api.as_deref())
     });
-    json!({"id":m.id,"name":m.name,"enabled":m.enabled,"contextWindow":m.context_window,"maxTokens":m.max_tokens,"input":m.input,"inputTypes":catalog,"imageMode":m.image_mode,"pdfTextOnly":m.pdf_text_only,"api":m.api})
+    let mut result = json!({"id":m.id,"name":m.name,"enabled":m.enabled,"contextWindow":m.context_window,"maxTokens":m.max_tokens,"input":m.input,"inputTypes":catalog,"imageMode":m.image_mode,"pdfTextOnly":m.pdf_text_only,"api":m.api});
+    if let Some(enabled) = m.reasoning {
+        result["reasoning"] = json!(enabled);
+    }
+    if let Some(levels) = &m.thinking_level_map {
+        result["thinkingLevelMap"] = json!(levels);
+    }
+    result
 }
 fn infer_transport_fields(p: &ProviderConfig) -> (&'static str, String) {
     let model_api = p.models.iter().find_map(|m| m.api.as_deref());
@@ -144,6 +151,23 @@ fn parse_models(value: &Value, old: &[ModelConfig]) -> Result<Vec<ModelConfig>, 
                 supports_streaming: true,
                 cost_per_1k_input: previous.and_then(|m| m.cost_per_1k_input),
                 cost_per_1k_output: previous.and_then(|m| m.cost_per_1k_output),
+                reasoning: match v.get("reasoning") {
+                    None => previous.and_then(|m| m.reasoning),
+                    Some(Value::Null) => None,
+                    Some(Value::Bool(enabled)) => Some(*enabled),
+                    Some(_) => return Err("reasoning must be a boolean or null".into()),
+                },
+                thinking_level_map: match v
+                    .get("thinkingLevelMap")
+                    .or_else(|| v.get("thinking_level_map"))
+                {
+                    None => previous.and_then(|m| m.thinking_level_map.clone()),
+                    Some(Value::Null) => None,
+                    Some(value) => Some(
+                        serde_json::from_value(value.clone())
+                            .map_err(|_| "thinkingLevelMap must map levels to strings or null")?,
+                    ),
+                },
                 reasoning_replay: previous.and_then(|m| m.reasoning_replay),
             })
         })
@@ -495,6 +519,13 @@ fn discovered_model(model: &Value) -> Option<Value> {
             result[target] = json!(value);
         }
     }
+    let (reasoning, levels) = crate::native_engine::model_listing::parse_reasoning(model);
+    if let Some(enabled) = reasoning {
+        result["reasoning"] = json!(enabled);
+    }
+    if let Some(levels) = levels {
+        result["thinkingLevelMap"] = json!(levels);
+    }
     if let Some(input) = crate::native_engine::model_listing::parse_input(model) {
         result["inputTypes"] = json!(input);
     } else if let Some(modality) = model
@@ -609,6 +640,30 @@ pub fn routes() -> Router<AppState> {
 #[cfg(test)]
 mod provider_configuration_tests {
     use super::*;
+    #[test]
+    fn reasoning_levels_survive_discovery_patch_and_explicit_reset() {
+        let discovered = discovered_model(&json!({
+            "id":"m", "capabilities":{"reasoning":{"supported":true, "effort":["none", "high"]}}
+        }))
+        .unwrap();
+        let saved = parse_models(&json!([discovered]), &[]).unwrap();
+        let patched = parse_models(&json!([{"id":"m", "name":"renamed"}]), &saved).unwrap();
+        let value = model_json(&patched[0]);
+        assert_eq!(value["reasoning"], true);
+        assert_eq!(
+            value["thinkingLevelMap"],
+            json!({"off":"none", "high":"high"})
+        );
+        let cleared = parse_models(
+            &json!([{"id":"m", "reasoning":false, "thinkingLevelMap":null}]),
+            &patched,
+        )
+        .unwrap();
+        let value = model_json(&cleared[0]);
+        assert_eq!(value["reasoning"], false);
+        assert!(value.get("thinkingLevelMap").is_none());
+        assert!(parse_models(&json!([{"id":"m", "thinkingLevelMap":{"high":1}}]), &[]).is_err());
+    }
     #[test]
     fn provider_discovery_keeps_metadata_and_missing_fields_distinct() {
         let bare = discovered_model(&json!({"id":"gpt-4o"})).unwrap();

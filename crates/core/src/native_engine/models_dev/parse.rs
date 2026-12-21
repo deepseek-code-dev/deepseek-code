@@ -22,8 +22,9 @@ struct Model {
     limit: Option<Limit>,
     #[serde(default)]
     modalities: Modalities,
-    #[serde(default)]
-    reasoning: bool,
+    reasoning: Option<bool>,
+    #[serde(rename = "thinkingLevelMap", alias = "thinking_level_map")]
+    thinking_level_map: Option<crate::config::ThinkingLevelMap>,
     #[serde(default)]
     tool_call: bool,
 }
@@ -86,6 +87,7 @@ pub(super) fn providers(bytes: &[u8]) -> Result<Vec<ThirdPartyProvider>> {
                         &serde_json::json!({"input":m.modalities.input}),
                     ),
                     reasoning: m.reasoning,
+                    thinking_level_map: m.thinking_level_map,
                     tool_call: m.tool_call,
                 })
                 .collect();

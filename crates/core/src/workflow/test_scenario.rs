@@ -24,6 +24,8 @@ fn create_mock_provider() -> ResolvedProvider {
             effort: None,
             fast: false,
             supports_web_search: false,
+            reasoning: None,
+            thinking_level_map: None,
             reasoning_replay: None,
         }],
         enabled: true,
@@ -46,6 +48,8 @@ fn create_mock_provider() -> ResolvedProvider {
             effort: None,
             fast: false,
             supports_web_search: false,
+            reasoning: None,
+            thinking_level_map: None,
             reasoning_replay: None,
         },
     }

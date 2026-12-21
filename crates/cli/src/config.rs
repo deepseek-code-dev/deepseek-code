@@ -262,6 +262,8 @@ pub(crate) fn provider_template(model: &str) -> ProviderConfig {
             api: None,
             cost_per_1k_input: None,
             cost_per_1k_output: None,
+            reasoning: None,
+            thinking_level_map: None,
             reasoning_replay: None,
         }],
         enabled: true,

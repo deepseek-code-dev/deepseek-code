@@ -183,6 +183,8 @@ impl DeepSeekSearchConfig {
             api: Some(model_api.into()),
             effort: None,
             fast: false,
+            reasoning: None,
+            thinking_level_map: None,
             reasoning_replay: None,
         };
         Ok(ResolvedProvider {

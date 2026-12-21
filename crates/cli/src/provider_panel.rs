@@ -674,7 +674,7 @@ struct ModelConfirmState {
     input_edited: bool,
     pdf_text_only: Option<bool>,
     editing: bool,
-    capabilities: Vec<String>,
+    primary: ListedModel,
     advanced_open: bool,
     field: ConfirmField,
     /// Previous fetched list so `Esc` can return to it.
@@ -727,14 +727,7 @@ impl ModelConfirmState {
         from_existing_provider: bool,
     ) -> Self {
         let mut iter = chosen.into_iter();
-        let primary = iter.next().unwrap_or(ListedModel {
-            id: String::new(),
-            name: None,
-            context_window: None,
-            max_tokens: None,
-            input: None,
-            capabilities: Vec::new(),
-        });
+        let primary = iter.next().unwrap_or_default();
         let extra_models: Vec<ListedModel> = iter.collect();
         let context_input = primary
             .context_window
@@ -746,16 +739,16 @@ impl ModelConfirmState {
             .unwrap_or_default();
         Self {
             draft,
-            model_id: primary.id,
+            model_id: primary.id.clone(),
             extra_models,
             context_input,
             max_output_input,
-            catalog_input: primary.input,
+            catalog_input: primary.input.clone(),
             input: None,
             input_edited: false,
             pdf_text_only: None,
             editing: false,
-            capabilities: primary.capabilities,
+            primary,
             advanced_open: false,
             field: ConfirmField::Model,
             fetched,
@@ -782,7 +775,7 @@ impl ModelConfirmState {
             input_edited: false,
             pdf_text_only: None,
             editing: false,
-            capabilities: Vec::new(),
+            primary: ListedModel::default(),
             advanced_open: false,
             field: ConfirmField::Model,
             fetched,
@@ -2064,10 +2057,10 @@ fn render_model_confirm(confirm: &ModelConfirmState, width: usize) -> (Vec<Displ
         clipped(&format!("  {}", input_meta(input.clone())), width),
         TextStyle::Muted,
     ));
-    let caps_str = if confirm.capabilities.is_empty() {
+    let caps_str = if confirm.primary.capabilities.is_empty() {
         "capabilities not declared".to_owned()
     } else {
-        confirm.capabilities.join(" \u{b7} ")
+        confirm.primary.capabilities.join(" \u{b7} ")
     };
     lines.push((clipped(&format!("  {caps_str}"), width), TextStyle::Muted));
 
@@ -2328,6 +2321,7 @@ fn save_model_changes(
         );
         if let Some(saved) = provider.models.iter_mut().find(|m| m.id == model.id) {
             saved.enabled = true;
+            saved.merge_reasoning(model.reasoning, model.thinking_level_map.as_ref());
         } else {
             provider.models.push(model);
         }
@@ -2411,17 +2405,22 @@ fn save_provider_and_models(
         confirm.catalog_input.clone(),
     )];
     new_models[0].input = confirm.input.clone();
+    if confirm.primary.id == primary_id {
+        confirm.primary.merge_reasoning_into(&mut new_models[0]);
+    }
     new_models[0].pdf_text_only = confirm.pdf_text_only.unwrap_or(false);
     for extra in &confirm.extra_models {
         if extra.id != primary_id {
-            new_models.push(build_model_config(
+            let mut model = build_model_config(
                 &extra.id,
                 extra.name.as_deref(),
                 wire_protocol,
                 extra.context_window,
                 extra.max_tokens,
                 extra.input.clone(),
-            ));
+            );
+            extra.merge_reasoning_into(&mut model);
+            new_models.push(model);
         }
     }
 
@@ -2463,6 +2462,9 @@ fn save_provider_and_models(
                 model.pdf_text_only = existing.pdf_text_only;
             }
             model.image_mode = existing.image_mode.clone();
+            existing.merge_reasoning(model.reasoning, model.thinking_level_map.as_ref());
+            model.reasoning = existing.reasoning;
+            model.thinking_level_map = existing.thinking_level_map.take();
             if model.catalog_input.is_none() {
                 model.catalog_input = existing.catalog_input.clone();
             }
@@ -3783,7 +3785,7 @@ mod tests {
                 context_window: Some(1_000_000),
                 max_tokens: Some(131_072),
                 input: None,
-                capabilities: Vec::new(),
+                ..ListedModel::default()
             }],
             None,
             false,
@@ -4141,7 +4143,7 @@ mod tests {
                 context_window: Some(123_000),
                 max_tokens: Some(4096),
                 input: Some(vec!["text".into()]),
-                capabilities: vec![],
+                ..ListedModel::default()
             })
             .collect();
         state.show_fetched_models(draft, models);
@@ -4263,7 +4265,7 @@ mod tests {
                     context_window: None,
                     max_tokens: None,
                     input: None,
-                    capabilities: Vec::new(),
+                    ..ListedModel::default()
                 },
                 ListedModel {
                     id: "deepseek-v4-pro".into(),
@@ -4271,7 +4273,7 @@ mod tests {
                     context_window: Some(1_000_000),
                     max_tokens: Some(384_000),
                     input: Some(vec!["text".into()]),
-                    capabilities: Vec::new(),
+                    ..ListedModel::default()
                 },
                 ListedModel {
                     id: "deepseek-v4.1-flash".into(),
@@ -4279,7 +4281,7 @@ mod tests {
                     context_window: Some(1_000_000),
                     max_tokens: Some(384_000),
                     input: Some(vec!["text".into(), "image".into()]),
-                    capabilities: Vec::new(),
+                    ..ListedModel::default()
                 },
             ],
             selected_ids: vec!["deepseek-v4-pro".into()],
@@ -4316,7 +4318,9 @@ mod tests {
                 context_window: Some(1_000_000),
                 max_tokens: Some(384_000),
                 input: Some(vec!["text".into()]),
-                capabilities: Vec::new(),
+                reasoning: Some(true),
+                thinking_level_map: Some([("high".into(), Some("strong".into()))].into()),
+                ..ListedModel::default()
             }],
             None,
             false,
@@ -4340,6 +4344,11 @@ mod tests {
         assert_eq!(provider.models[0].api.as_deref(), Some("openai-responses"));
         assert_eq!(provider.models[0].context_window, Some(1_000_000));
         assert_eq!(provider.models[0].max_tokens, Some(384_000));
+        assert_eq!(provider.models[0].reasoning, Some(true));
+        assert_eq!(
+            provider.models[0].thinking_level_map.as_ref().unwrap()["high"].as_deref(),
+            Some("strong")
+        );
         assert_eq!(
             provider.models[0].catalog_input.as_ref().unwrap(),
             &["text"]
@@ -4374,7 +4383,7 @@ mod tests {
                         context_window: None,
                         max_tokens: None,
                         input: None,
-                        capabilities: Vec::new(),
+                        ..ListedModel::default()
                     },
                     ListedModel {
                         id: "deepseek-v4-pro".into(),
@@ -4382,7 +4391,7 @@ mod tests {
                         context_window: Some(1_000_000),
                         max_tokens: Some(384_000),
                         input: Some(vec!["text".into()]),
-                        capabilities: Vec::new(),
+                        ..ListedModel::default()
                     },
                     ListedModel {
                         id: "deepseek-v4.1-flash".into(),
@@ -4390,7 +4399,7 @@ mod tests {
                         context_window: Some(1_000_000),
                         max_tokens: Some(384_000),
                         input: Some(vec!["text".into(), "image".into()]),
-                        capabilities: Vec::new(),
+                        ..ListedModel::default()
                     },
                 ],
                 selected_ids: Vec::new(),

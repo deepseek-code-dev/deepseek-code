@@ -2201,7 +2201,11 @@ async fn run(cli: &mut Cli) -> Result<()> {
                             let reader = input.as_ref().expect("interactive reader");
                             reader.notice(format!("Provider switch to {requested} did not apply: activation failed. Restored {restored}."));
                             match session.refresh_binding().await {
-                                Ok(()) => reader.set_effort(Some(session_commands::model_label(&session).await)),
+                                Ok(()) => {
+                                    let bar = session_commands::status_bar(&session).await;
+                                    reader.set_effort(Some(bar.render_single_line(session.permission_mode())));
+                                    reader.set_status_bar(bar);
+                                }
                                 Err(error) => reader.notice(format!("Could not refresh the restored binding: {error:#}")),
                             }
                             *seen = generation;

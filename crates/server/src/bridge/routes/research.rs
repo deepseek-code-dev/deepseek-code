@@ -66,6 +66,8 @@ async fn research_start_handler(State(state): State<AppState>, Json(req): Json<C
                             effort: None,
                             fast: false,
                             supports_web_search: false,
+                            reasoning: m.reasoning,
+                            thinking_level_map: m.thinking_level_map.clone(),
                             reasoning_replay: m.reasoning_replay,
                         })
                         .collect(),
