@@ -51,6 +51,7 @@ pub fn tool_definitions() -> Value {
                     "app": { "type": "string" },
                     "window_id": { "type": "string" },
                     "include_ax": { "type": "boolean", "default": true },
+                    "structured": { "type": "boolean", "description": "Linux X11: return structured nodes instead of rendered text. AX only; omit include_screenshot or set it to false." },
                     "include_screenshot": { "type": "boolean", "default": true },
                     "max_tree_nodes": { "type": "integer", "minimum": 1, "default": 1200 },
                     "max_tree_depth": { "type": "integer", "minimum": 1, "default": 64 },

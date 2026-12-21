@@ -2,6 +2,10 @@
 
 `cua_js` executes ES2020+ JavaScript (with top-level `await`) inside an isolated QuickJS REPL sandbox. Plain JavaScript works directly; there is no filesystem, network, or process access outside `cua.*` and `nodeRepl.*`.
 
+On Linux X11, use `getAXTree` to inspect **one** bound window without a screenshot or rendered tree. Check `window_focused`, the root's active state and the target's live flags before input. Password nodes and their descendants omit content. A missing optional attribute is not a negative assertion. `waitForAX` refreshes the same window until a read-only predicate returns exactly `true` (default 150 ms interval, 5 s deadline; allowed 50–5000 ms and 1–120000 ms). An in-flight native read can outlast the deadline. Use a longer outer `timeout_ms`. Each refresh replaces element indexes; never retry input in the predicate. Keep full trees inside JS and return only the needed observation.
+
+A trusted personal skill can supply a reviewed async function body in `<data-dir>/skills/<name>/scripts/cua.js`. Pass the exact tool input `{"code":"cua.runSkill()","display":":77","skill":"demo","sha256":"<64 lowercase hex digits from the reviewed skill>","args":{"mode":"inspect"}}` on an authorized display. This is a host command, not a JS method. The script runs once in a fresh CUA VM; `args` is JSON data, not source text. No arbitrary paths, links, Vault references or secrets. Do not replace the expected hash on a mismatch. The regular REPL's display and globals are unchanged; refresh its AX indexes after any desktop change.
+
 ```typescript
 type Rect = { x: number; y: number; width: number; height: number };
 
@@ -52,6 +56,19 @@ type AppSnapshot = {
   notes: string[];
 };
 
+// Linux X11. Stable within the lifetime of the native accessible, not across
+// recreation. Use id only to compare, index only from the latest full tree.
+type AXNode = {
+  index: number; id: string; parent?: number; depth: number; role: string; frame: Rect;
+  enabled: boolean; editable: boolean; focused: boolean; is_password: boolean;
+  states: string[]; // active, showing, visible, selected, busy, stale, defunct, readOnly
+  name?: string; text?: string; text_truncated?: boolean;
+  actions?: string[]; primary_action?: string; interfaces?: string[];
+  attributes?: Record<string, string>; // selected AT-SPI attributes, not HTML
+  url?: string; // HTTP(S) web document/link route without query, fragment or credentials
+};
+type AXTree = Omit<AppSnapshot, 'rendered_tree'> & { nodes: AXNode[]; window_focused: boolean };
+
 type ActionOutcome = {
   delivered: boolean;
   summary: string;
@@ -83,6 +100,12 @@ interface AppHandle {
   listWindows(): Promise<{ app: string; windows: WindowSummary[] }>;
   getState(opts?: ObserveOptions): Promise<AppSnapshot>;
   getAXState(opts?: ObserveOptions): Promise<AppSnapshot>;
+  // Linux X11, AX only. Throws on missing/incomplete trees. Use textLimit:'max'
+  // for exact comparisons. Missing text is not proof that a field is empty.
+  getAXTree(opts?: ObserveOptions): Promise<AXTree>;
+  // Use a read-only predicate. Lost window, predicate error and timeout throw.
+  waitForAX(predicate: (tree: AXTree) => boolean | Promise<boolean>,
+    opts?: ObserveOptions & { intervalMs?: number; timeoutMs?: number }): Promise<AXTree>;
   getScreenshot(opts?: ObserveOptions): Promise<AppSnapshot>;
   getAXStateAndScreenshot(opts?: ObserveOptions): Promise<AppSnapshot>;
   findElements(query: string, opts?: ObserveOptions): Promise<Array<{

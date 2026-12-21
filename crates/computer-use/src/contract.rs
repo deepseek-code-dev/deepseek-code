@@ -610,6 +610,13 @@ pub fn encode_bgra_to_png(width: u32, height: u32, bgra: &[u8]) -> CuaResult<Vec
     encode_rgba_to_png(width, height, &rgba)
 }
 
+/// Public, filtered nodes and the private snapshot used for input identity checks.
+pub struct StructuredSnapshot {
+    pub snapshot: AppSnapshot,
+    pub nodes: Vec<serde_json::Value>,
+    pub window_focused: bool,
+}
+
 /// Platform-specific native Computer Use backend.
 #[async_trait]
 pub trait PlatformBackend: Send + Sync {
@@ -620,6 +627,12 @@ pub trait PlatformBackend: Send + Sync {
     async fn list_windows(&self, app: &str) -> CuaResult<Vec<WindowSummary>>;
 
     async fn get_app_state(&self, req: &ObserveRequest) -> CuaResult<AppSnapshot>;
+
+    async fn get_ax_tree(&self, _req: &ObserveRequest) -> CuaResult<StructuredSnapshot> {
+        Err(CuaError::Unsupported(
+            "structured AX requires Linux X11".into(),
+        ))
+    }
 
     async fn click(
         &self,

@@ -22,6 +22,9 @@ use std::time::Duration;
 pub const CUA_JS_NAME: &str = "cua_js";
 pub const CUA_JS_RESET_NAME: &str = "cua_js_reset";
 
+#[cfg(target_os = "linux")]
+mod skill;
+
 const CUA_PRELUDE_JS: &str = r#"
 (() => {
   const baseWrite = globalThis.nodeRepl.write;
@@ -89,6 +92,38 @@ const CUA_PRELUDE_JS: &str = r#"
       },
       async getAXState(opts = {}) {
         return await this.getState({ ...opts, includeAX: true, includeScreenshot: false });
+      },
+      async getAXTree(opts = {}) {
+        const tree = await call('get_app_state', compact({
+          app: appName, window_id: resolveWid(opts), structured: true,
+          include_ax: true, include_screenshot: false, disable_diffing: true,
+          max_tree_nodes: opts.maxTreeNodes, max_tree_depth: opts.maxTreeDepth,
+          text_limit: opts.textLimit,
+        }));
+        if (!Array.isArray(tree.nodes) || !tree.nodes.length || tree.tree_truncated ||
+            tree.nodes.length !== tree.element_count) throw Error('Incomplete structured AX tree');
+        return tree;
+      },
+      async waitForAX(predicate, opts = {}) {
+        const { timeoutMs = 5000, intervalMs = 150 } = opts;
+        if (typeof predicate !== 'function' || !Number.isInteger(timeoutMs) ||
+            timeoutMs < 1 || timeoutMs > 120000 || !Number.isInteger(intervalMs) ||
+            intervalMs < 50 || intervalMs > 5000) throw TypeError('Invalid AX wait');
+        const deadline = Date.now() + timeoutMs;
+        let identity;
+        while (Date.now() < deadline) {
+          const tree = await this.getAXTree(opts);
+          const current = JSON.stringify([tree.pid, tree.window_id, tree.nodes[0].id]);
+          if (identity && current !== identity) throw Error('AX window changed while waiting');
+          identity = current;
+          if (Date.now() >= deadline) break;
+          const match = await predicate(tree);
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) break;
+          if (match === true) return tree;
+          await call('__sleep', { ms: Math.min(intervalMs, remaining) });
+        }
+        throw Error('AX wait timed out');
       },
       async getScreenshot(opts = {}) {
         return await this.getState({ ...opts, includeAX: opts.includeAX === true, includeScreenshot: true });
@@ -401,7 +436,11 @@ impl CuaToolHandler {
         };
         let mut value = res.value;
         let mut screenshot = res.screenshot;
-        if args["include_ax"] == true && value["element_count"] == 0 && screenshot.is_none() {
+        if args["include_ax"] == true
+            && args["structured"] != true
+            && value["element_count"] == 0
+            && screenshot.is_none()
+        {
             // Without controls the next step needs pixels; do not cost a round trip.
             args["include_ax"] = json!(false);
             args["include_screenshot"] = json!(true);
@@ -824,7 +863,7 @@ Use `cua.diagnostics()` (check OS permissions & screen lock), `cua.listApps()` (
 If AX cannot target a control, take `await app.getScreenshot()` then `await app.clickScreenshot([x,y])` with pixels of the attached image (`screenshot_size`; pass `{width,height}` only if you read the point at another size). One screenshot serves several clicks while the window keeps its size and position. `click([x,y])` uses window units, not Retina pixels.\n\
 For authorized native passwords on macOS and Linux X11 only, use exactly `cua.fillFromVault()` with top-level vault and target (see dc-vault). This is a fixed host action, not JavaScript. Never type or paste a secret.\n\
 On Linux, pass top-level display (trusted local X11 only, e.g. ':77'). Omit to reuse the selection (initially DISPLAY); changing it clears JS and AX state. Check diagnostics, listWindows(String(pid)), then getApp(String(pid), {windowId: chosen.window_id}). Pointer and keyboard input bring the window to the front first and stop if it loses the focus; a target point must not be covered. `typeText` types into the focused control (`\\n` presses Enter) and `pressKey` takes combinations such as 'Ctrl+C', so `xdotool` is not needed.\n\
-On Linux X11 only, `await app.pasteText(elementIndex, text)` pastes non-secret UTF-8 once into a focused empty text entry without EditableText. Requires an unowned clipboard; verifies exact readback. Observe on failure, never replay.\n\
+On Linux X11 only, `await app.pasteText(elementIndex, text)` pastes non-secret UTF-8 once into a focused empty text entry without EditableText. Requires an unowned clipboard; verifies exact readback. Observe on failure, never replay. `await app.getAXTree({textLimit:'max'})` returns structured nodes with stable id, parent index, states and safe web routes. `await app.waitForAX(tree => condition, {timeoutMs,intervalMs})` observes until true. For a trusted installed user skill specifying its own digest, use exactly `cua.runSkill()` with top-level skill, sha256 and JSON args; no secrets.\n\
 On Windows, you can isolate GUI work off-screen without disturbing the user's primary desktop via `await cua.createDesktop()`, `await cua.launchInDesktop('mspaint.exe')`, and `await cua.closeDesktop()`.\n\
 Top-level `var` bindings live in this worker only. After restart, reset or timeout, rebind app variables with `cua.getApp` and refresh AX indexes. For stale targets list windows again. `delivered` means input was sent, not that the UI changed: observe before retrying, and stop on disabled controls. Use `nodeRepl.write(value)` for concise output. The latest screenshot is attached with its saved path.".to_string(),
             input_schema: json!({
@@ -839,6 +878,9 @@ Top-level `var` bindings live in this worker only. After restart, reset or timeo
                         "description": "One vault://name/field reference for cua.fillFromVault() only."
                     },
                     "target": vault_target_schema(),
+                    "skill": {"type":"string", "description":"Linux cua.runSkill() only: installed personal skill name, not a path."},
+                    "sha256": {"type":"string", "pattern":"^[0-9a-f]{64}$", "description":"Expected digest of the reviewed scripts/cua.js."},
+                    "args": {"type":"object", "description":"Non-secret JSON data for cua.runSkill() only."},
                     "display": {
                         "type": "string",
                         "pattern": "^:[0-9]+(\\.[0-9]+)?$",
@@ -943,6 +985,14 @@ pub async fn execute_cua_js(input: Value) -> Result<Value> {
         "Do not put Vault references in JavaScript"
     );
     let timeout_ms = input.get("timeout_ms").and_then(Value::as_u64);
+    let scripted = code == "cua.runSkill()";
+    anyhow::ensure!(
+        scripted
+            || ["skill", "sha256", "args"]
+                .iter()
+                .all(|k| input.get(*k).is_none()),
+        "skill, sha256 and args require cua.runSkill()"
+    );
     #[cfg(target_os = "linux")]
     {
         use deepseek_code_computer_use::platform::linux::LinuxBackend;
@@ -952,6 +1002,16 @@ pub async fn execute_cua_js(input: Value) -> Result<Value> {
             None => None,
         };
         let mut current = LINUX_REPL.lock().await;
+        if scripted {
+            // Do not share writable globals, previous screenshots or input indexes
+            // with scripts. Always require an explicit local display for a skill.
+            let backend = requested.ok_or_else(|| anyhow!("CUA skill requires display"))?;
+            let source = skill::source(&input)?;
+            let session = Arc::new(CuaSession::new(Arc::new(backend)));
+            return CuaReplRuntime::new(session)?
+                .eval(&source, timeout_ms)
+                .await;
+        }
         let selected = current.as_ref().and_then(|(old, _)| old.as_deref());
         if current.is_none() || requested.as_ref().is_some_and(|d| d.display() != selected) {
             let backend = requested.unwrap_or_default();
@@ -963,7 +1023,7 @@ pub async fn execute_cua_js(input: Value) -> Result<Value> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        if input.get("display").is_some() {
+        if scripted || input.get("display").is_some() {
             return Err(anyhow!("display is only supported on Linux X11"));
         }
         global_runtime()?.eval(code, timeout_ms).await

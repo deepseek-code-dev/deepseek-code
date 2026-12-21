@@ -323,9 +323,79 @@ async fn isolated_linux_x11() {
                     rejected("await browser.pasteText(freshBox.index,'blocked')", "clipboard occupied").await;
                 }
             }
-            let paste = run("var emptyBox = (await browser.findElements('PasteBlue')).find(x=>x.editable);
-                return await browser.pasteText(emptyBox.index,'测试\\nLine 2')").await;
+            let structure = run(r#"
+                var initial = await browser.getAXTree({textLimit:'max'});
+                var emptyBox = initial.nodes.find(n=>n.name==='PasteBlue' && n.editable);
+                var link = initial.nodes.find(n=>n.name==='RouteBlue' && n.role==='link');
+                var item = initial.nodes[link.parent];
+                return [initial.window_focused, emptyBox.text, emptyBox.focused,
+                    emptyBox.interfaces.includes('Text'), link.url, link.attributes.current,
+                    item.role, item.attributes.posinset, initial.nodes[item.parent].attributes['xml-roles'],
+                    initial.nodes.some(n=>n.is_password), JSON.stringify(initial).includes('HiddenBlue')];
+            "#).await;
+            println!("Chrome structured AX: {structure}");
+            assert_eq!(
+                structure,
+                json!([
+                    true,
+                    "",
+                    true,
+                    true,
+                    "https://example.org/messages/123",
+                    "page",
+                    "article",
+                    "1",
+                    "feed",
+                    true,
+                    false
+                ])
+            );
+            // A pinned script sees the same desktop, but not the caller's globals.
+            use sha2::{Digest, Sha256};
+            let dir = home.join("data/skills/fixture/scripts");
+            std::fs::create_dir_all(&dir).unwrap();
+            let script = r#"
+                const app = await cua.getApp(String(args.pid));
+                const tree = await app.waitForAX(t => t.window_focused);
+                return [typeof browser, args.literal, tree.nodes.some(n=>n.id===args.id)];
+            "#;
+            std::fs::write(dir.join("cua.js"), script).unwrap();
+            let literal = "\")); throw 1; //\n${bad()}\\";
+            let id = run("return emptyBox.id").await;
+            let request = json!({
+                "code":"cua.runSkill()", "display":display, "skill":"fixture",
+                "sha256":format!("{:x}", Sha256::digest(script)),
+                "args":{"pid":pids[1], "literal":literal, "id":id},
+            });
+            let result = execute_cua_js(request).await.unwrap();
+            assert_eq!(
+                result["value"],
+                json!(["undefined", literal, true]),
+                "{result}"
+            );
+            let paste = run("return await browser.pasteText(emptyBox.index,'测试\\nLine 2')").await;
             assert_eq!(paste["delivered"], true, "{paste}");
+            let observed = run(r#"
+                var finalTree = await browser.waitForAX(t=>t.nodes.some(n=>n.name==='PasteEvents:1:1'),
+                    {timeoutMs:5000, textLimit:'max'});
+                return finalTree.nodes.find(n=>n.id===emptyBox.id).text;
+            "#).await;
+            assert_eq!(observed, "测试\nLine 2");
+            rejected(
+                "await browser.waitForAX(()=>false,{timeoutMs:100})",
+                "AX wait timed out",
+            )
+            .await;
+            rejected(
+                "await browser.getAXTree({maxTreeNodes:3})",
+                "Incomplete structured AX tree",
+            )
+            .await;
+            rejected(
+                "await browser.pasteText(emptyBox.index,'blocked')",
+                "no active snapshot",
+            )
+            .await;
             let events = run("return await browser.findElements('PasteEvents:1:1')").await;
             assert!(!events.as_array().unwrap().is_empty(), "{events}");
             println!("Chrome one paste, one input: {paste}");

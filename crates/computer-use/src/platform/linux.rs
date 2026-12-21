@@ -7,8 +7,8 @@ mod x11;
 use crate::contract::{
     render_ax_tree, ActionOutcome, AppSnapshot, AppSummary, ClickRequest, CuaError, CuaResult,
     DragRequest, ElementIdentity, MouseButton, ObserveRequest, PlatformBackend, PressKeyRequest,
-    Rect, ScrollDirection, ScrollRequest, SecondaryActionRequest, SetValueRequest, TypeTextRequest,
-    WindowSummary,
+    Rect, ScrollDirection, ScrollRequest, SecondaryActionRequest, SetValueRequest,
+    StructuredSnapshot, TypeTextRequest, WindowSummary,
 };
 use async_trait::async_trait;
 pub use secure::{fill_secure_field, SecureTarget};
@@ -266,6 +266,45 @@ impl PlatformBackend for LinuxBackend {
             rendered_tree,
             screenshot,
             notes,
+        })
+    }
+
+    async fn get_ax_tree(&self, req: &ObserveRequest) -> CuaResult<StructuredSnapshot> {
+        let (win, addr) = self.resolve(&req.app, req.window_id.as_deref()).await?;
+        let expected = win.clone();
+        let before = self.x11(move |x| x.foreground(&expected)).await?;
+        let mut nodes = Vec::new();
+        let (elements, tree_truncated) = tokio::time::timeout(
+            Duration::from_secs(10),
+            ax::structured_tree(&win, addr.as_deref(), req, &mut nodes),
+        )
+        .await
+        .map_err(|_| CuaError::Platform("structured AX timed out".into()))??;
+        let expected = win.clone();
+        let after = self
+            .x11(move |x| {
+                x.recheck(&expected)?;
+                x.foreground(&expected)
+            })
+            .await?;
+        let s = win.summary;
+        Ok(StructuredSnapshot {
+            window_focused: before && after,
+            nodes,
+            snapshot: AppSnapshot {
+                app: s.app_name,
+                pid: s.pid,
+                window_id: s.window_id,
+                window_title: s.title,
+                window_bounds: s.bounds,
+                include_ax: true,
+                include_screenshot: false,
+                tree_truncated,
+                elements,
+                rendered_tree: String::new(),
+                screenshot: None,
+                notes: Vec::new(),
+            },
         })
     }
 

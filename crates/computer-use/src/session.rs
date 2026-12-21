@@ -127,7 +127,18 @@ impl CuaSession {
         req.validate()?;
         Self::check_safety(&req.app)?;
 
-        let mut snapshot = self.backend.get_app_state(&req).await?;
+        let snapshot = self.backend.get_app_state(&req).await?;
+        self.cache_snapshot(req, snapshot, disable_diffing, false)
+            .await
+    }
+
+    async fn cache_snapshot(
+        &self,
+        req: ObserveRequest,
+        mut snapshot: AppSnapshot,
+        disable_diffing: bool,
+        structured: bool,
+    ) -> CuaResult<AppSnapshot> {
         if is_denied_password_manager(&snapshot.app)
             || is_denied_password_manager(&snapshot.window_title)
         {
@@ -144,7 +155,11 @@ impl CuaSession {
             }
         }
 
-        if snapshot.include_ax && snapshot.rendered_tree.is_empty() && !snapshot.elements.is_empty() {
+        if !structured
+            && snapshot.include_ax
+            && snapshot.rendered_tree.is_empty()
+            && !snapshot.elements.is_empty()
+        {
             snapshot.rendered_tree =
                 render_ax_tree(&snapshot.elements, req.text_limit, snapshot.tree_truncated);
         }
@@ -178,7 +193,7 @@ impl CuaSession {
                     window_bounds: snapshot.window_bounds,
                     has_ax: true,
                     elements,
-                    last_rendered_tree: Some(full_tree),
+                    last_rendered_tree: (!structured).then_some(full_tree),
                 },
             );
         } else {
@@ -574,6 +589,7 @@ impl CuaSession {
                 })
             }
             "get_app_state" => {
+                let structured = args.get("structured") == Some(&Value::Bool(true));
                 let req = ObserveRequest {
                     app: req_str(args, "app")?.to_string(),
                     window_id: opt_str(args, "window_id"),
@@ -584,7 +600,7 @@ impl CuaSession {
                     include_screenshot: args
                         .get("include_screenshot")
                         .and_then(Value::as_bool)
-                        .unwrap_or(true),
+                        .unwrap_or(!structured),
                     max_tree_nodes: args
                         .get("max_tree_nodes")
                         .and_then(Value::as_u64)
@@ -603,6 +619,33 @@ impl CuaSession {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let query = args.get("element_query").and_then(Value::as_str);
+                if structured {
+                    req.validate()?;
+                    Self::check_safety(&req.app)?;
+                    if !req.include_ax || req.include_screenshot || query.is_some() {
+                        return Err(CuaError::InvalidArgument(
+                            "structured requires AX only, without element_query".into(),
+                        ));
+                    }
+                    // A failed refresh must not leave the old indexes usable.
+                    self.invalidate_app(&req.app).await;
+                    let tree = self.backend.get_ax_tree(&req).await?;
+                    if tree.snapshot.tree_truncated
+                        || tree.nodes.is_empty()
+                        || tree.nodes.len() != tree.snapshot.elements.len()
+                    {
+                        return Err(CuaError::Platform("Incomplete structured AX tree".into()));
+                    }
+                    let snap = self.cache_snapshot(req, tree.snapshot, true, true).await?;
+                    let mut value = snapshot_to_json(&snap, None);
+                    value.as_object_mut().unwrap().remove("rendered_tree");
+                    value["nodes"] = Value::Array(tree.nodes);
+                    value["window_focused"] = tree.window_focused.into();
+                    return Ok(ToolDispatchResult {
+                        value,
+                        screenshot: None,
+                    });
+                }
                 let mut snap = self
                     .get_app_state_with_options(req, disable_diffing || query.is_some())
                     .await?;

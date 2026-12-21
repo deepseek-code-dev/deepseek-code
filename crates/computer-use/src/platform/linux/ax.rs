@@ -1,10 +1,14 @@
 use super::{delivered, X11WindowInfo};
-use crate::contract::{ActionOutcome, CuaError, CuaResult, ElementIdentity, ElementNode, Rect};
+use crate::contract::{
+    ActionOutcome, CuaError, CuaResult, ElementIdentity, ElementNode, ObserveRequest, Rect,
+};
 use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
 use std::time::Duration;
 use tokio::task::JoinSet;
 use zbus::{proxy::CacheProperties, zvariant::OwnedObjectPath, Connection, Proxy};
+
+mod structured;
 
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const ACTION: &str = "org.a11y.atspi.Action";
@@ -321,17 +325,18 @@ async fn walk(
     max_nodes: usize,
     max_depth: usize,
     collect_actions: bool,
+    mut details: Option<&mut Vec<structured::Details>>,
 ) -> CuaResult<(Vec<ElementNode>, bool)> {
     let root = window_root(bus, win).await?;
     let conn = &bus.conn;
     let bounds = win.summary.bounds;
-    let mut stack = vec![(root, 0)];
+    let mut stack = vec![(root, 0, None)];
     let mut nodes: Vec<ElementNode> = Vec::new();
     let mut probes: JoinSet<(usize, Vec<String>)> = JoinSet::new();
     let mut seen = HashSet::new();
     let mut truncated = false;
     let mut numeric_roles = false;
-    while let Some((obj, depth)) = stack.pop() {
+    while let Some((obj, depth, parent)) = stack.pop() {
         if nodes.len() >= max_nodes {
             truncated = true;
             break;
@@ -342,7 +347,7 @@ async fn walk(
         }
         // Overlap optional probes with the mandatory tree walk. Never queue
         // unbounded work behind an unresponsive Action implementation.
-        if collect_actions {
+        if collect_actions && details.is_none() {
             while let Some(result) = probes.try_join_next() {
                 if let Ok((index, names)) = result {
                     nodes[index].actions = names;
@@ -369,20 +374,39 @@ async fn walk(
         if numeric_roles {
             role = role_name(acc.call("GetRole", &()).await.map_err(axerr)?).into();
         }
-        let name: String = acc.get_property("Name").await.map_err(axerr)?;
-        let state: Vec<u32> = acc.call("GetState", &()).await.map_err(axerr)?;
+        let (name, state, rect, children) = tokio::join!(
+            acc.get_property::<String>("Name"),
+            acc.call::<_, _, Vec<u32>>("GetState", &()),
+            extents(conn, &obj),
+            acc.call::<_, _, Vec<Object>>("GetChildren", &()),
+        );
+        let name = name.map_err(axerr)?;
+        let state = state.map_err(axerr)?;
+        let children = children.map_err(axerr)?;
         let flags = state.first().copied().unwrap_or_default();
-        let frame = extents(conn, &obj)
-            .await
+        let frame = rect
             .map(|r| Rect {
                 x: r.x.saturating_sub(bounds.x),
                 y: r.y.saturating_sub(bounds.y),
                 ..r
             })
             .unwrap_or_default();
-        let is_password = role.eq_ignore_ascii_case("password text");
+        let is_password = role.eq_ignore_ascii_case("password text")
+            || (details.is_some() && parent.is_some_and(|i: usize| nodes[i].is_password));
         let editable = flags & (1 << 7) != 0;
-        let value = if collect_actions && !is_password && (editable || role == "terminal") {
+        let mut names = Vec::new();
+        let value = if let Some(extra) = details.as_deref_mut() {
+            let mut info = structured::Details::new(parent, &state);
+            let value = if is_password {
+                None
+            } else {
+                let (value, actions) = info.read(conn, &obj, &acc, &role, editable).await?;
+                names = actions;
+                value
+            };
+            extra.push(info);
+            value
+        } else if collect_actions && !is_password && (editable || role == "terminal") {
             text_content(conn, &obj).await
         } else {
             None
@@ -397,20 +421,19 @@ async fn walk(
             automation_id: String::new(),
             runtime_id: format!("{}|{}:{}", conn.server_guid().as_str(), obj.0, obj.1),
             frame,
-            actions: Vec::new(),
+            actions: names,
             // AT-SPI StateType: EDITABLE, ENABLED, FOCUSED, SENSITIVE.
             editable,
             enabled: flags & (1 << 8) != 0 && flags & (1 << 24) != 0,
             focused: flags & (1 << 12) != 0,
         });
-        let children: Vec<Object> = acc.call("GetChildren", &()).await.map_err(axerr)?;
         if depth >= max_depth {
             truncated |= !children.is_empty();
             continue;
         }
         for child in children.into_iter().rev() {
             if child.0 == obj.0 {
-                stack.push((child, depth + 1));
+                stack.push((child, depth + 1, Some(nodes.len() - 1)));
             } else {
                 truncated = true;
             }
@@ -434,7 +457,33 @@ pub(super) async fn walk_atspi_app(
     max_depth: usize,
 ) -> CuaResult<(Vec<ElementNode>, bool)> {
     let bus = registry(x11, |pid| pid == win.summary.pid).await?;
-    walk(&bus, win, max_nodes, max_depth, true).await
+    walk(&bus, win, max_nodes, max_depth, true, None).await
+}
+
+pub(super) async fn structured_tree(
+    win: &X11WindowInfo,
+    x11: Option<&str>,
+    req: &ObserveRequest,
+    out: &mut Vec<serde_json::Value>,
+) -> CuaResult<(Vec<ElementNode>, bool)> {
+    let bus = registry(x11, |pid| pid == win.summary.pid).await?;
+    let mut details = Vec::new();
+    let (nodes, truncated) = walk(
+        &bus,
+        win,
+        req.effective_max_nodes(),
+        req.max_tree_depth,
+        true,
+        Some(&mut details),
+    )
+    .await?;
+    out.extend(
+        nodes
+            .iter()
+            .zip(details)
+            .map(|(node, info)| info.public(node, req.text_limit)),
+    );
+    Ok((nodes, truncated))
 }
 
 pub(super) struct Target {
@@ -476,6 +525,7 @@ pub(super) async fn verify(
         target.index + 1,
         crate::DEFAULT_MAX_TREE_DEPTH,
         false,
+        None,
     )
     .await?;
     let node = nodes

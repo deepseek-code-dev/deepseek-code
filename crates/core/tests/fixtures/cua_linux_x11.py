@@ -282,7 +282,10 @@ def desktop(binary, chrome):
                     <input id="entry" type="text" value="Initial{marker}">
                     <textarea aria-label="Paste{marker}" onpaste="pastes++"
                         oninput="counter.textContent='PasteEvents:'+pastes+':'+(++inputs)"></textarea>
-                    <span id="counter"></span><script>let pastes=0,inputs=0</script>''')
+                    <span id="counter"></span><script>let pastes=0,inputs=0</script>
+                    <div role="feed" aria-label="Updates"><article aria-posinset="1" aria-setsize="1">
+                    <a aria-current="page" href="https://example.org/messages/123?private=1#frag">Route{marker}</a>
+                    </article></div><input type="password" value="Hidden{marker}">''')
                 browser = start('google-chrome', '--user-data-dir=' + str(home / marker), '--no-first-run',
                                 '--no-default-browser-check', '--disable-background-networking', '--disable-sync',
                                 '--disable-component-update', '--force-renderer-accessibility', '--ozone-platform=x11',

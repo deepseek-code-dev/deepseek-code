@@ -507,6 +507,16 @@ impl X11 {
         ))
     }
 
+    /// Read-only: do not activate a window merely to observe its tree.
+    pub fn foreground(&self, win: &X11WindowInfo) -> CuaResult<bool> {
+        if self.client_pid(win)? != win.summary.pid {
+            return Err(CuaError::SafetyDenied("X11 window owner mismatch".into()));
+        }
+        Ok(!win.summary.minimized
+            && self.active()? == Some(win.window)
+            && self.owns_focus(win.window)?)
+    }
+
     /// Hold the server so that nothing can move focus between this check and the input.
     fn grab_focused(&self, win: &X11WindowInfo) -> CuaResult<()> {
         self.conn

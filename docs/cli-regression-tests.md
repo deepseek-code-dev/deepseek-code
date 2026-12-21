@@ -1141,6 +1141,7 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::
 
 ### N3. 原生 Rust Computer Use（`cua_js` / `dcl cua mcp`）与 `computer_control`
 
+- Linux X11：下方 `--chrome` 用例核对 `getAXTree` 的焦点、空文本、父索引、feed 位置、URL 去查询与片段、密码隐藏；一次粘贴后用 `waitForAX` 比较稳定节点身份并回读中文和换行。超时、树被裁剪必须拒绝。`tools::cua_repl::skill` 检查用户脚本的路径、摘要和 JSON 数据边界。
 - Linux `pasteText`：下方 `--chrome` 隔离夹具需要 GI Atspi 2.0 订阅窗口激活和焦点事件。先验证未聚焦时拒绝、GTK 占用剪贴板时拒绝且原内容不变。没有 `EditableText` 的蓝窗空文本框显式粘贴一次中文和换行，页面计数 `PasteEvents:1:1`，独立 AT-SPI 回读逐字相同，红窗仍为空。再次写入已有草稿必须拒绝。`setValue` 不自动转为粘贴；超时或读回异常时不要重放。
 
 - Linux X11：`cargo test --locked -p deepseek-code-core --test cua_linux_x11` 后，用输出中的测试二进制运行 `/usr/bin/python3 -I crates/core/tests/fixtures/cua_linux_x11.py target/debug/deps/cua_linux_x11-<hash> --chrome`（无 Chrome 可去掉最后一个参数，仅验证 GTK）。不要直接在用户桌面跑 ignored 测试。夹具需要 user namespace、Xtigervnc、xfwm4、xauth、xprop、dbus-run-session 和 Python GTK3/dbus。核对无 DISPLAY、两块私有显示切换、错配和失效窗口、无总线截图、同 PID 双窗、遮挡拒绝与 GTK 单次事件。双 Chrome 另核对独立 PID、同标题窗口的 AX 标记、红蓝截图像素和按钮回读。
