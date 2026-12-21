@@ -348,6 +348,7 @@ pub(crate) fn consolidate(
     let mut by_task = HashMap::<String, Vec<Occurrence>>::new();
     let mut answered = None;
     let mut sampled = None;
+    let mut handled = None;
     let mut carry = Vec::new();
     let mut result = Notices::default();
     for (index, row) in rows.iter_mut().enumerate() {
@@ -362,6 +363,18 @@ pub(crate) fn consolidate(
         let state = notice.and_then(|(_, body)| notice_status(body));
         let status = notice.and_then(|(_, body)| task_status(body));
         if let Some((task, _)) = notice {
+            if state == Some("failed") && index < active_start {
+                if handled.is_none() {
+                    handled = Some(session.final_notification_ids("$.handledTaskFailures")?);
+                }
+                if handled.as_ref().is_some_and(|ids| ids.contains(id)) {
+                    // Preserve failure evidence in the summary, without replaying
+                    // this acknowledged delivery or marking the task successful.
+                    result.terminal.insert(task.to_owned());
+                    row["_task_state"] = "summarize".into();
+                    continue;
+                }
+            }
             if status.is_none() && matches!(state, Some("failed" | "cancelled" | "stopped")) {
                 carry.push(index);
             }
@@ -506,6 +519,39 @@ pub(super) fn notification(row: &Value) -> Option<(&str, &str)> {
     .then_some((id, body))
 }
 
+/// Bind explicit acknowledgements to visible host deliveries, not titles, log
+/// paths, typed copies or a future failure of a task with the same ID.
+pub(crate) fn failure_deliveries<'a>(
+    input: &Value,
+    history: impl Iterator<Item = &'a Value> + Clone,
+) -> anyhow::Result<Vec<String>> {
+    anyhow::ensure!(
+        input.as_object().is_some_and(|fields| fields.len() == 1),
+        "Use handledFailures alone, without task updates"
+    );
+    let tasks = input["handledFailures"]
+        .as_array()
+        .filter(|ids| (1..=20).contains(&ids.len()))
+        .ok_or_else(|| anyhow::anyhow!("handledFailures requires 1–20 failed task IDs"))?;
+    let mut ids = Vec::new();
+    for (i, task) in tasks.iter().enumerate() {
+        anyhow::ensure!(!tasks[..i].contains(task), "Duplicate handledFailures[{i}]");
+        let before = ids.len();
+        for row in history.clone() {
+            if let (Some((name, body)), Some(id)) = (notification(row), delivery_id(row)) {
+                if task == name && notice_status(body) == Some("failed") {
+                    ids.push(id.to_owned());
+                }
+            }
+        }
+        anyhow::ensure!(
+            ids.len() > before,
+            "No visible failure for handledFailures[{i}]"
+        );
+    }
+    Ok(ids)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum TaskState {
     Pending,
@@ -564,13 +610,13 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
 }
 
 // A bare "completed" is just the status from the envelope.
-fn confirms_completion(text: &str, task: &str, history: &[Value]) -> bool {
+fn confirms_completion(text: &str, task: &str, history: &[&Value]) -> bool {
     text.split(STATEMENT_END).any(|line| {
         let mentions = |id: &str| words(line).any(|word| word == id);
         if !mentions(task)
             || history
                 .iter()
-                .filter_map(notification)
+                .filter_map(|row| notification(row))
                 .any(|(other, _)| other != task && mentions(other))
         {
             return false;
@@ -680,8 +726,8 @@ fn confirms_log_review(
     }) && read_ok(delivery, id, path)
 }
 
-fn matching_user_blocks(rows: &[Value], text: &str) -> usize {
-    rows.iter()
+fn matching_user_blocks<'a>(rows: impl IntoIterator<Item = &'a Value>, text: &str) -> usize {
+    rows.into_iter()
         .filter(|row| row["role"] == "user" && row["provider_content"].is_null())
         .map(|row| {
             let content = &row["content"];
@@ -702,16 +748,22 @@ fn matching_user_blocks(rows: &[Value], text: &str) -> usize {
 /// A claim, a tool step, or the next assistant row is not evidence of handling.
 /// Bind an explicit final reply to the *delivery* in this main request. The
 /// turn can still be interrupted; consolidation checks its durable outcome.
-pub(crate) fn record_notification_replies(
+pub(crate) fn record_notification_replies<'a>(
     snapshot: &mut Value,
-    history: &[Value],
+    history: impl IntoIterator<Item = &'a Value>,
     sent: &[Value],
     read_ok: impl Fn(&str, &str, &str) -> bool,
 ) {
     if snapshot["status"] != "completed"
         || !matches!(snapshot["finishReason"].as_str(), Some("stop" | "end_turn"))
-        || !history.iter().any(|row| host_text(row).is_some())
     {
+        return;
+    }
+    let history: Vec<_> = history
+        .into_iter()
+        .filter(|row| row["role"] == "user")
+        .collect();
+    if !history.iter().any(|row| host_text(row).is_some()) {
         return;
     }
     let Some(blocks) = snapshot["responseBlocks"].as_array() else {
@@ -737,7 +789,9 @@ pub(crate) fn record_notification_replies(
         .filter_map(|row| {
             let text = host_text(row)?;
             let id = delivery_id(row)?;
-            (matching_user_blocks(sent, text) == matching_user_blocks(history, text)).then_some(id)
+            (matching_user_blocks(sent, text)
+                == matching_user_blocks(history.iter().copied(), text))
+            .then_some(id)
         })
         .collect();
     if !sampled.is_empty() && !reply.trim().is_empty() {
@@ -753,12 +807,12 @@ pub(crate) fn record_notification_replies(
         return;
     }
     let mut replies = Vec::new();
-    for row in history {
+    for row in &history {
         let (Some((task, body)), Some(id)) = (notification(row), delivery_id(row)) else {
             continue;
         };
         if task_status(body) != Some(TaskState::Completed)
-            || !(confirms_completion(&reply, task, history)
+            || !(confirms_completion(&reply, task, &history)
                 || confirms_log_review(&reply, row, body, sent, &read_ok))
         {
             continue;

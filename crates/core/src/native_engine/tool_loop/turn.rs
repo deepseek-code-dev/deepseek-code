@@ -168,6 +168,47 @@ impl ToolLoopExecutor {
         }
     }
 
+    /// Provider message types strip origin and delivery ID. Retain them locally,
+    /// including typed quotations, without inserting a second wire message.
+    pub(super) fn remember_live_input<M: serde::Serialize>(
+        &mut self,
+        input: &crate::services::input_queue::DeliveredInput,
+        window: &[M],
+    ) -> Result<()> {
+        if self.in_flight_window.is_some() {
+            self.retain_in_flight_additions(window)?;
+            let row = self.messages.last_mut().context("Missing appended input")?;
+            row["origin"] = json!(input.prompt_origin);
+            if let Some(id) = &input.message_id {
+                row["id"] = json!(id);
+                self.in_flight_window
+                    .as_mut()
+                    .unwrap()
+                    .shard_users
+                    .insert(id.clone());
+            }
+        } else {
+            self.live_inputs.push(input.model_message());
+        }
+        Ok(())
+    }
+
+    pub(super) fn stage_handled_failures(&mut self, input: &Value) -> Result<Value> {
+        let ids = crate::services::compaction::microcompact::failure_deliveries(
+            input,
+            self.messages.iter().chain(&self.live_inputs),
+        )?;
+        for id in ids {
+            if !self.handled_failures.contains(&id) {
+                self.handled_failures.push(id);
+            }
+        }
+        Ok(json!({
+            "staged": input["handledFailures"],
+            "applies": "after a completed final reply; task status and logs unchanged"
+        }))
+    }
+
     pub(super) fn record_request_usage<M: serde::Serialize>(
         &mut self,
         snapshot: &mut Value,
@@ -184,7 +225,7 @@ impl ToolLoopExecutor {
             .map(|rows| {
                 crate::services::compaction::microcompact::record_notification_replies(
                     snapshot,
-                    &self.messages,
+                    self.messages.iter().chain(&self.live_inputs),
                     &rows,
                     |delivery, call, path| {
                         let (Some(ExecutorHistory::Session(shard)), Some(segment)) =
@@ -197,6 +238,16 @@ impl ToolLoopExecutor {
                             .unwrap_or(false)
                     },
                 );
+                if let Some(sampled) = snapshot["sampledHostInputs"].as_array() {
+                    let handled: Vec<_> = self
+                        .handled_failures
+                        .iter()
+                        .filter(|id| sampled.iter().any(|item| item == id.as_str()))
+                        .collect();
+                    if !handled.is_empty() {
+                        snapshot["handledTaskFailures"] = json!(handled);
+                    }
+                }
                 TokenCounter::estimate(&rows) as u64
             });
         if let Some(cu) = snapshot.get("contextUsage").filter(|v| v.is_object()) {

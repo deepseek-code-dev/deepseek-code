@@ -355,6 +355,8 @@ impl ToolLoopExecutor {
             )?;
         }
         self.turn_context = entries;
+        // The rebuilt history now owns the provenance of appended inputs.
+        self.live_inputs.clear();
         let previous = std::mem::replace(&mut self.messages, messages);
         let explicit = explicit_len.map(|rendered_len| ExplicitHistory {
             source: CompactionHistory {

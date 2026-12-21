@@ -1667,7 +1667,8 @@ impl QueryEngine {
             // Hosts reject unknown slash commands; ordinary Desktop or multiline
             // messages may legitimately begin with a literal filesystem path.
             if let Some((content, skill)) = content {
-                turn_blocks.push((content, Some(skill)));
+                let block = crate::services::turn_context::expanded_skill(&skill.name, &content);
+                turn_blocks.push((block, Some(skill)));
             }
         }
         let model_skills: Vec<_> = discovered_skills

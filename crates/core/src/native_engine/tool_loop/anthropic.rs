@@ -99,6 +99,7 @@ impl ToolLoopExecutor {
                         role: "user".into(),
                         content,
                     });
+                    self.remember_live_input(input, &conversation_messages)?;
                     if note_after == Some(index) {
                         append_anthropic_user_reminder(
                         &mut conversation_messages,
@@ -111,6 +112,7 @@ impl ToolLoopExecutor {
                         role: "user".into(),
                         content: AnthropicContent::Text(peer.text.clone()),
                     });
+                    self.remember_live_input(peer, &conversation_messages)?;
                 }
                 self.anchor_after_input(
                     peers.last().or(queued.last()),
@@ -672,7 +674,7 @@ impl ToolLoopExecutor {
                 .unwrap_or("Model response ended before completion")
                 .to_string();
             if response_status == "completed" {
-                self.record_request_usage(&mut snapshot, &conversation_messages);
+                self.record_request_usage(&mut snapshot, &request_messages);
                 self.retain_replay_snapshot(&snapshot);
             }
             let step_request_id = snapshot["id"].as_str().map(str::to_owned);

@@ -119,6 +119,7 @@ impl ToolLoopExecutor {
                         reasoning_content: None,
                         provider_content: None,
                     });
+                    self.remember_live_input(input, &conversation_messages)?;
                     if note_after == Some(index) {
                         conversation_messages.push(rendering::openai_user_text(rendering::MID_TURN_INPUT.into()));
                     }
@@ -132,6 +133,7 @@ impl ToolLoopExecutor {
                         reasoning_content: None,
                         provider_content: None,
                     });
+                    self.remember_live_input(peer, &conversation_messages)?;
                 }
                 self.anchor_after_input(
                     peers.last().or(queued.last()),
@@ -857,7 +859,7 @@ impl ToolLoopExecutor {
                     .unwrap_or("Model response ended before completion")
                     .to_string();
                 if response_status == "completed" {
-                    self.record_request_usage(&mut snapshot, &conversation_messages);
+                    self.record_request_usage(&mut snapshot, &request_messages);
                     self.retain_replay_snapshot(&snapshot);
                 }
                 step_request_id = snapshot["id"].as_str().map(str::to_owned);

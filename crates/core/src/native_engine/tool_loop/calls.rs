@@ -904,7 +904,10 @@ impl ToolLoopExecutor {
                 };
                 if tool_name == "Bash" {
                     self.bash_coaching.append_missing_command_notice(
-                        &error, self.file_state.session.as_ref(), &mut output,
+                        &error,
+                        tool_input["command"].as_str().unwrap_or_default(),
+                        self.file_state.session.as_ref(),
+                        &mut output,
                     );
                 }
                 return (output, true);

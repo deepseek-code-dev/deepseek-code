@@ -1839,6 +1839,53 @@ async fn sampled_reports_and_peers_are_summarized_but_not_verified() -> anyhow::
 }
 
 #[tokio::test]
+async fn acknowledged_failure_is_summarized_without_retiring_other_deliveries() -> anyhow::Result<()>
+{
+    use deepseek_code_core::db::turn_repo::TurnStatus;
+    let f = fixture(12).await;
+    let failure = "<task-notification><task-id>old</task-id><status>failed</status><summary>build</summary><system-reminder>Check paths</system-reminder></task-notification>";
+    let first = f.store.append_prompt(&f.id, failure, "task_notification")?;
+    let other =
+        f.store
+            .append_prompt(&f.id, &failure.replace("old", "other"), "task_notification")?;
+    let ack = |status| {
+        f.store.db.open_session(&f.id)?.write(|w| {
+            let turn = w.start_turn()?;
+            let segment = w.segment(&turn)?;
+            w.message_content(&segment, "Verified the retry.")?;
+            w.snapshots(&segment, &json!([{"id":segment,"source":"native_engine","status":"completed",
+                "finishReason":"stop","sampledHostInputs":[first, other],"handledTaskFailures":[first]}]))?;
+            w.finish_turn(&turn, status, 10)
+        })
+    };
+    let compact =
+        || compaction::compact(&f.engine, &f.store.db, &f.id, "gateway", "gpt-6-astra", "");
+    let deliveries = || -> anyhow::Result<Vec<String>> {
+        let reopened = RuntimePaths::new(f.dir.path().join("data"))?.open_database()?;
+        reopened.open_session(&f.id)?.read(|r| {
+            assert!(r
+                .messages()?
+                .iter()
+                .any(|row| row.id == first && row.content == failure));
+            Ok(r.model_history(&ApiFormat::OpenAI)?
+                .0
+                .iter()
+                .filter_map(|row| row["_delivery_id"].as_str().map(str::to_owned))
+                .collect())
+        })
+    };
+    ack(TurnStatus::Cancelled)?;
+    compact().await?;
+    assert_eq!(deliveries()?, [first.clone(), other.clone()]);
+    ack(TurnStatus::Completed)?;
+    let later = f.store.append_prompt(&f.id, failure, "task_notification")?;
+    compact().await?;
+    assert_eq!(deliveries()?, [other, later]);
+    f.server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn task_notices_follow_delivery_and_completed_replies_across_native_cuts(
 ) -> anyhow::Result<()> {
     use deepseek_code_core::db::turn_repo::TurnStatus;

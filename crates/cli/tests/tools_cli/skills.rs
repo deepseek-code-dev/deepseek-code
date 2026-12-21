@@ -337,6 +337,9 @@ async fn slash_skills_expand_once_fork_without_parent_history_and_reject_private
     assert!(requests.iter().all(|request| request["max_tokens"] == 211));
     assert!(requests[1]
         .to_string()
+        .contains("Skill /check is already loaded for this request"));
+    assert!(requests[1]
+        .to_string()
         .contains("PARENT_HISTORY_MUST_STAY_PRIVATE"));
     let body = requests[0].to_string();
     assert!(!body.contains("PARENT_HISTORY_MUST_STAY_PRIVATE"));

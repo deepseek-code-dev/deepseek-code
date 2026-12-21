@@ -1097,7 +1097,9 @@ cargo test --locked -p deepseek-code-core --lib performance::tests::typed_tls_ca
 8. 名称兼容：把 frontmatter `name` 写成 `My Skill` 或含 `(`、`&`、`'` 的名称，确认斜杠命令分别为 `/my-skill`、保留标点的旧名称，模型列表和 `Skill` 工具使用同一个名称，不存在大小写不同的第二个别名。再放两个同名的数据目录技能，确认两者都按 `skill_<hash>` 列出，重复运行结果相同。
 9. 批量 `Skill`：`{"skills":["first","missing",{"skill":"model-check","args":"target"},"last"]}` 按序返回各项结果，未知或禁止模型调用的技能不影响其他项，全部失败则工具报错。一次允许 1–20 项，不与顶层 `skill`、`args` 混用；格式错误和重复调用在执行前拒绝。`cargo test --locked -p deepseek-code-core --lib -- skill_tool:: skill_usage::` 覆盖参数、审批中断和逐项统计。`cargo test --locked -p deepseek-code-cli --test tools_cli skills::` 核对真实进程的一次调用、隔离子会话、shell 只执行一次和压缩后的内联技能记录。终端展开调用应按序显示技能名及各自结果，标题不显示参数。
 
-10. 压缩后按需恢复：`cargo test --locked -p deepseek-code-core --lib -- turn_context:: recall_uses_only_compacted_inline_snapshots memory_live_replay_bytes_after_clear_compression_and_steering`。已离开窗口的内联技能只列名称，按最近调用去重，不附路径、正文或参数。`Skill {"skill":"check","mode":"recall"}` 只能读取同名同路径、当前允许模型调用的旧快照；不能带参数或批量执行，不得重新运行 shell、fork 或在同一窗口重复恢复。斜杠技能正文不应被 Responses 原样封进用户消息，其他 hook 保留。
+10. 压缩后按需恢复：`cargo test --locked -p deepseek-code-core --lib -- turn_context:: recall_uses_only_compacted_inline_snapshots memory_live_replay_bytes_after_clear_compression_and_steering`。已离开窗口的内联技能只列名称，按最近调用去重，不附路径、正文或参数。`Skill {"skill":"check","mode":"recall"}` 只能读取同名同路径、当前允许模型调用的旧快照；可以与普通调用混排，召回项不能带 `args`，不得重新运行 shell、fork 或在同一窗口重复恢复。斜杠技能正文不应被 Responses 原样封进用户消息，其他 hook 保留。
+
+11. 用 `/check` 触发宿主展开，然后让模型请求 `{"skills":["check",{"skill":"dep","mode":"recall"}]}`。确认正文只出现一次，依赖独立返回，CLI 标题为 `Skill(check, dep [recall])`。再给召回项加 `args`，确认报错定位 `skills[1].args`，不回显参数且整批没有执行。另测普通请求和不同参数不被错误去重。
 
 ### N0. 项目 alias
 
@@ -2340,6 +2342,9 @@ For unstamped worker submissions, run `unstamped_worker_adopts_the_authoritative
 - 在 PTY 里分别测试 `/restart --continue` 和工具重启，覆盖仅启动时指定的地址与密钥。等编辑器显示命令后单独发送回车。模拟模型先用 `ToolLoad` 加载 `Restart`，下一次请求再调用 `Restart(auto_continue: true)`，检查工具回执为 `Restart queued`。核对交接参数不含凭据、恢复后只续接一次；不带自动续接的重启应等待输入。若交接期间切换到另一代绑定或无法验证身份，不得显示正在续接或自动提交。
 
 ### I38 压缩时合并任务通知与同伴消息
+
+- `cargo test --locked -p deepseek-code-core --lib --test compaction -- live_inputs_record acknowledged_failure_is_summarized`。运行中追加通知、用户引用、Peer 消息，核对两种协议最终请求的 `sampledHostInputs`。只用 `TaskUpdate {"handledFailures":["原失败任务 ID"]}` 明确确认已解决失败，不与任务状态更新混用；重开后压缩，确认只摘要完成回合已确认的投递，保留原始消息、日志、其他失败及同 ID 后续失败。
+- `cargo test --locked -p deepseek-code-core --lib -- bash_coaching_missing_path background_shell::notifications::`。在非项目目录执行前后台 Cargo、npm、Git 操作，检查失败 stderr 仅增加 user 角色的工作目录提醒。成功、仅 stdout、`git rev-parse` 探测和 `git -C` 指定目录不应触发新增诊断。
 
 - `cargo test --locked -p deepseek-code-core --test compaction -- native_compaction::sampled_reports native_compaction::task_notices_follow_delivery`。模拟 Responses 原样返回所有用户消息。Agent 报告、Bash 终态和 Peer 消息在压缩输入中是有来源标记的引用，用户粘贴的相同文本仍是用户消息。已送达且回合正常结束的成功报告和 Peer 消息可以摘要；未送达、取消回合及未核实失败保留投递 ID，重开窗口后只出现一次。收到成功报告不能当作确认失败已解决。
 - `cargo test --locked -p deepseek-code-core --test compaction native_compaction::pruning::`。仅合计可裁剪的真实输入正文，少于两条或估算不足 2,000 token 不请求辅助模型；跨边界保留输入分组。检查支持的模型使用独立 `medium`，45 秒超时，超时后同一组输入冷却 5 分钟；已验证空计划在重开后复用，新输入重新判断。超时、错序、非法计划或传输错误不得删除用户输入，取消或历史改变不得提交。

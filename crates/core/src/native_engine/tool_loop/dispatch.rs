@@ -759,6 +759,10 @@ impl ToolLoopExecutor {
             let result = async {
                 let root = self.search_config_path.as_deref().and_then(crate::data_layout::data_root_of).ok_or_else(|| anyhow!("Task runtime directory unavailable"))?;
                 let session = self.conv_id.as_deref().ok_or_else(|| anyhow!("Task session unavailable"))?;
+                if tool_name == "TaskUpdate" && tool_input.get("handledFailures").is_some() {
+                    anyhow::ensure!(self.parent_message_id.is_some(), "Failure acknowledgement requires a stored turn");
+                    return self.stage_handled_failures(tool_input);
+                }
                 let identity = crate::services::teams::identity(root, session)?;
                 let payload = |task: &Value| {
                     let mut payload = json!({"task_id":task["id"],"task_subject":task["subject"],"task_description":task["description"]});

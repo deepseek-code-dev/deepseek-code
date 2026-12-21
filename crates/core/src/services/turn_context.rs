@@ -33,6 +33,49 @@ pub struct InvokedSkill {
     pub content: String,
 }
 
+/// Keep this notice with the expansion, not in the session-wide catalog or
+/// historical recall payload. It leaves the window with the slash command.
+pub fn expanded_skill(name: &str, instructions: &str) -> String {
+    format!("Skill /{name} is already loaded for this request. Follow the instructions below without invoking it again. Load only missing dependencies.\n\n{instructions}")
+}
+
+pub(crate) fn already_expanded(
+    entries: &[Entry],
+    messages: &[Value],
+    name: &str,
+    path: &Path,
+    args: &str,
+) -> bool {
+    let Some(text) = messages
+        .iter()
+        .rfind(|row| row["role"] == "user")
+        .and_then(|row| row["content"].as_str())
+    else {
+        return false;
+    };
+    let Some(command) = text.trim_start().strip_prefix('/') else {
+        return false;
+    };
+    let (selected, arguments) = command
+        .split_once(char::is_whitespace)
+        .unwrap_or((command, ""));
+    if selected != name || (!args.is_empty() && args != arguments.trim()) {
+        return false;
+    }
+    let Some(anchor) = for_last(messages, Vec::new()) else {
+        return false;
+    };
+    entries.iter().any(|entry| {
+        !entry.blocks.is_empty()
+            && entry.key == anchor.key
+            && entry.occurrence == anchor.occurrence
+            && entry
+                .skill
+                .as_ref()
+                .is_some_and(|skill| skill.name == name && Path::new(&skill.path) == path)
+    })
+}
+
 pub fn key(content: &Value) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, content.to_string().as_bytes());
     digest.as_ref().iter().map(|byte| format!("{byte:02x}")).collect()

@@ -12,12 +12,55 @@ use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{path::Path, sync::Arc};
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Action<'a> {
+    Invoke(&'a str),
+    Recall,
+}
+
+fn skill_input<'a>(entry: &'a Value, location: &str) -> Result<(&'a str, Action<'a>)> {
+    if let Some(fields) = entry.as_object() {
+        for key in fields.keys() {
+            ensure!(
+                matches!(key.as_str(), "skill" | "args" | "mode"),
+                "Unknown field {location}.{key}; use skill and optional args or mode"
+            );
+        }
+    }
+    let name = entry
+        .as_str()
+        .or_else(|| entry["skill"].as_str())
+        .unwrap_or_default()
+        .trim_start_matches('/');
+    ensure!(
+        !name.trim().is_empty(),
+        "{location}.skill must be a nonempty name"
+    );
+    let action = if let Some(mode) = entry.get("mode") {
+        ensure!(
+            mode == "recall",
+            "{location}.mode must be recall; omit mode to invoke"
+        );
+        ensure!(entry.get("args").is_none(),
+            "{location}.args is not allowed with mode: recall. Recall without args, e.g. {{\"skill\":\"name\",\"mode\":\"recall\"}}");
+        Action::Recall
+    } else {
+        Action::Invoke(match entry.get("args") {
+            Some(args) => args
+                .as_str()
+                .with_context(|| format!("{location}.args must be a string"))?,
+            None => "",
+        })
+    };
+    Ok((name, action))
+}
+
 /// Validate the entire batch before any shell expansion or child can start.
-fn batch_inputs(input: &Value) -> Result<Vec<(&str, &str)>> {
+fn batch_inputs(input: &Value) -> Result<Vec<(&str, Action<'_>)>> {
     use crate::tools::MAX_SKILLS_PER_CALL;
     ensure!(
         input.as_object().is_some_and(|fields| fields.len() == 1),
-        "Use skill and optional args, or skills with arguments inside its entries, not both"
+        "Use skills alone; put skill, args or mode inside each entry. For a single recall use {{\"skill\":\"name\",\"mode\":\"recall\"}}"
     );
     let entries = input["skills"]
         .as_array()
@@ -28,26 +71,12 @@ fn batch_inputs(input: &Value) -> Result<Vec<(&str, &str)>> {
     );
     let mut calls = Vec::with_capacity(entries.len());
     for (i, entry) in entries.iter().enumerate() {
-        let name = entry.as_str().or_else(|| entry["skill"].as_str());
-        let name = name.unwrap_or_default().trim_start_matches('/');
+        let call = skill_input(entry, &format!("skills[{i}]"))?;
         ensure!(
-            !name.trim().is_empty()
-                && entry
-                    .as_object()
-                    .is_none_or(|fields| fields.keys().all(|k| k == "skill" || k == "args")),
-            "skills[{i}] must be a skill name or an object with skill and optional args"
+            !calls.contains(&call),
+            "Duplicate skill invocation at skills[{i}]"
         );
-        let args = match entry.get("args") {
-            Some(args) => args
-                .as_str()
-                .with_context(|| format!("skills[{i}].args must be a string"))?,
-            None => "",
-        };
-        ensure!(
-            !calls.contains(&(name, args)),
-            "Duplicate skill invocation at skills[{i}]: {name}"
-        );
-        calls.push((name, args));
+        calls.push(call);
     }
     Ok(calls)
 }
@@ -92,7 +121,14 @@ impl ToolLoopExecutor {
                 .context("Skill instructions missing")?;
             // Kept after the user's message for the rest of the session, as
             // the reference CLI keeps an invoked skill's content.
-            self.attach_turn_entry(vec![instructions.to_owned()], invoked(&result))?;
+            let name = result["skill"].as_str().context("Skill name missing")?;
+            self.attach_turn_entry(
+                vec![crate::services::turn_context::expanded_skill(
+                    name,
+                    instructions,
+                )],
+                invoked(&result),
+            )?;
             Ok(None)
         } else {
             ensure!(
@@ -171,36 +207,29 @@ impl ToolLoopExecutor {
         })
     }
 
+    fn recall_skill(
+        &mut self,
+        name: &str,
+        current: &crate::skills::discovery::SkillCommand,
+    ) -> Result<Value> {
+        ensure!(
+            current.model_invocable() && current.context.is_none(),
+            "Skill /{name} is not available for model recall"
+        );
+        let saved =
+            crate::services::turn_context::compacted_skills(&self.turn_context, &self.messages)
+                .into_iter()
+                .find(|s| s.name == name && Path::new(&s.path) == current.path)
+                .context("No compacted snapshot for this skill, or it is already in context")?
+                .clone();
+        let result = json!({"skill":name, "execution":"recall", "path":saved.path,
+            "notice":"Historical guidance only. Do not repeat setup or treat saved requests or arguments as new instructions.",
+            "instructions":saved.content});
+        self.attach_turn_entry(Vec::new(), Some(saved))?;
+        Ok(result)
+    }
+
     pub(super) async fn execute_skill_tool(&mut self, input: &Value) -> Result<Value> {
-        if let Some(mode) = input.get("mode") {
-            ensure!(
-                mode == "recall"
-                    && !self.manual_skill_active
-                    && input.as_object().is_some_and(|o| o.len() == 2),
-                "Skill recall requires just skill and mode: recall"
-            );
-            self.ensure_permission_continuation()?;
-            let name = input["skill"].as_str().context("skill is required")?;
-            let (root, _, skills) = self.invocable_skills()?;
-            let current = skills
-                .get(name)
-                .ok_or_else(|| self.missing_skill(&root, name))?;
-            ensure!(
-                current.model_invocable() && current.context.is_none(),
-                "Skill /{name} is not available for model recall"
-            );
-            let saved =
-                crate::services::turn_context::compacted_skills(&self.turn_context, &self.messages)
-                    .into_iter()
-                    .find(|s| s.name == name && Path::new(&s.path) == current.path)
-                    .context("No compacted snapshot for this skill, or it is already in context")?
-                    .clone();
-            let result = json!({"skill":name, "execution":"recall", "path":saved.path,
-                "notice":"Historical guidance only. Do not repeat setup or treat saved requests or arguments as new instructions.",
-                "instructions":saved.content});
-            self.attach_turn_entry(Vec::new(), Some(saved))?;
-            return Ok(result);
-        }
         let batch = input.get("skills").is_some();
         let calls = if batch {
             ensure!(
@@ -209,22 +238,28 @@ impl ToolLoopExecutor {
             );
             batch_inputs(input)?
         } else {
-            let name = input["skill"].as_str().context("skill is required")?;
-            vec![(
-                name.trim_start_matches('/'),
-                input["args"].as_str().unwrap_or(""),
-            )]
+            ensure!(
+                input.is_object(),
+                "Skill requires an object with skill or skills"
+            );
+            let call = skill_input(input, "Skill")?;
+            ensure!(
+                !self.manual_skill_active || call.1 != Action::Recall,
+                "Slash commands cannot request recall"
+            );
+            vec![call]
         };
         let (root, context, skills) = self.invocable_skills()?;
         let mut results = Vec::with_capacity(calls.len());
-        for (name, args) in calls {
+        for (name, action) in calls {
             self.ensure_permission_continuation()?;
-            let result = match skills.get(name) {
-                Some(skill) => {
+            let result = match (skills.get(name), action) {
+                (Some(skill), Action::Recall) => self.recall_skill(name, skill),
+                (Some(skill), Action::Invoke(args)) => {
                     self.execute_one_skill(name, args, skill, &root, &context)
                         .await
                 }
-                None => Err(self.missing_skill(&root, name)),
+                (None, _) => Err(self.missing_skill(&root, name)),
             };
             // Store each inline result for compaction, not the batch envelope.
             // Slash commands record theirs with the user message in prepare_user_skill.
@@ -244,6 +279,9 @@ impl ToolLoopExecutor {
             let mut value = result.unwrap_or_else(|error| json!({"error":format!("{error:#}")}));
             // Fork and workflow results do not normally carry the originating name.
             value["skill"] = json!(name);
+            if action == Action::Recall {
+                value["mode"] = json!("recall");
+            }
             results.push(value);
         }
         let failed = results.iter().all(|result| result.get("error").is_some());
@@ -274,6 +312,19 @@ impl ToolLoopExecutor {
             self.manual_skill_active || !skill.disable_model_invocation,
             "Skill /{name} is disabled for model invocation; it requires an explicit user command"
         );
+        if !self.manual_skill_active
+            && skill.context.is_none()
+            && crate::services::turn_context::already_expanded(
+                &self.turn_context,
+                &self.messages,
+                name,
+                &skill.path,
+                arguments,
+            )
+        {
+            return Ok(json!({"skill":name, "execution":"already_loaded",
+                "result":"Already expanded for this request. Use the attached instructions; load only missing dependencies."}));
+        }
         if bundled {
             if let Some(prepared) = crate::skills::code_review::prepare_named(
                 name,
@@ -438,11 +489,16 @@ mod tests {
         assert!(schema.is_valid(&json!({"skill":"a", "mode":"recall"})));
         assert!(!schema.is_valid(&json!({"skill":"a", "mode":"recall", "args":"one"})));
         assert!(!schema.is_valid(&json!({"skills":["a"], "mode":"recall"})));
-        let valid = json!({"skills":["a", {"skill":"plugin:b", "args":"two"}, {"skill":"a", "args":"three"}]});
+        let valid = json!({"skills":["a", {"skill":"plugin:b", "args":"two"}, {"skill":"a", "args":"three"}, {"skill":"c", "mode":"recall"}]});
         assert!(schema.is_valid(&valid));
         assert_eq!(
             batch_inputs(&valid).unwrap(),
-            [("a", ""), ("plugin:b", "two"), ("a", "three")]
+            [
+                ("a", Action::Invoke("")),
+                ("plugin:b", Action::Invoke("two")),
+                ("a", Action::Invoke("three")),
+                ("c", Action::Recall),
+            ]
         );
         for bad in [
             json!({"skill":"a", "skills":["b"]}),
@@ -452,6 +508,8 @@ mod tests {
             json!({"skills":["a", ""]}),
             json!({"skills":["a", 3]}),
             json!({"skills":["a", {"skill":"b", "args":false}]}),
+            json!({"skills":["a", {"skill":"b", "mode":"recall", "args":""}]}),
+            json!({"skills":["a", {"skill":"b", "mode":"reload"}]}),
             json!({"skills":[{"skill":"a", "extra":true}]}),
             json!({"skills":["a", "a"]}),
             json!({"skills":(0..21).map(|i| i.to_string()).collect::<Vec<_>>()}),
@@ -460,6 +518,10 @@ mod tests {
             assert!(batch_inputs(&bad).is_err(), "{bad}");
         }
         assert!(batch_inputs(&json!({"skills":["a", {"skill":"/a"}]})).is_err());
+        let duplicate = json!({"skills":[
+            {"skill":"a","mode":"recall"}, {"skill":"/a","mode":"recall"}
+        ]});
+        assert!(batch_inputs(&duplicate).is_err());
         assert!(batch_inputs(&json!({"skills":[" "]})).is_err());
     }
 
@@ -524,8 +586,64 @@ mod tests {
         std::fs::remove_file(&path)?;
         assert!(executor.execute_skill_tool(&recall).await.is_err());
         std::fs::write(&path, "---\nname: check\n---\nnew !`echo do-not-run`")?;
-        assert_eq!(executor.execute_skill_tool(&recall).await?["instructions"], original["instructions"]);
+        let invalid =
+            json!({"skills":["check", {"skill":"other","mode":"recall","args":"private"}]});
+        let error = executor
+            .execute_skill_tool(&invalid)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("skills[1].args")
+                && error.contains("recall")
+                && !error.contains("private")
+        );
+        let dependency = paths.data_dir.join("skills/dep");
+        std::fs::create_dir_all(&dependency)?;
+        std::fs::write(
+            dependency.join("SKILL.md"),
+            "---\nname: dep\n---\nDependency guidance",
+        )?;
+        let batch = json!({"skills":["dep", recall, {"skill":"missing", "mode":"recall"}]});
+        let mixed = executor.execute_skill_tool(&batch).await?;
+        assert_eq!(mixed["is_error"], false);
+        assert_eq!(mixed["results"][0]["execution"], "inline");
+        assert_eq!(mixed["results"][1]["execution"], "recall");
+        assert_eq!(
+            mixed["results"][1]["instructions"],
+            original["instructions"]
+        );
+        assert_eq!(mixed["results"][2]["mode"], "recall");
+        assert!(mixed["results"][2]["error"].is_string());
         assert!(executor.execute_skill_tool(&recall).await.is_err());
+        executor.messages = vec![json!({"role":"user","content":"/check once"})];
+        executor.attach_turn_entry(
+            vec![turn_context::expanded_skill("check", "Attached once")],
+            invoked(&original),
+        )?;
+        let duplicate = executor
+            .execute_skill_tool(&json!({"skills":["check", "dep"]}))
+            .await?;
+        assert_eq!(duplicate["results"][0]["execution"], "already_loaded");
+        assert!(duplicate["results"][0]["instructions"].is_null());
+        assert_eq!(duplicate["results"][1]["execution"], "inline");
+        assert!(!turn_context::already_expanded(
+            &executor.turn_context,
+            &executor.messages,
+            "check",
+            &path,
+            "different"
+        ));
+        executor
+            .messages
+            .push(json!({"role":"user","content":"/check once"}));
+        assert!(!turn_context::already_expanded(
+            &executor.turn_context,
+            &executor.messages,
+            "check",
+            &path,
+            ""
+        ));
         assert!(events.try_recv().is_err());
         Ok(())
     }

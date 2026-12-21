@@ -231,7 +231,9 @@ async fn bash_coaching_missing_path_only_after_failed_stderr() {
             "echo 'No such file or directory' >&2",
             "echo 'Permission denied' >&2; false",
             "echo 'No such file or directory' >&2; false",
-            "true",
+            "echo 'error: could not find `Cargo.toml` in `/project` or any parent directory' >&2; false",
+            "echo 'npm error enoent Could not read package.json: Error: ENOENT' >&2; false",
+            "echo 'fatal: not a git repository (or any of the parent directories): .git' >&2; false",
         ];
         let call = commands.get(index).map(|command| {
             (
@@ -244,14 +246,14 @@ async fn bash_coaching_missing_path_only_after_failed_stderr() {
     }
     for format in ["openai", "anthropic"] {
         let requests = run_turn(format, "Check paths", respond).await;
-        assert_eq!(requests.len(), 6);
+        assert_eq!(requests.len(), 8);
         for (index, request) in requests.iter().enumerate() {
             let (results, notices) = tool_results_and_reminders(format, request);
             let hint = crate::tools::background_shell::MISSING_PATH_NOTICE;
             assert!(!results.iter().any(|text| text.contains(hint)));
             assert_eq!(
                 notices.iter().filter(|text| text.contains(hint)).count(),
-                usize::from(index >= 4),
+                index.saturating_sub(3).min(3),
                 "{format} request {index}: {notices:?}"
             );
         }

@@ -15,6 +15,8 @@ For local files use `Read`, `Grep`, and `Glob` in parallel; for chained file sea
 
 Background tasks (`run_in_background: true`) and timed-out managed foreground commands notify and wake you on completion. Never poll with foreground `sleep` loops or repeated TaskGet calls: continue other work or end your turn. `<task-notification>` names the task and `<output-file>`; read it with `Read`, `Grep` or a pipeline. While this session has managed background work, a foreground `sleep` wait is refused. Without a managed session, a foreground timeout stops the process tree.
 
+After verifying a fix or successful retry, acknowledge the original failed task IDs with `TaskUpdate` (`handledFailures` only) so the notices need not survive future compactions. Leave unresolved failures alone.
+
 When a call ends, every process it started is stopped, including background children and auto-spawned helper daemons. To start a long-running service that must survive across calls (e.g. `vite`, `pnpm dev`, API/browser/DB daemon), always set `detach: true` (returns PID and log paths; stop it explicitly when done). Use `run_in_background: true` only for finite tasks, not persistent services.
 
 Capture keeps up to 1 MiB per stream; long results show head and tail (100 KiB default). Permission checks apply outside the sandbox.";

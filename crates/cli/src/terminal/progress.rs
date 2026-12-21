@@ -706,6 +706,9 @@ pub(crate) fn tool_preview_in_workspace(name: &str, input: &Value, workspace: Op
     if name == "Restart" {
         return super::tool_view::restart_label(input);
     }
+    if name == "Skill" {
+        return super::tool_view::label(name, input, workspace);
+    }
     if name == deepseek_code_core::tools::TOOL_LOAD_NAME {
         return tool_load_label(input, 80);
     }
@@ -1089,6 +1092,17 @@ mod tests {
     fn status_never_wraps_on_narrow_or_unicode_terminals() {
         assert_eq!(clipped("Working: 搜索", 11), "Working: 搜");
         assert_eq!(clipped("Tip", 0), "");
+    }
+
+    #[test]
+    fn batch_skill_labels_match_single_and_mixed_progress() {
+        let recall = serde_json::json!({"skill":"dep", "mode":"recall"});
+        assert_eq!(super::tool_preview("Skill", &recall), "Skill(dep [recall])");
+        let mixed = serde_json::json!({"skills":[{"skill":"a", "args":"private"}, recall]});
+        assert_eq!(
+            super::tool_preview("Skill", &mixed),
+            "Skill(a, dep [recall])"
+        );
     }
 
     #[test]

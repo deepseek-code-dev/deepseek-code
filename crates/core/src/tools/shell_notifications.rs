@@ -4,10 +4,50 @@ use std::path::Path;
 
 pub(crate) const MISSING_PATH_NOTICE: &str = "Check relative paths: foreground Bash calls keep the foreground working directory, but explicit background calls start at the workspace root. If needed, run `pwd` first or `cd` within the command.";
 
-pub(crate) fn missing_path(output: &serde_json::Value) -> bool {
-    output["stderr"]
-        .as_str()
-        .is_some_and(|stderr| stderr.contains("No such file or directory"))
+pub(crate) fn missing_path(output: &serde_json::Value, command: &str) -> bool {
+    let Some(stderr) = output["stderr"].as_str() else {
+        return false;
+    };
+    if stderr.contains("No such file or directory") {
+        return true;
+    }
+    // A failed repo probe (rev-parse, explicit -C, fallback) does not imply
+    // that the caller expected to work in a repository here.
+    let mut words = command.split_whitespace();
+    let git_operation = words.next() == Some("git")
+        && matches!(
+            words.next(),
+            Some(
+                "status"
+                    | "diff"
+                    | "log"
+                    | "add"
+                    | "commit"
+                    | "push"
+                    | "pull"
+                    | "fetch"
+                    | "branch"
+                    | "checkout"
+                    | "switch"
+                    | "merge"
+                    | "rebase"
+            )
+        )
+        && !command.contains("||");
+    stderr.lines().any(|line| {
+        let line = line.trim();
+        (line.starts_with("error: could not find `Cargo.toml` in ")
+            && line.ends_with("or any parent directory"))
+            || (git_operation && line.starts_with("fatal: not a git repository ("))
+            || line
+                .strip_prefix("npm error ")
+                .or_else(|| line.strip_prefix("npm ERR! "))
+                .is_some_and(|detail| {
+                    detail.starts_with("enoent ")
+                        && detail.contains("ENOENT")
+                        && detail.contains("package.json")
+                })
+    })
 }
 
 /// A managed shell that finished since the last collection.
@@ -122,7 +162,7 @@ pub fn collect_finished(root: &Path, session: &str) -> Result<Vec<Finished>> {
         crate::db::peripheral_schemas::SHELL_NOTIFICATION_CLAIMS_SCHEMA_SQL,
     )?;
     let tasks = {
-        let mut statement = tx.prepare("SELECT deepseek_code_tasks.id, json_extract(body,'$.subject'), json_extract(body,'$.status'), json_extract(body,'$.output'), json_extract(body,'$.metadata.log_dir') FROM deepseek_code_tasks WHERE NOT EXISTS (SELECT 1 FROM deepseek_code_shell_notification_claims c WHERE c.task_id=deepseek_code_tasks.id) AND json_extract(body,'$.metadata.managed_shell')=1 AND json_extract(body,'$.status') IN ('completed','failed','cancelled') ORDER BY deepseek_code_tasks.rowid")?;
+        let mut statement = tx.prepare("SELECT deepseek_code_tasks.id, json_extract(body,'$.subject'), json_extract(body,'$.status'), json_extract(body,'$.output'), json_extract(body,'$.metadata.log_dir'), json_extract(body,'$.metadata.command') FROM deepseek_code_tasks WHERE NOT EXISTS (SELECT 1 FROM deepseek_code_shell_notification_claims c WHERE c.task_id=deepseek_code_tasks.id) AND json_extract(body,'$.metadata.managed_shell')=1 AND json_extract(body,'$.status') IN ('completed','failed','cancelled') ORDER BY deepseek_code_tasks.rowid")?;
         let rows = statement.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -130,12 +170,13 @@ pub fn collect_finished(root: &Path, session: &str) -> Result<Vec<Finished>> {
                 row.get::<_, String>(2)?,
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
             ))
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()?
     };
     let mut finished = Vec::new();
-    for (id, subject, status, output, log_dir) in tasks {
+    for (id, subject, status, output, log_dir, command) in tasks {
         let id = uuid::Uuid::parse_str(&id)?.to_string();
         let base = root.join("tasks/shell").join(&session);
         if !base.join(&id).is_dir() {
@@ -159,7 +200,10 @@ pub fn collect_finished(root: &Path, session: &str) -> Result<Vec<Finished>> {
         let exit_code = output
             .as_ref()
             .and_then(|value| value["exit_code"].as_i64());
-        let missing_path = status == "failed" && output.as_ref().is_some_and(missing_path);
+        let missing_path = status == "failed"
+            && output
+                .as_ref()
+                .is_some_and(|value| missing_path(value, command.as_deref().unwrap_or_default()));
         let directory = match log_dir
             .filter(|name| name.starts_with("fg-") && uuid::Uuid::parse_str(&name[3..]).is_ok())
         {
@@ -288,6 +332,26 @@ mod tests {
             ("completed", diagnostic, false),
             ("failed", "Permission denied", false),
             ("failed", diagnostic, true),
+            (
+                "failed",
+                "error: could not find `Cargo.toml` in `/tmp` or any parent directory",
+                true,
+            ),
+            (
+                "failed",
+                "npm error enoent Could not read package.json: Error: ENOENT",
+                true,
+            ),
+            (
+                "failed",
+                "npm ERR! enoent ENOENT: open '/tmp/package-lock.json'",
+                false,
+            ),
+            (
+                "failed",
+                "fatal: not a git repository (or any of the parent directories): .git",
+                false,
+            ),
         ] {
             let execute = |name, input| {
                 crate::tools::tasks::execute_for_shell_owner(name, input, root.path(), &session)
@@ -308,8 +372,22 @@ mod tests {
             let text = collect_finished(root.path(), &session).unwrap()[0].notification();
             assert_eq!(text.contains("<system-reminder>"), expected);
             assert_eq!(text.contains(MISSING_PATH_NOTICE), expected);
-            assert!(!text.contains(diagnostic));
+            assert!(!text.contains(diagnostic) && !text.contains(stderr));
             assert!(text.ends_with("</task-notification>"));
+        }
+    }
+
+    #[test]
+    fn git_directory_notice_skips_probes_and_explicit_targets() {
+        let output = serde_json::json!({"stderr":"fatal: not a git repository (or any of the parent directories): .git"});
+        assert!(missing_path(&output, "git diff --check"));
+        for command in [
+            "git rev-parse --show-toplevel",
+            "git -C path status",
+            "git status || true",
+            "echo git status",
+        ] {
+            assert!(!missing_path(&output, command));
         }
     }
 

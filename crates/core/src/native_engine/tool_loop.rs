@@ -325,6 +325,10 @@ pub struct ToolLoopExecutor {
     /// The first typed input in the active turn, including later steers.
     protected_input: Option<usize>,
     pending_inputs: Vec<String>,
+    /// User rows appended to the provider window since its last history reload.
+    live_inputs: Vec<Value>,
+    /// Delivery IDs, not task IDs. Only committed by a sampled final reply.
+    handled_failures: Vec<String>,
     replay_tools: Vec<crate::db::message_repo::ReplayToolRow>,
     replay_request_links: crate::services::tool_history::ToolRequestLinks,
     replay_snapshots: crate::db::message_repo::PendingSnapshots,

@@ -193,18 +193,18 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             summary: Some("Invoke one or more skills by name in this turn".into()),
             name: "Skill".into(),
-            description: "Invoke a skill by name, or pass several in skills, e.g. {\"skills\":[\"a\",{\"skill\":\"b\",\"args\":\"target\"}]}. Use exact names from the available skills reminder, without a leading slash (plugin:skill for plugins). Put arguments on each entry, not at the top level, when batching. Results and errors are returned in order; do not repeat identical calls. A skill marked context: fork runs in an isolated child conversation and returns its result. Call this tool rather than opening a skill's file yourself; the tool supplies shell context and fork isolation.".into(),
+            description: "Invoke a skill by name, or mix invocations and recalls in order, e.g. {\"skills\":[\"a\",{\"skill\":\"b\",\"args\":\"target\"},{\"skill\":\"c\",\"mode\":\"recall\"}]}. Put args or mode on each entry, never both. Recall restores saved guidance without execution. Use exact names without a leading slash (plugin:skill for plugins). Skip skills already expanded for this request. Results and errors are returned in order; do not repeat identical calls. A skill marked context: fork runs in an isolated child conversation and returns its result. Call this tool rather than opening a skill's file yourself; the tool supplies shell context and fork isolation.".into(),
             input_schema: serde_json::json!({
                 "type":"object", "additionalProperties":false,
                 "properties":{
                     "skill":{"type":"string", "minLength":1, "description":"Exact skill name from the reminder."},
-                    "mode":{"type":"string", "enum":["recall"], "description":"Restore one compacted inline skill's saved guidance without executing it. No args or batch. Omit for a new invocation."},
+                    "mode":{"type":"string", "enum":["recall"], "description":"Restore one compacted inline skill's saved guidance without executing it. No args. Omit for a new invocation."},
                     "args":{"type":"string", "description":"Optional arguments passed to the skill's template."},
                     "skills":{
                         "type":"array", "minItems":1, "maxItems":MAX_SKILLS_PER_CALL, "uniqueItems":true,
                         "items":{"anyOf":[
                             {"type":"string", "minLength":1},
-                            {"type":"object", "properties":{"skill":{"type":"string", "minLength":1}, "args":{"type":"string"}}, "required":["skill"], "additionalProperties":false}
+                            {"type":"object", "properties":{"skill":{"type":"string", "minLength":1}, "args":{"type":"string"}, "mode":{"type":"string", "enum":["recall"]}}, "required":["skill"], "maxProperties":2, "additionalProperties":false}
                         ]}
                     }
                 },

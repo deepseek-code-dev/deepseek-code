@@ -280,7 +280,12 @@ pub async fn prepare_invocation(
         );
     }
     if !fork {
-        return Ok(PreparedInvocation::Inline(format!("Execute the explicitly selected skill below. Shell context has already been collected; do not execute it again.\n\n{expanded}")));
+        return Ok(PreparedInvocation::Inline(
+            deepseek_code_core::services::turn_context::expanded_skill(
+                name,
+                &format!("Shell context has already been collected; do not execute it again.\n\n{expanded}"),
+            ),
+        ));
     }
     let _parent = session
         .binding

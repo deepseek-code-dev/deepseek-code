@@ -223,18 +223,12 @@ impl BashCoachingState {
     pub(super) fn append_missing_command_notice(
         &mut self,
         error: &str,
+        command: &str,
         session: Option<&crate::db::session_store::SessionDb>,
         output: &mut String,
     ) {
-        if !error.contains("command not found")
-            && !error.contains("No such file or directory")
-            && !error.contains("rustup could not choose")
-            && !error.contains("is not installed for the toolchain")
-        {
-            return;
-        }
         let Ok(value) = serde_json::from_str::<Value>(error) else { return };
-        self.missing_path_pending |= crate::tools::background_shell::missing_path(&value);
+        self.missing_path_pending |= crate::tools::background_shell::missing_path(&value, command);
         let Some(stderr) = value["stderr"].as_str() else { return };
         if !self.rustup_notice_sent
             && stderr.lines().any(|line| {

@@ -1,6 +1,79 @@
 use super::*;
 
 #[test]
+fn live_inputs_record_only_sampled_deliveries_and_explicit_failures() -> Result<()> {
+    use crate::services::input_queue::DeliveredInput;
+    let failure = "<task-notification><task-id>old</task-id><status>failed</status><summary>build</summary></task-notification>";
+    let success = failure.replace("old", "new").replace("failed", "completed");
+    for compacted in [false, true] {
+        for anthropic in [false, true] {
+            let root = tempfile::tempdir()?;
+            let (mut executor, _events, _) =
+                auto_permission_tests::executor(root.path(), "http://127.0.0.1:1");
+            executor.messages.clear();
+            executor.in_flight_window = compacted.then(|| InFlightWindow {
+                shard_users: Default::default(),
+                boundary_len: 0,
+                reminder_row: None,
+            });
+            let mut wire = Vec::new();
+            for (id, origin, text) in [
+                ("quote", "typed", failure),
+                ("first", "task_notification", failure),
+                ("second", "task_notification", &success),
+                ("third", "peer", "report"),
+            ] {
+                let mut input = DeliveredInput::resolve(None, "s", text.to_owned());
+                input.message_id = Some(id.to_owned());
+                input.prompt_origin = Some(origin.to_owned());
+                let row = if anthropic {
+                    json!(AnthropicMessage {
+                        role: "user".into(),
+                        content: multimodal::anthropic_content(&input.content)?
+                    })
+                } else {
+                    json!(rendering::openai_user_text(text.to_owned()))
+                };
+                wire.push(row);
+                executor.remember_live_input(&input, &wire)?;
+            }
+            if let Some(state) = &executor.in_flight_window {
+                assert_eq!(state.shard_users.len(), 4);
+                assert_eq!(executor.messages.len(), wire.len());
+            }
+            for invalid in [
+                json!({"handledFailures":["old", "new"]}),
+                json!({"handledFailures":["old", "old"]}),
+                json!({"handledFailures":["old"],"status":"completed"}),
+                json!({"handledFailures":[]}),
+            ] {
+                assert!(executor.stage_handled_failures(&invalid).is_err());
+                assert!(executor.handled_failures.is_empty());
+            }
+            executor.stage_handled_failures(&json!({"handledFailures":["old"]}))?;
+            let mut record = |reason: &str, sent: &[Value]| {
+                let mut snapshot = json!({"status":"completed","finishReason":reason,
+                    "responseBlocks":[{"type":"text","text":"Received."}]});
+                executor.record_request_usage(&mut snapshot, sent);
+                snapshot
+            };
+            assert!(record("tool_calls", &wire)["handledTaskFailures"].is_null());
+            let partial = record("stop", &wire[1..]);
+            assert_eq!(partial["sampledHostInputs"], json!(["second", "third"]));
+            assert!(partial["handledTaskFailures"].is_null());
+            let final_reply = record(if anthropic { "end_turn" } else { "stop" }, &wire);
+            assert_eq!(
+                final_reply["sampledHostInputs"],
+                json!(["first", "second", "third"])
+            );
+            assert_eq!(final_reply["handledTaskFailures"], json!(["first"]));
+            assert!(final_reply["taskNotificationReplies"].is_null());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn reminder_follows_the_last_delivery_without_leaking_across_cuts() {
     let root = tempfile::tempdir().unwrap();
     let (mut executor, _events, _) =

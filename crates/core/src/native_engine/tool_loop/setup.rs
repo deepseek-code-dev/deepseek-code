@@ -103,6 +103,8 @@ impl ToolLoopExecutor {
             in_flight_window: None,
             protected_input,
             pending_inputs: Vec::new(),
+            live_inputs: Vec::new(),
+            handled_failures: Vec::new(),
             replay_tools: Vec::new(),
             replay_request_links: Default::default(),
             replay_snapshots: Default::default(),

@@ -242,6 +242,19 @@ fn search_argument(input: &Value, workspace: Option<&std::path::Path>, expanded:
     }
 }
 
+fn skill_label(entry: &Value) -> Option<String> {
+    let name = entry
+        .as_str()
+        .or_else(|| entry["skill"].as_str())
+        .or_else(|| entry["name"].as_str())?;
+    let name = printable(name);
+    Some(match entry.get("mode") {
+        Some(mode) if mode == "recall" => format!("{name} [recall]"),
+        Some(_) => format!("{name} [invalid mode]"),
+        None => name,
+    })
+}
+
 pub(super) fn batch_label(
     name: &str,
     input: &Value,
@@ -264,10 +277,7 @@ pub(super) fn batch_label(
                 super::progress::single_line(entry.as_str()?)
             )),
             "WebFetch" => entry.as_str().map(super::progress::single_line),
-            "Skill" => entry
-                .as_str()
-                .or_else(|| entry["skill"].as_str())
-                .map(printable),
+            "Skill" => skill_label(entry),
             _ => Some(search_argument(entry, workspace, expanded)),
         })
         .filter(|item| !item.is_empty())
@@ -297,9 +307,10 @@ pub fn label(name: &str, input: &Value, workspace: Option<&std::path::Path>) -> 
         if let Some(label) = batch_label(name, input, workspace, false) {
             return label;
         }
-        if let Some(skill) = input["skill"].as_str().or_else(|| input["name"].as_str()) {
-            return format!("Skill({})", printable(skill));
+        if let Some(skill) = skill_label(input) {
+            return format!("Skill({skill})");
         }
+        return "Skill".into();
     }
     if matches!(name, "computer_control" | "computer_use") {
         if let Some(action) = input["action_type"]
@@ -820,7 +831,7 @@ fn raw_result_text(output: &str) -> String {
             return results
                 .iter()
                 .map(|item| {
-                    let skill = item["skill"].as_str().unwrap_or("?");
+                    let skill = skill_label(item).unwrap_or_else(|| "?".to_owned());
                     let text = if let Some(error) = item["error"].as_str() {
                         format!("Error: {error}")
                     } else {
@@ -2712,14 +2723,20 @@ mod result_regressions {
     fn batch_skill_labels_and_results_keep_order_without_showing_args_in_the_label() {
         let input = serde_json::json!({"skills":["a", {"skill":"b", "args":"target"}, "c"]});
         assert_eq!(label("Skill", &input, None), "Skill(a, b, c)");
+        let recall = serde_json::json!({"skill":"b", "mode":"recall"});
+        assert_eq!(label("Skill", &recall, None), "Skill(b [recall])");
+        let mixed = serde_json::json!({"skills":["a", recall, {"skill":"c", "args":"private"}]});
+        assert_eq!(label("Skill", &mixed, None), "Skill(a, b [recall], c)");
+        let invalid = serde_json::json!({"skill":"b", "mode":"private", "args":"secret"});
+        assert_eq!(label("Skill", &invalid, None), "Skill(b [invalid mode])");
         let output = serde_json::json!({"execution":"batch", "results":[
             {"skill":"a", "instructions":"Body"},
-            {"skill":"b", "error":"Unknown skill"},
+            {"skill":"b", "mode":"recall", "error":"Unknown skill"},
             {"skill":"c", "result":"Child answer"}
         ]});
         assert_eq!(
             result_text(&output.to_string()),
-            "Skill(a)\nBody\n\nSkill(b)\nError: Unknown skill\n\nSkill(c)\nChild answer"
+            "Skill(a)\nBody\n\nSkill(b [recall])\nError: Unknown skill\n\nSkill(c)\nChild answer"
         );
     }
 

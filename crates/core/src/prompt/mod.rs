@@ -2874,7 +2874,8 @@ mod tests {
             "the conflicting clause must not come back: {system}"
         );
         // code.md keeps the slash-command rule and must name the same tool.
-        assert!(system.contains("invoke it via Skill"));
+        assert!(system.contains("invoke it via Skill only if the host has not already expanded it"));
+        assert!(system.contains("A catalog listing is not an expansion"));
         let blocks = cache_blocks(&system).unwrap();
         assert!(blocks[1].0.contains("`dc-vault`"));
         assert!(blocks[1].0.contains("dc-vault list NAME --json"));
