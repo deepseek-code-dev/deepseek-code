@@ -6,6 +6,30 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use std::path::{Path, PathBuf};
 
+/// Read the saved scope even when a root is missing. Project trust takes
+/// precedence if a later project edit also includes an explicitly added path.
+pub(crate) fn with_added(
+    conn: &rusqlite::Connection,
+    id: &str,
+    mut project: project_repo::ProjectRow,
+) -> Result<project_repo::ProjectRow> {
+    super::session_trust::apply_consent(conn, id, &mut project)?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT path FROM deepseek_code_conversation_folders
+         WHERE conversation_id=?1 AND project_id=?2 ORDER BY rowid",
+    )?;
+    for path in stmt.query_map([id, &project.id], |r| r.get::<_, String>(0))? {
+        let path = path?;
+        if !project.folders.iter().any(|f| f.path == path) {
+            project.folders.push(project_repo::ProjectFolder {
+                path,
+                trusted: true,
+            });
+        }
+    }
+    Ok(project)
+}
+
 pub fn change(
     db: &impl SessionAccess,
     id: &str,
@@ -31,70 +55,37 @@ pub fn change(
 pub(crate) fn change_in(
     tx: &rusqlite::Connection,
     id: &str,
-    base: &Path,
+    _base: &Path,
     target: &Path,
     add: bool,
 ) -> Result<PathBuf> {
-    let original = workspace::conversation_project(&tx, id)?.context("Session has no project")?;
-    let has_worktree: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM deepseek_code_conversation_worktrees WHERE conversation_id=?1)",
-        [id],
-        |r| r.get(0),
-    )?;
-    ensure!(!has_worktree || add, "This session uses a managed worktree; start a separate session to replace its working folder");
-    let managed_workspace = if has_worktree {
-        Some(workspace::resolve_workspace(&tx, base, id, None)?.0)
-    } else {
-        None
-    };
-    let mut folders = if add {
-        original
-            .folders
-            .iter()
-            .map(|f| f.path.clone())
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-    let target_string = target.to_string_lossy().into_owned();
-    if !folders.contains(&target_string) {
-        folders.push(target_string);
+    if !add {
+        crate::native_engine::workspace::rebind_in(tx, id, target)?;
+        return Ok(target.to_owned());
     }
-    let folders = project_repo::normalize_folders(&folders)?;
-    let project_id = uuid::Uuid::new_v4().to_string();
-    let now = chrono::Utc::now().to_rfc3339();
-    project_repo::insert_project(
-        &tx,
-        &project_id,
-        &original.name,
-        original.description.as_deref(),
-        original.instructions.as_deref(),
-        Some(&folders[0]),
-        false,
-        &now,
-        &now,
-    )?;
-    project_repo::set_folders(&tx, &project_id, &folders)?;
-    // The explicit command selects these folders, like CLI --path.
-    project_repo::trust_folders(&tx, &project_id, &folders)?;
-    ensure!(
+    let path = project_repo::normalize_folders(&[target.to_str().context("Invalid workspace path")?.to_owned()])?.remove(0);
+    add_selected_in(tx, id, &path)
+}
+
+fn add_selected_in(tx: &rusqlite::Connection, id: &str, path: &str) -> Result<PathBuf> {
+    let original = workspace::conversation_project(tx, id)?.context("Session has no project")?;
+    let source = original
+        .workspace_path
+        .as_deref()
+        .context("Project has no working directory")?;
+    workspace::validate_source(Path::new(source))?;
+    let cwd = workspace::resolve_workspace(tx, Path::new(source), id, None)?.0;
+    if Path::new(path) != cwd && !original.folders.iter().any(|f| f.path == path) {
         tx.execute(
-            "UPDATE deepseek_code_conversations SET project_id=?1, workspace_path=?2, updated_at=?3 WHERE id=?4",
-            rusqlite::params![project_id, folders[0], now, id]
-        )? == 1,
-        "Session not found"
-    );
-    if let Some(path) = &managed_workspace {
-        tx.execute(
-            "UPDATE deepseek_code_conversation_worktrees SET project_id=?1 WHERE conversation_id=?2",
-            rusqlite::params![project_id, id],
+            "INSERT INTO deepseek_code_conversation_folders(conversation_id,project_id,path) VALUES(?1,?2,?3)",
+            rusqlite::params![id, original.id, path],
         )?;
         tx.execute(
-            "UPDATE deepseek_code_conversations SET workspace_path=?1 WHERE id=?2",
-            rusqlite::params![path.to_string_lossy(), id],
+            "UPDATE deepseek_code_conversations SET updated_at=?1 WHERE id=?2",
+            rusqlite::params![chrono::Utc::now().to_rfc3339(), id],
         )?;
     }
-    Ok(managed_workspace.unwrap_or_else(|| PathBuf::from(&folders[0])))
+    Ok(cwd)
 }
 
 /// Adds the folders of `parent` after its main one. A folder that is gone is
@@ -103,7 +94,7 @@ pub(crate) fn inherit_in(
     tx: &rusqlite::Connection,
     parent: &str,
     id: &str,
-    base: &Path,
+    _base: &Path,
 ) -> Result<()> {
     // Read as stored: the checked lookup refuses the whole list when one folder
     // is gone, so each folder is checked here instead.
@@ -116,12 +107,14 @@ pub(crate) fn inherit_in(
     else {
         return Ok(());
     };
+    let project = with_added(tx, parent, project)?;
     for folder in project.folders.iter().skip(1) {
         // Only the folder that was trusted, not one a link now leads to.
-        let path = Path::new(&folder.path);
         if folder.trusted
-            && path.is_dir() && path.canonicalize().is_ok_and(|current| current == path) {
-            change_in(tx, id, base, path, true)?;
+            && project_repo::normalize_folders(std::slice::from_ref(&folder.path))
+                .is_ok_and(|current| current[0] == folder.path)
+        {
+            add_selected_in(tx, id, &folder.path)?;
         }
     }
     Ok(())
@@ -147,18 +140,22 @@ mod tests {
         store.db.init().unwrap();
         let a = store.create(&first, "model", "provider").unwrap();
         let b = store.create(&first, "model", "provider").unwrap();
+        let before = crate::services::session_trust::inspect(&store.db, &a).unwrap();
         change(&store.db, &a, &first, second.to_str().unwrap(), true).unwrap();
+        change(&store.db, &a, &first, "../second/.", true).unwrap();
+        change(&store.db, &a, &first, ".", true).unwrap();
         store
             .db
             .with_conn(|conn| {
-                assert_eq!(
-                    workspace::conversation_project(conn, &a)
-                        .unwrap()
-                        .unwrap()
-                        .folders
-                        .len(),
-                    2
-                );
+                let scope = workspace::conversation_project(conn, &a).unwrap().unwrap();
+                assert_eq!(scope.id, before.id);
+                assert_eq!(scope.folders.len(), 2);
+                assert!(scope.folders[1].trusted);
+                let saved = project_repo::get_project(conn, &before.id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(saved.folders.len(), 1);
+                assert_eq!(saved.updated_at, before.updated_at);
                 assert_eq!(
                     workspace::conversation_project(conn, &b)
                         .unwrap()

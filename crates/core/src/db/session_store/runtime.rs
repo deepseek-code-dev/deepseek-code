@@ -170,6 +170,7 @@ fn inspection_workspace(
         !project.folders.is_empty(),
         "Add at least one folder to this project"
     );
+    let project = crate::services::session_workspace::with_added(conn, id, project)?;
     ensure!(
         project.folders.iter().all(|folder| folder.trusted),
         "Trust all project folders before starting a chat"
@@ -195,7 +196,8 @@ fn inspection_workspace(
     if missing.is_empty() {
         // Existing folders must still match their canonical form. A relocated
         // or tampered folder never becomes readable merely because it exists.
-        let project = project_repo::require_trusted(conn, project_id)?;
+        project_repo::validate_trusted_folders(&project.folders)?;
+        project_repo::verify_primary(conn, &project)?;
         let source = project
             .workspace_path
             .as_deref()
@@ -233,7 +235,8 @@ fn inspection_workspace(
         {
             return Ok(ResumedWorkspace::Available(path));
         }
-        return Ok(ResumedWorkspace::Available(source_path.to_path_buf()));
+        let (cwd, _) = crate::native_engine::workspace::resolve_workspace(conn, workspaces_root, id, None)?;
+        return Ok(ResumedWorkspace::Available(cwd));
     }
     // Other folders still on disk must be the exact canonical paths recorded
     // with their trust decision.
@@ -556,6 +559,33 @@ mod inspection_tests {
                 .expect("changed canonical path")
         );
         assert!(error.contains("Project folders have changed"), "{error}");
+    }
+
+    #[test]
+    fn removed_add_dir_is_inspectable_but_blocks_execution_until_restored() -> Result<()> {
+        let fixture = Fixture::new();
+        let added = fixture.root.path().join("docs");
+        std::fs::create_dir(&added)?;
+        crate::services::session_workspace::change(
+            &fixture.stores,
+            &fixture.id,
+            &fixture.project,
+            added.to_str().unwrap(),
+            true,
+        )?;
+        std::fs::remove_dir(&added)?;
+        let ResumedWorkspace::Missing {
+            path, missing_path, ..
+        } = fixture.missing()
+        else {
+            panic!("expected missing session folder");
+        };
+        assert_eq!(path.canonicalize()?, fixture.project);
+        assert!(missing_path.ends_with("docs"));
+        assert!(fixture.strict_error().contains("docs"));
+        std::fs::create_dir(&added)?;
+        fixture.stores.resume_code(&fixture.id)?;
+        Ok(())
     }
 
     #[test]

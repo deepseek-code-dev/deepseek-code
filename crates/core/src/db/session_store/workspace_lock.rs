@@ -151,7 +151,9 @@ impl Stores {
         }
         let mut extra = c.prepare(
             "SELECT f.path FROM deepseek_code_conversations c JOIN deepseek_code_project_folders f
-            ON f.project_id=c.project_id WHERE c.id=?1 AND f.sort_order>0",
+            ON f.project_id=c.project_id WHERE c.id=?1 AND f.sort_order>0
+            UNION SELECT f.path FROM deepseek_code_conversations c JOIN deepseek_code_conversation_folders f
+            ON f.conversation_id=c.id AND f.project_id=c.project_id WHERE c.id=?1",
         )?;
         for path in extra.query_map([id], |r| r.get::<_, String>(0))? {
             include(Path::new(&path?))?;
@@ -232,6 +234,48 @@ impl SessionDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn added_folder_protects_only_its_sessions_current_and_future_executions() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let stores = Stores::open(&root.path().join("data"))?;
+        let source = root.path().join("source");
+        let added = root.path().join("added");
+        fs::create_dir(&source)?;
+        fs::create_dir(&added)?;
+        let create =
+            || stores.create_code_session(&source, "m", "p", &uuid::Uuid::new_v4().to_string());
+        let owner = create()?;
+        let other = create()?;
+        let _other = other.acquire_execution()?;
+        let current = owner.acquire_execution()?;
+        let add = || {
+            crate::services::session_workspace::change(
+                &stores,
+                owner.id(),
+                &source,
+                added.to_str().unwrap(),
+                true,
+            )
+        };
+        let fence = stores.hold_worktree_removal(&added)?;
+        assert!(add().is_err());
+        drop(fence);
+        add()?;
+        let occupants = stores
+            .workspace_sessions()?
+            .into_iter()
+            .filter(|(_, _, path)| Path::new(path).ends_with("added"))
+            .map(|(id, _, _)| id)
+            .collect::<Vec<_>>();
+        assert_eq!(occupants, [owner.id()]);
+        assert!(stores.hold_worktree_removal(&added).is_err());
+        drop(current);
+        stores.hold_worktree_removal(&added)?;
+        let _future = owner.acquire_execution()?;
+        assert!(stores.hold_worktree_removal(&added).is_err());
+        Ok(())
+    }
 
     #[test]
     fn workspace_removal_excludes_moves_and_execution_at_the_canonical_path() -> Result<()> {

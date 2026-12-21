@@ -407,7 +407,9 @@ impl Stores {
                 JOIN deepseek_code_projects p ON p.id=c.project_id LEFT JOIN deepseek_code_conversation_worktrees w ON w.conversation_id=c.id AND w.project_id=p.id
                 WHERE coalesce(w.path,p.workspace_path) IS NOT NULL
                 UNION SELECT c.id,c.incarnation,f.path FROM deepseek_code_conversations c
-                JOIN deepseek_code_project_folders f ON f.project_id=c.project_id WHERE f.sort_order>0")?;
+                JOIN deepseek_code_project_folders f ON f.project_id=c.project_id WHERE f.sort_order>0
+                UNION SELECT c.id,c.incarnation,f.path FROM deepseek_code_conversations c
+                JOIN deepseek_code_conversation_folders f ON f.conversation_id=c.id AND f.project_id=c.project_id")?;
             let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })

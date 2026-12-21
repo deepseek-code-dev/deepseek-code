@@ -10,7 +10,7 @@ const SET_FAILED: &str =
 const GENERATE_FAILED: &str =
     "Cannot save a new password. Use a new field in an unlocked Vault and a length of 12 to 128.";
 const FIELD_LIMIT: usize = 65536;
-const LOCAL: &str = "No Vault access in this call; lock state unknown. A locked Vault can route even an interactive prompt to a worker. After unlocking, submit a new foreground Brush request.";
+const LOCAL: &str = "No Vault access in this call; lock state unknown. This call lacks an authorized foreground Vault connection, even if the terminal is unlocked.";
 const STANDALONE: &str = "This separate process cannot reach the session's Vault; that says nothing about its lock state. Run `dc-vault` directly by name in the built-in shell, not through a path or another program.";
 
 pub(super) fn exit_code(shell: &Shell<BrushExtensions>, result: ExecutionResult) -> i32 {

@@ -364,13 +364,10 @@ impl FileMemoryStore {
             read_only,
         };
         let _lock = store.lock()?;
-        // Scope identity is persisted under the same project lock; hash collision
-        // or mismatched binding fails closed instead of exposing another project.
+        // Reject state belonging to a different project or private owner.
         let identity = serde_json::to_vec(scope).map_err(|_| invalid("scope serialization"))?;
         match store.state.read("scope.json", 1024 * 1024)? {
-            Some(saved) if saved != identity => {
-                return Err(invalid("scope identity mismatch; explicit rebind required"))
-            }
+            Some(saved) if saved != identity => return Err(invalid("scope identity mismatch")),
             None if read_only => return Err(invalid("memory scope is not initialized")),
             None => store.state.atomic_write("scope.json", &identity)?,
             _ => {}

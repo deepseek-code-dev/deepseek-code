@@ -1,8 +1,6 @@
 //! Host-bound project memories. Legacy SQLite remains an explicit archive, never
 //! an implicit source for prompt context. No model argument can select a scope.
 pub(crate) mod prompt;
-mod rebind;
-pub use rebind::rebind_session;
 use super::{
     memory_maintenance::{Candidate, Scope, LIMIT},
     ServiceContext,
@@ -159,19 +157,9 @@ fn team_directory(data: &Path, session: &str) -> Result<Option<PathBuf>> {
     Ok(Some(data.canonicalize()?.join("data/memory/teams").join(name)))
 }
 
-pub fn suspension_warning(context: &ServiceContext, id: &str) -> Result<Option<String>> {
-    let shard = context.db.open_session(id)?;
-    if shard.read(|r| r.setting(settings::MEMORY_SCOPE))?.is_none() {
-        return Ok(None);
-    }
-    Ok(FileMemory::from_session(context, shard, None)?.suspension)
-}
-
 fn private_roots(roots: &[PathBuf]) -> bool {
     roots.is_empty()
-        || (roots.len() == 1
-            && dirs::home_dir()
-                .is_some_and(|home| home.canonicalize().ok() == roots[0].canonicalize().ok()))
+        || dirs::home_dir().is_some_and(|home| home.canonicalize().ok() == roots[0].canonicalize().ok())
 }
 
 impl FileMemory {
@@ -184,6 +172,10 @@ impl FileMemory {
             return Self::session(context, session);
         }
         let id = selection.project_id.as_deref().unwrap();
+        Self::new(context, Self::project_scope(context, id)?, None)
+    }
+
+    fn project_scope(context: &ServiceContext, id: &str) -> Result<MemoryScope> {
         let project = context.db.trusted_project(id)?;
         ensure!(
             !project.is_archived,
@@ -195,12 +187,10 @@ impl FileMemory {
             .map(|f| PathBuf::from(&f.path))
             .collect::<Vec<_>>();
         ensure!(
-            !(roots.len() == 1
-                && dirs::home_dir()
-                    .is_some_and(|h| roots[0].canonicalize().ok() == h.canonicalize().ok())),
+            !private_roots(&roots),
             "Home memory requires a session scope"
         );
-        Self::new(context, MemoryScope::project(&roots, true)?, None)
+        Ok(MemoryScope::project(&project.id)?)
     }
 
     pub fn session(context: &ServiceContext, id: &str) -> Result<Self> {
@@ -228,17 +218,13 @@ impl FileMemory {
             None,
         )?;
         let project_id = project.as_ref().map(|p| p.id.clone());
-        let workspace_roots: Vec<_> = project
+        let roots: Vec<_> = project
             .iter()
             .flat_map(|p| &p.folders)
             .map(|f| PathBuf::from(&f.path))
             .collect();
-        let private = private_roots(&workspace_roots);
-        let selected = rebind::selected_root(&shard, &project_id)?;
-        let roots = selected.as_ref().map(std::slice::from_ref).unwrap_or(&workspace_roots);
         let mut private_owner = None;
-        let saved = shard.read(|r| r.setting(settings::MEMORY_SCOPE))?;
-        let scope = if private {
+        let scope = if private_roots(&roots) {
             let saved = shard.read(|r| r.setting(settings::MEMORY_OWNER))?;
             let default_owner = if roots.is_empty() {
                 workspace
@@ -256,59 +242,19 @@ impl FileMemory {
                         .map(|(_, owner)| owner.as_str())
                 })
                 .unwrap_or(default_owner);
+            if inherited.is_some() {
+                let binding = (project_id.clone(), owner.to_owned());
+                if saved.as_ref() != Some(&binding) {
+                    shard.write(|w| w.set_setting(settings::MEMORY_OWNER, &binding))?;
+                }
+            }
             private_owner = Some(owner.to_owned());
             MemoryScope::private(owner)?
         } else {
-            let current = if let Some(path) = &selected {
-                match rebind::target(path, &workspace_roots) {
-                    Ok((_, scope)) => scope,
-                    Err(error) => {
-                        let reason = format!("selected directory {path:?} is unavailable: {error}");
-                        return Self::paused(context, MemoryScope::project(&workspace_roots, true)?, shard, reason);
-                    }
-                }
-            } else {
-                MemoryScope::project(roots, true)?
-            };
-            match &saved {
-                Some((id, key)) if id == &project_id => {
-                    current.retain_directory_binding(roots, key)?
-                }
-                _ => current,
-            }
+            MemoryScope::project(project_id.as_deref().context("Missing memory project ID")?)?
         };
-        let binding = (project_id.clone(), scope.key().to_owned());
-        if let Some((_, key)) = saved.as_ref().filter(|(id, key)| id == &project_id && key != scope.key()) {
-            ensure!(!private && key.strip_prefix("v1-").is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())), "Invalid saved project memory binding");
-            let previous = MemoryScope::saved_root(roots, key)
-                .map(|p| format!("{p:?}"))
-                .unwrap_or_else(|| key.clone());
-            let reason = format!("saved scope {previous} no longer matches {roots:?}");
-            return Self::paused(context, scope, shard, reason);
-        }
-        if saved.as_ref() != Some(&binding) {
-            shard.write(|w| {
-                if let Some((project, key)) = w.setting(settings::MEMORY_SCOPE)? {
-                    ensure!(
-                        project != project_id || key == scope.key(),
-                        "Memory scope changed; explicitly rebind the session before using memory"
-                    );
-                }
-                if let (Some(_), Some(owner)) = (inherited, &private_owner) {
-                    w.set_setting(settings::MEMORY_OWNER, &(project_id.clone(), owner.clone()))?;
-                }
-                w.set_setting(settings::MEMORY_SCOPE, &binding)
-            })?;
-        }
         let mut memory = Self::new(context, scope, Some(shard))?;
         memory.private_owner = private_owner;
-        Ok(memory)
-    }
-
-    fn paused(context: &ServiceContext, scope: MemoryScope, shard: SessionDb, reason: String) -> Result<Self> {
-        let warning = format!("Project memory is paused: {reason}. You can continue this conversation without project memory. To explicitly rebind, preview: dcl memory files --session {} rebind --project-path <directory>", shard.id());
-        let mut memory = Self::from_active_scope(context, scope, Some(shard))?;
-        memory.suspension = Some(warning);
         Ok(memory)
     }
 
@@ -321,19 +267,31 @@ impl FileMemory {
         )
     }
 
-    /// CLI management uses an explicitly selected cwd, never arbitrary model text.
+    /// Only an explicit write may register a previously unknown workspace.
     pub fn workspace(context: &ServiceContext, root: &Path) -> Result<Self> {
-        let home = dirs::home_dir();
+        let root = Self::project_directory(root)?;
+        let project = context.db.open_workspace(&root)?;
+        Self::new(context, Self::project_scope(context, &project.id)?, None)
+    }
+
+    pub fn existing_workspace(context: &ServiceContext, root: &Path) -> Result<Self> {
+        let root = Self::project_directory(root)?;
+        let project = context
+            .db
+            .trusted_workspace(&root)?
+            .context("No trusted project for this directory; select --project or --session")?;
+        Self::new(context, Self::project_scope(context, &project.id)?, None)
+    }
+
+    fn project_directory(root: &Path) -> Result<PathBuf> {
+        let root = root.canonicalize()?;
+        ensure!(root.is_dir(), "Expected a project directory");
+        ensure!(root.to_str().is_some(), "Invalid project directory encoding");
         ensure!(
-            home.as_ref()
-                .is_none_or(|h| root.canonicalize().ok() != h.canonicalize().ok()),
+            !private_roots(std::slice::from_ref(&root)),
             "Home memory requires --session; select a project directory otherwise"
         );
-        Self::new(
-            context,
-            MemoryScope::project(&[root.to_path_buf()], true)?,
-            None,
-        )
+        Ok(root)
     }
 
     fn new(
@@ -549,8 +507,13 @@ impl FileMemory {
             let current = Self::from_session(&self.context, id.clone(), None)?;
             current.require_project()?;
             ensure!(
-                current.scope.key() == self.scope.key(),
+                current.scope == self.scope,
                 "Memory scope changed during the turn; restart the turn"
+            );
+        } else {
+            ensure!(
+                Self::project_scope(&self.context, self.scope.key())? == self.scope,
+                "Memory project changed"
             );
         }
         Ok(())
@@ -1622,7 +1585,7 @@ mod tests {
             &id,
             &workspace,
             second_root.to_str().unwrap(),
-            true,
+            false,
         )
         .unwrap();
         let second = FileMemory::session(&first.context, &id).unwrap();
@@ -2228,188 +2191,89 @@ mod tests {
             .is_none());
     }
     #[test]
-    fn file_memory_scope_selection_and_restart_binding() {
-        let (_root, memory) = fixture();
-        assert!(FileMemory::select(&memory.context, &Selection::default()).is_err());
-        let again =
-            FileMemory::session(&memory.context, memory.session.as_ref().unwrap().id()).unwrap();
-        assert_eq!(again.scope.key(), memory.scope.key());
-        memory
-            .session
-            .as_ref()
-            .unwrap()
-            .write(|w| {
-                let (project, _) = w.setting(settings::MEMORY_SCOPE)?.unwrap();
-                w.set_setting(settings::MEMORY_SCOPE, &(project, "other".into()))
-            })
-            .unwrap();
-        assert!(
-            FileMemory::session(&memory.context, memory.session.as_ref().unwrap().id()).is_err()
+    fn file_memory_project_id_survives_trusted_folder_changes() -> Result<()> {
+        use crate::db::session_store::ProjectEdit;
+        let (root, memory) = fixture();
+        let ctx = &memory.context;
+        let session = memory.session.as_ref().unwrap();
+        let project = session.repository().workspace_project()?.unwrap();
+        let id = &project.id;
+        assert_eq!(memory.scope.key(), id.as_str());
+        assert_eq!(
+            memory.directory,
+            ctx.paths
+                .data_dir
+                .canonicalize()?
+                .join("data/memory/projects")
+                .join(id)
+                .join("memory")
         );
-        assert!(memory
-            .context
-            .global_setting::<bool>(GlobalSetting::MachinePreference("memory.files.active"))
-            .unwrap()
-            .unwrap());
+        assert!(FileMemory::select(ctx, &Selection::default()).is_err());
+        let selection = Selection {
+            project_id: Some(id.clone()),
+            session_id: None,
+        };
+        let selected = FileMemory::select(ctx, &selection)?;
+        assert_eq!(selected.scope, memory.scope);
+        memory.put("saved.md", &note("Original"), None)?;
+        let other = root.path().join("other");
+        std::fs::create_dir(&other)?;
+        assert!(FileMemory::existing_workspace(ctx, &other).is_err());
+        let folders = vec![other.canonicalize()?.to_string_lossy().into_owned()];
+        let edited = ctx.db.edit_project(
+            id,
+            &ProjectEdit {
+                folders: Some(folders),
+                ..Default::default()
+            },
+        )?;
+        assert!(selected.listing("").is_err());
+        assert!(FileMemory::select(ctx, &selection).is_err());
+        assert!(FileMemory::existing_workspace(ctx, &other).is_err());
+        assert!(FileMemory::session(ctx, session.id()).is_err());
+        ctx.db
+            .trust_project(id, &[edited.folders[0].path.clone()])?;
+        let resumed = FileMemory::session(ctx, session.id())?;
+        assert_eq!(resumed.directory, memory.directory);
+        assert_eq!(resumed.listing("")?["items"][0]["id"], "saved.md");
+        ctx.db.edit_project(
+            id,
+            &ProjectEdit {
+                archived: Some(true),
+                ..Default::default()
+            },
+        )?;
+        assert!(FileMemory::select(ctx, &selection).is_err());
+        assert!(selected.listing("").is_err());
+        Ok(())
     }
+
     #[test]
-    fn file_memory_in_place_clone_keeps_only_the_existing_session_binding() -> Result<()> {
+    fn file_memory_git_metadata_cannot_redirect_project_memory() -> Result<()> {
         let (root, memory) = fixture();
         let workspace = root.path().join("workspace");
         let session = memory.session.as_ref().unwrap();
         let entry = memory.put("fact.md", &note("Before Git"), None)?;
-        session.admit_prompt("Clone here", None, "typed")?;
-        let origin = root.path().join("origin.git");
-        assert!(std::process::Command::new("git")
-            .args(["init", "--quiet", "--bare"])
-            .arg(&origin)
-            .status()?
-            .success());
-        assert!(std::process::Command::new("git")
-            .args(["clone", "--quiet"])
-            .arg(&origin)
-            .arg(&workspace)
-            .status()?
-            .success());
-
-        prompt::Admission::refresh(session)?;
-        memory.put("fact.md", &note("Same turn"), entry["version"].as_str())?;
-        let resumed = FileMemory::session(&memory.context, session.id())?;
-        assert_eq!(resumed.directory, memory.directory);
-        assert!(resumed.listing("")?["items"][0]["content"]
-            .as_str()
-            .unwrap()
-            .ends_with("\nSame turn\n"));
-
-        let sessions = crate::runtime::SessionStore::new(memory.context.db.clone());
-        let new_id = sessions.create(&workspace, "fixture", "fixture")?;
-        let fresh = FileMemory::session(&memory.context, &new_id)?;
-        assert_eq!(
-            fresh.scope,
-            FileMemory::workspace(&memory.context, &workspace)?.scope
-        );
-        assert_ne!(fresh.scope, resumed.scope);
-        assert!(fresh.listing("")?["items"].as_array().unwrap().is_empty());
-
-        std::fs::rename(workspace.join(".git"), root.path().join("saved.git"))?;
-        let error = fresh.listing("").unwrap_err();
-        assert!(format!("{error:#}").contains("explicitly rebind"));
-        Ok(())
-    }
-
-    #[test]
-    fn file_memory_does_not_accept_a_git_directory_outside_the_bound_root() -> Result<()> {
-        let (root, memory) = fixture();
-        let workspace = root.path().join("workspace");
+        session.admit_prompt("Initialize Git", None, "typed")?;
         assert!(std::process::Command::new("git")
             .args(["init", "--quiet", "--separate-git-dir"])
             .arg(root.path().join("external.git"))
-            .arg(workspace)
+            .arg(&workspace)
             .status()?
             .success());
-        let session = memory.session.as_ref().unwrap();
-        let error = FileMemory::session(&memory.context, session.id())
-            .err()
-            .unwrap();
-        assert!(format!("{error:#}").contains("explicitly rebind"));
-        let (_, key) = session.read(|r| r.setting(settings::MEMORY_SCOPE))?.unwrap();
-        assert_eq!(key, memory.scope.key());
+        prompt::Admission::refresh(session)?;
+        memory.put("fact.md", &note("Same turn"), entry["version"].as_str())?;
+        let sessions = crate::runtime::SessionStore::new(memory.context.db.clone());
+        let new_id = sessions.create(&workspace, "fixture", "fixture")?;
+        let fresh = FileMemory::session(&memory.context, &new_id)?;
+        assert_eq!(fresh.scope, memory.scope);
+        std::fs::remove_file(workspace.join(".git"))?;
+        assert_eq!(fresh.listing("")?["items"][0]["id"], "fact.md");
+        assert_eq!(
+            FileMemory::session(&memory.context, session.id())?.directory,
+            memory.directory
+        );
         Ok(())
-    }
-
-    #[test]
-    fn paused_memory_protects_both_projects_and_recovers_when_git_returns() -> Result<()> {
-        let (root, plain) = fixture();
-        let ws = root.path().join("workspace");
-        assert!(std::process::Command::new("git").arg("init").arg("-q").arg(&ws).status()?.success());
-        let id = crate::runtime::SessionStore::new(plain.context.db.clone()).create(&ws, "fixture", "fixture")?;
-        let git = FileMemory::session(&plain.context, &id)?;
-        let shard = git.session.as_ref().unwrap();
-        git.put("saved.md", &note("Original"), None)?;
-        let before = std::fs::read(git.directory.join("MEMORY.md"))?;
-        std::fs::rename(ws.join(".git"), root.path().join("previous.git"))?;
-        let paused = FileMemory::from_session(&plain.context, shard.clone(), None)?;
-        assert!(paused.suspension.as_deref().unwrap().contains(".git"));
-        initialize_startup_indexes(&plain.context, shard)?;
-        assert!(!plain.directory.join("MEMORY.md").exists());
-        for dir in [&git.directory, &plain.directory] {
-            for tool in ["Read", "Write"] {
-                let path = dir.join("saved.md");
-                assert!(paused.target(tool, &json!({"file_path":path}), "/").is_err());
-                assert!(paused.tool(tool, &json!({}), path.to_str().unwrap(), false).is_err());
-            }
-        }
-        assert!(git.tool("Read", &json!({}), "saved.md", true).is_err());
-        let local = shard.memory_directory().join("MEMORY.md");
-        assert!(paused.tool("Read", &json!({}), local.to_str().unwrap(), true).is_ok());
-        assert!(paused.listing("").is_err() && paused.put("extra.md", &note("No"), None).is_err());
-        assert_eq!(std::fs::read(git.directory.join("MEMORY.md"))?, before);
-        assert_eq!(shard.read(|r| r.setting(settings::MEMORY_SCOPE))?.unwrap().1, git.scope.key());
-        std::fs::rename(root.path().join("previous.git"), ws.join(".git"))?;
-        assert!(suspension_warning(&git.context, &id)?.is_none());
-        assert_eq!(FileMemory::session(&git.context, &id)?.listing("")?["items"][0]["id"], "saved.md");
-        Ok(())
-    }
-
-    #[test]
-    fn file_memory_sessions_share_git_worktrees_and_rebind_explicit_multi_root() {
-        let (root, fixture) = fixture();
-        let repo = root.path().join("repo");
-        let tree = root.path().join("linked");
-        std::fs::create_dir_all(repo.join(".git/objects")).unwrap();
-        std::fs::create_dir_all(repo.join(".git/refs/heads")).unwrap();
-        std::fs::create_dir_all(repo.join("src")).unwrap();
-        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        std::fs::create_dir_all(&tree).unwrap();
-        let metadata = repo.join(".git/worktrees/linked");
-        std::fs::create_dir_all(&metadata).unwrap();
-        std::fs::write(metadata.join("HEAD"), "ref: refs/heads/linked\n").unwrap();
-        std::fs::write(metadata.join("commondir"), "../..\n").unwrap();
-        std::fs::write(
-            metadata.join("gitdir"),
-            format!("{}\n", tree.join(".git").display()),
-        )
-        .unwrap();
-        std::fs::write(
-            tree.join(".git"),
-            format!("gitdir: {}\n", metadata.display()),
-        )
-        .unwrap();
-        let sessions = crate::runtime::SessionStore::new(fixture.context.db.clone());
-        let first_id = sessions.create(&repo, "fixture", "fixture").unwrap();
-        let first = FileMemory::session(&fixture.context, &first_id).unwrap();
-        first
-            .put("test.md", &note("Shared across worktrees"), None)
-            .unwrap();
-        for path in [repo.join("src"), tree] {
-            let id = sessions.create(&path, "fixture", "fixture").unwrap();
-            let second = FileMemory::session(&fixture.context, &id).unwrap();
-            assert_eq!(first.scope, second.scope);
-            assert_eq!(
-                second.listing("").unwrap()["items"]
-                    .as_array()
-                    .unwrap()
-                    .len(),
-                1
-            );
-        }
-        let other = root.path().join("extra");
-        std::fs::create_dir(&other).unwrap();
-        crate::services::session_workspace::change(
-            &fixture.context.db,
-            &first_id,
-            &repo,
-            other.to_str().unwrap(),
-            true,
-        )
-        .unwrap();
-        let rebound = FileMemory::session(&fixture.context, &first_id).unwrap();
-        assert_ne!(first.scope, rebound.scope);
-        assert!(first.store(false).is_err());
-        assert!(rebound.listing("").unwrap()["items"]
-            .as_array()
-            .unwrap()
-            .is_empty());
     }
 
     #[test]

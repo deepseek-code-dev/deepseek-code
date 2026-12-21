@@ -883,9 +883,10 @@ impl QueryEngine {
         )
         .compaction("auto");
         let transcript = serde_json::to_string(&readable_history)?;
-        let mut record = crate::native_engine::request_recording::CompactionRecord::start(
+        let mut record = crate::native_engine::request_recording::CompactionRecord::start_with_source(
             &mut options,
             "auto",
+            "cross_model",
             &transcript,
         );
         let native = crate::services::compaction::native::supports_session(selected, &target_provider)?;

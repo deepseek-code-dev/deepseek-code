@@ -1042,39 +1042,8 @@ impl SessionStore<DbManager> {
                     )?,
                     "Session ID already exists; use --resume to continue it"
                 );
-                // Reuse only a single-folder project; per-session --add-dir projects stay private to their session.
-                let project = project_repo::list_projects(tx)?.into_iter().find(|p| {
-                    !p.is_archived
-                        && p.workspace_path
-                            .as_deref()
-                            .and_then(|s| std::fs::canonicalize(s).ok())
-                            .as_ref()
-                            == Some(&workspace)
-                        && p.folders.len() == 1
-                        && p.folders.iter().all(|f| f.trusted)
-                });
+                let project_id = project_repo::open_workspace(tx, &workspace)?.id;
                 let now = chrono::Utc::now().to_rfc3339();
-                let project_id = if let Some(project) = project {
-                    project.id
-                } else {
-                    let project_id = uuid::Uuid::new_v4().to_string();
-                    let name = workspace.file_name().unwrap_or_default().to_string_lossy();
-                    project_repo::insert_project(
-                        tx,
-                        &project_id,
-                        &name,
-                        None,
-                        None,
-                        Some(&path),
-                        false,
-                        &now,
-                        &now,
-                    )?;
-                    project_repo::set_folders(tx, &project_id, &[path.clone()])?;
-                    // Invoking CLI in this directory (or passing --path) selects this project.
-                    project_repo::trust_folders(tx, &project_id, &[path.clone()])?;
-                    project_id
-                };
                 conversation_repo::insert_conversation(
                     tx,
                     &id,
@@ -1223,6 +1192,10 @@ impl SessionStore<DbManager> {
                 &now, &now, 0,
             )?;
             conversation_repo::set_workspace_mode(&tx, &new_id, &source.workspace_mode)?;
+            tx.execute(
+                "INSERT INTO deepseek_code_conversation_folders (conversation_id,project_id,path) SELECT ?1,project_id,path FROM deepseek_code_conversation_folders WHERE conversation_id=?2 ORDER BY rowid",
+                rusqlite::params![new_id, id],
+            )?;
             tx.execute(
                 "INSERT INTO deepseek_code_session_agents (conversation_id, definition) SELECT ?1, definition FROM deepseek_code_session_agents WHERE conversation_id = ?2",
                 rusqlite::params![new_id, id],

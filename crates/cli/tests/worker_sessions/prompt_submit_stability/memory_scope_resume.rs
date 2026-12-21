@@ -104,7 +104,6 @@ impl Fixture {
             .iter()
             .any(|r| r["messages"].to_string().contains("old-root-private-index")));
         fs::rename(f.workspace.join(".git"), f._temp.path().join("former.git")).unwrap();
-        mark(&f.workspace, "plain-parent-private-index");
         for (name, marker) in [
             ("one", "child-one-private-index"),
             ("two", "child-two-private-index"),
@@ -161,13 +160,8 @@ impl Fixture {
             text.contains(SEED) && text.contains(SAVED_REPLY),
             "wrong history: {messages}"
         );
-        for forbidden in [
-            "<project_memory>",
-            "old-root-private-index",
-            "plain-parent-private-index",
-            "child-one-private-index",
-            "child-two-private-index",
-        ] {
+        assert!(text.contains("<project_memory>") && text.contains("old-root-private-index"));
+        for forbidden in ["child-one-private-index", "child-two-private-index"] {
             assert!(
                 !text.contains(forbidden),
                 "unexpected {forbidden} in resumed request"
@@ -193,7 +187,7 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn print_resume_warns_and_returns_reply_but_still_reports_provider_errors() {
+async fn print_resume_retains_project_memory_and_reports_provider_errors() {
     let f = Fixture::new().await;
     let failed = f.print("--resume", ERROR).await;
     assert!(
@@ -203,7 +197,7 @@ async fn print_resume_warns_and_returns_reply_but_still_reports_provider_errors(
     let out = f.print("--resume", NEXT).await;
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        out.status.success() && err.contains(WARNING) && err.contains("rebind"),
+        out.status.success() && !err.contains(WARNING) && !err.contains("rebind"),
         "{out:?}"
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -242,8 +236,8 @@ async fn slash_resume_switches_session_and_receives_new_reply() {
     )
     .await;
     assert!(
-        String::from_utf8_lossy(&tty.raw_log).contains(WARNING),
-        "warning missing on switch"
+        !String::from_utf8_lossy(&tty.raw_log).contains(WARNING),
+        "unexpected memory warning on switch"
     );
     submit(&mut tty, NEXT).await;
     tty.wait_for(

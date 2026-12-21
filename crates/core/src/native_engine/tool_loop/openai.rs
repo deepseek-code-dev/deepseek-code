@@ -53,6 +53,10 @@ impl ToolLoopExecutor {
             gate.begin_iteration(iteration);
             self.begin_checkpoint_step(iteration).await;
             self.refresh_provider()?;
+            if !super::super::provider_runtime::responses_api(&self.provider) {
+                // A live provider switch must not translate developer instructions to user text.
+                conversation_messages.retain(|row| rendering::goal_update(row).is_none());
+            }
             if self.provider.provider.api_format != ApiFormat::OpenAI {
                 let messages = provider_transcript::anthropic(conversation_messages)?;
                 if self.in_flight_window.is_some() {
@@ -247,6 +251,10 @@ impl ToolLoopExecutor {
             if let Some(role) = self.role_after_compaction()? {
                 self.push_openai_reminder(&mut request_messages, role);
                 conversation_messages = request_messages.clone();
+            }
+            if let Some(update) = self.goal_delta(&request_messages)? {
+                conversation_messages.push(update.clone());
+                request_messages.push(update);
             }
 
             // Only this request copy changes; saved messages keep their images.
@@ -1159,6 +1167,7 @@ impl ToolLoopExecutor {
                     .ok()
                     .and_then(|mut slot| slot.take());
                 self.bash_coaching.observe_shell_turn(shell_turn);
+                let missing_path = self.bash_coaching.has_missing_path_notice();
                 if let Some(reminder) = self.bash_coaching.build_turn_reminder(
                     redundant_cd_cwd.as_deref(),
                     foreground_sleep_detected,
@@ -1170,7 +1179,7 @@ impl ToolLoopExecutor {
                     single_file_read_calls,
                     &single_hunk_edit_targets,
                     db_cli_tool,
-                ).filter(|_| !self.recovery.has_feedback()) {
+                ).filter(|_| missing_path || !self.recovery.has_feedback()) {
                     self.push_openai_reminder(&mut conversation_messages, reminder);
                 }
                 if let Some(reminder) = self

@@ -9,6 +9,9 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+mod native;
+pub(crate) use native::trim_window;
+
 /// Providers scale larger images down to about this size before the model
 /// sees them, so sending more pixels only costs tokens and upload time.
 const MAX_EDGE: u32 = 1568;
@@ -18,10 +21,10 @@ const MAX_PIXELS: u64 = 1_150_000;
 /// `KEPT_TOOL_IMAGES` go at once, instead of one with every new screenshot.
 const MAX_TOOL_IMAGES: usize = 12;
 const KEPT_TOOL_IMAGES: usize = 4;
-/// The same for their size: base64 bytes in one request. An image counts for at
-/// most about what it has after scaling.
-const MAX_TOOL_IMAGE_BYTES: usize = 18_000_000;
-const MAX_SCALED_BYTES: usize = 3_000_000;
+/// Charge encoded input bytes. Always allow the newest single result, even
+/// if oversized, so a fresh Read can still show the model its image.
+const MAX_TOOL_IMAGE_BYTES: usize = 3_000_000;
+const MAX_ASSISTANT_STEPS: usize = 16;
 pub(crate) const OMITTED_TOOL_IMAGE: &str = "[An earlier tool image was left out of this request to save context. Read the file or run the tool again to see it.]";
 /// The text that opens the user message carrying a tool's images on the
 /// OpenAI protocols (see `McpOutput::openai_images`).
@@ -42,11 +45,10 @@ fn omitted_count(sizes: impl IntoIterator<Item = usize>) -> usize {
     let mut live = std::collections::VecDeque::new();
     let (mut omitted, mut bytes) = (0, 0);
     for size in sizes {
-        let size = size.min(MAX_SCALED_BYTES);
         live.push_back(size);
         bytes += size;
         if live.len() > MAX_TOOL_IMAGES || bytes > MAX_TOOL_IMAGE_BYTES {
-            while live.len() > KEPT_TOOL_IMAGES {
+            while live.len() > KEPT_TOOL_IMAGES || (bytes > MAX_TOOL_IMAGE_BYTES && live.len() > 1) {
                 bytes -= live.pop_front().unwrap_or(0);
                 omitted += 1;
             }
@@ -220,6 +222,16 @@ fn scale_url(url: &mut String) {
     }
 }
 
+/// Count exchanges, not wall time, so replay is deterministic after restart.
+fn stale_prefix<T>(rows: &[T], assistant: impl Fn(&T) -> bool) -> usize {
+    rows.iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, row)| assistant(row))
+        .nth(MAX_ASSISTANT_STEPS - 1)
+        .map_or(0, |(index, _)| index)
+}
+
 /// Normalized history uses image_url for user images and OpenAI tool images,
 /// but Anthropic tool results still contain nested image blocks.
 pub(super) fn prepare_compaction(
@@ -228,17 +240,32 @@ pub(super) fn prepare_compaction(
 ) {
     let scale = !crate::ocr::policy::image_mode(model).is_ocr();
     let mut sizes = Vec::new();
-    for_each_image(rows, |image, from_tool| {
-        if from_tool {
-            let data = if image["type"] == "image" {
-                &image["source"]["data"]
-            } else {
-                &image["image_url"]["url"]
-            };
-            sizes.push(data.as_str().map_or(0, str::len));
+    for window in rows.iter_mut().filter_map(|r| r.get_mut("provider_content")) {
+        native::collect(window, &mut sizes);
+    }
+    // Screenshots may cross one native cut, never two. Replay the entire
+    // budget before expiry so old batch evictions cannot be undone.
+    let mut expired = sizes.len();
+    let cutoff = stale_prefix(rows, |row| row["role"] == "assistant");
+    for (index, row) in rows.iter_mut().enumerate() {
+        for_each_image(std::slice::from_mut(row), |image, from_tool| {
+            if from_tool {
+                let data = if image["type"] == "image" {
+                    &image["source"]["data"]
+                } else {
+                    &image["image_url"]["url"]
+                };
+                sizes.push(data.as_str().map_or(0, str::len));
+            }
+        });
+        if index < cutoff {
+            expired = sizes.len();
         }
-    });
-    let mut excess = omitted_count(sizes);
+    }
+    let mut excess = omitted_count(sizes).max(expired);
+    for window in rows.iter_mut().filter_map(|r| r.get_mut("provider_content")) {
+        native::omit(window, &mut excess);
+    }
     for_each_image(rows, |image, from_tool| {
         if from_tool && excess > 0 {
             excess -= 1;
@@ -256,15 +283,17 @@ pub(super) fn prepare_compaction(
 /// returned it.
 fn for_each_image(rows: &mut [Value], mut visit: impl FnMut(&mut Value, bool)) {
     for row in rows.iter_mut().filter(|row| row["role"] == "user") {
+        let typed = row["origin"] == "typed";
         let Some(parts) = row["content"].as_array_mut() else {
             continue;
         };
-        let from_tool = parts
-            .first()
-            .and_then(|p| p["text"].as_str())
-            .is_some_and(|text| text.starts_with(OPENAI_TOOL_IMAGES));
+        let mut from_tool = false;
         for part in parts.iter_mut() {
-            if part["type"] == "image_url" {
+            if part["type"] == "text" {
+                let text = part["text"].as_str().unwrap_or_default();
+                from_tool = !typed && parse_tool_image_header(text).is_some()
+                    || (from_tool && text == OMITTED_TOOL_IMAGE);
+            } else if part["type"] == "image_url" {
                 visit(part, from_tool);
             } else if part["type"] == "tool_result" {
                 for block in part["content"].as_array_mut().into_iter().flatten() {
@@ -295,11 +324,12 @@ fn omitted_text(label: Option<&str>, tool_id: Option<&str>) -> String {
 fn parse_tool_image_header(text: &str) -> Option<(&str, Option<&str>)> {
     let body = text.strip_prefix(OPENAI_TOOL_IMAGES)?.strip_suffix(':')?;
     if let Some((id, rest)) = body.split_once(" (") {
-        let label = rest.strip_suffix(')').map(str::trim).filter(|s| !s.is_empty());
+        let label = rest.strip_suffix(')')?.trim();
         let id = id.trim();
-        return (!id.is_empty()).then_some((id, label));
+        return (!id.is_empty() && !label.is_empty() && !id.contains(char::is_whitespace))
+            .then_some((id, Some(label)));
     }
-    (!body.is_empty()).then_some((body, None))
+    (!body.is_empty() && !body.contains(char::is_whitespace)).then_some((body, None))
 }
 
 pub(super) fn extract_image_file_label(text: &str) -> Option<String> {
@@ -375,7 +405,8 @@ pub(crate) fn trim_anthropic_tool_images(messages: &mut [AnthropicMessage]) -> u
             }
         }
     }
-    let excess = omitted_count(sizes);
+    let cutoff = stale_prefix(messages, |m| m.role == "assistant");
+    let excess = omitted_count(sizes).max(positions.partition_point(|p| p.0 < cutoff));
     for (msg_idx, block_idx, part_idx, label) in positions.into_iter().take(excess) {
         if let AnthropicContent::Blocks(blocks) = &mut messages[msg_idx].content {
             if let ContentBlock::ToolResult {
@@ -398,15 +429,15 @@ pub(crate) fn trim_openai_tool_images(messages: &mut [OpenAIMessage]) -> usize {
     let labels = openai_tool_image_labels(messages);
     let mut positions: Vec<(usize, usize, Option<String>, Option<String>)> = Vec::new();
     let mut sizes = Vec::new();
+    for window in messages.iter_mut().filter_map(|m| m.provider_content.as_mut()) {
+        native::collect(window, &mut sizes);
+    }
+    let prefix = sizes.len();
     for (msg_idx, message) in messages.iter().enumerate() {
         let OpenAIContent::Multi(parts) = &message.content else {
             continue;
         };
-        let from_tool = matches!(
-            parts.first(),
-            Some(OpenAIContentPart::Text { text }) if text.starts_with(OPENAI_TOOL_IMAGES)
-        );
-        if message.role != "user" || !from_tool {
+        if message.role != "user" {
             continue;
         }
         let mut current_id: Option<String> = None;
@@ -417,21 +448,36 @@ pub(crate) fn trim_openai_tool_images(messages: &mut [OpenAIMessage]) -> usize {
                     if let Some((id, label)) = parse_tool_image_header(text) {
                         current_id = Some(id.to_owned());
                         current_label = label.map(str::to_owned);
+                    } else if !text.ends_with(OMITTED_TOOL_IMAGE) {
+                        current_id = None;
                     }
                 }
                 OpenAIContentPart::Image { image_url } => {
+                    if current_id.is_none() {
+                        continue;
+                    }
                     positions.push((msg_idx, part_idx, current_id.clone(), current_label.clone()));
                     sizes.push(image_url.url.len());
                 }
             }
         }
     }
-    let excess = omitted_count(sizes);
+    let cutoff = stale_prefix(messages, |m| m.role == "assistant");
+    let expired = if cutoff > 0 {
+        prefix + positions.partition_point(|p| p.0 < cutoff)
+    } else {
+        0
+    };
+    let excess = omitted_count(sizes).max(expired);
     if excess == 0 {
         return 0;
     }
+    let mut remaining = excess;
+    for window in messages.iter_mut().filter_map(|m| m.provider_content.as_mut()) {
+        native::omit(window, &mut remaining);
+    }
     let mut touched_messages = Vec::new();
-    for (msg_idx, part_idx, tool_id, header_label) in positions.into_iter().take(excess) {
+    for (msg_idx, part_idx, tool_id, header_label) in positions.into_iter().take(remaining) {
         let label = header_label
             .as_deref()
             .or_else(|| tool_id.as_deref().and_then(|id| labels.get(id)).map(String::as_str));
@@ -615,9 +661,9 @@ mod tests {
         assert_eq!(counts[21..30], [18; 9]);
         // Four cleanups in forty screenshots, not thirty-four.
         assert_eq!(counts.windows(2).filter(|w| w[0] != w[1]).count(), 4);
-        // Large images go earlier, and one that is scaled down counts as scaled.
+        // Large images go earlier; keep an oversized fresh Read usable.
         let large = |count: usize| omitted_count(std::iter::repeat_n(9_000_000, count));
-        assert_eq!((large(6), large(7), large(9)), (0, 3, 3));
+        assert_eq!((large(1), large(2), large(9)), (0, 1, 8));
     }
 
     #[test]

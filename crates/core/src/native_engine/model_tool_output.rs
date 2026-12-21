@@ -281,6 +281,7 @@ pub(crate) fn seal_native_window(window: &mut Value, root: Option<&Path>, sessio
         None => window["items"].clone(),
     };
     prepare_native_window(window, root, session);
+    crate::native_engine::image_context::trim_window(window);
     if window["items"] != original {
         window["model_projected"] = Value::Bool(true);
         window["model_items"] = window["items"].take();

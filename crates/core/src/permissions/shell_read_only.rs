@@ -115,7 +115,10 @@ fn segments(command: &str) -> Result<Vec<Vec<String>>, &'static str> {
             '`' => return Err("a command substitution"),
             '$' | '@' if matches!(next, Some('\'' | '"')) => return Err("a special quoted string"),
             '$' if next == Some('(') => return Err("a command substitution"),
-            '(' | ')' | '{' | '}' => return Err("a group, substitution or script block"),
+            '{' | '}' => {
+                return Err("unquoted braces (including brace expansion like src/{a,b}). List paths explicitly or use rg -g with quoted globs")
+            }
+            '(' | ')' => return Err("a group, substitution or script block"),
             '\\' if !windows => {
                 at += 1;
                 match chars.get(at) {
@@ -389,6 +392,19 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn read_only_agent_explains_unsupported_brace_paths() {
+        for command in ["rg key src/{a,b}", "cd repo && cat src/{a,b}.rs"] {
+            let reason = super::refused_for_agent(command).unwrap();
+            assert!(reason.contains("brace expansion") && reason.contains("rg -g"));
+        }
+        assert_eq!(super::refused_for_agent("cat src/a.rs src/b.rs"), None);
+        assert_eq!(super::refused_for_agent("rg -g '{a,b}.rs' key src"), None);
+        for command in ["{ touch x; }", "(rm x)", "rg key src > out"] {
+            assert!(super::refused_for_agent(command).is_some());
+        }
+    }
 
     #[test]
     fn an_agent_may_look_up_repositories_and_read_github() {

@@ -2,6 +2,14 @@
 use anyhow::Result;
 use std::path::Path;
 
+pub(crate) const MISSING_PATH_NOTICE: &str = "Check relative paths: foreground Bash calls keep the foreground working directory, but explicit background calls start at the workspace root. If needed, run `pwd` first or `cd` within the command.";
+
+pub(crate) fn missing_path(output: &serde_json::Value) -> bool {
+    output["stderr"]
+        .as_str()
+        .is_some_and(|stderr| stderr.contains("No such file or directory"))
+}
+
 /// A managed shell that finished since the last collection.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Finished {
@@ -11,6 +19,7 @@ pub struct Finished {
     pub status: String,
     pub exit_code: Option<i64>,
     pub output_file: std::path::PathBuf,
+    pub missing_path: bool,
 }
 
 impl Finished {
@@ -29,8 +38,14 @@ impl Finished {
 
     /// What the model reads, in the reference CLI's notification format.
     pub fn notification(&self) -> String {
+        // Keep the task envelope intact for queue delivery and replay.
+        let reminder = if self.missing_path {
+            format!("<system-reminder>\n{MISSING_PATH_NOTICE}\n</system-reminder>\n")
+        } else {
+            String::new()
+        };
         format!(
-            "{NOTIFICATION_START}\n<task-id>{}</task-id>\n<output-file>{}</output-file>\n<status>{}</status>\n<summary>{}</summary>\n</task-notification>",
+            "{NOTIFICATION_START}\n<task-id>{}</task-id>\n<output-file>{}</output-file>\n<status>{}</status>\n<summary>{}</summary>\n{reminder}</task-notification>",
             self.id,
             self.output_file.display(),
             self.status,
@@ -140,9 +155,11 @@ pub fn collect_finished(root: &Path, session: &str) -> Result<Vec<Finished>> {
             .filter(|ch| !ch.is_control() && !matches!(ch, '<' | '>' | '"'))
             .take(160)
             .collect();
+        let output = output.and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
         let exit_code = output
-            .and_then(|output| serde_json::from_str::<serde_json::Value>(&output).ok())
-            .and_then(|output| output["exit_code"].as_i64());
+            .as_ref()
+            .and_then(|value| value["exit_code"].as_i64());
+        let missing_path = status == "failed" && output.as_ref().is_some_and(missing_path);
         let directory = match log_dir
             .filter(|name| name.starts_with("fg-") && uuid::Uuid::parse_str(&name[3..]).is_ok())
         {
@@ -155,6 +172,7 @@ pub fn collect_finished(root: &Path, session: &str) -> Result<Vec<Finished>> {
             status,
             exit_code,
             output_file: directory.join("stdout.log"),
+            missing_path,
         });
     }
     tx.commit()?;
@@ -184,6 +202,7 @@ mod tests {
             status: "completed".into(),
             exit_code: Some(0),
             output_file: "/d/stdout.log".into(),
+            missing_path: false,
         };
         assert_eq!(
             task.summary(),
@@ -258,6 +277,40 @@ mod tests {
         let finished = collect_finished(root.path(), &session).unwrap();
         assert_eq!(finished.len(), 1);
         assert_eq!(finished[0].id, other_id);
+    }
+
+    #[test]
+    fn background_missing_path_reminder_only_for_failed_stderr() {
+        let root = tempfile::tempdir().unwrap();
+        let session = uuid::Uuid::new_v4().to_string();
+        let diagnostic = "private-path: No such file or directory";
+        for (status, stderr, expected) in [
+            ("completed", diagnostic, false),
+            ("failed", "Permission denied", false),
+            ("failed", diagnostic, true),
+        ] {
+            let execute = |name, input| {
+                crate::tools::tasks::execute_for_shell_owner(name, input, root.path(), &session)
+                    .unwrap()
+            };
+            let task = execute(
+                "TaskCreate",
+                serde_json::json!({"subject":"probe","metadata":{"managed_shell":true}}),
+            );
+            let id = task["id"].as_str().unwrap();
+            std::fs::create_dir_all(root.path().join("tasks/shell").join(&session).join(id))
+                .unwrap();
+            let output = serde_json::json!({"stdout":diagnostic,"stderr":stderr});
+            execute(
+                "TaskUpdate",
+                serde_json::json!({"id":id,"status":status,"output":output.to_string()}),
+            );
+            let text = collect_finished(root.path(), &session).unwrap()[0].notification();
+            assert_eq!(text.contains("<system-reminder>"), expected);
+            assert_eq!(text.contains(MISSING_PATH_NOTICE), expected);
+            assert!(!text.contains(diagnostic));
+            assert!(text.ends_with("</task-notification>"));
+        }
     }
 
     #[test]

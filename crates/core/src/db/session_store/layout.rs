@@ -12,7 +12,7 @@ pub(super) struct InvalidFormat(pub(super) String);
 
 pub(super) const GLOBAL: i32 = 0x4443_4c47; // DCLG
 pub(super) const SESSION: i32 = 0x4443_4c53; // DCLS
-pub(super) const GLOBAL_VERSION: i32 = 22;
+pub(super) const GLOBAL_VERSION: i32 = 23;
 pub(super) const SESSION_VERSION: i32 = 18;
 
 pub(super) fn canonical_uuid(id: &str) -> bool {
@@ -372,6 +372,12 @@ pub(super) fn upgrade(path: &Path, kind: i32) -> Result<()> {
             if kind == GLOBAL && version < 22 {
                 tx.execute_batch(include_str!("global_v22.sql"))?;
             }
+            if kind == GLOBAL && version < 23 {
+                if !tx.prepare("SELECT 1 FROM pragma_table_info('deepseek_code_projects') WHERE name='root_identity'")?.exists([])? {
+                    tx.execute_batch("ALTER TABLE deepseek_code_projects ADD COLUMN root_identity TEXT;")?;
+                }
+                tx.execute_batch(include_str!("global_v23.sql"))?;
+            }
             tx.pragma_update(None, "user_version", schema_version(kind))?;
             // Roll back an upgrade that cannot produce the current store layout.
             if kind == GLOBAL {
@@ -718,6 +724,11 @@ fn verify_tables(conn: &Connection, kind: i32, expected: i32, journal_mode: &str
     }
     if kind == GLOBAL && expected >= 3 {
         conn.prepare(&format!("SELECT sender_incarnation FROM {} LIMIT 0", tbl("session_inbox")))?;
+    }
+    if kind == GLOBAL && expected >= 23 {
+        conn.prepare("SELECT root_identity FROM deepseek_code_projects LIMIT 0")?;
+        conn.prepare("SELECT conversation_id,project_id,path FROM deepseek_code_conversation_folders LIMIT 0")?;
+        conn.prepare("SELECT conversation_id,project_id,saved_folders,approved_paths FROM deepseek_code_conversation_trust LIMIT 0")?;
     }
     let state: &[(&str, &str)] = if kind == GLOBAL && expected >= 4 {
         &[
@@ -1081,6 +1092,7 @@ pub(super) fn initialize(
     tx.pragma_update(None, "user_version", schema_version(kind))?;
     if kind == GLOBAL {
         tx.execute_batch(include_str!("global_schema.sql"))?;
+        tx.execute_batch(include_str!("global_v23.sql"))?;
     } else {
         tx.execute_batch(include_str!("session_schema.sql"))?;
         crate::db::context_search_index::migrate(&tx)?;

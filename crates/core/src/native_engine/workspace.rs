@@ -25,7 +25,7 @@ pub(crate) fn rebind_in(tx:&Connection,id:&str,workspace:&Path)->Result<()> {
     let workspace=workspace.canonicalize().context("Workspace is unavailable")?;
     ensure!(workspace.is_dir(),"Workspace must be a directory");
     let path=workspace.to_string_lossy().into_owned();
-    let conversation=conversation_repo::conversation_metadata(tx,id)?.context("Session not found")?;
+    conversation_repo::conversation_metadata(tx,id)?.context("Session not found")?;
     // A managed worktree owns its own resolution path; rebinding the project
     // underneath it would make the binding inconsistent.
     let managed: bool = tx.query_row(
@@ -37,44 +37,8 @@ pub(crate) fn rebind_in(tx:&Connection,id:&str,workspace:&Path)->Result<()> {
         !managed,
         "A session with a managed worktree cannot move to another workspace"
     );
-    let original = conversation
-        .project_id
-        .as_deref()
-        .and_then(|project_id| project_repo::get_project(&tx, project_id).ok().flatten());
-    let name = original
-        .as_ref()
-        .map(|project| project.name.clone())
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| {
-            workspace
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned()
-        });
-    let description = original
-        .as_ref()
-        .and_then(|project| project.description.as_deref());
-    let instructions = original
-        .as_ref()
-        .and_then(|project| project.instructions.as_deref());
-    let project_id = uuid::Uuid::new_v4().to_string();
+    let project_id = project_repo::open_workspace(tx, &workspace)?.id;
     let now = chrono::Utc::now().to_rfc3339();
-    project_repo::insert_project(
-        &tx,
-        &project_id,
-        &name,
-        description,
-        instructions,
-        Some(&path),
-        false,
-        &now,
-        &now,
-    )?;
-    project_repo::set_folders(&tx, &project_id, std::slice::from_ref(&path))?;
-    // The host selected this directory for the member; the same explicit
-    // trust decision is recorded when a new child session is created there.
-    project_repo::trust_folders(&tx, &project_id, std::slice::from_ref(&path))?;
     ensure!(
         tx.execute(
             "UPDATE deepseek_code_conversations SET project_id=?1, workspace_path=?2, updated_at=?3 WHERE id=?4",
@@ -138,8 +102,11 @@ pub fn conversation_project(conn: &Connection, id: &str) -> Result<Option<projec
     let conversation = conversation_repo::conversation_metadata(conn, id)?;
     if let Some(conversation) = conversation {
         if let Some(project_id) = conversation.project_id.filter(|id| !id.is_empty()) {
-            let project = project_repo::require_trusted(conn, &project_id)?;
+            let project = project_repo::get_project(conn, &project_id)?.context("Project not found")?;
             ensure!(!project.is_archived, "Select an active project before sending messages");
+            let project = crate::services::session_workspace::with_added(conn, id, project)?;
+            project_repo::validate_trusted_folders(&project.folders)?;
+            project_repo::verify_primary(conn, &project)?;
             return Ok(Some(project));
         }
     }
@@ -203,7 +170,32 @@ fn resolve_workspace_inner(
             }
             return Ok((worktree, Some(project)));
         }
-        return Ok((PathBuf::from(path), Some(project)));
+        // A session can narrow its initial cwd, never grant itself a root from
+        // an imported/synced conversation header.
+        let mut cwd = PathBuf::from(path);
+        if let Some(saved) = conversation_repo::conversation_metadata(conn, id)?.and_then(|c| c.workspace_path) {
+            let selected = dunce::simplified(Path::new(&saved));
+            let mut root = None;
+            if selected != cwd {
+                for (index, folder) in project.folders.iter().enumerate() {
+                    if selected.starts_with(&folder.path) && (index == 0 || conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM deepseek_code_project_folders WHERE project_id=?1 AND path=?2)",
+                        params![project.id, folder.path], |r| r.get::<_, bool>(0),
+                    )?) {
+                        root = Some(index);
+                        break;
+                    }
+                }
+            }
+            if let Some(index) = root {
+                ensure!(selected.is_dir() && dunce::simplified(&selected.canonicalize()?) == selected, "Session subdirectory is unavailable or redirected");
+                cwd = selected.to_owned();
+                project.workspace_path = Some(saved.clone());
+                project.folders.swap(0, index);
+                project.folders[0].path = saved;
+            }
+        }
+        return Ok((cwd, Some(project)));
     }
 
     let conversation = conversation_repo::conversation_metadata(conn, id)?;
@@ -654,13 +646,9 @@ mod tests {
         assert_eq!(fixture.project_id(&fixture.sibling), shared);
         assert_eq!(fixture.project_id(&fixture.parent), shared);
 
-        // The new binding keeps project instructions and trusts only the
-        // directory the host authorized.
+        // Project instructions stay with the original project.
         let moved = fixture.project(&fixture.project_id(&fixture.member));
-        assert_eq!(
-            moved.instructions.as_deref(),
-            Some("keep these project instructions")
-        );
+        assert!(moved.instructions.is_none());
         assert_eq!(moved.folders.len(), 1);
         assert!(moved.folders[0].trusted);
         assert_eq!(

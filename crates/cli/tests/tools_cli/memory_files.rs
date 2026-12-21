@@ -39,6 +39,9 @@ fn listing_an_authored_index_without_topics_preserves_all_39_bytes() {
     let workspace = root.path().join("ws");
     let data = root.path().join("data");
     fs::create_dir(&workspace).unwrap();
+    let paths = RuntimePaths::new(data.clone()).unwrap();
+    let context = ServiceContext::open(paths, Arc::new(EnvironmentCredentials)).unwrap();
+    let project = FileMemory::workspace(&context, &workspace).unwrap();
     let files = |args: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_dcl"))
             .arg("--data-dir")
@@ -57,6 +60,7 @@ fn listing_an_authored_index_without_topics_preserves_all_39_bytes() {
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
     let empty = files(&["list"]);
+    assert_eq!(empty["scope"], project.scope.key());
     let dir = Path::new(empty["directory"].as_str().unwrap());
     assert!(!dir.exists());
     fs::create_dir_all(dir).unwrap();
@@ -239,7 +243,7 @@ async fn run(
     }
     if generated {
         command.args([
-            "--generated-continuation",
+            "--generated-continuation=resume",
             "--",
             "Continue toward the goal: 中文测试 fixture preferences",
         ]);
@@ -749,7 +753,7 @@ async fn serve(
 }
 
 #[tokio::test]
-async fn git_init_keeps_original_memory_on_resume_but_new_session_uses_git() {
+async fn git_init_keeps_project_memory_on_resume_and_in_new_sessions() {
     use std::fs;
 
     let root = tempfile::tempdir().unwrap();
@@ -801,10 +805,7 @@ async fn git_init_keeps_original_memory_on_resume_but_new_session_uses_git() {
             .any(|m| m["role"] == "tool" && m["content"].to_string().contains("true")));
     }
 
-    let git = memory_dir();
-    assert_ne!(plain, git);
-    fs::create_dir_all(&git).unwrap();
-    fs::write(git.join("MEMORY.md"), "git-only-index").unwrap();
+    assert_eq!(plain, memory_dir());
     fs::write(plain.join("MEMORY.md"), "plain-after-init").unwrap();
     let id = context.db.latest_code(&workspace).unwrap().unwrap().id;
     turn(Some(&id)).await;
@@ -814,8 +815,6 @@ async fn git_init_keeps_original_memory_on_resume_but_new_session_uses_git() {
     assert_eq!(requests.len(), 4);
     let resumed = requests[2]["messages"].to_string();
     assert!(resumed.contains("plain-before-init") && resumed.contains("plain-after-init"));
-    assert!(!resumed.contains("git-only-index"));
     let [_, fresh] = initial_users(&requests[3]);
-    assert!(fresh.contains("git-only-index"));
-    assert!(!fresh.contains("plain-after-init") && !fresh.contains("plain-before-init"));
+    assert!(fresh.contains("plain-after-init") && !fresh.contains("plain-before-init"));
 }

@@ -1684,7 +1684,7 @@ impl AgentPort for CliAgentPort {
                             use deepseek_code_core::services::restart_requests::Request;
                             let (auto_continue, reason) = match req {
                                 Request::Wait(reason) => (false, (!reason.is_empty()).then_some(reason)),
-                                Request::Continue { reason } => (true, (!reason.is_empty()).then_some(reason)),
+                                Request::Continue { reason, .. } => (true, (!reason.is_empty()).then_some(reason)),
                             };
                             yield AgentTurnEvent::RestartRequested { auto_continue, reason };
                         }

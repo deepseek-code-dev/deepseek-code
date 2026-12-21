@@ -1377,9 +1377,15 @@ where
         Some(id),
         "compaction",
     );
-    let mut record = crate::native_engine::request_recording::CompactionRecord::start(
+    let source = match trigger {
+        "auto" if tracker.is_some_and(|t| t.expected_request.is_some()) => "compact_context",
+        "auto" => "threshold",
+        _ => trigger,
+    };
+    let mut record = crate::native_engine::request_recording::CompactionRecord::start_with_source(
         &mut options,
         trigger,
+        source,
         &prepared.transcript,
     );
     let summary = summarize(focus, prepared.before.clone(), options)

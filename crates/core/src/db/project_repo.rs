@@ -2,6 +2,12 @@ use anyhow::Result;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
+mod identity;
+pub(crate) use identity::{
+    moved_primary, open_workspace, prepare_workspace, reconnect, trusted_workspace, verify_primary,
+    Reservation, Workspace,
+};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectRow {
     pub id: String,
@@ -173,7 +179,8 @@ pub fn normalize_folders(paths: &[String]) -> Result<Vec<String>> {
     for path in paths {
         let path = std::path::Path::new(path.trim());
         anyhow::ensure!(path.is_absolute() && path.is_dir(), "Folder must be an existing absolute directory: {}", path.display());
-        let canonical = std::fs::canonicalize(path)?.to_string_lossy().to_string();
+        let canonical = std::fs::canonicalize(path)?.into_os_string().into_string()
+            .map_err(|_| anyhow::anyhow!("Invalid workspace path"))?;
         // Windows canonical paths use the extended-length prefix; keep display paths readable.
         let canonical = canonical.strip_prefix("\\\\?\\UNC\\").map(|p| format!("\\\\{}", p))
             .unwrap_or_else(|| canonical.strip_prefix("\\\\?\\").unwrap_or(&canonical).to_string());
@@ -190,8 +197,10 @@ pub fn set_folders(conn: &Connection, id: &str, paths: &[String]) -> Result<()> 
         let trusted = current.folders.iter().any(|f| f.path == *path && f.trusted);
         conn.execute("INSERT INTO deepseek_code_project_folders (project_id, path, trusted, sort_order) VALUES (?1, ?2, ?3, ?4)", params![id, path, trusted, index as i64])?;
     }
-    conn.execute("UPDATE deepseek_code_projects SET workspace_path = ?1, updated_at = ?2 WHERE id = ?3", params![paths[0], chrono::Utc::now().to_rfc3339(), id])?;
-    conn.execute("UPDATE deepseek_code_conversations SET workspace_path = ?1 WHERE project_id = ?2 AND id NOT IN (SELECT conversation_id FROM deepseek_code_conversation_worktrees)", params![paths[0], id])?;
+    conn.execute("UPDATE deepseek_code_projects SET root_identity=CASE WHEN workspace_path=?1 THEN root_identity END, workspace_path = ?1, updated_at = ?2 WHERE id = ?3", params![paths[0], chrono::Utc::now().to_rfc3339(), id])?;
+    if current.workspace_path.as_ref() != paths.first() {
+        conn.execute("UPDATE deepseek_code_conversations SET workspace_path = ?1 WHERE project_id = ?2 AND id NOT IN (SELECT conversation_id FROM deepseek_code_conversation_worktrees)", params![paths[0], id])?;
+    }
     Ok(())
 }
 
@@ -204,12 +213,14 @@ pub fn trust_folders(conn: &Connection, id: &str, paths: &[String]) -> Result<()
     for path in paths {
         conn.execute("UPDATE deepseek_code_project_folders SET trusted = 1 WHERE project_id = ?1 AND path = ?2", params![id, path])?;
     }
+    identity::bind_primary(conn, id)?;
     Ok(())
 }
 
 pub fn require_trusted(conn: &Connection, id: &str) -> Result<ProjectRow> {
     let project = get_project(conn, id)?.ok_or_else(|| anyhow::anyhow!("Project not found"))?;
     validate_trusted_folders(&project.folders)?;
+    identity::verify_primary(conn, &project)?;
     Ok(project)
 }
 

@@ -607,10 +607,16 @@ impl ToolLoopExecutor {
     pub(super) fn request_system_prompt(
         &self,
         tools: &[crate::tools::ToolDefinition],
-    ) -> Option<String> {
+    ) -> Result<Option<String>> {
         let mut prompt = self.system_prompt.clone().unwrap_or_default();
         if let Some(slot) = self.file_editing_slot {
             slot.render(&mut prompt, tools);
+        }
+        // Keep the goal at system authority on protocols without developer updates.
+        if !super::super::provider_runtime::responses_api(&self.provider) {
+            if let Some(goal) = self.session_goal_prompt()? {
+                prompt.push_str(&goal);
+            }
         }
         if !self.session_system_rules.is_empty() {
             if !prompt.is_empty() {
@@ -629,7 +635,7 @@ impl ToolLoopExecutor {
             }
             prompt.push_str(&self.execution_policy);
         }
-        (!prompt.trim().is_empty()).then_some(prompt)
+        Ok((!prompt.trim().is_empty()).then_some(prompt))
     }
 
     /// Validate the full list before granting any definitions to the next request.
@@ -955,7 +961,7 @@ impl ToolLoopExecutor {
         let customization = self.customization()?;
         let catalog = customization.described(self.builtin_catalog());
         let tools = self.prepare_tool_definitions(&customization, catalog)?;
-        let system_prompt = self.request_system_prompt(&tools);
+        let system_prompt = self.request_system_prompt(&tools)?;
         Ok(PreparedRequest {
             anthropic_cache_breakpoints: None,
             tools,

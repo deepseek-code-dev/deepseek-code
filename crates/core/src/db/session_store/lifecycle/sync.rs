@@ -299,6 +299,7 @@ impl Stores {
             Some(Admission::starting(
                 self,
                 &roots,
+                project.as_deref(),
                 &owner,
                 shard.id(),
                 shard.memory_directory(),

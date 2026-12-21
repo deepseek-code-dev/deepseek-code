@@ -46,7 +46,11 @@ pub async fn handle(
             }
             session.allow_automatic_wake();
             if !wake_for_notifications(cli, session, input).await? {
-                session.turn(cli, "Continue the unfinished work in this conversation. Review the saved progress first and do not repeat completed operations.", input, crate::session::TurnOrigin::Continuation).await?;
+                let continuation = match origin {
+                    crate::session::TurnOrigin::GoalContinuation => origin,
+                    _ => crate::session::TurnOrigin::Continuation,
+                };
+                session.turn(cli, "Continue the unfinished work in this conversation. Review the saved progress first and do not repeat completed operations.", input, continuation).await?;
             }
         }
         "/btw" => {
@@ -1567,17 +1571,27 @@ pub(crate) fn wake_header(text: &str) -> Option<String> {
     )
 }
 
-/// Finished background shells: completed/failed tasks are queued for the model
-/// as task notifications, while explicitly cancelled (`TaskStop`) shells only
-/// emit a UI notice without waking a new model turn.
+/// Cancellation is normally UI-only. An active goal may be waiting for this
+/// result (including while the evaluator is still deciding whether to wait).
+fn shell_wakes_session(
+    store: &deepseek_code_core::runtime::SessionStore,
+    id: &str,
+    status: &str,
+) -> Result<bool> {
+    Ok(status != "cancelled"
+        || deepseek_code_core::services::session_goals::active(&store.db, id)?
+            .is_some_and(|goal| goal.state == "active"))
+}
+
 fn shell_notifications(
     root: &std::path::Path,
+    store: &deepseek_code_core::runtime::SessionStore,
     id: &str,
     binding: &deepseek_code_core::native_engine::session_binding::ActiveBinding,
 ) -> Result<Vec<String>> {
     let mut notices = Vec::new();
     for task in deepseek_code_core::tools::background_shell::collect_finished(root, id)? {
-        if task.status != "cancelled" {
+        if shell_wakes_session(store, id, &task.status)? {
             binding.selected_session(id)?.enqueue_cli_input(
                 deepseek_code_core::services::input_queue::QueueOrigin::TaskNotification,
                 &task.notification(),
@@ -1643,6 +1657,11 @@ fn wake_display(content: &serde_json::Value) -> Option<WakeDisplay> {
 /// idle prompt; the model reads them as the next turn.
 pub(crate) async fn wake_for_notifications(cli: &crate::args::Cli, session: &mut Session, input: &mut Option<crate::terminal::input::TerminalInput>) -> Result<bool> {
     let Some(item) = next_idle_input(session)? else { return Ok(false); };
+    if item.prompt_origin == "task_notification" && run_limit_reached(session, cli) {
+        // Keep the revision queued, but don't repeatedly yield the editor to it.
+        session.hold_automatic_wake();
+        return Ok(false);
+    }
     // Another process may own the session even when this terminal was not
     // resumed. Leave the notification queued instead of racing its lease.
     if crate::worker_frontend::occupancy(session)?.is_some() {
@@ -1718,7 +1737,7 @@ pub(crate) fn collect_completed_for(
         (
             "shells",
             &SHELL_WARNING,
-            shell_notifications(&paths.data_dir, id, binding),
+            shell_notifications(&paths.data_dir, store, id, binding),
         ),
         (
             "monitors",
@@ -1738,6 +1757,25 @@ pub(crate) fn collect_completed_for(
 #[cfg(test)]
 mod worker_config_tests {
     use super::*;
+
+    #[test]
+    fn goal_shell_wakeup_includes_cancellation_only_while_active() -> Result<()> {
+        use deepseek_code_core::{runtime::SessionStore, services::session_goals as goals};
+        let dir = tempfile::tempdir()?;
+        let paths = RuntimePaths::new(dir.path().join("data"))?;
+        let store = SessionStore::new(paths.open_database()?);
+        let id = store.create(dir.path(), "model", "provider")?;
+        assert!(!shell_wakes_session(&store, &id, "cancelled")?);
+        let goal = goals::set(&store.db, &id, "verify build")?;
+        for status in ["completed", "failed", "cancelled"] {
+            assert!(shell_wakes_session(&store, &id, status)?);
+        }
+        goals::pause(&store.db, &id, &goal.id, "interrupted")?;
+        assert!(!shell_wakes_session(&store, &id, "cancelled")?);
+        goals::clear(&store.db, &id)?;
+        assert!(!shell_wakes_session(&store, &id, "cancelled")?);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn resume_waits_for_continue_and_preserves_notifications() {

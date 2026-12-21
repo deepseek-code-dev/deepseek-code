@@ -186,6 +186,7 @@ Combine multiple changes to the same file into a single `Edit` call using `edits
 #[derive(Debug, Default)]
 pub(super) struct BashCoachingState {
     missing_commands: std::collections::HashSet<String>,
+    missing_path_pending: bool,
     rustup_notice_sent: bool,
     redundant_cd_cooldown: usize,
     foreground_sleep_cooldown: usize,
@@ -226,12 +227,14 @@ impl BashCoachingState {
         output: &mut String,
     ) {
         if !error.contains("command not found")
+            && !error.contains("No such file or directory")
             && !error.contains("rustup could not choose")
             && !error.contains("is not installed for the toolchain")
         {
             return;
         }
         let Ok(value) = serde_json::from_str::<Value>(error) else { return };
+        self.missing_path_pending |= crate::tools::background_shell::missing_path(&value);
         let Some(stderr) = value["stderr"].as_str() else { return };
         if !self.rustup_notice_sent
             && stderr.lines().any(|line| {
@@ -337,6 +340,12 @@ impl BashCoachingState {
         self.redundant_ps_utf8_pending = true;
     }
 
+    // Unlike general coaching, a failed path lookup still matters when a
+    // compound command also triggered a tool-specific recovery notice.
+    pub(super) fn has_missing_path_notice(&self) -> bool {
+        self.missing_path_pending
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build_turn_reminder(
         &mut self,
@@ -352,6 +361,9 @@ impl BashCoachingState {
         db_cli_tool: Option<&str>,
     ) -> Option<String> {
         let mut notices = Vec::new();
+        if std::mem::take(&mut self.missing_path_pending) {
+            notices.push(crate::tools::background_shell::MISSING_PATH_NOTICE.to_owned());
+        }
 
         if self.redundant_cd_cooldown > 0 {
             self.redundant_cd_cooldown -= 1;

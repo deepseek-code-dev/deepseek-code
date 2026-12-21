@@ -83,7 +83,8 @@ pub(super) fn binding(c: &Connection, id: &str) -> Result<String> {
         "SELECT json_array(c.workspace_mode,c.project_id,c.archived,c.model,c.provider,
         c.research_mode,c.workspace_path,w.project_id,
         w.source_path,w.repo_path,w.path,w.branch,b.backend,b.metadata,p.parent_id,p.parent_incarnation,
-        (SELECT incarnation FROM deepseek_code_conversations WHERE id=p.parent_id))
+        (SELECT incarnation FROM deepseek_code_conversations WHERE id=p.parent_id),
+        (SELECT json_group_array(path) FROM (SELECT path FROM deepseek_code_conversation_folders WHERE conversation_id=c.id ORDER BY rowid)))
         FROM deepseek_code_conversations c LEFT JOIN deepseek_code_conversation_worktrees w ON w.conversation_id=c.id
         LEFT JOIN deepseek_code_conversation_worktree_backends b ON b.conversation_id=c.id
         LEFT JOIN deepseek_code_conversation_private_workspace_bindings p ON p.child_id=c.id WHERE c.id=?1",

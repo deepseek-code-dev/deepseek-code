@@ -163,6 +163,13 @@ async fn run_with_failure(
         _ => "fixture-model",
     };
     let id = store.create(dir.path(), model_id, "fixture").unwrap();
+    if reminder {
+        deepseek_code_core::data_layout::write_config_file(
+            dir.path().join("data/config/settings.json"),
+            r#"{"requestRecording":{"enabled":true}}"#,
+        )
+        .unwrap();
+    }
     store
         .db
         .open_session(&id)
@@ -753,7 +760,22 @@ async fn compact_context_repeats_at_the_live_tail_until_requested_or_automatic_c
                 autocompact_off: requested,
                 ..Default::default()
             };
-            let (_, _, _, calls, events) = run_with_failure(protocol, prefs, true, failure).await;
+            let (dir, _, id, calls, events) = run_with_failure(protocol, prefs, true, failure).await;
+            let path = dir
+                .path()
+                .join("data/diagnostics/request-records")
+                .join(id)
+                .join("compaction-0001.json");
+            let record: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(record["trigger"], "auto");
+            assert_eq!(
+                record["source"],
+                if requested {
+                    "compact_context"
+                } else {
+                    "threshold"
+                }
+            );
             let key = if protocol == Protocol::OpenAIResponses {
                 "input"
             } else {

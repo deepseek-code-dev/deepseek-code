@@ -2446,9 +2446,6 @@ impl Session {
         }
         system.push_str(&crate::display_commands::style_prompt(self)?);
         system.push_str(&crate::ide_commands::selection_prompt(self).await?);
-        if let Some(goal) = crate::session_commands::goal_prompt(self)? {
-            system.push_str(&goal);
-        }
         if let Some(extra) = self.session_system_prompt()? {
             system.push_str(&extra);
         }
@@ -2591,7 +2588,7 @@ impl Session {
         cli: &Cli,
         prompt: &str,
         input: &mut Option<TerminalInput>,
-        mut origin: TurnOrigin<'_>,
+        origin: TurnOrigin<'_>,
     ) -> Result<()> {
         self.ensure_writable_workspace("the prompt")?;
         // Verify session credentials before opening a turn timer or persisting
@@ -2661,19 +2658,40 @@ impl Session {
         // `dcl app-server` already stored the goal this turn works on. Taking it
         // up again here would undo a pause that came in meanwhile, and reset the
         // count that ends a goal making no progress.
-        if !self.goal_turn.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        if !self.goal_turn.swap(false, std::sync::atomic::Ordering::Relaxed)
+            && !matches!(origin, TurnOrigin::GoalContinuation)
+        {
             deepseek_code_core::services::session_goals::begin_input(&self.store.db, &self.id)?;
         }
         if self.uses_worker() {
             return crate::worker_frontend::turn(cli, self, prompt, input, origin, None).await;
         }
+        Box::pin(self.run_goal_turns(cli, prompt, input, origin, None)).await
+    }
+
+    async fn run_goal_turns(
+        &self,
+        cli: &Cli,
+        prompt: &str,
+        input: &mut Option<TerminalInput>,
+        mut origin: TurnOrigin<'_>,
+        mut queued: Option<&deepseek_code_core::services::input_queue::QueueItem>,
+    ) -> Result<()> {
         let mut next = prompt.to_owned();
         loop {
             let goal =
                 deepseek_code_core::services::session_goals::active(&self.store.db, &self.id)?;
+            if matches!(origin, TurnOrigin::GoalContinuation)
+                && !goal.as_ref().is_some_and(|g| g.state == "active")
+            {
+                break;
+            }
             if let Some(goal) = &goal {
                 let spent = goal.model_requests.saturating_sub(goal.run_start_requests);
-                let limit = if cli.max_requests.is_some_and(|limit| spent >= u64::from(limit)) {
+                let turns = goal.turns.saturating_sub(goal.run_start_turns);
+                let limit = if cli.max_turns.is_some_and(|limit| turns >= u64::from(limit)) {
+                    Some(crate::background_commands::TURN_LIMIT)
+                } else if cli.max_requests.is_some_and(|limit| spent >= u64::from(limit)) {
                     Some(crate::background_commands::REQUEST_LIMIT)
                 } else {
                     self.run_limit(cli)
@@ -2693,7 +2711,11 @@ impl Session {
                 }
             }
             let result = async {
-                Box::pin(self.run_turn_origin(cli, &next, input, origin, true)).await?;
+                if let Some(item) = queued.take() {
+                    Box::pin(self.run_queued_once(cli, item, input, &next)).await?;
+                } else {
+                    Box::pin(self.run_turn_origin(cli, &next, input, origin, true)).await?;
+                }
                 if (input.is_none() || cli.output_format != OutputFormat::Text)
                     && std::env::var_os(
                         deepseek_code_core::services::background_sessions::CONTROL_ENV,
@@ -2702,17 +2724,7 @@ impl Session {
                 {
                     return Ok::<Option<String>, anyhow::Error>(None);
                 }
-                if let Some(kickoff) = deepseek_code_core::services::goal_proposals::activate(
-                    &self.store.db,
-                    &self.id,
-                    &self.paths.data_dir,
-                    &self.workspace,
-                    &self.permissions,
-                )? {
-                    crate::session_commands::goal_notice("Approved session goal is now active.");
-                    return Ok::<Option<String>, anyhow::Error>(Some(kickoff));
-                }
-                Box::pin(crate::session_commands::goal_check(self)).await
+                Box::pin(self.next_goal_turn()).await
             }
             .await;
             match result {
@@ -2806,6 +2818,32 @@ impl Session {
         Ok(())
     }
 
+    pub(crate) fn restart_pending(&self) -> Result<bool> {
+        Ok(self
+            .selected_session()?
+            .repository()
+            .preference(deepseek_code_core::db::session_store::settings::RESTART_REQUEST)?
+            .is_some())
+    }
+
+    pub(crate) async fn next_goal_turn(&self) -> Result<Option<String>> {
+        // Only the interactive host consumes the request, after this job exits.
+        if self.restart_pending()? {
+            return Ok(None);
+        }
+        if let Some(kickoff) = deepseek_code_core::services::goal_proposals::activate(
+            &self.store.db,
+            &self.id,
+            &self.paths.data_dir,
+            &self.workspace,
+            &self.permissions,
+        )? {
+            crate::session_commands::goal_notice("Approved session goal is now active.");
+            return Ok(Some(kickoff));
+        }
+        crate::session_commands::goal_check(self).await
+    }
+
     pub async fn wake_hooks(&self, cli: &Cli, input: &mut Option<TerminalInput>) -> Result<()> {
         self.ensure_writable_workspace("hook wakes")?;
         if self.uses_worker() {
@@ -2893,13 +2931,30 @@ impl Session {
     pub(crate) async fn execute_queued(&self, cli: &Cli, item: deepseek_code_core::services::input_queue::QueueItem, input: &mut Option<TerminalInput>) -> Result<()> {
         let (prompt, _) =
             deepseek_code_core::db::message_repo::prepare_user_message(&item.content)?;
+        if item.prompt_origin == "task_notification"
+            && deepseek_code_core::services::session_goals::active(&self.store.db, &self.id)?
+                .is_some_and(|g| g.state == "active")
+        {
+            let origin = TurnOrigin::Queue(&item.prompt_origin, &item.content);
+            return Box::pin(self.run_goal_turns(cli, &prompt, input, origin, Some(&item))).await;
+        }
+        self.run_queued_once(cli, &item, input, &prompt).await
+    }
+
+    async fn run_queued_once(
+        &self,
+        cli: &Cli,
+        item: &deepseek_code_core::services::input_queue::QueueItem,
+        input: &mut Option<TerminalInput>,
+        prompt: &str,
+    ) -> Result<()> {
         let origin = TurnOrigin::Queue(&item.prompt_origin, &item.content);
         let mut completion = TurnCompletion {
-            queued: Some(&item),
+            queued: Some(item),
             ..Default::default()
         };
         let result = self
-            .run_and_finalize_turn(cli, &prompt, input, origin, true, &mut completion)
+            .run_and_finalize_turn(cli, prompt, input, origin, true, &mut completion)
             .await;
         match completion.stdout_failure {
             Some(failure) => Err(failure.into()),

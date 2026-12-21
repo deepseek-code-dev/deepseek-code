@@ -11,7 +11,7 @@ Another open REPL can keep dispatching to its worker after the first REPL unlock
 
 Even a direct prompt on an interactive SSH TTY could get “Vault requires a local foreground Brush call” from `dc-vault status` before unlocking. This was not evidence of an unsupported terminal or of a locked Vault.
 
-A failed direct `dc-vault status --json` could say the lock state was unknown but send no separate recovery reminder to the model. It could keep investigating instead of asking the user to open `/vault`.
+A failed direct `dc-vault status --json` could say the lock state was unknown but send no separate recovery reminder to the model. Later, the same worker route could repeatedly suggest unlocking even after the user had unlocked a different foreground context.
 
 ## Cause
 
@@ -23,7 +23,7 @@ The tool loop deliberately skips `status` in the credential precheck so an autho
 
 ## Fix
 
-Report `lock state unknown` for missing access in `brush_shell/vault_builtin.rs`, point to the interactive `/vault` panel and request a new direct prompt after unlocking. Keep worker authorization unchanged and preserve the real `locked` response for authorized status queries.
+Report `lock state unknown` for missing access in `brush_shell/vault_builtin.rs`. In the tool loop, distinguish a verified worker route (`VAULT_WORKER_ROUTE`) from missing foreground access (`VAULT_CONTEXT_UNAVAILABLE`). Neither proves the Vault is locked. Recognize the previous host reminder across turns, without storing query arguments or secret values. Keep worker authorization unchanged and reserve `VAULT_LOCKED` for a confirmed lock.
 
 Use a local engine for Vault-enabled interactive turns. When unlocking an already-open session, attach the local MCP manager and its registry together. Carry a weak foreground capability across Brush tasks. For Unix sandboxed Brush, pass a private socketpair through otherwise unused stdin, restore null stdin before user code and keep the duplicate close-on-exec. The parent resolves only the requested fields and masks output before capture. Failed `get` substitutions emit an invalid reference so external launch fails closed. Never export a passphrase or master key.
 
@@ -32,6 +32,8 @@ On macOS and Linux, the interactive `/vault` transfers only the derived key thro
 For a direct foreground status query without a capability, tag the failed Brush result with `StatusWithoutAccess` before converting it to text. Reuse `Fault::VaultContext` for the next user reminder without rewriting the shell result. Do not match stderr or treat an authorized `locked` result as an execution error.
 
 ## Verification
+
+`vault_worker_route_stops_repeated_unlock_advice` passed on Linux with an isolated worker fixture, including the saved reminder and mismatched ownership cases. The fixture creates a session before publishing control files and uses one data root for both processes, so layout initialization does not move those files. This check does not exercise a live SSH unlock.
 
 `vault_status_without_access_reminds_once_after_the_real_brush_failure` and `vault_status_with_access_reports_locked_without_a_recovery_notice` passed with embedded Brush. The core test runner has no `dcl brush` subprocess role; use an isolated in-process executor for these tests. Local OpenAI Chat and Anthropic mocks saw one reminder after the failed query, none for simulated error text, and no duplicate for the next failed status query.
 

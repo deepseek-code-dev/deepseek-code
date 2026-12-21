@@ -32,6 +32,7 @@ pub fn branch_conversation(conn: &Connection, source_id: &str, message_id: Optio
                 [crate::services::compaction::count_key(&new_id)],
             )?;
             set_workspace_mode(&transaction, &new_id, &source.workspace_mode)?;
+            transaction.execute("INSERT INTO deepseek_code_conversation_folders (conversation_id,project_id,path) SELECT ?1,project_id,path FROM deepseek_code_conversation_folders WHERE conversation_id=?2 ORDER BY rowid", params![new_id,source_id])?;
             // Preserve the bound agent's prompt and tool restrictions for both CLI and
             // Desktop branches. Older databases may not have the agent-service schema.
             let has_agents: bool = transaction.query_row(

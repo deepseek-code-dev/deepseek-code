@@ -4,11 +4,53 @@ use crate::{
     native_engine::workspace,
 };
 use anyhow::{ensure, Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn project(conn: &Connection, id: &str) -> Result<project_repo::ProjectRow> {
+    super::session_workspace::with_added(conn, id, base_project(conn, id)?)
+}
+
+/// A repair is local consent for this exact snapshot, not a second project
+/// with another memory directory. Project edits revoke the saved decision.
+pub(crate) fn apply_consent(
+    conn: &Connection,
+    id: &str,
+    project: &mut project_repo::ProjectRow,
+) -> Result<()> {
+    let consent: Option<(String, String)> = conn
+        .query_row(
+            "SELECT saved_folders,approved_paths FROM deepseek_code_conversation_trust
+         WHERE conversation_id=?1 AND project_id=?2",
+            [id, &project.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((saved, approved)) = consent {
+        if saved == serde_json::to_string(&project.folders)? {
+            let approved: Vec<String> = serde_json::from_str(&approved)?;
+            ensure!(
+                approved.len() == project.folders.len(),
+                "Invalid session trust snapshot"
+            );
+            for (folder, path) in project.folders.iter_mut().zip(approved) {
+                if folder.path != path {
+                    ensure!(
+                        project_repo::normalize_folders(std::slice::from_ref(&folder.path))?[0]
+                            == path,
+                        "Project folder changed since approval"
+                    );
+                    folder.path = path;
+                }
+                folder.trusted = true;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn base_project(conn: &Connection, id: &str) -> Result<project_repo::ProjectRow> {
     let session =
         conversation_repo::conversation_metadata(conn, id)?.context("Session not found")?;
     ensure!(
@@ -53,8 +95,12 @@ pub fn repair(
     let requested = project_repo::normalize_folders(
         &folders
             .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect::<Vec<_>>(),
+            .map(|p| {
+                p.to_str()
+                    .map(str::to_owned)
+                    .context("Invalid workspace path")
+            })
+            .collect::<Result<Vec<_>>>()?,
     )?;
     // The same exclusive claim used by the worker prevents a concurrent launch.
     // Idle persistent workers also own this claim and must be shut down first.
@@ -76,7 +122,10 @@ pub(crate) fn repair_in(
     id: &str,
     requested: &[String],
 ) -> Result<Repaired> {
-    let original = project(&tx, id)?;
+    let base = base_project(tx, id)?;
+    let base_count = base.folders.len();
+    let saved_folders = serde_json::to_string(&base.folders)?;
+    let original = super::session_workspace::with_added(tx, id, base)?;
     let original_paths = original
         .folders
         .iter()
@@ -109,46 +158,36 @@ pub(crate) fn repair_in(
     );
     let mismatched_mapping: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM deepseek_code_conversation_worktrees WHERE conversation_id=?1 AND project_id<>?2)", params![id, original.id], |row| row.get(0))?;
     ensure!(!mismatched_mapping, "Session worktree project identity changed; restore its original mapping before repairing trust");
-    // Validate the existing mapping against the ORIGINAL source before
-    // copying project metadata. Never replace a source with a worktree path.
-    let managed = crate::worktree::session::resolve(&tx, id, &original.id, Path::new(source))?;
-    let project_id = uuid::Uuid::new_v4().to_string();
-    let now = chrono::Utc::now().to_rfc3339();
-    project_repo::insert_project(
-        &tx,
-        &project_id,
-        &original.name,
-        original.description.as_deref(),
-        original.instructions.as_deref(),
-        Some(&normalized_source),
-        false,
-        &now,
-        &now,
-    )?;
-    project_repo::set_folders(&tx, &project_id, &expected)?;
-    project_repo::trust_folders(&tx, &project_id, &expected)?;
-    // Preserve attached project references without changing the shared project.
-    for file in project_repo::list_project_files(&tx, &original.id)? {
-        project_repo::insert_project_file(
-            &tx,
-            &uuid::Uuid::new_v4().to_string(),
-            &project_id,
-            file.file_name.as_deref(),
-            file.file_path.as_deref(),
-            file.file_size,
-            file.mime_type.as_deref(),
+    // Never replace the original source with a managed worktree path.
+    let managed = crate::worktree::session::resolve(tx, id, &original.id, Path::new(source))?;
+    let base_paths = &original_paths[..base_count];
+    let normalized_base = project_repo::normalize_folders(base_paths)?;
+    ensure!(
+        normalized_base.len() == base_count && expected.starts_with(&normalized_base),
+        "Project folders changed during repair"
+    );
+    let project_id = original.id;
+    if normalized_base != base_paths || original.folders[..base_count].iter().any(|f| !f.trusted) {
+        tx.execute(
+            "INSERT OR REPLACE INTO deepseek_code_conversation_trust(conversation_id,project_id,saved_folders,approved_paths) VALUES(?1,?2,?3,?4)",
+            params![id, project_id, saved_folders, serde_json::to_string(&normalized_base)?],
         )?;
     }
-    tx.execute(
-        "UPDATE deepseek_code_conversations SET project_id=?1, updated_at=?2 WHERE id=?3",
-        params![project_id, now, id],
-    )?;
-    tx.execute(
-        "UPDATE deepseek_code_conversation_worktrees SET project_id=?1 WHERE conversation_id=?2",
-        params![project_id, id],
-    )?;
+    let added = &expected[normalized_base.len()..];
+    if added != &original_paths[base_count..] {
+        tx.execute(
+            "DELETE FROM deepseek_code_conversation_folders WHERE conversation_id=?1",
+            [id],
+        )?;
+        for path in added {
+            tx.execute(
+                "INSERT INTO deepseek_code_conversation_folders(conversation_id,project_id,path) VALUES(?1,?2,?3)",
+                params![id, project_id, path],
+            )?;
+        }
+    }
     let (resolved, _) =
-        workspace::resolve_workspace(&tx, &data_root.join("data/workspaces"), id, None)?;
+        workspace::resolve_workspace(tx, &data_root.join("data/workspaces"), id, None)?;
     if let Some(managed) = managed {
         ensure!(
             resolved == managed,
@@ -202,6 +241,46 @@ mod tests {
     }
 
     #[test]
+    fn trust_repair_keeps_added_folders_local_and_preserves_project_identity() -> Result<()> {
+        let (root, paths, store, id, source) = fixture();
+        let other = store.create(&source, "model", "provider")?;
+        let original = inspect(&store.db, &id)?;
+        let added = root.path().join("added");
+        std::fs::create_dir(&added)?;
+        crate::services::session_workspace::change(
+            &store.db,
+            &id,
+            &source,
+            added.to_str().unwrap(),
+            true,
+        )?;
+        let roots = [source, added];
+        assert!(repair(&store.db, &paths.data_dir, &id, &roots[..1]).is_err());
+        let healthy = repair(&store.db, &paths.data_dir, &id, &roots)?;
+        assert_eq!(healthy.project_id, original.id);
+        distrust(&store, &id);
+        let repaired = repair(&store.db, &paths.data_dir, &id, &roots)?;
+        assert_eq!(repaired.project_id, original.id);
+        assert_eq!(repaired.folders, healthy.folders);
+        assert_eq!(inspect(&store.db, &id)?.folders.len(), 2);
+        assert_eq!(inspect(&store.db, &other)?.folders.len(), 1);
+        assert!(store.resume(&other).is_err());
+        let saved = store
+            .db
+            .fixture_directory(|conn| project_repo::get_project(conn, &repaired.project_id))??
+            .unwrap();
+        assert_eq!(saved.folders.len(), 1);
+        assert!(!saved.folders[0].trusted);
+        store.resume(&id)?;
+        distrust(&store, &id);
+        assert!(
+            store.resume(&id).is_err(),
+            "edited trust must revoke local consent"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn complete_explicit_roots_repair_only_selected_session_and_preserve_history() {
         let (root, paths, store, id, source) = fixture();
         let second = root.path().join("second root");
@@ -245,7 +324,7 @@ mod tests {
         .is_err());
         assert_eq!(inspect(&store.db, &id).unwrap().id, original.id);
         let fixed = repair(&store.db, &paths.data_dir, &id, &[second, source.clone()]).unwrap();
-        assert_ne!(fixed.project_id, original.id);
+        assert_eq!(fixed.project_id, original.id);
         assert!(store.resume(&id).is_ok());
         assert_eq!(
             std::fs::canonicalize(fixed.workspace).unwrap(),
@@ -259,12 +338,6 @@ mod tests {
             .fixture_directory(|conn| {
                 assert_eq!(
                     project_repo::list_project_files(conn, &fixed.project_id)
-                        .unwrap()
-                        .len(),
-                    1
-                );
-                assert_eq!(
-                    project_repo::list_project_files(conn, &original.id)
                         .unwrap()
                         .len(),
                     1
@@ -377,7 +450,9 @@ mod tests {
         let original = inspect(&store.db, &id).unwrap();
         store
             .db
-            .fixture_directory(|conn| prepared.save(conn, &id, &original.id, source.to_str().unwrap()))
+            .fixture_directory(|conn| {
+                prepared.save(conn, &id, &original.id, source.to_str().unwrap())
+            })
             .unwrap()
             .unwrap();
         let fork = store.fork(&id).unwrap();

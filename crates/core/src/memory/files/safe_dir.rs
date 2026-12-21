@@ -77,6 +77,10 @@ impl SafeDir {
         &self.path
     }
 
+    pub(crate) fn identity(&self) -> Result<(u64, u64)> {
+        platform::identity(&self.file)
+    }
+
     pub fn verify(&self) -> Result<()> {
         let current = if let Some((parent, name)) = &self.parent {
             parent.verify()?;
@@ -216,10 +220,27 @@ impl SafeDir {
     /// Used for control files. Data transactions stage files before publishing
     /// the journal and then use replace(), so recovery has a durable payload.
     pub fn atomic_write(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        self.publish(name, bytes, true)
+    }
+
+    /// Publish a complete file without replacing a concurrent creator's file.
+    pub(crate) fn atomic_create(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        self.publish(name, bytes, false)
+    }
+
+    fn publish(&self, name: &str, bytes: &[u8], replace: bool) -> Result<()> {
         safe_component(name)?;
         let temp = format!("stage-{}", uuid::Uuid::new_v4());
         self.create(&temp, bytes)?;
-        let result = self.replace(&temp, name);
+        let result = if replace {
+            self.replace(&temp, name)
+        } else {
+            self.open_read(&temp)
+                .map(drop)
+                .and_then(|_| platform::move_new(self, self, &temp, name))
+                .and_then(|_| self.verify())
+                .and_then(|_| self.sync())
+        };
         if result.is_err() {
             let _ = self.remove(&temp);
         }
@@ -261,11 +282,11 @@ impl SafeDir {
         };
         check(self)?;
         dest.verify()?;
-        platform::move_new(self, dest, name)?;
+        platform::move_new(self, dest, name, name)?;
         if let Err(err) = check(dest) {
             self.verify()?;
             dest.verify()?;
-            platform::move_new(dest, self, name)?;
+            platform::move_new(dest, self, name, name)?;
             self.sync()?;
             dest.sync()?;
             return Err(err);
@@ -412,16 +433,22 @@ mod platform {
         fs::renameat(&dir.file, from, &dir.file, to).map_err(std::io::Error::from)?;
         Ok(())
     }
-    pub fn move_new(from: &SafeDir, to: &SafeDir, name: &str) -> Result<()> {
+    pub fn move_new(from: &SafeDir, to: &SafeDir, name: &str, target: &str) -> Result<()> {
         #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
         {
-            fs::renameat_with(&from.file, name, &to.file, name, fs::RenameFlags::NOREPLACE)
-                .map_err(std::io::Error::from)?;
+            fs::renameat_with(
+                &from.file,
+                name,
+                &to.file,
+                target,
+                fs::RenameFlags::NOREPLACE,
+            )
+            .map_err(std::io::Error::from)?;
             Ok(())
         }
         #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
         {
-            let _ = (from, to, name);
+            let _ = (from, to, name, target);
             Err(MemoryFileError::Unsupported(
                 "exclusive archive rename".into(),
             ))
@@ -564,16 +591,16 @@ mod platform {
         .map_err(std::io::Error::other)?;
         Ok(())
     }
-    pub fn move_new(from: &SafeDir, to: &SafeDir, name: &str) -> Result<()> {
+    pub fn move_new(from: &SafeDir, to: &SafeDir, name: &str, target: &str) -> Result<()> {
         use windows::core::HSTRING;
         unsafe {
             MoveFileExW(
                 &HSTRING::from(from.path.join(name).as_path()),
-                &HSTRING::from(to.path.join(name).as_path()),
+                &HSTRING::from(to.path.join(target).as_path()),
                 MOVEFILE_WRITE_THROUGH,
             )
         }
-        .map_err(std::io::Error::other)?;
+        .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))?;
         Ok(())
     }
     pub fn unlink(dir: &SafeDir, name: &str) -> Result<()> {

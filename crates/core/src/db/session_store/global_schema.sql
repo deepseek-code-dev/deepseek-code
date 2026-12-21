@@ -260,7 +260,7 @@ CREATE TABLE deepseek_code_project_folders (
 CREATE TABLE deepseek_code_projects (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT, instructions TEXT,
     workspace_path TEXT, is_archived INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, root_identity TEXT
 );
 
 CREATE TABLE deepseek_code_sa_approvals (

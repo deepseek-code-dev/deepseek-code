@@ -170,62 +170,26 @@ fn wait_file(path: &Path) {
 }
 
 #[test]
-fn scope_git_common_directory_shares_worktrees_and_subdirectories() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("repo");
-    // Minimal isolated Git metadata; no git init/add/commit/worktree mutation.
-    fs::create_dir_all(root.join(".git/objects")).unwrap();
-    fs::create_dir_all(root.join(".git/refs/heads")).unwrap();
-    fs::create_dir_all(root.join("src/nested")).unwrap();
-    fs::write(root.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
-    let tree = temp.path().join("linked");
-    fs::create_dir_all(&tree).unwrap();
-    let metadata = root.join(".git/worktrees/linked");
-    fs::create_dir_all(&metadata).unwrap();
-    fs::write(metadata.join("HEAD"), b"ref: refs/heads/linked\n").unwrap();
-    fs::write(metadata.join("commondir"), b"../..\n").unwrap();
-    fs::write(
-        metadata.join("gitdir"),
-        format!("{}\n", tree.join(".git").display()),
-    )
-    .unwrap();
-    fs::write(
-        tree.join(".git"),
-        format!("gitdir: {}\n", metadata.display()),
-    )
-    .unwrap();
-    let scope = MemoryScope::project(&[root.clone()], true).unwrap();
-    assert_eq!(
-        scope,
-        MemoryScope::project(&[root.join("src/nested")], true).unwrap()
-    );
-    assert_eq!(scope, MemoryScope::project(&[tree], true).unwrap());
-    assert_eq!(scope.key().len(), 67);
-    let clone = temp.path().join("other-clone");
-    fs::create_dir_all(clone.join(".git/objects")).unwrap();
-    fs::create_dir_all(clone.join(".git/refs/heads")).unwrap();
-    fs::write(clone.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
-    assert_ne!(scope, MemoryScope::project(&[clone], true).unwrap());
-}
-
-#[test]
-fn scope_non_git_multi_root_private_and_trust_are_explicit() {
-    let a = tempfile::tempdir().unwrap();
-    let b = tempfile::tempdir().unwrap();
-    let a = a.path().to_owned();
-    let b = b.path().to_owned();
-    let single = MemoryScope::project(&[a.clone()], true).unwrap();
-    assert_eq!(
-        single,
-        MemoryScope::project(&[a.clone(), a.clone()], true).unwrap()
-    );
-    assert_ne!(single, MemoryScope::project(&[b.clone()], true).unwrap());
-    let multi = MemoryScope::project(&[a.clone(), b.clone()], true).unwrap();
-    assert_eq!(
-        multi,
-        MemoryScope::project(&[b.clone(), a.clone(), b], true).unwrap()
-    );
-    assert_ne!(multi, single);
+fn scope_uses_project_id_and_rejects_paths_and_private_aliases() {
+    let id = uuid::Uuid::new_v4().to_string();
+    let scope = MemoryScope::project(&id).unwrap();
+    assert_eq!(scope.key(), id);
+    assert!(!scope.is_private());
+    let private = MemoryScope::private("owner").unwrap();
+    assert!(private.is_private());
+    for invalid in [
+        "",
+        ".",
+        "..",
+        "../other",
+        r"a\b",
+        "a/b",
+        "a:b",
+        "nul",
+        private.key(),
+    ] {
+        assert!(MemoryScope::project(invalid).is_err(), "{invalid}");
+    }
     assert_ne!(
         MemoryScope::private("owner").unwrap(),
         MemoryScope::private("other").unwrap()
@@ -235,64 +199,6 @@ fn scope_non_git_multi_root_private_and_trust_are_explicit() {
         MemoryScope::private("owner").unwrap()
     );
     assert!(MemoryScope::private("../other").is_err());
-    assert!(MemoryScope::project(&[a], false).is_err());
-    assert!(MemoryScope::project(&[], true).is_err());
-    assert!(MemoryScope::project(&["relative".into()], true).is_err());
-}
-
-#[test]
-fn corrupt_git_boundary_is_not_reclassified_as_non_git() {
-    let root = tempfile::tempdir().unwrap();
-    fs::write(root.path().join(".git"), "gitdir: does-not-exist\n").unwrap();
-    assert!(MemoryScope::project(&[root.path().to_owned()], true).is_err());
-
-    let broken_dir = tempfile::tempdir().unwrap();
-    fs::create_dir_all(broken_dir.path().join(".git")).unwrap();
-    fs::write(
-        broken_dir.path().join(".git/HEAD"),
-        b"ref: refs/heads/main\n",
-    )
-    .unwrap();
-    assert!(MemoryScope::project(&[broken_dir.path().to_owned()], true).is_err());
-}
-
-#[test]
-fn non_git_dot_git_entries_do_not_create_a_git_boundary() {
-    let parent = tempfile::tempdir().unwrap();
-    fs::create_dir_all(parent.path().join(".git")).unwrap();
-    let child = parent.path().join("project");
-    fs::create_dir_all(&child).unwrap();
-    let scope = MemoryScope::project(&[child.clone()], true).unwrap();
-    assert_eq!(scope, MemoryScope::project(&[child], true).unwrap());
-
-    let file_parent = tempfile::tempdir().unwrap();
-    fs::write(file_parent.path().join(".git"), "not a gitdir pointer\n").unwrap();
-    let file_child = file_parent.path().join("project");
-    fs::create_dir_all(&file_child).unwrap();
-    let file_scope = MemoryScope::project(&[file_child.clone()], true).unwrap();
-    assert_eq!(
-        file_scope,
-        MemoryScope::project(&[file_child], true).unwrap()
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn scope_preserves_non_utf8_identity_without_lossy_collisions() {
-    use std::os::unix::ffi::OsStringExt;
-    let root = tempfile::tempdir().unwrap();
-    let a = root
-        .path()
-        .join(std::ffi::OsString::from_vec(vec![b'a', 0xff]));
-    let b = root
-        .path()
-        .join(std::ffi::OsString::from_vec(vec![b'a', 0xfe]));
-    fs::create_dir(&a).unwrap();
-    fs::create_dir(&b).unwrap();
-    assert_ne!(
-        MemoryScope::project(&[a], true).unwrap(),
-        MemoryScope::project(&[b], true).unwrap()
-    );
 }
 
 #[test]
@@ -312,54 +218,6 @@ fn format_accepts_chinese_english_and_required_feedback_sections() {
     feedback = feedback.replace("## Why", "## Reason");
     assert!(MemoryDocument::parse(feedback.as_bytes()).is_err());
     assert!(MemoryDocument::parse(b"---\nname: x\ndescription: x\nmetadata:\n  type: project\n---\nfact\n## Why\n\n## How to apply\n\n").is_err());
-}
-
-#[test]
-fn default_home_and_empty_workspace_use_persistent_private_owner() {
-    let home = tempfile::tempdir().unwrap();
-    let project = tempfile::tempdir().unwrap();
-    let private = MemoryScope::private("parent-session").unwrap();
-    assert_eq!(
-        private,
-        MemoryScope::for_workspace(&[], false, home.path(), "parent-session").unwrap()
-    );
-    assert_eq!(
-        private,
-        MemoryScope::for_workspace(
-            &[home.path().to_owned()],
-            true,
-            home.path(),
-            "parent-session"
-        )
-        .unwrap()
-    );
-    assert_ne!(
-        private,
-        MemoryScope::for_workspace(
-            &[home.path().to_owned()],
-            true,
-            home.path(),
-            "other-session"
-        )
-        .unwrap()
-    );
-    assert_eq!(
-        MemoryScope::project(&[project.path().to_owned()], true).unwrap(),
-        MemoryScope::for_workspace(
-            &[project.path().to_owned()],
-            true,
-            home.path(),
-            "parent-session"
-        )
-        .unwrap()
-    );
-    assert!(MemoryScope::for_workspace(
-        &[project.path().to_owned()],
-        false,
-        home.path(),
-        "parent-session"
-    )
-    .is_err());
 }
 
 #[test]
@@ -1267,16 +1125,4 @@ fn corrupt_journal_checksum_never_publishes_modified_payload() {
     );
     assert_eq!(fs::read(path).unwrap(), original.bytes);
     assert!(journal_path.exists());
-}
-
-#[cfg(windows)]
-#[test]
-fn windows_canonical_path_case_aliases_have_one_scope() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("MemoryScope");
-    fs::create_dir(&path).unwrap();
-    assert_eq!(
-        MemoryScope::project(&[path], true).unwrap(),
-        MemoryScope::project(&[root.path().join("memoryscope")], true).unwrap()
-    );
 }

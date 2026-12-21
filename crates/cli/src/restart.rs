@@ -20,9 +20,16 @@ pub(crate) fn is_worker_restart(cli: &Cli, remote_handoff: bool) -> bool {
 }
 
 impl Launch {
-    pub fn with_auto_continue(mut self, enabled: bool) -> Self {
-        if enabled {
+    pub fn with_request(
+        mut self,
+        request: deepseek_code_core::services::restart_requests::Request,
+    ) -> Self {
+        use deepseek_code_core::services::restart_requests::Request;
+        if let Request::Continue { goal_id, .. } = request {
             self.arguments.push("--restart-continue".into());
+            if let Some(id) = goal_id {
+                self.arguments.push(format!("--restart-goal-id={id}").into());
+            }
         }
         self
     }
@@ -73,6 +80,13 @@ pub async fn prepare(cli: &Cli, session: &Session) -> Result<Launch> {
 /// A replacement may observe a newer selection, but the old session did not
 /// authorize sending an automatic continuation to that selection.
 pub async fn check_continuation(cli: &Cli, session: &Session) -> Result<()> {
+    if let Some(id) = &cli.restart_goal_id {
+        anyhow::ensure!(
+            deepseek_code_core::services::session_goals::active(&session.store.db, &session.id)?
+                .is_some_and(|goal| goal.state == "active" && &goal.id == id),
+            "Goal changed or paused during restart; review /goal before continuing"
+        );
+    }
     if let Some(expected) = cli.binding_generation {
         anyhow::ensure!(
             session.binding_state().generation == expected,
@@ -95,6 +109,7 @@ pub fn resume(cli: &Cli, session: &Session) -> Result<Launch> {
         "resume",
         "continue_session",
         "restart_continue",
+        "restart_goal_id",
         "session_id",
         "fork_session",
         "worktree",
@@ -317,10 +332,28 @@ mod tests {
             assert!(!is_worker_restart(&kept, true));
             assert!(!is_worker_restart(&parse(["dcl", "--resume", &session.id]), false));
         }
-        let continued = inspect(resume(&cli, &session).unwrap().with_auto_continue(true));
+        use deepseek_code_core::services::{restart_requests::Request, session_goals as goals};
+        let goal = goals::set(&session.store.db, &session.id, "verify upgrade").unwrap();
+        let continued = inspect(
+            resume(&cli, &session)
+                .unwrap()
+                .with_request(Request::Continue {
+                    reason: String::new(),
+                    goal_id: Some(goal.id.clone()),
+                }),
+        );
+        assert_eq!(continued.restart_goal_id.as_deref(), Some(goal.id.as_str()));
+        goals::clear(&session.store.db, &session.id).unwrap();
+        assert!(check_continuation(&continued, &session)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Goal changed"));
         assert_eq!(continued.resume.as_deref(), Some(session.id.as_str()));
         assert!(continued.restart_continue);
-        assert!(!inspect(resume(&continued, &session).unwrap()).restart_continue);
+        let following = inspect(resume(&continued, &session).unwrap());
+        assert!(!following.restart_continue);
+        assert!(following.restart_goal_id.is_none());
         assert!(kept.api_key_env.is_none() && kept.base_url.is_none() && kept.api_format.is_none());
         assert!(kept.model.is_none() && kept.provider.is_none() && kept.max_tokens.is_none());
         assert_eq!(

@@ -20,6 +20,7 @@ mod notifications;
 pub use notifications::{
     collect_completed, collect_finished, notification_summary, Finished, NOTIFICATION_START,
 };
+pub(crate) use notifications::{missing_path, MISSING_PATH_NOTICE};
 tokio::task_local! { pub(super) static CONTEXT: Option<(PathBuf, String)>; }
 
 // The UI can inspect concurrent commands independently. The marker contains an

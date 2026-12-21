@@ -217,22 +217,46 @@ fn resolve_blocks(
         .collect()
 }
 
-/// Entries that record a skill, newest first, each with whether its message is
-/// still in the window.
+// A tool call returns before its result has been appended to the live transcript.
+// Never persist this guard: after a reload only the actual tool result counts.
+pub(crate) fn live_skill_key(messages: &[Value]) -> String {
+    let first = messages.first().unwrap_or(&Value::Null);
+    let anchor = first["id"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| key(&first["content"]));
+    format!("live-skill:{anchor}")
+}
+
+mod skill_results;
+
+/// Tool skills have no attached blocks. Their anchor may be a carried task
+/// notification, which says nothing about whether the tool output survived.
 fn skill_entries<'a>(
     entries: &'a [Entry],
     messages: &[Value],
 ) -> impl Iterator<Item = (&'a InvokedSkill, bool)> {
-    let mut present: std::collections::HashSet<_> =
+    let present: std::collections::HashSet<_> =
         locate(messages).into_iter().flatten().collect();
-    for row in messages.iter().filter(|row| row["role"] == "user") {
-        if let Some(id) = row["id"].as_str().or_else(|| row["_delivery_id"].as_str()) {
-            present.insert((format!("message:{id}"), 0));
-        }
-    }
+    let live_key = live_skill_key(messages);
+    let mut results = entries
+        .iter()
+        .any(|e| e.skill.is_some() && e.blocks.is_empty())
+        .then(|| skill_results::visible(messages));
     entries.iter().rev().filter_map(move |entry| {
-        let live = present.contains(&(entry.key.clone(), entry.occurrence));
-        entry.skill.as_ref().map(|skill| (skill, live))
+        let skill = entry.skill.as_ref()?;
+        let live = if entry.blocks.is_empty() {
+            // A recalled copy cannot make every older snapshot live again:
+            // that would remove the leading reminder on the next restart.
+            let found = results.as_mut().and_then(|r| {
+                let index = r.iter().rposition(|value| value == skill)?;
+                Some(r.swap_remove(index))
+            });
+            entry.key == live_key || found.is_some()
+        } else {
+            present.contains(&(entry.key.clone(), entry.occurrence))
+        };
+        Some((skill, live))
     })
 }
 
@@ -307,7 +331,7 @@ mod tests {
         let mut entries = vec![
             Entry { skill: skill("lint", "old lint rules"), ..for_last(&history[..1], vec!["old lint rules".into()]).unwrap() },
             for_last(&history[..1], vec!["hook".into()]).unwrap(),
-            Entry { skill: skill("fmt", "fmt rules"), ..for_last(&history, vec![]).unwrap() },
+            Entry { skill: skill("fmt", "fmt rules"), ..for_last(&history, vec!["fmt rules".into()]).unwrap() },
         ];
         assert!(invoked_skills_reminder(&entries, &history).is_none());
         let compacted = vec![json!({"role":"user","content":"Summary of the earlier conversation"})];
@@ -331,6 +355,7 @@ mod tests {
         );
         entries.push(Entry {
             skill: skill("lint", "live"),
+            key: live_skill_key(&compacted),
             ..for_last(&compacted, vec![]).unwrap()
         });
         // A skill recalled after compaction is live again, but the reminder at

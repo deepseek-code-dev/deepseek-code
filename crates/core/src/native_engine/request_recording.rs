@@ -309,6 +309,7 @@ pub(super) struct Attempt {
     ended: bool,
     started: std::time::Instant,
     timeline: timeline::Timeline,
+    compaction: Option<SharedProgress>,
 }
 impl Attempt {
     pub(super) fn transport(
@@ -399,15 +400,18 @@ impl Attempt {
             "compaction_stage":options.compaction_stage,"compaction_label":options.compaction_label,"attempt":attempt,"http_status":null,
             "started_at":chrono::Utc::now().to_rfc3339(),"ended_at":null,"error":null,"stream_completed":false,"sends":[]});
         write_new(&path, &serde_json::to_vec_pretty(&meta)?)?;
-        if let Some((path, sequences)) = &options.compaction_record {
-            sequences
+        if let Some((path, progress)) = &options.compaction_record {
+            progress
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
+                .sequences
                 .push(sequence);
             if let Ok(bytes) = fs::read(path) {
                 if let Ok(mut record) = serde_json::from_slice::<Value>(&bytes) {
-                    record["request_sequences"] =
-                        json!(*sequences.lock().unwrap_or_else(|e| e.into_inner()));
+                    progress
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .snapshot(&mut record);
                     if let Err(error) = save_meta(path, &record) {
                         warn(error);
                     }
@@ -440,6 +444,7 @@ impl Attempt {
             ended: false,
             started: std::time::Instant::now(),
             timeline: Default::default(),
+            compaction: options.compaction_record.as_ref().map(|(_, p)| p.clone()),
         }))
     }
     fn status(&mut self, response: &reqwest::Response) {
@@ -578,6 +583,14 @@ impl Attempt {
             if self.meta["error"].is_null() {
                 self.meta["error"] = json!(format!("HTTP status {}", self.meta["http_status"]));
             }
+        }
+        if let Some(progress) = &self.compaction {
+            let mut progress = progress.lock().unwrap_or_else(|e| e.into_inner());
+            progress.requests.push(json!({
+                "sequence": self.meta["sequence"], "stage": self.meta["compaction_stage"],
+                "label": self.meta["compaction_label"], "duration_ms": self.meta["duration_ms"],
+                "stream_completed": self.meta["stream_completed"],
+            }));
         }
         let stream = self.merge_stream().unwrap_or_else(|error| {
             warn(error);
@@ -868,17 +881,51 @@ pub fn list(root: &Path, session: &str) -> Result<String> {
 #[cfg(test)]
 mod tests;
 
+pub(crate) type SharedProgress = std::sync::Arc<std::sync::Mutex<CompactionProgress>>;
+
+#[derive(Debug, Default)]
+pub(crate) struct CompactionProgress {
+    sequences: Vec<u64>,
+    requests: Vec<Value>,
+    pub(crate) native_failures: Vec<Value>,
+}
+
+impl CompactionProgress {
+    fn snapshot(&self, record: &mut Value) {
+        record["request_sequences"] = json!(self.sequences);
+        record["native_failures"] = json!(self.native_failures);
+        record["request_timings"] = json!(self.requests);
+        // Sum transport attempts, not wall time or billed token usage.
+        let mut totals = std::collections::BTreeMap::<&str, u64>::new();
+        for request in &self.requests {
+            if let Some(stage) = request["stage"].as_str() {
+                *totals.entry(stage).or_default() += request["duration_ms"].as_u64().unwrap_or(0);
+            }
+        }
+        record["stage_request_ms"] = json!(totals);
+    }
+}
+
 /// One compaction operation, kept incomplete across cancellation/crash.
 pub(crate) struct CompactionRecord {
     _lease: Lease,
     path: PathBuf,
     meta: Value,
-    sequences: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
+    progress: SharedProgress,
 }
 impl CompactionRecord {
     pub(crate) fn start(
         options: &mut RequestOptions,
         trigger: &str,
+        transcript: &str,
+    ) -> Option<Self> {
+        Self::start_with_source(options, trigger, trigger, transcript)
+    }
+
+    pub(crate) fn start_with_source(
+        options: &mut RequestOptions,
+        trigger: &str,
+        source: &str,
         transcript: &str,
     ) -> Option<Self> {
         let result = (|| -> Result<Option<Self>> {
@@ -895,18 +942,18 @@ impl CompactionRecord {
                 .map(|messages| super::token_counter::TokenCounter::estimate(messages) as u64)
                 .unwrap_or_else(|| transcript.chars().count().div_ceil(3) as u64);
             let meta = json!({"session_id":session,"trigger":trigger,"started_at":chrono::Utc::now().to_rfc3339(),
-                "ended_at":null,"completed":false,"before_estimated_tokens":before_estimated_tokens,
+                "source":source,"ended_at":null,"completed":false,"before_estimated_tokens":before_estimated_tokens,
                 "before_estimate_basis":"transcript_before_rendering",
                 "before_messages":rows,"summary":null,"after_boundary":null,"request_sequences":[]});
             write_new(&path, &serde_json::to_vec_pretty(&meta)?)?;
             crate::fs::unlock_file(&lock)?;
-            let sequences = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            options.compaction_record = Some((path.clone(), sequences.clone()));
+            let progress = SharedProgress::default();
+            options.compaction_record = Some((path.clone(), progress.clone()));
             Ok(Some(Self {
                 _lease: lease,
                 path,
                 meta,
-                sequences,
+                progress,
             }))
         })();
         match result {
@@ -945,8 +992,10 @@ impl CompactionRecord {
         self.save();
     }
     fn save(&mut self) {
-        self.meta["request_sequences"] =
-            json!(*self.sequences.lock().unwrap_or_else(|e| e.into_inner()));
+        self.progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot(&mut self.meta);
         if let Err(error) = save_meta(&self.path, &self.meta) {
             warn(error);
         }

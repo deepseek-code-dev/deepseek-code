@@ -83,13 +83,15 @@ struct Metadata {
     created: String,
     project: Option<Project>,
     #[serde(default)]
+    launch_dir: Option<String>,
+    #[serde(default)]
     sync: Option<sync::SyncPublication>,
     #[serde(default)]
     feishu_chat: Option<String>,
     #[serde(default)]
     prepared: Option<crate::worktree::session::PreparedWorkspace>,
 }
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 enum Project {
     Selected {
         id: String,
@@ -98,6 +100,7 @@ enum Project {
         workspace: Option<String>,
     },
     NewWorkspace(String),
+    Reserved(project_repo::Reservation),
 }
 
 impl Project {
@@ -106,7 +109,7 @@ impl Project {
             ProjectSelection::Existing(id) => id.clone(),
             ProjectSelection::Workspace(path) => {
                 let folder =
-                    project_repo::normalize_folders(&[path.to_string_lossy().into_owned()])?
+                    project_repo::normalize_folders(&[path.to_str().context("Invalid workspace path")?.to_owned()])?
                         .remove(0);
                 match Self::matching(conn, &folder)? {
                     Some(id) => id,
@@ -124,18 +127,17 @@ impl Project {
     }
 
     fn matching(c: &Connection, path: &str) -> Result<Option<String>> {
-        Ok(c.query_row(
-            "SELECT p.id FROM deepseek_code_projects p JOIN deepseek_code_project_folders f ON f.project_id=p.id
-            WHERE p.is_archived=0 AND p.workspace_path=?1 AND f.path=?1 AND f.trusted=1
-            AND (SELECT count(*) FROM deepseek_code_project_folders WHERE project_id=p.id)=1
-            ORDER BY p.updated_at DESC,p.id LIMIT 1",
-            [path],
-            |r| r.get(0),
-        )
-        .optional()?)
+        Ok(project_repo::trusted_workspace(c, Path::new(path))?.map(|p| p.id))
     }
 
-    fn publish(&self, tx: &Connection, now: &str) -> Result<(String, Option<String>)> {
+    fn open(tx: &Connection, path: &Path) -> Result<Self> {
+        match project_repo::prepare_workspace(tx, path)? {
+            project_repo::Workspace::Existing(project) => Self::select(tx, &ProjectSelection::Existing(project.id)),
+            project_repo::Workspace::New(reservation) => Ok(Self::Reserved(reservation)),
+        }
+    }
+
+    fn publish(&self, tx: &Connection) -> Result<(String, Option<String>)> {
         match self {
             Self::Selected {
                 id,
@@ -153,36 +155,11 @@ impl Project {
                 );
                 Ok((id.clone(), p.workspace_path))
             }
-            Self::NewWorkspace(path) => {
-                ensure!(
-                    project_repo::normalize_folders(std::slice::from_ref(path))?[0] == *path,
-                    "Workspace path changed"
-                );
-                if let Some(id) = Self::matching(tx, path)? {
-                    return Ok((id, Some(path.clone())));
-                }
-                let conflict: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM deepseek_code_projects WHERE workspace_path=?1 AND is_archived=0)",
-                    [path], |r| r.get(0))?;
-                ensure!(!conflict, "Workspace project selection changed");
-                let id = Uuid::new_v4().to_string();
-                let name = Path::new(path)
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy();
-                project_repo::insert_project(
-                    tx,
-                    &id,
-                    &name,
-                    None,
-                    None,
-                    Some(path),
-                    false,
-                    now,
-                    now,
-                )?;
-                tx.execute("INSERT INTO deepseek_code_project_folders VALUES(?1,?2,1,0)", [&id, path])?;
-                Ok((id, Some(path.clone())))
+            Self::Reserved(reservation) => {
+                let p = reservation.publish(tx)?;
+                Ok((p.id, p.workspace_path))
             }
+            Self::NewWorkspace(_) => bail!("Unresolved workspace in session publication"),
         }
     }
 }
@@ -421,11 +398,17 @@ impl Stores {
             matches!(mode.as_str(), "chat" | "work" | "study" | "code"),
             "Invalid workspace mode"
         );
-        let project = options
-            .project
-            .as_ref()
-            .map(|p| Project::select(tx, p))
-            .transpose()?;
+        let launch_dir = match &options.project {
+            Some(ProjectSelection::Workspace(path)) => Some(project_repo::normalize_folders(&[path.to_str().context("Invalid workspace path")?.to_owned()])?.remove(0)),
+            _ => None,
+        };
+        // Import preview must not register a project. Ordinary creation reserves
+        // the trusted ID before the first message freezes its memory index.
+        let project = match &options.project {
+            Some(ProjectSelection::Workspace(path)) if !matches!(seed, Seed::Import(_)) => Some(Project::open(tx, path)?),
+            Some(selection) => Some(Project::select(tx, selection)?),
+            None => None,
+        };
         let prepared = if let Seed::Project(expected, prepared) = seed {
             ensure!(
                 project.as_ref() == Some(*expected),
@@ -469,6 +452,7 @@ impl Stores {
                 _ => None,
             },
             project,
+            launch_dir,
             prepared,
         };
         Ok((op, meta))
@@ -522,10 +506,11 @@ impl Stores {
         let id = &op.id;
         let created = &meta.created;
         use crate::services::memory_files::prompt::Admission;
-        let roots: Vec<_> = match &meta.project {
-            Some(Project::Selected { folders, .. }) => folders.iter().map(PathBuf::from).collect(),
-            Some(Project::NewWorkspace(folder)) => vec![PathBuf::from(folder)],
-            None => Vec::new(),
+        let (project_id, roots): (_, Vec<_>) = match &meta.project {
+            Some(Project::Selected { id, folders, .. }) => (Some(id.as_str()), folders.iter().map(PathBuf::from).collect()),
+            Some(Project::Reserved(r)) => (Some(r.id.as_str()), vec![PathBuf::from(&r.path)]),
+            Some(Project::NewWorkspace(_)) => bail!("Unresolved workspace in session creation"),
+            None => (None, Vec::new()),
         };
         let git = match &seed {
             Seed::Fork(_, Branch::Summary { .. }, _) => roots.first()
@@ -549,6 +534,7 @@ impl Stores {
         let memory = Admission::starting(
             self,
             &roots,
+            project_id,
             &op.incarnation,
             id,
             session_dir,
@@ -935,8 +921,11 @@ impl Stores {
         let (project, workspace) = match &meta.project {
             None => (None, None),
             Some(selection) => {
-                let (id, path) = selection.publish(tx, &meta.created)?;
-                (Some(id), path)
+                let (id, path) = selection.publish(tx)?;
+                if let Some(dir) = &meta.launch_dir {
+                    ensure!(Project::matching(tx, dir)?.as_ref() == Some(&id), "Workspace project selection changed");
+                }
+                (Some(id), meta.launch_dir.clone().or(path))
             }
         };
         tx.execute("INSERT INTO deepseek_code_conversations(id,storage_key,incarnation,title,model,provider,workspace_path,project_id,
@@ -985,9 +974,12 @@ impl Stores {
                 tx.execute(&format!("INSERT INTO {table}(conversation_id,{cols}) SELECT ?1,{cols} FROM {table} WHERE conversation_id=?2"),[&op.id,source])?;
             }
             tx.execute(
-                "UPDATE deepseek_code_conversations SET workspace_path=w.path FROM deepseek_code_conversation_worktrees w
-                WHERE id=?1 AND w.conversation_id=id AND w.project_id=deepseek_code_conversations.project_id",
-                [&op.id],
+                "INSERT INTO deepseek_code_conversation_folders(conversation_id,project_id,path) SELECT ?1,project_id,path FROM deepseek_code_conversation_folders WHERE conversation_id=?2 ORDER BY rowid",
+                [&op.id, source],
+            )?;
+            tx.execute(
+                "UPDATE deepseek_code_conversations SET workspace_path=(SELECT workspace_path FROM deepseek_code_conversations WHERE id=?2) WHERE id=?1 AND project_id IS NOT NULL",
+                [&op.id, source],
             )?;
             if saved.child && project.is_none() {
                 tx.execute("INSERT INTO deepseek_code_conversation_private_workspace_bindings

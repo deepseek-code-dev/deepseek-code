@@ -22,6 +22,8 @@ pub struct Goal {
     pub model_requests: u64,
     #[serde(default)]
     pub run_start_requests: u64,
+    #[serde(default)]
+    pub run_start_turns: u64,
     pub stop_blocks: u64,
     #[serde(default)]
     pub retry_attempts: u8,
@@ -149,6 +151,7 @@ fn new_goal(condition: &str) -> Result<Goal> {
         unreported_requests: 0,
         model_requests: 0,
         run_start_requests: 0,
+        run_start_turns: 0,
         stop_blocks: 0,
         retry_attempts: 0,
         retry_after_ms: None,
@@ -190,6 +193,7 @@ pub fn begin_input(db: &impl SessionAccess, session: &str) -> Result<()> {
             g.retry_attempts = 0;
             g.retry_after_ms = None;
             g.run_start_requests = g.model_requests;
+            g.run_start_turns = g.turns;
         }
     })
 }

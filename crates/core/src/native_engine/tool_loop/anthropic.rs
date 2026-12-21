@@ -893,6 +893,7 @@ impl ToolLoopExecutor {
                     .and_then(|mut slot| slot.take());
                 let mut reminders = Vec::new();
                 self.bash_coaching.observe_shell_turn(shell_turn);
+                let missing_path = self.bash_coaching.has_missing_path_notice();
                 if let Some(reminder) = self.bash_coaching.build_turn_reminder(
                     redundant_cd_cwd.as_deref(),
                     foreground_sleep_detected,
@@ -904,7 +905,7 @@ impl ToolLoopExecutor {
                     single_file_read_calls,
                     &single_hunk_edit_targets,
                     db_cli_tool,
-                ).filter(|_| !self.recovery.has_feedback()) {
+                ).filter(|_| missing_path || !self.recovery.has_feedback()) {
                     reminders.push(reminder);
                 }
                 if let Some(reminder) = self

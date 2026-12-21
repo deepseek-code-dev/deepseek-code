@@ -215,8 +215,8 @@ pub fn session_database_search_prompt(
     all: bool,
     query: &str,
 ) -> String {
-    let global_db = data_dir.join("global.db");
-    let sessions_dir = data_dir.join("sessions");
+    let layout = crate::data_layout::DataLayout::from_root(data_dir);
+    let sessions_dir = layout.sessions();
     let scope = if all {
         "All workspaces".to_owned()
     } else {
@@ -230,13 +230,13 @@ Search context:\n\
 - User query: {query}\n\
 - Scope: {scope}\n\
 - Global directory database: {}\n\
-- Per-session shard directory: {} (each session lives at `<sessions_dir>/<storage_key>/session.db`)\n\
+- Per-session shard directory: {}\n\
 \n\
 Database schema reference:\n\
 1. Global database (`global.db`):\n\
    - `deepseek_code_conversations`: `id`, `storage_key`, `incarnation`, `title`, `model`, `provider`, `workspace_path`, `project_id`, `workspace_mode`, `archived`, `created_at`, `updated_at`, `message_count`, `first_prompt`, `latest_prompt`, `git_branch`, `transcript_bytes`\n\
    - `deepseek_code_projects`: `id`, `name`, `path`, `created_at`, `updated_at`\n\
-2. Per-session shard (`sessions/<storage_key>/session.db`):\n\
+2. Per-session shard (`{}`):\n\
    - `deepseek_code_messages`: `id`, `conversation_id`, `role` ('user'|'assistant'|'system'), `content`, `thinking`, `created_at`, `is_compact_boundary`, `sort_order`\n\
    - `deepseek_code_tool_calls`: `id`, `message_id`, `name`, `input`, `output`, `is_error`, `sort_order`\n\
    - `deepseek_code_code_diffs`: `id`, `conversation_id`, `message_id`, `file_path`, `diff_content`, `created_at`\n\
@@ -245,8 +245,9 @@ Rules:\n\
 - NEVER modify, delete, vacuum, or write to any database file. Always open SQLite in read-only mode (for example `sqlite3 -readonly` or Python `sqlite3.connect('file:...?mode=ro', uri=True)`).\n\
 - Start by querying `deepseek_code_conversations` in `global.db` (filtering `archived = 0` and `message_count > 0`, plus `workspace_path` when scoped to the current workspace), then inspect relevant `<storage_key>/session.db` shards as needed using semantic variations, synonyms, file paths, tool outputs, or date ranges.\n\
 - Present the best matching session(s) clearly with their `session_id`, title, updated time, why they match, and the exact `/resume <session_id>` command.\n",
-        global_db.display(),
+        layout.global_db().display(),
         sessions_dir.display(),
+        sessions_dir.join("<storage_key>").join("session.db").display(),
     )
 }
 
@@ -445,14 +446,22 @@ mod search_tests {
 
     #[test]
     fn database_search_prompt_includes_paths_and_schema() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("custom data root");
         let prompt = session_database_search_prompt(
-            std::path::Path::new("/tmp/dc-data"),
+            &root,
             std::path::Path::new("/tmp/work"),
             false,
             "missing keyword",
         );
-        assert!(prompt.contains("global.db"));
-        assert!(prompt.contains("sessions"));
+        let shard = root
+            .join("data")
+            .join("sessions")
+            .join("<storage_key>")
+            .join("session.db");
+        assert!(prompt.contains(&root.join("global.db").display().to_string()));
+        assert!(prompt.contains(&shard.display().to_string()));
+        assert!(!prompt.contains(&root.join("sessions").display().to_string()));
         assert!(prompt.contains("deepseek_code_conversations"));
         assert!(prompt.contains("deepseek_code_messages"));
         assert!(prompt.contains("deepseek_code_tool_calls"));

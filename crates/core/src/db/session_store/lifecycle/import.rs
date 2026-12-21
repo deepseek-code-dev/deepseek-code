@@ -279,14 +279,6 @@ impl Stores {
         let mut rejected = false;
         self.global()
             .write("publish import batch", batch, true, |tx| {
-                if let Some(Project::NewWorkspace(path)) =
-                    ready.first().and_then(|(meta, _)| meta.project.as_ref())
-                {
-                    if Project::matching(tx, path)?.is_some() {
-                        rejected = true;
-                        bail!("Import project selection changed before publication");
-                    }
-                }
                 let mut admission = Default::default();
                 for ((op, digest, _), (meta, p)) in members.iter().zip(&ready) {
                     self.publish_row(tx, op, meta, p).inspect_err(|e| {
@@ -426,12 +418,6 @@ impl Stores {
                 ProjectSelection::Workspace(workspace.clone())
             };
             let plan = Project::select(c, &selection)?;
-            if let Project::NewWorkspace(path) = &plan {
-                ensure!(
-                    !c.query_row("SELECT EXISTS(SELECT 1 FROM deepseek_code_projects WHERE workspace_path=?1 AND is_archived=0)", [path], |r| r.get::<_, bool>(0))?,
-                    "Workspace project selection changed"
-                );
-            }
             for (session, digest) in &archive {
                 let previous = c
                     .query_row("SELECT digest,project_id,EXISTS(SELECT 1 FROM deepseek_code_conversations c WHERE c.id=i.id AND c.incarnation=i.incarnation AND c.project_id=i.project_id)
@@ -470,6 +456,7 @@ impl Stores {
         }
         result.project_id = match &plan {
             Project::Selected { id, .. } => id.clone(),
+            Project::Reserved(r) => r.id.clone(),
             // Preview historically returns a proposed ID with no visible project.
             Project::NewWorkspace(_) if preview => Uuid::new_v4().to_string(),
             Project::NewWorkspace(_) => String::new(),
@@ -508,9 +495,18 @@ impl Stores {
             .global()
             .write("prepare import batch", &batch, true, |tx| {
                 let mut members = Vec::new();
+                let mut workspace = None;
                 for (s, digest, options) in &selected {
-                    let (op, meta) = self.prepare(tx, &s.id, options, &Seed::Import(s), None)?;
-                    ensure!(meta.project.as_ref() == Some(&plan), "Import project selection changed during backup");
+                    let (op, mut meta) = self.prepare(tx, &s.id, options, &Seed::Import(s), None)?;
+                    if members.is_empty() {
+                        ensure!(meta.project.as_ref() == Some(&plan), "Import project selection changed during backup");
+                    }
+                    if let Some(Project::NewWorkspace(path)) = &meta.project {
+                        if workspace.is_none() {
+                            workspace = Some(Project::open(tx, Path::new(path))?);
+                        }
+                        meta.project = workspace.clone();
+                    }
                     op.insert(tx, Some(&serde_json::to_string(&meta)?))?;
                     tx.execute("INSERT INTO deepseek_code_import_members(storage_key,batch,operation,digest) VALUES(?1,?2,?3,?4)", params![op.key, batch, op.operation, digest])?;
                     members.push((op, meta));

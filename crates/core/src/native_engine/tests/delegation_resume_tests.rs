@@ -213,45 +213,25 @@ async fn background_resume_requires_current_permission_budget_and_workspace() {
 }
 
 #[tokio::test]
-async fn paused_project_memory_blocks_delegation_but_not_an_independent_session() {
-    use crate::services::memory_files::suspension_warning;
+async fn git_metadata_changes_preserve_delegated_project_memory() {
+    use crate::services::memory_files::FileMemory;
 
-    let (temp, context, store, parent, cwd) = fixture();
-    let (url, api, server) = endpoint().await;
-    let bound = crate::services::memory_files::FileMemory::session(&context, &parent).unwrap();
+    let (temp, context, _store, parent, cwd) = fixture();
+    let (url, _api, server) = endpoint().await;
+    let bound = FileMemory::session(&context, &parent).unwrap();
     let host = owner(&context, &parent, &cwd, &url, Default::default());
-    let original = host.execute_delegated(&json!({"prompt":"original"})).await.unwrap();
-    let before = context.db.conversations().unwrap().len();
     let git = std::process::Command::new("git")
         .args(["init", "--separate-git-dir"])
         .arg(temp.path().join("separate.git"))
         .arg(&cwd)
         .output().unwrap();
     assert!(git.status.success(), "{}", String::from_utf8_lossy(&git.stderr));
-    let warning = suspension_warning(&context, &parent).unwrap().unwrap();
-
-    for input in [
-        json!({"prompt":"foreground"}),
-        json!({"prompt":"background", "run_in_background":true}),
-        json!({"prompt":"fork", "agent_type":"fork"}),
-        json!({"prompt":"worktree", "isolation":"worktree"}),
-        json!({"prompt":"resume", "resume":original["session_id"]}),
-    ] {
-        let error = host.execute_delegated(&input).await.unwrap_err();
-        assert!(error.to_string().contains(&warning), "{input}: {error:#}");
-    }
-    let script = json!({"script":"export const meta = {name:'test'}; await agent('inspect')"});
-    let error = host.execute_script_workflow(&script).await.unwrap_err();
-    assert!(error.to_string().contains(&warning), "{error:#}");
-    let error = host.run_builtin_inner("DeepSeekCode", &json!({"prompt":"inspect"}), cwd.to_str().unwrap(), true).await.unwrap_err();
-    assert!(error.to_string().contains(&warning), "{error:#}");
-
-    assert_eq!(api.requests.lock().unwrap().len(), 1);
-    assert_eq!(context.db.conversations().unwrap().len(), before);
-    let independent = store.create(&cwd, "fixture", "fixture").unwrap();
-    assert_ne!(crate::services::memory_files::FileMemory::session(&context, &independent).unwrap().scope, bound.scope);
-    assert!(suspension_warning(&context, &independent).unwrap().is_none());
-    assert_eq!(suspension_warning(&context, &parent).unwrap(), Some(warning));
+    let child = host
+        .execute_delegated(&json!({"prompt":"original"}))
+        .await
+        .unwrap();
+    let delegated = FileMemory::session(&context, child["session_id"].as_str().unwrap()).unwrap();
+    assert_eq!(delegated.scope, bound.scope);
     server.abort();
 }
 

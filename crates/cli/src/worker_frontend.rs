@@ -543,7 +543,9 @@ async fn run_entry(
         };
         shutdown.running(async {
             present(session, &target, input, view.display.as_mut().expect("foreground view opened"), fresh, &mut view.proposal, shutdown).await?;
-            if main && jobs::get(&session.paths.data_dir, &target.job.id)?.status == "completed" {
+            if main && jobs::get(&session.paths.data_dir, &target.job.id)?.status == "completed"
+                && !session.restart_pending()?
+            {
                 let kickoff = deepseek_code_core::services::goal_proposals::activate_if_running(
                     &session.store.db, &session.id, &session.paths.data_dir, &session.workspace,
                     &session.permissions, &target.job.id, || shutdown.enqueue(|| ()).context("Goal activation interrupted"),

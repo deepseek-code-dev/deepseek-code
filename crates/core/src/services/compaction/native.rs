@@ -251,7 +251,7 @@ pub(crate) async fn generate_messages_with_options(
     // Only a short transport failure before response headers warrants a replay.
     // The general backoff policy would also retry HTTP 429 and 5xx responses.
     let mut attempt = 1;
-    let response = loop {
+    let (response, sent) = loop {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(600))
             .connect_timeout(Duration::from_secs(15))
@@ -274,22 +274,28 @@ pub(crate) async fn generate_messages_with_options(
         )
         .await
         {
-            Ok(response) => break response,
+            Ok(response) => break (response, sent),
             Err(error) => error,
         };
         let elapsed = sent.elapsed();
         let failure = RequestFailure::from_error(&error, attempt);
-        if attempt != 1
-            || elapsed > Duration::from_secs(120)
-            || failure.status().is_some()
-            || failure.class() != ErrorClass::Transient
-            || !matches!(failure.stage(), RequestStage::Connect | RequestStage::Send)
-        {
+        let skip = if attempt != 1 {
+            Some("attempt_limit")
+        } else if elapsed > Duration::from_secs(120) {
+            Some("retry_window_elapsed")
+        } else if failure.status().is_some() {
+            Some("http_status")
+        } else if failure.class() != ErrorClass::Transient {
+            Some("not_transient")
+        } else if !matches!(failure.stage(), RequestStage::Connect | RequestStage::Send) {
+            Some("not_connect_or_send")
+        } else {
+            None
+        };
+        record_failure(&options, &error, &failure, elapsed, attempt, skip);
+        if skip.is_some() {
             return Err(failure).context("Native compaction gateway request failed");
         }
-        tracing::warn!(
-            "Native compaction transport failed before HTTP status after {elapsed:?}, retrying once on a new connection: {failure:#}"
-        );
         attempt += 1;
     };
     if matches!(response.status().as_u16(), 404 | 405) {
@@ -297,7 +303,23 @@ pub(crate) async fn generate_messages_with_options(
     }
     let bytes = read_compact_response(response)
         .await
-        .map_err(|error| RequestFailure::from_error(&error, attempt))
+        .map_err(|error| {
+            let failure = RequestFailure::from_error(&error, attempt);
+            let reason = if failure.status().is_some() {
+                "http_status"
+            } else {
+                "response_started"
+            };
+            record_failure(
+                &options,
+                &error,
+                &failure,
+                sent.elapsed(),
+                attempt,
+                Some(reason),
+            );
+            failure
+        })
         .context("Native compaction gateway request failed")?;
     let result: Value = serde_json::from_slice(&bytes).context("Invalid native compaction JSON")?;
     if let Some(metrics) = &mut metrics {
@@ -347,6 +369,33 @@ pub(crate) async fn generate_messages_with_options(
         input: capture.input(result["usage"]["input_tokens"].as_u64()),
         native: Some(native),
     })
+}
+
+fn record_failure(
+    options: &crate::native_engine::request_options::RequestOptions,
+    error: &anyhow::Error,
+    failure: &crate::performance::RequestFailure,
+    elapsed: Duration,
+    attempt: u32,
+    skip: Option<&str>,
+) {
+    let timeout = error
+        .downcast_ref::<reqwest::Error>()
+        .is_some_and(reqwest::Error::is_timeout);
+    let diagnostic = json!({
+        "attempt": attempt, "elapsed_ms": elapsed.as_millis() as u64,
+        "stage": failure.stage().as_str(), "class": failure.class().as_str(),
+        "http_status": failure.status(), "timeout": timeout, "retry": skip.is_none(),
+        "reason": skip.unwrap_or("early_transient_transport"),
+    });
+    tracing::warn!(%diagnostic, "Native compaction request failed");
+    if let Some((_, progress)) = &options.compaction_record {
+        progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .native_failures
+            .push(diagnostic);
+    }
 }
 
 async fn read_compact_response(response: reqwest::Response) -> Result<Vec<u8>> {

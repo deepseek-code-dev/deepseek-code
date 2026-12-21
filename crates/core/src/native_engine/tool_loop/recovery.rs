@@ -11,6 +11,7 @@ pub(super) enum Fault {
     SharedService,
     VaultLocked,
     VaultContext,
+    VaultWorker,
     VaultTurn,
     OutcomeUnknown,
     BrowserBusy,
@@ -19,11 +20,16 @@ pub(super) enum Fault {
 }
 
 impl Fault {
+    fn is_vault_context(self) -> bool {
+        matches!(self, Self::VaultContext | Self::VaultWorker)
+    }
+
     pub(super) fn code(self) -> &'static str {
         match self {
             Self::SharedService => "PROTECTED_BROWSER_SERVICE",
             Self::VaultLocked => "VAULT_LOCKED",
             Self::VaultContext => "VAULT_CONTEXT_UNAVAILABLE",
+            Self::VaultWorker => "VAULT_WORKER_ROUTE",
             Self::VaultTurn => "VAULT_NEEDS_USER_MESSAGE",
             Self::OutcomeUnknown => "OUTCOME_UNKNOWN",
             Self::BrowserBusy => "BROWSER_BUSY",
@@ -36,7 +42,8 @@ impl Fault {
         match self {
             Self::SharedService => "Other sessions use the shared Browser service, so it stays running.",
             Self::VaultLocked => "The local Vault is locked.",
-            Self::VaultContext => "No Vault access in this call; lock state unknown. The Vault locks itself when dcl is updated or the computer restarts.",
+            Self::VaultContext => "No authorized foreground Vault capability for this call; lock state unknown.",
+            Self::VaultWorker => "This turn runs in a worker without the terminal's Vault capability; lock state unknown.",
             Self::VaultTurn => "The Vault is unlocked, but the user did not start this turn (a finished task or a schedule did), so it cannot use the Vault.",
             Self::OutcomeUnknown => "Prior Browser outcome unknown; inspect the bound page first.",
             Self::BrowserBusy => "A Browser controller is busy.",
@@ -49,7 +56,7 @@ impl Fault {
         match self {
             Self::SharedService => "Do not stop or restart the shared Browser service unless this session started it. No restart is needed to change the profile or display: in Browser, run `await browserUse.close({}); await browserUse.start({profile: \"NAME\"})`. When the user asks to close the browser, use `browserUse.close({closeBrowser: true})`. For a service this session started, run `dsb server stop` or `dsb server restart` without `--force`; dsb refuses while tasks are active, so close your own tasks first. If a service you did not start is stuck, start your own on another port (`dsb server start --port N`). Leave other controllers and profiles intact.",
             Self::VaultLocked => "Ask the user to unlock /vault locally before retrying. Stop Vault-dependent operations and wait for the user. Do not create a temporary Vault or run unrelated diagnostics. Never request plaintext credentials or switch shells to bypass the lock.",
-            Self::VaultContext => "Use an authorized local foreground Brush call or Browser args. If already in the foreground, tell the user that the Vault could not be read, and ask them to unlock it with /vault and then send the message again. Stop Vault-dependent operations and wait for the user. Do not create a temporary Vault or run unrelated diagnostics. Do not disable the sandbox, switch to a PTY, or ask for secrets.",
+            Self::VaultContext | Self::VaultWorker => "Stop Vault-dependent operations and wait for the user. If the user already unlocked, report the access problem without asking again. Otherwise have them check /vault once in the same local terminal and submit a direct prompt. Do not bypass permissions, create a temporary Vault or ask for secrets.",
             Self::VaultTurn => "Do not ask the user to unlock the Vault: it is unlocked. Finish the work that does not need it, then ask the user to send any message here, such as \"continue\"; the Vault works in that turn. Do not create a temporary Vault, run unrelated diagnostics or ask for secrets.",
             Self::OutcomeUnknown => "The previous Browser action may have completed. Do not resubmit. Check the bound page with Browser({\"code\":\"return await page.evaluate(() => location.origin)\",\"ensure_page\":false}), then verify the business result without exposing secrets.",
             Self::BrowserBusy => "The Browser controller is busy. Check the existing task and wait for its owner; do not force a restart or replay a submission.",
@@ -471,6 +478,23 @@ impl ToolLoopExecutor {
         if self.recovery.pending.remove(&Fault::VaultContext) {
             self.recovery.pending.insert(self.vault_context_fault());
         }
+        // Only trust host reminders, never user messages or shell output. A fresh
+        // user turn resets Recovery but can still be routed to the same worker.
+        let context_seen = self.recovery.pending.iter().any(|f| f.is_vault_context())
+            && self.turn_context.iter().any(|entry| {
+                entry.blocks.iter().any(|block| {
+                    block
+                        .lines()
+                        .any(|line| line == Fault::VaultContext.guidance())
+                })
+            });
+        let advice = |fault: &Fault| {
+            if context_seen && fault.is_vault_context() {
+                "Vault access is still unavailable. Report the route or missing capability and stop Vault-dependent work. Do not ask for another unlock, retry, bypass permissions or request secrets."
+            } else {
+                fault.guidance()
+            }
+        };
         let route = self.task_route(iteration, queued);
         let state = &mut self.recovery;
         state.retry_reserved.clear();
@@ -491,7 +515,7 @@ impl ToolLoopExecutor {
         state.ran = false;
         let pending = std::mem::take(&mut state.pending);
         if state.blocked_batches >= 3 {
-            let reason = pending.first().map(|f| f.guidance()).unwrap_or_default();
+            let reason = pending.first().map(advice).unwrap_or_default();
             anyhow::bail!("Stopped after three blocked tool batches without progress. {reason}");
         }
         let previous = std::mem::replace(&mut state.previous, pending.clone());
@@ -500,7 +524,9 @@ impl ToolLoopExecutor {
             if previous.contains(fault) {
                 continue;
             }
-            let text = if *fault == Fault::Ssh {
+            let text = if fault.is_vault_context() {
+                format!("{}\n{}", fault.reason(), advice(fault))
+            } else if *fault == Fault::Ssh {
                 let Some(hint) = self.route_hint(Route::Ssh, tools) else {
                     continue;
                 };

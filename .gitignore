@@ -87,6 +87,7 @@ opencode.json.backup.*
 /.atomcode/
 
 # Local agent notes and collaboration artifacts
+**/.agents/deepseek-code.local.json
 /.agents/experience/dsb-zeroomega-profile-not-loaded.md
 /deepseek-code-collaboration/
 

@@ -988,6 +988,7 @@ async fn running_responses_turn_uses_native_compaction_before_local_truncation()
         serde_json::from_slice(&std::fs::read(records.join("compaction-0001.json")).unwrap())
             .unwrap();
     assert_eq!(compact["trigger"], "auto");
+    assert_eq!(compact["source"], "threshold");
     assert_eq!(compact["completed"], true);
     assert_eq!(
         compact["before_estimate_basis"],
@@ -1259,6 +1260,29 @@ async fn check_native_retry(fault: CompactFault, statuses: &[Option<u16>], nativ
     }
 
     let records = data.join("diagnostics/request-records").join(&f.id);
+    let record: Value =
+        serde_json::from_slice(&std::fs::read(records.join("compaction-0001.json")).unwrap())
+            .unwrap();
+    let failures = record["native_failures"].as_array().unwrap();
+    assert_eq!(failures.len(), statuses.len() - usize::from(native));
+    for (i, failure) in failures.iter().enumerate() {
+        assert_eq!(failure["attempt"], i + 1);
+        assert_eq!(failure["timeout"], false);
+        assert_eq!(failure["http_status"], json!(statuses[i]));
+        assert_eq!(failure["retry"], i + 1 < statuses.len());
+        let (stage, reason) = match (statuses[i], i) {
+            (Some(503), _) => ("response", "http_status"),
+            (None, 0) => ("send", "early_transient_transport"),
+            (None, _) => ("send", "attempt_limit"),
+            _ => unreachable!(),
+        };
+        assert_eq!(failure["stage"], stage);
+        assert_eq!(failure["reason"], reason);
+    }
+    assert_eq!(
+        record["request_timings"].as_array().unwrap().len(),
+        requests.len()
+    );
     let mut attempts: Vec<Value> = std::fs::read_dir(records)
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -1304,6 +1328,12 @@ async fn native_retry_skips_the_full_request_timeout() {
     use tokio::time::{advance, pause, resume, timeout, Duration};
 
     let f = fixture(2).await;
+    let data = f.dir.path().join("data");
+    deepseek_code_core::data_layout::write_config_file(
+        data.join("config/settings.json"),
+        r#"{"requestRecording":{"enabled":true}}"#,
+    )
+    .unwrap();
     let mut request = Box::pin(compaction::compact(
         &f.engine,
         &f.store.db,
@@ -1329,6 +1359,18 @@ async fn native_retry_skips_the_full_request_timeout() {
     assert_eq!(requests.len(), 2);
     assert!(requests[0].get("stream").is_none());
     assert_eq!(requests[1]["stream"], true);
+    let path = data
+        .join("diagnostics/request-records")
+        .join(&f.id)
+        .join("compaction-0001.json");
+    let record: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let failures = record["native_failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["stage"], "send");
+    assert_eq!(failures[0]["timeout"], true);
+    assert_eq!(failures[0]["retry"], false);
+    assert_eq!(failures[0]["reason"], "retry_window_elapsed");
+    assert!(failures[0]["elapsed_ms"].as_u64().unwrap() >= 600_000);
 }
 
 #[tokio::test]

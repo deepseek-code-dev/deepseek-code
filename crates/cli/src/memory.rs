@@ -80,19 +80,6 @@ pub async fn run(
         MemoryCommands::Files {
             session,
             project,
-            action: crate::args::FileMemoryCommands::Rebind { project_path, confirm },
-        } => {
-            let session = session.as_deref().filter(|_| project.is_none())
-                .ok_or_else(|| anyhow::anyhow!("Memory rebind requires --session ID"))?;
-            let path = std::env::current_dir()?.join(project_path);
-            let result = deepseek_code_core::services::memory_files::rebind_session(
-                &crate::services::context(paths)?, session, &path, confirm.as_deref(),
-            )?;
-            crate::services::print(&result)
-        }
-        MemoryCommands::Files {
-            session,
-            project,
             action,
         } => {
             use crate::args::FileMemoryCommands;
@@ -107,13 +94,14 @@ pub async fn run(
                     },
                 )?
             } else {
-                FileMemory::workspace(
-                    &context,
-                    &cli.path.clone().unwrap_or(std::env::current_dir()?),
-                )?
+                let root = cli.path.clone().unwrap_or(std::env::current_dir()?);
+                if matches!(action, FileMemoryCommands::Put { .. }) {
+                    FileMemory::workspace(&context, &root)?
+                } else {
+                    FileMemory::existing_workspace(&context, &root)?
+                }
             };
             let result = match action {
-                FileMemoryCommands::Rebind { .. } => unreachable!(),
                 FileMemoryCommands::Repair { confirm } => {
                     memory.repair_catalog(confirm.as_deref())?
                 }
@@ -208,22 +196,12 @@ mod tests {
         crate::args::Cli::parse_from(["dcl", "--print"])
     }
 
-    #[tokio::test]
-    async fn rebind_requires_an_explicit_session_and_project_path() {
-        use crate::args::{Cli, Commands};
-        let dir = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths::new(dir.path().to_owned()).unwrap();
-        for selector in [vec![], vec!["--project", "project"]] {
-            let mut args = vec!["dcl", "memory", "files"];
-            args.extend(selector);
-            args.extend(["rebind", "--project-path", "."]);
-            let cli = Cli::try_parse_from(args).unwrap();
-            let Some(Commands::Memory { action }) = &cli.command else { panic!("expected memory command") };
-            let err = run(&cli, &paths, action).await.unwrap_err();
-            assert!(err.to_string().contains("requires --session"));
-        }
-        assert!(Cli::try_parse_from(["dcl", "memory", "files", "--session", "s", "rebind"]).is_err());
-        assert!(Cli::try_parse_from(["dcl", "memory", "files", "--session", "s", "rebind", "--project-path", ".", "--confirm", "token"]).is_ok());
+    #[test]
+    fn file_memory_rejects_path_rebinding() {
+        assert!(crate::args::Cli::try_parse_from([
+            "dcl", "memory", "files", "--session", "s", "rebind", "--project-path", "."
+        ])
+        .is_err());
     }
 
     #[tokio::test]
@@ -269,6 +247,14 @@ mod tests {
             project: None,
             action,
         };
+        assert!(run(
+            &cli,
+            &paths,
+            &files(FileMemoryCommands::List { query: None })
+        )
+        .await
+        .is_err());
+        assert_eq!(std::fs::read_dir(&workspace).unwrap().count(), 0);
         run(
             &cli,
             &paths,

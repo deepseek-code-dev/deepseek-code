@@ -190,6 +190,26 @@ impl SessionRepository<'_> {
             .transpose()?
             .flatten())
     }
+    /// Consume a one-shot setting only once, even if two frontends detach together.
+    pub(crate) fn take_preference<T: serde::de::DeserializeOwned>(
+        &self,
+        key: super::settings::Setting<T>,
+    ) -> Result<Option<T>> {
+        let name = self.preference_key(&key)?;
+        // The ordinary end of a turn should not need the writer.
+        if self.read(|c, _| super::state::local(c, &name))?.is_none() {
+            return Ok(None);
+        }
+        self.write("consume session preference", |c, _| {
+            let Some(raw) = super::state::local(c, &name)? else {
+                return Ok(None);
+            };
+            let value = serde_json::from_str(&raw)?;
+            c.execute("DELETE FROM deepseek_code_peripheral_settings WHERE key=?1", [&name])?;
+            Ok(value)
+        })
+    }
+
     pub fn set_preference<T: serde::Serialize>(
         &self,
         key: super::settings::Setting<T>,

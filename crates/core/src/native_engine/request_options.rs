@@ -71,7 +71,7 @@ pub struct RequestOptions {
     pub model_request_id: Option<String>,
     pub(crate) compaction_record: Option<(
         std::path::PathBuf,
-        std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
+        super::request_recording::SharedProgress,
     )>,
 }
 

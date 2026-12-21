@@ -262,7 +262,7 @@ mod tests {
                 .map(|f| f.path)
                 .collect::<Vec<_>>(),
         )?;
-        assert_ne!(repaired.project_id, project.id);
+        assert_eq!(repaired.project_id, project.id);
         let prepared = crate::worktree::session::prepare(&source, None, false)?;
         shard.delete()?;
         stores.create_code_session(&extra, "model", "provider", &id)?;

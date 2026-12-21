@@ -1,5 +1,5 @@
 // Unified single-database schema (all tables prefixed with deepseek_code_).
-pub const SCHEMA_SQL: &str = r#"
+pub const SCHEMA_SQL: &str = concat!(r#"
 CREATE TABLE IF NOT EXISTS deepseek_code_always_allow_rules (
     id TEXT PRIMARY KEY,
     rule_pattern TEXT NOT NULL,
@@ -310,7 +310,8 @@ CREATE TABLE IF NOT EXISTS deepseek_code_projects (
     workspace_path TEXT,
     is_archived INTEGER DEFAULT 0,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    root_identity TEXT
 );
 
 CREATE TABLE IF NOT EXISTS deepseek_code_request_blobs (
@@ -789,7 +790,7 @@ BEGIN
     INSERT INTO deepseek_code_conversation_binding_generations VALUES (NEW.id, 1)
     ON CONFLICT(conversation_id) DO UPDATE SET generation = generation + 1;
 END;
-"#;
+"#, include_str!("session_store/global_v23.sql"));
 
 #[cfg(test)]
 #[path = "activity_tests.rs"]

@@ -3,7 +3,7 @@
 use super::{xml, FileMemory};
 use crate::db::session_store::{settings::Setting, SessionDb};
 use crate::services::turn_context::Entry;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -358,6 +358,7 @@ impl Admission {
     pub(crate) fn starting(
         stores: &crate::db::session_store::Stores,
         roots: &[std::path::PathBuf],
+        project_id: Option<&str>,
         owner: &str,
         session_id: &str,
         session_dir: PathBuf,
@@ -367,7 +368,7 @@ impl Admission {
         let scope = if super::private_roots(roots) {
             super::MemoryScope::private(owner)?
         } else {
-            super::MemoryScope::project(roots, true)?
+            super::MemoryScope::project(project_id.context("Missing memory project ID")?)?
         };
         let (config, memory) = match creation_config {
             Some(config) => (

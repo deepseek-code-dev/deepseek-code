@@ -223,6 +223,42 @@ async fn bash_coaching_is_a_separate_reminder_on_both_protocols() {
 }
 
 #[tokio::test]
+async fn bash_coaching_missing_path_only_after_failed_stderr() {
+    crate::config::OrchestrationConfig::init_global().unwrap();
+    fn respond(format: &str, index: usize) -> String {
+        let commands = [
+            "echo 'No such file or directory'; false",
+            "echo 'No such file or directory' >&2",
+            "echo 'Permission denied' >&2; false",
+            "echo 'No such file or directory' >&2; false",
+            "true",
+        ];
+        let call = commands.get(index).map(|command| {
+            (
+                format!("path-{index}"),
+                "Bash",
+                json!({"command":command,"shell":"bash"}).to_string(),
+            )
+        });
+        scripted(format, call)
+    }
+    for format in ["openai", "anthropic"] {
+        let requests = run_turn(format, "Check paths", respond).await;
+        assert_eq!(requests.len(), 6);
+        for (index, request) in requests.iter().enumerate() {
+            let (results, notices) = tool_results_and_reminders(format, request);
+            let hint = crate::tools::background_shell::MISSING_PATH_NOTICE;
+            assert!(!results.iter().any(|text| text.contains(hint)));
+            assert_eq!(
+                notices.iter().filter(|text| text.contains(hint)).count(),
+                usize::from(index >= 4),
+                "{format} request {index}: {notices:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn recovery_advises_before_ssh_and_redirects_after_compound_shell_failure() {
     crate::config::OrchestrationConfig::init_global().unwrap();
     fn respond(format: &str, index: usize) -> String {
@@ -260,11 +296,18 @@ async fn recovery_advises_before_ssh_and_redirects_after_compound_shell_failure(
         let (results, notices) = tool_results_and_reminders(format, &requests[1]);
         assert_eq!(results.len(), 1);
         assert!(!results[0].contains("saved profiles"));
-        assert_eq!(notices.len(), first.len() + 1);
-        assert!(notices
-            .last()
-            .unwrap()
-            .contains("shell command using ssh failed"));
+        let path_hints = notices
+            .iter()
+            .filter(|text| text.contains(crate::tools::background_shell::MISSING_PATH_NOTICE))
+            .count();
+        assert_eq!(
+            path_hints,
+            usize::from(results[0].contains("No such file or directory"))
+        );
+        assert_eq!(notices.len(), first.len() + 1 + path_hints);
+        assert!(notices[first.len()..]
+            .iter()
+            .any(|text| text.contains("shell command using ssh failed")));
         let (results, notices) = tool_results_and_reminders(format, &requests[3]);
         assert!(results.last().unwrap().contains("connections"));
         assert_eq!(

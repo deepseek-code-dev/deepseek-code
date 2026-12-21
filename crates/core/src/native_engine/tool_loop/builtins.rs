@@ -574,17 +574,6 @@ impl ToolLoopExecutor {
             let run = Box::pin(backend.execute(root, session, tool_input));
             return crate::tools::vault::scope(vault, run).await.map(Value::String);
         }
-        if tool_name == "DeepSeekCode" {
-            if let Some(parent) = self.conv_id.as_deref() {
-                let root = self
-                    .search_config_path
-                    .as_deref()
-                    .and_then(crate::data_layout::data_root_of)
-                    .ok_or_else(|| anyhow!("Runtime directory is unavailable"))?;
-                let context = crate::services::session_messages::context(root)?;
-                crate::native_engine::child_session::check_delegated_memory(&context, parent)?;
-            }
-        }
         if tool_name == "WebFetch" && tool_input.get("urls").is_some() {
             return self
                 .run_web_fetch_batch(tool_input, tool_use_id.unwrap_or_default(), cwd)

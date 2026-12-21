@@ -1330,6 +1330,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
     let mut resumed_missing: Option<session::MissingWorkspace> = None;
     let resumed = if let Some(id) = &cli.resume {
         let store = SessionStore::new(paths.open_database()?);
+        store.db.reconnect_workspace(&std::env::current_dir()?, Some(id))?;
         if interactive_resume {
             let (_, row, workspace) = store
                 .db
@@ -1356,9 +1357,11 @@ async fn run(cli: &mut Cli) -> Result<()> {
             )
         }
     } else if cli.continue_session {
+        let store = SessionStore::new(paths.open_database()?);
+        let cwd = std::env::current_dir()?;
+        store.db.reconnect_workspace(&cwd, None)?;
         Some(
-            SessionStore::new(paths.open_database()?)
-                .latest(&std::env::current_dir()?)?
+            store.latest(&cwd)?
                 .context("No resumable Code session in this directory")?,
         )
     } else {
@@ -1438,9 +1441,6 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 .await?;
             for warning in result.warnings {
                 eprintln!("SessionStart hook: {warning}");
-            }
-            if resumed.is_some() {
-                repl::show_memory_warning(&context, &id)?;
             }
             Ok::<(), anyhow::Error>(())
         };
@@ -1726,8 +1726,6 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 };
                 repl::show_resumed(&session, display)?;
             }
-        } else if resumed.is_some() {
-            repl::show_memory_warning(&session.hook_service_context(), &session.id)?;
         }
         if session.is_missing_workspace() && !prompt.trim().is_empty() {
             command_eprintln!("{}", session.missing_workspace_notice("the prompt"));
@@ -1738,7 +1736,8 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 command_eprintln!("{}", session.missing_workspace_notice("/continue"));
             } else {
                 command_eprintln!("\n● Restart complete; continuing this session.");
-                if let Err(error) = Box::pin(background_commands::handle(cli, "/continue", "", TurnOrigin::Continuation, &paths, &mut session, &mut input)).await {
+                let origin = if cli.restart_goal_id.is_some() { TurnOrigin::GoalContinuation } else { TurnOrigin::Continuation };
+                if let Err(error) = Box::pin(background_commands::handle(cli, "/continue", "", origin, &paths, &mut session, &mut input)).await {
                     report_error(error)?;
                 }
             }
@@ -1949,7 +1948,10 @@ async fn run(cli: &mut Cli) -> Result<()> {
                         restart_launch = Some((launch, request));
                         break 'repl;
                     }
-                    Err(error) => command_eprintln!("Relaunch did not apply: {error:#}"),
+                    Err(error) => {
+                        session.hold_automatic_wake();
+                        command_eprintln!("Relaunch did not apply: {error:#}");
+                    }
                 }
             }
             if observing && !observe_announced {
@@ -3050,7 +3052,10 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 observing_exit |= leaving_observing_session(&session, observe_announced, observe_state);
                 use deepseek_code_core::services::restart_requests::Request;
                 let request = if argument == "--continue" {
-                    Request::Continue { reason: String::new() }
+                    Request::Continue {
+                        reason: String::new(),
+                        goal_id: deepseek_code_core::services::session_goals::active(&session.store.db, &session.id)?.map(|g| g.id),
+                    }
                 } else {
                     Request::Wait(String::new())
                 };
@@ -3222,7 +3227,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 eprintln!("Restarting dcl ({reason})...");
             }
         }
-        return restart::relaunch(launch.with_auto_continue(matches!(request, Request::Continue { .. })));
+        return restart::relaunch(launch.with_request(request));
     }
     // A completed single turn already wrote its terminal result. Shutdown may
     // still fail, but stdout must not acquire a second result record.

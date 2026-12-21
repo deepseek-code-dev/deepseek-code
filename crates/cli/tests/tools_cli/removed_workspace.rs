@@ -3,12 +3,12 @@ use super::*;
 
 #[cfg(unix)]
 async fn check_recovery(protocol: &'static str, saved_cwd: bool) {
-    // Remove only empty test-owned directories. With no cd, even the shell's
+    // Remove only the fixture's generated marker and empty directories. With no cd, even the shell's
     // own cwd is gone, and the nearest surviving ancestor is two levels up.
     let command = if saved_cwd {
-        r#"here=$PWD; cd ../../checkout && rmdir "$here" "${here%/*}""#
+        r#"here=$PWD; cd ../../checkout && rm "$here/.agents/deepseek-code.local.json" && rmdir "$here/.agents" "$here" "${here%/*}""#
     } else {
-        r#"here=$PWD; rmdir "$here" "${here%/*}""#
+        r#"here=$PWD; rm .agents/deepseek-code.local.json && rmdir .agents "$here" "${here%/*}""#
     };
     let (mock, base, _server) = serve(
         protocol,

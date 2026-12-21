@@ -578,19 +578,19 @@ cargo test --locked -p deepseek-code-cli --bin dcl -- monitor_events_are_queued_
 
 #### 文件记忆（独立 core 模块）
 
-- 在普通目录启动会话后，原地 `git clone` 或 `git init`。同轮工具续请求和 `--resume` 都应继续读写原目录的记忆；在同一目录另开会话则使用 Git 仓库的记忆，不复制旧条目。若 Git 公共目录位于工作区外，或已绑定 Git 的会话失去 `.git`，仍应要求显式重绑。见 core `file_memory_in_place_clone`、`file_memory_does_not_accept_a_git_directory_outside_the_bound_root` 和 CLI `tools_cli` 的 `memory_files::git_init_keeps_original_memory_on_resume_but_new_session_uses_git`。
-- **项目记忆暂停不等于会话只读。** 用 `cargo test --locked -p deepseek-code-cli --test worker_sessions prompt_submit_stability::memory_scope_resume::` 验证：原 Git 根变成含两个子仓库的普通目录后，`/resume ID` 仍能显示历史、提交新消息并在目标会话收到回复；`--print --resume ID` 只将警告写入 stderr，模型错误仍返回失败。检查实际模型请求保留历史问答，但不含旧项目、父目录或子仓库的索引。
-- 要改用某个受信任目录，先预览 `dcl memory files --session ID rebind --project-path PATH`，核对路径后在同一命令追加 `--confirm TOKEN`。运行 core 的 `services::memory_files::rebind::tests`：预览不写绑定，确认只改本会话的项目记忆，不切换工作目录、不复制笔记；错误确认码、越界目录和指向外部的 Git 元数据均不能重绑。
+- `cargo test --locked -p deepseek-code-core --lib -- db::project_repo::identity:: session_workspace:: session_trust::`：项目主目录 `.agents/deepseek-code.local.json` 的 UUID 与数据库、记忆目录名一致。只读根和无标记的链接工作树只记录本机目录身份。检查同盘移动、复制、替换、伪造、链接、并发首次打开和多路径信任。文件本身不能授予权限。`/add-dir`、`--add-dir` 与 `sessions trust` 不能扩大其他会话的权限或换项目 ID。
+- 在普通目录启动会话后原地 `git init`、迁移或移除 Git 元数据。同轮、恢复和新会话仍使用同一项目记忆；独立子仓库不继承。见 core `file_memory_git_metadata_cannot_redirect_project_memory`、`file_memory_project_id_survives_trusted_folder_changes` 和 CLI `tools_cli` 的 `memory_files::git_init_keeps_project_memory_on_resume_and_in_new_sessions`。不再提供按路径重绑记忆的 `rebind`，也不自动读取旧的路径哈希目录。
+- `cargo test --locked -p deepseek-code-cli --test worker_sessions prompt_submit_stability::memory_scope_resume::`：原 Git 根变成含两个子仓库的普通目录后，`/resume ID` 仍能显示历史、提交新消息并收到回复；`--print --resume ID` 的模型错误仍返回失败。检查请求包含原项目索引，不包含子仓库索引，不提示重绑。
 
 修改 `crates/core/src/memory/files/` 后运行 `cargo test --locked -j 2 -p deepseek-code-core --lib memory::files::tests:: -- --nocapture`，并运行现有 `cargo test --locked -j 2 -p deepseek-code-core --test agent_memory -- memory_transfer:: dream::`、`cargo test --locked -j 2 -p deepseek-code-cli --test tools_cli peripheral::`。构建/测试命令使用任务指定的 run_checked.py 和共享 Cargo 队列；保留完整日志、真实退出码、实际测试名和数量。
 
-- `scope_git_common_directory_shares_worktrees_and_subdirectories`：临时 Git 元数据夹具，只读 rev-parse；同仓库 worktree/子目录同 key，不同 clone 不同 key。`scope_non_git_multi_root_private_and_trust_are_explicit` 覆盖非 Git、多根去重/排序与 trust，`default_home_and_empty_workspace_use_persistent_private_owner` 覆盖默认 Home/空工作区及 owner 隔离；Unix 另测非 UTF-8 路径无 lossy 碰撞。
+- `scope_uses_project_id_and_rejects_paths_and_private_aliases` 检查项目 ID 与私有命名空间隔离；`file_memory_home_is_private_and_owned_children_share_it` 覆盖 Home 的会话私有归属及受托子会话继承。受管工作树沿用原项目 ID。
 - `format_*` 与 `external_bad_files_are_retained_diagnosed_and_not_indexed`：中英文、四类/必填字段、Why/How、重复 YAML key、alias/tag、深度/大小/编码、凭据；坏文件留在磁盘且不进索引。
 - `two_processes_racing_one_hash_yield_one_success_and_one_conflict`：两个真实子进程先读同一 hash，再由屏障同时放行，断言恰好 1 success/1 Conflict 和最终 generation。`cross_process_lock_times_out_and_cancellation_does_not_write` 另验真实进程锁和取消。
 - `process_crashes_at_each_commit_boundary_recover_consistent_index_and_generation`：暂存、journal、正文、索引、catalog、generation、清理七个边界使真实子进程不运行析构直接退出，重开核对内容/索引/generation 和重复恢复幂等；另测删除恢复、外部冲突和 journal checksum 损坏不覆盖。
 - `index_*` 与 `external_body_only_changes_invalidate_generation_without_rewriting_index`：索引自动修复/CAS/不能隐藏文件，200 行、25 KiB、4096 tokens 独立限额，整行截断与省略数；仅正文变化同样使 generation 失效。
 - Unix 运行 `symlink_files_and_directory_swaps_never_follow_outside_targets`、`symlink_in_state_or_project_parent_is_rejected_before_creation`、`hardlinks_are_never_read_modified_or_deleted_by_the_store` 和路径穿越/设备名用例。
-- Windows CI 预期运行同一测试过滤及 `windows_reparse_points_are_rejected_and_pinned_directories_cannot_be_swapped`、`windows_directory_reparse_point_is_not_a_managed_project_root`、`windows_junction_is_rejected_before_any_external_file_is_created`、`windows_canonical_path_case_aliases_have_one_scope`；符号链接用例要求 Developer Mode/创建符号链接权限，不能无声跳过。Linux 结果不构成 Windows 测试通过。
+- Windows CI 预期运行同一测试过滤及 `windows_reparse_points_are_rejected_and_pinned_directories_cannot_be_swapped`、`windows_directory_reparse_point_is_not_a_managed_project_root`、`windows_junction_is_rejected_before_any_external_file_is_created`；符号链接用例要求 Developer Mode/创建符号链接权限，不能无声跳过。Linux 结果不构成 Windows 测试通过。
 - P1 未切换旧 SQLite 后端，不把上述存储层测试当成模型权限、自动召回、CLI picker 或 Desktop/WebView2 验收；后续接入仍要执行本节原有 1–4 与 Desktop A。
 
 #### M3 常驻索引（替代逐消息正文召回）

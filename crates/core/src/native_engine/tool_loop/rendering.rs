@@ -1,6 +1,10 @@
 //! Turning the saved history into request messages for each protocol.
 use super::*;
 
+mod goal;
+pub(super) use goal::goal_update;
+use goal::{host_message, GOAL_ANCHOR};
+
 fn compact_now(percent: u64, used: u64, window: u64, limit: &str) -> String {
     format!("<system-reminder>\nEstimated context-window usage is now {percent}% ({used}/{window} tokens), reaching the {limit} compaction threshold.\n\nCall `CompactContext` once now. Set `keep` to a concise description of what compaction must preserve: the user's current goal and constraints, completed and pending work, key decisions, relevant file paths, verification results and unresolved failures, and the next steps.\n\nCompaction runs immediately after this tool batch. Continue the current task from the summary without waiting for user input. If the call fails or is refused, do not retry in a loop.\n</system-reminder>")
 }
@@ -154,6 +158,9 @@ impl ToolLoopExecutor {
             }
             _ => Ok(()),
         };
+        if entry.skill.is_some() && entry.blocks.is_empty() {
+            entry.key = crate::services::turn_context::live_skill_key(&self.messages);
+        }
         self.turn_context.push(entry);
         saved
     }
@@ -273,15 +280,15 @@ impl ToolLoopExecutor {
         &self,
         messages: &[Value],
         built: Vec<M>,
-        push: impl Fn(&mut Vec<M>, String),
+        goals: bool,
+        push: impl Fn(&mut Vec<M>, String, bool),
     ) -> Vec<M> {
-        use crate::services::turn_context::{
-            anchored_blocks, user_anchor, AFTER_CALL, AFTER_DELIVERY, AFTER_MESSAGE,
-        };
+        use crate::services::turn_context::{user_anchor, AFTER_CALL, AFTER_DELIVERY, AFTER_MESSAGE};
         if !self.turn_context.iter().any(|entry| {
             entry.key.starts_with(AFTER_CALL)
                 || entry.key.starts_with(AFTER_MESSAGE)
                 || entry.key.starts_with(AFTER_DELIVERY)
+                || (goals && entry.key.starts_with(GOAL_ANCHOR))
         }) {
             return built;
         }
@@ -313,8 +320,8 @@ impl ToolLoopExecutor {
                 keys.push(key);
             }
             for key in &keys {
-                for block in anchored_blocks(&self.turn_context, key) {
-                    push(&mut out, block.clone());
+                for (block, goal) in self.host_blocks(key, goals) {
+                    push(&mut out, block, goal);
                 }
             }
         }
@@ -545,7 +552,7 @@ impl ToolLoopExecutor {
                 })
             })
             .collect();
-        Ok(self.replay_anchored(messages, built, |window, text| {
+        Ok(self.replay_anchored(messages, built, false, |window, text, _| {
             append_anthropic_user_reminder(window, text)
         }))
     }
@@ -687,8 +694,9 @@ impl ToolLoopExecutor {
                 })
             })
             .collect();
-        let mut built = self.replay_anchored(messages, built, |window, text| {
-            window.push(openai_user_text(text))
+        let goals = separate_parts && self.standalone_frontend;
+        let mut built = self.replay_anchored(messages, built, goals, |window, text, goal| {
+            window.push(host_message(text, goal))
         });
         // Responses replays the compact window verbatim and ignores the display
         // text of its boundary row. A compact-time session reminder goes before
@@ -717,12 +725,8 @@ impl ToolLoopExecutor {
             // this block; every later request repeats it there.
             if let Some(id) = messages[0]["id"].as_str() {
                 let key = format!("{}{id}", crate::services::turn_context::AFTER_BOUNDARY);
-                let cues: Vec<_> =
-                    crate::services::turn_context::anchored_blocks(&self.turn_context, &key)
-                        .cloned()
-                        .collect();
-                for (offset, cue) in cues.into_iter().enumerate() {
-                    built.insert(next + offset, openai_user_text(cue));
+                for (offset, (cue, goal)) in self.host_blocks(&key, goals).enumerate() {
+                    built.insert(next + offset, host_message(cue, goal));
                 }
             }
         }

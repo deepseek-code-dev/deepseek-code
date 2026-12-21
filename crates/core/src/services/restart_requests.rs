@@ -9,7 +9,11 @@ use serde_json::json;
 #[serde(untagged)]
 pub enum Request {
     Wait(String),
-    Continue { reason: String },
+    Continue {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goal_id: Option<String>,
+    },
 }
 
 pub fn definition() -> ToolDefinition {
@@ -50,6 +54,7 @@ pub fn request(
     let stored = if auto_continue {
         Request::Continue {
             reason: note.to_owned(),
+            goal_id: super::session_goals::active(db, session)?.map(|goal| goal.id),
         }
     } else {
         Request::Wait(note.to_owned())
@@ -68,12 +73,8 @@ pub fn take(
     db: &impl crate::db::session_store::SessionAccess,
     session: &str,
 ) -> Result<Option<Request>> {
-    let repo = db.select_session(session)?;
-    let pending = repo.preference(settings::RESTART_REQUEST)?;
-    if pending.is_some() {
-        repo.set_preference(settings::RESTART_REQUEST, None)?;
-    }
-    Ok(pending)
+    db.select_session(session)?
+        .take_preference(settings::RESTART_REQUEST)
 }
 
 #[cfg(test)]
@@ -113,9 +114,31 @@ mod tests {
         assert_eq!(
             take(&*stores, &id).unwrap(),
             Some(Request::Continue {
-                reason: String::new()
+                reason: String::new(),
+                goal_id: None,
             })
         );
         assert_eq!(take(&*stores, &id).unwrap(), None);
+        let goal = crate::services::session_goals::set(&*stores, &id, "verify upgrade").unwrap();
+        request(&*stores, &id, None, true).unwrap();
+        assert_eq!(
+            take(&*stores, &id).unwrap(),
+            Some(Request::Continue {
+                reason: String::new(),
+                goal_id: Some(goal.id),
+            })
+        );
+        assert_eq!(take(&*stores, &id).unwrap(), None);
+
+        request(&*stores, &id, None, true).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let claim = || {
+                barrier.wait();
+                take(&*stores, &id).unwrap().is_some()
+            };
+            let peer = scope.spawn(claim);
+            assert_ne!(claim(), peer.join().unwrap());
+        });
     }
 }

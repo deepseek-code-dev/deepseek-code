@@ -988,6 +988,19 @@ async fn a_truncated_merge_splits_at_the_configured_budget_and_reports_its_own_s
         assert_eq!(compact["request_sequences"], json!([1, 2, 3, 4, 5, 6, 7]));
         assert_eq!(compact["completed"], true);
         assert_eq!(compact["trigger"], "manual");
+        assert_eq!(compact["source"], "manual");
+        let timings = compact["request_timings"].as_array().unwrap();
+        assert_eq!(timings.len(), records.len());
+        let mut totals = std::collections::BTreeMap::<&str, u64>::new();
+        for (timing, meta) in timings.iter().zip(&records) {
+            assert_eq!(timing["sequence"], meta["sequence"]);
+            assert_eq!(timing["stage"], meta["compaction_stage"]);
+            assert_eq!(timing["label"], meta["compaction_label"]);
+            assert_eq!(timing["duration_ms"], meta["duration_ms"]);
+            let stage = meta["compaction_stage"].as_str().unwrap();
+            *totals.entry(stage).or_default() += meta["duration_ms"].as_u64().unwrap();
+        }
+        assert_eq!(compact["stage_request_ms"], json!(totals));
     }
 }
 

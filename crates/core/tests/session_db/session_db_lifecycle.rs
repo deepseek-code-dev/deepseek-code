@@ -1531,7 +1531,7 @@ fn tester_v21_upgrade_preserves_evidence() -> Result<()> {
         assert!(tasks.events("old")?[0].processed);
         assert_eq!(tasks.reports("old")?[0].report_id, "review");
         let db = global(tmp.path());
-        assert_eq!(query::<i64>(&db, "PRAGMA user_version"), 22);
+        assert_eq!(query::<i64>(&db, "PRAGMA user_version"), 23);
         assert_eq!(query::<i64>(&db, "SELECT count(*) FROM deepseek_code_sa_completion_evidence
             WHERE event_id='done' AND session_id='reviewer' AND incarnation='original-incarnation' AND content_revision=42"), 1);
         assert_eq!(

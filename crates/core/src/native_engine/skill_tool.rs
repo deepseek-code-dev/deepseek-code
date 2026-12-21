@@ -480,7 +480,8 @@ mod tests {
             },
             vec![json!({"role":"user","id":"original-id","content":"original"})], None, 128, tx,
             temp.path().display().to_string(), ReasoningMode::Standard,
-        ).with_search_config_path(paths.layout().config_file("config.json"));
+        ).with_search_config_path(paths.layout().config_file("config.json"))
+            .with_conv_id("restart".to_owned());
         let recall = json!({"skill":"check","mode":"recall"});
         std::fs::write(&path, "---\nname: check\n---\noriginal $ARGUMENTS")?;
         assert!(executor.execute_skill_tool(&recall).await.is_err());
@@ -490,7 +491,7 @@ mod tests {
         assert!(executor.execute_skill_tool(&recall).await.is_err());
         executor.messages = vec![
             json!({"role":"user","origin":"compaction","id":"cut1","content":"boundary"}),
-            json!({"role":"user","id":"repeated-id","content":"original"}),
+            json!({"role":"user","_delivery_id":"original-id","content":"original"}),
         ];
         for rule in [
             "disable-model-invocation: true",
@@ -508,12 +509,23 @@ mod tests {
         let restored = executor.execute_skill_tool(&recall).await?;
         assert_eq!(restored["instructions"], original["instructions"]);
         assert!(executor.execute_skill_tool(&recall).await.is_err());
+        // Reopen with the same carried notification and the complete result.
+        executor.turn_context = turn_context::load(&paths.data_dir, "restart")?;
+        assert_eq!(executor.turn_context.len(), 2);
+        assert_eq!(executor.turn_context[1].key, "message:original-id");
+        executor.messages.push(json!({"role":"tool","content":restored.to_string()}));
+        assert!(executor.execute_skill_tool(&recall).await.is_err());
         executor.messages.pop();
         executor.messages[0]["id"] = json!("cut2");
         assert_eq!(
             turn_context::compacted_skills(&executor.turn_context, &executor.messages).len(),
             1
         );
+        std::fs::remove_file(&path)?;
+        assert!(executor.execute_skill_tool(&recall).await.is_err());
+        std::fs::write(&path, "---\nname: check\n---\nnew !`echo do-not-run`")?;
+        assert_eq!(executor.execute_skill_tool(&recall).await?["instructions"], original["instructions"]);
+        assert!(executor.execute_skill_tool(&recall).await.is_err());
         assert!(events.try_recv().is_err());
         Ok(())
     }

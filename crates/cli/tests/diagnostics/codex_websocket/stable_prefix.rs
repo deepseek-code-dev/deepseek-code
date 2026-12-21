@@ -30,7 +30,7 @@ fn browser(index: usize) -> Vec<Value> {
 
 type Calls = Arc<Mutex<Vec<Value>>>;
 
-async fn dsb() -> (String, Calls) {
+async fn dsb(on_script: impl Fn(usize) + Clone + Send + Sync + 'static) -> (String, Calls) {
     let calls = Calls::default();
     let tasks = calls.clone();
     let seen = calls.clone();
@@ -55,7 +55,11 @@ async fn dsb() -> (String, Calls) {
         .route(
             "/playwright/command",
             post(move |Json(body): Json<Value>| async move {
-                seen.lock().unwrap().push(body);
+                let mut calls = seen.lock().unwrap();
+                if body["method"] == "run_script" {
+                    on_script(calls.iter().filter(|c| c["method"] == "run_script").count());
+                }
+                calls.push(body);
                 Json(json!({"ok":true,"data":{"result":"fixture-title"}}))
             }),
         );
@@ -77,7 +81,7 @@ impl Session {
     async fn new(script: Vec<Vec<Value>>) -> Self {
         let root = tempfile::tempdir().unwrap();
         let server = mock::Server::start(None, script).await;
-        let (endpoint, calls) = dsb().await;
+        let (endpoint, calls) = dsb(|_| {}).await;
         deepseek_code_core::data_layout::write_config_file(root.path().join("data/config/providers.json"), json!([{
             "id":"fixture","name":"Fixture","base_url":server.base,"api_key":"fixture","api_format":"openai","builtin_id":"openai","enabled":true,
             "models":[{"id":"gpt-5.4","name":"Fixture","api":"openai-codex-responses","enabled":true,"context_window":128000,"max_tokens":4096,"supports_web_search":false}]
@@ -263,6 +267,8 @@ async fn browser_and_notification_websocket() {
 async fn browser_and_notification_http() {
     exercise("http").await;
 }
+
+mod goal;
 
 #[tokio::test]
 async fn notification_after_mid_turn_compaction_keeps_the_new_prefix() {

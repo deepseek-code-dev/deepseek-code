@@ -1276,9 +1276,15 @@ impl ToolLoopExecutor {
                 ApiFormat::OpenAI => self.openai_client.request_options.clone(),
             }
             .compaction("auto");
-            let record = super::super::request_recording::CompactionRecord::start(
+            let source = if self.requested_compaction.is_some() {
+                "compact_context"
+            } else {
+                "threshold"
+            };
+            let record = super::super::request_recording::CompactionRecord::start_with_source(
                 &mut options,
                 "auto",
+                source,
                 &serde_json::to_string(&input.rows)?,
             );
             let generated = self

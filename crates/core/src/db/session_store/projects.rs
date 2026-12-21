@@ -157,6 +157,36 @@ impl Projects for Stores {
         })
     }
 }
+impl Stores {
+    pub fn trusted_workspace(&self, path: &std::path::Path) -> Result<Option<ProjectRow>> {
+        self.global().read(|c| project::trusted_workspace(c, path))
+    }
+
+    /// Only reconnect a verified move; ordinary resumes need no writer lock.
+    pub fn reconnect_workspace(&self, path: &std::path::Path, session: Option<&str>) -> Result<()> {
+        let path = path.canonicalize()?;
+        let moved = self
+            .global()
+            .read(|c| Ok(project::moved_primary(c, &path, session)?.is_some()))?;
+        if moved {
+            let _guard = self.admit_workspace_path(&path)?;
+            self.global()
+                .write("reconnect workspace", "project", false, |tx| {
+                    project::reconnect(tx, &path, session).map(|_| ())
+                })?;
+        }
+        Ok(())
+    }
+
+    pub fn open_workspace(&self, path: &std::path::Path) -> Result<ProjectRow> {
+        let _guard = self.admit_workspace_path(path)?;
+        self.global()
+            .write("open workspace", "project", false, |tx| {
+                project::open_workspace(tx, path)
+            })
+    }
+}
+
 fn chats(c: &Connection, id: &str) -> Result<Vec<ConversationRow>> {
     Ok(crate::db::conversation_repo::list_conversations(c)?
         .into_iter()
