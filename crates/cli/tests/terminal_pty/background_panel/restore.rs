@@ -73,6 +73,127 @@ impl Display {
         self.submit("/tasks").await;
         self.see("1 active shell").await;
     }
+
+    fn click(&self, text: &str) {
+        let screen = self.vt.screen();
+        let (row, col) = screen
+            .rows(0, screen.size().1)
+            .enumerate()
+            .find_map(|(i, r)| r.find(text).map(|j| (i + 1, r[..j].chars().count() + 1)))
+            .unwrap_or_else(|| panic!("missing {text} in {}", screen.contents()));
+        self.tty
+            .send(format!("\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m").as_bytes());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn running_bash_clicks_keep_one_blue_header_per_call() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let work = temp.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    // Two read-only calls run concurrently. Hold their FIFOs open until the clicks finish.
+    let mut gates = Vec::new();
+    let mut calls = Vec::new();
+    for (index, id) in ["alpha", "beta"].into_iter().enumerate() {
+        std::fs::write(work.join(id), format!("line-from-{id}\n")).unwrap();
+        let gate = format!("{}-end-{id}", "gate".repeat(12));
+        let path = work.join(&gate);
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        gates.push(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap(),
+        );
+        let args = json!({
+            "command":format!("cat {id} {gate}"), "description":format!("Inspect {id}"),
+            "shell":"bash", "timeout":30000,
+        });
+        calls.push(json!({
+            "index":index, "id":id, "type":"function",
+            "function":{"name":"Bash","arguments":args.to_string()},
+        }));
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    write_provider(&data, &format!("http://{}", listener.local_addr().unwrap()));
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let calls = calls.clone();
+            async move {
+                // A user-role reminder can follow the tool results.
+                let messages = body["messages"].as_array().unwrap();
+                if !body["tools"].is_array() {
+                    stream(json!({"content":"Inspect logs"}), "stop")
+                } else if messages.iter().any(|m| m["role"] == "tool") {
+                    stream(json!({"content":"CLICK_FIXTURE_DONE"}), "stop")
+                } else {
+                    stream(json!({"tool_calls":calls}), "tool_calls")
+                }
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut d = Display {
+        tty: launch(&temp, &work, &data, 80),
+        vt: vt100::Parser::new(40, 80, 0),
+        consumed: 0,
+    };
+    d.see("❯").await;
+    d.submit("inspect the two logs").await;
+    for history in [false, true] {
+        if history {
+            d.tty.send(b"\x1bm");
+            d.see("Compact").await;
+        }
+        let rows = d
+            .wait("two running calls", |rows| {
+                rows.iter().any(|r| r.contains("click to show output"))
+            })
+            .await;
+        for id in ["alpha", "beta"] {
+            let i = rows
+                .iter()
+                .position(|r| r.contains(&format!("Bash(Inspect {id},cat")))
+                .unwrap();
+            assert!(rows[i].ends_with("...) (click to expand)"), "{}", rows[i]);
+            assert!(rows[i + 1].contains("⎿  Running…"));
+            let col = rows[i][..rows[i].find("Bash").unwrap()].chars().count();
+            assert_eq!(
+                d.vt.screen().cell(i as u16, col as u16).unwrap().fgcolor(),
+                vt100::Color::Rgb(96, 165, 250)
+            );
+        }
+        assert_eq!(rows.join("\n").matches("Bash(").count(), 2);
+        d.click("click to expand");
+        d.see("end-alpha)").await;
+        d.click("Inspect beta");
+        d.see("end-beta)").await;
+        assert!(!d.vt.screen().contents().contains("end-alpha)"));
+        d.click("click to collapse");
+        d.wait("collapsed commands", |rows| {
+            !rows.iter().any(|r| r.contains("end-beta)"))
+        })
+        .await;
+        d.click("click to show output");
+        d.see("line-from-beta").await;
+        assert!(!d.vt.screen().contents().contains("line-from-alpha"));
+        d.click("click to hide output");
+        d.see("click to show output").await;
+    }
+    assert!(!String::from_utf8_lossy(&d.tty.transcript).contains("Running Bash("));
+    drop(gates);
+    d.see("CLICK_FIXTURE_DONE").await;
+    d.see("done").await;
+    d.submit("exit").await;
+    d.tty.wait_success().await;
+    server.abort();
 }
 
 #[tokio::test]

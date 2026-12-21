@@ -2980,6 +2980,7 @@ cargo test --locked -p deepseek-code-cli --bin dcl status_commands
 1. 执行 `sleep 10`，标题前的灰色 `●` 约每 0.6 秒亮灭一次，文字和输入框不移动。完成后固定为绿色 `●`，失败为红色。
 2. 紧凑全屏、普通模式和向上滚动的历史视图都会闪烁。圆点熄灭时点击标题仍能展开命令。
 3. 保存的记录和复制的正文不受闪烁影响。
+4. 在普通视图和 Alt+M 历史视图并行运行两条长 Bash，确认每条只有一个编号标题，深色默认主题的 `Bash` 为蓝色，灰色状态行紧跟各自标题。点击 `(click to expand)` 展开完整命令，点击另一条或收起，切换 `click to show output`；不能出现额外的 `Running Bash(...)`，输出只来自所选调用。Linux PTY：`cargo test --locked -p deepseek-code-cli --test terminal_pty running_bash_clicks`。多行、宽字符、窗口缩放和无色渲染见 `running_bash_disclosure_tracks_each_call_across_views_and_resizes`。
 
 ```bash
 cargo test --locked -p deepseek-code-cli --bin dcl terminal::live

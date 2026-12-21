@@ -918,7 +918,7 @@ impl State {
             // Keep command controls bound to the call, not its display label.
             || self.running.last().is_some_and(|call| {
                 call.shell && self.detail_entries.iter().rev().any(|(id, name, _)| {
-                    id == &call.id && name == "Node"
+                    id == &call.id && matches!(name.as_str(), "Bash" | "Node")
                 })
             })
     }
@@ -1537,9 +1537,69 @@ const MAX_DRAFT_ROWS: usize = 8;
 fn content_budget(height: u16) -> usize {
     (height as usize).saturating_sub(10).clamp(2, 8)
 }
+
+/// Hit targets are relative to the rendered rows, not the (possibly clipped or
+/// blinking) text. History uses document rows; inline mode uses frame rows.
+#[derive(Default)]
+struct ShellRows {
+    commands: Vec<(std::ops::Range<usize>, String)>,
+    output: std::ops::Range<usize>,
+}
+
+impl ShellRows {
+    fn shift(&mut self, add: usize, removed: usize) {
+        for rows in self
+            .commands
+            .iter_mut()
+            .map(|(rows, _)| rows)
+            .chain([&mut self.output])
+        {
+            rows.start = (rows.start + add).saturating_sub(removed);
+            rows.end = (rows.end + add).saturating_sub(removed);
+        }
+    }
+
+    fn click(&self, state: &mut State, row: usize) -> bool {
+        if let Some((_, id)) = self.commands.iter().find(|(rows, _)| rows.contains(&row)) {
+            if !state.shell_commands.contains_key(id) {
+                return false;
+            }
+            state.inspected_shell =
+                (state.inspected_shell.as_ref() != Some(id)).then(|| id.clone());
+            return true;
+        }
+        if self.output.contains(&row) && state.running_command() {
+            state.shell_expanded = !state.shell_expanded;
+            return true;
+        }
+        false
+    }
+}
+
+fn command_rows(rows: &mut Vec<String>, state: &State, call: &Running, width: usize, color: bool) {
+    if let Some(lines) = state.shell_commands.get(&call.id) {
+        if state.inspected_shell.as_ref() == Some(&call.id) {
+            for line in lines {
+                rows.extend(super::markdown::wrap_styled(
+                    &change_view::render(line, usize::MAX, color),
+                    "",
+                    "",
+                    width,
+                ));
+            }
+        } else {
+            let header =
+                change_view::disclosure_header(call.header.clone(), change_view::EXPAND_HINT);
+            rows.push(change_view::render(&header, width, color));
+        }
+    } else {
+        rows.push(change_view::render(&call.header, width, color));
+    }
+}
+
 /// Calls in progress in their transcript form: `○ #2 Bash(ls)` over
 /// `⎿  Running…`. A shell command adds the Ctrl+B hint and, once clicked,
-/// its latest output. Returns the rows and those of the running shell call.
+/// its latest output. Command disclosure is independent of the output toggle.
 fn running_lines(
     state: &State,
     width: usize,
@@ -1547,28 +1607,15 @@ fn running_lines(
     color: bool,
     room: usize,
     first_header_logged: bool,
-) -> (Vec<String>, Option<std::ops::Range<usize>>) {
+) -> (Vec<String>, ShellRows) {
+    let mut rows = Vec::new();
+    let mut hits = ShellRows::default();
     if super::presentation::current().compact {
-        let mut rows = Vec::new();
-        let mut expanded_range = None;
         for (index, call) in state.running.iter().enumerate() {
             if state.shell_commands.contains_key(&call.id) {
+                let first = rows.len();
+                command_rows(&mut rows, state, call, width, color);
                 if state.inspected_shell.as_deref() == Some(call.id.as_str()) {
-                    let first = rows.len();
-                    if let Some(cmd_lines) = state.shell_commands.get(&call.id) {
-                        for line in cmd_lines {
-                            for wrapped in super::markdown::wrap_styled(
-                                &change_view::render(line, usize::MAX, color),
-                                "",
-                                "",
-                                width.max(1),
-                            ) {
-                                rows.push(wrapped);
-                            }
-                        }
-                    } else {
-                        rows.push(change_view::render(&call.header, width, color));
-                    }
                     if let Some((root, session)) = &state.shell_context {
                         if let Ok(output) =
                             deepseek_code_core::tools::background_shell::foreground_call_output(
@@ -1595,10 +1642,8 @@ fn running_lines(
                         width,
                         color,
                     ));
-                    expanded_range = Some(first..rows.len());
-                } else {
-                    rows.push(compact_running_header(call, width, color));
                 }
+                hits.commands.push((first..rows.len(), call.id.clone()));
             } else if call.shell {
                 if index != 0 || !first_header_logged {
                     rows.push(change_view::render(&call.header, width, color));
@@ -1606,15 +1651,8 @@ fn running_lines(
                 rows.push(change_view::render(&change_view::running(""), width, color));
             }
         }
-        let drop_n = rows.len().saturating_sub(room);
-        rows.drain(..drop_n);
-        let expanded_range = expanded_range.and_then(|r| {
-            (r.end > drop_n).then(|| r.start.saturating_sub(drop_n)..r.end - drop_n)
-        });
-        return (rows, expanded_range);
+        return (rows, hits);
     }
-    let mut rows = Vec::new();
-    let mut shell = None;
     let foreground = state.running_command();
     let calls = &state.running[..];
     // Reserve one header/status pair per call before spending rows on gaps,
@@ -1632,10 +1670,21 @@ fn running_lines(
         if index > 0 && gaps {
             rows.push(String::new());
         }
-        let first = rows.len();
         if index != 0 || !first_header_logged {
-            rows.push(change_view::render(&call.header, width, color));
+            let first = rows.len();
+            command_rows(&mut rows, state, call, width, color);
+            if state.shell_commands.contains_key(&call.id) {
+                if state.inspected_shell.as_ref() == Some(&call.id) {
+                    rows.push(change_view::render(
+                        &change_view::muted("     (click to collapse)"),
+                        width,
+                        color,
+                    ));
+                }
+                hits.commands.push((first..rows.len(), call.id.clone()));
+            }
         }
+        let first = rows.len();
         let elapsed = call.started.elapsed().as_secs();
         let detail = if elapsed >= 2 { format!(" ({})", short_duration(elapsed)) } else { String::new() };
         rows.push(change_view::render(&change_view::running(&detail), width, color));
@@ -1643,10 +1692,16 @@ fn running_lines(
             continue;
         }
         if state.shell_expanded {
-            let output = state.shell_context.as_ref().map(|(root, session)| {
-                deepseek_code_core::tools::background_shell::foreground_output(root, session)
+            let output = state
+                .shell_context
+                .as_ref()
+                .map(|(root, session)| {
+                    deepseek_code_core::tools::background_shell::foreground_call_output(
+                        root, session, &call.id,
+                    )
                     .unwrap_or_else(|error| format!("Could not read output: {error}"))
-            }).unwrap_or_default();
+                })
+                .unwrap_or_default();
             let output = terminal_text(&output);
             let lines: Vec<_> = output.trim_end().lines().map(|row| clip(row, width.saturating_sub(5))).collect();
             let output_room = room.saturating_sub(rows.len() + usize::from(hint));
@@ -1655,7 +1710,7 @@ fn running_lines(
                     rows.push("     Waiting for command output\u{2026}".into());
                 }
             } else {
-                let room = budget.saturating_sub(rows.len() + 2).min(output_room);
+                let room = budget.min(output_room);
                 rows.extend(lines.iter().skip(lines.len().saturating_sub(room)).map(|row| format!("     {row}")));
             }
         }
@@ -1664,9 +1719,9 @@ fn running_lines(
             let hint = if state.shell_expanded { "     Ctrl+B to run in background \u{b7} click to hide output" } else { "     Ctrl+B to run in background \u{b7} click to show output" };
             rows.push(if color { change_view::render(&change_view::muted(hint), width, true) } else { clip(hint, width) });
         }
-        shell = Some(first..rows.len());
+        hits.output = first..rows.len();
     }
-    (rows, shell)
+    (rows, hits)
 }
 /// Ticks of 120 ms for which the marker of a running call stays on, then off.
 const BLINK_TICKS: usize = 5;
@@ -1680,21 +1735,6 @@ fn blink_markers(rows: &mut [String], frame: usize) {
             *row = row.replacen('\u{25cb}', mark, 1);
         }
     }
-}
-
-/// Whether a drawn row is the header of `call`, at either phase of its marker.
-fn shows_running_header(plain: &str, call: &Running, width: usize) -> bool {
-    let header = compact_running_header(call, width, false);
-    let body = |row: &str| row.chars().skip(1).collect::<String>().trim().to_owned();
-    plain.starts_with(['\u{25cf}', '\u{25cb}', ' ']) && body(plain) == body(&header)
-}
-
-fn compact_running_header(call: &Running, width: usize, color: bool) -> String {
-    change_view::render(
-        &change_view::disclosure_header(call.header.clone(), change_view::EXPAND_HINT),
-        width,
-        color,
-    )
 }
 
 fn detail_heading(
@@ -1987,8 +2027,7 @@ struct Frame {
     box_height: usize,
     /// Whether the turn's first frame has moved a short transcript down onto it.
     aligned: bool,
-    /// Frame rows of the running Bash call; a click shows its output.
-    shell_rows: Option<std::ops::Range<usize>>,
+    shell_rows: ShellRows,
     /// Lines logged above the frame, for clicks on tool results.
     scrollback: super::scrollback::Scrollback,
     logged: Vec<(Option<usize>, String)>,
@@ -2141,9 +2180,6 @@ impl Frame {
         let page = (height as usize).saturating_sub(self.composer_height);
         self.history_view.refresh(&[], &self.scrollback.presentation(), width, page);
         self.history_view.set_messages(self.scrollback.message_count());
-        if state.running_command() {
-            self.history_view.append(&format!("\n{}", state.activity), width);
-        }
         if !state.queued.is_empty() {
             for text in &state.queued {
                 self.history_view.append(
@@ -2163,14 +2199,13 @@ impl Frame {
         let adjacent = self.first_running_header_logged(state)
             && state.queued.is_empty()
             && preview.is_empty()
-            && state.group.is_none()
-            && !state.running_command();
+            && state.group.is_none();
         // The compact transcript opens at its tail. Give the running calls only
         // the rows that stay visible, so gaps and hints never push a header off
         // the top while its status remains; whole calls are omitted if needed.
         // The height comes from the caller: the live frame's own size is still
         // (0, 0) on the first compact frame, before `place` has run.
-        let room = if super::scrollback::compact() {
+        let room = if super::scrollback::compact() && state.inspected_shell.is_none() {
             let trailing = state
                 .notices
                 .iter()
@@ -2187,12 +2222,18 @@ impl Frame {
         } else {
             usize::MAX
         };
-        let (mut running, _) = running_lines(state, width, content_budget(height), false, room, adjacent);
+        let color = std::env::var_os("NO_COLOR").is_none();
+        let (mut running, mut hits) =
+            running_lines(state, width, content_budget(height), color, room, adjacent);
         blink_markers(&mut running, state.frame);
         if !running.is_empty() {
-            let gap = if adjacent { "" } else { "\n" };
-            self.history_view.append(&format!("{gap}{}", running.join("\n")), width);
+            if !adjacent {
+                self.history_view.append("", width);
+            }
+            let start = self.history_view.append_rendered(running);
+            hits.shift(start, 0);
         }
+        self.shell_rows = hits;
         for notice in &state.notices {
             self.history_view.append(&format!("\n{notice}\n"), width);
         }
@@ -2642,12 +2683,16 @@ impl Frame {
             - 1
             - draft_cursor_row;
         let rule = "─".repeat(width);
-        let budget = if state.shell_expanded { (size.1 as usize).saturating_sub(10).max(2) } else { content_budget(size.1) };
+        let budget = if state.shell_expanded || state.inspected_shell.is_some() {
+            (size.1 as usize).saturating_sub(10).max(2)
+        } else {
+            content_budget(size.1)
+        };
         let panel = state.details.render(width, budget);
         self.panel_toggle = panel.toggle;
         self.panel_height = panel.lines.len();
         self.panel_viewport = panel.viewport;
-        self.shell_rows = None;
+        self.shell_rows = ShellRows::default();
         // The live content flows right below the transcript: the reasoning
         // preview, the streaming answer and running calls in the form they
         // keep once finished, so nothing jumps when they join the transcript.
@@ -2787,7 +2832,9 @@ impl Frame {
         }
         let mut content_limit = budget;
         let mut separate = self.scrollback.needs_separator();
-        if let Some(start) = running_start {
+        if let Some(start) =
+            running_start.filter(|_| !super::scrollback::compact() && !self.history_view.active())
+        {
             let adjacent = start == 0 && self.first_running_header_logged(state);
             let minimum = state.running.len() * 2 - usize::from(adjacent);
             let available = (size.1 as usize).saturating_sub(1 + lines.len() + notices.len());
@@ -2800,20 +2847,21 @@ impl Frame {
             blink_markers(&mut running, state.frame);
             // Only the preview above these complete call groups may be trimmed.
             content_limit = budget.max(running.len() + suffix.len()).min(available);
-            self.shell_rows = shell.map(|rows| rows.start + start..rows.end + start);
+            self.shell_rows = shell;
+            self.shell_rows.shift(start, 0);
             content.extend(running);
             content.extend_from_slice(suffix);
         }
         if content.len() > content_limit {
             let skip = content.len() - content_limit;
             content.drain(..skip);
-            self.shell_rows = self.shell_rows.take().map(|rows| rows.start - skip..rows.end - skip);
+            self.shell_rows.shift(0, skip);
         }
         // One blank row separates the content from the transcript, as it will
         // once the content is written there.
         if !content.is_empty() && separate {
             content.insert(0, String::new());
-            self.shell_rows = self.shell_rows.take().map(|rows| rows.start + 1..rows.end + 1);
+            self.shell_rows.shift(1, 0);
             self.panel_toggle = self.panel_toggle.map(|mut hit| {
                 hit.row += 1;
                 hit
@@ -2829,7 +2877,7 @@ impl Frame {
             content.clear();
             self.panel_toggle = None;
             self.panel_height = 0;
-            self.shell_rows = None;
+            self.shell_rows = ShellRows::default();
         }
         let choice_cursor = choice_rows
             .as_ref()
@@ -2911,7 +2959,7 @@ impl Frame {
                 (hit.row < lines.len()).then_some(hit)
             });
             self.panel_height = self.panel_height.saturating_sub(removed).min(lines.len());
-            self.shell_rows = self.shell_rows.take().filter(|rows| rows.end > removed).map(|rows| rows.start.saturating_sub(removed)..rows.end - removed);
+            self.shell_rows.shift(0, removed);
         }
         let cursor_column = match panel_cursor {
             Some((_, column)) => column,
@@ -4023,6 +4071,10 @@ fn run(
                                     click.row as usize,
                                     (screen.size.1 as usize).saturating_sub(composer.len()),
                                 ) {
+                                    if screen.shell_rows.click(state, index) {
+                                        screen.draw(state)?;
+                                        continue;
+                                    }
                                     if let Some(review) = screen.scrollback.review_presentation(
                                         index,
                                         screen.size.0.saturating_sub(1) as usize,
@@ -4128,39 +4180,11 @@ fn run(
                         }
                     }
                     if mouse.kind == MouseEventKind::Down(MouseButton::Left)
-                        && !state.shell_commands.is_empty()
+                        && mouse
+                            .row
+                            .checked_sub(screen.top.unwrap_or(0))
+                            .is_some_and(|row| screen.shell_rows.click(state, row as usize))
                     {
-                        let width = screen.size.0.saturating_sub(1) as usize;
-                        if let Some(rel_row) = mouse.row.checked_sub(screen.top.unwrap_or(0)) {
-                            if state.inspected_shell.is_some()
-                                && screen
-                                    .shell_rows
-                                    .as_ref()
-                                    .is_some_and(|rows| rows.contains(&(rel_row as usize)))
-                            {
-                                state.inspected_shell = None;
-                                screen.draw(state)?;
-                                continue;
-                            }
-                            if let Some(row) = screen.lines.get(rel_row as usize) {
-                                let plain = super::markdown::plain_rendered(row);
-                                if let Some(call) = state.running.iter().find(|c| {
-                                    state.shell_commands.contains_key(&c.id)
-                                        && shows_running_header(&plain, c, width)
-                                }) {
-                                    state.inspected_shell = Some(call.id.clone());
-                                    screen.draw(state)?;
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                    if mouse.kind == MouseEventKind::Down(MouseButton::Left)
-                        && state.running_command()
-                        && mouse.row.checked_sub(screen.top.unwrap_or(0))
-                            .is_some_and(|row| screen.shell_rows.as_ref().is_some_and(|rows| rows.contains(&(row as usize))))
-                    {
-                        state.shell_expanded = !state.shell_expanded;
                         screen.draw(state)?;
                         continue;
                     }
@@ -4503,7 +4527,8 @@ mod tests {
         state.shell_commands.insert("call".into(), vec![state.running[0].header.clone()]);
         for color in [false, true] {
             let row = |frame| {
-                let (mut rows, _) = running_lines(&state, 60, 4, color, 4, false);
+                let (mut rows, hits) = running_lines(&state, 60, 4, color, 4, false);
+                assert_eq!(hits.commands, [(0..1, "call".into())]);
                 rows.push("     \u{25cb} output".into());
                 blink_markers(&mut rows, frame);
                 assert_eq!(rows[1], "     \u{25cb} output");
@@ -4514,10 +4539,10 @@ mod tests {
             assert!(off.starts_with("  #1 Bash(echo \u{25cb})"), "{off}");
             assert_eq!(on.width(), off.width());
             assert_eq!(on, row(2 * BLINK_TICKS));
-            for row in [on, off] {
-                assert!(shows_running_header(&row, &state.running[0], 60), "{row}");
-            }
-            assert!(!shows_running_header("  #2 Bash(ls)", &state.running[0], 60));
+            let (_, hits) = running_lines(&state, 60, 4, color, 4, false);
+            assert!(!hits.click(&mut state, 1));
+            assert!(hits.click(&mut state, 0));
+            assert_eq!(state.inspected_shell.take().as_deref(), Some("call"));
         }
     }
 
@@ -6626,7 +6651,9 @@ impl TurnDisplay {
             String::new()
         };
         if let Some(live) = &self.live {
-            if super::presentation::current().compact && !self.finished.contains_key(id) {
+            if (name == "Bash" || super::presentation::current().compact)
+                && !self.finished.contains_key(id)
+            {
                 if let Some(mut lines) =
                     super::tool_view::compact::expanded_shell_header(name, input, false)
                 {

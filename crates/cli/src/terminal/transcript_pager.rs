@@ -438,6 +438,17 @@ impl HistoryView {
         self.pin_tail_while_following();
     }
 
+    /// Live rows are already wrapped to the viewport. Keep their exact click offsets.
+    pub(super) fn append_rendered(&mut self, rows: Vec<String>) -> usize {
+        let start = self.all.len();
+        self.all.extend(rows.into_iter().map(|styled| Row {
+            plain: super::markdown::plain_rendered(&styled),
+            styled,
+        }));
+        self.pin_tail_while_following();
+        start
+    }
+
     pub(super) fn is_navigation(key: KeyEvent) -> bool {
         matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
             || (key.modifiers.contains(KeyModifiers::CONTROL)
