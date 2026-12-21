@@ -431,41 +431,34 @@ impl SessionRead<'_> {
         Ok((last_message, boundary, count.max(0) as usize))
     }
 
-    /// Returns `(last_message_id, latest_boundary_id, first_user_message_after_boundary)`
-    /// for safely committing a cross-model re-compaction right before post-boundary turns.
-    pub(crate) fn cross_model_compaction_cut(
+    /// A host may have admitted the new prompt and reserved an empty assistant
+    /// row before the engine starts. Neither belongs in the source request.
+    pub(crate) fn handoff_cut(
         &self,
-    ) -> Result<(Option<String>, Option<String>, Option<String>)> {
-        let last_message: Option<String> = self
-            .0
-            .query_row(
-                "SELECT id FROM deepseek_code_messages ORDER BY sort_order DESC, rowid DESC LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let boundary = self.boundary_id()?;
-        let cut_before: Option<String> = self
-            .0
-            .query_row(
-                "WITH cut AS (
-                     SELECT sort_order, rowid AS seq
-                     FROM deepseek_code_messages
-                     WHERE is_compact_boundary=1
-                     ORDER BY sort_order DESC, rowid DESC
-                     LIMIT 1
-                 )
-                 SELECT id FROM deepseek_code_messages
-                 WHERE role='user'
-                   AND is_compact_boundary=0
-                   AND (NOT EXISTS(SELECT 1 FROM cut) OR (sort_order, rowid) > (SELECT sort_order, seq FROM cut))
-                 ORDER BY sort_order ASC, rowid ASC
-                 LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok((last_message, boundary, cut_before))
+        session: &str,
+        boundary: &str,
+        assistant: Option<&str>,
+    ) -> Result<(String, usize, Option<String>)> {
+        ensure!(
+            self.boundary_id()?.as_deref() == Some(boundary),
+            "Session changed before model handoff"
+        );
+        let before: Option<String> = self.0.query_row(
+            "SELECT CASE WHEN role='user' AND NOT is_compact_boundary THEN id END
+             FROM deepseek_code_messages WHERE id IS NOT ?1 OR role!='assistant' OR content!=''
+             ORDER BY sort_order DESC,rowid DESC LIMIT 1",
+            [assistant],
+            |row| row.get(0),
+        )?;
+        let before = self.queued_turn_input()?.or(before);
+        let (fingerprint, count) = compaction::fingerprint(self.0, session)?;
+        let retained: usize = self.0.query_row(
+            "SELECT COUNT(*) FROM deepseek_code_messages WHERE (sort_order,rowid) >=
+             (SELECT sort_order,rowid FROM deepseek_code_messages WHERE id=?1)",
+            [&before],
+            |row| row.get(0),
+        )?;
+        Ok((fingerprint, count.saturating_sub(retained), before))
     }
 }
 
@@ -555,8 +548,7 @@ impl SessionDb {
     /// verifying that neither the session tail nor its active boundary changed concurrently.
     pub(crate) fn commit_cross_model_compaction(
         &self,
-        expected_last_message: Option<&str>,
-        expected_boundary: Option<&str>,
+        fingerprint: &str,
         before: Option<&str>,
         summary: &compaction::GeneratedSummary,
     ) -> Result<String> {
@@ -570,11 +562,8 @@ impl SessionDb {
         let memory = crate::services::memory_files::prompt::Admission::session(self)?;
         self.require_active_compaction()?;
         self.write_locked("commit cross-model compaction", |w| {
-            let (current_last, current_boundary, _) =
-                SessionRead(w.0).cross_model_compaction_cut()?;
             ensure!(
-                current_last.as_deref() == expected_last_message
-                    && current_boundary.as_deref() == expected_boundary,
+                compaction::fingerprint(w.0, w.1)?.0 == fingerprint,
                 "Session changed during cross-model compaction"
             );
             w.commit_summary(summary, &memory, git.as_deref(), before)
@@ -715,6 +704,14 @@ impl SessionRepository<'_> {
         &self,
         before_input: Option<&str>,
     ) -> Result<compaction::PreparedCompaction> {
+        self.prepare_compaction_for(before_input, None)
+    }
+
+    pub(crate) fn prepare_compaction_for(
+        &self,
+        before_input: Option<&str>,
+        target: Option<&crate::native_engine::provider_manager::ResolvedProvider>,
+    ) -> Result<compaction::PreparedCompaction> {
         let incarnation = match &self.0 {
             owned::Backend::Admitted(shard) => Some(shard.incarnation().to_owned()),
             owned::Backend::Shared(_, _) => None,
@@ -737,8 +734,25 @@ impl SessionRepository<'_> {
                 None
             };
             let (fingerprint, count) = compaction::fingerprint_before(c, id, before.as_deref())?;
+            // A user may switch immediately after /compact. That single
+            // opaque boundary is enough work for a handoff, but not for a
+            // second ordinary compaction of the same window.
+            let handoff = if count == 1 && before.is_none() && incarnation.is_some() {
+                let reader = SessionRead(c);
+                match (target, reader.boundary_id()?) {
+                    (Some(target), Some(boundary)) => reader
+                        .native_compaction_boundary(&boundary)?
+                        .is_some_and(|w| {
+                            w["compaction"] == true
+                                && !compaction::native::matches_provider(&w, target)
+                        }),
+                    _ => false,
+                }
+            } else {
+                false
+            };
             ensure!(
-                count >= 2 || (before.is_some() && count == 1),
+                count >= 2 || (before.is_some() && count == 1) || handoff,
                 "Not enough messages to compact"
             );
             let pending_request = if incarnation.is_some() {
@@ -818,7 +832,8 @@ impl SessionRepository<'_> {
                 s.require_active_compaction()?;
                 s.write_locked("commit compaction", |w| {
                     ensure!(
-                        compaction::fingerprint(w.0, w.1)?.0 == prepared.fingerprint,
+                        compaction::fingerprint_before(w.0, w.1, prepared.before.as_deref())?.0
+                            == prepared.fingerprint,
                         "Session changed during compaction; retry after the active turn finishes"
                     );
                     if let Some(request) = &prepared.pending_request {
@@ -884,6 +899,9 @@ impl SessionWrite<'_> {
             boundary::Storage::Shard(memory),
         )?;
         self.2.set(true);
+        if let Some(handoff) = &summary.input.handoff {
+            handoff.save(self.0, &message, false)?;
+        }
         if !summary.input.notices.is_empty() {
             ensure!(self.0.execute(
                 "UPDATE deepseek_code_message_metadata SET value=json_set(value,'$.taskNoticesV1',json(?2)) WHERE message_id=?1",

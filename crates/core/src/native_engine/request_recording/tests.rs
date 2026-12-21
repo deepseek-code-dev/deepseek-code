@@ -416,6 +416,131 @@ async fn header_filter_and_url_remove_authentication() {
     record.finish(None, true);
 }
 
+#[tokio::test]
+async fn handoff_tracks_actual_route_and_counts_each_side_request_once() {
+    use crate::native_engine::{request_options::HandoffFallback, side_metrics::SideMetrics};
+    let temp = tempfile::tempdir().unwrap();
+    let paths = crate::runtime::RuntimePaths::new(temp.path().into()).unwrap();
+    let stores = paths.open_stores().unwrap();
+    let session = stores.create("session-test", Default::default()).unwrap();
+    session.write(|w| w.append("user", "task")).unwrap();
+    let mut opts = options(temp.path()).with_metrics(Some(session.clone()));
+    let mut record =
+        CompactionRecord::start_with_source(&mut opts, "auto", "cross_model", "[]").unwrap();
+    let mut source = provider("http://localhost/source", false);
+    source.provider.id = "source".into();
+    source.model.id = "astra".into();
+    let target = provider("http://localhost/target", false);
+    opts.set_handoff("source", "astra", &target, None);
+    assert!(opts.is_source_handoff());
+    assert_eq!(
+        opts.handoff_progress("final summary").unwrap(),
+        "Preparing model handoff: astra → fixture-model · Generating summary with astra"
+    );
+    let mut first = opts.clone().compaction("final summary");
+    let mut meter = SideMetrics::start(&mut first, &source, "openai-responses")
+        .unwrap()
+        .unwrap();
+    meter.observe_usage(&json!({"input_tokens":10, "output_tokens":1}));
+    meter.observe_usage(&json!({"input_tokens":10, "output_tokens":4}));
+    meter.finish("length", "incomplete").unwrap();
+    assert_eq!(opts.handoff_tokens(), (Some(10), Some(4)));
+    let metadata = session
+        .read(|r| r.request_metadata(first.model_request_id.as_deref().unwrap()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(metadata["kind"], "compaction");
+    assert_eq!(metadata["stage"], "final");
+    assert_eq!(metadata["label"], "handoff: final summary");
+    assert_eq!(metadata["handoff"]["summary_provider"], "source");
+    assert!(metadata["handoff"]["fallback_reason"].is_null());
+
+    opts.set_handoff(
+        "source",
+        "astra",
+        &target,
+        Some(HandoffFallback::ContextLimit),
+    );
+    assert!(!opts.is_source_handoff());
+    assert_eq!(opts.handoff_tokens(), (None, None));
+    assert!(opts
+        .handoff_progress("fragment 1/2")
+        .unwrap()
+        .ends_with("Fallback: fixture-model · fragment 1/2"));
+    let mut next = opts.clone().compaction("fragment 1/2");
+    let meter = SideMetrics::start(&mut next, &target, "openai-completions")
+        .unwrap()
+        .unwrap();
+    let request = reqwest::Client::new()
+        .post("http://localhost/target")
+        .body("{}")
+        .build()
+        .unwrap();
+    let mut attempt = Attempt::start(&next, &target, "openai-completions", &request, false)
+        .await
+        .unwrap()
+        .unwrap();
+    attempt.finish(None, true);
+    meter.finish_response(
+        Some(&json!({"prompt_tokens":20,"completion_tokens":8,"prompt_tokens_details":{"cached_tokens":5}})),
+        Some("stop"),
+    );
+    assert_eq!(opts.handoff_tokens(), (Some(20), Some(8)));
+    assert_eq!(attempt.meta["handoff"]["summary_provider"], "fixture");
+    assert_eq!(attempt.meta["handoff"]["summary_model"], "fixture-model");
+    assert_eq!(attempt.meta["compaction_stage"], "segment");
+    record.finish(&"summary".into(), "cut");
+    let saved: Value = serde_json::from_slice(&fs::read(&record.path).unwrap()).unwrap();
+    assert!(saved["duration_ms"].is_u64());
+    assert_eq!(
+        saved["request_timings"][0]["label"],
+        "handoff: fragment 1/2"
+    );
+    let handoff = &saved["handoff"];
+    assert_eq!(handoff["status"], "completed");
+    assert_eq!(handoff["source_model"], "astra");
+    assert_eq!(handoff["target_model"], "fixture-model");
+    assert_eq!(handoff["fallback_reason"], "context_limit");
+    assert_eq!(handoff["usage"]["requests"], 2);
+    assert_eq!(handoff["usage"]["input_including_cache"], 30);
+    assert_eq!(handoff["usage"]["output"], 12);
+    assert!(!handoff.to_string().contains("sk-secret-fixture"));
+}
+
+#[test]
+fn manual_handoff_distinguishes_cancellation_failure_and_plain_compaction() {
+    let temp = tempfile::tempdir().unwrap();
+    for status in ["cancelled", "failed", "ordinary"] {
+        let mut opts = options(temp.path());
+        let record = CompactionRecord::start(&mut opts, "manual", "[]").unwrap();
+        let path = record.path.clone();
+        if status != "ordinary" {
+            opts.set_handoff(
+                "source",
+                "astra",
+                &provider("http://localhost", false),
+                None,
+            );
+            if status == "failed" {
+                opts.handoff_failed();
+            }
+        }
+        drop(record);
+        let saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved["completed"], false);
+        assert!(saved["after_boundary"].is_null());
+        if status == "ordinary" {
+            assert!(saved.get("handoff").is_none());
+            assert!(saved["ended_at"].is_null());
+            assert!(opts.handoff_progress("final summary").is_none());
+        } else {
+            assert_eq!(saved["handoff"]["status"], status);
+            assert_eq!(saved["handoff"]["usage"]["requests"], 0);
+            assert!(saved["ended_at"].is_string());
+        }
+    }
+}
+
 #[test]
 fn concurrent_sequences_and_reopen_never_collide() {
     let temp = tempfile::tempdir().unwrap();

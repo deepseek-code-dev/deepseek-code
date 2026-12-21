@@ -394,11 +394,14 @@ impl Attempt {
         let purpose = role
             .and_then(|role| role.to_str().ok())
             .unwrap_or(&options.purpose);
-        let meta = json!({"sequence":sequence,"request_id":request_id,"model_request_id":options.model_request_id,
+        let mut meta = json!({"sequence":sequence,"request_id":request_id,"model_request_id":options.model_request_id,
             "session_id":session,"turn_id":turn,"parent_session_id":context.parent_session_id,"provider":provider.provider.id,
             "model":provider.model.id,"api_format":api,"method":request.method().as_str(),"url":url.as_str(),"purpose":purpose,
             "compaction_stage":options.compaction_stage,"compaction_label":options.compaction_label,"attempt":attempt,"http_status":null,
             "started_at":chrono::Utc::now().to_rfc3339(),"ended_at":null,"error":null,"stream_completed":false,"sends":[]});
+        if let Some(route) = &options.handoff {
+            meta["handoff"] = route.metadata(Some(provider));
+        }
         write_new(&path, &serde_json::to_vec_pretty(&meta)?)?;
         if let Some((path, progress)) = &options.compaction_record {
             progress
@@ -888,6 +891,8 @@ pub(crate) struct CompactionProgress {
     sequences: Vec<u64>,
     requests: Vec<Value>,
     pub(crate) native_failures: Vec<Value>,
+    pub(super) handoff_routes: Vec<std::sync::Arc<super::request_options::Handoff>>,
+    pub(super) handoff_failed: bool,
 }
 
 impl CompactionProgress {
@@ -903,6 +908,15 @@ impl CompactionProgress {
             }
         }
         record["stage_request_ms"] = json!(totals);
+        if let Some(route) = self.handoff_routes.last() {
+            let mut handoff = route.metadata(None);
+            let mut usage = crate::request_usage::UsageTotals::default();
+            for step in &self.handoff_routes {
+                usage.merge(&step.usage.lock().unwrap_or_else(|e| e.into_inner()));
+            }
+            handoff["usage"] = usage.report();
+            record["handoff"] = handoff;
+        }
     }
 }
 
@@ -912,6 +926,7 @@ pub(crate) struct CompactionRecord {
     path: PathBuf,
     meta: Value,
     progress: SharedProgress,
+    started: std::time::Instant,
 }
 impl CompactionRecord {
     pub(crate) fn start(
@@ -928,6 +943,7 @@ impl CompactionRecord {
         source: &str,
         transcript: &str,
     ) -> Option<Self> {
+        let started = std::time::Instant::now();
         let result = (|| -> Result<Option<Self>> {
             let (Some(context), Some(session)) = (&options.recording, &options.session_id) else {
                 return Ok(None);
@@ -954,6 +970,7 @@ impl CompactionRecord {
                 path,
                 meta,
                 progress,
+                started,
             }))
         })();
         match result {
@@ -992,10 +1009,27 @@ impl CompactionRecord {
         self.save();
     }
     fn save(&mut self) {
-        self.progress
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .snapshot(&mut self.meta);
+        let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        progress.snapshot(&mut self.meta);
+        if !progress.handoff_routes.is_empty() {
+            // An unfinished operation dropped without returning an error was
+            // cancelled. A process crash leaves the initial record incomplete.
+            let status = if self.meta["completed"] == true {
+                "completed"
+            } else if progress.handoff_failed {
+                "failed"
+            } else {
+                "cancelled"
+            };
+            self.meta["handoff"]["status"] = json!(status);
+            if self.meta["ended_at"].is_null() {
+                self.meta["ended_at"] = json!(chrono::Utc::now().to_rfc3339());
+            }
+            if self.meta["duration_ms"].is_null() {
+                self.meta["duration_ms"] = json!(self.started.elapsed().as_millis() as u64);
+            }
+        }
+        drop(progress);
         if let Err(error) = save_meta(&self.path, &self.meta) {
             warn(error);
         }

@@ -358,6 +358,7 @@ mod tests {
     fn report(path: Option<&str>, error: Option<&str>) -> CompactionResult {
         CompactionResult {
             message_id: "message".into(),
+            handoff: None,
             summarized_messages: 2,
             warnings: Vec::new(),
             summary_path: path.map(str::to_owned),
@@ -389,6 +390,16 @@ mod tests {
         );
         let failed = super::completion_details(&report(None, Some("read-only")));
         assert_eq!(failed.last().unwrap(), "Summary export failed: read-only");
+    }
+
+    #[test]
+    fn handoff_completion_reports_the_source_and_target_once() {
+        let mut report = report(None, None);
+        let label = "Model handoff completed: gpt → kimi";
+        report.handoff = Some(label.into());
+        for output in [super::completion_report(&report), super::compact_output(&report, 80)] {
+            assert_eq!(output.matches(label).count(), 1, "{output}");
+        }
     }
 
     #[test]

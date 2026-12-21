@@ -562,6 +562,12 @@ struct WholeRequest {
 #[error("Full-history request needs segmented summary recovery")]
 struct NeedsFragments;
 
+/// Even the fixed part of the source request cannot fit. Unlike validation
+/// or storage errors this can be recovered by using the readable transcript.
+#[derive(Debug, thiserror::Error)]
+#[error("The source model cannot fit its saved window and summary instructions")]
+pub(super) struct HandoffWindowTooSmall;
+
 /// Bounded recovery for one compaction: a saved result is reused before any
 /// recovery budget is spent, and an unrecoverable request fails loudly.
 struct Summarizer<'a, 'b> {
@@ -633,14 +639,19 @@ impl<'a, 'b> Summarizer<'a, 'b> {
             "Summary request reused from the checkpoint"
         );
         if let Some(session) = self.session() {
+            let stage = format!("reusing saved {label} ({} reused)", self.reused);
             let _progress = crate::services::hook_progress::Running::start(
                 &session,
-                Some(&format!(
-                    "Compacting: reusing saved {label} ({} reused)",
-                    self.reused
-                )),
+                Some(&self.progress(&stage)),
             );
         }
+    }
+
+    fn progress(&self, stage: &str) -> String {
+        self.checkpoint
+            .as_deref()
+            .and_then(|c| c.options.handoff_progress(stage))
+            .unwrap_or_else(|| format!("Compacting: {stage}"))
     }
 
     fn request_key(&self, text: &str, output: u32) -> String {
@@ -722,7 +733,7 @@ impl<'a, 'b> Summarizer<'a, 'b> {
         let _progress = session.as_deref().map(|session| {
             crate::services::hook_progress::Running::start(
                 session,
-                Some(&format!("Compacting: {label}")),
+                Some(&self.progress(label)),
             )
         });
         self.last_budget = output;
@@ -1152,7 +1163,21 @@ async fn summarize_history(
     provider.model.context_window = Some(window);
     // Keep one budget across the original request, recovery fragments and merges.
     let (fragment_output, budget_source) = output_budget(&provider);
+    let handoff_limit = checkpoint
+        .as_ref()
+        .and_then(|c| c.options.handoff_output_limit);
+    let source_handoff = checkpoint
+        .as_ref()
+        .is_some_and(|c| c.options.is_source_handoff());
+    // A very large main-model output cap must not force the issuer to split
+    // a window that fits alongside a concise handoff.
+    let fragment_output = handoff_limit.map_or(fragment_output, |cap| {
+        fragment_output.min(cap).min(FALLBACK_OUTPUT)
+    });
     let final_output = fragment_output;
+    if source_handoff && input_budget_for(u64::from(window), final_output) < MIN_INPUT_TOKENS {
+        return Err(HandoffWindowTooSmall.into());
+    }
     ensure!(
         input_budget_for(u64::from(window), fragment_output.max(final_output)) >= MIN_INPUT_TOKENS,
         "Compaction output budget {} leaves less than {MIN_INPUT_TOKENS} input tokens in the {window}-token context window; no request was sent and original history retained",
@@ -1184,11 +1209,12 @@ async fn summarize_history(
         };
         wire.append_instruction(&instruction)?;
         wire.set_output_budget(final_output);
-        let estimate = super::request_context::ContextUsage::from_body(
+        let estimate = super::request_context::ContextUsage::with_native_window(
             &wire.api,
             &wire.body,
             Some(window),
             final_output,
+            previous_window.as_deref(),
         )
         .text_subtotal();
         (retains_images && source_tokens <= limit && estimate <= limit).then(|| WholeRequest {
@@ -1222,7 +1248,11 @@ async fn summarize_history(
             .filter_map(|item| item["encrypted_content"].as_str())
             .map(|data| data.len() as u64)
             .sum();
-        let tokens = usage.history.estimated_tokens + encrypted_bytes.div_ceil(3);
+        let tokens = previous_window
+            .as_deref()
+            .filter(|w| w["model_projected"] != true && w["items"] == wire.body["input"])
+            .and_then(|w| w["usage"]["output_tokens"].as_u64())
+            .unwrap_or_else(|| usage.history.estimated_tokens + encrypted_bytes.div_ceil(3));
         let checkpoint_system = Checkpoint::request_key(system, &serialized, final_output);
         Arc::new(RecoveryContext {
             wire,
@@ -1293,7 +1323,11 @@ async fn summarize_history(
         summarizer.fallback = fallback.clone();
         let limit = summarizer.planning_limit(fragment_output);
         let fragments = fragments(system, &prompt, section, limit).map_err(|error| {
-            summarizer.planning_failed("fragment planning", fragment_output, error)
+            if source_handoff {
+                error.context(HandoffWindowTooSmall)
+            } else {
+                summarizer.planning_failed("fragment planning", fragment_output, error)
+            }
         })?;
         parts.extend(fragments.into_iter().map(|text| (text, fallback.clone())));
     }

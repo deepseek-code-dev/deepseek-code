@@ -7,6 +7,8 @@ use std::io::{self, IsTerminal, Write};
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
+pub(crate) mod compaction;
+
 const TIPS: &[&str] = &[
     "Tip: /help lists commands.",
     "Tip: /rename names this session.",
@@ -300,6 +302,27 @@ impl TurnProgress {
         if !self.enabled {
             return;
         }
+        let size = crate::terminal::size();
+        let width = usize::from(size.0).saturating_sub(1);
+        let height = usize::from(size.1);
+        let activity = self.hook_activity.as_deref().unwrap_or(&self.activity);
+        let lines = if let Some(work) = compaction::ContextWork::parse(activity) {
+            let status = work.status("*", self.activity_started.elapsed(), width);
+            let mut lines = vec![styled(&status, self.color, crate::terminal::style::activity())];
+            let rows = height.saturating_sub(1).min(5);
+            if rows > 0 {
+                lines.extend(work.hints(width, rows, "Ctrl+C").iter().map(|hint| {
+                    styled(hint, self.color, crate::terminal::style::muted_ansi())
+                }));
+            }
+            lines
+        } else {
+            self.activity_lines(width, height)
+        };
+        self.paint(lines, size);
+    }
+
+    fn activity_lines(&self, width: usize, height: usize) -> Vec<String> {
         let seconds = self.started.elapsed().as_secs();
         let tip = TIPS[(seconds / 12) as usize % TIPS.len()];
         let seconds = if self.phase.is_empty() {
@@ -307,15 +330,7 @@ impl TurnProgress {
         } else {
             self.activity_started.elapsed().as_secs()
         };
-        // Keep the cursor on the last frame row. Timer updates repaint only
-        // changed rows, without line feeds that would scroll the viewport.
-        let (width, height) = crate::terminal::size();
-        let size = (width, height);
-        let width = width as usize;
-        let activity = status_activity(
-            self.hook_activity.as_deref().unwrap_or(&self.activity),
-            width.saturating_sub(1),
-        );
+        let activity = status_activity(self.hook_activity.as_deref().unwrap_or(&self.activity), width);
         let mut status = format!(
             "{activity} ({seconds}s{})",
             if self.hook_activity.is_some() {
@@ -328,23 +343,25 @@ impl TurnProgress {
             status.push_str(&format!(" · {usage}"));
         }
         let status = styled(
-            &clipped(&status, width.saturating_sub(1)),
+            &clipped(&status, width),
             self.color,
             crate::terminal::style::activity(),
         );
         let tip = styled(
-            &clipped(&format!("  \u{23bf}  {tip}"), width.saturating_sub(1)),
+            &clipped(&format!("  \u{23bf}  {tip}"), width),
             self.color,
             crate::terminal::style::muted_ansi(),
         );
-        let mut lines = if self.hook_only { vec![status] } else { activity_frame(
-            status,
-            tip,
-            &self.permission_mode,
-            width.saturating_sub(1),
-            height as usize,
-            self.color,
-        ) };
+        if self.hook_only {
+            vec![status]
+        } else {
+            activity_frame(status, tip, &self.permission_mode, width, height, self.color)
+        }
+    }
+
+    // Timer updates repaint only changed rows without scrolling the viewport.
+    fn paint(&mut self, mut lines: Vec<String>, size: (u16, u16)) {
+        let height = size.1;
         let output = if self.visible {
             // Resize invalidates the cached row contents. Reuse only the rows
             // already reserved and still in the viewport; never add new rows

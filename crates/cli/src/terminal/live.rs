@@ -623,6 +623,7 @@ struct State {
     activity: String,
     phase: Phase,
     hook_activity: Option<String>,
+    context_started: Instant,
     draft: Draft,
     saved_draft: Option<Draft>,
     /// Text typed during a plain permission prompt; it returns to the input
@@ -822,6 +823,7 @@ impl State {
             activity: "Waiting for response".into(),
             phase: Phase::Idle,
             hook_activity: None,
+            context_started: Instant::now(),
             draft: Draft::default(),
             saved_draft: None,
             typeahead: String::new(),
@@ -967,9 +969,18 @@ impl State {
         self.active_command().is_some()
     }
 
+    fn context_work(&self) -> Option<super::progress::compaction::ContextWork<'_>> {
+        if self.answer.is_some() || self.goal_proposal.is_some() || self.phase == Phase::Cancelled {
+            return None;
+        }
+        super::progress::compaction::ContextWork::parse(self.hook_activity.as_deref()?)
+    }
+
     fn status_line(&self) -> String {
         let label = if self.answer.is_some() {
             "Waiting for your answer".to_owned()
+        } else if self.phase == Phase::Cancelled {
+            "Cancelling".to_owned()
         } else if let Some(hook) = &self.hook_activity {
             hook.clone()
         } else if !self.foreground_agents.is_empty() {
@@ -2720,7 +2731,15 @@ impl Frame {
             (if rows.is_empty() { vec![prompt.clone()] } else { rows }, row, column)
         };
         let draft_height = draft_rows.len();
-        let status = clip(&state.status_line(), width);
+        let (status, hints) = if let Some(work) = state.context_work() {
+            let room = (size.1 as usize).saturating_sub(8 + draft_height).clamp(1, 5);
+            (
+                work.status(spinner_glyph(state.frame), state.context_started.elapsed(), width),
+                work.hints(width, room, "Esc"),
+            )
+        } else {
+            (clip(&state.status_line(), width), vec![clip(&state.input_hint(), width)])
+        };
         let indicator = crate::terminal::style::mode_indicator(&state.mode);
         let compact_extra = super::scrollback::compact().then_some("Compact · Alt+M");
         let bg = super::input::editor::background_label(state.shells, state.monitors, state.crons);
@@ -2805,7 +2824,7 @@ impl Frame {
                 crate::terminal::style::activity(),
                 status
             ),
-            clip(&state.input_hint(), width),
+            hints[0].clone(),
             top_rule,
         ];
         lines.extend(draft_rows);
@@ -2885,6 +2904,13 @@ impl Frame {
             agent_rows.push(clip(&format!("  … {hidden} more agents"), width));
         } else { agent_rows.truncate(limit); }
         lines.splice(3..3, agent_rows);
+        lines.splice(3..3, hints.into_iter().skip(1).map(|hint| {
+            if color {
+                format!("{}{}\x1b[0m", crossterm::style::SetForegroundColor(crate::terminal::style::muted()), hint)
+            } else {
+                hint
+            }
+        }));
         let mut notices = Vec::new();
         if !state.notices.is_empty() {
             notices.push(String::new());
@@ -3184,6 +3210,7 @@ fn run(
     let mut last_agents = Instant::now() - Duration::from_secs(1);
     // A stale footer poll can arrive between the handoff snapshot and Stop.
     let mut closing_shells = None;
+    let mut cancelled_handoff = false;
     let mut subagents: Option<super::subagents::Panel> = None;
     let mut agent_context = None;
     let mut agent_preview = String::new();
@@ -3239,6 +3266,9 @@ fn run(
                 Ok(Update::PermissionMode(mode)) => { state.mode = mode; dirty = true; },
                 Ok(Update::Text(text)) => state.pacer.push(pacer::Piece::Text(text), Instant::now()),
                 Ok(Update::Notice(text)) => {
+                    if text.starts_with("● Model handoff completed") {
+                        cancelled_handoff = false;
+                    }
                     finish_text(state, screen);
                     screen.separate_block();
                     screen.log(&text)?;
@@ -3358,6 +3388,9 @@ fn run(
                     }
                 }
                 Ok(Update::HookActivity(activity)) => {
+                    if state.context_work().is_none() {
+                        state.context_started = Instant::now();
+                    }
                     state.hook_activity = activity;
                     dirty = true;
                 }
@@ -3556,7 +3589,11 @@ fn run(
                     });
                     if interrupted {
                         screen.separate_block();
-                        let line = "Interrupted \u{b7} What should DeepSeek Code do instead?";
+                        let line = if cancelled_handoff {
+                            "Model handoff cancelled · Original transcript preserved"
+                        } else {
+                            "Interrupted \u{b7} What should DeepSeek Code do instead?"
+                        };
                         if std::env::var_os("NO_COLOR").is_some() {
                             screen.log(line)?;
                         } else {
@@ -3905,6 +3942,7 @@ fn run(
                         && key.modifiers.contains(KeyModifiers::CONTROL))
                         || key.code == KeyCode::Esc
                     {
+                        cancelled_handoff |= state.context_work().is_some_and(|work| work.handoff);
                         cancel(if key.code == KeyCode::Char('c') {
                             "Ctrl+C"
                         } else {
@@ -6645,7 +6683,7 @@ impl TurnDisplay {
         self.render_hooks();
     }
     fn render_hooks(&mut self) {
-        let message = (!self.hooks.is_empty()).then(|| self.hooks.values().map(|message| super::progress::single_line(message)).collect::<Vec<_>>().join(" · "));
+        let message = super::progress::compaction::hook_label(self.hooks.values().map(String::as_str));
         if let Some(live) = &self.live { let _ = live.updates.send(Update::HookActivity(message)); }
         else { self.fallback.hook_activity(message); }
     }
@@ -7160,6 +7198,8 @@ impl TurnDisplay {
     pub(crate) fn compaction_notice(&mut self, text: &str) {
         if crate::compaction::is_threshold_start(text) {
             self.deferred_background.get_or_insert_with(Vec::new);
+            self.notice(&format!("● {text}"));
+        } else if text.starts_with("Model handoff completed") {
             self.notice(&format!("● {text}"));
         } else {
             self.notice(text);

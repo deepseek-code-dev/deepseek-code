@@ -2,7 +2,10 @@
 //! summaries, titles, suggestions, permission checks and prompt hooks. None has
 //! an assistant segment, so attach the numbers to the latest history row and
 //! keep the HTTP request ID for recording.
-use super::{provider_manager::ResolvedProvider, request_options::RequestOptions};
+use super::{
+    provider_manager::ResolvedProvider,
+    request_options::{Handoff, RequestOptions},
+};
 use crate::db::session_store::SessionDb;
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -25,6 +28,12 @@ pub(crate) struct SideMetrics {
     message: Option<String>,
     required: bool,
     clock: std::time::Instant,
+    handoff: Option<Box<HandoffMeter>>,
+}
+
+struct HandoffMeter {
+    route: std::sync::Arc<Handoff>,
+    latest: crate::request_usage::RequestTokens,
 }
 
 /// The stored status for a finish reason.
@@ -53,7 +62,7 @@ impl SideMetrics {
             "id":id, "providerId":provider.provider.id, "model":provider.model.id,
             "apiFormat":api, "startedAt":chrono::Utc::now().timestamp_millis(), "status":"started"
         });
-        let metadata = if required {
+        let mut metadata = if required {
             json!({
                 "kind": "compaction",
                 "stage": options.compaction_stage,
@@ -62,6 +71,13 @@ impl SideMetrics {
         } else {
             json!({"kind": options.purpose})
         };
+        let handoff = options.handoff.as_ref().map(|route| {
+            metadata["handoff"] = route.metadata(Some(provider));
+            Box::new(HandoffMeter {
+                route: route.clone(),
+                latest: Default::default(),
+            })
+        });
         let message = match store.write(|w| w.start_side_metrics(&snapshot, &metadata)) {
             Err(error) if !required => {
                 tracing::warn!(%error, purpose = %options.purpose, "Could not record a side request");
@@ -79,6 +95,7 @@ impl SideMetrics {
             message,
             required,
             clock: std::time::Instant::now(),
+            handoff,
         }))
     }
 
@@ -101,6 +118,9 @@ impl SideMetrics {
     }
 
     pub(crate) fn record(&mut self, raw: &Value, tokens: crate::request_usage::RequestTokens) {
+        if let Some(meter) = &mut self.handoff {
+            meter.latest = tokens;
+        }
         let snapshot = &mut self.snapshot;
         snapshot["reasoningTokens"] = json!(tokens.reasoning);
         snapshot["contentTokens"] = json!(tokens.content);
@@ -126,6 +146,16 @@ impl SideMetrics {
     }
 
     fn end(&mut self, status: &str) -> Result<()> {
+        // Count the last cumulative usage once per logical request, never once
+        // per SSE update or per transport retry.
+        if let Some(meter) = self.handoff.take() {
+            meter
+                .route
+                .usage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .add(meter.latest);
+        }
         self.snapshot["status"] = json!(status);
         self.snapshot["endedAt"] = json!(chrono::Utc::now().timestamp_millis());
         self.snapshot["totalDurationMs"] = json!(self.clock.elapsed().as_millis() as u64);

@@ -26,6 +26,8 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 
 #[path = "idle_children.rs"]
 mod idle_children;
+#[path = "model_handoff.rs"]
+mod model_handoff;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReasoningMode {
@@ -656,26 +658,27 @@ impl QueryEngine {
             .resolve_selected(provider_id, model)
             .ok_or_else(|| anyhow!("Provider/model is unavailable: {provider_id}::{model}"))?;
         let shard = self.db_manager.open_session(session)?;
-        let (mut history, mut boundary) =
+        let (mut history, boundary) =
             shard.read(|r| r.model_history_before(&provider.provider.api_format, before))?;
-        let window = history
+        if let Some(window) = history
             .iter()
             .filter_map(|row| row.get("provider_content"))
-            .find(|native| native["compaction"] == true);
-        if window
-            .map(|native| crate::services::compaction::native::unusable(&shard, native, &provider))
-            .transpose()?
-            .unwrap_or(false)
+            .find(|w| w["compaction"] == true)
         {
-            (history, boundary) =
-                shard.read(|r| r.readable_history_before(&provider.provider.api_format, before))?;
-        } else {
-            crate::services::compaction::replay_saved_microcompact(
-                &shard,
-                boundary.as_deref(),
-                &mut history,
-            )?;
+            if crate::services::compaction::native::unusable(&shard, window, &provider)? {
+                return self
+                    .portable_handoff(
+                        &shard, &provider, model, window, boundary.as_deref(), before,
+                        system, instructions, None, options,
+                    )
+                    .await;
+            }
         }
+        crate::services::compaction::replay_saved_microcompact(
+            &shard,
+            boundary.as_deref(),
+            &mut history,
+        )?;
         let native = crate::services::compaction::native::supports_session(&shard, &provider)?;
         self.generate_replay_compaction(
             shard,
@@ -708,6 +711,9 @@ impl QueryEngine {
         request.messages = history;
         request.context_boundary = boundary;
         let turn = self.prepare_replay(&shard, request).await?;
+        if options.handoff.is_some() {
+            provider.ensure_current()?;
+        }
         let durable = turn.executor.compaction_history(..)?;
         turn.executor
             .generate_compaction_snapshot(
@@ -834,160 +840,6 @@ impl QueryEngine {
         turn.executor.retained_input_tokens()
     }
 
-    async fn recompact_foreign_native_boundary(
-        &self,
-        selected: &crate::db::session_store::SessionDb,
-        request: &mut ChatRequest,
-    ) -> Result<Option<String>> {
-        let target_provider = {
-            let pm = self.provider_manager.lock().await;
-            if let Some(active) = pm.binding.resolve(None) {
-                Some(active)
-            } else if let Some(id) = request.provider_id.as_deref() {
-                pm.resolve_selected(id, &request.model)
-            } else {
-                pm.resolve_provider(&request.model).await
-            }
-        }
-        .ok_or_else(|| anyhow!("No provider found for model: {}", request.model))?;
-
-        let db_foreign = selected
-            .repository()
-            .latest_compact_content()?
-            .and_then(|(_, _, native, _)| native)
-            .filter(|value| value["compaction"] == true)
-            .map(|native| {
-                crate::services::compaction::native::unusable(selected, &native, &target_provider)
-            })
-            .transpose()?
-            .unwrap_or(false);
-        if !db_foreign {
-            return Ok(None);
-        }
-
-        let started = std::time::Instant::now();
-        let (expected_last, expected_boundary, cut_before) =
-            selected.read(|r| r.cross_model_compaction_cut())?;
-        let (readable_history, readable_boundary) = selected.read(|r| {
-            r.readable_history_before(&target_provider.provider.api_format, cut_before.as_deref())
-        })?;
-        anyhow::ensure!(
-            !readable_history.is_empty(),
-            "Cannot re-compact an opaque Responses window without readable history"
-        );
-
-        let mut options = super::request_options::RequestOptions::from_db(
-            &self.db_manager,
-            Some(&request.conversation_id),
-            "compaction",
-        )
-        .compaction("auto");
-        let transcript = serde_json::to_string(&readable_history)?;
-        let mut record = crate::native_engine::request_recording::CompactionRecord::start_with_source(
-            &mut options,
-            "auto",
-            "cross_model",
-            &transcript,
-        );
-        let native = crate::services::compaction::native::supports_session(selected, &target_provider)?;
-        let generated = self
-            .generate_replay_compaction(
-                selected.clone(),
-                target_provider.clone(),
-                &request.model,
-                crate::services::compaction::PROMPT,
-                "",
-                readable_history.clone(),
-                readable_boundary,
-                options,
-                native,
-            )
-            .await?;
-
-        let new_boundary = selected.commit_cross_model_compaction(
-            expected_last.as_deref(),
-            expected_boundary.as_deref(),
-            cut_before.as_deref(),
-            &generated,
-        )?;
-        if let Some(record) = &mut record {
-            record.finish(&generated, &new_boundary);
-        }
-        let mut report = crate::services::compaction::CompactionResult::for_boundary(
-            new_boundary,
-            readable_history.len(),
-            &generated,
-        );
-        report.export(self.db_manager.data_dir(), &request.conversation_id);
-        report.duration_ms = started.elapsed().as_millis() as u64;
-        report.save_notice(&selected.repository());
-
-        let had_unpersisted_tail = expected_last.is_some() && expected_last == expected_boundary;
-        let (mut refreshed_history, refreshed_boundary) =
-            selected.read(|r| r.model_history(&target_provider.provider.api_format))?;
-        let includes_submission = if had_unpersisted_tail {
-            let tail_start = request
-                .messages
-                .iter()
-                .rposition(|m| {
-                    m.get("provider_content")
-                        .is_some_and(|v| v["compaction"] == true)
-                })
-                .map(|idx| {
-                    let mut next = idx + 1;
-                    if request
-                        .messages
-                        .get(next)
-                        .is_some_and(|m| m["origin"] == "compaction_git")
-                    {
-                        next += 1;
-                    }
-                    next
-                })
-                .unwrap_or(0);
-            let tail = request.messages.drain(tail_start..);
-            let submitted = tail
-                .as_slice()
-                .last()
-                .is_some_and(|row| row["role"] == "user");
-            refreshed_history.extend(tail);
-            submitted
-        } else {
-            // The new submission can be a typed or generated row. Match the
-            // caller's final input with the durable row preserved by this cut.
-            request.messages.last().zip(refreshed_history.last()).is_some_and(
-                |(sent, saved)| {
-                    sent["role"] == "user"
-                        && saved["role"] == "user"
-                        && saved["id"].as_str() != refreshed_boundary.as_deref()
-                        && sent.get("id").is_none_or(|id| id == &saved["id"])
-                        && sent["content"] == saved["content"]
-                },
-            )
-        };
-        request.messages = refreshed_history;
-        request.context_boundary = refreshed_boundary;
-
-        let target_label = if native {
-            target_provider.model.id.clone()
-        } else {
-            format!("plain-text summary for {}", target_provider.model.id)
-        };
-        let mut lines = vec![format!(
-            "Switched away from another model's Responses compaction window; re-compacted conversation history ({target_label})."
-        )];
-        let mut replay = request.clone();
-        replay.provider_id = Some(target_provider.provider.id.clone());
-        replay.model = target_provider.model.id.clone();
-        if includes_submission {
-            replay.messages.pop();
-        }
-        report.measure(&generated, self.measure_replay(selected, replay).await);
-        report.duration_ms = started.elapsed().as_millis() as u64;
-        report.save_notice(&selected.repository());
-        lines.extend(report.notice());
-        Ok(Some(lines.join("\n")))
-    }
     pub fn new(
         provider_manager: Arc<Mutex<ProviderManager>>,
         db_manager: Arc<Stores>,

@@ -215,6 +215,12 @@ pub(crate) async fn generate_messages_with_options(
     use crate::performance::{ErrorClass, RequestFailure, RequestStage};
 
     let provider = &provider.current()?;
+    let _progress = session.and_then(|id| {
+        crate::services::hook_progress::Running::start(
+            id,
+            Some(&format!("Compacting: {} · native compaction", provider.model.id)),
+        )
+    });
     let previous_window = messages
         .iter()
         .filter_map(|m| m.provider_content.as_ref())

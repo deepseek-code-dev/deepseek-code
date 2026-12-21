@@ -1,6 +1,66 @@
 //! Explicit metadata for one model operation, including all its transport retries.
 use super::provider_manager::ResolvedProvider;
+use crate::request_usage::UsageTotals;
 use reqwest::header::{HeaderMap, HeaderValue};
+use std::sync::{Arc, Mutex};
+
+/// Only these classifications may be shown in the UI or persisted. Transport
+/// errors can include credentials, provider response bodies and request URLs.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum HandoffFallback {
+    Unavailable,
+    Authentication,
+    Quota,
+    ContextLimit,
+    Unsupported,
+    Failed,
+}
+
+impl HandoffFallback {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Unavailable => "source unavailable",
+            Self::Authentication => "authentication failed",
+            Self::Quota => "quota exceeded",
+            Self::ContextLimit => "source context limit reached",
+            Self::Unsupported => "source summary unsupported",
+            Self::Failed => "source summary failed",
+        }
+    }
+}
+
+/// One route of a handoff. Cloned options share counters for that route, not
+/// those of another provider chosen after a failure.
+#[derive(Debug)]
+pub(crate) struct Handoff {
+    source_provider: String,
+    source_model: String,
+    target_provider: String,
+    target_model: String,
+    fallback: Option<HandoffFallback>,
+    pub(super) usage: Mutex<UsageTotals>,
+}
+
+impl Handoff {
+    pub(super) fn metadata(&self, actual: Option<&ResolvedProvider>) -> serde_json::Value {
+        let (provider, model) = match actual {
+            Some(p) => (&p.provider.id, &p.model.id),
+            None if self.fallback.is_some() => (&self.target_provider, &self.target_model),
+            None => (&self.source_provider, &self.source_model),
+        };
+        serde_json::json!({
+            "reason": "incompatible_native_window",
+            "source_provider": self.source_provider,
+            "source_model": self.source_model,
+            "target_provider": self.target_provider,
+            "target_model": self.target_model,
+            "summary_provider": provider,
+            "summary_model": model,
+            "fallback_reason": self.fallback,
+        })
+    }
+}
 
 /// Input evidence for one logical compact POST, including transport retries.
 #[derive(Clone, Debug, Default)]
@@ -58,6 +118,9 @@ pub struct RequestOptions {
     pub(super) settings_root: Option<std::path::PathBuf>,
     pub(crate) compaction_wire: Option<CompactionWire>,
     pub(crate) side_metrics: Option<super::side_metrics::MetricsStore>,
+    pub(crate) handoff: Option<Arc<Handoff>>,
+    /// Space the receiving model can spare for the portable summary.
+    pub(crate) handoff_output_limit: Option<u32>,
     pub(crate) suggestion_guard: Option<(
         std::sync::Arc<crate::session_files::suggestion::SuggestionGuard>,
         std::time::Instant,
@@ -129,10 +192,76 @@ impl RequestOptions {
         self
     }
 
+    pub(crate) fn set_handoff(
+        &mut self,
+        source_provider: &str,
+        source_model: &str,
+        target: &ResolvedProvider,
+        fallback: Option<HandoffFallback>,
+    ) {
+        let handoff = Arc::new(Handoff {
+            source_provider: source_provider.into(),
+            source_model: source_model.into(),
+            target_provider: target.provider.id.clone(),
+            target_model: target.model.id.clone(),
+            fallback,
+            usage: Mutex::default(),
+        });
+        if let Some((_, progress)) = &self.compaction_record {
+            progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .handoff_routes
+                .push(handoff.clone());
+        }
+        self.handoff = Some(handoff);
+    }
+
+    pub(crate) fn is_source_handoff(&self) -> bool {
+        self.handoff.as_ref().is_some_and(|h| h.fallback.is_none())
+    }
+
+    pub(crate) fn handoff_progress(&self, stage: &str) -> Option<String> {
+        let h = self.handoff.as_deref()?;
+        let from = &h.source_model;
+        let to = &h.target_model;
+        let route = match h.fallback {
+            Some(reason) => format!("{} · Fallback: {to}", reason.as_str()),
+            None => format!("Generating summary with {from}"),
+        };
+        let mut label = format!("Preparing model handoff: {from} → {to} · {route}");
+        if !matches!(stage, "" | "final summary") {
+            label.push_str(" · ");
+            label.push_str(stage);
+        }
+        Some(label)
+    }
+
+    pub(crate) fn handoff_tokens(&self) -> (Option<u64>, Option<u64>) {
+        let Some(h) = &self.handoff else {
+            return (None, None);
+        };
+        let tokens = h.usage.lock().unwrap_or_else(|e| e.into_inner()).tokens();
+        (tokens.input_including_cache(), tokens.output)
+    }
+
+    pub(crate) fn handoff_failed(&self) {
+        if let Some((_, progress)) = &self.compaction_record {
+            progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .handoff_failed = true;
+        }
+    }
+
     pub fn compaction(mut self, stage: &str) -> Self {
         self.compact = true;
         self.purpose = "compaction".into();
-        self.compaction_label = Some(stage.into());
+        self.compaction_label = Some(if self.handoff.is_some() {
+            format!("handoff: {stage}")
+        } else {
+            stage.into()
+        });
         self.compaction_stage = Some(
             if stage.contains("split")
                 || stage.contains("retrying")

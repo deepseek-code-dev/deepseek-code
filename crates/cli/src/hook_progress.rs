@@ -19,8 +19,8 @@ pub fn during<'a, F: std::future::Future + Send + 'a>(
                 hooks = subscription.changed() => {
                     // Do not display a waiting spinner for sessions without statuses.
                     progress.clear();
-                    let message = hooks.iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>().join(" · ");
-                    progress = crate::terminal::progress::TurnProgress::for_hook(interactive && !hooks.is_empty(), &message);
+                    let message = crate::terminal::progress::compaction::hook_label(hooks.iter().map(|(_, text)| text.as_str()));
+                    progress = crate::terminal::progress::TurnProgress::for_hook(interactive && message.is_some(), message.as_deref().unwrap_or_default());
                 }
             }
         }

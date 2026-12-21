@@ -599,6 +599,17 @@ impl TerminalInput {
         self.fixture.is_some()
     }
 
+    /// A transfer decision must be a fresh answer, never a queued draft, a
+    /// pending editor submission, or another command in a pipe.
+    pub(crate) fn can_confirm_transfer(&self) -> bool {
+        self.pending.is_none()
+            && if self.is_fixture() {
+                cfg!(test)
+            } else {
+                io::stdin().is_terminal() && io::stderr().is_terminal()
+            }
+    }
+
     /// Arms Esc/Ctrl+C cancellation for a synchronous command that runs outside
     /// the prompt loop. `None` when no key can arrive (piped or minimalist input).
     pub fn watch_cancel(&mut self) -> io::Result<Option<CancelWatch>> {

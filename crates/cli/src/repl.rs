@@ -1313,6 +1313,9 @@ pub struct Compacted {
     pub cancelled_after_commit: bool,
 }
 
+#[cfg(test)]
+mod handoff_tests;
+
 /// `/compact [instructions]`: summarize the session; returns the committed
 /// result with its duration and summary file. Shared by the REPL and print mode.
 pub async fn compact(
@@ -1320,9 +1323,18 @@ pub async fn compact(
     session: &Session,
     instructions: &str,
     trigger: &str,
-    mut cancel: Option<crate::terminal::input::CancelWatch>,
+    mut input: Option<&mut crate::terminal::input::TerminalInput>,
 ) -> Result<Compacted> {
+    use deepseek_code_core::native_engine::handoff_approval;
     use deepseek_code_core::services::compaction::CompactionTracker;
+    let mut cancel = match input.as_deref_mut() {
+        Some(reader) => reader.watch_cancel()?,
+        None => None,
+    };
+    let mut can_confirm = trigger == "manual"
+        && session.sdk_permissions.is_none()
+        && input.as_ref().is_some_and(|reader| reader.can_confirm_transfer());
+    let (prompt, mut request) = tokio::sync::oneshot::channel();
     let context = crate::services::context(paths)?;
     let tracker = CompactionTracker::default();
     if !session.uses_worker() {
@@ -1330,11 +1342,12 @@ pub async fn compact(
     }
     let state = session.binding_state();
     let compacted = {
-        let future = crate::hook_progress::during(
+        let mut operation = Box::pin(handoff_approval::with_confirmation(
             &session.id,
-            session.sdk_permissions.is_none(),
+            can_confirm.then_some(prompt),
             deepseek_code_core::services::compaction::compact_on_host(
-                &session.engine, session,
+                &session.engine,
+                session,
                 &context,
                 &session.workspace,
                 &session.id,
@@ -1344,9 +1357,13 @@ pub async fn compact(
                 trigger,
                 Some(&tracker),
             ),
-        );
-        tokio::pin!(future);
+        ));
         loop {
+            let mut future = crate::hook_progress::during(
+                &session.id,
+                session.sdk_permissions.is_none(),
+                operation.as_mut(),
+            );
             tokio::select! {
                 biased;
                 // Cancelling also releases pending SDK callbacks. Check the recorded
@@ -1361,6 +1378,27 @@ pub async fn compact(
                 // never reported as an unsaved compaction.
                 _ = wait_for_cancel(cancel.as_mut()) => break committed_after_cancel(session, &tracker, "Compaction interrupted before it was saved; original transcript retained")?,
                 _ = crate::signals::interrupted() => break committed_after_cancel(session, &tracker, "Compaction interrupted; check /history for a completed summary. Original transcript retained")?,
+                prompt = &mut request, if can_confirm => {
+                    // Suspend the spinner and key watcher, not the compaction.
+                    // Only the terminal input owner may read an approval.
+                    drop(future);
+                    drop(cancel.take());
+                    can_confirm = false;
+                    if let (Ok(prompt), Some(reader)) = (prompt, input.as_deref_mut()) {
+                        let question = format!("{}\nAllow this transfer once? [y/N] ", prompt.description);
+                        let approved = tokio::select! {
+                            biased;
+                            _ = crate::signals::interrupted() => {
+                                reader.abandon_answer();
+                                false
+                            }
+                            answer = reader.read_answer(&question) => matches!(answer, Ok(Some(line))
+                                if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")),
+                        };
+                        cancel = reader.watch_cancel()?;
+                        let _ = prompt.answer.send(approved);
+                    }
+                }
             }
         }
         // The block ends here, so a cancel after the commit drops the future
@@ -1392,6 +1430,13 @@ pub(crate) fn committed_after_cancel(
                 report,
                 cancelled_after_commit: true,
             })
+        }
+        None if deepseek_code_core::services::hook_progress::subscribe(&session.id)
+            .snapshot()
+            .iter()
+            .any(|(_, message)| message.starts_with("Preparing model handoff: ")) =>
+        {
+            anyhow::bail!("Model handoff cancelled. Original context preserved; no new summary applied.")
         }
         None => anyhow::bail!("{unsaved}"),
     }
@@ -1457,11 +1502,7 @@ pub async fn handle(
     match command {
         "/status" => crate::status_commands::run(session, argument).await?,
         "/compact" => {
-            let watch = match input {
-                Some(input) => input.watch_cancel()?,
-                None => None,
-            };
-            let compacted = compact(paths, session, argument, "manual", watch).await?;
+            let compacted = compact(paths, session, argument, "manual", input).await?;
             let report = &compacted.report;
             crate::terminal::print_recorded_rows(&crate::compaction::compact_output(
                 report,

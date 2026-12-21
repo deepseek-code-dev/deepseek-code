@@ -462,11 +462,15 @@ impl ToolLoopExecutor {
     }
 
     pub(in crate::native_engine) fn retained_input_tokens(&self) -> Option<u64> {
+        self.retained_usage().ok()?.estimated_input_tokens
+    }
+
+    pub(in crate::native_engine) fn retained_usage(
+        &self,
+    ) -> Result<super::super::request_context::ContextUsage> {
         match self.provider.provider.api_format {
-            ApiFormat::Anthropic => {
-                self.window_input_tokens(&self.build_anthropic_messages().ok()?)
-            }
-            ApiFormat::OpenAI => self.window_input_tokens(&self.build_openai_messages().ok()?),
+            ApiFormat::Anthropic => self.window_usage(&self.build_anthropic_messages()?),
+            ApiFormat::OpenAI => self.window_usage(&self.build_openai_messages()?),
         }
     }
 
@@ -1234,6 +1238,10 @@ impl ToolLoopExecutor {
         };
         let summary = async {
             wire.allow_text_summary();
+            if options.is_source_handoff() {
+                // Keep the cached tool definitions, but only request text.
+                wire.body["tool_choice"] = "none".into();
+            }
             let opaque = self.opaque_responses_window(&rows, &system, shard.id())?;
             let previous_window = opaque
                 .as_ref()
@@ -1422,6 +1430,26 @@ impl ToolLoopExecutor {
         Ok(output)
     }
 
+    // Hosts can restore a committed handoff without supplying context_boundary.
+    // Use the boundary applied to these messages, not a later cut in the DB.
+    fn has_portable_boundary(&self) -> Result<bool> {
+        let Some(ExecutorHistory::Session(shard)) = &self.executor_history else {
+            return Ok(false);
+        };
+        let Some(id) = self
+            .messages
+            .first()
+            .filter(|row| row["origin"] == "compaction")
+            .and_then(|row| row["id"].as_str())
+            .or(self.context_boundary_id.as_deref())
+        else {
+            return Ok(false);
+        };
+        Ok(shard
+            .read(|r| r.message_metadata(id))?
+            .is_some_and(|meta| meta["portableSummaryV1"].is_object()))
+    }
+
     // A live window can refresh its durable prefix. A summary already owns
     // a snapshot, possibly cut before a queued input or at a partial boundary.
     // Return true whenever the live conversation must adopt the refreshed window.
@@ -1443,15 +1471,29 @@ impl ToolLoopExecutor {
         let model = &self.provider.model;
         let native = self.native_compaction();
         let mut cli_overflow = None;
-        if gate.first_iteration() && self.standalone_frontend && self.parent_message_id.is_some() {
+        let cli_turn = self.standalone_frontend && self.parent_message_id.is_some();
+        if gate.first_iteration()
+            && (cli_turn || (self.applied_compaction && self.has_portable_boundary()?))
+        {
             if let (Some(context), Some(ExecutorHistory::Session(shard))) =
                 (model.context_window, &self.executor_history)
             {
-                let input = self.cli_input_tokens(shard, window)?;
+                let input = if cli_turn {
+                    self.cli_input_tokens(shard, window)?
+                } else {
+                    // Handoff reserved a useful reply, not the entire output
+                    // ceiling. Fit the host's actual tools and instructions too.
+                    let input = self.window_usage(window)?.text_subtotal();
+                    let room = u64::from(context).saturating_sub(input);
+                    self.output_limit = self.output_limit.min(room.max(4096) as u32);
+                    input
+                };
                 match self.cli_output_budget(input, context) {
                     Ok(budget) => {
                         self.max_tokens = budget;
-                        return Ok(false);
+                        if cli_turn {
+                            return Ok(false);
+                        }
                     }
                     // A new prompt or resident index can overflow after CLI
                     // admission. Try the durable local cut before asking for a
