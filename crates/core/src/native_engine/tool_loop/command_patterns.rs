@@ -878,13 +878,19 @@ pub(super) fn split_shell_segments(command: &str) -> Vec<Vec<String>> {
 /// comments, arguments to other commands (`echo sleep 5`, `grep sleep`), and
 /// unrelated identifiers (`asleep`, `sleeper`).
 pub(super) fn has_foreground_sleep_command(command: &str) -> bool {
-    let mut saw_loop = false;
-    for segment in split_shell_segments(command) {
+    let mut loop_depth = 0usize;
+    let segments = split_shell_segments(command);
+    let mut pause = None;
+    for (index, segment) in segments.iter().enumerate() {
         let mut idx = 0;
         while idx < segment.len() {
             let word = segment[idx].as_str();
             if matches!(word, "for" | "while" | "until") {
-                saw_loop = true;
+                loop_depth += 1;
+                break;
+            }
+            if word == "done" {
+                loop_depth = loop_depth.saturating_sub(1);
                 break;
             }
             if matches!(
@@ -906,15 +912,26 @@ pub(super) fn has_foreground_sleep_command(command: &str) -> bool {
             if word == "sleep" || word.ends_with("/sleep") {
                 let args = &segment[idx + 1..];
                 if args.iter().any(|arg| is_sleep_duration_arg(arg))
-                    || (saw_loop && !args.is_empty())
+                    || (loop_depth > 0 && !args.is_empty())
                 {
-                    return true;
+                    if loop_depth > 0 || pause.replace(index).is_some() {
+                        return true;
+                    }
                 }
             }
             break;
         }
     }
-    false
+    let Some(index) = pause else { return false };
+    // One interval between reads of the same CPU counter measures a delta.
+    !segments[..index].iter().flatten().any(|word| {
+        word.starts_with("/proc/")
+            && word.ends_with("/stat")
+            && segments[index + 1..]
+                .iter()
+                .flatten()
+                .any(|next| next == word)
+    })
 }
 
 fn is_python_executable(word: &str) -> bool {

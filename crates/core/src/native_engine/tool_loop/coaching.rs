@@ -49,7 +49,8 @@ impl ReadAlternatives {
 pub(super) struct ShellTurn {
     /// Tool calls in the turn, of any kind.
     pub(super) calls: usize,
-    pub(super) foreground_bash: usize,
+    /// Separate scheduler batches containing foreground shell work.
+    foreground_batches: usize,
     /// Foreground `Bash` calls that only read or search files.
     pub(super) read_only_bash: usize,
     /// The turn's only call is a `Bash` lookup: a read, a help page, a listing.
@@ -70,7 +71,10 @@ impl ShellTurn {
             .count();
         Self {
             calls: calls.len(),
-            foreground_bash: count_foreground_bash_calls(calls),
+            foreground_batches: tool_batches(calls)
+                .iter()
+                .filter(|batch| count_foreground_bash_calls(batch) > 0)
+                .count(),
             read_only_bash,
             single_query: matches!(calls, [call] if is_foreground_bash_call(&call.name, &call.input)
                 && call.input["command"]
@@ -94,7 +98,7 @@ impl ShellTurn {
 const SERIAL_READ_ONLY_TURNS: usize = 3;
 
 const BASH_BATCH_COACHING_TEXT: &str = "\
-This turn split shell work across several Bash calls, which run one after another anyway. Chain related commands in one Bash call (`&&` stops at the first failure, `;` keeps going).";
+This turn split shell work across several Bash calls in separate execution batches. Chain related commands when appropriate (`&&` stops at the first failure, `;` keeps going).";
 
 fn format_serial_read_only_coaching(alternatives: ReadAlternatives) -> String {
     let how = alternatives
@@ -263,7 +267,7 @@ impl BashCoachingState {
                     continue;
                 }
             }
-            output.push_str(&format!("\n<system-reminder>{name} was not found by this shell. Check the spelling, PATH and active toolchain. If required and authorized, repair the setup or install the verified dependency (user-local, no sudo), then verify and retry.</system-reminder>"));
+            output.push_str(&format!("\n<system-reminder>{name} was not found by this shell. Check the spelling, PATH and active toolchain. If required and authorized, repair the setup or install the verified dependency (prefer user-local installs), then verify and retry.</system-reminder>"));
         }
     }
 
@@ -516,7 +520,7 @@ impl BashCoachingState {
             .read_only_bash_count
             .saturating_add(turn.read_only_bash);
         let serial = self.consecutive_read_only_bash_turns >= SERIAL_READ_ONLY_TURNS;
-        let batch = turn.foreground_bash >= 2;
+        let batch = turn.foreground_batches >= 2;
         let read_only = turn.read_only_bash > 0 && self.read_only_bash_count >= 2;
         // Like the other categories: a cooling-down category skips this turn.
         fn ready(cooldown: &mut usize) -> bool {
@@ -760,7 +764,7 @@ mod bash_coaching_tests {
         let batch = shell_turn(&mut state, &pair, BOTH).unwrap();
         assert_eq!(
             batch,
-            "<system-reminder>\nThis turn split shell work across several Bash calls, which run one after another anyway. Chain related commands in one Bash call (`&&` stops at the first failure, `;` keeps going).\n</system-reminder>"
+            "<system-reminder>\nThis turn split shell work across several Bash calls in separate execution batches. Chain related commands when appropriate (`&&` stops at the first failure, `;` keeps going).\n</system-reminder>"
         );
         assert_eq!(shell_turn(&mut state, &pair, BOTH), None);
         // Background and detached calls are not foreground shell work.
@@ -771,6 +775,20 @@ mod bash_coaching_tests {
             shell_turn(&mut state, &[shell_call("cargo build"), background], BOTH),
             None
         );
+    }
+
+    #[test]
+    fn concurrent_shell_batch_does_not_earn_a_serial_notice() {
+        let mut state = BashCoachingState::default();
+        let mut calls = [shell_call("pwd"), shell_call("ls")];
+        for call in &mut calls {
+            call.concurrent = true;
+        }
+        assert_eq!(shell_turn(&mut state, &calls, Default::default()), None);
+        calls[0].concurrent = false;
+        assert!(shell_turn(&mut state, &calls, BOTH)
+            .unwrap()
+            .contains("separate execution batches"));
     }
 
     #[test]
@@ -832,6 +850,19 @@ mod bash_coaching_tests {
 
         // True positives
         assert!(should_trigger(json!({"command": "sleep 5"})));
+        for sample in [
+            "a=$(awk '{print $14}' /proc/$pid/stat); sleep 5; b=$(awk '{print $14}' /proc/$pid/stat)",
+            "cat /proc/stat; sleep 1; cat /proc/stat",
+            "for p in a b; do echo $p; done; cat /proc/$PID/stat; sleep 5; cat /proc/$PID/stat",
+        ] {
+            assert!(!has_foreground_sleep_command(sample), "{sample}");
+        }
+        assert!(has_foreground_sleep_command(
+            "while true; do cat /proc/stat; sleep 1; cat /proc/stat; done"
+        ));
+        assert!(has_foreground_sleep_command(
+            "cat /proc/stat; sleep 5; cat /proc/stat; sleep 5"
+        ));
         assert!(should_trigger(
             json!({"command": "sleep 25 && tail -n 50 server.log"})
         ));

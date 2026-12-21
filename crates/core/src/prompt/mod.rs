@@ -1111,7 +1111,7 @@ fn missing_programs_line(
         missing.push("python");
     }
     (!missing.is_empty()).then(|| format!(
-        " - Not installed: {}. Install missing commands before using them (user-local, no sudo).",
+        " - Not installed: {}. If needed and authorized, install missing commands before using them (prefer user-local installs).",
         missing.join(", ")
     ))
 }

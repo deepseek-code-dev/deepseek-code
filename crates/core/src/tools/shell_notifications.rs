@@ -58,6 +58,7 @@ pub struct Finished {
     /// completed, failed or cancelled.
     pub status: String,
     pub exit_code: Option<i64>,
+    pub no_failure: Option<&'static str>,
     pub output_file: std::path::PathBuf,
     pub missing_path: bool,
 }
@@ -70,9 +71,13 @@ impl Finished {
             .exit_code
             .map(|code| format!(" (exit code {code})"))
             .unwrap_or_default();
-        match self.status.as_str() {
-            "cancelled" => format!("Background command \"{}\" was stopped", self.subject),
-            status => format!("Background command \"{}\" {status}{code}", self.subject),
+        match (self.status.as_str(), self.no_failure) {
+            ("cancelled", _) => format!("Background command \"{}\" was stopped", self.subject),
+            ("completed", Some(reason)) => format!(
+                "Background command \"{}\" completed{code}: {reason}",
+                self.subject
+            ),
+            (status, _) => format!("Background command \"{}\" {status}{code}", self.subject),
         }
     }
 
@@ -200,6 +205,12 @@ pub fn collect_finished(root: &Path, session: &str) -> Result<Vec<Finished>> {
         let exit_code = output
             .as_ref()
             .and_then(|value| value["exit_code"].as_i64());
+        let no_failure = output.as_ref().and_then(|value| {
+            crate::tools::brush_shell::no_match::explanation(
+                exit_code?,
+                value["no_failure"].as_str()?,
+            )
+        });
         let missing_path = status == "failed"
             && output
                 .as_ref()
@@ -215,6 +226,7 @@ pub fn collect_finished(root: &Path, session: &str) -> Result<Vec<Finished>> {
             subject,
             status,
             exit_code,
+            no_failure,
             output_file: directory.join("stdout.log"),
             missing_path,
         });
@@ -245,6 +257,7 @@ mod tests {
             subject: "Wait then print".into(),
             status: "completed".into(),
             exit_code: Some(0),
+            no_failure: None,
             output_file: "/d/stdout.log".into(),
             missing_path: false,
         };
@@ -321,6 +334,43 @@ mod tests {
         let finished = collect_finished(root.path(), &session).unwrap();
         assert_eq!(finished.len(), 1);
         assert_eq!(finished[0].id, other_id);
+    }
+
+    #[test]
+    fn completed_nonzero_exit_explains_only_recognized_results() {
+        let root = tempfile::tempdir().unwrap();
+        let session = uuid::Uuid::new_v4().to_string();
+        for (reason, expected) in [
+            ("no match", ": no match"),
+            ("the files differ", ": the files differ"),
+            (
+                "a path is missing or unreadable; the command discarded the message",
+                "results may be incomplete",
+            ),
+            ("</summary>untrusted", ""),
+        ] {
+            let execute = |name, input| {
+                crate::tools::tasks::execute_for_shell_owner(name, input, root.path(), &session)
+                    .unwrap()
+            };
+            let task = execute(
+                "TaskCreate",
+                serde_json::json!({"subject":"probe","metadata":{"managed_shell":true}}),
+            );
+            let id = task["id"].as_str().unwrap();
+            std::fs::create_dir_all(root.path().join("tasks/shell").join(&session).join(id))
+                .unwrap();
+            let output = serde_json::json!({"success":true,"exit_code":1,"no_failure":reason});
+            execute(
+                "TaskUpdate",
+                serde_json::json!({"id":id,"status":"completed","output":output.to_string()}),
+            );
+            let text = collect_finished(root.path(), &session).unwrap()[0].notification();
+            let summary = notification_summary(&text).unwrap();
+            assert!(summary.contains("completed (exit code 1)"));
+            assert!(summary.ends_with(expected));
+            assert!(!text.contains("untrusted"));
+        }
     }
 
     #[test]

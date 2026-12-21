@@ -726,7 +726,9 @@ impl ToolLoopExecutor {
         let mut policy = String::from(
             "# Execution Policy\n\
              - Handle the app's own confirmation dialogs directly for expected, authorized actions. \
-             A dialog neither requires asking the user again nor grants more authority. Never bypass permissions or denials.",
+             A dialog neither requires asking the user again nor grants more authority. Never bypass permissions or denials.\n\
+             - Use credentials for authorized work without printing them. Omit or mask secrets in URLs, log excerpts, tool output and replies; filter before display.\n\
+             - For explanation-only requests, inspect read-only. Do not change or restart services just to answer a question.",
         );
         let confirm = self.permission_host_available
             && matches!(mode, AskPermissions | AcceptEdits | PlanMode);
@@ -736,7 +738,8 @@ impl ToolLoopExecutor {
             );
             if mode == BypassPermissions {
                 policy.push_str(
-                    "\n- If a required command is unavailable, check PATH and toolchain selection yourself. Repair or reuse an existing installation first. If necessary and in scope, install the trusted dependency user-locally (no sudo). Verify and retry the failed step. Reapply required environment settings in each Bash call.",
+                    "\n- Use the least privilege needed. Prefer existing environments, user-local installs and private temporary directories. Avoid running tests as root or granting broad permissions (chmod 777). Use sudo only when necessary and authorized.\n\
+                     - If a required command is unavailable, check PATH and toolchain selection yourself. Repair or reuse an existing installation first. If necessary and in scope, install the trusted dependency. Verify and retry the failed step. Reapply required environment settings in each Bash call.",
                 );
             }
             if self.permission_host_available {

@@ -271,6 +271,10 @@ fn deep_confirmation_rule_matches_each_permission_mode_and_host() {
                 assert_eq!(prompt.matches("# Execution Policy").count(), 1);
                 assert!(policy.contains("confirmation dialogs"));
                 assert!(policy.contains("Never bypass permissions or denials"));
+                assert!(
+                    policy.contains("mask secrets in URLs, log excerpts, tool output and replies")
+                );
+                assert!(policy.contains("Do not change or restart services just to answer"));
                 for (marker, expected) in [
                     ("You are in deep reasoning mode.", deep),
                     ("MUST ask for user confirmation", ask),
@@ -287,9 +291,10 @@ fn deep_confirmation_rule_matches_each_permission_mode_and_host() {
                         mode == BypassPermissions,
                     ),
                     (
-                        "trusted dependency user-locally (no sudo)",
+                        "Use sudo only when necessary and authorized",
                         mode == BypassPermissions,
                     ),
+                    ("Use the least privilege needed", mode == BypassPermissions),
                     (
                         "Verify and retry the failed step",
                         mode == BypassPermissions,

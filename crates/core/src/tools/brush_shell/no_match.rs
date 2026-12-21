@@ -57,6 +57,18 @@ pub(in crate::tools) fn decode(code: i32) -> Option<(i32, &'static str)> {
     Some((*status, reason))
 }
 
+/// Only known Brush outcomes may be copied from a stored task into a notification.
+pub(in crate::tools) fn explanation(code: i64, reason: &str) -> Option<&'static str> {
+    let (_, _, reason) = REPORTED
+        .iter()
+        .find(|(_, status, text)| i64::from(*status) == code && *text == reason)?;
+    Some(if *reason == UNREADABLE {
+        "a path is missing or unreadable; errors were suppressed and results may be incomplete"
+    } else {
+        reason
+    })
+}
+
 fn stage(command: &Command, status: u8) -> Option<&'static str> {
     let Command::Simple(command) = command else {
         return None;
@@ -133,6 +145,7 @@ mod tests {
             ("timeout 5 false", None),
             ("diff a.txt b.txt", Some(DIFFERENT)),
             ("cat a.txt; ls missing 2>/dev/null", Some(UNREADABLE)),
+            ("find missing 2>/dev/null", Some(UNREADABLE)),
             ("test -f a.txt && grep nothing a.txt", Some(NO_MATCH)),
             (
                 "for f in a.txt b.txt; do grep nothing $f; done",

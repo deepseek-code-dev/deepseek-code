@@ -236,7 +236,7 @@ async fn bash_missing_command_reminder_survives_resume_and_ignores_other_failure
         first_reply.contains("<system-reminder>b3-absent-first was not found"),
         "{first_reply}"
     );
-    assert!(first_reply.contains("PATH") && first_reply.contains("user-local, no sudo"));
+    assert!(first_reply.contains("PATH") && first_reply.contains("prefer user-local installs"));
 
     // A fresh process, same session shard. Exercise both real shell wordings.
     let next = start(vec![
