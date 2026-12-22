@@ -1,4 +1,4 @@
-//! Terminal commands migrated from the former CLI, now backed by deepseek-code-core.
+//! Terminal commands migrated from the former CLI, now backed by deepseek-code-runtime.
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 

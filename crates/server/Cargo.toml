@@ -9,7 +9,7 @@ name = "dc-server"
 path = "src/bin/dc-server.rs"
 
 [dependencies]
-deepseek-code-core = { path = "../core" }
+deepseek-code-runtime = { path = "../runtime" }
 deepseek-code-im = { path = "../im" }
 deepseek-code-users = { path = "../users" }
 tower = { version = "0.5", features = ["util"] }

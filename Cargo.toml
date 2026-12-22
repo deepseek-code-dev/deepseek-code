@@ -1,8 +1,9 @@
 [workspace]
 resolver = "2"
 members = ["crates/foundation", "crates/design-converter", "crates/toolscript", "crates/computer-use", "crates/computer-control", "crates/ocr-protocol", "crates/ocr-worker", "crates/im", "crates/core", "crates/platform", "crates/remote-host", "crates/users", "crates/server", "crates/cli", "src-tauri",
-    "crates/headless", "crates/app-server-protocol", "crates/app-server", "crates/acp", "crates/tts", "crates/vault"]
-default-members = ["crates/core", "crates/cli"]
+    "crates/headless", "crates/app-server-protocol", "crates/app-server", "crates/acp", "crates/tts", "crates/vault",
+    "crates/runtime", "crates/cli-lite"]
+default-members = ["crates/core", "crates/runtime", "crates/cli"]
 exclude = ["legacy/claude-code-cli", "vendor/brush-core", "vendor/brush-parser", "vendor/crossterm", "vendor/rquickjs-sys"]
 
 [patch.crates-io]
@@ -34,3 +35,11 @@ debug = 0
 
 [profile.test.package."*"]
 debug = 0
+
+[profile.lite]
+inherits = "release"
+opt-level = "z"
+codegen-units = 1
+lto = true
+panic = "abort"
+strip = true

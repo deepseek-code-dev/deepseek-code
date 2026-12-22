@@ -422,8 +422,8 @@ fn read_preview_fits_ascii_and_cjk_paths_and_opens_all_returned_rows() {
     let output = json!({"content":content,"lines":430,"message":"430 lines read"}).to_string();
     for (path, prefix) in [
         (
-            "crates/core/src/services/memory_files.rs",
-            "crates/core/src/services/memory_files",
+            "crates/runtime/src/services/memory_files.rs",
+            "crates/runtime/src/services/memory_files",
         ),
         ("项目/服务/记忆管理文件.rs", "项目/服务/记忆"),
     ] {
@@ -457,6 +457,8 @@ fn read_preview_fits_ascii_and_cjk_paths_and_opens_all_returned_rows() {
         assert!(open.contains("  ⎿  file line 1\n     file line 2"));
         assert!(open.ends_with(&format!("     file line 430\n{}", tool_view::COLLAPSE_HINT)));
         assert!(history.toggle_history(0));
+        // Toggling uses the host terminal width; compare both snapshots at 180 columns.
+        history.reflow(180);
         assert_eq!(history.all(), collapsed);
     }
 }

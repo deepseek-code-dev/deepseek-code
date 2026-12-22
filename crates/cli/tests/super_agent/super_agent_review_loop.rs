@@ -7,7 +7,7 @@
 //! exact issues and then the same Reviewer session for the new submitted
 //! version. It stops before delivery integration.
 use deepseek_code_core::db::session_store::TaskState;
-#[path = "../../../core/tests/support/session_sql.rs"]
+#[path = "../../../runtime/tests/support/session_sql.rs"]
 mod fixture_sql;
 use fixture_sql::FixtureSql;
 use deepseek_code_core::{

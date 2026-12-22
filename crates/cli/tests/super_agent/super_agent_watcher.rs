@@ -1,6 +1,6 @@
 //! Real detached dcl members, local model, real temporary Git, exact PID/start identities.
 #![cfg(target_os = "linux")]
-#[path = "../../../core/tests/support/session_sql.rs"]
+#[path = "../../../runtime/tests/support/session_sql.rs"]
 mod fixture_sql;
 use fixture_sql::FixtureSql;
 use axum::{routing::post, Json, Router};

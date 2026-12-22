@@ -4,7 +4,7 @@
 //! launches a real `dcl` Coder, whose mock model calls CrpSubmit(plan); the host
 //! requests approval; a second real `dcl` router turn answers it with CrpAnswer;
 //! the tick resumes the same Coder. Only a local mock endpoint is used.
-#[path = "../../../core/tests/support/session_sql.rs"]
+#[path = "../../../runtime/tests/support/session_sql.rs"]
 mod fixture_sql;
 use fixture_sql::FixtureSql;
 use deepseek_code_core::{

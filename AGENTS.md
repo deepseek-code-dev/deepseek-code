@@ -3,7 +3,9 @@
 ## Project Structure & Architecture
 
 - `src/`: React/TypeScript UI, API adapters, hooks, stores, and colocated tests. Assets live in `src/assets/` and `public/`.
-- `crates/core/`: shared Rust engine, persistence, permissions, and services. Keep business logic here, independent of Tauri.
+- `crates/core/`: dependency-free agent loop and tool registry.
+- `crates/cli-lite/`: Bash-only `dclite`, independent of the full runtime.
+- `crates/runtime/`: shared Rust engine, persistence, permissions, and services. Keep business logic here, independent of Tauri.
 - `crates/computer-use/`: cross-platform Accessibility-first Rust Computer Use engine (Windows/Linux/macOS) and stdio MCP server (`dcl cua mcp`).
 - `crates/computer-control/`: legacy global-coordinate + full-screen screenshot desktop control crate (`computer_control` on-demand tool).
 - `crates/design-converter/`: standalone embedded reference design-converter assets crate.
@@ -18,24 +20,24 @@
 
 在本仓库根目录运行 CodeGraph，而不是在包含多个仓库的上级目录：`codegraph node compose_customized` 看实现，`codegraph callers compose_customized` 找调用方，`codegraph impact cache_blocks` 查改动会影响谁。同名符号可用 `--file` 限定；遇到索引标注文件已变更，以工作区源码为准。
 
-- Bash 与输出预览: `crates/core/src/tools/bash_process.rs`, `crates/core/src/tools/bash_spill.rs`, `crates/core/src/native_engine/model_tool_output.rs`
+- Bash 与输出预览: `crates/runtime/src/tools/bash_process.rs`, `crates/runtime/src/tools/bash_spill.rs`, `crates/runtime/src/native_engine/model_tool_output.rs`
 - CLI 启动与会话: `crates/cli/src/main.rs`, `crates/cli/src/session.rs`, `crates/cli/src/worker_frontend.rs`
 - ACP 与 app-server: `crates/acp/src/lib.rs`, `crates/app-server/src/lib.rs`, `crates/app-server-protocol/src/lib.rs`；共享接口 `crates/headless/src/lib.rs`，`dcl -p` 适配器 `crates/cli/src/headless.rs`
 - Desktop 前端与 Bridge: `src/api/customization.ts`, `crates/server/src/bridge/routes/customization.rs`, `src-tauri/src/lib.rs`
-- GitHub 工具: `crates/core/src/tools/github.rs`, `crates/core/src/tools/github`
-- MCP: `crates/core/src/mcp`, `crates/cli/src/mcp_menu.rs`
-- Provider 面板: `crates/cli/src/provider_panel.rs`
-- ToolScript: `crates/toolscript`, `crates/core/src/native_engine/toolscript_job.rs`
-- 会话存储: `crates/core/src/runtime.rs`, `crates/core/src/db/session_store`, `crates/core/src/db/message_repo.rs`
-- 定时任务: `src/components/SettingsPage.tsx`, `crates/core/src/scheduler`
-- 工具循环: `crates/core/src/native_engine/tool_loop.rs`, `crates/core/src/native_engine/tool_loop`
-- 权限判定: `crates/core/src/permissions`, `crates/core/src/native_engine/tool_loop/permission_check.rs`
+- GitHub 工具: `crates/runtime/src/tools/github.rs`, `crates/runtime/src/tools/github`
+- MCP: `crates/runtime/src/mcp`, `crates/cli/src/mcp_menu.rs`
+- Provider 与 Project 面板: `crates/cli/src/provider_panel.rs`, `crates/cli/src/project_panel.rs`
+- ToolScript: `crates/toolscript`, `crates/runtime/src/native_engine/toolscript_job.rs`
+- 会话存储: `crates/runtime/src/runtime.rs`, `crates/runtime/src/db/session_store`, `crates/runtime/src/db/message_repo.rs`
+- 定时任务: `src/components/SettingsPage.tsx`, `crates/runtime/src/scheduler`
+- 工具循环: `crates/core/src/lib.rs`, `crates/runtime/src/native_engine/tool_loop.rs`, `crates/runtime/src/native_engine/tool_loop`
+- 权限判定: `crates/runtime/src/permissions`, `crates/runtime/src/native_engine/tool_loop/permission_check.rs`
 - 界面语言: `src/locales`, `src/hooks/useI18n.ts`
 - 桌面操控: `crates/computer-use`, `crates/computer-control`
-- 系统提示词: `crates/core/src/prompt`, `crates/core/src/native_engine/engine_core.rs`, `crates/core/src/performance/mod.rs`
-- 经验文件: `crates/core/src/experience.rs`, `crates/core/src/experience`
-- 配置与 /config: `crates/cli/src/config.rs`, `crates/cli/src/interactive_config.rs`, `crates/cli/src/settings_dialog.rs`, `crates/core/src/config`
-- 项目知识: `crates/core/src/project_knowledge`, `crates/core/src/prompt/knowledge.rs`, `crates/cli/src/doctor_commands/knowledge.rs`
+- 系统提示词: `crates/runtime/src/prompt`, `crates/runtime/src/native_engine/engine_core.rs`, `crates/runtime/src/performance/mod.rs`
+- 经验文件: `crates/runtime/src/experience.rs`, `crates/runtime/src/experience`
+- 配置与 /config: `crates/cli/src/config.rs`, `crates/cli/src/interactive_config.rs`, `crates/cli/src/settings_dialog.rs`, `crates/runtime/src/config`
+- 项目知识: `crates/runtime/src/project_knowledge`, `crates/runtime/src/prompt/knowledge.rs`, `crates/cli/src/doctor_commands/knowledge.rs`
 
 ## Build, Test, and Development Commands
 
@@ -48,7 +50,7 @@ Use Node.js 22+, Rust, and the platform's Tauri prerequisites.
 - `cargo build --locked -p deepseek-code-cli`: build only the standalone CLI.
 - `npx tsc --noEmit`: check TypeScript types.
 - `npm run test:run`: execute frontend tests once.
-- `cargo test --locked -p deepseek-code-core --lib --tests`: run core tests; use `-p deepseek-code-cli` or `-p deepseek-code-desktop` for those packages.
+- `cargo test --locked -p deepseek-code-core -p deepseek-code-runtime --lib --tests`: run core and runtime tests; use `-p deepseek-code-cli` or `-p deepseek-code-desktop` for those packages.
 - `cargo check --locked -p deepseek-code-desktop --all-targets`: check Desktop targets.
 
 Cargo output is configured under the workspace root `target/`.
@@ -59,7 +61,7 @@ Match surrounding code: TypeScript uses two-space indentation, PascalCase compon
 
 ## Testing Guidelines
 
-Frontend tests use Vitest, jsdom, and React Testing Library; name files `*.test.ts(x)` or `*.spec.ts(x)`. Rust integration tests live in each crate's `tests/` directory. No numeric coverage threshold is configured. After changing `crates/cli` or `crates/core`, read `docs/cli-regression-tests.md` and run the checks it selects for the changed files, so other features are confirmed unaffected. After changing `src/` or `src-tauri/`, do the same with `docs/desktop-regression-tests.md`. New features need unit tests; what code cannot test goes into those documents as test instructions. Test changed behavior, failures, cancellation, and persistence where applicable; use temporary directories and local mock endpoints instead of real credentials.
+Frontend tests use Vitest, jsdom, and React Testing Library; name files `*.test.ts(x)` or `*.spec.ts(x)`. Rust integration tests live in each crate's `tests/` directory. No numeric coverage threshold is configured. After changing `crates/cli`, `crates/cli-lite`, `crates/core` or `crates/runtime`, read `docs/cli-regression-tests.md` and run the checks it selects for the changed files, so other features are confirmed unaffected. After changing `src/` or `src-tauri/`, do the same with `docs/desktop-regression-tests.md`. New features need unit tests; what code cannot test goes into those documents as test instructions. Test changed behavior, failures, cancellation, and persistence where applicable; use temporary directories and local mock endpoints instead of real credentials.
 
 When a task carries an explicit plan or requirements, keep a lightweight requirement-to-evidence list in the task's own record instead of a new workflow. Before implementing, name each requirement and how it will be verified. Before reporting, bind each one to the exact command or scenario, its result, and the evidence path. Report implemented, verified, and unverified separately, and leave unrun items unverified rather than inferring them from related tests. Check the test names and counts actually produced: a filter can match another module, and a suite may be ignored or cover only one protocol. Do not move a scale or a result from one evidence layer (unit, integration, ConPTY, Desktop) to another. A completed run status means the process ended normally, not that every requirement passed.
 

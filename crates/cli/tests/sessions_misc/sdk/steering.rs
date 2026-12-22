@@ -1,6 +1,6 @@
 //! A user frame that arrives during a stream-json turn steers that turn through
 //! the same durable input queue the REPL and Desktop use.
-#[path = "../../../../core/tests/support/session_sql.rs"]
+#[path = "../../../../runtime/tests/support/session_sql.rs"]
 mod fixture_sql;
 use fixture_sql::FixtureSql;
 use super::*;

@@ -1,7 +1,7 @@
-#[path = "../../../../core/tests/support/session_sql.rs"]
+#[path = "../../../../runtime/tests/support/session_sql.rs"]
 mod fixture_sql;
 #[allow(dead_code)]
-#[path = "../../../../core/tests/support/codex_server.rs"]
+#[path = "../../../../runtime/tests/support/codex_server.rs"]
 mod ws;
 use super::*;
 use fixture_sql::FixtureSql;

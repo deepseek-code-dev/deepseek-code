@@ -21,5 +21,5 @@ mod final_reply;
 mod standalone;
 mod turn_reminder_replay;
 
-#[path = "../../../core/tests/support/executable.rs"]
+#[path = "../../../runtime/tests/support/executable.rs"]
 mod test_executable;

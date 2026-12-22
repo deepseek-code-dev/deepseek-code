@@ -7,7 +7,7 @@
 //! rule without ever starting `gh`. No call reaches GitHub.
 #![cfg(unix)]
 
-#[path = "../../../core/tests/support/session_sql.rs"]
+#[path = "../../../runtime/tests/support/session_sql.rs"]
 mod fixture_sql;
 use axum::{extract::State, response::IntoResponse, routing::post, Json, Router};
 use serde_json::{json, Value};

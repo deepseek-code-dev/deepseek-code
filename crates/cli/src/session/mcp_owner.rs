@@ -400,7 +400,7 @@ mod tests {
         let keep = root.path().join("keep");
         fs::write(&keep, "").unwrap();
         let fixture =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/fixtures/live-mcp.cjs");
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../runtime/tests/fixtures/live-mcp.cjs");
         let script = r#"const fs = require('fs');
             fs.appendFileSync(process.argv[2], process.pid + '\n');
             setInterval(() => { if (!fs.existsSync(process.argv[3])) process.exit(0) }, 20);

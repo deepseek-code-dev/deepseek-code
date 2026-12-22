@@ -1,6 +1,6 @@
 //! Windows acceptance through a local model and real CLI persistent worker.
 #[cfg(windows)]
-#[path = "../../../core/tests/support/session_sql.rs"]
+#[path = "../../../runtime/tests/support/session_sql.rs"]
 mod fixture_sql;
 #[cfg(windows)]
 mod windows_tests {

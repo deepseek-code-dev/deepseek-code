@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate crates/core/src/skills/bundled_manifest.rs from bundled/skills/.
+"""Regenerate crates/runtime/src/skills/bundled_manifest.rs from bundled/skills/.
 
 Every file under the bundled skills tree is embedded as the installer source.
 Entries are sorted by skill, then relative path, so the generated manifest and
@@ -8,8 +8,8 @@ the tree hash used by the installer are deterministic.
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-TREE = ROOT / "crates/core/src/skills/bundled/skills"
-OUTPUT = ROOT / "crates/core/src/skills/bundled_manifest.rs"
+TREE = ROOT / "crates/runtime/src/skills/bundled/skills"
+OUTPUT = ROOT / "crates/runtime/src/skills/bundled_manifest.rs"
 
 entries = []
 for path in sorted(TREE.rglob("*")):

@@ -1,5 +1,5 @@
 //! Public SDK cancellation must finalize every tool, not just ApplyPatch.
-#[path = "../../../../core/tests/support/session_sql.rs"]
+#[path = "../../../../runtime/tests/support/session_sql.rs"]
 mod fixture_sql;
 use fixture_sql::FixtureSql;
 use super::*;

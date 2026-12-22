@@ -1,7 +1,7 @@
 //! ApplyPatch through the real CLI engine: dispatch, permissions, hooks,
 //! persistence and actual file bytes. A local OpenAI-compatible mock returns
 //! the tool calls; every assertion reads the real database and workspace.
-#[path = "../../../core/tests/support/session_sql.rs"]
+#[path = "../../../runtime/tests/support/session_sql.rs"]
 mod fixture_sql;
 use fixture_sql::FixtureSql;
 #[path = "../support/tool_loading.rs"]

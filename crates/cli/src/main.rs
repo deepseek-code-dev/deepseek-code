@@ -1,5 +1,5 @@
 #[cfg(test)]
-#[path = "../../core/tests/support/session_sql.rs"]
+#[path = "../../runtime/tests/support/session_sql.rs"]
 mod fixture_sql;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/support/linux_terminal.rs"]
@@ -87,6 +87,7 @@ mod plugins_panel;
 mod powerup;
 mod idle_compaction;
 mod prompt_suggestion;
+mod project_panel;
 mod provider_panel;
 mod vault_panel;
 mod remote_client;
@@ -673,7 +674,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
     // pointed at. Export migrates an existing v1 root before reading it.
     if cli.info {
         println!(
-            "dcl {}\nOS: {}\nProject: {}\nData: {}\nEngine: deepseek-code-core (direct; no Bridge)",
+            "dcl {}\nOS: {}\nProject: {}\nData: {}\nEngine: deepseek-code-runtime (direct; no Bridge)",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::current_dir()?.display(),
@@ -3599,5 +3600,5 @@ mod piped_stdin_tests {
 }
 
 #[cfg(test)]
-#[path = "../../core/tests/support/executable.rs"]
+#[path = "../../runtime/tests/support/executable.rs"]
 mod test_executable;

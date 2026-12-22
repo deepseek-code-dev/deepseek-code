@@ -4,7 +4,7 @@
 //! billing endpoint or installed binary is used. The assertions compare the
 //! final CLI error, the HTTP attempts the server actually received and the
 //! session records persisted in SQLite, so the three cannot disagree silently.
-#[path = "../../../core/tests/support/session_sql.rs"]
+#[path = "../../../runtime/tests/support/session_sql.rs"]
 mod fixture_sql;
 use fixture_sql::FixtureSql;
 use serde_json::{json, Value};

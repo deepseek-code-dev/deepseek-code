@@ -1,8 +1,8 @@
 # Embedded converter resources are verified byte-for-byte against their provenance.
 # Preserve original line endings and intentional trailing blank lines on checkout.
 crates/design-converter/assets/** -text whitespace=cr-at-eol,-blank-at-eof
-crates/core/src/skills/bundled/resources/** -text whitespace=cr-at-eol,-blank-at-eof,-blank-at-eol
-crates/core/tests/fixtures/*.pdf binary
+crates/runtime/src/skills/bundled/resources/** -text whitespace=cr-at-eol,-blank-at-eof,-blank-at-eol
+crates/runtime/tests/fixtures/*.pdf binary
 # The legacy controller source is stored with CRLF in the repository.
 crates/computer-control/src/lib.rs -text whitespace=cr-at-eol
 # Android preparation runs in Linux/WSL even when checked out on Windows.
@@ -10,18 +10,18 @@ scripts/fetch-android-proot.sh text eol=lf
 src-tauri/gen/android/gradlew text eol=lf
 # These skills are imported unmodified from upstream Apache-2.0 sources, so
 # keep their original whitespace instead of flagging it as a diff error.
-crates/core/src/skills/bundled/skills/algorithmic-art/** -whitespace
-crates/core/src/skills/bundled/skills/canvas-design/** -whitespace
-crates/core/src/skills/bundled/skills/frontend-design/** -whitespace
-crates/core/src/skills/bundled/skills/internal-comms/** -whitespace
-crates/core/src/skills/bundled/skills/mcp-builder/** -whitespace
-crates/core/src/skills/bundled/skills/slack-gif-creator/** -whitespace
-crates/core/src/skills/bundled/skills/theme-factory/** -whitespace
-crates/core/src/skills/bundled/skills/webapp-testing/** -whitespace
-crates/core/src/skills/bundled/skills/docx/** -whitespace
-crates/core/src/skills/bundled/skills/pdf/** -whitespace
-crates/core/src/skills/bundled/skills/pptx/** -whitespace
-crates/core/src/skills/bundled/skills/xlsx/** -whitespace
-crates/core/src/skills/bundled/skills/claude-api/** -whitespace
+crates/runtime/src/skills/bundled/skills/algorithmic-art/** -whitespace
+crates/runtime/src/skills/bundled/skills/canvas-design/** -whitespace
+crates/runtime/src/skills/bundled/skills/frontend-design/** -whitespace
+crates/runtime/src/skills/bundled/skills/internal-comms/** -whitespace
+crates/runtime/src/skills/bundled/skills/mcp-builder/** -whitespace
+crates/runtime/src/skills/bundled/skills/slack-gif-creator/** -whitespace
+crates/runtime/src/skills/bundled/skills/theme-factory/** -whitespace
+crates/runtime/src/skills/bundled/skills/webapp-testing/** -whitespace
+crates/runtime/src/skills/bundled/skills/docx/** -whitespace
+crates/runtime/src/skills/bundled/skills/pdf/** -whitespace
+crates/runtime/src/skills/bundled/skills/pptx/** -whitespace
+crates/runtime/src/skills/bundled/skills/xlsx/** -whitespace
+crates/runtime/src/skills/bundled/skills/claude-api/** -whitespace
 # Preserve the crates.io README, including upstream trailing spaces.
 vendor/crossterm/README.md text eol=lf whitespace=-blank-at-eol

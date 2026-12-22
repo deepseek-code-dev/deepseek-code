@@ -7,7 +7,7 @@
 //! `cross_process_writer_feeds_an_owner_in_another_process`, because two
 //! simultaneous model owners of one session are correctly rejected by session
 //! ownership.
-#[path = "../../../core/tests/support/session_sql.rs"]
+#[path = "../../../runtime/tests/support/session_sql.rs"]
 mod fixture_sql;
 use axum::{extract::State, response::IntoResponse, routing::post, Json, Router};
 use serde_json::{json, Value};

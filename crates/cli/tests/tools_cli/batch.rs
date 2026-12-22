@@ -1,5 +1,5 @@
 //! Real detached CLI supervisors and workers against a local model fixture.
-#[path = "../../../core/tests/support/session_sql.rs"]
+#[path = "../../../runtime/tests/support/session_sql.rs"]
 mod fixture_sql;
 use fixture_sql::FixtureSql;
 use axum::{extract::State, routing::post, Router};

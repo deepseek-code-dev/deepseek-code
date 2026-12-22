@@ -1,7 +1,7 @@
 //! Linux PTY acceptance through local model HTTP, real CLI persistent workers,
 //! ordinary tool dispatch and durable per-call records. Never starts pty_owner directly.
 #![cfg(target_os = "linux")]
-#[path = "../../../core/tests/support/session_sql.rs"]
+#[path = "../../../runtime/tests/support/session_sql.rs"]
 mod fixture_sql;
 use axum::{extract::State, response::IntoResponse, routing::post, Json, Router};
 use deepseek_code_core::{

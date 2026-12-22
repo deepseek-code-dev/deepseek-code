@@ -1,6 +1,6 @@
 # dcd 回归测试清单
 
-修改 `src/`、`src-tauri/` 后，agent 必须读取本文，确认改动没有影响其他功能。改到共用的 `crates/core` 时，同时执行 `docs/cli-regression-tests.md`。
+修改 `src/`、`src-tauri/` 后，agent 必须读取本文，确认改动没有影响其他功能。改到共用的 `crates/core` 或 `crates/runtime` 时，同时执行 `docs/cli-regression-tests.md`。
 
 ## 必跑命令
 
@@ -84,7 +84,7 @@ Vite 默认只绑定 `127.0.0.1`。需要从另一台机器打开界面时，用
 
 ### C. 定时任务（设置页，Desktop 或浏览器）
 
-回归 `cargo test --locked -p deepseek-code-core --lib task::cron::tests`：周五 9 点之后，周一和工作日预设都应跳过周末。另核对月初、星期日（0 或 7）、两个受限日期字段取并集、`*/2` 与另一日期条件取交集。
+回归 `cargo test --locked -p deepseek-code-runtime --lib task::cron::tests`：周五 9 点之后，周一和工作日预设都应跳过周末。另核对月初、星期日（0 或 7）、两个受限日期字段取并集、`*/2` 与另一日期条件取交集。
 
 1. 创建每分钟运行的 Send Prompt 任务：下一次时间按本地时区显示。
 2. 一分钟内任务运行，记录里是模型的真实回答，不是占位文字。
@@ -115,7 +115,7 @@ Vite 默认只绑定 `127.0.0.1`。需要从另一台机器打开界面时，用
 
 ### D2. 请求失败诊断（共享 core 路径）
 
-使用本机故障服务配一个独立数据目录，不使用真实密钥。原 `api-failure-audit-20261107/desktop/fixture.py` 已在 2026-11-10 的开发支持目录清理中删除，执行本节前需参考 `crates/cli/tests/diagnostics/api_failure_diagnostics.rs` 与 `crates/core/tests/engine_failure/api_failure_*_probe.rs` 中的同类本地 HTTP 场景重建服务。
+使用本机故障服务配一个独立数据目录，不使用真实密钥。原 `api-failure-audit-20261107/desktop/fixture.py` 已在 2026-11-10 的开发支持目录清理中删除，执行本节前需参考 `crates/cli/tests/diagnostics/api_failure_diagnostics.rs` 与 `crates/runtime/tests/engine_failure/api_failure_*_probe.rs` 中的同类本地 HTTP 场景重建服务。
 
 1. 连接在发送阶段被断开：错误卡片显示失败阶段、类别与实际尝试次数，服务端收到的请求数与之相同；URL 只保留协议、主机和端口。
 2. 服务端返回 401 并在正文中回显 `Bearer`、多项 `Cookie`、`Basic` 凭据：卡片只显示认证失败与状态码，页面全文不含这些值，且只发出 1 次请求。
@@ -127,7 +127,7 @@ Vite 默认只绑定 `127.0.0.1`。需要从另一台机器打开界面时，用
 
 ### D3. 共享压缩逻辑（与 CLI 相同的 core 路径）
 
-Desktop 的自动压缩、手动压缩和局部摘要都调用 `crates/core` 的同一套摘要实现，不需要单独一套断言。改动 `native_engine/generation.rs`、`services/compaction*` 时，先按 `cli-regression-tests.md` 的 L 节跑完整回归，再在桌面窗口确认：
+Desktop 的自动压缩、手动压缩和局部摘要都调用 `crates/runtime` 的同一套摘要实现，不需要单独一套断言。改动 `native_engine/generation.rs`、`services/compaction*` 时，先按 `cli-regression-tests.md` 的 L 节跑完整回归，再在桌面窗口确认：
 
 1. 超长会话在轮次开始前自动压缩，界面的进度行依次显示分段、合并层和最终摘要；压缩完成后原请求只继续一次，回答基于摘要而不是整段原文。
 2. 手动压缩（输入框上方的压缩入口）显示同一套进度；压缩完成后历史记录仍可回看。
@@ -141,7 +141,7 @@ Desktop 的自动压缩、手动压缩和局部摘要都调用 `crates/core` 的
 
 ### D4. 技能目录（共享 core 路径）
 
-Desktop 的模型技能列表和 `Skill` 工具与 CLI 共用 `crates/core` 的发现入口，改动 `skills/discovery.rs`、`native_engine/engine_core.rs` 的技能列表或 `native_engine/skill_tool.rs` 时，除 `docs/cli-regression-tests.md` 的 N 节外，在桌面窗口确认：
+Desktop 的模型技能列表和 `Skill` 工具与 CLI 共用 `crates/runtime` 的发现入口，改动 `skills/discovery.rs`、`native_engine/engine_core.rs` 的技能列表或 `native_engine/skill_tool.rs` 时，除 `docs/cli-regression-tests.md` 的 N 节外，在桌面窗口确认：
 
 1. 用独立数据目录启动 Desktop，只在 `<数据目录>/skills/<名称>/SKILL.md` 放一个技能，发送普通请求：模型的 `Available skills` 含该名称。
 2. 让模型调用 `Skill`：工具成功，说明中的技能目录是数据目录下的真实路径，引用 `references/...` 可读取。
@@ -159,7 +159,7 @@ Desktop 的模型技能列表和 `Skill` 工具与 CLI 共用 `crates/core` 的�
 
 ### D5a. 内置资源监控（resource_alert）
 
-Desktop 与 CLI 共用 `crates/core` 的监控服务。Bridge 在 `src-tauri/src/bridge/routes/chat.rs` 把引擎事件转成 SSE：`{"type":"resource_alert","kind":"cpu|memory|disk","summary":"...","details":"..."}`。前端由 `src/api.ts`、`src/api/chat.ts`、`src/api/conversations.ts` 转发到 `onSystem('resource_alert', summary, parsed)`；`src/features/streaming/createStreamCallbacks.ts` 的 `onSystemEvents` 与 `onSystemEventsLight` 调用 `onResourceAlert`，`MainContent` 以底部警告 toast 显示 `System resource warning: <summary>`（8 秒后自动消失），不改写流式正文、工具步骤或加载状态。
+Desktop 与 CLI 共用 `crates/runtime` 的监控服务。Bridge 在 `src-tauri/src/bridge/routes/chat.rs` 把引擎事件转成 SSE：`{"type":"resource_alert","kind":"cpu|memory|disk","summary":"...","details":"..."}`。前端由 `src/api.ts`、`src/api/chat.ts`、`src/api/conversations.ts` 转发到 `onSystem('resource_alert', summary, parsed)`；`src/features/streaming/createStreamCallbacks.ts` 的 `onSystemEvents` 与 `onSystemEventsLight` 调用 `onResourceAlert`，`MainContent` 以底部警告 toast 显示 `System resource warning: <summary>`（8 秒后自动消失），不改写流式正文、工具步骤或加载状态。
 
 1. 在隔离数据目录压低阈值（配置见 `cli-regression-tests.md` 的 I43），用真实 Desktop 窗口发送消息：Bridge SSE 出现 `resource_alert`，界面显示非阻塞警告；连续告警不打断回答，空或缺失 `summary` 不显示。
 2. 恢复会话、EnterWorktree/ExitWorktree 后再次触发磁盘告警：`details` 中的目标工作区跟随当前工作区，恢复前已过期的告警不再显示。
@@ -195,7 +195,7 @@ Desktop 与 CLI 共用 `crates/core` 的监控服务。Bridge 在 `src-tauri/src
 12. 断网提示：dsb `set_offline` 断网后发送消息，底部提示“无法连接服务器……”（警告图标），输入框保留原文，上一轮回答不变；恢复网络后点发送，正常回答。运行中断网时，回答区显示同样的提示，不出现 `Failed to fetch` 或 `network error`。
 13. 带 `?snapshot_parts=1` 请求会话详情，响应含 `snapshotParts`，快照中的 `systemPrompt`、`tools` 换成 `systemPromptRef`、`toolsRef`；页面的轨迹视图与不带参数时一致。
 14. 指标端点默认关闭：`curl -i http://127.0.0.1:30185/metrics` 返回 404（带令牌也只返回 404），且响应体不是 SPA 的 `index.html`；不加令牌仍返回 401。加 `--enable-metrics`（或 `DEEPSEEK_CODE_ENABLE_METRICS=1`）重启后，带令牌请求返回 200、`Content-Type: text/plain; version=0.0.4`，正文含 `# HELP http_requests_total`、`# TYPE http_requests_total counter` 与 `http_request_duration_seconds_bucket{le="+Inf"}`。Desktop 本地回环同样默认 404；`DEEPSEEK_CODE_ENABLE_METRICS=1 npm run tauri -- dev` 后返回 200。
-15. 远程 MCP 端点（`--enable-mcp-server`）：自动回归 `cargo test --locked -p deepseek-code-core --lib mcp::server`（OAuth 存储、会话协议、模式工具集合、工作区工具）、`cargo test --locked -p deepseek-code-desktop --test mcp_endpoint_bridge`（未开开关时不提供；401 带 `resource_metadata`；授权页、拒绝回跳、错误令牌、PKCE 换码、码只能用一次、令牌绑定模式、服务器访问令牌不能调用、会话 ID、Read 与 `get_project_context`、刷新轮换）、`--lib bridge::routes::mcp_endpoint` 与 `--bin dcd-server`。手工：`dcd-server --enable-mcp-server --mcp-public-url <隧道地址>` 配合 `cloudflared tunnel --url http://127.0.0.1:<端口>`，在 Gemini 网页版 Developer Mode 新建连接（URL `https://<隧道地址>/api/mcp/code/gemini`，名称不要与已有应用重名，填 `--print-mcp-client` 的 Client ID/secret），完成授权页后 Tool schemas 列出工具、只读工具有 Read-only 标记；让 Gemini 读文件、调用 `get_project_context`、`workspace_create`/`workspace_switch`；`auto` 下需要确认的 Bash 返回拒绝说明。用 Auto 或 Task 模式让 Gemini 完成“切换工作区 → Read → Edit → Bash `git diff`”，最终回复展示 diff；改过工具 schema 后在 Tool schemas 页点 Sync schema。
+15. 远程 MCP 端点（`--enable-mcp-server`）：自动回归 `cargo test --locked -p deepseek-code-runtime --lib mcp::server`（OAuth 存储、会话协议、模式工具集合、工作区工具）、`cargo test --locked -p deepseek-code-desktop --test mcp_endpoint_bridge`（未开开关时不提供；401 带 `resource_metadata`；授权页、拒绝回跳、错误令牌、PKCE 换码、码只能用一次、令牌绑定模式、服务器访问令牌不能调用、会话 ID、Read 与 `get_project_context`、刷新轮换）、`--lib bridge::routes::mcp_endpoint` 与 `--bin dcd-server`。手工：`dcd-server --enable-mcp-server --mcp-public-url <隧道地址>` 配合 `cloudflared tunnel --url http://127.0.0.1:<端口>`，在 Gemini 网页版 Developer Mode 新建连接（URL `https://<隧道地址>/api/mcp/code/gemini`，名称不要与已有应用重名，填 `--print-mcp-client` 的 Client ID/secret），完成授权页后 Tool schemas 列出工具、只读工具有 Read-only 标记；让 Gemini 读文件、调用 `get_project_context`、`workspace_create`/`workspace_switch`；`auto` 下需要确认的 Bash 返回拒绝说明。用 Auto 或 Task 模式让 Gemini 完成“切换工作区 → Read → Edit → Bash `git diff`”，最终回复展示 diff；改过工具 schema 后在 Tool schemas 页点 Sync schema。
 
 16. 知识库：在浏览器登录 `dc-server`，打开「工具 → 知识库」并切到列表。新建笔记、填写唯一标题并保存，搜索该标题应只显示匹配项。粘贴 Markdown 导入后刷新仍能看到内容；删除测试笔记，再搜索应无匹配项。
 
@@ -210,7 +210,7 @@ Desktop 与 CLI 共用 `crates/core` 的监控服务。Bridge 在 `src-tauri/src
 6. Android 真机等待 Ubuntu 就绪后，从右侧面板新建终端：`head -2 /etc/os-release` 显示 Ubuntu，`pwd` 对应当前工作区；交互输入、多终端切换、旋转与键盘弹出后尺寸调整正常。连续快速输入长命令，字符顺序与输出一致；执行 `sleep 60` 后点击手机键盘栏的 `Ctrl+C` 能回到提示符，Tab 和方向键可用。关闭确认取消时保留进程，确认后清理进程；Ubuntu 尚未就绪时可使用 Android 系统 Shell。
 7. 手机宽度下，会话标题和视图标签分行，模型菜单与发送按钮都在屏幕内；侧边栏可通过关闭按钮或遮罩收起，设置分类横向滚动且内容独立纵向滚动。右侧终端、文件与预览面板覆盖聊天区的可用宽度，隐藏后原会话保留。返回桌面宽度后保留原横向布局。
 
-真实 PTY 自动化：`cargo test --locked -p deepseek-code-core --lib configured_bash_and_wsl -- --ignored --test-threads=1`，需要 Git Bash 和已安装的 `dcl-linux-test`。
+真实 PTY 自动化：`cargo test --locked -p deepseek-code-runtime --lib configured_bash_and_wsl -- --ignored --test-threads=1`，需要 Git Bash 和已安装的 `dcl-linux-test`。
 
 ## 会话 Bash 授权与工具结果
 
@@ -233,16 +233,16 @@ Desktop 与 CLI 共用 `crates/core` 的监控服务。Bridge 在 `src-tauri/src
 - 内置资源监控（`services/resource_monitor.rs`、`bridge/routes/chat.rs`、`api.ts`/`api/chat.ts`/`api/conversations.ts`、`features/streaming/`、`MainContent`）：I43、D5a
 - `services/bridgeConnection.ts`、`features/server/`、`platform/native.ts`、`bridge/server_mode.rs`、`bin/dcd-server.rs`、`lib.rs` 的移动端入口、`gen/android/`：E、D1
 - 远程 MCP 端点（`bridge/routes/mcp_endpoint.rs`、core 的 `mcp/server/`、`native_engine/mcp_host.rs`）：E15
-- 指标端点（`bridge/routes/system.rs` 的 `/metrics`、`api/routes/health.rs`、`crates/core/src/metrics/`）：E14，以及 `cargo test -p deepseek-code-desktop --lib bridge::server_mode` 与 `--test server_mode_bridge`
+- 指标端点（`bridge/routes/system.rs` 的 `/metrics`、`api/routes/health.rs`、`crates/runtime/src/metrics/`）：E14，以及 `cargo test -p deepseek-code-desktop --lib bridge::server_mode` 与 `--test server_mode_bridge`
 - `features/project/FolderPicker.tsx`、`FolderFields.tsx`、`routes/filesystem.rs`、core 的 `fs/directories.rs`、`components/ui/Modal.tsx`：E3、D3
 - 轮询与请求合并（`QueueDock`、`PlanApprovalController`、`useVisiblePolling`、`utils/inflight.ts`）、压缩与缓存（`bridge/mod.rs` 的静态文件）、`routes/conversations.rs` 的快照共享：E11、E13、D1、D2
 - `utils/networkError.ts`、`utils/chatErrors.ts`、`MainContent` 的发送失败处理：E12、D1
 - `lib.rs` 的运行时（`build_runtime`）、Desktop 和 dcd-server 入口：E10、D1、D2
-- `crates/core` 的摘要实现（`native_engine/generation.rs`、`services/compaction*`）：D3，以及 `cli-regression-tests.md` 的 L 节
+- `crates/runtime` 的摘要实现（`native_engine/generation.rs`、`services/compaction*`）：D3，以及 `cli-regression-tests.md` 的 L 节
 - 语音输入（`VoiceInput`、`peripheral.rs` 的 `voice_transcribe`）：Desktop 中配置音频转写后端，录音 5 秒后停止并转写，文本正确；录音以二进制传给后端（无 JSON 数字数组）。浏览器的 HTTP 和 HTTPS 页面点击麦克风都提示需要桌面应用，不请求录音权限；网页的服务设置仍能保存转写配置。
 - `features/trajectory/`（工具调用分组）：D6
 - `ToolPermissionPrompt`、`ToolDiffView`、`features/trajectory/WorkDetails` 的 Python 和 Node 分支：D1、D6，以及下方两种工具的审批与展示
-- `crates/core` 的技能发现、模型技能列表和 `Skill` 工具：D4，以及 `cli-regression-tests.md` 的 N 节
+- `crates/runtime` 的技能发现、模型技能列表和 `Skill` 工具：D4，以及 `cli-regression-tests.md` 的 N 节
 - 其他范围：至少跑 D1
 
 ### WebFetch 明文 HTTP 审批
@@ -326,8 +326,8 @@ npm run test:run -- src/components/ToolPermissionPrompt.test.tsx
 ```bash
 npx tsc --noEmit
 npm run test:run -- src/__tests__/ProviderSettings.test.tsx src/utils/modelCapabilities.test.ts
-cargo test --locked -p deepseek-code-core --lib provider_manager::
-cargo test --locked -p deepseek-code-core --lib ocr::
+cargo test --locked -p deepseek-code-runtime --lib provider_manager::
+cargo test --locked -p deepseek-code-runtime --lib ocr::
 cargo test --locked -p deepseek-code-ocr-worker
 cargo test --locked -p deepseek-code-desktop --test conversation_images_bridge
 cargo check --locked -p deepseek-code-desktop --all-targets

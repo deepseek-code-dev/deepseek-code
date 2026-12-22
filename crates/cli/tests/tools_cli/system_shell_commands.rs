@@ -21,7 +21,7 @@ async fn a_system_shell_runs_todo_mcp_and_file_commands() {
     fs::write(workspace.join("notes.txt"), "first\nsecond\n").unwrap();
     let server = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../core/tests/fixtures/live-mcp.cjs"
+        "/../runtime/tests/fixtures/live-mcp.cjs"
     );
     let servers = json!({"mcpServers":{"live":{
         "command":"node", "args":[server], "env":{"REVISION":"fixture tool"}

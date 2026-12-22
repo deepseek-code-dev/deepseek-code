@@ -1,5 +1,5 @@
 //! Two real workers exchange durable context while a model request is in flight.
-#[path = "../../../core/tests/support/session_sql.rs"]
+#[path = "../../../runtime/tests/support/session_sql.rs"]
 mod fixture_sql;
 use fixture_sql::FixtureSql;
 #[path = "../support/tool_loading.rs"]

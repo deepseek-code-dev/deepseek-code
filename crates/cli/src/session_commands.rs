@@ -516,6 +516,11 @@ pub async fn handle(
             let text = crate::repository_commands::run(&paths.data_dir, &workspace, argument)?;
             command_println!("{}", text.trim_end());
         }
+        "/project" => {
+            ensure!(argument.is_empty(), "Usage: /project");
+            session.ensure_writable_workspace("/project")?;
+            crate::project_panel::run(&session.selected_session()?, &session.workspace)?;
+        }
         "/list-dir" => {
             ensure!(argument.is_empty(), "Usage: /list-dir");
             let workspace = session

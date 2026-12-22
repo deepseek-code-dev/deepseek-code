@@ -544,7 +544,7 @@ async fn eligible_suggestions_respect_anthropic_and_responses_attempt_budgets() 
     }
 }
 
-#[path = "../../../../core/tests/support/codex_server.rs"]
+#[path = "../../../../runtime/tests/support/codex_server.rs"]
 mod responses_mock;
 
 #[tokio::test]

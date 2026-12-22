@@ -1,0 +1,19 @@
+[package]
+name = "deepseek-code-cli-lite"
+version.workspace = true
+edition.workspace = true
+description = "Bash-only agent for small Linux hosts"
+
+[[bin]]
+name = "dclite"
+path = "src/main.rs"
+
+[dependencies]
+deepseek-code-core = { path = "../core" }
+anyhow = "1"
+futures-executor = "0.3"
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+signal-hook = "0.3"

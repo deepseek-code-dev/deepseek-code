@@ -1,5 +1,5 @@
 //! Desktop adapters. Shared types and server modules are re-exported from
-//! `deepseek-code-core` and `deepseek-code-server` for existing integrations.
+//! `deepseek-code-runtime` and `deepseek-code-server` for existing integrations.
 pub use deepseek_code_core::*;
 pub use deepseek_code_server::{
     api, app_data_dir, bridge, build_runtime, launch_permissions, updater, SystemStatus,

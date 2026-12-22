@@ -1,5 +1,5 @@
 //! Trust recovery must work without a provider, Desktop, or a usable session.
-#[path = "../../../core/tests/support/session_sql.rs"]
+#[path = "../../../runtime/tests/support/session_sql.rs"]
 mod fixture_sql;
 use fixture_sql::FixtureSql;
 use deepseek_code_core::{

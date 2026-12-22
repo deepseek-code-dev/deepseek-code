@@ -2,7 +2,7 @@
 #[path = "../support/tool_loading.rs"]
 mod tool_loading;
 
-#[path = "../../../core/tests/support/session_sql.rs"]
+#[path = "../../../runtime/tests/support/session_sql.rs"]
 mod fixture_sql;
 use fixture_sql::FixtureSql;
 use axum::{extract::State, routing::post, Json, Router};

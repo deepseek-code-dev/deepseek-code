@@ -2,6 +2,7 @@
 mod supervisor;
 mod node;
 mod effort;
+mod project;
 mod phases;
 mod restore;
 

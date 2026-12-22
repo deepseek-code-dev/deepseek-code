@@ -186,7 +186,8 @@ fn stdio_server(root: &Path) {
 #[tokio::test]
 async fn sdk_mcp_install_requires_approval_and_exposes_the_server_in_the_same_turn() {
     let root = tempfile::tempdir().unwrap();
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/fixtures/live-mcp.cjs");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../runtime/tests/fixtures/live-mcp.cjs");
     let server = start_server(false, vec![
         ("ToolLoad", json!({"names":["McpInstall"]})),
         ("McpInstall", json!({"id":"probe","command":"node","args":[fixture],"env":{"REVISION":"local probe"}})),

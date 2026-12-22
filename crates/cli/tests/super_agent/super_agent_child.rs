@@ -1,7 +1,7 @@
 //! A real `dcl` child must run in the prepared workspace, persist it, and
 //! resume there. The model is a local HTTP mock that makes the child report its
 //! own working directory through the Bash tool.
-#[path = "../../../core/tests/support/session_sql.rs"]
+#[path = "../../../runtime/tests/support/session_sql.rs"]
 mod fixture_sql;
 use fixture_sql::FixtureSql;
 use deepseek_code_core::{

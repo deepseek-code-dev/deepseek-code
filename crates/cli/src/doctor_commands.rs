@@ -250,7 +250,7 @@ mod tests {
             check(
                 "runtime",
                 "ok",
-                "deepseek-code-core 0.0.0 on linux / x86_64",
+                "deepseek-code-runtime 0.0.0 on linux / x86_64",
             ),
             check(
                 "skill definition",

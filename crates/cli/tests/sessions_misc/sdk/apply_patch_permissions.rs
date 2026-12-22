@@ -1,7 +1,7 @@
 //! ApplyPatch across the real SDK control protocol: the standalone CLI process,
 //! the actual `control_request`/`control_response` frames and a local model
 //! fixture. These are protocol tests, not engine-mailbox simulations.
-#[path = "../../../../core/tests/support/session_sql.rs"]
+#[path = "../../../../runtime/tests/support/session_sql.rs"]
 mod fixture_sql;
 use fixture_sql::FixtureSql;
 use super::*;

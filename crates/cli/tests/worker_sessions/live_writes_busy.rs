@@ -1,7 +1,7 @@
 //! A live checkpoint copy is best effort: while another process holds the
 //! session database writer, a print-mode turn must still finish and print the
 //! model reply instead of failing the turn on SQLITE_BUSY.
-#[path = "../../../core/tests/support/session_sql.rs"]
+#[path = "../../../runtime/tests/support/session_sql.rs"]
 mod fixture_sql;
 use axum::{extract::State, response::IntoResponse, routing::post, Json, Router};
 use serde_json::{json, Value};

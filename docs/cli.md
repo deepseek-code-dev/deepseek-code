@@ -2,13 +2,17 @@
 
 ```text
 Cargo workspace
-├── crates/core       deepseek-code-core：模型、工具、权限、会话、配置、SQLite
+├── crates/core       deepseek-code-core：零依赖的 agent 循环与工具注册接口
+├── crates/runtime    deepseek-code-runtime：模型、工具、权限、会话、配置、SQLite
 ├── crates/cli        deepseek-code-cli：命令解析、REPL、流式输出
+├── crates/cli-lite   deepseek-code-cli-lite：只提供 Bash 的独立 Linux 客户端
 ├── src-tauri         deepseek-code-desktop：Tauri、React Bridge、系统凭据适配
 └── src-tauri/worker  agent-worker：计算机操作辅助进程
 ```
 
-`dcl` 直接调用 `deepseek-code-core::NativeEngine`，无需启动 Desktop、WebView 或 30085 服务。核心不依赖 Tauri。桌面库重新导出共享模块，保持原有 Rust 调用路径兼容。
+`dcl` 直接调用 `deepseek-code-runtime` 的 `NativeEngine`，无需启动 Desktop、WebView 或 30085 服务。完整版保留 Rust 库名 `deepseek_code_core`，与 [dclite](dclite.md) 共用 `deepseek_code_agent_core`。精简版不链接完整版运行时。
+
+在交互式 `dcl` 中输入 `/project`，按 Tab 切换到 Directories 管理项目目录（包括标记为 Missing 的失效路径），或切换到 Session 管理本次会话的附加目录。用 ↑↓ 选择，A 添加、D 移除，Enter 确认、Esc 取消。移除只解除绑定，不删除文件。主目录不能移除。
 
 ## 构建
 
@@ -159,7 +163,8 @@ dcl --data-dir D:\team-client-a team-sync import-legacy C:\Users\you\.claude-cod
 ## 验证
 
 ```powershell
-cargo test -p deepseek-code-core --lib --tests
+cargo test -p deepseek-code-core --lib
+cargo test -p deepseek-code-runtime --lib --tests
 cargo test -p deepseek-code-cli
 cargo check -p deepseek-code-desktop --all-targets
 cargo test -p deepseek-code-desktop --lib --tests

@@ -318,7 +318,8 @@ async fn running_session_reloads_extensions_on_the_next_request() {
     let store = SessionStore::new(paths.open_database().unwrap());
     let session = store.create(&workspace, "fixture", "cli-runtime").unwrap();
     let mcp = paths.data_dir.join("mcp-servers.json");
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/fixtures/live-mcp.cjs");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../runtime/tests/fixtures/live-mcp.cjs");
     let configure = |revision, enabled| {
         std::fs::write(
             &mcp,

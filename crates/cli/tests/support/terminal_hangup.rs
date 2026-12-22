@@ -1,6 +1,6 @@
 //! A Linux PTY exercises both kernel SIGHUP and descriptor-only hangup.
 
-#[path = "../../../core/tests/support/session_sql.rs"]
+#[path = "../../../runtime/tests/support/session_sql.rs"]
 mod fixture_sql;
 use fixture_sql::FixtureSql;
 use super::linux_terminal;

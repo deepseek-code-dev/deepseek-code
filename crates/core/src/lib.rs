@@ -1,109 +1,118 @@
-//! Frontend-independent engine shared by the terminal and desktop applications.
+//! No I/O, executor, model protocol or built-in tools. The host owns the
+//! transcript, approval policy and the implementation of one model step.
+use std::future::Future;
+use std::ops::ControlFlow;
 
-// Desktop-only modules are compiled out for the CLI build. The feature is on by
-// default so the Desktop frontend and `cargo test -p deepseek-code-core` keep
-// the full API.
-pub mod tools;
-pub use deepseek_code_toolscript as toolscript;
-#[cfg(feature = "desktop")]
-pub mod research;
-pub mod prompt;
-pub mod session_files;
-pub mod mcp;
-pub use deepseek_code_foundation::streaming;
-#[cfg(feature = "desktop")]
-pub mod task;
-pub mod skills;
-pub mod git;
-#[cfg(feature = "desktop")]
-pub mod github;
-pub mod config;
-pub mod modes;
-pub use deepseek_code_foundation::data_layout;
-pub use deepseek_code_foundation::fs;
-pub mod terminal;
-pub use deepseek_code_computer_use as computer_use;
-pub use deepseek_code_computer_control as computer_control;
-pub mod foreground;
-pub mod executable;
-#[cfg(feature = "desktop")]
-pub mod process;
-#[cfg(feature = "desktop")]
-pub mod watcher;
-#[cfg(feature = "desktop")]
-pub mod clipboard;
-#[cfg(feature = "desktop")]
-pub mod notification;
-pub use deepseek_code_foundation::logger;
-pub mod worktree;
-pub mod cli_commands;
-#[cfg(feature = "desktop")]
-pub mod ide;
-#[cfg(feature = "desktop")]
-pub mod analytics;
-#[cfg(feature = "desktop")]
-pub mod slash_commands;
-pub use deepseek_code_foundation::cost_tracker;
-pub mod native_engine;
-pub mod ocr;
-#[cfg(feature = "desktop")]
-pub mod upload;
-pub mod project_instructions;
-#[cfg(feature = "desktop")]
-pub mod ask_user;
-#[cfg(feature = "desktop")]
-pub mod document;
-#[cfg(feature = "desktop")]
-pub mod sandbox;
-#[cfg(feature = "desktop")]
-pub mod multiagent;
-pub mod orchestration;
-/// The Desktop multi-agent workflow.
-#[cfg(feature = "desktop")]
-pub mod workflow;
-pub mod db;
-pub mod permissions;
-pub mod memory;
-pub mod experience;
-mod project_records;
-pub mod project_knowledge;
-#[cfg(feature = "desktop")]
-pub mod scheduler;
-pub use deepseek_code_foundation::diff;
-#[cfg(feature = "desktop")]
-pub mod im_integration;
-pub use deepseek_code_foundation::cache;
-pub mod prefetch;
-pub mod metrics;
-#[cfg(feature = "desktop")]
-pub mod agent_bus;
-#[cfg(feature = "desktop")]
-pub mod preview_engine;
-#[cfg(feature = "desktop")]
-pub mod app_studio;
-#[cfg(feature = "desktop")]
-pub mod knowledge;
-pub mod runtime;
-pub mod media;
-pub mod services;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Round {
+    pub index: usize,
+    pub can_continue: bool,
+}
 
-pub mod super_agent;
+/// A step either completes the turn or returns its state after applying tool
+/// results or other feedback. On exhaustion the caller receives the last state
+/// without making another request. A resumed provider keeps the same budget.
+pub async fn drive<S, T, E, F: Future<Output = Result<ControlFlow<T, S>, E>>>(
+    start: usize,
+    limit: Option<usize>,
+    mut state: S,
+    mut step: impl FnMut(Round, S) -> F,
+) -> Result<ControlFlow<T, S>, E> {
+    let end = limit.unwrap_or(usize::MAX);
+    for index in start..end {
+        let round = Round {
+            index,
+            can_continue: index + 1 < end,
+        };
+        match step(round, state).await? {
+            ControlFlow::Continue(next) => state = next,
+            ControlFlow::Break(done) => return Ok(ControlFlow::Break(done)),
+        }
+    }
+    Ok(ControlFlow::Continue(state))
+}
 
-pub mod learning;
-pub mod performance;
-pub use deepseek_code_foundation::structured_output;
+/// A name on the wire can include the functions namespace exactly once.
+pub fn unqualified_tool_name(name: &str) -> &str {
+    name.strip_prefix("functions.").unwrap_or(name)
+}
 
-pub use deepseek_code_foundation::request_usage;
+/// Keep call order. A mutating tool must run alone, even between read batches.
+pub fn tool_batches<T>(calls: &[T], concurrent: impl Fn(&T) -> bool) -> impl Iterator<Item = &[T]> {
+    calls.chunk_by(move |a, b| concurrent(a) && concurrent(b))
+}
 
-#[cfg(feature = "desktop")]
-pub mod engine;
+/// The handle may be an enum, a function, or a host-owned trait object. Only
+/// registered handles are reachable; registering a duplicate never replaces it.
+pub struct ToolRegistry<T> {
+    entries: Vec<(String, T)>,
+}
 
-#[cfg(feature = "desktop")]
-pub mod project;
+impl<T> Default for ToolRegistry<T> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<T> ToolRegistry<T> {
+    pub fn register(&mut self, name: &str, tool: T) -> bool {
+        if name.trim().is_empty() || unqualified_tool_name(name) != name || self.get(name).is_some()
+        {
+            return false;
+        }
+        self.entries.push((name.into(), tool));
+        true
+    }
+
+    pub fn get(&self, name: &str) -> Option<&T> {
+        let name = unqualified_tool_name(name);
+        self.iter()
+            .find_map(|(key, tool)| (key == name).then_some(tool))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &T)> {
+        self.entries
+            .iter()
+            .map(|(name, tool)| (name.as_str(), tool))
+    }
+}
 
 #[cfg(test)]
-#[path = "../tests/support/test_env.rs"]
-mod test_env;
-#[cfg(test)]
-#[path = "../tests/support/executable.rs"]
-mod test_executable;
+mod tests {
+    use super::*;
+    use std::task::{Context, Poll, Waker};
+
+    #[test]
+    fn resumed_loop_counts_requests_and_returns_unfinished_state() {
+        let run = drive(2, Some(4), vec![], |round, mut history| async move {
+            history.push((round.index, round.can_continue));
+            Ok::<_, ()>(ControlFlow::<(), _>::Continue(history))
+        });
+        let result = std::pin::pin!(run).poll(&mut Context::from_waker(Waker::noop()));
+        assert_eq!(
+            result,
+            Poll::Ready(Ok(ControlFlow::Continue(vec![(2, true), (3, false)])))
+        );
+    }
+
+    #[test]
+    fn registration_is_ordered_and_cannot_be_overwritten_or_double_qualified() {
+        let mut tools = ToolRegistry::default();
+        assert!(tools.register("B", 1));
+        assert!(tools.register("A", 2));
+        assert!(!tools.register("B", 3));
+        assert!(!tools.register("functions.B", 4));
+        assert_eq!(tools.get("functions.B"), Some(&1));
+        assert_eq!(tools.get("functions.functions.B"), None);
+        assert_eq!(tools.iter().map(|x| x.0).collect::<Vec<_>>(), ["B", "A"]);
+        let calls = [true, true, false, false, true];
+        assert_eq!(
+            tool_batches(&calls, |v| *v)
+                .map(<[_]>::len)
+                .collect::<Vec<_>>(),
+            [2, 1, 1, 1]
+        );
+    }
+}

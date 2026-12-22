@@ -3,7 +3,7 @@
 //! a local model mock; the other cases need no model request.
 #![cfg(unix)]
 
-#[path = "../../../core/tests/support/session_sql.rs"]
+#[path = "../../../runtime/tests/support/session_sql.rs"]
 mod fixture_sql;
 use fixture_sql::FixtureSql;
 use deepseek_code_core::{

@@ -1,7 +1,7 @@
 //! The background-task chain: a real supervisor process starts a real CLI
 //! worker against a local fault service, and the evidence is compared between
 //! the server, the task output, the SQLite request snapshot and `tasks show`.
-#[path = "../../../core/tests/support/session_sql.rs"]
+#[path = "../../../runtime/tests/support/session_sql.rs"]
 mod fixture_sql;
 use fixture_sql::FixtureSql;
 use deepseek_code_core::services::background_sessions::{self, Launch, CONTROL_ENV};

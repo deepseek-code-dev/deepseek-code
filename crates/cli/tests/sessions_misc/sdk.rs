@@ -1,5 +1,5 @@
 //! End-to-end SDK tests run the actual CLI process against local model servers.
-#[path = "../../../core/tests/support/session_sql.rs"]
+#[path = "../../../runtime/tests/support/session_sql.rs"]
 mod fixture_sql;
 use fixture_sql::FixtureSql;
 #[path = "sdk/prompt_suggestion.rs"]

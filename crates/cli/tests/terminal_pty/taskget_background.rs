@@ -1,7 +1,7 @@
 //! A real CLI turn against a local model fixture: the model backgrounds a
 //! shell, then retrieves its output with TaskGet. The request bodies are
 //! inspected so the advertised catalog and the tool result are both verified.
-#[path = "../../../core/tests/support/session_sql.rs"]
+#[path = "../../../runtime/tests/support/session_sql.rs"]
 mod fixture_sql;
 use axum::{extract::State, response::IntoResponse, routing::post, Json, Router};
 use fixture_sql::FixtureSql;

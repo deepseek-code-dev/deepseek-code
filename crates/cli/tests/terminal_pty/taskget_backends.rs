@@ -5,7 +5,7 @@
 //! One local mock provider serves the parent turn. The background Agent's
 //! child is pinned to a second model id on the same mock so its request can be
 //! answered separately; no external provider or credential is used.
-#[path = "../../../core/tests/support/session_sql.rs"]
+#[path = "../../../runtime/tests/support/session_sql.rs"]
 mod fixture_sql;
 use axum::{extract::State, response::IntoResponse, routing::post, Json, Router};
 use serde_json::{json, Value};

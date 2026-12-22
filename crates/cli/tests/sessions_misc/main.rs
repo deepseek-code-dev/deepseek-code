@@ -13,7 +13,7 @@ mod tasks_catalog;
 mod tasks_import;
 
 #[cfg(target_os = "linux")]
-#[path = "../../../core/tests/support/executable.rs"]
+#[path = "../../../runtime/tests/support/executable.rs"]
 mod test_executable;
 #[cfg(target_os = "linux")]
 #[path = "../support/replaced_executable.rs"]

@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::{fs, path::Path, process::Stdio, time::Duration};
 use tokio::process::Command;
 
-#[path = "../../../core/tests/support/codex_server.rs"]
+#[path = "../../../runtime/tests/support/codex_server.rs"]
 mod mock;
 mod stable_prefix;
 

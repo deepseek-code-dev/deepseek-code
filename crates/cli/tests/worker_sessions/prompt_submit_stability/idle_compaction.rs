@@ -3,7 +3,7 @@ use super::*;
 use deepseek_code_core::db::session_store::Stores;
 use std::sync::atomic::AtomicBool;
 
-#[path = "../../../../core/tests/support/session_sql.rs"]
+#[path = "../../../../runtime/tests/support/session_sql.rs"]
 mod fixture_sql;
 use fixture_sql::FixtureSql;
 

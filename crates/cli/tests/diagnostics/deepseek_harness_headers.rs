@@ -1,5 +1,5 @@
 //! Real dcl processes, isolated SQLite, and a builtin DeepSeek local HTTP endpoint.
-#[path = "../../../core/tests/support/session_sql.rs"]
+#[path = "../../../runtime/tests/support/session_sql.rs"]
 mod fixture_sql;
 use fixture_sql::FixtureSql;
 use axum::{extract::State, http::HeaderMap, response::IntoResponse, routing::post, Json, Router};
