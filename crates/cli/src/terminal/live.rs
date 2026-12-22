@@ -626,6 +626,7 @@ struct State {
     chord: Option<Instant>,
     todos: Vec<(String, String)>,
     todos_collapsed: bool,
+    todo_preview: super::todos::Preview,
     agents: usize,
     foreground_agents: Vec<(crate::background_commands::HistoryAddress, String)>,
     agent_panel: Vec<crate::background_commands::Agent>,
@@ -817,6 +818,7 @@ impl State {
             chord: None,
             todos: Vec::new(),
             todos_collapsed: false,
+            todo_preview: Default::default(),
             agents: 0,
             foreground_agents: Vec::new(),
             agent_panel: Vec::new(),
@@ -2885,7 +2887,7 @@ impl Frame {
             // for the input and at least one complete running call on short screens.
             let reserved = 1 + lines.len() + notices.len() + if running_start.is_some() { 2 } else { 0 };
             let room = (size.1 as usize).saturating_sub(reserved);
-            let todos = super::todos::above_activity(&state.todos, width, room);
+            let todos = state.todo_preview.render(&state.todos, width, room, true);
             lines.splice(1..1, todos.iter().map(|row| super::picker::render_display_line(row, color)));
         }
         let mut content_limit = budget;
@@ -3403,6 +3405,9 @@ fn run(
                     dirty = true;
                 },
                 Ok(Update::Todos(todos)) => {
+                    if todos != state.todos {
+                        state.todo_preview = Default::default();
+                    }
                     state.todos = todos;
                     dirty = true;
                 }
@@ -4102,6 +4107,10 @@ fn run(
                         }
                         if let Some(click) = event {
                             if click.kind == MouseEventKind::Down(MouseButton::Left) {
+                                if click.row as usize >= page && state.todo_preview.click(&snapshot, click.row) {
+                                    screen.draw(state)?;
+                                    continue;
+                                }
                                 if state.choice.is_none() {
                                     if let Some(hit) = agent_panel_hit(
                                         &snapshot,
@@ -4184,6 +4193,10 @@ fn run(
                     if mouse.kind == MouseEventKind::Down(MouseButton::Left)
                         && state.choice.is_none()
                     {
+                        if mouse.row >= screen.top.unwrap_or(0) && state.todo_preview.click(&snapshot, mouse.row) {
+                            screen.draw(state)?;
+                            continue;
+                        }
                         if let Some(hit) = agent_panel_hit(
                             &snapshot,
                             mouse.row as usize,

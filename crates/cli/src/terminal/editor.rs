@@ -2116,6 +2116,7 @@ impl PromptEditor {
         let mut badge = crate::terminal::corner_badge::CornerBadge::default();
         let mut clear_esc: Option<std::time::Instant> = None;
         let mut todo_list = self.read_todos();
+        let mut todo_preview = crate::terminal::todos::Preview::default();
         let mut keybinding_pending = crate::keybindings::Pending::default();
         // A finished turn left its input box on the bottom rows; the first
         // frame below redraws it in place.
@@ -2237,6 +2238,7 @@ impl PromptEditor {
                 .unwrap_or_default();
             if !observations.is_empty() {
                 if observations_refresh_todos(&observations) {
+                    todo_preview = Default::default();
                     todo_list = self.read_todos();
                 }
                 let width = crate::terminal::size().0.saturating_sub(1).max(4) as usize;
@@ -2535,7 +2537,9 @@ impl PromptEditor {
             }
             let command_menu: Vec<DisplayLine> = lines.drain(panel_height..).collect();
             if self.observation_status.is_none() {
-                if crate::terminal::TODOS_VISIBLE.load(std::sync::atomic::Ordering::Relaxed) {
+                let visible = crate::terminal::TODOS_VISIBLE.load(std::sync::atomic::Ordering::Relaxed);
+                let budget = (rows as usize).saturating_sub(10);
+                if visible && todo_list.len() <= budget.min(12) {
                     for (row, done, current) in crate::terminal::todo_rows(&todo_list, width) {
                         lines.push((
                             row,
@@ -2548,13 +2552,8 @@ impl PromptEditor {
                             },
                         ));
                     }
-                } else if !agents.is_empty() {
-                    let todo_budget = (rows as usize).saturating_sub(10).min(13);
-                    lines.extend(crate::terminal::todos::pinned_rows(
-                        &todo_list,
-                        width,
-                        todo_budget,
-                    ));
+                } else if visible || !agents.is_empty() {
+                    lines.extend(todo_preview.render(&todo_list, width, budget, false));
                 }
             }
             // Keep the same agent panel above the editor between turns.
@@ -2636,7 +2635,7 @@ impl PromptEditor {
                 // Reserve the actual composer, footer and menu before sizing the
                 // list. Even in a short terminal the read-only status stays visible.
                 let budget = (rows as usize).saturating_sub(lines.len() + command_menu.len().max(1));
-                let todos = crate::terminal::todos::above_activity(&todo_list, width, budget);
+                let todos = todo_preview.render(&todo_list, width, budget, true);
                 input_row += todos.len();
                 lines.splice(observation_row..observation_row, todos);
             }
@@ -3051,6 +3050,9 @@ impl PromptEditor {
                         }
                         if let Some(click) = selected {
                             if click.kind == MouseEventKind::Down(MouseButton::Left) {
+                                if click.row as usize >= page && todo_preview.click(&snapshot, click.row) {
+                                    continue;
+                                }
                                 if let Some(hit) = crate::terminal::live::agent_panel_hit(
                                     &snapshot,
                                     click.row as usize,
@@ -3119,6 +3121,9 @@ impl PromptEditor {
                         continue;
                     };
                     if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                        if mouse.row >= origin && todo_preview.click(&snapshot, mouse.row) {
+                            continue;
+                        }
                         if let Some(hit) = crate::terminal::live::agent_panel_hit(
                             &snapshot,
                             mouse.row as usize,
@@ -4555,7 +4560,7 @@ mod tests {
         assert_eq!(rows[2], ("[ ]  #2  item 2".into(), TextStyle::Plain));
         assert_eq!(pinned_rows(&todos[12..], 80, 3)[2].0, "[x]  #2  done");
         assert!(pinned_rows(&todos[13..], 80, 2).is_empty());
-        assert_eq!(pinned_rows(&todos, 80, 24).len(), 13);
+        assert_eq!(pinned_rows(&todos, 80, 24).len(), 15);
         assert_eq!(pinned_rows(&todos, 12, 2)[1].0, "[~]  #1  修");
         assert!(pinned_rows(&todos, 80, 0).is_empty());
         assert!(pinned_rows(&[], 80, 8).is_empty());
