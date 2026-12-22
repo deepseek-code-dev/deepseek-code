@@ -1,4 +1,4 @@
-//! Lossy model view of one complete Bash stream. Never used for the saved output.
+//! Compact views of one complete Bash stream. Never used for the saved output.
 use crate::performance::command_lines::build_progress::{kind, maven_shade, plain, records};
 use regex::Regex;
 use std::sync::LazyLock;
@@ -71,6 +71,11 @@ fn command_kind(command: &str) -> Option<Output> {
     })
 }
 
+/// Share search formatting with terminal previews without folding build logs.
+pub fn compact_search(command: &str, stdout: &str) -> Option<String> {
+    compact(command, stdout, true, false)
+}
+
 pub(super) fn compact(command: &str, stdout: &str, search: bool, tests: bool) -> Option<String> {
     if (!search && !tests) || stdout.is_empty() || stdout.contains('\0') {
         return None;
@@ -79,6 +84,7 @@ pub(super) fn compact(command: &str, stdout: &str, search: bool, tests: bool) ->
         return search.then(|| mixed_search(command, stdout)).flatten();
     };
     match tool {
+        Output::Search if search && has_context(command) => grouped_search(stdout, true, false),
         Output::Search if search => search_matches(stdout),
         Output::Search => None,
         tool if tests => build(tool, stdout),
@@ -88,35 +94,69 @@ pub(super) fn compact(command: &str, stdout: &str, search: bool, tests: bool) ->
 
 // In compound scripts, fold only adjacent numbered matches with the same
 // file-like prefix. Never treat the rest of the stream as search output.
+fn has_context(command: &str) -> bool {
+    static CONTEXT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\s(?:-[a-zA-Z]*[ABC]\s*|--(?:after-context|before-context|context)(?:=|\s+))[0-9]+(?:\s|$|[;|&])").unwrap()
+    });
+    CONTEXT.is_match(command)
+}
+
 fn mixed_search(command: &str, text: &str) -> Option<String> {
     static SEARCH: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?:^|[;&\n])\s*(?:rg|(?:git\s+)?grep)\s").unwrap());
-    static ROW: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^([\w./-]+\.\w+):[1-9][0-9]*:").unwrap());
     if !SEARCH.is_match(command) {
         return None;
     }
-    let mut lines = text.split_inclusive('\n').peekable();
+    grouped_search(text, has_context(command), true)
+}
+
+fn grouped_search(text: &str, context: bool, mixed: bool) -> Option<String> {
+    // Anchor on a match, not a hyphen: the path itself can contain `-123-`.
+    static HIT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^((?:[A-Za-z]:[\\/])?[^:\r\n\x1b]+):[1-9][0-9]*:").unwrap());
+    static FILE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:[A-Za-z]:[\\/])?[\w./\\ -]+\.\w+$").unwrap());
+    static ROW: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(:[1-9][0-9]*:|-[1-9][0-9]*-)").unwrap());
+    let lines: Vec<_> = text.split_inclusive('\n').collect();
     let mut out = String::new();
-    while let Some(line) = lines.next() {
-        let Some(captures) = ROW.captures(line) else {
-            out.push_str(line);
+    let mut pending = 0;
+    let mut i = 0;
+    while i < lines.len() {
+        let hit = i;
+        i += 1;
+        let Some((_, [path])) = HIT.captures(lines[hit]).map(|c| c.extract()) else {
             continue;
         };
-        let path = &captures[1];
-        let prefix = &line[..path.len() + 1];
-        let same = |s: &&str| s.starts_with(prefix) && ROW.is_match(s);
-        if lines.clone().take(2).filter(same).count() != 2 {
-            out.push_str(line);
+        if (mixed && !FILE.is_match(path))
+            || path.trim().is_empty()
+            || path.bytes().all(|b| b.is_ascii_digit())
+        {
             continue;
         }
-        out.push_str(prefix);
-        out.push('\n');
-        out.push_str(&line[prefix.len()..]);
-        while let Some(next) = lines.next_if(same) {
-            out.push_str(&next[prefix.len()..]);
+        let same = |line: &str| {
+            line.strip_prefix(path)
+                .is_some_and(|s| (context || s.starts_with(':')) && ROW.is_match(s))
+        };
+        let mut start = hit;
+        while context && start > pending && same(lines[start - 1]) {
+            start -= 1;
         }
+        while i < lines.len() && same(lines[i]) {
+            i += 1;
+        }
+        if i - start < if context { 2 } else { 3 } {
+            continue;
+        }
+        out.extend(lines[pending..start].iter().copied());
+        out.push_str(path);
+        out.push_str(":\n");
+        for line in &lines[start..i] {
+            out.push_str(&line[path.len() + 1..]);
+        }
+        pending = i;
     }
+    out.extend(lines[pending..].iter().copied());
     (out.len() < text.len()).then_some(out)
 }
 
@@ -385,6 +425,20 @@ mod tests {
         ] {
             assert!(compact("rg hit", &format!("{text}{extra}"), true, true).is_none());
         }
+    }
+
+    #[test]
+    fn context_groups_keep_markers_columns_and_unrelated_output() {
+        let raw = "src/a-123-b.py-8-  before\nsrc/a-123-b.py:9:3:hit\nsrc/a-123-b.py-10-\n--\nC:\\src\\b.rs:1:hit\nC:\\src\\b.rs-2-  after\npython output";
+        for cmd in [
+            "rg hit src -A 6 | head -40; python -",
+            "grep -nB2 hit src",
+            "git grep --context=2 hit",
+        ] {
+            assert_eq!(compact_search(cmd, raw).unwrap(), "src/a-123-b.py:\n8-  before\n9:3:hit\n10-\n--\nC:\\src\\b.rs:\n1:hit\n2-  after\npython output");
+        }
+        assert!(compact_search("rg -C2 hit", "a.rs-1-before\na.rs-2-after").is_none());
+        assert!(compact_search("python -A 6", raw).is_none());
     }
 
     #[test]

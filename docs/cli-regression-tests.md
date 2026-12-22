@@ -2,7 +2,9 @@
 
 修改 `crates/cli`、`crates/cli-lite`、`crates/core`、`crates/runtime`、`crates/foundation`、`crates/toolscript` 或 `crates/computer-use` 后，agent 必须读取本文，确认改动没有影响其他功能。修改完成的标准不是“新功能能用”，而是下面对应的检查都做过，并如实汇报结果。
 
-**长 Todos**：`cargo test --locked -p deepseek-code-cli --bin dcl -- terminal::live terminal::todos observed_todos`。用 14 项完成、1 项进行中、3 项待办，确认活动行上方首先展示原编号 #15–18，点击 Todos 标题展开，再点收起；矮窗口逐页点击能看到所有项，最后一页再点回到未完成项。核对 Ctrl+T 仍切换整个面板、只读观察和紧凑布局同样可点，结束页脚保留完整清单。
+**长 Todos**：`cargo test --locked -p deepseek-code-cli --bin dcl -- terminal::live terminal::todos observed_todos`。用 14 项完成、1 项进行中、3 项待办，确认活动行上方首先展示原编号 #15–18，点击 Todos 标题展开，再点收起；矮窗口逐页点击能看到所有项，最后一页再点回到未完成项。核对 Ctrl+T 仍切换整个面板、只读观察和紧凑布局同样可点，结束及恢复页脚在完成项超过 5 个时仅展示未完成项，保留总数和原编号。`cargo test --locked -p deepseek-code-runtime --lib todo_write_guidance` 检查模型可在下次更新时移除较早完成项，未完成项必须保留。
+
+提交下一条普通问题时，上一轮 Todo 页脚应消失，回答和耗时保留。用 `cargo test --locked -p deepseek-code-cli --bin dcl -- todo_footer submit_handoff` 核对重排和两种历史布局；恢复会话时只显示最新清单。
 
 ## 工具请求异常、跨项目操作与耗时
 
@@ -18,6 +20,8 @@
 在临时目录中用前台 Bash 执行 `dc-write a --content one && dc-read a && dc-edit a --old-string one --new-string two`，检查内容为 `two`。`dc-write a --stdin` 读取原文；`dc-edit --json '{"file_path":"a","edits":[{"old_string":"two","new_string":"three"}]}'` 支持原生多处替换。用带引号的 heredoc 把原生补丁送给 `apply_patch` 或 `dc-apply-patch`；相对路径跟随命令实际目录。已有文件须先 `Read` 或 `dc-read`，外部改动后必须重读。命令须在前台 Bash 中明确写出；后台、脱离会话、PTY、只读代理或未连接宿主时不得直接落盘。单独批准 Bash 不等于批准文件修改：配置 `Write` 拒绝规则或禁用 FileEdit 后再试，确认文件不变且无成功回执。将命令输出重定向到 `/dev/null`，随后执行 `false`，核对原始 Bash 结果仍保留 `file_tool_results`，发送给模型的正文不重复该字段。
 
 ## Read 与 Bash 的模型输出
+
+`cargo test --locked -p deepseek-code-cli --bin dcl bash_search_preview`：在默认和紧凑布局检查 Bash 搜索预览。用 `rg -n 'def target' lib -A 6 | head -40; python3 -c 'print(42)'` 实测，点击 `+N lines` 展开，核对同一组路径只显示一次，命中行保留 `:`，上下文行保留 `-` 和缩进，末尾仍有 `42`。对照模型收到的正文；用 `force: true` 重试以及查看历史原文时应保留逐行路径。
 
 `cargo test --locked -p deepseek-code-runtime --lib -- bash_one_off_cwd maven_directory_notice turn_writes bash_compact::`：前台保存前端目录，显式 `cwd` 从工作区根解析后端目录，不继承、不提交并行批次的目录；拒绝不存在、非目录和符号链接越界。失败结果区分 `start_cwd` 与持久目录，Maven reactor/POM 报错在 stdout 或 stderr 均提示。检查 Surefire 汇总不重复计数、Shade 和启动进度折叠但保留失败栈、监听地址及就绪行。两种协议均只提示成功写入的路径，不把失败、只读、已有差异作为本轮成果。
 

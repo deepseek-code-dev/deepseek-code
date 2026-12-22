@@ -504,7 +504,14 @@ pub fn gathering_summary(kinds: &[Gathering], running: bool) -> String {
 
 /// Human-readable text of a tool output; JSON envelopes are unwrapped.
 pub fn result_text(output: &str) -> String {
-    plain_terminal_text(&raw_result_text(output))
+    plain_terminal_text(&raw_result_text(output, None))
+}
+
+fn preview_text(name: &str, input: &Value, output: &str) -> String {
+    if name == "Bash" && input["force"] != true {
+        return plain_terminal_text(&raw_result_text(output, input["command"].as_str()));
+    }
+    named_result_text(name, output)
 }
 
 /// Tool-specific presentation; stored history and model results stay structured.
@@ -805,7 +812,7 @@ pub(crate) fn display_receipt<'a>(
     output.into()
 }
 
-fn raw_result_text(output: &str) -> String {
+fn raw_result_text(output: &str, search_command: Option<&str>) -> String {
     // Failed calls wrap the tool's own JSON result as `Error: {...}`.
     let body = output.strip_prefix("Error: ").unwrap_or(output);
     if let Ok(value) = serde_json::from_str::<Value>(body) {
@@ -894,12 +901,15 @@ fn raw_result_text(output: &str) -> String {
         }
     }
     if fields.contains_key("stdout") || fields.contains_key("stderr") {
-        let mut text = fields
+        let stdout = fields
             .get("stdout")
             .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim_end()
-            .to_owned();
+            .unwrap_or_default();
+        let grouped = search_command
+            .filter(|_| !["backgrounded", "stdout_truncated", "stderr_truncated"]
+                .iter().any(|key| fields.get(*key) == Some(&Value::Bool(true))))
+            .and_then(|command| deepseek_code_core::native_engine::tool_loop::compact_search(command, stdout));
+        let mut text = grouped.as_deref().unwrap_or(stdout).trim_end().to_owned();
         if let Some(stderr) = fields
             .get("stderr")
             .and_then(Value::as_str)
@@ -2180,6 +2190,29 @@ mod tests {
             r#"Web Search("aa", "bb", +2 more)"#
         );
         assert!(text(&expanded("WebSearch", &many, "ok", false, None))[0].contains(r#""cc", "dd""#));
+    }
+
+    #[test]
+    fn bash_search_preview_groups_paths_but_keeps_force_and_history_raw() {
+        let mut input = json!({"command":"rg -A 6 hit | head; python -"});
+        let output = json!({"stdout":"lib/file.py:7:hit\nlib/file.py-8-  ctx\nlib/file.py-9-\npython result\n", "stderr":"warning"}).to_string();
+        assert!(detail_body("Bash", &input, &output).contains("lib/file.py-8-"));
+        for compact in [false, true] {
+            let _presentation = crate::terminal::presentation::scoped(false, compact);
+            input["force"] = false.into();
+            if !compact {
+                let short = text(&finished("Bash", &input, &output, false, None, None)).join("\n");
+                assert!(short.contains("+2 lines") && short.matches("lib/file.py").count() == 1, "{short}");
+            }
+            let open = text(&expanded_block("Bash", &input, &output, false, None, None)).join("\n");
+            assert_eq!(open.matches("lib/file.py").count(), 1);
+            for expected in ["7:hit", "8-  ctx", "9-", "python result", "warning"] {
+                assert!(open.contains(expected), "{open}");
+            }
+            input["force"] = true.into();
+            let raw = text(&expanded_block("Bash", &input, &output, false, None, None)).join("\n");
+            assert!(raw.contains("lib/file.py-8-"));
+        }
     }
 
     #[test]

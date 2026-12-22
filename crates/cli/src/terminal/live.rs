@@ -3578,7 +3578,12 @@ fn run(
                         } else {
                             &state.todos
                         };
-                    for line in super::todos::turn_footer(footer_todos, width, &footer) {
+                    let start = screen.scrollback.log_position();
+                    for line in super::todos::footer_items(footer_todos, width) {
+                        screen.log_rendered(&change_view::render(&line, usize::MAX, color));
+                    }
+                    screen.scrollback.mark_todo_footer(start);
+                    for line in super::todos::footer_status(&footer, width) {
                         screen.log_rendered(&change_view::render(&line, usize::MAX, color));
                     }
                     if state.agents > 0 && error.is_none() {

@@ -844,14 +844,7 @@ fn compact_conversation(
                 completion_for_message(&source.data_dir, message, entry.turn.as_ref())
             {
                 separate_block(&mut lines);
-                let footer = crate::terminal::todos::turn_footer(&todos, width, &status);
-                if let Some(recorded) = recorded.as_deref_mut() {
-                    if recorded.needs_separator() {
-                        recorded.push(String::new(), None);
-                    }
-                    record_lines(recorded, &footer, width);
-                }
-                lines.extend(footer);
+                append_turn_footer(&mut lines, recorded.as_deref_mut(), &todos, index + 1 == rows.len(), width, &status);
             }
         }
     }
@@ -1728,7 +1721,7 @@ mod tests {
     }
 
     #[test]
-    fn replay_keeps_each_turn_own_bash_todo_snapshot_in_both_layouts() {
+    fn replay_removes_superseded_todo_footers_in_both_layouts() {
         use deepseek_code_core::db::message_repo::ToolCallRow;
 
         let dir = tempfile::tempdir().unwrap();
@@ -1776,7 +1769,7 @@ mod tests {
             let lines = read_conversation(&source, false, None, false, None, None).unwrap();
             let text = crate::terminal::change_view::plain(&lines);
             let (first, second) = text.split_once("First footer").unwrap();
-            assert!(first.contains("[~]  #1  Verify"), "{text}");
+            assert!(!first.contains("Todos ("), "{text}");
             assert!(
                 second.contains("Second footer") && !second.contains("Todos ("),
                 "{text}"
@@ -2010,6 +2003,29 @@ mod tests {
             "{rendered}"
         );
     }
+}
+
+fn append_turn_footer(
+    lines: &mut Vec<crate::terminal::change_view::Line>,
+    recorded: Option<&mut crate::terminal::scrollback::Scrollback>,
+    todos: &[(String, String)],
+    latest: bool,
+    width: usize,
+    status: &str,
+) {
+    let items = crate::terminal::todos::footer_items(if latest { todos } else { &[] }, width);
+    let footer = crate::terminal::todos::footer_status(status, width);
+    if let Some(recorded) = recorded {
+        if recorded.needs_separator() {
+            recorded.push(String::new(), None);
+        }
+        let start = recorded.log_position();
+        record_lines(recorded, &items, width);
+        recorded.mark_todo_footer(start);
+        record_lines(recorded, &footer, width);
+    }
+    lines.extend(items);
+    lines.extend(footer);
 }
 
 fn record_lines(
