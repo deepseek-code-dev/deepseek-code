@@ -3666,6 +3666,14 @@ impl PromptEditor {
                                     self.pending_draft = draft;
                                 }
                             } else if should_handoff_submit(&text) {
+                                if !text.trim_start().starts_with('/') && above.remove_todo_footer() {
+                                    let (cols, rows) = crate::terminal::size();
+                                    let bottom = screen.transcript_end.or(screen.top.map(usize::from)).unwrap_or(0);
+                                    if bottom > 0 {
+                                        let mut out = crate::terminal_output::stderr_locked();
+                                        out.write_all(above.repaint(bottom as u16, rows, cols).as_bytes())?;
+                                    }
+                                }
                                 screen.finish_handoff(
                                     &text,
                                     &prompt,

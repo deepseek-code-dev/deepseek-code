@@ -307,14 +307,7 @@ pub(super) fn render(
                 completion_for_message(&source.data_dir, message, entry.turn.as_ref())
             {
                 separate_block(&mut lines);
-                let footer = crate::terminal::todos::turn_footer(&todos, width, &status);
-                if let Some(recorded) = recorded.as_deref_mut() {
-                    if recorded.needs_separator() {
-                        recorded.push(String::new(), None);
-                    }
-                    record_lines(recorded, &footer, width);
-                }
-                lines.extend(footer);
+                super::append_turn_footer(&mut lines, recorded.as_deref_mut(), &todos, index + 1 == rows.len(), width, &status);
             }
         }
     }

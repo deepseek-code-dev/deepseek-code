@@ -85,7 +85,8 @@ impl Preview {
         let capacity = budget.saturating_sub(1);
         let completed = todos.iter().filter(|(_, s)| s == "completed").count();
         let summary = capacity.min(12);
-        let overflow = capacity > 0 && todos.len() > summary && completed < todos.len();
+        let overflow =
+            capacity > 0 && (todos.len() > summary || completed > 5) && completed < todos.len();
         self.pages = if overflow {
             todos.len().div_ceil(capacity)
         } else {
@@ -173,6 +174,7 @@ pub(crate) fn pinned_rows(
         todos
             .iter()
             .enumerate()
+            .filter(|(_, (_, status))| completed <= 5 || status != "completed")
             .take(budget - 1)
             .map(|(i, item)| item_row(i, item, width)),
     );
@@ -191,26 +193,30 @@ fn item_row(index: usize, (text, status): &(String, String), width: usize) -> Di
     )
 }
 
-/// Keep the snapshot and its status adjacent in both live and replayed scrollback.
+#[cfg(test)]
 pub(crate) fn turn_footer(
     todos: &[(String, String)],
     width: usize,
     status: &str,
 ) -> Vec<change_view::Line> {
-    let mut lines: Vec<_> = pinned_rows(todos, width, usize::MAX)
+    let mut lines = footer_items(todos, width);
+    lines.extend(footer_status(status, width));
+    lines
+}
+
+pub(crate) fn footer_items(todos: &[(String, String)], width: usize) -> Vec<change_view::Line> {
+    pinned_rows(todos, width, usize::MAX)
         .into_iter()
         .map(|(text, style)| match style {
             TextStyle::Muted => change_view::muted(&text),
             // The terminal's own foreground, readable on any background.
             _ => change_view::styled(&text, change_view::Style::TerminalDefault),
         })
-        .collect();
-    if let Some(error) = http_error_box(status, width) {
-        lines.extend(error);
-    } else {
-        lines.push(change_view::muted(status));
-    }
-    lines
+        .collect()
+}
+
+pub(crate) fn footer_status(status: &str, width: usize) -> Vec<change_view::Line> {
+    http_error_box(status, width).unwrap_or_else(|| vec![change_view::muted(status)])
 }
 
 /// Keep the saved one-line completion format so old and new turns can be
@@ -287,6 +293,22 @@ mod tests {
         );
         let error = "Error: {\"todo_snapshot\":[],\"exit_code\":1}\nhook context";
         assert_eq!(from_tool("Bash", &input, error, true), Some(vec![]));
+    }
+
+    #[test]
+    fn footer_folds_more_than_five_completed_without_renumbering() {
+        for done in [5, 6, 21] {
+            let mut todos = vec![("done".into(), "completed".into()); done];
+            todos.push(("current".into(), "in_progress".into()));
+            todos.push(("later".into(), "pending".into()));
+            todos.push(("last".into(), "pending".into()));
+            let text = change_view::plain(&turn_footer(&todos, 100, "finished"));
+            assert_eq!(text.matches("[x]").count(), if done == 5 { 5 } else { 0 });
+            assert!(text.contains(&format!("{done} completed, 1 in progress, 2 to do")));
+            assert!(text.contains(&format!("#{}  current", done + 1)));
+            assert!(text.contains(&format!("#{}  last", done + 3)));
+            assert!(!text.contains("click to expand"));
+        }
     }
 
     #[test]

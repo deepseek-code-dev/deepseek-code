@@ -46,6 +46,7 @@ pub(super) struct Logged {
     rows: usize,
     pub block: Option<usize>,
     flow: Option<std::sync::Arc<Flow>>,
+    todo_footer: bool,
 }
 #[derive(Clone)]
 struct Flow {
@@ -309,6 +310,22 @@ impl Scrollback {
         self.reflow_blocks(columns, super::presentation::current().compact);
     }
 
+    pub(crate) fn mark_todo_footer(&mut self, start: usize) {
+        for row in self.logged.iter_mut().skip(start) {
+            row.todo_footer = true;
+        }
+    }
+
+    pub(crate) fn log_position(&self) -> usize {
+        self.logged.len()
+    }
+
+    pub(super) fn remove_todo_footer(&mut self) -> bool {
+        let before = self.logged.len();
+        self.logged.retain(|row| !row.todo_footer);
+        self.logged.len() != before
+    }
+
     pub(crate) fn rerender_blocks(&mut self, columns: usize) {
         self.reflow_blocks(columns, true);
     }
@@ -346,6 +363,7 @@ impl Scrollback {
                         text,
                         block: Some(id),
                         flow: None,
+                        todo_footer: false,
                     });
                 }
                 continue;
@@ -370,6 +388,7 @@ impl Scrollback {
                         text,
                         block: None,
                         flow: Some(flow.clone()),
+                        todo_footer: line.todo_footer,
                     });
                 }
             } else {
@@ -399,6 +418,7 @@ impl Scrollback {
                 rows: 1,
                 block: None,
                 flow: Some(flow.clone()),
+                todo_footer: false,
             });
         }
         rows
@@ -418,6 +438,7 @@ impl Scrollback {
             rows,
             block,
             flow: None,
+            todo_footer: false,
         });
         rows
     }
@@ -659,6 +680,7 @@ impl Scrollback {
                 rows: 1,
                 block: Some(block),
                 flow: None,
+                todo_footer: false,
             })
             .chain(after)
             .collect();
@@ -1306,6 +1328,7 @@ impl Scrollback {
                 rows: 1,
                 block: Some(block),
                 flow: None,
+                todo_footer: false,
             })
             .chain(after)
             .collect();
@@ -1558,6 +1581,21 @@ mod tests {
         assert_eq!(history.copy_logged(0).as_deref(), Some(command));
         assert_eq!(history.copy_logged(1).as_deref(), Some(body));
         assert_eq!(history.copy_presentation(0, 100).as_deref(), Some(command));
+    }
+
+    #[test]
+    fn submit_removes_only_the_todo_footer_after_reflow() {
+        let mut history = super::Scrollback::default();
+        history.push("Todos (quoted by user)".into(), None);
+        let start = history.log_position();
+        history.push_flow("Todos (21 completed)", "", "", 8);
+        history.push("[~] #22".into(), None);
+        history.mark_todo_footer(start);
+        history.push("elapsed".into(), None);
+        history.reflow(80);
+        assert!(history.remove_todo_footer());
+        assert_eq!(history.all(), ["Todos (quoted by user)", "elapsed"]);
+        assert!(!history.remove_todo_footer());
     }
 
     #[test]

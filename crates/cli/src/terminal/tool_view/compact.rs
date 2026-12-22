@@ -180,7 +180,7 @@ fn expanded_result(
     let diff = change_view::details(name, output, failed);
     let text = diff
         .or_else(|| note)
-        .unwrap_or_else(|| named_result_text(name, output));
+        .unwrap_or_else(|| named_result_text(name, input, output));
     let rows: Vec<&str> = text.lines().collect();
     if rows.is_empty() {
         lines.push(change_view::tool_output("(No output)", true, false));
@@ -234,7 +234,7 @@ pub(super) fn expanded_block(
     lines
 }
 
-fn named_result_text(name: &str, output: &str) -> String {
+fn named_result_text(name: &str, input: &Value, output: &str) -> String {
     if name == "Read" {
         if let Ok(receipt) = serde_json::from_str::<Value>(output) {
             if receipt["error"].is_null() && receipt["success"] != false {
@@ -244,5 +244,5 @@ fn named_result_text(name: &str, output: &str) -> String {
             }
         }
     }
-    super::named_result_text(name, output)
+    preview_text(name, input, output)
 }

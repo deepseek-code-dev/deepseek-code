@@ -2,7 +2,7 @@
 use super::*;
 const SUMMARY_LINES: usize = 4;
 
-pub(super) fn summary(name: &str, output: &str, failed: bool) -> (Vec<String>, usize) {
+fn summary(name: &str, input: &Value, output: &str, failed: bool) -> (Vec<String>, usize) {
     // A foreground call that reached its timeout continues as a background
     // task; its own line says so before the generic running-in-background one.
     if !failed {
@@ -59,7 +59,7 @@ pub(super) fn summary(name: &str, output: &str, failed: bool) -> (Vec<String>, u
             .and_then(|value| value["message"].as_str().map(str::to_owned))
             .unwrap_or_else(|| named_result_text(name, output))
     } else {
-        named_result_text(name, output)
+        preview_text(name, input, output)
     };
     let lines: Vec<&str> = text.lines().collect();
     if lines.is_empty() {
@@ -97,7 +97,7 @@ pub(super) fn finished(
             return with_elapsed(lines, elapsed);
         }
     }
-    let (shown, hidden) = summary(name, output, failed);
+    let (shown, hidden) = summary(name, input, output, failed);
     let mut lines = vec![change_view::tool_call(
         &result_label(name, input, output, workspace),
         "",
@@ -135,7 +135,7 @@ pub(super) fn expanded(
     }
     lines.push(change_view::muted(OUTPUT_DIVIDER));
     let diff = change_view::details(name, output, failed);
-    let text = diff.unwrap_or_else(|| named_result_text(name, output));
+    let text = diff.unwrap_or_else(|| preview_text(name, input, output));
     let rows: Vec<&str> = text.lines().collect();
     if rows.is_empty() {
         lines.push(change_view::tool_output("(No output)", true, false));
