@@ -45,6 +45,7 @@ impl ToolLoopExecutor {
             suggestion: None,
             auto_history: messages.clone(),
             projected_results: Default::default(),
+            coverage: Default::default(),
             model_selector: provider.model.id.clone(),
             provider,
             messages,

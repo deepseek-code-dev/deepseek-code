@@ -302,6 +302,7 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {
                     "command": { "description": "Supply the script in the syntax of the selected shell.", "type": "string" },
+                    "force": { "description": "Skip search, test and incremental diff folding (e.g. for full review). Capture and preview limits still apply; read the saved output for omitted bytes.", "type": "boolean" },
                     "timeout": { "description": "Allow 1–600000 ms for a foreground wait (default 120000 ms; uploads and downloads move to the background after 30000 ms) or 1–86400000 ms for a background run (unlimited by default).", "type": "number", "minimum": 1, "maximum": 86400000 },
                     "description": { "description": SCRIPT_LABEL_DESCRIPTION, "type": "string" },
                     "run_in_background": { "description": "Enable this to get a managed task ID immediately (default false).", "type": "boolean" },

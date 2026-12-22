@@ -1209,10 +1209,13 @@ impl ToolLoopExecutor {
                 history.rows.remove(at);
             }
         }
-        let (canonical, notices) = history.with_consolidated_rows(
+        let (canonical, notices, files) = history.with_consolidated_rows(
             shard,
             self.parent_message_id.is_some(),
-            |rows, _, notices| Ok((rows, notices)),
+            |rows, session, notices| {
+                let files = crate::services::compaction::file_index::collect(&rows, session);
+                Ok((rows, notices, files))
+            },
         )?;
         let selected = shard.scoped_stores();
         options.side_metrics = Some(super::super::side_metrics::MetricsStore(shard.clone()));
@@ -1321,6 +1324,7 @@ impl ToolLoopExecutor {
             Some(result) => native::with_summary_fallback(result, summary).await,
             None => summary.await,
         }?;
+        files.append_to(&mut generated);
         generated.input.notices = notices.replay;
         Ok(generated)
     }

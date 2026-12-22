@@ -189,7 +189,9 @@ pub(crate) fn provider_content(
     text_only: bool,
 ) -> Result<StoredContent> {
     let mut query = conn.prepare_cached(
-        "SELECT t.model_output, s.content_json, s.model_content_json,
+        "SELECT coalesce(t.model_output, CASE WHEN t.model_preview='sent:v1' THEN
+                    (SELECT output FROM deepseek_code_tool_sent_outputs WHERE tool_call_id=t.id) END),
+                s.content_json, s.model_content_json,
                 CASE WHEN NOT t.model_checked AND t.model_output IS NULL THEN t.output END
          FROM deepseek_code_tool_calls t JOIN deepseek_code_messages m ON m.id=t.message_id
          LEFT JOIN deepseek_code_mcp_tool_outputs s ON s.conversation_id=m.conversation_id AND s.tool_use_id=t.id AND s.display_text=t.output

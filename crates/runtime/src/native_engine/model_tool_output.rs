@@ -3146,7 +3146,10 @@ mod tests {
                     && !appendix.contains("Elapsed")
                     && !appendix.contains("stderr")
             );
-            assert_eq!(outputs[1], "     1\tsource line");
+            assert_eq!(
+                outputs[1],
+                format!("{} lines 1-1/1\n1\tsource line", source.display())
+            );
         }
     }
 

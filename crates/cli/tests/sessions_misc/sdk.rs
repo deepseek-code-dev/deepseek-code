@@ -3464,6 +3464,73 @@ async fn responses_resume_preserves_answer_reminder_and_followup_tool_prefix() {
 }
 
 #[tokio::test]
+async fn responses_compact_outputs_survive_resume() {
+    let root = tempfile::tempdir().unwrap();
+    let path = "repeated-search-fixture.txt";
+    let body = "matching line\n".repeat(40);
+    std::fs::write(root.path().join(path), &body).unwrap();
+    let server = ResponsesServer::scripted(|step| match step {
+        1..=3 => responses_tool_call(
+            &format!("read-{step}"),
+            "Read",
+            json!({"file_path":"repeated-search-fixture.txt","force":step==3}),
+        ),
+        4 => responses_tool_call(
+            "search",
+            "Bash",
+            json!({"command":"rg -n -H matching repeated-search-fixture.txt"}),
+        ),
+        _ => responses_text("Done"),
+    })
+    .await;
+    write_responses_provider(root.path(), &server.url);
+    let mut args = vec![
+        "--permission-mode",
+        "bypass",
+        "--provider",
+        "responses-fixture",
+        "--model",
+        "fixture-model",
+    ];
+    let mut client = Client::start_configured(root.path(), &args);
+    client.send(user("Inspect search matches")).await;
+    let result = client.result().await;
+    assert_eq!(result["is_error"], false, "{result}");
+    assert!(client.finish().await.0.success());
+    args.extend(["--resume", result["session_id"].as_str().unwrap()]);
+    let mut client = Client::start_configured(root.path(), &args);
+    client.send(user("Continue")).await;
+    assert_eq!(client.result().await["is_error"], false);
+    assert!(client.finish().await.0.success());
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 6);
+    let sent = requests[4]["input"].as_array().unwrap();
+    let outputs: Vec<_> = sent
+        .iter()
+        .filter(|item| item["type"] == "function_call_output")
+        .map(|item| item["output"].as_str().unwrap())
+        .collect();
+    assert_eq!(outputs.len(), 4);
+    assert!(outputs[0].contains("40\tmatching line"), "{}", outputs[0]);
+    assert!(outputs[1].contains("1-40 already visible"), "{}", outputs[1]);
+    assert_eq!(outputs[2], outputs[0]);
+    assert!(outputs[3].contains("40:matching line"), "{}", outputs[3]);
+    let saved = outputs[3]
+        .lines()
+        .find(|s| s.starts_with("Saved tool result"))
+        .unwrap()
+        .split_once("): ")
+        .unwrap()
+        .1;
+    assert!(std::fs::read_to_string(saved)
+        .unwrap()
+        .contains(&format!("{path}:40:matching line")));
+    for (i, item) in sent.iter().enumerate() {
+        assert_eq!(item, &requests[5]["input"][i], "Responses changed prefix at {i}");
+    }
+}
+
+#[tokio::test]
 async fn responses_offline_browser_loads_with_binding_hint() {
     let root = tempfile::tempdir().unwrap();
     let server = ResponsesServer::scripted(|step| match step {

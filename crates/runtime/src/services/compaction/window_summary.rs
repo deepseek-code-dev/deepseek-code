@@ -93,6 +93,8 @@ pub(crate) struct Summary {
     context: Vec<String>,
     previous: Vec<String>,
     completed: Vec<String>,
+    #[serde(default)]
+    pub(super) files: super::file_index::Index,
     verified: Vec<String>,
     remaining: Vec<String>,
     #[serde(default)]
@@ -155,6 +157,11 @@ impl Summary {
             return;
         }
 
+        self.files.record(&row.name, &args, raw.unwrap_or_default());
+        if row.name == "Read" {
+            return;
+        }
+
         // Only plain, unambiguous commands with a recorded zero exit qualify.
         if row.name == "Bash"
             && outcome.exit_code == Some(0)
@@ -198,6 +205,9 @@ impl Summary {
         }
         let mut room = budget
             .checked_sub(context.len() + required.len() + completed.len() + verified.len())?;
+        let index = self.files.render(room);
+        completed.push_str(&index);
+        room -= index.len();
         for (section, details) in [
             (&mut context, &mut self.context),
             (&mut verified, &mut self.verified),
@@ -310,6 +320,7 @@ pub(crate) fn summarize(
         summary.notices.remove(id);
     }
     // Also sanitize the typed state reused by subsequent local compactions.
+    summary.files.sanitize(&secrets);
     for text in summary
         .context
         .iter_mut()
@@ -357,6 +368,34 @@ pub(crate) fn summarize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_index_survives_local_cuts_but_yields_to_required_evidence() {
+        let mut summary = Summary::default();
+        summary.tool(CompactionToolResult {
+            name: "Read".into(),
+            input: Some(r#"{"file_path":"a.rs","offset":200,"limit":10}"#.into()),
+            model_text: Some("PRIVATE FILE".into()),
+            is_error: false,
+        });
+        let state = serde_json::to_string(&summary).unwrap();
+        assert!(!state.contains("PRIVATE FILE"));
+        let mut resumed: Summary = serde_json::from_str(&state).unwrap();
+        resumed.tool(CompactionToolResult {
+            name: "ApplyPatch".into(),
+            input: Some(
+                serde_json::json!({"patch":"*** Begin Patch\n*** Update File: a.rs\n@@\n-old\n+PRIVATE PATCH\n*** End Patch"}).to_string(),
+            ),
+            model_text: Some("Applied".into()),
+            is_error: false,
+        });
+        let text = resumed.render(SUMMARY_BYTES).unwrap();
+        assert!(text.contains("Read a.rs (L200-209) [modified]"));
+        assert!(!text.contains("PRIVATE"));
+        resumed.todos.push("still pending".into());
+        let text = resumed.render(100).unwrap();
+        assert!(text.contains("still pending") && !text.contains("Read a.rs"));
+    }
 
     #[test]
     fn cap_drops_successes_before_any_failure_or_unfinished_item() {

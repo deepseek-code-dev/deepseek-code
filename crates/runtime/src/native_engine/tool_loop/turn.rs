@@ -316,6 +316,7 @@ impl ToolLoopExecutor {
                 // without the fixed pair prepended only to the send copy. The
                 // provider already counted that pair in its reported input.
                 let history = rows.get(self.session_prefix.len()..).unwrap_or(&rows);
+                self.coverage.observe(history);
                 TokenCounter::estimate(history) as u64
             });
         if let Some(cu) = snapshot.get("contextUsage").filter(|v| v.is_object()) {
@@ -699,6 +700,7 @@ impl ToolLoopExecutor {
     }
 
     pub(super) fn prepare_model_input(&mut self) -> Result<()> {
+        self.coverage = Default::default();
         let mut messages = std::mem::take(&mut self.messages);
         let result = self.project_history(&mut messages);
         if result.is_ok() {

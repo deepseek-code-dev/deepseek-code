@@ -41,7 +41,9 @@ pub fn definition() -> super::ToolDefinition {
             "Read one or more files and return text with 1-based line numbers. For one file, pass file_path. ",
             "For an audio and video overview, omit start_seconds, end_seconds and fps; set them for a closer look at a range. ",
             "For exact video text use Read with resolution=original, not shell or Python. For a brief flash or vanishing window use scan=true to check every frame locally. ",
-            "To read multiple text files in one call, pass files as an array of {file_path, offset?, limit?, allow_large?, raw?} entries (up to 20 files, do not combine with top-level file_path), e.g. {\"files\":[{\"file_path\":\"src/a.ts\"},{\"file_path\":\"src/b.ts\",\"offset\":1,\"limit\":120}]}. Text reads 2000 lines from line 1 by default; offset and limit select another range, and rendered output over 256 KiB is refused unless allow_large is true. Prefer Read over shell cat/sed/head/tail, batch related files in one Read call or in parallel in one turn, and read whole files or 200-400-line blocks at once instead of slicing 60-100-line chunks. PNG, JPEG, GIF and WebP images up to 5 MiB return as image content when read individually via file_path; PDFs return page text for the pages range, with scanned pages recognized locally by OCR (marked (OCR from <image_path>); layout analysis is enabled by default and automatically recognizes detected seals, tables, and formulas when those optional models are installed; a batch limit defers extra scanned pages, so continue with the next pages range); .ipynb files return cells with outputs. Long base64 runs in text are replaced with a short placeholder; pass raw=true to read them unchanged. A missing path or directory is an error, and an empty file returns only a warning."
+            "To read multiple text files in one call, pass files as an array of {file_path, offset?, limit?, allow_large?, raw?, force?} entries (up to 20 files, do not combine with top-level file_path), e.g. {\"files\":[{\"file_path\":\"src/a.ts\"},{\"file_path\":\"src/b.ts\",\"offset\":1,\"limit\":120}]}. Text reads 2000 lines from line 1 by default; offset and limit select another range, and rendered output over 256 KiB is refused unless allow_large is true. ",
+            "Large batches may preview default ranges; continue with the suggested offset/limit. Lines already visible in context may be omitted. Use force=true on a file or the whole call to show the requested lines again without previewing. ",
+            "Prefer Read over shell cat/sed/head/tail, batch related files in one Read call or in parallel in one turn, and read whole files or 200-400-line blocks at once instead of slicing 60-100-line chunks. PNG, JPEG, GIF and WebP images up to 5 MiB return as image content when read individually via file_path; PDFs return page text for the pages range, with scanned pages recognized locally by OCR (marked (OCR from <image_path>); layout analysis is enabled by default and automatically recognizes detected seals, tables, and formulas when those optional models are installed; a batch limit defers extra scanned pages, so continue with the next pages range); .ipynb files return cells with outputs. Long base64 runs in text are replaced with a short placeholder; pass raw=true to read them unchanged. A missing path or directory is an error, and an empty file returns only a warning."
         ).into(),
         input_schema: json!({
             "type": "object",
@@ -58,6 +60,7 @@ pub fn definition() -> super::ToolDefinition {
                 "pages": {"description": "PDF page range such as \"2\" or \"3-7\", at most 20 pages, required when the PDF has more than 10 pages. Scanned pages are recognized locally with layout analysis (auto seal/table/formula when installed) and marked (OCR from <image_path>).", "type": "string"},
                 "allow_large": {"description": "Allow text output over the 256 KiB limit; use only when the whole file is really needed.", "type": "boolean"},
                 "raw": {"description": "Return the file text without collapsing long base64 data.", "type": "boolean"},
+                "force": {"description": "Show repeated text and skip batch previews for all files. Normal Read limits still apply.", "type": "boolean"},
                 "files": {
                     "type": "array",
                     "description": "Read multiple text files in one call (up to 20). Provide either files or file_path, not both.",
@@ -70,7 +73,8 @@ pub fn definition() -> super::ToolDefinition {
                             "offset": {"description": "First line to return, 1-based (0 is treated as 1); defaults to 1.", "type": "integer", "minimum": 0},
                             "limit": {"description": "Maximum lines to return; defaults to 2000 and must be greater than 0.", "type": "integer", "exclusiveMinimum": 0},
                             "allow_large": {"description": "Allow text output over the 256 KiB limit for this entry.", "type": "boolean"},
-                            "raw": {"description": "Return the file text without collapsing long base64 data.", "type": "boolean"}
+                            "raw": {"description": "Return the file text without collapsing long base64 data.", "type": "boolean"},
+                            "force": {"description": "Show repeated text and skip the batch preview for this file.", "type": "boolean"}
                         },
                         "required": ["file_path"],
                         "additionalProperties": false

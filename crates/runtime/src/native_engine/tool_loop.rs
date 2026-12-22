@@ -41,6 +41,13 @@ mod toolscript_bridge;
 mod toolscript_bridge_tests;
 
 mod anthropic;
+#[path = "bash_compact.rs"]
+mod bash_compact;
+#[path = "diff_compact.rs"]
+mod diff_compact;
+#[path = "read_compact.rs"]
+mod read_compact;
+mod output_coverage;
 mod builtins;
 mod calls;
 mod catalog;
@@ -231,6 +238,7 @@ pub struct ToolLoopExecutor {
     requested_compaction: Option<String>,
     auto_history: Vec<Value>,
     projected_results: model_output::AppliedOverrides,
+    coverage: output_coverage::Coverage,
     messages: Vec<Value>,
     /// The compact boundary the current `messages` were built from, supplied
     /// with them by the host. Never re-queried while a request is sent: the

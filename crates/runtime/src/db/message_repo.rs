@@ -1253,8 +1253,8 @@ pub fn set_tool_timing(conn: &Connection, id: &str, timing: ToolTiming) -> Resul
 }
 
 /// Keep the text the model got, for a result whose stored form differs: a long
-/// output was shortened, or a structured one was rendered. It is a record only;
-/// replay still renders the stored result.
+/// output was shortened, or a structured one was rendered. Replay reuses this
+/// text only for occurrences explicitly pinned by the executor.
 pub(crate) fn save_sent_output(conn: &Connection, id: &str, sent: &str) -> Result<()> {
     conn.execute(
         "INSERT INTO deepseek_code_tool_sent_outputs(tool_call_id,output)

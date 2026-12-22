@@ -83,16 +83,20 @@ impl SegmentUpdate<'_> {
         };
         for tool in self.tools {
             let occurrence = format!("{message}:{}", tool.id);
-            insert(
-                c,
-                &occurrence,
-                message,
-                &tool.name,
-                tool.input.as_deref(),
-                tool.output.as_deref(),
-                tool.is_error,
-                tool.sort_order,
-            )?;
+            // A worker snapshot can still describe a pending call whose
+            // result was committed before its completion event was delivered.
+            if !messages::pending_after_completion(c, &occurrence, tool.output.as_deref())? {
+                insert(
+                    c,
+                    &occurrence,
+                    message,
+                    &tool.name,
+                    tool.input.as_deref(),
+                    tool.output.as_deref(),
+                    tool.is_error,
+                    tool.sort_order,
+                )?;
+            }
             if let Some((parent, seq)) = self.origins.and_then(|map| map.get(&tool.id)) {
                 messages::save_tool_origin(
                     c,
@@ -299,6 +303,51 @@ mod reset_tests {
     use crate::db::turn_repo::TurnTimer;
     use anyhow::Result;
     use serde_json::json;
+
+    #[test]
+    fn late_pending_snapshot_preserves_sent_result() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let shard = Stores::open(root.path())?.create("late", Default::default())?;
+        let mut turn = TurnTimer::in_session(shard)?;
+        let message = turn.ensure_segment()?;
+        let history = turn.history();
+        history.complete_model_result(
+            &message,
+            "read",
+            "Read",
+            &json!({"file_path":"a"}),
+            "raw",
+            false,
+            "shown",
+            root.path(),
+            true,
+        )?;
+        let mut tool = super::ToolCallRow {
+            id: "read".into(),
+            message_id: message.clone(),
+            name: "Read".into(),
+            input: None,
+            output: None,
+            is_error: false,
+            sort_order: 0,
+        };
+        for output in [None, Some("raw")] {
+            tool.output = output.map(str::to_owned);
+            history.save_live_segment(
+                &message,
+                super::SegmentUpdate {
+                    tools: std::slice::from_ref(&tool),
+                    ..Default::default()
+                },
+            )?;
+        }
+        history.read(|conn, session| {
+            use crate::db::model_results::{provider_content, StoredContent};
+            let stored = provider_content(conn, session, &format!("{message}:read"), "Read", true)?;
+            assert!(matches!(stored, StoredContent::Override(text) if text == "shown"));
+            Ok(())
+        })
+    }
 
     #[test]
     fn reset_reserves_one_turn_segment_for_the_transport_and_host() -> Result<()> {

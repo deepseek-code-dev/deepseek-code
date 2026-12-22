@@ -12,6 +12,7 @@ use std::io::Write;
 
 pub(crate) mod checkpoint;
 pub(crate) mod credentials;
+pub(crate) mod file_index;
 pub mod microcompact;
 pub(crate) mod native;
 mod outcome;

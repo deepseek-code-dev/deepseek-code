@@ -2,6 +2,12 @@
 
 修改 `crates/cli`、`crates/cli-lite`、`crates/core`、`crates/runtime`、`crates/foundation`、`crates/toolscript` 或 `crates/computer-use` 后，agent 必须读取本文，确认改动没有影响其他功能。修改完成的标准不是“新功能能用”，而是下面对应的检查都做过，并如实汇报结果。
 
+## Read 与 Bash 的模型输出
+
+`cargo test --locked -p deepseek-code-runtime --lib -- read_compact:: bash_compact:: diff_compact:: output_coverage:: services::compaction:: model_output:: bash_spill_tests multi_file_read` 核对行号、缩进、分批续读、可见范围、失败诊断、零测试、压缩后的文件索引和原文恢复。只读离线估算：指定 `DCL_REPLAY_DB` 为本地会话的 `session.db`，运行 `cargo test --locked -p deepseek-code-runtime --lib replay_output_sizes -- --ignored --nocapture`。只打印汇总；缺少历史摘要指纹，不估算去重，Bash 恢复提示按 160 字节估计。
+
+`cargo test --locked -p deepseek-code-cli --test sessions_misc responses_compact_outputs_survive_resume` 用本地 Responses 模拟端点验证连续 Read、`force:true`、搜索摘要、恢复文件和续接前缀。`config/settings.json` 的 `tools` 下，`compact_read_output`、`deduplicate_read_output`、`compact_search_output`、`summarize_test_output` 默认开启，`deduplicate_git_diff` 默认关闭。强制重读不绕过权限和工具自身的输出上限。
+
 ## 使用步骤
 
 1. 用 `git diff --name-only` 确定改动范围，在“按改动范围选择场景”中找到要跑的场景。

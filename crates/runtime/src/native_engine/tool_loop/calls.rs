@@ -773,19 +773,22 @@ impl ToolLoopExecutor {
         failed: bool,
     ) -> Result<String> {
         self.record_tool_usage(&call.name);
+        let compact = self.compact_result(call, input, output, failed);
         let cwd = std::path::Path::new(self.get_workspace_cwd());
-        let preview = self.ordinary_preview(&call.name, output, Some(&call.id));
+        let pinned = compact.is_some();
+        let preview =
+            compact.unwrap_or_else(|| self.ordinary_preview(&call.name, output, Some(&call.id)));
         let view = if let (Some(history), Some(message)) = (
             self.session_search_storage(),
             self.parent_message_id.as_deref(),
         ) {
             history.complete_model_result(
-                message, &call.id, &call.name, input, output, failed, &preview, cwd,
+                message, &call.id, &call.name, input, output, failed, &preview, cwd, pinned,
             )?
         } else {
             self.unsaved_override(&call.name, output, Some(&call.id))
         };
-        let text = if let Some(text) = view {
+        let text = if let Some(text) = view.or_else(|| pinned.then(|| preview.clone())) {
             self.projected_results
                 .record(&call.provider_id, &Value::String(text.clone()));
             text

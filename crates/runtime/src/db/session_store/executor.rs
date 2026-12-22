@@ -122,6 +122,7 @@ impl ExecutorHistory {
         failed: bool,
         preview: &str,
         cwd: &std::path::Path,
+        pinned: bool,
     ) -> Result<Option<String>> {
         use rusqlite::params;
         let id = format!("{message}:{occurrence}");
@@ -150,6 +151,14 @@ impl ExecutorHistory {
                 cwd,
             )?;
             crate::db::message_repo::save_sent_output(conn, &id, preview)?;
+            // The occurrence's sent text is immutable across replay. Only pin
+            // contextual previews, never a base64 override or a pending result.
+            if pinned && output != preview {
+                conn.execute(
+                    "UPDATE deepseek_code_tool_calls SET model_preview='sent:v1' WHERE id=? AND model_output IS NULL",
+                    [&id],
+                )?;
+            }
             Ok(conn.query_row(
                 "SELECT model_output FROM deepseek_code_tool_calls WHERE id=?",
                 [&id],
