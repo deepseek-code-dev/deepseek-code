@@ -14,6 +14,29 @@ impl Stores {
         provider: &str,
         id: &str,
     ) -> Result<SessionDb> {
+        self.create_code(workspace, model, provider, id, false)
+    }
+
+    /// Only a new interactive session may omit missing, saved secondary roots.
+    /// Explicit launch directories and executing resumes stay strict.
+    pub fn create_interactive_code_session(
+        &self,
+        workspace: &Path,
+        model: &str,
+        provider: &str,
+        id: &str,
+    ) -> Result<SessionDb> {
+        self.create_code(workspace, model, provider, id, true)
+    }
+
+    fn create_code(
+        &self,
+        workspace: &Path,
+        model: &str,
+        provider: &str,
+        id: &str,
+        interactive: bool,
+    ) -> Result<SessionDb> {
         let id = uuid::Uuid::parse_str(id)
             .context("Session ID must be a UUID")?
             .to_string();
@@ -22,7 +45,7 @@ impl Stores {
             .context("Project directory is unavailable")?;
         ensure!(path.is_dir(), "Project path must be a directory");
         let _admission = self.admit_workspace_path(&path)?;
-        self.create(
+        self.create_new(
             &id,
             CreateOptions {
                 project: Some(ProjectSelection::Workspace(path)),
@@ -32,6 +55,7 @@ impl Stores {
                 title: Some("CLI session".into()),
                 ..Default::default()
             },
+            interactive,
         )
     }
 
@@ -81,6 +105,12 @@ impl Stores {
 }
 
 impl SessionDb {
+    /// Saved secondary roots omitted at launch, not a fresh filesystem probe.
+    pub fn excluded_project_folders(&self) -> Result<Vec<String>> {
+        self.repository()
+            .directory_snapshot(crate::services::session_trust::exclusions)
+    }
+
     pub fn code_selection(&self) -> Result<(ConversationRow, std::path::PathBuf)> {
         let _guard = self.stores.key_lock(&self.key, false, false)?;
         self.check_directory()?;
@@ -371,6 +401,84 @@ mod inspection_tests {
         fn strict_error(&self) -> String {
             format!("{:#}", self.stores.resume_code(&self.id).err().expect("strict resume"))
         }
+    }
+
+    #[test]
+    fn interactive_launch_excludes_only_missing_saved_roots_across_workers_and_forks() -> Result<()> {
+        use crate::db::session_store::{Branch, ProjectEdit, Projects};
+        let f = Fixture::new();
+        let project_id = f
+            .stores
+            .open_session(&f.id)?
+            .code_selection()?
+            .0
+            .project_id
+            .unwrap();
+        let docs = f.root.path().join("docs");
+        let extra = f.root.path().join("extra");
+        std::fs::create_dir(&docs)?;
+        std::fs::create_dir(&extra)?;
+        let folders = [&f.project, &docs, &extra]
+            .into_iter()
+            .map(|p| dunce::canonicalize(p).unwrap().to_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        f.stores.edit_project(
+            &project_id,
+            &ProjectEdit {
+                folders: Some(folders.clone()),
+                ..Default::default()
+            },
+        )?;
+        let new_id = || uuid::Uuid::new_v4().to_string();
+        let create = || {
+            f.stores
+                .create_interactive_code_session(&f.project, "model", "provider", &new_id())
+        };
+        std::fs::remove_dir(&docs)?;
+        assert!(create().is_err(), "a missing directory cannot bypass trust");
+        std::fs::create_dir(&docs)?;
+        f.stores.trust_project(&project_id, &folders)?;
+        std::fs::remove_dir(&docs)?;
+        assert!(f
+            .stores
+            .create_code_session(&f.project, "model", "provider", &new_id())
+            .is_err());
+        let session = create()?;
+        let check = |session: &SessionDb| -> Result<()> {
+            assert_eq!(session.excluded_project_folders()?, [folders[1].clone()]);
+            let project = session.repository().workspace_project()?.unwrap();
+            assert_eq!(project.id, project_id);
+            assert_eq!(
+                project.folders.iter().map(|p| &p.path).collect::<Vec<_>>(),
+                [&folders[0], &folders[2]]
+            );
+            assert_eq!(session.code_selection()?.1.canonicalize()?, f.project);
+            let _locks = session.execution_workspace_locks()?;
+            Ok(())
+        };
+        check(&session)?;
+        check(&f.stores.resume_code(session.id())?.0)?;
+        check(&session.branch(&new_id(), Branch::Clear)?)?;
+        session.enqueue_cli_input(crate::services::input_queue::QueueOrigin::User, "hello")?;
+        assert_eq!(session.recall_cli_prompts()?, ["hello"]);
+        assert!(matches!(f.missing(), ResumedWorkspace::Missing { .. }));
+        assert_eq!(f.stores.projects()?[0].folders.len(), 3);
+        std::fs::create_dir(&docs)?;
+        check(&session)?;
+        assert!(create()?.excluded_project_folders()?.is_empty());
+        std::fs::remove_dir(&docs)?;
+        std::fs::write(&docs, "not a directory")?;
+        assert!(create().is_err());
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&docs)?;
+            std::os::unix::fs::symlink(&extra, &docs)?;
+            assert!(create().is_err());
+            check(&session)?;
+            std::fs::remove_dir(&extra)?;
+            assert!(create().is_err(), "a broken symlink isn't a missing folder");
+        }
+        Ok(())
     }
 
     #[test]

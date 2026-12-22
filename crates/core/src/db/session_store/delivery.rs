@@ -65,11 +65,12 @@ fn authorize_queue(c: &Connection, id: &str) -> Result<()> {
         [id],
         |r| r.get(0),
     )?;
-    if let Some(id) = project {
-        ensure!(
-            !crate::db::project_repo::require_trusted(c, &id)?.is_archived,
-            "Archived project"
-        );
+    if let Some(project_id) = project {
+        let project =
+            crate::db::project_repo::get_project(c, &project_id)?.context("Project not found")?;
+        let excluded = crate::services::session_trust::exclusions(c, id)?;
+        crate::db::project_repo::validate_selection(c, &project, &excluded)?;
+        ensure!(!project.is_archived, "Archived project");
     }
     Ok(())
 }

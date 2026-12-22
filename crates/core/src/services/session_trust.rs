@@ -5,11 +5,58 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub(crate) fn project(conn: &Connection, id: &str) -> Result<project_repo::ProjectRow> {
     super::session_workspace::with_added(conn, id, base_project(conn, id)?)
+}
+
+// Keep approvals as the original JSON array. A restriction is deliberately
+// not an approval: older readers fail closed instead of granting extra roots.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Scope {
+    Approved(Vec<String>),
+    Restricted { excluded: Vec<String> },
+}
+
+pub(crate) fn save_exclusions(
+    conn: &Connection,
+    id: &str,
+    project: &project_repo::ProjectRow,
+    excluded: &[String],
+) -> Result<()> {
+    let scope = Scope::Restricted {
+        excluded: excluded.to_vec(),
+    };
+    conn.execute(
+        "INSERT INTO deepseek_code_conversation_trust(conversation_id,project_id,saved_folders,approved_paths) VALUES(?1,?2,?3,?4)",
+        params![id, project.id, serde_json::to_string(&project.folders)?, serde_json::to_string(&scope)?],
+    )?;
+    Ok(())
+}
+
+fn snapshot(conn: &Connection, id: &str) -> Result<Option<(String, String, Scope)>> {
+    let row: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT project_id,saved_folders,approved_paths FROM deepseek_code_conversation_trust WHERE conversation_id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    row.map(|(project, saved, scope)| Ok((project, saved, serde_json::from_str(&scope)?)))
+        .transpose()
+}
+
+pub(crate) fn exclusions(conn: &Connection, id: &str) -> Result<Vec<String>> {
+    if let Some((project_id, saved, Scope::Restricted { excluded })) = snapshot(conn, id)? {
+        let project = project_repo::get_project(conn, &project_id)?.context("Project not found")?;
+        if saved == serde_json::to_string(&project.folders)? {
+            return Ok(excluded);
+        }
+    }
+    Ok(Vec::new())
 }
 
 /// A repair is local consent for this exact snapshot, not a second project
@@ -19,17 +66,17 @@ pub(crate) fn apply_consent(
     id: &str,
     project: &mut project_repo::ProjectRow,
 ) -> Result<()> {
-    let consent: Option<(String, String)> = conn
-        .query_row(
-            "SELECT saved_folders,approved_paths FROM deepseek_code_conversation_trust
-         WHERE conversation_id=?1 AND project_id=?2",
-            [id, &project.id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    if let Some((saved, approved)) = consent {
-        if saved == serde_json::to_string(&project.folders)? {
-            let approved: Vec<String> = serde_json::from_str(&approved)?;
+    let Some((project_id, saved, scope)) = snapshot(conn, id)? else {
+        return Ok(());
+    };
+    if project_id != project.id || saved != serde_json::to_string(&project.folders)? {
+        return Ok(());
+    }
+    match scope {
+        Scope::Restricted { excluded } => {
+            project_repo::restrict_folders(&mut project.folders, &excluded)?
+        }
+        Scope::Approved(approved) => {
             ensure!(
                 approved.len() == project.folders.len(),
                 "Invalid session trust snapshot"
@@ -123,7 +170,12 @@ pub(crate) fn repair_in(
     requested: &[String],
 ) -> Result<Repaired> {
     let base = base_project(tx, id)?;
-    let base_count = base.folders.len();
+    let excluded = exclusions(tx, id)?;
+    let base_count = base
+        .folders
+        .len()
+        .checked_sub(excluded.len())
+        .context("Invalid session folder exclusions")?;
     let saved_folders = serde_json::to_string(&base.folders)?;
     let original = super::session_workspace::with_added(tx, id, base)?;
     let original_paths = original
@@ -168,6 +220,10 @@ pub(crate) fn repair_in(
     );
     let project_id = original.id;
     if normalized_base != base_paths || original.folders[..base_count].iter().any(|f| !f.trusted) {
+        ensure!(
+            excluded.is_empty(),
+            "Update the project folders before repairing this session"
+        );
         tx.execute(
             "INSERT OR REPLACE INTO deepseek_code_conversation_trust(conversation_id,project_id,saved_folders,approved_paths) VALUES(?1,?2,?3,?4)",
             params![id, project_id, saved_folders, serde_json::to_string(&normalized_base)?],

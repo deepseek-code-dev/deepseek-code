@@ -228,8 +228,17 @@ pub(crate) fn verify_primary(conn: &Connection, project: &ProjectRow) -> Result<
     Ok(())
 }
 
-/// Only consult registered roots on the way up, and never cross a nested repository.
 pub(crate) fn trusted_workspace(conn: &Connection, path: &Path) -> Result<Option<ProjectRow>> {
+    let project = registered_workspace(conn, path)?;
+    if let Some(project) = &project {
+        super::validate_selection(conn, project, &[])?;
+    }
+    Ok(project)
+}
+
+/// Lookup only, not authorization. Callers must validate the selected scope.
+/// Only consult registered roots on the way up, and never cross a nested repository.
+pub(crate) fn registered_workspace(conn: &Connection, path: &Path) -> Result<Option<ProjectRow>> {
     let path = path.canonicalize()?;
     let path = dunce::simplified(&path);
     let mut query = conn.prepare_cached("SELECT id FROM deepseek_code_projects WHERE workspace_path=?1 AND is_archived=0 ORDER BY root_identity IS NOT NULL DESC,updated_at DESC,id LIMIT 1")?;
@@ -248,8 +257,7 @@ pub(crate) fn trusted_workspace(conn: &Connection, path: &Path) -> Result<Option
             )
             .optional()?;
         if let Some(id) = id {
-            let project = require_trusted(conn, &id)?;
-            return Ok(Some(project));
+            return get_project(conn, &id);
         }
         if private(candidate) || candidate.join(DIR).join(MARKER).try_exists()? {
             break;
@@ -263,10 +271,12 @@ pub(crate) fn trusted_workspace(conn: &Connection, path: &Path) -> Result<Option
                 matches.next()?.is_none(),
                 "Folder belongs to several projects; select a primary folder"
             );
-            let project = require_trusted(conn, &id)?;
-            if !private(Path::new(&project.folders[0].path)) {
+            let project = get_project(conn, &id)?.context("Project not found")?;
+            let primary = project.folders.first().context("Missing project root")?;
+            if !private(Path::new(&primary.path)) {
                 return Ok(Some(project));
             }
+            super::validate_selection(conn, &project, &[])?;
         }
         if candidate.join(".git").try_exists()? {
             break;
@@ -337,30 +347,40 @@ fn check_unbound_memory(conn: &Connection, id: &str) -> Result<()> {
 }
 
 pub(crate) enum Workspace {
-    Existing(ProjectRow),
+    Existing(ProjectRow, Vec<String>),
     New(Reservation),
 }
 
 pub(crate) fn open_workspace(conn: &Connection, path: &Path) -> Result<ProjectRow> {
-    match prepare_workspace(conn, path)? {
-        Workspace::Existing(project) => Ok(project),
+    match prepare_workspace(conn, path, false)? {
+        Workspace::Existing(project, _) => Ok(project),
         Workspace::New(reservation) => reservation.publish(conn),
     }
 }
 
 /// Must be called under the directory database writer.
-pub(crate) fn prepare_workspace(conn: &Connection, path: &Path) -> Result<Workspace> {
+pub(crate) fn prepare_workspace(
+    conn: &Connection,
+    path: &Path,
+    interactive: bool,
+) -> Result<Workspace> {
     let path = normalize_folders(&[path.to_str().context("Invalid workspace path")?.to_owned()])?
         .remove(0);
     let directory = Path::new(&path);
-    if let Some(project) = trusted_workspace(conn, directory)? {
+    if let Some(project) = registered_workspace(conn, directory)? {
+        let excluded = if interactive {
+            super::missing_secondary(&project)?
+        } else {
+            Vec::new()
+        };
+        super::validate_selection(conn, &project, &excluded)?;
         if project.workspace_path.as_ref() == Some(&path) && stored(conn, &project.id)?.is_none() {
             bind_primary(conn, &project.id)?;
         }
-        return Ok(Workspace::Existing(project));
+        return Ok(Workspace::Existing(project, excluded));
     }
     if let Some(project) = reconnect(conn, directory, None)? {
-        return Ok(Workspace::Existing(project));
+        return Ok(Workspace::Existing(project, Vec::new()));
     }
     let root = SafeDir::root(directory)?;
     let private = private(directory);

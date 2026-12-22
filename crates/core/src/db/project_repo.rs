@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 
 mod identity;
 pub(crate) use identity::{
-    moved_primary, open_workspace, prepare_workspace, reconnect, trusted_workspace, verify_primary,
-    Reservation, Workspace,
+    moved_primary, open_workspace, prepare_workspace, reconnect, registered_workspace,
+    trusted_workspace, verify_primary, Reservation, Workspace,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,9 +219,68 @@ pub fn trust_folders(conn: &Connection, id: &str, paths: &[String]) -> Result<()
 
 pub fn require_trusted(conn: &Connection, id: &str) -> Result<ProjectRow> {
     let project = get_project(conn, id)?.ok_or_else(|| anyhow::anyhow!("Project not found"))?;
-    validate_trusted_folders(&project.folders)?;
-    identity::verify_primary(conn, &project)?;
+    validate_selection(conn, &project, &[])?;
     Ok(project)
+}
+
+/// Only a genuinely missing secondary directory may be omitted on interactive
+/// launch. A file, broken link, redirected ancestor or access error isn't one.
+fn missing_secondary(project: &ProjectRow) -> Result<Vec<String>> {
+    let mut missing = Vec::new();
+    for folder in project.folders.iter().skip(1) {
+        let path = std::path::Path::new(&folder.path);
+        if !folder.trusted || !path.is_absolute() || path.try_exists()? {
+            continue;
+        }
+        for ancestor in path.ancestors() {
+            match ancestor.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+                Ok(meta) => {
+                    anyhow::ensure!(
+                        meta.is_dir() && dunce::canonicalize(ancestor)? == ancestor,
+                        "Project folders have changed; select and trust them again"
+                    );
+                    break;
+                }
+            }
+        }
+        missing.push(folder.path.clone());
+    }
+    Ok(missing)
+}
+
+pub(crate) fn validate_selection(
+    conn: &Connection,
+    project: &ProjectRow,
+    excluded: &[String],
+) -> Result<()> {
+    if excluded.is_empty() {
+        validate_trusted_folders(&project.folders)?;
+    } else {
+        let mut active = project.folders.clone();
+        restrict_folders(&mut active, excluded)?;
+        validate_trusted_folders(&active)?;
+    }
+    identity::verify_primary(conn, project)
+}
+
+pub(crate) fn restrict_folders(folders: &mut Vec<ProjectFolder>, excluded: &[String]) -> Result<()> {
+    anyhow::ensure!(
+        folders.iter().all(|f| f.trusted),
+        "Trust all project folders before starting a chat"
+    );
+    let original_count = folders.len();
+    anyhow::ensure!(
+        folders.first().is_some_and(|f| !excluded.contains(&f.path)),
+        "Invalid session folder exclusions"
+    );
+    folders.retain(|f| !excluded.contains(&f.path));
+    anyhow::ensure!(
+        original_count - folders.len() == excluded.len(),
+        "Invalid session folder exclusions"
+    );
+    Ok(())
 }
 
 pub(crate) fn validate_trusted_folders(folders: &[ProjectFolder]) -> Result<()> {

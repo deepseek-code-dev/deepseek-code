@@ -1738,10 +1738,16 @@ async fn run(cli: &mut Cli) -> Result<()> {
                         &session.workspace,
                     ),
                 );
-                let welcome = match search_reminder {
+                let mut welcome = match search_reminder {
                     Some(reminder) => format!("{banner}\n{loaded_summary}\n{reminder}"),
                     None => format!("{banner}\n{loaded_summary}"),
                 };
+                if !session.is_missing_workspace() {
+                    if let Some(notice) = session.excluded_folders_notice()? {
+                        welcome.push('\n');
+                        welcome.push_str(&notice);
+                    }
+                }
                 eprintln!("{welcome}");
                 if resumed.is_none() {
                     let mut history = terminal::scrollback::Scrollback::take();

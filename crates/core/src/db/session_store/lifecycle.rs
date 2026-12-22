@@ -96,6 +96,8 @@ enum Project {
     Selected {
         id: String,
         folders: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        excluded: Vec<String>,
         #[serde(default)]
         workspace: Option<String>,
     },
@@ -117,11 +119,15 @@ impl Project {
                 }
             }
         };
-        let p = project_repo::require_trusted(conn, &id)?;
+        Self::selected(project_repo::require_trusted(conn, &id)?, Vec::new())
+    }
+
+    fn selected(p: project_repo::ProjectRow, excluded: Vec<String>) -> Result<Self> {
         ensure!(!p.is_archived, "Project is archived");
         Ok(Self::Selected {
             workspace: p.workspace_path,
-            id,
+            id: p.id,
+            excluded,
             folders: p.folders.into_iter().map(|f| f.path).collect(),
         })
     }
@@ -130,9 +136,9 @@ impl Project {
         Ok(project_repo::trusted_workspace(c, Path::new(path))?.map(|p| p.id))
     }
 
-    fn open(tx: &Connection, path: &Path) -> Result<Self> {
-        match project_repo::prepare_workspace(tx, path)? {
-            project_repo::Workspace::Existing(project) => Self::select(tx, &ProjectSelection::Existing(project.id)),
+    fn open(tx: &Connection, path: &Path, interactive: bool) -> Result<Self> {
+        match project_repo::prepare_workspace(tx, path, interactive)? {
+            project_repo::Workspace::Existing(project, excluded) => Self::selected(project, excluded),
             project_repo::Workspace::New(reservation) => Ok(Self::Reserved(reservation)),
         }
     }
@@ -142,9 +148,11 @@ impl Project {
             Self::Selected {
                 id,
                 folders,
+                excluded,
                 workspace,
             } => {
-                let p = project_repo::require_trusted(tx, id)?;
+                let p = project_repo::get_project(tx, id)?.context("Project not found")?;
+                project_repo::validate_selection(tx, &p, excluded)?;
                 ensure!(
                     !p.is_archived
                         && workspace
@@ -237,7 +245,7 @@ impl Intent {
 }
 
 enum Seed<'a> {
-    New,
+    New { interactive: bool },
     Chat(&'a str),
     Feishu(&'a str),
     Fork(&'a SessionDb, Branch<'a>, Option<&'a crate::services::lifecycle_events::NewSessionConfiguration>),
@@ -287,9 +295,18 @@ impl SessionDb {
 
 impl Stores {
     pub fn create(&self, id: &str, options: CreateOptions) -> Result<SessionDb> {
+        self.create_new(id, options, false)
+    }
+
+    pub(super) fn create_new(
+        &self,
+        id: &str,
+        options: CreateOptions,
+        interactive: bool,
+    ) -> Result<SessionDb> {
         let key = storage_key(id)?;
         let _locks = self.group_access(vec![(&key, true, true)])?;
-        self.create_locked(id, options, Seed::New, None)
+        self.create_locked(id, options, Seed::New { interactive }, None)
     }
 
     pub(super) fn create_chat_with_lease(
@@ -404,10 +421,19 @@ impl Stores {
         };
         // Import preview must not register a project. Ordinary creation reserves
         // the trusted ID before the first message freezes its memory index.
-        let project = match &options.project {
-            Some(ProjectSelection::Workspace(path)) if !matches!(seed, Seed::Import(_)) => Some(Project::open(tx, path)?),
-            Some(selection) => Some(Project::select(tx, selection)?),
-            None => None,
+        let project = match (&options.project, &source) {
+            (Some(ProjectSelection::Workspace(path)), _) if !matches!(seed, Seed::Import(_)) => {
+                let interactive = matches!(seed, Seed::New { interactive: true });
+                Some(Project::open(tx, path, interactive)?)
+            }
+            (Some(ProjectSelection::Existing(id)), Some(source)) => {
+                let excluded = crate::services::session_trust::exclusions(tx, &source.id)?;
+                let project = project_repo::get_project(tx, id)?.context("Project not found")?;
+                project_repo::validate_selection(tx, &project, &excluded)?;
+                Some(Project::selected(project, excluded)?)
+            }
+            (Some(selection), _) => Some(Project::select(tx, selection)?),
+            (None, _) => None,
         };
         let prepared = if let Seed::Project(expected, prepared) = seed {
             ensure!(
@@ -418,7 +444,10 @@ impl Stores {
         } else {
             None
         };
-        let copied = !matches!(seed, Seed::New | Seed::Chat(_) | Seed::Feishu(_) | Seed::Project(..));
+        let copied = !matches!(
+            seed,
+            Seed::New { .. } | Seed::Chat(_) | Seed::Feishu(_) | Seed::Project(..)
+        );
         let meta = Metadata {
             feishu_chat: if let Seed::Feishu(chat)=seed {Some(chat.to_string())} else {None},
             initial_shape: (!copied).then(|| {
@@ -507,7 +536,16 @@ impl Stores {
         let created = &meta.created;
         use crate::services::memory_files::prompt::Admission;
         let (project_id, roots): (_, Vec<_>) = match &meta.project {
-            Some(Project::Selected { id, folders, .. }) => (Some(id.as_str()), folders.iter().map(PathBuf::from).collect()),
+            Some(Project::Selected {
+                id, folders, excluded, ..
+            }) => (
+                Some(id.as_str()),
+                folders
+                    .iter()
+                    .filter(|path| !excluded.contains(path))
+                    .map(PathBuf::from)
+                    .collect(),
+            ),
             Some(Project::Reserved(r)) => (Some(r.id.as_str()), vec![PathBuf::from(&r.path)]),
             Some(Project::NewWorkspace(_)) => bail!("Unresolved workspace in session creation"),
             None => (None, Vec::new()),
@@ -594,7 +632,7 @@ impl Stores {
                     }
                 }
                 match seed {
-                    Seed::New | Seed::Chat(_) | Seed::Feishu(_) | Seed::Project(..) => {}
+                    Seed::New { .. } | Seed::Chat(_) | Seed::Feishu(_) | Seed::Project(..) => {}
                     Seed::Fork(source, boundary, configuration) => copy::copy_snapshot(
                         source,
                         tx,
@@ -923,7 +961,12 @@ impl Stores {
             Some(selection) => {
                 let (id, path) = selection.publish(tx)?;
                 if let Some(dir) = &meta.launch_dir {
-                    ensure!(Project::matching(tx, dir)?.as_ref() == Some(&id), "Workspace project selection changed");
+                    // The exact folder set and its trust were rechecked by publish.
+                    let current = project_repo::registered_workspace(tx, Path::new(dir))?;
+                    ensure!(
+                        current.as_ref().is_some_and(|p| p.id == id),
+                        "Workspace project selection changed"
+                    );
                 }
                 (Some(id), meta.launch_dir.clone().or(path))
             }
@@ -931,6 +974,12 @@ impl Stores {
         tx.execute("INSERT INTO deepseek_code_conversations(id,storage_key,incarnation,title,model,provider,workspace_path,project_id,
             workspace_mode,research_mode,created_at,updated_at,message_count,content_revision,first_prompt,latest_prompt,transcript_bytes,last_turn_status,git_branch,request_count,input_tokens,output_tokens,total_tokens)
             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",params![op.id,op.key,op.incarnation,meta.title,meta.model,meta.provider,workspace,project,meta.mode,meta.research,meta.created,p.activity,p.count,p.revision,p.first_prompt,p.latest_prompt,p.transcript_bytes,p.status,p.git_branch,p.request_count,p.input_tokens,p.output_tokens,p.total_tokens])?;
+        if let Some(Project::Selected { id, excluded, .. }) = &meta.project {
+            if !excluded.is_empty() {
+                let project = project_repo::get_project(tx, id)?.context("Project not found")?;
+                crate::services::session_trust::save_exclusions(tx, &op.id, &project, excluded)?;
+            }
+        }
         if let Some(prepared) = &meta.prepared {
             let project = project.as_deref().context("Missing prepared project")?;
             let source = workspace

@@ -149,14 +149,18 @@ impl Stores {
         if let Some(path) = &project {
             include(Path::new(path))?;
         }
+        let excluded = crate::services::session_trust::exclusions(c, id)?;
         let mut extra = c.prepare(
-            "SELECT f.path FROM deepseek_code_conversations c JOIN deepseek_code_project_folders f
+            "SELECT f.path,1 FROM deepseek_code_conversations c JOIN deepseek_code_project_folders f
             ON f.project_id=c.project_id WHERE c.id=?1 AND f.sort_order>0
-            UNION SELECT f.path FROM deepseek_code_conversations c JOIN deepseek_code_conversation_folders f
+            UNION ALL SELECT f.path,0 FROM deepseek_code_conversations c JOIN deepseek_code_conversation_folders f
             ON f.conversation_id=c.id AND f.project_id=c.project_id WHERE c.id=?1",
         )?;
-        for path in extra.query_map([id], |r| r.get::<_, String>(0))? {
-            include(Path::new(&path?))?;
+        for row in extra.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))? {
+            let (path, inherited) = row?;
+            if !inherited || !excluded.contains(&path) {
+                include(Path::new(&path))?;
+            }
         }
         // A synced header can carry a path from another machine.
         if let Some(path) = recorded.filter(|p| Some(p) != project.as_ref()) {

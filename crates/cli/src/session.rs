@@ -1107,16 +1107,25 @@ impl Session {
             }
             id.to_owned()
         } else {
-            store
-                .create_with_id(
-                    &std::env::current_dir()?,
-                    &selection.model,
-                    &selection.provider_id,
-                    &cli.session_id
-                        .clone()
-                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-                )
-                .context("Creating CLI session")?
+            let workspace = std::env::current_dir()?;
+            let id = cli
+                .session_id
+                .clone()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            if allow_missing_workspace {
+                store
+                    .db
+                    .create_interactive_code_session(
+                        &workspace,
+                        &selection.model,
+                        &selection.provider_id,
+                        &id,
+                    )
+                    .map(|session| session.id().to_owned())
+            } else {
+                store.create_with_id(&workspace, &selection.model, &selection.provider_id, &id)
+            }
+            .context("Creating CLI session")?
         };
         let id = if cli.fork_session {
             store.fork(&id)?
@@ -2047,6 +2056,21 @@ impl Session {
 
     pub(crate) fn missing_workspace(&self) -> Option<&MissingWorkspace> {
         self.missing_workspace.as_ref()
+    }
+
+    pub(crate) fn excluded_folders_notice(&self) -> Result<Option<String>> {
+        let folders = self.selected_session()?.excluded_project_folders()?;
+        if folders.is_empty() {
+            return Ok(None);
+        }
+        let paths = folders
+            .iter()
+            .map(|path| terminal_safe(path))
+            .collect::<Vec<_>>()
+            .join("\n  ");
+        Ok(Some(format!(
+            "\x1b[33mWarning: saved folders excluded from this session (missing at launch):\n  {paths}\nProject settings are unchanged.\x1b[0m"
+        )))
     }
 
     /// The full read-only banner shown after opening or switching to a session
@@ -7130,7 +7154,8 @@ mod missing_workspace_tests {
         fixture.session.host_lifecycle_owned = true;
         fixture.session.lifecycle_owned = true;
         let second_path = fixture.root.path().join("second");
-        std::fs::remove_dir_all(&second_path).unwrap();
+        let original = fixture.root.path().join("offline");
+        std::fs::rename(&second_path, &original).unwrap();
         let before = fixture
             .session
             .store
@@ -7208,8 +7233,17 @@ mod missing_workspace_tests {
         assert_eq!(after.updated_at, before.updated_at);
         assert_eq!(after.message_count, before.message_count);
 
-        // Recreating the directory makes the same resume writable again.
-        std::fs::create_dir_all(&second_path).unwrap();
+        // An empty replacement must not inherit the original project's trust.
+        std::fs::create_dir(&second_path).unwrap();
+        let error = fixture
+            .session
+            .resume_saved(&fixture.paths, &fixture.second)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("Project directory was replaced"));
+        assert!(fixture.session.is_missing_workspace());
+        std::fs::remove_dir(&second_path).unwrap();
+        std::fs::rename(&original, &second_path).unwrap();
         fixture
             .session
             .resume_saved(&fixture.paths, &fixture.second)
@@ -7495,7 +7529,7 @@ mod missing_workspace_tests {
     }
 
     #[tokio::test]
-    async fn recreating_a_directory_never_promotes_a_deleted_display_provider() {
+    async fn restoring_a_directory_never_promotes_a_deleted_display_provider() {
         let root = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::new(root.path().join("data")).unwrap();
         write_providers(&paths, &fixture_providers(true));
@@ -7514,7 +7548,8 @@ mod missing_workspace_tests {
         )
         .await
         .unwrap();
-        std::fs::remove_dir_all(&second).unwrap();
+        let original = root.path().join("offline");
+        std::fs::rename(&second, &original).unwrap();
 
         session.resume_saved(&paths, &second_id).await.unwrap();
         assert!(session.is_missing_workspace());
@@ -7529,8 +7564,8 @@ mod missing_workspace_tests {
         assert!(placeholder.base_url.is_empty());
         assert!(placeholder.api_key.is_empty());
 
-        // Recreating the folder must not promote the empty-URL placeholder.
-        std::fs::create_dir(&second).unwrap();
+        // Restoring the folder must not promote the empty-URL placeholder.
+        std::fs::rename(&original, &second).unwrap();
         let error = session
             .resume_saved(&paths, &second_id)
             .await
@@ -7547,7 +7582,7 @@ mod missing_workspace_tests {
     }
 
     #[tokio::test]
-    async fn recreating_a_directory_never_promotes_a_force_enabled_display_provider() {
+    async fn restoring_a_directory_never_promotes_a_force_enabled_display_provider() {
         let root = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::new(root.path().join("data")).unwrap();
         write_providers(&paths, &fixture_providers(false));
@@ -7566,7 +7601,8 @@ mod missing_workspace_tests {
         )
         .await
         .unwrap();
-        std::fs::remove_dir_all(&second).unwrap();
+        let original = root.path().join("offline");
+        std::fs::rename(&second, &original).unwrap();
 
         session.resume_saved(&paths, &second_id).await.unwrap();
         assert!(session.is_missing_workspace());
@@ -7583,7 +7619,7 @@ mod missing_workspace_tests {
             "display mode force-enables the model"
         );
 
-        std::fs::create_dir(&second).unwrap();
+        std::fs::rename(&original, &second).unwrap();
         let error = session
             .resume_saved(&paths, &second_id)
             .await
@@ -7606,7 +7642,8 @@ mod missing_workspace_tests {
         std::fs::create_dir(&project).unwrap();
         let store = SessionStore::new(paths.open_database().unwrap());
         let id = store.create(&project, "fixture", "fixture").unwrap();
-        std::fs::remove_dir_all(&project).unwrap();
+        let original = root.path().join("offline");
+        std::fs::rename(&project, &original).unwrap();
 
         let mut session = Session::open_interactive(
             &fixture_cli(),
@@ -7622,7 +7659,7 @@ mod missing_workspace_tests {
         assert!(session.host_lifecycle_owned);
         assert!(!session.lifecycle_owned, "no hook runs against a missing folder");
 
-        std::fs::create_dir(&project).unwrap();
+        std::fs::rename(&original, &project).unwrap();
         session.resume_saved(&paths, &id).await.unwrap();
         assert!(!session.is_missing_workspace());
         assert!(session.lifecycle_owned);

@@ -503,7 +503,7 @@ impl Stores {
                     }
                     if let Some(Project::NewWorkspace(path)) = &meta.project {
                         if workspace.is_none() {
-                            workspace = Some(Project::open(tx, Path::new(path))?);
+                            workspace = Some(Project::open(tx, Path::new(path), false)?);
                         }
                         meta.project = workspace.clone();
                     }
