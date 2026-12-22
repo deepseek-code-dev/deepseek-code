@@ -1441,7 +1441,7 @@ async fn anthropic_summary_failure_preserves_the_entire_unseen_parallel_batch() 
             "name": "fixture-model",
             "enabled": true,
             "max_tokens": 1000,
-            "context_window": 60000,
+            "context_window": 62000,
             "supports_web_search": false
         }]
     }))

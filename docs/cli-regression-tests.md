@@ -756,6 +756,8 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 
 ### H4a. Vault 凭据保管与授权
 
+补充检查：`node --test crates/runtime/src/tools/browser/save.test.mjs` 验证独立数字文本与复制控件，拒绝多值和隐藏内容。在本地模拟模型中先提交前台请求，再追加输入，检查 Vault 授权收回且不推断锁状态；普通任务完成通知不撤权。比较前台、worker 和恢复后的请求，路由提醒随消息回放，不改系统策略。在 Linux 无 DISPLAY 和 WAYLAND_DISPLAY 的隔离终端运行 `zenity --help-forms`，检查显示连接失败后只提示一次，不猜测其他会话的显示地址。
+
 1. `cargo test --locked -p deepseek-code-vault`、`cargo test --locked -p deepseek-code-runtime --lib vault` 和 `cargo test --locked -p deepseek-code-cli --bin dcl vault`：核对旧记录默认禁用、密文与审计、多字段编辑、内置命令与 Browser、调用范围及输入遮罩。`VaultList`、`VaultRequest`、`VaultExec` 均不再可加载，技能 `dc-vault` 不占用 `/vault`。
 2. 用隔离的 `--data-dir`、本地模拟模型和随机假凭据。打开 `/vault`，选 `M`，新增 `demo`，用 `Ctrl+A` 追加 `username` 和 `token`，`Ctrl+S` 保存。编辑时同名空值保留，验证取消删除、审计和锁定；重启后用错误和正确主密码解锁。另在 macOS、Windows 和有 Secret Service 的 Linux 用 `K` 验证系统取钥与手动锁定；密钥环不可用时不应降级为明文。
 3. 在默认沙箱和进程内 Brush 分别用 `vault://demo/token` 与 `$(dc-vault get demo token)` 给 curl 传参。核对本机模拟端点收到两次正确的值；两种写法换成不存在的字段后都不发请求，不能发送空凭据。前台转后台后，新引用应失败，已启动程序的输出仍应遮罩。普通 Shell 用 `dcl vault run --env-file refs.env -- ...`，核对退出码保留。测试禁用、过期、锁定、权限拒绝不发送；检查终端、模型请求、历史、日志和截断文件没有原值。重定向文件、接收程序主动转发或编码不属于输出遮罩保证。

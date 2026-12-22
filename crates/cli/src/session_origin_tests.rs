@@ -3,6 +3,32 @@ use clap::Parser;
 use deepseek_code_core::services::memory_files::FileMemory;
 
 #[test]
+fn vault_requires_fresh_explicit_local_input() {
+    let user = TurnOrigin::User("continue");
+    assert!(user.permits_local_vault(true, false));
+    assert!(!user.permits_local_vault(false, false));
+    assert!(!user.permits_local_vault(true, true));
+    let content = json!("continue");
+    for origin in [
+        TurnOrigin::App(&user, &content),
+        TurnOrigin::Queue("typed", &content),
+        TurnOrigin::Queue("task_notification", &content),
+        TurnOrigin::Scheduled,
+        TurnOrigin::Delegation,
+        TurnOrigin::Continuation,
+        TurnOrigin::GoalContinuation,
+        TurnOrigin::ErrorResume,
+        TurnOrigin::InitialHook,
+        TurnOrigin::HookWake,
+        TurnOrigin::Generated,
+        TurnOrigin::Alias("continue"),
+        TurnOrigin::McpPrompt,
+    ] {
+        assert!(!origin.permits_local_vault(true, false), "{}", origin.tag());
+    }
+}
+
+#[test]
 fn memory_turn_producers_keep_explicit_origin() -> Result<()> {
     let root = tempfile::tempdir()?;
     let paths = RuntimePaths::new(root.path().join("data"))?;

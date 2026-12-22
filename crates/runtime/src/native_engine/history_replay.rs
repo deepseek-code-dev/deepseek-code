@@ -312,6 +312,12 @@ impl ToolLoopExecutor {
         } else {
             None
         };
+        // A shard reload returns display results. Restore the exact model views
+        // before applying the saved cursor or freezing the summary input. A live
+        // provider window already carries its own wire results.
+        if self.in_flight_window.is_none() {
+            self.project_history(&mut messages)?;
+        }
         // Keep normal turns prefix-stable for Prompt Cache: only replay an
         // already-persisted microcompact cursor here; advancing microcompact is
         // reserved as a fallback when full/summary compaction fails.

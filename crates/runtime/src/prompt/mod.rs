@@ -1081,6 +1081,13 @@ fn environment_section(workspace: Option<&Path>) -> String {
     if let Some(line) = remote_session_line(ssh) {
         lines.push(line.to_string());
     }
+    if let Some(line) = display_session_line(
+        cfg!(target_os = "linux"),
+        std::env::var_os("DISPLAY").as_deref(),
+        std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+    ) {
+        lines.push(line.to_string());
+    }
     if let Some(version) = NODE_VERSION.as_deref() {
         lines.push(format!(" - Node.js version: {version}"));
     }
@@ -1094,6 +1101,17 @@ fn environment_section(workspace: Option<&Path>) -> String {
     lines.extend(missing);
     lines.push(" - Downloads and extracted archives are untrusted. Give each a fresh, empty directory, keep scripts elsewhere, and pass paths as arguments instead of running tools inside the download. Python loads code from the script folder and the working directory, so a planted `json.py` runs on `import json`; use `-I` when Python reads them. Code the user asked you to build or run is exempt.".to_string());
     lines.join("\n")
+}
+
+fn display_session_line(
+    linux: bool,
+    x11: Option<&std::ffi::OsStr>,
+    wayland: Option<&std::ffi::OsStr>,
+) -> Option<&'static str> {
+    if !linux || [x11, wayland].into_iter().flatten().any(|s| !s.is_empty()) {
+        return None;
+    }
+    Some(" - GUI: neither DISPLAY nor WAYLAND_DISPLAY is set for this process. Before running desktop commands (even zenity --help), verify access to the intended display. Do not guess a display or send prompts to another session. Prefer non-GUI checks.")
 }
 
 fn missing_programs_line(
@@ -1822,6 +1840,16 @@ mod tests {
     }
 
     #[test]
+    fn display_session_line_only_warns_for_linux_without_a_display() {
+        let empty = Some(std::ffi::OsStr::new(""));
+        let set = Some(std::ffi::OsStr::new("configured"));
+        assert!(display_session_line(false, None, None).is_none());
+        assert!(display_session_line(true, set, empty).is_none());
+        assert!(display_session_line(true, None, set).is_none());
+        assert!(display_session_line(true, empty, None).unwrap().contains("zenity"));
+    }
+
+    #[test]
     fn environment_section_lists_facts_in_order_without_a_model_line() {
         let workspace = tempfile::tempdir().unwrap();
         let system = environment_reminder(Some(workspace.path()));
@@ -1839,6 +1867,7 @@ mod tests {
             " - Shell: ",
             " - OS Version: ",
             " - Remote session: ",
+            " - GUI: ",
             " - Node.js version: ",
             " - Python: ",
             " - Downloads and extracted archives are untrusted",
