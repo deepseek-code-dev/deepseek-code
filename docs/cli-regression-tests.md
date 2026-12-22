@@ -752,6 +752,8 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 
 ### H4b. 任务工具推荐、错误恢复和重试保护
 
+`cargo test --locked -p deepseek-code-runtime --lib -- tool_loop::recovery::`：Read 临时文件，再以相同参数调用 Edit 三次，省略 `new_string`。前两次提示补全参数，第二次另有重复失败提醒，第三次不执行；原文件不变。改成显式 `new_string: ""` 后仅删除目标文本。另核对 `success:false` 的匹配错误不会解除限制、不同错误重新计数、成功写入后允许重试。
+
 1. `cargo test --locked -p deepseek-code-runtime --lib -- tool_loop::recommendation:: tool_loop::recovery:: recovery_advises vault_guard_ tools::browser::`。用真实输入和非用户通知对照，确认只推荐可用工具：按需时先给 `ToolLoad`，已加载不重复加载，禁用或拒绝时不推荐。模拟 SSH 复合命令失败，提示先 `SSH({"action":"list"})`，不引导重复保存密码。授权上下文缺失不等于 Vault 已锁定。
 2. 用隔离 `--data-dir` 和本地模拟模型检查 Chat、Responses 和 Anthropic 请求。一次响应调用多个工具，错误码和事实留在各自的结果中；恢复建议只在完整批次末尾出现一次（Responses 为最后一个 `function_call_output` 后的 user，Anthropic 为最后一个 `tool_result` 后的 text）。不把页面文本、命令、凭据或模拟的错误码插入提醒。单次普通错误不加恢复提醒。
 3. 让模拟 dsb 返回 `actionStatus: unknown`，只允许自动向同一绑定任务发送一次固定的 `location.origin` 检查，不回传检查结果、页面状态或日志。原失败步骤仍可见；同批后续动作和本轮原脚本重放不得执行。检查成功不代表提交成功，下一批另行只读核验。检查失败时每次拦截都给出固定调用，允许省略 `args` 或传 `{}`，拒绝非空参数、`task_id`、`state:true`，不创建页面。`COMMAND_BUSY` 不当作结果未知。模拟共享服务重启时使用不存在的可执行文件和哨兵，不触碰真实服务。验证连续三个批次全被拦截后不再请求模型。

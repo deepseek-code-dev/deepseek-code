@@ -120,6 +120,62 @@ fn failures_are_keyed_by_action_and_reserve_the_last_retry() {
 }
 
 #[tokio::test]
+async fn repeated_edit_requires_corrected_arguments_before_execution() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("fixture.ts");
+    std::fs::write(&path, "keep\nremove\n")?;
+    let (mut ex, _rx, manager) = auto_permission_tests::executor(dir.path(), "http://127.0.0.1:1");
+    manager.set_mode(PermissionMode::BypassPermissions);
+    let read = json!({"file_path":path});
+    let (_, output, failed) = ex.execute_tool_call("Read", &read, "read").await;
+    assert!(!failed, "{output}");
+    let mut edit = json!({"file_path":path,"old_string":"remove\n","replace_all":false});
+    for attempt in 1..=3 {
+        let (_, output, failed) = ex
+            .execute_tool_call("Edit", &edit, &format!("edit-{attempt}"))
+            .await;
+        assert!(failed, "{output}");
+        assert_eq!(
+            output.contains("Tool not executed"),
+            attempt == 3,
+            "{output}"
+        );
+        assert_eq!(
+            output.contains("REPEATED_FAILURE"),
+            attempt >= 2,
+            "{output}"
+        );
+        if attempt < 3 {
+            assert!(output.contains("new_string"), "{output}");
+        }
+        let notice = ex.recovery_reminder(attempt, &[], &[])?.unwrap_or_default();
+        assert_eq!(notice.contains("same Edit failed twice"), attempt == 2);
+        assert_eq!(std::fs::read_to_string(&path)?, "keep\nremove\n");
+    }
+    edit["new_string"] = json!("");
+    let (_, output, failed) = ex.execute_tool_call("Edit", &edit, "fixed").await;
+    assert!(!failed, "{output}");
+    assert_eq!(std::fs::read_to_string(path)?, "keep\n");
+    Ok(())
+}
+
+#[test]
+fn edit_retry_counts_only_matching_errors_and_resets_after_a_write() {
+    let mut state = Recovery::default();
+    let edit = json!({"file_path":"a","old_string":"x","new_string":"y"});
+    let mismatch = Ok(json!({"success":false,"error":"not found"}));
+    state.observe("Edit", &edit, "cwd", &Err(anyhow!("read failed")));
+    state.observe("Edit", &edit, "cwd", &mismatch);
+    assert!(!state.has_feedback());
+    assert_eq!(state.guard("Edit", &edit, "cwd"), None);
+    state.observe("Edit", &edit, "cwd", &mismatch);
+    assert_eq!(state.guard("Edit", &edit, "cwd"), Some(Fault::RepeatedEdit));
+    assert_eq!(state.guard("Edit", &edit, "other"), None);
+    state.observe("Write", &json!({}), "cwd", &Ok(json!({"success":true})));
+    assert_eq!(state.guard("Edit", &edit, "cwd"), None);
+}
+
+#[tokio::test]
 async fn unknown_outcome_requires_a_real_read_before_any_more_actions() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut ex, _rx, manager) = auto_permission_tests::executor(dir.path(), "http://127.0.0.1:1");

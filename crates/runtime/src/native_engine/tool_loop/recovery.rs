@@ -18,6 +18,7 @@ pub(super) enum Fault {
     OutcomeUnknown,
     OriginChecked,
     BrowserBusy,
+    RepeatedEdit,
     Repeated,
     Ssh,
 }
@@ -36,7 +37,7 @@ impl Fault {
             Self::VaultTurn => "VAULT_NEEDS_USER_MESSAGE",
             Self::OutcomeUnknown | Self::OriginChecked => "OUTCOME_UNKNOWN",
             Self::BrowserBusy => "BROWSER_BUSY",
-            Self::Repeated => "REPEATED_FAILURE",
+            Self::Repeated | Self::RepeatedEdit => "REPEATED_FAILURE",
             Self::Ssh => "SSH_ALTERNATIVE",
         }
     }
@@ -50,6 +51,7 @@ impl Fault {
             Self::VaultTurn => "The Vault is unlocked, but the user did not start this turn (a finished task or a schedule did), so it cannot use the Vault.",
             Self::OutcomeUnknown | Self::OriginChecked => self.guidance(),
             Self::BrowserBusy => "A Browser controller is busy.",
+            Self::RepeatedEdit => "Unchanged Edit retry blocked. Correct the arguments or use another available editing method.",
             Self::Repeated => "Retry limit reached or another retry is already pending.",
             Self::Ssh => "Shell command using ssh failed.",
         }
@@ -65,6 +67,7 @@ impl Fault {
             Self::OutcomeUnknown => "Bound-page origin check failed. Do not resubmit. Only Browser({\"code\":\"return await page.evaluate(() => location.origin)\",\"ensure_page\":false}) is allowed; omit task_id, state and args (args:{} is also safe). If unavailable, stop and report the unknown outcome.",
             Self::OriginChecked => "Bound-page origin checked. The business result is still unknown. Do not resubmit. In the next response verify the result read-only on the same task, without credentials, full URLs or page state.",
             Self::BrowserBusy => "The Browser controller is busy. Check the existing task and wait for its owner; do not force a restart or replay a submission.",
+            Self::RepeatedEdit => "The same Edit failed twice with the same error. Do not repeat it unchanged. Check the exact file text and supply both old_string and new_string, or use edits with complete replacement pairs.",
             Self::Repeated => "The same operation failed twice. Inspect the cause or change the input instead of retrying unchanged.",
             Self::Ssh => "A shell command using ssh failed. Prefer the dedicated tool:",
         }
@@ -77,7 +80,7 @@ pub(super) struct Recovery {
     previous: BTreeSet<Fault>,
     // Ephemeral, keyed digests only. Arguments may include credentials.
     hash: RandomState,
-    retries: HashMap<RetryKey, u8>,
+    retries: HashMap<RetryKey, Failures>,
     retry_reserved: BTreeSet<RetryKey>,
     browser: BrowserGuard,
     uncertain_scripts: BTreeSet<u64>,
@@ -106,6 +109,12 @@ impl std::fmt::Display for Fault {
 struct RetryKey {
     local: bool,
     digest: u64,
+}
+
+#[derive(Default)]
+struct Failures {
+    count: u8,
+    edit_error: Option<u64>,
 }
 
 impl Recovery {
@@ -154,6 +163,12 @@ impl Recovery {
     }
 
     fn key(&self, tool: &str, input: &Value, cwd: &str) -> Option<RetryKey> {
+        if tool == "Edit" {
+            return Some(RetryKey {
+                local: true,
+                digest: self.hash.hash_one((tool, input, cwd)),
+            });
+        }
         if !matches!(
             tool,
             "Bash" | "Node" | "Python" | "SSH" | "cua_js" | "Browser"
@@ -188,9 +203,13 @@ impl Recovery {
             return None;
         }
         let key = self.key(name, input, cwd)?;
-        let failed = self.retries.get(&key).copied()?;
-        if failed >= 2 || !self.retry_reserved.insert(key) {
-            return Some(Fault::Repeated);
+        let failed = self.retries.get(&key)?;
+        if failed.count >= 2 || !self.retry_reserved.insert(key) {
+            return Some(if name == "Edit" {
+                Fault::RepeatedEdit
+            } else {
+                Fault::Repeated
+            });
         }
         None
     }
@@ -203,7 +222,18 @@ impl Recovery {
         result: &Result<Value>,
     ) -> Option<Fault> {
         self.ran = true;
-        if result.is_ok() && crate::permissions::PermissionManager::is_file_edit_tool(name) {
+        // Edit returns Err for bad arguments but Ok({success:false}) for text mismatches.
+        let edit_error = if name == "Edit" {
+            match result {
+                Err(error) => Some(self.hash.hash_one(error.to_string())),
+                Ok(value) if value["success"] == false => Some(self.hash.hash_one(&value["error"])),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let succeeded = result.as_ref().is_ok_and(|value| value["success"] != false);
+        if succeeded && crate::permissions::PermissionManager::is_file_edit_tool(name) {
             // The same build/test command now runs against different source.
             self.retries.retain(|key, _| !key.local);
             self.retry_reserved.retain(|key| !key.local);
@@ -252,12 +282,13 @@ impl Recovery {
                 }
             }
         }
-        if result.is_ok() && self.retries.is_empty() {
+        let recovered = result.is_ok() && edit_error.is_none();
+        if recovered && self.retries.is_empty() {
             return None;
         }
         let key = self.key(name, input, cwd)?;
         self.retry_reserved.remove(&key);
-        if result.is_ok() {
+        if recovered {
             self.retries.remove(&key);
             return None;
         }
@@ -276,8 +307,16 @@ impl Recovery {
             self.pending.insert(Fault::Ssh);
         }
         let failed = self.retries.entry(key).or_default();
-        *failed = failed.saturating_add(1);
-        if *failed >= 2 {
+        if failed.edit_error != edit_error {
+            failed.count = 0;
+            failed.edit_error = edit_error;
+        }
+        failed.count = failed.count.saturating_add(1);
+        if failed.count >= 2 {
+            if name == "Edit" {
+                self.pending.insert(Fault::RepeatedEdit);
+                return Some(Fault::RepeatedEdit);
+            }
             self.pending.insert(Fault::Repeated);
         }
         classified

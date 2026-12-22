@@ -270,19 +270,19 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "file_path": { "description": "Path of the file to change.", "type": "string" },
-                    "old_string": { "description": "Exact text to find for a single edit, without Read's line-number prefix.", "type": "string" },
-                    "new_string": { "description": "Replacement text for a single edit; it must differ from old_string.", "type": "string" },
-                    "replace_all": { "description": "Replace every match instead of requiring a unique one; default false.", "default": false, "type": "boolean" },
+                    "file_path": { "description": "Path of the file to change.", "type": "string", "minLength": 1 },
+                    "old_string": { "description": "Required with new_string for a single edit. Exact text without Read's line-number prefix.", "type": "string", "minLength": 1 },
+                    "new_string": { "description": "Required with old_string. Use an explicit empty string to delete the match.", "type": "string" },
+                    "replace_all": { "description": "Single edit only: replace every match instead of requiring a unique one; default false.", "type": "boolean" },
                     "edits": {
                         "type": "array",
-                        "description": "Ordered list of exact replacements to apply atomically to the same file. Provide either edits or old_string+new_string.",
+                        "description": "Ordered atomic replacements. With edits, put old_string, new_string and optional replace_all inside each item only.",
                         "minItems": 1,
                         "items": {
                             "type": "object",
                             "properties": {
-                                "old_string": { "type": "string" },
-                                "new_string": { "type": "string" },
+                                "old_string": { "type": "string", "minLength": 1 },
+                                "new_string": { "type": "string", "description": "Use an explicit empty string to delete the match." },
                                 "replace_all": { "type": "boolean", "default": false }
                             },
                             "required": ["old_string", "new_string"],
@@ -291,6 +291,9 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
                     }
                 },
                 "required": ["file_path"],
+                "if": { "required": ["edits"] },
+                "then": { "maxProperties": 2 },
+                "else": { "required": ["old_string", "new_string"] },
                 "additionalProperties": false
             }),
         },
@@ -1625,25 +1628,44 @@ fn tool_write(input: serde_json::Value, cwd: &str) -> Result<serde_json::Value> 
     }))
 }
 
+fn edit_file_path(input: &serde_json::Value) -> Result<&str> {
+    input["file_path"]
+        .as_str()
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| anyhow!("Edit: file_path must be a non-empty string"))
+}
+
+fn edit_fields(input: &serde_json::Value) -> Result<(&str, &str, bool)> {
+    anyhow::ensure!(
+        input.is_object(),
+        "expected an object with old_string and new_string"
+    );
+    let old = input["old_string"]
+        .as_str()
+        .filter(|old| !old.is_empty())
+        .ok_or_else(|| {
+            anyhow!("old_string must be a non-empty string matching the exact file text")
+        })?;
+    let new = input["new_string"]
+        .as_str()
+        .ok_or_else(|| anyhow!(r#"new_string is required. Example: "old_string":"before","new_string":"after". Use "new_string":"" only for intentional deletion"#))?;
+    let all = match input.get("replace_all") {
+        None => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| anyhow!("replace_all must be true or false"))?,
+    };
+    Ok((old, new, all))
+}
+
 fn tool_edit(input: serde_json::Value, cwd: &str) -> Result<serde_json::Value> {
-    if input.get("edits").is_some_and(|v| !v.is_null()) {
-        anyhow::ensure!(
-            input.get("old_string").is_none_or(serde_json::Value::is_null)
-                && input.get("new_string").is_none_or(serde_json::Value::is_null),
-            "Provide either edits or old_string/new_string, not both"
-        );
+    if input.get("edits").is_some() {
         return tool_multi_edit(input, cwd);
     }
-    let file_path = input["file_path"]
-        .as_str()
-        .ok_or_else(|| anyhow!("file_path required"))?;
-    let old_string = input["old_string"]
-        .as_str()
-        .ok_or_else(|| anyhow!("old_string required"))?;
-    let new_string = input["new_string"]
-        .as_str()
-        .ok_or_else(|| anyhow!("new_string required"))?;
-    let replace_all = input["replace_all"].as_bool().unwrap_or(false);
+    let file_path = edit_file_path(&input)?;
+    let (old_string, new_string, replace_all) = edit_fields(&input).map_err(|error| {
+        anyhow!("Edit: {error}. Provide file_path with either old_string and new_string, or a non-empty edits array of objects with both fields.")
+    })?;
     let path = resolve_path(file_path, cwd)?;
 
     let content = fs::read_to_string(&path)?;
@@ -1669,32 +1691,34 @@ fn tool_edit(input: serde_json::Value, cwd: &str) -> Result<serde_json::Value> {
 }
 
 fn tool_multi_edit(input: serde_json::Value, cwd: &str) -> Result<serde_json::Value> {
-    let file_path = input["file_path"]
-        .as_str()
-        .ok_or_else(|| anyhow!("file_path required"))?;
+    let file_path = edit_file_path(&input)?;
+    anyhow::ensure!(
+        ["old_string", "new_string", "replace_all"].iter().all(|key| input.get(*key).is_none()),
+        "Edit: provide either old_string and new_string or edits, not both. With edits, put replace_all inside each item."
+    );
     let edits = input["edits"]
         .as_array()
-        .ok_or_else(|| anyhow!("edits array required"))?;
-    anyhow::ensure!(!edits.is_empty(), "edits must not be empty");
+        .filter(|items| !items.is_empty())
+        .ok_or_else(|| {
+            anyhow!(
+                "Edit: edits must be a non-empty array of objects with old_string and new_string"
+            )
+        })?;
+    let edits = edits
+        .iter()
+        .enumerate()
+        .map(|(index, edit)| {
+            edit_fields(edit).map_err(|error| anyhow!("Edit: edits[{index}]: {error}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let path = resolve_path(file_path, cwd)?;
 
     let content = fs::read_to_string(&path)?;
     let before = file_change::snapshot(&content);
-    let mut new_content = content.clone();
+    let mut new_content = content;
     let mut total_replacements = 0;
-    for (index, edit) in edits.iter().enumerate() {
-        let old = edit["old_string"]
-            .as_str()
-            .ok_or_else(|| anyhow!("edit {} old_string required", index + 1))?;
-        let new = edit["new_string"]
-            .as_str()
-            .ok_or_else(|| anyhow!("edit {} new_string required", index + 1))?;
-        match text_edit::replace(
-            &new_content,
-            old,
-            new,
-            edit["replace_all"].as_bool().unwrap_or(false),
-        ) {
+    for (index, (old, new, all)) in edits.into_iter().enumerate() {
+        match text_edit::replace(&new_content, old, new, all) {
             Ok((updated, count)) => {
                 new_content = updated;
                 total_replacements += count;
@@ -3336,6 +3360,79 @@ mod directory_edit_regressions {
                 .iter()
                 .any(|entry| entry["name"] == "sentinel.txt"));
         }
+    }
+
+    #[test]
+    fn edit_schema_requires_exactly_one_form_without_root_combinators() {
+        let definition = get_tool_definitions()
+            .into_iter()
+            .find(|tool| tool.name == "Edit")
+            .unwrap();
+        let schema = &definition.input_schema;
+        for keyword in ["oneOf", "anyOf", "allOf", "not"] {
+            assert!(schema.get(keyword).is_none(), "{keyword}");
+        }
+        let validator = jsonschema::validator_for(schema).unwrap();
+        let item = json!({"old_string":"a", "new_string":"", "replace_all":true});
+        assert!(validator.is_valid(
+            &json!({"file_path":"f", "old_string":"a", "new_string":"", "replace_all":false})
+        ));
+        assert!(validator.is_valid(&json!({"file_path":"f", "edits":[item]})));
+        for input in [
+            json!({"file_path":"f"}),
+            json!({"file_path":"f", "old_string":"a"}),
+            json!({"file_path":"f", "new_string":"b"}),
+            json!({"file_path":"f", "old_string":"", "new_string":"b"}),
+            json!({"file_path":"f", "old_string":"a", "new_string":null}),
+            json!({"file_path":"f", "edits":[]}),
+            json!({"file_path":"f", "edits":[{"old_string":"a"}]}),
+            json!({"file_path":"f", "edits":[{"old_string":"", "new_string":"b"}]}),
+            json!({"file_path":"f", "edits":[item], "replace_all":false}),
+            json!({"file_path":"f", "edits":[item], "old_string":"a", "new_string":"b"}),
+        ] {
+            assert!(!validator.is_valid(&input), "{input}");
+        }
+    }
+
+    #[test]
+    fn edit_rejects_invalid_fields_without_writing_and_allows_explicit_deletion() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().to_str().unwrap();
+        let path = root.path().join("f");
+        fs::write(&path, "abb").unwrap();
+        let item = json!({"old_string":"a", "new_string":""});
+        for (mut input, expected) in [
+            (json!({}), "edits"),
+            (json!({"new_string":"b"}), "old_string"),
+            (json!({"old_string":"a"}), r#""new_string":"""#),
+            (json!({"old_string":"a", "new_string":null}), "new_string"),
+            (json!({"old_string":"", "new_string":"a"}), "non-empty"),
+            (
+                json!({"old_string":"a", "new_string":"b", "replace_all":"false"}),
+                "replace_all",
+            ),
+            (json!({"edits":[]}), "non-empty array"),
+            (
+                json!({"edits":[item], "replace_all":false}),
+                "inside each item",
+            ),
+            (json!({"edits":[item], "new_string":""}), "not both"),
+            (
+                json!({"edits":[item, {"old_string":"b"}]}),
+                "edits[1]: new_string",
+            ),
+        ] {
+            input["file_path"] = json!("f");
+            let message = tool_edit(input, cwd).unwrap_err().to_string();
+            assert!(message.contains(expected), "{message}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), "abb");
+        }
+        let single = json!({"file_path":"f", "old_string":"a", "new_string":""});
+        assert_eq!(tool_edit(single, cwd).unwrap()["replacements"], 1);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "bb");
+        let batch = json!({"file_path":"f", "edits":[{"old_string":"b", "new_string":"", "replace_all":true}]});
+        assert_eq!(tool_edit(batch, cwd).unwrap()["replacements"], 2);
+        assert_eq!(fs::read_to_string(path).unwrap(), "");
     }
 
     #[test]

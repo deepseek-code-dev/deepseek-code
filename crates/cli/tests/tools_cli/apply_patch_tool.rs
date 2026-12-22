@@ -891,6 +891,42 @@ async fn tool_load_discovers_apply_patch_once_and_it_runs_after_loading() {
 }
 
 #[tokio::test]
+async fn repeated_incomplete_edit_is_blocked_then_corrected_without_deleting_text() {
+    let bad = json!({"file_path":"mock.ts","old_string":"success: vi.fn()","replace_all":false});
+    let mut fixed = bad.clone();
+    fixed["new_string"] = json!("success: vi.fn(), error: vi.fn()");
+    let env = start(vec![
+        ("Read", json!({"file_path":"mock.ts"})),
+        ("Edit", bad.clone()),
+        ("Edit", bad.clone()),
+        ("Edit", bad),
+        ("Edit", fixed),
+    ])
+    .await;
+    let path = env.workspace.join("mock.ts");
+    std::fs::write(&path, "success: vi.fn()\n").unwrap();
+    let output = run(&env, "extend the test mock", &["bypass"]).await;
+    let events = stdout_events(&output);
+    let edits: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == "tool_result" && e["name"] == "Edit")
+        .collect();
+    assert_eq!(edits.len(), 4, "{edits:?}");
+    assert!(edits[0]["output"].to_string().contains("new_string"));
+    assert!(edits[1]["output"].to_string().contains("REPEATED_FAILURE"));
+    assert!(edits[2]["output"].to_string().contains("Tool not executed"));
+    assert_eq!(edits[3]["is_error"], false);
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        "success: vi.fn(), error: vi.fn()\n"
+    );
+    let requests = env.fixture.requests.lock().unwrap();
+    assert!(requests[3]["messages"]
+        .to_string()
+        .contains("same Edit failed twice"));
+}
+
+#[tokio::test]
 async fn an_unchanged_patch_reports_no_change_and_prior_edit_tools_still_work() {
     let env = start(vec![
         ("Read", json!({"file_path": "same.txt"})),
