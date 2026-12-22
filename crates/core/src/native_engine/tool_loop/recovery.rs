@@ -1,7 +1,9 @@
 //! Per-turn tool recovery. Only the executor and typed adapter errors can set
 //! these flags; neither tool payloads nor hook-added text are instructions.
 use super::{recommendation::Route, *};
-use crate::tools::browser::{classify_failure, BrowserFailure};
+use crate::tools::browser::{
+    classify_failure, unknown_target, BrowserFailure, BrowserTarget, ORIGIN_CHECK,
+};
 use std::collections::{hash_map::RandomState, BTreeSet};
 use std::hash::BuildHasher;
 
@@ -14,6 +16,7 @@ pub(super) enum Fault {
     VaultWorker,
     VaultTurn,
     OutcomeUnknown,
+    OriginChecked,
     BrowserBusy,
     Repeated,
     Ssh,
@@ -31,7 +34,7 @@ impl Fault {
             Self::VaultContext => "VAULT_CONTEXT_UNAVAILABLE",
             Self::VaultWorker => "VAULT_WORKER_ROUTE",
             Self::VaultTurn => "VAULT_NEEDS_USER_MESSAGE",
-            Self::OutcomeUnknown => "OUTCOME_UNKNOWN",
+            Self::OutcomeUnknown | Self::OriginChecked => "OUTCOME_UNKNOWN",
             Self::BrowserBusy => "BROWSER_BUSY",
             Self::Repeated => "REPEATED_FAILURE",
             Self::Ssh => "SSH_ALTERNATIVE",
@@ -45,7 +48,7 @@ impl Fault {
             Self::VaultContext => "No authorized foreground Vault capability for this call; lock state unknown.",
             Self::VaultWorker => "This turn runs in a worker without the terminal's Vault capability; lock state unknown.",
             Self::VaultTurn => "The Vault is unlocked, but the user did not start this turn (a finished task or a schedule did), so it cannot use the Vault.",
-            Self::OutcomeUnknown => "Prior Browser outcome unknown; inspect the bound page first.",
+            Self::OutcomeUnknown | Self::OriginChecked => self.guidance(),
             Self::BrowserBusy => "A Browser controller is busy.",
             Self::Repeated => "Retry limit reached or another retry is already pending.",
             Self::Ssh => "Shell command using ssh failed.",
@@ -59,7 +62,8 @@ impl Fault {
             Self::VaultWorker => "This worker cannot use the Vault. Stop credential-dependent operations until an authorized local foreground turn. Do not retry, request an unlock, bypass permissions or ask for secrets. Continue independent work.",
             Self::VaultContext => "Stop Vault-dependent operations and wait for the user. If the user already unlocked, report the access problem without asking again. Otherwise have them check /vault once in the same local terminal and submit a direct prompt. Do not bypass permissions, create a temporary Vault or ask for secrets.",
             Self::VaultTurn => "Do not ask the user to unlock the Vault: it is unlocked. Finish the work that does not need it, then ask the user to send any message here, such as \"continue\"; the Vault works in that turn. Do not create a temporary Vault, run unrelated diagnostics or ask for secrets.",
-            Self::OutcomeUnknown => "The previous Browser action may have completed. Do not resubmit. Check the bound page with Browser({\"code\":\"return await page.evaluate(() => location.origin)\",\"ensure_page\":false}), then verify the business result without exposing secrets.",
+            Self::OutcomeUnknown => "Bound-page origin check failed. Do not resubmit. Only Browser({\"code\":\"return await page.evaluate(() => location.origin)\",\"ensure_page\":false}) is allowed; omit task_id, state and args (args:{} is also safe). If unavailable, stop and report the unknown outcome.",
+            Self::OriginChecked => "Bound-page origin checked. The business result is still unknown. Do not resubmit. In the next response verify the result read-only on the same task, without credentials, full URLs or page state.",
             Self::BrowserBusy => "The Browser controller is busy. Check the existing task and wait for its owner; do not force a restart or replay a submission.",
             Self::Repeated => "The same operation failed twice. Inspect the cause or change the input instead of retrying unchanged.",
             Self::Ssh => "A shell command using ssh failed. Prefer the dedicated tool:",
@@ -75,11 +79,27 @@ pub(super) struct Recovery {
     hash: RandomState,
     retries: HashMap<RetryKey, u8>,
     retry_reserved: BTreeSet<RetryKey>,
-    inspect_browser: bool,
+    browser: BrowserGuard,
+    uncertain_scripts: BTreeSet<u64>,
     ssh_checked: bool,
     blocked: bool,
     ran: bool,
     blocked_batches: u8,
+}
+
+#[derive(Default)]
+enum BrowserGuard {
+    #[default]
+    Open,
+    Locked(Option<BrowserTarget>),
+    // Siblings were generated before the model could see the failure.
+    UntilFeedback,
+}
+
+impl std::fmt::Display for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.guidance())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -89,6 +109,46 @@ struct RetryKey {
 }
 
 impl Recovery {
+    fn script_digest(&self, input: &Value) -> u64 {
+        let code = input["code"].as_str().unwrap_or_default();
+        self.hash
+            .hash_one(code.trim().trim_end_matches(';').trim_end())
+    }
+
+    /// Part of the approved serial Browser body, never a new tool invocation.
+    pub(super) async fn run_browser(
+        &self,
+        backend: &crate::tools::browser::Backend,
+        root: &std::path::Path,
+        session: &str,
+        input: &Value,
+        run: impl std::future::Future<Output = Result<String>>,
+    ) -> Result<Value> {
+        if let BrowserGuard::Locked(target) = &self.browser {
+            if browser_inspection(input) {
+                if let Some(target) = target {
+                    if backend.check_origin(root, session, target).await {
+                        return Ok(Value::String(Fault::OriginChecked.guidance().into()));
+                    }
+                }
+            }
+            anyhow::bail!("[OUTCOME_UNKNOWN] {}", Fault::OutcomeUnknown);
+        }
+        match run.await {
+            Err(error) if classify_failure(&error) == Some(BrowserFailure::OutcomeUnknown) => {
+                if let Some(target) = unknown_target(&error) {
+                    if !browser_inspection(input)
+                        && backend.check_origin(root, session, target).await
+                    {
+                        return Err(error.context(Fault::OriginChecked));
+                    }
+                }
+                Err(error.context(Fault::OutcomeUnknown))
+            }
+            result => result.map(Value::String),
+        }
+    }
+
     pub(super) fn has_feedback(&self) -> bool {
         !self.pending.is_empty()
     }
@@ -113,11 +173,16 @@ impl Recovery {
     /// Serial preparation precedes parallel execution. Reserve the remaining
     /// retry now, so two siblings cannot both spend the last attempt.
     fn guard(&mut self, name: &str, input: &Value, cwd: &str) -> Option<Fault> {
-        if name == "Browser" && self.inspect_browser {
-            if browser_inspection(input) {
-                return None;
+        if name == "Browser" {
+            match self.browser {
+                BrowserGuard::Locked(_) if browser_inspection(input) => return None,
+                BrowserGuard::Locked(_) => return Some(Fault::OutcomeUnknown),
+                BrowserGuard::UntilFeedback => return Some(Fault::OriginChecked),
+                BrowserGuard::Open => {}
             }
-            return Some(Fault::OutcomeUnknown);
+            if self.uncertain_scripts.contains(&self.script_digest(input)) {
+                return Some(Fault::OriginChecked);
+            }
         }
         if self.retries.is_empty() {
             return None;
@@ -152,23 +217,39 @@ impl Recovery {
         }
         let mut classified = None;
         if name == "Browser" {
-            if result.is_ok() && browser_inspection(input) {
-                self.inspect_browser = false;
-                self.pending.remove(&Fault::OutcomeUnknown);
-            }
-            if let Some(failure) = result.as_ref().err().and_then(classify_failure) {
-                let fault = match failure {
-                    BrowserFailure::OutcomeUnknown => {
-                        self.inspect_browser = true;
-                        Fault::OutcomeUnknown
-                    }
-                    BrowserFailure::Busy => Fault::BrowserBusy,
-                };
-                self.pending.insert(fault);
-                if fault == Fault::OutcomeUnknown {
-                    return Some(fault);
+            if matches!(self.browser, BrowserGuard::Locked(_)) && browser_inspection(input) {
+                if result.is_ok() {
+                    self.browser = BrowserGuard::UntilFeedback;
+                    self.pending.remove(&Fault::OutcomeUnknown);
+                    self.pending.insert(Fault::OriginChecked);
+                } else {
+                    self.pending.insert(Fault::OutcomeUnknown);
                 }
-                classified = Some(fault);
+                return None;
+            }
+            if let Err(error) = result {
+                match classify_failure(error) {
+                    Some(BrowserFailure::OutcomeUnknown) => {
+                        if !browser_inspection(input) {
+                            self.uncertain_scripts.insert(self.script_digest(input));
+                        }
+                        let fault = if error.downcast_ref::<Fault>() == Some(&Fault::OriginChecked)
+                        {
+                            self.browser = BrowserGuard::UntilFeedback;
+                            Fault::OriginChecked
+                        } else {
+                            self.browser = BrowserGuard::Locked(unknown_target(error).cloned());
+                            Fault::OutcomeUnknown
+                        };
+                        self.pending.insert(fault);
+                        return Some(fault);
+                    }
+                    Some(BrowserFailure::Busy) => {
+                        self.pending.insert(Fault::BrowserBusy);
+                        classified = Some(Fault::BrowserBusy);
+                    }
+                    None => {}
+                }
             }
         }
         if result.is_ok() && self.retries.is_empty() {
@@ -207,12 +288,14 @@ impl Recovery {
 // action may have handled credentials. Arbitrary scripts are not inspections.
 fn browser_inspection(input: &Value) -> bool {
     input["ensure_page"] == false
-        && input["state"] != true
+        && input.get("state").is_none_or(|state| state == false)
         && input.get("task_id").is_none()
-        && input.get("args").is_none()
-        && input["code"].as_str().is_some_and(|s| {
-            s.trim().trim_end_matches(';') == "return await page.evaluate(() => location.origin)"
-        })
+        && input
+            .get("args")
+            .is_none_or(|args| args.as_object().is_some_and(|args| args.is_empty()))
+        && input["code"]
+            .as_str()
+            .is_some_and(|s| s.trim().trim_end_matches(';') == ORIGIN_CHECK)
 }
 
 // These checks prevent common accidental service-management commands. They are
@@ -499,6 +582,9 @@ impl ToolLoopExecutor {
         };
         let route = self.task_route(iteration, queued);
         let state = &mut self.recovery;
+        if matches!(state.browser, BrowserGuard::UntilFeedback) {
+            state.browser = BrowserGuard::Open;
+        }
         state.retry_reserved.clear();
         let new_task = queued
             .iter()

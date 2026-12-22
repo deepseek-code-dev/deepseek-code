@@ -146,27 +146,92 @@ async fn unknown_outcome_requires_a_real_read_before_any_more_actions() -> Resul
     let busy = json!({"code":"busy", "ensure_page":false});
     let (_, text, failed) = ex.execute_tool_call("Browser", &busy, "busy").await;
     assert!(failed && text.contains("BROWSER_BUSY"), "{text}");
-    let script = json!({"code":"throw Error('oops')", "ensure_page":false});
+    let script =
+        json!({"code":"throw Error('oops')", "ensure_page":false, "args":{"key":"private"}});
     let (_, text, failed) = ex.execute_tool_call("Browser", &script, "uncertain").await;
     assert!(failed && text.contains("OUTCOME_UNKNOWN"), "{text}");
-    let n = calls.lock().unwrap().len();
+    assert!(text.contains("business result is still unknown"), "{text}");
+    assert!(
+        text.contains("failedStep") && text.contains("oops"),
+        "{text}"
+    );
+    assert!(!text.contains("private") && !text.contains("example.test"));
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 3); // busy, original action, one fixed read
+        assert_eq!(calls[1]["id"], calls[2]["id"]);
+        assert_eq!(calls[2]["method"], "run_script");
+        assert_eq!(
+            calls[2]["params"],
+            json!({"code":ORIGIN_CHECK,"args":{},
+            "state":false,"sensitive":true,"timeoutMs":5000})
+        );
+    }
     let write = json!({"code":"return 42", "state":true, "ensure_page":false});
     for input in [&script, &write] {
         let (_, text, failed) = ex.execute_tool_call("Browser", input, "repeat").await;
         assert!(failed && text.contains("not executed"), "{text}");
     }
-    assert_eq!(calls.lock().unwrap().len(), n);
+    assert_eq!(calls.lock().unwrap().len(), 3);
+    let hint = ex.recovery_reminder(1, &[], &[])?.unwrap();
+    assert!(hint.contains("Do not resubmit"));
+    let replay = json!({"code":" throw Error('oops');", "description":"retry"});
+    assert!(ex.execute_tool_call("Browser", &replay, "replay").await.2);
+    let verify = json!({"code":"return await page.title()", "ensure_page":false});
+    assert!(!ex.execute_tool_call("Browser", &verify, "verify").await.2);
+    assert_eq!(calls.lock().unwrap().len(), 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_outcome_failed_probe_keeps_lock_until_empty_args_check() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut ex, _rx, manager) = auto_permission_tests::executor(dir.path(), "http://127.0.0.1:1");
+    manager.set_mode(PermissionMode::BypassPermissions);
+    let (backend, calls) = crate::tools::browser::tests::mock().await;
+    ex = ex.with_browser(Some(backend));
+    let script = json!({"code":"null response", "ensure_page":false, "task_id":73});
+    let (_, text, failed) = ex.execute_tool_call("Browser", &script, "uncertain").await;
+    assert!(failed && text.contains("origin check failed"), "{text}");
+    assert!(!text.contains("private"));
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    ex.recovery_reminder(1, &[], &[])?;
     let inspect =
         json!({"code":"return await page.evaluate(() => location.origin)", "ensure_page":false});
     assert!(Fault::OutcomeUnknown
         .guidance()
         .contains(&inspect.to_string()));
-    let mut snapshot = inspect.clone();
-    snapshot["state"] = json!(true);
-    assert!(ex.execute_tool_call("Browser", &snapshot, "unsafe").await.2);
-    assert!(!ex.execute_tool_call("Browser", &inspect, "inspect").await.2);
-    assert!(!ex.execute_tool_call("Browser", &write, "after").await.2);
-    assert_eq!(calls.lock().unwrap().len(), n + 2);
+    assert!(browser_inspection(&inspect));
+    for (key, value) in [
+        ("state", json!(true)),
+        ("task_id", json!(72)),
+        ("args", json!({"key":"private"})),
+        ("args", Value::Null),
+        ("ensure_page", json!(true)),
+        ("code", json!("return await page.url()")),
+    ] {
+        let mut unsafe_call = inspect.clone();
+        unsafe_call[key] = value;
+        assert!(!browser_inspection(&unsafe_call));
+        let (_, text, failed) = ex.execute_tool_call("Browser", &unsafe_call, key).await;
+        assert!(failed && text.contains(&inspect.to_string()), "{text}");
+    }
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    let mut inspect = inspect;
+    inspect["args"] = json!({});
+    let (_, text, failed) = ex.execute_tool_call("Browser", &inspect, "inspect").await;
+    assert!(!failed && text.contains("still unknown"), "{text}");
+    assert!(!text.contains("private"));
+    ex.recovery_reminder(2, &[], &[])?;
+    for batch in 3..=5 {
+        let (_, text, failed) = ex.execute_tool_call("Browser", &script, "again").await;
+        assert!(failed && text.contains("Do not resubmit"), "{text}");
+        assert_eq!(ex.recovery_reminder(batch, &[], &[]).is_err(), batch == 5);
+    }
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(calls.iter().all(|call| call["id"] == "73"));
+    assert_eq!(calls[1], calls[2]);
     Ok(())
 }
 

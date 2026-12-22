@@ -56,6 +56,20 @@ pub(crate) async fn mock() -> (Backend, Calls) {
         }
         assert_eq!(body["method"], "run_script");
         let data = match body["params"]["code"].as_str().unwrap() {
+            ORIGIN_CHECK => {
+                let first = calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|call| call["params"]["code"] == ORIGIN_CHECK)
+                    .count()
+                    == 1;
+                if body["id"] == "73" && first {
+                    return Json(json!({"ok":false,"msg":"private","data":{"actionStatus":"unknown"}}));
+                }
+                json!({"result":"https://example.test","logs":["private"],"state":"private"})
+            }
+            "null response" => return Json(Value::Null),
             include_str!("save.js") => {
                 let args = &body["params"]["args"];
                 let result = match args["selector"].as_str() {
@@ -227,7 +241,7 @@ async fn vault_only_expands_script_args_and_withholds_echoes_and_artifacts() -> 
         "args":{"nested":[false, 3, {"header":"Bearer vault://login/token"}]},
         "state":true,"description":"Check login"});
     assert!(b.execute(root, "V", &input).await.is_err());
-    crate::tools::vault::scope(Some(vault), async {
+    let target = crate::tools::vault::scope(Some(vault), async {
         for bad in [
             json!({"code":"return 'vault://login/token'"}),
             json!({"code":"return 1","args":{"a":["vault://login/token",{"vault://login/token":1}]}}),
@@ -242,25 +256,34 @@ async fn vault_only_expands_script_args_and_withholds_echoes_and_artifacts() -> 
         input["code"] = json!("throw browserUse.args");
         input["sensitive"] = json!(false);
         let failure = b.execute(root, "V", &input).await.unwrap_err();
+        let target = unknown_target(&failure).unwrap().clone();
         assert_eq!(classify_failure(&failure), Some(BrowserFailure::OutcomeUnknown));
         assert!(success.starts_with(&format!("run_script OK\n{}\nThe result is withheld", bound(72))), "{success}");
         let failure = format!("{failure:#}");
-        assert!(failure.starts_with(&format!("run_script FAILED\n{}\nThe message is withheld", bound(72))), "{failure}");
+        assert!(failure.contains("The message is withheld"), "{failure}");
+        assert!(!failure.contains("Page now:"));
+        assert!(success.contains("\nPage now: it asks for a verification code (the page mentions email)."), "{success}");
         for text in [&success, &failure] {
-            assert!(text.contains("\nPage now: it asks for a verification code (the page mentions email)."), "{text}");
             assert!(!text.contains("fixture-") && !text.contains("private") && !text.contains("screenshot"), "{text}");
         }
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, anyhow::Error>(target)
     })
     .await?;
+    assert!(!b.check_origin(root, "another", &target).await);
+    let mut wrong_task = target.clone();
+    wrong_task.id = 73;
+    assert!(!b.check_origin(root, "V", &wrong_task).await);
+    assert!(b.check_origin(root, "V", &target).await);
     assert_eq!(
         input["args"]["nested"][2]["header"],
         "Bearer vault://login/token"
     );
     let calls = calls.lock().unwrap();
     assert_eq!(calls.len(), 4);
+    assert_eq!(calls[1]["params"]["code"], include_str!("sign_in.js"));
+    assert_eq!(calls[3]["params"]["code"], ORIGIN_CHECK);
+    assert_eq!(calls[3]["params"]["args"], json!({}));
     for look in calls.iter().skip(1).step_by(2) {
-        assert_eq!(look["params"]["code"], include_str!("sign_in.js"));
         assert!(!look.to_string().contains("fixture-"));
     }
     for call in calls.iter().step_by(2) {

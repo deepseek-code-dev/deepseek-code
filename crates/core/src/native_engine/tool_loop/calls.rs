@@ -897,7 +897,13 @@ impl ToolLoopExecutor {
         let mut value = match result {
             Ok(value) => value,
             Err(error) => {
-                let error = error.to_string();
+                // Browser recovery adds guidance above the adapter's already
+                // sanitized failure. Keep the original step and reason too.
+                let error = if tool_name == "Browser" && error.is::<recovery::Fault>() {
+                    format!("{error:#}")
+                } else {
+                    error.to_string()
+                };
                 let mut output = match fault {
                     Some(fault) => format!("Error: [{}] {error}", fault.code()),
                     None => format!("Error: {error}"),

@@ -64,6 +64,7 @@ impl Backend {
         root: &Path,
         session: &str,
         args: Value,
+        sent_to: &mut Option<i64>,
     ) -> Result<String> {
         let access = self.vault_access()?;
         let Destination {
@@ -114,6 +115,7 @@ impl Backend {
         // Never send the dsb reply (including errors, state and attachments) to the renderer.
         const FAILED: &str =
             "Vault save failed; check the HTTPS origin and unique visible token field";
+        *sent_to = Some(id);
         let reply = self
             .command(id, "run_script", params, Duration::from_secs(15))
             .await

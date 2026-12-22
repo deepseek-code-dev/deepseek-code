@@ -13,6 +13,16 @@ use std::{path::Path, time::Duration};
 
 pub(crate) use http::Backend;
 
+pub(crate) const ORIGIN_CHECK: &str = "return await page.evaluate(() => location.origin)";
+
+/// Pin recovery to the original POST, not whatever a later discovery might bind.
+#[derive(Clone, Debug)]
+pub(crate) struct BrowserTarget {
+    base: String,
+    session: String,
+    id: i64,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BrowserFailure {
     OutcomeUnknown,
@@ -24,6 +34,11 @@ pub(crate) enum BrowserFailure {
 struct BrowserError {
     kind: Option<BrowserFailure>,
     message: String,
+    target: Option<BrowserTarget>,
+}
+
+pub(crate) fn unknown_target(error: &anyhow::Error) -> Option<&BrowserTarget> {
+    error.downcast_ref::<BrowserError>()?.target.as_ref()
 }
 
 pub(crate) fn classify_failure(error: &anyhow::Error) -> Option<BrowserFailure> {
@@ -34,6 +49,7 @@ fn failure(kind: Option<BrowserFailure>, message: impl Into<String>) -> anyhow::
     BrowserError {
         kind,
         message: message.into(),
+        target: None,
     }
     .into()
 }
@@ -246,6 +262,40 @@ fn expand_args(value: &mut Value, vault: &deepseek_code_vault::References) -> Re
 }
 
 impl Backend {
+    /// Never start a service, allocate a task, open a page, or render page data.
+    pub(crate) async fn check_origin(
+        &self,
+        root: &Path,
+        session: &str,
+        target: &BrowserTarget,
+    ) -> bool {
+        let matches = || {
+            target.session == session
+                && target.base == self.base
+                && binding::saved(root, session, self, Some(target.id)).ok().flatten()
+                    == Some(target.id)
+        };
+        if !matches() {
+            return false;
+        }
+        let params = json!({"code":ORIGIN_CHECK,"args":{},"state":false,
+            "timeoutMs":5000,"sensitive":true});
+        let timeout = self.timeout.min(Duration::from_secs(7));
+        let Ok(reply) = self.command(target.id, "run_script", params, timeout).await else {
+            return false;
+        };
+        // An opaque origin is serialized as the string "null", never JSON null.
+        matches()
+            && reply["ok"] == true
+            && reply["data"]["result"].as_str().is_some_and(|origin| {
+                origin == "null"
+                    || reqwest::Url::parse(origin).is_ok_and(|url| {
+                        matches!(url.scheme(), "http" | "https")
+                            && url.origin().ascii_serialization() == origin
+                    })
+            })
+    }
+
     fn vault_access(&self) -> Result<deepseek_code_vault::References> {
         ensure!(
             matches!(
@@ -266,17 +316,35 @@ impl Backend {
     ) -> Result<String> {
         // Startup or transport can fail after an ID was reserved. Report the
         // saved binding even then, without retrying an uncertain action.
-        self.run(root, session, input).await.map_err(|error| {
+        let mut sent_to = None;
+        let result = self.run(root, session, input, &mut sent_to).await;
+        result.map_err(|error| {
             let hint = binding_hint(root, session, Some(self));
-            if error.to_string().contains(&hint) {
+            let mut error = if error.to_string().contains(&hint) {
                 error
             } else {
                 failure(classify_failure(&error), format!("{hint}\n{error:#}"))
+            };
+            if let Some(error) = error.downcast_mut::<BrowserError>() {
+                if error.kind == Some(BrowserFailure::OutcomeUnknown) {
+                    error.target = sent_to.map(|id| BrowserTarget {
+                        base: self.base.clone(),
+                        session: session.to_owned(),
+                        id,
+                    });
+                }
             }
+            error
         })
     }
 
-    async fn run(&self, root: &Path, session: &str, input: &Value) -> Result<String> {
+    async fn run(
+        &self,
+        root: &Path,
+        session: &str,
+        input: &Value,
+        sent_to: &mut Option<i64>,
+    ) -> Result<String> {
         let obj = input.as_object().context("Expected Browser input object")?;
         ensure!(
             obj.keys().all(|key| matches!(
@@ -312,7 +380,7 @@ impl Backend {
                     && !has_reference(&args)?,
                 "Vault save accepts only origin, selector, name and field in args"
             );
-            return self.save_to_vault(root, session, args).await;
+            return self.save_to_vault(root, session, args, sent_to).await;
         }
         let vault = if has_reference(&args)? {
             Some(self.vault_access()?)
@@ -359,6 +427,7 @@ impl Backend {
         let mut params = json!({"code":code,"args":args,"state":state && vault.is_none(),
             "timeoutMs":ms,"sensitive":sensitive || vault.is_some()});
         let timeout = Duration::from_millis(ms + 5000).min(self.timeout);
+        *sent_to = Some(id);
         let (value, kind) = if let Some(vault) = vault {
             expand_args(&mut params["args"], &vault)
                 .map_err(|e| anyhow::anyhow!("{}", vault.redact(&format!("{e:#}"))))?;
@@ -378,6 +447,10 @@ impl Backend {
             } else {
                 withheld_failure(&reply, code)
             };
+            // Unknown actions get only the executor's fixed origin check.
+            if kind == Some(BrowserFailure::OutcomeUnknown) {
+                return Err(failure(kind, note));
+            }
             // The script has already run, so failing to look never fails the call.
             let look = json!({"code":include_str!("sign_in.js"),"args":{},"state":false,
                 "timeoutMs":10_000,"sensitive":true});

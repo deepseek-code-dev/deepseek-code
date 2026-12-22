@@ -585,7 +585,8 @@ impl ToolLoopExecutor {
             };
             let vault = self.vault_for_call(tool_name, tool_input, tool_use_id);
             let run = Box::pin(backend.execute(root, session, tool_input));
-            return crate::tools::vault::scope(vault, run).await.map(Value::String);
+            let run = crate::tools::vault::scope(vault, run);
+            return Box::pin(self.recovery.run_browser(&backend, root, session, tool_input, run)).await;
         }
         if tool_name == "WebFetch" && tool_input.get("urls").is_some() {
             return self
