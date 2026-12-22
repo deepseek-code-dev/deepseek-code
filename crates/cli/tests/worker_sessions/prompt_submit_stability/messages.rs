@@ -52,9 +52,23 @@ async fn messages_cancel_then_delete_and_continue_without_removed_input() {
     wait(&mut tty, "· done").await;
     submit(&mut tty, "/messages").await;
     wait(&mut tty, "Enter to review deletion").await;
+    let rows = tty.screen_rows();
+    let shortcut = if cfg!(target_os = "macos") {
+        "⌃D"
+    } else {
+        "Ctrl+D"
+    };
+    assert!(rows
+        .windows(3)
+        .any(|r| r[0].trim() == "KEEP_REPLY" && r[1].trim().is_empty() && r[2].contains("user ·")));
+    assert!(rows
+        .windows(3)
+        .any(|r| r[0].trim() == "REMOVE_THIS_USER_MESSAGE"
+            && r[1].trim().is_empty()
+            && r[2].contains(shortcut)));
     tty.send(b"REMOVE_THIS");
     wait(&mut tty, "⌕ REMOVE_THIS").await;
-    tty.send(b"\r");
+    tty.send(b"\x04");
     wait(&mut tty, "Delete this message?").await;
     assert!(tty
         .screen_rows()
@@ -115,7 +129,7 @@ async fn messages_cancel_then_delete_and_continue_without_removed_input() {
     tty.send(b"assistant");
     wait(&mut tty, "⌕ assistant").await;
     for message in ["NEXT_REPLY", "KEEP_REPLY"] {
-        tty.send(b"\r");
+        tty.send(b"\x04");
         wait(&mut tty, "Delete this message?").await;
         assert!(tty.screen_rows().join(" ").contains(message));
         tty.send(b"\x1b[B\r");
@@ -124,6 +138,8 @@ async fn messages_cancel_then_delete_and_continue_without_removed_input() {
         assert!(panel.contains("⌕ assistant") && !panel.contains(message));
     }
     wait(&mut tty, "No matches").await;
+    tty.send(b"\x04x");
+    wait(&mut tty, "⌕ assistantx").await;
     tty.send(b"\x1b");
     wait_for_exit(&mut tty).await;
     server.abort();

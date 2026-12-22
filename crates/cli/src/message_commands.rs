@@ -107,10 +107,14 @@ pub(crate) fn handle(
             }),
             entries: &entries,
             search: true,
-            hint: "Type to filter · Enter to review deletion · Esc to cancel",
+            hint: if cfg!(target_os = "macos") {
+                "Type to filter · ⌃D or Enter to review deletion · Esc to cancel"
+            } else {
+                "Type to filter · Ctrl+D or Enter to review deletion · Esc to cancel"
+            },
             selected: state.selected,
         };
-        let Some(index) = picker.run_with_state(state)? else {
+        let Some(index) = picker.run_message_list(state)? else {
             return Ok(None);
         };
         index
@@ -149,6 +153,30 @@ pub(crate) fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn message_spacing_keeps_selected_preview_and_wrapped_hint_visible() {
+        let entries = ["one", "two", "three"].map(|text| Entry {
+            title: "user".into(),
+            detail: text.into(),
+        });
+        for heading in ["Messages", "Messages · Message deleted"] {
+            let picker = Picker {
+                heading,
+                subtitle: Some("Newest first"),
+                entries: &entries,
+                search: true,
+                hint: "Type to filter · Ctrl+D or Enter to review deletion · Esc to cancel",
+                selected: 2,
+            };
+            let (lines, _) = picker.render_lines(2, "", 40, 11, false);
+            assert!(lines.len() <= 11);
+            assert_eq!(lines[5].0.trim(), "❯ user");
+            assert_eq!(lines[6].0.trim(), "three");
+            assert!(lines[7].0.is_empty());
+            assert!(lines.last().unwrap().0.contains("Esc to cancel"));
+        }
+    }
 
     #[test]
     fn message_preview_is_bounded_and_single_line() {

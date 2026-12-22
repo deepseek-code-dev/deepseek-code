@@ -306,7 +306,7 @@ Windows 另跑 `cargo test --locked -p deepseek-code-cli --test worker_sessions 
 7. `cargo test --locked -p deepseek-code-cli --test sessions_misc -- oversized_input_skips legacy_json_reopens`：当前输入和固定开销已超限时不发无效压缩请求；分别从明文历史和已投影的 Responses 边界恢复，连续调用工具和续问，检查模型只收到引用、用户指令和原有加密项，历史原文不变。
 8. `cargo test --locked -p deepseek-code-runtime --lib -- context_search_large_paste repeated_low_yield_cuts`：确认搜索可跨页并拒绝外部引用；连续两次自动压缩后占用仍 ≥90% 且每次释放不足 5% 时，在本轮暂停自动阈值压缩，显式请求不受限。
 
-9. `cargo test --locked -p deepseek-code-cli --test worker_sessions -- prompt_submit_stability::messages`：在临时会话中输入 `/messages`，筛选并取消删除，再用 `/messages largest` 确认删除；检查返回刷新后的原排序列表，Esc 退出，下一轮保留回复但没有已删输入。再按 assistant 筛选并连续删除两条，检查筛选条件保留、无匹配时仍在面板内。`cargo test --locked -p deepseek-code-runtime --lib -- db::session_store::delete_message::tests` 检查备份、压缩边界及并发保护。手工复查 `--yolo` 下默认仍为取消、Esc 退出、`/messages list` 输出 ID、`/messages delete ID` 仍需确认。不在生产会话上试删。
+9. `cargo test --locked -p deepseek-code-cli --test worker_sessions -- prompt_submit_stability::messages`：在临时会话中输入 `/messages`，检查消息间、快捷键上方各空一行。筛选后按 Ctrl+D（macOS 提示 ⌃D）进入确认并默认取消，再用 `/messages largest` 按 Enter 确认删除；检查返回刷新后的原排序列表，Esc 退出，下一轮保留回复但没有已删输入。再按 assistant 筛选并用 Ctrl+D 连续确认删除两条，检查筛选条件保留、无匹配时按 Ctrl+D 仍能筛选。`cargo test --locked -p deepseek-code-runtime --lib -- db::session_store::delete_message::tests` 检查备份、压缩边界及并发保护。手工复查 `--yolo` 下默认仍为取消、Esc 退出、`/messages list` 输出 ID、`/messages delete ID` 仍需确认。不在生产会话上试删。
 
 ### A3. 提交提示词时输入框交接无抖动
 

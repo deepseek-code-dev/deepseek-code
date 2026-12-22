@@ -292,12 +292,26 @@ impl Picker<'_> {
 
     /// Remember the visible position, not the unfiltered entry index, when
     /// reopening a list whose selected row may have just been removed.
-    pub(crate) fn run_with_state(&self, state: &mut PickerState) -> io::Result<Option<usize>> {
+    pub(crate) fn run_message_list(&self, state: &mut PickerState) -> io::Result<Option<usize>> {
         let mut screen = Screen::default();
-        let Picked::Entry(index) = self.run_keys_with_query(&[], &mut screen, &mut state.query)?
-        else {
-            return Ok(None);
-        };
+        let index = with_raw(|next| loop {
+            let picked = self.drive_keys_with_query(
+                &[Key::Ctrl('d'), Key::Ctrl('D')],
+                false,
+                &mut screen,
+                next,
+                false,
+                &mut state.query,
+                None,
+                &[],
+            )?;
+            match picked {
+                SearchPicked::Entry(i) | SearchPicked::Key(_, Some(i)) => return Ok(Some(i)),
+                SearchPicked::Key(_, None) => continue,
+                _ => return Ok(None),
+            }
+        })?;
+        let Some(index) = index else { return Ok(None) };
         state.selected = self
             .matching(&state.query)
             .iter()
@@ -596,7 +610,9 @@ impl Picker<'_> {
                 }
             }
         }
-        let spaced = self.heading == "Resume session";
+        let resume = self.heading == "Resume session";
+        let messages = matches!(self.heading, "Messages" | "Messages · Message deleted");
+        let spaced = resume || messages;
         let model_picker = self.heading == "Select model";
         let mut hints = wrap_hint(self.hint, width);
         let mut search_cursor: Option<(usize, usize)> = None;
@@ -634,7 +650,7 @@ impl Picker<'_> {
             };
             search_cursor = Some((content_row, cursor_col));
             lines.push((format!("  ╰{rule}╯"), border_style));
-            if spaced || (model_picker && height > lines.len() + hints.len() + 1) {
+            if resume || (model_picker && height > lines.len() + hints.len() + 1) {
                 lines.push((String::new(), TextStyle::Plain));
             }
         }
@@ -656,8 +672,14 @@ impl Picker<'_> {
         // Model rows share one line with their short name. Reserve the actual
         // wrapped hint and drop spacing before hiding the selected model.
         let room = height.saturating_sub(lines.len());
-        let hint_gap = model_picker && !self.hint.is_empty() && room > hints.len() + 1;
-        let page = if model_picker {
+        let hint_gap = (model_picker || messages)
+            && !self.hint.is_empty()
+            && room > hints.len() + 1 + usize::from(detail_row);
+        let page = if messages {
+            // Each message uses its trailing blank line as the next separator or footer gap.
+            hints.truncate(room.saturating_sub(1 + usize::from(detail_row)));
+            (room.saturating_sub(hints.len()) / per_entry).clamp(1, 8)
+        } else if model_picker {
             hints.truncate(room.saturating_sub(1));
             room.saturating_sub(hints.len() + usize::from(hint_gap)).max(1)
         } else {
