@@ -94,85 +94,40 @@ impl Selection {
 }
 
 fn preferences(paths: &RuntimePaths) -> Result<Value> {
-    let path = paths.layout().config_file("cli.json");
-    if !path.exists() {
-        return Ok(json!({}));
-    }
-    Ok(serde_json::from_str(&std::fs::read_to_string(path)?)?)
+    let config = paths.read_config()?;
+    Ok(json!({"model":config.model, "effort":config.effort}))
 }
 
-/// The model new sessions start with, until `--model` or `/model` says otherwise.
+#[cfg(test)]
+pub(crate) fn block_config_writes(paths: &RuntimePaths) -> std::path::PathBuf {
+    // A directory at the lock path fails even when the test user can bypass file modes.
+    let path = paths.layout().config_file(".config.json.lock");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    path
+}
+
+/// New sessions share the same default as the Desktop and server.
 pub fn save_default_model(paths: &RuntimePaths, provider: &str, model: &str) -> Result<()> {
-    let mut prefs = preferences(paths)?;
-    prefs["model"] = json!(format!("{provider}::{model}"));
-    save_preferences(paths, &prefs)
-}
-
-pub(crate) fn clear_default_model(paths: &RuntimePaths) -> Result<()> {
-    let mut prefs = preferences(paths)?;
-    prefs["model"] = Value::Null;
-    save_preferences(paths, &prefs)
+    ConfigManager::new(paths.data_dir.clone()).update_config(|c| {
+        c.model = Some(format!("{provider}::{model}"));
+    })
 }
 
 pub(crate) fn default_effort(paths: &RuntimePaths) -> Result<Option<deepseek_code_core::db::session_store::settings::Effort>> {
-    Ok(serde_json::from_value(preferences(paths)?["effort"].clone())?)
+    Ok(serde_json::from_value(json!(paths.read_config()?.effort))?)
 }
 
 pub(crate) fn save_default_effort(paths: &RuntimePaths, effort: Option<&str>) -> Result<()> {
-    let mut prefs = preferences(paths)?;
-    prefs["effort"] = json!(effort);
-    save_preferences(paths, &prefs).context("Saving effort for new CLI sessions")
+    ConfigManager::new(paths.data_dir.clone())
+        .update_config(|c| c.effort = effort.map(String::from))
+        .context("Saving effort for new sessions")
 }
 
-/// The provider and model saved by `save_default_model`, if a preference file
-/// exists and holds a qualified value. Unreadable or malformed preferences
-/// report none rather than failing a caller that only wants to compare them.
 pub fn default_model(paths: &RuntimePaths) -> Option<(String, String)> {
-    let prefs = preferences(paths).ok()?;
-    let saved = prefs["model"].as_str()?;
-    let (provider, model) = split_model(saved);
-    let provider = provider?;
+    let saved = paths.read_config().ok()?.model?;
+    let (provider, model) = saved.split_once("::")?;
     (!provider.is_empty() && !model.is_empty()).then(|| (provider.to_owned(), model.to_owned()))
-}
-
-// Set by a test to fail the commit after the temporary file is written, which
-// is the window a crash would otherwise leave half-written.
-#[cfg(test)]
-thread_local! {
-    pub(crate) static FAIL_PREFERENCE_COMMIT: std::cell::Cell<bool> =
-        std::cell::Cell::new(false);
-}
-
-fn save_preferences(paths: &RuntimePaths, value: &Value) -> Result<()> {
-    let path = paths.layout().config_file("cli.json");
-    let directory = path.parent().context("CLI preferences have no parent")?;
-    std::fs::create_dir_all(directory)?;
-    let json = serde_json::to_vec_pretty(value)?;
-    // A crash or a failed write must leave the previous file usable, so the new
-    // content goes to a temporary file and replaces the old one in one step.
-    let temporary = directory.join(format!("cli.json.{}.tmp", uuid::Uuid::new_v4()));
-    let commit = || -> Result<()> {
-        std::fs::write(&temporary, &json)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
-        }
-        #[cfg(test)]
-        {
-            let fail = FAIL_PREFERENCE_COMMIT.with(|flag| flag.replace(false));
-            if fail {
-                bail!("injected preference commit failure");
-            }
-        }
-        std::fs::rename(&temporary, &path)?;
-        Ok(())
-    };
-    if let Err(error) = commit() {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(error);
-    }
-    Ok(())
 }
 
 /// Default output budget per model. Claude models follow the reference CLI's
@@ -276,12 +231,7 @@ pub(crate) fn provider_template(model: &str) -> ProviderConfig {
     }
 }
 
-fn split_model(model: &str) -> (Option<&str>, &str) {
-    model
-        .split_once("::")
-        .map(|(p, m)| (Some(p), m))
-        .unwrap_or((None, model))
-}
+use deepseek_code_provider_config::{split_model, Overrides};
 
 // Literal catalog IDs take precedence over both aliases and the [1m] modifier.
 fn resolve_model_id(raw: &str, known: impl Fn(&str) -> bool) -> String {
@@ -305,7 +255,6 @@ pub fn select(
     resumed_model: Option<&str>,
     resumed_provider: Option<&str>,
 ) -> Result<Selection> {
-    let prefs = preferences(paths)?;
     let config = paths.read_config()?;
     let mut providers = paths.providers()?;
     // An explicitly pinned SDK agent can invoke any enabled catalog entry.
@@ -329,42 +278,30 @@ pub fn select(
             .find(|p| p.is_default)
             .map(|p| p.id.as_str())
     });
-    let selected_provider = cli
-        .provider
-        .as_deref()
-        .or(resumed_provider)
-        .or(default_provider);
+    let mut env = Overrides::from_env();
+    if cli.base_url.is_some() {
+        env.base_url = None;
+        env.key = None;
+    }
+    let request = env.select(
+        cli.provider.as_deref().or(resumed_provider),
+        cli.model.as_deref().or(resumed_model),
+        config.model.as_deref(),
+        default_provider,
+    )?;
+    let selected_provider = request.provider.as_deref();
     let first_model = providers
         .iter()
         .filter(|p| p.enabled && selected_provider.map_or(true, |id| p.id == id))
         .flat_map(|p| &p.models)
         .find(|m| m.enabled)
         .map(|m| m.id.as_str());
-    let model = cli
-        .model
-        .as_deref()
-        .or(resumed_model)
-        .or_else(|| {
-            prefs["model"].as_str().filter(|saved| {
-                cli.provider
-                    .as_deref()
-                    .is_none_or(|explicit| split_model(saved).0 == Some(explicit))
-            })
-        })
-        .or(first_model)
-        .unwrap_or(if std::env::var_os("DEEPSEEK_API_KEY").is_some() {
+    let raw_model = request.model.as_deref().or(first_model).unwrap_or(
+        if std::env::var_os("DEEPSEEK_API_KEY").is_some() {
             "deepseek-flash"
         } else {
             "sonnet"
         });
-    let (qualified_provider, raw_model) = split_model(model);
-    if let (Some(explicit), Some(qualified)) = (cli.provider.as_deref(), qualified_provider) {
-        ensure!(
-            explicit == qualified,
-            "--provider conflicts with qualified model ID"
-        );
-    }
-    let selected_provider = qualified_provider.or(selected_provider);
     let known = |model: &str| {
         providers.iter().any(|p| {
             p.enabled
@@ -407,32 +344,50 @@ pub fn select(
         })
         .and_then(|p| p.settings.get("apiKeyEnv"))
         .and_then(Value::as_str);
+    let env_url = if request.key.is_some() {
+        None
+    } else if model.starts_with("deepseek") {
+        std::env::var("DEEPSEEK_BASE_URL").ok()
+    } else {
+        metadata.and_then(|m| std::env::var(m.base_url_env).ok())
+    };
+    let base_url = cli
+        .base_url
+        .clone()
+        .or(request.base_url.clone())
+        .or(env_url);
+    // A replacement URL must not inherit a saved key or a catalog credential.
     let key_env = cli
         .api_key_env
         .as_deref()
-        .or(configured_key_env)
-        .or(builtin_key_env.as_deref())
+        .or(request.key.as_ref().map(|_| "DC_API_KEY"))
+        .or(configured_key_env.filter(|_| base_url.is_none()))
+        .or(builtin_key_env.as_deref().filter(|_| base_url.is_none()))
         .unwrap_or_else(|| {
-            if model.starts_with("deepseek") {
+            if request.base_url.is_some() {
+                "DC_API_KEY"
+            } else if model.starts_with("deepseek") {
                 "DEEPSEEK_API_KEY"
             } else {
                 metadata.map(|m| m.auth_env).unwrap_or("OPENAI_API_KEY")
             }
         });
-    let key = std::env::var(key_env).ok().filter(|s| !s.is_empty());
+    let key = if cli.api_key_env.is_none()
+        && (cli.base_url.is_some() || request.base_url.is_some() || request.key.is_some())
+    {
+        request.key
+    } else {
+        std::env::var(key_env).ok().filter(|s| !s.is_empty())
+    };
     let bound_without_key = cli.bound_builtin.is_some() && cli.api_key_env.is_none();
-    if cli.api_key_env.is_some() || (configured_key_env.is_some() && !bound_without_key) {
+    if cli.api_key_env.is_some()
+        || (configured_key_env.is_some() && base_url.is_none() && !bound_without_key)
+    {
         ensure!(
             key.is_some(),
             "API key environment variable {key_env} is empty or unset"
         );
     }
-    let env_url = if model.starts_with("deepseek") {
-        std::env::var("DEEPSEEK_BASE_URL").ok()
-    } else {
-        metadata.and_then(|m| std::env::var(m.base_url_env).ok())
-    };
-    let base_url = cli.base_url.clone().or(env_url);
     let index = if let Some(index) = matching.first() {
         *index
     } else {
@@ -447,12 +402,17 @@ pub fn select(
         providers.len() - 1
     };
     let p = &mut providers[index];
+    if base_url.is_some() {
+        p.api_key.clear();
+    }
     if let Some(key) = key {
         p.api_key = key;
     }
     // A direct CLI transport override must not be rebound to a saved Responses
     // adapter. Worker launches with an explicit binding keep that protocol.
-    if (base_url.is_some() || cli.api_format.is_some()) && cli.bound_builtin.is_none() {
+    if ((base_url.is_some() && request.base_url.is_none()) || cli.api_format.is_some())
+        && cli.bound_builtin.is_none()
+    {
         for model in &mut p.models {
             if matches!(
                 model.api.as_deref(),
@@ -478,6 +438,12 @@ pub fn select(
         if bound_without_key {
             p.api_key.clear();
         }
+    }
+    if cli.base_url.is_some() && cli.bound_builtin.is_none() {
+        ensure!(
+            !p.api_key.trim().is_empty(),
+            "Use --api-key-env to supply a key for --base-url"
+        );
     }
     ensure!(!p.api_key.trim().is_empty() || matches!(p.builtin_id.as_deref(),Some("amazon-bedrock"|"google-vertex")), "No API key configured; set {key_env}, use --api-key-env, or configure a provider in Desktop");
     if cli.max_tokens.is_some() || cli.effort.is_some() {
@@ -616,24 +582,24 @@ fn set_model(paths: &RuntimePaths, value: &str) -> Result<String> {
         Some(id) => configured_model(paths, id, raw)?,
         None => None,
     };
+    let id = provider.unwrap_or("cli");
     let model = if let Some(model) = existing {
+        save_default_model(paths, id, &model)?;
         model
     } else {
-        preferences(paths)?; // Reject malformed preferences before writing config.json.
         let model = ApiConfig::resolve_model_alias(raw);
-        let mut manager = ConfigManager::new(paths.data_dir.clone());
-        let mut cli = manager
-            .get_provider("cli")
-            .cloned()
-            .unwrap_or_else(|| provider_template(&model));
-        if !cli.models.iter().any(|m| m.id == model) {
-            cli.models.push(provider_template(&model).models.remove(0));
-        }
-        save_cli_provider(&mut manager, cli)?;
+        ConfigManager::new(paths.data_dir.clone()).update_config(|c| {
+            if let Some(cli) = c.providers.iter_mut().find(|p| p.id == "cli") {
+                if !cli.models.iter().any(|m| m.id == model) {
+                    cli.models.push(provider_template(&model).models.remove(0));
+                }
+            } else {
+                c.providers.push(provider_template(&model));
+            }
+            c.model = Some(format!("{id}::{model}"));
+        })?;
         model
     };
-    let id = provider.unwrap_or("cli");
-    save_default_model(paths, id, &model)?;
     Ok(format!("Updated model: {id}::{model}"))
 }
 
@@ -832,8 +798,14 @@ pub fn run(paths: &RuntimePaths, action: &ConfigCommands) -> Result<()> {
             }
         }
         ConfigCommands::Reset => {
-            ConfigManager::new(paths.data_dir.clone()).remove_provider("cli")?;
-            save_preferences(paths, &json!({}))?;
+            ConfigManager::new(paths.data_dir.clone()).update_config(|c| {
+                c.providers.retain(|p| p.id != "cli");
+                if c.default_provider_id.as_deref() == Some("cli") {
+                    c.default_provider_id = None;
+                }
+                c.model = None;
+                c.effort = None;
+            })?;
             eprintln!("CLI settings reset; other Desktop providers preserved");
         }
         ConfigCommands::ImportLegacy { source } => import_legacy(paths, source)?,
@@ -868,13 +840,13 @@ fn import_legacy(paths: &RuntimePaths, source: &Path) -> Result<()> {
     if manager.get_provider("legacy-cli").is_some() {
         bail!("legacy-cli provider already exists; refusing to overwrite it");
     }
-    manager.add_provider(provider)?;
-    let mut prefs = preferences(paths)?;
-    prefs["model"] = json!(format!(
-        "legacy-cli::{}",
-        ApiConfig::resolve_model_alias(model)
-    ));
-    save_preferences(paths, &prefs)?;
+    manager.update_config(|c| {
+        c.providers.push(provider);
+        c.model = Some(format!(
+            "legacy-cli::{}",
+            ApiConfig::resolve_model_alias(model)
+        ));
+    })?;
     eprintln!("Imported legacy provider. Source settings were not modified.");
     Ok(())
 }
@@ -949,8 +921,8 @@ mod budget_tests {
             Some(("cli".into(), "fixture-model".into()))
         );
         deepseek_code_core::data_layout::write_config_file(
-            paths.layout().config_file("cli.json"),
-            r#"{"model":"broken"}"#,
+            paths.layout().config_file("config.json"),
+            r#"{"providers":[],"model":"broken"}"#,
         )
         .unwrap();
         assert_eq!(default_model(&paths), None);
@@ -1027,12 +999,11 @@ mod set_model_tests {
         let mut offline = proxy.clone();
         offline.id = "offline".into();
         offline.enabled = false;
-        ConfigManager::new(paths.data_dir.clone())
-            .update_config(|config| config.providers = vec![proxy, other, offline])?;
-        save_preferences(
-            paths,
-            &json!({"model":"proxy::gpt-6.3-astra", "effort":"high"}),
-        )
+        ConfigManager::new(paths.data_dir.clone()).update_config(|config| {
+            config.providers = vec![proxy, other, offline];
+            config.model = Some("proxy::gpt-6.3-astra".into());
+            config.effort = Some("high".into());
+        })
     }
 
     #[test]
@@ -1040,8 +1011,7 @@ mod set_model_tests {
         let root = tempfile::tempdir()?;
         let paths = RuntimePaths::new(root.path().join("data"))?;
         catalog(&paths)?;
-        let config = paths.layout().config_file("config.json");
-        let original = fs::read(&config)?;
+        let original = serde_json::to_value(paths.read_config()?.providers)?;
         for (value, expected) in [
             ("other::sonnet[1m]", "other::claude-sonnet-4-6[1m]"),
             ("proxy::gpt-6.3-astra", "proxy::gpt-6.3-astra"),
@@ -1051,7 +1021,10 @@ mod set_model_tests {
                 set_model(&paths, value)?,
                 format!("Updated model: {expected}")
             );
-            assert_eq!(fs::read(&config)?, original);
+            assert_eq!(
+                serde_json::to_value(paths.read_config()?.providers)?,
+                original
+            );
             assert_eq!(
                 preferences(&paths)?,
                 json!({"model":expected,"effort":"high"})
@@ -1061,13 +1034,12 @@ mod set_model_tests {
     }
 
     #[test]
-    fn missing_or_disabled_selection_leaves_both_files_untouched() -> Result<()> {
+    fn missing_or_disabled_selection_leaves_shared_config_untouched() -> Result<()> {
         let root = tempfile::tempdir()?;
         let paths = RuntimePaths::new(root.path().join("data"))?;
         catalog(&paths)?;
         let config = paths.layout().config_file("config.json");
-        let prefs = paths.layout().config_file("cli.json");
-        let original = (fs::read(&config)?, fs::read(&prefs)?);
+        let original = fs::read(&config)?;
         for (value, missing, hint) in [
             ("unknown::gpt-6.3-astra", "unknown", "proxy"),
             ("offline::gpt-6.3-astra", "offline", "other"),
@@ -1082,7 +1054,7 @@ mod set_model_tests {
         ] {
             let error = set(&paths, "model", value).unwrap_err().to_string();
             assert!(error.contains(missing) && error.contains(hint), "{error}");
-            assert_eq!((fs::read(&config)?, fs::read(&prefs)?), original);
+            assert_eq!(fs::read(&config)?, original);
         }
         Ok(())
     }
@@ -1123,11 +1095,10 @@ mod set_model_tests {
             let root = tempfile::tempdir()?;
             let paths = RuntimePaths::new(root.path().join("data"))?;
             catalog(&paths)?;
-            let prefs = paths.layout().config_file("cli.json");
-            let original = fs::read(&prefs)?;
+            let original = preferences(&paths)?;
             let before = paths.read_config()?.providers;
             set(&paths, key, value)?;
-            assert_eq!(fs::read(prefs)?, original);
+            assert_eq!(preferences(&paths)?, original);
             let mut providers = paths.read_config()?.providers;
             let cli = providers.pop().unwrap();
             assert_eq!(
@@ -1152,10 +1123,9 @@ mod set_model_tests {
         let root = tempfile::tempdir()?;
         let paths = RuntimePaths::new(root.path().join("data"))?;
         save_default_model(&paths, "cli", "proxy::nested")?;
-        let prefs = paths.layout().config_file("cli.json");
-        let before = fs::read(&prefs)?;
+        let before = preferences(&paths)?;
         set(&paths, "max_tokens", "4096")?;
-        assert_eq!(fs::read(prefs)?, before);
+        assert_eq!(preferences(&paths)?, before);
         assert!(!paths.read_config()?.providers[0].models[0]
             .id
             .contains("::"));
@@ -1235,13 +1205,13 @@ mod search_tests {
             Some(("second".into(), "fixture-model".into()))
         );
         deepseek_code_core::data_layout::write_config_file(
-            paths.layout().config_file("cli.json"),
-            r#"{"model":"unqualified"}"#,
+            paths.layout().config_file("config.json"),
+            r#"{"providers":[],"model":"unqualified"}"#,
         )
         .unwrap();
         assert_eq!(default_model(&paths), None);
         deepseek_code_core::data_layout::write_config_file(
-            paths.layout().config_file("cli.json"),
+            paths.layout().config_file("config.json"),
             "not json",
         )
         .unwrap();
@@ -1253,22 +1223,18 @@ mod search_tests {
         let root = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::new(root.path().join("data")).unwrap();
         save_default_model(&paths, "first", "model-a").unwrap();
-        let path = paths.layout().config_file("cli.json");
+        let path = paths.layout().config_file("config.json");
         let before = std::fs::read(&path).unwrap();
 
-        FAIL_PREFERENCE_COMMIT.with(|flag| flag.set(true));
-        let error = save_default_model(&paths, "second", "model-b").unwrap_err();
-        assert!(
-            error.to_string().contains("injected preference commit failure"),
-            "{error:#}"
-        );
+        block_config_writes(&paths);
+        assert!(save_default_model(&paths, "second", "model-b").is_err());
 
         assert_eq!(std::fs::read(&path).unwrap(), before, "the old file survives");
         assert_eq!(
             default_model(&paths),
             Some(("first".into(), "model-a".into()))
         );
-        let leftovers: Vec<_> = std::fs::read_dir(&paths.data_dir)
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .filter(|name| name.ends_with(".tmp"))
@@ -1284,7 +1250,7 @@ mod search_tests {
             let root = tempfile::tempdir().unwrap();
             let paths = RuntimePaths::new(root.path().join("data")).unwrap();
             save_default_model(&paths, "one", "model-a").unwrap();
-            let mode = std::fs::metadata(paths.layout().config_file("cli.json"))
+            let mode = std::fs::metadata(paths.layout().config_file("config.json"))
                 .unwrap()
                 .permissions()
                 .mode()

@@ -115,6 +115,11 @@ fn command(data: &Path, project: &Path) -> Command {
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     for key in [
+        "DC_PROVIDER",
+        "DC_MODEL",
+        "DC_URL",
+        "DC_BASE_URL",
+        "DC_API_KEY",
         "ANTHROPIC_API_KEY",
         "OPENAI_API_KEY",
         "DEEPSEEK_API_KEY",
@@ -550,6 +555,52 @@ async fn config_set_model_routes_print_to_the_saved_provider() {
     let message = String::from_utf8_lossy(&updated.stderr);
     assert!(updated.status.success(), "{message}");
     assert!(message.contains("CLI provider") && message.contains("not the current default model"));
+}
+
+#[tokio::test]
+async fn dc_environment_overrides_are_request_only_and_never_reuse_saved_auth() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let (url, fixture, task) = server(None, false).await;
+    let path = data.join("config/config.json");
+    let config = json!({"providers":[{
+        "id":"mock", "name":"Local mock", "provider_type":"openai",
+        "base_url":"http://127.0.0.1:1/v1", "settings":{"apiKeyEnv":"CLAUDE_FIXTURE_KEY"},
+        "enabled":true, "is_default":true, "supports_web_search":false,
+        "models":(["first", "second"].map(|id| json!({"id":id, "name":id, "enabled":true,
+            "supports_tools":true, "supports_streaming":true})))
+    }], "model":"mock::first"});
+    deepseek_code_core::data_layout::write_config_file(&path, config.to_string()).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    std::fs::write(data.join("config/cli.json"), "not JSON").unwrap();
+    let launch = || {
+        let mut cli = command(&data, temp.path());
+        cli.env("DC_MODEL", "second")
+            .env("DC_PROVIDER", "mock")
+            .env("DC_BASE_URL", format!("{url}/v1"))
+            .env("OPENAI_API_KEY", "not-for-this-endpoint")
+            .args(["--print", "Check the shared config"]);
+        cli
+    };
+    let rejected = execute(launch()).await;
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("DC_API_KEY"));
+    assert!(fixture.requests.lock().unwrap().is_empty());
+    let mut cli = launch();
+    cli.env("DC_API_KEY", "temporary-fixture");
+    let result = execute(cli).await;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    task.abort();
+    assert_eq!(fixture.requests.lock().unwrap()[0]["model"], "second");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(
+        std::fs::read(data.join("config/cli.json")).unwrap(),
+        b"not JSON"
+    );
 }
 
 #[tokio::test]

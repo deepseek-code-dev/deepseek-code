@@ -15,7 +15,6 @@ pub use web_fetch::{WebFetchConfig, WebFetchReaderConfig, WebFetchSettings};
 use anyhow::Result;
 use once_cell::sync::OnceCell;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 static CONFIG: OnceCell<OrchestrationConfig> = OnceCell::new();
@@ -228,121 +227,10 @@ impl OrchestrationConfig {
     pub fn bridge_port() -> u16 { Self::get().bridge.port }
 }
 
-/// What a model can accept when prior Responses reasoning is replayed.
-///
-/// The value is inferred from the model name unless the saved provider
-/// configuration sets `reasoning_replay` explicitly.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ReasoningReplay {
-    /// Never replay reasoning.
-    None,
-    /// Replay only items issued by the same provider and model, verbatim.
-    Encrypted,
-    /// Same-issuer items verbatim; foreign items as plaintext only.
-    #[default]
-    Plaintext,
-    /// Emits encrypted and plaintext items; also accepts foreign plaintext.
-    Both,
-}
-
-impl ReasoningReplay {
-    /// OpenAI's closed models return encrypted reasoning plus a plaintext
-    /// summary; most other Responses endpoints return plaintext only.
-    pub fn infer(model_id: &str) -> Self {
-        let name = model_id.rsplit("::").next().unwrap_or(model_id);
-        let name = name
-            .split('[')
-            .next()
-            .unwrap_or(name)
-            .to_ascii_lowercase();
-        const BOTH_PREFIXES: &[&str] = &[
-            "gpt-4.1", "gpt-4o", "gpt-5", "gpt-6", "o1", "o3", "o4", "codex", "chatgpt",
-        ];
-        if BOTH_PREFIXES.iter().any(|prefix| name.starts_with(prefix)) {
-            Self::Both
-        } else {
-            Self::Plaintext
-        }
-    }
-
-    pub fn allows_foreign_plaintext(self) -> bool {
-        matches!(self, Self::Plaintext | Self::Both)
-    }
-}
-
-/// Logical effort name to protocol value. A null value marks an unsupported level.
-pub type ThinkingLevelMap = std::collections::BTreeMap<String, Option<String>>;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ModelConfig {
-    pub id: String,
-    pub name: String,
-    pub enabled: bool,
-    pub max_tokens: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub catalog_input: Option<Vec<String>>,
-    /// `preserve` (default) sends the image; `ocr_text` sends local OCR text.
-    /// Unknown or absent values follow the known model capability.
-    #[serde(default)]
-    pub image_mode: Option<String>,
-    #[serde(default)]
-    pub pdf_text_only: bool,
-    #[serde(default)]
-    pub api: Option<String>,
-    pub supports_tools: bool,
-    pub supports_streaming: bool,
-    pub context_window: Option<u32>,
-    pub cost_per_1k_input: Option<f64>,
-    pub cost_per_1k_output: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning: Option<bool>,
-    #[serde(
-        default,
-        rename = "thinkingLevelMap",
-        alias = "thinking_level_map",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub thinking_level_map: Option<ThinkingLevelMap>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_replay: Option<ReasoningReplay>,
-}
-
-impl ModelConfig {
-    /// A saved map is a complete override. A refresh must not add levels or
-    /// disable it just because the endpoint returned a different declaration.
-    pub fn merge_reasoning(&mut self, reasoning: Option<bool>, levels: Option<&ThinkingLevelMap>) {
-        if self.thinking_level_map.is_none() && self.reasoning != Some(false) {
-            self.reasoning = self.reasoning.or(reasoning);
-            self.thinking_level_map = levels.cloned();
-        }
-    }
-
-    /// Explicit configuration wins; otherwise the model family decides.
-    pub fn reasoning_replay(&self) -> ReasoningReplay {
-        self.reasoning_replay
-            .unwrap_or_else(|| ReasoningReplay::infer(&self.id))
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProviderConfig {
-    pub id: String,
-    pub name: String,
-    pub provider_type: String,
-    pub api_key: Option<String>,
-    pub base_url: String,
-    pub models: Vec<ModelConfig>,
-    pub enabled: bool,
-    pub is_default: bool,
-    pub settings: HashMap<String, serde_json::Value>,
-    pub supports_web_search: bool,
-    pub web_search_strategy: Option<String>,
-    pub web_search_tested_at: Option<u64>,
-    pub web_search_test_reason: Option<String>,
-}
+use deepseek_code_provider_config::Overrides;
+pub use deepseek_code_provider_config::{
+    ModelConfig, ProviderConfig, ReasoningReplay, ThinkingLevelMap,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -353,6 +241,11 @@ pub struct AppConfig {
     pub web_fetch: WebFetchConfig,
     #[serde(default)]
     pub default_provider_id: Option<String>,
+    /// Shared default for new sessions, qualified as provider::model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(default)]
     pub theme: Option<String>,
     #[serde(default)]
@@ -366,6 +259,8 @@ impl Default for AppConfig {
             deepseek_search: DeepSeekSearchConfig::default(),
             web_fetch: WebFetchConfig::default(),
             default_provider_id: None,
+            model: None,
+            effort: None,
             theme: None,
             language: None,
         }
@@ -381,7 +276,7 @@ impl ConfigManager {
     pub fn new(config_dir: PathBuf) -> Self {
         let config_path =
             crate::data_layout::DataLayout::new(config_dir).config_file("config.json");
-        let mut config = if config_path.exists() {
+        let config = if config_path.exists() {
             std::fs::read_to_string(&config_path)
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok())
@@ -398,25 +293,80 @@ impl ConfigManager {
 
     /// Refresh shared CLI/Desktop configuration without discarding valid state on failure.
     pub fn reload(&mut self) -> Result<()> {
-        if self.config_path.exists() {
-            self.config = serde_json::from_str(&std::fs::read_to_string(&self.config_path)?)?;
-        }
+        self.config = match std::fs::read(&self.config_path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => AppConfig::default(),
+            Err(e) => return Err(e.into()),
+        };
         Ok(())
     }
 
-    pub fn saved_cli_model(&self) -> Option<String> {
-        let path = self.config_path.parent()?.join("cli.json");
-        let prefs: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
-        prefs["model"].as_str().map(str::to_owned)
+    /// Build a transient catalog. Never store process credentials in the editable config,
+    /// expose them to the provider editor, or import host settings into a tenant.
+    pub fn model_catalog(&mut self) -> Result<AppConfig> {
+        self.reload()?;
+        if crate::runtime::account_scope().is_some_and(|scope| scope.confined) {
+            return Ok(self.config.clone());
+        }
+        self.catalog_with(Overrides::from_env())
+    }
+
+    fn catalog_with(&self, env: Overrides) -> Result<AppConfig> {
+        let mut config = self.config.clone();
+        if env.provider.is_none()
+            && env.model.is_none()
+            && env.base_url.is_none()
+            && env.key.is_none()
+        {
+            return Ok(config);
+        }
+        let default = config.default_provider_id.as_deref().or_else(|| {
+            config
+                .providers
+                .iter()
+                .find(|p| p.is_default)
+                .map(|p| p.id.as_str())
+        });
+        let selection = env.select(None, None, config.model.as_deref(), default)?;
+        let (i, j) = selection.bind(&mut config.providers)?;
+        let p = &config.providers[i];
+        config.model = Some(format!("{}::{}", p.id, p.models[j].id));
+        Ok(config)
+    }
+
+    pub fn runtime_providers(
+        &mut self,
+    ) -> Result<Vec<crate::native_engine::provider_manager::Provider>> {
+        let config = self.model_catalog()?;
+        Ok(config
+            .providers
+            .iter()
+            .map(crate::runtime::provider_from_config)
+            .collect())
     }
 
     pub fn update_config<F>(&mut self, f: F) -> Result<()>
     where
         F: FnOnce(&mut AppConfig),
     {
+        self.try_update_config(|config| {
+            f(config);
+            Ok(())
+        })
+    }
+
+    /// Validate the latest state and commit a related set of changes under one lock.
+    pub fn try_update_config(
+        &mut self,
+        f: impl FnOnce(&mut AppConfig) -> Result<()>,
+    ) -> Result<()> {
+        let _lock = crate::services::permission_updates::lock_settings(&self.config_path)?;
+        self.reload()?;
         let previous = self.config.clone();
-        f(&mut self.config);
-        if let Err(error) = self.save() { self.config = previous; return Err(error); }
+        if let Err(error) = f(&mut self.config).and_then(|_| self.save()) {
+            self.config = previous;
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -425,7 +375,19 @@ impl ConfigManager {
     }
 
     pub fn remove_provider(&mut self, id: &str) -> Result<()> {
-        self.update_config(|c| c.providers.retain(|p| p.id != id))
+        self.update_config(|c| {
+            c.providers.retain(|p| p.id != id);
+            if c.default_provider_id.as_deref() == Some(id) {
+                c.default_provider_id = None;
+            }
+            if c.model
+                .as_deref()
+                .and_then(|m| m.split_once("::"))
+                .is_some_and(|(p, _)| p == id)
+            {
+                c.model = None;
+            }
+        })
     }
 
     pub fn get_provider(&self, id: &str) -> Option<&ProviderConfig> {
@@ -450,14 +412,20 @@ impl ConfigManager {
         }
         let json = serde_json::to_string_pretty(&self.config)?;
         let temporary = self.config_path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-        std::fs::write(&temporary, json)?;
-        // The configuration may hold API keys: readable by the owner only.
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
-        if let Err(error) = std::fs::rename(&temporary, &self.config_path) {
+        let file = options.open(&temporary)?;
+        let write = |mut file: std::fs::File| {
+            use std::io::Write;
+            file.write_all(json.as_bytes())
+        };
+        if let Err(error) = write(file).and_then(|_| std::fs::rename(&temporary, &self.config_path))
+        {
             let _ = std::fs::remove_file(&temporary);
             return Err(error.into());
         }
@@ -487,23 +455,84 @@ mod tests {
     }
 
     #[test]
+    fn bridge_model_overrides_never_enter_editable_or_persistent_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let mut manager = ConfigManager::new(root.path().to_owned());
+        manager
+            .update_config(|config| {
+                config.providers = ["a", "b"]
+                    .map(|id| ProviderConfig {
+                        id: id.into(),
+                        enabled: true,
+                        base_url: "https://saved.invalid".into(),
+                        api_key: Some("saved-fixture".into()),
+                        models: vec![ModelConfig {
+                            id: "m".into(),
+                            enabled: true,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    })
+                    .into();
+                config.model = Some("a::m".into());
+            })
+            .unwrap();
+        let live = manager
+            .catalog_with(Overrides {
+                provider: Some("b".into()),
+                model: Some("m".into()),
+                base_url: Some("https://temporary.invalid".into()),
+                key: Some("request-only".into()),
+            })
+            .unwrap();
+        assert_eq!(live.model.as_deref(), Some("b::m"));
+        assert_eq!(live.providers[0].api_key.as_deref(), Some("saved-fixture"));
+        assert_eq!(live.providers[1].api_key.as_deref(), Some("request-only"));
+        assert_eq!(manager.get_config().model.as_deref(), Some("a::m"));
+        manager
+            .update_config(|c| c.language = Some("zh".into()))
+            .unwrap();
+        let saved = std::fs::read_to_string(&manager.config_path).unwrap();
+        assert!(!saved.contains("request-only") && !saved.contains("temporary.invalid"));
+    }
+
+    #[test]
+    fn failed_config_rename_cleans_up_the_private_temporary_file() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = ConfigManager::new(root.path().to_owned());
+        std::fs::create_dir_all(&manager.config_path).unwrap();
+        assert!(manager.save().is_err());
+        assert!(manager.config_path.is_dir());
+        assert_eq!(
+            std::fs::read_dir(manager.config_path.parent().unwrap())
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn shared_config_reload_observes_changes_and_preserves_state_on_invalid_json() {
         let root = tempfile::tempdir().unwrap();
         let mut desktop = ConfigManager::new(root.path().to_path_buf());
         let mut cli = ConfigManager::new(root.path().to_path_buf());
-        cli.update_config(|config| config.default_provider_id = Some("shared".into()))
+        cli.update_config(|config| {
+            config.default_provider_id = Some("shared".into());
+            config.model = Some("shared::model".into());
+            config.effort = Some("high".into());
+        })
             .unwrap();
         desktop.reload().unwrap();
         assert_eq!(
             desktop.get_config().default_provider_id.as_deref(),
             Some("shared")
         );
-        crate::data_layout::write_config_file(
-            crate::data_layout::DataLayout::from_root(&root.path()).config_file("cli.json"),
-            r#"{"model":"shared::model"}"#,
-        )
-        .unwrap();
-        assert_eq!(desktop.saved_cli_model().as_deref(), Some("shared::model"));
+        assert_eq!(desktop.get_config().model.as_deref(), Some("shared::model"));
+        cli.update_config(|config| config.effort = None).unwrap();
+        desktop
+            .update_config(|config| config.theme = Some("dark".into()))
+            .unwrap();
+        assert!(desktop.get_config().effort.is_none());
         crate::data_layout::write_config_file(
             crate::data_layout::DataLayout::from_root(&root.path()).config_file("config.json"),
             "invalid",

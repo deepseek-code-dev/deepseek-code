@@ -1,4 +1,5 @@
 use super::*;
+use base64::Engine;
 use crate::native_engine::{
     openai_client::{OpenAIClient, OpenAIContent},
     provider_manager::Provider,

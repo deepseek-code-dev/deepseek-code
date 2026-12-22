@@ -14,6 +14,11 @@ pub const SNAPSHOT_ENV: &str = "DEEPSEEK_CODE_SESSION_BINDING";
 // Standalone provider selection in config::select and legacy_api_config.
 // Nested independent CLIs must see the submitting frontend's public inputs.
 const CLI_ENV: &[&str] = &[
+    "DC_PROVIDER",
+    "DC_MODEL",
+    "DC_BASE_URL",
+    "DC_URL",
+    "DC_API_KEY",
     "CLAUDE_MODEL",
     "API_BASE_URL",
     "OPENAI_BASE_URL",

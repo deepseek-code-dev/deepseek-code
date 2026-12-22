@@ -1038,7 +1038,8 @@ impl QueryEngine {
     ) {
         let mut pm = self.provider_manager.lock().await;
         let config_path = pm.config_path().clone();
-        *pm = ProviderManager::from_providers(providers, config_path);
+        // The synchronized catalog can contain request-only DC_* overrides.
+        *pm = ProviderManager::in_memory(providers, config_path);
         self.invalidate_child_bindings(&pm, None);
     }
 

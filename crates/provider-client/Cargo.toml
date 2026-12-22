@@ -1,0 +1,12 @@
+[package]
+name = "deepseek-code-provider-client"
+version.workspace = true
+edition.workspace = true
+
+[features]
+curl = []
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+serde_json = "1"

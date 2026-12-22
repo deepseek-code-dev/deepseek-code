@@ -2305,52 +2305,48 @@ fn save_model_changes(
     removed_ids: &[String],
     additions: Vec<ModelConfig>,
 ) -> Result<()> {
-    let mut manager = ConfigManager::new(paths.data_dir.clone());
-    manager.reload()?;
-    let provider = manager
-        .get_provider_mut(provider_id)
-        .filter(|p| p.enabled)
-        .context("Provider no longer exists or is disabled")?;
-    provider
-        .models
-        .retain(|m| !m.enabled || !removed_ids.contains(&m.id));
-    for model in additions {
-        ensure!(
-            !removed_ids.contains(&model.id),
-            "Cannot add and remove the same model"
-        );
-        if let Some(saved) = provider.models.iter_mut().find(|m| m.id == model.id) {
-            saved.enabled = true;
-            saved.merge_reasoning(model.reasoning, model.thinking_level_map.as_ref());
-        } else {
-            provider.models.push(model);
+    ConfigManager::new(paths.data_dir.clone()).try_update_config(|c| {
+        let provider = c
+            .providers
+            .iter_mut()
+            .find(|p| p.id == provider_id && p.enabled)
+            .context("Provider no longer exists or is disabled")?;
+        provider
+            .models
+            .retain(|m| !m.enabled || !removed_ids.contains(&m.id));
+        for model in additions {
+            ensure!(
+                !removed_ids.contains(&model.id),
+                "Cannot add and remove the same model"
+            );
+            if let Some(saved) = provider.models.iter_mut().find(|m| m.id == model.id) {
+                saved.enabled = true;
+                saved.merge_reasoning(model.reasoning, model.thinking_level_map.as_ref());
+            } else {
+                provider.models.push(model);
+            }
         }
-    }
 
-    // A stale qualified default prevents the next CLI session from starting.
-    let next = provider.models.iter().find(|m| m.enabled);
-    let removed_default = config::default_model(paths)
-        .filter(|(id, model)| id == provider_id && removed_ids.contains(model));
-    if removed_default.is_some() {
-        if let Some(model) = next {
-            config::save_default_model(paths, provider_id, &model.id)?;
-        } else {
-            config::clear_default_model(paths)?;
+        // A stale qualified default prevents the next CLI session from starting.
+        let next = provider
+            .models
+            .iter()
+            .find(|m| m.enabled)
+            .map(|m| format!("{provider_id}::{}", m.id));
+        if next.is_none() {
+            provider.is_default = false;
         }
-    }
-    let empty = next.is_none();
-    if empty {
-        provider.is_default = false;
-    }
-    let result = manager.update_config(|c| {
-        if empty && c.default_provider_id.as_deref() == Some(provider_id) {
+        if next.is_none() && c.default_provider_id.as_deref() == Some(provider_id) {
             c.default_provider_id = None;
         }
-    });
-    if let (Err(_), Some((_, model))) = (&result, removed_default) {
-        config::save_default_model(paths, provider_id, &model)?;
-    }
-    result
+        if removed_ids
+            .iter()
+            .any(|id| c.model.as_ref() == Some(&format!("{provider_id}::{id}")))
+        {
+            c.model = next;
+        }
+        Ok(())
+    })
 }
 
 fn save_provider_and_models(
@@ -4237,10 +4233,11 @@ mod tests {
         assert_eq!(json!(paths.read_config().unwrap()), before);
 
         handle_fetched_models_key(&mut state, KeyCode::Enter, false).unwrap();
-        config::FAIL_PREFERENCE_COMMIT.with(|flag| flag.set(true));
+        let lock = config::block_config_writes(&paths);
         handle_confirm_delete_key(&paths, &mut session, &mut state, KeyCode::Enter)
             .await
             .unwrap();
+        std::fs::remove_dir(lock).unwrap();
         assert!(matches!(&state.view, View::FetchedModels(f) if f.error.is_some()));
         assert_eq!(json!(paths.read_config().unwrap()), before);
         assert_eq!(config::default_model(&paths).unwrap().1, "deepseek-v4-pro");

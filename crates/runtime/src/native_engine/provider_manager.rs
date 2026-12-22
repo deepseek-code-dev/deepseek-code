@@ -161,14 +161,7 @@ pub fn catalog_input_for(id: &str, api: Option<&str>) -> Option<Vec<String>> {
         .or_else(|| (!default_supports_vision(id)).then(|| vec!["text".into()]))
 }
 
-/// Only the documented trailing context selector is special; arbitrary custom
-/// model IDs and other bracket suffixes remain opaque provider identifiers.
-pub fn one_million_context_base(id: &str) -> Option<&str> {
-    let end=id.len().checked_sub(4)?;
-    if !id.get(end..)?.eq_ignore_ascii_case("[1m]") {return None;}
-    let base=id[..end].trim_end();
-    (!base.is_empty()).then_some(base)
-}
+pub use deepseek_code_provider_config::one_million_context_base;
 
 pub fn resolve_model_selection(models:&[ModelConfig],id:&str)->Option<ModelConfig>{
     if let Some(model)=models.iter().find(|m|m.enabled&&m.id==id){return Some(model.clone().with_context_default());}

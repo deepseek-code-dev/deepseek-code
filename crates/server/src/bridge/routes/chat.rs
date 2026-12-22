@@ -52,6 +52,25 @@ pub(super) async fn start_authorized_chat(
     let span = tracing::info_span!("chat_stream", conversation_id = %id);
     let _ = span;
 
+    // Reject invalid overrides before admitting a message or starting a turn.
+    let providers_to_sync = match state
+        .config_manager
+        .lock()
+        .await
+        .as_mut()
+        .map(ConfigManager::runtime_providers)
+        .transpose()
+    {
+        Ok(providers) => providers.unwrap_or_default(),
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error":error.to_string()})),
+            )
+                .into_response()
+        }
+    };
+
     let user_content = req
         .messages
         .last()
@@ -70,7 +89,6 @@ pub(super) async fn start_authorized_chat(
     };
     let user_content = if queued.is_some() { None } else { user_content };
     let native_engine = state.native_engine.clone();
-    let config_manager = state.config_manager.clone();
     let conv_id = req.conversation_id.clone();
     let model = req.model.clone();
     let queue_context = (!h5).then(|| {
@@ -147,14 +165,6 @@ pub(super) async fn start_authorized_chat(
 
     // Sync providers from ConfigManager to NativeEngine before each request
     tracing::info!(module = "Chat", "[3/7] Syncing providers...");
-    let providers_to_sync = {
-        let cm_guard: tokio::sync::MutexGuard<'_, Option<ConfigManager>> = config_manager.lock().await;
-        if let Some(cm) = cm_guard.as_ref() {
-            cm.get_config().providers.iter().map(crate::runtime::provider_from_config).collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        }
-    };
     tracing::info!(module = "Chat", "[3/7] Providers synced: count={}", providers_to_sync.len());
 
     tracing::info!(module = "Chat", "[4/7] Locking native_engine...");

@@ -920,40 +920,15 @@ async fn choose_replacement(
 /// The default preference must not change while the refresh waits for a
 /// replacement; writing it then would discard the other edit.
 fn ensure_default_unchanged(
-    paths: &RuntimePaths,
+    current: Option<&str>,
     expected: &Option<(String, String)>,
 ) -> Result<()> {
     ensure!(
-        &config::default_model(paths) == expected,
+        current.and_then(|m| m.split_once("::"))
+            == expected.as_ref().map(|(p, m)| (p.as_str(), m.as_str())),
         "The saved default model changed while refreshing; run the refresh again. Nothing was changed"
     );
     Ok(())
-}
-
-/// Restores only this refresh's provider entry, after checking that it still
-/// holds the list this refresh wrote. A concurrent edit is left alone.
-fn restore_provider(
-    manager: &mut ConfigManager,
-    target: &str,
-    written: &ProviderConfig,
-    original: &ProviderConfig,
-) -> Result<()> {
-    manager.reload()?;
-    let still_ours = manager.get_provider(target).is_some_and(|current| {
-        serde_json::to_value(current).ok() == serde_json::to_value(written).ok()
-    });
-    if !still_ours {
-        return Ok(());
-    }
-    manager.update_config(|config| {
-        if let Some(slot) = config
-            .providers
-            .iter_mut()
-            .find(|provider| provider.id == target)
-        {
-            *slot = original.clone();
-        }
-    })
 }
 
 /// Saved, enabled provider IDs for `/provider refresh` completion.
@@ -1113,35 +1088,49 @@ async fn refresh_provider(
         None
     };
 
-    // Read both files again right before writing so a concurrent edit is never
-    // overwritten; the selection above waits for the user, so this is late.
+    // Validate after the prompt and commit the list and default under one lock.
     ensure!(
         paths.layout().config_file("config.json").exists(),
         "The configuration file was removed while refreshing; nothing was changed"
     );
     let mut manager = ConfigManager::new(paths.data_dir.clone());
-    manager.reload()?;
-    let latest = manager.get_provider(&target).cloned().context(
-        "The provider was removed while its models were being refreshed; nothing was changed",
-    )?;
-    ensure!(
-        serde_json::to_value(&latest)? == serde_json::to_value(&provider)?,
-        "Provider {target} changed while its models were being refreshed; run the refresh again. Other configuration changes were preserved."
-    );
-    ensure_default_unchanged(paths, &saved_default)?;
-
     let mut updated = provider.clone();
     updated.models = models;
-    let written = updated.clone();
-    manager.update_config(|config| {
-        if let Some(slot) = config
-            .providers
-            .iter_mut()
-            .find(|provider| provider.id == target)
-        {
-            *slot = written;
+    let new_default = default_to_write.map(|model| format!("{target}::{model}"));
+    manager.try_update_config(|config| {
+        let latest = config.providers.iter_mut().find(|p| p.id == target).context(
+            "The provider was removed while its models were being refreshed; nothing was changed",
+        )?;
+        ensure!(
+            serde_json::to_value(&*latest)? == serde_json::to_value(&provider)?,
+            "Provider {target} changed while its models were being refreshed; run the refresh again. Other configuration changes were preserved."
+        );
+        ensure_default_unchanged(config.model.as_deref(), &saved_default)?;
+        *latest = updated.clone();
+        if new_default.is_some() {
+            config.model.clone_from(&new_default);
         }
-    })?;
+        Ok(())
+    }).context("Could not save the refreshed model list and default")?;
+
+    let mut restore = || {
+        manager.try_update_config(|config| {
+            let slot = config
+                .providers
+                .iter_mut()
+                .find(|p| p.id == target)
+                .context("Provider removed during model switch; not restoring it")?;
+            ensure!(
+                serde_json::to_value(&*slot)? == serde_json::to_value(&updated)?,
+                "Provider changed during model switch; not overwriting concurrent changes"
+            );
+            *slot = provider.clone();
+            if new_default.is_some() && config.model == new_default {
+                config.model = saved_default.as_ref().map(|(p, m)| format!("{p}::{m}"));
+            }
+            Ok(())
+        })
+    };
 
     if current_invalid {
         let replacement = replacement
@@ -1150,36 +1139,22 @@ async fn refresh_provider(
         let selection = match select(paths, &target, replacement) {
             Ok(selection) => selection,
             Err(error) => {
-                restore_provider(&mut manager, &target, &updated, &provider)?;
+                restore()?;
                 return Err(error.context(
                     "The replacement model could not be selected; the previous model list was restored",
                 ));
             }
         };
         if let Err(error) = session.switch(paths, selection).await {
-            restore_provider(&mut manager, &target, &updated, &provider)?;
+            restore()?;
             return Err(error.context(
                 "The replacement model could not be selected; the previous model list was restored",
             ));
         }
         command_eprintln!("Switched to {replacement}; conversation history preserved.");
     } else if let Err(error) = session.refresh_model_efforts(&updated).await {
-        restore_provider(&mut manager, &target, &updated, &provider)?;
+        restore()?;
         return Err(error.context("Could not refresh model reasoning levels; restored the previous list"));
-    }
-
-    if let Some(default_model) = default_to_write.as_deref() {
-        if let Err(error) = config::save_default_model(paths, &target, default_model) {
-            // Restore the list the selection reads from first, then the session.
-            restore_provider(&mut manager, &target, &updated, &provider)?;
-            if current_invalid {
-                let selection = select(paths, &target, &previous_model)?;
-                session.switch(paths, selection).await?;
-            }
-            return Err(error.context(
-                "The default model could not be saved; the previous model list and selection were restored",
-            ));
-        }
     }
 
     command_eprintln!(
@@ -3929,7 +3904,8 @@ mod tests {
         let paths = RuntimePaths::new(dir.path().to_path_buf()).unwrap();
         let expected = config::default_model(&paths);
         config::save_default_model(&paths, "one", "changed").unwrap();
-        let error = ensure_default_unchanged(&paths, &expected).unwrap_err();
+        let current = paths.read_config().unwrap();
+        let error = ensure_default_unchanged(current.model.as_deref(), &expected).unwrap_err();
         assert!(
             error.to_string().contains("changed while refreshing"),
             "{error:#}"
@@ -3958,6 +3934,7 @@ mod tests {
             ))
             .unwrap();
         let mut session = open_refresh_session(&paths, "one", "gone").await;
+        config::save_default_model(&paths, "one", "gone").unwrap();
         // A real database failure on the switch, without a product hook.
         session
             .store
@@ -3993,6 +3970,10 @@ mod tests {
             "gone",
             "the session is unchanged"
         );
+        assert_eq!(
+            config::default_model(&paths),
+            Some(("one".into(), "gone".into()))
+        );
         session
             .store
             .db
@@ -4020,13 +4001,16 @@ mod tests {
             ))
             .unwrap();
         let mut session = open_refresh_session(&paths, "one", "gone").await;
-        // The preference file already holds an unrelated setting and a default
-        // this provider no longer offers. A failure between the temporary file
-        // and the rename must leave every byte of it in place.
-        let cli_path = paths.layout().config_file("cli.json");
-        std::fs::write(&cli_path, r#"{"model":"one::already-gone","theme":"dark"}"#).unwrap();
-        let before = std::fs::read(&cli_path).unwrap();
-        config::FAIL_PREFERENCE_COMMIT.with(|flag| flag.set(true));
+        // The shared file also contains the provider list being refreshed.
+        manager
+            .update_config(|c| {
+                c.model = Some("one::already-gone".into());
+                c.theme = Some("dark".into());
+            })
+            .unwrap();
+        let path = paths.layout().config_file("config.json");
+        let before = std::fs::read(&path).unwrap();
+        config::block_config_writes(&paths);
 
         let error = handle("/model refresh", &paths, &mut session, &mut answers(&["2"]))
             .await
@@ -4034,7 +4018,7 @@ mod tests {
 
         let message = format!("{error:#}");
         assert!(
-            message.contains("previous model list and selection were restored"),
+            message.contains("Could not save the refreshed model list and default"),
             "{message}"
         );
         assert_eq!(
@@ -4052,15 +4036,15 @@ mod tests {
             "the session is restored"
         );
         assert_eq!(
-            std::fs::read(&cli_path).unwrap(),
+            std::fs::read(&path).unwrap(),
             before,
-            "the preference file survives the failed commit"
+            "the shared configuration survives the failed commit"
         );
         assert_eq!(
             config::default_model(&paths),
             Some(("one".into(), "already-gone".into()))
         );
-        let leftovers: Vec<_> = std::fs::read_dir(&paths.data_dir)
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .filter(|name| name.ends_with(".tmp"))

@@ -71,16 +71,17 @@ pub struct Cli {
     /// resolver never converts it to text.
     #[arg(long, global = true, value_parser = clap::value_parser!(std::ffi::OsString))]
     pub coordination_dir: Option<std::ffi::OsString>,
-    /// Exact model ID, legacy alias, or provider::model.
-    #[arg(short, long, env = "CLAUDE_MODEL", global = true)]
+    /// Exact model ID, alias, or provider::model (overrides DC_MODEL).
+    #[arg(short, long, global = true)]
     pub model: Option<String>,
+    /// Provider ID (overrides DC_PROVIDER).
     #[arg(long, global = true)]
     pub provider: Option<String>,
     /// Allow the explicitly configured lightweight-model router for a new conversation.
     #[arg(long, conflicts_with_all=["provider", "model", "resume", "continue_session"])]
     pub auto_route: bool,
-    /// API endpoint for a temporary provider; never saved automatically.
-    #[arg(long, env = "API_BASE_URL", global = true)]
+    /// Temporary endpoint (overrides DC_BASE_URL); supply its key via --api-key-env.
+    #[arg(long, global = true)]
     pub base_url: Option<String>,
     /// Native adapter selected by the managed child's launcher.
     #[arg(long, hide = true, requires_all = ["provider", "base_url", "api_format"])]

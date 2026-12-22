@@ -898,7 +898,9 @@ OpenCode Go 用四种协议提供模型，模型地址和协议都来自内置�
 
 `/provider` 模型预算：用隔离配置手动添加未指定窗口的 `gpt-6.3-astra`，确认显示 `context budget 258.0K`。筛选并选中该行，按 `Ctrl+E`，输入 `0` 应拒绝保存，`Esc` 应保留原值、筛选和选中行。再次编辑，输入正整数并回车，确认当前会话和重启后都使用新值，其他模型和 `max output` 不变。清空后保存应移除显式窗口。
 
-默认模型：在隔离数据目录中配置启用的本地 mock 提供商，执行 `dcl --data-dir <临时目录> config set model '提供商ID::模型ID'`，核对输出和 `cli.json`，确认 `config.json` 字节不变；再用同一目录执行 `--print`，不传 `--model`，检查该端点收到不带提供商前缀的模型 ID。缺失或停用的提供商、模型必须报错且两个文件均不变。另查 `[1m]`、裸名、`cli::` 和四个 CLI 提供商设置。自动检查：`cargo test --locked -p deepseek-code-cli --bin dcl config::set_model_tests` 和 `cargo test --locked -p deepseek-code-cli --test tools_cli standalone::config_set_model_routes_print_to_the_saved_provider`。
+默认模型：在隔离数据目录中配置启用的本地 mock 提供商，执行 `dcl --data-dir <临时目录> config set model '提供商ID::模型ID'`，核对 `config/config.json` 顶层 `model`，确认原有提供商和 `effort` 不变；再用同一目录执行 `--print`，不传 `--model`，检查该端点收到不带提供商前缀的模型 ID。缺失或停用的提供商、模型必须报错且文件字节不变。另查 `[1m]`、裸名、`cli::` 和四个 CLI 提供商设置。自动检查：`cargo test --locked -p deepseek-code-cli --bin dcl config::set_model_tests` 和 `cargo test --locked -p deepseek-code-cli --test tools_cli standalone::config_set_model_routes_print_to_the_saved_provider`。
+
+跨端检查：同一隔离目录下，用 `dclite --data-dir <临时目录> -p '你好'` 和 Desktop 的新代码会话核对默认模型。分别设置 `DC_PROVIDER`、`DC_MODEL`、`DC_BASE_URL`、`DC_API_KEY`，确认临时地址不使用保存的密钥、重启清除覆盖后恢复原选择、配置文件不含覆盖值。无效的旧 `config/cli.json` 不影响启动。运行 `cargo test --locked -p deepseek-code-cli --test tools_cli standalone::dc_environment_overrides`、`cargo test --locked -p deepseek-code-server --lib owner_dc_overrides` 和 [dclite 回归](dclite.md)。
 
 `provider_panel.rs` 第三方目录手动检查：在隔离数据目录的 `cache/models-dev/catalog-v1.json` 放入 24 小时内的目录（至少 17 家非预设、未连接的提供商），用 `drive_dcl.py --mock-provider` 打开 `/provider`。在 Google Gemini 下方的 `Known third-party providers` 按回车，检查每页最多 8 行、左右翻页（包括末页和返回）、按名称/ID/主机筛选后的页数及小终端底栏。回车进入条目，核对协议、地址和密钥环境变量提示；输入测试凭据后核对目录模型的上下文、输出上限与识图能力。退出不保存，再用 `Ctrl+S` 检查仅保存所选模型。自动检查：`cargo test --locked -p deepseek-code-cli --bin dcl provider_panel`。
 
@@ -918,7 +920,7 @@ cargo test --locked -p deepseek-code-runtime --lib model_listing
 
 `model_listing` 的本地 HTTP fixture 分协议覆盖：OpenAI、Anthropic、Gemini 的认证；Anthropic 与 Gemini 的多页遍历和游标循环；OpenAI 兼容接口单页返回，以及它声明分页时安全拒绝；非法条目、错误类型的 `has_more`/`nextPageToken`、空列表、失败分页、非 JSON、200 错误对象、重复或缺失游标、超时。错误与游标都不回显凭据或令牌：Key 的原样、URL 编码（大小写十六进制、逐字符混合编码）、Base64/URL-safe Base64 形式都会被替换为 `[redacted]`，Base URL 路径中出现的 Key 同样会被隐去。
 
-`cli.json` 通过临时文件加改名写入，权限为仅所有者可读写。`config::search_tests` 的 `saving_preferences_keeps_the_previous_file_when_the_commit_fails` 校验提交失败时旧文件字节不变、没有残留临时文件；`a_failed_default_save_restores_the_list_and_selection` 在完整刷新流程中注入同一失败，校验模型列表、会话和偏好文件都恢复。
+`config/config.json` 在写锁内重新加载，通过私有临时文件加改名写入。`saving_preferences_keeps_the_previous_file_when_the_commit_fails` 和 `a_failed_default_save_restores_the_list_and_selection` 让写锁不可用，校验文件字节、列表、默认模型和会话都不变。`a_failed_switch_restores_the_saved_list` 验证保存后切换失败时列表与默认值一起恢复。`cargo test --locked -p deepseek-code-runtime --lib failed_config_rename` 检查改名失败不残留临时文件。
 
 真实终端验收（使用隔离数据目录和本地 mock 端点）：
 

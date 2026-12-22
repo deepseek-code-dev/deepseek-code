@@ -3,7 +3,7 @@
 use super::provider_manager::{ModelConfig, Provider, ResolvedProvider};
 use std::borrow::Cow;
 
-pub const LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub use deepseek_code_provider_config::EFFORT_LEVELS as LEVELS;
 
 #[derive(Debug, Clone)]
 pub struct EffortPolicy {
@@ -22,8 +22,7 @@ impl EffortPolicy {
         if let Some(map) = &model.thinking_level_map {
             return Self {
                 wire: LEVELS.map(|level| {
-                    let value = map.get(level)?.as_deref()?.trim();
-                    (!value.is_empty()).then(|| Cow::Owned(value.to_owned()))
+                    deepseek_code_provider_config::declared_effort(map, level).map(Cow::Owned)
                 }),
             };
         }

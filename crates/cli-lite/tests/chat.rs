@@ -31,27 +31,49 @@ fn call(name: &str, command: &str) -> Value {
 }
 
 fn chat(allow: Option<&str>, replies: &[Value]) -> (Output, Vec<Value>) {
+    let bodies = replies
+        .iter()
+        .map(|choice| json!({"choices":[choice]}).to_string())
+        .collect::<Vec<_>>();
+    exchange(allow, &bodies, "/chat/completions", |cli, base, _| {
+        cli.env("DC_URL", format!("{base}/chat/completions"))
+            .env("DC_MODEL", "local");
+    })
+}
+
+fn exchange(
+    allow: Option<&str>,
+    replies: &[String],
+    path: &str,
+    setup: impl FnOnce(&mut Command, &str, &std::path::Path),
+) -> (Output, Vec<Value>) {
+    let dir = tempfile::tempdir().unwrap();
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     server.set_nonblocking(true).unwrap();
     let mut cli = Command::new(DCLITE);
-    cli.env(
-        "DCL_LITE_URL",
-        format!("http://{}/chat/completions", server.local_addr().unwrap()),
-    )
-    .env("DCL_LITE_MODEL", "local")
-    .env_remove("DCL_LITE_API_KEY")
-    .env("DCL_LITE_PARENT_ONLY", "not inherited")
-    .args(["-p", "check \"quoted\" text\nnext"])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    cli.env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("HOME", dir.path())
+        .env("DC_PARENT_ONLY", "not inherited")
+        .current_dir(dir.path())
+        .args(["-p", "check \"quoted\" text\nnext"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    setup(
+        &mut cli,
+        &format!("http://{}", server.local_addr().unwrap()),
+        dir.path(),
+    );
+    let config = dir.path().join(".deepseek-code/config/config.json");
+    let saved = std::fs::read(&config).ok();
     if let Some(approval) = allow {
         cli.args(["--allow-command", approval]);
     }
     let mut child = cli.spawn().unwrap();
     let mut requests = vec![];
     let deadline = Instant::now() + Duration::from_secs(8);
-    for choice in replies {
+    for body in replies {
         let mut conn = loop {
             if let Ok((conn, _)) = server.accept() {
                 break conn;
@@ -67,6 +89,10 @@ fn chat(allow: Option<&str>, replies: &[Value]) -> (Output, Vec<Value>) {
         conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let mut reader = BufReader::new(&conn);
         let mut len = None;
+        let mut headers = vec![];
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line).unwrap();
+        assert_eq!(request_line.trim(), format!("POST {path} HTTP/1.1"));
         for line in reader.by_ref().lines() {
             let line = line.unwrap().to_ascii_lowercase();
             if line.is_empty() {
@@ -75,11 +101,18 @@ fn chat(allow: Option<&str>, replies: &[Value]) -> (Output, Vec<Value>) {
             if let Some(value) = line.strip_prefix("content-length: ") {
                 len = Some(value.parse::<usize>().unwrap());
             }
+            headers.push(line);
+        }
+        if path.ends_with("/responses") {
+            assert!(headers.iter().any(|v| v == "authorization: bearer fixture"));
+        } else if path.ends_with("/messages") {
+            assert!(headers.iter().any(|v| v == "x-api-key: fixture"));
+        } else {
+            assert!(!headers.iter().any(|v| v.starts_with("authorization:")));
         }
         let mut bytes = vec![0; len.unwrap()];
         reader.read_exact(&mut bytes).unwrap();
         requests.push(serde_json::from_slice(&bytes).unwrap());
-        let body = json!({"choices":[choice]}).to_string();
         write!(
             conn,
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -89,12 +122,14 @@ fn chat(allow: Option<&str>, replies: &[Value]) -> (Output, Vec<Value>) {
         .unwrap();
     }
     drop(server);
-    (child.wait_with_output().unwrap(), requests)
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(std::fs::read(&config).ok(), saved);
+    (output, requests)
 }
 
 #[test]
 fn only_bash_and_real_output_reach_the_model() {
-    let command = r#"printf '%s' "${DCL_LITE_PARENT_ONLY:-clean}"; exit 4"#;
+    let command = r#"printf '%s' "${DC_PARENT_ONLY:-clean}"; exit 4"#;
     let first = call("Bash", command);
     let (result, requests) = chat(
         Some(command),
@@ -150,14 +185,132 @@ fn no_unapproved_unknown_repeated_or_incomplete_calls() {
 }
 
 #[test]
-fn never_send_credentials_over_http() {
+fn obsolete_lite_variables_and_cli_file_do_not_configure_dclite() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("cli.json"), r#"{"model":"p::old"}"#).unwrap();
+    let output = Command::new(DCLITE)
+        .env_clear()
+        .env("DCL_LITE_URL", "http://127.0.0.1:1/v1/chat/completions")
+        .env("DCL_LITE_MODEL", "old")
+        .arg("--data-dir")
+        .arg(dir.path())
+        .args(["-p", "test"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("No matching enabled provider/model"));
+    assert!(!config.join("config.json").exists());
+}
+
+#[test]
+fn never_send_environment_credentials_over_http() {
+    let home = tempfile::tempdir().unwrap();
     let result = Command::new(DCLITE)
-        .env("DCL_LITE_URL", "http://127.0.0.1:1/test")
-        .env("DCL_LITE_MODEL", "local")
-        .env("DCL_LITE_API_KEY", "test-only")
+        .env_clear()
+        .env("HOME", home.path())
+        .env("DC_BASE_URL", "http://127.0.0.1:1/test")
+        .env("DC_MODEL", "local")
+        .env("DC_API_KEY", "test-only")
         .args(["-p", "test"])
         .output()
         .unwrap();
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("Use HTTPS"));
+}
+
+fn saved(home: &std::path::Path, base: &str, api: &str) {
+    let config = home.join(".deepseek-code/config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("cli.json"), "invalid obsolete file").unwrap();
+    let model = |id| json!({"id":id,"name":id,"enabled":true,"supports_tools":true,"supports_streaming":true,"api":api});
+    let provider = |id| {
+        json!({"id":id,"name":id,"base_url":format!("{base}/proxy/v1"),"provider_type":"openai",
+        "enabled":true,"is_default":false,"supports_web_search":false,"settings":{"apiKeyEnv":"TEST_AUTH"},
+        "models":[model("first"),model("second")]})
+    };
+    std::fs::write(
+        config.join("config.json"),
+        json!({"providers":[provider("a"),provider("b")],
+        "model":"b::second", "default_provider_id":"a", "effort":"high"})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn saved_responses_and_codex_stream_replay_exact_call_and_output() {
+    let item = json!({"type":"function_call","call_id":"c1","name":"Bash","arguments":"{\"command\":\"printf fixture-output\"}"});
+    let final_item = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]});
+    for protocol in ["openai-responses", "openai-codex-responses"] {
+        let stream = protocol == "openai-codex-responses";
+        let reply = |item: &Value| {
+            if stream {
+                format!(
+                    "data: {}\r\n\r\ndata: {}\r\n\r\n",
+                    json!({"type":"response.output_item.done","item":item}),
+                    json!({"type":"response.completed","response":{"status":"completed","output":[]}})
+                )
+            } else {
+                json!({"status":"completed","output":[item]}).to_string()
+            }
+        };
+        let (result, requests) = exchange(
+            Some("printf fixture-output"),
+            &[reply(&item), reply(&final_item)],
+            "/proxy/v1/responses",
+            |cli, base, home| {
+                saved(home, base, protocol);
+                cli.env("TEST_AUTH", "fixture");
+            },
+        );
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(result.stdout, b"done\n");
+        assert_eq!(requests[0]["stream"], stream);
+        assert_eq!(requests[0]["model"], "second");
+        assert_eq!(requests[0]["reasoning"]["effort"], "high");
+        assert_eq!(requests[0]["tools"][0]["name"], "Bash");
+        assert_eq!(requests[1]["input"][1], item);
+        assert_eq!(requests[1]["input"][2]["call_id"], "c1");
+        assert!(requests[1]["input"][2]["output"]
+            .as_str()
+            .unwrap()
+            .contains("fixture-output"));
+    }
+}
+
+#[test]
+fn messages_flags_override_env_and_replay_tool_result() {
+    let replies = [json!({"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t","name":"Bash","input":{"command":"printf checked"}}]}).to_string(),
+        json!({"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}]}).to_string()];
+    let (result, requests) = exchange(
+        Some("printf checked"),
+        &replies,
+        "/proxy/v1/messages",
+        |cli, base, home| {
+            saved(home, base, "anthropic-messages");
+            cli.env("DC_PROVIDER", "b")
+                .env("DC_MODEL", "second")
+                .env("TEST_AUTH", "fixture")
+                .args(["--provider", "a", "--model", "first"]);
+        },
+    );
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(requests[0]["model"], "first");
+    assert_eq!(requests[1]["messages"][2]["content"][0]["tool_use_id"], "t");
+    assert!(requests[1]["messages"][2]["content"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("checked"));
+}
+
+#[test]
+fn dc_override_drops_saved_auth_and_keeps_config_unchanged() {
+    let (result, requests) = exchange(None, &[json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}).to_string()], "/v1/chat/completions", |cli,base,home| {
+        saved(home,"https://unused.invalid","openai-completions");
+        cli.env("DC_BASE_URL",base).env("DC_PROVIDER","a").env("DC_MODEL","first").env("TEST_AUTH","not-for-this-receiver");
+    });
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(requests[0]["model"], "first");
 }

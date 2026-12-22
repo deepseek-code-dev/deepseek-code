@@ -47,17 +47,13 @@ async fn generate(
         return Err(fail(StatusCode::BAD_REQUEST, message.into()));
     }
     let providers = {
-        let guard: tokio::sync::MutexGuard<'_, Option<ConfigManager>> =
+        let mut guard: tokio::sync::MutexGuard<'_, Option<ConfigManager>> =
             state.config_manager.lock().await;
         guard
-            .as_ref()
-            .map(|cm| {
-                cm.get_config()
-                    .providers
-                    .iter()
-                    .map(crate::runtime::provider_from_config)
-                    .collect::<Vec<_>>()
-            })
+            .as_mut()
+            .map(ConfigManager::runtime_providers)
+            .transpose()
+            .map_err(|e| fail(StatusCode::BAD_REQUEST, e.to_string()))?
             .unwrap_or_default()
     };
     let provider = {

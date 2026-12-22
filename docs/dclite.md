@@ -2,13 +2,13 @@
 
 `crates/core`（`deepseek-code-core`）只负责轮次、完成/继续、工具批次及注册查找，不依赖网络、异步运行时或数据库。完整版的协议、工具、会话和持久化代码在 `crates/runtime`（`deepseek-code-runtime`，保留 Rust 库名 `deepseek_code_core`）。`/project` 属于 `crates/cli`，不编入精简版。
 
-`crates/cli-lite` 使用同一循环和独立工具表，只注册 Bash。它不读完整版的配置、凭据、权限规则和会话，不提供 `/project`、MCP、后台任务、文件工具或桌面功能。每次调用从空历史开始。需要目标系统有 `/bin/bash`、`curl`，访问 HTTPS 还要有可信 CA。OpenWrt 默认的 `ash` 不能代替 Bash。
+`crates/cli-lite` 使用同一循环和独立工具表，只注册 Bash。`crates/provider-config` 提供共享模型配置和选择规则，`crates/provider-client` 提供协议地址和精简版的 curl 客户端。`dclite` 不依赖 `runtime`，不读取会话和权限规则，不提供 `/project`、MCP、后台任务、文件工具或桌面功能。每次调用从空历史开始。需要目标系统有 `/bin/bash`、`curl`，访问 HTTPS 还要有可信 CA。OpenWrt 默认的 `ash` 不能代替 Bash。
 
 ## 构建与检查
 
 ```sh
 cargo test --locked -p deepseek-code-core --lib
-cargo test --locked -p deepseek-code-cli-lite
+cargo test --locked -p deepseek-code-provider-config -p deepseek-code-provider-client --features curl -p deepseek-code-cli-lite
 cargo tree --locked -p deepseek-code-cli-lite
 cargo build --locked --profile lite -p deepseek-code-cli-lite --bin dclite
 ./target/lite/dclite --version
@@ -25,11 +25,24 @@ sha256sum target/aarch64-unknown-linux-musl/lite/dclite
 
 ## 调用
 
-设置 `DCL_LITE_URL` 为完整的 OpenAI 兼容 Chat Completions HTTPS 地址，`DCL_LITE_MODEL` 为模型 ID；按需通过受保护的环境注入 `DCL_LITE_API_KEY`，不要把密钥放进命令行或 URL。只在无密钥的 IPv4 回环地址（含明确端口和路径）允许 HTTP。仅支持非流式回复和函数工具调用。
+`dclite`、`dcl`、Desktop 和 `dc-server` 的所有者共用 `~/.deepseek-code/config/config.json` 的 `providers` 和默认 `model`（`提供商ID::模型ID`）。`dcl` 和 `dclite` 也从该文件读取默认推理强度 `effort`。Desktop 聊天使用界面提交的模型与强度，受限服务器账户不继承宿主机的模型覆盖。
+
+`dclite` 只读该文件，数据目录优先级是 `--data-dir`、`DEEPSEEK_CODE_DATA_DIR`、`~/.deepseek-code`。旧的 `config/cli.json` 和 `DCL_LITE_*` 不再读取或迁移。原先只在 `cli.json` 中选择过模型的用户需要在新版 `dcl` 中重新选择一次，例如 `dcl config set model '提供商ID::模型ID'`。
+
+优先级为显式 `--provider` / `--model`、`DC_PROVIDER` / `DC_MODEL`、保存的默认模型，再按默认提供商选择启用的模型。模型重名时指定提供商。`DC_BASE_URL`（也可用 `DC_URL`）覆盖请求地址，`DC_API_KEY` 覆盖密钥，均不写回配置。更换地址时不沿用原提供商的密钥。不要把密钥放进命令行或 URL。
 
 ```sh
+# 已有默认模型时，无需环境变量
 dclite -p '请用 uname -m 查看处理器架构'
+
+# 只覆盖本次调用，使用已配置的提供商和模型
+dclite --model 'provider-id::model-id' -p '你好'
+
+# 没有配置文件的机器：无密钥本地 OpenAI 兼容服务
+DC_BASE_URL=http://127.0.0.1:8080/v1 DC_MODEL=local dclite -p '你好'
 ```
+
+精简版按模型的 `api` 支持 OpenAI Chat Completions、Responses、Codex Responses（SSE）和 Anthropic Messages。需要有效的 `base_url`，不自动执行 OAuth 登录或刷新令牌。默认要求 HTTPS；HTTP 只允许带明确端口的 IPv4 回环地址。带密钥的本地代理必须先把地址保存为提供商，不能临时通过环境变量指定 HTTP 地址并携带密钥。
 
 每次执行前检查屏幕上显示的完整命令，输入 `y` 才运行。非交互时默认拒绝；可用 `--allow-command 'uname -m'` 预先批准**一次**完全相同的命令。命令以当前账户权限执行，**没有沙箱**；输出会发送到指定模型，尤其不要在路由器上批准访问敏感文件的命令。每条命令启动新 Bash，清空继承环境并设置 PATH，合并 stdout/stderr，最多回传 16 KiB，30 秒超时。每次问答最多 8 个模型请求。
 

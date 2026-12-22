@@ -2484,6 +2484,7 @@ dependencies = [
  "deepseek-code-app-server",
  "deepseek-code-headless",
  "deepseek-code-im",
+ "deepseek-code-provider-config",
  "deepseek-code-runtime",
  "deepseek-code-vault",
  "dirs 5.0.1",
@@ -2519,10 +2520,13 @@ version = "3.1.0"
 dependencies = [
  "anyhow",
  "deepseek-code-core",
+ "deepseek-code-provider-client",
+ "deepseek-code-provider-config",
  "futures-executor",
  "libc",
  "serde_json",
  "signal-hook",
+ "tempfile",
 ]
 
 [[package]]
@@ -2754,6 +2758,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "deepseek-code-provider-client"
+version = "3.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "serde_json",
+]
+
+[[package]]
+name = "deepseek-code-provider-config"
+version = "3.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "deepseek-code-remote-host"
 version = "3.1.0"
 dependencies = [
@@ -2794,6 +2816,8 @@ dependencies = [
  "deepseek-code-foundation",
  "deepseek-code-im",
  "deepseek-code-ocr-protocol",
+ "deepseek-code-provider-client",
+ "deepseek-code-provider-config",
  "deepseek-code-toolscript",
  "deepseek-code-vault",
  "diffy",

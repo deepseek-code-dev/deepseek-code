@@ -17,6 +17,8 @@ desktop = []
 
 [dependencies]
 deepseek-code-core = { path = "../core" }
+deepseek-code-provider-config = { path = "../provider-config" }
+deepseek-code-provider-client = { path = "../provider-client" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 deepseek-code-foundation = { path = "../foundation" }
 deepseek-code-vault = { path = "../vault" }

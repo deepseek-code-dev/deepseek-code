@@ -5,7 +5,8 @@ use crate::{
     tools::ToolDefinition,
 };
 use anyhow::{bail, Context, Result};
-use base64::Engine;
+use deepseek_code_provider_client::{codex_account, codex_url, endpoint, messages_url};
+pub use deepseek_code_provider_config::credential_env;
 use futures::{Stream, StreamExt};
 use serde_json::Value;
 use std::{collections::HashMap, pin::Pin, sync::LazyLock};
@@ -737,25 +738,9 @@ fn resolve_endpoint(
                 endpoint(base, "/chat/completions")
             }
         }
-        "anthropic-messages" => {
-            if base.ends_with("/messages") {
-                base.to_owned()
-            } else if base.ends_with("/v1") {
-                format!("{base}/messages")
-            } else {
-                format!("{base}/v1/messages")
-            }
-        }
+        "anthropic-messages" => messages_url(base),
         "openai-responses" if protocol == "openai-codex-responses" => {
-            if base.ends_with("/codex")
-                || base.ends_with("/codex/responses")
-                || (entry["id"] != "openai-codex"
-                    && (base.ends_with("/v1") || base.ends_with("/responses")))
-            {
-                endpoint(base, "/responses")
-            } else {
-                endpoint(base, "/codex/responses")
-            }
+            codex_url(base, entry["id"] == "openai-codex")
         }
         "openai-responses" if protocol == "azure-openai-responses" => {
             let parsed = reqwest::Url::parse(base).context("Invalid Azure base URL")?;
@@ -1179,14 +1164,6 @@ pub(crate) fn recorded_binary_completion(pending: &mut Vec<u8>) -> bool {
     completed
 }
 
-fn endpoint(base: &str, suffix: &str) -> String {
-    if base.ends_with(suffix) {
-        base.to_owned()
-    } else {
-        format!("{base}{suffix}")
-    }
-}
-
 fn frame_end(bytes: &[u8]) -> Option<(usize, usize)> {
     (0..bytes.len()).find_map(|i| {
         if bytes[i..].starts_with(b"\r\n\r\n") {
@@ -1204,42 +1181,4 @@ pub(crate) fn credential(provider: &ResolvedProvider, id: &str) -> String {
         return provider.provider.api_key.clone();
     }
     super::session_binding::account_var(provider.binding_snapshot().as_deref(), &credential_env(id)).unwrap_or_default()
-}
-
-pub fn credential_env(id: &str) -> String {
-    match id {
-        "google" => "GEMINI_API_KEY".to_string(),
-        "google-vertex" => "GOOGLE_CLOUD_API_KEY".to_string(),
-        "amazon-bedrock" => "AWS_BEARER_TOKEN_BEDROCK".to_string(),
-        "zai" | "zai-coding-cn" => "ZAI_API_KEY".to_string(),
-        "moonshotai" | "moonshotai-cn" => "MOONSHOT_API_KEY".to_string(),
-        "minimax-cn" => "MINIMAX_CN_API_KEY".to_string(),
-        "kimi-coding" => "KIMI_API_KEY".to_string(),
-        "huggingface" => "HF_TOKEN".to_string(),
-        "opencode-go" => "OPENCODE_API_KEY".to_string(),
-        "vercel-ai-gateway" => "AI_GATEWAY_API_KEY".to_string(),
-        "cloudflare-ai-gateway" | "cloudflare-workers-ai" => "CLOUDFLARE_API_KEY".to_string(),
-        "qwen-token-plan-cn" | "qwen-token-plan-individual" => {
-            "QWEN_TOKEN_PLAN_API_KEY".to_string()
-        }
-        "github-copilot" => "COPILOT_GITHUB_TOKEN".to_string(),
-        "azure-openai-responses" => "AZURE_OPENAI_API_KEY".to_string(),
-        "openai-codex" => "OPENAI_CODEX_TOKEN".to_string(),
-        _ => format!("{}_API_KEY", id.replace('-', "_").to_uppercase()),
-    }
-}
-
-fn codex_account(token: &str) -> Result<String> {
-    let payload = token
-        .split('.')
-        .nth(1)
-        .context("Codex requires an OAuth access token with an account claim")?;
-    let data = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload.trim_end_matches('='))
-        .context("Invalid Codex token encoding")?;
-    let payload: Value = serde_json::from_slice(&data).context("Invalid Codex token payload")?;
-    payload["https://api.openai.com/auth"]["chatgpt_account_id"]
-        .as_str()
-        .map(str::to_string)
-        .context("Codex token has no account claim")
 }

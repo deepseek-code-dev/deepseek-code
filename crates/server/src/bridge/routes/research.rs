@@ -31,50 +31,13 @@ async fn research_start_handler(State(state): State<AppState>, Json(req): Json<C
         .unwrap_or_default();
 
     let providers_to_sync = {
-        let cm_guard: tokio::sync::MutexGuard<'_, Option<ConfigManager>> = config_manager.lock().await;
-        if let Some(cm) = cm_guard.as_ref() {
-            cm.get_config().providers.iter().map(|p| {
-                crate::native_engine::provider_manager::Provider {
-                    lease: None,
-                    id: p.id.clone(),
-                    builtin_id: p.settings.get("builtinId").and_then(|v| v.as_str()).map(String::from),
-                    name: p.name.clone(),
-                    base_url: p.base_url.clone(),
-                    api_key: p.api_key.clone().unwrap_or_default(),
-                    api_format: {
-                        let is_deepseek = p.base_url.contains("deepseek");
-                        if p.provider_type == "anthropic" && !is_deepseek {
-                            crate::native_engine::provider_manager::ApiFormat::Anthropic
-                        } else {
-                            crate::native_engine::provider_manager::ApiFormat::OpenAI
-                        }
-                    },
-                    models: p
-                        .models
-                        .iter()
-                        .map(|m| crate::native_engine::provider_manager::ModelConfig {
-                            id: m.id.clone(),
-                            name: m.name.clone(),
-                            enabled: m.enabled,
-                            max_tokens: m.max_tokens,
-                            input: m.input.clone(),
-                            catalog_input: m.catalog_input.clone(),
-                            image_mode: m.image_mode.clone(),
-                            context_window: m.context_window,
-                            pdf_text_only: m.pdf_text_only,
-                            api: m.api.clone(),
-                            effort: None,
-                            fast: false,
-                            supports_web_search: false,
-                            reasoning: m.reasoning,
-                            thinking_level_map: m.thinking_level_map.clone(),
-                            reasoning_replay: m.reasoning_replay,
-                        })
-                        .collect(),
-                    enabled: p.enabled,
-                    web_search_strategy: p.web_search_strategy.clone(),
-                }
-            }).collect::<Vec<_>>()
+        let mut cm_guard: tokio::sync::MutexGuard<'_, Option<ConfigManager>> =
+            config_manager.lock().await;
+        if let Some(cm) = cm_guard.as_mut() {
+            match cm.runtime_providers() {
+                Ok(providers) => providers,
+                Err(error) => return Json(serde_json::json!({"error":error.to_string()})),
+            }
         } else {
             Vec::new()
         }

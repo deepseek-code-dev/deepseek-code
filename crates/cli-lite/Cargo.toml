@@ -10,6 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 deepseek-code-core = { path = "../core" }
+deepseek-code-provider-config = { path = "../provider-config" }
+deepseek-code-provider-client = { path = "../provider-client", features = ["curl"] }
 anyhow = "1"
 futures-executor = "0.3"
 serde_json = "1"
@@ -17,3 +19,6 @@ serde_json = "1"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 signal-hook = "0.3"
+
+[dev-dependencies]
+tempfile = "3"

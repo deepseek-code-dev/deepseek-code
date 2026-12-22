@@ -1391,10 +1391,6 @@ static STATIC_MOVES: &[MoveSpec] = &[
         to: "config/github-token.json",
     },
     MoveSpec {
-        from: "cli.json",
-        to: "config/cli.json",
-    },
-    MoveSpec {
         from: "providers.json",
         to: "config/providers.json",
     },

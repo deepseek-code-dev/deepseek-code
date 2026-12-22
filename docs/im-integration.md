@@ -105,8 +105,8 @@ Desktop 设置面板（`IMIntegrationPanel.tsx`）已接入上述接口，在微
 - **即时回复**：收到普通问题后，`ImHub` 立即从 `WORKING_ACKS` 随机选一句短消息（如「思考中…」「处理中…」）单独发出，再开始处理；同会话已有任务时改发「已排队」。指令、审批和提问的回复不发。它在后台发送，失败只记日志，不影响回合；正式回答最多等它 3 秒以保证先后顺序。在有回复条数限制的渠道（微信、QQ）占用一条中途消息名额，为正式回答留足条数。
 - **模型、推理强度与上下文压缩**：
   - `/new [title]` 返回完整会话 ID，方便直接用于 `dcl --resume <session_id>`。
-  - `/model [编号|关键字] [page N]` 以 `provider:model (effort)` 格式展示模型，每页 20 个，编号是模型在整个目录中的位置，翻页和搜索时不变。关键字只匹配一个模型时直接切换，匹配多个时列出供选择；不存在的名称不会切换。仅当前生效模型标记 `*` 与当前会话 effort，并与 `dcl` 的 `cli.json` 和 `session.db` 双向同步。
-  - `/effort [default|off|low|medium|high|xhigh|max]` 查看或设置当前会话模型的推理强度，并同步持久化到 `session.db` 与 `cli.json`。
+  - `/model [编号|关键字] [page N]` 以 `provider:model (effort)` 格式展示模型，每页 20 个，编号是模型在整个目录中的位置，翻页和搜索时不变。关键字只匹配一个模型时直接切换，匹配多个时列出供选择；不存在的名称不会切换。仅当前生效模型标记 `*` 与当前会话 effort。`dcl` 的新会话默认模型保存在 `config/config.json` 的 `model` 字段。
+  - `/effort [default|off|low|medium|high|xhigh|max]` 查看或设置当前会话模型的推理强度。`dcl` 的新会话默认强度保存在 `config/config.json` 的 `effort` 字段。
   - `/compact` 获取会话执行租约并调用核心压缩服务生成摘要与压缩边界。
   - IM 回合会实时持久化 `thinking` 与 `RequestSnapshot`，使用 `dcl --resume` 观察或回放时可完整查看 Thinking 块。
 - **工具审批与提问**：Agent 触发工具审批或 `AskUserQuestion` 时，会在微信发送编号提示；直接回复 `1` / `允许` 或 `2` / `拒绝`（或选项编号）即可继续执行。

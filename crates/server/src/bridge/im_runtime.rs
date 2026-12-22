@@ -59,37 +59,58 @@ impl NativeAgentPort {
         }
     }
 
-    async fn resolve_model_selection(&self, session_id: &str) -> ModelSelection {
+    async fn resolve_model_selection(&self, session_id: &str) -> ImResult<ModelSelection> {
         if let Some(sel) = self.session_models.lock().await.get(session_id).cloned() {
-            return sel;
+            return Ok(sel);
         }
-        if let Some(cm) = self.config.lock().await.as_ref() {
-            let cfg = cm.get_config();
+        if let Some(cm) = self.config.lock().await.as_mut() {
+            let cfg = cm.model_catalog().map_err(ImError::Other)?;
+            let selected = cfg.model.as_deref().and_then(|m| m.split_once("::"));
+            let id = selected
+                .map(|(p, _)| p)
+                .or(cfg.default_provider_id.as_deref());
             let preferred = cfg
-                .default_provider_id
-                .as_deref()
-                .and_then(|id| cfg.providers.iter().find(|p| p.id == id))
-                .or_else(|| cfg.providers.first());
+                .providers
+                .iter()
+                .filter(|p| p.enabled)
+                .find(|p| id.map_or(p.is_default, |id| id == p.id))
+                .or_else(|| cfg.providers.iter().find(|p| p.enabled));
             if let Some(p) = preferred {
-                if let Some(m) = p.models.iter().find(|m| m.enabled).or_else(|| p.models.first()) {
-                    return ModelSelection {
+                if let Some(m) = p
+                    .models
+                    .iter()
+                    .find(|m| m.enabled && selected.is_none_or(|(_, id)| m.id == id))
+                {
+                    return Ok(ModelSelection {
                         provider_id: Some(p.id.clone()),
                         model_id: m.id.clone(),
-                        reasoning_effort: None,
-                    };
+                        reasoning_effort: cfg.effort,
+                    });
                 }
             }
         }
-        ModelSelection {
+        Ok(ModelSelection {
             provider_id: None,
             model_id: "deepseek-chat".to_string(),
             reasoning_effort: None,
-        }
+        })
     }
 
-    async fn resolve_default_model(&self, session_id: &str) -> (Option<String>, String) {
-        let sel = self.resolve_model_selection(session_id).await;
-        (sel.provider_id, sel.model_id)
+    async fn sync_providers(&self) -> ImResult<()> {
+        let providers = self
+            .config
+            .lock()
+            .await
+            .as_mut()
+            .map(ConfigManager::runtime_providers)
+            .transpose()
+            .map_err(ImError::Other)?;
+        if let Some(providers) = providers {
+            if let Some(engine) = self.engine.lock().await.as_ref() {
+                engine.sync_providers(providers).await;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -159,7 +180,11 @@ impl AgentPort for NativeAgentPort {
             .filter(|s| !s.is_empty())
             .unwrap_or("IM 会话")
             .to_string();
-        let (provider_id, model_id) = self.resolve_default_model(&id).await;
+        let ModelSelection {
+            provider_id,
+            model_id,
+            ..
+        } = self.resolve_model_selection(&id).await?;
         let model_key = match provider_id {
             Some(p) if !p.is_empty() => Some(format!("{p}::{model_id}")),
             _ => Some(model_id),
@@ -208,8 +233,8 @@ impl AgentPort for NativeAgentPort {
 
     async fn list_models(&self, session_id: Option<&str>) -> ImResult<ModelCatalog> {
         let mut models = Vec::new();
-        if let Some(cm) = self.config.lock().await.as_ref() {
-            let cfg = cm.get_config();
+        if let Some(cm) = self.config.lock().await.as_mut() {
+            let cfg = cm.model_catalog().map_err(ImError::Other)?;
             for p in &cfg.providers {
                 if !p.enabled {
                     continue;
@@ -229,7 +254,7 @@ impl AgentPort for NativeAgentPort {
             }
         }
         let current = match session_id {
-            Some(sid) => Some(self.resolve_model_selection(sid).await),
+            Some(sid) => Some(self.resolve_model_selection(sid).await?),
             None => None,
         };
         Ok(ModelCatalog { current, models })
@@ -252,7 +277,8 @@ impl AgentPort for NativeAgentPort {
         session_id: &str,
         input: PromptInput,
     ) -> ImResult<BoxStream<'static, AgentTurnEvent>> {
-        let selection = self.resolve_model_selection(session_id).await;
+        let selection = self.resolve_model_selection(session_id).await?;
+        self.sync_providers().await?;
         let provider_id = selection.provider_id;
         let model = selection.model_id;
         let effort = selection.reasoning_effort;
@@ -654,12 +680,13 @@ impl AgentPort for NativeAgentPort {
     }
 
     async fn compact(&self, session_id: &str) -> ImResult<String> {
+        let selection = self.resolve_model_selection(session_id).await?;
+        self.sync_providers().await?;
         // The engine is not Clone; hold the guard like send_message does.
         let guard = self.engine.lock().await;
         let engine = guard.as_ref().ok_or_else(|| {
             ImError::Protocol("NativeEngine 尚未初始化，请先在设置中配置模型".into())
         })?;
-        let selection = self.resolve_model_selection(session_id).await;
         let model = selection.model_id;
         let provider_id = match selection.provider_id.filter(|s| !s.trim().is_empty()) {
             Some(id) => id,

@@ -425,8 +425,13 @@ async fn conversation_context_size(
         Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() })))),
     };
     // Resolve against the configured providers, as each chat request does.
-    let providers = match state.config_manager.lock().await.as_ref() {
-        Some(cm) => cm.get_config().providers.iter().map(crate::runtime::provider_from_config).collect(),
+    let providers = match state.config_manager.lock().await.as_mut() {
+        Some(cm) => cm.runtime_providers().map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?,
         None => Vec::new(),
     };
     let providers = crate::native_engine::provider_manager::ProviderManager::in_memory(providers, std::path::PathBuf::new());

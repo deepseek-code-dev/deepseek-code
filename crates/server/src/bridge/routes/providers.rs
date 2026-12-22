@@ -363,19 +363,29 @@ async fn providers_list(State(state): State<AppState>) -> ApiResult {
     let cm = guard
         .as_mut()
         .ok_or_else(|| io_error("Config unavailable"))?;
-    cm.reload().map_err(io_error)?;
-    let selected = cm.saved_cli_model();
+    provider_list(cm)
+}
+
+fn provider_list(cm: &mut crate::config::ConfigManager) -> ApiResult {
+    let catalog = cm.model_catalog().map_err(io_error)?;
+    let selected = catalog.model.as_deref();
     let default_provider = cm
         .get_default_provider()
         .map(|provider| provider.id.as_str());
-    let providers = cm
-        .get_config()
+    let providers = catalog
         .providers
         .iter()
         .map(|provider| {
-            let mut value = provider_json(provider);
+            // Only expose saved values to the editor. Never serialize process keys.
+            let mut value = if let Some(saved) = cm.get_provider(&provider.id) {
+                provider_json(saved)
+            } else {
+                let mut visible = provider.clone();
+                visible.api_key = None;
+                visible.base_url.clear();
+                provider_json(&visible)
+            };
             let selected_model = selected
-                .as_deref()
                 .and_then(|key| key.split_once("::"))
                 .filter(|(id, _)| *id == provider.id)
                 .map(|(_, model)| model);
@@ -427,6 +437,18 @@ async fn providers_patch(
         if c.default_provider_id.as_deref() == Some(&id) {
             c.default_provider_id = Some(provider.id.clone());
         }
+        if let Some((_, model)) = c
+            .model
+            .as_deref()
+            .and_then(|v| v.split_once("::"))
+            .filter(|(p, _)| *p == id)
+        {
+            c.model = provider
+                .enabled
+                .then_some(())
+                .and_then(|_| provider.models.iter().find(|m| m.enabled && m.id == model))
+                .map(|m| format!("{}::{}", provider.id, m.id));
+        }
         if let Some(p) = c.providers.iter_mut().find(|p| p.id == id) {
             *p = provider.clone();
         }
@@ -443,12 +465,13 @@ async fn providers_delete(Path(id): Path<String>, State(state): State<AppState>)
     Ok(Json(json!({"ok":true})))
 }
 async fn providers_models_list(State(state): State<AppState>) -> ApiResult {
-    let guard = state.config_manager.lock().await;
+    let mut guard = state.config_manager.lock().await;
     let cm = guard
-        .as_ref()
+        .as_mut()
         .ok_or_else(|| io_error("Config unavailable"))?;
     let models: Vec<Value> = cm
-        .get_config()
+        .model_catalog()
+        .map_err(io_error)?
         .providers
         .iter()
         .filter(|p| p.enabled)
@@ -640,6 +663,70 @@ pub fn routes() -> Router<AppState> {
 #[cfg(test)]
 mod provider_configuration_tests {
     use super::*;
+
+    #[test]
+    fn owner_dc_overrides_are_private_and_never_enter_confined_accounts() {
+        use crate::runtime::{with_scope_sync, AccountScope};
+        // Set provider variables only in this test's subprocess, not in other tests.
+        if std::env::var_os("DC_TEST_OWNER_SCOPE").is_none() {
+            let module = module_path!().split_once("::").unwrap().1;
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(format!(
+                    "{module}::owner_dc_overrides_are_private_and_never_enter_confined_accounts"
+                ))
+                .env("DC_TEST_OWNER_SCOPE", "1")
+                .env("DC_PROVIDER", "p")
+                .env("DC_MODEL", "second")
+                .env("DC_BASE_URL", "https://temporary.invalid/v1")
+                .env("DC_API_KEY", "test-only-transient")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = crate::config::ConfigManager::new(dir.path().into());
+        let provider = parse_provider(
+            json!({"id":"p", "name":"P", "baseUrl":"https://saved.invalid/v1",
+            "models":[{"id":"first"},{"id":"second"}]}),
+            None,
+        )
+        .unwrap();
+        manager
+            .update_config(|c| {
+                c.providers.push(provider);
+                c.model = Some("p::first".into());
+            })
+            .unwrap();
+        for confined in [false, true] {
+            let scope = AccountScope {
+                data_dir: dir.path().into(),
+                confined,
+            };
+            let (view, live) = with_scope_sync(scope, || {
+                (
+                    provider_list(&mut manager).unwrap().0,
+                    manager.runtime_providers().unwrap(),
+                )
+            });
+            assert_eq!(
+                view["providers"][0]["defaultModel"],
+                if confined { "first" } else { "second" }
+            );
+            assert!(!view.to_string().contains("test-only-transient"));
+            assert!(!view.to_string().contains("temporary.invalid"));
+            assert_eq!(live[0].api_key == "test-only-transient", !confined);
+            assert_eq!(live[0].base_url.contains("temporary.invalid"), !confined);
+        }
+        let saved = std::fs::read_to_string(dir.path().join("config/config.json")).unwrap();
+        assert!(!saved.contains("test-only-transient") && !saved.contains("temporary.invalid"));
+    }
+
     #[test]
     fn reasoning_levels_survive_discovery_patch_and_explicit_reset() {
         let discovered = discovered_model(&json!({

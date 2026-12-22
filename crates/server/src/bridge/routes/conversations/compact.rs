@@ -11,7 +11,7 @@ use axum::{
 use deepseek_code_core::{
     cache::FileCache,
     native_engine::{provider_manager::ProviderManager, NativeEngine},
-    runtime::{provider_from_config, RuntimePaths, SessionStore},
+    runtime::{RuntimePaths, SessionStore},
     services::{
         compaction::compact_with_hooks, context_usage, EnvironmentCredentials, ServiceContext,
     },
@@ -79,14 +79,11 @@ pub(super) async fn handler(
         .config_manager
         .lock()
         .await
-        .as_ref()
+        .as_mut()
         .context("Configuration unavailable")
         .map_err(internal)?
-        .get_config()
-        .providers
-        .iter()
-        .map(provider_from_config)
-        .collect();
+        .runtime_providers()
+        .map_err(internal)?;
     // Freeze the configured providers for this operation. Holding the Bridge's
     // global engine mutex across provider backoff would block unrelated chats.
     let manager =
