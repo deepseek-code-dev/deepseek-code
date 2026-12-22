@@ -3543,8 +3543,7 @@ async fn responses_browser_exposes_binding_and_sends_code() {
 async fn responses_toolscript_can_call_resident_apply_patch_without_loading_it() {
     let root = tempfile::tempdir().unwrap();
     let server = ResponsesServer::scripted(|step| match step {
-        1 => responses_tool_call("load", "ToolLoad", json!({"names":["ToolScript"]})),
-        2 => responses_tool_call("script", "ToolScript", json!({
+        1 => responses_tool_call("script", "ToolScript", json!({
             "source":"return await tools.call('ApplyPatch', args);",
             "args":{"patch":"*** Begin Patch\n*** Add File: nested.txt\n+from worker\n*** End Patch"}
         })),
@@ -3559,9 +3558,25 @@ async fn responses_toolscript_can_call_resident_apply_patch_without_loading_it()
     assert_eq!(result["is_error"], false, "{result}");
     assert!(client.finish().await.0.success());
     let requests = server.requests.lock().unwrap();
-    assert_eq!(requests.len(), 3);
-    assert!(responses_tool_names(&requests[0]).iter().any(|n| n == "ApplyPatch"));
-    assert!(responses_tool_names(&requests[1]).iter().any(|n| n == "ToolScript"));
+    assert_eq!(requests.len(), 2);
+    assert!(responses_tool_names(&requests[0])
+        .iter()
+        .any(|n| n == "ApplyPatch"));
+    assert!(responses_tool_names(&requests[0])
+        .iter()
+        .any(|n| n == "ToolScript"));
+    let output = requests[1]["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .unwrap()["output"]
+        .to_string();
+    assert!(
+        output.contains("Applied:") && output.contains("nested.txt"),
+        "{output}"
+    );
+    assert!(!output.contains("changes_truncated"), "{output}");
     for request in requests.iter() {
         let system = request["instructions"].as_str().unwrap();
         assert!(

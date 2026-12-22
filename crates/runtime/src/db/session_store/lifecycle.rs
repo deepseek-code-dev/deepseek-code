@@ -244,8 +244,15 @@ impl Intent {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Launch<'a> {
+    Strict,
+    Interactive,
+    Child(&'a str),
+}
+
 enum Seed<'a> {
-    New { interactive: bool },
+    New(Launch<'a>),
     Chat(&'a str),
     Feishu(&'a str),
     Fork(&'a SessionDb, Branch<'a>, Option<&'a crate::services::lifecycle_events::NewSessionConfiguration>),
@@ -295,18 +302,18 @@ impl SessionDb {
 
 impl Stores {
     pub fn create(&self, id: &str, options: CreateOptions) -> Result<SessionDb> {
-        self.create_new(id, options, false)
+        self.create_new(id, options, Launch::Strict)
     }
 
     pub(super) fn create_new(
         &self,
         id: &str,
         options: CreateOptions,
-        interactive: bool,
+        launch: Launch<'_>,
     ) -> Result<SessionDb> {
         let key = storage_key(id)?;
         let _locks = self.group_access(vec![(&key, true, true)])?;
-        self.create_locked(id, options, Seed::New { interactive }, None)
+        self.create_locked(id, options, Seed::New(launch), None)
     }
 
     pub(super) fn create_chat_with_lease(
@@ -423,8 +430,32 @@ impl Stores {
         // the trusted ID before the first message freezes its memory index.
         let project = match (&options.project, &source) {
             (Some(ProjectSelection::Workspace(path)), _) if !matches!(seed, Seed::Import(_)) => {
-                let interactive = matches!(seed, Seed::New { interactive: true });
-                Some(Project::open(tx, path, interactive)?)
+                // Reuse the parent's restriction, never a fresh interactive probe:
+                // even a recreated folder stays outside this session's scope.
+                let inherited = if let Seed::New(Launch::Child(parent)) = seed {
+                    let excluded = crate::services::session_trust::exclusions(tx, parent)?;
+                    if excluded.is_empty() {
+                        None
+                    } else {
+                        let row =
+                            super::directory::one(tx, parent)?.context("Missing parent session")?;
+                        project_repo::registered_workspace(tx, path)?
+                            .filter(|p| Some(&p.id) == row.conversation.project_id.as_ref())
+                            .map(|p| (p, excluded))
+                    }
+                } else {
+                    None
+                };
+                if let Some((project, excluded)) = inherited {
+                    project_repo::validate_selection(tx, &project, &excluded)?;
+                    Some(Project::selected(project, excluded)?)
+                } else {
+                    Some(Project::open(
+                        tx,
+                        path,
+                        matches!(seed, Seed::New(Launch::Interactive)),
+                    )?)
+                }
             }
             (Some(ProjectSelection::Existing(id)), Some(source)) => {
                 let excluded = crate::services::session_trust::exclusions(tx, &source.id)?;
@@ -446,7 +477,7 @@ impl Stores {
         };
         let copied = !matches!(
             seed,
-            Seed::New { .. } | Seed::Chat(_) | Seed::Feishu(_) | Seed::Project(..)
+            Seed::New(_) | Seed::Chat(_) | Seed::Feishu(_) | Seed::Project(..)
         );
         let meta = Metadata {
             feishu_chat: if let Seed::Feishu(chat)=seed {Some(chat.to_string())} else {None},
@@ -632,7 +663,7 @@ impl Stores {
                     }
                 }
                 match seed {
-                    Seed::New { .. } | Seed::Chat(_) | Seed::Feishu(_) | Seed::Project(..) => {}
+                    Seed::New(_) | Seed::Chat(_) | Seed::Feishu(_) | Seed::Project(..) => {}
                     Seed::Fork(source, boundary, configuration) => copy::copy_snapshot(
                         source,
                         tx,

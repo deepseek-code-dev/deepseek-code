@@ -1474,7 +1474,7 @@ python3 ../dev-support/deepseek-code/toolscript-20261111/j2b/run_j2b.py \
 cargo test --locked -j 2 -p deepseek-code-cli --test super_agent toolscript_history:: -- --nocapture
 ```
 
-`cli_toolscript_repeated_calls_keep_history_across_model_rounds_and_reopen` 使用当前构建的真实 `dcl` 与它启动的真实 ToolScript worker、本地 OpenAI Chat Completions mock、临时数据目录。ToolScript 默认按需加载；fixture 不覆盖其加载配置，断言首请求没有该工具，模型先调用 `ToolLoad({"names":["ToolScript"]})`，成功后下一请求才包含它。fixture 不创建会话、assistant 或工具记录。
+`cli_toolscript_repeated_calls_keep_history_across_model_rounds_and_reopen` 使用真实 `dcl`、ToolScript worker、本地 OpenAI Chat Completions mock 和临时数据目录。fixture 显式将 ToolScript 改为按需加载，断言首请求没有它、ToolLoad 后可用。检查模型收到返回值和内层失败计数，数据库仍保存完整结果。
 
 两个模型轮次故意复用 `same-provider-id` 作为 ToolScript raw provider ID。每个脚本先用真实 Bash 写本轮标记与 `same.txt`，再用完全相同的参数执行两次顺序 Read、三次 `Promise.all` Read，最后尝试被显式 deny 的 Write 并捕获拒绝。每个脚本 7 次实际调用（6 成功、1 拒绝）；逐个核对 worker log 的 start/done/origin 与数据库的 invocation ID、assistant ID、parent ID、sequence、原参数和完整结果。第二轮改变文件内容，第一轮结果必须仍为 ROUND_1，第二轮为 ROUND_2，拒绝目标文件不存在。
 
@@ -1484,12 +1484,12 @@ cargo test --locked -j 2 -p deepseek-code-cli --test super_agent toolscript_hist
 
 范围：Linux 的普通前台 CLI 单个用户回合内两次模型工具轮次、OpenAI mock、真实 worker、SQLite 重开。未覆盖 Anthropic/Responses、Windows/macOS、Desktop 运行、真实提供商、Plan reset 后重新关联、后台父进程提前退出、J4 审批、J5 停止、J3b 损坏磁盘处理。旧的基础/桥接章节描述其当阶段的测试边界，当前模型入口的历史验收以本节为准。
 
-### ToolScript 与 TaskGet 的按需加载回归
+### ToolScript 与 TaskGet 的默认加载回归
 
-- `sdk::responses_toolscript_can_call_resident_apply_patch_without_loading_it`：真实 CLI 与本地 Responses mock，只加载 ToolScript，不加载会话已常驻的 ApplyPatch。检查首请求的工具列表及独立 worker 实际写出的文件。
+- `sdk::responses_toolscript_can_call_resident_apply_patch_without_loading_it`：真实 CLI 与本地 Responses mock，首请求直接调用 ToolScript 内的 ApplyPatch。检查 worker 写出的文件和模型收到的路径摘要，不能重复发送完整 diff。
 
-- 保持 `services::customization::tests::only_core_tools_load_by_default_and_every_tool_stays_discoverable` 和 SDK `sdk_cli_requests_default_core_tools_and_loads_an_on_demand_one` 的默认列表断言；ToolScript 不在 CORE_TOOLS 中，仍可被 ToolLoad 发现。J3a 用例直接验证默认配置的加载与真实执行。
-- ToolScript 后台启动、前台等待超时和工具说明都提示先通过 ToolLoad 加载 TaskGet，再读取输出；TaskStop 仍可直接使用。
+- `services::customization::tests::only_core_tools_load_by_default_and_every_tool_stays_discoverable` 和 SDK `sdk_cli_requests_default_core_tools_and_loads_an_on_demand_one` 检查 ToolScript 默认常驻且可被 ToolLoad 发现。
+- ToolScript 后台启动和前台等待超时保留任务 ID，默认直接使用 TaskGet 和 TaskStop。
 - `task_input` 的普通、逐次记录和 PreToolUse 拒绝三个 fixture 先调用 `ToolLoad({"names":["TaskInput","TaskGet"]})`，然后保留真实 stdin/EOF、Hook、拒绝无写入和历史断言。
 - `taskget_background::cli_task_get_pages_a_background_shell_to_its_exit_status` 专测分页执行，在独立数据目录通过 `support/tool_loading.rs` 显式开启 TaskGet，保留完整分页、字节上限和终态断言；同文件另一用例验证模型通过 `ToolLoad({"names":["TaskGet"]})` 自行加载。
 - `sdk` 全文件中的 `apply_patch_permissions::sdk_input_closed_while_the_patch_waits_for_approval_never_writes` 是监督者确认的公共 ApplyPatch 取消问题，交由运行时分支处理，不因本轮默认工具修复放宽断言。

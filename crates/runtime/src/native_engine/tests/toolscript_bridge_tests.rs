@@ -1209,7 +1209,7 @@ impl Drop for KillExact {
 }
 
 #[tokio::test]
-async fn router_can_load_toolscript_but_nested_edits_hit_the_direct_call_gate() {
+async fn router_has_toolscript_but_nested_edits_hit_the_direct_call_gate() {
     crate::config::OrchestrationConfig::init_global().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path().join("project");
@@ -1235,13 +1235,6 @@ async fn router_can_load_toolscript_but_nested_edits_hit_the_direct_call_gate() 
         .with_conv_id(router)
         .with_durable_super_agent(runtime)
         .unwrap();
-    assert!(!h
-        .executor
-        .tool_definitions()
-        .unwrap()
-        .iter()
-        .any(|t| t.name == "ToolScript"));
-    h.executor.loaded_tools.insert("ToolScript".into());
     h.executor.loaded_tools.insert("ApplyPatch".into());
     let names: Vec<_> = h
         .executor
@@ -1252,7 +1245,7 @@ async fn router_can_load_toolscript_but_nested_edits_hit_the_direct_call_gate() 
         .collect();
     assert!(
         names.contains(&"ToolScript".to_owned()),
-        "safe scripts remain available on demand"
+        "safe scripts are available by default"
     );
     for name in ["Write", "Edit", "ApplyPatch"] {
         assert!(!names.iter().any(|t| t == name));

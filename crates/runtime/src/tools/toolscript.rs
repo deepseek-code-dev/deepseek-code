@@ -21,9 +21,10 @@ that can perform pure JS / data-processing tasks or orchestrate real tools with 
 `randomUUID`, `randomBytes`, `createHash` for sha256/sha512/md5), and read-only workspace-sandboxed `fs` / `fs/promises` \
 (`existsSync`, `readFileSync`, `readdirSync`, `statSync`).\n\
 - Does NOT support `npm` or external `node_modules`. For file writes/edits, call an available file editing tool with `await tools.call(name, args)`; \
-for shell commands, use `Bash`.\n\
+for foreground commands use `await tools.call('Bash', {command: '...'})`. For interactive input use top-level Bash with interaction and TaskInput outside the script.\n\
 - `tools.call` resolves to the result as a string and throws when the call fails. Structured results \
 (such as `Read` and `ApplyPatch`) are JSON text for `JSON.parse`. `Read` adds line numbers to its `content`; use `fs.readFileSync` for plain file text.\n\
+- Return only the data you need, not whole tool envelopes. Strings and console logs are shown as text; objects remain JSON.\n\
 - Each `tools.call` runs with the same permissions, hooks, and history records as a direct tool call, and supports \
 sequential, conditional, or `Promise.all` fan-out (mutations still run one at a time). \
 One call's arguments are limited to 32 KiB; split larger patches or file contents across calls.\n\

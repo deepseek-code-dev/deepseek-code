@@ -7,7 +7,9 @@
 //! entry-point limits, such as the delegation depth check.
 use crate::native_engine::provider_manager::ResolvedProvider;
 use crate::db::session_store::{SessionAccess, WorkerDirectory, WorkerPair};
-use crate::runtime::{RuntimePaths, SessionStore};
+use crate::runtime::RuntimePaths;
+#[cfg(test)]
+use crate::runtime::SessionStore;
 use crate::services::{
     agents, background_sessions, subagents, EnvironmentCredentials, ServiceContext,
 };
@@ -256,7 +258,6 @@ pub(crate) async fn prepare_child_session(
         .unwrap_or_else(|| "fork".to_owned());
     let description = describe(&spawn.description, &spawn.prompt);
 
-    let sessions = SessionStore::new(context.db.clone());
     // A directory child is created in its prepared workspace so its durable
     // `conversations.workspace_path` is the isolated directory, not the parent.
     // A worktree child necessarily starts in the parent workspace because the
@@ -322,21 +323,26 @@ pub(crate) async fn prepare_child_session(
         None => {
             // Preserve the Agent-tool behavior: the session row keeps the
             // parent's model and an explicit `--model` only changes the launch.
-            let initial = requested_workspace
-                .clone()
-                .unwrap_or_else(|| spawn.parent_workspace.clone());
+            let initial = canonical_directory(
+                requested_workspace
+                    .as_deref()
+                    .unwrap_or(&spawn.parent_workspace),
+            )?;
+            let create = |id: &str| {
+                context.db.create_child_code_session(
+                    &initial,
+                    &config.provider.model.id,
+                    &config.provider.provider.id,
+                    id,
+                    &spawn.parent_session_id,
+                )
+            };
             let child = match spawn.reserved_session_id.as_deref() {
                 Some(id) => {
                     // The host reserved this identity before any side effect. A
                     // retry that finds the row adopts exactly that session
                     // instead of creating a second one.
-                    let initial = canonical_directory(&initial)?;
-                    match sessions.create_with_id(
-                        &initial,
-                        &config.provider.model.id,
-                        &config.provider.provider.id,
-                        id,
-                    ) {
+                    match create(id) {
                         Ok(_) => {
                             crate::services::permission_authority::record_user(
                                 &context.db,
@@ -377,11 +383,7 @@ pub(crate) async fn prepare_child_session(
                     }
                 }
                 None => {
-                    let child = sessions.create(
-                        &initial,
-                        &config.provider.model.id,
-                        &config.provider.provider.id,
-                    )?;
+                    let child = create(&uuid::Uuid::new_v4().to_string())?.id().to_owned();
                     crate::services::permission_authority::record_user(
                         &context.db,
                         &child,
@@ -1285,6 +1287,55 @@ mod tests {
         for mode in ["ask", "auto", "plan", "accept-edits"] {
             assert!(!has(mode, true), "{mode}");
         }
+    }
+
+    #[tokio::test]
+    async fn delegation_keeps_the_interactive_parents_missing_folder_exclusion() -> Result<()> {
+        use crate::db::session_store::{ProjectEdit, Projects};
+        let temp = tempfile::tempdir()?;
+        let data = temp.path().join("data");
+        let root = temp.path().join("project");
+        let gone = temp.path().join("gone");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(&gone)?;
+        let context = service_context(&data);
+        let db = &context.db;
+        let new_id = || uuid::Uuid::new_v4().to_string();
+        let first = db.create_code_session(&root, "fixture", "fixture", &new_id())?;
+        let project = first.code_selection()?.0.project_id.unwrap();
+        let folders = [&root, &gone].map(|p| {
+            dunce::canonicalize(p)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        });
+        db.edit_project(
+            &project,
+            &ProjectEdit {
+                folders: Some(folders.to_vec()),
+                ..Default::default()
+            },
+        )?;
+        db.trust_project(&project, &folders)?;
+        std::fs::remove_dir(&gone)?;
+        let parent = db.create_interactive_code_session(&root, "fixture", "fixture", &new_id())?;
+        for reserved in [None, Some(new_id())] {
+            let mut request = spawn(&data, parent.id(), "inspect");
+            request.parent_workspace = root.clone();
+            request.workspace = ChildWorkspace::Directory(root.clone());
+            request.reserved_session_id = reserved;
+            request.executable_override = Some(quiet_executable());
+            let config = ChildLaunchConfig {
+                provider: provider(),
+                permission_mode: "bypass".into(),
+            };
+            let handle = spawn_child_session(config, request).await?;
+            let (child, metadata) = db.resume_code(&handle.session_id)?;
+            assert_eq!(metadata.project_id.as_ref(), Some(&project));
+            assert_eq!(child.excluded_project_folders()?, [folders[1].clone()]);
+        }
+        assert_eq!(db.projects()?[0].folders.len(), 2);
+        Ok(())
     }
 
     #[tokio::test]

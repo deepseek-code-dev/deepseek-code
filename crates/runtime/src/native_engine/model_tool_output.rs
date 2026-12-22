@@ -426,6 +426,9 @@ fn render_with_spans(
     if name == "ToolLoad" {
         return tool_load_content(output).unwrap_or_else(|| output.into());
     }
+    if name == "ToolScript" {
+        return toolscript_model_content(output).unwrap_or_else(|| output.into());
+    }
     if matches!(name, "cua_js" | "cua_js_reset") {
         return cua_js_model_content(output).unwrap_or_else(|| output.into());
     }
@@ -1121,6 +1124,55 @@ fn file_edit_model_content(output: &str) -> Option<String> {
         if !rendered.trim().is_empty() {
             lines.push(format!("LSP diagnostics: {rendered}"));
         }
+    }
+    Some(finish_model_text(prefix, lines.join("\n"), suffix))
+}
+
+/// Only unwrap completed foreground jobs. Running handles and failure receipts
+/// are protocols of their own; leave them and the stored transcript intact.
+fn toolscript_model_content(output: &str) -> Option<String> {
+    let (prefix, fields, suffix) = split_json_object_output(output)?;
+    if fields.get("status")? != "completed"
+        || fields.get("termination")? != "script_completed"
+        || !fields.get("error")?.is_null()
+    {
+        return None;
+    }
+    let result = fields.get("result")?.as_object()?;
+    let mut lines = Vec::new();
+    for (key, label) in [
+        ("calls_failed", "failed"),
+        ("calls_cancelled", "cancelled"),
+        ("abandoned_calls", "abandoned"),
+    ] {
+        let count = result.get(key)?.as_u64()?;
+        if count > 0 {
+            lines.push(format!("Nested calls {label}: {count}"));
+        }
+    }
+    let logs = result.get("logs")?.as_str()?;
+    if !logs.is_empty() {
+        lines.push(logs.trim_end_matches('\n').to_owned());
+    }
+    match result.get("value")? {
+        Value::String(text) => {
+            // tools.call returns a string. Only recognize the patch receipt,
+            // not arbitrary JSON with a user-defined `content` field.
+            let patch = text.starts_with('{')
+                && text.contains("\"changes_truncated\"")
+                && split_json_object_output(text).is_some_and(|(_, p, _)| {
+                    p.get("applied").is_some_and(Value::is_array)
+                        && p.get("unrestored").is_some_and(Value::is_array)
+                        && p.get("changes").is_some_and(Value::is_array)
+                });
+            lines.push(if patch {
+                apply_patch_model_content(text)?
+            } else {
+                text.clone()
+            });
+        }
+        Value::Null if !logs.is_empty() => {}
+        value => lines.push(value.to_string()),
     }
     Some(finish_model_text(prefix, lines.join("\n"), suffix))
 }
@@ -2018,6 +2070,21 @@ mod tests {
     use super::super::*;
     use super::*;
     use crate::tools::bash_process::ShellCapture;
+
+    #[test]
+    fn toolscript_unwraps_only_successful_jobs_and_preserves_custom_values() {
+        let mut job = json!({"status":"completed","termination":"script_completed","error":null,
+            "result":{"logs":"log\n","value":"one\ntwo","calls_failed":1,
+                "calls_cancelled":0,"abandoned_calls":0}});
+        let view = |job: &Value| render("ToolScript", &format!("{job}\nhook"), None);
+        assert_eq!(view(&job), "Nested calls failed: 1\nlog\none\ntwo\nhook");
+        job["result"]["value"] = json!({"content":"hello","extra":42});
+        assert!(view(&job).contains(&job["result"]["value"].to_string()));
+        for status in ["failed", "running", "cancelled"] {
+            job["status"] = json!(status);
+            assert_eq!(view(&job), format!("{job}\nhook"));
+        }
+    }
 
     #[test]
     fn send_message_omits_echoes_only_from_model_receipts() {

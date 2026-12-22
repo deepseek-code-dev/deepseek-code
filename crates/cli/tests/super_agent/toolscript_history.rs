@@ -151,6 +151,17 @@ async fn cli_toolscript_repeated_calls_keep_history_across_model_rounds_and_reop
         json!({"permissions":{"deny":["Write"]}}).to_string(),
     )
     .unwrap();
+    // Exercise an explicit on-demand override, including the load record.
+    use deepseek_code_core::services::customization::{self, ToolLoading};
+    let mut settings = customization::load(&data).unwrap();
+    settings.tool_loading.insert(
+        "ToolScript".into(),
+        ToolLoading {
+            enabled: false,
+            on_demand: true,
+        },
+    );
+    customization::save(&data, &settings, &[]).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_dcl"));
     cmd.args(["--print", "--output-format", "stream-json", "--data-dir"])
         .arg(&data)
@@ -247,9 +258,6 @@ async fn cli_toolscript_repeated_calls_keep_history_across_model_rounds_and_reop
         "ToolScript schema missing from the request after ToolLoad"
     );
     assert_eq!(jobs.len(), 2, "both model ToolScript calls must run");
-    for result in &results[1..] {
-        assert_eq!(result["status"], "completed", "{result}");
-    }
     let parents: Vec<_> = rows
         .iter()
         .filter(|row| row["name"] == "ToolScript")
@@ -277,7 +285,11 @@ async fn cli_toolscript_repeated_calls_keep_history_across_model_rounds_and_reop
         let parent_result: Value =
             serde_json::from_str(parent["output"].as_str().unwrap()).unwrap();
         assert_eq!(parent["is_error"], false);
-        assert_eq!(parent_result, results[round]);
+        assert_eq!(parent_result["status"], "completed");
+        let view = results[round].as_str().unwrap();
+        assert!(view.contains("failed: 1"), "{view}");
+        assert!(view.contains(&parent_result["result"]["value"].to_string()), "{view}");
+        assert!(!view.contains("peak_concurrency"));
         assert_eq!(
             parent_result["result"]["value"]["tag"],
             format!("ROUND_{round}")

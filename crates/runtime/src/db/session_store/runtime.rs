@@ -1,5 +1,5 @@
 //! Resolve the same project and history for interactive hosts, SDKs and workers.
-use super::{CreateOptions, ProjectSelection, SessionDb, SessionWrite, Stores};
+use super::{lifecycle::Launch, CreateOptions, ProjectSelection, SessionDb, SessionWrite, Stores};
 use crate::db::{conversation_repo::ConversationRow, project_repo};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, OptionalExtension};
@@ -14,7 +14,18 @@ impl Stores {
         provider: &str,
         id: &str,
     ) -> Result<SessionDb> {
-        self.create_code(workspace, model, provider, id, false)
+        self.create_code(workspace, model, provider, id, Launch::Strict)
+    }
+
+    pub(crate) fn create_child_code_session(
+        &self,
+        workspace: &Path,
+        model: &str,
+        provider: &str,
+        id: &str,
+        parent: &str,
+    ) -> Result<SessionDb> {
+        self.create_code(workspace, model, provider, id, Launch::Child(parent))
     }
 
     /// Only a new interactive session may omit missing, saved secondary roots.
@@ -26,7 +37,7 @@ impl Stores {
         provider: &str,
         id: &str,
     ) -> Result<SessionDb> {
-        self.create_code(workspace, model, provider, id, true)
+        self.create_code(workspace, model, provider, id, Launch::Interactive)
     }
 
     fn create_code(
@@ -35,7 +46,7 @@ impl Stores {
         model: &str,
         provider: &str,
         id: &str,
-        interactive: bool,
+        launch: Launch<'_>,
     ) -> Result<SessionDb> {
         let id = uuid::Uuid::parse_str(id)
             .context("Session ID must be a UUID")?
@@ -55,7 +66,7 @@ impl Stores {
                 title: Some("CLI session".into()),
                 ..Default::default()
             },
-            interactive,
+            launch,
         )
     }
 
@@ -457,6 +468,16 @@ mod inspection_tests {
             Ok(())
         };
         check(&session)?;
+        let child = || {
+            f.stores.create_child_code_session(
+                &f.project,
+                "model",
+                "provider",
+                &new_id(),
+                session.id(),
+            )
+        };
+        check(&child()?)?;
         check(&f.stores.resume_code(session.id())?.0)?;
         check(&session.branch(&new_id(), Branch::Clear)?)?;
         session.enqueue_cli_input(crate::services::input_queue::QueueOrigin::User, "hello")?;
@@ -465,6 +486,7 @@ mod inspection_tests {
         assert_eq!(f.stores.projects()?[0].folders.len(), 3);
         std::fs::create_dir(&docs)?;
         check(&session)?;
+        check(&child()?)?;
         assert!(create()?.excluded_project_folders()?.is_empty());
         std::fs::remove_dir(&docs)?;
         std::fs::write(&docs, "not a directory")?;

@@ -388,7 +388,7 @@ impl ToolLoopExecutor {
                 json!({
                     "task_id": start.id,
                     "status": "running",
-                    "message": "ToolScript is running in the background. To read its paged output, load TaskGet with ToolLoad (names: [\"TaskGet\"]), then call TaskGet with block:true to wait; TaskStop stops it.",
+                    "message": "ToolScript is running in the background. TaskGet reads paged output; TaskStop stops it.",
                 })
                 .to_string(),
                 false,
@@ -422,7 +422,7 @@ impl ToolLoopExecutor {
                     json!({
                         "task_id": start.id,
                         "status": state.status,
-                        "message": "ToolScript is still running. To read its paged output, load TaskGet with ToolLoad (names: [\"TaskGet\"]); TaskStop stops it.",
+                        "message": "ToolScript is still running. TaskGet reads paged output; TaskStop stops it.",
                     })
                     .to_string(),
                     false,

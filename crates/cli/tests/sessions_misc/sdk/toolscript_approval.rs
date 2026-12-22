@@ -236,7 +236,7 @@ async fn sdk_toolscript_approval_allow_and_deny_keep_input_and_history() {
             "{result}"
         );
         let requests = server.fixture.requests.lock().unwrap();
-        assert!(!requests[0]["tools"]
+        assert!(requests[0]["tools"]
             .as_array()
             .unwrap()
             .iter()
