@@ -200,6 +200,7 @@ pub(super) struct BashCoachingState {
     missing_path_pending: bool,
     masked_failure_pending: bool,
     rustup_notice_sent: bool,
+    display_notice_sent: bool,
     redundant_cd_cooldown: usize,
     foreground_sleep_cooldown: usize,
     inline_python_count: usize,
@@ -242,6 +243,15 @@ impl BashCoachingState {
         let Ok(value) = serde_json::from_str::<Value>(error) else { return };
         self.missing_path_pending |= crate::tools::background_shell::missing_path(&value, command);
         let Some(stderr) = value["stderr"].as_str() else { return };
+        if !self.display_notice_sent
+            && stderr.lines().any(|line| {
+                (line.contains("Gtk-WARNING") && line.contains("cannot open display:"))
+                    || line.starts_with("qt.qpa.xcb: could not connect to display")
+            })
+        {
+            self.display_notice_sent = true;
+            output.push_str("\n<system-reminder>The GUI could not connect to the display. Prefer a non-GUI check or verify the intended local desktop session before retrying. Do not guess DISPLAY or bypass access controls. Check which later steps were skipped before repeating anything.</system-reminder>");
+        }
         if !self.rustup_notice_sent
             && stderr.lines().any(|line| {
                 line.starts_with("error: rustup could not choose a version of ")
@@ -719,6 +729,22 @@ mod bash_coaching_tests {
         tools: true,
         shell: true,
     };
+
+    #[test]
+    fn display_coaching_uses_failed_stderr_once_without_echoing_the_address() {
+        let mut state = BashCoachingState::default();
+        let gtk = "(zenity:123): Gtk-WARNING **: 09:34:17.577: cannot open display: private:1";
+        let mut notice = |stderr: &str| {
+            let mut out = String::new();
+            let error = json!({"stderr":stderr, "stdout":gtk});
+            state.append_missing_command_notice(&error.to_string(), "zenity", None, &mut out);
+            out
+        };
+        assert!(notice("Permission denied").is_empty());
+        let hint = notice(gtk);
+        assert!(hint.contains("non-GUI") && !hint.contains("private"));
+        assert!(notice(gtk).is_empty());
+    }
 
     #[test]
     fn sudo_rg_coaching_is_distinct_from_missing_external_rg() {

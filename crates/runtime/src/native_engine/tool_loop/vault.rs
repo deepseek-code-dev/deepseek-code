@@ -3,6 +3,10 @@ use super::*;
 use crate::permissions::PermissionMode;
 use deepseek_code_vault::{valid_name, Vault};
 
+const WORKER_NOTICE: &str = "<system-reminder>For this turn only: Vault is unavailable on this worker; lock state unknown. Skip dc-vault, credential references and unlock requests. Continue independent work.</system-reminder>";
+const WAIT_NOTICE: &str = "<system-reminder>This turn lacks Vault authorization. Skip dc-vault, credential references and unlock requests. Vault-dependent work requires a new direct local foreground request. Continue independent work.</system-reminder>";
+const FRONTEND_NOTICE: &str = "<system-reminder>This is a local foreground turn. Earlier Vault route restrictions were turn-specific. This does not grant permission or confirm an unlock. Follow the usual Vault checks.</system-reminder>";
+
 // A shell script mentioning the builtin need not run it. Leave substitutions,
 // pipelines, redirections, conditional commands and external launches to Brush.
 fn direct_query(command: &str) -> bool {
@@ -130,6 +134,39 @@ impl ToolLoopExecutor {
 
     pub(super) fn on_vaultless_worker(&self) -> bool {
         !self.vault_frontend && self.vault_context_fault() == Fault::VaultWorker
+    }
+
+    /// A route is a fact about this turn, not the session. Replay old notices
+    /// at their original anchors; announce the current route again after a cut.
+    pub(super) fn vault_route_reminder(&mut self) -> Option<String> {
+        let notice = if self.vault_waits_for_user {
+            WAIT_NOTICE
+        } else if self.vault_frontend {
+            FRONTEND_NOTICE
+        } else if self.on_vaultless_worker() {
+            WORKER_NOTICE
+        } else {
+            return None;
+        };
+        let current = (self.context_boundary(), notice);
+        if self.vault_route_notice.as_ref() == Some(&current) {
+            return None;
+        }
+        let previous = self.vault_route_notice.replace(current);
+        if notice == FRONTEND_NOTICE {
+            let last = previous.map(|(_, text)| text).or_else(|| {
+                self.turn_context
+                    .iter()
+                    .rev()
+                    .flat_map(|entry| entry.blocks.iter().rev())
+                    .map(String::as_str)
+                    .find(|&text| matches!(text, WORKER_NOTICE | WAIT_NOTICE | FRONTEND_NOTICE))
+            });
+            if !matches!(last, Some(WORKER_NOTICE | WAIT_NOTICE)) {
+                return None;
+            }
+        }
+        Some(notice.into())
     }
 
     pub(super) fn vault_context_fault(&self) -> Fault {
@@ -352,10 +389,21 @@ mod tests {
         let query = json!({"command":"dc-vault list mockalias --json", "shell":"brush"});
         ex.apply_reasoning_prompt();
         let prompt = ex.prepare_request()?.system_prompt.unwrap();
-        assert!(prompt.contains("Vault is unavailable on this worker; lock state unknown"));
-        assert!(prompt.contains("Skip dc-vault"));
+        assert!(!prompt.contains("Vault is unavailable on this worker"));
+        assert!(prompt.contains("skip dc-vault, credential references and unlock requests"));
         assert!(prompt.contains("Restore reversible prerequisites"));
         assert!(prompt.contains("never blindly replay"));
+        ex.messages = vec![json!({"role":"user", "id":"first", "content":"check"})];
+        let mut live = ex.build_openai_messages()?;
+        ex.anchor_reminders(ex.turn_start_anchor(), live.len());
+        let notice = ex.vault_route_reminder().unwrap();
+        assert!(notice.contains("Vault is unavailable on this worker; lock state unknown"));
+        assert!(notice.contains("Skip dc-vault"));
+        ex.push_openai_reminder(&mut live, notice);
+        assert!(ex.vault_route_reminder().is_none());
+        ex.context_boundary_id = Some("cut".into());
+        assert_eq!(ex.vault_route_reminder().as_deref(), Some(WORKER_NOTICE));
+        ex.context_boundary_id = None;
         ex.remind_vault_guide("Bash", &query);
         assert!(ex.pending_tool_load_reminders.is_empty());
         let denial = ex.recovery_denial("Bash", &query, "first").unwrap();
@@ -371,17 +419,62 @@ mod tests {
         let next = ex.recovery_reminder(1, &[], &[])?.unwrap();
         assert!(next.contains("Do not ask for another unlock") && !next.contains("/vault"));
         ex.vault_frontend = true;
+        ex.vault_route_notice = None;
         ex.apply_reasoning_prompt();
-        assert!(!ex.execution_policy.contains("unavailable on this worker"));
+        assert_eq!(
+            ex.prepare_request()?.system_prompt.as_deref(),
+            Some(prompt.as_str())
+        );
+        ex.messages
+            .push(json!({"role":"assistant", "content":"done"}));
+        ex.messages
+            .push(json!({"role":"user", "id":"second", "content":"resume"}));
+        let resumed = ex.build_openai_messages()?;
+        assert_eq!(
+            serde_json::to_vec(&resumed[..live.len()])?,
+            serde_json::to_vec(&live)?
+        );
+        assert_eq!(ex.vault_route_reminder().as_deref(), Some(FRONTEND_NOTICE));
+        assert!(ex.vault_route_reminder().is_none());
         ex.vault_frontend = false;
         ex.conv_id = Some("different-session".into());
         ex.apply_reasoning_prompt();
-        assert!(!ex.execution_policy.contains("unavailable on this worker"));
+        assert_eq!(ex.prepare_request()?.system_prompt, Some(prompt));
+        assert!(ex.vault_route_reminder().is_none());
         assert_eq!(ex.vault_context_fault(), Fault::VaultContext);
         ex.recovery = Default::default();
         ex.turn_context.clear();
         let missing = ex.recovery_denial("Bash", &query, "missing").unwrap();
         assert!(missing.contains("VAULT_CONTEXT_UNAVAILABLE") && !missing.contains("worker"));
+        Ok(())
+    }
+
+    #[test]
+    fn vault_route_replays_anthropic_notice_without_claiming_an_unlock() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (mut ex, _rx, _) = auto_permission_tests::executor(root.path(), "http://127.0.0.1:1");
+        ex.vault_frontend = true;
+        assert!(ex.vault_route_reminder().is_none());
+        ex.messages = vec![json!({"role":"user", "id":"first", "content":"check"})];
+        let mut live = ex.build_anthropic_messages()?;
+        ex.anchor_reminders(ex.turn_start_anchor(), live.len());
+        ex.push_anthropic_reminder(&mut live, WORKER_NOTICE.into());
+        ex.turn_context =
+            crate::services::turn_context::load(&root.path().join("data"), "auto-session")?;
+        ex.vault_route_notice = None;
+        assert_eq!(
+            serde_json::to_vec(&ex.build_anthropic_messages()?)?,
+            serde_json::to_vec(&live)?
+        );
+        let notice = ex.vault_route_reminder().unwrap();
+        assert!(notice.contains("does not grant permission or confirm an unlock"));
+        ex.push_anthropic_reminder(&mut live, notice);
+        ex.vault_route_notice = None;
+        assert!(ex.vault_route_reminder().is_none());
+        ex.vault_frontend = false;
+        ex.vault_waits_for_user = true;
+        assert_eq!(ex.vault_route_reminder().as_deref(), Some(WAIT_NOTICE));
+        assert!(ex.vault_route_reminder().is_none());
         Ok(())
     }
 
@@ -399,7 +492,7 @@ mod tests {
         executor.vault_waits_for_user = true;
         assert!(matches!(guard(&executor), Some(Fault::VaultTurn)));
         let denied = executor.recovery_denial("Bash", &query, "call").unwrap();
-        assert!(denied.contains("is unlocked"), "{denied}");
+        assert!(denied.contains("direct local foreground"), "{denied}");
         executor.vault_waits_for_user = false;
         executor.recovery = Default::default();
         executor.vault_frontend = true;

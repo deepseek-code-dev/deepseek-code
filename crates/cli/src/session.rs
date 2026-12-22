@@ -328,6 +328,12 @@ pub(crate) enum TurnOrigin<'a> {
 }
 
 impl<'a> TurnOrigin<'a> {
+    fn permits_local_vault(self, explicit_local_input: bool, retry: bool) -> bool {
+        // A typed queue row or App wrapper is not proof of terminal ownership.
+        // A compaction retry can already contain steers from other producers.
+        explicit_local_input && !retry && matches!(self, Self::User(_))
+    }
+
     fn has_app_claim(self) -> bool {
         matches!(self, Self::App(_, identity) if !identity["claim"].is_null())
     }
@@ -3339,6 +3345,10 @@ impl Session {
         compaction_gate: &deepseek_code_core::services::compaction::AutoCompactionGate,
     ) -> Result<()> {
         let hook_wake = origin == TurnOrigin::HookWake;
+        let from_user = origin.permits_local_vault(
+            self.local_vault_input,
+            completion.admitted_message.is_some(),
+        );
         let content = match origin {
             TurnOrigin::Queue(_, content) => Some(content),
             _ => self.sdk_content.as_ref(),
@@ -3492,7 +3502,6 @@ impl Session {
             && self.sdk_permissions.is_none()
             && self.remote_relay().is_none()
             && Self::local_vault(&self.paths);
-        let from_user = self.local_vault_input && matches!(origin.source(), TurnOrigin::User(_));
         self.engine.set_vault_frontend(vault && from_user);
         self.engine.set_vault_waits_for_user(vault && !from_user);
         chat_request.context_boundary = context_boundary;

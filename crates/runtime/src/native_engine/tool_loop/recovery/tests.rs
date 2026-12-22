@@ -321,6 +321,45 @@ async fn blocked_actions_do_not_run_and_merge_once_without_untrusted_text() -> R
 }
 
 #[tokio::test]
+async fn vault_steer_cannot_inherit_or_grant_foreground_access() -> Result<()> {
+    use crate::services::input_queue::QueueOrigin;
+    let dir = tempfile::tempdir()?;
+    let paths = crate::runtime::RuntimePaths::new(dir.path().join("queue"))?;
+    let store = crate::runtime::SessionStore::new(paths.open_database()?);
+    let id = store.create(dir.path(), "model", "provider")?;
+    let shard = store.db.open_session(&id)?;
+    let owner = Arc::new(std::sync::Mutex::new(shard.delivery_owner()?));
+    let (mut ex, _rx, manager) = auto_permission_tests::executor(dir.path(), "http://127.0.0.1:1");
+    manager.set_mode(PermissionMode::BypassPermissions);
+    ex.turn_delivery = Arc::downgrade(&owner);
+    ex.goal_db = Some(store.db.clone());
+    ex.conv_id = Some(id);
+    ex.vault_frontend = true;
+    let query = json!({"command":"dc-vault list demo --json", "shell":"brush"});
+    shard.enqueue_cli_input(QueueOrigin::TaskNotification, "task completed")?;
+    assert_eq!(ex.deliver_queued_inputs(true).await?.len(), 1);
+    assert!(ex.vault_for_call("Bash", &query, Some("before")).is_some());
+    for iteration in 1..=2 {
+        shard.enqueue_cli_input(QueueOrigin::User, "continue")?;
+        let inputs = ex.deliver_queued_inputs(true).await?;
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].prompt_origin.as_deref(), Some("typed"));
+        assert!(ex.vault_for_call("Bash", &query, Some("after")).is_none());
+        let denied = ex.recovery_denial("Bash", &query, "after").unwrap();
+        assert!(denied.contains("VAULT_NEEDS_USER_MESSAGE"), "{denied}");
+        assert!(!denied.contains("did not start") && !denied.contains("unlocked"));
+        let hint = ex.recovery_reminder(iteration, &inputs, &[])?.unwrap();
+        assert!(
+            hint.contains("mid-turn") && hint.contains("terminal is idle"),
+            "{hint}"
+        );
+        assert!(hint.contains("Do not request an unlock"));
+        assert!(!hint.contains("send any message"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn vault_status_with_access_reports_locked_without_a_recovery_notice() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (ex, _rx, manager) = auto_permission_tests::executor(dir.path(), "http://127.0.0.1:1");

@@ -932,7 +932,7 @@ impl QueryEngine {
         self.vault_frontend
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
-    /// The Vault is unlocked, but the user did not start this turn.
+    /// The local frontend is available but this input lacks foreground authorization.
     pub fn set_vault_waits_for_user(&self, waits: bool) {
         self.vault_waits_for_user
             .store(waits, std::sync::atomic::Ordering::Relaxed);

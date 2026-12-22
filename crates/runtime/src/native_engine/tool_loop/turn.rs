@@ -385,6 +385,22 @@ impl ToolLoopExecutor {
         })
     }
 
+    // A steer can come from another producer even when marked `typed`. Never
+    // lend it this turn's capability. A host task result is not a new request.
+    fn restrict_vault_after_input(
+        &mut self,
+        inputs: &[crate::services::input_queue::DeliveredInput],
+    ) {
+        if self.vault_frontend
+            && inputs
+                .iter()
+                .any(|input| input.prompt_origin.as_deref() != Some("task_notification"))
+        {
+            self.vault_frontend = false;
+            self.vault_waits_for_user = true;
+        }
+    }
+
     /// Messages queued during the turn; only read after tool results, so a
     /// final answer is never interrupted.
     pub(super) async fn deliver_queued_inputs(
@@ -401,6 +417,7 @@ impl ToolLoopExecutor {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .poll_turn(false, 8)?;
+        self.restrict_vault_after_input(&inputs);
         for input in &inputs {
             // Live appends skip the history reload that normally collects typed
             // inputs for acknowledgement after the next successful model call.
@@ -465,6 +482,7 @@ impl ToolLoopExecutor {
         } else {
             Vec::new()
         };
+        self.restrict_vault_after_input(&messages);
         self.message_deliveries += messages.len();
         Ok(messages)
     }
@@ -838,11 +856,9 @@ impl ToolLoopExecutor {
              A dialog neither requires asking the user again nor grants more authority. Never bypass permissions or denials.\n\
              - Authorization covers the requested action, not just one tool call. Restore reversible prerequisites (open the app, focus the intended window) yourself. If a tool confirms it stopped before submission with no other side effect, continue without asking again when the target and scope are unchanged and tool and skill rules allow it. Respect cancellation. If submission is uncertain, verify read-only; never blindly replay it.\n\
              - Use credentials for authorized work without printing them. Omit or mask secrets in URLs, log excerpts, tool output and replies; filter before display.\n\
+             - When the host reports a worker without Vault access for this turn, skip dc-vault, credential references and unlock requests. Leave credential-dependent steps to an authorized local foreground turn. Never request plaintext secrets.\n\
              - For explanation-only requests, inspect read-only. Do not change or restart services just to answer a question.",
         );
-        if self.on_vaultless_worker() {
-            policy.push_str("\n- Vault is unavailable on this worker; lock state unknown. Skip dc-vault, credential references and unlock requests. Leave credential-dependent steps to an authorized local foreground turn. Never request plaintext secrets; continue independent work.");
-        }
         let confirm = self.permission_host_available
             && matches!(mode, AskPermissions | AcceptEdits | PlanMode);
         if matches!(mode, Auto | BypassPermissions) {

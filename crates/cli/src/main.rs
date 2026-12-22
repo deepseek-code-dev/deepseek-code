@@ -1854,6 +1854,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
         input.as_mut().unwrap().set_commands(skill_commands::catalog(&skills));
         input.as_ref().unwrap().set_history(repl::prompt_history(&session)?);
         let mut composer = terminal::prompt::Composer::default();
+        let mut local_vault_draft = false;
         let mut background_refresh = tokio::time::interval(std::time::Duration::from_secs(1));
         // /loop prompts: interval, prompt and when each runs next.
         let mut loops: Vec<(std::time::Duration, String, std::time::Instant)> = Vec::new();
@@ -2572,10 +2573,12 @@ async fn run(cli: &mut Cli) -> Result<()> {
             fn input_origin(scheduled: bool, text: &str) -> TurnOrigin<'_> {
                 if scheduled { TurnOrigin::Scheduled } else { TurnOrigin::User(text) }
             }
+            let local_line = !scheduled && !remote.is_connected()
+                && matches!(action, worker_frontend::ActionOrigin::Explicit(_))
+                && input.as_ref().is_some_and(|reader| !reader.is_fixture())
+                && io::stdin().is_terminal() && io::stderr().is_terminal();
             if vault_panel::is_command(&line) {
-                if line.trim() != "/vault" || scheduled || composer.is_pending() || remote.is_connected()
-                    || !matches!(action, worker_frontend::ActionOrigin::Explicit(_))
-                    || input.as_ref().is_none_or(|reader| reader.is_fixture())
+                if line.trim() != "/vault" || composer.is_pending() || !local_line
                 {
                     command_eprintln!("{}", vault_panel::LOCAL_ONLY);
                 } else if worker_frontend::Shutdown::dispatch(action).is_ok() {
@@ -2587,14 +2590,13 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 }
                 continue;
             }
+            // A direct /end must not authorize a queued or remote draft.
+            local_vault_draft = local_line && (!composer.is_pending() || local_vault_draft);
             let submission = prompt_submission(scheduled, read_only_missing, &mut composer, line);
             use terminal::prompt::Input;
             if matches!(&submission, Input::Prompt(p) | Input::Command(p) if !p.trim().is_empty()) {
                 idle_compaction.cancel_or_drain(&session, &paths, input.as_ref());
-                if !scheduled && !read_only_missing && !remote.is_connected()
-                    && matches!(action, worker_frontend::ActionOrigin::Explicit(_))
-                    && input.as_ref().is_some_and(|reader| !reader.is_fixture())
-                {
+                if local_vault_draft && !read_only_missing {
                     session.local_vault_input = true;
                     session.attach_vault_frontend();
                 }

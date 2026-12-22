@@ -241,6 +241,10 @@ impl ToolLoopExecutor {
             {
                 conversation_messages = request_messages.clone();
             }
+            if let Some(reminder) = self.vault_route_reminder() {
+                self.push_anthropic_reminder(&mut request_messages, reminder);
+                conversation_messages = request_messages.clone();
+            }
             if let Some(role) = self.role_after_compaction()? {
                 self.push_anthropic_reminder(&mut request_messages, role);
                 conversation_messages = request_messages.clone();

@@ -48,7 +48,7 @@ impl Fault {
             Self::VaultLocked => "The local Vault is locked.",
             Self::VaultContext => "No authorized foreground Vault capability for this call; lock state unknown.",
             Self::VaultWorker => "This turn runs in a worker without the terminal's Vault capability; lock state unknown.",
-            Self::VaultTurn => "The Vault is unlocked, but the user did not start this turn (a finished task or a schedule did), so it cannot use the Vault.",
+            Self::VaultTurn => "Vault requires a direct local foreground request. Queued messages, mid-turn input and automatic continuations do not carry that authorization.",
             Self::OutcomeUnknown | Self::OriginChecked => self.guidance(),
             Self::BrowserBusy => "A Browser controller is busy.",
             Self::RepeatedEdit => "Unchanged Edit retry blocked. Correct the arguments or use another available editing method.",
@@ -63,7 +63,7 @@ impl Fault {
             Self::VaultLocked => "Ask the user to unlock /vault locally before retrying. Stop Vault-dependent operations and wait for the user. Do not create a temporary Vault or run unrelated diagnostics. Never request plaintext credentials or switch shells to bypass the lock.",
             Self::VaultWorker => "This worker cannot use the Vault. Stop credential-dependent operations until an authorized local foreground turn. Do not retry, request an unlock, bypass permissions or ask for secrets. Continue independent work.",
             Self::VaultContext => "Stop Vault-dependent operations and wait for the user. If the user already unlocked, report the access problem without asking again. Otherwise have them check /vault once in the same local terminal and submit a direct prompt. Do not bypass permissions, create a temporary Vault or ask for secrets.",
-            Self::VaultTurn => "Do not ask the user to unlock the Vault: it is unlocked. Finish the work that does not need it, then ask the user to send any message here, such as \"continue\"; the Vault works in that turn. Do not create a temporary Vault, run unrelated diagnostics or ask for secrets.",
+            Self::VaultTurn => "Stop Vault-dependent work. Once the local terminal is idle, ask the user to submit the request directly as a new foreground turn, not while work is running. Do not request an unlock, bypass permissions or ask for secrets. Continue independent work.",
             Self::OutcomeUnknown => "Bound-page origin check failed. Do not resubmit. Only Browser({\"code\":\"return await page.evaluate(() => location.origin)\",\"ensure_page\":false}) is allowed; omit task_id, state and args (args:{} is also safe). If unavailable, stop and report the unknown outcome.",
             Self::OriginChecked => "Bound-page origin checked. The business result is still unknown. Do not resubmit. In the next response verify the result read-only on the same task, without credentials, full URLs or page state.",
             Self::BrowserBusy => "The Browser controller is busy. Check the existing task and wait for its owner; do not force a restart or replay a submission.",
@@ -657,7 +657,7 @@ impl ToolLoopExecutor {
             if previous.contains(fault) {
                 continue;
             }
-            let text = if fault.is_vault_context() {
+            let text = if fault.is_vault_context() || *fault == Fault::VaultTurn {
                 format!("{}\n{}", fault.reason(), advice(fault))
             } else if *fault == Fault::Ssh {
                 let Some(hint) = self.route_hint(Route::Ssh, tools) else {

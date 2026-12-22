@@ -693,6 +693,18 @@ async fn tool_loop_prefix(api: &'static str, automatic: bool) {
             );
         }
     }
+    if api == "openai" && automatic {
+        let read_result = |body: &Value| {
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["role"] == "tool" && row["tool_call_id"] == READ_ID)
+                .unwrap()["content"]
+                .clone()
+        };
+        assert_eq!(read_result(main), read_result(summary));
+    }
     let main_names = names(main);
     let compact_names = names(summary);
     assert!(
