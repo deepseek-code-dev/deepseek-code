@@ -25,6 +25,14 @@ pub(crate) fn plain(line: &str) -> Cow<'_, str> {
     }
 }
 
+// Shared by complete command folding and byte-limited shell previews.
+pub(crate) fn maven_shade(line: &str) -> bool {
+    static SHADE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\[INFO\] Including [\w.-]+:[\w.:-]+ in the shaded jar\.$").unwrap()
+    });
+    line.starts_with("[INFO] Including ") && SHADE.is_match(line)
+}
+
 pub(crate) fn kind(raw: &str) -> Option<(&'static str, &'static str)> {
     static CRATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[\w-]+ v[0-9]+\.").unwrap());
     static BAR: LazyLock<Regex> = LazyLock::new(|| {
@@ -37,6 +45,9 @@ pub(crate) fn kind(raw: &str) -> Option<(&'static str, &'static str)> {
     });
     let plain = plain(raw);
     let line = plain.trim();
+    if maven_shade(line) {
+        return Some(("Maven", "shade"));
+    }
     // Rust also prints a bare `|` in diagnostic gutters. A lone ASCII
     // spinner is only identifiable as a redraw (CR), not a regular log line.
     if matches!(line, "|" | "-" | "\\" | "/") && !raw.ends_with('\r') {

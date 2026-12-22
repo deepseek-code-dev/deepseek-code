@@ -217,6 +217,7 @@ fn run_exec_role(args: &[OsString]) -> i32 {
     stop_with_children();
     let mut pipefail = true;
     let mut report = false;
+    let mut cwd_output = None;
     let mut command: Option<String> = None;
     let mut i = 0;
     // A shim that a system shell runs: one command, with its arguments as they are.
@@ -231,6 +232,11 @@ fn run_exec_role(args: &[OsString]) -> i32 {
     while i < args.len() {
         let arg = args[i].to_string_lossy();
         match arg.as_ref() {
+            "--cwd-output" if i + 1 < args.len() => {
+                cwd_output = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+                continue;
+            }
             "-o" => {
                 if let Some(opt) = args.get(i + 1).and_then(|v| v.to_str()) {
                     if opt == "pipefail" {
@@ -307,6 +313,12 @@ fn run_exec_role(args: &[OsString]) -> i32 {
             match shell.run_dash_c_command(script).await {
                 Ok(res) => {
                     let exited = res.is_exit();
+                    if let Some(path) = cwd_output.filter(|_| !exited) {
+                        use std::io::Write;
+                        if let Ok(mut file) = std::fs::File::create_new(path) {
+                            let _ = writeln!(file, "{}", shell.working_dir().display());
+                        }
+                    }
                     let code = vault_builtin::exit_code(&shell, res);
                     if report && !exited {
                         no_match::encode(code, no_match::reason(&shell))

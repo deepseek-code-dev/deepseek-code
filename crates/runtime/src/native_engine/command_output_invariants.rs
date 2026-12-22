@@ -137,6 +137,29 @@ fn bash_build_progress_keeps_three_suites_diagnostics_and_full_spill() {
 }
 
 #[test]
+fn bash_build_progress_truncated_maven_keeps_diagnostics_and_capture_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    let row = "[\x1b[34mINFO\x1b[m] Including org.example:lib:jar:1.2.3 in the shaded jar.\n";
+    let log = format!(
+        "{}[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0\n{}[ERROR] missing dependency\n{}[INFO] BUILD FAILURE\n",
+        row.repeat(30), "[WARNING] overlapping classes\n".repeat(700), row.repeat(200)
+    );
+    let (view, off) = render_capture(dir.path(), [log.as_bytes(), b""], 100_000, 18_000, 1);
+    assert!(off.contains("Including org.example"));
+    for marker in [
+        "Maven \"shade\"",
+        "Stdout is incomplete",
+        "Tests run: 5",
+        "missing dependency",
+        "BUILD FAILURE",
+        "Saved tool result",
+    ] {
+        assert!(view.contains(marker), "{marker}: {view}");
+    }
+    assert!(view.len() <= MODEL_TOOL_OUTPUT_BYTES);
+}
+
+#[test]
 fn bash_build_progress_capture_gap_keeps_hidden_result_and_real_error_line_numbers() {
     let dir = tempfile::tempdir().unwrap();
     let compile: String = (0..500)

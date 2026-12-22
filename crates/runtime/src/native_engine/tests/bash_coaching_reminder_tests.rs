@@ -186,6 +186,55 @@ async fn run_turn_with(
 }
 
 #[tokio::test]
+async fn turn_writes_reach_both_protocols_only_after_success() {
+    crate::config::OrchestrationConfig::init_global().unwrap();
+    fn respond(format: &str, index: usize) -> String {
+        let call = match index {
+            0 => Some((
+                "Edit",
+                json!({"file_path":"missing.txt","old_string":"x","new_string":"y"}),
+            )),
+            1 => Some(("ToolLoad", json!({"names":["ApplyPatch"]}))),
+            2 => Some(("Write", json!({"file_path":"written.txt","content":"x"}))),
+            3 => Some((
+                "ApplyPatch",
+                json!({"patch":"*** Begin Patch\n*** Add File: added.txt\n+y\n*** End Patch"}),
+            )),
+            _ => None,
+        };
+        scripted(
+            format,
+            call.map(|(name, input)| (format!("write-{index}"), name, input.to_string())),
+        )
+    }
+    for format in ["openai", "anthropic"] {
+        let requests = run_turn(format, "Make the requested edits", respond).await;
+        assert_eq!(requests.len(), 5);
+        for (index, request) in requests.iter().enumerate() {
+            let (results, reminders) = tool_results_and_reminders(format, request);
+            let marker = "Direct file writes this turn";
+            assert!(!results.iter().any(|result| result.contains(marker)));
+            let paths = reminders
+                .iter()
+                .filter(|text| text.contains(marker))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                paths.len(),
+                index.saturating_sub(2),
+                "{format}: {reminders:?} {results:?}"
+            );
+            assert!(!paths.iter().any(|text| text.contains("missing.txt")));
+            if index >= 3 {
+                assert!(paths[0].contains("written.txt"));
+            }
+            if index == 4 {
+                assert!(paths[1].contains("added.txt"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn bash_coaching_is_a_separate_reminder_on_both_protocols() {
     crate::config::OrchestrationConfig::init_global().unwrap();
     for format in ["openai", "anthropic"] {

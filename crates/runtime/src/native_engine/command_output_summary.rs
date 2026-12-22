@@ -44,6 +44,8 @@ pub(super) fn build_body(text: &str, budget: usize) -> (String, SourceSpans) {
             || line.starts_with("warning[")
             || line.starts_with("npm ERR!")
             || line.starts_with("npm error")
+            || line.starts_with("[ERROR]")
+            || line.starts_with("Caused by:")
             || line == "failures:"
             || line.contains("panicked at")
             || line.starts_with("assertion `")
@@ -51,6 +53,9 @@ pub(super) fn build_body(text: &str, budget: usize) -> (String, SourceSpans) {
                 && !line.is_empty()
                 && (row.starts_with(char::is_whitespace) || line.contains(" |"));
         let status = line.starts_with("test result:")
+            || line.starts_with("[INFO] Tests run:")
+            || line.starts_with("Tests run:")
+            || matches!(line, "[INFO] BUILD SUCCESS" | "[INFO] BUILD FAILURE")
             || line.starts_with("running ")
                 && (line.ends_with(" tests") || line.ends_with(" test"))
             || line.contains("FAILED")

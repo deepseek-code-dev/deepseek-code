@@ -55,6 +55,7 @@ impl ToolLoopExecutor {
             shell_redundant_cd: Arc::default(),
             bash_coaching: BashCoachingState::default(),
             recovery: Default::default(),
+            turn_writes: Default::default(),
             todo_reminder: TodoReminderState::default(),
             shell_cwd_batch: Arc::new(std::sync::Mutex::new(None)),
             system_prompt,

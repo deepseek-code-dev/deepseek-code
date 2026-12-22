@@ -732,7 +732,12 @@ impl ToolLoopExecutor {
                     crate::tools::repositories::after_command(
                         root,
                         tool_input["command"].as_str().unwrap_or_default(),
-                        std::path::Path::new(value["cwd"].as_str().unwrap_or(cwd)),
+                        std::path::Path::new(
+                            value["cwd"]
+                                .as_str()
+                                .or_else(|| value["start_cwd"].as_str())
+                                .unwrap_or(cwd),
+                        ),
                     );
                 }
                 if let Some(ctx) = &brush_mcp_handle {
@@ -765,7 +770,7 @@ impl ToolLoopExecutor {
                 }
             }
         }
-        if foreground_bash && result.is_ok() {
+        if foreground_bash && tool_input["cwd"].is_null() && result.is_ok() {
             self.shell_cwd_needs_report
                 .store(false, std::sync::atomic::Ordering::Release);
         }

@@ -646,6 +646,9 @@ fn render_with_spans(
             parts.push("Command failed".into());
         }
         fields.remove("success");
+        if let Some(Value::String(start)) = fields.remove("start_cwd") {
+            parts.push(format!("start_cwd: {start}"));
+        }
         // A foreground shell reports its directory on first call, change, reset,
         // or after resume/compaction, above stdout.
         let cwd_changed = fields.remove("cwd_changed") == Some(Value::Bool(true));

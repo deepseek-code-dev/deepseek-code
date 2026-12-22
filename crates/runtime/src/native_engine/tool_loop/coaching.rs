@@ -653,7 +653,7 @@ pub(super) fn extract_switched_cwd(raw_output: &str) -> Option<String> {
 
 pub(super) fn build_cwd_switch_reminder(cwd: &str) -> String {
     format!(
-        "<system-reminder>\nThe current working directory has been switched to: {cwd} and has taken effect for subsequent foreground Bash calls. Do not repeat `cd` into it. Note: background Bash tasks (`run_in_background: true`) still start in the workspace root.\n</system-reminder>"
+        "<system-reminder>\nThe current working directory has been switched to: {cwd} and has taken effect for subsequent foreground Bash calls. Do not repeat `cd` into it. Background Bash tasks default to the workspace root. Set `cwd` for a one-off override.\n</system-reminder>"
     )
 }
 

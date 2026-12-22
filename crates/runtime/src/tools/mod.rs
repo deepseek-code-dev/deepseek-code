@@ -305,6 +305,7 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {
                     "command": { "description": "Supply the script in the syntax of the selected shell.", "type": "string" },
+                    "cwd": { "description": "Start only this call in an existing directory inside the workspace (absolute or relative to its root). Does not read or update the saved foreground directory.", "type": "string", "minLength": 1 },
                     "force": { "description": "Skip search, test and incremental diff folding (e.g. for full review). Capture and preview limits still apply; read the saved output for omitted bytes.", "type": "boolean" },
                     "timeout": { "description": "Allow 1–600000 ms for a foreground wait (default 120000 ms; uploads and downloads move to the background after 30000 ms) or 1–86400000 ms for a background run (unlimited by default).", "type": "number", "minimum": 1, "maximum": 86400000 },
                     "description": { "description": SCRIPT_LABEL_DESCRIPTION, "type": "string" },
@@ -1386,6 +1387,77 @@ fn pure_shell_read_or_search_detection_cases() {
 
 #[cfg(all(test, unix))]
 #[tokio::test]
+async fn bash_one_off_cwd_is_scoped_and_does_not_commit_to_the_batch() {
+    crate::config::OrchestrationConfig::init_global().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("workspace");
+    let front = root.join("front");
+    let back = root.join("back end");
+    fs::create_dir_all(&front).unwrap();
+    fs::create_dir(&back).unwrap();
+    std::os::unix::fs::symlink(temp.path(), root.join("outside")).unwrap();
+    let state = root.join("saved");
+    fs::write(&state, front.to_str().unwrap()).unwrap();
+    let workspace = root.to_str().unwrap();
+    for (shell, dir) in [("brush", "back end"), ("bash", back.to_str().unwrap())] {
+        let input = serde_json::json!({
+            "command":"pwd -P && cd ..", "shell":shell, "cwd":dir,
+            "__cwd_state":state, "__cwd_start":front, "__cwd_defer_persist":true
+        });
+        let result = tool_bash_async(input, workspace).await.unwrap();
+        assert_eq!(result["success"], true, "{result}");
+        assert_eq!(
+            result["stdout"].as_str().unwrap().trim(),
+            back.to_str().unwrap()
+        );
+        assert_eq!(result["start_cwd"], serde_json::json!(back));
+        assert!(result.get("__cwd_commit").is_none());
+        assert!(result.get("cwd_changed").is_none());
+    }
+    for dir in ["", "..", "missing", "outside", "saved"] {
+        let input = serde_json::json!({"command":"pwd", "cwd":dir});
+        assert!(tool_bash_async(input, workspace).await.is_err(), "{dir}");
+    }
+    let input = serde_json::json!({"command":"false", "__cwd_state":state});
+    let failed = tool_bash_async(input, workspace).await.unwrap();
+    assert_eq!(failed["success"], false);
+    assert_eq!(failed["start_cwd"], serde_json::json!(front));
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn bash_one_off_cwd_overrides_background_workspace_default() {
+    crate::config::OrchestrationConfig::init_global().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let session = uuid::Uuid::new_v4().to_string();
+    fs::create_dir(root.join("backend")).unwrap();
+    let input = serde_json::json!({
+        "command":"pwd -P", "cwd":"backend", "run_in_background":true, "shell":"bash"
+    });
+    let task = background_shell::scope(
+        Some((root.clone(), session.clone())),
+        tool_bash_async(input, root.to_str().unwrap()),
+    )
+    .await
+    .unwrap();
+    let result = tasks::execute_for_session_async(
+        "TaskOutput",
+        serde_json::json!({"task_id":task["task_id"]}),
+        &root,
+        &session,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(
+        result["stdout"].as_str().unwrap().trim(),
+        root.join("backend").to_str().unwrap()
+    );
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
 async fn bash_keeps_its_directory_and_resets_outside_the_project() {
     crate::config::OrchestrationConfig::init_global().unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -2047,10 +2119,42 @@ fn monitor_input(mut input: serde_json::Value) -> Result<serde_json::Value> {
     Ok(input)
 }
 
+pub(crate) fn bash_call_directory(input: &serde_json::Value, cwd: &str) -> Result<Option<String>> {
+    let Some(value) = input.get("cwd").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let path = value
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| anyhow!("Bash cwd must be a nonempty directory path"))?;
+    let root = dunce::canonicalize(cwd)?;
+    let dir = dunce::canonicalize(root.join(path))
+        .map_err(|error| anyhow!("Cannot resolve Bash cwd {path}: {error}"))?;
+    anyhow::ensure!(
+        dir.starts_with(&root) && is_shell_cwd_allowed(&dir, cwd),
+        "Bash cwd is outside the workspace: {path}"
+    );
+    anyhow::ensure!(dir.is_dir(), "Bash cwd is not a directory: {path}");
+    Ok(Some(
+        dir.into_os_string()
+            .into_string()
+            .map_err(|_| anyhow!("Bash cwd is not a UTF-8 path"))?,
+    ))
+}
+
 pub(crate) async fn tool_bash_async(
-    input: serde_json::Value,
+    mut input: serde_json::Value,
     cwd: &str,
 ) -> Result<serde_json::Value> {
+    let one_off = bash_call_directory(&input, cwd)?;
+    if one_off.is_some() {
+        // Neither a parallel batch snapshot nor a saved cd may override a one-off call.
+        if let Some(fields) = input.as_object_mut() {
+            fields.remove("__cwd_state");
+            fields.remove("__cwd_start");
+        }
+    }
+    let cwd = one_off.as_deref().unwrap_or(cwd);
     let command = input["command"]
         .as_str()
         .ok_or_else(|| anyhow!("command required"))?;
@@ -2211,6 +2315,9 @@ pub(crate) async fn tool_bash_async(
     // it with `shell_path` and report the same fallback.
     let display_shell = requested_shell.as_deref().unwrap_or(actual_shell);
     let annotate = |mut result: serde_json::Value| {
+        if let Some(dir) = &one_off {
+            result["start_cwd"] = serde_json::json!(dir);
+        }
         // Built-in `brush` runs in-process and has no external executable path.
         if shell_type != "brush" {
             result["shell_path"] = serde_json::json!(shell);
@@ -2414,7 +2521,7 @@ pub(crate) async fn tool_bash_async(
             }
         }
         }
-        mark_redundant_cd(command, &safe_cwd, cwd_state.is_some(), &mut result);
+        annotate_shell_directory(command, &safe_cwd, cwd_state.is_some(), &mut result);
         return Ok(result);
     }
     if resolved.wsl.is_some()
@@ -2584,7 +2691,7 @@ pub(crate) async fn tool_bash_async(
                 && (powershell
                     || cmd_shell
                     || (flag == "-c"
-                        && matches!(shell_name.as_str(), "bash" | "sh" | "zsh" | "wsl")))
+                        && matches!(shell_name.as_str(), "bash" | "brush" | "sh" | "zsh" | "wsl")))
         });
     let saved_cwd = |state: &PathBuf| {
         fs::read_to_string(state)
@@ -2678,6 +2785,12 @@ pub(crate) async fn tool_bash_async(
         )
     });
     let command = match &cwd_capture {
+        // Let Brush report its final directory without appending a script
+        // footer that would overwrite its no-match status.
+        Some(capture) if brush_role_arg.is_some() => {
+            cmd.arg("--cwd-output").arg(&capture.0);
+            command
+        }
         // Each call writes its ending directory to a per-call temp file so
         // concurrent read-only foreground calls never truncate the shared state.
         // A command that exits early leaves the temp file unwritten and keeps
@@ -2972,19 +3085,21 @@ pub(crate) async fn tool_bash_async(
                 }
             }
         }
-        mark_redundant_cd(&raw_command, &safe_cwd, cwd_state.is_some(), &mut result);
+        annotate_shell_directory(&raw_command, &safe_cwd, cwd_state.is_some(), &mut result);
         Ok(result)
     }
 }
 
-/// Marks an engine-run result whose command began with `cd` into the shell's
-/// current directory; see [`REDUNDANT_CD_FIELD`].
-fn mark_redundant_cd(
+/// Keep the launch directory distinct from the directory saved after `cd`.
+fn annotate_shell_directory(
     raw_command: &str,
     safe_cwd: &str,
     has_cwd_state: bool,
     result: &mut serde_json::Value,
 ) {
+    if result["success"] == false && result.get("no_failure").is_none() {
+        result["start_cwd"] = serde_json::json!(safe_cwd);
+    }
     if has_cwd_state && has_redundant_leading_cd(raw_command, safe_cwd) {
         if let Some(object) = result.as_object_mut() {
             object.insert(REDUNDANT_CD_FIELD.to_owned(), serde_json::json!(safe_cwd));

@@ -2,9 +2,23 @@
 use anyhow::Result;
 use std::path::Path;
 
-pub(crate) const MISSING_PATH_NOTICE: &str = "Check relative paths: foreground Bash calls keep the foreground working directory, but explicit background calls start at the workspace root. If needed, run `pwd` first or `cd` within the command.";
+pub(crate) const MISSING_PATH_NOTICE: &str = "Check relative paths: foreground Bash calls keep their directory; explicit background calls default to the workspace root. Use `cwd` relative to the workspace root for a one-off call, or `cd` to switch directories.";
 
 pub(crate) fn missing_path(output: &serde_json::Value, command: &str) -> bool {
+    // Maven sends reactor errors to stdout, including when launched after exports.
+    if command.split_whitespace().any(|word| {
+        matches!(
+            word.rsplit(['/', '\\']).next(),
+            Some("mvn" | "mvnw" | "mvn.cmd" | "mvnw.cmd")
+        )
+    }) && ["stdout", "stderr"].iter().any(|key| {
+        output[*key].as_str().is_some_and(|text| {
+            text.contains("Could not find the selected project in the reactor:")
+                || text.contains("there is no POM in this directory")
+        })
+    }) {
+        return true;
+    }
     let Some(stderr) = output["stderr"].as_str() else {
         return false;
     };
@@ -425,6 +439,22 @@ mod tests {
             assert!(!text.contains(diagnostic) && !text.contains(stderr));
             assert!(text.ends_with("</task-notification>"));
         }
+    }
+
+    #[test]
+    fn maven_directory_notice_checks_both_streams() {
+        let output = serde_json::json!({"stdout":"[ERROR] Could not find the selected project in the reactor: backend"});
+        assert!(missing_path(
+            &output,
+            "export JAVA_HOME=/jdk && mvn -pl backend test"
+        ));
+        assert!(!missing_path(&output, "cat build.log"));
+        let output = serde_json::json!({"stderr":"[ERROR] there is no POM in this directory (/tmp)"});
+        assert!(missing_path(&output, "./mvnw test"));
+        assert!(!missing_path(
+            &serde_json::json!({"stdout":"BUILD FAILURE"}),
+            "mvn test"
+        ));
     }
 
     #[test]

@@ -3464,6 +3464,85 @@ async fn responses_resume_preserves_answer_reminder_and_followup_tool_prefix() {
 }
 
 #[tokio::test]
+async fn responses_scoped_bash_and_turn_writes_distinguish_existing_work() {
+    let root = tempfile::tempdir().unwrap();
+    for dir in ["frontend", "backend"] {
+        std::fs::create_dir(root.path().join(dir)).unwrap();
+        std::fs::write(root.path().join(dir).join("name.txt"), dir).unwrap();
+    }
+    let server = ResponsesServer::scripted(|step| match step {
+        1 => responses_tool_call("switch", "Bash", json!({"command":"cd frontend"})),
+        2 => responses_tool_call(
+            "once",
+            "Bash",
+            json!({"command":"cat name.txt","cwd":"backend"}),
+        ),
+        3 => responses_tool_call("saved", "Bash", json!({"command":"cat name.txt"})),
+        4 => responses_tool_call("read", "Read", json!({"file_path":"backend/name.txt"})),
+        5 => responses_tool_call(
+            "edit",
+            "Edit",
+            json!({"file_path":"backend/name.txt","old_string":"backend","new_string":"edited"}),
+        ),
+        _ => responses_text("Done"),
+    })
+    .await;
+    write_responses_provider(root.path(), &server.url);
+    let mut client = Client::start_configured(
+        root.path(),
+        &[
+            "--permission-mode",
+            "bypass",
+            "--provider",
+            "responses-fixture",
+            "--model",
+            "fixture-model",
+        ],
+    );
+    client
+        .send(user("Inspect both projects and edit only the backend"))
+        .await;
+    let result = client.result().await;
+    assert_eq!(result["is_error"], false, "{result}");
+    assert!(client.finish().await.0.success());
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 6);
+    let bash = requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "Bash")
+        .unwrap();
+    assert!(bash["parameters"]["properties"]["cwd"].is_object());
+    let sent = requests[5]["input"].as_array().unwrap();
+    let outputs: Vec<_> = sent
+        .iter()
+        .filter(|item| item["type"] == "function_call_output")
+        .map(|item| item["output"].as_str().unwrap())
+        .collect();
+    assert_eq!(outputs.len(), 5);
+    assert!(outputs[1].trim_end().ends_with("backend"), "{outputs:?}");
+    assert_eq!(outputs[2].trim(), "frontend", "{outputs:?}");
+    let receipt = sent
+        .iter()
+        .map(Value::to_string)
+        .find(|text| text.contains("Direct file writes this turn"))
+        .unwrap();
+    assert!(
+        receipt.contains("backend") && !receipt.contains("frontend"),
+        "{receipt}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("backend/name.txt")).unwrap(),
+        "edited"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("frontend/name.txt")).unwrap(),
+        "frontend"
+    );
+}
+
+#[tokio::test]
 async fn responses_compact_outputs_survive_resume() {
     let root = tempfile::tempdir().unwrap();
     let path = "repeated-search-fixture.txt";

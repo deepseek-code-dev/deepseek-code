@@ -67,6 +67,7 @@ mod shell_cwd;
 mod streaming;
 mod todo_reminder;
 mod turn;
+mod turn_writes;
 mod vault;
 mod web_fetch_batch;
 mod web_page;
@@ -257,6 +258,7 @@ pub struct ToolLoopExecutor {
     bash_coaching: BashCoachingState,
     /// Host observations survive context cuts, but never grant tool access.
     recovery: recovery::Recovery,
+    turn_writes: turn_writes::TurnWrites,
     /// Tracks tool-calling turns since the last `TodoWrite` so an ephemeral
     /// `<system-reminder>` can prompt the model when saved todos go stale.
     todo_reminder: TodoReminderState,

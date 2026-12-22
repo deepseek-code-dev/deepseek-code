@@ -556,6 +556,12 @@ impl ToolLoopExecutor {
     }
 
     pub(super) fn recovery_cwd(&self, name: &str, input: &Value) -> String {
+        if name == "Bash" && !input["cwd"].is_null() {
+            return crate::tools::bash_call_directory(input, self.get_workspace_cwd())
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| self.get_workspace_cwd().to_owned());
+        }
         if is_foreground_bash_call(name, input) {
             self.shell_result_cwd()
         } else {

@@ -432,6 +432,7 @@ impl ToolLoopExecutor {
     }
 
     pub async fn execute(&mut self) -> Result<(String, Option<String>)> {
+        self.turn_writes = Default::default();
         let result = self.execute_inner().await;
         if let Err(error) = &result {
             // Startup can fail before execute_scoped emits any events. Always

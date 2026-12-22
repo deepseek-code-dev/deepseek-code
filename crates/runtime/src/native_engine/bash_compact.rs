@@ -1,5 +1,5 @@
 //! Lossy model view of one complete Bash stream. Never used for the saved output.
-use crate::performance::command_lines::build_progress::{kind, plain, records};
+use crate::performance::command_lines::build_progress::{kind, maven_shade, plain, records};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -10,6 +10,7 @@ enum Output {
     Node,
     Pytest,
     Maven,
+    Startup,
     Gradle,
     Go,
     Docker,
@@ -21,7 +22,21 @@ fn command_kind(command: &str) -> Option<Output> {
     static SIMPLE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"^(?:[^'"`$;&|<>#()\\\r\n]|'[^'\r\n]*'|"[^"`$\\\r\n]*")+$"#).unwrap()
     });
+    // Allow a Maven invocation after directory/JDK setup, but never infer the
+    // tool from an arbitrary command list or from text inside a quoted string.
+    static MAVEN_SETUP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r#"^(?:(?:cd[ \t]+|export[ \t]+(?:JAVA_HOME|PATH)=)"#,
+            r#"(?:[\w./:$~+-]+|'[\w./:$~+ -]+'|"[\w./:$~+ -]+")"#,
+            r#"[ \t]*&&[ \t]*)+((?:[\w./-]*/)?mvnw?(?:\.cmd)?(?:[ \t]+.*)?)$"#
+        ))
+        .unwrap()
+    });
     let command = command.trim();
+    let command = MAVEN_SETUP
+        .captures(command)
+        .and_then(|c| c.get(1))
+        .map_or(command, |m| m.as_str());
     if !SIMPLE.is_match(command) {
         return None;
     }
@@ -44,7 +59,10 @@ fn command_kind(command: &str) -> Option<Output> {
         }
         ("pytest" | "py.test", _) => Output::Pytest,
         ("python" | "python3", "-m") if words.next()? == "pytest" => Output::Pytest,
-        ("mvn" | "mvnw", _) => Output::Maven,
+        ("mvn" | "mvnw" | "mvn.cmd" | "mvnw.cmd", _) => Output::Maven,
+        ("java", _) | ("docker", "logs") | ("kubectl", "logs") => Output::Startup,
+        ("docker", "compose") if words.clone().next() == Some("logs") => Output::Startup,
+        ("tail", _) if command.ends_with(".log") => Output::Startup,
         ("gradle" | "gradlew", _) => Output::Gradle,
         ("go", "test" | "build") => Output::Go,
         ("docker", "build" | "pull") => Output::Docker,
@@ -126,6 +144,21 @@ fn search_matches(text: &str) -> Option<String> {
     (out.len() < text.len()).then_some(out)
 }
 
+// Only fold known framework initialization chatter. Keep application messages,
+// profiles, bound addresses, readiness and shutdown evidence verbatim.
+fn startup(line: &str) -> bool {
+    static INIT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:\S+\s+\|\s+)?(?:\d{4}-\d\d-\d\d[T ]\S+\s+)?(?:\[INFO\]|INFO)\s+",
+            r"(?:.*?\s+:\s+)?(?:Starting service \[Tomcat\]|Starting Servlet engine: \[Apache Tomcat/[^\]]+\]|",
+            r"Initializing Spring embedded WebApplicationContext|Root WebApplicationContext: initialization completed in \d+ ms|",
+            r"Bootstrapping Spring Data \S+ repositories in \w+ mode\.|Finished Spring Data repository scanning in \d+ ms\. Found \d+ \S+ repository interfaces?\.|",
+            r"HikariPool-\d+ - Start(?:ing\.\.\.| completed\.))$"
+        )).unwrap()
+    });
+    INIT.is_match(line)
+}
+
 // Whitelist routine rows instead of extracting just the first error and last
 // summary: arbitrary intervening lines may be part of a diagnostic.
 fn routine(tool: Output, raw: &str, line: &str) -> Option<&'static str> {
@@ -144,6 +177,20 @@ fn routine(tool: Output, raw: &str, line: &str) -> Option<&'static str> {
         )
         .unwrap()
     });
+    static MAVEN_PHASE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^\[INFO\](?: --- [\w.:-]+ \([\w.-]+\) @ [\w.-]+ ---|",
+            r" Copying \d+ resources?(?: from \S+ to \S+)?| Nothing to compile - all classes are up to date\.?|",
+            r" -{10,}| T E S T S)?$"
+        )).unwrap()
+    });
+    static MAVEN_SUITE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^\[INFO\] (?:Running [\w.$]+|Tests run: [1-9]\d*, Failures: 0, Errors: 0, Skipped: 0",
+            r"(?:,| --) Time elapsed: [\d.,]+ s(?:ec)? -{1,2} in [\w.$]+)$"
+        ))
+        .unwrap()
+    });
     static GRADLE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^> Task :[\w:.-]+(?: UP-TO-DATE| FROM-CACHE| NO-SOURCE)?$").unwrap()
     });
@@ -156,6 +203,10 @@ fn routine(tool: Output, raw: &str, line: &str) -> Option<&'static str> {
         )
         .unwrap()
     });
+    // The exact passing Surefire record itself contains "Errors: 0".
+    if tool == Output::Maven && MAVEN_SUITE.is_match(line) {
+        return Some("Maven suite");
+    }
     if DIAGNOSTIC.is_match(line) {
         return None;
     }
@@ -165,6 +216,8 @@ fn routine(tool: Output, raw: &str, line: &str) -> Option<&'static str> {
         Output::Pytest if PY.is_match(line) => Some("passed"),
         Output::Go if GO.is_match(line) => Some("passed"),
         Output::Maven if MAVEN.is_match(line) => Some("downloads"),
+        Output::Maven if maven_shade(line) || MAVEN_PHASE.is_match(line) => Some("Maven phase"),
+        Output::Startup | Output::Maven | Output::Gradle if startup(line) => Some("startup"),
         Output::Gradle if GRADLE.is_match(line) => Some("tasks"),
         Output::Docker if DOCKER.is_match(line) => Some("layers"),
         Output::Cargo | Output::Node => match (tool, kind(raw)?) {
@@ -255,6 +308,18 @@ fn test_count(tool: Output, line: &str) -> Option<usize> {
     }
 }
 
+// Surefire repeats class counts in a module footer. Never add them up. Only
+// collapse suites immediately before a literal Results block with a count.
+fn maven_results(rest: &str) -> bool {
+    let mut lines = records(rest)
+        .map(plain)
+        .filter(|s| !matches!(s.trim(), "" | "[INFO]"));
+    lines.next().is_some_and(|s| s.trim() == "[INFO] Results:")
+        && lines
+            .next()
+            .is_some_and(|s| test_count(Output::Maven, s.trim()).is_some_and(|n| n > 0))
+}
+
 fn build(tool: Output, text: &str) -> Option<String> {
     let mut out = String::new();
     let mut counts = None;
@@ -282,7 +347,7 @@ fn build(tool: Output, text: &str) -> Option<String> {
             count += 1;
         }
         let original = &text[start..offset];
-        if count > 1 {
+        if count > 1 && (label != "Maven suite" || maven_results(&text[offset..])) {
             let marker = format!("[{count} {label} rows]\n");
             if marker.len() < original.len() {
                 out.push_str(&marker);
@@ -390,6 +455,92 @@ mod tests {
                 "{cmd}: {result}"
             );
             assert!(compact(cmd, &text, true, false).is_none());
+        }
+    }
+
+    #[test]
+    fn maven_preserves_module_totals_without_counting_suites_twice() {
+        let suites = concat!(
+            "[INFO] Running pkg.One\r\n",
+            "[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0 -- Time elapsed: 0.3 s -- in pkg.One\r\n",
+            "[INFO] Running pkg.Two\r\n",
+            "[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.02 s - in pkg.Two\r\n"
+        );
+        let footer = concat!(
+            "[INFO] \r\n[INFO] Results:\r\n[INFO]\r\n",
+            "[\x1b[32mINFO\x1b[m] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0\r\n"
+        );
+        let raw = format!("{suites}{footer}{suites}{footer}[INFO] BUILD SUCCESS");
+        let view = compact("./mvnw verify", &raw, false, true).unwrap();
+        assert_eq!(
+            view,
+            format!(
+                "[4 Maven suite rows]\n{footer}[4 Maven suite rows]\n{footer}[INFO] BUILD SUCCESS"
+            )
+        );
+        assert!(compact("mvn test", suites, false, true).is_none());
+        assert!(compact("mvn test", &raw, true, false).is_none());
+    }
+
+    #[test]
+    fn maven_shade_after_jdk_setup_is_not_a_general_command_list() {
+        let cmd = r#"cd /work/app && export JAVA_HOME=/opt/jdk-21 && export PATH="$JAVA_HOME/bin:$PATH" && mvn -o -pl api package"#;
+        let row = "[\x1b[34mINFO\x1b[m] Including org.example:core:jar:1.2.3 in the shaded jar.\n";
+        let raw = format!("{row}{row}[WARNING] overlapping classes\n[INFO] BUILD SUCCESS");
+        assert_eq!(
+            compact(cmd, &raw, false, true).unwrap(),
+            "[2 Maven phase rows]\n[WARNING] overlapping classes\n[INFO] BUILD SUCCESS"
+        );
+        for mixed in [
+            format!("{cmd} && echo ok"),
+            format!("pwd && {cmd}"),
+            format!("{cmd} | cat"),
+        ] {
+            assert!(compact(&mixed, &raw, true, true).is_none());
+        }
+    }
+
+    #[test]
+    fn maven_keeps_build_failure_and_root_cause() {
+        let phases = "[INFO] --- resources:3.3.1:resources (default-resources) @ app ---\n[INFO] Copying 2 resources from src/main/resources to target/classes\n";
+        let failure = concat!(
+            "[WARNING] Invalid profile\n[ERROR] Tests run: 6, Failures: 1, Errors: 0, Skipped: 1\n",
+            "[ERROR] AppTest.start:42 expected: <true> but was: <false>\n",
+            "Caused by: java.net.BindException: Address already in use\n\tat app.Main.run(Main.java:21)\n",
+            "[INFO] BUILD FAILURE\n[ERROR] Failed to execute goal surefire:test"
+        );
+        assert_eq!(
+            compact("mvn test", &format!("{phases}{failure}"), false, true).unwrap(),
+            format!("[2 Maven phase rows]\n{failure}")
+        );
+    }
+
+    #[test]
+    fn startup_preserves_readiness_addresses_and_late_failures() {
+        let init = concat!(
+            "2026-01-01T01:02:03Z  INFO 7 --- [main] o.a.c.core.StandardService : Starting service [Tomcat]\n",
+            "2026-01-01T01:02:03Z  INFO 7 --- [main] o.a.c.core.StandardEngine : Starting Servlet engine: [Apache Tomcat/10.1]\n"
+        );
+        let details = concat!(
+            "INFO Tomcat started on port 8080 (http)\nINFO Started App in 1.7 seconds\n",
+            "INFO custom migration 3\nWARN db unavailable\nERROR Application run failed\n",
+            "Caused by: connection refused\n"
+        );
+        let raw = format!("{init}{details}");
+        for cmd in [
+            "java -jar app.jar",
+            "mvn spring-boot:run",
+            "docker compose logs app",
+            "tail -n 200 app.log",
+        ] {
+            assert_eq!(
+                compact(cmd, &raw, false, true).unwrap(),
+                format!("[2 startup rows]\n{details}")
+            );
+            assert!(compact(cmd, &raw, true, false).is_none());
+        }
+        for cmd in ["cat app.log", "java -jar app.jar | tee app.log"] {
+            assert!(compact(cmd, &raw, true, true).is_none());
         }
     }
 

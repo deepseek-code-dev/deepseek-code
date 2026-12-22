@@ -801,7 +801,7 @@ impl ToolLoopExecutor {
                 let raw = serde_json::from_str::<Value>(output).ok();
                 let dir = raw
                     .as_ref()
-                    .and_then(|v| v["cwd"].as_str())
+                    .and_then(|v| v["cwd"].as_str().or_else(|| v["start_cwd"].as_str()))
                     .map(str::to_owned)
                     .unwrap_or_else(|| self.shell_result_cwd());
                 if let Some(project) =
@@ -914,6 +914,7 @@ impl ToolLoopExecutor {
                 return (output, true);
             }
         };
+        self.turn_writes.observe(tool_name, &value, &self.workspace_cwd);
         if tool_name == "Browser" {
             if let Value::String(text) = value {
                 return (text, false);

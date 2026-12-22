@@ -9,7 +9,7 @@ use super::background_shell;
 use crate::services::shell_settings::{self, ResolvedShell, ShellSettings};
 use std::sync::Mutex;
 
-const BASH_DESCRIPTION: &str = "Run a command in a new process; exports do not persist. Foreground calls normally keep their directory; do not repeat a leading `cd`. Explicit background tasks start at the workspace root, not the foreground cwd. For nested projects, `cd` in each background command.
+const BASH_DESCRIPTION: &str = "Run a command in a new process; exports do not persist. Foreground calls normally keep their directory; do not repeat a leading `cd`. Explicit background tasks default to the workspace root, not the foreground cwd. For nested projects, set `cwd` per call without changing the saved directory.
 
 For local files use `Read`, `Grep`, and `Glob` in parallel; for chained file searches use `rg` if available, never recursive `grep`. Combine dependent steps with `&&` and independent checks with `;` or `&&` in one compound command. Batch independent reads in parallel; fix all errors before re-running.
 
@@ -157,7 +157,7 @@ fn append_execution_note(note: &mut String, shell: &ResolvedShell, host_os: &str
     note.push_str(if name == "fish" {
         " Foreground commands start in the workspace."
     } else {
-        " A foreground call starts in the previous foreground call's directory. It reports `cwd` on the first call, when the directory changes or resets, and once after resume or context compaction; when `cwd` is omitted, assume the last reported directory and do not repeat `cd`. Add a leading `cd` only to change directories, or use `(cd ... && ...)` or `git -C` for a temporary switch. Other tools still resolve relative paths against the primary working directory."
+        " Without an explicit `cwd`, a foreground call starts in the previous foreground call's directory. It reports `cwd` on the first call, when the directory changes or resets, and once after resume or context compaction. `start_cwd` is the launch directory, not a persistent change. Other tools resolve relative paths against the primary working directory."
     });
     if super::pipeline_failure_flag(shell.command_flag, name, shell.wsl.is_some()) {
         note.push_str(" With pipefail enabled, a failing pipeline stage can surface even when the last stage succeeds.");

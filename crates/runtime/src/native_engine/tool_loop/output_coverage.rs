@@ -173,7 +173,7 @@ impl ToolLoopExecutor {
         }
         let root = root?;
         let command = input["command"].as_str()?;
-        let cwd = self.shell_result_cwd();
+        let cwd = self.recovery_cwd("Bash", input);
         if !crate::config::command_output::enabled(Some(root), Path::new(&cwd)) {
             return None;
         }
