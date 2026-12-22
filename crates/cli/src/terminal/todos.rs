@@ -53,6 +53,106 @@ fn items(todos: &[Value]) -> Option<Vec<(String, String)>> {
         .collect()
 }
 
+/// Page zero is the working list. Additional pages show the original order.
+#[derive(Default)]
+pub(crate) struct Preview {
+    page: usize,
+    pages: usize,
+    header: String,
+}
+
+impl Preview {
+    pub(crate) fn click(&mut self, screen: &[String], row: u16) -> bool {
+        if self.header.is_empty()
+            || !screen.get(row as usize).is_some_and(|line| {
+                super::markdown::plain_rendered(line).trim_end() == self.header.trim_end()
+            })
+        {
+            return false;
+        }
+        self.page = (self.page + 1) % (self.pages + 1);
+        true
+    }
+
+    pub(crate) fn render(
+        &mut self,
+        todos: &[(String, String)],
+        width: usize,
+        budget: usize,
+        spacer: bool,
+    ) -> Vec<DisplayLine> {
+        self.header.clear();
+        let capacity = budget.saturating_sub(1);
+        let completed = todos.iter().filter(|(_, s)| s == "completed").count();
+        let summary = capacity.min(12);
+        let overflow = capacity > 0 && todos.len() > summary && completed < todos.len();
+        self.pages = if overflow {
+            todos.len().div_ceil(capacity)
+        } else {
+            0
+        };
+        self.page = self.page.min(self.pages);
+        let mut rows = if !overflow {
+            pinned_rows(todos, width, budget)
+        } else {
+            let current = todos.iter().filter(|(_, s)| s == "in_progress").count();
+            let pending = todos.len() - completed - current;
+            let hint = if self.page == 0 {
+                "click to expand".to_owned()
+            } else if self.page == self.pages {
+                "click to collapse".to_owned()
+            } else {
+                format!("{}/{} · click for next", self.page, self.pages)
+            };
+            let title = format!(
+                "Todos ({completed} completed, {current} in progress, {pending} to do) · {hint}"
+            );
+            self.header = if title.len() > width {
+                clipped(
+                    &format!(
+                        "Todos · {hint} · {completed} done, {} open",
+                        current + pending
+                    ),
+                    width,
+                )
+            } else {
+                title
+            };
+            let mut rows = vec![(self.header.clone(), TextStyle::Accent)];
+            if self.page == 0 {
+                let open = todos
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, s))| s != "completed");
+                let mut items = open.collect::<Vec<_>>();
+                if items.len() > summary {
+                    items.sort_by_key(|(_, (_, s))| s != "in_progress");
+                }
+                rows.extend(
+                    items
+                        .into_iter()
+                        .take(summary)
+                        .map(|(i, item)| item_row(i, item, width)),
+                );
+            } else {
+                rows.extend(
+                    todos
+                        .iter()
+                        .enumerate()
+                        .skip((self.page - 1) * capacity)
+                        .take(capacity)
+                        .map(|(i, item)| item_row(i, item, width)),
+                );
+            }
+            rows
+        };
+        if spacer && !rows.is_empty() && rows.len() < budget {
+            rows.push((String::new(), TextStyle::Plain));
+        }
+        rows
+    }
+}
+
 pub(crate) fn pinned_rows(
     todos: &[(String, String)],
     width: usize,
@@ -69,31 +169,26 @@ pub(crate) fn pinned_rows(
     let pending = todos.len() - completed - current;
     let title = format!("Todos ({completed} completed, {current} in progress, {pending} to do)");
     let mut rows = vec![(clipped(&title, width), TextStyle::Accent)];
-    for (index, (text, status)) in todos.iter().take((budget - 1).min(12)).enumerate() {
-        let (mark, style) = match status.as_str() {
-            "completed" => ("[x]", TextStyle::Muted),
-            "in_progress" => ("[~]", TextStyle::Selected),
-            _ => ("[ ]", TextStyle::Plain),
-        };
-        rows.push((
-            clipped(&format!("{mark}  #{}  {text}", index + 1), width),
-            style,
-        ));
-    }
+    rows.extend(
+        todos
+            .iter()
+            .enumerate()
+            .take(budget - 1)
+            .map(|(i, item)| item_row(i, item, width)),
+    );
     rows
 }
 
-/// The spacer is part of the removable frame, not a todo or a history row.
-pub(crate) fn above_activity(
-    todos: &[(String, String)],
-    width: usize,
-    budget: usize,
-) -> Vec<DisplayLine> {
-    let mut rows = pinned_rows(todos, width, budget);
-    if !rows.is_empty() && rows.len() < budget {
-        rows.push((String::new(), TextStyle::Plain));
-    }
-    rows
+fn item_row(index: usize, (text, status): &(String, String), width: usize) -> DisplayLine {
+    let (mark, style) = match status.as_str() {
+        "completed" => ("[x]", TextStyle::Muted),
+        "in_progress" => ("[~]", TextStyle::Selected),
+        _ => ("[ ]", TextStyle::Plain),
+    };
+    (
+        clipped(&format!("{mark}  #{}  {text}", index + 1), width),
+        style,
+    )
 }
 
 /// Keep the snapshot and its status adjacent in both live and replayed scrollback.
@@ -196,10 +291,14 @@ mod tests {
 
     #[test]
     fn title_and_unfinished_items_use_the_terminal_foreground() {
-        let todos = ["completed", "in_progress", "pending"].map(|status| (status.into(), status.into()));
+        let todos =
+            ["completed", "in_progress", "pending"].map(|status| (status.into(), status.into()));
         let lines = turn_footer(&todos, 80, "done");
         for line in [&lines[0], &lines[2], &lines[3]] {
-            assert!(line.0.iter().all(|span| matches!(span.style, change_view::Style::TerminalDefault)));
+            assert!(line
+                .0
+                .iter()
+                .all(|span| matches!(span.style, change_view::Style::TerminalDefault)));
         }
     }
 

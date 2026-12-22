@@ -138,6 +138,40 @@ fn mock_turn(count: usize, height: u16) {
 }
 
 #[test]
+fn long_todos_expand_page_and_collapse_from_the_live_header() {
+    let mut state = State::new("ask".into());
+    state.todos = (1..=18).map(|n| {
+        let status = match n { 1..=14 => "completed", 15 => "in_progress", _ => "pending" };
+        (format!("item {n}"), status.into())
+    }).collect();
+    let size = (100, 36);
+    let mut frame = Frame { size, top: Some(0), aligned: true, ..Frame::default() };
+    frame.draw_at(&mut state, size).unwrap();
+    let rows = rendered(&frame);
+    let header = rows.iter().position(|s| s.contains("click to expand")).unwrap();
+    assert_eq!(rows[header + 1], "[~]  #15  item 15");
+    assert_eq!(rows[header + 4], "[ ]  #18  item 18");
+    assert!(!state.todo_preview.click(&rows, (header + 1) as u16));
+    assert!(state.todo_preview.click(&rows, header as u16));
+    frame.draw_at(&mut state, size).unwrap();
+    let rows = rendered(&frame);
+    let header = rows.iter().position(|s| s.contains("click to collapse")).unwrap();
+    assert_eq!(rows[header + 14], "[x]  #14  item 14");
+    assert_eq!(rows[header + 18], "[ ]  #18  item 18");
+    assert!(state.todo_preview.click(&rows, header as u16));
+    let small = state.todo_preview.render(&state.todos, 80, 4, true);
+    assert_eq!(small[1].0, "[~]  #15  item 15");
+    let mut screen: Vec<_> = small.into_iter().map(|r| r.0).collect();
+    for page in 1..=6 {
+        assert!(state.todo_preview.click(&screen, 0));
+        screen = state.todo_preview.render(&state.todos, 80, 4, true).into_iter().map(|r| r.0).collect();
+        assert!(screen[3].ends_with(&format!("item {}", page * 3)));
+    }
+    assert!(state.todo_preview.click(&screen, 0));
+    assert!(state.todo_preview.render(&state.todos, 80, 4, true)[0].0.contains("expand"));
+}
+
+#[test]
 fn todos_are_pinned_to_the_running_status_not_appended_to_scrollback() {
     let size = (80, 24);
     let mut frame = Frame { size, top: Some(0), aligned: true, ..Frame::default() };

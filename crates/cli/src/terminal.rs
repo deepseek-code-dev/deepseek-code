@@ -158,7 +158,6 @@ pub fn todo_rows(todos: &[(String, String)], width: usize) -> Vec<(String, bool,
     }
     todos
         .iter()
-        .take(12)
         .map(|(content, status)| {
             let done = status == "completed";
             let marker = if done { "\u{2612}" } else { "\u{2610}" };

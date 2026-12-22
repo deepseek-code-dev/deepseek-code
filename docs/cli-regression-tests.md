@@ -2,6 +2,8 @@
 
 修改 `crates/cli`、`crates/cli-lite`、`crates/core`、`crates/runtime`、`crates/foundation`、`crates/toolscript` 或 `crates/computer-use` 后，agent 必须读取本文，确认改动没有影响其他功能。修改完成的标准不是“新功能能用”，而是下面对应的检查都做过，并如实汇报结果。
 
+**长 Todos**：`cargo test --locked -p deepseek-code-cli --bin dcl -- terminal::live terminal::todos observed_todos`。用 14 项完成、1 项进行中、3 项待办，确认活动行上方首先展示原编号 #15–18，点击 Todos 标题展开，再点收起；矮窗口逐页点击能看到所有项，最后一页再点回到未完成项。核对 Ctrl+T 仍切换整个面板、只读观察和紧凑布局同样可点，结束页脚保留完整清单。
+
 ## 工具请求异常、跨项目操作与耗时
 
 - `cargo test --locked -p deepseek-code-runtime --lib -- tool_json turn_budget_tests request_context::tests`：三种协议下，工具 JSON 字符串外连续 1024 个空白中止整批调用，有限恢复；字符串内空白不变。检查快照的实际发送上限与配置预算分开，未发送时不伪造上限。
