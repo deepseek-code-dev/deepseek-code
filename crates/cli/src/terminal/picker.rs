@@ -212,7 +212,7 @@ pub(crate) fn render_display_line((text, style): &DisplayLine, color: bool) -> S
 /// These idle commands use a relative picker rather than owning an alternate
 /// screen themselves. Subcommands such as `/tasks list` are ordinary output.
 pub(super) fn is_panel_command(command: &str) -> bool {
-    matches!(command, "/tasks" | "/mcp" | "/model" | "/hooks" | "/permissions" | "/rewind" | "/persistent")
+    matches!(command, "/tasks" | "/mcp" | "/model" | "/hooks" | "/permissions" | "/rewind" | "/messages" | "/persistent")
 }
 
 /// Restore the caller's terminal mode even when a picker fails or is cancelled.
@@ -288,6 +288,22 @@ impl Picker<'_> {
             Picked::Entry(index) => Some(index),
             _ => None,
         })
+    }
+
+    /// Remember the visible position, not the unfiltered entry index, when
+    /// reopening a list whose selected row may have just been removed.
+    pub(crate) fn run_with_state(&self, state: &mut PickerState) -> io::Result<Option<usize>> {
+        let mut screen = Screen::default();
+        let Picked::Entry(index) = self.run_keys_with_query(&[], &mut screen, &mut state.query)?
+        else {
+            return Ok(None);
+        };
+        state.selected = self
+            .matching(&state.query)
+            .iter()
+            .position(|&i| i == index)
+            .unwrap_or(0);
+        Ok(Some(index))
     }
 
     /// Like `run`, also returning any of `keys`.

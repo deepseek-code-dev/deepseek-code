@@ -293,6 +293,13 @@ Windows 另跑 `cargo test --locked -p deepseek-code-cli --test worker_sessions 
 4. 模型运行中重复第 1 步：文本进入草稿，同样不发送。
 5. Windows 说明：ConPTY 把粘贴中的换行（U+000A）报成 `VK_RETURN` 加 `CONTROL` 状态，读成按键就是 Ctrl+Enter。`crates/cli/src/terminal/paste_input.rs` 把这种记录还原成粘贴文本；真实按下的 Enter 带 `\r`，不受影响。改动后要在真实 ConPTY 里复测本条和场景 A 第 6 条。
 
+6. `cargo test --locked -p deepseek-code-cli --test worker_sessions -- prompt_submit_stability::large_paste`：在两段指令中间粘贴约 667 KiB 的单行 JSON。确认 Enter 前无请求、原文位于数据目录的 `data/pasted-text/`、请求保留两段指令和引用而非正文。手工再测连续粘贴、运行中草稿、重启和 fork 后用 Read 分段读取；`DEEPSEEK_CODE_PASTE_INLINE_BYTES` 默认 32768，设为 0 强制内联。
+
+7. `cargo test --locked -p deepseek-code-cli --test sessions_misc -- oversized_input_skips legacy_json_reopens`：当前输入和固定开销已超限时不发无效压缩请求；分别从明文历史和已投影的 Responses 边界恢复，连续调用工具和续问，检查模型只收到引用、用户指令和原有加密项，历史原文不变。
+8. `cargo test --locked -p deepseek-code-runtime --lib -- context_search_large_paste repeated_low_yield_cuts`：确认搜索可跨页并拒绝外部引用；连续两次自动压缩后占用仍 ≥90% 且每次释放不足 5% 时，在本轮暂停自动阈值压缩，显式请求不受限。
+
+9. `cargo test --locked -p deepseek-code-cli --test worker_sessions -- prompt_submit_stability::messages`：在临时会话中输入 `/messages`，筛选并取消删除，再用 `/messages largest` 确认删除；检查返回刷新后的原排序列表，Esc 退出，下一轮保留回复但没有已删输入。再按 assistant 筛选并连续删除两条，检查筛选条件保留、无匹配时仍在面板内。`cargo test --locked -p deepseek-code-runtime --lib -- db::session_store::delete_message::tests` 检查备份、压缩边界及并发保护。手工复查 `--yolo` 下默认仍为取消、Esc 退出、`/messages list` 输出 ID、`/messages delete ID` 仍需确认。不在生产会话上试删。
+
 ### A3. 提交提示词时输入框交接无抖动
 
 修改 `crates/cli/src/terminal/editor.rs`、`crates/cli/src/terminal/live.rs`、`crates/cli/src/session.rs` 或 `crates/cli/src/worker_frontend.rs` 的提交/交接渲染逻辑后执行：

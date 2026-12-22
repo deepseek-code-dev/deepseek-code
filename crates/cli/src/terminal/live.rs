@@ -31,7 +31,7 @@ pub enum Action {
     Cancel,
     Detach,
     Resume(String),
-    Draft(String),
+    Draft(super::input::PendingDraft),
     /// Up in an empty input while messages wait: take them back to edit.
     EditQueued,
     /// Ctrl+B during a Bash call: it continues in the background.
@@ -399,43 +399,37 @@ impl Drop for RawGuard {
 }
 #[derive(Default, Clone)]
 struct Draft {
-    pasted: bool,
-    paste_end: usize,
-    paste_start: usize,
+    pastes: super::paste_input::Pastes,
     characters: Vec<char>,
     cursor: usize,
 }
 impl Draft {
-    fn insert_paste(&mut self, text: &str) -> bool {
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        let count = normalized.chars().filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t')).count();
-        if self.characters.len().saturating_add(count) > 32_768 { return false; }
-        self.paste_start = self.cursor;
-        self.insert(&normalized);
-        self.pasted = true;
-        self.paste_end = self.cursor;
-        true
-    }
-    fn insert(&mut self, text: &str) {
-        for ch in text
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .chars()
-            .filter(|ch| !ch.is_control() || *ch == '\n' || *ch == '\t')
-        {
-            if self.characters.len() >= 32_768 {
-                break;
-            }
-            self.characters.insert(self.cursor, ch);
-            self.cursor += 1;
+    fn into_pending(self) -> super::input::PendingDraft {
+        super::input::PendingDraft {
+            text: self.characters.into_iter().collect(),
+            cursor: Some(self.cursor),
+            pastes: self.pastes,
         }
     }
+    fn insert_paste(&mut self, text: &str) -> Option<String> {
+        self.pastes
+            .paste(&mut self.characters, &mut self.cursor, text)
+    }
+    fn insert(&mut self, text: &str) {
+        self.pastes
+            .insert(&mut self.characters, &mut self.cursor, text);
+    }
+    fn cut(&mut self, range: std::ops::Range<usize>) -> String {
+        self.pastes.delete(range.clone());
+        self.characters.drain(range).collect()
+    }
     fn take(&mut self) -> String {
-        self.pasted = false;
+        self.pastes = Default::default();
         self.cursor = 0;
         std::mem::take(&mut self.characters).into_iter().collect()
     }
     fn set(&mut self, text: &str) {
+        self.pastes = Default::default();
         self.characters.clear();
         self.cursor = 0;
         self.insert(text);
@@ -444,12 +438,9 @@ impl Draft {
     /// its column. Tall text scrolls with the cursor, as at the idle prompt.
     fn rows(&self, prompt: &str, width: usize) -> (Vec<String>, usize, usize) {
         let prompt_width = prompt.chars().count();
-        if self.pasted {
-            let (text, cursor) = self.visible(width.saturating_sub(prompt_width + 1));
-            return (vec![format!("{prompt}{text}")], 0, prompt_width + cursor);
-        }
-        let (rows, positions) = super::prompt_display::layout(prompt, &self.characters, width.max(4));
-        let (row, cell) = positions.get(self.cursor).copied().unwrap_or((0, prompt_width));
+        let (shown, cursor) = self.pastes.display(&self.characters, self.cursor);
+        let (rows, positions) = super::prompt_display::layout(prompt, &shown, width.max(4));
+        let (row, cell) = positions.get(cursor).copied().unwrap_or((0, prompt_width));
         let shown = super::prompt_display::viewport(rows.len().max(1), row, MAX_DRAFT_ROWS);
         (rows.get(shown.clone()).map(<[String]>::to_vec).unwrap_or_default(), row - shown.start, cell)
     }
@@ -461,40 +452,6 @@ impl Draft {
         };
         self.cursor = cursor;
         true
-    }
-    fn visible(&self, width: usize) -> (String, usize) {
-        if self.pasted {
-            if let Some(label) = super::paste_input::paste_label(&self.characters.iter().skip(self.paste_start).take(self.paste_end.saturating_sub(self.paste_start)).collect::<String>()) {
-                let text = clip(&format!("{}{}{}", self.characters.iter().take(self.paste_start).collect::<String>(), label, self.characters.iter().skip(self.paste_end).collect::<String>()), width);
-                return (text.clone(), text.chars().count());
-            }
-        }
-        let mut start = 0;
-        while self.characters[start..self.cursor]
-            .iter()
-            .map(|ch| ch.width().unwrap_or(1).max(1))
-            .sum::<usize>()
-            >= width.max(1)
-        {
-            start += 1;
-        }
-        let cursor = self.characters[start..self.cursor]
-            .iter()
-            .map(|ch| ch.width().unwrap_or(1).max(1))
-            .sum();
-        let text = self.characters[start..]
-            .iter()
-            .map(|ch| {
-                if *ch == '\n' {
-                    '↵'
-                } else if *ch == '\t' {
-                    ' '
-                } else {
-                    *ch
-                }
-            })
-            .collect::<String>();
-        (clip(&text, width), cursor)
     }
 }
 struct Choice {
@@ -673,7 +630,7 @@ struct State {
     foreground_agents: Vec<(crate::background_commands::HistoryAddress, String)>,
     agent_panel: Vec<crate::background_commands::Agent>,
     /// Draft states before each edit, for ctrl+_.
-    undo: Vec<(Vec<char>, usize)>,
+    undo: Vec<Draft>,
     /// When reasoning began and last streamed, for "Thought for 2s".
     thinking_span: Option<(Instant, Instant)>,
     thinking_characters: usize,
@@ -1500,19 +1457,21 @@ impl State {
 /// ctrl+g and ctrl+s. True when the key was one of them.
 fn edit_draft(state: &mut State, screen: &mut Frame, key: crossterm::event::KeyEvent) -> io::Result<bool> {
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
-    let before = (state.draft.characters.clone(), state.draft.cursor);
+    let before = state.draft.clone();
     match key.code {
         KeyCode::Char('a') if control => state.draft.cursor = 0,
         KeyCode::Char('e') if control => state.draft.cursor = state.draft.characters.len(),
         KeyCode::Char('u') if control => {
-            let cut: String = state.draft.characters.drain(..state.draft.cursor).collect();
+            let cut = state.draft.cut(0..state.draft.cursor);
             state.draft.cursor = 0;
             if !cut.is_empty() {
                 *crate::terminal::killed() = cut;
             }
         }
         KeyCode::Char('k') if control => {
-            let cut: String = state.draft.characters.drain(state.draft.cursor..).collect();
+            let cut = state
+                .draft
+                .cut(state.draft.cursor..state.draft.characters.len());
             if !cut.is_empty() {
                 *crate::terminal::killed() = cut;
             }
@@ -1522,9 +1481,8 @@ fn edit_draft(state: &mut State, screen: &mut Frame, key: crossterm::event::KeyE
             state.draft.insert(&killed);
         }
         KeyCode::Char('\x1f') | KeyCode::Char('_' | '7' | '/' | '-') if control || key.code == KeyCode::Char('\x1f') => {
-            if let Some((characters, cursor)) = state.undo.pop() {
-                state.draft.characters = characters;
-                state.draft.cursor = cursor.min(state.draft.characters.len());
+            if let Some(previous) = state.undo.pop() {
+                state.draft = previous;
             }
             return Ok(true);
         }
@@ -1549,13 +1507,13 @@ fn edit_draft(state: &mut State, screen: &mut Frame, key: crossterm::event::KeyE
                 && state.draft.cursor == state.draft.characters.len()
                 && state.draft.characters.last() == Some(&'\\') =>
         {
-            state.draft.characters.pop();
+            state.draft.cut(state.draft.cursor - 1..state.draft.cursor);
             state.draft.cursor = state.draft.characters.len();
             state.draft.insert("\n");
         }
         _ => return Ok(false),
     }
-    if state.draft.characters != before.0 {
+    if state.draft.characters != before.characters {
         state.undo.push(before);
     }
     Ok(true)
@@ -3545,12 +3503,12 @@ fn run(
                         screen.log(&notice)?;
                     }
                     let draft = if state.answer.is_some() {
-                        state.saved_draft_with_typeahead().take()
+                        state.saved_draft_with_typeahead()
                     } else {
-                        state.draft.take()
+                        std::mem::take(&mut state.draft)
                     };
-                    if !draft.is_empty() {
-                        let _ = actions.send(Action::Draft(draft));
+                    if !draft.characters.is_empty() {
+                        let _ = actions.send(Action::Draft(draft.into_pending()));
                     }
                     for call in std::mem::take(&mut state.running) {
                         let mut header = call.header;
@@ -3766,11 +3724,6 @@ fn run(
                     copy_feedback_at = None;
                     selection_copy = None;
                     selection_copy_at = None;
-                    if state.draft.cursor < state.draft.paste_end
-                        || matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Home)
-                    {
-                        state.draft.pasted = false;
-                    }
                     let key = match state.bindings.resolve(key, &mut state.key_pending) {
                         crate::keybindings::Resolution::Key(key) => key,
                         crate::keybindings::Resolution::Consumed => continue,
@@ -3816,12 +3769,13 @@ fn run(
                         // message being written as [Image #N].
                         match crate::images::paste() {
                             Some(crate::images::Pasted::Image(placeholder)) => {
-                                state.undo.push((state.draft.characters.clone(), state.draft.cursor));
+                                state.undo.push(state.draft.clone());
                                 state.draft.insert(&placeholder);
                             }
                             Some(crate::images::Pasted::Text(text)) => {
-                                if !state.draft.insert_paste(&text) {
-                                    screen.log("Paste not inserted: the active draft limit is 32768 characters. Shorten the text and paste again.")?;
+                                state.undo.push(state.draft.clone());
+                                if let Some(warning) = state.draft.insert_paste(&text) {
+                                    screen.log(&warning)?;
                                 }
                             }
                             None => {}
@@ -3966,7 +3920,7 @@ fn run(
                                     && state.draft.cursor == state.draft.characters.len()
                                     && state.draft.characters.last() == Some(&'\\') =>
                             {
-                                state.draft.characters.pop();
+                                state.draft.cut(state.draft.cursor - 1..state.draft.cursor);
                                 state.draft.cursor = state.draft.characters.len();
                                 state.draft.insert("\n");
                             }
@@ -3979,15 +3933,15 @@ fn run(
                                 }
                             }
                             KeyCode::Backspace if state.draft.cursor > 0 => {
-                                state.undo.push((state.draft.characters.clone(), state.draft.cursor));
+                                state.undo.push(state.draft.clone());
                                 state.draft.cursor -= 1;
-                                state.draft.characters.remove(state.draft.cursor);
+                                state.draft.cut(state.draft.cursor..state.draft.cursor + 1);
                             }
                             KeyCode::Delete
                                 if state.draft.cursor < state.draft.characters.len() =>
                             {
-                                state.undo.push((state.draft.characters.clone(), state.draft.cursor));
-                                state.draft.characters.remove(state.draft.cursor);
+                                state.undo.push(state.draft.clone());
+                                state.draft.cut(state.draft.cursor..state.draft.cursor + 1);
                             }
                             KeyCode::Left => {
                                 state.draft.cursor = state.draft.cursor.saturating_sub(1)
@@ -4003,7 +3957,7 @@ fn run(
                                     .modifiers
                                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                             {
-                                state.undo.push((state.draft.characters.clone(), state.draft.cursor));
+                                state.undo.push(state.draft.clone());
                                 state.draft.insert(&ch.to_string())
                             }
                             _ => {}
@@ -4346,9 +4300,17 @@ fn run(
                 Event::Paste(text) => {
                     screen.history_view.close()?;
                     // A dragged or pasted image file shows as `[Image #N]`, as at the prompt.
-                    let text = crate::images::pasted_path(&text).map_or(text, |path| format!("{} ", crate::images::attach(path)));
-                    if !state.draft.insert_paste(&text) {
-                        screen.log("Paste not inserted: the active draft limit is 32768 characters. Shorten the text and paste again.")?;
+                    if state.answer.is_some() {
+                        state.draft.insert(&text);
+                    } else {
+                        state.undo.push(state.draft.clone());
+                        if let Some(path) = crate::images::pasted_path(&text) {
+                            state
+                                .draft
+                                .insert(&format!("{} ", crate::images::attach(path)));
+                        } else if let Some(warning) = state.draft.insert_paste(&text) {
+                            screen.log(&warning)?;
+                        }
                     }
                     dirty = true;
                 }
@@ -5808,10 +5770,10 @@ mod tests {
     fn large_paste_displays_label_but_submits_original_text() {
         let mut draft = Draft::default();
         let text = "中文\n".repeat(100);
-        assert!(draft.insert_paste(&text));
-        assert!(draft.visible(80).0.starts_with("[Pasted Content 300 chars]"));
+        assert!(draft.insert_paste(&text).is_none());
+        assert!(draft.rows("", 80).0[0].starts_with("[Pasted Content 300 chars]"));
         draft.insert(" more");
-        assert!(draft.visible(80).0.contains("chars] more"));
+        assert!(draft.rows("", 80).0[0].contains("chars] more"));
         assert_eq!(draft.take(), format!("{text} more"));
     }
 
@@ -5821,19 +5783,33 @@ mod tests {
         draft.insert("before after");
         draft.cursor = 7;
         let pasted = "line\n".repeat(100);
-        assert!(draft.insert_paste(&pasted));
-        let visible = draft.visible(120).0;
+        assert!(draft.insert_paste(&pasted).is_none());
+        let (rows, _, col) = draft.rows("", 120);
+        let visible = &rows[0];
+        assert_eq!(col, visible.len() - "after".len());
         assert!(visible.starts_with("before [Pasted Content"), "{visible}");
         assert!(visible.ends_with("after"), "{visible}");
+        let pending = draft.clone().into_pending();
+        let chars: Vec<_> = pending.text.chars().collect();
+        let (shown, pos) = pending.pastes.display(&chars, pending.cursor.unwrap());
+        assert_eq!(&shown.iter().collect::<String>(), visible);
+        assert_eq!(pos, col);
         assert_eq!(draft.take(), format!("before {pasted}after"));
     }
     #[test]
-    fn oversized_paste_is_rejected_without_partial_draft_changes() {
-        let mut draft=Draft::default();draft.insert("keep");
-        assert!(!draft.insert_paste(&"x".repeat(32_768)));
-        assert_eq!(draft.take(),"keep");
-        assert!(draft.insert_paste("first\r\n\n中文"));
-        assert_eq!(draft.take(),"first\n\n中文");
+    fn multiple_pastes_can_exceed_the_old_live_draft_limit_without_truncation() {
+        let mut draft = Draft::default();
+        draft.insert("keep ");
+        let text = "x".repeat(32_768);
+        assert!(draft.insert_paste(&text).is_none());
+        draft.insert(" and ");
+        assert!(draft.insert_paste(&text).is_none());
+        draft.insert(" end");
+        let rows = draft.rows("", 120).0;
+        assert_eq!(rows[0].matches("[Pasted Content").count(), 2);
+        assert_eq!(draft.take(), format!("keep {text} and {text} end"));
+        assert!(draft.insert_paste("first\r\n\n中文").is_none());
+        assert_eq!(draft.take(), "first\n\n中文");
     }
     #[test]
     fn permission_cycle_preserves_pending_answer_and_queued_draft() {

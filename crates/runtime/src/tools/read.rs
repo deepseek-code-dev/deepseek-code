@@ -610,6 +610,33 @@ fn render_ordinary(path: &Path, extension: &str, input: &Value, bytes: Vec<u8>) 
             );
         }
     }
+    // A minified JSON paste can exceed the entire Read budget in one line.
+    // Expose stable virtual rows without rewriting the saved bytes.
+    if input["allow_large"] != true
+        && content.lines().any(|line| line.len() > 16 * 1024)
+        && crate::runtime::resolve_default_data_dir()
+            .and_then(|dir| Ok(dir.canonicalize()?))
+            .is_ok_and(|root| crate::large_paste::is_attachment(&root, path))
+    {
+        let mut wrapped = String::with_capacity(content.len());
+        for mut line in content.lines() {
+            while line.len() > 4096 {
+                let end = line.floor_char_boundary(4096);
+                wrapped.push_str(&line[..end]);
+                wrapped.push('\n');
+                line = &line[end..];
+            }
+            wrapped.push_str(line);
+            wrapped.push('\n');
+        }
+        let mut range = input.clone();
+        range["limit"] = json!(input["limit"].as_u64().unwrap_or(4).min(60));
+        let mut result = text(&wrapped, &range)?;
+        if let Some(Value::String(output)) = result.get_mut("content") {
+            output.insert_str(0, "Pasted text: long lines wrapped at 4096 bytes. Use offset/limit on these rows; allow_large=true for original lines.\n");
+        }
+        return Ok(result);
+    }
     text(content, input)
 }
 

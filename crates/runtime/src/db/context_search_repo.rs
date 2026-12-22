@@ -4,6 +4,8 @@ use super::context_search_index::{BLOCK, PROJECTED_TOOLS};
 use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 
 pub(crate) const MAX_ROWS: usize = 25_000;
 pub(crate) const MAX_CHUNK_BYTES: usize = 8 * 1024 * 1024;
@@ -43,6 +45,10 @@ enum Part {
     Text {
         offset: usize,
     },
+    Paste {
+        index: usize,
+        offset: usize,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
@@ -52,7 +58,7 @@ enum ToolPart {
     Input,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(crate) struct Location {
     pub message_id: String,
     pub turn_id: Option<String>,
@@ -153,9 +159,10 @@ pub(crate) fn read(
     conn: &Connection,
     session: &str,
     selection: Selection<'_>,
+    root: &Path,
 ) -> Result<Transcript> {
     let tx = conn.unchecked_transaction()?;
-    let result = read_snapshot(&tx, session, selection)?;
+    let result = read_snapshot(&tx, session, selection, root)?;
     tx.commit()?;
     Ok(result)
 }
@@ -164,8 +171,9 @@ pub(crate) fn read_snapshot(
     tx: &Connection,
     session: &str,
     selection: Selection<'_>,
+    root: &Path,
 ) -> Result<Transcript> {
-    let mut page = Page::new(tx)?;
+    let mut page = Page::new(tx, root)?;
     let boundary = find_boundary(tx, session, selection.boundary)?;
     page.transcript.boundary_id = boundary.as_ref().map(|(_, id)| id.clone());
     if selection.range != Range::Before || boundary.is_some() {
@@ -189,7 +197,7 @@ fn read_page(
     session: &str,
     selection: &Selection<'_>,
     boundary: Option<&Key>,
-    page: &mut Page,
+    page: &mut Page<'_>,
 ) -> Result<()> {
     let initial = selection.position;
     let lower = boundary.filter(|_| selection.range == Range::After);
@@ -288,7 +296,7 @@ fn read_page(
         let (tool_stmt, upper) = match start {
             Part::Start => (tools.as_mut(), None),
             Part::Tool { key, .. } => (resumed_tools.as_mut(), Some(key)),
-            Part::Text { .. } => (None, None),
+            Part::Text { .. } | Part::Paste { .. } => (None, None),
         };
         if let Some(stmt) = tool_stmt {
             let mut tool_rows = stmt.query(params![
@@ -356,14 +364,13 @@ fn read_page(
             && matches!(role.as_str(), "user" | "assistant")
             && selection.role.is_none_or(|filter| filter == role)
         {
-            let offset = match start {
-                Part::Text { offset } => *offset,
-                _ => 0,
-            };
             let location = location(None)?;
             let position = Position {
                 message,
-                part: Part::Text { offset },
+                part: match start {
+                    Part::Text { .. } | Part::Paste { .. } => start.clone(),
+                    _ => Part::Text { offset: 0 },
+                },
             };
             if !page.read_source(
                 conn,
@@ -382,7 +389,8 @@ fn read_page(
     Ok(())
 }
 
-struct Page {
+struct Page<'a> {
+    root: &'a Path,
     rows_left: usize,
     payload_read: usize,
     initial_misses: u32,
@@ -390,9 +398,10 @@ struct Page {
     transcript: Transcript,
 }
 
-impl Page {
-    fn new(conn: &Connection) -> Result<Self> {
+impl<'a> Page<'a> {
+    fn new(conn: &Connection, root: &'a Path) -> Result<Self> {
         Ok(Self {
+            root,
             rows_left: MAX_ROWS,
             payload_read: 0,
             initial_misses: cache_misses(conn),
@@ -446,6 +455,7 @@ impl Page {
             Part::Tool { part: ToolPart::Input, offset, .. } => ("input", offset),
             Part::Tool { part: ToolPart::Output, offset, .. } => ("tool", offset),
             Part::Text { offset } => ("message", offset),
+            Part::Paste { .. } => ("message", 0),
             Part::Start => unreachable!("source has a selected part"),
         };
         let available = self.available(conn);
@@ -505,7 +515,14 @@ impl Page {
         let start = offset.saturating_sub(OVERLAP_BYTES);
         let count = (len - start).min(MAX_CHUNK_BYTES).min(available);
         let truncated = start + count < len;
-        if truncated && (structured || count <= offset - start + 4) {
+        // Never interpret a partial message or a model projection as a paste
+        // reference. Keep the marker and surrounding instructions together.
+        let check_pastes = location.role == "user"
+            && offset == 0
+            && len <= MAX_CHUNK_BYTES
+            && !materialized
+            && legacy.is_none();
+        if truncated && (structured || check_pastes || count <= offset - start + 4) {
             self.transcript.next = Some(position);
             return Ok(false);
         }
@@ -523,6 +540,95 @@ impl Page {
             )?
         };
         self.payload_read += charged;
+        let paths = if check_pastes {
+            std::str::from_utf8(&bytes)
+                .map(|message| crate::large_paste::references(self.root, message))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let (first, resume) = match position.part {
+            Part::Paste { index, offset } => (index, offset),
+            _ if paths.is_empty() => {
+                return self.push_chunk(
+                    position, location, recovery, &bytes, offset, truncated, structured,
+                );
+            }
+            _ => {
+                self.push_chunk(
+                    position.clone(),
+                    location.clone(),
+                    recovery,
+                    &bytes,
+                    offset,
+                    truncated,
+                    structured,
+                )?;
+                (0, 0)
+            }
+        };
+        // A cursor supplies only an ordinal and offset, never a filesystem path.
+        // Revalidate against the saved user message on every page.
+        for (index, path) in paths.into_iter().enumerate().skip(first) {
+            let offset = if index == first { resume } else { 0 };
+            let position = Position {
+                message: position.message.clone(),
+                part: Part::Paste { index, offset },
+            };
+            if !self.visit_row(conn, || position.clone()) {
+                return Ok(false);
+            }
+            let Ok((mut file, len)) = open_paste(&path) else {
+                continue;
+            };
+            if offset >= len {
+                continue;
+            }
+            let start = offset.saturating_sub(OVERLAP_BYTES);
+            let count = (len - start).min(MAX_CHUNK_BYTES).min(self.available(conn));
+            let truncated = start + count < len;
+            if truncated && count <= offset - start + 4 {
+                self.transcript.next = Some(position);
+                return Ok(false);
+            }
+            self.payload_read += count;
+            let mut bytes = vec![0; count];
+            if file.seek(SeekFrom::Start(start as u64)).is_err()
+                || file.read_exact(&mut bytes).is_err()
+            {
+                continue;
+            }
+            let recovery = crate::native_engine::tool_loop::Recovery {
+                path: path.to_string_lossy().into_owned(),
+                spans: Vec::new(),
+            };
+            if !self.push_chunk(
+                position,
+                location.clone(),
+                Some(recovery),
+                &bytes,
+                offset,
+                truncated,
+                false,
+            )? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn push_chunk(
+        &mut self,
+        position: Position,
+        location: Location,
+        mut recovery: Option<crate::native_engine::tool_loop::Recovery>,
+        bytes: &[u8],
+        offset: usize,
+        truncated: bool,
+        structured: bool,
+    ) -> Result<bool> {
+        let start = offset.saturating_sub(OVERLAP_BYTES);
+        let count = bytes.len();
         let mut head = 0;
         if start > 0 {
             while head < (offset - start).min(3) && bytes[head] & 0xc0 == 0x80 {
@@ -550,6 +656,10 @@ impl Page {
                     offset,
                 },
                 Part::Text { .. } => Part::Text { offset },
+                Part::Paste { index, .. } => Part::Paste {
+                    index: *index,
+                    offset,
+                },
                 Part::Start => unreachable!(),
             };
             self.transcript.next = Some(Position {
@@ -590,6 +700,27 @@ impl Page {
         });
         Ok(!truncated)
     }
+}
+
+fn open_paste(path: &Path) -> std::io::Result<(std::fs::File, usize)> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT.0);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok((file, usize::try_from(meta.len()).unwrap_or(usize::MAX)))
 }
 
 /// Each scan has exclusive use of its pooled connection. The SQLite handle
@@ -670,6 +801,7 @@ mod tests {
                     tool_name: None,
                     position,
                 },
+                temp.path(),
             )
             .unwrap();
             let page_bytes = (cache_misses(&db) - misses) as usize * page_size;

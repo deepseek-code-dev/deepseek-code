@@ -575,6 +575,26 @@ mod tests {
                     );
                     assert_eq!(std::fs::read(path).unwrap(), b"cached marker\n");
                 }
+                let paste = format!("first line\n{}END", "中".repeat(227_700));
+                let prompt = crate::large_paste::prepare(&paste).unwrap();
+                let file = crate::large_paste::references(data.path(), &prompt)
+                    .pop()
+                    .unwrap();
+                let read = execute_tool("Read", json!({"file_path":file,"limit":1}), cwd).unwrap();
+                assert!(read["content"].as_str().unwrap().contains("first line"));
+                assert_eq!(read["truncated"], true);
+                let tail = execute_tool(
+                    "Read",
+                    json!({"file_path":file,"offset":read["lines"],"raw":true}),
+                    cwd,
+                )
+                .unwrap();
+                assert!(tail["content"].as_str().unwrap().ends_with("END"));
+                assert!(
+                    execute_tool("Write", json!({"file_path":file,"content":"changed"}), cwd)
+                        .is_err()
+                );
+                assert_eq!(std::fs::read_to_string(file).unwrap(), paste);
                 for path in [&config, &outputs.join("../../config/config.json")] {
                     let err = execute_tool("Read", json!({"file_path": path}), cwd).unwrap_err();
                     assert!(

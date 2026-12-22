@@ -84,6 +84,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/quit", "Exit"),
     ("/status", "Version, account, API and tool status; --check probes HTTP reachability"),
     ("/history", "Persisted conversation messages"),
+    ("/messages", "Find and delete a saved message with confirmation: [largest|list|delete ID]"),
     ("/rename", "Rename this session: /rename TITLE"),
     ("/sessions", "List saved sessions; resume with --resume ID"),
     ("/tools", "Built-in tools, skills, MCP servers and plugins: opens the Tools panel in a terminal"),

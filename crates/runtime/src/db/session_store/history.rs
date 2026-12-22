@@ -284,12 +284,22 @@ impl SessionDb {
             |session_id, selection| {
                 if session_id == self.id {
                     self.read(|r| {
-                        crate::db::context_search_repo::read_snapshot(r.0, &self.id, selection)
+                        crate::db::context_search_repo::read_snapshot(
+                            r.0,
+                            &self.id,
+                            selection,
+                            self.data_dir(),
+                        )
                     })
                 } else {
                     let other = stores.open_session(session_id)?;
                     other.read(|r| {
-                        crate::db::context_search_repo::read_snapshot(r.0, session_id, selection)
+                        crate::db::context_search_repo::read_snapshot(
+                            r.0,
+                            session_id,
+                            selection,
+                            other.data_dir(),
+                        )
                     })
                 }
             },

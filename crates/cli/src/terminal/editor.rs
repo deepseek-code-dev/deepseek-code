@@ -207,7 +207,8 @@ pub struct PromptEditor {
     after_command: bool,
     pending_draft: String,
     pending_cursor: Option<usize>,
-    pending_paste: Option<(usize, usize)>,
+    pending_paste: crate::terminal::paste_input::Pastes,
+    paste_warning: Option<String>,
     permission_mode: String,
     commands: Vec<(String, String)>,
     /// Saved provider IDs for `/provider refresh` completion.
@@ -262,7 +263,8 @@ impl Default for PromptEditor {
             after_command: false,
             pending_draft: String::new(),
             pending_cursor: None,
-            pending_paste: None,
+            pending_paste: Default::default(),
+            paste_warning: None,
             permission_mode: "ask".into(),
             details: DetailsPanel::default(),
             transcript: Vec::new(),
@@ -325,34 +327,30 @@ fn vertical_move(buffer: &mut Buffer, prompt: &str, down: bool) -> bool {
     true
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Buffer {
     chars: Vec<char>,
     cursor: usize,
-    pasted: bool,
-    paste_end: usize,
-    paste_start: usize,
+    pastes: crate::terminal::paste_input::Pastes,
 }
 impl Buffer {
     fn text(&self) -> String {
         self.chars.iter().collect()
     }
     fn set(&mut self, text: &str) {
-        self.pasted = false;
+        self.pastes = Default::default();
         self.chars = text.chars().collect();
         self.cursor = self.chars.len();
     }
     fn insert(&mut self, text: &str) {
-        // Never allow pasted escape sequences to become terminal commands.
-        for ch in text
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .chars()
-            .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
-        {
-            self.chars.insert(self.cursor, ch);
-            self.cursor += 1;
-        }
+        self.pastes.insert(&mut self.chars, &mut self.cursor, text);
+    }
+    fn paste(&mut self, text: &str) -> Option<String> {
+        self.pastes.paste(&mut self.chars, &mut self.cursor, text)
+    }
+    fn delete(&mut self, range: std::ops::Range<usize>) {
+        self.pastes.delete(range.clone());
+        self.chars.drain(range);
     }
 }
 /// Directories never offered by `@` file completion.
@@ -1733,9 +1731,7 @@ impl PromptEditor {
     fn preserve_cycle_draft(&mut self, buffer: &Buffer) {
         self.pending_draft = buffer.chars.iter().collect();
         self.pending_cursor = Some(buffer.cursor);
-        self.pending_paste = buffer
-            .pasted
-            .then_some((buffer.paste_start, buffer.paste_end));
+        self.pending_paste = buffer.pastes.clone();
     }
 
     fn resume_buffer(&mut self) -> Buffer {
@@ -1744,11 +1740,7 @@ impl PromptEditor {
         if let Some(cursor) = self.pending_cursor.take() {
             buffer.cursor = cursor.min(buffer.chars.len());
         }
-        if let Some((start, end)) = self.pending_paste.take() {
-            buffer.pasted = true;
-            buffer.paste_start = start.min(buffer.chars.len());
-            buffer.paste_end = end.min(buffer.chars.len());
-        }
+        buffer.pastes = std::mem::take(&mut self.pending_paste);
         buffer
     }
 
@@ -2012,19 +2004,30 @@ impl PromptEditor {
         self.keybindings = bindings;
     }
     pub fn set_draft(&mut self, draft: String) {
-        self.pending_draft = draft;
-        self.pending_cursor = None;
-        self.pending_paste = None;
+        self.restore_pending(draft.into());
+    }
+    pub(super) fn restore_pending(&mut self, draft: super::PendingDraft) {
+        self.pending_draft = draft.text;
+        self.pending_cursor = draft.cursor;
+        self.pending_paste = draft.pastes;
+        self.paste_warning = None;
     }
     /// Adds text at the cursor of the draft kept for the next prompt.
-    pub fn insert_into_draft(&mut self, text: &str) {
-        if text.is_empty() {
+    pub(super) fn insert_into_draft(&mut self, input: &super::WatchedInput) {
+        if input.text.is_empty() {
             return;
         }
         let mut buffer = self.resume_buffer();
-        buffer.insert(text);
-        self.pending_draft = buffer.text();
-        self.pending_cursor = Some(buffer.cursor);
+        let mut from = 0;
+        for span in &input.pastes {
+            buffer.insert(&input.text[from..span.start]);
+            if let Some(warning) = buffer.paste(&input.text[span.clone()]) {
+                self.paste_warning = Some(warning);
+            }
+            from = span.end;
+        }
+        buffer.insert(&input.text[from..]);
+        self.preserve_cycle_draft(&buffer);
     }
     pub fn set_commands(&mut self, commands: Vec<(String, String)>) {
         self.commands = commands;
@@ -2107,10 +2110,10 @@ impl PromptEditor {
             }
         }
         // Undo history: each change pushes the state before it.
-        let mut undo: Vec<(Vec<char>, usize)> = Vec::new();
-        let mut last_state = (buffer.chars.clone(), buffer.cursor);
+        let mut undo = Vec::new();
+        let mut last_state = buffer.clone();
         let mut kill_hint = false;
-        let mut copy_feedback: Option<String> = None;
+        let mut copy_feedback = self.paste_warning.take();
         let mut selection_copy: Option<(usize, bool)> = None;
         let mut selection_copy_at: Option<std::time::Instant> = None;
         let mut badge = crate::terminal::corner_badge::CornerBadge::default();
@@ -2178,8 +2181,7 @@ impl PromptEditor {
                 selection_copy_at = None;
             }
             if yielded.load(std::sync::atomic::Ordering::Acquire) {
-                self.pending_draft = buffer.text();
-                self.pending_cursor = Some(buffer.cursor);
+                self.preserve_cycle_draft(&buffer);
                 command_overlay.clear_to(&mut crate::terminal_output::stderr_locked())?;
                 drop(subagents.take());
                 history_view.close()?;
@@ -2273,16 +2275,13 @@ impl PromptEditor {
             // counter is polled even when the footer shows none; the frame diff
             // below repaints the footer whenever the label changes.
             self.poll_background(&mut last_shell_count, std::time::Instant::now());
-            if buffer.chars != last_state.0 {
-                undo.push(std::mem::replace(
-                    &mut last_state,
-                    (buffer.chars.clone(), buffer.cursor),
-                ));
+            if buffer.chars != last_state.chars {
+                undo.push(std::mem::replace(&mut last_state, buffer.clone()));
                 if undo.len() > 200 {
                     undo.remove(0);
                 }
             }
-            last_state.1 = buffer.cursor;
+            last_state.cursor = buffer.cursor;
             let (cols, rows) = crate::terminal::size();
             let width = cols.saturating_sub(1).max(4) as usize;
             if last_agents.elapsed() >= std::time::Duration::from_secs(1) {
@@ -2334,43 +2333,11 @@ impl PromptEditor {
             selected = selected.min(items.len().saturating_sub(1));
             // Wrap by display cells, never by UTF-8 bytes. Keep cursor in viewport.
             let prompt = clipped(prompt, width.saturating_sub(2));
-            let prefix: String = buffer
-                .chars
-                .iter()
-                .skip(buffer.paste_start)
-                .take(buffer.paste_end.saturating_sub(buffer.paste_start))
-                .collect();
-            let label = buffer
-                .pasted
-                .then(|| crate::terminal::paste_input::paste_label(&prefix))
-                .flatten()
-                .map(|label| {
-                    format!(
-                        "{}{}{}",
-                        buffer
-                            .chars
-                            .iter()
-                            .take(buffer.paste_start)
-                            .collect::<String>(),
-                        label,
-                        buffer
-                            .chars
-                            .iter()
-                            .skip(buffer.paste_end)
-                            .collect::<String>()
-                    )
-                });
-            let shown = label
-                .as_ref()
-                .map(|label| label.chars().collect::<Vec<_>>());
-            let chars = shown.as_ref().unwrap_or(&buffer.chars);
+            let (shown, cursor) = buffer.pastes.display(&buffer.chars, buffer.cursor);
+            let chars = shown.as_ref();
             let (input_lines, positions) =
                 crate::terminal::prompt_display::layout(&prompt, chars, width.saturating_sub(1));
-            let (cursor_row, cursor_col) = positions[if shown.is_some() {
-                chars.len()
-            } else {
-                buffer.cursor.min(chars.len())
-            }];
+            let (cursor_row, cursor_col) = positions[cursor.min(chars.len())];
             let max_input = (rows as usize / 3).max(1);
             // The first tip sits above the box, keeping the idle and live composer aligned.
             let show_tip = search.is_none() && rows >= 12 && self.history.is_empty();
@@ -3261,17 +3228,14 @@ impl PromptEditor {
                 }
                 Event::Paste(value) => {
                     selection.clear()?;
-                    buffer.pasted = true;
-                    buffer.paste_start = buffer.cursor;
                     if !history_view.active() {
                         screen.invalidated = true;
                     }
                     // A dragged or pasted image file shows as `[Image #N]`, as in the reference CLI.
                     match crate::images::pasted_path(&value) {
                         Some(path) => buffer.insert(&format!("{} ", crate::images::attach(path))),
-                        None => buffer.insert(&value),
+                        None => copy_feedback = buffer.paste(&value),
                     }
-                    buffer.paste_end = buffer.cursor;
                     selected = 0;
                     menu_hidden = false;
                 }
@@ -3289,11 +3253,6 @@ impl PromptEditor {
                         }
                     }
                     selection.clear()?;
-                    if buffer.cursor < buffer.paste_end
-                        || matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Home)
-                    {
-                        buffer.pasted = false;
-                    }
                     let key = match self.keybindings.resolve(key, &mut keybinding_pending) {
                         crate::keybindings::Resolution::Key(key) => key,
                         crate::keybindings::Resolution::Consumed => continue,
@@ -3381,10 +3340,9 @@ impl PromptEditor {
                     if (control && matches!(key.code, KeyCode::Char('_' | '7' | '/' | '-')))
                         || key.code == KeyCode::Char('\x1f')
                     {
-                        if let Some((chars, cursor)) = undo.pop() {
-                            buffer.chars = chars;
-                            buffer.cursor = cursor.min(buffer.chars.len());
-                            last_state = (buffer.chars.clone(), buffer.cursor);
+                        if let Some(previous) = undo.pop() {
+                            buffer = previous;
+                            last_state = buffer.clone();
                         }
                         continue;
                     }
@@ -3463,7 +3421,7 @@ impl PromptEditor {
                         && buffer.chars.last() == Some(&'\\')
                     {
                         // A trailing backslash continues on a new line.
-                        buffer.chars.pop();
+                        buffer.delete(buffer.cursor - 1..buffer.cursor);
                         buffer.cursor = buffer.chars.len();
                         buffer.insert("\n");
                         continue;
@@ -3491,7 +3449,11 @@ impl PromptEditor {
                         }
                         if let (Some(normal), KeyCode::Char(ch)) = (vim_normal.as_mut(), key.code) {
                             use crate::terminal::vim::Outcome;
-                            match normal.key(ch, &mut buffer.chars, &mut buffer.cursor) {
+                            let outcome = normal.key(ch, &mut buffer.chars, &mut buffer.cursor);
+                            if buffer.chars != last_state.chars {
+                                buffer.pastes = Default::default();
+                            }
+                            match outcome {
                                 Outcome::Insert => vim_normal = None,
                                 Outcome::HistoryPrevious if history_pos > 0 => {
                                     if history_pos == self.history.len() {
@@ -3522,10 +3484,7 @@ impl PromptEditor {
                                 buffer.insert(&placeholder)
                             }
                             Some(crate::images::Pasted::Text(text)) => {
-                                buffer.pasted = true;
-                                buffer.paste_start = buffer.cursor;
-                                buffer.insert(&text);
-                                buffer.paste_end = buffer.cursor;
+                                copy_feedback = buffer.paste(&text);
                             }
                             None => {}
                         }
@@ -3805,23 +3764,25 @@ impl PromptEditor {
                         KeyCode::Backspace => {
                             if buffer.cursor > 0 {
                                 buffer.cursor -= 1;
-                                buffer.chars.remove(buffer.cursor);
+                                buffer.delete(buffer.cursor..buffer.cursor + 1);
                             }
                             selected = 0;
                             menu_hidden = false;
                         }
                         KeyCode::Delete => {
                             if buffer.cursor < buffer.chars.len() {
-                                buffer.chars.remove(buffer.cursor);
+                                buffer.delete(buffer.cursor..buffer.cursor + 1);
                             }
                         }
                         KeyCode::Char('a') if control => buffer.cursor = 0,
                         KeyCode::Char('e') if control => buffer.cursor = buffer.chars.len(),
                         KeyCode::Char('u') if control => {
-                            buffer.chars.drain(..buffer.cursor);
+                            buffer.delete(0..buffer.cursor);
                             buffer.cursor = 0;
                         }
-                        KeyCode::Char('k') if control => buffer.chars.truncate(buffer.cursor),
+                        KeyCode::Char('k') if control => {
+                            buffer.delete(buffer.cursor..buffer.chars.len())
+                        }
                         KeyCode::Char(ch) if !control => {
                             buffer.insert(&ch.to_string());
                             selected = 0;
@@ -4140,23 +4101,49 @@ mod tests {
     }
 
     #[test]
+    fn watched_pastes_preserve_instructions_and_expand_only_at_the_cursor() {
+        let mut editor = PromptEditor::default();
+        let first = "中".repeat(1500);
+        let second = "y".repeat(4096);
+        let text = format!("前{first}和{second}后");
+        let start = "前".len();
+        let middle = start + first.len() + "和".len();
+        editor.insert_into_draft(&super::super::WatchedInput {
+            text: text.clone(),
+            pastes: vec![start..start + first.len(), middle..middle + second.len()],
+        });
+        let mut buffer = editor.resume_buffer();
+        assert_eq!(buffer.text(), text);
+        buffer.cursor = 0;
+        buffer.insert("ab");
+        buffer.delete(0..1);
+        let (shown, pos) = buffer.pastes.display(&buffer.chars, 1);
+        assert_eq!(pos, 1);
+        assert_eq!(
+            shown.iter().collect::<String>(),
+            "b前[Pasted Content 1500 chars]和[Pasted Content 4096 chars]后"
+        );
+        let (shown, _) = buffer.pastes.display(&buffer.chars, 3);
+        assert_eq!(
+            shown.iter().collect::<String>(),
+            format!("b前{first}和[Pasted Content 4096 chars]后")
+        );
+    }
+
+    #[test]
     fn permission_cycle_preserves_multiline_unicode_draft_cursor_and_history() {
         let mut editor = PromptEditor::default();
         editor.history.push("previous".into());
         let mut buffer = Buffer::default();
-        buffer.set("hello \u{4e2d}\u{6587}\nworld");
+        buffer.set("hello ");
+        assert!(buffer.paste("中文\nworld\nthird").is_none());
         buffer.cursor = 3;
-        buffer.pasted = true;
-        buffer.paste_start = 6;
-        buffer.paste_end = buffer.chars.len();
         editor.preserve_cycle_draft(&buffer);
         editor.set_permission_mode("plan".into());
         let restored = editor.resume_buffer();
         assert_eq!(restored.chars, buffer.chars);
         assert_eq!(restored.cursor, 3);
-        assert!(restored.pasted);
-        assert_eq!(restored.paste_start, 6);
-        assert_eq!(restored.paste_end, buffer.chars.len());
+        assert_eq!(restored.pastes, buffer.pastes);
         assert_eq!(editor.history, vec!["previous"]);
         assert!(editor.pending_draft.is_empty());
     }

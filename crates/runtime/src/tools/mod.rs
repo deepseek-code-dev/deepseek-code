@@ -1561,8 +1561,8 @@ fn saved_tool_output_path(path: &Path) -> Option<PathBuf> {
         .ok()?;
     let target = path.canonicalize().ok()?;
     // Anchor at the real data directory so a symlink cannot redirect the grant.
-    target
-        .starts_with(data.join("cache/tool-outputs"))
+    (target.starts_with(data.join("cache/tool-outputs"))
+        || crate::large_paste::is_attachment(&data, &target))
         .then_some(target)
 }
 

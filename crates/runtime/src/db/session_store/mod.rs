@@ -17,6 +17,7 @@ mod directory;
 pub mod diagnostics;
 mod conversations;
 mod conversation_edit;
+mod delete_message;
 pub use conversations::Rewind;
 pub use compaction::{CheckpointKey, CompactionClaim};
 pub use directory::{

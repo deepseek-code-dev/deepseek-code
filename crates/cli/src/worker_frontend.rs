@@ -1721,6 +1721,27 @@ fn failure_message(id: &str, status: &str, diagnostic: &str) -> String {
         return "Interrupted".into();
     }
     let lower = diagnostic.to_ascii_lowercase();
+    if let Some((_, detail)) = diagnostic.split_once("Current input cannot fit: estimated ") {
+        // Only reproduce validated counts. A provider error can echo user text.
+        if let Some((input, reserve, window)) = (|| {
+            let (input, rest) = detail.split_once(" + reserve ")?;
+            let (reserve, rest) = rest.split_once(" > window ")?;
+            let (window, _) = rest.split_once(';')?;
+            Some((
+                input.parse::<u64>().ok()?,
+                reserve.parse::<u32>().ok()?,
+                window.parse::<u32>().ok()?,
+            ))
+        })() {
+            let excess = input
+                .saturating_add(u64::from(reserve))
+                .saturating_sub(u64::from(window));
+            return format!("Input too large: ~{input} + {reserve} reserved > {window} tokens (~{excess} over). Attach the text or choose a larger window. Details: /tasks show {id}");
+        }
+    }
+    if lower.contains("repeated low-yield compaction:") {
+        return format!("Two compactions freed too little space. Shorten the input or choose a larger window. Details: /tasks show {id}");
+    }
     if lower.contains("automatic compaction failed.") {
         return format!(
             "{}. Resume and run /compact or select a model with a larger context window.",
@@ -2721,6 +2742,15 @@ mod failure_tests {
         );
         let message = failure_message("id", "failed", &forged);
         assert!(!message.contains("prompt-echo") && !message.contains("secret"));
+    }
+
+    #[test]
+    fn oversized_input_reports_only_budget_numbers() {
+        let msg = failure_message("id", "failed", "Engine execution failed: Current input cannot fit: estimated 280536 + reserve 4096 > window 258000; private text");
+        assert!(msg.contains("26632 over"));
+        assert!(!msg.contains("private"));
+        let msg = failure_message("id", "failed", "Current input cannot fit: estimated secret + reserve 1 > window 2; private");
+        assert!(!msg.contains("secret"));
     }
 
     #[test]

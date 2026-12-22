@@ -272,6 +272,172 @@ impl Drop for Gateway {
 }
 
 #[tokio::test]
+async fn legacy_json_reopens_with_small_requests_and_preserves_original_boundary() {
+    for native in [false, true] {
+        let g = Gateway::with_limits(Protocol::Native, "/v1", true, 258_000, 4096).await;
+        let json = format!(r#"{{"input":["legacy-needle{}"]}}"#, "中".repeat(227_700));
+        let original = format!("inspect these tools\n{json}\nonly summarize");
+        let message = g.store.append(&g.id, "user", &original).unwrap();
+        g.store
+            .append(&g.id, "assistant", "previous reply")
+            .unwrap();
+        let shard = g.store.db.open_session(&g.id).unwrap();
+        if native {
+            let boundary = g.store.append(&g.id, "user", "native boundary").unwrap();
+            let providers: Value = serde_json::from_slice(
+                &std::fs::read(g.paths.data_dir.join("config/providers.json")).unwrap(),
+            )
+            .unwrap();
+            let items = json!([
+                {"role":"user","content":[{"type":"input_text","text":original}]},
+                {"type":"compaction","encrypted_content":"opaque-preserved"}
+            ]);
+            let saved = json!({"api":"openai-responses","provider":"local",
+                "model":"gpt-known","base_url":providers[0]["base_url"],"compaction":true,
+                "items":items,"model_items":items,"model_projected":true,
+                "usage":{"output_tokens":249543}});
+            shard
+                .write(|w| w.native_boundary(&boundary, &saved))
+                .unwrap();
+            g.print(READ, false).await;
+            let stored = shard
+                .read(|r| r.native_compaction_boundary(&boundary))
+                .unwrap();
+            assert_eq!(stored.unwrap(), saved);
+        } else {
+            g.print(READ, false).await;
+        }
+        g.print(FOLLOW, false).await;
+        let rows = shard.repository().messages().unwrap();
+        assert_eq!(
+            rows.iter().find(|m| m.id == message).unwrap().content,
+            original
+        );
+        let calls = g.requests.lock().unwrap();
+        assert_eq!(calls.iter().filter(|(kind, _)| kind == "turn").count(), 3);
+        assert!(!calls.iter().any(|(kind, _)| kind == "compaction"));
+        for (_, request) in calls.iter().filter(|(kind, _)| kind == "turn") {
+            let wire = request.to_string();
+            assert!(!wire.contains("legacy-needle"));
+            assert!(wire.contains("Pasted JSON") && wire.contains("inspect these tools"));
+            assert!(wire.contains("only summarize"));
+            assert_eq!(wire.contains("opaque-preserved"), native);
+        }
+        let file = std::fs::read_dir(g.paths.data_dir.join("data/pasted-text"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), json);
+    }
+}
+
+#[tokio::test]
+async fn legacy_json_redacted_native_window_drops_only_the_pre_projection_measurement() {
+    use deepseek_code_core::{db::message_repo::save_request_snapshots, services::context_usage};
+    let g = Gateway::with_limits(Protocol::Native, "/v1", true, 258_000, 4096).await;
+    let document = format!(
+        r#"{{"input":"legacy-needle{}[REDACTED]"broken"}}"#,
+        "中".repeat(227_700)
+    );
+    let text = format!("inspect these tools\r\n  {document}\r\nonly summarize");
+    let boundary = g.store.append(&g.id, "user", "native boundary").unwrap();
+    let providers: Value = serde_json::from_slice(
+        &std::fs::read(g.paths.data_dir.join("config/providers.json")).unwrap(),
+    )
+    .unwrap();
+    let saved = json!({"api":"openai-responses","provider":"local",
+        "model":"gpt-known","base_url":providers[0]["base_url"],"compaction":true,
+        "items":[{"role":"user","content":[{"type":"input_text","text":text}]},
+            {"type":"compaction","encrypted_content":"opaque-preserved"}],
+        "usage":{"output_tokens":1674}});
+    let answer = g
+        .store
+        .append(&g.id, "assistant", "previous reply")
+        .unwrap();
+    // Seed the pre-upgrade payload directly: native_boundary() now projects on write.
+    let mut usage = ContextUsage::from_body("openai-responses", &json!({"input":[]}), None, 0);
+    usage.history.estimated_tokens = 1674;
+    usage.estimated_input_tokens = Some(1674);
+    let prior = json!([{"id":"prior","source":"native_engine",
+        "providerId":"local","model":"gpt-known","contextBoundary":boundary,
+        "status":"completed","startedAt":1000,"contextUsage":usage,
+        "normalizedUsage":{"input_uncached":234682,"cache_read":15360},
+        "usage":{"input_tokens":250042}}]);
+    g.store
+        .db
+        .shard_sql(&g.id, |db| -> anyhow::Result<()> {
+            db.execute(
+                "UPDATE deepseek_code_messages SET is_compact_boundary=1 WHERE id=?1",
+                [&boundary],
+            )?;
+            db.execute(
+                "INSERT INTO deepseek_code_native_boundaries VALUES(?1,?2)",
+                [&boundary, &saved.to_string()],
+            )?;
+            save_request_snapshots(db, &answer, &prior)
+        })
+        .unwrap()
+        .unwrap();
+    let shard = g.store.db.open_session(&g.id).unwrap();
+    let (count, tokens) =
+        context_usage::active_history_tokens(&shard, "gpt-known", "local").unwrap();
+    assert!(count >= 2 && tokens >= 250_042);
+    g.print(READ, false).await;
+    assert!(
+        context_usage::recovered_history_tokens(&g.store, &g.id, "gpt-known", "local")
+            .unwrap()
+            .is_none()
+    );
+    g.print(FOLLOW, false).await;
+    let calls = g.requests.lock().unwrap();
+    assert_eq!(
+        calls.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        ["turn", "turn", "turn"]
+    );
+    for (_, body) in calls.iter() {
+        let wire = body.to_string();
+        assert!(!wire.contains("legacy-needle"));
+        assert!(wire.contains("opaque-preserved") && wire.contains("Pasted JSON"));
+        assert!(wire.contains("inspect these tools") && wire.contains("only summarize"));
+    }
+    let file = std::fs::read_dir(g.paths.data_dir.join("data/pasted-text"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert!(std::fs::read_to_string(file.path()).unwrap() == document);
+    assert!(
+        shard
+            .read(|r| r.native_compaction_boundary(&boundary))
+            .unwrap()
+            == Some(saved)
+    );
+}
+
+#[tokio::test]
+async fn oversized_input_skips_useless_compaction_and_main_request() {
+    for size in [100_000, 94_000] {
+        let g = Gateway::with_limits(Protocol::Native, "/v1", true, 32_000, 2048).await;
+        g.store.append(&g.id, "user", "previous question").unwrap();
+        g.store
+            .append(&g.id, "assistant", "previous answer")
+            .unwrap();
+        let mut cli = resumed_command(&g.paths, g.root.path(), &g.id);
+        let result = cli
+            .args(["--print", &"x".repeat(size)])
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .unwrap();
+        assert!(!result.status.success());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains("Current input cannot fit"), "{error}");
+        assert!(g.requests.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn pre_turn_and_native_compaction_keep_the_taskget_preview() {
     use deepseek_code_core::db::message_repo::{get_tool_calls_for_message, insert_tool_call};
     let g = Gateway::open(Protocol::Native, "/v1", true).await;

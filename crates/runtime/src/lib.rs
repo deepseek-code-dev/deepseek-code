@@ -90,6 +90,7 @@ pub mod services;
 pub mod super_agent;
 
 pub mod learning;
+pub mod large_paste;
 pub mod performance;
 pub use deepseek_code_foundation::structured_output;
 

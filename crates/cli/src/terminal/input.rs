@@ -72,11 +72,23 @@ struct WatchRequest {
     keep_text: bool,
 }
 
-/// Collects what would have been typed at the prompt; nothing is submitted.
-fn collect_text(text: &mut String, event: &crossterm::event::Event) {
+/// Preserve paste boundaries until the prompt resumes, even if a command is
+/// running when the user starts writing the next message.
+#[derive(Default)]
+struct WatchedInput {
+    text: String,
+    pastes: Vec<std::ops::Range<usize>>,
+}
+
+fn collect_text(input: &mut WatchedInput, event: &crossterm::event::Event) {
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+    let text = &mut input.text;
     match event {
-        Event::Paste(pasted) => text.push_str(pasted),
+        Event::Paste(pasted) if !pasted.is_empty() => {
+            let start = text.len();
+            text.push_str(pasted);
+            input.pastes.push(start..text.len());
+        }
         Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
             // AltGr arrives as Ctrl+Alt on Windows.
             KeyCode::Char(ch)
@@ -88,6 +100,12 @@ fn collect_text(text: &mut String, event: &crossterm::event::Event) {
             KeyCode::Enter => text.push('\n'),
             KeyCode::Backspace => {
                 text.pop();
+                if let Some(span) = input.pastes.last_mut() {
+                    span.end = span.end.min(text.len());
+                    if span.start >= span.end {
+                        input.pastes.pop();
+                    }
+                }
             }
             _ => {}
         },
@@ -102,8 +120,8 @@ impl WatchRequest {
     /// next tick. Other keys are discarded by policy: the prompt is not
     /// active, and replaying them later would submit input the user did not
     /// type at a prompt. With `keep_text` they are returned for the draft.
-    fn run(self) -> String {
-        let mut text = String::new();
+    fn run(self) -> WatchedInput {
+        let mut text = WatchedInput::default();
         let mut signal = Some(self.signal);
         if crossterm::terminal::enable_raw_mode().is_err() {
             return text;
@@ -155,8 +173,27 @@ impl WatchRequest {
             }
         }
         let _ = crossterm::terminal::disable_raw_mode();
-        text.truncate(text.trim_end_matches('\n').len());
+        let pasted_end = text.pastes.last().map_or(0, |span| span.end);
+        text.text
+            .truncate(text.text.trim_end_matches('\n').len().max(pasted_end));
         text
+    }
+}
+
+/// An unfinished live prompt handed back to the idle editor, not a submission.
+#[derive(Default)]
+pub struct PendingDraft {
+    pub(super) text: String,
+    pub(super) cursor: Option<usize>,
+    pub(super) pastes: super::paste_input::Pastes,
+}
+
+impl From<String> for PendingDraft {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            ..Default::default()
+        }
     }
 }
 
@@ -176,7 +213,7 @@ enum Message {
     ),
     Panel(Vec<(String, String)>, bool),
     History(Vec<String>),
-    Draft(String),
+    Draft(PendingDraft),
     Keybindings(crate::keybindings::Keybindings),
     Workspace(std::path::PathBuf),
     Background(usize, usize, usize),
@@ -272,7 +309,7 @@ impl TerminalInput {
                         continue;
                     }
                     Message::Draft(draft) => {
-                        editor.set_draft(draft);
+                        editor.restore_pending(draft);
                         continue;
                     }
                     Message::History(history) => {
@@ -586,8 +623,8 @@ impl TerminalInput {
         self.queued.clear();
         had
     }
-    pub fn restore_draft(&self, draft: String) {
-        let _ = self.requests.send(Message::Draft(draft));
+    pub fn restore_draft(&self, draft: impl Into<PendingDraft>) {
+        let _ = self.requests.send(Message::Draft(draft.into()));
     }
     pub fn set_permission_mode(&self, mode: &str) {
         let _ = self.requests.send(Message::PermissionMode(mode.into()));
@@ -1195,7 +1232,7 @@ mod tests {
     #[test]
     fn typed_text_is_collected_without_shortcuts() {
         use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-        let mut text = String::new();
+        let mut text = super::WatchedInput::default();
         let mut press = |code, modifiers| {
             super::collect_text(&mut text, &Event::Key(KeyEvent::new(code, modifiers)))
         };
@@ -1207,7 +1244,8 @@ mod tests {
         press(KeyCode::Enter, KeyModifiers::NONE);
         press(KeyCode::Char('@'), KeyModifiers::CONTROL | KeyModifiers::ALT);
         super::collect_text(&mut text, &Event::Paste("a b".into()));
-        assert_eq!(text, "H好\n@a b");
+        assert_eq!(text.text, "H好\n@a b");
+        assert_eq!(&text.text[text.pastes[0].clone()], "a b");
     }
 
     #[test]

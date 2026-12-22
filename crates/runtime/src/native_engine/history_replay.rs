@@ -702,6 +702,13 @@ impl ToolLoopExecutor {
             let threshold = threshold.min(capacity + 1);
             let rows = values(window)?;
             let estimated = self.estimated_input_tokens(TokenCounter::estimate(&rows) as u64);
+            if gate.low_yield() && self.pending_inputs.is_empty() {
+                anyhow::ensure!(
+                    estimated <= capacity,
+                    "Repeated low-yield compaction: input {estimated} exceeds capacity {capacity}; shorten the input or use a larger window"
+                );
+                return Ok(MidTurnCompact::Managed);
+            }
             if estimated < threshold {
                 return Ok(MidTurnCompact::Managed);
             }
@@ -752,6 +759,7 @@ impl ToolLoopExecutor {
             });
         }
 
+        let before = threshold.and_then(|_| self.window_input_tokens(window));
         let started = std::time::Instant::now();
         let _compaction_activity = crate::services::compaction::CompactionActivityGuard::start(
             shard.scoped_stores().data_dir(),
@@ -950,14 +958,13 @@ impl ToolLoopExecutor {
         self.anchor_reminders(anchor, window.len());
         window.extend(additions);
 
-        self.publish_compaction_completion(
-            &shard,
-            report,
-            &generated,
-            self.window_input_tokens(window),
-            started,
-        )
-        .await;
+        let after = self.window_input_tokens(window);
+        gate.record_savings(
+            before.zip(after),
+            u64::from(self.provider.model.context_window.unwrap_or_default()),
+        );
+        self.publish_compaction_completion(&shard, report, &generated, after, started)
+            .await;
         let post_compact_rows = values(window)?;
         let post_compact = (TokenCounter::estimate(&post_compact_rows) as u64)
             .saturating_add(TokenCounter::estimate(&self.session_prefix) as u64)
@@ -1461,13 +1468,21 @@ impl ToolLoopExecutor {
         )?;
         // Opaque items can make a full estimate unavailable. Compare both
         // text subtotals instead of discarding the provider's measurement.
-        let wire = self.window_usage(window)?.text_subtotal();
+        let usage = self.window_usage(window)?;
+        let wire = usage.text_subtotal();
         Ok(previous
             .filter(|last| last.status == "completed")
             .and_then(|last| {
                 let reported = last.reported_input_tokens.filter(|&n| n > 0)?;
-                let baseline = last.usage?.text_subtotal();
-                Some(reported.saturating_add(wire.saturating_sub(baseline)))
+                let baseline = last.usage?;
+                if crate::services::context_usage::stale_paste_measurement(
+                    &self.messages,
+                    &baseline,
+                    &usage,
+                ) {
+                    return None;
+                }
+                Some(reported.saturating_add(wire.saturating_sub(baseline.text_subtotal())))
             })
             .unwrap_or(wire))
     }
@@ -1537,7 +1552,27 @@ impl ToolLoopExecutor {
                     self.output_limit = self.output_limit.min(room.max(4096) as u32);
                     input
                 };
-                match self.cli_output_budget(input, context) {
+                let budget = self.cli_output_budget(input, context);
+                // Cutting older history cannot shrink the current typed input
+                // or the fixed tools and instructions on this same transport.
+                if budget.is_err()
+                    && cli_turn
+                    && self
+                        .protected_input
+                        .is_some_and(|at| at + 1 == self.messages.len())
+                    && window
+                        .last()
+                        .and_then(|row| serde_json::to_value(row).ok())
+                        .is_some_and(|row| row["role"] == "user")
+                {
+                    let required = self.window_usage(&window[window.len() - 1..])?.text_subtotal();
+                    let reserve = self.output_reserve();
+                    anyhow::ensure!(
+                        required <= u64::from(context.saturating_sub(reserve)),
+                        "Current input cannot fit: estimated {required} + reserve {reserve} > window {context}; send large text as an attachment or choose a larger window"
+                    );
+                }
+                match budget {
                     Ok(budget) => {
                         self.max_tokens = budget;
                         if cli_turn {

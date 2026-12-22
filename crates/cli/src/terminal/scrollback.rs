@@ -329,7 +329,8 @@ impl Scrollback {
                 previous = None;
                 let entry = &mut self.blocks[id];
                 if let Some(text) = &entry.prompt {
-                    (entry.short, entry.full) = prompt_lines(text, columns.saturating_sub(1));
+                    (entry.short, entry.full) =
+                        prompt_lines(text, columns.saturating_sub(1), entry.body_open);
                 }
                 for text in entry.rows_at_width(columns.saturating_sub(1)) {
                     self.logged.push_back(Logged {
@@ -704,7 +705,7 @@ impl Scrollback {
         if !text.trim_start().starts_with('/') {
             self.latest_prompt = text.to_owned();
         }
-        let (short, full) = prompt_lines(text, width);
+        let (short, full) = prompt_lines(text, width, false);
         let (id, rows) = self.block(short, full);
         self.blocks[id].prompt = Some(text.to_owned());
         self.blocks[id].whole = true;
@@ -1269,7 +1270,15 @@ impl Scrollback {
         } else {
             entry.body_open = !entry.body_open;
         }
-        let lines = entry.rows_at_width(crate::terminal::size().0.saturating_sub(1) as usize);
+        let width = crate::terminal::size().0.saturating_sub(1) as usize;
+        if let Some(text) = entry
+            .prompt
+            .as_deref()
+            .filter(|s| s.len() > crate::large_paste::DEFAULT_LIMIT)
+        {
+            (entry.short, entry.full) = prompt_lines(text, width, entry.body_open);
+        }
+        let lines = entry.rows_at_width(width);
         let after = self
             .logged
             .drain(first..)
@@ -1289,7 +1298,10 @@ impl Scrollback {
 }
 
 /// Rules belong to the prompt block so every transcript path keeps them.
-fn prompt_lines(text: &str, width: usize) -> (Vec<Line>, Vec<Line>) {
+fn prompt_lines(text: &str, width: usize, expanded: bool) -> (Vec<Line>, Vec<Line>) {
+    let preview = (text.len() > crate::large_paste::DEFAULT_LIMIT && !expanded)
+        .then(|| crate::large_paste::preview(text));
+    let text = preview.as_deref().unwrap_or(text);
     let clean = super::tool_view::plain_terminal_text(text);
     let rows = super::prompt_display::layout(
         &format!("{} ", crate::terminal::prompt_glyph()),
@@ -1301,7 +1313,11 @@ fn prompt_lines(text: &str, width: usize) -> (Vec<Line>, Vec<Line>) {
         .iter()
         .map(|row| change_view::styled(row, change_view::Style::TerminalDefault))
         .collect();
-    let mut short = if rows.len() > 3 {
+    let attachment = text.contains("[Pasted JSON · ") || text.contains("[Pasted text · ");
+    let mut short = if preview.is_some() {
+        full.push(change_view::muted("  (click to expand)"));
+        full.clone()
+    } else if rows.len() > 3 && !(attachment && rows.len() <= 16) {
         let mut short = full[..2].to_vec();
         short.push(change_view::muted(&format!(
             "  +{} lines (click to expand)",
@@ -1432,6 +1448,19 @@ mod transcript_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_large_paste_only_wraps_payload_on_expansion() {
+        let prompt = format!("before\n{{\"input\":\"{}\"}}\nafter", "x".repeat(70_000));
+        let (short, full) = super::prompt_lines(&prompt, 80, false);
+        assert!(full.len() < 10 && short.len() == full.len());
+        let shown = super::change_view::plain(&short);
+        assert!(
+            shown.contains("before") && shown.contains("after") && shown.contains("Inline JSON")
+        );
+        let (_, full) = super::prompt_lines(&prompt, 80, true);
+        assert!(full.len() > 800);
+    }
+
     #[test]
     fn latest_user_prompt_belongs_to_the_transcript_and_ignores_commands_and_notifications() {
         let mut history = super::Scrollback::default();

@@ -3389,10 +3389,22 @@ impl Session {
         *self.request_launch.lock().unwrap_or_else(|e| e.into_inner()) =
             RequestLaunch::try_from(cli)?;
         self.configure_turn_host(input.is_some())?;
+        let context_window = self.context_window().await;
+        // Do not spend a summary request on old history when the new plain
+        // prompt alone already exceeds the transport's UTF-8 estimate.
+        if content.is_none() && completion.admitted_message.is_none() && !hook_wake {
+            if let Some(window) = context_window.filter(|&n| n > 0) {
+                let estimated = prompt.len().div_ceil(3);
+                anyhow::ensure!(
+                    estimated <= window as usize,
+                    "Current input cannot fit: estimated {estimated} + reserve 0 > window {window}; send large text as an attachment or choose a larger window"
+                );
+            }
+        }
         let compaction_failed = if completion.admitted_message.is_none() {
             crate::session_commands::prepare_turn(
                 self,
-                self.context_window().await,
+                context_window,
                 execution_lease.clone(),
                 compaction_gate,
                 cli.output_format,

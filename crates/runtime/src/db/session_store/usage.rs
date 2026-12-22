@@ -772,6 +772,11 @@ impl super::SessionRepository<'_> {
                     // A corrupt row may hide a newer request. Do not report stale data.
                     return Ok(None);
                 };
+                // History edits invalidate all older context estimates, even if
+                // deleting the last boundary restored the same boundary ID.
+                if snapshot["historyInvalidated"] == true {
+                    return Ok(None);
+                }
                 if accept(&snapshot) {
                     // Preserve unknown metadata on this request; never replace it
                     // with an older request merely because the old one has counts.

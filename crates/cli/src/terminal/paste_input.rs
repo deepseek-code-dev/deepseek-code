@@ -4,6 +4,10 @@
 use crossterm::event::Event;
 use std::{io, time::Duration};
 
+#[path = "paste_spans.rs"]
+mod paste_spans;
+pub(crate) use paste_spans::Pastes;
+
 /// How an `Esc` key event reached the reader, used to diagnose unexpected cancellations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EscOrigin {

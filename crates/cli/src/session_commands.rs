@@ -1335,6 +1335,17 @@ pub async fn prepare_turn(
     if messages < 2 || (estimated as u64) < threshold {
         return Ok(false);
     }
+    let binding = session.binding_state();
+    if deepseek_code_core::services::context_usage::recovered_history_tokens(
+        &session.store,
+        &session.id,
+        &binding.model,
+        &binding.provider_id,
+    )?
+    .is_some_and(|tokens| tokens < threshold)
+    {
+        return Ok(false);
+    }
     compaction_notice(
         format,
         &format!(

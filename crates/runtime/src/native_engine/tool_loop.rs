@@ -462,7 +462,8 @@ struct PreparedCall {
 #[path = "model_tool_output.rs"]
 mod model_output;
 pub(crate) use model_output::{
-    prepare_native_window, project_notification, project_result_content, seal_native_window,
+    prepare_native_window, project_notification, project_result_content, recover_pasted_json,
+    seal_native_window,
 };
 pub(crate) use model_output::{projected_command_notes, AppliedOverrides};
 #[path = "model_projection.rs"]

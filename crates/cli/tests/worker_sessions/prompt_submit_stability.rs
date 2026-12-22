@@ -26,6 +26,8 @@ use tokio::sync::Notify;
 
 #[path = "prompt_submit_stability/idle_compaction.rs"]
 mod idle_compaction;
+mod large_paste;
+mod messages;
 #[path = "prompt_submit_stability/memory_scope_resume.rs"]
 mod memory_scope_resume;
 #[cfg(target_os = "linux")]

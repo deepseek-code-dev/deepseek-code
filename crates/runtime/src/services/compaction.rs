@@ -33,6 +33,7 @@ struct GateState {
     threshold_retry_at: usize,
     local_retry_at: usize,
     completed_mid_turn: usize,
+    low_yield_cuts: u8,
     advisory_sent: bool,
     failure: Option<FailedGeneration>,
 }
@@ -101,6 +102,7 @@ impl AutoCompactionGate {
 
     pub fn committed(&self) {
         let mut state = self.state();
+        state.low_yield_cuts = 0;
         state.advisory_sent = false;
         state.local_retry_at = 0;
         state.failure = None;
@@ -112,6 +114,26 @@ impl AutoCompactionGate {
         state.failure = None;
         state.local_retry_at = 0;
         state.completed_mid_turn += 1;
+    }
+
+    /// Compare main-request estimates, never compact endpoint input against
+    /// continuation size. An explicit cut starts a fresh series.
+    pub(crate) fn record_savings(&self, sizes: Option<(u64, u64)>, window: u64) {
+        let mut state = self.state();
+        state.low_yield_cuts = match sizes {
+            Some((before, after))
+                if window > 0
+                    && after.saturating_mul(100) >= window.saturating_mul(90)
+                    && after.saturating_mul(100) > before.saturating_mul(95) =>
+            {
+                state.low_yield_cuts.saturating_add(1)
+            }
+            _ => 0,
+        };
+    }
+
+    pub(crate) fn low_yield(&self) -> bool {
+        self.state().low_yield_cuts >= 2
     }
 
     pub fn blocking_failure(&self) -> Option<String> {
@@ -138,6 +160,24 @@ impl AutoCompactionGate {
         };
         Some(anyhow::anyhow!("Automatic compaction failed. The provider rejected the uncompressed request as too large. Resume and run /compact or select a model with a larger context window. Cause: {cause}"))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_low_yield_cuts_pause_only_until_a_useful_or_explicit_cut() {
+    let gate = AutoCompactionGate::default();
+    gate.record_savings(Some((250_000, 249_543)), 258_000);
+    assert!(!gate.low_yield());
+    gate.record_savings(Some((249_543, 249_595)), 258_000);
+    assert!(gate.low_yield());
+    assert!(gate.may_start());
+    gate.record_savings(Some((250_000, 237_500)), 258_000);
+    assert!(!gate.low_yield());
+    gate.record_savings(Some((200_000, 200_000)), 258_000);
+    gate.record_savings(Some((249_500, 249_500)), 258_000);
+    assert!(!gate.low_yield());
+    gate.record_savings(None, 258_000);
+    assert!(!gate.low_yield());
 }
 
 #[cfg(test)]

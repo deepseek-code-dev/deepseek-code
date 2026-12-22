@@ -222,7 +222,9 @@ pub(crate) fn execute(db: &DbManager, session: &str, value: Value) -> Result<Str
             })?
         },
         |target_session, selection| {
-            db.with_conn(|conn| context_search_repo::read(conn, target_session, selection))?
+            db.with_conn(|conn| {
+                context_search_repo::read(conn, target_session, selection, db.data_dir())
+            })?
         },
     )
 }
@@ -780,6 +782,87 @@ mod tests {
                 message_repo::set_tool_call_request_link(c, id, Some(&request), Some("wire"))
             }).unwrap().unwrap();
         }
+    }
+
+    #[test]
+    fn context_search_large_paste_follows_only_saved_user_references() {
+        let f = Fixture::new();
+        let root = f.db.data_dir();
+        let body = "x".repeat(40_000) + "paste-only-needle";
+        let marker = crate::large_paste::prepare_in(root, &body).unwrap();
+        let path = crate::large_paste::references(root, &marker).pop().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let foreign = crate::large_paste::prepare_in(outside.path(), &body).unwrap();
+        f.append("user", &foreign);
+        f.append("user", path.to_str().unwrap());
+        let assistant = f.append("assistant", &marker);
+        f.tool(&assistant, "quoted-marker", "Read", &marker);
+        let search = || f.search(json!({"query":"paste-only-needle"}));
+        assert_eq!(search()["matches"], json!([]));
+
+        let message = f.append("user", &marker);
+        f.append("assistant", "received");
+        f.compact();
+        let page = f.search(json!({"query":"paste-only-needle","range":"before","role":"user"}));
+        let hits = page["matches"].as_array().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["message_id"], message);
+        assert_eq!(hits[0]["recovery_path"], path.to_str().unwrap());
+        assert!(hits[0]["excerpt"]
+            .as_str()
+            .unwrap()
+            .ends_with("paste-only-needle"));
+        let stored =
+            f.db.fixture_shard(&f.session, |conn| {
+                conn.query_row(
+                    "SELECT content FROM deepseek_code_messages WHERE id=?",
+                    [&message],
+                    |r| r.get::<_, String>(0),
+                )
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored, marker);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(search()["matches"], json!([]));
+        #[cfg(unix)]
+        {
+            let target = crate::large_paste::references(outside.path(), &foreign)
+                .pop()
+                .unwrap();
+            std::os::unix::fs::symlink(target, path).unwrap();
+            assert_eq!(search()["matches"], json!([]));
+        }
+    }
+
+    #[test]
+    fn context_search_large_paste_resumes_across_utf8_and_result_limits() {
+        let f = Fixture::new();
+        let root = f.db.data_dir();
+        let query = "跨页匹配";
+        let a = "a".repeat(context_search_repo::MAX_CHUNK_BYTES - 4) + query;
+        let b = "b".repeat(40_000) + query;
+        let first = crate::large_paste::prepare_in(root, &a).unwrap();
+        let second = crate::large_paste::prepare_in(root, &b).unwrap();
+        f.append("user", &format!("{first} and {second}"));
+        let mut input = json!({"query":query,"regex":true,"limit":1});
+        let page = f.search(input.clone());
+        assert_eq!(page["matches"], json!([]));
+        assert_eq!(page["scan_truncated"], true);
+        input["cursor"] = page["next_cursor"].clone();
+        let page = f.search(input.clone());
+        assert!(page["matches"][0]["excerpt"]
+            .as_str()
+            .unwrap()
+            .ends_with("a跨页匹配"));
+        assert_eq!(page["has_more"], true);
+        input["cursor"] = page["next_cursor"].clone();
+        let page = f.search(input);
+        assert!(page["matches"][0]["excerpt"]
+            .as_str()
+            .unwrap()
+            .ends_with("b跨页匹配"));
+        assert!(page.get("next_cursor").is_none());
     }
 
     #[test]
@@ -1645,6 +1728,7 @@ mod tests {
                         tool_name: None,
                         position: None,
                     },
+                    f.db.data_dir(),
                 )
             })
             .unwrap()
@@ -1807,6 +1891,7 @@ mod tests {
                         tool_name: None,
                         position: None,
                     },
+                    f.db.data_dir(),
                 )
             })
             .unwrap()

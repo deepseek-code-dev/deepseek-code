@@ -255,6 +255,12 @@ fn project_text_blocks(
     changed
 }
 
+pub(crate) fn recover_pasted_json(content: &mut Value, root: Option<&Path>) -> bool {
+    project_text_blocks(content, |text| {
+        crate::large_paste::recover(root, text, false)
+    })
+}
+
 pub(crate) fn project_notification(
     content: &mut Value,
     root: Option<&Path>,
@@ -290,13 +296,14 @@ pub(crate) fn seal_native_window(window: &mut Value, root: Option<&Path>, sessio
 }
 
 // A saved Responses compact window can contain plaintext messages alongside
-// encrypted reasoning. Only identified results and Monitor text are projected.
+// encrypted reasoning. Old projected copies can still contain huge user JSON.
 pub(crate) fn prepare_native_window(window: &mut Value, root: Option<&Path>, session: &str) {
+    let mut projected = window["model_projected"] == true;
     if let Some(items) = window.as_object_mut().and_then(|o| o.remove("model_items")) {
         window["items"] = items;
-        return;
+        projected = true;
     }
-    if window["compaction"] != true || window["model_projected"] == true {
+    if window["compaction"] != true {
         return;
     }
     let Some(items) = window.get_mut("items").and_then(Value::as_array_mut) else {
@@ -307,8 +314,15 @@ pub(crate) fn prepare_native_window(window: &mut Value, root: Option<&Path>, ses
     for item in items {
         if item["role"] == "user" {
             if let Some(content) = item.get_mut("content") {
-                changed |= project_notification(content, root, session);
+                if !projected {
+                    changed |= project_notification(content, root, session);
+                }
+                changed |= project_text_blocks(content, |text| {
+                    crate::large_paste::recover(root, text, true)
+                });
             }
+        } else if projected {
+            continue;
         } else if item["type"] == "function_call" {
             if let (Some(id), Some(name)) = (item["call_id"].as_str(), item["name"].as_str()) {
                 names.insert(id.into(), name.into());

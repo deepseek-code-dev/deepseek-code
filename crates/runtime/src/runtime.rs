@@ -743,6 +743,16 @@ pub(crate) fn replay_rows(
         .filter(|(m, _)| m.is_compact_boundary)
         .map(|(m, _)| m.id.clone());
     let mut reports = Vec::new();
+    // For session.db the model-result root is the directory containing
+    // `sessions`; pasted text lives under the account root, not data/data/.
+    let storage = crate::db::model_results::data_root(conn)?;
+    let paste_root = storage.as_deref().map(|path| {
+        if path.ends_with("data") && conn.path().is_some_and(|p| p.ends_with("session.db")) {
+            path.parent().unwrap_or(path)
+        } else {
+            path
+        }
+    });
     use rusqlite::OptionalExtension;
     let append_boundary_context = |history: &mut Vec<Value>, message: &str| -> Result<()> {
         if let Some(git) = crate::services::git_snapshot::read_boundary(conn, message)? {
@@ -767,11 +777,7 @@ pub(crate) fn replay_rows(
     };
     for (message, collapsed) in messages.iter().skip(start) {
         if let Some(mut native) = native(&message.id)? {
-            crate::native_engine::tool_loop::prepare_native_window(
-                &mut native,
-                crate::db::model_results::data_root(conn)?.as_deref(),
-                id,
-            );
+            crate::native_engine::tool_loop::prepare_native_window(&mut native, paste_root, id);
             background_replay::native_fallbacks(&mut native);
             let mut row =
                 json!({"role":message.role,"content":message.content,"provider_content":native});
@@ -1011,6 +1017,9 @@ pub(crate) fn replay_rows(
             continue;
         };
         let mut item = json!({"role":message.role,"content":content});
+        if message.role == "user" && !message.is_compact_boundary && !collapsed {
+            crate::native_engine::tool_loop::recover_pasted_json(&mut item["content"], paste_root);
+        }
         if message.role == "assistant" {
             let final_thinking = final_step_thinking
                 .as_deref()

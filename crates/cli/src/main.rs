@@ -59,6 +59,7 @@ mod hook_progress;
 mod hooks_menu;
 mod ide_commands;
 mod images;
+use deepseek_code_core::large_paste;
 mod interactive_config;
 mod keybindings;
 mod launch_permissions;
@@ -98,6 +99,7 @@ mod repl_loop;
 mod resource_commands;
 mod resource_sampling;
 mod restart;
+mod message_commands;
 mod rewind_commands;
 mod sdk;
 mod sdk_control;
@@ -2924,7 +2926,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
             }
             let (command, argument) = line.trim().split_once(char::is_whitespace).unwrap_or((line.trim(), ""));
             let command = command_catalog::canonical(command);
-            if starts_turn_command(command, argument) {
+            if starts_turn_command(command, argument) || (command == "/messages" && argument.trim() != "list") {
                 match observing_session(&session, observe_announced, observe_state) {
                     Ok(true) => {
                         command_eprintln!("The session is executing in another process; `{command}` was not submitted. Use /continue to return to it, /tasks to inspect it, or wait for it to finish.");
@@ -2936,6 +2938,38 @@ async fn run(cli: &mut Cli) -> Result<()> {
                         continue;
                     }
                 }
+            }
+            if command == "/messages" {
+                if scheduled {
+                    command_eprintln!("/messages requires interactive input.");
+                    continue;
+                }
+                let mut state = terminal::picker::PickerState::default();
+                let mut deleted = false;
+                loop {
+                    let backup = match message_commands::handle(&session, argument, &mut state, deleted) {
+                        Ok(Some(path)) => path,
+                        Ok(None) => break,
+                        Err(error) => { command_eprintln!("Messages: {error:#}"); break; }
+                    };
+                    deleted = true;
+                    terminal::release_handoff();
+                    match repl::prompt_history(&session) {
+                        Ok(history) => input.as_ref().unwrap().set_history(history),
+                        Err(error) => command_eprintln!("Could not reload prompt history: {error:#}"),
+                    }
+                    if let Err(error) = repl::show_resumed(&session, repl::HistoryDisplay::SwitchSession) {
+                        command_eprintln!("Could not redraw the transcript: {error:#}");
+                    }
+                    if let Some(view) = repl::take_resumed_view(&session.id) {
+                        execution_observer.seed_from_resumed(view);
+                    }
+                    command_eprintln!("Message deleted. Session backup: {}", backup.display());
+                    if argument.split_whitespace().next() == Some("delete") {
+                        break;
+                    }
+                }
+                continue;
             }
             if command == "/powerup" && powerup::interactive_topic(argument).is_some() && powerup::available() {
                 if let Err(error) = input.as_mut().unwrap().powerup(paths.clone(), argument.to_owned()).await {

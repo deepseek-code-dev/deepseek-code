@@ -100,6 +100,76 @@ pub fn snapshot_input_tokens(snapshot: &Value) -> Option<u64> {
         })
 }
 
+/// A native window used to be counted as one measured block, so its local
+/// estimate could already be tiny even with a huge plaintext user message.
+/// Once projected, the encrypted item is counted as unknown instead. Do not
+/// discard measurements from subsequent requests using the projected window.
+pub(crate) fn stale_paste_measurement(
+    rows: &[Value],
+    previous: &ContextUsage,
+    current: &ContextUsage,
+) -> bool {
+    if previous
+        .history
+        .estimated_tokens
+        .saturating_sub(current.history.estimated_tokens)
+        > (crate::large_paste::DEFAULT_LIMIT / 3) as u64
+    {
+        return crate::large_paste::has_json_attachment(rows);
+    }
+    previous.history.unknown_parts == 0
+        && current.history.unknown_parts > 0
+        && rows.iter().any(|row| {
+            let native = &row["provider_content"];
+            native["compaction"] == true
+                && native["model_projected"] == true
+                && native["items"].as_array().is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item["type"] == "compaction" && item["encrypted_content"].is_string()
+                    }) && crate::large_paste::has_json_attachment(items)
+                })
+        })
+}
+
+/// Recheck only a threshold crossing: old rows or a pre-upgrade request may
+/// still count a JSON document now represented by a small file reference.
+pub fn recovered_history_tokens(
+    store: &crate::runtime::SessionStore,
+    session: &str,
+    model: &str,
+    provider: &str,
+) -> Result<Option<u64>> {
+    let history = store.model_history(
+        session,
+        &crate::native_engine::provider_manager::ApiFormat::OpenAI,
+    )?;
+    if !crate::large_paste::has_json_attachment(&history) {
+        return Ok(None);
+    }
+    let mut body = serde_json::json!({});
+    body["messages"] = Value::Array(history);
+    let usage = ContextUsage::from_body("openai-completions", &body, None, 0);
+    let boundary = latest_boundary(&store.db, session)?;
+    let previous = last_request_for(
+        &store.db,
+        session,
+        boundary.as_ref().map(|b| b.id.as_str()),
+        model,
+        Some(provider),
+    )?;
+    let mut tokens = usage.text_subtotal();
+    if let Some(previous) = previous.and_then(|last| last.usage) {
+        if !stale_paste_measurement(body["messages"].as_array().unwrap(), &previous, &usage) {
+            return Ok(None);
+        }
+        let overhead = previous
+            .text_subtotal()
+            .saturating_sub(previous.history.estimated_tokens);
+        tokens = tokens.saturating_add(overhead);
+    }
+    Ok(Some(tokens))
+}
+
 /// Active message count and estimated occupancy for the next turn. The last
 /// main request already includes its prompt, tools and all prior tool results.
 pub fn active_history_tokens(
