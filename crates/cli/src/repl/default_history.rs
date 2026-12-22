@@ -13,7 +13,7 @@ pub(super) fn render(
     let columns = crate::compaction::terminal_width();
     let width = crate::terminal::size().0.saturating_sub(1) as usize;
     let owner = &source.owner;
-    let rows = source.entries(recorded.is_some())?;
+    let rows = source.entries()?;
     let mut mail = PeerReplay::new(source, &rows)?;
     let mut lines = Vec::new();
     let mut tool_number = 0;
@@ -183,10 +183,7 @@ pub(super) fn render(
                 .flatten()
                 .filter(|lines| lines.len() > 1);
                 let (short, full) = if let Some(lines) = change {
-                    let short = change_view::collapsed_change(&lines);
-                    let mut full = lines;
-                    full.push(change_view::muted(tool_view::COLLAPSE_HINT));
-                    (short, full)
+                    tool_view::change_block(lines, *elapsed)
                 } else {
                     (
                         tool_view::finished(
@@ -194,7 +191,7 @@ pub(super) fn render(
                             &input,
                             output,
                             tool.is_error,
-                            None,
+                            *elapsed,
                             Some(&source.workspace),
                         ),
                         tool_view::expanded_block(
@@ -238,20 +235,21 @@ pub(super) fn render(
             }
             lines.extend(tool_view::numbered(
                 if detailed {
-                    tool_view::expanded(
+                    let full = tool_view::expanded(
                         &tool.name,
                         &input,
                         output,
                         tool.is_error,
                         Some(&source.workspace),
-                    )
+                    );
+                    tool_view::with_elapsed(full, *elapsed)
                 } else {
                     tool_view::finished(
                         &tool.name,
                         &input,
                         output,
                         tool.is_error,
-                        None,
+                        *elapsed,
                         Some(&source.workspace),
                     )
                 },

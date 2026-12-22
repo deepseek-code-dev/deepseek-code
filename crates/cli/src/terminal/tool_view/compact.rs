@@ -66,7 +66,6 @@ pub(super) fn finished(
     input: &Value,
     output: &str,
     failed: bool,
-    _elapsed: Option<Duration>,
     workspace: Option<&std::path::Path>,
 ) -> Vec<Line> {
     if let Some(change) = file_change(name, output, failed, workspace) {
@@ -220,7 +219,7 @@ pub(super) fn expanded_block(
     workspace: Option<&std::path::Path>,
 ) -> Vec<Line> {
     if let Some(mut change) = file_change(name, output, failed, workspace) {
-        change.push(change_view::muted(COLLAPSE_HINT));
+        change.push(elapsed_collapse_line(elapsed));
         return change;
     }
     let mut lines = expanded_result(

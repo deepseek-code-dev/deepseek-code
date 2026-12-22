@@ -2,6 +2,7 @@
 use super::{markdown, scrollback::Scrollback, tool_view};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 #[derive(Default)]
 pub(crate) struct Transcript {
@@ -54,7 +55,7 @@ impl Transcript {
     pub fn tool(&mut self, name: &str, input: &Value, output: Option<&str>, failed: bool) {
         self.number += 1;
         match output {
-            Some(output) => self.finished(self.number, name, input, output, failed, None),
+            Some(output) => self.finished(self.number, name, input, output, failed, None, None),
             None => self.running(self.number, name, input, None),
         }
     }
@@ -67,16 +68,25 @@ impl Transcript {
         ));
     }
 
-    fn finished(&mut self, number: usize, name: &str, input: &Value, output: &str, failed: bool, title: Option<&str>) {
+    fn finished(
+        &mut self,
+        number: usize,
+        name: &str,
+        input: &Value,
+        output: &str,
+        failed: bool,
+        title: Option<&str>,
+        elapsed: Option<Duration>,
+    ) {
         self.separate();
         let display = tool_view::display_receipt(name, output, self.viewer.as_ref());
         let output = display.as_ref();
         let short = tool_view::numbered(
-            tool_view::titled(tool_view::finished(name, input, output, failed, None, None), name, title, failed),
+            tool_view::titled(tool_view::finished(name, input, output, failed, elapsed, None), name, title, failed),
             Some(number),
         );
         let full = tool_view::numbered(
-            tool_view::titled(tool_view::expanded_block(name, input, output, failed, None, None), name, title, failed),
+            tool_view::titled(tool_view::expanded_block(name, input, output, failed, elapsed, None), name, title, failed),
             Some(number),
         );
         let compact = tool_view::compact_label(name, input);
@@ -116,15 +126,19 @@ impl Transcript {
             .insert(id.into(), (self.number, name.into(), input.clone(), title.map(str::to_owned)));
     }
 
-    fn result(&mut self, id: &str, output: &str, failed: bool) {
+    fn result(&mut self, id: &str, output: &str, failed: bool, elapsed: Option<Duration>) {
         if !self.completed.insert(id.into()) {
             return;
         }
         self.flush_text();
         if let Some((number, name, input, title)) = self.calls.remove(id) {
-            self.finished(number, &name, &input, output, failed, title.as_deref());
+            self.finished(number, &name, &input, output, failed, title.as_deref(), elapsed);
         } else {
-            self.note(&format!("  ⎿  {}", tool_view::result_text(output)));
+            let mut note = format!("  ⎿  {}", tool_view::result_text(output));
+            if let Some(time) = elapsed {
+                note.push_str(&format!("\n  • {:.2}s", time.as_secs_f64()));
+            }
+            self.note(&note);
         }
     }
 
@@ -158,6 +172,7 @@ impl Transcript {
                     value["id"].as_str().unwrap_or_default(),
                     value["output"].as_str().unwrap_or_default(),
                     value["is_error"] == true,
+                    value["duration_ms"].as_u64().map(Duration::from_millis),
                 ),
                 Some("assistant") if !native => {
                     for block in value["message"]["content"].as_array().into_iter().flatten() {
@@ -186,6 +201,7 @@ impl Transcript {
                                 block["tool_use_id"].as_str().unwrap_or_default(),
                                 &output,
                                 block["is_error"] == true,
+                                block["duration_ms"].as_u64().map(Duration::from_millis),
                             );
                         }
                     }
@@ -228,7 +244,7 @@ mod tests {
             json!({"type":"text","delta":"world"}),
             json!({"type":"assistant","session_id":"child","message":{"content":[{"type":"text","text":"Hello world"}]}}),
             json!({"type":"tool_start","id":"r1","name":"Read","input":{"file_path":"fixture.md"}}),
-            json!({"type":"tool_result","id":"r1","output":"READ_RESULT","is_error":true}),
+            json!({"type":"tool_result","id":"r1","output":"READ_RESULT","is_error":true,"duration_ms":1240}),
             json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"r1","content":"READ_RESULT"}]}}),
             json!({"type":"text","session_id":"other","delta":"OTHER_SESSION"}),
             json!({"type":"tool_start","id":"r2","name":"Read","input":{"file_path":"pending.md"}}),
@@ -239,7 +255,7 @@ mod tests {
         assert_eq!(body.matches("Hello world").count(), 1);
         assert!(!body.contains("READ_RESULT"));
         assert!(
-            body.contains("● #1 Read(fixture.md) (click to preview)"),
+            body.contains("● #1 Read(fixture.md) • 1.24s (click to preview)"),
             "{body}"
         );
         assert!(body.contains("○ #2 Read(pending.md) · running"), "{body}");
@@ -254,5 +270,6 @@ mod tests {
         assert!(transcript.history.toggle_history(index));
         let expanded = markdown::plain_rendered(&transcript.history.all().join("\n"));
         assert_eq!(expanded.matches("READ_RESULT").count(), 1);
+        assert_eq!(expanded.matches("1.24s").count(), 1);
     }
 }

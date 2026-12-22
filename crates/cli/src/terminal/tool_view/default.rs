@@ -94,10 +94,9 @@ pub(super) fn finished(
 ) -> Vec<Line> {
     if name == "TodoWrite" {
         if let Some(lines) = todo_lines(input, failed) {
-            return lines;
+            return with_elapsed(lines, elapsed);
         }
     }
-    let _ = elapsed;
     let (shown, hidden) = summary(name, output, failed);
     let mut lines = vec![change_view::tool_call(
         &result_label(name, input, output, workspace),
@@ -111,11 +110,16 @@ pub(super) fn finished(
         lines.push(change_view::tool_output(line, index == 0, failed));
     }
     if hidden > 0 {
+        let prefix = elapsed.map_or_else(|| "     ".to_owned(), |duration| {
+            format!("  • {} ", elapsed_label(duration))
+        });
         lines.push(change_view::muted(&format!(
-            "     +{hidden} lines (click to expand)"
+            "{prefix}+{hidden} lines (click to expand)"
         )));
+        lines
+    } else {
+        with_elapsed(lines, elapsed)
     }
-    lines
 }
 
 pub(super) fn expanded(

@@ -975,7 +975,12 @@ pub(super) const PREVIEW_HINT: &str = " (click to preview)";
 
 pub(super) fn disclosure_hint(line: &Line) -> Option<&str> {
     let last = line.0.last()?;
-    if !matches!(last.text.as_str(), EXPAND_HINT | PREVIEW_HINT) || !matches!(last.style, Style::Muted) {
+    let disclosure = [EXPAND_HINT, PREVIEW_HINT].iter().any(|hint| {
+        last.text.strip_suffix(*hint).is_some_and(|prefix| {
+            prefix.is_empty() || (prefix.starts_with(" • ") && prefix.ends_with('s'))
+        })
+    });
+    if !disclosure || !matches!(last.style, Style::Muted) {
         return None;
     }
     // Running commands and installations also reserve the hint in the default layout.

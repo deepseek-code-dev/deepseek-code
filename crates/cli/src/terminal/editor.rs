@@ -1461,10 +1461,7 @@ fn default_observed_tool(
     .flatten()
     .filter(|lines| lines.len() > 1);
     let (short, full) = if let Some(lines) = change {
-        let short = change_view::collapsed_change(&lines);
-        let mut full = lines;
-        full.push(change_view::muted(tool_view::COLLAPSE_HINT));
-        (short, full)
+        tool_view::change_block(lines, tool.elapsed)
     } else {
         (
             tool_view::finished(
@@ -1472,7 +1469,7 @@ fn default_observed_tool(
                 &input,
                 &tool.output,
                 tool.is_error,
-                None,
+                tool.elapsed,
                 workspace,
             ),
             tool_view::expanded_block(
@@ -1525,7 +1522,7 @@ fn write_observed_tool(
         .and_then(|input| serde_json::from_str(input).ok())
         .unwrap_or_default();
     let display = tool_view::display_receipt(&tool.name, &tool.output, viewer);
-    let short = tool_view::finished(&tool.name, &input, &display, tool.is_error, None, workspace);
+    let short = tool_view::finished(&tool.name, &input, &display, tool.is_error, tool.elapsed, workspace);
     let full = tool_view::expanded_block(
         &tool.name,
         &input,
@@ -4369,7 +4366,7 @@ mod tests {
         write_observed_tool(&mut out, &mut above, &tool, None, None).unwrap();
         let text = String::from_utf8(out).unwrap();
         let text = crate::terminal::tool_view::plain_terminal_text(&text);
-        assert_eq!(text.trim_end(), "● #3 Read(src/main.rs) (click to preview)");
+        assert_eq!(text.trim_end(), "● #3 Read(src/main.rs) • 2.05s (click to preview)");
         assert_eq!(above.all().len(), 1);
         assert!(above.toggle_history(0));
         let expanded = crate::terminal::tool_view::plain_terminal_text(&above.all().join("\n"));
@@ -4410,12 +4407,15 @@ mod tests {
             input: Some(r#"{"file_path":"src/main.rs"}"#.into()),
             output,
             is_error: false,
-            elapsed: None,
+            elapsed: Some(std::time::Duration::from_millis(440)),
         };
         write_observed_tool(&mut out, &mut above, &tool, None, None).unwrap();
         let text = String::from_utf8(out).unwrap();
         let text = crate::terminal::tool_view::plain_terminal_text(&text);
         assert!(text.contains("#1 Updated src/main.rs (+1 -1)"), "{text:?}");
+        assert_eq!(text.matches("0.44s").count(), 1);
+        assert!(above.toggle_history(0));
+        assert_eq!(above.all().join("\n").matches("0.44s").count(), 1);
         assert!(text.contains("(click to expand)"), "{text:?}");
         assert!(!text.contains("(click to collapse)"), "{text:?}");
     }

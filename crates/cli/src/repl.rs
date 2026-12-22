@@ -391,7 +391,7 @@ impl TranscriptSource {
 
     // Release the session transaction before rendering consults the global inbox,
     // recipient directory or background task state.
-    fn entries(&self, inline: bool) -> Result<Vec<TranscriptEntry>> {
+    fn entries(&self) -> Result<Vec<TranscriptEntry>> {
         self.owner.read(|history| {
             let mut entries = Vec::new();
             for message in history.messages()? {
@@ -408,13 +408,9 @@ impl TranscriptSource {
                             .tools(&message.id)?
                             .into_iter()
                             .map(|tool| {
-                                let elapsed = if inline {
-                                    history
-                                        .tool_duration(&tool.id)?
-                                        .map(std::time::Duration::from_millis)
-                                } else {
-                                    None
-                                };
+                                let elapsed = history
+                                    .tool_duration(&tool.id)?
+                                    .map(std::time::Duration::from_millis);
                                 Ok((tool, elapsed))
                             })
                             .collect::<Result<Vec<_>>>()?,
@@ -580,7 +576,7 @@ fn compact_conversation(
     let columns = crate::compaction::terminal_width();
     let width = crate::terminal::size().0.saturating_sub(1) as usize;
     let owner = &source.owner;
-    let rows = source.entries(recorded.is_some())?;
+    let rows = source.entries()?;
     let mut mail = PeerReplay::new(source, &rows)?;
     let mut lines = Vec::new();
     let mut tool_number = 0;
@@ -720,7 +716,7 @@ fn compact_conversation(
                     &input,
                     output,
                     tool.is_error,
-                    None,
+                    *elapsed,
                     Some(&source.workspace),
                 );
                 let full = tool_view::expanded_block(
@@ -777,7 +773,7 @@ fn compact_conversation(
                         tool.is_error,
                         Some(&source.workspace),
                     );
-                    match &receipt {
+                    let full = match &receipt {
                         Some(task) => task.details(
                             tool_view::full_header(&full),
                             &source.data_dir,
@@ -785,14 +781,15 @@ fn compact_conversation(
                             false,
                         ),
                         None => full,
-                    }
+                    };
+                    tool_view::with_elapsed(full, *elapsed)
                 } else {
                     tool_view::finished(
                         &tool.name,
                         &input,
                         output,
                         tool.is_error,
-                        None,
+                        *elapsed,
                         Some(&source.workspace),
                     )
                 },
@@ -1240,6 +1237,14 @@ async fn all_tools_keep_numbers_in_resume_and_detailed_transcript() {
                     index as i64,
                 )?;
             }
+            message_repo::set_tool_timing(
+                conn,
+                "call-0",
+                message_repo::ToolTiming {
+                    started_at_ms: None,
+                    duration_ms: 1230,
+                },
+            )?;
             conn.execute("UPDATE deepseek_code_manifest SET message_count=(SELECT count(*) FROM deepseek_code_messages),content_revision=content_revision+1",[])?;
                 Ok(())
         })
@@ -1248,6 +1253,8 @@ async fn all_tools_keep_numbers_in_resume_and_detailed_transcript() {
     for detailed in [false, true] {
         let lines = conversation(&session, &id, detailed, None, false, None, None).unwrap();
         let text = crate::terminal::change_view::plain(&lines);
+        assert_eq!(text.matches("• 1.23s").count(), 1, "{text}");
+        assert!(!text.contains("• 0.00s"), "{text}");
         for (index, name) in names.iter().enumerate() {
             assert!(text.contains(&format!("#{} {name}", index + 1)), "{text}");
         }

@@ -217,6 +217,39 @@ fn collapsed_python_foregrounds_in_all_six_themes() {
 }
 
 #[test]
+fn tool_elapsed_survives_background_refresh_and_detailed_history() {
+    let root = tempfile::tempdir().unwrap();
+    let (session, task, _) = super::tests::completed_shell_task(root.path());
+    let input = json!({"command":"echo ok"});
+    let output = json!({"task_id":task,"status":"running"}).to_string();
+    let elapsed = Some(std::time::Duration::from_millis(1230));
+    for compact in [false, true] {
+        let _presentation = crate::terminal::presentation::scoped(false, compact);
+        let mut history = Scrollback::default();
+        let short = tool_view::finished("Bash", &input, &output, false, elapsed, None);
+        let full = tool_view::expanded_block("Bash", &input, &output, false, elapsed, None);
+        let (id, rows) = history.tool_block("Bash", false, short, full);
+        for row in rows {
+            history.push(row, Some(id));
+        }
+        history.bind_background(
+            id,
+            root.path().to_owned(),
+            session.clone(),
+            tool_view::shell_receipt("Bash", &output, false).unwrap(),
+        );
+        for _ in 0..3 {
+            assert!(history.toggle_history(0));
+            let shown = history.all().join("\n");
+            assert_eq!(shown.matches("1.23s").count(), 1, "{shown}");
+            let details = history.detailed_rows(120, false).join("\n");
+            assert_eq!(details.matches("1.23s").count(), 1, "{details}");
+            assert!(!details.contains("click to collapse"), "{details}");
+        }
+    }
+}
+
+#[test]
 fn expanded_background_foregrounds_in_all_six_themes() {
     let _presentation = crate::terminal::presentation::scoped(true, true);
     let root = tempfile::tempdir().unwrap();

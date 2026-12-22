@@ -6860,7 +6860,11 @@ impl TurnDisplay {
                 let _ = live.updates.send(Update::Todos(todos));
             }
             let previous = self.tools.remove(id);
-            let elapsed = body_duration.or_else(|| previous.map(|(start, _)| start.elapsed()));
+            let elapsed = body_duration.or_else(|| {
+                previous
+                    .filter(|_| output != deepseek_code_core::db::message_repo::UNFINISHED_TOOL_RESULT)
+                    .map(|(start, _)| start.elapsed())
+            });
             if super::presentation::current().compact || name == "SendMessage" {
                 self.compact_finished(live, id, name, &effective_input, output, failed, elapsed);
             } else {
@@ -6951,11 +6955,10 @@ impl TurnDisplay {
             // Summary plus four diff rows; a click, where the terminal reports one,
             // shows the diff. Ctrl+O has the full text regardless.
             if display_lines.len() > 1 {
-                let short = change_view::collapsed_change(&display_lines);
-                let mut full = display_lines;
-                full.push(change_view::muted(super::tool_view::COLLAPSE_HINT));
+                let (short, full) = super::tool_view::change_block(display_lines, elapsed);
                 live.finished(id, name, failed, short, Some(full));
             } else {
+                let display_lines = super::tool_view::with_elapsed(display_lines, elapsed);
                 live.finished(id, name, failed, display_lines, None);
             }
         } else {

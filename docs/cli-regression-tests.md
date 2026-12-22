@@ -2,6 +2,19 @@
 
 修改 `crates/cli`、`crates/cli-lite`、`crates/core`、`crates/runtime`、`crates/foundation`、`crates/toolscript` 或 `crates/computer-use` 后，agent 必须读取本文，确认改动没有影响其他功能。修改完成的标准不是“新功能能用”，而是下面对应的检查都做过，并如实汇报结果。
 
+## 工具请求异常、跨项目操作与耗时
+
+- `cargo test --locked -p deepseek-code-runtime --lib -- tool_json turn_budget_tests request_context::tests`：三种协议下，工具 JSON 字符串外连续 1024 个空白中止整批调用，有限恢复；字符串内空白不变。检查快照的实际发送上限与配置预算分开，未发送时不伪造上限。
+- `cargo test --locked -p deepseek-code-runtime --lib -- directory_edit_regressions bash_one_off_cwd turn_writes pinned_project_memory bash_credentials services::checkpoints:: coaching inline_skill_blocks`：异常字段不落盘，单次 cwd 按实时授权验证；成功读写后按项目加载 Experience；修改前的脏文件可恢复，后续外部更改不被覆盖。项目记忆只在条目 `metadata.type: project` 且 `metadata.pinned: true` 时加载正文，限可见索引中前 8 个标记、合计 4096 字节，不截断单篇。修改正文、取消固定不能改写既有回放。
+- `cargo test --locked -p deepseek-code-cli --test sessions_misc --test tools_cli -- responses_bypass_sibling responses_scoped_bash shell_files repeated_incomplete_edit rewind_files`：真实 CLI 配合本地端点，验证授权兄弟目录、`cd` 保留、Edit 原子拒绝、Brush 原生命令与回退。
+- 交互终端检查 Bash 长输出、短 Read、失败工具：耗时位于折叠行数之前，无折叠时仍可见；恢复缺少计时的历史记录不显示虚假耗时。另在 Bash 模式检查前台 `dc-read` 后可 `dc-edit`，普通 shell 写入和独立 TodoWrite 不改变。
+
+### Bash 文件命令
+
+`cargo test --locked -p deepseek-code-runtime --lib shell_files` 检查参数校验、Move 路径、缺失宿主或错误令牌、未读和过期版本、显式拒绝，以及外层 `false` 后仍保留已成功写入的 diff 和本轮路径。`cargo test --locked -p deepseek-code-cli --test tools_cli system_shell_commands` 用本地模拟端点测试 Brush 和系统 Bash，包含 `/mode bash` 仅暴露 Bash 的场景。
+
+在临时目录中用前台 Bash 执行 `dc-write a --content one && dc-read a && dc-edit a --old-string one --new-string two`，检查内容为 `two`。`dc-write a --stdin` 读取原文；`dc-edit --json '{"file_path":"a","edits":[{"old_string":"two","new_string":"three"}]}'` 支持原生多处替换。用带引号的 heredoc 把原生补丁送给 `apply_patch` 或 `dc-apply-patch`；相对路径跟随命令实际目录。已有文件须先 `Read` 或 `dc-read`，外部改动后必须重读。命令须在前台 Bash 中明确写出；后台、脱离会话、PTY、只读代理或未连接宿主时不得直接落盘。单独批准 Bash 不等于批准文件修改：配置 `Write` 拒绝规则或禁用 FileEdit 后再试，确认文件不变且无成功回执。将命令输出重定向到 `/dev/null`，随后执行 `false`，核对原始 Bash 结果仍保留 `file_tool_results`，发送给模型的正文不重复该字段。
+
 ## Read 与 Bash 的模型输出
 
 `cargo test --locked -p deepseek-code-runtime --lib -- bash_one_off_cwd maven_directory_notice turn_writes bash_compact::`：前台保存前端目录，显式 `cwd` 从工作区根解析后端目录，不继承、不提交并行批次的目录；拒绝不存在、非目录和符号链接越界。失败结果区分 `start_cwd` 与持久目录，Maven reactor/POM 报错在 stdout 或 stderr 均提示。检查 Surefire 汇总不重复计数、Shade 和启动进度折叠但保留失败栈、监听地址及就绪行。两种协议均只提示成功写入的路径，不把失败、只读、已有差异作为本轮成果。
@@ -2480,6 +2493,8 @@ cargo test --locked -p deepseek-code-cli --test sandbox node_policy_sandbox -- -
 7. macOS 和 Linux 核对 `tools::node::saved::tests::fifo_and_symlink_lock_entries_are_refused_without_reading_them` 实际运行通过：预置的 FIFO 锁不会阻塞保存，符号链接锁不会创建链接目标，两者都被拒绝。
 
 ### I42. Experience 索引与变更提醒
+
+跨项目：`cargo test --locked -p deepseek-code-runtime --lib -- turn_writes`。在主工作区之外准备已授权的第二个项目，分别试已有索引和只有 `pyproject.toml` 的情况。成功 Read 只补发已有索引；修改后再给新经验的保存目录，不创建目录或搬迁文件。同一上下文不重复，压缩后恢复。核对批量读取失败项、依赖、越权路径、重定向目录和已冻结条目不产生新索引。另用本地 mock 分别通过原生编辑与 Bash 原生编辑桥修改同一项目，核对两种协议都只出现一次保存提示，普通 shell 文本不触发。
 
 改动范围：`crates/runtime/src/experience.rs`、`prompt/mod.rs` 的 `SessionReminders.experience`/`experience_for_session`/`changes_reminder`、`session_files.rs`、`engine_core.rs`、`delegation.rs`、`crates/cli/src/config.rs`、`crates/cli/src/settings_dialog.rs`。
 

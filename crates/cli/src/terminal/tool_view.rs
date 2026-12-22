@@ -1386,22 +1386,52 @@ pub fn finished(
     input: &Value,
     output: &str,
     failed: bool,
-    _elapsed: Option<Duration>,
+    elapsed: Option<Duration>,
     workspace: Option<&std::path::Path>,
 ) -> Vec<Line> {
     if let Some(lines) = sent_message(name, input, output, failed) {
-        return lines;
+        return with_elapsed(lines, elapsed);
     }
     if failed && name == "ApplyPatch" {
         if let Some(lines) = patch_mismatch(output) {
-            return lines;
+            return with_elapsed(lines, elapsed);
         }
     }
     if name == "McpInstall" || super::presentation::current().compact {
-        compact::finished(name, input, output, failed, _elapsed, workspace)
+        with_elapsed(compact::finished(name, input, output, failed, workspace), elapsed)
     } else {
-        default::finished(name, input, output, failed, _elapsed, workspace)
+        default::finished(name, input, output, failed, elapsed, workspace)
     }
+}
+
+fn elapsed_label(elapsed: Duration) -> String {
+    match elapsed.as_millis() {
+        0 => "<1ms".into(),
+        ms @ 1..=99 => format!("{ms}ms"),
+        _ => format!("{:.2}s", elapsed.as_secs_f64()),
+    }
+}
+
+pub(crate) fn with_elapsed(mut lines: Vec<Line>, elapsed: Option<Duration>) -> Vec<Line> {
+    if let Some(elapsed) = elapsed {
+        let timing = format!("• {}", elapsed_label(elapsed));
+        // Reserve the timing together with the compact disclosure when clipping.
+        if let [header] = lines.as_mut_slice() {
+            if let Some(hint) = change_view::disclosure_hint(header) {
+                let timed = format!(" {timing}{hint}");
+                header.0.last_mut().unwrap().text = timed;
+                return lines;
+            }
+        }
+        lines.push(change_view::muted(&format!("  {timing}")));
+    }
+    lines
+}
+
+pub(crate) fn change_block(mut full: Vec<Line>, elapsed: Option<Duration>) -> (Vec<Line>, Vec<Line>) {
+    let short = with_elapsed(change_view::collapsed_change(&full), elapsed);
+    full.push(elapsed_collapse_line(elapsed));
+    (short, full)
 }
 
 pub(super) fn is_message_block(lines: &[Line]) -> bool {
@@ -1479,8 +1509,8 @@ fn expanded_header(
 pub(super) fn elapsed_collapse_line(elapsed: Option<Duration>) -> Line {
     match elapsed {
         Some(elapsed) => change_view::muted(&format!(
-            "  • {:.2}s (click to collapse)",
-            elapsed.as_secs_f64()
+            "  • {} (click to collapse)",
+            elapsed_label(elapsed)
         )),
         None => change_view::muted(COLLAPSE_HINT),
     }
@@ -1492,7 +1522,7 @@ pub fn expanded_block(
     elapsed: Option<Duration>, workspace: Option<&std::path::Path>,
 ) -> Vec<Line> {
     if let Some(lines) = sent_message(name, input, output, failed) {
-        return lines;
+        return with_elapsed(lines, elapsed);
     }
     if super::presentation::current().compact {
         compact::expanded_block(name, input, output, failed, elapsed, workspace)
@@ -2214,11 +2244,52 @@ mod tests {
     }
 
     #[test]
+    fn tool_elapsed_precedes_hidden_lines_and_requires_a_measurement() {
+        assert_eq!(elapsed_label(Duration::from_micros(900)), "<1ms");
+        assert_eq!(elapsed_label(Duration::from_millis(21)), "21ms");
+        let _presentation = crate::terminal::presentation::scoped(false, false);
+        let output = "row\n".repeat(27);
+        let elapsed = Some(Duration::from_millis(1250));
+        let preview = |output: &str, failed, time| {
+            text(&finished("Grep", &json!({"pattern":"row"}), output, failed, time, None))
+        };
+        let folded = preview(&output, false, elapsed);
+        assert_eq!(folded.last().unwrap(), "  • 1.25s +23 lines (click to expand)");
+        assert_eq!(folded.join("\n").matches("1.25s").count(), 1);
+        assert_eq!(preview("failed", true, elapsed).last().unwrap(), "  • 1.25s");
+        assert_eq!(preview("", false, elapsed).last().unwrap(), "  • 1.25s");
+        assert_eq!(preview(&output, false, None).last().unwrap(), "     +23 lines (click to expand)");
+        assert!(!preview("ok", false, None).join("\n").contains('•'));
+    }
+
+    #[test]
+    fn tool_elapsed_once_on_special_results_and_expansion() {
+        let elapsed = Some(Duration::from_millis(1250));
+        for compact in [false, true] {
+            let _presentation = crate::terminal::presentation::scoped(false, compact);
+            for (name, input, output) in [
+                ("TodoWrite", json!({"todos":[{"content":"done","status":"completed"}]}), "ok"),
+                ("SendMessage", json!({"to":"peer","message":"hello"}), r#"{"id":"sent"}"#),
+                ("TaskGet", json!({"id":"task"}), "ok"),
+            ] {
+                for lines in [
+                    finished(name, &input, output, false, elapsed, None),
+                    expanded_block(name, &input, output, false, elapsed, None),
+                ] {
+                    let lines = titled(lines, name, Some("Task title"), false);
+                    let shown = change_view::plain(&lines);
+                    assert_eq!(shown.matches("1.25s").count(), 1, "{shown}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn finished_calls_show_one_header_and_open_the_result() {
         let _presentation = crate::terminal::presentation::scoped(false, true);
         let bash = json!({"exit_code":0,"stdout":"a\nb\nc\nd\ne\n","stderr":""}).to_string();
         let lines = text(&finished("Bash", &json!({"command":"ls -la"}), &bash, false, Some(Duration::from_millis(120)), None));
-        assert_eq!(lines, ["● Bash(ls -la) (click to expand)"]);
+        assert_eq!(lines, ["● Bash(ls -la) • 0.12s (click to expand)"]);
         let full = text(&expanded_block("Bash", &json!({"command":"ls"}), &bash, false, Some(Duration::from_millis(2050)), None));
         assert_eq!(full.last().unwrap(), "  • 2.05s (click to collapse)");
 

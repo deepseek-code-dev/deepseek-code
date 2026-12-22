@@ -75,6 +75,14 @@ impl Block {
         super::tool_view::full_header(&self.full)
     }
 
+    fn timed_footer(&self) -> Option<&str> {
+        let [span] = self.full.last()?.0.as_slice() else { return None };
+        if !matches!(span.style, change_view::Style::Muted) || !span.text.starts_with("  • ") {
+            return None;
+        }
+        span.text.strip_suffix(" (click to collapse)")
+    }
+
     fn rows_at_width(&self, width: usize) -> Vec<String> {
         if super::tool_view::is_message_block(&self.short) {
             return rendered_at_width(&self.short, width);
@@ -682,12 +690,21 @@ impl Scrollback {
     fn refresh_background(&mut self, id: usize) {
         let entry = &mut self.blocks[id];
         let Some((root, session, task)) = &entry.background else { return; };
-        let (full, completed) = task.snapshot(entry.full_header(), root, session, true);
-        entry.full = full;
+        // Refresh the job log, not the launch call's measured duration.
+        let timed = entry.timed_footer().is_some();
+        let (mut full, completed) = task.snapshot(entry.full_header(), root, session, !timed);
+        if timed {
+            full.extend(entry.full.last().cloned());
+        }
         if let Some(status) = completed.filter(|_| !super::presentation::current().compact) {
             entry.short.truncate(1);
             entry.short.push(status);
+            if let Some(time) = entry.timed_footer() {
+                let footer = change_view::muted(time);
+                entry.short.push(footer);
+            }
         }
+        entry.full = full;
     }
     /// Keep prompt text and its disclosure target together across turns.
     pub(crate) fn prompt(&mut self, text: &str) -> (usize, Vec<String>) {
@@ -891,19 +908,18 @@ impl Scrollback {
             &fresh[..]
         } else {
             let mut full = &block.full[..];
-            if full.last().is_some_and(|line| {
+            if block.timed_footer().is_some() || full.last().is_some_and(|line| {
                 change_view::plain(std::slice::from_ref(line)) == super::tool_view::COLLAPSE_HINT
             }) {
                 full = &full[..full.len() - 1];
-                // Elapsed time belongs to the inline disclosure. Saved tool rows
-                // do not carry it when reopening the detailed transcript.
-                if full.last().is_some_and(|row| matches!(row.0.as_slice(), [span] if matches!(span.style, change_view::Style::Muted) && span.text.starts_with("  • "))) {
-                    full = &full[..full.len()-1];
-                }
             }
             full
         };
-        super::transcript_pager::styled_rows(lines, width, color)
+        let mut rows = super::transcript_pager::styled_rows(lines, width, color);
+        if let Some(time) = block.timed_footer() {
+            rows.extend(super::transcript_pager::styled_rows(&[change_view::muted(time)], width, color));
+        }
+        rows
     }
 
     pub(crate) fn detailed_rows(&self, width: usize, color: bool) -> Vec<String> {
