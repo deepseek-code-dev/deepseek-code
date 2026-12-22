@@ -133,6 +133,7 @@ pub fn bundled_default_state(name: &str) -> SkillState {
         "skill-creator"
         | "computer-use"
         | "dc-docs"
+        | "dc-im-dingtalk-docs"
         | "dc-im-feishu-docs"
         | "dc-im-larksuite-docs"
         | "dc-im-wechat-docs"
@@ -470,6 +471,7 @@ mod tests {
         for name in [
             "skill-creator",
             "dc-docs",
+            "dc-im-dingtalk-docs",
             "dc-im-feishu-docs",
             "dc-im-larksuite-docs",
             "dc-im-wechat-docs",

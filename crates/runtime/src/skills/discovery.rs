@@ -1403,6 +1403,19 @@ mod tests {
         assert!(instructions.contains("dc-vault list cloudflare --json"));
         assert!(instructions.contains("dc-vault set NAME FIELD --stdin"));
         assert!(instructions.contains("browserUse.saveToVault()"));
+        let dingtalk = &found["dc-im-dingtalk-docs"];
+        assert!(dingtalk.listed() && dingtalk.model_invocable() && dingtalk.user_invocable);
+        assert!(found["dc-docs"]
+            .content
+            .contains(r#"Skill({"skill":"dc-im-dingtalk-docs"})"#));
+        let guide = dingtalk.render("", "session").unwrap();
+        assert!(guide.contains("DCL_IM_DINGTALK_APP_SECRET="));
+        assert!(guide.contains("dcl im login dingtalk"));
+        assert!(guide.contains(r#"ImNotify({"action":"list_targets","channel":"dingtalk"})"#));
+        assert!(guide.contains(r#"ImNotify({"action":"send","channel":"dingtalk""#));
+        assert!(guide.contains(r#""chat_id":"user:"#));
+        assert!(guide.contains(r#""file_path":"#));
+        assert!(guide.contains("fixed_group_webhook: true"));
         let feishu = &found["dc-im-feishu-docs"];
         assert!(feishu.listed() && feishu.model_invocable() && feishu.user_invocable);
         assert!(found["dc-docs"]
