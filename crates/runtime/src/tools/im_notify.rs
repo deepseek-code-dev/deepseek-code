@@ -41,11 +41,11 @@ pub(super) fn definition() -> super::ToolDefinition {
                 },
                 "account_id": {
                     "type": "string",
-                    "description": "Filter or select the bot by account_id. Specify it when there are multiple accounts on the channel."
+                    "description": "Filter or select the bot by account_id. Specify it for multiple accounts and always use the exact ID for a DingTalk fixed-group webhook."
                 },
                 "chat_id": {
                     "type": "string",
-                    "description": "Filter or select the recipient chat ID. Use an explicit verified ID, especially for group chats."
+                    "description": "Filter or select the recipient chat ID. Use an explicit verified ID. DingTalk app: staff userId or group:<openConversationId>. A custom webhook always goes to its fixed group."
                 },
                 "thread_id": {
                     "type": "string",
@@ -57,7 +57,7 @@ pub(super) fn definition() -> super::ToolDefinition {
                 },
                 "file_path": {
                     "type": "string",
-                    "description": "One local file to send on a supported channel. Lark/Feishu: image, Opus audio, MP4 video or downloadable file, up to 30 MB. Optional text is sent separately."
+                    "description": "One local file to send on a supported channel. Lark/Feishu: image, Opus, MP4 or file up to 30 MB. DingTalk app (not webhook): image, MP4 or file up to 20 MB; Ogg/AMR voice up to 2 MB. Optional text is sent separately."
                 }
             },
             "required": ["action"]
@@ -122,6 +122,10 @@ fn has_session_or_token(snapshot: &ImStateSnapshot, key: &str) -> bool {
     snapshot.bindings.contains_key(key) || snapshot.context_tokens.contains_key(key)
 }
 
+fn fixed_group_webhook(data: &Value) -> bool {
+    data["webhook_url"].as_str().is_some_and(|s| !s.is_empty())
+}
+
 fn list_targets(snapshot: &ImStateSnapshot, input: &Value) -> Result<Value> {
     let channel = channel_filter(input)?;
     let account = input["account_id"].as_str().map(str::trim);
@@ -137,11 +141,15 @@ fn list_targets(snapshot: &ImStateSnapshot, input: &Value) -> Result<Value> {
             continue;
         }
         selected.insert((acc.channel_id.as_str(), acc.account_id.as_str()));
-        accounts.push(json!({
+        let mut info = json!({
             "channel": acc.channel_id,
             "account_id": acc.account_id,
             "display_name": acc.display_name,
-        }));
+        });
+        if acc.channel_id == "dingtalk" {
+            info["fixed_group_webhook"] = json!(fixed_group_webhook(&acc.data));
+        }
+        accounts.push(info);
 
         // Default user target from WeChatAccount.ilink_user_id if present.
         if acc.channel_id == "wechat" {
@@ -185,8 +193,8 @@ fn list_targets(snapshot: &ImStateSnapshot, input: &Value) -> Result<Value> {
         if !selected.contains(&(channel, account)) {
             continue;
         }
-        // QQ chat IDs themselves contain a colon (user:..., group:...).
-        let (chat, thread) = if channel == "qq" {
+        // These chat IDs can contain a colon (user:..., group:...), not a thread.
+        let (chat, thread) = if matches!(channel, "qq" | "dingtalk") {
             (chat, None)
         } else {
             chat.split_once(':')
@@ -332,6 +340,16 @@ async fn send_message(
         .or(default_chat_id)
         .ok_or_else(|| anyhow::anyhow!("chat_id is required for {channel_id}"))?;
 
+    // Never infer a fixed group for a message addressed to an employee.
+    if channel_id == "dingtalk" && fixed_group_webhook(&account_record.data) {
+        if requested_account != Some(account_record.account_id.as_str()) {
+            bail!("DingTalk webhook sends to a fixed group; verify it and specify the exact account_id");
+        }
+        if chat_id.starts_with("group:") || chat_id.starts_with("user:") {
+            bail!("DingTalk webhook cannot select a user or group by ID; use an app robot instead");
+        }
+    }
+
     let target = ChatTarget {
         channel_id: channel_id.clone(),
         account_id: account_record.account_id.clone(),
@@ -451,6 +469,25 @@ mod tests {
     }
 
     #[test]
+    fn dingtalk_lists_group_ids_and_distinguishes_webhooks_without_exposing_urls() {
+        let mut s = ImStateSnapshot::default();
+        let mut webhook = account("dingtalk", "webhook");
+        webhook.data = json!({"webhook_url":"private-address"});
+        s.accounts.insert("dingtalk:webhook".into(), webhook);
+        s.accounts
+            .insert("dingtalk:bot".into(), account("dingtalk", "bot"));
+        s.context_tokens
+            .insert("dingtalk:bot:group:cidXYZ==".into(), String::new());
+        let listed = list_targets(&s, &json!({"channel":"dingtalk"})).unwrap();
+        assert!(!listed.to_string().contains("private-address"));
+        for bot in listed["connected_accounts"].as_array().unwrap() {
+            assert_eq!(bot["fixed_group_webhook"], bot["account_id"] == "webhook");
+        }
+        assert_eq!(listed["recipients"][0]["chat_id"], "group:cidXYZ==");
+        assert!(listed["recipients"][0]["thread_id"].is_null());
+    }
+
+    #[test]
     fn list_filters_channels_accounts_chats_and_threads() {
         let mut s = ImStateSnapshot::default();
         for (channel, id) in [("lark", "one"), ("lark", "two"), ("qq", "bot")] {
@@ -474,6 +511,28 @@ mod tests {
         assert_eq!(qq["recipients"][0]["chat_id"], "user:abc");
         assert!(qq["recipients"][0]["thread_id"].is_null());
         assert!(list_targets(&s, &json!({"channel":"typo"})).is_err());
+    }
+
+    #[tokio::test]
+    async fn dingtalk_webhook_cannot_be_inferred_or_redirected_by_chat_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(ImStateStore::open(dir.path().join("state.json")).unwrap());
+        let mut webhook = account("dingtalk", "webhook");
+        webhook.data = json!({"webhook_url":"private-address"});
+        state.save_account(webhook).await.unwrap();
+        let mut input = json!({"channel":"dingtalk", "chat_id":"employee", "text":"private"});
+        let err = send_message(&state, dir.path(), &input, "")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("fixed group"));
+        input["account_id"] = json!("webhook");
+        for id in ["user:employee", "group:other"] {
+            input["chat_id"] = json!(id);
+            let err = send_message(&state, dir.path(), &input, "")
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("cannot select"));
+        }
     }
 
     #[tokio::test]

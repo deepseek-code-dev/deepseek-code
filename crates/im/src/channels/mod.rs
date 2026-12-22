@@ -11,6 +11,7 @@
 
 pub mod dingtalk;
 pub mod feishu;
+mod media;
 pub mod qq;
 pub mod slack;
 pub mod telegram;

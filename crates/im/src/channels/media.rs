@@ -1,12 +1,25 @@
-//! Feishu displays 0:00 when the upload omits duration. Probe only container
-//! metadata and rewind the same file before streaming the original bytes.
+//! Media metadata shared by Feishu/Lark and DingTalk. Always rewind before upload.
+use crate::{ImError, ImResult};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use std::io::{self, SeekFrom};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
+// A built-in 320x180 filmstrip avoids a runtime video decoder.
+pub(super) fn video_cover() -> ImResult<Vec<u8>> {
+    BASE64
+        .decode(concat!(
+            "iVBORw0KGgoAAAANSUhEUgAAAUAAAAC0AgMAAACYih2CAAAACVBMVEURGyokO1GTsMYiLp25AAAA",
+            "dElEQVR42u3boQ0AIAxFQTT7sR+6U5KgsIQK0twf4Fx5itbsfT1ipkrAX8GRMODH4F4KeA4IvAPd",
+            "MhCoKd5DoKYAgUBNAWoKEAjUFKCmuGUgUFOAQE0BAjXFewjUFCAQqClATQECgZoC1BS3XBr0x6c4",
+            "aK9bPV3Lsrkq7KkAAAAASUVORK5CYII="
+        ))
+        .map_err(|e| ImError::Protocol(format!("invalid video cover: {e}")))
+}
+
 pub(super) async fn milliseconds(file: &mut File, kind: &str, len: u64) -> io::Result<Option<u32>> {
     let ms = match kind {
-        "opus" => opus(file, len).await,
+        "opus" | "ogg" => ogg(file, len, kind == "ogg").await,
         "mp4" => mp4(file, len).await,
         _ => return Ok(None),
     };
@@ -15,21 +28,24 @@ pub(super) async fn milliseconds(file: &mut File, kind: &str, len: u64) -> io::R
     Ok(ms.filter(|v| (1..=i32::MAX as u32).contains(v)))
 }
 
-async fn opus(file: &mut File, len: u64) -> Option<u32> {
-    // The first Ogg page contains the OpusHead packet. The final granule
-    // position counts 48 kHz samples, including the decoder's pre-skip.
+async fn ogg(file: &mut File, len: u64, allow_vorbis: bool) -> Option<u32> {
+    // The last granule counts PCM samples. Opus always uses a 48 kHz
+    // clock including pre-skip; Vorbis stores the rate in its first packet.
     let mut header = [0; 27];
     file.read_exact(&mut header).await.ok()?;
     if !header.starts_with(b"OggS\0\x02") || header[26] == 0 {
         return None;
     }
     file.seek(SeekFrom::Current(header[26].into())).await.ok()?;
-    let mut head = [0; 12];
+    let mut head = [0; 16];
     file.read_exact(&mut head).await.ok()?;
-    if !head.starts_with(b"OpusHead") {
+    let (rate, skip) = if head.starts_with(b"OpusHead") {
+        (48_000, u16::from_le_bytes([head[10], head[11]]))
+    } else if allow_vorbis && head.starts_with(b"\x01vorbis") {
+        (u32::from_le_bytes(head[12..16].try_into().ok()?), 0)
+    } else {
         return None;
-    }
-    let skip = u16::from_le_bytes([head[10], head[11]]);
+    };
     // At most 255 segments, each with a lacing byte and up to 255 data bytes.
     let mut tail = vec![0; len.min(27 + 255 * 256) as usize];
     file.seek(SeekFrom::End(-(tail.len() as i64))).await.ok()?;
@@ -43,7 +59,8 @@ async fn opus(file: &mut File, len: u64) -> Option<u32> {
         return None;
     }
     let end = u64::from_le_bytes(page[6..14].try_into().ok()?);
-    u32::try_from(end.checked_sub(skip.into())? / 48).ok()
+    let samples = end.checked_sub(skip.into())?;
+    u32::try_from(samples.checked_mul(1000)?.checked_div(rate.into())?).ok()
 }
 
 async fn mp4(file: &mut File, len: u64) -> Option<u32> {
@@ -100,6 +117,15 @@ async fn find_box(file: &mut File, mut pos: u64, end: u64, kind: &[u8; 4]) -> Op
 mod tests {
     use super::*;
 
+    #[test]
+    fn video_cover_is_a_widescreen_png() {
+        let png = video_cover().unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&png[16..20], &320u32.to_be_bytes());
+        assert_eq!(&png[20..24], &180u32.to_be_bytes());
+        assert!(png.ends_with(b"IEND\xaeB`\x82"));
+    }
+
     async fn probe(kind: &str, bytes: &[u8]) -> Option<u32> {
         let mut tmp = tempfile::tempfile().unwrap();
         std::io::Write::write_all(&mut tmp, bytes).unwrap();
@@ -125,8 +151,14 @@ mod tests {
         data.resize(47 + 26, 0);
         data.extend_from_slice(&[1, 1, 0]);
         assert_eq!(probe("opus", &data).await, Some(1000));
-        data.pop();
+        assert_eq!(probe("ogg", &data).await, Some(1000));
+        data[28..35].copy_from_slice(b"\x01vorbis");
+        data[40..44].copy_from_slice(&44_100u32.to_le_bytes());
+        data[53..61].copy_from_slice(&88_200u64.to_le_bytes());
+        assert_eq!(probe("ogg", &data).await, Some(2000));
         assert_eq!(probe("opus", &data).await, None);
+        data.pop();
+        assert_eq!(probe("ogg", &data).await, None);
     }
 
     #[tokio::test]

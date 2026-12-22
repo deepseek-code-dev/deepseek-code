@@ -1,10 +1,8 @@
 //! Lark and Feishu IM v1: upload resources, then send their keys to the chat.
-mod duration;
-
 use super::FeishuChannel;
 use crate::channel::{Attachment, ChatTarget, DeliveryReceipt};
+use crate::channels::media;
 use crate::{ImError, ImResult};
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use chrono::Utc;
 use reqwest::multipart::{Form, Part};
 use serde_json::{json, Value};
@@ -15,15 +13,6 @@ use tokio_util::io::ReaderStream;
 
 const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 pub(super) const MAX_FILE_BYTES: u64 = 30 * 1024 * 1024;
-
-// Without image_key Lark can accept a video but return `nonsupport` to the
-// recipient. A built-in 320x180 filmstrip avoids a runtime video decoder.
-const VIDEO_COVER_PNG: &str = concat!(
-    "iVBORw0KGgoAAAANSUhEUgAAAUAAAAC0AgMAAACYih2CAAAACVBMVEURGyokO1GTsMYiLp25AAAA",
-    "dElEQVR42u3boQ0AIAxFQTT7sR+6U5KgsIQK0twf4Fx5itbsfT1ipkrAX8GRMODH4F4KeA4IvAPd",
-    "MhCoKd5DoKYAgUBNAWoKEAjUFKCmuGUgUFOAQE0BAjXFewjUFCAQqClATQECgZoC1BS3XBr0x6c4",
-    "aK9bPV3Lsrkq7KkAAAAASUVORK5CYII="
-);
 
 // Upload type and message type are distinct. Do not label an arbitrary
 // audio/video file as Opus/MP4: preserve the original as a downloadable file.
@@ -71,7 +60,7 @@ impl FeishuChannel {
         }
         let len = meta.len();
         let (upload_type, msg_type) = upload_types(filename, len)?;
-        let duration = duration::milliseconds(&mut file, upload_type, len).await?;
+        let duration = media::milliseconds(&mut file, upload_type, len).await?;
         let stream = reqwest::Body::wrap_stream(ReaderStream::new(file.take(len)));
         let part = Part::stream_with_length(stream, len)
             .file_name(filename.clone())
@@ -93,10 +82,8 @@ impl FeishuChannel {
                 .multipart(form.part("file", part));
             let file_key = self.request_key(request, token, "file_key").await?;
             if msg_type == "media" {
-                let cover = BASE64
-                    .decode(VIDEO_COVER_PNG)
-                    .map_err(|e| ImError::Protocol(format!("invalid video cover: {e}")))?;
-                let part = Part::bytes(cover).file_name("cover.png");
+                // Without image_key Lark can return `nonsupport` to the recipient.
+                let part = Part::bytes(media::video_cover()?).file_name("cover.png");
                 let image_key = self.upload_image(token, part).await?;
                 json!({"file_key": file_key, "image_key": image_key})
             } else {
@@ -186,15 +173,6 @@ impl FeishuChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn video_cover_is_a_widescreen_png() {
-        let png = BASE64.decode(VIDEO_COVER_PNG).unwrap();
-        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
-        assert_eq!(&png[16..20], &320u32.to_be_bytes());
-        assert_eq!(&png[20..24], &180u32.to_be_bytes());
-        assert!(png.ends_with(b"IEND\xaeB`\x82"));
-    }
 
     #[test]
     fn upload_types_preserve_files_without_native_playback() {

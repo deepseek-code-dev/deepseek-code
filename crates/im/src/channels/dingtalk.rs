@@ -1,7 +1,13 @@
 //! Built-in DingTalk (`api.dingtalk.com`) [`ImChannel`] implementation.
 //!
 //! Supports both DingTalk Open API app credentials (`app_key` + `app_secret` + `robot_code`)
-//! and custom robot webhook URLs.
+//! and custom robot webhook URLs. Open API targets are staff userIds or
+//! `group:<openConversationId>`; a webhook always posts to its fixed group.
+
+mod upload;
+
+#[cfg(test)]
+mod tests;
 
 use crate::channel::{
     AuthState, ButtonMode, ChannelCapabilities, ChannelStatus, ChatTarget, DeliveryReceipt,
@@ -11,6 +17,7 @@ use crate::state::ImStateStore;
 use crate::{ImError, ImResult};
 use async_trait::async_trait;
 use chrono::Utc;
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -34,6 +41,100 @@ struct CachedToken {
     expires_at: Instant,
 }
 
+struct Template {
+    key: &'static str,
+    params: Value,
+}
+
+impl Template {
+    fn markdown(text: &str) -> Self {
+        Self {
+            key: "sampleMarkdown",
+            params: json!({"title": "DeepSeek Code", "text": text}),
+        }
+    }
+}
+
+// Never include a request URL (upload tokens and webhook secrets), a raw
+// response, or the list of employee IDs in tool output.
+async fn request(action: &str, req: reqwest::RequestBuilder) -> ImResult<Value> {
+    let response = req.send().await.map_err(|e| {
+        ImError::Transport(format!("dingtalk {action} failed: {}", e.without_url()))
+    })?;
+    let status = response.status();
+    let body: Value = response
+        .json()
+        .await
+        .map_err(|_| ImError::Protocol(format!("dingtalk {action} HTTP {status}: invalid JSON")))?;
+    check_response(action, status, &body)?;
+    Ok(body)
+}
+
+fn check_response(action: &str, status: StatusCode, body: &Value) -> ImResult<()> {
+    // The legacy upload and webhook APIs signal errors even on HTTP 200.
+    let legacy = matches!(action, "upload" | "webhook");
+    let errcode = body["errcode"].as_i64();
+    if !status.is_success()
+        || (legacy && errcode != Some(0))
+        || errcode.is_some_and(|n| n != 0)
+        || !body["code"].is_null()
+    {
+        let code = body["code"]
+            .as_str()
+            .filter(|s| {
+                s.len() <= 96
+                    && s.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            })
+            .map(str::to_owned)
+            .or_else(|| errcode.map(|n| n.to_string()))
+            .unwrap_or_else(|| "unknown".into());
+        let reason = format!("dingtalk {action} refused (HTTP {status}, code={code})");
+        return Err(if action == "token" {
+            ImError::AuthRequired(reason)
+        } else {
+            ImError::Protocol(reason)
+        });
+    }
+    Ok(())
+}
+
+fn message_id(body: &Value) -> ImResult<String> {
+    // Each batch has exactly one recipient. A query key can also be present
+    // when that recipient was rejected.
+    for field in [
+        "invalidStaffIdList",
+        "flowControlledStaffIdList",
+        "filteredStaffIdList",
+    ] {
+        if !body[field].is_null() && !body[field].as_array().is_some_and(Vec::is_empty) {
+            return Err(ImError::Protocol(format!(
+                "dingtalk rejected the recipient ({field})"
+            )));
+        }
+    }
+    body["processQueryKey"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| ImError::Protocol("dingtalk send missing processQueryKey".into()))
+}
+
+fn destination(chat_id: &str) -> ImResult<(&'static str, Value)> {
+    let (group, id) = match chat_id.strip_prefix("group:") {
+        Some(id) => (true, id),
+        None => (false, chat_id.strip_prefix("user:").unwrap_or(chat_id)),
+    };
+    if id.trim().is_empty() || id.contains(':') {
+        return Err(ImError::Protocol("invalid dingtalk chat_id".into()));
+    }
+    Ok(if group {
+        ("groupMessages/send", json!({"openConversationId": id}))
+    } else {
+        ("oToMessages/batchSend", json!({"userIds": [id]}))
+    })
+}
+
 pub struct DingTalkChannel {
     client: reqwest::Client,
     state: Arc<ImStateStore>,
@@ -45,6 +146,7 @@ impl DingTalkChannel {
     pub fn new(state: Arc<ImStateStore>) -> ImResult<Self> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| ImError::Transport(format!("reqwest build failed: {e}")))?;
         Ok(Self {
@@ -73,23 +175,19 @@ impl DingTalkChannel {
                 return Ok(cached.token.clone());
             }
         }
-        let resp: Value = self
+        let req = self
             .client
             .post("https://api.dingtalk.com/v1.0/oauth2/accessToken")
             .json(&json!({
                 "appKey": account.app_key,
                 "appSecret": account.app_secret,
-            }))
-            .send()
-            .await
-            .map_err(|e| ImError::Transport(format!("dingtalk token request failed: {e}")))?
-            .json()
-            .await
-            .map_err(|e| ImError::Protocol(format!("dingtalk token decode failed: {e}")))?;
+            }));
+        let resp = request("token", req).await?;
 
         let token = resp["accessToken"]
             .as_str()
-            .ok_or_else(|| ImError::AuthRequired(format!("dingtalk token rejected: {resp}")))?
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| ImError::AuthRequired("dingtalk missing accessToken".into()))?
             .to_string();
         let expire_secs = resp["expireIn"]
             .as_u64()
@@ -105,6 +203,30 @@ impl DingTalkChannel {
         Ok(token)
     }
 
+    async fn post_message(
+        &self,
+        token: &str,
+        robot_code: &str,
+        destination: &(&str, Value),
+        message: Template,
+    ) -> ImResult<DeliveryReceipt> {
+        let (endpoint, recipient) = destination;
+        let mut body = recipient.clone();
+        body["robotCode"] = json!(robot_code);
+        body["msgKey"] = json!(message.key);
+        body["msgParam"] = Value::String(message.params.to_string());
+        let req = self
+            .client
+            .post(format!("https://api.dingtalk.com/v1.0/robot/{endpoint}"))
+            .header("x-acs-dingtalk-access-token", token)
+            .json(&body);
+        let resp = request("send", req).await?;
+        Ok(DeliveryReceipt {
+            message_id: message_id(&resp)?,
+            sent_at: Utc::now(),
+        })
+    }
+
     /// Parse a DingTalk robot webhook callback into a normalized [`InboundMessage`].
     pub fn parse_webhook_event(&self, account_id: &str, payload: &Value) -> Option<InboundMessage> {
         let text = payload
@@ -116,18 +238,24 @@ impl DingTalkChannel {
         if text.is_empty() {
             return None;
         }
-        let chat_id = payload
-            .get("conversationId")
-            .or_else(|| payload.get("senderStaffId"))
-            .and_then(|v| v.as_str())?
-            .to_string();
+        // A private conversationId is not the employee userId required for replies.
+        let is_group = payload["conversationType"] == "2" || payload["conversationType"] == 2;
+        let chat_id = if is_group {
+            format!("group:{}", payload["conversationId"].as_str()?)
+        } else {
+            let staff = payload["senderStaffId"].as_str()?;
+            if staff.contains(':') {
+                return None;
+            }
+            staff.to_string()
+        };
+        destination(&chat_id).ok()?;
         let sender_id = payload
             .get("senderStaffId")
             .or_else(|| payload.get("senderId"))
             .and_then(|v| v.as_str())
             .unwrap_or("unknown")
             .to_string();
-        let is_group = payload.get("conversationType").and_then(|v| v.as_str()) == Some("2");
         Some(InboundMessage {
             message_id: payload
                 .get("msgId")
@@ -171,11 +299,11 @@ impl ImChannel for DingTalkChannel {
             stream_mode: StreamMode::None,
             buttons: ButtonMode::None,
             supports_typing: false,
-            supports_media_send: false,
+            supports_media_send: true,
             supports_quote: false,
             supports_qr_login: false,
             max_text_chars: 15_000,
-            max_file_bytes: 20 * 1024 * 1024,
+            max_file_bytes: upload::MAX_FILE_BYTES,
             reply_window_quota: None,
         }
     }
@@ -227,57 +355,73 @@ impl ImChannel for DingTalkChannel {
 
     async fn send(&self, target: &ChatTarget, msg: OutboundMessage) -> ImResult<DeliveryReceipt> {
         let account = self.load_account(&target.account_id).await?;
+        if msg.attachments.is_empty() && msg.text.trim().is_empty() {
+            return Err(ImError::Protocol("empty dingtalk message".into()));
+        }
 
         if let Some(webhook) = account.webhook_url.as_deref().filter(|s| !s.is_empty()) {
-            let resp = self
-                .client
-                .post(webhook)
-                .json(&json!({
-                    "msgtype": "markdown",
-                    "markdown": { "title": "DeepSeek Code", "text": msg.text },
-                }))
-                .send()
-                .await
-                .map_err(|e| ImError::Transport(format!("dingtalk webhook send failed: {e}")))?;
-            if !resp.status().is_success() {
-                return Err(ImError::Transport(format!(
-                    "dingtalk webhook returned HTTP {}",
-                    resp.status().as_u16()
-                )));
+            if !msg.attachments.is_empty() {
+                return Err(ImError::Protocol(
+                    "dingtalk group webhooks cannot upload files; nothing was sent".into(),
+                ));
             }
+            let req = self.client.post(webhook).json(&json!({
+                "msgtype": "markdown",
+                "markdown": Template::markdown(&msg.text).params,
+            }));
+            request("webhook", req).await?;
+            // Custom webhooks acknowledge with errcode=0 but have no message ID.
             return Ok(DeliveryReceipt {
-                message_id: uuid::Uuid::new_v4().to_string(),
+                message_id: format!("webhook:{}", uuid::Uuid::new_v4()),
                 sent_at: Utc::now(),
             });
         }
 
+        let recipient = destination(&target.chat_id)?;
+        let mut uploads = Vec::with_capacity(msg.attachments.len());
+        for attachment in &msg.attachments {
+            uploads.push(upload::Upload::open(attachment).await?);
+        }
         let token = self.access_token(&account).await?;
-        let robot_code = account.robot_code.as_deref().unwrap_or(&account.app_key);
-        let resp: Value = self
-            .client
-            .post("https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend")
-            .header("x-acs-dingtalk-access-token", &token)
-            .json(&json!({
-                "robotCode": robot_code,
-                "userIds": [target.chat_id],
-                "msgKey": "sampleMarkdown",
-                "msgParam": json!({ "title": "DeepSeek Code", "text": msg.text }).to_string(),
-            }))
-            .send()
-            .await
-            .map_err(|e| ImError::Transport(format!("dingtalk send failed: {e}")))?
-            .json()
-            .await
-            .map_err(|e| ImError::Protocol(format!("dingtalk send decode failed: {e}")))?;
+        let robot_code = account
+            .robot_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&account.app_key);
+        let mut messages = Vec::with_capacity(uploads.len() + 1);
+        for upload in uploads {
+            messages.push(self.upload(&token, upload).await?);
+        }
+        if !msg.text.trim().is_empty() {
+            messages.push(Template::markdown(&msg.text));
+        }
 
-        Ok(DeliveryReceipt {
-            message_id: resp
-                .get("processQueryKey")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-            sent_at: Utc::now(),
-        })
+        // Upload all resources before sending any message. Return the last
+        // attachment's receipt even when a separate caption follows.
+        let mut receipt = None;
+        for (i, message) in messages.into_iter().enumerate() {
+            let result = self
+                .post_message(&token, robot_code, &recipient, message)
+                .await;
+            let sent = match result {
+                Err(e) if i > 0 => {
+                    let part = if i == msg.attachments.len() {
+                        "caption"
+                    } else {
+                        "attachment"
+                    };
+                    return Err(ImError::Protocol(format!(
+                        "{i} dingtalk attachment(s) already sent; {part} failed: {e}"
+                    )));
+                }
+                other => other?,
+            };
+            if i == 0 || i < msg.attachments.len() {
+                receipt = Some(sent);
+            }
+        }
+        receipt.ok_or_else(|| ImError::Protocol("empty dingtalk message".into()))
     }
 
     async fn disconnect(&self) -> ImResult<()> {
