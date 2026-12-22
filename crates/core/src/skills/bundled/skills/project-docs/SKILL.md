@@ -1,7 +1,7 @@
 ---
 name: project-docs
-description: "Write and maintain VitePress project documentation with the shared book/part/chapter/article/section hierarchy, generated four-level sidebars, and anchor/link verification."
-whenToUse: "Use when creating or updating a project documentation site, adding a chapter or article, restructuring navigation, or verifying section anchors and links."
+description: "编写、维护和发布 VitePress 项目文档：文档层级、四级侧边栏、锚点校验、GitHub 关联 Cloudflare Pages 自动构建、cf CLI 绑定域名和上线验证。"
+whenToUse: "创建或更新项目文档站、增补章节、调整导航、校验链接，或将文档仓库接入 Cloudflare Pages、配置自定义域名及验证 Git 推送自动部署时使用。"
 user-invocable: true
 disable-model-invocation: false
 ---
@@ -77,13 +77,9 @@ const slug = (str) => str.normalize('NFKD')
 
 ## 验证
 
-```bash
-npm install
-npm run docs:build
-npm run docs:check
-```
+以 `package.json` 的 `packageManager`、`scripts` 和锁文件为准。pnpm 项目运行 `pnpm install --frozen-lockfile`、`pnpm docs:build`；有 `package-lock.json` 的 npm 项目用 `npm ci`、`npm run docs:build`。只在定义了 `docs:check` 时执行对应脚本，有些站点已将检查串入构建命令。
 
-`docs:check` 应在 `docs/.vitepress/dist` 上核对：每个 `##`/`###` 的锚点都存在、每个页内相对链接都指向真实文件，输出 `problems=0`。
+在实际输出目录（通常为 `docs/.vitepress/dist`）核对每个 `##`/`###` 的锚点和页内相对链接。检查首页、正文、canonical、站点地图、robots.txt 和已启用的检索索引，确保指向同一正式域名。
 
 再抽查构建后的 HTML：
 
@@ -98,18 +94,78 @@ npm run docs:check
 - 每页 H1 只有一个；`##` 是节，`###` 是节的下级，不再往侧边栏加 `####`。
 - 每次结构性修改都追加到 `docs-maintenance.md`：日期、改了什么、验证命令与结果。
 
-## 发布
+## 发布：GitHub → Cloudflare Pages → 自定义域名
 
-- `git init` 的默认分支可能是 `master`；推送前 `git branch -m main`。
-- `node_modules/`、`docs/.vitepress/dist/`、`docs/.vitepress/cache/` 不入库。
-- 远端由用户指定；未经确认不要推送。
+只有用户要求发布时才执行。先把源码提交并推送到目标仓库，再让 Pages 连接该仓库，生产构建成功后才绑定域名。已有站点复用关联；后续更新只需推送生产分支并验证，不用 `cf pages deploy` 或 `wrangler pages deploy` 上传本地产物。
+
+### 1. 先推源码
+
+核实组织、仓库可见性、分支和域名。下面用 Tio WebVNC 说明，其他项目替换变量、构建命令和输出路径。新仓库用 `git init -b main`；已有仓库沿用约定，不擅自改名或覆盖远端。检查 `git status`、`git diff` 和暂存内容，只提交源码、配置和锁文件，不提交凭据、日志、`node_modules/`、`.vitepress/dist/`、`.vitepress/cache/`。经授权创建或复用 GitHub 仓库，核实 `origin` 后提交并推送（示例 `git push -u origin main`）。
+
+```bash
+owner=io-nexus
+repo=tio-webvnc-docs
+project=tio-webvnc-docs
+branch=main
+zone=io.nexus
+host=tio-webvnc.io.nexus
+sha=$(git rev-parse HEAD)
+git ls-remote origin "refs/heads/$branch"
+```
+
+远程分支的完整 SHA 必须等于 `$sha`。本机 Cloudflare CLI 的命令名是 `cf`；先看 `cf --version`、`cf auth whoami --json` 的认证状态及目标账号，确认 GitHub 的 Cloudflare Pages 集成有权读取仓库。不要打印密钥、完整项目配置或环境变量。下列写操作默认带 `--dry-run`；只在满足对应条件时去掉该参数实际执行一次，超时先回读。
+
+### 2. 连接仓库并验证自动部署
+
+先用 `cf pages get "$project"` 检查来源。只在明确项目不存在时创建；认证、权限或网络错误不能当作不存在。已有项目指向其他仓库或是 Direct Upload 时，先核实迁移方案，不能直接删除重建。
+
+```bash
+cf pages create --name "$project" --production-branch "$branch" \
+  --source-type github --source-config-owner "$owner" --source-config-repo-name "$repo" \
+  --source-config-production-branch "$branch" --source-config-deployments-enabled \
+  --source-config-production-deployments-enabled --build-config-build-command 'pnpm docs:build' \
+  --build-config-destination-dir docs/.vitepress/dist --dry-run
+
+cf pages get "$project" | jq '(.result // .) | {subdomain,production_branch,
+  source:.source.type,git:(.source.config|{owner,repo_name,production_branch,deployments_enabled,production_deployments_enabled}),
+  build:(.build_config|{root_dir,build_command,destination_dir}),
+  production:(.canonical_deployment|{environment,url,sha:.deployment_trigger.metadata.commit_hash,
+    trigger:.deployment_trigger.type,status:.latest_stage.status})}'
+cf pages deployments list --project-name "$project" --env production --per-page 2 | jq 'map({url,status:.latest_stage.status})'
+```
+
+- 核实 `github`、仓库、生产分支和两个自动部署开关。首次推送早于项目关联，可能没有部署记录。确认没有排队或在建版本，才用 `cf pages deployments create "$project" --branch "$branch" --dry-run` 预演并按需触发首构建。已有失败记录先查构建日志。
+- 手动构建成功不能证明自动部署。用关联后的一次实际文档变更推送验证：GitHub 对应 SHA 的 Cloudflare Pages 检查成功，`canonical_deployment` 为 `production`、`success`、`github:push`，提交等于 `$sha`。不要用预览或仍在构建的 `latest_deployment` 代替生产版本。打开返回的 `pages.dev` 地址，确认能看到本次改动。
+
+### 3. 绑定域名并核对 DNS
+
+```bash
+cf pages domains list --project-name "$project" | jq 'map({name,status})'
+cf dns records list --zone "$zone" --name "$host" | jq 'map({type,name,content,proxied})'
+cf pages domains create "$project" --name "$host" --dry-run
+```
+
+只添加尚未绑定、没有冲突的域名。**先关联 Pages，再回读 DNS**。同名记录已正确则复用，冲突则停止，不覆盖。仅当记录为空时，使用项目返回的 `subdomain` 作为 CNAME 目标，不使用某次部署的临时地址。以下示例用于 Cloudflare 托管区内的子域名。
+
+```bash
+target=$(cf pages get "$project" | jq -er '(.result // .).subdomain')
+cf dns records create --zone "$zone" --body "$(jq -nc --arg n "$host" --arg t "$target" \
+  '{type:"CNAME",name:$n,content:$t,proxied:true,ttl:1}')" --dry-run
+cf pages domains get "$host" --project-name "$project" | jq '(.result // .) | {name,status,
+  verification:.verification_data.status,validation:.validation_data.status}'
+```
+
+### 4. 验收并更新入口
+
+- 分别检查域名 `active`、DNS 记录及 HTTPS 正文。出现 522 时先核实生产部署、Pages 绑定和 CNAME；默认地址正常而域名仍 `pending` 时，检查验证状态、证书验证路径和 CAA，勿反复重建项目或 DNS。浏览器能打开也不能替代平台状态检查。
+- 用正式域名验证首页 → 正文、站内搜索、深链接、静态资源及启用的 `llms.txt`、`ai/index.json`。核对实际内容和 canonical，不只看 HTTP 200。
+- 按发布范围同步 GitHub 主页、README 和门户。IO Nexus 站点还要检查 `io-nexus-docs` 的 `docs/index.md` 与 `docs/projects.md`，推送后核验门户的生产提交及实际跳转。换域名先验新入口，再按授权处理旧入口。记录提交、部署 URL、域名状态及回滚版本。
 
 ## 已知坑
 
 - PowerShell `Set-Content -Encoding UTF8` 会写 BOM。Node 的 `readFileSync(..., 'utf8')` 会保留开头的 `\uFEFF`，`/^#\s+/` 匹配不到 H1，侧边栏就回退成文件名（`03.md`、`04.md`）。读取 Markdown 一律先 `replace(/^\uFEFF/, '')`，批量改文件优先用不会写 BOM 的工具。
 - 全角标点会先被 `NFKD` 归一成 ASCII，再按 `rSpecial` 转 `-`；不要用简化的 `toLowerCase().replace(/\s+/g, '-')`，否则中文标点标题的锚点对不上。
 - `readme.md` 不是 VitePress 的目录索引（只有 `index.md` 是）；章导读链接写 `/zh/NN_topic/readme`。
-- `git init` 默认分支可能是 `master`，推送前 `git branch -m main`。
 - 改 `.vitepress/config.mts` 后开发服务器通常会自动重启；侧边栏没变化时先重启 `npm run docs:dev` 再判断。
 
 ## 参考实现
