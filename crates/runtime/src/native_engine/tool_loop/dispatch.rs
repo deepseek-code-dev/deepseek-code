@@ -999,6 +999,15 @@ impl ToolLoopExecutor {
         self.file_state.record(&key, store.as_deref());
     }
 
+    pub(super) fn record_installed_file(&mut self, file_path: &str, receipt: &Value) {
+        let key = self.file_key(file_path);
+        let store = self.file_state_store();
+        if let Some(hash) = receipt["baseline"]["after"].as_str() {
+            self.file_state
+                .record_matching(&key, store.as_deref(), Some(hash));
+        }
+    }
+
     pub(super) fn forget_codegraph_view(&self, file_path: &str) {
         self.file_state.views.forget(&self.file_key(file_path));
     }

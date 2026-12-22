@@ -3,6 +3,8 @@
 use serde_json::Value;
 use std::path::Path;
 
+mod projects;
+
 const MAX_PATHS: usize = 16;
 const MAX_BYTES: usize = 1024;
 
@@ -13,15 +15,71 @@ pub(super) struct TurnWrites {
     sent: usize,
     sent_omitted: bool,
     boundary: Option<String>,
+    projects: Option<projects::Projects>,
+}
+
+impl super::ToolLoopExecutor {
+    pub(in crate::native_engine) fn configure_project_experience(&mut self, enabled: bool) {
+        self.turn_writes.projects = self
+            .session_reminders
+            .experience
+            .as_deref()
+            .filter(|_| enabled && self.tool_is_allowed("Read"))
+            .and_then(|prefix| {
+                projects::Projects::new(
+                    Path::new(&self.workspace_cwd),
+                    self.conv_id.as_deref().unwrap_or_default(),
+                    prefix,
+                )
+            });
+    }
 }
 
 impl TurnWrites {
-    pub(super) fn observe(&mut self, name: &str, result: &Value, workspace: &str) {
-        if result["success"] != true || self.paths.len() == MAX_PATHS && self.omitted {
+    pub(super) fn reset(&mut self) {
+        let mut projects = self.projects.take();
+        if let Some(projects) = &mut projects {
+            projects.clear();
+        }
+        *self = Self {
+            projects,
+            ..Self::default()
+        };
+    }
+
+    pub(super) fn observe_receipt(
+        &mut self,
+        name: &str,
+        input: &Value,
+        result: &Value,
+        workspace: &str,
+    ) {
+        if result["success"] == false || result["is_error"] == true {
+            return;
+        }
+        if name == "Read" {
+            if let Some(projects) = &mut self.projects {
+                if let Some(files) = result["files"].as_array() {
+                    for file in files.iter().filter(|file| file["ok"] == true) {
+                        projects.observe(&file["file_path"], false);
+                    }
+                } else {
+                    projects.observe(&input["file_path"], false);
+                }
+            }
+        } else if name == "NotebookEdit" {
+            self.add(&result["notebook_path"], workspace);
+        } else {
+            self.observe(name, result, workspace);
+        }
+    }
+
+    fn observe(&mut self, name: &str, result: &Value, workspace: &str) {
+        if result["success"] != true {
             return;
         }
         match name {
-            "Edit" | "Write" => self.add(&result["file_change"]["path"], workspace),
+            "Edit" | "Write" | "MultiEdit" => self.add(&result["file_change"]["path"], workspace),
             "ApplyPatch" => {
                 for entry in result["applied"].as_array().into_iter().flatten() {
                     self.add(&entry["path"], workspace);
@@ -33,6 +91,9 @@ impl TurnWrites {
     }
 
     fn add(&mut self, path: &Value, workspace: &str) {
+        if let Some(projects) = &mut self.projects {
+            projects.observe(path, true);
+        }
         let Some(raw) = path.as_str().filter(|p| !p.is_empty()) else {
             return;
         };
@@ -64,13 +125,20 @@ impl TurnWrites {
             self.boundary = boundary.map(str::to_owned);
             self.sent = 0;
             self.sent_omitted = false;
+            if let Some(projects) = &mut self.projects {
+                projects.restore();
+            }
         }
+        let experience = self
+            .projects
+            .as_mut()
+            .and_then(projects::Projects::reminder);
         if self.sent == self.paths.len() && self.sent_omitted == self.omitted {
-            return None;
+            return experience;
         }
         let paths = self.paths[self.sent..].join(", ");
         let scope = if self.sent == 0 && !self.sent_omitted {
-            " Claim only your own edits, not pre-existing changes or entire diffs. Bash and subagent work are not tracked; verify separately."
+            " Claim only your own edits, not pre-existing changes or entire diffs. Ordinary shell commands and subagent work are not tracked; verify separately."
         } else {
             ""
         };
@@ -81,9 +149,14 @@ impl TurnWrites {
         };
         self.sent = self.paths.len();
         self.sent_omitted = self.omitted;
-        Some(format!(
+        let mut text = format!(
             "<system-reminder>\nDirect file writes this turn (newly reported paths): [{paths}]{note}.{scope}\n</system-reminder>"
-        ))
+        );
+        if let Some(experience) = experience {
+            text.push('\n');
+            text.push_str(&experience);
+        }
+        Some(text)
     }
 }
 

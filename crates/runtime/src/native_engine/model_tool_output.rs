@@ -303,6 +303,7 @@ pub(crate) fn prepare_native_window(window: &mut Value, root: Option<&Path>, ses
         window["items"] = items;
         projected = true;
     }
+    crate::tools::bash_credentials::native(window);
     if window["compaction"] != true {
         return;
     }
@@ -353,6 +354,9 @@ fn visit_history_outputs(
             .and_then(Value::as_str)
             .map(str::to_owned);
         let content = fields.entry("content").or_insert(Value::Null);
+        if name == "Bash" {
+            crate::tools::bash_credentials::result_content(content);
+        }
         if result(
             name,
             id,
@@ -366,8 +370,11 @@ fn visit_history_outputs(
         Ok(())
     };
     for message in messages {
-        if let Some(calls) = message["tool_calls"].as_array() {
+        if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
             for call in calls {
+                if let Some(function) = call.get_mut("function") {
+                    crate::tools::bash_credentials::block(function);
+                }
                 if let (Some(id), Some(name)) =
                     (call["id"].as_str(), call["function"]["name"].as_str())
                 {
@@ -385,6 +392,7 @@ fn visit_history_outputs(
         } else if let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) {
             for block in blocks {
                 if block["type"] == "tool_use" {
+                    crate::tools::bash_credentials::block(block);
                     if let (Some(id), Some(name)) = (block["id"].as_str(), block["name"].as_str()) {
                         names.insert(id.into(), name.into());
                     }
@@ -668,6 +676,9 @@ fn render_with_spans(
         // The checklist is for live and replayed terminal footers, not model metadata.
         if name == "Bash" {
             fields.remove("todo_snapshot");
+            // Shell stdout already contains the requested output. Native
+            // receipts are for history/checkpoints, even when redirected.
+            fields.remove("file_tool_results");
         }
         for (key, label) in [
             ("timed_out", "Command timed out"),
@@ -2075,6 +2086,28 @@ mod tests {
     use crate::tools::bash_process::ShellCapture;
 
     #[test]
+    fn bash_credentials_replay_scrubs_both_protocols_before_preview() {
+        let input = json!({"command":"mysql -pfixture123 -P3306"});
+        let mut rows = [
+            json!({"role":"assistant","tool_calls":[{"id":"a","function":{"name":"Bash","arguments":input.to_string()}}]}),
+            json!({"role":"tool","tool_call_id":"a","content":"+ redis-cli -a fixture123 ping"}),
+            json!({"role":"assistant","content":[{"type":"tool_use","id":"b","name":"Bash","input":input}]}),
+            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"b","content":[{"type":"text","text":"Authorization: Basic fixture123"}]}]}),
+        ];
+        let mut seen = Vec::new();
+        visit_history_outputs(&mut rows, |_, _, _, content, openai, _| {
+            assert!(!content.to_string().contains("fixture123"));
+            seen.push(openai);
+            Ok(false)
+        })
+        .unwrap();
+        assert_eq!(seen, [true, false]);
+        let text = json!(rows).to_string();
+        assert!(!text.contains("fixture123"));
+        assert_eq!(text.matches("-P3306").count(), 2);
+    }
+
+    #[test]
     fn toolscript_unwraps_only_successful_jobs_and_preserves_custom_values() {
         let mut job = json!({"status":"completed","termination":"script_completed","error":null,
             "result":{"logs":"log\n","value":"one\ntwo","calls_failed":1,
@@ -2801,6 +2834,12 @@ mod tests {
     fn bash_todo_snapshot_is_not_repeated_in_model_output() {
         let raw = json!({"stdout":"No todos.","exit_code":0,"todo_snapshot":[]}).to_string();
         assert_eq!(render("Bash", &raw, None), "No todos.");
+    }
+
+    #[test]
+    fn shell_files_receipts_are_not_repeated_in_model_output() {
+        let raw = json!({"stdout":"ok","exit_code":0,"file_tool_results":[{"tool_name":"Edit","result":{"file_change":{}}}]}).to_string();
+        assert_eq!(render("Bash", &raw, None), "ok");
     }
 
     #[test]

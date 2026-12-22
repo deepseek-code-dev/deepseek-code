@@ -511,12 +511,13 @@ fn load_trajectory_provider_output(
     })?;
     for row in rows {
         let (request_id, request_number, raw) = row?;
-        let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+        let Ok(mut value) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
         if !valid_trajectory_provider_output(&value) {
             continue;
         }
+        crate::tools::bash_credentials::native(&mut value);
         if let Some(id) = request_id.filter(|id| !id.is_empty()) {
             by_id.insert(id, value.clone());
         }

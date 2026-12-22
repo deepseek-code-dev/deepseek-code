@@ -787,7 +787,7 @@ pub(crate) fn hash_history_entry(
 }
 
 pub(super) fn read_tool_call(row: &rusqlite::Row<'_>) -> rusqlite::Result<ToolCallRow> {
-    Ok(ToolCallRow {
+    let mut call = ToolCallRow {
         id: row.get(0)?,
         message_id: row.get(1)?,
         name: row.get(2)?,
@@ -795,7 +795,11 @@ pub(super) fn read_tool_call(row: &rusqlite::Row<'_>) -> rusqlite::Result<ToolCa
         output: row.get(4)?,
         is_error: row.get::<_, i64>(5)? != 0,
         sort_order: row.get(6)?,
-    })
+    };
+    if call.name == "Bash" {
+        crate::tools::bash_credentials::stored(call.input.as_mut(), call.output.as_mut());
+    }
+    Ok(call)
 }
 
 pub fn get_tool_calls_for_message(conn: &Connection, message_id: &str) -> Result<Vec<ToolCallRow>> {

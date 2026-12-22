@@ -1,5 +1,6 @@
 //! The model loop over the Anthropic Messages protocol.
 use super::*;
+use crate::native_engine::tool_json;
 
 impl ToolLoopExecutor {
     pub(super) async fn execute_anthropic_loop(
@@ -297,7 +298,7 @@ impl ToolLoopExecutor {
                 "providerId": self.provider.provider.id,
                 "providerName": self.provider.provider.name,
                 "apiFormat": self.provider.provider.api_format,
-                "maxOutputTokens": self.max_tokens,
+                "maxOutputTokens": null,
                 "contextWindow": self.provider.model.context_window.map(|n| n as usize).unwrap_or_else(|| TokenCounter::get_model_context_limit(&self.provider.model.id)),
                 "reservedForCompletion": (self.max_tokens as u64) * 2,
                 "effort": self.provider.model.effort,
@@ -384,8 +385,10 @@ impl ToolLoopExecutor {
             // Provider ids are canonicalized per response so a repeated or
             // missing raw id cannot cross-wire the outgoing call/result pair.
             let mut response_tool_ids = std::collections::HashSet::new();
+            let mut guard = tool_json::Guard::default();
+            let mut runaway = false;
 
-            loop {
+            'read: loop {
                 let chunk_result = match stream.next().await {
                     Some(chunk) => chunk,
                     // Some providers omit the delimiter on their final SSE event.
@@ -393,7 +396,6 @@ impl ToolLoopExecutor {
                     None => break,
                 };
                 if self.event_tx.is_closed() {
-                    drop(stream);
                     break;
                 }
                 let chunk = match chunk_result {
@@ -551,6 +553,13 @@ impl ToolLoopExecutor {
                                         .and_then(|d| d.get("partial_json"))
                                         .and_then(|p| p.as_str())
                                         .unwrap_or("");
+                                    if guard
+                                        .delta(event["index"].as_u64().unwrap_or_default(), partial)
+                                        .is_err()
+                                    {
+                                        runaway = true;
+                                        break 'read;
+                                    }
                                     if let (Some(ref invocation), Some(ref name)) =
                                         (&current_tool_invocation, &current_tool_name)
                                     {
@@ -590,7 +599,9 @@ impl ToolLoopExecutor {
                                     .send(EngineEvent::ToolUseStart {
                                         tool_use_id: invocation.clone(),
                                         tool_name: name.clone(),
-                                        tool_input: input.clone(),
+                                        tool_input: crate::tools::bash_credentials::display_input(
+                                            &name, input.clone(),
+                                        ),
                                         text_before: full_text.clone(),
                                         display_title: self.task_display_title(&name, &input).await,
                                     })
@@ -656,6 +667,41 @@ impl ToolLoopExecutor {
                 }
             }
 
+            drop(stream);
+            if runaway {
+                for call in pending_tool_calls {
+                    let _ = self
+                        .event_tx
+                        .send(EngineEvent::ToolUseDone {
+                            tool_use_id: call.id,
+                            tool_input: crate::tools::bash_credentials::display_input(
+                                &call.name, call.input,
+                            ),
+                            tool_name: call.name,
+                            output: tool_json::ERROR.into(),
+                            is_error: true,
+                        })
+                        .await;
+                }
+                if !self
+                    .recover_tool_json(request_trace, &mut state, round.can_continue)
+                    .await?
+                {
+                    return Ok(Break((full_text, Some("stream_error".into()))));
+                }
+                assistant_blocks.retain(|block| matches!(block, ContentBlock::Text { .. }));
+                if !assistant_blocks.is_empty() {
+                    conversation_messages.push(AnthropicMessage {
+                        role: "assistant".into(),
+                        content: AnthropicContent::Blocks(assistant_blocks),
+                    });
+                }
+                conversation_messages.push(AnthropicMessage {
+                    role: "user".into(),
+                    content: AnthropicContent::Text(tool_json::RESUME.into()),
+                });
+                return Ok(state.resume(self, conversation_messages, full_text));
+            }
             let interrupted = self.event_tx.is_closed();
             let mut snapshot = request_trace.finish_observed(
                 if interrupted {
@@ -726,7 +772,7 @@ impl ToolLoopExecutor {
                     let _ = self.event_tx.send(EngineEvent::ToolUseDone {
                         tool_use_id: call.id.clone(),
                         tool_name: call.name.clone(),
-                        tool_input: call.input.clone(),
+                        tool_input: crate::tools::bash_credentials::display_input(&call.name, call.input.clone()),
                         output: "Not run: the response reached the output token limit before this call was complete.".into(),
                         is_error: true,
                     }).await;

@@ -392,7 +392,7 @@ impl ToolLoopExecutor {
             .send(EngineEvent::ToolUseStart {
                 tool_use_id: occurrence.to_owned(),
                 tool_name: name.to_owned(),
-                tool_input: input.clone(),
+                tool_input: crate::tools::bash_credentials::display_input(name, input.clone()),
                 text_before: String::new(),
                 display_title: None,
             })
@@ -418,13 +418,18 @@ impl ToolLoopExecutor {
         output: &str,
         failed: bool,
     ) {
+        let mut tool_input = input.clone();
+        let mut output = output.to_owned();
+        if name == "Bash" {
+            crate::tools::bash_credentials::completed(&mut tool_input, &mut output);
+        }
         let _ = self
             .event_tx
             .send(EngineEvent::ToolUseDone {
                 tool_use_id: occurrence.to_owned(),
                 tool_name: name.to_owned(),
-                tool_input: input.clone(),
-                output: output.to_owned(),
+                tool_input,
+                output,
                 is_error: failed,
             })
             .await;

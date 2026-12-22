@@ -247,6 +247,16 @@ pub(super) async fn execute_builtin_tool(
             .await?
         } else if name == "ApplyPatch" {
             crate::tools::apply_patch_tool::execute_bound(input, cwd, session.as_ref())?
+        } else if matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit") {
+            let edit = crate::tools::execute_tool_async(name, input, cwd);
+            match session {
+                Some(session) => {
+                    crate::tools::file_change::EDIT_SESSION
+                        .scope(session, edit)
+                        .await?
+                }
+                None => edit.await?,
+            }
         } else if matches!(name, "Glob" | "Grep" | "ListDir") {
             let (name, cwd) = (name.to_owned(), cwd.to_owned());
             let root = search_config_path
@@ -463,6 +473,16 @@ impl ToolLoopExecutor {
             .as_deref()
             .and_then(crate::data_layout::data_root_of);
         let enabled = model_output::is_shell_result(tool_name) && self.summary_enabled(root);
+        Self::capture_command(root, enabled, id, spill_cap, run).await
+    }
+
+    pub(super) async fn capture_command(
+        root: Option<&std::path::Path>,
+        enabled: bool,
+        id: &str,
+        spill_cap: Option<usize>,
+        run: impl std::future::Future<Output = Result<Value>>,
+    ) -> Result<Value> {
         let Some(root) = root.filter(|_| enabled || spill_cap.is_some()) else {
             return run.await;
         };
@@ -611,6 +631,34 @@ impl ToolLoopExecutor {
         if tool_name == "Node" {
             crate::tools::node::validate_public_input(tool_input)?;
         }
+        let (mut run, asker) = self.prepare_regular_builtin(tool_name, tool_input, tool_use_id, cwd, approved).await;
+        if let Some((_guard, mut questions)) = asker {
+            loop {
+                tokio::select! {
+                    result = &mut run => return result,
+                    Some((url, reply)) = questions.recv() => {
+                        let allowed = Box::pin(self.approve_sandbox_host(&url)).await;
+                        let _ = reply.send(allowed);
+                    }
+                }
+            }
+        }
+        run.await
+    }
+
+    // The shell can wait for a nested native file call. Its future therefore
+    // owns its handles instead of borrowing the executor that serves the call.
+    pub(super) async fn prepare_regular_builtin<'a>(
+        &self,
+        tool_name: &'a str,
+        tool_input: &'a Value,
+        tool_use_id: Option<&'a str>,
+        cwd: &'a str,
+        approved: bool,
+    ) -> (
+        futures::future::BoxFuture<'a, Result<Value>>,
+        Option<(crate::tools::sandbox::AskerGuard, mpsc::Receiver<crate::tools::sandbox::HostQuestion>)>,
+    ) {
         let mut input = shell_state_input(
             tool_name,
             &self.tool_run_input(tool_name, tool_input),
@@ -687,94 +735,93 @@ impl ToolLoopExecutor {
         } else {
             None
         };
-        // Box the tool body before wrapping it: each task-local scope would
-        // otherwise embed the large inner future in its own debug frame.
-        let run = Box::pin(execute_builtin_tool(
-            tool_name,
-            input.clone(),
-            cwd,
-            &self.provider,
-            &self.event_tx,
-            self.search_config_path.as_deref(),
-            self.skill_shell_active,
-            self.openai_client.request_options.clone(),
-            self.file_state.session.clone(),
-        ));
+        let provider = self.provider.clone();
+        let event_tx = self.event_tx.clone();
+        let search_config_path = self.search_config_path.clone();
+        let skill_shell_active = self.skill_shell_active;
+        let options = self.openai_client.request_options.clone();
+        let session = self.file_state.session.clone();
         let vault = self.vault_for_call(tool_name, &input, tool_use_id);
-        let run = crate::tools::vault::scope(vault, run);
-        let run =
-            crate::tools::path_scope::approved_auto_call(tool_name, &input, cwd, approved, run);
-        let run = crate::tools::path_scope::with_permissions(self.permission_manager.clone(), run);
-        let run = crate::tools::path_scope::with_edit_session(edit_session, run);
-        let run = crate::tools::brush_todo::scope(brush_todo_ctx, run);
-        let run = crate::tools::brush_mcp::scope(brush_mcp_ctx, run);
-        tokio::pin!(run);
-        let mut result = if let Some((_guard, mut questions)) = asker {
-            loop {
-                tokio::select! {
-                    result = &mut run => break result,
-                    Some((url, reply)) = questions.recv() => {
-                        let allowed = Box::pin(self.approve_sandbox_host(&url)).await;
-                        let _ = reply.send(allowed);
+        let permissions = self.permission_manager.clone();
+        let shell_cwd_batch = self.shell_cwd_batch.clone();
+        let shell_redundant_cd = self.shell_redundant_cd.clone();
+        let shell_cwd_needs_report = self.shell_cwd_needs_report.clone();
+        let run = Box::pin(async move {
+            // Box the tool body before wrapping it: each task-local scope would
+            // otherwise embed the large inner future in its own debug frame.
+            let run = Box::pin(execute_builtin_tool(
+                tool_name,
+                input.clone(),
+                cwd,
+                &provider,
+                &event_tx,
+                search_config_path.as_deref(),
+                skill_shell_active,
+                options,
+                session,
+            ));
+            let run = crate::tools::vault::scope(vault, run);
+            let run =
+                crate::tools::path_scope::approved_auto_call(tool_name, &input, cwd, approved, run);
+            let run = crate::tools::path_scope::with_permissions(permissions, run);
+            let run = crate::tools::path_scope::with_edit_session(edit_session, run);
+            let run = crate::tools::brush_todo::scope(brush_todo_ctx, run);
+            let run = crate::tools::brush_mcp::scope(brush_mcp_ctx, run);
+            let mut result = run.await;
+            if let Ok(value) = result.as_mut() {
+                if tool_name == "Bash" {
+                    if let Some(root) = search_config_path
+                        .as_deref()
+                        .and_then(crate::data_layout::data_root_of)
+                    {
+                        crate::tools::repositories::after_command(
+                            root,
+                            tool_input["command"].as_str().unwrap_or_default(),
+                            std::path::Path::new(
+                                value["cwd"]
+                                    .as_str()
+                                    .or_else(|| value["start_cwd"].as_str())
+                                    .unwrap_or(cwd),
+                            ),
+                        );
+                    }
+                    if let Some(ctx) = &brush_mcp_handle {
+                        let images = ctx.take_images();
+                        if !images.is_empty() {
+                            if let Some(object) = value.as_object_mut() {
+                                object.insert("__brush_images".into(), json!(images));
+                            }
+                        }
                     }
                 }
-            }
-        } else {
-            run.await
-        };
-        if let Ok(value) = result.as_mut() {
-            if tool_name == "Bash" {
-                if let Some(root) = self
-                    .search_config_path
-                    .as_deref()
-                    .and_then(crate::data_layout::data_root_of)
+                if let Some(Value::String(cwd)) = value
+                    .as_object_mut()
+                    .and_then(|object| object.remove(crate::tools::REDUNDANT_CD_FIELD))
                 {
-                    crate::tools::repositories::after_command(
-                        root,
-                        tool_input["command"].as_str().unwrap_or_default(),
-                        std::path::Path::new(
-                            value["cwd"]
-                                .as_str()
-                                .or_else(|| value["start_cwd"].as_str())
-                                .unwrap_or(cwd),
-                        ),
-                    );
+                    if let Ok(mut slot) = shell_redundant_cd.lock() {
+                        *slot = Some(cwd);
+                    }
                 }
-                if let Some(ctx) = &brush_mcp_handle {
-                    let images = ctx.take_images();
-                    if !images.is_empty() {
-                        if let Some(object) = value.as_object_mut() {
-                            object.insert("__brush_images".into(), json!(images));
+                if let Some(commit) = value
+                    .as_object_mut()
+                    .and_then(|object| object.remove("__cwd_commit"))
+                {
+                    if let Some(tool_use_id) = tool_use_id {
+                        if let Ok(mut guard) = shell_cwd_batch.lock() {
+                            if let Some(batch) = guard.as_mut() {
+                                batch.record_from_value(tool_use_id, &commit);
+                            }
                         }
                     }
                 }
             }
-            if let Some(Value::String(cwd)) = value
-                .as_object_mut()
-                .and_then(|object| object.remove(crate::tools::REDUNDANT_CD_FIELD))
-            {
-                if let Ok(mut slot) = self.shell_redundant_cd.lock() {
-                    *slot = Some(cwd);
-                }
+            if foreground_bash && tool_input["cwd"].is_null() && result.is_ok() {
+                shell_cwd_needs_report
+                    .store(false, std::sync::atomic::Ordering::Release);
             }
-            if let Some(commit) = value
-                .as_object_mut()
-                .and_then(|object| object.remove("__cwd_commit"))
-            {
-                if let Some(tool_use_id) = tool_use_id {
-                    if let Ok(mut guard) = self.shell_cwd_batch.lock() {
-                        if let Some(batch) = guard.as_mut() {
-                            batch.record_from_value(tool_use_id, &commit);
-                        }
-                    }
-                }
-            }
-        }
-        if foreground_bash && tool_input["cwd"].is_null() && result.is_ok() {
-            self.shell_cwd_needs_report
-                .store(false, std::sync::atomic::Ordering::Release);
-        }
-        result
+            result
+        });
+        (run, asker)
     }
 
     pub(super) async fn task_display_title(&self, name: &str, input: &Value) -> Option<String> {

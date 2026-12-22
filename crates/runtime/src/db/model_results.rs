@@ -140,6 +140,10 @@ fn read_calls(
         let name: String = row.get(2)?;
         let id: String = row.get(0)?;
         let mut text: Option<String> = row.get(4)?;
+        let mut input: Option<String> = row.get(3)?;
+        if name == "Bash" {
+            crate::tools::bash_credentials::stored(input.as_mut(), text.as_mut());
+        }
         if row.get::<_, bool>(7)? && crate::native_engine::tool_loop::eligible(&name) {
             if let Some(raw) = &text {
                 if let Some(view) = result_override(
@@ -163,7 +167,7 @@ fn read_calls(
             id,
             message_id: row.get(1)?,
             name,
-            input: row.get(3)?,
+            input,
             text,
             is_error: row.get(5)?,
             sort_order: row.get(6)?,
@@ -192,7 +196,7 @@ pub(crate) fn provider_content(
         "SELECT coalesce(t.model_output, CASE WHEN t.model_preview='sent:v1' THEN
                     (SELECT output FROM deepseek_code_tool_sent_outputs WHERE tool_call_id=t.id) END),
                 s.content_json, s.model_content_json,
-                CASE WHEN NOT t.model_checked AND t.model_output IS NULL THEN t.output END
+                CASE WHEN NOT t.model_checked AND t.model_output IS NULL THEN t.output END, t.input
          FROM deepseek_code_tool_calls t JOIN deepseek_code_messages m ON m.id=t.message_id
          LEFT JOIN deepseek_code_mcp_tool_outputs s ON s.conversation_id=m.conversation_id AND s.tool_use_id=t.id AND s.display_text=t.output
          WHERE t.id=?1 AND t.name=?2 AND m.conversation_id=?3 AND t.output IS NOT NULL")?;
@@ -213,7 +217,11 @@ pub(crate) fn provider_content(
             })
         }));
     }
-    if let Some(text) = row.get::<_, Option<String>>(0)? {
+    if let Some(mut text) = row.get::<_, Option<String>>(0)? {
+        if name == "Bash" {
+            let mut input: Option<String> = row.get(4)?;
+            crate::tools::bash_credentials::stored(input.as_mut(), Some(&mut text));
+        }
         return Ok(StoredContent::Override(Value::String(text)));
     }
     if let Some(raw) = row.get_ref(3)?.as_str_or_null()? {

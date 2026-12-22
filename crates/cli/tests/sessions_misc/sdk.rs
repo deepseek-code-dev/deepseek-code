@@ -3464,6 +3464,52 @@ async fn responses_resume_preserves_answer_reminder_and_followup_tool_prefix() {
 }
 
 #[tokio::test]
+async fn responses_bypass_sibling_cwd_and_invalid_edit_batch() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    let sibling = root.path().join("sibling");
+    std::fs::create_dir(&workspace).unwrap();
+    let experience = sibling.join(".agents/experience");
+    std::fs::create_dir_all(&experience).unwrap();
+    std::fs::write(
+        experience.join("sibling.md"),
+        "---\nname: sibling-note\ndescription: SIBLING_EXPERIENCE\n---\nNOT_INDEX_BODY\n",
+    ).unwrap();
+    std::fs::write(sibling.join("name.txt"), "SIBLING_OK").unwrap();
+    let server = ResponsesServer::scripted(|step| match step {
+        1 => responses_tool_call("once", "Bash", json!({"command":"cat name.txt","cwd":"../sibling"})),
+        2 => responses_tool_call("read", "Read", json!({"file_path":"fixture.txt"})),
+        3 => responses_tool_call("bad", "Edit", json!({"file_path":"fixture.txt","edits":[
+            {"old_string":"SDK","new_string":"changed"},
+            {"old_string":"READ","new_string":"ok","unexpected":true}
+        ]})),
+        4 => responses_tool_call("sibling-read", "Read", json!({"file_path":"../sibling/name.txt"})),
+        5 => responses_tool_call("sibling-edit", "Edit", json!({
+            "file_path":"../sibling/name.txt", "old_string":"SIBLING_OK", "new_string":"updated"
+        })),
+        _ => responses_text("Done"),
+    }).await;
+    write_responses_provider(&workspace, &server.url);
+    let mut client = Client::start_configured(&workspace, &[
+        "--permission-mode", "bypass", "--provider", "responses-fixture", "--model", "fixture-model",
+    ]);
+    client.send(user("Check sibling then validate replacement")).await;
+    let result = client.result().await;
+    assert_eq!(result["is_error"], false, "{result}");
+    assert!(client.finish().await.0.success());
+    let requests = server.requests.lock().unwrap();
+    let sent = requests.last().unwrap()["input"].to_string();
+    assert!(sent.contains("SIBLING_OK") && sent.contains("unknown field"), "{sent}");
+    assert!(!requests[3].to_string().contains("SIBLING_EXPERIENCE"));
+    assert!(requests[4].to_string().contains("SIBLING_EXPERIENCE"));
+    assert_eq!(sent.matches("SIBLING_EXPERIENCE").count(), 1);
+    assert!(!sent.contains("NOT_INDEX_BODY"));
+    assert!(sent.contains("save new Experience in"));
+    assert_eq!(std::fs::read_to_string(sibling.join("name.txt")).unwrap(), "updated");
+    assert_eq!(std::fs::read_to_string(workspace.join("fixture.txt")).unwrap(), "SDK_READ_SENTINEL");
+}
+
+#[tokio::test]
 async fn responses_scoped_bash_and_turn_writes_distinguish_existing_work() {
     let root = tempfile::tempdir().unwrap();
     for dir in ["frontend", "backend"] {

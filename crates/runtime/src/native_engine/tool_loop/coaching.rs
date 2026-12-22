@@ -56,6 +56,7 @@ pub(super) struct ShellTurn {
     /// The turn's only call is a `Bash` lookup: a read, a help page, a listing.
     pub(super) single_query: bool,
     pub(super) alternatives: ReadAlternatives,
+    destructive_notice: Option<&'static str>,
 }
 
 impl ShellTurn {
@@ -71,6 +72,12 @@ impl ShellTurn {
             .count();
         Self {
             calls: calls.len(),
+            destructive_notice: calls
+                .iter()
+                .filter(|call| call.name == "Bash")
+                .find_map(|call| {
+                    crate::tools::destructive_file_notice(call.input["command"].as_str()?)
+                }),
             foreground_batches: tool_batches(calls)
                 .iter()
                 .filter(|batch| count_foreground_bash_calls(batch) > 0)
@@ -191,6 +198,7 @@ Combine multiple changes to the same file into a single `Edit` call using `edits
 pub(super) struct BashCoachingState {
     missing_commands: std::collections::HashSet<String>,
     missing_path_pending: bool,
+    masked_failure_pending: bool,
     rustup_notice_sent: bool,
     redundant_cd_cooldown: usize,
     foreground_sleep_cooldown: usize,
@@ -304,12 +312,29 @@ impl BashCoachingState {
         self.last_single_edit_target = None;
         self.multi_same_file_edit_cooldown = 0;
         self.db_cli_cooldown = 0;
+        self.masked_failure_pending = false;
         self.shell_turn_pending = None;
         self.consecutive_read_only_bash_turns = 0;
         self.serial_bash_cooldown = 0;
         self.batch_bash_cooldown = 0;
         self.read_only_bash_count = 0;
         self.read_only_bash_cooldown = 0;
+    }
+
+    /// A pipeline or trailing command can mask an earlier failure.
+    pub(super) fn observe_compound_result(&mut self, command: &str, value: &Value) {
+        if value["exit_code"] != 0 || !command.contains([';', '\n', '|']) {
+            return;
+        }
+        self.masked_failure_pending |= ["stderr", "stdout"].iter().any(|key| {
+            value[*key].as_str().is_some_and(|stream| stream.lines().any(|line| {
+                let line = line.trim();
+                matches!(line, "BUILD FAILED" | "BUILD FAILURE" | "[INFO] BUILD FAILURE")
+                    || line.starts_with("test result: FAILED.")
+                    || line.starts_with("error: could not compile `")
+                    || line.ends_with(": command not found")
+            }))
+        });
     }
 
     /// Records this turn's foreground shell work for the next
@@ -370,8 +395,17 @@ impl BashCoachingState {
         db_cli_tool: Option<&str>,
     ) -> Option<String> {
         let mut notices = Vec::new();
+        if let Some(notice) = self
+            .shell_turn_pending
+            .and_then(|turn| turn.destructive_notice)
+        {
+            notices.push(notice.to_owned());
+        }
         if std::mem::take(&mut self.missing_path_pending) {
             notices.push(crate::tools::background_shell::MISSING_PATH_NOTICE.to_owned());
+        }
+        if std::mem::take(&mut self.masked_failure_pending) {
+            notices.push("Bash exited 0, but output contains a failure marker. Check the earlier step or pipeline before reporting success.".to_owned());
         }
 
         if self.redundant_cd_cooldown > 0 {
@@ -712,6 +746,29 @@ mod bash_coaching_tests {
     ) -> Option<String> {
         state.observe_shell_turn(super::ShellTurn::of(calls, || alternatives));
         state.build_turn_reminder(None, false, 0, false, 0, 0, false, 0, &[], None)
+    }
+
+    #[test]
+    fn compound_failure_notice_is_not_a_new_exit_status() {
+        let mut state = BashCoachingState::default();
+        let result = serde_json::json!({"exit_code":0,"stdout":"test result: FAILED. 0 passed\nDone"});
+        state.observe_compound_result("cat log", &result);
+        assert_eq!(shell_turn(&mut state, &[], BOTH), None);
+        state.observe_compound_result("cargo test; echo Done", &result);
+        assert!(shell_turn(&mut state, &[], BOTH).unwrap().contains("failure marker"));
+        assert_eq!(shell_turn(&mut state, &[], BOTH), None);
+    }
+
+    #[test]
+    fn destructive_file_notice_is_advisory_and_turn_scoped() {
+        let mut state = BashCoachingState::default();
+        let calls = [shell_call("git restore ."), shell_call("rm -rf old")];
+        let notice = shell_turn(&mut state, &calls, BOTH).unwrap();
+        assert_eq!(notice.matches("external work").count(), 1);
+        assert_eq!(
+            shell_turn(&mut state, &[shell_call("echo x > a")], BOTH),
+            None
+        );
     }
 
     #[test]

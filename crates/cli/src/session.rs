@@ -4354,6 +4354,11 @@ impl Session {
                         separate_thinking = true;
                         progress.clear();
                         if cli.verbose && !progress.is_live() { eprintln!("\n[{tool_name}]"); }
+                        if tool_name == "Bash" {
+                            if let Some(notice) = tool_input["command"].as_str().and_then(deepseek_code_core::tools::destructive_file_notice) {
+                                progress.notice(notice);
+                            }
+                        }
                         progress.tool_started_named(&tool_use_id, &tool_name, &tool_input, display_title.as_deref());
                     },
                     EngineEvent::BashExecution { tool_use_id, started_at_ms } => {
@@ -4361,14 +4366,13 @@ impl Session {
                     },
                     EngineEvent::ToolUseDone { tool_use_id, tool_name, tool_input, output, is_error }
                     | EngineEvent::PipelineToolResult { tool_use_id, tool_name, tool_input, output, is_error, .. } => {
-                        // The baseline is captured before the turn. Attribute changed paths to
-                        // the actual post-hook input, including tools that partially fail.
+                        // Attribute writes by native receipts, never requested paths alone.
                         // Dedicated session plans are runtime data, outside code rewind.
                         let plan_document = deepseek_code_core::services::plans::is_document_tool(
                             &self.paths.data_dir, &self.id, &tool_name, &tool_input,
                         );
                         if let Some(capture) = checkpoint.as_mut().filter(|_| !plan_document) {
-                            if let Err(error) = capture.record_tool(&tool_name, &tool_input) {
+                            if let Err(error) = capture.record_result(&tool_name, &output, is_error) {
                                 progress.notice(&format!("Cannot checkpoint this tool's file: {error:#}"));
                             }
                         }

@@ -295,6 +295,9 @@ pub(super) struct TransportContext {
 
 impl TransportContext {
     fn annotate(&self, snapshot: &mut Value) {
+        // The SQL metric is the wire limit, not our planning budget. In
+        // particular Codex Responses omits the field even with a configured cap.
+        snapshot["maxOutputTokens"] = serde_json::json!(self.usage.sent_output_reserve);
         snapshot["contextUsage"] = serde_json::json!(self.usage);
         if let Some(breakpoints) = &self.breakpoints {
             snapshot["anthropicCacheBreakpoints"] = serde_json::json!(breakpoints);

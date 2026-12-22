@@ -10,6 +10,93 @@ pub(super) fn matches(command: &str) -> bool {
     check(command, 0)
 }
 
+/// Advisory only. Keep these syntactic hints separate from the permission
+/// filter: neither normal shell writes nor these matches gain a new denial.
+pub fn destructive_file_notice(command: &str) -> Option<&'static str> {
+    const NOTICE: &str = "Whole-file restores and recursive deletes can discard pre-existing or external work. Check the diff and ownership first; undo only your own edits. Shell changes are not covered by native edit rewind.";
+    let (tokens, _) = tokenize(command, Some(false));
+    for segment in tokens.split(|token| matches!(token, Token::Separator(_))) {
+        let mut redirect = false;
+        let mut words = segment.iter().filter_map(|token| match token {
+            Token::Redirect => {
+                redirect = true;
+                None
+            }
+            Token::Word(word, _) if !std::mem::take(&mut redirect) => Some(word.as_str()),
+            _ => None,
+        });
+        let Some(first) = words.find(|word| {
+            !word.contains('=') && !matches!(*word, "sudo" | "env" | "command" | "exec")
+        }) else {
+            continue;
+        };
+        let args: Vec<_> = words.collect();
+        let risk = match program(first).as_str() {
+            "git" => risky_git(&args),
+            "rm" => {
+                args.iter().take_while(|arg| **arg != "--").any(|arg| {
+                    *arg == "--recursive"
+                        || (arg.starts_with('-')
+                            && !arg.starts_with("--")
+                            && arg.contains(['r', 'R']))
+                }) && args.iter().any(|arg| !arg.starts_with('-'))
+            }
+            "remove-item" => args.iter().any(|arg| arg.eq_ignore_ascii_case("-recurse")),
+            "rd" | "rmdir" => args.iter().any(|arg| arg.eq_ignore_ascii_case("/s")),
+            _ => false,
+        };
+        if risk {
+            return Some(NOTICE);
+        }
+    }
+    None
+}
+
+fn risky_git(mut args: &[&str]) -> bool {
+    loop {
+        match args {
+            ["-C" | "-c" | "--git-dir" | "--work-tree", _, rest @ ..] => args = rest,
+            [flag, rest @ ..] if flag.starts_with('-') => args = rest,
+            _ => break,
+        }
+    }
+    let [operation, args @ ..] = args else {
+        return false;
+    };
+    let split = args.iter().position(|arg| *arg == "--");
+    let options = &args[..split.unwrap_or(args.len())];
+    if options
+        .iter()
+        .any(|arg| matches!(*arg, "-p" | "--patch" | "--help" | "-h"))
+    {
+        return false;
+    }
+    match *operation {
+        "checkout" => {
+            split.is_some_and(|i| i + 1 < args.len())
+                || args.contains(&".")
+                || matches!(args, ["HEAD", path, ..] if !path.starts_with('-'))
+        }
+        "restore" => {
+            (!options.iter().any(|arg| matches!(*arg, "-S" | "--staged"))
+                || options
+                    .iter()
+                    .any(|arg| matches!(*arg, "-W" | "--worktree")))
+                && args.iter().any(|arg| !arg.starts_with('-'))
+        }
+        "reset" => options.contains(&"--hard"),
+        "clean" => {
+            let has = |flag| {
+                options
+                    .iter()
+                    .any(|arg| arg.starts_with('-') && !arg.starts_with("--") && arg.contains(flag))
+            };
+            has('f') && has('d') && !has('n') && !options.contains(&"--dry-run")
+        }
+        _ => false,
+    }
+}
+
 fn check(command: &str, depth: usize) -> bool {
     if depth > 8 {
         return true;
@@ -434,6 +521,48 @@ pub(super) fn tokenize(input: &str, gh_powershell: Option<bool>) -> (Vec<Token>,
 #[cfg(test)]
 mod tests {
     use super::matches;
+    #[test]
+    fn destructive_file_notice_only_flags_clear_command_risks() {
+        for command in [
+            "git checkout -- a",
+            "git -C sub checkout HEAD -- a",
+            "git restore .",
+            "git restore --source HEAD -- a",
+            "git reset --hard",
+            "cd sub && rm -rf old",
+            "rm --recursive path",
+            "Remove-Item -Recurse tmp",
+            "sudo rm -R tree",
+            "git checkout HEAD a",
+            "git clean -dfx",
+        ] {
+            assert!(
+                super::destructive_file_notice(command).is_some(),
+                "{command}"
+            );
+        }
+        for command in [
+            "git checkout main",
+            "git checkout -b feature",
+            "git restore --staged a",
+            "git restore -p a",
+            "echo 'rm -rf x'",
+            "cat <<'EOF'\ngit restore .\nEOF",
+            "rm -- -rf",
+            "printf hello > file",
+            "sed -i s/a/b/ a",
+            "git status",
+            "git clean -nfd",
+        ] {
+            assert!(
+                super::destructive_file_notice(command).is_none(),
+                "{command}"
+            );
+        }
+        assert!(!matches("git restore ."));
+        assert!(!matches("rm -rf old"));
+    }
+
     #[test]
     fn literal_search_data_and_ordinary_commands_do_not_match() {
         for command in [

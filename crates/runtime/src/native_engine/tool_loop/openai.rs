@@ -1,5 +1,6 @@
 //! The model loop over the OpenAI Chat Completions and Responses protocols.
 use super::*;
+use crate::native_engine::tool_json;
 
 impl ToolLoopExecutor {
     pub(super) async fn execute_openai_loop(
@@ -375,7 +376,7 @@ impl ToolLoopExecutor {
                     "providerId": self.provider.provider.id,
                     "providerName": self.provider.provider.name,
                     "apiFormat": self.provider.provider.api_format,
-                    "maxOutputTokens": self.max_tokens,
+                    "maxOutputTokens": null,
                     "contextWindow": self.provider.model.context_window.map(|n| n as usize).unwrap_or_else(|| TokenCounter::get_model_context_limit(&self.provider.model.id)),
                     "reservedForCompletion": (self.max_tokens as u64) * 2,
                     "effort": self.provider.model.effort,
@@ -495,8 +496,10 @@ impl ToolLoopExecutor {
                 }
                 let mut sse_buffer = String::new();
                 let replacing = replacement.is_some();
+                let mut guard = tool_json::Guard::default();
+                let mut runaway = false;
 
-                loop {
+                'read: loop {
                     // The replacement is abandoned the moment its consumer goes
                     // away; the ordinary read path keeps its existing shape.
                     let chunk_result = if replacing {
@@ -521,11 +524,14 @@ impl ToolLoopExecutor {
                         }
                     };
                     if self.event_tx.is_closed() {
-                        drop(stream);
                         break;
                     }
                     let chunk = match chunk_result {
                         Ok(c) => c,
+                        Err(e) if e.is::<tool_json::ExcessWhitespace>() => {
+                            runaway = true;
+                            break;
+                        }
                         Err(e) => {
                             // No replay after exposed content by default; keep partial
                             // output and report the stage, attempts and sanitized cause.
@@ -695,6 +701,7 @@ impl ToolLoopExecutor {
                                 object.insert("provider".into(), json!(self.provider.provider.id));
                                 object.insert("model".into(), json!(self.provider.model.id));
                             }
+                            crate::tools::bash_credentials::native(&mut native);
                             request_trace.set_responses_output(&native);
                             assistant_provider_content = Some(native);
                         }
@@ -807,6 +814,10 @@ impl ToolLoopExecutor {
                                         if let Some(args) =
                                             func.get("arguments").and_then(|a| a.as_str())
                                         {
+                                            if guard.delta(index as u64, args).is_err() {
+                                                runaway = true;
+                                                break 'read;
+                                            }
                                             entry.2.push_str(args);
                                         }
                                     }
@@ -830,6 +841,7 @@ impl ToolLoopExecutor {
                     }
                 }
 
+                drop(stream);
                 let interrupted = self.event_tx.is_closed();
                 // Commit this attempt's staged text once, before any tool can run or
                 // the step finishes. An explicit cancellation discards it instead.
@@ -837,6 +849,35 @@ impl ToolLoopExecutor {
                     staged.clear();
                 } else {
                     full_text.push_str(&flush_staged(&self.event_tx, &mut staged).await);
+                }
+                if runaway {
+                    if !self
+                        .recover_tool_json(request_trace, &mut state, round.can_continue)
+                        .await?
+                    {
+                        return Ok(Break((full_text, Some("stream_error".into()))));
+                    }
+                    // Do not forward provider_content: it may contain native calls
+                    // with no matching results. Retain only delivered prose.
+                    if let Some(content) = assistant_content {
+                        conversation_messages.push(OpenAIMessage {
+                            role: "assistant".into(),
+                            content,
+                            tool_calls: None,
+                            tool_call_id: None,
+                            reasoning_content: None,
+                            provider_content: None,
+                        });
+                    }
+                    conversation_messages.push(OpenAIMessage {
+                        role: "user".into(),
+                        content: OpenAIContent::Text(tool_json::RESUME.into()),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        reasoning_content: None,
+                        provider_content: None,
+                    });
+                    return Ok(state.resume(self, conversation_messages, full_text));
                 }
                 // The observation is per response: reasoning, tool deltas and an
                 // adapter's content-start marker all count, while turn-wide text
@@ -969,7 +1010,9 @@ impl ToolLoopExecutor {
                         .send(EngineEvent::ToolUseStart {
                             tool_use_id: invocation.clone(),
                             tool_name: name.to_owned(),
-                            tool_input: input.clone(),
+                            tool_input: crate::tools::bash_credentials::display_input(
+                                name, input.clone(),
+                            ),
                             text_before: full_text.clone(),
                             display_title: self.task_display_title(name, &input).await,
                         })

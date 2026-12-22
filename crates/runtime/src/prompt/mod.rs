@@ -408,6 +408,7 @@ pub fn inline_skill_blocks_for_workspace(
             if skill.name == "codegraph" {
                 if let Some(ws) = workspace {
                     body.push_str(codegraph_status_note(ws)?);
+                    body.push_str(" CodeGraph indexes code symbols and call relationships. For example, `codegraph node parse_config` shows a definition; `codegraph callers parse_config` finds its callers. Substitute the actual symbol.");
                 }
             }
             Some((skill.name.clone(), body))
@@ -2349,6 +2350,7 @@ mod tests {
         assert_eq!(ready_blocks[0].0, "codegraph");
         assert!(ready_blocks[0].1.starts_with("Use CodeGraph.\n\nWorkspace CodeGraph index: READY"));
         assert!(ready_blocks[0].1.contains("skip `codegraph status` / `codegraph init`"));
+        assert!(ready_blocks[0].1.contains("codegraph callers parse_config"));
         assert_eq!(ready_blocks[1], ("style-guide".to_owned(), "Follow the style guide.".to_owned()));
 
         // Worktree without its own index while main repo has one.

@@ -319,6 +319,11 @@ where
             if no_replay || exposed || partial_sse_data(unparsed.as_bytes()) || !transport_failure {
                 if !pending.is_empty() { yield pending; }
                 if let Some(ref error) = failure {
+                    // A local argument guard is not a transport error. Preserve its
+                    // type so only the tool loop can request a fresh generation.
+                    if error.is::<super::tool_json::ExcessWhitespace>() {
+                        Err(anyhow::Error::new(super::tool_json::ExcessWhitespace))?;
+                    }
                     let detail = RequestFailure::stream(error, Some(budget.used()), attempts.status(), exposed)
                         .with_terminal_marker(terminal)
                         .with_endpoint(target_url.clone(), None);

@@ -12,9 +12,11 @@ use tokio::sync::RwLock;
 
 pub(crate) mod base64_collapse;
 pub(crate) mod command_kind;
+pub(crate) mod bash_credentials;
 pub(crate) mod bash_spill;
 pub(crate) mod browser;
 pub(crate) mod brush_mcp;
+pub(crate) mod shell_files;
 pub(crate) mod brush_rg;
 pub mod brush_shell;
 pub(crate) mod brush_todo;
@@ -305,7 +307,7 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {
                     "command": { "description": "Supply the script in the syntax of the selected shell.", "type": "string" },
-                    "cwd": { "description": "Start only this call in an existing directory inside the workspace (absolute or relative to its root). Does not read or update the saved foreground directory.", "type": "string", "minLength": 1 },
+                    "cwd": { "description": "Start only this call in an existing authorized directory (absolute or relative to the workspace root). Does not read or update the saved foreground directory.", "type": "string", "minLength": 1 },
                     "force": { "description": "Skip search, test and incremental diff folding (e.g. for full review). Capture and preview limits still apply; read the saved output for omitted bytes.", "type": "boolean" },
                     "timeout": { "description": "Allow 1–600000 ms for a foreground wait (default 120000 ms; uploads and downloads move to the background after 30000 ms) or 1–86400000 ms for a background run (unlimited by default).", "type": "number", "minimum": 1, "maximum": 86400000 },
                     "description": { "description": SCRIPT_LABEL_DESCRIPTION, "type": "string" },
@@ -751,6 +753,7 @@ fn default_bash_timeout_secs() -> u64 {
 }
 
 mod dangerous_command;
+pub use dangerous_command::destructive_file_notice;
 pub(crate) mod text_edit;
 pub fn is_dangerous_command(command: &str) -> bool {
     dangerous_command::matches(command)
@@ -1424,6 +1427,33 @@ async fn bash_one_off_cwd_is_scoped_and_does_not_commit_to_the_batch() {
     assert_eq!(failed["start_cwd"], serde_json::json!(front));
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn bash_one_off_cwd_respects_added_roots_and_live_permissions() {
+    use crate::permissions::PermissionMode;
+    let temp = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(temp.path()).unwrap();
+    let project = root.join("project");
+    let sibling = root.join("sibling");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(&sibling).unwrap();
+    let input = serde_json::json!({"cwd":"../sibling"});
+    let resolve = || bash_call_directory(&input, project.to_str().unwrap());
+    assert!(resolve().is_err());
+    path_scope::scope(vec![sibling.clone()], async {
+        assert_eq!(resolve().unwrap().as_deref(), sibling.to_str());
+    })
+    .await;
+    let manager = crate::runtime::default_permissions();
+    path_scope::with_permissions(Some(manager.clone()), async {
+        manager.set_mode(PermissionMode::BypassPermissions);
+        assert_eq!(resolve().unwrap().as_deref(), sibling.to_str());
+        manager.set_mode(PermissionMode::AcceptEdits);
+        assert!(resolve().is_err());
+    })
+    .await;
+}
+
 #[cfg(all(test, unix))]
 #[tokio::test]
 async fn bash_one_off_cwd_overrides_background_workspace_default() {
@@ -1685,17 +1715,20 @@ fn tool_write(input: serde_json::Value, cwd: &str) -> Result<serde_json::Value> 
         .ok_or_else(|| anyhow!("content required"))?;
     let path = resolve_path(file_path, cwd)?;
 
-    if let Some(parent) = Path::new(&path).parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    let before = file_change::capture(Path::new(&path));
-    let bytes_written = utf8::write_utf8(Path::new(&path), content)?;
+    let before = match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => Some(fs::read(&path)?),
+        Ok(_) => return Err(anyhow!("Write requires a regular file: {path}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let encoded = utf8::encode_utf8(Path::new(&path), content);
+    let bytes_written = encoded.len();
+    let change = file_change::install(cwd, Path::new(&path), before, encoded.into_bytes(), true)?;
 
     Ok(serde_json::json!({
         "success": true,
         "content": format!("Successfully wrote to {}", path),
-        "file_change": file_change::completed(Path::new(&path),before),
+        "file_change": change,
         "bytes_written": bytes_written
     }))
 }
@@ -1705,6 +1738,32 @@ fn edit_file_path(input: &serde_json::Value) -> Result<&str> {
         .as_str()
         .filter(|path| !path.is_empty())
         .ok_or_else(|| anyhow!("Edit: file_path must be a non-empty string"))
+}
+
+/// Non-strict providers may return valid JSON with stray fields. Reject the
+/// entire call before applying even the first replacement, including memory edits.
+pub(crate) fn validate_edit_keys(input: &serde_json::Value) -> Result<()> {
+    fn check(value: &serde_json::Value, root: bool) -> Result<()> {
+        let Some(fields) = value.as_object() else {
+            return Ok(()); // The normal field parser handles type errors.
+        };
+        for key in fields.keys() {
+            if matches!(key.as_str(), "old_string" | "new_string" | "replace_all")
+                || (root && matches!(key.as_str(), "file_path" | "edits"))
+            {
+                continue;
+            }
+            anyhow::bail!("unknown field {:?}; use old_string, new_string and optional replace_all for each replacement", key.chars().take(48).collect::<String>());
+        }
+        Ok(())
+    }
+    check(input, true).map_err(|e| anyhow!("Edit: {e}"))?;
+    if let Some(items) = input["edits"].as_array() {
+        for (index, item) in items.iter().enumerate() {
+            check(item, false).map_err(|e| anyhow!("Edit: edits[{index}]: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 fn edit_fields(input: &serde_json::Value) -> Result<(&str, &str, bool)> {
@@ -1734,6 +1793,7 @@ fn tool_edit(input: serde_json::Value, cwd: &str) -> Result<serde_json::Value> {
     if input.get("edits").is_some() {
         return tool_multi_edit(input, cwd);
     }
+    validate_edit_keys(&input)?;
     let file_path = edit_file_path(&input)?;
     let (old_string, new_string, replace_all) = edit_fields(&input).map_err(|error| {
         anyhow!("Edit: {error}. Provide file_path with either old_string and new_string, or a non-empty edits array of objects with both fields.")
@@ -1741,8 +1801,6 @@ fn tool_edit(input: serde_json::Value, cwd: &str) -> Result<serde_json::Value> {
     let path = resolve_path(file_path, cwd)?;
 
     let content = fs::read_to_string(&path)?;
-    let before = file_change::snapshot(&content);
-
     let (new_content, replacements) =
         match text_edit::replace(&content, old_string, new_string, replace_all) {
             Ok(result) => result,
@@ -1752,17 +1810,24 @@ fn tool_edit(input: serde_json::Value, cwd: &str) -> Result<serde_json::Value> {
                 )
             }
         };
-    fs::write(&path, new_content.as_bytes())?;
+    let change = file_change::install(
+        cwd,
+        Path::new(&path),
+        Some(content.into_bytes()),
+        new_content.into_bytes(),
+        true,
+    )?;
 
     Ok(serde_json::json!({
         "success": true,
-        "file_change": file_change::completed(Path::new(&path),before),
+        "file_change": change,
         "content": format!("Successfully replaced {} occurrence(s) in {}", replacements, path),
         "replacements": replacements
     }))
 }
 
 fn tool_multi_edit(input: serde_json::Value, cwd: &str) -> Result<serde_json::Value> {
+    validate_edit_keys(&input)?;
     let file_path = edit_file_path(&input)?;
     anyhow::ensure!(
         ["old_string", "new_string", "replace_all"].iter().all(|key| input.get(*key).is_none()),
@@ -1786,8 +1851,7 @@ fn tool_multi_edit(input: serde_json::Value, cwd: &str) -> Result<serde_json::Va
     let path = resolve_path(file_path, cwd)?;
 
     let content = fs::read_to_string(&path)?;
-    let before = file_change::snapshot(&content);
-    let mut new_content = content;
+    let mut new_content = content.clone();
     let mut total_replacements = 0;
     for (index, (old, new, all)) in edits.into_iter().enumerate() {
         match text_edit::replace(&new_content, old, new, all) {
@@ -1802,11 +1866,17 @@ fn tool_multi_edit(input: serde_json::Value, cwd: &str) -> Result<serde_json::Va
             }
         }
     }
-    fs::write(&path, new_content.as_bytes())?;
+    let change = file_change::install(
+        cwd,
+        Path::new(&path),
+        Some(content.into_bytes()),
+        new_content.into_bytes(),
+        true,
+    )?;
 
     Ok(serde_json::json!({
         "success": true,
-        "file_change": file_change::completed(Path::new(&path),before),
+        "file_change": change,
         "content": format!("Successfully applied {} edits to {}", total_replacements, path),
         "replacements": total_replacements
     }))
@@ -2131,8 +2201,8 @@ pub(crate) fn bash_call_directory(input: &serde_json::Value, cwd: &str) -> Resul
     let dir = dunce::canonicalize(root.join(path))
         .map_err(|error| anyhow!("Cannot resolve Bash cwd {path}: {error}"))?;
     anyhow::ensure!(
-        dir.starts_with(&root) && is_shell_cwd_allowed(&dir, cwd),
-        "Bash cwd is outside the workspace: {path}"
+        is_shell_cwd_allowed(&dir, cwd),
+        "Bash cwd is outside the authorized directories: {path} (workspace: {cwd})"
     );
     anyhow::ensure!(dir.is_dir(), "Bash cwd is not a directory: {path}");
     Ok(Some(
@@ -2604,6 +2674,7 @@ pub(crate) async fn tool_bash_async(
     for name in [
         brush_mcp::BRUSH_MCP_ADDR_ENV,
         brush_mcp::BRUSH_MCP_TOKEN_ENV,
+        shell_files::ENV,
         brush_todo::ROOT_ENV,
         brush_todo::SESSION_ENV,
         brush_todo::RECEIPT_ENV,
@@ -2618,11 +2689,15 @@ pub(crate) async fn tool_bash_async(
         .then(|| vault::ShellAccess::for_command(&command))
         .flatten();
     let mut bridge = None;
-    if mcp.is_some() || vault_access.is_some() {
+    let files = bridged && !background && shell_files::current().is_some();
+    if mcp.is_some() || vault_access.is_some() || files {
         match brush_mcp::start_bridge(mcp, vault_access).await {
             Ok(started) => {
                 cmd.env(brush_mcp::BRUSH_MCP_ADDR_ENV, &started.addr);
                 cmd.env(brush_mcp::BRUSH_MCP_TOKEN_ENV, &started.token);
+                if files {
+                    cmd.env(shell_files::ENV, "1");
+                }
                 bridge = Some(started);
             }
             Err(err) => tracing::debug!(%err, "Could not start the shell command bridge"),
@@ -3527,6 +3602,12 @@ mod directory_edit_regressions {
                 "replace_all",
             ),
             (json!({"edits":[]}), "non-empty array"),
+            (json!({"old_string":"a","new_string":"x","replaceAll":true}), "unknown field"),
+            (json!({"edits":[item],"extra":false}), "unknown field"),
+            (
+                json!({"edits":[item,{"old_string":"bb","new_string":"b","},{":"old_string"}]}),
+                "edits[1]: unknown field",
+            ),
             (
                 json!({"edits":[item], "replace_all":false}),
                 "inside each item",

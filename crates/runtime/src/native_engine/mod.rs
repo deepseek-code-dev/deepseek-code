@@ -26,6 +26,7 @@ pub mod workspace;
 pub mod generation;
 pub mod model_listing;
 mod tool_call_ids;
+mod tool_json;
 mod file_state;
 mod utf8_stream;
 mod stream_retry;

@@ -302,7 +302,7 @@ fn run_exec_role(args: &[OsString]) -> i32 {
                 .flatten(),
             None => None,
         };
-        super::brush_mcp::scope(bridge_ctx, async move {
+        let run = super::brush_mcp::scope(bridge_ctx, async move {
             let mut shell = match build_brush_shell(cwd, launcher, pipefail).await {
                 Ok(s) => s,
                 Err(err) => {
@@ -331,8 +331,8 @@ fn run_exec_role(args: &[OsString]) -> i32 {
                     1
                 }
             }
-        })
-        .await
+        });
+        super::shell_files::REMOTE.scope(super::shell_files::remote(), run).await
     });
     script.blocking_recv().unwrap_or_else(|_| {
         eprintln!("brush: stopped unexpectedly");
@@ -767,6 +767,11 @@ pub fn run_dc_tool_cli(tool: &str, args: &[String], cwd: &str) -> Result<(String
 /// Entrypoint for `dcl tool <glob|read|rg> [args...]`, writing stdout/stderr
 /// and returning a POSIX exit code.
 pub fn run_dc_tool_from_env(tool: &str, args: &[String]) -> i32 {
+    if tool == "read" && super::shell_files::remote().is_some() {
+        let mut command = vec![OsString::from(SHIM_FLAG), OsString::from("dc-read")];
+        command.extend(args.iter().map(OsString::from));
+        return run_brush_subcommand(&command);
+    }
     let cwd = match std::env::current_dir() {
         Ok(dir) => dir.to_string_lossy().into_owned(),
         Err(err) => {
@@ -805,7 +810,11 @@ pub fn run_dc_tool_from_env(tool: &str, args: &[String]) -> i32 {
 /// under `<data_dir>/state/tool-shims/` forwarding to `<dcl> tool <name>` for
 /// non-`brush` shells (bash, zsh, Git Bash, PowerShell, cmd).
 /// The commands a system shell gets, and the arguments that run them.
-const SHIMS: [(&str, &str); 7] = [
+const SHIMS: [(&str, &str); 11] = [
+    ("dc-edit", "brush --command dc-edit"),
+    ("dc-write", "brush --command dc-write"),
+    ("apply_patch", "brush --command apply_patch"),
+    ("dc-apply-patch", "brush --command dc-apply-patch"),
     ("dc-glob", "tool glob"),
     ("dc-read", "tool read"),
     ("rg", "tool rg"),
@@ -901,7 +910,9 @@ pub fn ensure_non_brush_tool_shims(data_dir: &Path) -> Option<PathBuf> {
     Some(dir)
 }
 
-const DC_TOOL_BUILTINS: [&str; 2] = ["dc-glob", "dc-read"];
+const DC_TOOL_BUILTINS: [&str; 6] = [
+    "dc-glob", "dc-read", "dc-edit", "dc-write", "apply_patch", "dc-apply-patch",
+];
 
 impl ParseArgs for DcToolBuiltin {
     fn content(
@@ -912,7 +923,7 @@ impl ParseArgs for DcToolBuiltin {
         let usage = match name {
             "dc-glob" => DC_GLOB_USAGE,
             "dc-read" => DC_READ_USAGE,
-            _ => "built-in read-only tool",
+            _ => super::shell_files::USAGE,
         };
         Ok(usage.to_owned())
     }
@@ -998,6 +1009,11 @@ fn run_dc_read(args: &[String], cwd: &str) -> Result<(String, String, i32)> {
     if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
         return Ok((format!("{DC_READ_USAGE}\n"), String::new(), 0));
     }
+    let result = super::read::execute(dc_read_input(args)?, cwd)?;
+    read_output(&result)
+}
+
+pub(super) fn dc_read_input(args: &[String]) -> Result<serde_json::Value> {
     let mut file_path: Option<String> = None;
     let mut input = serde_json::Map::new();
     let mut i = 0;
@@ -1040,7 +1056,10 @@ fn run_dc_read(args: &[String], cwd: &str) -> Result<(String, String, i32)> {
         return Err(anyhow!("file_path required\n{DC_READ_USAGE}"));
     };
     input.insert("file_path".into(), serde_json::json!(path));
-    let result = super::read::execute(serde_json::Value::Object(input), cwd)?;
+    Ok(serde_json::Value::Object(input))
+}
+
+fn read_output(result: &serde_json::Value) -> Result<(String, String, i32)> {
     if result.get("__image").is_some() {
         return Err(anyhow!(
             "image files cannot be rendered as shell stdout; use the native Read tool instead"
@@ -1075,8 +1094,14 @@ impl<SE: brush_core::ShellExtensions> Builtin<SE> for DcToolBuiltin {
         let cwd = context.shell.working_dir().to_string_lossy().into_owned();
         let outcome = match name.as_str() {
             "dc-glob" => run_dc_glob(&self.args, &cwd),
+            "dc-read" if super::shell_files::connected()
+                && !self.args.iter().any(|s| matches!(s.as_str(), "--help" | "-h")) => {
+                super::shell_files::run(&name, &self.args, &cwd, context.stdin()).await
+                    .and_then(|output| read_output(&serde_json::from_str(&output)?))
+            }
             "dc-read" => run_dc_read(&self.args, &cwd),
-            _ => Err(anyhow!("unknown built-in tool: {name}")),
+            _ => super::shell_files::run(&name, &self.args, &cwd, context.stdin()).await
+                .map(|text| (format!("{text}\n"), String::new(), 0)),
         };
         match outcome {
             Ok((stdout, stderr, code)) => {
@@ -1553,6 +1578,7 @@ async fn build_brush_shell(
     for key in [
         super::brush_mcp::BRUSH_MCP_ADDR_ENV,
         super::brush_mcp::BRUSH_MCP_TOKEN_ENV,
+        super::shell_files::ENV,
         super::brush_todo::ROOT_ENV,
         super::brush_todo::SESSION_ENV,
         super::brush_todo::RECEIPT_ENV,
@@ -1617,6 +1643,7 @@ pub(crate) fn spawn_background_thread(
         .await
     });
     let run = super::background_shell::scope(super::background_shell::owner(), run);
+    let run = super::shell_files::carry(run);
     let rx = script_thread::run(super::path_scope::scope(
         allowed_roots,
         super::path_scope::with_permissions(

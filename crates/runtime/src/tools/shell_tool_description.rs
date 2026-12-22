@@ -19,6 +19,8 @@ After verifying a fix or retry, use `TaskUpdate` (`handledFailures` only) for re
 
 When a call ends, every process it started is stopped, including background children and auto-spawned helper daemons. For services that must survive across calls, set `detach: true` (returns PID and log paths; stop explicitly). Use `run_in_background: true` only for finite tasks.
 
+Foreground session commands: `dc-write PATH --content TEXT` (or `--stdin`), `dc-edit PATH --old-string OLD --new-string NEW [--replace-all]`, `apply_patch` (alias `dc-apply-patch`, pipe a native patch or use a quoted heredoc). All accept `--json` with native tool arguments. These run through native file permissions, not shell approval. Use Read or `dc-read` before changing existing files; re-read after external changes. Paths follow the shell cwd. No background or detached writes through this bridge.
+
 Capture keeps up to 1 MiB per stream; long results show head and tail (100 KiB default). Permission checks apply outside the sandbox.";
 
 const GIT_BASH_NOTE: &str = "The default is Git Bash. Use $NAME for variables, /dev/null for discarded output and slash-separated paths. Native Windows executables receive translated path arguments. Set MSYS_NO_PATHCONV=1 for a command that needs its arguments verbatim, or use cygpath -w to supply a Windows path explicitly.";

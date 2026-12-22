@@ -64,6 +64,7 @@ mod recovery;
 mod rendering;
 mod setup;
 mod shell_cwd;
+mod shell_files;
 mod streaming;
 mod todo_reminder;
 mod turn;

@@ -166,6 +166,13 @@ impl ToolLoopExecutor {
                 }
             }
         }
+        // Execution, permission checks and post-tool hooks keep the original
+        // command. Only these returned copies feed display and replay.
+        for (call, (input, output, _)) in calls.iter().zip(&mut results) {
+            if call.name == "Bash" {
+                crate::tools::bash_credentials::completed(input, output);
+            }
+        }
         results
     }
 
@@ -254,7 +261,11 @@ impl ToolLoopExecutor {
         approved: bool,
     ) -> ((Value, String, bool), BodyTime) {
         let cwd = self.get_workspace_cwd().to_owned();
-        let (result, elapsed) = timed(self.run_builtin(name, input, id, &cwd, approved)).await;
+        let (result, elapsed) = if self.can_bridge_files(name, input) {
+            timed(Box::pin(self.run_file_shell(input, id, &cwd, approved))).await
+        } else {
+            timed(self.run_builtin(name, input, id, &cwd, approved)).await
+        };
         let (output, failed) = self.finish_builtin(name, input, id, result);
         ((input.clone(), output, failed), elapsed)
     }
@@ -444,6 +455,7 @@ impl ToolLoopExecutor {
             }
             "Bash" => {
                 !self.skill_shell_active
+                    && !self.can_bridge_files(name, input)
                     && input["run_in_background"] != true
                     && input["command"]
                         .as_str()
@@ -914,7 +926,14 @@ impl ToolLoopExecutor {
                 return (output, true);
             }
         };
-        self.turn_writes.observe(tool_name, &value, &self.workspace_cwd);
+        if tool_name == "Bash" {
+            self.bash_coaching.observe_compound_result(
+                tool_input["command"].as_str().unwrap_or_default(),
+                &value,
+            );
+        }
+        self.turn_writes
+            .observe_receipt(tool_name, tool_input, &value, &self.workspace_cwd);
         if tool_name == "Browser" {
             if let Value::String(text) = value {
                 return (text, false);
@@ -947,10 +966,11 @@ impl ToolLoopExecutor {
                 .as_str()
                 .or_else(|| tool_input["notebook_path"].as_str())
             {
-                if tool_name != "Read" || self.file_state.session.is_none() {
+                if tool_name == "Read" && self.file_state.session.is_none() {
                     self.record_seen_file(file_path);
                 }
                 if tool_name != "Read" {
+                    self.record_installed_file(file_path, &value["file_change"]);
                     self.forget_codegraph_view(file_path);
                 }
             }
@@ -970,7 +990,7 @@ impl ToolLoopExecutor {
                         .as_str()
                         .or_else(|| entry["path"].as_str())
                     {
-                        self.record_seen_file(path);
+                        self.record_installed_file(path, entry);
                     }
                 }
             }

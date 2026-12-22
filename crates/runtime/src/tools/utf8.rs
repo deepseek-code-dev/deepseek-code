@@ -1,18 +1,25 @@
-use std::{fs, io, path::Path};
+use std::path::Path;
+#[cfg(test)]
+use std::{fs, io};
 
 /// Windows PowerShell 5.1 needs a BOM to recognize UTF-8 script source with -File.
-pub(super) fn write_utf8(path: &Path, content: &str) -> io::Result<usize> {
+pub(super) fn encode_utf8(path: &Path, content: &str) -> String {
     let powershell_script = cfg!(windows)
         && path
             .extension()
             .and_then(|ext| ext.to_str())
             .map(|ext| ext.eq_ignore_ascii_case("ps1"))
             .unwrap_or(false);
-    let encoded = if powershell_script && !content.starts_with('\u{feff}') {
+    if powershell_script && !content.starts_with('\u{feff}') {
         format!("\u{feff}{content}")
     } else {
         content.to_string()
-    };
+    }
+}
+
+#[cfg(test)]
+fn write_utf8(path: &Path, content: &str) -> io::Result<usize> {
+    let encoded = encode_utf8(path, content);
     fs::write(path, encoded.as_bytes())?;
     Ok(encoded.len())
 }

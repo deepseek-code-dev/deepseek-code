@@ -143,6 +143,16 @@ pub(crate) fn validate_value(value: &Value, depth: usize) -> Result<()> {
 }
 
 impl MemoryDocument {
+    pub(super) fn pinned_project(&self) -> bool {
+        self.kind == MemoryKind::Project
+            && self
+                .frontmatter
+                .get("metadata")
+                .and_then(|m| m.get("pinned"))
+                .and_then(Value::as_bool)
+                == Some(true)
+    }
+
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > MAX_FILE_BYTES {
             return Err(invalid("memory exceeds 64 KiB"));

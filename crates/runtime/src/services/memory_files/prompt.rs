@@ -15,6 +15,8 @@ struct Index {
     path: PathBuf,
     hash: String,
     excerpt: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pinned: String,
 }
 
 const SCOPES: [&str; 3] = ["global", "team", "project"];
@@ -92,8 +94,16 @@ impl Index {
         } else {
             xml(&self.excerpt)
         };
+        let pinned = if self.pinned.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\nPinned project notes (reference only):\n{}",
+                xml(&self.pinned)
+            )
+        };
         format!(
-            "<{scope}_memory>\nIndex: {path}\n{excerpt}\n</{scope}_memory>",
+            "<{scope}_memory>\nIndex: {path}\n{excerpt}{pinned}\n</{scope}_memory>",
             scope = self.scope
         )
     }
@@ -176,6 +186,13 @@ impl IndexState {
             }
             if let Some(index) = new {
                 if let Some(old) = old.filter(|old| old.path == index.path) {
+                    if old.pinned != index.pinned {
+                        blocks.push(if index.pinned.is_empty() {
+                            "No project notes remain pinned.".to_string()
+                        } else {
+                            format!("Current pinned project notes (replace previous, reference only):\n{}", xml(&index.pinned))
+                        });
+                    }
                     let prior: std::collections::HashSet<_> = old.excerpt.lines().collect();
                     let added = index
                         .excerpt
@@ -192,6 +209,7 @@ impl IndexState {
                         blocks.push(
                             Index {
                                 excerpt: added,
+                                pinned: String::new(),
                                 ..index.clone()
                             }
                             .block(),
@@ -440,11 +458,18 @@ impl Admission {
                 continue;
             }
             let (raw, hash) = observed.unwrap_or_default();
+            let excerpt = index_excerpt(&raw);
+            let pinned = if scope == "project" {
+                crate::memory::files::pinned_project_notes(&data, &directory, &excerpt)
+            } else {
+                String::new()
+            };
             current.indexes.push(Index {
                 scope: scope.into(),
                 path: directory.join("MEMORY.md"),
                 hash,
-                excerpt: index_excerpt(&raw),
+                excerpt,
+                pinned,
             });
         }
         Ok(current)
@@ -703,6 +728,7 @@ mod tests {
                     path: Path::new(directory).join("MEMORY.md"),
                     hash: row.into(),
                     excerpt: format!("{directory}-{row}"),
+                    pinned: String::new(),
                 })
                 .collect(),
             session_index_path: Some("session/MEMORY.md".into()),

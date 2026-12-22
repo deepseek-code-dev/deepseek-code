@@ -66,6 +66,50 @@ async fn a_system_shell_runs_todo_mcp_and_file_commands() {
     check(4, &["dc-vault:", "status 1"]);
 }
 
+#[tokio::test]
+async fn shell_files_bash_only_mode_uses_native_versions_and_turn_receipts() {
+    for shell in ["brush", "bash"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (data, workspace) = (root.join("data"), root.join("ws"));
+        fs::create_dir_all(workspace.join("sub")).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::write(workspace.join("sub/existing"), "first\n").unwrap();
+        deepseek_code_core::modes::set_workspace_mode(&data, &workspace, "bash").unwrap();
+        let calls = [
+            "dc-write existing --content forbidden",
+            "dc-read existing && dc-edit existing --old-string first --new-string second",
+            "printf 'hello\\n' | dc-write new --stdin && apply_patch <<'PATCH'\n*** Begin Patch\n*** Add File: added\n+one\n*** End Patch\nPATCH",
+            "dc-apply-patch <<'PATCH'\n*** Begin Patch\n*** Update File: added\n@@\n-one\n+two\n*** End Patch\nPATCH\nfalse",
+        ].map(|command| ("Bash", json!({"shell":shell,"cwd":"sub","command":command})));
+        let (mock, base, _server) = serve("openai", calls.to_vec()).await;
+        let mut command = cli_command(&data, &workspace, &base, "openai", "bypass", "fixture");
+        command.arg("-C").arg(&workspace);
+        command.args(["--sandbox", "danger-full-access", "--", "Edit the files"]);
+        finish(command).await;
+        let requests = mock.requests.lock().unwrap();
+        let last = requests.last().unwrap();
+        let outputs = results(last);
+        assert_eq!(outputs.len(), 4, "{shell}: {outputs:?}");
+        for (path, bytes) in [
+            ("existing", "second\n"),
+            ("new", "hello\n"),
+            ("added", "two\n"),
+        ] {
+            assert_eq!(
+                fs::read_to_string(workspace.join("sub").join(path)).unwrap(),
+                bytes,
+                "{shell}: {outputs:?}"
+            );
+            assert!(!workspace.join(path).exists());
+        }
+        assert!(
+            last["messages"].to_string().contains("Direct file writes"),
+            "{shell}: {outputs:?}"
+        );
+    }
+}
+
 /// `dc-read` prints a reference to the media, which the request replaces.
 #[tokio::test]
 async fn dc_read_attaches_media_from_either_shell() {

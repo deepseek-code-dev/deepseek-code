@@ -2310,6 +2310,7 @@ impl QueryEngine {
         (context_reminders.knowledge, executor.knowledge_hints) =
             knowledge.finish(|| executor.tool_definitions())?;
         executor = executor.with_session_reminders(context_reminders);
+        executor.configure_project_experience(experience_enabled);
         if !replay && previous.as_ref() != Some(&options) {
             selected.write(|w| w.set_setting(MODEL_REQUEST_OPTIONS, &options))?;
         }

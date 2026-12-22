@@ -482,6 +482,9 @@ impl RequestTrace {
             self.blocks[*position]["input"] =
                 serde_json::from_str::<Value>(args).unwrap_or_else(|_| json!(args));
         }
+        for block in &mut self.blocks {
+            crate::tools::bash_credentials::block(block);
+        }
         let tokens = self.tokens;
         let input = tokens.input_including_cache();
         let output = tokens.output;
@@ -526,6 +529,19 @@ impl RequestTrace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bash_credentials_snapshot_redacts_split_arguments_only_after_assembly() {
+        let mut trace = RequestTrace::new(json!({"id":"request"}));
+        trace.observe_openai(&json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call","function":{"name":"Bash","arguments":"{\"command\":\"redis-cli -a fix"}}]}}]}));
+        trace.observe_openai(&json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ture123 ping\"}"}}]},"finish_reason":"tool_calls"}]}));
+        let result = trace.finish("completed", None);
+        assert!(!result.to_string().contains("fixture123"));
+        let block = &result["responseBlocks"][0];
+        assert_eq!(block["input"]["command"], "redis-cli -a [REDACTED] ping");
+        let args: Value = serde_json::from_str(block["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args, block["input"]);
+    }
 
     #[test]
     fn arguments_sent_in_one_piece_leave_the_generation_rate_unknown() {

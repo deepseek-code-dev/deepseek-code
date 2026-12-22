@@ -1,9 +1,120 @@
 //! Bounded presentation metadata captured from actual file bytes, never model input.
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{fs, io::Read, path::Path};
 const MAX_BYTES: usize = 256 * 1024;
 const MAX_LINES: usize = 4000;
 const MAX_ROWS: usize = 120;
+
+tokio::task_local! {
+    pub(crate) static EDIT_SESSION: crate::db::session_store::SessionDb;
+}
+
+/// Hash raw bytes independently of the bounded UI diff. Null means absent,
+/// not empty or too large to display. Missing fields are never valid evidence.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Baseline {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub before: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub after: Option<String>,
+}
+
+pub(crate) fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+impl Baseline {
+    pub(super) fn new(before: Option<&[u8]>, after: Option<&[u8]>) -> Self {
+        Self {
+            before: before.map(digest),
+            after: after.map(digest),
+        }
+    }
+}
+
+/// Use ApplyPatch's staged, checked install and Undo, including exclusive
+/// creation. The caller supplies the exact bytes used to compute the edit.
+pub(super) fn install(
+    cwd: &str,
+    path: &Path,
+    before: Option<Vec<u8>>,
+    after: Vec<u8>,
+    show_diff: bool,
+) -> anyhow::Result<Value> {
+    use super::apply_patch_apply::apply_plan;
+    use super::apply_patch_fs::{DiskChange, DiskPlan, TrustedRoots};
+    use anyhow::Context;
+
+    let raw = path.to_str().context("Invalid edit path")?;
+    let raw_path = raw.to_owned();
+    // Single-file approval can also authorize an exact external path. Only
+    // install the resolved target, never another path supplied by the caller.
+    let parent = path
+        .ancestors()
+        .skip(1)
+        .find(|p| p.is_dir())
+        .context("Missing edit parent")?;
+    let roots = TrustedRoots::new(cwd, &[parent.to_owned()])?;
+    let baseline = Baseline::new(before.as_deref(), Some(&after));
+    let created = before.is_none();
+    let text = |bytes: &[u8]| std::str::from_utf8(bytes).ok().and_then(snapshot);
+    let mut diff = if show_diff {
+        completed_text(
+            path,
+            text(before.as_deref().unwrap_or_default()),
+            text(&after),
+        )
+    } else {
+        json!({"version":1,"path":path,"verified":true})
+    };
+    let change = match before {
+        Some(old_contents) => {
+            let (path, mode) = roots.revalidate_existing(raw)?;
+            DiskChange::Update {
+                path,
+                raw_path,
+                old_contents,
+                new_contents: after,
+                mode,
+            }
+        }
+        None => DiskChange::Add {
+            path: roots.revalidate_new(raw)?,
+            raw_path,
+            contents: after,
+        },
+    };
+    super::resolve_path(raw, cwd)?;
+    if !created {
+        // The initial permission/read check precedes tool dispatch. Recheck
+        // the session after capturing the bytes that apply_plan will compare.
+        if let Ok(check) = EDIT_SESSION.try_with(|session| session.check_file_write(path)) {
+            check?;
+        }
+    }
+    let report = apply_plan(
+        &roots,
+        &DiskPlan {
+            changes: vec![change],
+        },
+        Default::default(),
+    );
+    if let Some(error) = report.error {
+        anyhow::bail!(
+            "{error}; unrestored: {:?}; warnings: {:?}",
+            report.unrestored,
+            report.warnings
+        );
+    }
+    diff["baseline"] = json!(baseline);
+    diff["created"] = json!(created);
+    if !report.warnings.is_empty() {
+        diff["warnings"] = json!(report.warnings);
+    }
+    Ok(diff)
+}
 pub(super) fn snapshot(text: &str) -> Option<String> {
     (text.len() <= MAX_BYTES && !text.contains('\0')).then(|| text.to_owned())
 }
@@ -23,6 +134,7 @@ pub(super) fn capture(path: &Path) -> Option<String> {
         Err(_) => None,
     }
 }
+#[cfg(test)]
 pub(super) fn completed(path: &Path, before: Option<String>) -> Value {
     let after = if path.is_file() { capture(path) } else { None };
     completed_text(path, before, after)
@@ -245,12 +357,34 @@ pub fn preview_apply_patch(input: &Value, cwd: &Path) -> Option<Value> {
 mod tests {
     use super::*;
     #[test]
+    fn native_baseline_guards_stale_updates_and_creation_and_keeps_full_hashes() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().to_str().unwrap();
+        let path = temp.path().join("a");
+        fs::write(&path, b"peer").unwrap();
+        for old in [None, Some(b"mine".to_vec())] {
+            assert!(install(cwd, &path, old, b"replacement".to_vec(), true).is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"peer");
+        }
+        let large = vec![b'x'; MAX_BYTES + 1];
+        let result = install(cwd, &path, Some(b"peer".to_vec()), large.clone(), true).unwrap();
+        assert!(result.get("rows").is_none());
+        assert_eq!(result["baseline"]["before"], digest(b"peer"));
+        assert_eq!(result["baseline"]["after"], digest(&large));
+        assert!(serde_json::from_value::<Baseline>(json!({"after":null})).is_err());
+    }
+
+    #[test]
     fn actual_tools_publish_diff_only_after_successful_disk_write() {
         let temp = tempfile::tempdir().unwrap();
         let cwd = temp.path().to_str().unwrap();
         let written =
             super::super::tool_write(json!({"file_path":"a.txt","content":"old\n"}), cwd).unwrap();
         assert_eq!(written["file_change"]["added"], 1);
+        assert_eq!(
+            written["file_change"]["baseline"],
+            json!({"before":null,"after":digest(b"old\n")})
+        );
         let failed = super::super::tool_edit(
             json!({"file_path":"a.txt","old_string":"missing","new_string":"bad"}),
             cwd,

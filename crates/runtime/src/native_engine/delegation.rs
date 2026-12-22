@@ -1469,6 +1469,7 @@ impl ToolLoopExecutor {
             ),
             persistent_mode: None,
         });
+        self.configure_project_experience(experience_enabled);
         Ok(())
     }
 

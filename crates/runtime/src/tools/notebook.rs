@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use std::{io::Write, path::PathBuf};
+use std::path::PathBuf;
 
 pub(super) fn definition() -> super::ToolDefinition {
     super::ToolDefinition {
@@ -24,8 +24,8 @@ fn reference_edit(input: &Value, cwd: &str) -> Result<Value> {
         .as_str()
         .context("notebook_path is required")?;
     let path = PathBuf::from(super::resolve_path(notebook_path, cwd)?);
-    let notebook: Value =
-        serde_json::from_slice(&std::fs::read(&path)?).context("Invalid notebook JSON")?;
+    let before = std::fs::read(&path)?;
+    let notebook: Value = serde_json::from_slice(&before).context("Invalid notebook JSON")?;
     let cells = notebook["cells"]
         .as_array()
         .context("Notebook cells must be an array")?;
@@ -62,9 +62,9 @@ fn reference_edit(input: &Value, cwd: &str) -> Result<Value> {
         }
         other => bail!("Unknown edit_mode: {other}"),
     };
-    execute(legacy, cwd)?;
+    let result = execute_cell(legacy, cwd, Some(&before))?;
     Ok(
-        json!({"notebook_path":path,"cell_id":cell_id,"edit_mode":mode,"content":format!("Notebook {mode} succeeded for {}", cell_id.unwrap_or("the first position"))}),
+        json!({"notebook_path":path,"cell_id":cell_id,"edit_mode":mode,"file_change":result["file_change"],"content":format!("Notebook {mode} succeeded for {}", cell_id.unwrap_or("the first position"))}),
     )
 }
 
@@ -72,6 +72,10 @@ pub(super) fn execute(input: Value, cwd: &str) -> Result<Value> {
     if input.get("notebook_path").is_some() {
         return reference_edit(&input, cwd);
     }
+    execute_cell(input, cwd, None)
+}
+
+fn execute_cell(input: Value, cwd: &str, expected: Option<&[u8]>) -> Result<Value> {
     let path = input["path"].as_str().context("path is required")?;
     let path = PathBuf::from(super::resolve_path(path, cwd)?);
     if path.extension().and_then(|p| p.to_str()) != Some("ipynb") {
@@ -81,7 +85,6 @@ pub(super) fn execute(input: Value, cwd: &str) -> Result<Value> {
         .as_str()
         .context("operation is required")?;
     let writable = !matches!(operation, "read" | "list_cells");
-    let parent = path.parent().context("Notebook parent is missing")?;
     let lock = if writable {
         let file = std::fs::OpenOptions::new()
             .write(true)
@@ -108,6 +111,7 @@ pub(super) fn execute(input: Value, cwd: &str) -> Result<Value> {
     } else {
         None
     };
+    let mut before = None;
     let mut notebook = if operation == "create" {
         if path.exists() {
             bail!("Notebook already exists");
@@ -118,7 +122,12 @@ pub(super) fn execute(input: Value, cwd: &str) -> Result<Value> {
         if bytes.len() > 32 * 1024 * 1024 {
             bail!("Notebook exceeds 32 MiB");
         }
-        serde_json::from_slice::<Value>(&bytes).context("Invalid notebook JSON")?
+        if expected.is_some_and(|original| original != bytes) {
+            bail!("Notebook changed while resolving the cell; read it again");
+        }
+        let parsed = serde_json::from_slice::<Value>(&bytes).context("Invalid notebook JSON")?;
+        before = Some(bytes);
+        parsed
     };
     if notebook["nbformat"] != 4 {
         bail!("Only Jupyter notebook format 4 is supported");
@@ -235,18 +244,13 @@ pub(super) fn execute(input: Value, cwd: &str) -> Result<Value> {
         }
         _ => bail!("Unknown notebook operation: {operation}"),
     }
+    let mut result = json!({"path":path,"notebook":notebook});
     if writable {
-        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-        temporary.write_all(&serde_json::to_vec_pretty(&notebook)?)?;
-        temporary.as_file().sync_all()?;
-        if operation == "create" {
-            temporary.persist_noclobber(&path)?;
-        } else {
-            temporary.persist(&path)?;
-        }
+        let bytes = serde_json::to_vec_pretty(&notebook)?;
+        result["file_change"] = super::file_change::install(cwd, &path, before, bytes, false)?;
     }
     drop(lock);
-    Ok(json!({"path":path,"notebook":notebook}))
+    Ok(result)
 }
 
 fn source(input: &Value) -> Result<Value> {

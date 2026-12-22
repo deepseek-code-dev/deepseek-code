@@ -261,6 +261,7 @@ where
         .unwrap_or_default();
     let mcp_ctx = super::brush_mcp::current();
     let todo_ctx = super::brush_todo::task_context();
+    let future = super::shell_files::carry(future);
     let future = super::vault::carry(future);
     async move {
         crate::foreground::SCOPE

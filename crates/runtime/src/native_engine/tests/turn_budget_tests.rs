@@ -289,3 +289,147 @@ async fn cut_off_responses_continue_without_running_partial_calls() {
     check_output_limit_recovery(true).await;
     check_output_limit_recovery(false).await;
 }
+
+#[tokio::test]
+async fn tool_json_whitespace_aborts_live_stream_and_recovers_only_once() {
+    crate::config::OrchestrationConfig::init_global().unwrap();
+    for api in [
+        "openai-completions",
+        "openai-responses",
+        "anthropic-messages",
+    ] {
+        for (budget, repeat) in [(1, false), (5, false), (5, true)] {
+            check_tool_json_recovery(api, budget, repeat).await;
+        }
+    }
+}
+
+async fn check_tool_json_recovery(api: &'static str, budget: u32, repeat: bool) {
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let captured = requests.clone();
+    let anthropic = api == "anthropic-messages";
+    let responses = api == "openai-responses";
+    let path = match api {
+        "anthropic-messages" => "/v1/messages",
+        "openai-responses" => "/v1/responses",
+        _ => "/v1/chat/completions",
+    };
+    let app = axum::Router::new().route(path, axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+        let captured = captured.clone();
+        async move {
+            let broken = {
+                let mut requests = captured.lock().unwrap();
+                requests.push(body);
+                requests.len() == 1 || repeat
+            };
+            let events = if broken {
+                // Even the prefix is executable JSON. Never pass it to repair or dispatch.
+                let part = format!(r#"{{"file_path":"bad.txt","content":"never"}}{}"#, " ".repeat(600));
+                let more = "\n".repeat(600);
+                if anthropic {
+                    vec![
+                        json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+                        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","name":"Write","id":"bad-call","input":{}}}),
+                        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":part}}),
+                        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":more}}),
+                    ]
+                } else if responses {
+                    vec![
+                        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"bad-call","name":"Write"}}),
+                        json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":part}),
+                        json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":more}),
+                    ]
+                } else {
+                    vec![
+                        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"bad-call","function":{"name":"Write","arguments":part}}]}}]}),
+                        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":more}}]}}]}),
+                    ]
+                }
+            } else if anthropic {
+                vec![
+                    json!({"type":"message_start","message":{"role":"assistant","content":[]}}),
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}),
+                    json!({"type":"content_block_stop","index":0}),
+                    json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+                    json!({"type":"message_stop"}),
+                ]
+            } else if responses {
+                vec![
+                    json!({"type":"response.output_text.delta","delta":"done"}),
+                    json!({"type":"response.completed","response":{"status":"completed","output":[]}}),
+                ]
+            } else {
+                vec![json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]})]
+            };
+            let stream = async_stream::stream! {
+                for event in events {
+                    yield Ok::<_, std::io::Error>(format!("data: {event}\n\n"));
+                }
+                if broken {
+                    futures::future::pending::<()>().await;
+                }
+            };
+            ([("content-type", "text/event-stream")], axum::body::Body::from_stream(stream))
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let provider = ResolvedProvider {
+        provider: serde_json::from_value(json!({"id":"guard-test","name":"guard-test","api_format":if anthropic {"anthropic"} else {"openai"},"api_key":"fixture","builtin_id":responses.then_some("openai"),"base_url":base,"enabled":true,"models":[]})).unwrap(),
+        model: serde_json::from_value(json!({"id":"fixture","name":"fixture","enabled":true,"supports_web_search":false,"api":responses.then_some(api)})).unwrap(),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::channel(256);
+    let mut executor = ToolLoopExecutor::new(
+        provider,
+        vec![json!({"role":"user","content":"Use a tool"})],
+        None,
+        256,
+        tx,
+        dir.path().to_string_lossy().into_owned(),
+        ReasoningMode::Standard,
+    )
+    .with_max_requests(Some(budget))
+    .unwrap();
+    let (text, stop) = timeout(Duration::from_secs(10), async {
+        if anthropic {
+            executor.execute_anthropic_loop(&Default::default()).await
+        } else {
+            executor.execute_openai_loop(&Default::default()).await
+        }
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    server.abort();
+    assert!(!dir.path().join("bad.txt").exists());
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), if budget == 1 { 1 } else { 2 }, "{api}");
+    if budget > 1 {
+        let retry = requests[1].to_string();
+        assert!(retry.contains("using compact JSON"), "{api}");
+        assert!(!retry.contains("bad-call") && !retry.contains("bad.txt"));
+    }
+    if repeat || budget == 1 {
+        assert_eq!(stop.as_deref(), Some("stream_error"), "{api}");
+    } else {
+        assert_eq!(text, "done", "{api}");
+    }
+    let mut failed = 0;
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            EngineEvent::ToolUseStart { .. } | EngineEvent::ToolUseDone { .. } => {
+                panic!("unexpected tool: {api}")
+            }
+            EngineEvent::RequestSnapshot(s) if s["finishReason"] == "tool_json_whitespace" => {
+                assert_eq!(s["status"], "error");
+                assert_eq!(s["abandonedForRecovery"] == true, failed == 0 && budget > 1);
+                failed += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(failed, if repeat { 2 } else { 1 });
+}

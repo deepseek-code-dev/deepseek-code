@@ -205,11 +205,25 @@ pub(crate) fn execute_bound(
     // A new Add target could appear after the executor's read-before-edit
     // check. Authorize replacements against the actual plan we will install.
     for (op, change) in parsed.operations.iter().zip(&plan.changes) {
-        if let (apply_patch::PatchOperation::Add { .. } | apply_patch::PatchOperation::Replace { .. },
-                DiskChange::Update { path, .. }) = (op, change)
+        if let Some(session) = session {
+            match change {
+                DiskChange::Add { .. } => {}
+                DiskChange::Update { path, .. } | DiskChange::Delete { path, .. } => {
+                    session.check_file_write(path)?;
+                }
+                DiskChange::Move { from, .. } => session.check_file_write(from)?,
+            }
+            continue;
+        }
+        if let (
+            apply_patch::PatchOperation::Add { .. } | apply_patch::PatchOperation::Replace { .. },
+            DiskChange::Update { path, .. },
+        ) = (op, change)
         {
-            let session = session.ok_or_else(|| anyhow!("Call Read on {} in a tracked session before replacing it", path.display()))?;
-            session.check_file_write(path)?;
+            return Err(anyhow!(
+                "Call Read on {} in a tracked session before replacing it",
+                path.display()
+            ));
         }
     }
     let report = apply_patch_apply::apply_plan(&roots, &plan, ApplyHooks::default());
@@ -466,6 +480,9 @@ fn result(plan: &DiskPlan, report: &ApplyReport) -> Value {
         applied.iter().copied().find(|entry| &entry.path == path)
     };
 
+    // Unlike UI diffs, rewind evidence must cover every installed path, even
+    // beyond MAX_REPORTED_DIFFS. Never adopt a later disk read as our output.
+    let mut baselines = std::collections::BTreeMap::new();
     let mut changes = Vec::new();
     for change in &plan.changes {
         // An unchanged update is reported in `unchanged`, never as a change.
@@ -476,6 +493,22 @@ fn result(plan: &DiskPlan, report: &ApplyReport) -> Value {
         let Some(applied) = applied_by_path(change) else {
             continue;
         };
+        use file_change::Baseline;
+        let baseline = match change {
+            DiskChange::Add { contents, .. } => Baseline::new(None, Some(contents)),
+            DiskChange::Update {
+                old_contents,
+                new_contents,
+                ..
+            }
+            | DiskChange::Move {
+                old_contents,
+                new_contents,
+                ..
+            } => Baseline::new(Some(old_contents), Some(new_contents)),
+            DiskChange::Delete { old_contents, .. } => Baseline::new(Some(old_contents), None),
+        };
+        baselines.insert(&applied.path, baseline);
         if changes.len() >= MAX_REPORTED_DIFFS {
             continue;
         }
@@ -533,6 +566,7 @@ fn result(plan: &DiskPlan, report: &ApplyReport) -> Value {
         })),
         "applied": report.applied.iter().map(|change| json!({
             "path": change.path.to_string_lossy(),
+            "baseline": baselines.get(&change.path),
             "raw_path": change.raw_path,
             "action": applied_action_name(change.action),
             "destination": change.destination.as_ref().map(|path| path.to_string_lossy()),
@@ -601,15 +635,9 @@ fn change_json(change: &DiskChange, applied: &AppliedChange, unrestored: &[&Path
         ),
     };
 
-    // On a verified change the diff comes from the bytes now on disk. An
-    // unrestored path may hold an external edit, so it keeps the planned bytes
-    // and is marked unverified instead of presenting a clean result.
-    let after_on_disk = if verified && after.is_some() {
-        file_change::capture(&path)
-    } else {
-        after
-    };
-    let mut diff = file_change::completed_text(&path, before, after_on_disk);
+    // The installed bytes belong to this call. A fresh disk read here may
+    // already contain an unrelated edit and must not be attributed to it.
+    let mut diff = file_change::completed_text(&path, before, after);
     diff["verified"] = json!(verified);
     diff["created"] = json!(created);
     if !verified {

@@ -188,6 +188,10 @@ async fn transport_accounting_matches_final_mock_wire_requests_for_all_protocols
         assert!(result.is_err(), "{protocol}");
         let body = requests.lock().unwrap().last().unwrap().clone();
         let actual = context.snapshot().expect(protocol);
+        let mut snapshot = json!({"maxOutputTokens":9999});
+        context.annotate_snapshot(&mut snapshot);
+        assert_eq!(snapshot["maxOutputTokens"], json!(actual.sent_output_reserve));
+        assert_eq!(snapshot["contextUsage"]["requested_output_budget"], 2048);
         assert!(actual.history.estimated_tokens > 0, "{protocol}");
         assert!(actual.instructions.estimated_tokens > 0, "{protocol}");
         assert!(actual.tools.estimated_tokens > 0, "{protocol}");

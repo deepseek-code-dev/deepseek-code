@@ -837,6 +837,74 @@ async fn unsupported_protocol_fails_before_network_or_process_launch() {
 }
 
 #[test]
+fn tool_json_replay_only_normalizes_the_outgoing_noncompact_window() {
+    let p = provider("openai", "openai-responses", "http://localhost/v1");
+    let raw = format!("{{{}\"path\":\"a b\"}}", " ".repeat(2048));
+    let mut assistant = user();
+    assistant.role = "assistant".into();
+    assistant.provider_content = Some(json!({
+        "api":"openai-responses","provider":"test","model":"fixture-model","items":[
+            {"type":"reasoning","id":"rs_1","encrypted_content":"opaque"},
+            {"type":"function_call","call_id":"call_1","name":"Read","arguments":raw}
+        ]
+    }));
+    for window in [false, true] {
+        assistant.provider_content.as_mut().unwrap()["compaction"] = json!(window);
+        let body = messages::request(
+            "openai-responses",
+            &p,
+            &Value::Null,
+            vec![assistant.clone()],
+            None,
+            vec![],
+            4000,
+        )
+        .unwrap();
+        assert_eq!(body["input"][0]["encrypted_content"], "opaque");
+        assert_eq!(body["input"][1]["call_id"], "call_1");
+        assert_eq!(
+            body["input"][1]["arguments"],
+            if window {
+                raw.as_str()
+            } else {
+                r#"{"path":"a b"}"#
+            }
+        );
+        assert_eq!(
+            assistant.provider_content.as_ref().unwrap()["items"][1]["arguments"],
+            raw
+        );
+    }
+    let mut body = json!({"messages":[{"role":"assistant","tool_calls":[{"id":"call_1","function":{"arguments":raw}}]}, {"role":"tool","tool_call_id":"call_1","content":raw}]});
+    crate::native_engine::tool_call_ids::normalize_chat(&mut body);
+    assert_eq!(
+        body["messages"][0]["tool_calls"][0]["function"]["arguments"],
+        r#"{"path":"a b"}"#
+    );
+    assert_eq!(body["messages"][1]["content"], raw);
+}
+
+#[test]
+fn tool_json_guard_checks_unstreamed_responses_and_builtin_anthropic() {
+    let args = format!("{{{}}}", " ".repeat(2048));
+    let call = json!({"type":"function_call","call_id":"x","arguments":args});
+    for event in [
+        json!({"type":"response.function_call_arguments.done","arguments":args}),
+        json!({"type":"response.output_item.done","item":call}),
+        json!({"type":"response.completed","response":{"output":[call]}}),
+    ] {
+        let err = events::State::default()
+            .convert("openai-responses", event)
+            .unwrap_err();
+        assert!(err.is::<crate::native_engine::tool_json::ExcessWhitespace>());
+    }
+    let mut state = events::State::default();
+    state.convert("anthropic-messages",json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","name":"Read","id":"x"}})).unwrap();
+    let err = state.convert("anthropic-messages",json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":args}})).unwrap_err();
+    assert!(err.is::<crate::native_engine::tool_json::ExcessWhitespace>());
+}
+
+#[test]
 fn responses_marks_tool_start_once_even_without_an_added_item() {
     let delta = json!({"type":"response.function_call_arguments.delta","delta":"{"});
     for start in [

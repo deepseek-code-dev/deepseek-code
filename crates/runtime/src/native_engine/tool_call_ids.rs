@@ -1,4 +1,4 @@
-//! Bound outgoing call IDs without changing persisted history or tool arguments.
+//! Normalize outgoing calls without changing persisted history.
 use base64::Engine;
 use serde_json::Value;
 
@@ -14,6 +14,11 @@ fn normalize(id: &mut Value) {
 
 pub(super) fn normalize_responses(items: &mut [Value]) {
     for item in items {
+        if item["type"] == "function_call" {
+            if let Some(args) = item.get_mut("arguments") {
+                super::tool_json::normalize(args);
+            }
+        }
         if matches!(
             item["type"].as_str(),
             Some("function_call" | "function_call_output")
@@ -36,6 +41,9 @@ pub(super) fn normalize_chat(body: &mut Value) {
             }
             if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
                 for call in calls {
+                    if let Some(args) = call.pointer_mut("/function/arguments") {
+                        super::tool_json::normalize(args);
+                    }
                     if let Some(id) = call.get_mut("id") {
                         normalize(id);
                     }

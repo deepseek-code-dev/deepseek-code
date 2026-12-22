@@ -41,6 +41,14 @@ pub(crate) fn open_scope(
 pub(crate) fn visit(
     workspace: &Path,
     directory: &str,
+    read: impl FnMut(&SafeDir, &str, &Path) -> Result<(), String>,
+) -> Vec<(PathBuf, String)> {
+    visit_roots(workspace, roots(workspace, directory), read)
+}
+
+pub(crate) fn visit_roots(
+    workspace: &Path,
+    directories: impl IntoIterator<Item = PathBuf>,
     mut read: impl FnMut(&SafeDir, &str, &Path) -> Result<(), String>,
 ) -> Vec<(PathBuf, String)> {
     let mut skipped = Vec::new();
@@ -51,7 +59,7 @@ pub(crate) fn visit(
     else {
         return skipped;
     };
-    for root in roots(workspace, directory)
+    for root in directories
         .into_iter()
         .take(crate::experience::MAX_SCAN_DIRS)
     {

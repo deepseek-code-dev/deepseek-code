@@ -3,7 +3,7 @@
 
 use crate::db::session_store::GlobalSetting;
 use crate::memory::files::SafeDir;
-use crate::project_records::{field, mapping, open_scope, roots, visit};
+use crate::project_records::{field, mapping, open_scope, roots, visit_roots};
 use crate::services::ServiceContext;
 use std::path::{Path, PathBuf};
 
@@ -43,9 +43,22 @@ pub struct Scan {
 /// missing directories are empty, symlinks are never followed, and nothing is
 /// created.
 pub fn scan(workspace: &Path) -> Scan {
+    scan_roots(workspace, scope_roots(workspace), |_| true)
+}
+
+/// A file receipt identifies just one project, not all its child projects.
+pub(crate) fn scan_project(workspace: &Path, readable: impl Fn(&Path) -> bool) -> Scan {
+    scan_roots(workspace, [workspace.join(DIRECTORY)], readable)
+}
+
+fn scan_roots(
+    workspace: &Path,
+    directories: impl IntoIterator<Item = PathBuf>,
+    readable: impl Fn(&Path) -> bool,
+) -> Scan {
     let mut scan = Scan::default();
-    scan.skipped = visit(workspace, DIRECTORY, |dir, filename, path| {
-        if crate::memory::files::valid_filename(filename) {
+    scan.skipped = visit_roots(workspace, directories, |dir, filename, path| {
+        if crate::memory::files::valid_filename(filename) && readable(path) {
             scan.entries
                 .push(entry_from_file(dir, filename, path, workspace)?);
         }
@@ -65,6 +78,35 @@ pub fn scan(workspace: &Path) -> Scan {
 
 fn scope_roots(workspace: &Path) -> Vec<PathBuf> {
     roots(workspace, DIRECTORY)
+        .into_iter()
+        .filter(|root| !dependency_path(root.strip_prefix(workspace).unwrap_or(root)))
+        .collect()
+}
+
+pub(crate) fn dependency_path(path: &Path) -> bool {
+    path.iter().any(|part| {
+        matches!(
+            part.to_string_lossy().to_ascii_lowercase().as_str(),
+            ".git"
+                | "node_modules"
+                | "vendor"
+                | "target"
+                | "dist"
+                | "build"
+                | ".venv"
+                | "venv"
+                | "site-packages"
+                | "dist-packages"
+                | ".cargo"
+                | ".m2"
+                | ".gradle"
+                | ".pnpm"
+                | ".yarn"
+                | "__pycache__"
+                | "third_party"
+                | "third-party"
+        )
+    })
 }
 
 fn file_header(dir: &SafeDir, filename: &str) -> Result<(String, String), String> {

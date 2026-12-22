@@ -680,7 +680,8 @@ pub(crate) fn start(
     if interaction == Interaction::StdinPipe && !cfg!(unix) {
         anyhow::bail!("Bash interaction:\"pipe\" needs a POSIX stdin pipe; interactive stdin is not implemented on this platform yet (Windows named pipes arrive with the PTY increment)");
     }
-    let mut metadata = json!({"managed_shell":true,"command":command_text,"started_ms":chrono::Utc::now().timestamp_millis()});
+    let description = super::bash_credentials::display(description);
+    let mut metadata = json!({"managed_shell":true,"command":super::bash_credentials::display(command_text),"started_ms":chrono::Utc::now().timestamp_millis()});
     if interaction == Interaction::StdinPipe {
         metadata["interaction"] = json!("pipe");
     }
@@ -806,7 +807,8 @@ pub(crate) fn start_brush(
     if interaction == Interaction::StdinPipe && !cfg!(unix) {
         anyhow::bail!("Bash interaction:\"pipe\" needs a POSIX stdin pipe; interactive stdin is not implemented on this platform yet (Windows named pipes arrive with the PTY increment)");
     }
-    let mut metadata = json!({"managed_shell":true,"command":command_text,"started_ms":chrono::Utc::now().timestamp_millis()});
+    let description = super::bash_credentials::display(description);
+    let mut metadata = json!({"managed_shell":true,"command":super::bash_credentials::display(command_text),"started_ms":chrono::Utc::now().timestamp_millis()});
     if interaction == Interaction::StdinPipe {
         metadata["interaction"] = json!("pipe");
     }
@@ -1048,7 +1050,7 @@ fn read_foreground(root: &Path, session: &str, call: Option<&str>) -> Result<Str
             }
         }
     }
-    Ok(output)
+    Ok(super::bash_credentials::display(&output).into_owned())
 }
 struct ForegroundMarker(PathBuf);
 impl Drop for ForegroundMarker {
@@ -1137,7 +1139,10 @@ where
     let log_dir = format!("fg-{}", uuid::Uuid::new_v4());
     let directory = session_directory.join(&log_dir);
     std::fs::create_dir_all(&directory)?;
-    std::fs::write(directory.join("command.txt"), command_text)?;
+    std::fs::write(
+        directory.join("command.txt"),
+        super::bash_credentials::display(command_text).as_bytes(),
+    )?;
     let marker = directory.join("foreground-active");
     if timeout.is_some() {
         std::fs::write(
@@ -1185,7 +1190,7 @@ where
     };
     let task = super::tasks::execute_for_shell_owner(
         "TaskCreate",
-        json!({"subject":description,"metadata":{"managed_shell":true,"command":command_text,"started_ms":started_ms,"log_dir":log_dir}}),
+        json!({"subject":super::bash_credentials::display(description),"metadata":{"managed_shell":true,"command":super::bash_credentials::display(command_text),"started_ms":started_ms,"log_dir":log_dir}}),
         &root,
         &session,
     )?;
@@ -1907,6 +1912,7 @@ fn shell_snapshot(task: Value, id: &str, directory: &Path, status: &Value) -> Re
     snapshot["status"] = status.clone();
     snapshot["stdout"] = json!(stdout);
     snapshot["stderr"] = json!(stderr);
+    super::bash_credentials::task(&mut snapshot);
     let result = snapshot["output"].clone();
     snapshot["result"] = result;
     // A plain managed shell stores the same payload a foreground Bash result
@@ -1979,6 +1985,7 @@ pub fn display_snapshot(root: &Path, session: &str, id: &str, window: LogWindow)
     for stream in ["stdout", "stderr"] {
         task[stream] = json!(window.read(&logs.join(format!("{stream}.log")))?.0);
     }
+    super::bash_credentials::task(&mut task);
     Ok(task)
 }
 
@@ -2315,6 +2322,7 @@ fn page_task_get(
     value["has_more"] = json!(truncated);
     value["output_truncated"] = json!(truncated);
     value["max_output_bytes"] = json!(max_bytes);
+    super::bash_credentials::task(&mut value);
     Ok(value)
 }
 

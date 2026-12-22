@@ -95,9 +95,14 @@ fn escape(text: &str) -> String {
 
 fn pointer(entry: &Entry) -> String {
     format!(
-        "- [{}]({}) — {}",
+        "- [{}]({}) — {}{}",
         escape(&entry.document.name),
         entry.filename,
+        if entry.document.pinned_project() {
+            "[pinned] "
+        } else {
+            ""
+        },
         escape(&entry.document.description)
     )
 }
@@ -114,6 +119,29 @@ pub(super) fn remove_rows(previous: &str, files: &std::collections::HashSet<&str
     rewrite_rows(previous, std::iter::empty(), |file| files.contains(file))
 }
 
+fn catalog_row(row: &str) -> Option<(&str, &str)> {
+    let label = row.strip_prefix("- [")?;
+    let (end, _) = label.match_indices("](").find(|(i, _)| {
+        label[..*i]
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'\\')
+            .count()
+            % 2
+            == 0
+    })?;
+    let (file, description) = label[end + 2..].split_once(") — ")?;
+    super::memory_filename(file).ok()?;
+    Some((file, description))
+}
+
+pub(super) fn pinned_files(index: &str) -> impl Iterator<Item = &str> {
+    index
+        .lines()
+        .filter_map(catalog_row)
+        .filter_map(|(file, description)| description.starts_with("[pinned] ").then_some(file))
+}
+
 /// Only selected canonical catalog rows are managed. Everything else is copied verbatim.
 fn rewrite_rows<'a>(
     previous: &str,
@@ -124,21 +152,9 @@ fn rewrite_rows<'a>(
     let mut result = String::new();
     for line in previous.split_inclusive('\n') {
         let row = line.trim_end_matches(['\r', '\n']);
-        let file = row
-            .strip_prefix("- [")
-            .and_then(|label| {
-                let (end, _) = label.match_indices("](").find(|(i, _)| {
-                    label[..*i]
-                        .bytes()
-                        .rev()
-                        .take_while(|&b| b == b'\\')
-                        .count()
-                        % 2
-                        == 0
-                })?;
-                label[end + 2..].split_once(") — ").map(|(file, _)| file)
-            })
-            .filter(|file| selected(file) && super::memory_filename(file).is_ok());
+        let file = catalog_row(row)
+            .map(|(file, _)| file)
+            .filter(|file| selected(file));
         match file {
             Some(file) => {
                 if let Some(entry) = remaining.remove(file) {

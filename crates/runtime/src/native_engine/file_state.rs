@@ -8,18 +8,23 @@ use std::path::{Path, PathBuf};
 mod codegraph;
 pub(super) use codegraph::CodegraphViews;
 
-/// Modification time (ns since the epoch) and length.
-type Stamp = (u128, u64);
+/// Include content even in the sessionless fallback: coarse timestamps and
+/// equal-length saves must not silently authorize a different version.
+type Stamp = (u128, u64, String);
 
 fn stamp(path: &Path) -> Option<Stamp> {
-    let metadata = path.metadata().ok()?;
+    use sha2::{Digest, Sha256};
+    let mut file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
     let modified = metadata
         .modified()
         .ok()?
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_nanos();
-    Some((modified, metadata.len()))
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash).ok()?;
+    Some((modified, metadata.len(), format!("{:x}", hash.finalize())))
 }
 
 #[derive(Default)]
@@ -140,14 +145,32 @@ impl FileState {
 
     /// The model has now seen this file as it is on disk.
     pub fn record(&mut self, path: &Path, store: Option<&Path>) {
+        self.record_matching(path, store, None);
+    }
+
+    /// Passive diagnostics and hooks can run between installation and this
+    /// receipt. Never grant edit access to another writer's intervening save.
+    pub fn record_matching(&mut self, path: &Path, store: Option<&Path>, expected: Option<&str>) {
         if let Some(session) = &self.session {
-            if let Err(error) = session.read_tracked_file(path) {
+            let recorded = session.render_tracked_file(path, |bytes| {
+                anyhow::ensure!(
+                    expected.is_none_or(|hash| crate::tools::file_change::digest(&bytes) == hash),
+                    "File changed after installation"
+                );
+                Ok(())
+            });
+            if let Err(error) = recorded {
                 tracing::debug!(%error,"Could not record file state after write");
             }
             return;
         }
         self.load(store);
-        if let Some(stamp) = stamp(path) {
+        if let Some(mut stamp) = stamp(path) {
+            if let Some(hash) = expected {
+                // Store the intended digest even on mismatch: a missing entry
+                // could otherwise fall back to unversioned transcript history.
+                stamp.2 = hash.to_owned();
+            }
             self.seen.insert(path.to_string_lossy().into_owned(), stamp);
             self.save(store);
         }
@@ -206,6 +229,29 @@ mod tests {
             .check("Edit", &path, None, Vec::new)
             .unwrap()
             .contains("modified since read"));
+    }
+
+    #[test]
+    fn native_baseline_does_not_authorize_an_intervening_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let mut state = FileState::default();
+        std::fs::write(&path, "old!").unwrap();
+        state.record(&path, None);
+        let modified = path.metadata().unwrap().modified().unwrap();
+        std::fs::write(&path, "peer").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        state.record_matching(
+            &path,
+            None,
+            Some(&crate::tools::file_change::digest(b"mine")),
+        );
+        assert!(state.check("Edit", &path, None, Vec::new).is_some());
     }
 
     #[test]

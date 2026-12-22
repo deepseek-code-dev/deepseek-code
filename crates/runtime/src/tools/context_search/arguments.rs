@@ -6,6 +6,13 @@ use serde_json::{json, Value};
 use std::sync::LazyLock;
 
 pub(crate) fn argument_text(name: &str, input: &Value, secrets: &[String]) -> String {
+    let safe;
+    let input = if name == "Bash" {
+        safe = crate::tools::bash_credentials::display_input(name, input.clone());
+        &safe
+    } else {
+        input
+    };
     let mut values = Vec::new();
     for (key, value) in input.as_object().into_iter().flatten() {
         match (name, key.as_str()) {

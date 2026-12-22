@@ -72,6 +72,59 @@ async fn codegraph_body_is_read_evidence_before_edit_and_external_changes_still_
 }
 
 #[tokio::test]
+async fn shell_files_respects_versions_denies_and_keeps_receipts_after_failure() -> Result<()> {
+    use crate::permissions::rules::PermissionAction;
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().canonicalize()?;
+    let file = workspace.join("existing");
+    std::fs::write(&file, "one\n")?;
+    let mut engine = executor(&workspace);
+    let bash = |command: &str| json!({"shell":"brush", "command":command});
+    let write = bash("dc-write existing --content overwritten");
+    let (_, text, failed) = engine.execute_tool_call("Bash", &write, "unread").await;
+    assert!(failed && text.contains("not been read"), "{text}");
+    let (_, text, failed) = engine
+        .execute_tool_call("Bash", &bash("dc-read existing"), "read")
+        .await;
+    assert!(!failed && text.contains("one"), "{text}");
+    std::fs::write(&file, "external\n")?;
+    let (_, text, failed) = engine.execute_tool_call("Bash", &write, "stale").await;
+    assert!(failed && text.contains("modified since read"), "{text}");
+    assert_eq!(std::fs::read_to_string(&file)?, "external\n");
+
+    let command =
+        bash("dc-read existing && dc-edit existing --old external --new done >/dev/null && false");
+    let (_, text, failed) = engine.execute_tool_call("Bash", &command, "edited").await;
+    assert!(failed, "{text}");
+    let value: Value = serde_json::from_str(text.strip_prefix("Error: ").unwrap_or(&text))?;
+    let receipt = &value["file_tool_results"][0];
+    assert_eq!(receipt["tool_name"], "Edit", "{text}");
+    assert_eq!(receipt["result"]["file_change"]["added"], 1);
+    assert_eq!(std::fs::read_to_string(&file)?, "done\n");
+    assert!(engine
+        .turn_writes
+        .reminder(None)
+        .unwrap()
+        .contains("existing"));
+
+    engine
+        .permission_manager
+        .as_ref()
+        .unwrap()
+        .set_session_rules(
+            "parallel-fixture",
+            [("Write".into(), PermissionAction::Deny)]
+                .into_iter()
+                .collect(),
+        );
+    let (_, text, failed) = engine.execute_tool_call("Bash", &write, "denied").await;
+    assert!(failed, "{text}");
+    assert_eq!(std::fs::read_to_string(&file)?, "done\n");
+    assert!(engine.turn_writes.reminder(None).is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn codegraph_read_hints_follow_visible_mcp_ranges_and_edits() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let file = temp.path().join("sample.rs");

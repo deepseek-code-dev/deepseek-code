@@ -868,6 +868,9 @@ impl FileMemory {
         read_only: bool,
     ) -> Result<Value> {
         ensure!(self.active(), "File memory is disabled");
+        if matches!(tool, "Edit" | "MultiEdit") {
+            crate::tools::validate_edit_keys(input)?;
+        }
         ensure!(
             tool == "Read" || !read_only,
             "Plan mode: memory is read-only"
@@ -1386,6 +1389,33 @@ mod tests {
         assert_eq!(patch(&delete, false)?["deleted"], "progress.md");
         assert!(!file.exists());
         assert!(!std::fs::read_to_string(index)?.contains("progress.md"));
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_project_memory_is_bounded_and_replayed_as_data() -> Result<()> {
+        let (_root, memory) = fixture();
+        let shard = memory.session.as_ref().unwrap();
+        let pinned = |body: &str| {
+            note(&format!("## Why\n{body}\n## How to apply\nCheck workspace"))
+                .replace("type: user", "type: project\n  pinned: true")
+        };
+        memory.put("pin.md", &pinned("<first>"), None)?;
+        memory.put("large.md", &pinned(&"L".repeat(4100)).replace("中文 preferences", "large"), None)?;
+        shard.admit_prompt("initial", None, "typed")?;
+        let initial = replay(shard).0.unwrap();
+        assert!(initial.contains("&lt;first&gt;") && !initial.contains("LLLLLL"));
+        let path = memory.directory.join("pin.md");
+        std::fs::write(&path, pinned("changed body"))?;
+        shard.admit_prompt("refresh", None, "typed")?;
+        prompt::Admission::refresh(shard)?;
+        let (prefix, updates) = replay(shard);
+        assert_eq!(prefix.unwrap(), initial);
+        assert!(updates[0].blocks[0].contains("changed body"));
+        std::fs::write(path, pinned("hidden").replace("pinned: true", "pinned: false"))?;
+        shard.admit_prompt("unpin", None, "typed")?;
+        prompt::Admission::refresh(shard)?;
+        assert!(replay(shard).1[1].blocks[0].contains("No project notes remain pinned"));
         Ok(())
     }
 
@@ -1920,6 +1950,7 @@ mod tests {
                 json!({"edits":[]}),
                 json!({"edits":batch["edits"], "old_string":"api-v1"}),
                 json!({"edits":batch["edits"], "replace_all":true}),
+                json!({"edits":[{"old_string":"api-v1","new_string":"v2","unexpected":1}]}),
             ] {
                 assert!(memory.tool("Edit", &invalid, &target, false).is_err());
                 assert_eq!(std::fs::read(&file)?, original);

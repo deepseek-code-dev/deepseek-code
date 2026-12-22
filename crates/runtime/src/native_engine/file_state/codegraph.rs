@@ -152,7 +152,7 @@ impl CodegraphViews {
         let file = cwd.join(input["file_path"].as_str()?).canonicalize().ok()?;
         let i = files.iter().position(|v| v.file == file)?;
         let view = &files[i];
-        if stamp(&file) != Some(view.stamp) {
+        if stamp(&file).as_ref() != Some(&view.stamp) {
             files.remove(i);
             return None;
         }

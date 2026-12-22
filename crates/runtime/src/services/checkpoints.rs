@@ -18,47 +18,85 @@ pub struct Capture {
     message_id: String,
     workspace: PathBuf,
     before: BTreeMap<String, Vec<u8>>,
-    tracked: BTreeSet<String>,
+    tracked: BTreeMap<String, Option<String>>,
+    conflict: Option<String>,
 }
 impl Capture {
-    /// Associate only explicit file-edit tool targets with this turn. Shell commands,
-    /// unrelated agent activity and arbitrary workspace changes are not rewindable.
-    pub fn record_tool(&mut self, name: &str, input: &serde_json::Value) -> Result<()> {
-        let mut raw_paths: Vec<String> = Vec::new();
-        if matches!(
+    /// Attribute only successful native writes. A failed compound Bash call
+    /// may still have committed one or more earlier bridge operations.
+    pub fn record_result(&mut self, name: &str, output: &str, failed: bool) -> Result<()> {
+        if !matches!(
             name,
-            "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "FileWrite" | "file_write"
-        ) {
-            raw_paths.push(
-                input
-                    .get("file_path")
-                    .or_else(|| input.get("path"))
-                    .or_else(|| input.get("notebook_path"))
-                    .and_then(|value| value.as_str())
-                    .context("File edit tool has no checkpointable path")?
-                    .to_owned(),
-            );
-        } else if name == "ApplyPatch" {
-            // Every affected file, including both endpoints of a move.
-            let patch = input
-                .get("patch")
-                .and_then(|value| value.as_str())
-                .context("ApplyPatch has no checkpointable patch")?;
-            let parsed = crate::tools::apply_patch::parse_patch(patch)
-                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-            raw_paths.extend(parsed.checkpoint_paths());
-        } else {
+            "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "ApplyPatch" | "Bash"
+        ) || (failed && name != "Bash")
+        {
             return Ok(());
         }
-        for raw in raw_paths {
-            self.record_path(&raw)?;
+        if name == "Bash" && !output.contains("\"file_tool_results\"") {
+            return Ok(());
+        }
+        let output = output.strip_prefix("Error: ").unwrap_or(output);
+        let output = output
+            .strip_prefix('[')
+            .and_then(|s| s.split_once("] "))
+            .map_or(output, |(_, body)| body);
+        // Error coaching can follow the structured result. Only consume the
+        // first top-level object, never JSON embedded in shell stdout.
+        let result =
+            serde_json::Value::deserialize(&mut serde_json::Deserializer::from_str(output))?;
+        if name == "Bash" {
+            if let Some(entries) = result["file_tool_results"].as_array() {
+                for entry in entries {
+                    self.record_native(
+                        entry["tool_name"].as_str().unwrap_or_default(),
+                        &entry["result"],
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+        self.record_native(name, &result)
+    }
+
+    fn record_native(&mut self, name: &str, result: &serde_json::Value) -> Result<()> {
+        use crate::tools::file_change::Baseline;
+        if result["success"] == false {
+            return Ok(());
+        }
+        if name == "ApplyPatch" && result["success"] == true {
+            for entry in result["applied"]
+                .as_array()
+                .context("Missing applied paths")?
+            {
+                let path = entry["path"].as_str().context("Missing patch path")?;
+                let baseline: Baseline = serde_json::from_value(entry["baseline"].clone())?;
+                if let Some(to) = entry["destination"].as_str() {
+                    self.record_path(path, baseline.before, None)?;
+                    self.record_path(to, None, baseline.after)?;
+                } else {
+                    self.record_path(path, baseline.before, baseline.after)?;
+                }
+            }
+        } else if matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit") {
+            let change = &result["file_change"];
+            if change["verified"] == true && change["baseline"].is_object() {
+                let baseline: Baseline = serde_json::from_value(change["baseline"].clone())?;
+                self.record_path(
+                    change["path"].as_str().context("Missing edit path")?,
+                    baseline.before,
+                    baseline.after,
+                )?;
+            }
         }
         Ok(())
     }
 
-    /// Records one file target. Canonicalization supports newly-created nested
-    /// files and Windows extended-length path prefixes consistently.
-    fn record_path(&mut self, raw: &str) -> Result<()> {
+    fn record_path(
+        &mut self,
+        raw: &str,
+        before: Option<String>,
+        after: Option<String>,
+    ) -> Result<()> {
         let path = if Path::new(raw).is_absolute() {
             PathBuf::from(raw)
         } else {
@@ -85,12 +123,21 @@ impl Capture {
         let relative = normalized
             .strip_prefix(&self.workspace)
             .context("File edit is outside checkpoint workspace")?;
-        let relative = relative
-            .to_str()
-            .context("Checkpoint path is not UTF-8")?
-            .replace('\\', "/");
+        let relative = relative.to_str().context("Checkpoint path is not UTF-8")?;
+        let relative = relative.replace(std::path::MAIN_SEPARATOR, "/");
         scoped(&self.workspace, &relative)?;
-        self.tracked.insert(relative);
+        let expected = self.tracked.entry(relative.clone()).or_insert_with(|| {
+            self.before
+                .get(&relative)
+                .map(|bytes| crate::tools::file_change::digest(bytes))
+        });
+        if *expected != before {
+            self.conflict = Some(relative.clone());
+            anyhow::bail!(
+                "File changed outside native edits: {relative}; rewind disabled for this turn"
+            );
+        }
+        *expected = after;
         Ok(())
     }
 }
@@ -289,7 +336,8 @@ pub fn capture(
         message_id: message_id.into(),
         workspace,
         before,
-        tracked: BTreeSet::new(),
+        tracked: BTreeMap::new(),
+        conflict: None,
     })
 }
 fn dir(root: &Path, session: &str) -> Result<PathBuf> {
@@ -311,19 +359,26 @@ fn save(root: &Path, checkpoint: &Checkpoint) -> Result<()> {
     Ok(())
 }
 pub fn finish(capture: Capture) -> Result<Checkpoint> {
+    if let Some(path) = capture.conflict {
+        anyhow::bail!("Cannot rewind across an external edit: {path}");
+    }
     let after = files(&capture.workspace, &capture.data_root)?;
-    let names: BTreeSet<_> = capture.before.keys().chain(after.keys()).collect();
-    let changes = names
-        .into_iter()
-        .filter(|name| {
-            capture.tracked.contains(name.as_str()) && capture.before.get(*name) != after.get(*name)
-        })
-        .map(|name| Change {
-            path: name.clone(),
-            before: capture.before.get(name).map(|value| STANDARD.encode(value)),
-            after: after.get(name).map(|value| STANDARD.encode(value)),
-        })
-        .collect();
+    let mut changes = Vec::new();
+    for (name, expected) in capture.tracked {
+        let original = capture.before.get(&name);
+        let final_bytes = after.get(&name);
+        ensure!(
+            final_bytes.map(|bytes| crate::tools::file_change::digest(bytes)) == expected,
+            "File changed after native edit or is excluded from checkpoints: {name}; refusing unsafe rewind"
+        );
+        if original != final_bytes {
+            changes.push(Change {
+                before: original.map(|value| STANDARD.encode(value)),
+                after: final_bytes.map(|value| STANDARD.encode(value)),
+                path: name,
+            });
+        }
+    }
     let checkpoint = Checkpoint {
         id: uuid::Uuid::new_v4().to_string(),
         session_id: capture.session_id,
@@ -440,29 +495,63 @@ pub fn preview(root: &Path, session: &str, id: &str) -> Result<RestorePreview> {
         restored: checkpoint.restored,
     })
 }
-fn put(path: &Path, value: &Option<String>) -> Result<()> {
-    match bytes(value)? {
-        Some(bytes) => {
-            fs::create_dir_all(path.parent().context("Missing parent")?)?;
-            let parent = path.parent().context("Missing parent")?;
-            let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-            if let Ok(metadata) = fs::metadata(path) {
-                temporary
-                    .as_file()
-                    .set_permissions(metadata.permissions())?;
+/// Apply the inverse as one checked plan. ApplyPatch validates every endpoint
+/// again before commit, creates missing paths exclusively and only undoes
+/// installed files it still owns if a later write fails.
+fn apply_checkpoint(checkpoint: &Checkpoint, undo_restore: bool) -> Result<()> {
+    use crate::tools::apply_patch_apply::apply_plan;
+    use crate::tools::apply_patch_fs::{DiskChange, DiskPlan, TrustedRoots};
+
+    let roots = TrustedRoots::new(&checkpoint.workspace, &[])?;
+    let mut changes = Vec::new();
+    for change in &checkpoint.changes {
+        let raw_path = change.path.clone();
+        scoped(&checkpoint.workspace, &raw_path)?;
+        let (old, new) = if undo_restore {
+            (bytes(&change.before)?, bytes(&change.after)?)
+        } else {
+            (bytes(&change.after)?, bytes(&change.before)?)
+        };
+        changes.push(match old {
+            None => DiskChange::Add {
+                path: roots.revalidate_new(&raw_path)?,
+                raw_path,
+                contents: new.context("Invalid empty checkpoint change")?,
+            },
+            Some(old_contents) => {
+                let (path, mode) = roots.revalidate_existing(&raw_path)?;
+                match new {
+                    Some(new_contents) => DiskChange::Update {
+                        path,
+                        raw_path,
+                        old_contents,
+                        new_contents,
+                        mode,
+                    },
+                    None => DiskChange::Delete {
+                        path,
+                        raw_path,
+                        old_contents,
+                        mode,
+                    },
+                }
             }
-            temporary.write_all(&bytes)?;
-            temporary.flush()?;
-            temporary.persist(path).map_err(|error| error.error)?;
-        }
-        None => {
-            if path.exists() {
-                fs::remove_file(path)?;
-            }
-        }
+        });
+    }
+    let report = apply_plan(&roots, &DiskPlan { changes }, Default::default());
+    ensure!(
+        report.succeeded(),
+        "Checkpoint install failed: {:?}; unrestored: {:?}; warnings: {:?}",
+        report.error,
+        report.unrestored,
+        report.warnings
+    );
+    for warning in report.warnings {
+        tracing::warn!(%warning, "Checkpoint cleanup");
     }
     Ok(())
 }
+
 pub fn restore(root: &Path, session: &str, id: &str) -> Result<RestorePreview> {
     let report = preview(root, session, id)?;
     ensure!(!report.restored, "Checkpoint was already restored");
@@ -472,60 +561,16 @@ pub fn restore(root: &Path, session: &str, id: &str) -> Result<RestorePreview> {
         report.conflicts.join(", ")
     );
     let mut checkpoint = get(root, session, id)?;
-    let mut applied: Vec<&Change> = Vec::new();
-    for change in &checkpoint.changes {
-        // Recheck immediately before each write; protect edits since preview.
-        let outcome = (|| -> Result<()> {
-            let path = scoped(&checkpoint.workspace, &change.path)?;
-            ensure!(
-                current(&path)? == bytes(&change.after)?,
-                "File changed during restore: {}",
-                change.path
-            );
-            put(&path, &change.before)
-        })();
-        if let Err(error) = outcome {
-            let rollback = rollback(&checkpoint.workspace, &applied);
-            return match rollback {
-                Ok(()) => {
-                    Err(error).context("Restore failed; already-restored files were rolled back")
-                }
-                Err(rollback) => Err(anyhow::anyhow!(
-                    "Restore failed: {error:#}; rollback incomplete: {rollback:#}"
-                )),
-            };
-        }
-        applied.push(change);
-    }
+    ensure!(!checkpoint.restored, "Checkpoint was already restored");
+    apply_checkpoint(&checkpoint, false)?;
     checkpoint.restored = true;
     if let Err(error) = save(root, &checkpoint) {
-        let changes: Vec<&Change> = checkpoint.changes.iter().collect();
-        rollback(&checkpoint.workspace, &changes)
+        apply_checkpoint(&checkpoint, true)
             .context("Checkpoint state could not be saved and rollback failed")?;
         return Err(error)
             .context("Checkpoint state could not be saved; file restoration rolled back");
     }
     preview(root, session, id)
-}
-
-fn rollback(workspace: &Path, applied: &[&Change]) -> Result<()> {
-    let mut failures = Vec::new();
-    for previous in applied.iter().rev() {
-        let result = (|| -> Result<()> {
-            let path = scoped(workspace, &previous.path)?;
-            ensure!(
-                current(&path)? == bytes(&previous.before)?,
-                "Concurrent edit prevents rollback of {}",
-                previous.path
-            );
-            put(&path, &previous.after)
-        })();
-        if let Err(error) = result {
-            failures.push(format!("{}: {error:#}", previous.path));
-        }
-    }
-    ensure!(failures.is_empty(), "{}", failures.join("; "));
-    Ok(())
 }
 
 #[cfg(test)]
@@ -554,6 +599,79 @@ mod tests {
         (work, data, uuid::Uuid::new_v4().to_string())
     }
     #[test]
+    fn native_baseline_chain_preserves_dirty_bytes_and_failed_bash_bridge_writes() {
+        let (work, data, session) = fixture();
+        let path = work.path().join("dirty");
+        fs::write(&path, "user work\r\none\r\n").unwrap();
+        let mut turn = capture(data.path(), &session, "edit", work.path()).unwrap();
+        let cwd = work.path().to_str().unwrap();
+        let edit = crate::tools::execute_tool(
+            "Edit",
+            serde_json::json!({"file_path":"dirty","old_string":"one","new_string":"two"}),
+            cwd,
+        )
+        .unwrap();
+        turn.record_result("Edit", &edit.to_string(), false)
+            .unwrap();
+        let batch = crate::tools::execute_tool(
+            "MultiEdit",
+            serde_json::json!({"file_path":"dirty","edits":[{"old_string":"two","new_string":"three"}]}),
+            cwd,
+        ).unwrap();
+        let bash = serde_json::json!({"success":false,"file_tool_results":[{"tool_name":"MultiEdit","result":batch}]});
+        turn.record_result("Bash", &format!("Error: {bash}"), true)
+            .unwrap();
+        let checkpoint = finish(turn).unwrap();
+        assert_eq!(checkpoint.changes.len(), 1);
+        assert_eq!(fs::read(&path).unwrap(), b"user work\r\nthree\r\n");
+        restore(data.path(), &session, &checkpoint.id).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"user work\r\none\r\n");
+    }
+
+    #[test]
+    fn native_baseline_refuses_external_edits_before_between_and_after_writes() {
+        for at in 0..=2 {
+            let (work, data, session) = fixture();
+            let path = work.path().join("file");
+            fs::write(&path, "user: a").unwrap();
+            let mut turn = capture(data.path(), &session, "edit", work.path()).unwrap();
+            for (i, (old, new)) in [("a", "b"), ("b", "c")].into_iter().enumerate() {
+                if at == i {
+                    fs::write(&path, format!("peer: {old}")).unwrap();
+                }
+                let edit = crate::tools::execute_tool(
+                    "Edit",
+                    serde_json::json!({"file_path":"file","old_string":old,"new_string":new}),
+                    work.path().to_str().unwrap(),
+                )
+                .unwrap();
+                assert_eq!(edit["success"], true);
+                let recorded = turn.record_result("Edit", &edit.to_string(), false);
+                if at == i {
+                    assert!(recorded.is_err());
+                }
+            }
+            if at == 2 {
+                fs::write(&path, "peer: c").unwrap();
+            }
+            assert!(finish(turn).is_err());
+            assert!(list(data.path(), &session).unwrap().is_empty());
+            assert_eq!(fs::read_to_string(&path).unwrap(), "peer: c");
+        }
+    }
+
+    #[test]
+    fn failed_tool_and_plain_bash_cannot_claim_external_writes() {
+        let (work, data, session) = fixture();
+        let mut turn = capture(data.path(), &session, "edit", work.path()).unwrap();
+        fs::write(work.path().join("other"), "user work").unwrap();
+        turn.record_result("Edit", "Error: failed", true).unwrap();
+        turn.record_result("Bash", r#"{"stdout":"git restore other"}"#, false)
+            .unwrap();
+        assert!(finish(turn).unwrap().changes.is_empty());
+    }
+
+    #[test]
     fn restores_changes_new_files_deletions_and_preserves_ignored() {
         let (work, data, session) = fixture();
         fs::write(work.path().join("中文.txt"), "before").unwrap();
@@ -569,11 +687,14 @@ mod tests {
             .unwrap()
             .success());
         let mut before = capture(data.path(), &session, "message", work.path()).unwrap();
-        for path in ["\u{4e2d}\u{6587}.txt", "deleted.txt", "new.txt"] {
-            before
-                .record_tool("Write", &serde_json::json!({"file_path":path}))
-                .unwrap();
-        }
+        let hash = |s: &str| Some(crate::tools::file_change::digest(s.as_bytes()));
+        before
+            .record_path("中文.txt", hash("before"), hash("after"))
+            .unwrap();
+        before
+            .record_path("deleted.txt", hash("restore"), None)
+            .unwrap();
+        before.record_path("new.txt", None, hash("new")).unwrap();
         fs::write(work.path().join("unrelated.txt"), "other agent").unwrap();
         fs::write(work.path().join("中文.txt"), "after").unwrap();
         fs::remove_file(work.path().join("deleted.txt")).unwrap();
@@ -611,10 +732,9 @@ mod tests {
             .unwrap()
             .success());
         let mut before = capture(data.path(), &session, "message", work.path()).unwrap();
-        before
-            .record_tool(
-                "ApplyPatch",
-                &serde_json::json!({"patch": "\
+        let result = crate::tools::execute_tool(
+            "ApplyPatch",
+            serde_json::json!({"patch": "\
 *** Begin Patch
 *** Add File: added.txt
 +new
@@ -629,13 +749,13 @@ mod tests {
 -old
 +NEW
 *** End Patch"}),
-            )
+            work.path().to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(result["success"], true, "{result}");
+        before
+            .record_result("ApplyPatch", &result.to_string(), false)
             .unwrap();
-        fs::write(work.path().join("added.txt"), "new\n").unwrap();
-        fs::write(work.path().join("edit.txt"), "ONE\n").unwrap();
-        fs::remove_file(work.path().join("del.txt")).unwrap();
-        fs::rename(work.path().join("move.txt"), work.path().join("moved.txt")).unwrap();
-        fs::write(work.path().join("moved.txt"), "NEW\n").unwrap();
         let checkpoint = finish(before).unwrap();
         assert_eq!(checkpoint.changes.len(), 5);
         restore(data.path(), &session, &checkpoint.id).unwrap();
@@ -660,12 +780,11 @@ mod tests {
         let (work, data, session) = fixture();
         fs::write(work.path().join("a"), "before").unwrap();
         let mut before = capture(data.path(), &session, "message", work.path()).unwrap();
+        let hash = |s: &str| Some(crate::tools::file_change::digest(s.as_bytes()));
         before
-            .record_tool("Edit", &serde_json::json!({"file_path":"a"}))
+            .record_path("a", hash("before"), hash("after"))
             .unwrap();
-        assert!(before
-            .record_tool("Write", &serde_json::json!({"file_path":"../outside"}))
-            .is_err());
+        assert!(before.record_path("../outside", None, None).is_err());
         fs::write(work.path().join("a"), "after").unwrap();
         let checkpoint = finish(before).unwrap();
         fs::write(work.path().join("a"), "user changed").unwrap();

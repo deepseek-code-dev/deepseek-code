@@ -19,6 +19,7 @@ pub(super) struct State {
     responses_tool_started: bool,
     /// Argument parts received for each Responses output item.
     argument_deltas: BTreeMap<u64, usize>,
+    guard: super::super::tool_json::Guard,
 }
 
 /// No provider sends this much of a tool's arguments in one streamed part.
@@ -100,6 +101,7 @@ impl State {
             return Ok(vec![event]);
         }
         if api == "openai-responses" {
+            self.guard.responses(&event)?;
             return self.responses(event);
         }
         if api == "bedrock-converse-stream" {
@@ -151,11 +153,11 @@ impl State {
                         out.push(chunk(json!({"reasoning_content":delta["thinking"]})));
                     }
                     Some("signature_delta") => append(block, "signature", &delta["signature"]),
-                    Some("input_json_delta") => self
-                        .arguments
-                        .entry(index)
-                        .or_default()
-                        .push_str(delta["partial_json"].as_str().unwrap_or_default()),
+                    Some("input_json_delta") => {
+                        let part = delta["partial_json"].as_str().unwrap_or_default();
+                        self.guard.delta(index as u64, part)?;
+                        self.arguments.entry(index).or_default().push_str(part);
+                    }
                     _ => {}
                 }
             }

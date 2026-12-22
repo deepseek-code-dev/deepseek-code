@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
 /// Prefix stripped from qualified MCP tool names when registering `brush` commands.
@@ -975,6 +975,7 @@ pub(crate) async fn start_bridge(
     let token = uuid::Uuid::new_v4().to_string();
     let expected_token = token.clone();
     let permissions = super::path_scope::permission_manager();
+    let files = super::shell_files::current();
 
     let task = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
@@ -982,8 +983,9 @@ pub(crate) async fn start_bridge(
             let vault = vault.clone();
             let expected_token = expected_token.clone();
             let permissions = permissions.clone();
+            let files = files.clone();
             tokio::spawn(async move {
-                let _ = handle_bridge_conn(stream, ctx, vault, expected_token, permissions).await;
+                let _ = handle_bridge_conn(stream, ctx, vault, files, expected_token, permissions).await;
             });
         }
     });
@@ -995,13 +997,14 @@ async fn handle_bridge_conn(
     stream: TcpStream,
     ctx: Option<BrushMcpContext>,
     vault: Option<super::vault::ShellAccess>,
+    files: Option<super::shell_files::Sender>,
     expected_token: String,
     permissions: Option<Arc<PermissionManager>>,
 ) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut line = String::new();
-    let mut buf = BufReader::new(reader);
-    if buf.read_line(&mut line).await? == 0 {
+    let mut buf = BufReader::new(reader).take(16 * 1024 * 1024);
+    if buf.read_line(&mut line).await? == 0 || !line.ends_with('\n') {
         return Ok(());
     }
     let req: Value = match serde_json::from_str(&line) {
@@ -1016,6 +1019,10 @@ async fn handle_bridge_conn(
         return Ok(());
     }
     let op = req.get("op").and_then(Value::as_str);
+    if op == Some("file") {
+        let response = super::shell_files::forward(files, &req["request"]).await;
+        return write_bridge_json(&mut writer, &response).await;
+    }
     if op == Some("vault") {
         let request = req["request"].clone();
         let answer = match vault {
@@ -1086,7 +1093,7 @@ async fn write_bridge_json(
     Ok(())
 }
 
-async fn bridge_request(addr: &str, payload: &Value) -> Result<Value> {
+pub(super) async fn bridge_request(addr: &str, payload: &Value) -> Result<Value> {
     let stream = TcpStream::connect(addr)
         .await
         .with_context(|| format!("Cannot connect to brush MCP bridge at {addr}"))?;

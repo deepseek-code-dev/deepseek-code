@@ -15,6 +15,7 @@ pub(super) struct TurnState<M> {
     pub stop_reason: Option<String>,
     pub output_recoveries: usize,
     pub recovery_used: bool,
+    pub tool_json_recovered: bool,
 }
 
 impl<M> TurnState<M> {
@@ -26,6 +27,7 @@ impl<M> TurnState<M> {
             stop_reason: None,
             output_recoveries: 0,
             recovery_used: false,
+            tool_json_recovered: false,
         }
     }
 
@@ -59,6 +61,42 @@ pub(super) fn output_limit_notice(limit: u32, attempt: usize) -> EngineEvent {
 }
 
 impl ToolLoopExecutor {
+    /// Abort the entire batch before dispatch. Generate afresh at most once, never
+    /// by replaying the broken stream or by passing partial JSON to input repair.
+    pub(super) async fn recover_tool_json<M>(
+        &mut self,
+        trace: RequestTrace,
+        state: &mut TurnState<M>,
+        can_continue: bool,
+    ) -> Result<bool> {
+        use crate::native_engine::tool_json;
+        self.streaming_tool_args.clear();
+        let recover = can_continue
+            && !state.tool_json_recovered
+            && !self.event_tx.is_closed()
+            && !trace.post_content_recovery_blocked();
+        let mut snapshot = trace.finish("error", Some(tool_json::ERROR));
+        snapshot["finishReason"] = json!("tool_json_whitespace");
+        if recover {
+            snapshot["abandonedForRecovery"] = json!(true);
+        }
+        let _ = self
+            .event_tx
+            .send(EngineEvent::RequestSnapshot(snapshot))
+            .await;
+        if !recover || self.event_tx.is_closed() {
+            let _ = self
+                .event_tx
+                .send(EngineEvent::Error(tool_json::ERROR.into()))
+                .await;
+            return Ok(false);
+        }
+        self.acknowledge_model_inputs()?;
+        state.tool_json_recovered = true;
+        state.stop_reason = None;
+        Ok(true)
+    }
+
     pub(super) async fn iteration_limit(
         &mut self,
         full_text: String,
@@ -432,7 +470,7 @@ impl ToolLoopExecutor {
     }
 
     pub async fn execute(&mut self) -> Result<(String, Option<String>)> {
-        self.turn_writes = Default::default();
+        self.turn_writes.reset();
         let result = self.execute_inner().await;
         if let Err(error) = &result {
             // Startup can fail before execute_scoped emits any events. Always

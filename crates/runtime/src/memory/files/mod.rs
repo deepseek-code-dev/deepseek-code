@@ -114,6 +114,31 @@ pub(crate) fn resident_index(root: &Path, directory: &Path) -> Result<Option<(Ve
     scoped_directory(root, directory, true)?.index_prefix(IndexLimits::default().bytes + 1)
 }
 
+/// Read only explicitly indexed short project notes, never scan the directory.
+pub(crate) fn pinned_project_notes(root: &Path, directory: &Path, excerpt: &str) -> String {
+    let mut notes = String::new();
+    let mut files = index::pinned_files(excerpt).take(8).peekable();
+    if files.peek().is_none() {
+        return notes;
+    }
+    let Ok(dir) = scoped_directory(root, directory, true) else {
+        return notes;
+    };
+    for file in files {
+        let Ok(Some(bytes)) = dir.read(file, MAX_FILE_BYTES) else {
+            continue;
+        };
+        let Ok(doc) = MemoryDocument::parse(&bytes) else {
+            continue;
+        };
+        let note = format!("{file}:\n{}\n", doc.body.trim());
+        if doc.pinned_project() && notes.len() + note.len() <= 4096 {
+            notes.push_str(&note);
+        }
+    }
+    notes
+}
+
 pub(crate) fn copy_session_memory(root: &Path, source: &Path, dest: &Path) -> Result<()> {
     let source = match scoped_directory(root, source, true) {
         Err(MemoryFileError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
