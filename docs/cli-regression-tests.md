@@ -205,6 +205,8 @@ Windows 另跑 `cargo test --locked -p deepseek-code-cli --test worker_sessions 
 
 ### `/project` 和 Bash 精简版
 
+打开 `/project`，确认顶部分隔线下紧接 `[Overview]` 标签栏，不重复显示项目标题；`Missing` 与快捷键提示之间恰好空一行。
+
 1. 在隔离数据目录创建已信任的多目录项目，移走一个次目录。启动 `dcl`，`/list-dir` 不包含失效项，`/project` → Tab → Directories 仍显示 `[Missing]`。主目录按 D 被拒绝；失效项按 D、Esc 不保存，再按 D、Enter 只解绑选中项。新会话不再提示该项。Session 页的增删不改变项目绑定。分别跑 CLI 的 `--bin dcl project_panel`、`--test terminal_pty project_panel` 和 runtime 的 `--lib project_directories`。
 2. 改循环后在 runtime 跑 `--lib -- turn_budget_tests resumed_stream_tests parallel_tool_tests tool_name_delta_tests`，检查两协议续跑、预算耗尽、工具顺序与中断。用 `cargo tree --locked -p deepseek-code-cli-lite` 确认不拉入 runtime。精简版的本地模拟服务和 OpenWrt 验收见 [dclite](dclite.md)。
 

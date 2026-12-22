@@ -122,13 +122,6 @@ impl<'a> Panel<'a> {
         let mut lines = vec![
             ("─".repeat(w), Border),
             (
-                clipped(
-                    &format!("  Project · {}", clean(&self.saved.project.name)),
-                    w,
-                ),
-                Plain,
-            ),
-            (
                 if tabs.width() <= w {
                     tabs
                 } else {
@@ -137,7 +130,7 @@ impl<'a> Panel<'a> {
                 Accent,
             ),
         ];
-        let mut cursor = (2, 0);
+        let mut cursor = (1, 0);
         let footer = match &self.view {
             View::List => {
                 let rows = self.rows();
@@ -199,6 +192,7 @@ impl<'a> Panel<'a> {
         if !self.notice.is_empty() {
             lines.push((clipped(&clean(&self.notice), w), Accent));
         }
+        lines.push((String::new(), Plain));
         lines.push((clipped(footer, w), Muted));
         (lines, cursor.0, cursor.1)
     }
@@ -366,6 +360,16 @@ mod tests {
         let stores = Stores::open(&root.path().join("data"))?;
         let db = stores.create_code_session(&cwd, "m", "p", &uuid::Uuid::new_v4().to_string())?;
         let mut panel = Panel::new(&db, &cwd)?;
+        let (lines, row, _) = panel.render(120, 24);
+        assert_eq!(row, 1);
+        assert_eq!(lines[1].0, "[Overview]  Directories  Session  Instructions");
+        assert!(lines[2].0.starts_with("  Name"));
+        assert!(lines[lines.len() - 3].0.starts_with("  Missing"));
+        assert!(lines[lines.len() - 2].0.is_empty());
+        assert_eq!(
+            lines.last().unwrap().0,
+            "Tab switch · R refresh · Esc close"
+        );
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         use KeyCode::*;
         panel.key(key(Tab))?;

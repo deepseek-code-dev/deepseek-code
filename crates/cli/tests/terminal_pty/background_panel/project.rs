@@ -33,7 +33,13 @@ async fn project_panel_removes_missing_directory_only_after_confirmation() {
     .await;
     submit_idle(&mut tty, "/project").await;
     screen(&mut tty, "project overview", |rows| {
-        rows.join("\n").contains("[Overview]")
+        rows.windows(2)
+            .any(|pair| pair[0].trim().starts_with('─') && pair[1].trim().starts_with("[Overview]"))
+            && rows.windows(3).any(|group| {
+                group[0].trim().starts_with("Missing")
+                    && group[1].trim().is_empty()
+                    && group[2].trim().starts_with("Tab switch")
+            })
     })
     .await;
     tty.send(b"\t");
