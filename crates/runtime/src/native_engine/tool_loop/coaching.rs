@@ -333,18 +333,8 @@ impl BashCoachingState {
 
     /// A pipeline or trailing command can mask an earlier failure.
     pub(super) fn observe_compound_result(&mut self, command: &str, value: &Value) {
-        if value["exit_code"] != 0 || !command.contains([';', '\n', '|']) {
-            return;
-        }
-        self.masked_failure_pending |= ["stderr", "stdout"].iter().any(|key| {
-            value[*key].as_str().is_some_and(|stream| stream.lines().any(|line| {
-                let line = line.trim();
-                matches!(line, "BUILD FAILED" | "BUILD FAILURE" | "[INFO] BUILD FAILURE")
-                    || line.starts_with("test result: FAILED.")
-                    || line.starts_with("error: could not compile `")
-                    || line.ends_with(": command not found")
-            }))
-        });
+        self.masked_failure_pending |=
+            crate::tools::background_shell::masked_failure(command, value);
     }
 
     /// Records this turn's foreground shell work for the next
@@ -415,7 +405,7 @@ impl BashCoachingState {
             notices.push(crate::tools::background_shell::MISSING_PATH_NOTICE.to_owned());
         }
         if std::mem::take(&mut self.masked_failure_pending) {
-            notices.push("Bash exited 0, but output contains a failure marker. Check the earlier step or pipeline before reporting success.".to_owned());
+            notices.push(crate::tools::background_shell::MASKED_FAILURE_NOTICE.to_owned());
         }
 
         if self.redundant_cd_cooldown > 0 {

@@ -572,6 +572,8 @@ cargo test --locked -p deepseek-code-cli --bin dcl resume_tests
 
 #### 后台任务行为
 
+`cargo test --locked -p deepseek-code-runtime --lib -- background_shell::notifications:: coaching`：前后台复合命令中 Maven 输出带颜色的 BUILD FAILURE 后，末尾 tail 返回 0 也要提示检查实际测试数；保留真实退出码，通知不得复制日志正文。
+
 后台报告回归：`cargo test --locked -p deepseek-code-runtime --lib runtime::background_replay::tests:: -- agent_report_is_delivered_once_as_the_notification_result completion_receipt_is_atomic_and_survives_reopen`。检查旧记录只合并到同一任务的生成通知，普通用户输入保持原样；通知缺失时保留一份用户角色报告。新任务在重新打开会话、投递及重复收集后也只保留一份报告。
 
 长报告：同一命令追加 `agent_report_preserves_the_conclusion_and_original_result`。子代理超过 8,192 字符时只在通知中省略中段，保留开头、末尾结论和来源，转义末尾的 XML；原始结果不截断。普通后台任务仍按原上限截取。

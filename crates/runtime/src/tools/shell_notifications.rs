@@ -64,6 +64,29 @@ pub(crate) fn missing_path(output: &serde_json::Value, command: &str) -> bool {
     })
 }
 
+pub(crate) const MASKED_FAILURE_NOTICE: &str = "Bash exited 0, but output contains a failure marker. Check the earlier step or pipeline and actual test counts before reporting success.";
+
+/// A pipeline or trailing command can mask an earlier failure. Inspect only the
+/// captured streams; never insert their contents into a task notification.
+pub(crate) fn masked_failure(command: &str, value: &serde_json::Value) -> bool {
+    use crate::performance::command_lines::build_progress::{plain, records};
+    value["exit_code"] == 0
+        && command.contains([';', '\n', '|'])
+        && ["stderr", "stdout"].iter().any(|key| {
+            value[*key].as_str().is_some_and(|stream| {
+                records(stream).any(|line| {
+                    let line = plain(line);
+                    matches!(
+                        line.as_ref(),
+                        "BUILD FAILED" | "BUILD FAILURE" | "[INFO] BUILD FAILURE"
+                    ) || line.starts_with("test result: FAILED.")
+                        || line.starts_with("error: could not compile `")
+                        || line.ends_with(": command not found")
+                })
+            })
+        })
+}
+
 /// A managed shell that finished since the last collection.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Finished {
@@ -75,6 +98,7 @@ pub struct Finished {
     pub no_failure: Option<&'static str>,
     pub output_file: std::path::PathBuf,
     pub missing_path: bool,
+    pub masked_failure: bool,
 }
 
 impl Finished {
@@ -100,6 +124,8 @@ impl Finished {
         // Keep the task envelope intact for queue delivery and replay.
         let reminder = if self.missing_path {
             format!("<system-reminder>\n{MISSING_PATH_NOTICE}\n</system-reminder>\n")
+        } else if self.masked_failure {
+            format!("<system-reminder>\n{MASKED_FAILURE_NOTICE}\n</system-reminder>\n")
         } else {
             String::new()
         };
@@ -229,6 +255,10 @@ pub fn collect_finished(root: &Path, session: &str) -> Result<Vec<Finished>> {
             && output
                 .as_ref()
                 .is_some_and(|value| missing_path(value, command.as_deref().unwrap_or_default()));
+        let masked_failure = status == "completed"
+            && output
+                .as_ref()
+                .is_some_and(|value| masked_failure(command.as_deref().unwrap_or_default(), value));
         let directory = match log_dir
             .filter(|name| name.starts_with("fg-") && uuid::Uuid::parse_str(&name[3..]).is_ok())
         {
@@ -243,6 +273,7 @@ pub fn collect_finished(root: &Path, session: &str) -> Result<Vec<Finished>> {
             no_failure,
             output_file: directory.join("stdout.log"),
             missing_path,
+            masked_failure,
         });
     }
     tx.commit()?;
@@ -274,6 +305,7 @@ mod tests {
             no_failure: None,
             output_file: "/d/stdout.log".into(),
             missing_path: false,
+            masked_failure: false,
         };
         assert_eq!(
             task.summary(),
@@ -385,6 +417,34 @@ mod tests {
             assert!(summary.ends_with(expected));
             assert!(!text.contains("untrusted"));
         }
+    }
+
+    #[test]
+    fn background_maven_failure_cannot_hide_behind_a_successful_tail() {
+        let root = tempfile::tempdir().unwrap();
+        let session = uuid::Uuid::new_v4().to_string();
+        let execute = |name, input| {
+            crate::tools::tasks::execute_for_shell_owner(name, input, root.path(), &session).unwrap()
+        };
+        let task = execute(
+            "TaskCreate",
+            serde_json::json!({"subject":"test", "metadata":{
+                "managed_shell":true,"command":"mvn test > test.log; echo done; tail test.log"
+            }}),
+        );
+        let id = task["id"].as_str().unwrap();
+        std::fs::create_dir_all(root.path().join("tasks/shell").join(&session).join(id)).unwrap();
+        let output = serde_json::json!({"exit_code":0, "stdout":
+            "private-log\n[INFO] Tests run: 0, Failures: 0\n[INFO] \u{1b}[31mBUILD FAILURE\u{1b}[m\n"});
+        assert!(!masked_failure("cat test.log", &output));
+        execute(
+            "TaskUpdate",
+            serde_json::json!({"id":id,"status":"completed","output":output.to_string()}),
+        );
+        let text = collect_finished(root.path(), &session).unwrap()[0].notification();
+        assert!(text.contains("<status>completed</status>"));
+        assert!(text.contains(MASKED_FAILURE_NOTICE));
+        assert!(!text.contains("private-log"));
     }
 
     #[test]
