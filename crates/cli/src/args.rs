@@ -61,6 +61,11 @@ pub struct Cli {
     /// Project directory (defaults to the current directory).
     #[arg(short = 'C', long, global = true)]
     pub path: Option<PathBuf>,
+    /// Work on a folder of another host: its files, commands and skills are used there,
+    /// while models, web search and the conversation stay on this computer. HOST is a
+    /// saved connection, an alias from ~/.ssh/config or user@host. Without a value, choose one.
+    #[arg(long, value_name = "HOST[:FOLDER]", num_args = 0..=1, default_missing_value = "", conflicts_with_all = ["path", "resume", "remote"])]
+    pub ssh: Option<String>,
     /// Data directory shared with Desktop; defaults to ~/.deepseek-code.
     #[arg(long, env = "DEEPSEEK_CODE_DATA_DIR", global = true)]
     pub data_dir: Option<PathBuf>,

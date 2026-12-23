@@ -29,7 +29,7 @@ pub fn redact(text: &str, secrets: &[String]) -> String {
 }
 
 // Compaction masks assignments separately so quoted JSON and commands stay intact.
-pub(super) fn redact_tokens(text: &str, secrets: &[String]) -> String {
+pub(crate) fn redact_tokens(text: &str, secrets: &[String]) -> String {
     let mut result = text.to_owned();
     let mut secrets: Vec<_> = secrets.iter().filter(|secret| !secret.is_empty()).collect();
     secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
@@ -39,17 +39,25 @@ pub(super) fn redact_tokens(text: &str, secrets: &[String]) -> String {
     static PATTERNS: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
     let patterns = PATTERNS.get_or_init(|| {
         [
-            r"(?i)\b(?:sk-ant-|sk-|ghp_|github_pat_)[a-z0-9_-]{10,}",
-            r"\bAKIA[A-Z0-9]{16}\b",
-            r"\bAIza[A-Za-z0-9_-]{35}\b",
-            r"(?i)\b(?:bearer\s+)[a-z0-9._~+/-]+=*",
+            r"(?i)(?:sk-ant-|sk-|ghp_|github_pat_)[a-z0-9_-]{10,}",
+            r"AKIA[A-Z0-9]{16}\b",
+            r"AIza[A-Za-z0-9_-]{35}\b",
+            r"(?i)(?:bearer\s+)[a-z0-9._~+/-]+=*",
+            // A share link is itself the credential of a private connection.
+            // Templates such as `vless://${id}@${host}` hold no value.
+            r#"(?i)(?:vless|vmess|trojan|ssr?|hysteria2?|hy2|tuic|anytls)://[a-z0-9%][^\s"'`<>\\]{15,}"#,
         ]
         .into_iter()
-        .map(|pattern| regex::Regex::new(pattern).expect("constant feedback pattern"))
+        .map(|pattern| {
+            // In JSON text a line break is the two characters `\n`, whose letter
+            // would otherwise join the value and hide its start.
+            regex::Regex::new(&format!(r"(\b|\\[nrt]){pattern}"))
+                .expect("constant feedback pattern")
+        })
         .collect()
     });
     for pattern in patterns {
-        if let std::borrow::Cow::Owned(masked) = pattern.replace_all(&result, "[REDACTED]") {
+        if let std::borrow::Cow::Owned(masked) = pattern.replace_all(&result, "${1}[REDACTED]") {
             result = masked;
         }
     }
@@ -344,6 +352,33 @@ mod tests {
         .to_string()
         .contains("already submitted"));
         server.abort();
+    }
+
+    #[test]
+    fn private_connection_links_are_masked_but_not_templates_or_web_addresses() {
+        let id = "00000000-0000-4000-8000-000000000000";
+        for link in [
+            format!("vless://{id}@example.invalid:443?type=tcp#name"),
+            "vmess://eyJhZGQiOiJleGFtcGxlLmludmFsaWQifQ==".into(),
+            "ss://YWVzLTI1Ni1nY206cGFzcw==@example.invalid:8388".into(),
+        ] {
+            assert_eq!(
+                redact_tokens(&format!("a \"{link}\" b"), &[]),
+                "a \"[REDACTED]\" b"
+            );
+            let encoded = json!(format!("first\n{link}\nlast")).to_string();
+            assert_eq!(redact_tokens(&encoded, &[]), r#""first\n[REDACTED]\nlast""#);
+        }
+        let encoded = json!("key:\nsk-0123456789abcdef").to_string();
+        assert_eq!(redact_tokens(&encoded, &[]), r#""key:\n[REDACTED]""#);
+        for text in [
+            "vless://${uuid}@${host}:${port}",
+            "wss://example.invalid/a/long/path",
+            "https://example.invalid/a/long/path",
+            "the ss:// and vless:// schemes",
+        ] {
+            assert_eq!(redact_tokens(text, &[]), text);
+        }
     }
 
     #[test]

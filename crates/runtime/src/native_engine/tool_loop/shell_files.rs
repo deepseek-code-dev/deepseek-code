@@ -6,6 +6,7 @@ use crate::tools::shell_files::{Request, HOST};
 impl ToolLoopExecutor {
     pub(super) fn can_bridge_files(&self, name: &str, input: &Value) -> bool {
         is_foreground_bash_call(name, input)
+            && self.remote.is_none()
             && !self.read_only_shell
             && !self.skill_shell_active
             && self.permission_manager.is_some()

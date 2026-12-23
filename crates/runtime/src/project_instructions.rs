@@ -108,6 +108,14 @@ pub fn load(workspace: &Path) -> Result<String> {
 /// instructions. Missing files are normal; unreadable, oversized or invalid
 /// UTF-8 files fail explicitly rather than silently dropping user instructions.
 pub fn load_all(user_dir: Option<&Path>, workspace: &Path) -> Result<Vec<Instruction>> {
+    if let Some(project) = crate::remote_project::instructions(workspace) {
+        let mut reader = Reader::default();
+        for name in USER_FILE_NAMES.iter().filter(|_| user_dir.is_some()) {
+            reader.read(&user_dir.unwrap_or(workspace).join(name), Scope::User)?;
+        }
+        reader.files.extend(project);
+        return Ok(reader.files);
+    }
     load_all_below_home(user_dir, workspace, dirs::home_dir().as_deref())
 }
 

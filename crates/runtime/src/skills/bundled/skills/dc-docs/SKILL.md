@@ -198,6 +198,10 @@ python "$SKILL_DIR/scripts/launch_round.py" --dcl "$DCL" --worktree "$PROJECT" -
 ```bash
 # 审计已完成或运行中的会话（耗时拆解、缓存命中、单工具轮次、cd/sleep 反模式、最慢工具）
 python3 "$SKILL_DIR/scripts/inspect_dcl.py" session "$SESSION_ID" --top 10
+# 只看最后一轮、某一轮，或某时刻（如重启）之后开始的各轮；时间不带时区时按本机时间
+python3 "$SKILL_DIR/scripts/inspect_dcl.py" session "$SESSION_ID" --last-turn
+python3 "$SKILL_DIR/scripts/inspect_dcl.py" session "$SESSION_ID" --turn "$TURN_ID"
+python3 "$SKILL_DIR/scripts/inspect_dcl.py" session "$SESSION_ID" --since 2026-01-31T09:00
 
 # 实时或事后解析 --output-format stream-json --verbose 输出的 run.jsonl
 python3 "$SKILL_DIR/scripts/inspect_dcl.py" stream run.jsonl --tail 15

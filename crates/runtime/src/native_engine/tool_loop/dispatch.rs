@@ -98,6 +98,9 @@ impl ToolLoopExecutor {
         if let Err(error) = self.refresh_provider() {
             return CallStep::Finished((tool_input.clone(), error.to_string(), true));
         }
+        if let Some(reason) = self.remote_refusal(tool_name) {
+            return CallStep::Finished((tool_input.clone(), reason, true));
+        }
         // A batch has no single host for domain rules or dontAsk to evaluate.
         // Its builtin checks all hard gates and permissions on each single input.
         if tool_name == "WebFetch" && tool_input.get("urls").is_some() {
@@ -1041,7 +1044,9 @@ impl ToolLoopExecutor {
         if !matches!(
             tool_name,
             "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "ApplyPatch"
-        ) {
+        ) || self.remote_for(tool_name, tool_input).is_some()
+        {
+            // The host compares its files with the versions it sent.
             return None;
         }
         let store = self.file_state_store();

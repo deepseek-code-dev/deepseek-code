@@ -1309,6 +1309,9 @@ impl QueryEngine {
         })
         .await??;
         if !replay {
+            crate::remote_project::refresh(&workspace).await?;
+        }
+        if !replay {
             crate::services::lifecycle_events::check_configuration(
                 &plugin_context,
                 &workspace,

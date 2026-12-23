@@ -3,6 +3,7 @@
 use serde_json::Value;
 use std::path::Path;
 
+mod journal;
 mod projects;
 
 const MAX_PATHS: usize = 16;
@@ -23,9 +24,28 @@ pub(super) struct TurnWrites {
     sent_omitted: bool,
     boundary: Option<String>,
     projects: Option<projects::Projects>,
+    /// Set in a ToolScript owner, whose writes belong to the launching turn.
+    journal: Option<journal::Writer>,
+    /// ToolScript jobs started in this turn.
+    jobs: Vec<journal::Reader>,
+}
+
+/// The files a ToolScript job changed, bounded like a turn's own receipt, and
+/// whether some were left out.
+pub(in crate::native_engine) fn job_files(job: &Path, workspace: &str) -> (Vec<String>, bool) {
+    let mut writes = TurnWrites::default();
+    writes.follow_job(job);
+    writes.poll_jobs(workspace);
+    (writes.paths, writes.omitted)
 }
 
 impl super::ToolLoopExecutor {
+    /// Records this executor's file receipts for the turn that started the job.
+    pub(in crate::native_engine) fn with_job_receipts(mut self, job: &Path) -> Self {
+        self.turn_writes.journal = Some(journal::Writer::new(job));
+        self
+    }
+
     pub(in crate::native_engine) fn configure_project_experience(&mut self, enabled: bool) {
         self.turn_writes.projects = self
             .session_reminders
@@ -43,6 +63,31 @@ impl super::ToolLoopExecutor {
 }
 
 impl TurnWrites {
+    pub(super) fn follow_job(&mut self, job: &Path) {
+        self.jobs.push(journal::Reader::new(job));
+    }
+
+    /// Takes over the receipts of this turn's jobs, finished or still running.
+    fn poll_jobs(&mut self, workspace: &str) {
+        let entries: Vec<_> = self.jobs.iter_mut().flat_map(|job| job.poll()).collect();
+        for entry in entries {
+            if entry.written {
+                self.add(&entry.path, workspace);
+            } else {
+                self.note(&entry.path, false);
+            }
+        }
+    }
+
+    fn note(&mut self, path: &Value, written: bool) {
+        if let Some(projects) = &mut self.projects {
+            projects.observe(path, written);
+        }
+        if let Some(journal) = &mut self.journal {
+            journal.append(path, written);
+        }
+    }
+
     pub(super) fn reset(&mut self) {
         let mut projects = self.projects.take();
         if let Some(projects) = &mut projects {
@@ -50,6 +95,7 @@ impl TurnWrites {
         }
         *self = Self {
             projects,
+            journal: self.journal.take(),
             ..Self::default()
         };
     }
@@ -65,14 +111,12 @@ impl TurnWrites {
             return;
         }
         if name == "Read" {
-            if let Some(projects) = &mut self.projects {
-                if let Some(files) = result["files"].as_array() {
-                    for file in files.iter().filter(|file| file["ok"] == true) {
-                        projects.observe(&file["file_path"], false);
-                    }
-                } else {
-                    projects.observe(&input["file_path"], false);
+            if let Some(files) = result["files"].as_array() {
+                for file in files.iter().filter(|file| file["ok"] == true) {
+                    self.note(&file["file_path"], false);
                 }
+            } else {
+                self.note(&input["file_path"], false);
             }
         } else if name == "NotebookEdit" {
             self.add(&result["notebook_path"], workspace);
@@ -98,9 +142,7 @@ impl TurnWrites {
     }
 
     fn add(&mut self, path: &Value, workspace: &str) {
-        if let Some(projects) = &mut self.projects {
-            projects.observe(path, true);
-        }
+        self.note(path, true);
         let Some(raw) = path.as_str().filter(|p| !p.is_empty()) else {
             return;
         };
@@ -127,7 +169,8 @@ impl TurnWrites {
     }
 
     // Send each path once, restoring the bounded list after a context cut.
-    pub(super) fn reminders(&mut self, boundary: Option<&str>) -> Reminders {
+    pub(super) fn reminders(&mut self, boundary: Option<&str>, workspace: &str) -> Reminders {
+        self.poll_jobs(workspace);
         if self.boundary.as_deref() != boundary {
             self.boundary = boundary.map(str::to_owned);
             self.sent = 0;
@@ -187,19 +230,70 @@ mod tests {
         for name in ["Read", "Bash", "Agent"] {
             writes.observe(name, &result, "root");
         }
-        assert!(writes.reminders(None).receipt.is_none());
+        assert!(writes.reminders(None, "root").receipt.is_none());
         writes.observe("Edit", &result, "root");
-        let first = writes.reminders(None).receipt.unwrap();
+        let first = writes.reminders(None, "root").receipt.unwrap();
         assert!(first.contains("\"file\"") && first.contains("pre-existing"));
         writes.observe("Write", &result, "root");
-        assert!(writes.reminders(None).receipt.is_none());
+        assert!(writes.reminders(None, "root").receipt.is_none());
         writes.observe("ApplyPatch", &result, "root");
-        let more = writes.reminders(None).receipt.unwrap();
+        let more = writes.reminders(None, "root").receipt.unwrap();
         assert!(more.contains(r#"["old", "new", "deleted"]"#));
         assert!(!more.contains("skip"));
-        let restored = writes.reminders(Some("cut")).receipt.unwrap();
+        let restored = writes.reminders(Some("cut"), "root").receipt.unwrap();
         assert!(restored.contains(r#"["file", "old", "new", "deleted"]"#));
-        assert!(writes.reminders(Some("cut")).receipt.is_none());
+        assert!(writes.reminders(Some("cut"), "root").receipt.is_none());
+    }
+
+    #[test]
+    fn a_turn_takes_over_the_receipts_of_its_toolscript_jobs() {
+        let job = tempfile::tempdir().unwrap();
+        let patch = json!({"success":true,"applied":[{"path":"root/a"},{"path":"/other/b"}]});
+        let mut owner = TurnWrites::default();
+        owner.journal = Some(journal::Writer::new(job.path()));
+        owner.observe_receipt(
+            "Read",
+            &json!({"file_path":"root/seen"}),
+            &json!({}),
+            "root",
+        );
+        owner.observe_receipt("ApplyPatch", &Value::Null, &patch, "root");
+        owner.observe_receipt("ApplyPatch", &Value::Null, &patch, "root");
+        let failed = json!({"success":false,"file_change":{"path":"root/no"}});
+        owner.observe_receipt("Edit", &Value::Null, &failed, "root");
+
+        let mut turn = TurnWrites::default();
+        turn.add(&json!("root/a"), "root");
+        turn.follow_job(job.path());
+        let text = turn.reminders(None, "root").receipt.unwrap();
+        assert!(text.contains(r#"["a", "/other/b"]"#), "{text}");
+        assert!(turn.reminders(None, "root").receipt.is_none());
+
+        // A job in the background reports later writes while the turn goes on.
+        let late = json!({"success":true,"file_change":{"path":"root/late"}});
+        owner.observe_receipt("Write", &Value::Null, &late, "root");
+        let text = turn.reminders(None, "root").receipt.unwrap();
+        assert!(text.contains(r#"["late"]"#), "{text}");
+        // The next turn starts empty, but the job's own result keeps the list.
+        turn.reset();
+        assert!(turn.reminders(None, "root").receipt.is_none());
+        let (files, omitted) = job_files(job.path(), "root");
+        assert_eq!(files, [r#""a""#, r#""/other/b""#, r#""late""#]);
+        assert!(!omitted);
+    }
+
+    #[test]
+    fn an_unfinished_journal_line_is_read_once_it_is_complete() {
+        use std::io::Write as _;
+        let job = tempfile::tempdir().unwrap();
+        let mut file = std::fs::File::create(job.path().join("files.jsonl")).unwrap();
+        let mut reader = journal::Reader::new(job.path());
+        file.write_all(br#"{"path":"a","wri"#).unwrap();
+        assert!(reader.poll().is_empty());
+        file.write_all(b"tten\":true}\n").unwrap();
+        let entries = reader.poll();
+        assert!(entries.len() == 1 && entries[0].written && entries[0].path == "a");
+        assert!(reader.poll().is_empty());
     }
 
     #[test]
@@ -215,7 +309,7 @@ mod tests {
         for i in 0..50 {
             writes.add(&json!(format!("file{i}")), "root");
         }
-        let text = writes.reminders(None).receipt.unwrap();
+        let text = writes.reminders(None, "root").receipt.unwrap();
         assert_eq!(text.matches("</system-reminder>").count(), 1);
         assert!(text.contains("paths omitted") && !text.contains('长'));
         assert_eq!(writes.paths.len(), MAX_PATHS);

@@ -1,0 +1,57 @@
+//! One JSON object per line in each direction.
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Printed before the first frame. A login shell may print its own text first.
+pub(crate) const READY: &str = "DEEPSEEK-CODE-REMOTE-AGENT 1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub(crate) enum Request {
+    /// `client` stays the same when one client connects again.
+    Hello { client: String },
+    /// Sending the same ID again attaches to the running or finished call and
+    /// never runs it twice.
+    Call(Box<Call>),
+    /// Stop the call and forget it.
+    Cancel { id: String },
+    /// The result arrived; the agent need not keep it.
+    Ack { id: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Call {
+    pub id: String,
+    pub session: String,
+    pub root: String,
+    pub work: Work,
+    /// Bytes of stdout and stderr the client already has.
+    #[serde(default)]
+    pub received: [u64; 2],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Work {
+    Tool {
+        name: String,
+        input: Value,
+        /// The permission decision was made locally; the agent only needs the
+        /// mode for its own command filter.
+        mode: String,
+        approved: bool,
+    },
+    /// Facts, instructions and skills of the project for the model's prompt.
+    Context,
+    /// The folders below `root`, for choosing one.
+    Folders,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "ev", rename_all = "snake_case")]
+pub(crate) enum Event {
+    /// A new `instance` means the agent restarted and lost its calls.
+    Hello { instance: String, home: String },
+    Output { id: String, stream: usize, at: u64, data: String },
+    Done { id: String, result: Result<Value, String> },
+}

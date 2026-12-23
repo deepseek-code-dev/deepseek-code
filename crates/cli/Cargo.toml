@@ -9,6 +9,12 @@ license = "MIT"
 name = "dcl"
 path = "src/main.rs"
 
+[features]
+default = ["devices"]
+# Microphone, mouse and keyboard. Without it, dcl needs no desktop libraries:
+# `cargo build -p deepseek-code-cli --no-default-features`.
+devices = ["deepseek-code-runtime/devices", "dep:cpal"]
+
 [dependencies]
 deepseek-code-acp = { path = "../acp" }
 deepseek-code-app-server = { path = "../app-server" }
@@ -61,7 +67,7 @@ plist = "1"
 # out of the build graph.
 rquickjs = { version = "0.14.0", features = ["futures"] }
 # Microphone capture; Android has no input device for a terminal program.
-cpal = "0.15"
+cpal = { version = "0.15", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 # Native clipboard access: Ctrl+V images (PNG, bitmaps and copied image

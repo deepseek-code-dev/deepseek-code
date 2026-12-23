@@ -14,7 +14,7 @@ impl ToolLoopExecutor {
             tool_input: input.clone(),
             conversation_id: self.conv_id.clone().unwrap_or_default(),
             user_id: None,
-            workspace_path: Some(self.workspace_cwd.clone()),
+            workspace_path: Some(self.tool_root().to_owned()),
         };
         self.evaluate_tool_permission(manager, &context)
     }
@@ -69,7 +69,7 @@ impl ToolLoopExecutor {
         if tool_name == "ApplyPatch" && memory_target.is_none() {
             use crate::tools::apply_patch_tool::PathAuthorization;
             if let Some(authorization) = crate::tools::apply_patch_tool::path_authorization(
-                &self.workspace_cwd,
+                self.tool_root(),
                 tool_input,
                 self.conv_id.as_deref(),
             ) {
@@ -101,7 +101,7 @@ impl ToolLoopExecutor {
         if tool_name == "Read" && tool_input.get("files").is_some_and(Value::is_array) {
             if let Some(ref pm) = self.permission_manager {
                 let conv_id = self.conv_id.clone().unwrap_or_default();
-                let workspace_path = Some(self.workspace_cwd.clone());
+                let workspace_path = Some(self.tool_root().to_owned());
                 let mut confirm_paths = Vec::new();
                 for path in crate::tools::read::requested_paths(tool_input) {
                     let context = crate::permissions::PermissionContext {
@@ -154,7 +154,7 @@ impl ToolLoopExecutor {
         }
         if let Some(ref pm) = self.permission_manager {
             let conv_id = self.conv_id.clone().unwrap_or_default();
-            let workspace_path = Some(self.workspace_cwd.clone());
+            let workspace_path = Some(self.tool_root().to_owned());
 
             let context = crate::permissions::PermissionContext {
                 mcp_read_only: self.mcp_read_only_tools.contains(tool_name),

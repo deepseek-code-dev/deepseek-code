@@ -1037,6 +1037,7 @@ impl ToolLoopExecutor {
                 }),
         );
         tools.retain(|tool| allowed(&tool.name));
+        tools.retain(|tool| self.remote_refusal(&tool.name).is_none());
         if self.super_agent_role.is_router() {
             tools.retain(|tool| !crate::super_agent::crp::is_forbidden_router_tool(&tool.name));
         }

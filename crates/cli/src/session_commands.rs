@@ -278,7 +278,7 @@ pub(crate) async fn status_bar(session: &Session) -> crate::terminal::status_bar
         model,
         effort,
         user_host: crate::terminal::status_bar::current_user_host(),
-        current_dir: session.workspace.display().to_string(),
+        current_dir: deepseek_code_core::remote_project::display(&session.workspace),
         git_branch,
         project_name,
         thread_name,

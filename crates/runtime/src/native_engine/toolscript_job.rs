@@ -366,6 +366,12 @@ pub(super) async fn start_bound_job(
     // A failure to record the job must not leave a pending record behind.
     let setup = (|| -> Result<()> {
         fs::create_dir_all(&directory)?;
+        // Also covers the logs of earlier versions, which were world-readable.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(jobs_dir(root), fs::Permissions::from_mode(0o700))?;
+        }
         save_atomic(&directory.join("spec.json"), &spec)?;
         save_atomic(&directory.join("state.json"), &JobState::new(&spec))?;
         Ok(())
@@ -784,6 +790,18 @@ fn snapshot(directory: &Path, id: &str, input: &Value, block: bool) -> Result<Va
     value["stderr"] = json!("");
     value["output_truncated"] = json!(truncated);
     if done {
+        // Paths only shorten against the workspace; a lost spec must not hide
+        // the task's own state.
+        let workspace = load_spec(directory).map_or_else(|_| String::new(), |spec| spec.workspace);
+        let (files, omitted) = super::tool_loop::job_files(directory, &workspace);
+        let files: Vec<Value> = files
+            .iter()
+            .filter_map(|path| serde_json::from_str(path).ok())
+            .collect();
+        if !files.is_empty() || omitted {
+            value["files_written"] = json!(files);
+            value["files_omitted"] = json!(omitted);
+        }
         // Bounded by the script result limit; a larger value is reported, not
         // silently truncated.
         let (text, oversized) = read_bounded(&directory.join("result.json"), RESULT_LIMIT)?;
@@ -1034,7 +1052,8 @@ async fn run_script(directory: &Path, spec: &JobSpec, state: &mut JobState) -> R
     .with_edit_tool_profile(spec.edit_tool_profile)
     .with_permission_manager(permissions)
     .with_allowed_directories(spec.directories.clone())
-    .with_loaded_tools(spec.loaded_tools.iter().cloned());
+    .with_loaded_tools(spec.loaded_tools.iter().cloned())
+    .with_job_receipts(directory);
     if let Some(allowed) = &spec.allowed_tools {
         executor = executor.with_allowed_tools(Some(allowed.clone()));
     }
@@ -1331,7 +1350,7 @@ async fn run_script(directory: &Path, spec: &JobSpec, state: &mut JobState) -> R
             state.status = "completed".into();
             state.termination = Some("script_completed".into());
             save_atomic(&directory.join("result.json"), &value)?;
-            append_line(&log_path, &format!("result {}\n", value))?;
+            append_line(&log_path, &masked(&format!("result {}\n", value)))?;
             finish(directory, state, "completed").await?;
         }
         Err(error) => {
@@ -1398,6 +1417,17 @@ async fn run_script(directory: &Path, spec: &JobSpec, state: &mut JobState) -> R
     Ok(())
 }
 
+/// Names the files a finished script changed. A turn that did not wait for the
+/// script learns of them only from its completion.
+fn files_note(directory: &Path, workspace: &str) -> String {
+    let (files, omitted) = super::tool_loop::job_files(directory, workspace);
+    if files.is_empty() && !omitted {
+        return String::new();
+    }
+    let more = if omitted { " (some paths omitted)" } else { "" };
+    format!(" Files written: [{}]{more}.", files.join(", "))
+}
+
 async fn finish(directory: &Path, state: &mut JobState, status: &str) -> Result<()> {
     state.finished_ms = Some(now_ms());
     save_atomic(&directory.join("state.json"), state)
@@ -1410,7 +1440,7 @@ async fn finish(directory: &Path, state: &mut JobState, status: &str) -> Result<
             .error
             .clone()
             .unwrap_or_else(|| "ToolScript failed.".into()),
-    };
+    } + &files_note(directory, &spec.workspace);
     // A failing record update is visible instead of being swallowed; the job
     // state still carries the real script outcome.
     if let Err(error) = crate::tools::tasks::execute_for_session_async(
@@ -1607,18 +1637,24 @@ fn sanitize(message: &str) -> String {
     message.chars().take(4096).collect()
 }
 
+/// The script has already received the original values. Its log and its nested
+/// history rows are records only and are never replayed to the model.
+fn masked(text: &str) -> String {
+    crate::services::feedback::redact_tokens(text, &[])
+}
+
 fn append_line(path: &Path, text: &str) -> Result<()> {
     use std::io::Write as _;
-    let mut file = File::options().create(true).append(true).open(path)?;
+    let mut file = crate::fs::private_append(path)?;
     file.write_all(text.as_bytes())?;
     file.flush()?;
     Ok(())
 }
 
 /// Renders one event into the append-only log. Only the fields a reader needs
-/// are kept; no message content or credential is copied.
+/// are kept, and known credential formats are masked.
 fn render(event: &EngineEvent) -> String {
-    match event {
+    let text = match event {
         EngineEvent::NestedToolCall {
             tool_use_id,
             parent_tool_use_id,
@@ -1643,8 +1679,9 @@ fn render(event: &EngineEvent) -> String {
             "done {} {} error={}\n{}\n",
             tool_use_id, tool_name, is_error, output
         ),
-        _ => String::new(),
-    }
+        _ => return String::new(),
+    };
+    masked(&text)
 }
 
 /// Persists every observed nested row that has an origin. Row + origin are one
@@ -1666,6 +1703,12 @@ fn flush_rows(
                     .is_none_or(|finished| !finished && r.output.is_some())
         })
         .cloned()
+        .map(|mut row| {
+            for text in [&mut row.input, &mut row.output].into_iter().flatten() {
+                *text = masked(text);
+            }
+            row
+        })
         .collect();
     if !pending.is_empty() {
         history.save_segment(

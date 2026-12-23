@@ -1,0 +1,202 @@
+//! What the prompt says about the remote project. It is read at the start of a
+//! turn and kept beside the local stand-in, where synchronous readers find it.
+use super::{client, protocol::Work, Project};
+use anyhow::{Context as _, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Component, Path, PathBuf};
+
+const FILE: &str = "context.json";
+const MAX_SKILL_FILE: u64 = 256 * 1024;
+const MAX_SKILL_FILES: usize = 400;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(super) struct Facts {
+    environment: String,
+    git: Option<String>,
+    instructions: Vec<Instruction>,
+    /// Skill definitions, relative to the project folder.
+    skills: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Instruction {
+    path: PathBuf,
+    local: bool,
+    content: String,
+    sha256: String,
+}
+
+/// Runs on the remote host.
+#[cfg(unix)]
+pub(super) fn collect(root: &Path) -> Result<Facts> {
+    let instructions = crate::project_instructions::load_all(None, root)?
+        .into_iter()
+        .map(|item| Instruction {
+            path: item.path,
+            local: item.scope == crate::project_instructions::Scope::Local,
+            content: item.content,
+            sha256: item.sha256,
+        })
+        .collect();
+    let mut skills = Vec::new();
+    for scope in [".claude", ".agents"] {
+        for kind in ["skills", "commands"] {
+            definitions(root, &root.join(scope).join(kind), 0, &mut skills);
+        }
+    }
+    Ok(Facts {
+        environment: crate::prompt::environment_reminder(Some(root)),
+        git: crate::services::git_snapshot::take(root),
+        instructions,
+        skills,
+    })
+}
+
+#[cfg(unix)]
+fn definitions(root: &Path, directory: &Path, depth: usize, out: &mut Vec<(String, String)>) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let mut paths: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    for path in paths {
+        if out.len() >= MAX_SKILL_FILES {
+            return;
+        }
+        if path.is_dir() {
+            if depth < 3 {
+                definitions(root, &path, depth + 1, out);
+            }
+        } else if path.extension().is_some_and(|extension| extension == "md")
+            && path.metadata().is_ok_and(|meta| meta.len() <= MAX_SKILL_FILE)
+        {
+            if let (Ok(relative), Ok(text)) =
+                (path.strip_prefix(root), std::fs::read_to_string(&path))
+            {
+                out.push((relative.to_string_lossy().into_owned(), text));
+            }
+        }
+    }
+}
+
+/// Reads the project's facts again. Does nothing for a local project.
+pub(crate) async fn refresh(workspace: &Path) -> Result<()> {
+    let Some(project) = Project::of(workspace) else {
+        return Ok(());
+    };
+    let value = client::call(&project, None, Work::Context, None)
+        .await
+        .with_context(|| format!("Remote project {}", project.label()))?;
+    let facts: Facts = serde_json::from_value(value)?;
+    let (project, facts) = (project, facts);
+    tokio::task::spawn_blocking(move || store(&project, &facts)).await?
+}
+
+/// Only instruction text and skill definitions are copied. Project settings,
+/// hooks and MCP servers would run commands on this computer, so a remote host
+/// must not be able to supply them.
+fn store(project: &Project, facts: &Facts) -> Result<()> {
+    for scope in [".claude", ".agents"] {
+        match std::fs::remove_dir_all(project.local.join(scope)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+    }
+    for (path, text) in &facts.skills {
+        let relative = Path::new(path);
+        let mut parts = relative.components();
+        let allowed = matches!(parts.next(), Some(Component::Normal(scope)) if scope == ".claude" || scope == ".agents")
+            && matches!(parts.next(), Some(Component::Normal(kind)) if kind == "skills" || kind == "commands")
+            && parts.all(|part| matches!(part, Component::Normal(_)))
+            && relative.extension().is_some_and(|extension| extension == "md");
+        if !allowed {
+            continue;
+        }
+        let path = project.local.join(relative);
+        std::fs::create_dir_all(path.parent().context("Skill path")?)?;
+        std::fs::write(path, text)?;
+    }
+    let temporary = project.state(&format!("{FILE}.{}", uuid::Uuid::new_v4()));
+    std::fs::write(&temporary, serde_json::to_vec(facts)?)?;
+    std::fs::rename(temporary, project.state(FILE))?;
+    Ok(())
+}
+
+fn load(workspace: &Path) -> Option<(Project, Facts)> {
+    let project = Project::of(workspace)?;
+    let facts = std::fs::read(project.state(FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    Some((project, facts))
+}
+
+pub(crate) fn environment(workspace: &Path) -> Option<String> {
+    let (project, facts) = load(workspace)?;
+    let note = format!(
+        " - Remote project: the project is on the host `{}`, reached over SSH. Bash, the file and search tools, Python, Node and LSP run there, and paths are paths on that host. WebSearch, WebFetch and MCP tools run on the user's computer, so they can work when that host has no internet access. Files on the user's computer are not visible to Bash.",
+        project.target
+    );
+    let text = if facts.environment.is_empty() {
+        format!("<system-reminder>\n# Working environment\n - Primary working directory: {}\n</system-reminder>", project.root)
+    } else {
+        facts.environment
+    };
+    Some(match text.rfind("\n</system-reminder>") {
+        Some(at) => format!("{}\n{note}{}", &text[..at], &text[at..]),
+        None => format!("{text}\n{note}"),
+    })
+}
+
+/// `None` for a local project, whose status is read directly.
+pub(crate) fn git_status(workspace: &Path) -> Option<Option<String>> {
+    load(workspace).map(|(_, facts)| facts.git)
+}
+
+pub(crate) fn instructions(
+    workspace: &Path,
+) -> Option<Vec<crate::project_instructions::Instruction>> {
+    use crate::project_instructions::{Instruction, Scope};
+    let (_, facts) = load(workspace)?;
+    Some(
+        facts
+            .instructions
+            .into_iter()
+            .map(|item| Instruction {
+                path: item.path,
+                scope: if item.local { Scope::Local } else { Scope::Project },
+                content: item.content,
+                sha256: item.sha256,
+            })
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_host_supplies_skill_text_but_no_settings_or_outside_paths() {
+        let data = tempfile::tempdir().unwrap();
+        let project = Project::open(data.path(), "box", "/srv/app").unwrap();
+        let skill = |path: &str| (path.to_owned(), "text".to_owned());
+        let facts = Facts {
+            skills: vec![
+                skill(".agents/skills/build/SKILL.md"),
+                skill(".claude/settings.json"),
+                skill(".claude/commands/../../../../escape.md"),
+                skill("/tmp/escape.md"),
+                skill("AGENTS.md"),
+            ],
+            ..Default::default()
+        };
+        store(&project, &facts).unwrap();
+        assert!(project.local.join(".agents/skills/build/SKILL.md").is_file());
+        assert!(!project.local.join(".claude").exists());
+        assert!(!data.path().join("escape.md").exists());
+        // A skill removed on the host disappears here too.
+        store(&project, &Facts::default()).unwrap();
+        assert_eq!(std::fs::read_dir(&project.local).unwrap().count(), 0);
+    }
+}

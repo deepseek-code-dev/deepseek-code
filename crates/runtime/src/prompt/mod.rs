@@ -896,6 +896,9 @@ fn static_sections(memory: &MemoryConfig, name: &str) -> Vec<String> {
 
 /// The session's facts as the reference CLI puts them in the first user message.
 pub fn environment_reminder(workspace: Option<&Path>) -> String {
+    if let Some(remote) = workspace.and_then(crate::remote_project::environment) {
+        return remote;
+    }
     format!("<system-reminder>\n{}\n</system-reminder>", environment_section(workspace))
 }
 

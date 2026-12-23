@@ -94,6 +94,7 @@ mod vault_panel;
 mod remote_client;
 mod remote_commands;
 mod remote_host;
+mod remote_project;
 mod repl;
 mod repl_loop;
 mod resource_commands;
@@ -331,6 +332,10 @@ fn cli_main(parse_cli: fn() -> Result<Cli, clap::Error>) -> std::process::ExitCo
         return std::process::ExitCode::from(code.clamp(0, 255) as u8);
     }
     deepseek_code_core::tools::brush_shell::enable_bundled_coreutils();
+    #[cfg(unix)]
+    if let Some(code) = deepseek_code_core::remote_project::agent::run_from_args() {
+        return code;
+    }
     terminal_output::capture_terminals();
     // Internal managed-PTY roles are separate execs of this executable and must
     // run before the Tokio runtime, argument parsing or any database handle
@@ -795,6 +800,9 @@ async fn run(cli: &mut Cli) -> Result<()> {
             .logs()
             .join(format!("cli-{}.log", std::process::id())),
     )?;
+    if let Some(host) = cli.ssh.take() {
+        cli.path = Some(remote_project::open(&paths.data_dir, &host, single_command(cli)).await?);
+    }
     if let Some(path) = &cli.path {
         std::env::set_current_dir(path).context("Cannot open project directory")?;
     }

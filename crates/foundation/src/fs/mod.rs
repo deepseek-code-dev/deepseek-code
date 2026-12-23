@@ -7,7 +7,9 @@ use walkdir::WalkDir;
 
 pub mod directories;
 mod file_lock;
+mod private_file;
 pub use file_lock::{lock_file, try_lock_file, unlock_file};
+pub use private_file::private_append;
 
 /// Render drive and UNC paths in human-readable text. Keep the original paths
 /// for filesystem operations, identity checks and structured records.

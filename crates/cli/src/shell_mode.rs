@@ -184,6 +184,16 @@ pub async fn run(session: &Session, command: &str) -> Result<()> {
 
     let brush = shell.name == "brush";
     let work = async {
+        let append = |path: &Path| std::fs::OpenOptions::new().append(true).open(path);
+        let remote = deepseek_code_core::remote_project::user_command(
+            &session.workspace,
+            &session.id,
+            command,
+            [append(&logs[0])?, append(&logs[1])?],
+        );
+        if let Some(result) = remote.await {
+            return result;
+        }
         if brush {
             let out = deepseek_code_core::tools::brush_shell::execute_logged(
                 command,
@@ -196,7 +206,6 @@ pub async fn run(session: &Session, command: &str) -> Result<()> {
             return Ok(Some(out.exit_code));
         }
         let (mut child, _guard) = shell.command(command, &session.workspace).await?;
-        let append = |path: &Path| std::fs::OpenOptions::new().append(true).open(path);
         child
             .current_dir(&session.workspace)
             .stdin(std::process::Stdio::null())

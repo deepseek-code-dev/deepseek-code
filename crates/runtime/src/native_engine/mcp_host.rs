@@ -68,7 +68,7 @@ fn default_provider(data_dir: &Path) -> Result<ResolvedProvider> {
     Ok(placeholder_provider())
 }
 
-fn placeholder_provider() -> ResolvedProvider {
+pub(crate) fn placeholder_provider() -> ResolvedProvider {
     let provider: super::provider_manager::Provider = serde_json::from_value(serde_json::json!({
         "id": "none", "name": "none", "base_url": "http://127.0.0.1:9", "api_key": "",
         "enabled": true, "api_format": "openai",

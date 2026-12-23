@@ -1,5 +1,5 @@
 ﻿use anyhow::{anyhow, Result};
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(any(not(feature = "devices"), target_os = "android", target_os = "ios"))]
 #[path = "no_input.rs"]
 mod enigo;
 use enigo::{Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};

@@ -393,6 +393,7 @@ impl ToolLoopExecutor {
             Ok(start) => start,
             Err(error) => return failed(format!("ToolScript could not start: {error:#}")),
         };
+        self.turn_writes.follow_job(&start.directory);
         if let Some(lease) = start.approval_host.take() {
             self.start_toolscript_approval_host(&start.directory, id, lease);
         }
@@ -951,8 +952,9 @@ impl ToolLoopExecutor {
                 &value,
             );
         }
+        let root = self.tool_root().to_owned();
         self.turn_writes
-            .observe_receipt(tool_name, tool_input, &value, &self.workspace_cwd);
+            .observe_receipt(tool_name, tool_input, &value, &root);
         if tool_name == "Browser" {
             if let Value::String(text) = value {
                 return (text, false);

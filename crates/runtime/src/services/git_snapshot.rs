@@ -110,6 +110,9 @@ pub(crate) fn read_boundary(conn: &rusqlite::Connection, id: &str) -> anyhow::Re
 }
 
 fn take_with_heading(cwd: &Path, heading: &str) -> Option<String> {
+    if let Some(status) = crate::remote_project::git_status(cwd) {
+        return status;
+    }
     if work_tree(cwd) {
         return Some(format!("{heading}\n{}", repository(cwd, MAX_STATUS_CHARS, 5, true)?));
     }

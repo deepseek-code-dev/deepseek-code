@@ -62,6 +62,9 @@ mod permission_check;
 mod questions;
 mod recommendation;
 mod recovery;
+mod remote;
+#[cfg(unix)]
+pub(crate) use remote::RemoteSession;
 mod rendering;
 mod setup;
 mod shell_cwd;
@@ -70,6 +73,7 @@ mod streaming;
 mod todo_reminder;
 mod turn;
 mod turn_writes;
+pub(super) use turn_writes::job_files;
 mod vault;
 mod web_fetch_batch;
 mod web_page;
@@ -283,6 +287,8 @@ pub struct ToolLoopExecutor {
     anthropic_client: AnthropicClient,
     openai_client: OpenAIClient,
     workspace_cwd: String,
+    /// Set when the workspace stands for a folder on another host.
+    remote: Option<crate::remote_project::Project>,
     /// Tool default only; never a project, configuration or permission root.
     fallback_cwd: Option<String>,
     mcp_registry: Option<Arc<McpToolRegistry>>,

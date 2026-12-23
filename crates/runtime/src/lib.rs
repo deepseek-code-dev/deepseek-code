@@ -49,6 +49,7 @@ pub mod ocr;
 #[cfg(feature = "desktop")]
 pub mod upload;
 pub mod project_instructions;
+pub mod remote_project;
 #[cfg(feature = "desktop")]
 pub mod ask_user;
 #[cfg(feature = "desktop")]

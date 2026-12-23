@@ -70,6 +70,7 @@ impl ToolLoopExecutor {
             event_tx,
             anthropic_client: AnthropicClient::new(),
             openai_client: OpenAIClient::new(),
+            remote: crate::remote_project::Project::of(std::path::Path::new(&workspace_cwd)),
             workspace_cwd,
             fallback_cwd: None,
             mcp_registry: None,

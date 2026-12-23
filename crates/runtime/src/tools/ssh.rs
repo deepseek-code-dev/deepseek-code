@@ -19,6 +19,7 @@ use super::database::find_on_path;
 use super::database::{optional_non_empty, require_non_empty};
 use super::ToolDefinition;
 
+pub(crate) mod dev;
 mod shared;
 
 pub(crate) const SSH_NAME: &str = "SSH";

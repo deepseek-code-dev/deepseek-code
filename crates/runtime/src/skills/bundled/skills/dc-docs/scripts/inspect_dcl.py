@@ -137,6 +137,34 @@ def max_consecutive_run(names, target="Bash"):
     return best
 
 
+def parse_since(text):
+    """An ISO time as epoch seconds; without an offset it is local time."""
+    try:
+        return datetime.fromisoformat(text.strip().replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        raise ValueError(f"--since expects an ISO time such as 2026-01-31T09:00, got {text!r}") from None
+
+
+def select_turns(conn, table, args):
+    """The session's own turns matching --last-turn, --turn or --since, oldest first."""
+    columns = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+    # A fork copies earlier turns, but didn't run them itself.
+    own = " WHERE source_turn_id IS NULL" if "source_turn_id" in columns else ""
+    turns = [dict(r) for r in conn.execute(f"SELECT id, started_at FROM {table}{own} ORDER BY started_at, rowid")]
+    if args.last_turn:
+        turns = turns[-1:]
+    elif args.turn:
+        turns = [t for t in turns if t["id"].startswith(args.turn)]
+        if len(turns) > 1:
+            raise ValueError(f"--turn {args.turn} matches {len(turns)} turns; use a longer ID")
+    else:
+        since = parse_since(args.since)
+        turns = [t for t in turns if parse_since(t["started_at"]) >= since]
+    if not turns:
+        raise ValueError("no turn matches the selection")
+    return turns
+
+
 def cmd_session(args):
     data_dir = resolve_data_dir(args.data_dir)
     target = Path(args.target).expanduser()
@@ -186,20 +214,35 @@ def cmd_session(args):
 
         reqs, tcs, msgs = [], [], []
         turns = []
+        selected = None
+        if args.last_turn or args.turn or args.since:
+            t_message_turns = resolve_table("message_turns")
+            if not t_turns or not t_message_turns:
+                raise ValueError("this session does not record which turn a message belongs to")
+            selected = select_turns(conn, t_turns, args)
+            conn.execute("CREATE TEMP TABLE selected_turns(id TEXT PRIMARY KEY)")
+            conn.executemany("INSERT INTO selected_turns VALUES (?)", [(t["id"],) for t in selected])
+            conn.execute(f"CREATE TEMP TABLE selected_messages AS SELECT message_id FROM {t_message_turns} "
+                         "WHERE turn_id IN (SELECT id FROM selected_turns)")
+
+        def only_selected(column, table="selected_messages", key="message_id", joiner="WHERE"):
+            return f" {joiner} {column} IN (SELECT {key} FROM {table})" if selected else ""
+
         if t_turns:
             columns = {r[1] for r in conn.execute(f"PRAGMA table_info({t_turns})")}
             if {"status", "elapsed_ms"} <= columns:
                 # A fork copies earlier turns, but didn't run them itself.
                 own = " WHERE source_turn_id IS NULL" if "source_turn_id" in columns else ""
-                turns = list(conn.execute(f"SELECT status, elapsed_ms FROM {t_turns}{own}"))
+                turns = list(conn.execute(f"SELECT status, elapsed_ms FROM {t_turns}{own}"
+                    + only_selected("id", "selected_turns", "id", "AND" if own else "WHERE")))
         nested = set()
         if t_origins:
             nested = {r[0] for r in conn.execute(f"SELECT tool_call_id FROM {t_origins} WHERE parent_tool_call_id IS NOT NULL")}
         if t_model_requests:
             request_columns = {r[1] for r in conn.execute(f"PRAGMA table_info({t_model_requests})")}
-            sql = f"SELECT * FROM {t_model_requests} ORDER BY rowid"
-            if "origin_session" in request_columns:
-                sql = f"SELECT * FROM {t_model_requests} WHERE origin_session IS NULL ORDER BY rowid"
+            own = " WHERE origin_session IS NULL" if "origin_session" in request_columns else ""
+            sql = (f"SELECT * FROM {t_model_requests}{own}"
+                   + only_selected("message_id", joiner="AND" if own else "WHERE") + " ORDER BY rowid")
             reqs = [dict(r) for r in conn.execute(sql)]
         # A request beside the conversation's own steps carries its kind.
         kinds = {}
@@ -210,15 +253,15 @@ def cmd_session(args):
                 except (ValueError, AttributeError):
                     pass
         if t_tool_calls:
-            sql = f"SELECT * FROM {t_tool_calls} ORDER BY rowid"
+            sql = f"SELECT * FROM {t_tool_calls}{only_selected('message_id')} ORDER BY rowid"
             if t_tool_call_timings:
                 sql = (f"SELECT tc.*, tt.duration_ms AS tc_duration_ms FROM {t_tool_calls} tc "
-                       f"LEFT JOIN {t_tool_call_timings} tt ON tc.id = tt.tool_call_id ORDER BY tc.rowid")
+                       f"LEFT JOIN {t_tool_call_timings} tt ON tc.id = tt.tool_call_id{only_selected('tc.message_id')} ORDER BY tc.rowid")
             tcs = [dict(r) for r in conn.execute(sql)]
         if t_messages:
             msgs = list(conn.execute(
                 f"SELECT rowid, id, role, created_at, length(content) AS len, "
-                f"substr(content, 1, 100) AS preview FROM {t_messages} ORDER BY rowid"
+                f"substr(content, 1, 100) AS preview FROM {t_messages}{only_selected('id')} ORDER BY rowid"
             ))
     finally:
         conn.close()
@@ -227,6 +270,7 @@ def cmd_session(args):
     have_tool_times = not ({"tool_calls", "tool_call_timings"} & missing)
     # The parent tool's duration already includes calls it made itself.
     top_level = [t for t in tcs if t.get("id") not in nested]
+    nested_calls = len(tcs) - len(top_level)
     tot_tc_ms = sum((t.get("tc_duration_ms") or 0) for t in top_level)
     elapsed = [t["elapsed_ms"] for t in turns if t["elapsed_ms"] is not None]
     # Keep the full request span (including idle gaps) separate from turn time.
@@ -287,8 +331,8 @@ def cmd_session(args):
 
     # Per-request tool call counts
     tc_counts = Counter()
-    single_bash_reqs = 0
-    single_bash_model_ms = 0
+    # Requests whose only call was this tool, and the model time they took.
+    alone = {"Bash": [0, 0], "TodoWrite": [0, 0]}
     for r in reqs:
         try:
             blocks = json.loads(r.get("response_blocks_json") or "[]")
@@ -296,9 +340,9 @@ def cmd_session(args):
             blocks = []
         names = [b.get("name") for b in blocks if isinstance(b, dict) and b.get("type") == "tool_call"]
         tc_counts[len(names)] += 1
-        if len(names) == 1 and names[0] == "Bash":
-            single_bash_reqs += 1
-            single_bash_model_ms += r.get("total_duration_ms") or 0
+        if len(names) == 1 and names[0] in alone:
+            alone[names[0]][0] += 1
+            alone[names[0]][1] += r.get("total_duration_ms") or 0
 
     tool_counts = Counter(t["name"] for t in tcs)
     tool_dur = defaultdict(int)
@@ -342,7 +386,7 @@ def cmd_session(args):
         "turn_statuses": dict(Counter(t["status"] for t in turns)),
         "side_requests": side_requests,
         "tool_calls": len(tcs),
-        "nested_tool_calls": len(tcs) - len(top_level) if t_origins else None,
+        "nested_tool_calls": nested_calls if t_origins else None,
         "models": dict(Counter(r.get("model") for r in reqs)),
         "efforts": dict(Counter(str(r.get("effort")) for r in reqs)),
         "timing": {
@@ -368,8 +412,10 @@ def cmd_session(args):
         "batching": {
             "tools_per_request": dict(tc_counts.most_common()),
             "single_tool_requests": tc_counts.get(1, 0),
-            "single_bash_requests": single_bash_reqs,
-            "single_bash_model_s": round(single_bash_model_ms / 1000.0, 1),
+            "single_bash_requests": alone["Bash"][0],
+            "single_bash_model_s": round(alone["Bash"][1] / 1000.0, 1),
+            "single_todo_requests": alone["TodoWrite"][0],
+            "single_todo_model_s": round(alone["TodoWrite"][1] / 1000.0, 1),
         },
         "tools": {
             name: {
@@ -383,6 +429,8 @@ def cmd_session(args):
         "bash": bash_stats,
     }
 
+    if selected:
+        report["selected_turns"] = selected
     if missing:
         report["missing_tables"] = sorted(missing)
 
@@ -394,6 +442,8 @@ def cmd_session(args):
     print(f"DB: {db_path}")
     if saved_cwd:
         print(f"Saved shell-cwd: {saved_cwd}")
+    if selected:
+        print("Selected turns: " + ", ".join(f"{t['id'][:8]} ({t['started_at']})" for t in selected))
     print(f"Models: {report['models']} | Efforts: {report['efforts']}")
     t = report["timing"]
     print(f"Main requests: {report['request_statuses']}")
@@ -428,7 +478,8 @@ def cmd_session(args):
     b = report["batching"]
     print(
         f"\nBatching: tools/req={b['tools_per_request']} | "
-        f"single-Bash reqs={b['single_bash_requests']}/{len(reqs)} ({b['single_bash_model_s']}s model time)"
+        f"single-Bash reqs={b['single_bash_requests']}/{len(reqs)} ({b['single_bash_model_s']}s model time) | "
+        f"TodoWrite-only reqs={b['single_todo_requests']} ({b['single_todo_model_s']}s model time)"
     )
 
     bs = report["bash"]
@@ -1072,6 +1123,11 @@ def main():
     p_sess = sub.add_parser("session", help="Audit a session.db for timings, cache hit rate, tools, and shell patterns")
     p_sess.add_argument("target", help="Session ID or path to session.db")
     p_sess.add_argument("--data-dir", help="Override DEEPSEEK_CODE_DATA_DIR")
+    scope = p_sess.add_mutually_exclusive_group()
+    scope.add_argument("--last-turn", action="store_true", help="Only the last turn")
+    scope.add_argument("--turn", metavar="ID", help="Only the turn with this ID or unique ID prefix")
+    scope.add_argument("--since", metavar="TIME",
+                       help="Only turns started at or after this ISO time (local time without an offset), e.g. after a restart")
     p_sess.add_argument("--top", type=int, default=10, help="Show top N slowest tool calls (default 10)")
     p_sess.add_argument("--show-messages", action="store_true", help="List user/assistant messages")
     p_sess.add_argument("--show-bash", type=int, default=0, help="Show last N Bash commands")

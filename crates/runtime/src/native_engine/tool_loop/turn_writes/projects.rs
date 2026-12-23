@@ -248,11 +248,11 @@ mod tests {
             writes.observe_receipt("Read", &input, &json!({"is_error":true}), cwd);
             writes.observe_receipt("Edit", &input, &json!({"success":false}), cwd);
             writes.observe_receipt("Bash", &input, &json!({"success":true}), cwd);
-            assert_empty(writes.reminders(None));
+            assert_empty(writes.reminders(None, "root"));
             let batch = json!({"files":[{"file_path":local,"ok":true},
                 {"file_path":ignored,"ok":false},{"file_path":file,"ok":true}]});
             writes.observe_receipt("Read", &Value::Null, &batch, cwd);
-            let first = writes.reminders(None);
+            let first = writes.reminders(None, "root");
             assert!(first.receipt.is_none());
             let first = first.index.unwrap();
             assert!(first.contains("foreign: symptom"));
@@ -266,22 +266,22 @@ mod tests {
                 assert!(!first.contains(text), "{first}");
             }
             writes.observe_receipt("Read", &input, &json!({"content":""}), cwd);
-            assert_empty(writes.reminders(None));
+            assert_empty(writes.reminders(None, "root"));
             let result = json!({"success":true,"file_change":{"path":file}});
             writes.observe_receipt("Edit", &input, &result, cwd);
-            let second = writes.reminders(None);
+            let second = writes.reminders(None, "root");
             assert!(second.index.is_none());
             let second = second.receipt.unwrap();
             assert!(second.contains("save new Experience") && !second.contains("foreign:"));
             writes.observe_receipt("Write", &input, &result, cwd);
-            assert_empty(writes.reminders(None));
-            let restored = writes.reminders(Some("cut"));
+            assert_empty(writes.reminders(None, "root"));
+            let restored = writes.reminders(Some("cut"), "root");
             let receipt = restored.receipt.unwrap();
             assert!(receipt.contains("save new Experience") && !receipt.contains("foreign:"));
             assert!(restored.index.unwrap().contains("foreign:"));
-            assert_empty(writes.reminders(Some("cut")));
+            assert_empty(writes.reminders(Some("cut"), "root"));
             writes.reset();
-            assert_empty(writes.reminders(None));
+            assert_empty(writes.reminders(None, "root"));
         });
     }
 
@@ -373,7 +373,7 @@ mod tests {
                 &result,
                 root.path().to_str().unwrap(),
             );
-            let reminders = writes.reminders(None);
+            let reminders = writes.reminders(None, "root");
             let receipt = reminders.receipt.unwrap();
             assert_eq!(receipt.matches("save new Experience").count(), 2);
             assert!(!receipt.contains("symptom"));

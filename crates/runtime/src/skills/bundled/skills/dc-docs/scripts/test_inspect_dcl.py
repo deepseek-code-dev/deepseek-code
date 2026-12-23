@@ -302,6 +302,48 @@ class ReplayTests(unittest.TestCase):
             self.assertIn("execution=2.3s", text)
             self.assertIn("1 nested", text)
 
+    def test_turn_selection_limits_every_figure(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = Path(d) / "session.db"
+            conn = sqlite3.connect(str(db))
+            with conn:
+                conn.executescript('''
+                    CREATE TABLE execution_turns(id TEXT, started_at TEXT, status TEXT, elapsed_ms INTEGER, source_turn_id TEXT);
+                    INSERT INTO execution_turns VALUES ('aa1','2026-01-01T08:00:00.123456789+00:00','completed',5000,NULL),
+                        ('aa2','2026-01-01T09:00:00+00:00','completed',2000,NULL),
+                        ('bb1','2026-01-01T10:00:00+00:00','completed',9000,'inherited');
+                    CREATE TABLE message_turns(message_id TEXT, turn_id TEXT);
+                    INSERT INTO message_turns VALUES ('m1','aa1'),('m2','aa2');
+                    CREATE TABLE messages(id TEXT, role TEXT, content TEXT, created_at TEXT);
+                    INSERT INTO messages VALUES ('m1','assistant','old',''),('m2','assistant','new','');
+                    CREATE TABLE model_requests(id TEXT, message_id TEXT, total_duration_ms INTEGER, input_tokens INTEGER,
+                        response_blocks_json TEXT, origin_session TEXT);
+                    INSERT INTO model_requests VALUES ('r1','m1',4000,100,'[]',NULL),
+                        ('r2','m2',1500,30,'[{"type":"tool_call","name":"TodoWrite"}]',NULL);
+                    CREATE TABLE tool_calls(id TEXT, message_id TEXT, name TEXT, input TEXT, output TEXT, is_error INTEGER);
+                    INSERT INTO tool_calls VALUES ('a','m1','Bash','{}','{}',1),('b','m2','TodoWrite','{}','{}',0);
+                    CREATE TABLE tool_call_timings(tool_call_id TEXT, duration_ms INTEGER);
+                    INSERT INTO tool_call_timings VALUES ('a',800),('b',100);
+                ''')
+            conn.close()
+            for scope in (["--last-turn"], ["--turn", "aa2"], ["--since", "2026-01-01T08:30:00Z"]):
+                result = run_cli("session", db, "--json", *scope)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                summary = json.loads(result.stdout)
+                self.assertEqual([t["id"] for t in summary["selected_turns"]], ["aa2"])
+                self.assertEqual((summary["messages"], summary["model_requests"]), (1, 1))
+                self.assertEqual(summary["tokens"]["input"], 30)
+                self.assertEqual(summary["timing"]["turn_total_s"], 2.0)
+                self.assertEqual(list(summary["tools"]), ["TodoWrite"])
+                self.assertEqual(summary["batching"]["single_todo_requests"], 1)
+                self.assertEqual(summary["batching"]["single_todo_model_s"], 1.5)
+            whole = json.loads(run_cli("session", db, "--json").stdout)
+            self.assertEqual((whole["model_requests"], whole["tool_calls"]), (2, 2))
+            self.assertNotIn("selected_turns", whole)
+            self.assertIn("aa2", run_cli("session", db, "--last-turn").stdout)
+            for scope in (["--turn", "aa"], ["--turn", "zz"], ["--since", "soon"], ["--since", "2027-01-01"]):
+                self.assertNotEqual(run_cli("session", db, *scope).returncode, 0, scope)
+
     def test_side_requests_stay_out_of_the_main_figures(self):
         with tempfile.TemporaryDirectory() as d:
             db = Path(d) / "session.db"

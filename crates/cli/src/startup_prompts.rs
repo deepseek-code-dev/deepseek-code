@@ -59,7 +59,7 @@ pub fn confirm(data_dir: &Path, folder: &Path, bypass: bool, full_access: bool) 
     if !trusted(&answers, &folder) && !bypass {
         let body = format!(
             "{}\n\nQuick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from your team). If not, take a moment to review what's in this folder first.\n\nDeepSeek Code will be able to read, edit, and execute files here.",
-            folder.display()
+            deepseek_code_core::remote_project::display(&folder)
         );
         if !choose("Accessing workspace:", &body, "Yes, I trust this folder")? {
             bail!("Folder not trusted; nothing was changed.");

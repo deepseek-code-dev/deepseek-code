@@ -1,0 +1,693 @@
+//! The local end: one connection per host and process. It starts the agent
+//! (copying it first when the host does not have this build), sends calls and
+//! connects again after a failure. A call is identified by its ID, so a
+//! repeated send attaches to the running call and never runs it twice.
+use super::{
+    protocol::{Call, Event, Request, Work, READY},
+    Project,
+};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use base64::Engine as _;
+use serde::Deserialize;
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    io::Write as _,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, LazyLock, Mutex,
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader},
+    sync::{mpsc, oneshot, Notify},
+};
+
+/// A different build for the host, such as one for another architecture.
+const BINARY_ENV: &str = "DEEPSEEK_CODE_REMOTE_BINARY";
+const START_TIMEOUT: Duration = Duration::from_secs(45);
+/// A call that never reached the host fails after this long without one.
+const UNSENT_LIMIT: Duration = Duration::from_secs(60);
+
+type Reply = std::result::Result<Value, String>;
+
+struct Pending {
+    call: Call,
+    /// Written to a connection at least once: it may be running.
+    sent: bool,
+    since: Instant,
+    reply: oneshot::Sender<Reply>,
+    logs: Option<[std::fs::File; 2]>,
+}
+
+#[derive(Default)]
+struct State {
+    pending: HashMap<String, Pending>,
+    instance: Option<String>,
+    home: Option<String>,
+}
+
+struct Client {
+    data_dir: PathBuf,
+    target: String,
+    id: String,
+    state: Mutex<State>,
+    wake: Notify,
+    outbox: mpsc::UnboundedSender<Request>,
+}
+
+static CLIENTS: LazyLock<Mutex<HashMap<(PathBuf, String), Arc<Client>>>> =
+    LazyLock::new(Default::default);
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn client(data_dir: &Path, target: &str) -> Arc<Client> {
+    let mut clients = lock(&CLIENTS);
+    let key = (data_dir.to_path_buf(), target.to_owned());
+    if let Some(client) = clients.get(&key).filter(|client| !client.outbox.is_closed()) {
+        return client.clone();
+    }
+    let (outbox, requests) = mpsc::unbounded_channel();
+    let client = Arc::new(Client {
+        data_dir: data_dir.to_path_buf(),
+        target: target.to_owned(),
+        id: uuid::Uuid::new_v4().to_string(),
+        state: Default::default(),
+        wake: Notify::new(),
+        outbox,
+    });
+    tokio::spawn(drive(client.clone(), requests));
+    clients.insert(key, client.clone());
+    client
+}
+
+/// Stops the remote call when its local future is dropped, as an interrupted
+/// turn or a stopped task does.
+struct Cancel<'a> {
+    client: &'a Client,
+    id: String,
+}
+
+impl Drop for Cancel<'_> {
+    fn drop(&mut self) {
+        let waiting = lock(&self.client.state).pending.remove(&self.id);
+        if waiting.is_some_and(|pending| pending.sent) {
+            let _ = self.client.outbox.send(Request::Cancel { id: self.id.clone() });
+        }
+    }
+}
+
+/// Runs one call on the project's host and waits for its result. `logs`
+/// receives stdout and stderr while a command runs.
+pub(crate) async fn call(
+    project: &Project,
+    session: Option<&str>,
+    work: Work,
+    logs: Option<[std::fs::File; 2]>,
+) -> Result<Value> {
+    let data_dir = crate::runtime::resolve_default_data_dir()?;
+    request(&data_dir, &project.target, &project.root, session, work, logs).await
+}
+
+async fn request(
+    data_dir: &Path,
+    target: &str,
+    root: &str,
+    session: Option<&str>,
+    work: Work,
+    logs: Option<[std::fs::File; 2]>,
+) -> Result<Value> {
+    let client = client(data_dir, target);
+    let id = uuid::Uuid::new_v4().to_string();
+    let (reply, result) = oneshot::channel();
+    let call = Call {
+        id: id.clone(),
+        session: session.unwrap_or_default().to_owned(),
+        root: root.to_owned(),
+        work,
+        received: [0; 2],
+    };
+    lock(&client.state).pending.insert(
+        id.clone(),
+        Pending { call, sent: false, since: Instant::now(), reply, logs },
+    );
+    let _cancel = Cancel { client: &client, id };
+    client.wake.notify_one();
+    result
+        .await
+        .map_err(|_| anyhow!("The connection to {target} was closed"))?
+        .map_err(|error| anyhow!(error))
+}
+
+fn fail(client: &Client, message: &str, which: impl Fn(&Pending) -> bool) {
+    let mut state = lock(&client.state);
+    let ids: Vec<_> = state
+        .pending
+        .iter()
+        .filter(|(_, pending)| which(pending))
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in ids {
+        if let Some(pending) = state.pending.remove(&id) {
+            let _ = pending.reply.send(Err(message.to_owned()));
+        }
+    }
+}
+
+async fn drive(client: Arc<Client>, mut requests: mpsc::UnboundedReceiver<Request>) {
+    let mut delay = Duration::from_secs(1);
+    loop {
+        while lock(&client.state).pending.is_empty() {
+            client.wake.notified().await;
+            // Nothing is running, so older cancellations have no subject.
+            while requests.try_recv().is_ok() {}
+        }
+        let mut failure = match connect(&client).await {
+            Ok(mut link) => {
+                delay = Duration::from_secs(1);
+                match serve(&client, &mut link, &mut requests).await {
+                    Ok(()) => "The SSH connection closed".to_owned(),
+                    Err(error) => format!("{error:#}"),
+                }
+            }
+            Err(error) => {
+                let message = format!("Cannot use the remote host {}: {error:#}", client.target);
+                // Without an earlier connection this is a wrong host, login or
+                // folder, not an interruption: report it at once.
+                if lock(&client.state).instance.is_none() {
+                    fail(&client, &message, |_| true);
+                }
+                message
+            }
+        };
+        failure.push_str(". The call did not start on the remote host");
+        fail(&client, &failure, |pending| {
+            !pending.sent && pending.since.elapsed() >= UNSENT_LIMIT
+        });
+        if !lock(&client.state).pending.is_empty() {
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(15));
+        }
+    }
+}
+
+struct Link {
+    /// Killed when dropped, which ends the relay but not the agent.
+    child: tokio::process::Child,
+    input: tokio::process::ChildStdin,
+    output: BufReader<tokio::process::ChildStdout>,
+}
+
+async fn send(link: &mut Link, request: &Request) -> Result<()> {
+    let mut line = serde_json::to_vec(request)?;
+    line.push(b'\n');
+    link.input.write_all(&line).await?;
+    link.input.flush().await?;
+    Ok(())
+}
+
+async fn next_line(link: &mut Link, line: &mut Vec<u8>) -> Result<bool> {
+    // `read_until` keeps what it read when the select below drops it.
+    Ok(link.output.read_until(b'\n', line).await? > 0 && line.ends_with(b"\n"))
+}
+
+async fn connect(client: &Client) -> Result<Link> {
+    let host = crate::tools::ssh::dev::Host::open(&client.data_dir, &client.target)?;
+    let binary = Binary::find(&client.data_dir).await?;
+    let mut link = match start(&host, &binary).await? {
+        Started::Ready(link) => link,
+        Started::Missing(platform) => {
+            upload(&client.data_dir, &host, &binary, &platform).await?;
+            match start(&host, &binary).await? {
+                Started::Ready(link) => link,
+                Started::Missing(_) => bail!("The agent is missing after it was copied"),
+            }
+        }
+    };
+    send(&mut link, &Request::Hello { client: client.id.clone() }).await?;
+    let mut line = Vec::new();
+    let hello = tokio::time::timeout(START_TIMEOUT, next_line(&mut link, &mut line)).await;
+    ensure!(hello.is_ok_and(|read| read.unwrap_or(false)), "The agent did not answer");
+    let Event::Hello { instance, home } = serde_json::from_slice(&line)? else {
+        bail!("The agent sent an unexpected answer");
+    };
+    let restarted = {
+        let mut state = lock(&client.state);
+        state.home = Some(home);
+        let previous = state.instance.replace(instance.clone());
+        previous.is_some_and(|previous| previous != instance)
+    };
+    if restarted {
+        fail(
+            client,
+            "The remote agent restarted while this call was running, so its outcome is unknown. Check the actual state on the remote host before you repeat it.",
+            |pending| pending.sent,
+        );
+    }
+    Ok(link)
+}
+
+/// Sends the calls that wait, then exchanges frames until the link fails.
+async fn serve(
+    client: &Client,
+    link: &mut Link,
+    requests: &mut mpsc::UnboundedReceiver<Request>,
+) -> Result<()> {
+    let mut attached = std::collections::HashSet::new();
+    let mut line = Vec::new();
+    loop {
+        let calls: Vec<Call> = lock(&client.state)
+            .pending
+            .values_mut()
+            .filter(|pending| !attached.contains(&pending.call.id))
+            .map(|pending| {
+                pending.sent = true;
+                pending.call.clone()
+            })
+            .collect();
+        for call in calls {
+            attached.insert(call.id.clone());
+            send(link, &Request::Call(Box::new(call))).await?;
+        }
+        tokio::select! {
+            () = client.wake.notified() => {}
+            request = requests.recv() => match request {
+                Some(request) => send(link, &request).await?,
+                None => return Ok(()),
+            },
+            read = next_line(link, &mut line) => {
+                if !read? {
+                    let _ = link.child.start_kill();
+                    return Ok(());
+                }
+                let event = serde_json::from_slice(&line).context("Reading the agent's answer")?;
+                line.clear();
+                receive(client, event)?;
+            }
+        }
+    }
+}
+
+fn receive(client: &Client, event: Event) -> Result<()> {
+    match event {
+        Event::Hello { .. } => {}
+        Event::Output { id, stream, at, data } => {
+            let data = base64::engine::general_purpose::STANDARD.decode(data)?;
+            let mut state = lock(&client.state);
+            if let Some(pending) = state.pending.get_mut(&id) {
+                let received = pending.call.received.get_mut(stream).context("Unknown stream")?;
+                // A reconnect can repeat bytes that had already arrived.
+                let known = received.saturating_sub(at) as usize;
+                if at <= *received && known < data.len() {
+                    if let Some(logs) = &mut pending.logs {
+                        logs[stream].write_all(&data[known..])?;
+                    }
+                    *received += (data.len() - known) as u64;
+                }
+            }
+        }
+        Event::Done { id, result } => {
+            let pending = lock(&client.state).pending.remove(&id);
+            let _ = client.outbox.send(Request::Ack { id });
+            if let Some(mut pending) = pending {
+                if let Some(logs) = &mut pending.logs {
+                    complete_logs(logs, pending.call.received, &result);
+                }
+                let _ = pending.reply.send(result);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Output written while the connection was down can be missing from the logs
+/// when the command ended before it came back. The result still has the text.
+fn complete_logs(logs: &mut [std::fs::File; 2], received: [u64; 2], result: &Reply) {
+    let parsed;
+    let value = match result {
+        Ok(value) => value,
+        Err(text) => {
+            parsed = serde_json::from_str(text).unwrap_or(Value::Null);
+            &parsed
+        }
+    };
+    for (stream, key) in ["stdout", "stderr"].into_iter().enumerate() {
+        let text = value[key].as_str().unwrap_or_default();
+        if (received[stream] as usize) < text.len() {
+            use std::io::Seek as _;
+            let log = &mut logs[stream];
+            let written = log
+                .set_len(0)
+                .and_then(|()| log.rewind())
+                .and_then(|()| log.write_all(text.as_bytes()));
+            if let Err(error) = written {
+                tracing::warn!(%error, "Completing the log of a remote command");
+            }
+        }
+    }
+}
+
+/// The executable to run on the host, named by its content there.
+struct Binary {
+    path: PathBuf,
+    sha256: String,
+}
+
+impl Binary {
+    async fn find(data_dir: &Path) -> Result<Self> {
+        let cache = data_dir.join("cache/remote-agent.json");
+        tokio::task::spawn_blocking(move || {
+            let path = match std::env::var_os(BINARY_ENV) {
+                Some(path) => PathBuf::from(path),
+                // The running file, even after an update replaced it.
+                None if cfg!(target_os = "linux") => "/proc/self/exe".into(),
+                None => std::env::current_exe()?,
+            };
+            let meta = path
+                .metadata()
+                .with_context(|| format!("Reading the agent {}", path.display()))?;
+            let stamp = (
+                path.canonicalize().unwrap_or_else(|_| path.clone()),
+                meta.len(),
+                meta.modified()?
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_nanos()
+                    .to_string(),
+            );
+            type Saved = ((PathBuf, u64, String), String);
+            let saved = std::fs::read(&cache)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Saved>(&bytes).ok());
+            if let Some((_, sha256)) = saved.filter(|(known, _)| *known == stamp) {
+                return Ok(Self { path, sha256 });
+            }
+            use sha2::{Digest, Sha256};
+            let mut digest = Sha256::new();
+            std::io::copy(&mut std::fs::File::open(&path)?, &mut digest)?;
+            let sha256 = format!("{:x}", digest.finalize());
+            if let Some(parent) = cache.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&cache, serde_json::to_vec(&(stamp, &sha256))?)?;
+            Ok(Self { path, sha256 })
+        })
+        .await?
+    }
+
+    /// Expanded by the remote shell, inside double quotes.
+    fn directory(&self) -> String {
+        format!("$HOME/.deepseek-code/remote-agent/{}", &self.sha256[..16])
+    }
+}
+
+/// Runs a POSIX script whatever the user's login shell is.
+fn script(text: &str) -> String {
+    format!("exec sh -c '{}'", text.replace('\'', r"'\''"))
+}
+
+enum Started {
+    Ready(Link),
+    Missing(String),
+}
+
+const MISSING: &str = "DEEPSEEK-CODE-REMOTE-AGENT MISSING ";
+
+async fn start(host: &crate::tools::ssh::dev::Host, binary: &Binary) -> Result<Started> {
+    // A login shell gives commands the PATH the user has after logging in. An
+    // installed dcl that speaks this protocol saves the copy; older versions
+    // reject the option without doing anything.
+    let command = script(&format!(
+        r#"d="{}"; if [ ! -x "$d/dcl" ]; then i=$("${{SHELL:-/bin/sh}}" -lc "command -v dcl" 2>/dev/null | tail -n 1); if [ -n "$i" ] && "$i" remote-agent --check </dev/null 2>/dev/null | grep -qx "{READY}"; then DC_REMOTE_AGENT=$i; else echo "{MISSING}$(uname -sm)"; exit 0; fi; else DC_REMOTE_AGENT=$d/dcl; fi; export DC_REMOTE_AGENT; exec "${{SHELL:-/bin/sh}}" -lc "exec \"\$DC_REMOTE_AGENT\" remote-agent""#,
+        binary.directory()
+    ));
+    let mut child = host
+        .command(&command)
+        .await?
+        .stdin(Stdio::piped())
+        .spawn()
+        .context("Starting the ssh client")?;
+    let mut link = Link {
+        input: child.stdin.take().context("SSH input")?,
+        output: BufReader::new(child.stdout.take().context("SSH output")?),
+        child,
+    };
+    let ready = tokio::time::timeout(START_TIMEOUT, async {
+        let mut line = Vec::new();
+        while next_line(&mut link, &mut line).await? {
+            let text = String::from_utf8_lossy(&line).trim().to_owned();
+            if text == READY {
+                return Ok(Some(None));
+            }
+            if let Some(platform) = text.strip_prefix(MISSING.trim_end()) {
+                return Ok(Some(Some(platform.trim().to_owned())));
+            }
+            line.clear();
+        }
+        anyhow::Ok(None)
+    })
+    .await
+    .context("The agent did not start in time")??;
+    match ready {
+        Some(None) => {
+            // An unread pipe would block a chatty relay.
+            if let Some(mut errors) = link.child.stderr.take() {
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut errors, &mut tokio::io::sink()).await;
+                });
+            }
+            Ok(Started::Ready(link))
+        }
+        Some(Some(platform)) => Ok(Started::Missing(platform)),
+        None => {
+            let mut text = String::new();
+            if let Some(errors) = link.child.stderr.take() {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    errors.take(16 * 1024).read_to_string(&mut text),
+                )
+                .await;
+            }
+            bail!("The agent could not start: {}", text.trim())
+        }
+    }
+}
+
+fn local_platform() -> String {
+    let system = match std::env::consts::OS {
+        "linux" => "Linux",
+        "macos" => "Darwin",
+        other => other,
+    };
+    let machine = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "arm64",
+        (_, arch) => arch,
+    };
+    format!("{system} {machine}")
+}
+
+/// Bytes sent and the total while an agent is copied to a host.
+static COPIED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// How far the copy of the agent is, or `None` when none is running.
+pub fn copy_progress() -> Option<(u64, u64)> {
+    let total = COPIED[1].load(Ordering::Acquire);
+    (total > 0).then(|| (COPIED[0].load(Ordering::Acquire), total))
+}
+
+struct Copying;
+
+impl Drop for Copying {
+    fn drop(&mut self) {
+        COPIED[1].store(0, Ordering::Release);
+    }
+}
+
+/// Runs a short command on the host and returns its output.
+async fn run(
+    host: &crate::tools::ssh::dev::Host,
+    text: &str,
+    input: Option<(tokio::fs::File, u64)>,
+) -> Result<String> {
+    let mut child = host
+        .command(&script(text))
+        .await?
+        .stdin(Stdio::piped())
+        .spawn()
+        .context("Starting the ssh client")?;
+    let mut pipe = child.stdin.take().context("SSH input")?;
+    let write = async move {
+        let Some((mut file, mut at)) = input else {
+            return;
+        };
+        let mut chunk = vec![0; 32 * 1024];
+        // A failed command closes the pipe; its own message says why.
+        while let Ok(read @ 1..) = file.read(&mut chunk).await {
+            if pipe.write_all(&chunk[..read]).await.is_err() {
+                return;
+            }
+            at += read as u64;
+            COPIED[0].store(at, Ordering::Release);
+        }
+        let _ = pipe.shutdown().await;
+    };
+    let (_, output) = tokio::join!(write, child.wait_with_output());
+    let output = output?;
+    ensure!(
+        output.status.success(),
+        "Copying the agent to the host failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Copies the agent through the login; the host downloads nothing. The packed
+/// file grows on the host, so a copy that was cut off continues where it
+/// stopped, also in a later run. Slow links make this the common case.
+async fn upload(
+    data_dir: &Path,
+    host: &crate::tools::ssh::dev::Host,
+    binary: &Binary,
+    platform: &str,
+) -> Result<()> {
+    ensure!(
+        std::env::var_os(BINARY_ENV).is_some() || platform == local_platform(),
+        "The host is {platform} and this computer is {}. Install dcl {} on the host, or set {BINARY_ENV} to a dcl executable for it.",
+        local_platform(),
+        env!("CARGO_PKG_VERSION")
+    );
+    let (path, packed) = (
+        binary.path.clone(),
+        data_dir.join(format!("cache/remote-agent-{}.gz", &binary.sha256[..16])),
+    );
+    let (_lease, packed, total) = tokio::task::spawn_blocking(move || {
+        // Two local processes must not append to the same remote file.
+        let lease = std::fs::File::create(packed.with_extension("lock"))?;
+        lease.lock()?;
+        if !packed.is_file() {
+            let part = packed.with_extension("part");
+            let mut packer = flate2::write::GzEncoder::new(
+                std::fs::File::create(&part)?,
+                flate2::Compression::best(),
+            );
+            std::io::copy(&mut std::fs::File::open(path)?, &mut packer)?;
+            packer.finish()?.sync_all()?;
+            std::fs::rename(part, &packed)?;
+        }
+        let total = packed.metadata()?.len();
+        anyhow::Ok((lease, packed, total))
+    })
+    .await??;
+    let directory = binary.directory();
+    let _copying = Copying;
+    let mut last = None;
+    loop {
+        let known = run(
+            host,
+            &format!(r#"umask 077; d="{directory}"; mkdir -p "$d" && if [ -x "$d/dcl" ]; then echo "SIZE done"; else touch "$d/dcl.gz" && echo "SIZE $(wc -c <"$d/dcl.gz")"; fi"#),
+            None,
+        )
+        .await?;
+        let size = known
+            .lines()
+            .find_map(|line| line.strip_prefix("SIZE "))
+            .context("The host did not answer")?
+            .trim();
+        if size == "done" {
+            break;
+        }
+        let at: u64 = size.parse().context("The host reported no size")?;
+        if at >= total {
+            break;
+        }
+        // Repeating is only useful while it makes progress.
+        ensure!(last != Some(at), "Copying the agent to the host made no progress");
+        last = Some(at);
+        COPIED[0].store(at, Ordering::Release);
+        COPIED[1].store(total, Ordering::Release);
+        let mut file = tokio::fs::File::open(&packed).await?;
+        file.seek(std::io::SeekFrom::Start(at)).await?;
+        let sent = run(host, &format!(r#"cat >>"{directory}/dcl.gz""#), Some((file, at))).await;
+        if let Err(error) = sent {
+            tracing::warn!(%error, "Copying the agent was interrupted");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+    // `mv` makes the file appear whole, so a parallel start never runs half.
+    let finished = run(
+        host,
+        &format!(
+            r#"d="{directory}"; [ -x "$d/dcl" ] && exit 0; t="$d/unpacked.$$"; gzip -dc "$d/dcl.gz" >"$t" && s=$( (sha256sum "$t" 2>/dev/null || shasum -a 256 "$t") | cut -c1-64) && [ "$s" = "{}" ] && chmod 700 "$t" && mv "$t" "$d/dcl"; r=$?; rm -f "$t" "$d/dcl.gz"; [ $r = 0 ] || echo "The copied file is damaged; try again" >&2; exit $r"#,
+            binary.sha256
+        ),
+        None,
+    )
+    .await;
+    if finished.is_ok() {
+        let _ = std::fs::remove_file(&packed);
+    }
+    finished.map(drop)
+}
+
+/// Connects to a host, installing the agent when needed; returns the home
+/// directory there.
+pub async fn prepare(data_dir: &Path, target: &str) -> Result<String> {
+    browse(data_dir, target, "/").await?;
+    lock(&client(data_dir, target).state)
+        .home
+        .clone()
+        .context("The agent reported no home directory")
+}
+
+/// One folder on the host and what it contains.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Folder {
+    /// The canonical absolute path.
+    pub path: String,
+    /// Names of its folders, sorted.
+    pub folders: Vec<String>,
+}
+
+pub async fn browse(data_dir: &Path, target: &str, folder: &str) -> Result<Folder> {
+    let value = request(data_dir, target, folder, None, Work::Folders, None).await?;
+    Ok(serde_json::from_value(value)?)
+}
+
+/// The key fingerprints of a host that was never logged in to; `None` when
+/// the host is known.
+pub async fn unknown_host_key(data_dir: &Path, target: &str) -> Result<Option<String>> {
+    crate::tools::ssh::dev::unknown_key(data_dir, target).await
+}
+
+/// Runs a command the user typed. `None` when the workspace is local.
+pub async fn user_command(
+    workspace: &Path,
+    session: &str,
+    command: &str,
+    logs: [std::fs::File; 2],
+) -> Option<Result<Option<i32>>> {
+    let project = Project::of(workspace)?;
+    let work = Work::Tool {
+        name: "Bash".into(),
+        input: serde_json::json!({ "command": command }),
+        mode: crate::services::session_permission_mode::name(
+            crate::permissions::PermissionMode::BypassPermissions,
+        )
+        .into(),
+        approved: true,
+    };
+    Some(match call(&project, Some(session), work, Some(logs)).await {
+        Ok(value) => Ok(value["exit_code"].as_i64().map(|code| code as i32)),
+        // A command that failed reports its result as text.
+        Err(error) => match serde_json::from_str::<Value>(&error.to_string()) {
+            Ok(value) if value["exit_code"].is_i64() => {
+                Ok(value["exit_code"].as_i64().map(|code| code as i32))
+            }
+            _ => Err(error),
+        },
+    })
+}

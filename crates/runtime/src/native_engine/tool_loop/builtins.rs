@@ -605,6 +605,9 @@ impl ToolLoopExecutor {
         cwd: &str,
         approved: bool,
     ) -> Result<Value> {
+        if let Some(project) = self.remote_for(tool_name, tool_input) {
+            return Box::pin(self.run_remote(project, tool_name, tool_input, approved)).await;
+        }
         if tool_name == "Browser" {
             let root = self.search_config_path.as_deref()
                 .and_then(crate::data_layout::data_root_of)

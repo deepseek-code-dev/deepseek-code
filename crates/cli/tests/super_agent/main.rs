@@ -14,6 +14,7 @@ mod super_agent_router;
 mod super_agent_watcher;
 mod teams;
 mod toolscript_history;
+mod toolscript_receipts;
 mod toolscript_super_agent;
 
 /// These host fixtures drive the orchestrator themselves, without a Router

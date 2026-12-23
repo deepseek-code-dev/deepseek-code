@@ -17,6 +17,8 @@ use crate::services::local_coordination::process_identity::{
 };
 #[path = "shell_notifications.rs"]
 mod notifications;
+mod remote;
+pub(crate) use remote::{relayed, Relay, RemoteShell};
 pub use notifications::{
     collect_completed, collect_finished, notification_summary, Finished, NOTIFICATION_START,
 };
@@ -1165,6 +1167,7 @@ where
     } else {
         (AbortOnDrop(None), Some(move || spawn_runner(logs)))
     };
+    let relay = remote::relay();
     let reason = loop {
         let Some(timeout) = timeout else {
             break Reason::Background;
@@ -1173,11 +1176,18 @@ where
         tokio::select! {
             result = handle => {
                 running.0 = None;
+                if let Some(relay) = &relay {
+                    relay.pump(&directory);
+                }
                 let _ = std::fs::remove_dir_all(&directory);
                 let completed = result.context("Shell task stopped")??;
                 return Ok(Ok(completed));
             }
             _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                if let Some(relay) = &relay {
+                    relay.pump(&directory);
+                    continue;
+                }
                 let requested = std::fs::metadata(&signal)
                     .and_then(|metadata| metadata.modified())
                     .is_ok_and(|time| time >= started);
