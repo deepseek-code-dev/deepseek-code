@@ -66,6 +66,8 @@ cargo check --locked -p deepseek-code-desktop --all-targets
 
 Windows 调试构建需要较大的栈：工具调用会嵌套很深的 future，主线程默认栈（Windows 约 1 MB）会在轮次中途溢出，进程直接以 `0xc00000fd` 退出，本轮什么都不会报告。CLI 现在把主运行时放在 16 MiB 栈的线程上，直接启动构建产物或跑 ConPTY 验收不再需要额外设置 `RUST_MIN_STACK`；`cargo test` 仍由 `.cargo/config.toml` 设置该变量。集成测试的临时工作区应放在没有祖先项目说明文件的独立目录，避免用户目录中的配置或说明污染本地 fixture；只在测试进程中设置 `TEMP` / `TMP`，不要修改系统环境变量。
 
+Linux 下若临时工作区在仓库的 `temp/` 内，用 `root=$(mktemp -d "$(pwd -P)/temp/fixture.XXXXXX")` 创建独立目录，仅给编译好的测试进程设置 `HOME="$root" TMPDIR="$root" GIT_CEILING_DIRECTORIES="$root"`。单设 Git 上界不会阻止加载祖先目录的 `AGENTS.md`。用 `compaction` 的 `--exact mid_turn_auto_compact::anthropic_summary_failure_preserves_the_entire_unseen_parallel_batch` 验证：11 次并行 Read 后模拟摘要返回 400，第二次主请求仍应带有首个大结果，不能用清除标记替代。不要放宽 62,000 的窗口或降低测试数据量来绕过容量检查。
+
 在 dcl 的后台任务或 Worker 内部执行测试时，测试进程会继承 `DEEPSEEK_CODE_BACKGROUND_CONTROL` 和 `DEEPSEEK_CODE_BACKGROUND_JOB`。这两个变量会让新建的临时会话被判定为“不属于该控制通道”，大量与会话、委派、目标相关的测试因此失败并报 `Background control channel does not own this session`。只在这条测试命令的子进程中清除它们，例如 `env -u DEEPSEEK_CODE_BACKGROUND_CONTROL -u DEEPSEEK_CODE_BACKGROUND_JOB cargo test ...`，不要修改系统环境或正在运行的任务。出现这个错误时先按本段处理，再判断是否真的有回归。
 
 内置工具执行路径改动后，运行 `env -u RUST_MIN_STACK -u DEEPSEEK_CODE_SANDBOX_MODE cargo test --locked -p deepseek-code-runtime --lib -- coaching`。确认 `bash_coaching_is_a_separate_reminder_on_both_protocols` 在仓库默认的 16 MiB 栈上跑完两个协议，不能通过增大测试栈避开溢出。
