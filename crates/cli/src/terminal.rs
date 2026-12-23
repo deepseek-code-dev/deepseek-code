@@ -250,12 +250,24 @@ fn wrap_comma_names(
     lines
 }
 
-/// Formats the startup MCP and Skills summary printed below the welcome banner
+/// Formats the startup mode, tools, MCP and Skills summary printed below the welcome banner
 /// and above `System Reminder`. Always displays both counts using symmetrical
 /// singular/plural labels (`1 mcp loaded` / `0 mcps loaded` / `2 mcps loaded`,
 /// `1 skill loaded` / `0 skills loaded` / `8 skills loaded`) and lists all
 /// loaded names comma-separated with automatic line wrapping.
-pub fn startup_loaded_summary(mcps: &[String], skills: &[String], width: usize) -> String {
+pub fn startup_loaded_summary(
+    mode: &str,
+    tools: &[String],
+    mcps: &[String],
+    skills: &[String],
+    width: usize,
+) -> String {
+    let mode: String = mode.chars().filter(|ch| !ch.is_control()).collect();
+    let tool_heading = if tools.len() == 1 {
+        "1 tool enabled".to_owned()
+    } else {
+        format!("{} tools enabled", tools.len())
+    };
     let mcp_heading = if mcps.len() == 1 {
         "1 mcp loaded".to_owned()
     } else {
@@ -289,7 +301,9 @@ pub fn startup_loaded_summary(mcps: &[String], skills: &[String], width: usize) 
         out
     };
     format!(
-        "{}\n{}",
+        "{}\n{}\n{}\n{}",
+        format_section(&format!("Mode: {mode}"), &[]),
+        format_section(&tool_heading, tools),
         format_section(&mcp_heading, mcps),
         format_section(&skill_heading, skills),
     )
@@ -776,7 +790,7 @@ mod startup_reminder_tests {
 
     #[test]
     fn startup_loaded_summary_uses_singular_plural_and_wraps_all_names() {
-        let zero = super::startup_loaded_summary(&[], &[], 80);
+        let zero = super::startup_loaded_summary("Code", &[], &[], &[], 80);
         assert!(zero.contains("0 mcps loaded"), "{zero}");
         assert!(zero.contains("0 skills loaded"), "{zero}");
         assert!(
@@ -784,7 +798,8 @@ mod startup_reminder_tests {
             "empty lists should have no bullet line: {zero}"
         );
 
-        let one = super::startup_loaded_summary(&["filesystem".into()], &["dc-docs".into()], 80);
+        let one = super::startup_loaded_summary("Code", &["Bash".into()], &["filesystem".into()], &["dc-docs".into()], 80);
+        assert!(one.contains("1 tool enabled"), "{one}");
         assert!(one.contains("1 mcp loaded"), "{one}");
         assert!(one.contains("- filesystem"), "{one}");
         assert!(one.contains("1 skill loaded"), "{one}");
@@ -792,11 +807,18 @@ mod startup_reminder_tests {
 
         let many_skills: Vec<String> = (1..=8).map(|i| format!("skill-name-{i}")).collect();
         let multi = super::startup_loaded_summary(
+            "Review",
+            &["Bash".into(), "Read".into()],
             &["filesystem".into(), "browser".into()],
             &many_skills,
             40,
         );
         assert!(multi.contains("2 mcps loaded"), "{multi}");
+        // Mode, tools, MCP servers, skills, in this order.
+        let at = |text: &str| multi.find(text).unwrap_or_else(|| panic!("missing {text}: {multi}"));
+        assert!(at("Mode: Review") < at("2 tools enabled"));
+        assert!(at("2 tools enabled") < at("Bash, Read"));
+        assert!(at("Bash, Read") < at("2 mcps loaded"));
         assert!(multi.contains("filesystem, browser"), "{multi}");
         assert!(multi.contains("8 skills loaded"), "{multi}");
         for name in &many_skills {

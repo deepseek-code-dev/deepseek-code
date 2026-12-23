@@ -236,6 +236,24 @@ fn wait_for_main(events: std::sync::mpsc::Receiver<MainEvent>) -> std::process::
     }
 }
 
+/// The active mode and the tools it offers from the start, as `/tools` shows
+/// them. Tools that are only loaded on demand are not listed.
+fn startup_mode_and_tools(
+    paths: &RuntimePaths,
+    session: &session::Session,
+) -> (String, Vec<String>) {
+    use deepseek_code_core::{modes, remote_project};
+    let workspace = session.workspace.as_path();
+    let mode = modes::active_mode_for_workspace(&paths.data_dir, Some(workspace));
+    let tools = tool_settings::rows(paths, Some(workspace))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| row.enabled && remote_project::offers(workspace, &row.name))
+        .map(|row| row.name)
+        .collect();
+    (mode.name, tools)
+}
+
 async fn startup_enabled_mcp_ids(paths: &RuntimePaths, session: &session::Session) -> Vec<String> {
     use deepseek_code_core::mcp::states::{self as mcp_states, McpState};
     let Ok((servers, _)) = session.mcp_servers_snapshot().await else {
@@ -1735,7 +1753,10 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 let banner = terminal::banner(&session.binding_state().model, &session.workspace);
                 let enabled_mcps = startup_enabled_mcp_ids(&paths, &session).await;
                 let loaded_skills = startup_loaded_skill_names(&paths, &session);
+                let (mode, enabled_tools) = startup_mode_and_tools(&paths, &session);
                 let loaded_summary = terminal::startup_loaded_summary(
+                    &mode,
+                    &enabled_tools,
                     &enabled_mcps,
                     &loaded_skills,
                     terminal::size().0 as usize,

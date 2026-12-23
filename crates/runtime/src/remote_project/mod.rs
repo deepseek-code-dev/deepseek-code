@@ -91,6 +91,11 @@ pub(crate) fn place(tool: &str) -> Place {
     }
 }
 
+/// Whether a tool can be used in this workspace; always true for a local one.
+pub fn offers(workspace: &Path, tool: &str) -> bool {
+    place(tool) != Place::Unavailable || Project::of(workspace).is_none()
+}
+
 /// Leaves out what a remote project cannot use, so that it is not offered.
 pub(crate) fn retain_available(workspace: &Path, tools: &mut Vec<crate::tools::ToolDefinition>) {
     if Project::of(workspace).is_some() {
