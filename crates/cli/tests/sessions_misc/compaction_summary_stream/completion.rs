@@ -253,6 +253,15 @@ impl Gateway {
         );
     }
 
+    /// The saved summary without the text that introduces it.
+    fn summary(&self) -> String {
+        use deepseek_code_core::services::compaction::SUMMARY_PREFIX;
+        let shard = self.store.db.open_session(&self.id).unwrap();
+        let rows = shard.repository().messages().unwrap();
+        let row = rows.iter().find(|row| row.is_compact_boundary).unwrap();
+        row.content.strip_prefix(SUMMARY_PREFIX).unwrap().to_owned()
+    }
+
     fn boundary(&self) -> deepseek_code_core::services::compaction::CompactionResult {
         let shard = self.store.db.open_session(&self.id).unwrap();
         let rows = shard.repository().messages().unwrap();
@@ -1136,9 +1145,12 @@ async fn compaction_accounting_matrix() {
                 // A separate process cannot know which host continues the session.
                 let expected = (entry != Sessions).then_some(after);
                 assert_eq!(report.context_tokens_after, expected, "{case}");
+                // An index of the files that were read can follow the answer.
+                let summary = (!native).then(|| gateway.summary());
+                assert!(native || summary.as_ref().unwrap().starts_with(SUMMARY_TEXT), "{case}");
                 assert_eq!(
                     report.summary_tokens,
-                    (!native).then_some(SUMMARY_TEXT.len().div_ceil(3) as u64),
+                    summary.map(|text| text.len().div_ceil(3) as u64),
                     "{case}"
                 );
                 if !frames.is_empty() {

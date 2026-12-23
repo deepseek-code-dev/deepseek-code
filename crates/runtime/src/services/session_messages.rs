@@ -1882,17 +1882,22 @@ mod tests {
     }
     #[test]
     fn revoked_sender_trust_blocks_without_dropping_pending_messages() {
-        let (_temp, context, store, sender, recipient) = fixture();
+        let (temp, context, store, sender, recipient) = fixture();
         send(&context, &sender, &recipient, "pending").unwrap();
-        // Rebind sender to an independent project before revoking its trust.
-        let original = super::super::session_trust::inspect(&context.db, &sender).unwrap();
-        super::super::session_trust::repair(
-            &context.db,
-            &context.paths.data_dir,
-            &sender,
-            &[PathBuf::from(original.workspace_path.unwrap())],
-        )
-        .unwrap();
+        // Rebind the sender, so that the recipient's own project stays trusted.
+        let other = temp.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let other = store.create(&other, "fixture", "fixture").unwrap();
+        context
+            .db
+            .fixture_directory(|conn| {
+                conn.execute(
+                    "UPDATE deepseek_code_conversations SET (project_id,workspace_path)=(SELECT project_id,workspace_path FROM deepseek_code_conversations WHERE id=?1) WHERE id=?2",
+                    [&other, &sender],
+                )
+            })
+            .unwrap()
+            .unwrap();
         let sender_project = super::super::session_trust::inspect(&context.db, &sender).unwrap();
         context
             .db

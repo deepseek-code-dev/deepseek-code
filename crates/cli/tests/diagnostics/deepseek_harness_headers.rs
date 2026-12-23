@@ -274,7 +274,10 @@ async fn scenario(api: &'static str, tool: &'static str) {
         serde_json::from_slice(&std::fs::read(dir.join("compaction-0001.json")).unwrap()).unwrap();
     assert_eq!(compact["trigger"], "auto");
     assert_eq!(compact["completed"], true);
-    assert_eq!(compact["summary"], "HEADER_COMPACT_SUMMARY");
+    // An index of the files that were read can follow the provider's answer.
+    let summary = compact["summary"].as_str().unwrap();
+    let answer = summary.split("\n\nFile investigation ").next();
+    assert_eq!(answer, Some("HEADER_COMPACT_SUMMARY"), "{summary}");
     assert_eq!(
         compact["request_sequences"],
         json!([records[3]["sequence"]])

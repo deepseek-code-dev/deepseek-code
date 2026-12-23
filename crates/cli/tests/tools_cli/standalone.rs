@@ -60,7 +60,17 @@ async fn respond(
             "model":"fixture-model", "choices":[{"index":0,"message":{"role":"assistant","content":"SUMMARY_SENTINEL: preserve task and run tests"},"finish_reason":"stop"}],
             "usage":{"prompt_tokens":12,"completion_tokens":8,"total_tokens":20}})).into_response();
     }
-    let last = body["messages"].as_array().unwrap().last().unwrap();
+    // A receipt of the written paths can follow the tool results.
+    let last = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rfind(|message| {
+            !message["content"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("<system-reminder>\nDirect file writes"))
+        })
+        .unwrap();
     let (delta, finish) = if let Some(tool) =
         state.tool.as_deref().filter(|_| last["role"] != "tool")
     {

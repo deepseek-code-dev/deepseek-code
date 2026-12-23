@@ -58,7 +58,7 @@ mod tests {
                 assert!(hint.contains("never include secrets in either"));
                 assert!(tool
                     .description
-                    .contains(r#"await page.screenshot({path:"name.png"})"#));
+                    .contains(r#"{path:"shots/view.png",temporary:false}"#));
             }
         }
     }

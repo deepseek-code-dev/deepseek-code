@@ -225,8 +225,8 @@ async fn real_child_runs_in_the_prepared_workspace_and_resumes_there() {
     assert!(
         std::fs::read_dir(&parent_workspace)
             .unwrap()
-            .next()
-            .is_none(),
+            // dcl keeps the identity of the project there.
+            .all(|entry| entry.unwrap().file_name() == ".agents"),
         "the child must not write into the parent workspace"
     );
     let stored = sessions
@@ -412,7 +412,9 @@ async fn real_child_runs_in_the_prepared_workspace_and_resumes_there() {
         b"leave this alone"
     );
     assert_eq!(std::fs::read_dir(&other).unwrap().count(), 1);
-    assert_eq!(std::fs::read_dir(&parent_workspace).unwrap().count(), 0);
+    assert!(std::fs::read_dir(&parent_workspace)
+        .unwrap()
+        .all(|entry| entry.unwrap().file_name() == ".agents"));
     assert_eq!(std::fs::read(&first_out).unwrap(), first_bytes);
     assert_eq!(std::fs::read(&second_out).unwrap(), second_bytes);
     assert!(seen.lock().unwrap().len() >= 4);

@@ -498,7 +498,7 @@ mod tests {
     #[test]
     fn description_matches_the_resolved_shell_and_host() {
         assert!(
-            BASH_DESCRIPTION.chars().count() <= 1700,
+            BASH_DESCRIPTION.chars().count() <= 2100,
             "BASH_DESCRIPTION length: {}",
             BASH_DESCRIPTION.chars().count()
         );

@@ -344,44 +344,42 @@ async fn cache_scope_shares_prompt_cache_key_across_child_sessions_without_mergi
 #[test]
 fn request_identity_covers_every_model_provider_post() {
     const ALLOWLIST: &[(&str, &str)] = &[
-        ("core/src/foreground.rs", "loopback admission test fixture"),
-        ("core/src/memory/mod.rs", "memory backend API"),
-        ("core/src/scheduler/mod.rs", "scheduled webhook delivery"),
-        ("core/src/computer_use/http_bridge.rs", "local computer bridge"),
-        ("core/src/computer_use/browserless.rs", "local browserless service"),
-        ("core/src/tools/browser/http.rs", "local dsb browser service"),
-        ("core/src/services/anthropic_auth.rs", "OAuth token exchange"),
-        ("core/src/services/voice.rs", "speech service"),
-        ("core/src/services/remote_control.rs", "remote control sync"),
-        ("core/src/services/team.rs", "team sync service"),
-        ("core/src/services/feedback.rs", "telemetry"),
-        ("core/src/services/github_connector.rs", "GitHub OAuth"),
-        ("core/src/services/ide.rs", "local IDE bridge"),
-        ("core/src/services/tool_hook_http.rs", "tool hook endpoint"),
-        ("core/src/mcp/transport.rs", "MCP transport"),
-        ("core/src/mcp/composio.rs", "MCP transport"),
-        ("core/src/knowledge/github_hub.rs", "GitHub OAuth"),
-        ("core/src/im_integration/mod.rs", "messaging webhooks"),
-        ("core/src/im_integration/adapters/telegram_adapter.rs", "messaging webhooks"),
-        ("core/src/im_integration/adapters/feishu_adapter.rs", "messaging webhooks"),
-        ("core/src/im_integration/adapters/dingtalk_adapter.rs", "messaging webhooks"),
-        ("core/src/im_integration/adapters/wecom_adapter.rs", "messaging webhooks"),
-        ("core/src/github/mod.rs", "GitHub API"),
-        ("core/src/app_studio/mod.rs", "generated JavaScript string"),
-        ("core/src/native_engine/provider_runtime/cloud_auth.rs", "cloud OAuth token exchange"),
-        ("core/src/native_engine/model_http.rs", "HTTP client fixture"),
+        ("runtime/src/foreground.rs", "loopback admission test fixture"),
+        ("runtime/src/memory/mod.rs", "memory backend API"),
+        ("runtime/src/scheduler/mod.rs", "scheduled webhook delivery"),
+        ("runtime/src/tools/browser/http.rs", "local dsb browser service"),
+        ("runtime/src/services/anthropic_auth.rs", "OAuth token exchange"),
+        ("runtime/src/services/voice.rs", "speech service"),
+        ("runtime/src/services/remote_control.rs", "remote control sync"),
+        ("runtime/src/services/team.rs", "team sync service"),
+        ("runtime/src/services/feedback.rs", "telemetry"),
+        ("runtime/src/services/github_connector.rs", "GitHub OAuth"),
+        ("runtime/src/services/ide.rs", "local IDE bridge"),
+        ("runtime/src/services/tool_hook_http.rs", "tool hook endpoint"),
+        ("runtime/src/mcp/transport.rs", "MCP transport"),
+        ("runtime/src/mcp/composio.rs", "MCP transport"),
+        ("runtime/src/knowledge/github_hub.rs", "GitHub OAuth"),
+        ("runtime/src/im_integration/mod.rs", "messaging webhooks"),
+        ("runtime/src/im_integration/adapters/telegram_adapter.rs", "messaging webhooks"),
+        ("runtime/src/im_integration/adapters/feishu_adapter.rs", "messaging webhooks"),
+        ("runtime/src/im_integration/adapters/dingtalk_adapter.rs", "messaging webhooks"),
+        ("runtime/src/im_integration/adapters/wecom_adapter.rs", "messaging webhooks"),
+        ("runtime/src/github/mod.rs", "GitHub API"),
+        ("runtime/src/app_studio/mod.rs", "generated JavaScript string"),
+        ("runtime/src/native_engine/provider_runtime/cloud_auth.rs", "cloud OAuth token exchange"),
+        ("runtime/src/native_engine/model_http.rs", "HTTP client fixture"),
         (
-            "core/src/native_engine/auto_permissions.rs",
+            "runtime/src/native_engine/auto_permissions.rs",
             "classifier transport without session request identity",
         ),
-        ("core/src/native_engine/tests/stream_retry_tests.rs", "transport fixture"),
+        ("runtime/src/native_engine/tests/stream_retry_tests.rs", "transport fixture"),
         (
-            "core/src/native_engine/codex_websocket/tests.rs",
+            "runtime/src/native_engine/codex_websocket/tests.rs",
             "loopback WebSocket upgrade fixture",
         ),
-        ("core/src/native_engine/request_recording/tests.rs", "transport fixture"),
-        ("core/src/tools/image_generation.rs", "provider image API, reviewed separately"),
-        ("core/src/research/mod.rs", "provider research adapter, reviewed separately"),
+        ("runtime/src/native_engine/request_recording/tests.rs", "transport fixture"),
+        ("runtime/src/tools/image_generation.rs", "provider image API, reviewed separately"),
+        ("runtime/src/research/mod.rs", "provider research adapter, reviewed separately"),
         ("cli/src/server_account.rs", "dc-server account API; the server adds identity"),
     ];
     fn sources(root: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
@@ -422,7 +420,7 @@ fn request_identity_covers_every_model_provider_post() {
         // any additional POST in either file subject to review.
         if matches!(
             relative.as_str(),
-            "core/src/tools/web.rs" | "core/src/tools/web_playwright.rs"
+            "runtime/src/tools/web.rs" | "runtime/src/tools/web_playwright.rs"
         ) && text.matches(".post(").count() == 1
             && text.contains(".post(endpoint)")
         {

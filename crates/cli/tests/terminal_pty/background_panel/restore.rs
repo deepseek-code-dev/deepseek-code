@@ -319,7 +319,7 @@ async fn bash_pair(serial: bool) {
     for history in [false, true] {
         if history {
             d.tty.send(b"\x1bm");
-            d.see("Compact").await;
+            d.see("Compact ·").await;
         }
         let rows = d
             .wait("active command controls", |rows| {
