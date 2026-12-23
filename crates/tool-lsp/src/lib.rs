@@ -333,6 +333,21 @@ fn apply_configuration(runtime: &Runtime, input: &mut Value, cwd: &str) -> Resul
         if input.get("language_id").is_none() {
             input["language_id"] = server["extensionToLanguage"][extension].clone();
         }
+        // A plugin can select rust-analyzer before default discovery runs.
+        // Respect explicit options and do not send them to other Rust servers.
+        if input["language_id"] == "rust" && input.get("initialization_options").is_none() {
+            let command = input["server"].as_str().unwrap_or_default();
+            let name = std::path::Path::new(command)
+                .file_name()
+                .and_then(|s| s.to_str());
+            if matches!(name, Some("rust-analyzer" | "rust-analyzer.exe")) {
+                if let Some(options) =
+                    servers::by_id("rust").and_then(servers::initialization_options)
+                {
+                    input["initialization_options"] = options;
+                }
+            }
+        }
     }
     Ok(())
 }

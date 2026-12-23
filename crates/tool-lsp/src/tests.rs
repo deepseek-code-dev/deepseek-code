@@ -313,6 +313,29 @@ fn rust_defaults_avoid_compilation_but_allow_reload() {
     assert_eq!(options["checkOnSave"], false);
 }
 
+#[test]
+fn plugin_rust_analyzer_inherits_defaults_unless_overridden() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let options = |server: Value| {
+        configure(cwd, vec![server]).unwrap();
+        let mut input = json!({"path":"src/lib.rs"});
+        apply_configuration(runtime(), &mut input, cwd).unwrap();
+        input.get("initialization_options").cloned()
+    };
+    let mut server = json!({"command":"rust-analyzer","extensionToLanguage":{ ".rs":"rust" }});
+    assert_eq!(
+        options(server.clone()),
+        servers::initialization_options(servers::by_id("rust").unwrap())
+    );
+    server["command"] = json!("other-server");
+    assert_eq!(options(server.clone()), None);
+    server["command"] = json!("bin/rust-analyzer.exe");
+    server["initializationOptions"] = json!({"checkOnSave":true});
+    assert_eq!(options(server), Some(json!({"checkOnSave":true})));
+    configure(cwd, vec![]).unwrap();
+}
+
 async fn fixture(operation: &str) -> (Value, Vec<Value>) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
