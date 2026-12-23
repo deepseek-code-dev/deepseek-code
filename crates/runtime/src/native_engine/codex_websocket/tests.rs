@@ -426,6 +426,36 @@ async fn handshake_and_wrapped_status_keep_retry_after_without_post() {
 }
 
 #[tokio::test]
+async fn go_usage_limit_stops_wrapped_429_without_retry_or_provider_text() {
+    let event = json!({"type":"error", "status":429, "headers":{"retry-after":"780"},
+        "error":{"code":"GoUsageLimitError", "type":"GoUsageLimitError",
+        "message":"OpenCode Go usage limit reached (monthly, resets in 13m). To keep going now, turn on Use balance at https://private.invalid/prompt"}});
+    let server = Server::start(None, vec![vec![event], answer()]).await;
+    let result = timeout(
+        Duration::from_secs(5),
+        start(&provider(&server), &opts(), body(), 2),
+    )
+    .await
+    .expect("plan exhaustion must not wait for Retry-After");
+    let err = result.err().expect("must not retry the rejected request");
+    let failure = err.downcast_ref::<RequestFailure>().unwrap();
+    assert_eq!(failure.class(), crate::performance::ErrorClass::Permanent);
+    assert_eq!(failure.status(), Some(429));
+    assert_eq!(failure.attempts(), Some(1));
+    let diagnostic = failure.diagnostic();
+    assert!(
+        diagnostic.contains("monthly, resets in 13m"),
+        "{diagnostic}"
+    );
+    assert!(!diagnostic.contains("balance") && !diagnostic.contains("private"));
+    assert_eq!(crate::performance::provider_message_for(&diagnostic), None);
+    let log = server.log.lock().unwrap();
+    assert_eq!(log.gets.len(), 1);
+    assert_eq!(log.sends.len(), 1);
+    assert!(log.sends[0].socket.is_some());
+}
+
+#[tokio::test]
 async fn wrapped_429_retries_as_api_error_and_401_stops() {
     for code in [401, 429] {
         let event = json!({"type":"error","status":code,"error":{"message":"fixture"},"headers":{"retry-after":"0"}});

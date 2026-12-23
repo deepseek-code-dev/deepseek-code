@@ -1822,6 +1822,23 @@ fn structured_failure_message(
     failure: &deepseek_code_core::performance::FailureSummary,
     diagnostic: &str,
 ) -> String {
+    if let Some(limit) = &failure.go_usage_limit {
+        let chinese = deepseek_code_core::config::ui_language::is_chinese();
+        let status = failure
+            .http
+            .filter(|code| *code >= 400)
+            .map(|code| format!("HTTP {code}: "))
+            .unwrap_or_default();
+        let mut reason = limit.message(chinese);
+        if failure.content_started == Some(true) {
+            reason.push_str(if chinese {
+                "；已保留部分输出，未重放请求"
+            } else {
+                "; the partial output was kept and not replayed"
+            });
+        }
+        return format!("{status}{reason}. Details: /tasks show {id}");
+    }
     let attempts = match (failure.attempts, failure.retries) {
         (Some(attempts), Some(retries)) if attempts > 1 => format!(
             " after {attempts} attempts ({retries} {})",
@@ -2672,6 +2689,22 @@ mod failure_tests {
             ),
         ] {
             assert_eq!(failure_message("id", status, diagnostic), expected);
+        }
+    }
+
+    #[test]
+    fn go_usage_limit_shows_plan_instead_of_rate_limit_or_disconnect() {
+        for stage in ["response", "stream"] {
+            let diagnostic = format!("Model API error 429: https://private.invalid -> service reported an error: OpenCode Go plan quota exhausted (monthly, resets in 13m) (gousagelimiterror); content omitted[stage={stage}; class=permanent; http=429; attempts=1; retries=0; content_started=false]");
+            let message = failure_message("task", "failed", &diagnostic);
+            let reason = deepseek_code_core::config::ui_language::text(
+                "OpenCode Go plan quota exhausted (monthly, resets in 13m)",
+                "OpenCode Go 套餐额度已用尽（每月，13 分钟后重置）",
+            );
+            assert_eq!(
+                message,
+                format!("HTTP 429: {reason}. Details: /tasks show task")
+            );
         }
     }
 

@@ -1024,6 +1024,7 @@ Codex Responses 内容后断流：`cargo test --locked -p deepseek-code-cli --te
 
 全部使用本机可控的 HTTP/TCP 故障服务，不使用真实密钥或计费接口。自动化分三层：
 
+- runtime `--lib -- go_usage_limit wrapped_429_retries_as_api_error_and_401_stops`、CLI `--bin dcl go_usage_limit`：WebSocket 包装的 `GoUsageLimitError` 即使有 `Retry-After` 也只发送一次，不转 POST；显示套餐周期和合法重置时间，不回显账户链接。错误码不匹配的普通 429 保持重试。
 - `cargo test --locked -p deepseek-code-runtime --test engine_failure request_failure::`：故障注入、分类、预算、取消与脱敏。
 - `cargo test --locked -p deepseek-code-runtime --test engine_failure api_failure_audit_probe::`：审计发现的三个泄漏输入（多项 Cookie、Basic 代理凭据、服务端回显请求正文）。
 - `cargo test --locked -p deepseek-code-runtime --test engine_failure api_failure_reaudit_probe::`：二次审计的输入（带空白的 JSON 键、短纯文本回显、多种嵌套与转义形式），以及“可识别类别仍保留”的反向用例。

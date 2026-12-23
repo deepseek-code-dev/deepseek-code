@@ -1,4 +1,5 @@
 //! Shared transport policy. Retries end before a response stream is exposed.
+mod go_usage_limit;
 mod request_failure;
 
 use crate::db::session_store::GlobalSetting;
@@ -8,6 +9,7 @@ use std::time::Duration;
 
 pub mod retry_events;
 
+pub use go_usage_limit::GoUsageLimit;
 pub use request_failure::{
     find_failure, parse_failure_summary, sanitize_message, sanitize_remote_text, sanitized_chain,
     AttemptBudget, FailureSummary, IncompleteStream, RequestFailure, RequestStage,
@@ -131,13 +133,18 @@ pub(crate) fn classify_raw(error: &anyhow::Error) -> ErrorClass {
     ErrorClass::Permanent
 }
 
-/// Error identifiers that mean the account cannot succeed until it is topped up
-/// or its plan changes. Only identifiers are trusted: wording in a message may be
+/// Error identifiers that require a top-up, plan change or quota reset.
+/// Only identifiers are trusted: wording in a message may be
 /// arbitrary remote text.
 fn is_permanent_quota_error(code: Option<&str>) -> bool {
     matches!(
         code,
-        Some("insufficient_quota" | "quota_exceeded" | "billing_hard_limit_reached")
+        Some(
+            "insufficient_quota"
+                | "quota_exceeded"
+                | "billing_hard_limit_reached"
+                | go_usage_limit::CODE
+        )
     )
 }
 
@@ -279,6 +286,11 @@ static PROVIDER_MESSAGE: std::sync::Mutex<Option<(String, String)>> = std::sync:
 
 fn note_provider_message(status: u16, summary: &str, body: Option<&serde_json::Value>) {
     let text = body.and_then(|body| {
+        // The Go error includes an account-specific billing URL. The terminal
+        // must use only the validated reset window, never this side channel.
+        if remote_error_code(body).as_deref() == Some(go_usage_limit::CODE) {
+            return None;
+        }
         [&["error", "message"][..], &["message"][..]]
             .iter()
             .find_map(|path| lookup(body, path))
@@ -475,6 +487,16 @@ pub fn safe_remote_value(value: &serde_json::Value) -> String {
 
 /// Read the recognizable error fields, then reduce them to fixed vocabulary.
 fn summarize_remote_error(value: &serde_json::Value, content_type: &str, bytes: usize) -> String {
+    if remote_error_code(value).as_deref() == Some(go_usage_limit::CODE) {
+        let message = lookup(value, &["error", "message"]).or_else(|| lookup(value, &["message"]));
+        let limit = GoUsageLimit::parse(message.unwrap_or_default());
+        return remote_error_summary(
+            Some(&limit.message(false)),
+            Some(go_usage_limit::CODE),
+            content_type,
+            bytes,
+        );
+    }
     let mut candidates: Vec<String> = Vec::new();
     for path in [
         &["error", "message"][..],
@@ -521,7 +543,7 @@ fn lookup<'a>(value: &'a serde_json::Value, path: &[&str]) -> Option<&'a str> {
 
 /// Project error identifiers, shared by the major providers. A value that is not
 /// on this list is treated as free text and never reproduced.
-const KNOWN_ERROR_IDENTIFIERS: [&str; 40] = [
+const KNOWN_ERROR_IDENTIFIERS: [&str; 41] = [
     "previous_response_not_found",
     "unsupported_persisted_item_context",
     "websocket_connection_limit_reached",
@@ -548,6 +570,7 @@ const KNOWN_ERROR_IDENTIFIERS: [&str; 40] = [
     "rate_limit_error",
     "rate_limit_exceeded",
     "insufficient_quota",
+    go_usage_limit::CODE,
     "quota_exceeded",
     "billing_hard_limit_reached",
     "context_length_exceeded",

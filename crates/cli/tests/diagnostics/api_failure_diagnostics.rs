@@ -1020,6 +1020,34 @@ async fn a_permanent_quota_error_is_requested_once() {
 }
 
 #[tokio::test]
+async fn go_quota_is_reported_once_without_the_account_link() {
+    let project = Project::new();
+    let fixture = fixture(vec![Reply::Status {
+        code: 429,
+        body: json!({"error": {
+            "type": "GoUsageLimitError",
+            "message": format!("OpenCode Go usage limit reached (monthly, resets in 7m). https://private.invalid/{MARKER}")
+        }})
+        .to_string(),
+        retry_after: Some(780),
+    }])
+    .await;
+    project.configure(&fixture.base, "openai");
+    let output = execute(project.command(SESSION_MARKER)).await;
+    let text = combined_output(&output);
+    assert!(!output.status.success());
+    assert_eq!(fixture.count(), 1);
+    assert!(
+        text.contains("OpenCode Go plan quota exhausted (monthly, resets in 7m)"),
+        "{text}"
+    );
+    assert!(!text.contains(MARKER) && !text.contains("Reconnecting"));
+    let snapshots = persisted_snapshots(&project.data(), SESSION_MARKER);
+    assert!(!snapshots.is_empty());
+    assert!(!json!(snapshots).to_string().contains(MARKER));
+}
+
+#[tokio::test]
 async fn cancelling_while_waiting_for_a_response_sends_nothing_more() {
     let (count, snapshots, _) = cancel_mid_request(Reply::Hang, Duration::from_millis(300)).await;
     assert_eq!(count, 1, "a cancelled in-flight request was retried");

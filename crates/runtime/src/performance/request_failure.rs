@@ -476,11 +476,12 @@ pub struct FailureSummary {
     pub content_started: Option<bool>,
     pub remote_category: Option<&'static str>,
     pub remote_code: Option<&'static str>,
+    pub go_usage_limit: Option<super::GoUsageLimit>,
 }
 
-/// Recover only fixed vocabulary from `remote_error_summary`, never a slice of
-/// the worker's diagnostic (which may include a request echo or credentials).
-fn remote_details(prefix: &str) -> (Option<&'static str>, Option<&'static str>) {
+/// Split the worker's summary. The label is untrusted until reduced to fixed
+/// vocabulary by `parse_failure_summary`; only the code is validated here.
+fn remote_details(prefix: &str) -> (Option<&str>, Option<&'static str>) {
     let Some((_, detail)) = prefix
         .strip_suffix("; content omitted")
         .and_then(|text| text.rsplit_once("service reported an error"))
@@ -491,10 +492,7 @@ fn remote_details(prefix: &str) -> (Option<&'static str>, Option<&'static str>) 
         Some((label, code)) => (label, super::known_error_identifier(code)),
         None => (detail, None),
     };
-    let category = label
-        .strip_prefix(": ")
-        .and_then(|text| super::remote_error_category(text).filter(|known| *known == text));
-    (category, code)
+    (label.strip_prefix(": "), code)
 }
 
 /// Parse the trailing metadata bracket of a host-generated diagnostic.
@@ -546,7 +544,11 @@ pub fn parse_failure_summary(text: &str) -> Option<FailureSummary> {
             _ => {}
         }
     }
-    let (remote_category, remote_code) = remote_details(prefix);
+    let (label, remote_code) = remote_details(prefix);
+    let remote_category =
+        label.and_then(|text| super::remote_error_category(text).filter(|known| *known == text));
+    let go_usage_limit = (remote_code == Some(super::go_usage_limit::CODE))
+        .then(|| super::GoUsageLimit::parse(label.unwrap_or_default()));
     Some(FailureSummary {
         stage: stage.filter(|stage| !stage.is_empty())?,
         class: class.filter(|class| !class.is_empty())?,
@@ -556,6 +558,7 @@ pub fn parse_failure_summary(text: &str) -> Option<FailureSummary> {
         content_started,
         remote_category,
         remote_code,
+        go_usage_limit,
     })
 }
 
