@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Printed before the first frame. A login shell may print its own text first.
-pub(crate) const READY: &str = "DEEPSEEK-CODE-REMOTE-AGENT 1";
+pub(crate) const READY: &str = "DEEPSEEK-CODE-REMOTE-AGENT 2";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -45,6 +45,14 @@ pub(crate) enum Work {
     Context,
     /// The folders below `root`, for choosing one.
     Folders,
+    /// Paths for `@` completion.
+    Files,
+    /// The text of paths mentioned in a prompt.
+    Mentions { paths: Vec<String>, limit: usize },
+    /// What the file tree and the Git panel show; see `client::view`.
+    View { name: String, root_id: String, path: String, query: String },
+    /// The Git diff for `/diff`.
+    Diff { staged: bool },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

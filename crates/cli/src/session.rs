@@ -2709,9 +2709,11 @@ impl Session {
         let frontend =
             std::env::var_os(deepseek_code_core::services::background_sessions::CONTROL_ENV)
                 .is_none();
-        let mentioned = (frontend && self.sdk_content.is_none())
-            .then(|| crate::mentions::expand(&self.workspace, prompt))
-            .flatten();
+        let mentioned = if frontend && self.sdk_content.is_none() {
+            crate::mentions::expand(&self.workspace, prompt).await
+        } else {
+            None
+        };
         let prompt = mentioned.as_deref().unwrap_or(prompt);
         if frontend {
             crate::extended_commands::record_branch(self);
@@ -6066,9 +6068,10 @@ mod event_tests {
             .provider
             .same_transport(&rotated_again));
 
-        // An explicit endpoint owned by b survives a same-provider resume,
-        // while a saved key still comes from the current configuration.
-        let startup = Cli::parse_from(["dcl", "--base-url", "http://127.0.0.1:5"]);
+        // An explicit endpoint owned by b survives a same-provider resume. Its
+        // key comes from the named variable; a saved key is never sent to it.
+        let startup =
+            Cli::parse_from(["dcl", "--base-url", "http://127.0.0.1:5", "--api-key-env", "PATH"]);
         let current = session.binding_state();
         let mut providers = current.providers.clone();
         providers.iter_mut().find(|p| p.id == "b").unwrap().base_url = startup.base_url.clone().unwrap();
@@ -6077,7 +6080,7 @@ mod event_tests {
         session.resume_saved(&paths, &target).await.unwrap();
         let selected = session.selected_provider().await.unwrap().provider;
         assert_eq!(selected.base_url, "http://127.0.0.1:5");
-        assert_eq!(selected.api_key, "new-saved-key");
+        assert_eq!(selected.api_key, std::env::var("PATH").unwrap());
         session
             .switch(
                 &paths,

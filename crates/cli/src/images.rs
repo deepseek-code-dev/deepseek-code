@@ -195,7 +195,7 @@ pub(crate) async fn content_from_paths(
         !paths.is_empty() && paths.len() <= MAX_IMAGES,
         "Attachments not sent: select at most {MAX_IMAGES} files"
     );
-    let text = crate::mentions::expand(workspace, prompt).unwrap_or_else(|| prompt.to_owned());
+    let text = crate::mentions::expand(workspace, prompt).await.unwrap_or_else(|| prompt.to_owned());
     let mut blocks = vec![json!({"type": "text", "text": text})];
     for path in paths {
         let detected = deepseek_code_core::media::sniff_file(path);

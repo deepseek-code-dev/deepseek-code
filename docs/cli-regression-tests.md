@@ -773,6 +773,14 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 2. 手工检查（单元测试不启动 SSH 服务）：在一次性容器里运行 `sshd`，分别用密码和密钥连接执行带引号、管道和 `exit 3` 的命令；再测密码错误。`ps` 里不应出现密码，终端里的标签应为 `SSH(连接名,命令)`。测完用 `ssh-keygen -R` 删除容器的主机记录。Windows 上还要确认密码登录可用。
 3. 工具选择：用相同的隔离数据和限轮问题对照新旧 CLI。回环 SSH 只给一个目标保存非默认端口；不点名工具，问系统版本，记录首个 `SSH(list)` 前的调用、shell 登录尝试和答案。另问未保存的目标，检查能结束且不透露其他配置。在没有 `rg` 的远端查文件，核对是否直接用 `grep`。本地项目放入被忽略的大目录，分开统计链式文件搜索和过滤命令输出，后者用 `grep` 不算递归搜索。比较实际请求，确认 SSH 只在加载后出现于工具定义，名称、顺序和参数不变。
 
+### H4c. 远程开发（`dcl --ssh`）
+
+1. `cargo test --locked -p deepseek-code-cli --test tools_cli remote_development` 用假的 `ssh` 程序和另一个 HOME 走完整流程（Linux）：Bash 保持目录、查看和写入文件、`@文件`、`AGENTS.md`、用命令启动的 MCP 服务。`cargo test --locked -p deepseek-code-runtime --lib -- remote_project:: tools::ssh::` 检查记录、协议、MCP 启动文本和指纹。
+2. 手工检查（需要一台真实的 Linux 主机，用一次性文件夹和隔离的数据目录）：首次连接显示指纹，拒绝后不登录；没有安装 `dcl` 时上传执行程序，中途断开后续传；依次用密钥和密码登录。
+3. 断线：命令运行中结束本机的 `ssh` 进程，输出应补齐且只执行一次；结束远程的 `remote-agent --serve`，应提示结果未知且不重复执行。
+4. `/mcp` 中把服务在本机和远程之间切换，用 `ps` 确认进程所在的主机，退出 dcl 后进程结束。远程的进程参数里不应出现 MCP 环境变量的值。
+5. `/diff`、`@` 补全和 `!命令` 显示远程的内容；权限确认显示远程路径，拒绝后远程没有变化。
+
 ### H4a. Vault 凭据保管与授权
 
 补充检查：`node --test crates/runtime/src/tools/browser/save.test.mjs` 验证独立数字文本与复制控件，拒绝多值和隐藏内容。在本地模拟模型中先提交前台请求，再追加输入，检查 Vault 授权收回且不推断锁状态；普通任务完成通知不撤权。比较前台、worker 和恢复后的请求，路由提醒随消息回放，不改系统策略。在 Linux 无 DISPLAY 和 WAYLAND_DISPLAY 的隔离终端运行 `zenity --help-forms`，检查显示连接失败后只提示一次，不猜测其他会话的显示地址。

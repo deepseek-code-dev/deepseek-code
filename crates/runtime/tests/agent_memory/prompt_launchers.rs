@@ -146,6 +146,8 @@ fn bypasses<'a>(file: &str, source: &'a str) -> Vec<&'a str> {
             {
                 continue
             }
+            // The relay of remote development starts its detached server.
+            ("agent.rs", "relay") => &[r#"["remote-agent", "--serve"])"#],
             _ if self_exe.is_match(body) => &[],
             _ => continue,
         };
@@ -221,6 +223,11 @@ fn reviewed_self_lookup(file: &str, function: &str) -> bool {
             // Starts the dcl child of an acp/app-server session; prompts go
             // to its stdin as stream-json.
             | ("headless.rs", "spawn")
+            // Remote development: the binary to copy to the host, the agent
+            // there, and the check for dcl's own MCP server.
+            | ("client.rs", "find")
+            | ("agent.rs", "relay" | "agent")
+            | ("mcp.rs", "own")
     ) || reviewed_test_lookup(file, function)
 }
 

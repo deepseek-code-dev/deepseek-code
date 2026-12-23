@@ -28,22 +28,6 @@ fn absolute(home: &str, folder: &str) -> String {
     }
 }
 
-/// Named hosts of the user's SSH configuration; patterns are not hosts.
-fn aliases(config: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    for line in config.lines() {
-        let mut words = line.split_whitespace();
-        if words.next().is_some_and(|word| word.eq_ignore_ascii_case("host")) {
-            for name in words.filter(|name| !name.contains(['*', '?', '!', '"'])) {
-                if !found.iter().any(|known| known == name) {
-                    found.push(name.to_owned());
-                }
-            }
-        }
-    }
-    found
-}
-
 fn entry(title: impl Into<String>, detail: impl Into<String>) -> Entry {
     Entry { title: title.into(), detail: detail.into() }
 }
@@ -78,10 +62,7 @@ fn choose_host(data_dir: &Path) -> Result<Choice> {
             entries.push(entry(&saved.name, format!("{}@{}", saved.username, saved.host).trim_start_matches('@')));
             choices.push(Choice::Host(saved.name));
         }
-        let config = dirs::home_dir()
-            .and_then(|home| std::fs::read_to_string(home.join(".ssh/config")).ok())
-            .unwrap_or_default();
-        for name in aliases(&config) {
+        for name in remote::ssh_aliases() {
             if !choices.iter().any(|choice| matches!(choice, Choice::Host(known) if *known == name)) {
                 entries.push(entry(&name, "from ~/.ssh/config"));
                 choices.push(Choice::Host(name));
@@ -212,12 +193,7 @@ pub(crate) async fn open(data_dir: &Path, value: &str, single: bool) -> Result<P
             choose_folder(data_dir, &host, &home).await?
         }
     };
-    // The host resolves links, so one folder is always the same project.
-    let folder = remote::browse(data_dir, &host, &folder).await?.path;
-    let project = Project::open(data_dir, &host, &folder)?;
-    // The skills of the folder are listed from the first screen on.
-    remote::refresh(&project.local).await?;
-    Ok(project.local)
+    Ok(remote::open(data_dir, &host, &folder).await?.local)
 }
 
 #[cfg(test)]
@@ -232,6 +208,5 @@ mod tests {
         for (folder, expected) in [("/srv", "/srv"), ("~", "/home/me"), ("~/a", "/home/me/a"), ("a/b", "/home/me/a/b")] {
             assert_eq!(absolute("/home/me", folder), expected);
         }
-        assert_eq!(aliases("Host a b\n  HostName x\nhost *.lan c !d\n# Host e\nHost a"), ["a", "b", "c"]);
     }
 }

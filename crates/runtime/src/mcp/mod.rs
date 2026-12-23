@@ -1165,20 +1165,29 @@ impl McpConnector {
         let url = || self.config.url.as_deref().filter(|url| !url.is_empty()).ok_or_else(|| anyhow!("MCP server {} needs a url for the {} transport", self.config.name, self.config.transport_name()));
         let channel = match self.config.transport_name() {
             "stdio" => {
-                let mut cmd = Command::new(&self.config.command);
-                cmd.args(&self.config.args)
-                    .envs(&self.config.env)
-                    .stdin(std::process::Stdio::piped())
+                let remote = crate::remote_project::mcp::launch(&self.config).await?;
+                let on_host = remote.is_some();
+                let (mut cmd, setup) = remote.unwrap_or_else(|| {
+                    let mut cmd = Command::new(&self.config.command);
+                    cmd.args(&self.config.args).envs(&self.config.env);
+                    (cmd, Vec::new())
+                });
+                cmd.stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped())
                     .kill_on_drop(true);
                 // Keep worker control and authentication variables out of server environments.
                 crate::services::background_sessions::strip_internal_env(&mut cmd);
-                if let Some(cwd) = &self.config.cwd {
+                if let Some(cwd) = self.config.cwd.as_ref().filter(|_| !on_host) {
                     cmd.current_dir(cwd);
                 }
                 let mut child = process::ServerProcess::spawn(&mut cmd, &self.config.id)?;
-                let stdin = child.child.stdin.take().ok_or_else(|| anyhow!("Failed to take stdin"))?;
+                let mut stdin = child.child.stdin.take().ok_or_else(|| anyhow!("Failed to take stdin"))?;
+                if !setup.is_empty() {
+                    use tokio::io::AsyncWriteExt as _;
+                    stdin.write_all(&setup).await?;
+                    stdin.flush().await?;
+                }
                 let stdout = child.child.stdout.take().ok_or_else(|| anyhow!("Failed to take stdout"))?;
                 if let Some(stderr) = child.child.stderr.take() {
                     self.stderr_tail = Some(drain_stderr(stderr));

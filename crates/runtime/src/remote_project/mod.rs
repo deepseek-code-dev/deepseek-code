@@ -17,11 +17,13 @@ use std::path::{Path, PathBuf};
 pub mod agent;
 mod client;
 mod context;
+pub mod mcp;
 pub(crate) mod protocol;
 
 pub(crate) use client::call;
-pub use client::{browse, copy_progress, prepare, unknown_host_key, user_command, Folder};
-pub use context::refresh;
+pub use client::{browse, copy_progress, prepare, unknown_host_key, user_command, view, Folder};
+pub use context::{refresh, refresh_files};
+pub(crate) use context::known_files;
 pub(crate) use context::{environment, git_status, instructions};
 
 const RECORD: &str = "remote.json";
@@ -94,6 +96,57 @@ pub(crate) fn place(tool: &str) -> Place {
 /// Whether a tool can be used in this workspace; always true for a local one.
 pub fn offers(workspace: &Path, tool: &str) -> bool {
     place(tool) != Place::Unavailable || Project::of(workspace).is_none()
+}
+
+/// Named hosts of an SSH configuration; patterns are not hosts.
+fn aliases(config: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for line in config.lines() {
+        let mut words = line.split_whitespace();
+        if words.next().is_some_and(|word| word.eq_ignore_ascii_case("host")) {
+            for name in words.filter(|name| !name.contains(['*', '?', '!', '"'])) {
+                if !found.iter().any(|known| known == name) {
+                    found.push(name.to_owned());
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Hosts named in `~/.ssh/config`.
+pub fn ssh_aliases() -> Vec<String> {
+    let config = dirs::home_dir()
+        .and_then(|home| std::fs::read_to_string(home.join(".ssh/config")).ok())
+        .unwrap_or_default();
+    aliases(&config)
+}
+
+/// Hosts to offer: used before, saved connections, then `~/.ssh/config`.
+pub fn hosts(data_dir: &Path) -> Result<Vec<String>> {
+    let mut found: Vec<String> = Vec::new();
+    let recent = Project::recent(data_dir, None).into_iter().map(|(host, _)| host);
+    let saved = crate::tools::connections::list(data_dir, true)?.into_iter().map(|saved| saved.name);
+    for name in recent.chain(saved).chain(ssh_aliases()) {
+        if !found.contains(&name) {
+            found.push(name);
+        }
+    }
+    Ok(found)
+}
+
+/// Opens a folder on a host whose key is known, with what the first screen
+/// needs from there.
+pub async fn open(data_dir: &Path, host: &str, folder: &str) -> Result<Project> {
+    // The host resolves links, so one folder is always the same project.
+    let folder = browse(data_dir, host, folder).await?.path;
+    let project = Project::open(data_dir, host, &folder)?;
+    let (facts, files) = tokio::join!(refresh(&project.local), refresh_files(&project.local));
+    facts?;
+    if let Err(error) = files {
+        tracing::warn!(%error, "Listing the files of the remote project");
+    }
+    Ok(project)
 }
 
 /// Leaves out what a remote project cannot use, so that it is not offered.
@@ -199,6 +252,19 @@ impl Project {
         found.into_iter().map(|record| (record.target, record.root)).collect()
     }
 
+    /// Every folder that was opened, on any host.
+    pub fn known(data_dir: &Path) -> Vec<Self> {
+        std::fs::read_dir(base(data_dir))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| std::fs::read_dir(entry.path()).ok())
+            .flat_map(|entries| entries.flatten())
+            .filter(|entry| entry.path().is_dir())
+            .filter_map(|entry| Self::within(data_dir, &entry.path()))
+            .collect()
+    }
+
     /// `host:/folder`, as shown to the user.
     pub fn label(&self) -> String {
         format!("{}:{}", self.target, self.root)
@@ -219,6 +285,11 @@ impl Project {
         let mut input = input.clone();
         replace(&mut input, &local, &self.root);
         input
+    }
+
+    /// The local data directory the record of this project is in.
+    fn data_dir(&self) -> Option<&Path> {
+        self.local.ancestors().nth(3)
     }
 
     fn state(&self, name: &str) -> PathBuf {
@@ -253,6 +324,49 @@ mod tests {
         assert!(Project::open(data.path(), "box", "relative").is_err());
         assert_eq!(Project::recent(data.path(), Some("other")).len(), 1);
         assert_eq!(Project::recent(data.path(), None).len(), 2);
+        let mut known: Vec<_> = Project::known(data.path()).iter().map(Project::label).collect();
+        known.sort();
+        assert_eq!(known, ["box:/srv/app", "other:/srv/app"]);
+        let hosts = hosts(data.path()).unwrap();
+        assert!(["box", "other"].iter().all(|name| hosts.iter().filter(|h| h == name).count() == 1));
+    }
+
+    #[test]
+    fn ssh_configuration_names_hosts() {
+        let config = "Host a b\n  HostName x\nhost *.lan c !d\n# Host e\nHost a";
+        assert_eq!(aliases(config), ["a", "b", "c"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn panels_show_the_files_and_changes_of_the_host_folder() {
+        let folder = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let mut git = std::process::Command::new("git");
+            git.arg("-C").arg(folder.path()).args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"]);
+            assert!(git.args(args).output().unwrap().status.success());
+        };
+        std::fs::write(folder.path().join("a.txt"), "old\n").unwrap();
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-qm", "first"]);
+        std::fs::write(folder.path().join("a.txt"), "needle\n").unwrap();
+        let view = |name: &str, path: &str, query: &str| {
+            agent::view(folder.path().canonicalize().unwrap(), name, "r1".into(), path.into(), query)
+        };
+        for (name, path, query, expected) in [
+            ("tree", "", "", "a.txt"),
+            ("read", "a.txt", "", "needle"),
+            ("search", "", "needle", "\"rootId\":\"r1\""),
+            ("diff", "a.txt", "", "+needle"),
+            ("changes", "", "", "a.txt"),
+            ("change", "a.txt", "", "-old"),
+        ] {
+            let shown = view(name, path, query).unwrap().to_string();
+            assert!(shown.contains(expected), "{name}: {shown}");
+        }
+        assert!(view("read", "../outside", "").is_err());
+        assert!(view("delete", "a.txt", "").is_err());
     }
 
     #[test]

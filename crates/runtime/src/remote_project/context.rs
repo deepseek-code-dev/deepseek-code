@@ -91,6 +91,28 @@ pub async fn refresh(workspace: &Path) -> Result<()> {
     tokio::task::spawn_blocking(move || store(&project, &facts)).await?
 }
 
+const FILES: &str = "files.json";
+
+/// Fetches the paths `@` completion offers. They may be a little old, so
+/// nothing waits for this except the start of a session.
+pub async fn refresh_files(workspace: &Path) -> Result<()> {
+    let Some(project) = Project::of(workspace) else {
+        return Ok(());
+    };
+    let files = client::call(&project, None, Work::Files, None).await?;
+    let temporary = project.state(&format!("{FILES}.{}", uuid::Uuid::new_v4()));
+    std::fs::write(&temporary, serde_json::to_vec(&files)?)?;
+    std::fs::rename(temporary, project.state(FILES))?;
+    Ok(())
+}
+
+/// `None` for a local project.
+pub(crate) fn known_files(workspace: &Path) -> Option<Vec<String>> {
+    let project = Project::of(workspace)?;
+    let bytes = std::fs::read(project.state(FILES)).unwrap_or_default();
+    Some(serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
 /// Only instruction text and skill definitions are copied. Project settings,
 /// hooks and MCP servers would run commands on this computer, so a remote host
 /// must not be able to supply them.
@@ -134,7 +156,7 @@ fn load(workspace: &Path) -> Option<(Project, Facts)> {
 pub(crate) fn environment(workspace: &Path) -> Option<String> {
     let (project, facts) = load(workspace)?;
     let note = format!(
-        " - Remote project: the project is on the host `{}`, reached over SSH. Bash, the file and search tools, Python, Node and LSP run there, and paths are paths on that host. WebSearch, WebFetch and MCP tools run on the user's computer, so they can work when that host has no internet access. Files on the user's computer are not visible to Bash.",
+        " - Remote project: the project is on the host `{}`, reached over SSH. Bash, the file and search tools, Python, Node and LSP run there, and paths are paths on that host. MCP servers with a command run there too, unless the user keeps one local. WebSearch, WebFetch and MCP servers reached by URL run on the user's computer, so they can work when that host has no internet access. Files on the user's computer are not visible to Bash.",
         project.target
     );
     let text = if facts.environment.is_empty() {

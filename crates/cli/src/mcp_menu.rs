@@ -87,6 +87,9 @@ fn server_subtitle(servers: &[McpServerStatus], hidden: usize) -> String {
     count
 }
 
+const ON_HOST: &str = "Run on the remote host";
+const LOCAL: &str = "Run on this computer";
+
 fn action_names(server: &McpServerStatus) -> Vec<&'static str> {
     let mut actions = Vec::new();
     if server.enabled {
@@ -776,7 +779,17 @@ pub async fn run(session: &Session) -> Result<()> {
 }
 
 async fn server(session: &Session, server: &McpServerStatus) -> Result<()> {
-    let actions = action_names(server);
+    let mut actions = action_names(server);
+    if server.enabled {
+        // Only a remote project offers the choice.
+        let on_host = deepseek_code_core::remote_project::mcp::runs_on_host(
+            &session.paths.data_dir,
+            &session.workspace,
+            &server.id,
+            &server.command,
+        );
+        actions.extend(on_host.map(|on_host| if on_host { LOCAL } else { ON_HOST }));
+    }
     let entries = action_entries(&actions);
     let heading = format!("{} MCP Server", server.name);
     let subtitle = format!("{} \u{b7} {} {}", state(server), server.command, server.args.join(" "));
@@ -847,6 +860,23 @@ async fn server(session: &Session, server: &McpServerStatus) -> Result<()> {
                 Ok(McpResult::Message { .. }) => command_eprintln!("Reconnected to {}.", server.name),
                 Ok(_) => anyhow::bail!("Unexpected MCP reconnect reply"),
                 Err(error) => command_eprintln!("Failed to reconnect to {}: {error:#}", server.name),
+            }
+        }
+        ON_HOST | LOCAL => {
+            deepseek_code_core::remote_project::mcp::set_local(
+                &session.paths.data_dir,
+                &server.id,
+                actions[choice] == LOCAL,
+            )?;
+            match session
+                .mcp_call(McpOp::Reconnect {
+                    server: server.id.clone(),
+                    respect_turn_admission: false,
+                })
+                .await
+            {
+                Ok(_) => command_eprintln!("{} restarted: {}.", server.name, actions[choice]),
+                Err(error) => command_eprintln!("{} did not start there: {error:#}", server.name),
             }
         }
         "Disable" => {

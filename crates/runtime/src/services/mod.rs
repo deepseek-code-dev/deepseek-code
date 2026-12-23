@@ -8,6 +8,7 @@ pub mod compaction;
 pub mod compaction_requests;
 pub mod restart_requests;
 pub mod model_tips;
+pub mod project_files;
 pub mod persistent_mode;
 pub mod plans;
 pub mod plan_approval;

@@ -1,4 +1,6 @@
 # Path, token, matching lines, SHA-256 of sorted trimmed matching lines, reviewed use
+crates/cli/src/headless/migrate_app_server.rs	Connection::open	1	104c173212612815127c022045683cb2bbd9e39e245096b2ea8f59185f574157	Offline migration opens the standalone app-server database read-only.
+crates/cli/src/headless/migrate_app_server/tests.rs	Connection::open	1	89e33738c748a2373692e405007ccdc8457908e7f5d79025a664d2bbd1b19396	Migration fixture creates a temporary standalone app-server database.
 crates/cli/src/session.rs	peripheral_settings	1	2e73669011043d75c193c49ee7662a3933d3d7e964223b3c53bc48566e681770	Colocated test setup or SQL fault injection for session
 crates/cli/src/session_binding_tests.rs	peripheral_settings	2	a33d15d3e1f07c379e02573309df6ac58b6ad4f5de69682f2eb5b5d41a844f7d	Colocated test setup or SQL fault injection for session_binding_tests
 crates/cli/src/session_origin_tests.rs	peripheral_settings	1	52fab50d09af17108b553b2b595cda705fcbd8c552b1daba9beb2d24a17580a3	Producer and queued-compaction fixtures inspect durable receipts on the admitted rows.
@@ -9,12 +11,15 @@ crates/cli/src/worker_frontend/failure_tests/termination_matrix/panel.rs	Connect
 crates/cli/src/worker_frontend/failure_tests/termination_matrix/phase_tests.rs	Connection::open	1	1795a1b306893272bb52ae6d84133df80bdeb0a0bc619623055841dd5df88701	Seed a monitor event in the disposable task database and verify its durable claim before blocking stderr.
 crates/cli/tests/diagnostics/session_log_details.rs	Connection::open	1	3caf389a30e97dcba3fd0245ec52f516d5b30205cf8c06cbfc63693bcc44cbb4	Integration test compares the stored turn with its request records
 crates/cli/tests/diagnostics/usage_accounting.rs	Connection::open	2	1e04f6f0c201af9bfdbaf6bb08914a8f0c7e5134cf40a8d2d4a413cb71df8548	Integration test reads stored usage rows
+crates/cli/tests/sessions_misc/sdk/app_server/recovery.rs	Connection::open	2	cdbd2a9e3bbf1afc70c29842a39b4d0086cc300f6dec00e5024af7348580a130	Recovery fixture inspects its temporary databases.
+crates/cli/tests/sessions_misc/sdk/app_server/recovery.rs	peripheral_settings	2	5d345a6e851d3d3e36b81887c269d27d63487daaf41bb7464c1006bb3e35fa61	Recovery fixture inspects its temporary databases.
 crates/cli/tests/sessions_misc/sdk/apply_patch_permissions.rs	peripheral_settings	2	c8292c0f977fe1ffa4a06796850fd3f8d9a43399c2bd65e44fe240ee3316eee2	apply_patch_permissions integration or repository fixture
 crates/cli/tests/sessions_misc/session_export.rs	Connection::open	4	720e9f74cf04be76f828863a6631e6d49f2a089ac458f352b7624e7b0606b20f	Request body corruption and lifecycle state in disposable export fixtures
 crates/cli/tests/sessions_misc/session_export.rs	deepseek_code.db	3	7f59df4961b74e4bcad013a60411bb5ef978b0ca1b214366837977ed47c10d94	CLI startup and export sentinel files
 crates/cli/tests/sessions_misc/session_export/race.rs	Connection::open	2	6fae9c960b78062c65f9df380983d8ead52049ec532b7afec550a222e0f920a1	Directory metadata and projection fixtures for export snapshot fences
 crates/cli/tests/sessions_misc/tasks_import.rs	Connection::open	1	1f7f10f79b2b5de2c9d8f649f23dab1609b21deedd2dcaf61bcf4db1836e1052	tasks_import integration or repository fixture
 crates/cli/tests/super_agent/toolscript_super_agent.rs	peripheral_settings	1	dc6a521d42424c4ff3ff9a2bef2673930cddf6711d40a471cb3fb9311d41a623	toolscript_super_agent integration or repository fixture
+crates/cli/tests/terminal_pty/background_panel.rs	Connection::open	1	4e6e9a49eae844f4e1a13d1a0d533b4e7e90bdf5934e70101fa10cebc30f58c2	The /tasks panel test reads and locks its own session task database
 crates/cli/tests/terminal_pty/local_coordination_registry.rs	Connection::open	1	f2a9358e7f288b4ae460ba95ad8a0e928221e8594a44cb0c15d8fb7335ebcd15	local_coordination_registry integration or repository fixture
 crates/cli/tests/tools_cli/apply_patch_tool.rs	peripheral_settings	1	6abc9d2de6fe940595a85dd9e9ab2ab54fe12db503b213fd2e9b21692412792e	apply_patch_tool integration or repository fixture
 crates/cli/tests/tools_cli/batch.rs	peripheral_settings	2	a33d15d3e1f07c379e02573309df6ac58b6ad4f5de69682f2eb5b5d41a844f7d	batch integration or repository fixture
@@ -37,27 +42,31 @@ crates/runtime/src/db/conversation_repo.rs	with_conn	3	e6bb8531238986eb09d02d223
 crates/runtime/src/db/message_repo.rs	Connection::open	4	9be80434e142687943b011f0fb9f70957e5e0ffcd44ccf42efe2116dd26616a2	Colocated message_repo repository fixture
 crates/runtime/src/db/mod.rs	Connection::open	6	ff4eca92a38230607162bd8c443592d114f0a4d888f036bf7d855c9e8598e75d	DbManager repository fixture backend and transaction contention tests
 crates/runtime/src/db/mod.rs	with_conn	14	afc409995563ce3e72d86bbf47d8d4d1226520e6af4e03845d1f0bf414ec3326	DbManager repository fixture backend and transaction contention tests
+crates/runtime/src/db/peripheral_schemas.rs	Connection::open	1	5a83b8af97489da936018e98dda7bbb38394d93706dee7bc436b7aa06cd56ab1	Schema unit test opens an in-memory database only
+crates/runtime/src/db/peripheral_schemas.rs	peripheral_settings	2	fe77bdf80bc7bc68e57032b9581e7d9a69cb86bd0f97848e4a01a90e6ec60131	Unified peripheral DDL and its legacy table-name list for the prefix rename
 crates/runtime/src/db/project_repo.rs	Connection::open	1	5a83b8af97489da936018e98dda7bbb38394d93706dee7bc436b7aa06cd56ab1	Colocated project_repo repository fixture
 crates/runtime/src/db/turn_repo.rs	with_conn	15	a68645a01a50e3617dad818e2ba12206cc9eddf3e5e5179befaf541b867dfc09	TurnStore::Shared fixture backend and transaction tests
 crates/runtime/src/mcp/control.rs	Connection::open	1	e373254f1d65ebceb8806e6523743eb6e0a975dcc1b05ed9198a90fce348d9fa	Colocated control repository fixture
 crates/runtime/src/memory/local.rs	Connection::open	1	0ba1fd3817e5f8aa608bcc9c88a4b21d7f415ef33a56b07c9d4dc73631197e36	Independent local memory database
 crates/runtime/src/native_engine/deep_research.rs	peripheral_settings	1	e7acbfd74d5d2822c531111dd489909b0a368e03a6803723b1ec5d662f217b5e	Colocated deep_research repository fixture
-crates/runtime/src/native_engine/tests/delegation_task_cleanup_tests.rs	Connection::open	1	3caf389a30e97dcba3fd0245ec52f516d5b30205cf8c06cbfc63693bcc44cbb4	delegation_task_cleanup_tests integration or repository fixture
 crates/runtime/src/native_engine/mcp_output.rs	Connection::open	2	85c3ead516fabb6e844c415e091fd9dd729c585cdd0f2e44477e74cec49f64c1	Colocated in-memory test database for mcp_output
-crates/runtime/src/native_engine/tests/plan_approval_tests.rs	peripheral_settings	1	5de1f4fbce2fdbd5cb1969bb763416733ee2b9611db21da17e34a83328d712d7	plan_approval_tests integration or repository fixture
+crates/runtime/src/native_engine/request_recording/parts.rs	Connection::open	2	033e849ec4ab3ba0280dad961529e9e632102a97cabe2360f1bd7594dfdd5a4f	Standalone per-session store of recorded request bodies
 crates/runtime/src/native_engine/session_binding.rs	Connection::open	1	3e5bcdedef6f2a159f9afc3e9da89662cc68c19d5228d901c8a694652fd13996	Provider binding fixture schema and DbManager adapter
 crates/runtime/src/native_engine/session_binding.rs	peripheral_settings	3	7e6b4141da897078cc7d6f274da88aef096a0716a6f63fb8e7963b2360305954	Provider binding fixture schema and DbManager adapter
 crates/runtime/src/native_engine/session_binding.rs	with_conn	1	cf499fc1a60fb40fabb5e947c9112390cffda9561ae52b650ff5256f4cef0ebc	Provider binding fixture schema and DbManager adapter
 crates/runtime/src/native_engine/session_binding/store.rs	Connection::open	1	9c5776c81f808b7aff48c6fdd22e36681cf0dc0fe448606cfca0bf890c75ec3f	Explicit binding store enum routes fixture schema and directory schema
 crates/runtime/src/native_engine/session_binding/store.rs	peripheral_settings	6	2313e6af2adfc6c2bd8f5a46e2e14ed32bab167368f70aee4c9694985f436c5d	Explicit binding store enum routes fixture schema and directory schema
 crates/runtime/src/native_engine/session_binding/store.rs	with_conn	2	7e016c0314916b62391753b35d570f5fa1f9e8b13eabd7091811695fe668f88d	Explicit binding store enum routes fixture schema and directory schema
+crates/runtime/src/native_engine/tests/delegation_task_cleanup_tests.rs	Connection::open	1	3caf389a30e97dcba3fd0245ec52f516d5b30205cf8c06cbfc63693bcc44cbb4	delegation_task_cleanup_tests integration or repository fixture
+crates/runtime/src/native_engine/tests/plan_approval_tests.rs	peripheral_settings	1	5de1f4fbce2fdbd5cb1969bb763416733ee2b9611db21da17e34a83328d712d7	plan_approval_tests integration or repository fixture
+crates/runtime/src/native_engine/tool_loop/output_coverage.rs	Connection::open	1	d2d250e6353e7f4660d11d2ad793d5e029b7bc05ab8342ceced6a8896098593f	Ignored replay test reads a database named by its caller.
 crates/runtime/src/native_engine/toolscript_job.rs	peripheral_settings	1	25b818a184f7bbc467bb7041c98fe67e47000834682b0f10e321be20a793e8f2	Colocated toolscript_job repository fixture
 crates/runtime/src/native_engine/workspace.rs	Connection::open	2	d135e602ebf1f8bcb111a3d4840b43522e29f99bcf401607edfa8a5035ff72fd	Colocated workspace repository fixture
 crates/runtime/src/permissions/http_grants.rs	Connection::open	1	26da36567f8358ef7897625199b7ab5f5c1ed5426d838a5b52a85329d1842ee6	Separate http-grants.db store owned by the HTTP grant module
 crates/runtime/src/runtime.rs	Connection::open	2	ed58dca22bf48b1a19e2e0613ddbdb55bfa807829ba9617432705b19cd49381c	Colocated test fixtures read the global database and shard
 crates/runtime/src/runtime.rs	peripheral_settings	1	3f38b4ab72cdebc247fe426ec407c08055d247efbf47a924b4c3d13450241b0f	SessionStore<DbManager> fixture backend
 crates/runtime/src/runtime.rs	with_conn	9	75fba6d7414dbed05fad6082a6c6097ac78bd3b71d55806dfe88b9abd9e41a57	SessionStore<DbManager> fixture backend
-crates/runtime/src/services/compaction.rs	peripheral_settings	11	17266f051c434c88a75f52336261b7fccda373c8a0ce204cd4601ed64a7b9cde	Connection-scoped compaction SQL for DbManager and repository tests
+crates/runtime/src/services/compaction.rs	peripheral_settings	12	136f446f02f16cdbdc03199a154b87daa4afc3c87b0625b43797b6d40e29ccc6	Connection-scoped compaction SQL for DbManager and repository tests
 crates/runtime/src/services/compaction.rs	with_conn	2	fa6bf7ddfdcbef622fe1c9ab2792af3e9cfdbea800de28b6d15541eb8fccc73a	Connection-scoped compaction SQL for DbManager and repository tests
 crates/runtime/src/services/compaction/native.rs	peripheral_settings	1	ae253e3d6da863296802d11ee96b7e8a2b556a167d3fce09f1f08b7a29c7f12b	DbManager native-boundary reader
 crates/runtime/src/services/compaction_requests.rs	peripheral_settings	4	c6e65c21d4edbcd60be3d9cd4b9a305917a05eeaaba2916ae47d33966a8070d5	DbManager compaction request adapter and conflict tests
@@ -98,14 +107,18 @@ crates/runtime/src/super_agent/store.rs	with_conn	2	4583dad3617dde37503cba1a4d6a
 crates/runtime/src/super_agent/store/tests.rs	Connection::open	1	15c12eb6b091befcfb32f88b0f3c4eefa08555d0f9228716709e4cccd66aab74	Recreate an old global schema for the migration fixture
 crates/runtime/src/tools/agent_messages.rs	Connection::open	2	fbc2ec62ba77a36d521daba87010187165113634e2c9bc2b58104bf363d6a7f3	Independent named-agent mailbox database
 crates/runtime/src/tools/background_shell.rs	Connection::open	2	fe5c3a9773afa4eba60b834cb1537e6e835128797825309fdfcb67ca2cf22d86	Colocated background_shell repository fixture
-crates/runtime/src/tools/context_search.rs	Connection::open	1	a8c4f14fa397a031189e3aaab4a269d400b3e0e194970914ce5f352b026f7f2d	Optional in-memory FTS candidate selection and repository fixture adapter
-crates/runtime/src/tools/context_search.rs	with_conn	2	b826b4ab4064077acd4e6055401764c2e28915e56dd2d363094ecf45bb91dc7d	Repository fixture adapter: lists the sessions in scope and reads their transcripts
-crates/runtime/src/tools/coordination.rs	Connection::open	1	4b6545bb10cd46282f5a60377bd075729f223f32c8c66260c37c1cdcb1dd8893	Independent coordination registry fixture
+crates/runtime/src/tools/brush_rg.rs	Connection::open	1	3133c4a4ffb9637d3532ded078889b9826973a961055a3b05f585c952d9e5ead	Test fixture: a database held open while the built-in rg searches beside it
+crates/runtime/src/tools/brush_shell/bash_compat_tests.rs	Connection::open	1	f2d9680d7806525ff943d4c8b2deeae9038bbcdea6ce9e0ddf226d84441d6055	Test fixture: a database held open while scripts redirect from and to it
 crates/runtime/src/tools/connections.rs	Connection::open	1	d5074ec3e7094f3b7f5a046baa481aae1856d96050a849a0a176016145b2436d	Standalone store of saved service connections
+crates/runtime/src/tools/context_search.rs	Connection::open	1	a8c4f14fa397a031189e3aaab4a269d400b3e0e194970914ce5f352b026f7f2d	Optional in-memory FTS candidate selection and repository fixture adapter
+crates/runtime/src/tools/context_search.rs	with_conn	2	49ff362213df73d8092aa1c3ce74579d4f05ea4400be08fd956d9a7425313941	Repository fixture adapter: lists the sessions in scope and reads their transcripts
+crates/runtime/src/tools/coordination.rs	Connection::open	1	4b6545bb10cd46282f5a60377bd075729f223f32c8c66260c37c1cdcb1dd8893	Independent coordination registry fixture
 crates/runtime/src/tools/database.rs	Connection::open	1	b9aa17612b65ddde975519bd1672eb927ffdf127c9de5e23d57d45457efbf3dd	The database file the user asked the SQLite tool to query
+crates/runtime/src/tools/live_sqlite.rs	Connection::open	1	9cae8ffe754950e5ce63c88327b30113cc1ac399a82a753e8a5514ce32f4d093	Test fixture: an open WAL database that must be recognised by name
 crates/runtime/src/tools/monitor.rs	Connection::open	3	7221756bfec45b8b06b1bccfdca3d8a430c14818b12de04abb30190f7670351b	Standalone task database for monitor state
 crates/runtime/src/tools/monitor_completion.rs	Connection::open	1	0be7acd37e776769f8229416b233309ab333a5af6f2f7b9c6e54452054765c6c	Close monitor records in the standalone task database
 crates/runtime/src/tools/plan_import.rs	Connection::open	14	6b4b29b931044aa29edd9c06f3635eaa32560b1f48e0859d4608619c2003fa53	Explicit standalone task database import and rollback fixtures
+crates/runtime/src/tools/repositories.rs	Connection::open	2	8f12f80944d743590dbfd467babd87305c87b6b4c9a4cfed1302b99223cddb88	Standalone index of local Git repositories and a read-only look at session folders
 crates/runtime/src/tools/scheduled.rs	Connection::open	2	e3615be898f929a49a84e1e4b0d9bd6dd60847c24710aebf957f48f963bbfe1f	Standalone schedule database
 crates/runtime/src/tools/shell_notifications.rs	Connection::open	3	40e2e3f9fc96b4572dcca588ea3a73c25db89540cd28b08e2b67c5227fbe2588	Per-session task notification claim store and its colocated test
 crates/runtime/src/tools/tasks.rs	Connection::open	10	2ac272c65184cd1b8a6c97a4951d71bf499d9ceb969fc837cbe7597f0734ee83	Standalone task records, read-only todo snapshots, legacy todo and WAL contention fixtures
@@ -129,15 +142,7 @@ crates/runtime/tests/session_db/session_db_resume_parity.rs	Connection::open	1	1
 crates/runtime/tests/session_store/detail_projection.rs	Connection::open	1	82a50157dac6b63a662a88a06217dc2818b6136a29acc08f2170cb5c783c2a5b	Test-only directory writer holds projection publication busy while the shard commits.
 crates/runtime/tests/session_store/session_concurrency.rs	Connection::open	1	e373254f1d65ebceb8806e6523743eb6e0a975dcc1b05ed9198a90fce348d9fa	session_concurrency integration or repository fixture
 crates/runtime/tests/support/session_sql.rs	Connection::open	1	7439f4f54f862e02509d4a0e97407507877c82334e1930807f73b6fd3cd23342	Fixture SQL opens existing files only and validates the selected shard identity
-src-tauri/tests/conversation_images_bridge.rs	Connection::open	1	530fc5389ffed006d5e3c1f2419ac8e971175d0bf8b0f070beea343acd92e70c	conversation_images_bridge integration or repository fixture
-crates/runtime/src/db/peripheral_schemas.rs	Connection::open	1	5a83b8af97489da936018e98dda7bbb38394d93706dee7bc436b7aa06cd56ab1	Schema unit test opens an in-memory database only
-crates/runtime/src/db/peripheral_schemas.rs	peripheral_settings	2	fe77bdf80bc7bc68e57032b9581e7d9a69cb86bd0f97848e4a01a90e6ec60131	Unified peripheral DDL and its legacy table-name list for the prefix rename
-crates/cli/tests/terminal_pty/background_panel.rs	Connection::open	1	4e6e9a49eae844f4e1a13d1a0d533b4e7e90bdf5934e70101fa10cebc30f58c2	The /tasks panel test reads and locks its own session task database
-crates/runtime/src/native_engine/request_recording/parts.rs	Connection::open	2	033e849ec4ab3ba0280dad961529e9e632102a97cabe2360f1bd7594dfdd5a4f	Standalone per-session store of recorded request bodies
-crates/runtime/src/tools/brush_rg.rs	Connection::open	1	3133c4a4ffb9637d3532ded078889b9826973a961055a3b05f585c952d9e5ead	Test fixture: a database held open while the built-in rg searches beside it
-crates/runtime/src/tools/brush_shell/bash_compat_tests.rs	Connection::open	1	f2d9680d7806525ff943d4c8b2deeae9038bbcdea6ce9e0ddf226d84441d6055	Test fixture: a database held open while scripts redirect from and to it
-crates/runtime/src/tools/live_sqlite.rs	Connection::open	1	9cae8ffe754950e5ce63c88327b30113cc1ac399a82a753e8a5514ce32f4d093	Test fixture: an open WAL database that must be recognised by name
-crates/runtime/src/tools/repositories.rs	Connection::open	2	8f12f80944d743590dbfd467babd87305c87b6b4c9a4cfed1302b99223cddb88	Standalone index of local Git repositories and a read-only look at session folders
 crates/users/src/lib.rs	Connection::open	2	1d63cf271f780b4b629172269fc200c77340db2d2ca52c751ac59bb53489021c	The account store opens users.db; its credential-storage test inspects a temporary users.db, not conversation storage.
 crates/vault/src/storage.rs	Connection::open	1	f00a1dffd3bc60a37defc7b5dc4cd57ccae8384d06a2064f69e0d59133bd58df	Vault opens its own credentials.db, not conversation storage
 crates/vault/src/tests.rs	Connection::open	1	3ba0de93261f6964f18ca02506731056f759fc07f99728efe0b628d5ab030ed8	Corruption fixture modifies only the temporary vault database
+src-tauri/tests/conversation_images_bridge.rs	Connection::open	1	530fc5389ffed006d5e3c1f2419ac8e971175d0bf8b0f070beea343acd92e70c	conversation_images_bridge integration or repository fixture

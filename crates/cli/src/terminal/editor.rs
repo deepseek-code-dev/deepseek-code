@@ -353,60 +353,6 @@ impl Buffer {
         self.chars.drain(range);
     }
 }
-/// Directories never offered by `@` file completion.
-const SKIPPED_DIRS: &[&str] = &[
-    "node_modules",
-    "target",
-    "dist",
-    "build",
-    "out",
-    "__pycache__",
-    "vendor",
-];
-
-/// Project files and directories (with a trailing `/`) relative to `root`,
-/// with `/` separators, for `@` mentions.
-fn project_files(root: &std::path::Path) -> Vec<String> {
-    let mut files = Vec::new();
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
-                continue;
-            }
-            let path = entry.path();
-            match entry.file_type() {
-                Ok(kind) if kind.is_dir() => {
-                    if !SKIPPED_DIRS.contains(&name.as_str()) {
-                        // Directories can be mentioned too, as in the reference CLI.
-                        if let Ok(relative) = path.strip_prefix(root) {
-                            files.push(format!(
-                                "{}/",
-                                relative.to_string_lossy().replace('\\', "/")
-                            ));
-                        }
-                        pending.push(path);
-                    }
-                }
-                Ok(kind) if kind.is_file() => {
-                    if let Ok(relative) = path.strip_prefix(root) {
-                        files.push(relative.to_string_lossy().replace('\\', "/"));
-                    }
-                }
-                _ => {}
-            }
-            if files.len() >= 20_000 {
-                return files;
-            }
-        }
-    }
-    files.sort();
-    files
-}
 
 /// The `@` word being typed at the end of the prompt, if any.
 fn mention(text: &str) -> Option<&str> {
@@ -2305,7 +2251,9 @@ impl PromptEditor {
             let mentioned: Vec<(String, String)> = match (&mention_query, &self.workspace) {
                 (Some(query), Some(root)) if !menu_hidden => {
                     let root = root.clone();
-                    let files = self.files.get_or_insert_with(|| project_files(&root));
+                    let files = self.files.get_or_insert_with(|| {
+                        deepseek_code_core::services::project_files::list(&root)
+                    });
                     mention_matches(files, query)
                 }
                 _ => Vec::new(),
@@ -3825,7 +3773,7 @@ mod mention_tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, "").unwrap();
         }
-        let files = project_files(dir.path());
+        let files = deepseek_code_core::services::project_files::list(dir.path());
         assert_eq!(files, ["README.md", "src/", "src/lib.rs", "src/main.rs"]);
         assert_eq!(mention("explain @src/ma"), Some("src/ma"));
         assert_eq!(mention("no mention here"), None);

@@ -1310,6 +1310,12 @@ impl QueryEngine {
         .await??;
         if !replay {
             crate::remote_project::refresh(&workspace).await?;
+            let files = workspace.clone();
+            tokio::spawn(async move {
+                if let Err(error) = crate::remote_project::refresh_files(&files).await {
+                    tracing::debug!(%error, "Listing the files of the remote project");
+                }
+            });
         }
         if !replay {
             crate::services::lifecycle_events::check_configuration(

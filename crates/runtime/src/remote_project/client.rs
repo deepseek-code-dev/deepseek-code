@@ -359,7 +359,13 @@ struct Binary {
 }
 
 impl Binary {
+    /// The path is empty when this program cannot be copied; then only a dcl
+    /// that is installed on the host can serve.
     async fn find(data_dir: &Path) -> Result<Self> {
+        #[cfg(unix)]
+        if std::env::var_os(BINARY_ENV).is_none() && !super::agent::can_serve() {
+            return Ok(Self { path: PathBuf::new(), sha256: "0".repeat(64) });
+        }
         let cache = data_dir.join("cache/remote-agent.json");
         tokio::task::spawn_blocking(move || {
             let path = match std::env::var_os(BINARY_ENV) {
@@ -555,6 +561,11 @@ async fn upload(
     platform: &str,
 ) -> Result<()> {
     ensure!(
+        !binary.path.as_os_str().is_empty(),
+        "This host has no dcl that supports remote development. Install dcl {} there.",
+        env!("CARGO_PKG_VERSION")
+    );
+    ensure!(
         std::env::var_os(BINARY_ENV).is_some() || platform == local_platform(),
         "The host is {platform} and this computer is {}. Install dcl {} on the host, or set {BINARY_ENV} to a dcl executable for it.",
         local_platform(),
@@ -564,10 +575,27 @@ async fn upload(
         binary.path.clone(),
         data_dir.join(format!("cache/remote-agent-{}.gz", &binary.sha256[..16])),
     );
-    let (_lease, packed, total) = tokio::task::spawn_blocking(move || {
+    let (_lease, packed, total, part) = tokio::task::spawn_blocking(move || {
         // Two local processes must not append to the same remote file.
-        let lease = std::fs::File::create(packed.with_extension("lock"))?;
+        let mut lease = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(packed.with_extension("lock"))?;
         lease.lock()?;
+        // Another computer can copy to the same host at the same time, so
+        // each source continues only its own file there.
+        let mut source = String::new();
+        std::io::Read::read_to_string(&mut lease, &mut source)?;
+        let source = match uuid::Uuid::parse_str(&source) {
+            Ok(source) => source,
+            Err(_) => {
+                let source = uuid::Uuid::new_v4();
+                lease.set_len(0)?;
+                std::io::Write::write_all(&mut lease, source.to_string().as_bytes())?;
+                source
+            }
+        };
         if !packed.is_file() {
             let part = packed.with_extension("part");
             let mut packer = flate2::write::GzEncoder::new(
@@ -579,7 +607,7 @@ async fn upload(
             std::fs::rename(part, &packed)?;
         }
         let total = packed.metadata()?.len();
-        anyhow::Ok((lease, packed, total))
+        anyhow::Ok((lease, packed, total, format!("dcl-{source}.gz")))
     })
     .await??;
     let directory = binary.directory();
@@ -588,7 +616,7 @@ async fn upload(
     loop {
         let known = run(
             host,
-            &format!(r#"umask 077; d="{directory}"; mkdir -p "$d" && if [ -x "$d/dcl" ]; then echo "SIZE done"; else touch "$d/dcl.gz" && echo "SIZE $(wc -c <"$d/dcl.gz")"; fi"#),
+            &format!(r#"umask 077; d="{directory}"; mkdir -p "$d" && if [ -x "$d/dcl" ]; then echo "SIZE done"; else touch "$d/{part}" && echo "SIZE $(wc -c <"$d/{part}")"; fi"#),
             None,
         )
         .await?;
@@ -611,7 +639,7 @@ async fn upload(
         COPIED[1].store(total, Ordering::Release);
         let mut file = tokio::fs::File::open(&packed).await?;
         file.seek(std::io::SeekFrom::Start(at)).await?;
-        let sent = run(host, &format!(r#"cat >>"{directory}/dcl.gz""#), Some((file, at))).await;
+        let sent = run(host, &format!(r#"cat >>"{directory}/{part}""#), Some((file, at))).await;
         if let Err(error) = sent {
             tracing::warn!(%error, "Copying the agent was interrupted");
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -621,7 +649,7 @@ async fn upload(
     let finished = run(
         host,
         &format!(
-            r#"d="{directory}"; [ -x "$d/dcl" ] && exit 0; t="$d/unpacked.$$"; gzip -dc "$d/dcl.gz" >"$t" && s=$( (sha256sum "$t" 2>/dev/null || shasum -a 256 "$t") | cut -c1-64) && [ "$s" = "{}" ] && chmod 700 "$t" && mv "$t" "$d/dcl"; r=$?; rm -f "$t" "$d/dcl.gz"; [ $r = 0 ] || echo "The copied file is damaged; try again" >&2; exit $r"#,
+            r#"d="{directory}"; [ -x "$d/dcl" ] && {{ rm -f "$d/{part}"; exit 0; }}; t="$d/unpacked.$$"; gzip -dc "$d/{part}" >"$t" && s=$( (sha256sum "$t" 2>/dev/null || shasum -a 256 "$t") | cut -c1-64) && [ "$s" = "{}" ] && chmod 700 "$t" && mv "$t" "$d/dcl"; r=$?; rm -f "$t" "$d/{part}"; [ $r = 0 ] || echo "The copied file is damaged; try again" >&2; exit $r"#,
             binary.sha256
         ),
         None,
@@ -655,6 +683,26 @@ pub struct Folder {
 pub async fn browse(data_dir: &Path, target: &str, folder: &str) -> Result<Folder> {
     let value = request(data_dir, target, folder, None, Work::Folders, None).await?;
     Ok(serde_json::from_value(value)?)
+}
+
+/// Asks the host of a remote project for what a panel shows. `name` is an
+/// operation of `workspace_files` (`tree`, `read`, `diff`, `search`), or
+/// `changes` and `change` for the Git panel.
+pub async fn view(
+    workspace: &Path,
+    name: &str,
+    root_id: &str,
+    path: &str,
+    query: &str,
+) -> Result<Value> {
+    let project = Project::of(workspace).context("Not a remote project")?;
+    let work = Work::View {
+        name: name.into(),
+        root_id: root_id.into(),
+        path: path.into(),
+        query: query.into(),
+    };
+    call(&project, None, work, None).await
 }
 
 /// The key fingerprints of a host that was never logged in to; `None` when

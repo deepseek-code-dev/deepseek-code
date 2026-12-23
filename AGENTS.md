@@ -32,6 +32,7 @@
 - 定时任务: `src/components/SettingsPage.tsx`, `crates/runtime/src/scheduler`
 - 工具循环: `crates/core/src/lib.rs`, `crates/runtime/src/native_engine/tool_loop.rs`, `crates/runtime/src/native_engine/tool_loop`
 - 权限判定: `crates/runtime/src/permissions`, `crates/runtime/src/native_engine/tool_loop/permission_check.rs`
+- 远程开发（`dcl --ssh`）: `crates/runtime/src/remote_project`, `crates/runtime/src/native_engine/tool_loop/remote.rs`, `crates/cli/src/remote_project.rs`
 - 界面语言: `src/locales`, `src/hooks/useI18n.ts`
 - 桌面操控: `crates/computer-use`, `crates/computer-control`
 - 系统提示词: `crates/runtime/src/prompt`, `crates/runtime/src/native_engine/engine_core.rs`, `crates/runtime/src/performance/mod.rs`

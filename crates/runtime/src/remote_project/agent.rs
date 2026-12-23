@@ -39,8 +39,37 @@ fn home() -> Result<PathBuf> {
     dirs::home_dir().context("The remote user has no home directory")
 }
 
+pub(super) fn view(root: PathBuf, name: &str, root_id: String, path: String, query: &str) -> Result<Value> {
+    use crate::{services::workspace_files as files, worktree::changes};
+    match name {
+        "changes" => return Ok(json!(changes::summary(&root)?)),
+        "change" => return Ok(json!(changes::diff(&root, &path)?)),
+        _ => {}
+    }
+    let title = root.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let file = files::FileRef { root_id: root_id.clone(), relative_path: path };
+    let roots = [files::Root { root_id, name: title, path: root }];
+    match name {
+        "tree" => files::tree(&roots, &file),
+        "read" => files::read(&roots, &file),
+        "diff" => Ok(json!(files::diff(&roots, &file)?)),
+        // It ends by itself after five seconds.
+        "search" => files::search(&roots, query, &Default::default()),
+        _ => anyhow::bail!("Unknown view {name}"),
+    }
+}
+
+static CAN_SERVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this program can act as the agent when it is copied to a host.
+/// Desktop shares the engine but not the command.
+pub(super) fn can_serve() -> bool {
+    CAN_SERVE.load(Ordering::Relaxed)
+}
+
 /// Handles `dcl remote-agent [--serve]` before the CLI parses its arguments.
 pub fn run_from_args() -> Option<std::process::ExitCode> {
+    CAN_SERVE.store(true, Ordering::Relaxed);
     let mut args = std::env::args_os().skip(1);
     if args.next()? != "remote-agent" {
         return None;
@@ -377,6 +406,27 @@ impl Agent {
         anyhow::ensure!(root.is_dir(), "{} is not a folder", root.display());
         match call.work {
             Work::Folders => tokio::task::spawn_blocking(move || folders(&root)).await?,
+            Work::Files => {
+                tokio::task::spawn_blocking(move || {
+                    Ok(crate::services::project_files::listed(&root))
+                })
+                .await?
+            }
+            Work::Mentions { paths, limit } => {
+                tokio::task::spawn_blocking(move || {
+                    Ok(json!(crate::services::project_files::attach_here(&root, &paths, limit)))
+                })
+                .await?
+            }
+            Work::View { name, root_id, path, query } => {
+                tokio::task::spawn_blocking(move || {
+                    view(root, &name, root_id, path, &query)
+                })
+                .await?
+            }
+            Work::Diff { staged } => {
+                Ok(json!(crate::services::worktree_diff::snapshot(&root, staged).await?))
+            }
             Work::Context => {
                 tokio::task::spawn_blocking(move || {
                     Ok(serde_json::to_value(super::context::collect(&root)?)?)

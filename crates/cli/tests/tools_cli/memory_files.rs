@@ -1,4 +1,7 @@
 //! File memories through actual CLI requests and tools, both supported protocols.
+#[cfg(target_os = "linux")]
+#[path = "remote_development.rs"]
+mod remote_development;
 #[cfg(unix)]
 #[path = "removed_add_dir.rs"]
 mod removed_add_dir;
