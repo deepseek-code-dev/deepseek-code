@@ -9,6 +9,8 @@ use std::{io::ErrorKind, path::Path};
 use uuid::Uuid;
 
 const MARKER: &str = "deepseek-code.local.json";
+/// The marker's path in a project. dcl writes it, so it is no user content.
+pub(crate) const MARKER_PATH: &str = ".agents/deepseek-code.local.json";
 const DIR: &str = crate::tools::sandbox::PROJECT_SETTINGS_DIR;
 
 #[derive(Serialize, Deserialize)]
@@ -118,7 +120,50 @@ fn marker_bytes(id: &str) -> Result<Vec<u8>> {
     })?)
 }
 
+/// The marker describes this computer only. Untracked, it would make a clean
+/// repository look changed to the user and to every check for a clean tree.
+/// Git's own per-clone list keeps it out without touching a tracked file.
+fn hide_from_git(root: &Path) {
+    let Some(git) = root.ancestors().map(|dir| dir.join(".git")).find(|git| git.exists()) else {
+        return;
+    };
+    let list = git.join("info/exclude");
+    let link = |path: &Path| path.symlink_metadata().is_ok_and(|meta| meta.is_symlink());
+    if !git.join("HEAD").is_file() || link(&git) || link(&git.join("info")) || link(&list) {
+        return;
+    }
+    let text = match std::fs::read_to_string(&list) {
+        Err(error) if error.kind() != ErrorKind::NotFound => return,
+        text => text.unwrap_or_default(),
+    };
+    if text.lines().any(|line| line.trim() == MARKER) {
+        return;
+    }
+    let gap = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+    let add = || -> std::io::Result<()> {
+        use std::io::Write;
+        std::fs::create_dir_all(git.join("info"))?;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&list)?
+            .write_all(format!("{gap}{MARKER}\n").as_bytes())
+    };
+    // The project works without it, for example in a read-only repository.
+    if let Err(error) = add() {
+        tracing::debug!(%error, "Cannot hide the project marker from Git");
+    }
+}
+
 fn claim(root: &std::sync::Arc<SafeDir>, id: &str) -> Result<Option<String>> {
+    let claimed = claim_marker(root, id)?;
+    if claimed.is_some() {
+        hide_from_git(root.path());
+    }
+    Ok(claimed)
+}
+
+fn claim_marker(root: &std::sync::Arc<SafeDir>, id: &str) -> Result<Option<String>> {
     if let Some(existing) = read(root)? {
         return Ok(Some(existing));
     }

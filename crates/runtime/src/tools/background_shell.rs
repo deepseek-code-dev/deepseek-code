@@ -18,6 +18,7 @@ use crate::services::local_coordination::process_identity::{
 #[path = "shell_notifications.rs"]
 mod notifications;
 mod remote;
+pub(crate) use notifications::claim as claim_completion;
 pub(crate) use remote::{relayed, Relay, RemoteShell};
 pub use notifications::{
     collect_completed, collect_finished, notification_summary, Finished, NOTIFICATION_START,

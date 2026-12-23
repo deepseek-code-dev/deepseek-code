@@ -415,6 +415,13 @@ pub async fn run_pinned(
         .start_pinned_shell(store.data_dir(), &session_id, &cwd, args, observer.clone())
         .await?;
     let shell_job_id = started.job.clone();
+    // The receipt below reports the result. A completion notice would wake the
+    // Tester for another turn, which runs the check again, without end.
+    let _ = crate::tools::background_shell::claim_completion(
+        store.data_dir(),
+        &session_id,
+        &shell_job_id,
+    );
     let isolation = started.isolation.clone();
     let executable = started.executable.clone();
     let (post, post_done) = oneshot::channel::<bool>();

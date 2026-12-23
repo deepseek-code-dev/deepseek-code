@@ -136,6 +136,14 @@ impl ToolLoopExecutor {
         !self.vault_frontend && self.vault_context_fault() == Fault::VaultWorker
     }
 
+    /// Without a Vault there is nothing to announce; a call that needs one
+    /// still gets its own explanation.
+    fn has_vault(&self) -> bool {
+        self.goal_db
+            .as_ref()
+            .is_some_and(|db| deepseek_code_vault::Vault::exists(db.data_dir()))
+    }
+
     /// A route is a fact about this turn, not the session. Replay old notices
     /// at their original anchors; announce the current route again after a cut.
     pub(super) fn vault_route_reminder(&mut self) -> Option<String> {
@@ -143,7 +151,7 @@ impl ToolLoopExecutor {
             WAIT_NOTICE
         } else if self.vault_frontend {
             FRONTEND_NOTICE
-        } else if self.on_vaultless_worker() {
+        } else if self.on_vaultless_worker() && self.has_vault() {
             WORKER_NOTICE
         } else {
             return None;
@@ -404,6 +412,8 @@ mod tests {
         ex.messages = vec![json!({"role":"user", "id":"first", "content":"check"})];
         let mut live = ex.build_openai_messages()?;
         ex.anchor_reminders(ex.turn_start_anchor(), live.len());
+        assert!(ex.vault_route_reminder().is_none(), "there is no Vault to announce");
+        Vault::open(&root.join("data"))?.initialize(Some("mock passphrase"))?;
         let notice = ex.vault_route_reminder().unwrap();
         assert!(notice.contains("Vault is unavailable on this worker; lock state unknown"));
         assert!(notice.contains("Skip dc-vault"));

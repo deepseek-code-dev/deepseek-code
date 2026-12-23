@@ -222,6 +222,11 @@ fn log(db: &Connection, key: &Key, name: &str, op: &str, status: &str) -> Result
 }
 
 impl Vault {
+    /// Whether this data directory has a Vault; opening one would create it.
+    pub fn exists(data_dir: &Path) -> bool {
+        data_dir.join("vault/credentials.db").is_file()
+    }
+
     pub fn open(data_dir: &Path) -> Result<Self> {
         let root = data_dir.canonicalize()?;
         let dir = root.join("vault");

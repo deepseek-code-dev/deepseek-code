@@ -467,6 +467,14 @@ async fn pinned_run_evidence_matrix() -> Result<()> {
             (RunOutcome::ExitedZero, Some(0))
         );
         assert_eq!(pass.versions.len(), repos + usize::from(snapshot));
+        assert!(
+            crate::tools::background_shell::collect_finished(
+                f.store.data_dir(),
+                &pass.session_id
+            )?
+            .is_empty(),
+            "a reported check must not wake the Tester again"
+        );
         let save = |id, body| {
             f.store.add_report(
                 id,

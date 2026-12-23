@@ -284,7 +284,11 @@ fn check_clean(path: &Path, include_ignored: bool) -> Result<()> {
                 "--ignore-submodules=none"
             ]
         )?
-        .is_empty(),
+        .split(|byte| *byte == 0)
+        // A session in the checkout leaves the project's identity there.
+        .all(|entry| entry.is_empty()
+            || (matches!(entry.get(..3), Some(b"?? " | b"!! "))
+                && entry[3..] == *crate::db::project_repo::MARKER_PATH.as_bytes())),
         "Dirty, ignored or untracked content in test checkout"
     );
     Ok(())

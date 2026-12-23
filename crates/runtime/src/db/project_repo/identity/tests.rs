@@ -183,3 +183,36 @@ fn read_only_root_is_pinned_and_redirected_settings_are_refused() -> Result<()> 
     assert!(db.trusted_workspace(&dir).is_err());
     Ok(())
 }
+
+#[test]
+fn the_marker_does_not_make_a_repository_look_changed() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = Stores::open(&root.path().join("data"))?;
+    let repo = root.path().join("repo");
+    let nested = repo.join("packages/app");
+    fs::create_dir_all(&nested)?;
+    let git = |args: &[&str]| -> Result<String> {
+        let output = std::process::Command::new("git").arg("-C").arg(&repo).args(args).output()?;
+        ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    git(&["init", "-q"])?;
+    // An existing list without a final line break keeps its own patterns.
+    fs::write(repo.join(".git/info/exclude"), "/build")?;
+    fs::write(repo.join("build"), "output")?;
+    db.open_workspace(&nested)?;
+    db.open_workspace(&nested)?;
+    assert!(marker(&nested).is_file());
+    assert_eq!(git(&["status", "--porcelain", "--untracked-files=all"])?, "");
+    assert_eq!(
+        fs::read_to_string(repo.join(".git/info/exclude"))?,
+        format!("/build\n{MARKER}\n")
+    );
+    // Only the marker is hidden, not what the user keeps next to it.
+    fs::write(nested.join(DIR).join("notes.md"), "text")?;
+    assert_eq!(
+        git(&["status", "--porcelain", "--untracked-files=all"])?,
+        "?? packages/app/.agents/notes.md\n"
+    );
+    Ok(())
+}
