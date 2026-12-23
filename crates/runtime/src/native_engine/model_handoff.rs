@@ -176,24 +176,14 @@ impl QueryEngine {
             .model
             .context_window
             .unwrap_or_else(|| TokenCounter::get_model_context_limit(&target.model.id) as u32);
-        let reserve = replay
-            .max_tokens
-            .or(target.model.max_tokens)
-            .unwrap_or(4096)
-            .min(4096);
         let mut turn = self.prepare_replay(shard, replay).await?;
         turn.executor.apply_reasoning_prompt();
+        // prepare_turn has already clamped the host's request to the target's
+        // output limit. The raw request can ask for more than the model allows.
+        let usage = turn.executor.retained_usage()?;
         // Media has an estimated cost but no exact input count. Include that
         // cost in planning without reporting it as measured usage.
-        let prefix = turn.executor.retained_usage()?.text_subtotal();
-        let available = u64::from(window).saturating_sub(prefix + u64::from(reserve) + 1024);
-        ensure!(
-            available >= 512,
-            "Model handoff: {window}-token target window has insufficient room for the summary \
-             (estimated prefix and new input: {prefix}, output reserve: {reserve}, margin: 1024, \
-             minimum summary: 512). Select a larger context window; original history retained"
-        );
-        Ok(available as u32)
+        summary_budget(window, usage.text_subtotal(), usage.requested_output_budget)
     }
 
     pub(super) async fn portable_handoff(
@@ -341,11 +331,36 @@ impl QueryEngine {
     }
 }
 
+fn summary_budget(window: u32, prefix: u64, output_limit: u64) -> Result<u32> {
+    let reserve = output_limit.min(4096);
+    let available = u64::from(window).saturating_sub(prefix + reserve + 1024);
+    ensure!(
+        available >= 512,
+        "Model handoff: {window}-token target window has insufficient room for the summary \
+         (estimated prefix and new input: {prefix}, output reserve: {reserve}, margin: 1024, \
+         minimum summary: 512). Select a larger context window; original history retained"
+    );
+    Ok(available as u32)
+}
+
 fn strip_provider_state(rows: &mut [Value]) {
     for row in rows {
         if let Some(fields) = row.as_object_mut() {
             fields.remove("provider_content");
             fields.remove("reasoning_content");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::summary_budget;
+
+    #[test]
+    fn handoff_reserves_a_useful_reply_and_requires_the_entire_minimum_summary() {
+        let prefix = 32_000 - 4096 - 1024 - 512;
+        assert_eq!(summary_budget(32_000, prefix, 8192).unwrap(), 512);
+        assert!(summary_budget(32_000, prefix + 1, 8192).is_err());
+        assert_eq!(summary_budget(32_000, prefix, 1024).unwrap(), 3584);
     }
 }

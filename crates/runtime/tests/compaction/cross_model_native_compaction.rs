@@ -9,6 +9,7 @@ use deepseek_code_core::{
     native_engine::{
         engine_core::ChatRequest,
         provider_manager::{ApiFormat, Provider, ProviderManager},
+        request_context::ContextUsage,
         tool_loop::EngineEvent,
         NativeEngine,
     },
@@ -683,12 +684,23 @@ async fn lone_native_window_allows_manual_handoff_but_not_repeated_same_model_co
 
 #[tokio::test]
 async fn target_window_caps_the_source_summary_and_preserves_unpersisted_input() {
+    check_target_summary_budget(32_000).await;
+}
+
+#[tokio::test]
+async fn target_window_reserves_only_the_output_the_target_can_generate() {
+    // The host asks for 4096 tokens, but this target can only send 1024.
+    check_target_summary_budget(1024).await;
+}
+
+async fn check_target_summary_budget(target_max: u32) {
     let mut f = fixture(SourceReply::Success).await;
+    // Fit the full tool catalog and a 4096-token reply, but not the issuer's
+    // entire 32k output allowance.
+    let window = 40_000;
     f.providers[0].models[0].max_tokens = Some(32000);
-    // Leave room for the full tool catalog and system instructions, but not
-    // the issuer's entire 32k output allowance.
-    let window = 32_000;
     f.providers[1].models[0].context_window = Some(window);
+    f.providers[1].models[0].max_tokens = Some(target_max);
     let paths = RuntimePaths::new(f.dir.path().join("data")).unwrap();
     let engine = make_engine(&paths, &f.store, f.providers.clone());
     let prompt = "In-memory prompt for the smaller target";
@@ -704,19 +716,20 @@ async fn target_window_caps_the_source_summary_and_preserves_unpersisted_input()
     assert_eq!(calls.len(), 3);
     assert_eq!(calls[1].body["model"], "gpt-6-astra");
     let budget = calls[1].body["max_output_tokens"].as_u64().unwrap();
-    let target = deepseek_code_core::native_engine::request_context::ContextUsage::from_body(
-        "openai-completions",
-        &calls[2].body,
-        Some(window),
-        4096,
-    );
-    assert!(budget >= 512, "{budget}");
-    assert!(
-        target.text_subtotal() + budget + 4096 <= u64::from(window),
-        "{target:?}, handoff budget {budget}"
-    );
     assert!(!calls[1].body.to_string().contains(prompt));
     assert_portable(&calls[2].body["messages"], prompt);
+    // Reconstruct the prefix from the actual target request, including the
+    // pending input, without counting the generated summary a second time.
+    let body = serde_json::from_str(&calls[2].body.to_string().replace(PORTABLE, "")).unwrap();
+    let prefix = ContextUsage::from_body("openai-completions", &body, Some(window), 4096);
+    let output = prefix.sent_output_reserve.unwrap();
+    assert_eq!(output, u64::from(target_max.min(4096)));
+    assert!(budget >= 512, "{budget}");
+    assert_eq!(
+        prefix.text_subtotal() + budget + output + 1024,
+        u64::from(window),
+        "{prefix:?}, handoff budget {budget}"
+    );
     f.server.abort();
 }
 
@@ -895,8 +908,9 @@ async fn changed_endpoint_for_the_same_provider_cannot_receive_the_window_or_his
 #[tokio::test]
 async fn source_that_cannot_fit_its_window_falls_back_to_bounded_target_fragments() {
     let mut f = fixture(SourceReply::Success).await;
+    let window = 40_000;
     f.providers[0].models[0].context_window = Some(1024);
-    f.providers[0].models[1].context_window = Some(32000);
+    f.providers[0].models[1].context_window = Some(window);
     let paths = RuntimePaths::new(f.dir.path().join("data")).unwrap();
     let engine = make_engine(&paths, &f.store, f.providers.clone());
     f.store.append(&f.id, "user", "Additional context").unwrap();
@@ -930,20 +944,24 @@ async fn source_that_cannot_fit_its_window_falls_back_to_bounded_target_fragment
         assert!(!input.contains(prompt) && !input.contains("encrypted_content"));
         let sent = call.body["max_output_tokens"].as_u64().unwrap();
         assert!((1..=8192).contains(&sent), "{sent}");
-        let usage = deepseek_code_core::native_engine::request_context::ContextUsage::from_body(
-            "openai-responses",
-            &call.body,
-            Some(32000),
-            sent as u32,
+        let usage =
+            ContextUsage::from_body("openai-responses", &call.body, Some(window), sent as u32);
+        assert!(
+            usage.text_subtotal() + sent <= u64::from(window),
+            "{usage:?}"
         );
-        assert!(usage.text_subtotal() + sent <= 32000, "{usage:?}");
     }
-    assert_eq!(
-        calls.last().unwrap().body["input"]
-            .to_string()
-            .matches(prompt)
-            .count(),
-        1
+    let turn = calls.last().unwrap();
+    assert!(!turn.is_compaction);
+    let input = turn.body["input"].to_string();
+    assert_eq!(input.matches(prompt).count(), 1);
+    assert_eq!(input.matches("TARGET_REPLAY").count(), 1);
+    let usage = ContextUsage::from_body("openai-responses", &turn.body, Some(window), 8192);
+    let output = usage.sent_output_reserve.unwrap();
+    assert!((4096..=8192).contains(&output), "{usage:?}");
+    assert!(
+        usage.text_subtotal() + output <= u64::from(window),
+        "{usage:?}"
     );
     f.server.abort();
 }
