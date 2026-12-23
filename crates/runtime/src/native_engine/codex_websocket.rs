@@ -188,6 +188,7 @@ fn same_output(item: &Value, replay: &Value) -> bool {
 }
 
 struct Connection {
+    id: uuid::Uuid,
     socket: Socket,
     opened_at: tokio::time::Instant,
     previous: Option<Previous>,
@@ -229,14 +230,24 @@ impl Key {
     }
 }
 
-type Checkout = oneshot::Sender<oneshot::Sender<Connection>>;
+struct Parked {
+    key: Key,
+    checkout: oneshot::Sender<oneshot::Sender<Connection>>,
+    id: uuid::Uuid,
+    opened: Instant,
+    parked: Instant,
+    // The socket task can end long before the next request. Keep only the
+    // classification and numeric close code, never the peer's free-form text.
+    closed: oneshot::Receiver<(&'static str, Option<u16>, Instant)>,
+}
 
 #[derive(Default)]
 struct Session {
     // Two losses after acceptance cool down this session only. They are not
     // evidence that another session cannot use the same endpoint.
     loss: Option<(Endpoint, Instant, bool)>,
-    idle: Option<(Key, Checkout)>,
+    idle: Option<Parked>,
+    reconnect: Option<&'static str>,
 }
 
 /// Owned by the live CLI binding (or the request options for an unbound
@@ -271,16 +282,19 @@ impl Drop for Turn {
         // during a tool instead has to discard the already parked connection.
         if let Some(id) = &self.1 {
             if let Some(session) = self.0.sessions.lock().unwrap().get_mut(id) {
-                session.idle = None;
+                if session.idle.take().is_some() {
+                    session.reconnect = Some("turn_cancelled");
+                }
             }
         }
     }
 }
 
 impl Pool {
-    fn lost(&self, id: &str, key: &Key) {
+    fn lost(&self, id: &str, key: &Key, reason: &'static str) {
         let endpoint = capability::endpoint(&key.url, &key.model);
         if let Some(session) = self.sessions.lock().unwrap().get_mut(id) {
+            session.reconnect = Some(reason);
             let repeat = session
                 .loss
                 .is_some_and(|(previous, until, _)| previous == endpoint && until > Instant::now());
@@ -298,29 +312,44 @@ impl Pool {
         let Some(session) = sessions.get_mut(&id) else {
             return;
         };
-        session.idle = Some((key, tx));
-        let expires = tokio::time::Instant::now() + KEEP_ALIVE;
+        let (report, closed) = oneshot::channel();
+        let parked = Instant::now();
+        session.reconnect = None;
+        session.idle = Some(Parked {
+            key,
+            checkout: tx,
+            id: connection.id,
+            opened: connection.opened_at,
+            parked,
+            closed,
+        });
+        let expires = parked + KEEP_ALIVE;
         tokio::spawn(async move {
-            loop {
+            let (reason, code) = loop {
                 tokio::select! {
                     biased;
-                    _ = tokio::time::sleep_until(expires) => break,
+                    _ = tokio::time::sleep_until(expires) => break ("idle_timeout", None),
                     result = &mut checkout => {
                         if let Ok(reply) = result {
                             let _ = reply.send(connection);
                             return;
                         }
-                        break;
+                        break ("checkout_cancelled", None);
                     }
                     frame = connection.socket.next() => match frame {
                         Some(Ok(Message::Ping(_))) => {
-                            if connection.socket.flush().await.is_err() { return; }
+                            if connection.socket.flush().await.is_err() { break ("idle_pong_failed", None); }
                         }
                         Some(Ok(Message::Pong(_))) => (),
-                        _ => break, // A closed or unsolicited stream is not reusable.
+                        Some(Ok(Message::Close(frame))) => break ("server_close", frame.map(|f| u16::from(f.code))),
+                        Some(Ok(_)) => break ("idle_unsolicited_frame", None),
+                        Some(Err(responses_codec::Error::Protocol(responses_codec::error::ProtocolError::ResetWithoutClosingHandshake))) | None => break ("idle_eof", None),
+                        Some(Err(_)) => break ("idle_socket_error", None),
                     }
                 }
-            }
+            };
+            let _ = report.send((reason, code, Instant::now()));
+            drop(checkout);
             let _ = connection.socket.close(None).await;
         });
     }
@@ -510,6 +539,7 @@ async fn upgrade(request: &Request, compression: bool) -> Result<Open> {
     let socket =
         Socket::from_raw_socket(response.upgrade().await?, Role::Client, Some(config)).await;
     Ok(Open::Connected(Box::new(Connection {
+        id: uuid::Uuid::new_v4(),
         socket,
         opened_at: Instant::now(),
         previous: None,
@@ -684,44 +714,76 @@ pub(super) async fn open(
     let key = Key::new(request, provider, transport.compression);
     let endpoint = capability::endpoint(&key.url, &key.model);
     let idle = super::model_http::configured_idle()?;
-    let parked = {
+    let (parked, mut reason) = {
         let mut sessions = pool.sessions.lock().unwrap();
         let session = sessions.entry(id.into()).or_default();
         let parked = session.idle.take();
         if session.loss.is_some_and(|(previous, until, repeat)| {
             repeat && previous == endpoint && until > Instant::now()
         }) {
+            if let Some(record) = recording {
+                record.websocket_fallback("loss_cooldown");
+            }
             return Ok(None);
         }
-        parked
+        (parked, session.reconnect.take().unwrap_or("new_connection"))
     };
     if transport.force_http {
+        if let Some(record) = recording {
+            record.websocket_fallback("force_http");
+        }
         return Ok(None);
     }
     let deadline = Instant::now() + idle.min(FIRST_EVENT);
-    let Ok(Some(mut probe)) = timeout_at(deadline, Probe::begin(endpoint)).await else {
-        return Ok(None);
+    let mut probe = match timeout_at(deadline, Probe::begin(endpoint)).await {
+        Ok(Some(probe)) => probe,
+        result => {
+            if let Some(record) = recording {
+                record.websocket_fallback(if result.is_err() {
+                    "probe_timeout"
+                } else {
+                    "endpoint_cooldown"
+                });
+            }
+            return Ok(None);
+        }
     };
-    let mut reason = "new_connection";
     let mut reused = None;
-    if let Some((old, checkout)) = parked {
-        if old == key {
+    let mut prior = Value::Null;
+    if let Some(mut old) = parked {
+        if old.key == key {
             let (tx, rx) = oneshot::channel();
-            if checkout.send(tx).is_ok() {
-                if let Ok(Ok(connection)) = timeout_at(deadline, rx).await {
-                    if connection.opened_at.elapsed() >= MAX_CONNECTION_AGE {
-                        reason = "connection_age";
-                    } else {
-                        reused = Some(connection);
+            reason = "checkout_closed";
+            if old.checkout.send(tx).is_ok() {
+                match timeout_at(deadline, rx).await {
+                    Ok(Ok(connection)) if connection.opened_at.elapsed() >= MAX_CONNECTION_AGE => {
+                        reason = "connection_age"
                     }
+                    Ok(Ok(connection)) => {
+                        reused = Some(connection);
+                        reason = "no_previous_response";
+                    }
+                    Err(_) => reason = "checkout_timeout",
+                    Ok(Err(_)) => {}
                 }
             }
         } else {
             reason = "connection_key_changed";
         }
+        let (code, end) = match old.closed.try_recv() {
+            Ok((why, code, end)) => {
+                reason = why;
+                (code, end)
+            }
+            Err(_) => (None, Instant::now()),
+        };
+        prior = json!({"id":old.id, "age_ms":end.duration_since(old.opened).as_millis(),
+            "idle_ms":end.duration_since(old.parked).as_millis(), "close_code":code});
     }
+    let mut fallback = "first_event_timeout";
     'send: for retry in 0..=1 {
         crate::foreground::check()?;
+        let is_reused = reused.is_some();
         let mut connection = match reused.take() {
             Some(connection) => connection,
             None => match connect(request, deadline, key.compression).await {
@@ -732,7 +794,14 @@ pub(super) async fn open(
                     }
                     return Ok(Some(response));
                 }
-                Open::Fallback => break,
+                Open::Fallback => {
+                    fallback = if Instant::now() >= deadline {
+                        "upgrade_timeout"
+                    } else {
+                        "upgrade_failed"
+                    };
+                    break;
+                }
             },
         };
         let previous = connection.previous.take();
@@ -741,11 +810,21 @@ pub(super) async fn open(
         let bytes = text.len();
         provider.ensure_current()?;
         crate::foreground::check()?;
-        if !matches!(
-            timeout_at(deadline, connection.socket.send(Message::Text(text.into()))).await,
-            Ok(Ok(()))
-        ) {
-            break;
+        if let Some(record) = recording.as_deref_mut() {
+            record.websocket_connection(json!({"id":connection.id, "reused":is_reused,
+                "age_ms":connection.opened_at.elapsed().as_millis(), "previous":prior,
+                "open_reason":(!is_reused).then_some(reason)}));
+        }
+        match timeout_at(deadline, connection.socket.send(Message::Text(text.into()))).await {
+            Ok(Ok(())) => (),
+            result => {
+                fallback = if result.is_err() {
+                    "send_timeout"
+                } else {
+                    "send_error"
+                };
+                break;
+            }
         }
         if let Some(record) = recording.as_deref_mut() {
             record.transport("websocket", wire.previous_response_id, bytes, full_reason);
@@ -767,12 +846,19 @@ pub(super) async fn open(
             let mut event = match timeout_at(until, read(&mut connection.socket)).await {
                 Ok(Ok(Frame::Heartbeat)) => continue,
                 Ok(Ok(Frame::Event(event))) => event,
-                _ if !accepted => break 'send,
+                result if !accepted => {
+                    fallback = match result {
+                        Ok(Ok(Frame::Closed)) => "first_event_closed",
+                        Ok(Err(_)) => "first_event_error",
+                        _ => "first_event_timeout",
+                    };
+                    break 'send;
+                }
                 Ok(Err(err)) if err.kind() == std::io::ErrorKind::InvalidData => {
                     return Err(err.into())
                 }
                 _ => {
-                    pool.lost(id, &key);
+                    pool.lost(id, &key, "prelude_lost");
                     break None; // Once an event arrived, normal stream retry rules apply.
                 }
             };
@@ -782,6 +868,7 @@ pub(super) async fn open(
             if !accepted {
                 let kind = event["type"].as_str().unwrap_or_default();
                 if kind == "error" && event["error"]["code"] == "websocket_not_supported" {
+                    fallback = "websocket_not_supported";
                     if let Some(id) = event["error"]["fallback_id"]
                         .as_str()
                         .filter(|id| id.len() <= 256)
@@ -802,6 +889,7 @@ pub(super) async fn open(
                 let code = error(&event)["code"].as_str();
                 if crate::performance::continuation_reset(code) {
                     if retry == 0 {
+                        prior = json!({"id":connection.id, "age_ms":connection.opened_at.elapsed().as_millis()});
                         reason = "continuation_reset";
                         continue 'send;
                     }
@@ -832,6 +920,7 @@ pub(super) async fn open(
             let frame = framed(&event);
             size += frame.len();
             if !accepted && size > MAX_MESSAGE {
+                fallback = "prelude_too_large";
                 break 'send;
             }
             anyhow::ensure!(
@@ -855,6 +944,9 @@ pub(super) async fn open(
         )?));
     }
     probe.finish(false);
+    if let Some(record) = recording {
+        record.websocket_fallback(fallback);
+    }
     Ok(None)
 }
 
@@ -898,7 +990,7 @@ fn into_response(
                 }
                 Some("error" | "response.failed" | "response.incomplete") => {
                     if error(&event)["code"] == "websocket_error" {
-                        pool.lost(&id, &key);
+                        pool.lost(&id, &key, "websocket_error");
                     }
                     yield frame;
                     break;
@@ -910,8 +1002,11 @@ fn into_response(
             loop {
                 let frame = timeout(idle, read(&mut connection.socket)).await
                     .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
-                if matches!(&frame, Ok(Frame::Closed) | Err(_)) {
-                    pool.lost(&id, &key);
+                match &frame {
+                    Ok(Frame::Closed) => pool.lost(&id, &key, "stream_closed"),
+                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut => pool.lost(&id, &key, "stream_timeout"),
+                    Err(_) => pool.lost(&id, &key, "stream_error"),
+                    _ => (),
                 }
                 match frame? {
                     Frame::Heartbeat => yield ": ping\n\n".to_owned(),

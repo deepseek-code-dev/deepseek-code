@@ -1187,6 +1187,11 @@ def cmd_requests(args):
                 "transport": m.get("transport"),
                 "incremental": m.get("incremental"),
                 "full_reason": m.get("full_reason"),
+                "websocket_connection": m.get("websocket_connection"),
+                "websocket_fallback": m.get("websocket_fallback"),
+                "sends": [{k: send.get(k) for k in ("transport", "incremental", "bytes_sent",
+                          "full_reason", "websocket_connection")} for send in (m.get("sends") or [])
+                          if isinstance(send, dict)],
                 "bytes_sent": m.get("bytes_sent"),
                 "error": m.get("error") or m.get("recording_error"),
             }
@@ -1209,6 +1214,17 @@ def cmd_requests(args):
                 transport += f" ({row['full_reason']})"
         if row["bytes_sent"] is not None:
             transport += f" sent={row['bytes_sent']}B"
+        ws = row["websocket_connection"] or {}
+        if ws:
+            transport += f" ws={str(ws.get('id'))[:8]} age={ws.get('age_ms')}ms"
+            transport += " reused" if ws.get("reused") else f" open={ws.get('open_reason')}"
+            previous = ws.get("previous") or {}
+            if previous.get("idle_ms") is not None:
+                transport += f" idle={previous['idle_ms']}ms"
+            if previous.get("close_code") is not None:
+                transport += f" close={previous['close_code']}"
+        if row["websocket_fallback"]:
+            transport += f" fallback={row['websocket_fallback']}"
         print(
             f"  #{row['seq']:04d} a{row['attempt']} | {str(row['purpose']):10s} | "
             f"HTTP {str(row['http_status']):>3s} | ok={str(row['completed']):5s} | "

@@ -207,6 +207,21 @@ class ReplayTests(unittest.TestCase):
             self.assertIn("websocket delta sent=32B", text)
             self.assertIn("websocket full (input_changed) sent=1024B", text)
 
+    def test_websocket_reconnect_and_http_fallback_are_visible_together(self):
+        with tempfile.TemporaryDirectory() as d:
+            ws = {"id": "socket-2", "open_reason": "server_close", "age_ms": 10,
+                  "previous": {"idle_ms": 300, "close_code": 1001}}
+            meta = {"transport": "http", "websocket_connection": ws, "websocket_fallback": "first_event_timeout",
+                    "sends": [{"transport": "websocket", "websocket_connection": ws, "previous_response_id": "omit"},
+                              {"transport": "http"}]}
+            (Path(d) / "1.meta.json").write_text(json.dumps(meta))
+            (Path(d) / "1.request.json").write_text(json.dumps(RESPONSES))
+            row = json.loads(run_cli("requests", d, "--json").stdout)["requests"][0]
+            self.assertEqual([s["transport"] for s in row["sends"]], ["websocket", "http"])
+            self.assertNotIn("previous_response_id", row["sends"][0])
+            text = run_cli("requests", d).stdout
+            self.assertIn("open=server_close idle=300ms close=1001 fallback=first_event_timeout", text)
+
     def test_bodies_in_shared_parts(self):
         with tempfile.TemporaryDirectory() as d:
             text = json.dumps(CHAT, ensure_ascii=False)

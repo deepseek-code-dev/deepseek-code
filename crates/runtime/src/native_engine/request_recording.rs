@@ -312,6 +312,14 @@ pub(super) struct Attempt {
     compaction: Option<SharedProgress>,
 }
 impl Attempt {
+    pub(super) fn websocket_connection(&mut self, connection: Value) {
+        self.meta["websocket_connection"] = connection;
+    }
+
+    pub(super) fn websocket_fallback(&mut self, reason: &'static str) {
+        self.meta["websocket_fallback"] = json!(reason);
+    }
+
     pub(super) fn transport(
         &mut self,
         transport: &str,
@@ -319,8 +327,11 @@ impl Attempt {
         bytes: usize,
         reason: Option<&str>,
     ) {
-        let send = json!({"transport":transport, "incremental":previous.is_some(),
+        let mut send = json!({"transport":transport, "incremental":previous.is_some(),
             "previous_response_id":previous, "bytes_sent":bytes, "full_reason":reason});
+        if transport == "websocket" && !self.meta["websocket_connection"].is_null() {
+            send["websocket_connection"] = self.meta["websocket_connection"].clone();
+        }
         // One logical attempt may also include a rejected continuation or a
         // fallback. Keep the final dispatch easy to query and all sends auditable.
         self.meta

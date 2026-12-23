@@ -738,6 +738,59 @@ async fn loss_matrix(api: &str) {
 }
 
 #[tokio::test]
+async fn parked_close_and_expiry_are_distinct_in_request_records() {
+    for reason in ["server_close", "idle_timeout"] {
+        let mut first = answer();
+        if reason == "server_close" {
+            first.push(json!("close"));
+        }
+        let server = Server::start(None, vec![first, answer()]).await;
+        let p = provider(&server);
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = opts();
+        options.recording = Some(crate::native_engine::request_recording::RecordingContext {
+            root: dir.path().into(),
+            parent_session_id: None,
+        });
+        run(&p, &options, body()).await;
+        if reason == "idle_timeout" {
+            tokio::time::pause();
+            tokio::time::advance(KEEP_ALIVE + Duration::from_millis(1)).await;
+            tokio::time::resume();
+        }
+        timeout(Duration::from_secs(3), async {
+            while !options.codex_pool.sessions.lock().unwrap()["session"]
+                .idle
+                .as_ref()
+                .unwrap()
+                .checkout
+                .is_closed()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        run(&p, &options, body()).await;
+        let records = std::fs::read_dir(dir.path().join("diagnostics/request-records/session"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".meta.json"))
+            .map(|e| serde_json::from_slice::<Value>(&std::fs::read(e.path()).unwrap()).unwrap())
+            .collect::<Vec<_>>();
+        let next = records.iter().find(|m| m["full_reason"] == reason).unwrap();
+        let conn = &next["websocket_connection"];
+        assert_eq!(conn["open_reason"], reason);
+        assert_eq!(conn["reused"], false);
+        assert!(conn["previous"]["idle_ms"].is_number());
+        assert_ne!(conn["previous"]["id"], conn["id"]);
+        assert!(records
+            .iter()
+            .any(|m| m["websocket_connection"]["id"] == conn["previous"]["id"]));
+    }
+}
+
+#[tokio::test]
 async fn connection_age_rotates_even_when_the_socket_stays_active() {
     let server = Server::start(None, vec![vec![completed("resp", json!([]))]; 16]).await;
     let p = provider(&server);
@@ -1061,6 +1114,8 @@ async fn decline_after_success_reposts_full_once_and_expires_per_model() {
             .collect::<Vec<_>>();
         assert_eq!(records.len(), 4);
         assert!(records.iter().any(|m| m["transport"] == "http"
+            && m["websocket_fallback"] == "websocket_not_supported"
+            && m["sends"][0]["websocket_connection"]["reused"] == true
             && m["sends"][0]["incremental"] == true
             && m["sends"][1]["transport"] == "http"));
     }
