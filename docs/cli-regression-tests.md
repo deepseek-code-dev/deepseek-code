@@ -26,6 +26,8 @@
 
 ## Read 与 Bash 的模型输出
 
+`cargo test --locked -p deepseek-code-cli --bin dcl --test terminal_pty -- search_preview`：原生 Grep 与 Bash `rg -n` 的同文件连续命中只显示一次路径，保留上下文符号、批量分隔及分页提示。核对默认预览、两种布局的展开和原文；Linux PTY 用真实 Grep 执行三行命中。
+
 `cargo test --locked -p deepseek-code-cli --bin dcl bash_search_preview`：在默认和紧凑布局检查 Bash 搜索预览。用 `rg -n 'def target' lib -A 6 | head -40; python3 -c 'print(42)'` 实测，点击 `+N lines` 展开，核对同一组路径只显示一次，命中行保留 `:`，上下文行保留 `-` 和缩进，末尾仍有 `42`。对照模型收到的正文；用 `force: true` 重试以及查看历史原文时应保留逐行路径。
 
 `cargo test --locked -p deepseek-code-runtime --lib -- bash_one_off_cwd maven_directory_notice turn_writes bash_compact::`：前台保存前端目录，显式 `cwd` 从工作区根解析后端目录，不继承、不提交并行批次的目录；拒绝不存在、非目录和符号链接越界。失败结果区分 `start_cwd` 与持久目录，Maven reactor/POM 报错在 stdout 或 stderr 均提示。检查 Surefire 汇总不重复计数、Shade 和启动进度折叠但保留失败栈、监听地址及就绪行。两种协议均只提示成功写入的路径，不把失败、只读、已有差异作为本轮成果。

@@ -518,7 +518,14 @@ fn preview_text(name: &str, input: &Value, output: &str) -> String {
     if name == "Bash" && input["force"] != true {
         return plain_terminal_text(&raw_result_text(output, input["command"].as_str()));
     }
-    named_result_text(name, output)
+    let text = named_result_text(name, output);
+    if name == "Grep" && !output.starts_with("Error: ") {
+        let numbered = |entry: &Value| entry["output_mode"] == "content" && entry["-n"] != false;
+        if numbered(input) || input["searches"].as_array().is_some_and(|batch| batch.iter().any(numbered)) {
+            return deepseek_code_core::native_engine::tool_loop::compact_grep(&text).unwrap_or(text);
+        }
+    }
+    text
 }
 
 /// Tool-specific presentation; stored history and model results stay structured.
@@ -2218,6 +2225,32 @@ mod tests {
             r#"Web Search("aa", "bb", +2 more)"#
         );
         assert!(text(&expanded("WebSearch", &many, "ok", false, None))[0].contains(r#""cc", "dd""#));
+    }
+
+    #[test]
+    fn grep_search_preview_groups_like_rg_without_changing_history() {
+        let input = json!({"pattern":"hit", "output_mode":"content", "-C":1});
+        let body = "lib/file.py-6-  before\nlib/file.py:7:hit\nlib/file.py-8-  after";
+        let output = json!({"content":body}).to_string();
+        let shell = json!({"stdout":body}).to_string();
+        let expected = preview_text("Bash", &json!({"command":"rg -n -C1 hit"}), &shell);
+        assert_eq!(expected, "lib/file.py:\n6-  before\n7:hit\n8-  after");
+        assert!(detail_body("Grep", &input, &output).ends_with(&output));
+        for compact in [false, true] {
+            let _view = crate::terminal::presentation::scoped(false, compact);
+            let rows = text(&expanded_block("Grep", &input, &output, false, None, None)).join("\n");
+            assert_eq!(rows.matches("lib/file.py").count(), 1, "{rows}");
+            assert!(rows.contains("7:hit") && rows.contains("8-  after"), "{rows}");
+            if !compact {
+                let rows = text(&finished("Grep", &input, &output, false, None, None)).join("\n");
+                assert_eq!(rows.matches("lib/file.py").count(), 1, "{rows}");
+            }
+        }
+        let batch = json!({"searches":[input, {"pattern":"other"}]});
+        let joined = format!("[1] pattern=hit\n{body}\n(Showing 3 of 4 entries)\n\n[2] pattern=other\nNo matches found");
+        assert_eq!(preview_text("Grep", &batch, &joined), joined.replace(body, &expected));
+        assert_eq!(preview_text("Grep", &json!({"output_mode":"content","-n":false}), &output), body);
+        assert_eq!(preview_text("Grep", &json!({"output_mode":"count"}), &output), body);
     }
 
     #[test]

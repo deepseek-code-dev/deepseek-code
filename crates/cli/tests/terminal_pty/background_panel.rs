@@ -1,6 +1,7 @@
 //! A real managed Bash task in the interactive CLI, observed during and after its turn.
 mod supervisor;
 mod node;
+mod grep;
 mod lsp;
 mod effort;
 mod project;

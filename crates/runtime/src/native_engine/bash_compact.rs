@@ -76,6 +76,11 @@ pub fn compact_search(command: &str, stdout: &str) -> Option<String> {
     compact(command, stdout, true, false)
 }
 
+/// Native Grep can mix numbered hits with context, batch headers and pagination.
+pub fn compact_grep(content: &str) -> Option<String> {
+    grouped_search(content, true, false)
+}
+
 pub(super) fn compact(command: &str, stdout: &str, search: bool, tests: bool) -> Option<String> {
     if (!search && !tests) || stdout.is_empty() || stdout.contains('\0') {
         return None;

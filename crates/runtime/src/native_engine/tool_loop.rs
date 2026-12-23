@@ -43,7 +43,7 @@ mod toolscript_bridge_tests;
 mod anthropic;
 #[path = "bash_compact.rs"]
 mod bash_compact;
-pub use bash_compact::compact_search;
+pub use bash_compact::{compact_grep, compact_search};
 #[path = "diff_compact.rs"]
 mod diff_compact;
 #[path = "read_compact.rs"]
