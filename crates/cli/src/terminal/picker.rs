@@ -2,6 +2,7 @@
 //! reference CLI: a heading, an optional search box, two-line entries with a
 //! `❯` marker, and a key hint. Enter chooses, Esc cancels.
 use super::input::editor::{clipped, DisplayLine, Screen, TextStyle};
+use super::panel::HiddenCursor;
 use crossterm::{
     event::{Event, KeyCode, KeyEventKind, KeyModifiers},
     terminal,
@@ -448,6 +449,7 @@ impl Picker<'_> {
         fallback: Option<SearchFallback<'_>>,
         aliases: &[&str],
     ) -> io::Result<SearchPicked> {
+        let _cursor = (!self.search).then(HiddenCursor::hide).transpose()?;
         let mut selected = self.selected;
         loop {
             let shown = self.matching_with_aliases(query, aliases);
@@ -771,6 +773,7 @@ impl TablePicker<'_> {
         screen: &mut Screen,
         next_event: &mut dyn FnMut() -> io::Result<Option<Event>>,
     ) -> io::Result<Picked> {
+        let _cursor = (!self.search).then(HiddenCursor::hide).transpose()?;
         let mut selected = self.selected;
         let mut query = String::new();
         loop {
@@ -1289,6 +1292,7 @@ pub fn details_live(heading: &str, rows: &mut dyn FnMut() -> Vec<String>, hint: 
         terminal::enable_raw_mode()?;
     }
     let mut reader = super::paste_input::Reader::new()?;
+    let _cursor = HiddenCursor::hide()?;
     let mut screen = Screen::default();
     let mut ticks = 0;
     let mut current = rows();
@@ -1339,6 +1343,7 @@ fn show_details(
     screen: &mut Screen,
     next_event: &mut dyn FnMut() -> io::Result<Option<Event>>,
 ) -> io::Result<Option<char>> {
+    let _cursor = HiddenCursor::hide()?;
     let mut offset: Option<usize> = None;
     let result = loop {
         let (cols, height) = crate::terminal::size();

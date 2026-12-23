@@ -1,8 +1,9 @@
 //! The `/orchestration` panel, modeled on `/mode`: choose how this session
 //! coordinates other sessions, and edit the models each way uses.
-use crate::mode_panel::{pad_display, panel_header_lines, search_box_lines, PanelScreen};
+use crate::mode_panel::{pad_display, panel_header_lines, search_box_lines};
 use crate::session::Session;
-use crate::terminal::input::editor::{clipped, DisplayLine, Screen, TextStyle};
+use crate::terminal::input::editor::{clipped, DisplayLine, TextStyle};
+use crate::terminal::panel::PanelScreen;
 use crate::terminal::paste_input::Reader;
 use anyhow::{bail, Result};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -454,26 +455,23 @@ impl Panel {
         Ok(())
     }
 
-    fn render(&self, cols: usize, rows: usize) -> (Vec<DisplayLine>, usize, usize) {
+    fn render(&self, cols: usize, rows: usize) -> (Vec<DisplayLine>, Option<(usize, usize)>) {
         let width = cols.saturating_sub(1).max(40);
         let mut lines = panel_header_lines("orchestration", name(self.active), width);
-        let (mut cursor_row, mut cursor_col) = (lines.len(), 0);
+        let mut cursor = None;
         match &self.editor {
             None => self.render_overview(&mut lines, width),
             Some(editor) => match &editor.models {
                 Some(list) => {
                     let (search, row, column) = search_box_lines(&list.filter, width);
-                    (cursor_row, cursor_col) = (lines.len() + row, column);
+                    cursor = Some((lines.len() + row, column));
                     lines.extend(search);
                     self.render_models(&mut lines, editor.cell(), list, width, rows.max(12));
                 }
-                None => {
-                    cursor_row = lines.len() + 2 + editor.row;
-                    self.render_editor(&mut lines, editor, width);
-                }
+                None => cursor = self.render_editor(&mut lines, editor, width),
             },
         }
-        (lines, cursor_row, cursor_col)
+        (lines, cursor)
     }
 
     fn footer(&self, lines: &mut Vec<DisplayLine>, text: &str, width: usize) {
@@ -512,7 +510,13 @@ impl Panel {
         }
     }
 
-    fn render_editor(&self, lines: &mut Vec<DisplayLine>, editor: &Editor, width: usize) {
+    fn render_editor(
+        &self,
+        lines: &mut Vec<DisplayLine>,
+        editor: &Editor,
+        width: usize,
+    ) -> Option<(usize, usize)> {
+        let mut cursor = None;
         let about = match editor.role {
             Role::Supervisor => "The Supervisor plans, checks and accepts. The Operator does the work in one session.",
             _ => "The Router uses the session model. Members use a model of the same provider.",
@@ -558,13 +562,20 @@ impl Panel {
                         ),
                         None => format!("{} only when the Operator stops", Self::framed("off", focused)),
                     },
-                    Cell::Budget => match self.checkpoint.max_calls {
-                        Some(max) => format!(
-                            "{} model calls, then pause",
-                            Self::framed(&max.to_string(), focused)
-                        ),
-                        None => Self::framed("unlimited", focused),
-                    },
+                    Cell::Budget => {
+                        let value = self.checkpoint.max_calls.map(|max| max.to_string());
+                        if focused {
+                            let start = text.width() + "◂ [".width();
+                            cursor =
+                                Some((lines.len(), start + value.as_ref().map_or(0, String::len)));
+                        }
+                        match value {
+                            Some(max) => {
+                                format!("{} model calls, then pause", Self::framed(&max, focused))
+                            }
+                            None => Self::framed("unlimited", focused),
+                        }
+                    }
                     Cell::TesterEnabled => {
                         Self::framed(if self.members.tester.enabled { "on" } else { "off" }, focused)
                     }
@@ -590,6 +601,7 @@ impl Panel {
         }
         hints.extend(["Ctrl+S save", "Ctrl+U save & use", "Esc back"]);
         self.footer(lines, &hints.join(" \u{b7} "), width);
+        cursor
     }
 
     fn render_models(
@@ -658,20 +670,18 @@ fn load(paths: &RuntimePaths, session: &Session) -> Result<Panel> {
 /// Returns the orchestration to use, or `None` when the panel was closed.
 fn choose(paths: &RuntimePaths, session: &Session) -> Result<Option<Role>> {
     let mut panel = load(paths, session)?;
-    let _guard = PanelScreen::enter()?;
+    let mut screen = PanelScreen::enter()?;
     let mut reader = Reader::new()?;
-    let mut screen = Screen::default();
     loop {
         let (cols, rows) = crate::terminal::size();
-        let (lines, row, column) = panel.render(cols as usize, rows as usize);
-        screen.draw(&lines, row, column)?;
+        let (lines, cursor) = panel.render(cols as usize, rows as usize);
+        screen.frame.draw(&lines, cursor)?;
         let Some(event) = reader.next(Duration::from_millis(100))? else {
             continue;
         };
         let key = match event {
             Event::Resize(_, rows) => {
-                screen.resized(rows)?;
-                screen.reflow();
+                screen.frame.resized(rows)?;
                 continue;
             }
             Event::Paste(text) => {
@@ -902,8 +912,10 @@ mod tests {
         assert_eq!(panel.checkpoint.max_calls, Some(100));
         press(&mut panel, &[Left, Left]);
         assert_eq!(panel.checkpoint.max_calls, None);
+        let (row, col) = panel.render(120, 24).1.unwrap();
         press(&mut panel, &[KeyCode::Char('0'), KeyCode::Char('7'), KeyCode::Char('5')]);
         assert_eq!(panel.checkpoint.max_calls, Some(75));
+        assert_eq!(panel.render(120, 24).1, Some((row, col + 2)));
         press(&mut panel, &[KeyCode::Backspace, KeyCode::Backspace]);
         assert_eq!(panel.checkpoint.max_calls, None);
         assert!(matches!(panel.key(KeyCode::Char('s'), true), Step::Save));
@@ -918,10 +930,13 @@ mod tests {
     fn the_model_list_filters_and_chooses() {
         use KeyCode::{Char, Down, Enter, Tab};
         let mut panel = panel();
+        assert_eq!(panel.render(80, 24).1, None);
         press(&mut panel, &[Down, Down, Tab, Down, Enter]);
         press(&mut panel, &[Char('d'), Char('e'), Char('e')]);
+        assert_eq!(panel.render(80, 24).1.unwrap().1, 5);
         assert!(screen(&panel, 80).iter().any(|line| line.contains("go:deepseek")));
         press(&mut panel, &[Enter]);
+        assert_eq!(panel.render(80, 24).1, None);
         assert_eq!(panel.checkpoint.operator.model.as_deref(), Some("go::deepseek"));
         // A filter without a match changes nothing.
         press(&mut panel, &[Enter, Char('?'), Enter]);

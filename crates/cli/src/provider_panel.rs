@@ -6,13 +6,11 @@ mod third_party;
 use crate::config;
 use crate::interactive_config::{self, Credential};
 use crate::session::Session;
-use crate::terminal::input::editor::{clipped, DisplayLine, Screen, TextStyle};
+use crate::terminal::input::editor::{clipped, DisplayLine, TextStyle};
+use crate::terminal::panel::{PanelFrame, PanelScreen};
 use crate::terminal::paste_input::Reader;
 use anyhow::{bail, ensure, Context, Result};
-use crossterm::{
-    event::{DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers},
-    terminal,
-};
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use deepseek_code_core::{
     config::{ConfigManager, ModelConfig, ProviderConfig},
     native_engine::model_listing::{self, ListedModel},
@@ -23,42 +21,6 @@ use serde_json::{json, Value};
 use std::io;
 use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
-
-/// Restore alternate screen, bracketed paste and raw mode on every exit.
-pub(crate) struct PanelScreen {
-    was_raw: bool,
-}
-
-impl PanelScreen {
-    pub(crate) fn enter() -> io::Result<Self> {
-        crate::terminal::release_handoff();
-        let was_raw = terminal::is_raw_mode_enabled()?;
-        if !was_raw {
-            terminal::enable_raw_mode()?;
-        }
-        crossterm::execute!(
-            crate::terminal_output::stderr(),
-            terminal::EnterAlternateScreen,
-            terminal::Clear(terminal::ClearType::All),
-            crossterm::cursor::MoveTo(0, 0),
-            EnableBracketedPaste
-        )?;
-        Ok(Self { was_raw })
-    }
-}
-
-impl Drop for PanelScreen {
-    fn drop(&mut self) {
-        let _ = crossterm::execute!(
-            crate::terminal_output::stderr(),
-            DisableBracketedPaste,
-            terminal::LeaveAlternateScreen
-        );
-        if !self.was_raw {
-            let _ = terminal::disable_raw_mode();
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
@@ -867,6 +829,23 @@ struct PanelState {
 }
 
 impl PanelState {
+    fn accepts_text(&self) -> bool {
+        match &self.view {
+            View::Overview => self.tab != Tab::Accounts,
+            View::ConnectionForm(form) => matches!(
+                form.field,
+                FormField::Name | FormField::Address | FormField::Key
+            ),
+            View::ProviderModels(_) | View::FetchedModels(_) => true,
+            View::ModelConfirm(confirm) => match confirm.field {
+                ConfirmField::Model => !confirm.editing && confirm.extra_models.is_empty(),
+                ConfirmField::ContextBudget | ConfirmField::MaxOutput => true,
+                ConfirmField::Input => false,
+            },
+            View::ConfirmDelete(_) => false,
+        }
+    }
+
     fn show_fetched_models(&mut self, draft: ConnectionDraft, models: Vec<ListedModel>) {
         let mut fetched = FetchedModelsState {
             from_existing_provider: draft.existing_id.is_some(),
@@ -2192,7 +2171,7 @@ fn render_confirm_delete(target: &DeleteTarget, width: usize) -> (Vec<DisplayLin
 }
 
 fn render_status_screen(
-    screen: &mut Screen,
+    screen: &mut PanelFrame,
     title: &str,
     message: &str,
 ) -> io::Result<()> {
@@ -2201,7 +2180,7 @@ fn render_status_screen(
     lines.push((clipped(&format!("  {title}"), width), TextStyle::Muted));
     lines.push((String::new(), TextStyle::Plain));
     lines.push((clipped(&format!("  {message}"), width), TextStyle::Plain));
-    screen.draw(&lines, 3, 2)
+    screen.draw(&lines, None)
 }
 
 fn build_model_config(
@@ -2538,15 +2517,16 @@ fn sanitize_paste(text: &str) -> String {
 }
 
 pub async fn run(paths: &RuntimePaths, session: &mut Session) -> Result<()> {
-    let _guard = PanelScreen::enter()?;
+    let mut screen = PanelScreen::enter()?;
     let mut reader = Reader::new()?;
-    let mut screen = Screen::default();
     let mut state = PanelState::load(paths, session)?;
 
     loop {
         let (cols, rows) = crate::terminal::size();
-        let (lines, cursor_row, cursor_col) = render(&state, cols as usize, rows as usize);
-        screen.draw(&lines, cursor_row, cursor_col)?;
+        let (lines, row, col) = render(&state, cols as usize, rows as usize);
+        screen
+            .frame
+            .draw(&lines, state.accepts_text().then_some((row, col)))?;
 
         if state.third_party.finish_if_ready(&state.providers).await {
             continue;
@@ -2557,8 +2537,7 @@ pub async fn run(paths: &RuntimePaths, session: &mut Session) -> Result<()> {
         };
         match event {
             Event::Resize(_, rows) => {
-                screen.resized(rows)?;
-                screen.reflow();
+                screen.frame.resized(rows)?;
                 continue;
             }
             Event::Paste(text) => {
@@ -2572,8 +2551,15 @@ pub async fn run(paths: &RuntimePaths, session: &mut Session) -> Result<()> {
                 if control && key.code == KeyCode::Char('c') {
                     return Ok(());
                 }
-                match handle_key(paths, session, &mut state, &mut screen, key.code, key.modifiers)
-                    .await?
+                match handle_key(
+                    paths,
+                    session,
+                    &mut state,
+                    &mut screen.frame,
+                    key.code,
+                    key.modifiers,
+                )
+                .await?
                 {
                     Action::Continue => {}
                     Action::Close => return Ok(()),
@@ -2653,7 +2639,7 @@ async fn handle_key(
     paths: &RuntimePaths,
     session: &mut Session,
     state: &mut PanelState,
-    screen: &mut Screen,
+    screen: &mut PanelFrame,
     code: KeyCode,
     modifiers: KeyModifiers,
 ) -> Result<Action> {
@@ -2842,7 +2828,7 @@ async fn handle_connection_form_key(
     paths: &RuntimePaths,
     session: &mut Session,
     state: &mut PanelState,
-    screen: &mut Screen,
+    screen: &mut PanelFrame,
     code: KeyCode,
     control: bool,
 ) -> Result<Action> {
@@ -3021,7 +3007,7 @@ async fn handle_provider_models_key(
     paths: &RuntimePaths,
     session: &mut Session,
     state: &mut PanelState,
-    screen: &mut Screen,
+    screen: &mut PanelFrame,
     code: KeyCode,
     control: bool,
 ) -> Result<Action> {
@@ -3350,7 +3336,7 @@ async fn handle_model_confirm_key(
     paths: &RuntimePaths,
     session: &mut Session,
     state: &mut PanelState,
-    screen: &mut Screen,
+    screen: &mut PanelFrame,
     code: KeyCode,
     control: bool,
 ) -> Result<Action> {
@@ -3691,7 +3677,7 @@ mod tests {
             edit: None,
             error: None,
         });
-        let mut screen = Screen::default();
+        let mut screen = PanelFrame::default();
         macro_rules! key {
             ($code:expr, $control:expr) => {
                 handle_provider_models_key(

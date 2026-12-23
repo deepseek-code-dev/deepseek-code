@@ -1,6 +1,6 @@
 //! Local-only vault management. Credential fields never pass through the REPL editor.
-use crate::provider_panel::PanelScreen;
-use crate::terminal::input::editor::{clipped, DisplayLine, Screen, TextStyle};
+use crate::terminal::input::editor::{clipped, DisplayLine, TextStyle};
+use crate::terminal::panel::PanelScreen;
 use crate::terminal::paste_input::Reader;
 use crate::terminal::picker::wrap_actions;
 use anyhow::{ensure, Result};
@@ -238,8 +238,7 @@ fn printable(text: &str) -> String {
 
 struct Panel {
     reader: Reader,
-    screen: Screen,
-    _guard: PanelScreen,
+    screen: PanelScreen,
 }
 
 fn cancelled(event: &Event) -> bool {
@@ -322,11 +321,10 @@ impl Panel {
             crate::terminal::picker::available() && std::env::var("TERM").as_deref() != Ok("dumb"),
             "{LOCAL_ONLY}"
         );
-        let guard = PanelScreen::enter()?;
+        let screen = PanelScreen::enter()?;
         Ok(Self {
             reader: Reader::new()?,
-            screen: Screen::default(),
-            _guard: guard,
+            screen,
         })
     }
 
@@ -339,7 +337,10 @@ impl Panel {
     ) -> Result<Option<Event>> {
         loop {
             let (lines, row, col) = render(title, rows, focus, footer, crate::terminal::size());
-            self.screen.draw(&lines, row, col)?;
+            // A zero focus column identifies a selection, not a text field.
+            self.screen
+                .frame
+                .draw(&lines, (focus.1 != 0).then_some((row, col)))?;
             loop {
                 if crate::signals::terminating() {
                     return Ok(None);
@@ -349,8 +350,7 @@ impl Panel {
                 };
                 match event {
                     Event::Resize(_, h) => {
-                        self.screen.resized(h)?;
-                        self.screen.reflow();
+                        self.screen.frame.resized(h)?;
                         break;
                     }
                     Event::Key(key) if key.kind == KeyEventKind::Release => continue,

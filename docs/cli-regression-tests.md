@@ -239,6 +239,8 @@ Windows 另跑 `cargo test --locked -p deepseek-code-cli --test worker_sessions 
 
 打开 `/project`，确认顶部分隔线下紧接 `[Overview]` 标签栏，不重复显示项目标题；`Missing` 与快捷键提示之间恰好空一行。
 
+光标回归：`cargo test --locked -p deepseek-code-cli --test terminal_pty -- project_panel_cursor ten_idle_tasks_visits_restore --test-threads=1`。在 Linux PTY 检查终端光标的实际显隐，不只比对行文本；Windows Terminal / ConPTY 另验。`/project` 的四个标签页、目录确认页均隐藏光标，`>` 保留。按 `A` 后空值报错仍可输入，粘贴 `目录` 后光标前进四列，取消返回列表再次隐藏，Esc 或 Ctrl+C 退出后恢复。`/provider` 的搜索、名称、地址显示光标，协议选项和 Accounts 隐藏；`/mcp` 的服务器列表隐藏，`/model` 的搜索框显示。逐一关闭后，主输入框应有光标且原屏不变。
+
 1. 在隔离数据目录创建已信任的多目录项目，移走一个次目录。启动 `dcl`，`/list-dir` 不包含失效项，`/project` → Tab → Directories 仍显示 `[Missing]`。主目录按 D 被拒绝；失效项按 D、Esc 不保存，再按 D、Enter 只解绑选中项。新会话不再提示该项。Session 页的增删不改变项目绑定。分别跑 CLI 的 `--bin dcl project_panel`、`--test terminal_pty project_panel` 和 runtime 的 `--lib project_directories`。
 2. 改循环后在 runtime 跑 `--lib -- turn_budget_tests resumed_stream_tests parallel_tool_tests tool_name_delta_tests`，检查两协议续跑、预算耗尽、工具顺序与中断。用 `cargo tree --locked -p deepseek-code-cli-lite` 确认不拉入 runtime。精简版的本地模拟服务和 OpenWrt 验收见 [dclite](dclite.md)。
 

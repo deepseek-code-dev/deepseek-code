@@ -1,8 +1,9 @@
 //! `/db-config` and `/ssh-config`: saved connections, laid out like `/provider`.
 //! Everything stays in this panel; the model never sees what is typed here.
 use crate::alias_panel::Field;
-use crate::provider_panel::{search_box_lines, PanelScreen};
-use crate::terminal::input::editor::{clipped, DisplayLine, Screen, TextStyle};
+use crate::provider_panel::search_box_lines;
+use crate::terminal::input::editor::{clipped, DisplayLine, TextStyle};
+use crate::terminal::panel::PanelScreen;
 use crate::terminal::paste_input::Reader;
 use anyhow::Result;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -476,18 +477,19 @@ fn text(data_dir: &Path, ssh: bool) -> Result<String> {
 
 fn run(data_dir: &Path, workspace: &Path, ssh: bool) -> Result<()> {
     let mut panel = Panel::load(data_dir, workspace, ssh)?;
-    let _guard = PanelScreen::enter()?;
+    let mut screen = PanelScreen::enter()?;
     let mut reader = Reader::new()?;
-    let mut screen = Screen::default();
     loop {
         let (cols, rows) = crate::terminal::size();
         let (lines, row, col) = panel.render(cols as usize, rows as usize);
-        screen.draw(&lines, row, col)?;
+        let editing = match &panel.view {
+            View::List => true,
+            View::Form(form) => form.part() != Part::Kind,
+            View::Delete(_) => false,
+        };
+        screen.frame.draw(&lines, editing.then_some((row, col)))?;
         match reader.next(Duration::from_millis(100))? {
-            Some(Event::Resize(_, rows)) => {
-                screen.resized(rows)?;
-                screen.reflow();
-            }
+            Some(Event::Resize(_, rows)) => screen.frame.resized(rows)?,
             Some(Event::Paste(text)) => panel.paste(&text),
             Some(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                 let interrupt =

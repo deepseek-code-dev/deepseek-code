@@ -1,7 +1,8 @@
 //! Interactive `/alias` panel, laid out like `/provider`: a searchable list of
 //! this project's aliases and a form to add or edit one.
-use crate::provider_panel::{search_box_lines, PanelScreen};
-use crate::terminal::input::editor::{clipped, DisplayLine, Screen, TextStyle};
+use crate::provider_panel::search_box_lines;
+use crate::terminal::input::editor::{clipped, DisplayLine, TextStyle};
+use crate::terminal::panel::PanelScreen;
 use crate::terminal::{paste_input::Reader, prompt_display};
 use anyhow::Result;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -492,18 +493,15 @@ pub(crate) fn text(data_dir: &Path, workspace: &Path) -> Result<String> {
 
 pub(crate) fn run(data_dir: &Path, workspace: &Path) -> Result<()> {
     let mut panel = Panel::load(data_dir, workspace)?;
-    let _guard = PanelScreen::enter()?;
+    let mut screen = PanelScreen::enter()?;
     let mut reader = Reader::new()?;
-    let mut screen = Screen::default();
     loop {
         let (cols, rows) = crate::terminal::size();
         let (lines, row, col) = panel.render(cols as usize, rows as usize);
-        screen.draw(&lines, row, col)?;
+        let editing = matches!(panel.view, View::List | View::Form(_));
+        screen.frame.draw(&lines, editing.then_some((row, col)))?;
         match reader.next(Duration::from_millis(100))? {
-            Some(Event::Resize(_, rows)) => {
-                screen.resized(rows)?;
-                screen.reflow();
-            }
+            Some(Event::Resize(_, rows)) => screen.frame.resized(rows)?,
             Some(Event::Paste(text)) => panel.paste(&text),
             Some(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                 let interrupt =

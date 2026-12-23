@@ -2,13 +2,11 @@
 //! browse modes, activate a mode, create or edit modes with searchable
 //! multi-select checklists for MCP servers, skills and tools, and delete custom modes.
 use crate::session::Session;
-use crate::terminal::input::editor::{clipped, DisplayLine, Screen, TextStyle};
+use crate::terminal::input::editor::{clipped, DisplayLine, TextStyle};
+use crate::terminal::panel::PanelScreen;
 use crate::terminal::paste_input::Reader;
 use anyhow::Result;
-use crossterm::{
-    event::{DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers},
-    terminal,
-};
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use deepseek_code_core::{
     mcp::states::{self as mcp_states, McpState},
     modes::{self, ModeConfig, ModesStore, ResourceFilter, DEFAULT_MODE_ID},
@@ -17,46 +15,9 @@ use deepseek_code_core::{
     skills::states::{self as skill_states, SkillState},
 };
 use std::collections::BTreeSet;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
-
-/// Restore alternate screen, bracketed paste and raw mode on every exit.
-pub(crate) struct PanelScreen {
-    was_raw: bool,
-}
-
-impl PanelScreen {
-    pub(crate) fn enter() -> io::Result<Self> {
-        crate::terminal::release_handoff();
-        let was_raw = terminal::is_raw_mode_enabled()?;
-        if !was_raw {
-            terminal::enable_raw_mode()?;
-        }
-        crossterm::execute!(
-            crate::terminal_output::stderr(),
-            terminal::EnterAlternateScreen,
-            terminal::Clear(terminal::ClearType::All),
-            crossterm::cursor::MoveTo(0, 0),
-            EnableBracketedPaste
-        )?;
-        Ok(Self { was_raw })
-    }
-}
-
-impl Drop for PanelScreen {
-    fn drop(&mut self) {
-        let _ = crossterm::execute!(
-            crate::terminal_output::stderr(),
-            DisableBracketedPaste,
-            terminal::LeaveAlternateScreen
-        );
-        if !self.was_raw {
-            let _ = terminal::disable_raw_mode();
-        }
-    }
-}
 
 #[derive(Clone, Debug)]
 pub(crate) struct McpOption {
@@ -1457,25 +1418,22 @@ pub async fn run_standalone(paths: &RuntimePaths, workspace: &Path) -> Result<bo
 }
 
 fn run_with_catalog(paths: &RuntimePaths, workspace: PathBuf, catalog: ResourceCatalog) -> Result<bool> {
-    let _guard = PanelScreen::enter()?;
+    let mut screen = PanelScreen::enter()?;
     let mut reader = Reader::new()?;
-    let mut screen = Screen::default();
     let store = modes::load(&paths.data_dir);
     let mut state = PanelState::new(workspace, store, catalog);
 
     loop {
         let (cols, rows) = crate::terminal::size();
-        let (lines, cursor_row, cursor_col) = render(&state, cols as usize, rows as usize);
-        screen.draw(&lines, cursor_row, cursor_col)?;
+        let (lines, row, col) = render(&state, cols as usize, rows as usize);
+        let editing = matches!(state.view, View::Overview | View::Editor(_));
+        screen.frame.draw(&lines, editing.then_some((row, col)))?;
 
         let Some(event) = reader.next(Duration::from_millis(100))? else {
             continue;
         };
         match event {
-            Event::Resize(_, rows) => {
-                screen.resized(rows)?;
-                screen.reflow();
-            }
+            Event::Resize(_, rows) => screen.frame.resized(rows)?,
             Event::Paste(text) => {
                 let clean = sanitize_paste(&text);
                 handle_paste(&mut state, &clean);

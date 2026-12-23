@@ -28,12 +28,20 @@ impl Display {
     }
 
     async fn wait(&mut self, label: &str, matches: impl Fn(&[String]) -> bool) -> Vec<String> {
+        self.wait_screen(label, |rows, _| matches(rows)).await
+    }
+
+    async fn wait_screen(
+        &mut self,
+        label: &str,
+        matches: impl Fn(&[String], &vt100::Screen) -> bool,
+    ) -> Vec<String> {
         let deadline = Instant::now() + READY_TIMEOUT;
         loop {
             self.pump();
             let screen = self.vt.screen();
             let rows: Vec<_> = screen.rows(0, screen.size().1).collect();
-            if frame_complete(&self.tty.transcript) && matches(&rows) {
+            if frame_complete(&self.tty.transcript) && matches(&rows, screen) {
                 return rows;
             }
             assert!(
@@ -48,6 +56,14 @@ impl Display {
     async fn see(&mut self, text: &str) {
         self.wait(text, |rows| rows.iter().any(|r| r.contains(text)))
             .await;
+    }
+
+    async fn panel_cursor(&mut self, text: &str, visible: bool) {
+        let label = format!("{text} with cursor visible={visible}");
+        self.wait_screen(&label, |rows, screen| {
+            screen.hide_cursor() != visible && rows.iter().any(|r| r.contains(text))
+        })
+        .await;
     }
 
     async fn submit(&mut self, text: &str) {
@@ -446,6 +462,54 @@ async fn cron_only_footer_opens_project_job_and_x_removes_it() {
     d.tty.wait_success().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_panel_cursor_only_follows_text_input() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let work = temp.path().join("workspace");
+    std::fs::create_dir_all(work.join("目录")).unwrap();
+    write_provider(&data, "http://127.0.0.1:1");
+    let mut d = Display {
+        tty: launch(&temp, &work, &data, 120),
+        vt: vt100::Parser::new(40, 120, 0),
+        consumed: 0,
+    };
+    d.panel_cursor("❯", true).await;
+    d.submit("/project").await;
+    d.panel_cursor("[Overview]", false).await;
+    for tab in [
+        "[Directories]",
+        "[Session]",
+        "[Instructions]",
+        "[Overview]",
+        "[Directories]",
+    ] {
+        d.tty.send(b"\t");
+        d.panel_cursor(tab, false).await;
+    }
+    d.tty.send(b"a");
+    d.panel_cursor("Directory path", true).await;
+    let (row, col) = d.vt.screen().cursor_position();
+    assert_eq!(col, 2);
+    d.tty.send(b"\r");
+    d.panel_cursor("Enter a directory", true).await;
+    d.tty.send("\x1b[200~目录\x1b[201~".as_bytes());
+    d.panel_cursor("│ 目录", true).await;
+    assert_eq!(d.vt.screen().cursor_position(), (row, col + 4));
+    d.tty.send(b"\r");
+    d.panel_cursor("Enter confirm", false).await;
+    d.tty.send(b"\x1b");
+    d.panel_cursor("> [Primary]", false).await;
+    d.tty.send(b"\x1b");
+    d.panel_cursor("❯", true).await;
+    d.submit("/project").await;
+    d.panel_cursor("[Overview]", false).await;
+    d.tty.send(b"\x03");
+    d.panel_cursor("❯", true).await;
+    d.submit("exit").await;
+    d.tty.wait_success().await;
+}
+
 async fn round_trip(long: bool, rounds: usize) {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("data");
@@ -539,6 +603,11 @@ async fn round_trip(long: bool, rounds: usize) {
             ("/agents", "Agent command center"),
             ("/mode", "+ Add new mode"),
             ("/alias", "No aliases in this project"),
+            // The slash completion already contains "SSH connections".
+            // Wait for the list before sending a key to the panel.
+            ("/db-config", "No saved connections. Press ^a"),
+            ("/ssh-config", "No saved connections. Press ^a"),
+            ("/orchestration", "orchestration    active:"),
             ("/status", "Status · ↑/↓ scroll"),
             ("/usage", "[Usage]"),
             ("/help", "Commands (type / to discover"),
@@ -547,7 +616,35 @@ async fn round_trip(long: bool, rounds: usize) {
             ("/permissions", "Recently denied  [Allow]"),
         ] {
             d.submit(cmd).await;
-            d.see(heading).await;
+            match cmd {
+                "/mcp" | "/orchestration" => d.panel_cursor(heading, false).await,
+                "/provider" | "/model" | "/mode" | "/alias" | "/db-config" | "/ssh-config" => {
+                    d.panel_cursor(heading, true).await;
+                }
+                _ => d.see(heading).await,
+            }
+            if cmd == "/db-config" {
+                d.tty.send(b"\x01");
+                d.panel_cursor("> type", false).await;
+                d.tty.send(b"\t");
+                d.panel_cursor("> name", true).await;
+                d.tty.send(b"\x1b");
+                d.panel_cursor("No saved connections", true).await;
+            }
+            if cmd == "/provider" {
+                d.tty.send(b"\x01");
+                d.panel_cursor("> name", true).await;
+                d.tty.send(b"\t");
+                d.panel_cursor("> api", false).await;
+                d.tty.send(b"\t");
+                d.panel_cursor("> protocol", false).await;
+                d.tty.send(b"\t");
+                d.panel_cursor("> address", true).await;
+                d.tty.send(b"\x1b");
+                d.panel_cursor("add a connection", true).await;
+                d.tty.send(b"\t");
+                d.panel_cursor("Anthropic OAuth:", false).await;
+            }
             if cmd == "/model" {
                 let full = d
                     .wait("models down to last row", |rows| {
@@ -573,6 +670,7 @@ async fn round_trip(long: bool, rounds: usize) {
             }
             d.tty.send(b"\x1b");
             assert_eq!(d.idle().await, before, "return from {cmd}");
+            assert!(!d.vt.screen().hide_cursor(), "cursor after {cmd}");
         }
         d.tty.send(b"keep this draft");
         d.see("❯ keep this draft").await;

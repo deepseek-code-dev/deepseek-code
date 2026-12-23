@@ -1,7 +1,8 @@
 //! `/project` shows saved roots, not just those admitted to this session.
 use crate::alias_panel::Field;
-use crate::provider_panel::{search_box_lines, PanelScreen};
-use crate::terminal::input::editor::{clipped, wrap_detail, DisplayLine, Screen, TextStyle};
+use crate::provider_panel::search_box_lines;
+use crate::terminal::input::editor::{clipped, wrap_detail, DisplayLine, TextStyle};
+use crate::terminal::panel::PanelScreen;
 use crate::terminal::paste_input::Reader;
 use anyhow::{ensure, Context, Result};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -104,7 +105,7 @@ impl<'a> Panel<'a> {
         }
     }
 
-    fn render(&self, cols: usize, height: usize) -> (Vec<DisplayLine>, usize, usize) {
+    fn render(&self, cols: usize, height: usize) -> (Vec<DisplayLine>, Option<(usize, usize)>) {
         use TextStyle::*;
         let w = cols.saturating_sub(1).max(6);
         let tabs = TABS
@@ -130,7 +131,7 @@ impl<'a> Panel<'a> {
                 Accent,
             ),
         ];
-        let mut cursor = (1, 0);
+        let mut cursor = None;
         let footer = match &self.view {
             View::List => {
                 let rows = self.rows();
@@ -165,7 +166,7 @@ impl<'a> Panel<'a> {
                     field.chars[field.cursor..].iter().collect::<String>()
                 );
                 let (input, row, _) = search_box_lines(&text, w);
-                cursor = (lines.len() + row, 2 + visible.width());
+                cursor = Some((lines.len() + row, 2 + visible.width()));
                 lines.extend(input);
                 "Enter review · Esc cancel"
             }
@@ -194,7 +195,7 @@ impl<'a> Panel<'a> {
         }
         lines.push((String::new(), Plain));
         lines.push((clipped(footer, w), Muted));
-        (lines, cursor.0, cursor.1)
+        (lines, cursor)
     }
 
     fn key(&mut self, key: KeyEvent) -> Result<bool> {
@@ -313,18 +314,14 @@ pub(crate) fn run(session: &SessionDb, cwd: &Path) -> Result<()> {
         }
         return Ok(());
     }
-    let _guard = PanelScreen::enter()?;
+    let mut screen = PanelScreen::enter()?;
     let mut reader = Reader::new()?;
-    let mut screen = Screen::default();
     loop {
         let (cols, rows) = crate::terminal::size();
-        let (lines, row, col) = panel.render(cols as usize, rows as usize);
-        screen.draw(&lines, row, col)?;
+        let (lines, cursor) = panel.render(cols as usize, rows as usize);
+        screen.frame.draw(&lines, cursor)?;
         match reader.next(Duration::from_millis(200))? {
-            Some(Event::Resize(_, rows)) => {
-                screen.resized(rows)?;
-                screen.reflow();
-            }
+            Some(Event::Resize(_, rows)) => screen.frame.resized(rows)?,
             Some(Event::Paste(text)) => {
                 if let View::Add(field) = &mut panel.view {
                     field.insert(&text.replace(char::is_control, ""));
@@ -360,8 +357,8 @@ mod tests {
         let stores = Stores::open(&root.path().join("data"))?;
         let db = stores.create_code_session(&cwd, "m", "p", &uuid::Uuid::new_v4().to_string())?;
         let mut panel = Panel::new(&db, &cwd)?;
-        let (lines, row, _) = panel.render(120, 24);
-        assert_eq!(row, 1);
+        let (lines, cursor) = panel.render(120, 24);
+        assert_eq!(cursor, None);
         assert_eq!(lines[1].0, "[Overview]  Directories  Session  Instructions");
         assert!(lines[2].0.starts_with("  Name"));
         assert!(lines[lines.len() - 3].0.starts_with("  Missing"));
@@ -373,12 +370,17 @@ mod tests {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         use KeyCode::*;
         panel.key(key(Tab))?;
+        assert_eq!(panel.render(120, 24).1, None);
         assert!(panel.key(key(Char('d'))).is_err());
         panel.key(key(Char('a')))?;
+        let (row, col) = panel.render(120, 24).1.unwrap();
+        assert_eq!(col, 2);
         for c in "extra".chars() {
             panel.key(key(Char(c)))?;
         }
+        assert_eq!(panel.render(120, 24).1, Some((row, col + 5)));
         panel.key(key(Enter))?;
+        assert_eq!(panel.render(120, 24).1, None);
         assert_eq!(db.project_directories()?.project.folders.len(), 1);
         panel.key(key(Enter))?;
         panel.key(key(Down))?;
