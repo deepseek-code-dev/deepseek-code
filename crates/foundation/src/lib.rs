@@ -6,6 +6,7 @@ pub mod cache;
 pub mod cost_tracker;
 pub mod data_layout;
 pub mod diff;
+pub mod executable;
 pub mod fs;
 pub mod logger;
 pub mod request_usage;

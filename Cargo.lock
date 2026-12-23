@@ -2818,6 +2818,7 @@ dependencies = [
  "deepseek-code-ocr-protocol",
  "deepseek-code-provider-client",
  "deepseek-code-provider-config",
+ "deepseek-code-tool-lsp",
  "deepseek-code-toolscript",
  "deepseek-code-vault",
  "diffy",
@@ -2931,6 +2932,21 @@ dependencies = [
  "urlencoding",
  "uuid",
  "walkdir",
+]
+
+[[package]]
+name = "deepseek-code-tool-lsp"
+version = "3.1.0"
+dependencies = [
+ "anyhow",
+ "deepseek-code-foundation",
+ "futures",
+ "ignore",
+ "reqwest 0.12.28",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "windows 0.58.0",
 ]
 
 [[package]]

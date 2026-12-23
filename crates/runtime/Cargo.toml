@@ -23,6 +23,7 @@ deepseek-code-provider-config = { path = "../provider-config" }
 deepseek-code-provider-client = { path = "../provider-client" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 deepseek-code-foundation = { path = "../foundation" }
+deepseek-code-tool-lsp = { path = "../tool-lsp" }
 deepseek-code-vault = { path = "../vault" }
 deepseek-code-design-converter = { path = "../design-converter" }
 deepseek-code-toolscript = { path = "../toolscript" }

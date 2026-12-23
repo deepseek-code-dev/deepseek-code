@@ -1,0 +1,391 @@
+
+use super::*;
+
+// Passive feedback deliberately skips busy pool locks and waits only a few
+// milliseconds for push notifications. Synchronize on the observable
+// diagnostic, not scheduler timing, while retaining a hard failure bound.
+async fn await_feedback(cwd: &str, file: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(value) = passive_feedback(cwd, file).await {
+                return value;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Approved server did not publish expected diagnostics within 5 seconds")
+}
+
+#[tokio::test]
+async fn passive_feedback_reuses_approved_server_versions_deduplicates_and_clears() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let path = dir.path().join("test.ts");
+    std::fs::write(&path, "const text = '中文😀';").unwrap();
+    // A configured executable is not authorization to start it on a Read.
+    configure(
+        cwd,
+        vec![json!({"command":"must-not-be-started","extensionToLanguage":{".ts":"typescript"}})],
+    )
+    .unwrap();
+    assert!(passive_feedback(cwd, "test.ts").await.is_none());
+    assert!(!dir.path().join("protocol.jsonl").exists());
+    let script = SERVER.replace("if(m.method==='exit')", r#"
+ if(m.method==='textDocument/didChange'){
+   const version=m.params.textDocument.version;
+   const diagnostic={message:'新的诊断😀',severity:1,range:{start:{line:0,character:4},end:{line:0,character:6}}};
+   send({method:'textDocument/publishDiagnostics',params:{uri,version:version-1,diagnostics:[{message:'STALE'}]}});
+   const result={method:'textDocument/publishDiagnostics',params:{uri,version,diagnostics:m.params.contentChanges[0].text==='fixed'?[]:[diagnostic]}};
+   if(m.params.contentChanges[0].text.startsWith('changed')){
+     // Hold the current-version notification until the test releases it, so
+     // the first passive deadline deterministically sees only stale data.
+     let released=false;
+     const release=()=>{if(!released && fs.existsSync('release-diagnostic')){released=true;watcher.close();send(result);}};
+     const watcher=fs.watch('.',release); release();
+   } else { send(result); }
+   continue;
+ }
+ if(m.method==='exit')"#);
+    let input = json!({"server":"node","args":["-e",script],"filePath":"test.ts","operation":"hover","line":1,"character":1,"timeout_secs":10});
+    execute(input.clone(), cwd).await.unwrap();
+    let first = await_feedback(cwd, "test.ts").await;
+    assert_eq!(first["diagnostics"][0]["message"], "fixture diagnostic");
+    assert!(passive_feedback(cwd, "test.ts").await.is_none());
+    std::fs::write(&path, "changed 中文😀").unwrap();
+    assert!(passive_feedback(cwd, "test.ts").await.is_none());
+    std::fs::write(dir.path().join("release-diagnostic"), "release").unwrap();
+    let changed = await_feedback(cwd, "test.ts").await;
+    assert_eq!(changed["diagnostics"][0]["message"], "新的诊断😀");
+    assert_eq!(changed["diagnostics"][0]["range"]["start"]["character"], 4);
+    assert!(!changed.to_string().contains("STALE"));
+    assert!(passive_feedback(cwd, "test.ts").await.is_none());
+    std::fs::write(&path, "fixed").unwrap();
+    let cleared = await_feedback(cwd, "test.ts").await;
+    assert_eq!(cleared["cleared"], true);
+    assert!(passive_feedback(cwd, "test.ts").await.is_none());
+    let mut close = input;
+    close["reuse"] = json!(false);
+    execute(close, cwd).await.unwrap();
+    let protocol = std::fs::read_to_string(dir.path().join("protocol.jsonl")).unwrap();
+    assert_eq!(
+        protocol
+            .lines()
+            .filter(|line| line.contains("\"method\":\"initialize\""))
+            .count(),
+        1
+    );
+    assert!(protocol.contains("changed 中文😀"));
+}
+
+#[tokio::test]
+async fn python_server_gets_the_project_environment_or_a_choice() {
+    // The test itself may run inside an activated environment.
+    if std::env::var_os("VIRTUAL_ENV").is_some() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let cwd = root.to_str().unwrap();
+    std::fs::write(root.join("main.py"), "x = 1").unwrap();
+    let select = |extra: Value| {
+        let mut input = json!({"path":"main.py"});
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let note = select_python_environment(&mut input, cwd);
+        (input["env"]["VIRTUAL_ENV"].clone(), note)
+    };
+    assert_eq!(select(json!({})).0, Value::Null);
+    for name in ["one", "two"] {
+        std::fs::create_dir(root.join(name)).unwrap();
+        std::fs::write(root.join(name).join("pyvenv.cfg"), "").unwrap();
+        let (found, note) = select(json!({}));
+        if name == "one" {
+            assert_eq!(found, json!(root.join("one")));
+            assert!(note.unwrap().is_none());
+        } else {
+            assert_eq!(found, Value::Null);
+            let note = note.unwrap().unwrap();
+            assert!(note.contains("pythonEnv") && note.contains("two"), "{note}");
+        }
+    }
+    assert_eq!(
+        select(json!({"pythonEnv":"two"})).0,
+        json!(root.join("two"))
+    );
+    assert!(select(json!({"pythonEnv":"missing"})).1.is_err());
+    let configured = json!({"env":{"VIRTUAL_ENV":"/configured", "OTHER":"1"}});
+    assert_eq!(select(configured).0, "/configured");
+}
+
+#[tokio::test]
+async fn cancelled_partial_frame_preserves_unicode_message() {
+    let value = json!({"result":"\u{4e2d}\u{6587}\u{1f600}"});
+    let body = serde_json::to_vec(&value).unwrap();
+    let frame = [
+        format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes(),
+        body,
+    ]
+    .concat();
+    // Cancel inside every header/body position, including a split UTF-8
+    // codepoint, then verify the next coalesced frame remains aligned.
+    for split in 1..frame.len() {
+        let (mut sender, receiver) = tokio::io::duplex(4096);
+        let mut reader = BufReader::new(receiver);
+        let mut pending = Vec::new();
+        sender.write_all(&frame[..split]).await.unwrap();
+        let mut read = Box::pin(receive_buffered(&mut reader, &mut pending));
+        // Poll until Pending after consuming the available prefix; no clock
+        // delay is required to establish that cancellation occurs mid-frame.
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(read.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(read);
+        assert_eq!(pending, frame[..split]);
+        sender.write_all(&frame[split..]).await.unwrap();
+        sender.write_all(&frame).await.unwrap();
+        assert_eq!(
+            receive_buffered(&mut reader, &mut pending).await.unwrap(),
+            value
+        );
+        assert_eq!(
+            receive_buffered(&mut reader, &mut pending).await.unwrap(),
+            value
+        );
+    }
+}
+
+// The mock enforces initialization and document synchronization, and records the
+// protocol so tests check actual subprocess requests rather than method mappings.
+const SERVER: &str = r#"
+const fs = require('fs');
+let buffer=Buffer.alloc(0), initialized=false, opened=false, uri;
+function send(m) { const b=JSON.stringify({jsonrpc:'2.0',...m});process.stdout.write('Content-Length: '+Buffer.byteLength(b)+'\r\n\r\n'+b); }
+process.stdin.on('data',chunk=>{buffer=Buffer.concat([buffer,chunk]);while(true){
+ let end=buffer.indexOf('\r\n\r\n');if(end<0)return;
+ let length=Number(buffer.subarray(0,end).toString().match(/Content-Length: (\d+)/i)[1]);
+ if(buffer.length<end+4+length)return;
+ let m=JSON.parse(buffer.subarray(end+4,end+4+length));buffer=buffer.subarray(end+4+length);
+ fs.appendFileSync('protocol.jsonl',JSON.stringify(m)+'\n');
+ if(m.method==='initialize'){send({id:m.id,result:{capabilities:{}}});continue;}
+ if(m.method==='initialized'){initialized=true;continue;}
+ if(m.method==='textDocument/didOpen'){
+   if(!initialized)process.exit(12);opened=true;uri=m.params.textDocument.uri;
+   send({method:'textDocument/publishDiagnostics',params:{uri,diagnostics:[{message:'fixture diagnostic',severity:2,range:{start:{line:0,character:0},end:{line:0,character:1}}}]}});
+   send({id:'config',method:'workspace/configuration',params:{items:[{section:'fixture.enabled'}]}});
+   continue;
+ }
+ if(m.method==='exit'){process.exit(0);}
+ if(!m.method)continue;
+ if(m.id){
+  if(!opened)process.exit(13);
+  let result=m.method==='shutdown'?null:{method:m.method,params:m.params};
+  if(m.method==='textDocument/prepareCallHierarchy')result=[{name:'first',kind:12,uri,range:{start:{line:0,character:0},end:{line:0,character:1}},selectionRange:{start:{line:0,character:0},end:{line:0,character:1}}},{name:'second',kind:12,uri}];
+  if(m.method.startsWith('callHierarchy/'))result=[{from:m.params.item,fromRanges:[]}];
+  send({id:m.id,result});
+ }
+}});
+"#;
+
+async fn fixture(operation: &str) -> (Value, Vec<Value>) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("test.ts"),
+        "function greet() {}\ngreet();\n",
+    )
+    .unwrap();
+    let result=execute(json!({"server":"node","args":["-e",SERVER],"filePath":"test.ts","operation":operation,"line":2,"character":3,"settings":{"fixture":{"enabled":true}},"query":"greet","timeout_secs":10,"reuse":false}),dir.path().to_str().unwrap()).await.unwrap();
+    let protocol = std::fs::read_to_string(dir.path().join("protocol.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    (result, protocol)
+}
+
+#[tokio::test]
+async fn official_operations_use_correct_positions_and_close_cleanly() {
+    for (operation, method) in [
+        ("goToDefinition", "textDocument/definition"),
+        ("findReferences", "textDocument/references"),
+        ("hover", "textDocument/hover"),
+        ("documentSymbol", "textDocument/documentSymbol"),
+        ("workspaceSymbol", "workspace/symbol"),
+        ("goToImplementation", "textDocument/implementation"),
+    ] {
+        let (result, protocol) = fixture(operation).await;
+        assert_eq!(result["result"]["method"], method);
+        if matches!(
+            operation,
+            "goToDefinition" | "findReferences" | "hover" | "goToImplementation"
+        ) {
+            assert_eq!(
+                result["result"]["params"]["position"],
+                json!({"line":1,"character":2})
+            );
+        }
+        if operation == "workspaceSymbol" {
+            assert_eq!(result["result"]["params"], json!({"query":"greet"}));
+        }
+        assert!(protocol
+            .iter()
+            .any(|m| m["id"] == "config" && m["result"] == json!([true])));
+        let methods: Vec<_> = protocol
+            .iter()
+            .filter_map(|m| m["method"].as_str())
+            .collect();
+        assert!(methods.ends_with(&["textDocument/didClose", "shutdown", "exit"]));
+    }
+}
+
+#[tokio::test]
+async fn call_hierarchy_queries_every_prepared_item() {
+    for operation in ["incomingCalls", "outgoingCalls"] {
+        let (result, protocol) = fixture(operation).await;
+        assert_eq!(result["result"].as_array().unwrap().len(), 2);
+        let method = format!("callHierarchy/{operation}");
+        assert_eq!(protocol.iter().filter(|m| m["method"] == method).count(), 2);
+        assert_eq!(result["result"][0]["from"]["name"], "first");
+    }
+    let (result, _) = fixture("prepareCallHierarchy").await;
+    assert_eq!(result["result"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn push_diagnostics_are_returned_without_unsupported_pull_request() {
+    let (result, protocol) = fixture("diagnostics").await;
+    assert_eq!(
+        result["result"]["items"][0]["message"],
+        "fixture diagnostic"
+    );
+    assert!(!protocol
+        .iter()
+        .any(|m| m["method"] == "textDocument/diagnostic"));
+}
+
+#[tokio::test]
+async fn unresponsive_server_is_bounded_and_bad_positions_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("test.rs"), "fn main() {}\n").unwrap();
+    let input = json!({"server":"node","args":["-e","setInterval(()=>{},10000)"],"path":"test.rs","operation":"hover","timeout_secs":1});
+    let start = std::time::Instant::now();
+    let error = execute(input, dir.path().to_str().unwrap())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("timed out"));
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    let error = execute(
+        json!({"filePath":"test.rs","operation":"hover","line":0}),
+        dir.path().to_str().unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("at least 1"));
+}
+
+#[tokio::test]
+async fn plugin_configuration_reuses_server_and_syncs_changed_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let file = dir.path().join("fixture.custom");
+    std::fs::write(&file, "first").unwrap();
+    let config = json!({"name":"fixture","command":"node","args":["-e",SERVER],"extensionToLanguage":{".custom":"fixture"},"env":{"LSP_FIXTURE":"1"},"settings":{"fixture":{"enabled":true}}});
+    configure(cwd, vec![config.clone()]).unwrap();
+    let input = json!({"filePath":"fixture.custom","operation":"hover"});
+    execute(input.clone(), cwd).await.unwrap();
+    configure(cwd, vec![config]).unwrap();
+    execute(input.clone(), cwd).await.unwrap();
+    std::fs::write(&file, "changed").unwrap();
+    let mut input = input;
+    input["reuse"] = json!(false);
+    execute(input, cwd).await.unwrap();
+    let protocol: Vec<Value> = std::fs::read_to_string(dir.path().join("protocol.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        protocol
+            .iter()
+            .filter(|m| m["method"] == "initialize")
+            .count(),
+        1
+    );
+    assert_eq!(
+        protocol
+            .iter()
+            .filter(|m| m["method"] == "textDocument/didOpen")
+            .count(),
+        1
+    );
+    let change = protocol
+        .iter()
+        .find(|m| m["method"] == "textDocument/didChange")
+        .unwrap();
+    assert_eq!(change["params"]["textDocument"]["version"], 2);
+    assert_eq!(change["params"]["contentChanges"][0]["text"], "changed");
+    assert!(protocol.iter().any(|m| m["method"] == "exit"));
+}
+
+#[tokio::test]
+#[ignore = "requires an externally installed TypeScript LSP and a read-only workspace"]
+async fn installed_typescript_server_reads_real_workspace() {
+    let server = std::env::var("LSP_TEST_SERVER_JS").expect("LSP_TEST_SERVER_JS");
+    let workspace = std::env::var("LSP_TEST_WORKSPACE").expect("LSP_TEST_WORKSPACE");
+    let file = std::env::var("LSP_TEST_FILE").expect("LSP_TEST_FILE");
+    let tsserver = std::env::var("LSP_TEST_TSSERVER").expect("LSP_TEST_TSSERVER");
+    let line: u64 = std::env::var("LSP_TEST_LINE")
+        .unwrap_or("1".into())
+        .parse()
+        .unwrap();
+    let character: u64 = std::env::var("LSP_TEST_CHARACTER")
+        .unwrap_or("14".into())
+        .parse()
+        .unwrap();
+    let query = std::env::var("LSP_TEST_QUERY").unwrap_or("EXPLICIT_SPACE".into());
+    for operation in [
+        "documentSymbol",
+        "hover",
+        "goToDefinition",
+        "findReferences",
+        "workspaceSymbol",
+        "prepareCallHierarchy",
+        "incomingCalls",
+        "outgoingCalls",
+        "goToImplementation",
+    ] {
+        let result=execute(json!({"server":"node","args":[server,"--stdio"],"filePath":file,"operation":operation,"line":line,"character":character,"query":query,"initialization_options":{"tsserver":{"path":tsserver}},"timeout_secs":90,"reuse":operation!="goToImplementation"}),&workspace).await.unwrap();
+        println!("{operation}: {}", result["result"]);
+        if operation == "documentSymbol" {
+            assert!(!result["result"].as_array().unwrap().is_empty());
+        }
+    }
+}
+#[tokio::test]
+async fn framing_handles_unicode_and_rejects_oversize() {
+    let (mut sender, receiver) = tokio::io::duplex(4096);
+    let message = json!({"jsonrpc":"2.0","id":2,"result":"中文"});
+    send(&mut sender, &message).await.unwrap();
+    assert_eq!(
+        receive(&mut BufReader::new(receiver)).await.unwrap(),
+        message
+    );
+    let (mut sender, receiver) = tokio::io::duplex(4096);
+    sender
+        .write_all(b"Content-Length: 99999999\r\n\r\n")
+        .await
+        .unwrap();
+    assert!(receive(&mut BufReader::new(receiver)).await.is_err());
+}
+#[tokio::test]
+async fn real_stdio_fixture_runs_initialize_query_and_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("test.rs"), "fn main() {}\n").unwrap();
+    let script = r#"let buffer=Buffer.alloc(0);process.stdin.on('data',chunk=>{buffer=Buffer.concat([buffer,chunk]);while(true){let end=buffer.indexOf('\r\n\r\n');if(end<0)return;let length=Number(buffer.subarray(0,end).toString().match(/Content-Length: (\d+)/i)[1]);if(buffer.length<end+4+length)return;let m=JSON.parse(buffer.subarray(end+4,end+4+length));buffer=buffer.subarray(end+4+length);if(m.id){let result=m.method==='initialize'?{capabilities:{}}:m.method==='shutdown'?null:{contents:'fixture hover'};let body=JSON.stringify({jsonrpc:'2.0',id:m.id,result});process.stdout.write('Content-Length: '+Buffer.byteLength(body)+'\r\n\r\n'+body);}if(m.method==='exit')process.exit(0);}});"#;
+    let result=execute(json!({"server":"node","args":["-e",script],"path":"test.rs","language_id":"rust","operation":"hover","line":0,"character":3,"reuse":false}),dir.path().to_str().unwrap()).await.unwrap();
+    assert_eq!(result["result"]["contents"], "fixture hover");
+}
