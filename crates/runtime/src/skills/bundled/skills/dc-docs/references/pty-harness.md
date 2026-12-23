@@ -25,23 +25,41 @@ valid throwaway `providers.json` + `startup-prompts.json` without hand-crafting
 
 ## Bootstrap a throwaway data directory
 
-A fresh `--data-dir` first shows the provider onboarding wizard and then the
-folder trust prompt, so automation must pre-seed both:
+Use `--mock-provider` for local panel tests. The driver creates and deletes a
+temporary data directory unless given a fresh, empty `--data-dir` to keep for
+inspection. It seeds the loopback-only provider and trusts the canonical test
+workspace. Never pass personal data or production credentials. To use a custom
+local fixture, pass `--config` instead of `--mock-provider`.
 
-1. Put a mock-only provider config at `<data>/config/config.json`. Point it at a running loopback endpoint and use a dummy key, never a production config.
-2. Write `startup-prompts.json` next to it:
+## Check panel readiness, cursor and process exit (tmux only)
 
-```json
-{
-  "trusted_folders": ["\\\\?\\D:\\path\\to\\the\\workspace"],
-  "bypass_accepted": true,
-  "full_access_accepted": true
-}
+```bash
+python3 "$SKILL_DIR/scripts/drive_dcl.py" --bin "$DCL" --cwd "$PROJECT" \
+  --mock-provider --outdir "$SHOTS" --rows 40 --cols 120 \
+  --steps '/project' '@Tab' '=a' '@Esc' '@Esc' \
+  --expect '2:[Directories]' --expect '3:Directory path' \
+  --expect '4:> [Primary]' --expect '5:@prompt'
 ```
 
-`trusted_folders` compares the canonicalized workspace path, which on Windows
-carries the `\\?\` prefix. Pre-seeding only `bypass_accepted` is not enough:
-the trust prompt still appears unless the folder is listed or bypass is on.
+`--expect N:TEXT` waits for literal on-screen text on step N (starting at 1),
+then requires a stable screen and cursor for `--quiet` seconds. Use a distinct
+panel label, not the command echo. `/project` waits for `[Overview]` by default;
+other steps without an expectation check only for a stable nonempty frame.
+`@prompt` checks the visible cursor's row for an empty composer; the startup
+hint `Type / to browse` may disappear after a panel closes. A missing panel or
+unstable frame fails the run after `--step-timeout` (default 30 seconds).
+
+Compare each `.txt` with its `tmux.json` step: `cursor_flag` is 1 for a visible
+caret and 0 for hidden; `cursor_x` (column) and `cursor_y` (row) are zero-based
+terminal cells. Hidden coordinates are not an insertion point. In the example
+expect flags `0,0,1,0,1` with the caret in the path field and back at the prompt.
+
+Use a fresh output directory for each run. The driver uses a private tmux server,
+records the child code separately from tmux's optional dead-pane status, and
+waits for the pane process group to disappear. A passing run requires driver
+status 0, `exit_code: 0`, `forced: false` and `reaped: true`. A timeout, missing
+child code or forced cleanup is not a successful exit. `--exit-timeout` defaults
+to 10 seconds. These checks do not cover detached services or Windows ConPTY.
 
 ## Win32 input mode
 

@@ -7,9 +7,11 @@
 
 import argparse
 import json
+import math
 import os
 import re
-import shlex
+import select
+import signal
 import shutil
 import subprocess
 import sys
@@ -224,113 +226,168 @@ def run_windows(args, argv, cwd):
     return 1 if failures else 0
 
 
+# tmux may leave pane_dead_status empty. Have the shell wait for the exact
+# child it launched and save its status outside the capture directory.
+PANE_COMMAND = r'''
+tmux set-option -p remain-on-exit on || exit 125
+status=$1
+shift
+trap ':' TERM
+"$@"
+code=$?
+printf '%s\n' "$code" > "$status"
+exit "$code"
+'''
+
+
+def composer_line(screen, cursor):
+    lines = screen.split("\n")
+    row = cursor["cursor_y"]
+    return lines[row].strip() if cursor["cursor_flag"] and row < len(lines) else ""
+
+
+def wait_screen(snapshot, needle, timeout, quiet):
+    deadline = time.monotonic() + timeout
+    last = None
+    while True:
+        current = snapshot()
+        now = time.monotonic()
+        if current != last:
+            last = current
+            since = now
+        screen, cursor = current
+        matched = needle in screen
+        if needle == "@prompt":
+            line = composer_line(screen, cursor)
+            matched = line == "❯" or line.startswith("❯ Type / to browse")
+        if matched and screen.strip() and now - since >= quiet:
+            return screen, cursor
+        if now >= deadline:
+            raise TimeoutError(f"screen did not settle with {needle!r}; last screen:\n{screen}")
+        time.sleep(0.1)
+
+
 def run_tmux(args, argv, cwd):
     if not shutil.which("tmux"):
         sys.exit("tmux is required on macOS/Linux (install tmux or run cargo test --test terminal_pty)")
 
-    session = f"dcl_drive_{os.getpid()}_{int(time.time() * 1000) % 100000}"
-    cmd = " ".join(shlex.quote(part) for part in argv) + " repl"
-    subprocess.run(
-        [
-            "tmux",
-            "new-session",
-            "-d",
-            "-s",
-            session,
-            "-c",
-            cwd,
-            "-x",
-            str(args.cols),
-            "-y",
-            str(args.rows),
-            cmd,
-        ],
-        check=True,
-    )
+    with tempfile.TemporaryDirectory(prefix="dcl-pane-") as private:
+        status = os.path.join(private, "exit")
+        # Never attach to the user's server or inherit its configuration/environment.
+        tmux = ["tmux", "-L", f"drive-{os.getpid()}-{time.time_ns()}", "-f", "/dev/null"]
+        env = os.environ.copy()
+        for key in ("TMUX", "TMUX_PANE", "DEEPSEEK_CODE_BACKGROUND_CONTROL", "DEEPSEEK_CODE_BACKGROUND_JOB"):
+            env.pop(key, None)
 
-    def capture():
-        result = subprocess.run(
-            ["tmux", "capture-pane", "-p", "-t", session],
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode != 0:
-            return None
-        return result.stdout
+        def call(*parts, check=True):
+            result = subprocess.run(tmux + list(parts), capture_output=True, text=True, env=env, timeout=5)
+            if check and result.returncode:
+                raise RuntimeError(result.stderr.strip() or "tmux command failed")
+            return result.stdout
 
-    def wait_for(needle, timeout):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            screen = capture()
-            if screen is None:
-                return False
-            if needle in screen:
-                return True
-            time.sleep(0.2)
-        return False
+        def snapshot():
+            screen, data = call("capture-pane", "-p", ";", "display-message", "-p",
+                                "#{cursor_flag} #{cursor_x} #{cursor_y} #{pane_dead}").rstrip("\n").rsplit("\n", 1)
+            flag, x, y, dead = map(int, data.split())
+            if dead:
+                raise RuntimeError(f"dcl exited early; last screen:\n{screen}")
+            return screen, dict(cursor_flag=flag, cursor_x=x, cursor_y=y)
 
-    def wait_quiet(idle, timeout):
-        deadline = time.time() + timeout
-        last = capture()
-        quiet_since = time.time()
-        while time.time() < deadline:
-            time.sleep(0.25)
-            now = capture()
-            if now is None:
-                return False
-            if now != last:
-                last = now
-                quiet_since = time.time()
-            elif time.time() - quiet_since >= idle:
-                return True
-        return False
-
-    try:
-        if not wait_for("Type / to browse", args.startup_timeout):
-            last = capture() or "<session exited>"
-            print("startup failed; last screen:\n" + last)
-            return 1
-
-        failures = 0
-        for index, step in enumerate(args.steps, start=1):
+        def send(step):
             if step.startswith("@"):
-                name = step[1:].lower()
-                if name not in TMUX_KEYS:
-                    print(f"unknown key: {name}")
-                    failures += 1
-                    continue
-                subprocess.run(["tmux", "send-keys", "-t", session, TMUX_KEYS[name]], check=True)
+                call("send-keys", TMUX_KEYS[step[1:].lower()])
             elif step.startswith("="):
-                subprocess.run(["tmux", "send-keys", "-t", session, "-l", step[1:]], check=True)
+                call("send-keys", "-l", "--", step[1:])
             else:
-                before = capture() or ""
-                subprocess.run(["tmux", "send-keys", "-t", session, "-l", step], check=True)
+                call("send-keys", "-l", "--", step)
                 time.sleep(0.25)
-                subprocess.run(["tmux", "send-keys", "-t", session, "C-m"], check=True)
-                time.sleep(0.5)
-                # If a slash-command autocomplete popup consumed the first Enter, press Enter once more.
-                after = capture() or ""
-                if step.startswith("/") and f"❯ {step}" in after and after.count("\n") == before.count("\n"):
-                    subprocess.run(["tmux", "send-keys", "-t", session, "C-m"], check=True)
-            wait_quiet(args.quiet, 30)
-            screen = capture() or ""
-            lines = [line.rstrip() for line in screen.splitlines()]
-            path = os.path.join(args.outdir, f"{index:02d}-{slug(step)}.txt")
-            with open(path, "w", encoding="utf-8") as handle:
-                handle.write("\n".join(lines))
-            non_empty = [line for line in lines if line.strip()]
-            print(f"{path}: {len(non_empty)} non-empty lines")
-            if not non_empty:
-                failures += 1
+                call("send-keys", "C-m")
+                if step.startswith("/"):
+                    time.sleep(0.5)
+                    # Retry only a visible, unsubmitted draft in the composer.
+                    if composer_line(*snapshot()) == f"❯ {step}":
+                        call("send-keys", "C-m")
 
-        subprocess.run(["tmux", "send-keys", "-t", session, "Escape"], check=False)
-        time.sleep(0.3)
-        subprocess.run(["tmux", "send-keys", "-t", session, "-l", "/exit"], check=False)
-        subprocess.run(["tmux", "send-keys", "-t", session, "C-m"], check=False)
-        time.sleep(0.5)
-        return 1 if failures else 0
-    finally:
-        subprocess.run(["tmux", "kill-session", "-t", session], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        def wait_dead(timeout):
+            deadline = time.monotonic() + timeout
+            if pidfd is not None:
+                poll = select.poll()
+                poll.register(pidfd, select.POLLIN)
+                if not poll.poll(int(timeout * 1000)):
+                    return False
+            # tmux must also have reaped the shell. Check its entire group,
+            # including on systems without pidfd_open (macOS, older Linux).
+            while time.monotonic() < deadline:
+                try:
+                    os.killpg(pid, 0)
+                except ProcessLookupError:
+                    return True
+                time.sleep(0.1)
+            return False
+
+        report = {"steps": [], "exit_code": None, "forced": False, "reaped": False}
+        success = False
+        pid = None
+        pidfd = None
+        try:
+            pid = int(call("new-session", "-d", "-P", "-F", "#{pane_pid}", "-c", cwd,
+                           "-x", str(args.cols), "-y", str(args.rows),
+                           "/bin/sh", "-c", PANE_COMMAND, "driver", status, *argv, "repl"))
+            report["pane_pid"] = pid
+            if hasattr(os, "pidfd_open"):
+                try:
+                    pidfd = os.pidfd_open(pid)
+                except OSError:
+                    pass  # The kernel may predate pidfds or the child already exited.
+            prompt = "Type / to browse"
+            _, report["startup"] = wait_screen(snapshot, prompt, args.startup_timeout, 0)
+            for index, step in enumerate(args.steps, start=1):
+                send(step)
+                needle = args.expected.get(index, "[Overview]" if step == "/project" else "")
+                screen, cursor = wait_screen(snapshot, needle, args.step_timeout, args.quiet)
+                filename = f"{index:02d}-{slug(step)}.txt"
+                path = os.path.join(args.outdir, filename)
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(screen)
+                report["steps"].append(dict(file=filename, **cursor))
+                print(f"{path}: {cursor}")
+
+            # Do not type an exit command into an input field or append it to a draft.
+            if not composer_line(*snapshot()).startswith("❯"):
+                send("@Esc")
+                time.sleep(0.3)
+            send("@Ctrl+U")
+            wait_screen(snapshot, "@prompt", args.exit_timeout, 0.1)
+            send("exit")
+            if not wait_dead(args.exit_timeout):
+                raise TimeoutError("dcl did not exit")
+            success = True
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+            print(error, file=sys.stderr)
+        finally:
+            if pid and not wait_dead(0.2):
+                report["forced"] = True
+                # The isolated pane's shell leads its own process group.
+                for sig in (signal.SIGTERM, signal.SIGKILL):
+                    try:
+                        os.killpg(pid, sig)
+                    except ProcessLookupError:
+                        break
+                    if wait_dead(2):
+                        break
+            report["reaped"] = bool(pid and wait_dead(1))
+            if pidfd is not None:
+                os.close(pidfd)
+            if report["reaped"] and os.path.exists(status):
+                with open(status, encoding="ascii") as handle:
+                    report["exit_code"] = int(handle.read())
+            else:
+                report["pane_status"] = call("display-message", "-p", "#{pane_dead_status} #{pane_dead_signal}", check=False).strip()
+            call("kill-server", check=False)
+            with open(os.path.join(args.outdir, "tmux.json"), "w", encoding="utf-8") as handle:
+                json.dump(report, handle, indent=2)
+            print(f"exit_code={report['exit_code']} forced={report['forced']} reaped={report['reaped']}")
+        return 0 if success and not report["forced"] and report["reaped"] and report["exit_code"] == 0 else 1
 
 
 def main():
@@ -356,13 +413,38 @@ def main():
     parser.add_argument("--rows", type=int, default=42)
     parser.add_argument("--cols", type=int, default=150)
     parser.add_argument("--startup-timeout", type=float, default=40.0)
+    parser.add_argument("--expect", action="append", default=[], metavar="N:TEXT",
+                        help="tmux: wait for literal TEXT or @prompt on step N (1-based, repeat for other steps)")
+    parser.add_argument("--step-timeout", type=float, default=30.0, help="tmux: seconds per screen")
+    parser.add_argument("--exit-timeout", type=float, default=10.0, help="tmux: seconds to exit")
     parser.add_argument("--quiet", type=float, default=1.0)
     parser.add_argument("--no-seed-trust", action="store_true")
     args = parser.parse_args()
+    if any(not math.isfinite(t) or t <= 0 for t in (args.startup_timeout, args.step_timeout, args.exit_timeout)):
+        parser.error("timeouts must be finite and positive")
+    if not math.isfinite(args.quiet) or args.quiet < 0:
+        parser.error("--quiet must be finite and nonnegative")
+    args.expected = {}
+    for item in args.expect:
+        number, _, text = item.partition(":")
+        if not number.isdecimal() or not 1 <= int(number) <= len(args.steps) or not text:
+            parser.error("--expect requires N:TEXT for an existing step")
+        if int(number) in args.expected:
+            parser.error("use only one --expect per step")
+        args.expected[int(number)] = text
+    if os.name == "nt" and args.expected:
+        parser.error("--expect requires tmux")
+    for step in args.steps:
+        if step.startswith("@") and step[1:].lower() not in TMUX_KEYS:
+            parser.error(f"unknown key: {step}")
+    if args.mock_provider and args.config:
+        parser.error("--mock-provider cannot be combined with --config")
 
     cwd = os.path.abspath(args.cwd)
     os.makedirs(args.outdir, exist_ok=True)
-    data_dir = args.data_dir
+    data_dir = os.path.abspath(args.data_dir) if args.data_dir else None
+    if args.mock_provider and data_dir and os.path.exists(data_dir) and os.listdir(data_dir):
+        parser.error("--mock-provider requires a fresh, empty --data-dir")
     temp_dir = None
     if (args.config or args.mock_provider) and not data_dir:
         temp_dir = tempfile.mkdtemp(prefix="dcl-pty-")
