@@ -13,6 +13,8 @@ mod interrupt_signals;
 mod local_coordination_registry;
 mod pty_worker;
 mod recovery_result_contract;
+#[cfg(target_os = "linux")]
+mod remote_interrupt;
 mod task_input;
 mod task_input_owner_death;
 mod task_input_worker;

@@ -777,7 +777,7 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 
 1. `cargo test --locked -p deepseek-code-cli --test tools_cli remote_development` 用假的 `ssh` 程序和另一个 HOME 走完整流程（Linux）：Bash 保持目录、查看和写入文件、`@文件`、`AGENTS.md`、用命令启动的 MCP 服务。`cargo test --locked -p deepseek-code-runtime --lib -- remote_project:: tools::ssh::` 检查记录、协议、MCP 启动文本和指纹。
 2. 手工检查（需要一台真实的 Linux 主机，用一次性文件夹和隔离的数据目录）：首次连接显示指纹，拒绝后不登录；没有安装 `dcl` 时上传执行程序，中途断开后续传；依次用密钥和密码登录。
-3. 断线：命令运行中结束本机的 `ssh` 进程，输出应补齐且只执行一次；结束远程的 `remote-agent --serve`，应提示结果未知且不重复执行。
+3. 断线：命令运行中结束本机的 `ssh` 进程，输出应补齐且只执行一次；结束远程的 `remote-agent --serve`，应提示结果未知且不重复执行。`!命令` 运行中按 Ctrl+C，远程的进程应结束，本机的 `ssh` 连接保留；断线期间按 Ctrl+C，重连后远程的进程也应结束（`cargo test --locked -p deepseek-code-cli --test terminal_pty remote_interrupt`）。
 4. `/mcp` 中把服务在本机和远程之间切换，用 `ps` 确认进程所在的主机，退出 dcl 后进程结束。远程的进程参数里不应出现 MCP 环境变量的值。
 5. `/diff`、`@` 补全和 `!命令` 显示远程的内容；权限确认显示远程路径，拒绝后远程没有变化。
 

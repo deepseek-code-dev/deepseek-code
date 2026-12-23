@@ -31,6 +31,8 @@ const BINARY_ENV: &str = "DEEPSEEK_CODE_REMOTE_BINARY";
 const START_TIMEOUT: Duration = Duration::from_secs(45);
 /// A call that never reached the host fails after this long without one.
 const UNSENT_LIMIT: Duration = Duration::from_secs(60);
+/// How long a lost connection is opened again only to stop a call.
+const CANCEL_LIMIT: Duration = Duration::from_secs(10 * 60);
 
 type Reply = std::result::Result<Value, String>;
 
@@ -46,6 +48,9 @@ struct Pending {
 #[derive(Default)]
 struct State {
     pending: HashMap<String, Pending>,
+    /// Calls to stop, until the agent confirms it: a connection can fail
+    /// before it delivers the request.
+    cancelled: HashMap<String, Instant>,
     instance: Option<String>,
     home: Option<String>,
 }
@@ -95,9 +100,10 @@ struct Cancel<'a> {
 
 impl Drop for Cancel<'_> {
     fn drop(&mut self) {
-        let waiting = lock(&self.client.state).pending.remove(&self.id);
-        if waiting.is_some_and(|pending| pending.sent) {
-            let _ = self.client.outbox.send(Request::Cancel { id: self.id.clone() });
+        let mut state = lock(&self.client.state);
+        if state.pending.remove(&self.id).is_some_and(|pending| pending.sent) {
+            state.cancelled.insert(self.id.clone(), Instant::now());
+            self.client.wake.notify_one();
         }
     }
 }
@@ -159,12 +165,19 @@ fn fail(client: &Client, message: &str, which: impl Fn(&Pending) -> bool) {
     }
 }
 
+/// Whether a connection is needed.
+fn waiting(client: &Client) -> bool {
+    let mut state = lock(&client.state);
+    state.cancelled.retain(|_, since| since.elapsed() < CANCEL_LIMIT);
+    !state.pending.is_empty() || !state.cancelled.is_empty()
+}
+
 async fn drive(client: Arc<Client>, mut requests: mpsc::UnboundedReceiver<Request>) {
     let mut delay = Duration::from_secs(1);
     loop {
-        while lock(&client.state).pending.is_empty() {
+        while !waiting(&client) {
             client.wake.notified().await;
-            // Nothing is running, so older cancellations have no subject.
+            // Confirmations of an earlier connection have no use now.
             while requests.try_recv().is_ok() {}
         }
         let mut failure = match connect(&client).await {
@@ -189,7 +202,7 @@ async fn drive(client: Arc<Client>, mut requests: mpsc::UnboundedReceiver<Reques
         fail(&client, &failure, |pending| {
             !pending.sent && pending.since.elapsed() >= UNSENT_LIMIT
         });
-        if !lock(&client.state).pending.is_empty() {
+        if waiting(&client) {
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(Duration::from_secs(15));
         }
@@ -259,6 +272,7 @@ async fn serve(
     requests: &mut mpsc::UnboundedReceiver<Request>,
 ) -> Result<()> {
     let mut attached = std::collections::HashSet::new();
+    let mut stopping = std::collections::HashSet::new();
     let mut line = Vec::new();
     loop {
         let calls: Vec<Call> = lock(&client.state)
@@ -273,6 +287,16 @@ async fn serve(
         for call in calls {
             attached.insert(call.id.clone());
             send(link, &Request::Call(Box::new(call))).await?;
+        }
+        let cancelled: Vec<String> = lock(&client.state)
+            .cancelled
+            .keys()
+            .filter(|id| !stopping.contains(*id))
+            .cloned()
+            .collect();
+        for id in cancelled {
+            stopping.insert(id.clone());
+            send(link, &Request::Cancel { id }).await?;
         }
         tokio::select! {
             () = client.wake.notified() => {}
@@ -312,7 +336,11 @@ fn receive(client: &Client, event: Event) -> Result<()> {
             }
         }
         Event::Done { id, result } => {
-            let pending = lock(&client.state).pending.remove(&id);
+            let pending = {
+                let mut state = lock(&client.state);
+                state.cancelled.remove(&id);
+                state.pending.remove(&id)
+            };
             let _ = client.outbox.send(Request::Ack { id });
             if let Some(mut pending) = pending {
                 if let Some(logs) = &mut pending.logs {

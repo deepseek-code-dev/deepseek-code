@@ -1,22 +1,16 @@
 //! `dcl --ssh` with a stand-in for the ssh client: the "host" is another home
 //! directory on this computer, where an installed dcl serves as the agent.
 use super::*;
+use ssh_host::{program, Agents, SSH};
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
-const SSH: &str = r#"#!/bin/sh
-# Options up to the host, then `-- command`.
-for word; do case $word in
-  -G) echo "hostname box"; echo "userknownhostsfile $FAKE_KNOWN"; exit 0;;
-  check|exit|ControlMaster=yes) exit 0;;
-esac; done
-while [ "$1" != -- ]; do shift; done
-echo connection >>"$FAKE_HOME/connections"
-HOME=$FAKE_HOME ON_HOST=yes SHELL=/bin/sh exec sh -c "$2"
-"#;
+#[path = "../support/ssh_host.rs"]
+mod ssh_host;
+
 const MCP: &str = r#"
 const lines = require('node:readline').createInterface({input: process.stdin});
 lines.on('line', line => {
@@ -29,26 +23,6 @@ lines.on('line', line => {
   process.stdout.write(JSON.stringify({jsonrpc: '2.0', id, result}) + '\n');
 });
 "#;
-
-/// The agent outlives its connection on purpose, so the test has to end it.
-struct Agents(PathBuf);
-impl Drop for Agents {
-    fn drop(&mut self) {
-        let home = format!("HOME={}", self.0.display());
-        for process in fs::read_dir("/proc").unwrap().flatten() {
-            let read = |name| fs::read(process.path().join(name)).unwrap_or_default();
-            let serves = read("cmdline").split(|b| *b == 0).any(|word| word == b"--serve");
-            if serves && read("environ").split(|b| *b == 0).any(|word| word == home.as_bytes()) {
-                let _ = std::process::Command::new("kill").arg(process.file_name()).status();
-            }
-        }
-    }
-}
-
-fn program(path: &Path, text: &str) {
-    fs::write(path, text).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-}
 
 #[tokio::test]
 async fn tools_mentions_and_mcp_servers_of_a_remote_project_work_on_the_host() {

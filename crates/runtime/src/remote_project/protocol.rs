@@ -13,7 +13,7 @@ pub(crate) enum Request {
     /// Sending the same ID again attaches to the running or finished call and
     /// never runs it twice.
     Call(Box<Call>),
-    /// Stop the call and forget it.
+    /// Stop the call and forget it. Answered with `Done`.
     Cancel { id: String },
     /// The result arrived; the agent need not keep it.
     Ack { id: String },

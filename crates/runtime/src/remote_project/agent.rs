@@ -338,8 +338,16 @@ impl Agent {
                 lock(&self.registry).calls.remove(&id);
             }
             Request::Cancel { id } => {
-                if let Some(call) = lock(&self.registry).calls.remove(&id) {
+                let mut registry = lock(&self.registry);
+                if let Some(call) = registry.calls.remove(&id) {
                     call.task.abort();
+                }
+                // Confirmed also for an unknown call. If the queue is full, the
+                // client asks again on its next connection.
+                let frames = registry.clients.get(client).and_then(|c| c.connection.as_ref());
+                let event = Event::Done { id, result: Err("Stopped".to_owned()) };
+                if let (Some((_, frames)), Ok(frame)) = (frames, serde_json::to_string(&event)) {
+                    let _ = frames.try_send(frame);
                 }
             }
             Request::Call(call) => {

@@ -48,7 +48,12 @@ impl Host {
         .context("SSH login timed out")??;
         match login {
             shared::Login::Ready { control, .. } => {
-                ssh_command(&self.ssh, &self.profile, &control, command)
+                let mut command = ssh_command(&self.ssh, &self.profile, &control, command)?;
+                // Ctrl+C in the terminal stops one command, not the connection.
+                // The client never reads the terminal: it runs without prompts.
+                #[cfg(unix)]
+                command.process_group(0);
+                Ok(command)
             }
             shared::Login::Failed(value) => {
                 let reason = value["stderr"].as_str().unwrap_or_default().trim();
