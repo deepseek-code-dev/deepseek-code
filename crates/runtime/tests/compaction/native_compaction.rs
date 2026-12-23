@@ -378,6 +378,26 @@ async fn codex_pressure_after_native_boundary_uses_reported_input_and_delivers_n
     }
 }
 
+const STATE_HEADINGS: &str = "Completed / Verified / Remaining / Not done";
+
+// A whole plain Responses fallback puts the summary rules in instructions,
+// not in the user message appended to the frozen native input.
+fn whole_summary_input(request: &Value) -> (&[Value], &str) {
+    assert_eq!(request["stream"], true);
+    let system = request["instructions"].as_str().unwrap();
+    assert_eq!(system.matches(STATE_HEADINGS).count(), 1);
+    let (user, rows) = request["input"].as_array().unwrap().split_last().unwrap();
+    assert_eq!(user["role"], "user");
+    let [part] = user["content"].as_array().unwrap().as_slice() else {
+        panic!("expected one summary instruction");
+    };
+    assert_eq!(part["type"], "input_text");
+    let prompt = part["text"].as_str().unwrap();
+    assert!(prompt.starts_with("Write one continuation summary"));
+    assert!(!prompt.contains(STATE_HEADINGS));
+    (rows, prompt)
+}
+
 // Without the main prompt the fallback can fit in one request instead of fragments.
 fn assert_pressure_fragments<'a>(
     calls: &'a [Value],
@@ -398,13 +418,9 @@ fn assert_pressure_fragments<'a>(
     let mut cut = String::new();
     for post in fragments {
         if typed {
-            assert_eq!(post["stream"], true);
-            let (instruction, rows) = input.split_last().unwrap();
-            assert!(instruction
-                .to_string()
-                .contains("Completed / Verified / Remaining / Not done"));
+            let (rows, _) = whole_summary_input(post);
             assert_eq!(native["input"].as_array().unwrap(), rows);
-            cut = post["input"].to_string();
+            cut = json!(rows).to_string();
             continue;
         }
         let text = summary_prompt(post);
@@ -2127,13 +2143,17 @@ async fn compaction_consolidates_only_archived_rows_and_search_recovers_the_orig
     {
         let requests = f.seen.lock().unwrap();
         let (fallback, attempts) = requests.split_last().unwrap();
-        let (instruction, rows) = fallback["input"].as_array().unwrap().split_last().unwrap();
-        let state = "Completed / Verified / Remaining / Not done";
-        assert!(instruction.to_string().contains(state));
+        let (rows, prompt) = whole_summary_input(fallback);
+        let system = fallback["instructions"].as_str().unwrap();
+        assert!(system.starts_with("Summarize\n\n"));
+        assert!(!system.contains("retain evidence"));
+        assert!(prompt.ends_with("Summary focus requested by the user:\nretain evidence"));
         assert!(!attempts.is_empty());
         for native in attempts {
             assert_eq!(native["input"].as_array().unwrap(), rows);
-            assert!(native["instructions"].as_str().unwrap().contains(state));
+            let instructions = native["instructions"].as_str().unwrap();
+            assert!(instructions.starts_with("retain evidence\n\n"));
+            assert_eq!(instructions.matches(STATE_HEADINGS).count(), 1);
         }
         let rendered = json!(rows).to_string();
         assert_eq!(rendered.matches("exit code 23").count(), 1);
