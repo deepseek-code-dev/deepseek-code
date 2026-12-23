@@ -283,8 +283,14 @@ pub fn select(
         env.base_url = None;
         env.key = None;
     }
+    // A qualified --model selects a provider just like --provider. Only a
+    // bare model inherits the session's provider; explicit conflicts still fail.
+    let qualified_provider = cli.model.as_deref().and_then(|model| split_model(model).0);
     let request = env.select(
-        cli.provider.as_deref().or(resumed_provider),
+        cli.provider
+            .as_deref()
+            .or(qualified_provider)
+            .or(resumed_provider),
         cli.model.as_deref().or(resumed_model),
         config.model.as_deref(),
         default_provider,
@@ -1190,8 +1196,22 @@ mod search_tests {
         assert_eq!(selected.provider_id, "second");
         let selected = select(&Cli::parse_from(["dcl", "--provider", "first"]), &paths, None, None).unwrap();
         assert_eq!(selected.provider_id, "first");
-        let selected = select(&Cli::parse_from(["dcl"]), &paths, Some("fixture-model"), Some("first")).unwrap();
-        assert_eq!(selected.provider_id, "first");
+
+        let resume = |args: &[&str]| {
+            let cli = Cli::parse_from(args.iter().copied());
+            select(&cli, &paths, Some("fixture-model"), Some("first"))
+        };
+        assert_eq!(resume(&["dcl"]).unwrap().provider_id, "first");
+        let bare = resume(&["dcl", "-m", "fixture-model"]).unwrap();
+        assert_eq!(bare.provider_id, "first");
+        let switched = resume(&["dcl", "-m", "second::fixture-model"]).unwrap();
+        assert_eq!(switched.provider_id, "second");
+        assert_eq!(switched.model, "fixture-model");
+        let conflict = resume(&["dcl", "--provider", "first", "-m", "second::fixture-model"]);
+        assert_eq!(
+            conflict.err().unwrap().to_string(),
+            "Provider conflicts with qualified model ID"
+        );
     }
 
     #[test]
