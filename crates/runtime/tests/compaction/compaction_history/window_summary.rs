@@ -183,14 +183,22 @@ async fn durable_pressure_summary_retains_failure_and_unfinished_evidence() -> a
 
 #[tokio::test]
 async fn provider_summary_keeps_the_provider_answer() -> anyhow::Result<()> {
-    let f = Fixture::new(128_000).await;
+    const ANSWER: &str = "Completed: checked the build.\n\nRemaining: rerun linker Ω.";
+    let f = Fixture::with_answer(128_000, tempfile::tempdir()?, |_| Some(ANSWER)).await;
     append_evidence(&f)?;
     f.append("assistant", "Waiting for the package.");
-    f.compact().await?;
+    let summary = f.compact().await?.summary.expect("text summary");
     assert_eq!(
-        boundary(&f)?.lines().skip(1).collect::<Vec<_>>(),
-        ["Pending work is recorded."]
+        boundary(&f)?,
+        format!("{}{summary}", compaction::SUMMARY_PREFIX)
     );
+    let (answer, index) = summary
+        .split_once("\n\nFile investigation ")
+        .expect("file index after the provider answer");
+    assert_eq!(answer, ANSWER);
+    let (guidance, entries) = index.split_once('\n').expect("file index entries");
+    assert!(guidance.contains("ContextSearch"));
+    assert_eq!(entries, "- Read notes.md");
     let body = f.requests.lock().unwrap()[0].to_string();
     for field in [
         "build --release",
@@ -200,6 +208,33 @@ async fn provider_summary_keeps_the_provider_answer() -> anyhow::Result<()> {
     ] {
         assert!(body.contains(field), "{field}");
     }
+    f.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_summary_omits_the_index_when_all_reads_failed() -> anyhow::Result<()> {
+    let f = Fixture::new(128_000).await;
+    f.append("user", "Check the notes");
+    let msg = f.store.append(&f.id, "assistant", "")?;
+    f.store.db.shard_sql(&f.id, |c| {
+        message_repo::insert_tool_call(
+            c,
+            "failed-read",
+            &msg,
+            "Read",
+            Some(r#"{"file_path":"notes.md"}"#),
+            Some("permission denied"),
+            true,
+            0,
+        )
+    })??;
+    f.append("assistant", "Could not read the notes.");
+    f.compact().await?;
+    assert_eq!(
+        boundary(&f)?,
+        format!("{}Pending work is recorded.", compaction::SUMMARY_PREFIX)
+    );
     f.finish().await;
     Ok(())
 }

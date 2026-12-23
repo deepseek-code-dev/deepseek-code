@@ -2449,7 +2449,8 @@ For unstamped worker submissions, run `unstamped_worker_adopts_the_authoritative
 
 ### I60 本地压力摘要保留失败证据
 
-- `cargo test --locked -p deepseek-code-runtime --test compaction compaction_history::window_summary::`。在 Chat 与 Anthropic 普通请求前触发本地压缩，读取已提交边界。核对四栏、失败命令和路径、退出码、诊断原文、待处理通知与进行中的待办。第二次压缩后已完成的待办消失，失败证据仍在。手动压缩则保存模拟提供方返回的原文。
+- `cargo test --locked -p deepseek-code-runtime --test compaction compaction_history::window_summary::`。在 Chat 与 Anthropic 普通请求前触发本地压缩，读取已提交边界。核对四栏、失败命令和路径、退出码、诊断原文、待处理通知与进行中的待办。第二次压缩后已完成的待办消失，失败证据仍在。
+- `compaction_history::window_summary::provider_summary_`：手动压缩逐字保留模拟提供方的多段原文，持久化边界去掉固定前缀后与返回的摘要一致。文件索引单独追加，只列成功读取的路径，不带文件正文；读取全部失败时不追加索引。
 - `cargo test --locked -p deepseek-code-runtime --lib services::compaction::window_summary`。本地摘要正文上限为 16 KiB（不含持久化的固定边界标签），每个失败调用最多保留 1 KiB 的目标参数、2 KiB 的诊断。预算不足时优先舍弃成功步骤；仅必保内容已超限则保留原窗口，按实际请求容量决定能否继续。
 
 - `leased_history_keeps_unsaved_results_across_local_compaction_cooldown` 使用飞书入口的历史和租约，未创建助手消息段。检查超限延期后仅创建一个任务、之后每次 Anthropic 请求携带此前的工具结果，以及三步冷却后的重试。后台任务的启动与结束按任务 ID 匹配；跨边界同名命令独立保留。
