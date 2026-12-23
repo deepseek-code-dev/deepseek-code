@@ -325,20 +325,17 @@ fn extract_thinking_from_provider_reasoning(raw: &str) -> Option<String> {
         if item.get("type").and_then(|v| v.as_str()) != Some("reasoning") {
             continue;
         }
-        for key in ["summary", "content"] {
-            if let Some(entries) = item.get(key).and_then(|v| v.as_array()) {
-                for entry in entries {
-                    if let Some(text) = entry
-                        .get("text")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        parts.push(text);
-                    }
-                }
-            }
-        }
+        let texts = |key: &str| {
+            item[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| entry["text"].as_str())
+        };
+        parts.extend(
+            crate::native_engine::reasoning::display_parts(texts("summary"), texts("content"))
+                .map(str::trim),
+        );
     }
     if parts.is_empty() {
         None
@@ -1510,6 +1507,29 @@ mod trajectory_tests {
         save_request_snapshots(&conn, "assistant", &payload).unwrap();
         assert_eq!(payload[0]["systemPrompt"], "original prompt");
         assert!(payload[0].get("systemPromptRef").is_none());
+    }
+
+    #[test]
+    fn step_thinkings_deduplicate_only_matching_fields_without_changing_snapshots() {
+        let conn = fixture();
+        let native = json!({"api":"openai-responses","items":[
+            {"type":"reasoning","id":"rs_1","encrypted_content":"opaque",
+             "summary":[{"text":"same"}],"content":[{"text":"sa"},{"text":"me"}]},
+            {"type":"reasoning","summary":[{"text":"same"}],"content":[{"text":"diff"}]},
+            {"type":"reasoning","encrypted_content":"opaque-only"},
+            {"type":"message","content":[{"text":"answer"}]}
+        ]});
+        let payload = json!([
+            {"id":"req-1","providerReasoning":native},
+            {"id":"req-2","providerReasoning":native,
+             "responseBlocks":[{"type":"thinking","text":"preferred"}]}
+        ]);
+        save_request_snapshots(&conn, "assistant", &payload).unwrap();
+        let steps = get_step_thinkings(&conn, "assistant").unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].thinking, "same\n\nsame\n\ndiff");
+        assert_eq!(steps[1].thinking, "preferred");
+        assert_eq!(get_request_snapshots(&conn, "assistant").unwrap(), payload);
     }
 
     #[test]

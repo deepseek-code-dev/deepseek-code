@@ -24,7 +24,7 @@ const KEPT_TOOL_IMAGES: usize = 4;
 /// Charge encoded input bytes. Always allow the newest single result, even
 /// if oversized, so a fresh Read can still show the model its image.
 const MAX_TOOL_IMAGE_BYTES: usize = 3_000_000;
-const MAX_ASSISTANT_STEPS: usize = 16;
+const IMAGE_BATCH_STEPS: usize = 16;
 pub(crate) const OMITTED_TOOL_IMAGE: &str = "[An earlier tool image was left out of this request to save context. Read the file or run the tool again to see it.]";
 /// The text that opens the user message carrying a tool's images on the
 /// OpenAI protocols (see `McpOutput::openai_images`).
@@ -222,14 +222,28 @@ fn scale_url(url: &mut String) {
     }
 }
 
-/// Count exchanges, not wall time, so replay is deterministic after restart.
+/// Advance only at the end of each full batch of assistant steps. Keep that
+/// batch and the unfinished one: images expire after 16–31 steps, without
+/// rewriting the cached prefix on every step. Anchor batches to the history,
+/// not the first surviving image, so budget evictions cannot shift them.
 fn stale_prefix<T>(rows: &[T], assistant: impl Fn(&T) -> bool) -> usize {
-    rows.iter()
-        .enumerate()
-        .rev()
-        .filter(|(_, row)| assistant(row))
-        .nth(MAX_ASSISTANT_STEPS - 1)
-        .map_or(0, |(index, _)| index)
+    let mut cutoff = 0;
+    let mut batch_start = 0;
+    let mut steps = 0;
+    for (index, row) in rows.iter().enumerate() {
+        if !assistant(row) {
+            continue;
+        }
+        if steps == 0 {
+            batch_start = index;
+        }
+        steps += 1;
+        if steps == IMAGE_BATCH_STEPS {
+            cutoff = batch_start;
+            steps = 0;
+        }
+    }
+    cutoff
 }
 
 /// Normalized history uses image_url for user images and OpenAI tool images,
@@ -531,6 +545,9 @@ pub(crate) fn trim_openai_tool_images(messages: &mut [OpenAIMessage]) -> usize {
     }
     excess
 }
+
+#[cfg(test)]
+mod age_tests;
 
 #[cfg(test)]
 mod tests {

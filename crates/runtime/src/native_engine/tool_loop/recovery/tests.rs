@@ -176,6 +176,45 @@ fn edit_retry_counts_only_matching_errors_and_resets_after_a_write() {
 }
 
 #[tokio::test]
+async fn browser_human_handoff_needs_a_new_typed_message_and_only_checks_state() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut ex, _rx, manager) = auto_permission_tests::executor(dir.path(), "http://127.0.0.1:1");
+    manager.set_mode(PermissionMode::BypassPermissions);
+    let (backend, calls) = crate::tools::browser::tests::mock().await;
+    ex = ex.with_browser(Some(backend));
+    ex.messages[0]["origin"] = json!("typed");
+    ex.messages[0]["id"] = json!("first");
+    let initial = json!({"code":"simulate challenge", "state":true, "task_id":72});
+    let (_, text, failed) = ex.execute_tool_call("Browser", &initial, "submit").await;
+    assert!(
+        !failed && text.contains("resumeAfterVerification"),
+        "{text}"
+    );
+    ex.live_inputs
+        .push(json!({"role":"user","origin":"task_notification","id":"done"}));
+    let check = json!({"code":"browserUse.resumeAfterVerification()"});
+    let (_, text, failed) = ex.execute_tool_call("Browser", &check, "auto").await;
+    assert!(failed && text.contains("No script sent"), "{text}");
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    ex.live_inputs
+        .push(json!({"role":"user","origin":"typed","id":"reply","content":"已完成"}));
+    let (_, text, failed) = ex.execute_tool_call("Browser", &check, "verify").await;
+    assert!(!failed && text.contains("no longer visible"), "{text}");
+    assert!(!text.contains("private"));
+    let inspect = json!({"code":"return await page.title()"});
+    let (_, text, failed) = ex.execute_tool_call("Browser", &inspect, "next").await;
+    assert!(!failed && text.contains("Fixture"), "{text}");
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(calls.iter().all(|c| c["id"] == "72"));
+    assert_eq!(calls[1]["params"]["sensitive"], true);
+    assert_eq!(calls[1]["params"]["state"], false);
+    assert_eq!(calls[1]["params"]["args"], json!({}));
+    assert_eq!(calls[2]["params"]["code"], inspect["code"]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn unknown_outcome_requires_a_real_read_before_any_more_actions() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut ex, _rx, manager) = auto_permission_tests::executor(dir.path(), "http://127.0.0.1:1");

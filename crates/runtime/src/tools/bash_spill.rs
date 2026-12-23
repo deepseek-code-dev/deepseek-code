@@ -20,10 +20,36 @@ struct Stream {
     cap: usize,
     total: usize,
     prefix: Vec<u8>,
+    overlap: Vec<u8>,
     file: Option<NamedTempFile>,
 }
 
 impl Stream {
+    // Recovery files contain the original bytes, not the scrubbed preview.
+    // Drop this stream entirely if a login route straddles two pipe reads.
+    fn has_login_route(&mut self, bytes: &[u8]) -> bool {
+        const OVERLAP: usize = 24;
+        static ROUTE: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(|| {
+            regex::bytes::Regex::new(
+                r"(?i-u)/(?:magic[-_]?(?:link|login)|login[-_]?link|sign[-_]?in[-_]?link)[?#/]",
+            )
+            .unwrap()
+        });
+        self.overlap
+            .extend_from_slice(&bytes[..bytes.len().min(OVERLAP)]);
+        if ROUTE.is_match(&self.overlap) || (bytes.len() > OVERLAP && ROUTE.is_match(bytes)) {
+            return true;
+        }
+        if bytes.len() >= OVERLAP {
+            self.overlap.clear();
+            self.overlap
+                .extend_from_slice(&bytes[bytes.len() - OVERLAP..]);
+        } else if self.overlap.len() > OVERLAP {
+            self.overlap.drain(..self.overlap.len() - OVERLAP);
+        }
+        false
+    }
+
     fn open(&mut self) -> io::Result<&mut NamedTempFile> {
         if self.file.is_none() {
             std::fs::create_dir_all(&self.directory)?;
@@ -76,7 +102,10 @@ impl Writer {
     pub(super) fn push(&self, bytes: &[u8]) {
         if let Some(slot) = self.0.upgrade() {
             let mut slot = slot.lock().unwrap();
-            if let Some(Err(error)) = slot.as_mut().map(|s| s.push(bytes)) {
+            let Some(stream) = slot.as_mut() else { return };
+            if stream.has_login_route(bytes) {
+                *slot = None;
+            } else if let Err(error) = stream.push(bytes) {
                 tracing::warn!(%error, "Could not spool Bash output");
                 *slot = None;
             }
@@ -106,6 +135,7 @@ impl Pending {
                 cap,
                 total: 0,
                 prefix: Vec::new(),
+                overlap: Vec::new(),
                 file: None,
             })))
         }))
@@ -126,4 +156,28 @@ impl Pending {
                 .ok()
         })
     }
+}
+
+#[tokio::test]
+async fn login_link_split_across_pipe_reads_discards_only_the_affected_spill() {
+    let root = tempfile::tempdir().unwrap();
+    let pending = Pending::new(root.path(), DISK_CAP);
+    pending
+        .scope(async {
+            let [out, err] = writers();
+            out.push(&vec![b'x'; crate::performance::MODEL_TOOL_OUTPUT_BYTES + 1]);
+            for byte in b"\xff https://example.test/a/Magic-Link#fixture" {
+                out.push(&[*byte]);
+            }
+            err.push(b"unrelated");
+        })
+        .await;
+    let [out, err] = pending.save();
+    assert!(out.is_none());
+    let dir = root.path().join("cache/tool-outputs");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(
+        std::fs::read(dir.join(err.unwrap().file)).unwrap(),
+        b"unrelated"
+    );
 }

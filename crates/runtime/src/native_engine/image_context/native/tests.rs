@@ -1,6 +1,6 @@
 use super::*;
 use crate::native_engine::{
-    image_context::{prepare_compaction, trim_openai_tool_images, MAX_ASSISTANT_STEPS},
+    image_context::{prepare_compaction, trim_openai_tool_images, IMAGE_BATCH_STEPS},
     openai_client::OpenAIMessage,
     provider_runtime::messages::conversation_input,
     tool_loop::{prepare_native_window, seal_native_window},
@@ -97,7 +97,7 @@ fn byte_budget_and_age_apply_below_the_count_limit() {
     );
     let mut history = rows(window(1));
     let fresh = history.pop().unwrap();
-    history.extend((0..MAX_ASSISTANT_STEPS).map(|_| json!({"role":"assistant","content":"step"})));
+    history.extend((0..IMAGE_BATCH_STEPS).map(|_| json!({"role":"assistant","content":"step"})));
     history.push(fresh);
     let request = input(history, 1);
     assert_eq!(request[0]["content"][1]["text"], OMITTED_TOOL_IMAGE);

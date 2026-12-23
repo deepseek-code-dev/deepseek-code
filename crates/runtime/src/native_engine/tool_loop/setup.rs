@@ -41,6 +41,7 @@ impl ToolLoopExecutor {
             vault_frontend: false,
             vault_waits_for_user: false,
             vault_route_notice: None,
+            login_links: Default::default(),
             context_usage: None,
             requested_compaction: None,
             suggestion: None,

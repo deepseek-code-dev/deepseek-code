@@ -3732,6 +3732,99 @@ async fn responses_browser_exposes_binding_and_sends_code() {
 }
 
 #[tokio::test]
+async fn responses_browser_human_handoff_survives_cli_resume() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let app = Router::new()
+        .route(
+            "/playwright/health",
+            axum::routing::get(|| async { Json(json!({"ok":true,"data":{"name":"playwright-server"}})) }),
+        )
+        .route(
+            "/playwright/tasks",
+            axum::routing::get(|| async { Json(json!({"ok":true,"data":{"tasks":[{"id":72}]}})) }),
+        )
+        .route(
+            "/playwright/command",
+            post(move |Json(body): Json<Value>| {
+                let reply = match body["params"]["code"].as_str() {
+                    Some("submit()") => json!({"state":{"text":"Verify you are human"}}),
+                    Some("return await page.title()") => json!({"result":"same task after confirmation"}),
+                    _ => json!({"result":{"captcha":false,"stable":true,"password":false},"logs":["hidden check"]}),
+                };
+                seen.lock().unwrap().push(body);
+                async move { Json(json!({"ok":true,"data":reply})) }
+            }),
+        );
+    let mock = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let server = ResponsesServer::scripted(|step| match step {
+        1 => responses_tool_call(
+            "submit",
+            "Browser",
+            json!({"code":"submit()","task_id":72,"state":true}),
+        ),
+        2 => responses_tool_call("retry", "Browser", json!({"code":"submit()"})),
+        3 => responses_text("Please complete verification in the open window."),
+        4 => responses_tool_call(
+            "check",
+            "Browser",
+            json!({"code":"browserUse.resumeAfterVerification()"}),
+        ),
+        5 => responses_tool_call(
+            "read",
+            "Browser",
+            json!({"code":"return await page.title()"}),
+        ),
+        _ => responses_text("done"),
+    })
+    .await;
+    write_responses_provider(root.path(), &server.url);
+    let mut args = vec![
+        "--provider",
+        "responses-fixture",
+        "--model",
+        "fixture-model",
+        "--allowed-tools",
+        "Browser",
+    ];
+    let mut client = Client::launch_with_browser(root.path(), None, &args, None, false, &endpoint);
+    client.send(user("Submit the local fixture once")).await;
+    let first = client.result().await;
+    assert_eq!(first["is_error"], false);
+    assert!(client.finish().await.0.success());
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    args.extend(["--resume", first["session_id"].as_str().unwrap()]);
+    let mut client = Client::launch_with_browser(root.path(), None, &args, None, false, &endpoint);
+    client.send(user("Verification is complete")).await;
+    assert_eq!(client.result().await["is_error"], false);
+    assert!(client.finish().await.0.success());
+    mock.abort();
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 6);
+    assert!(requests[1]["input"].to_string().contains("Browser paused"));
+    assert!(requests[2]["input"].to_string().contains("No script sent"));
+    assert!(requests[4]["input"]
+        .to_string()
+        .contains("no longer visible"));
+    assert!(requests[5]["input"]
+        .to_string()
+        .contains("same task after confirmation"));
+    assert!(!requests[5]["input"].to_string().contains("hidden check"));
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(calls
+        .iter()
+        .all(|c| c["id"] == "72" && c["method"] == "run_script"));
+    assert_eq!(calls[0]["params"]["code"], "submit()");
+    assert_eq!(calls[1]["params"]["sensitive"], true);
+    assert_eq!(calls[1]["params"]["state"], false);
+    assert_eq!(calls[2]["params"]["code"], "return await page.title()");
+}
+
+#[tokio::test]
 async fn responses_toolscript_can_call_resident_apply_patch_without_loading_it() {
     let root = tempfile::tempdir().unwrap();
     let server = ResponsesServer::scripted(|step| match step {

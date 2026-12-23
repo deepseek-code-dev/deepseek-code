@@ -354,8 +354,10 @@ fn visit_history_outputs(
             .and_then(Value::as_str)
             .map(str::to_owned);
         let content = fields.entry("content").or_insert(Value::Null);
-        if name == "Bash" {
+        if matches!(name, "Bash" | "functions.Bash") {
             crate::tools::bash_credentials::result_content(content);
+        } else if matches!(name, "Browser" | "functions.Browser") {
+            crate::tools::login_links::scrub_value(content);
         }
         if result(
             name,
@@ -370,6 +372,11 @@ fn visit_history_outputs(
         Ok(())
     };
     for message in messages {
+        if message["role"] == "assistant" {
+            if let Some(text) = message.get_mut("reasoning_content") {
+                crate::tools::login_links::scrub_value(text);
+            }
+        }
         if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
             for call in calls {
                 if let Some(function) = call.get_mut("function") {
@@ -391,7 +398,11 @@ fn visit_history_outputs(
             }
         } else if let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) {
             for block in blocks {
-                if block["type"] == "tool_use" {
+                if block["type"] == "thinking" && block.get("signature").is_none() {
+                    if let Some(text) = block.get_mut("thinking") {
+                        crate::tools::login_links::scrub_value(text);
+                    }
+                } else if block["type"] == "tool_use" {
                     crate::tools::bash_credentials::block(block);
                     if let (Some(id), Some(name)) = (block["id"].as_str(), block["name"].as_str()) {
                         names.insert(id.into(), name.into());
@@ -1441,7 +1452,7 @@ pub(super) fn save_metadata(
     let dir = root.join("cache/tool-output-metadata");
     std::fs::create_dir_all(&dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    file.write_all(&serde_json::to_vec(capture)?)?;
+    file.write_all(crate::tools::login_links::mask(&serde_json::to_string(capture)?).as_bytes())?;
     file.persist(path)?;
     Ok(())
 }
@@ -2084,6 +2095,33 @@ mod tests {
     use super::super::*;
     use super::*;
     use crate::tools::bash_process::ShellCapture;
+
+    #[test]
+    fn login_link_legacy_replay_masks_tool_copies_and_plaintext_reasoning() {
+        let url = "https://example.test/magic-link#fixture-only";
+        let input =
+            json!({"code":"await page.goto(browserUse.args.address)","args":{"address":url}});
+        let mut rows = [
+            json!({"role":"assistant","reasoning_content":url,"tool_calls":[{"id":"a","function":{"name":"Browser","arguments":input.to_string()}}]}),
+            json!({"role":"tool","tool_call_id":"a","content":url}),
+            json!({"role":"assistant","content":[{"type":"thinking","thinking":url},{"type":"tool_use","id":"b","name":"Bash","input":{"command":url}}]}),
+            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"b","content":[{"type":"text","text":url}]}]}),
+        ];
+        visit_history_outputs(&mut rows, |_, _, _, content, _, _| {
+            assert!(!content.to_string().contains("fixture-only"));
+            Ok(false)
+        })
+        .unwrap();
+        assert!(!json!(rows).to_string().contains("fixture-only"));
+        let mut window = json!({"items":[
+            {"type":"reasoning","summary":[{"text":url}],"content":[{"text":url}],"encrypted_content":"opaque"},
+            {"type":"function_call","name":"functions.Browser","call_id":"a","arguments":input.to_string()},
+            {"type":"function_call_output","call_id":"a","output":url}
+        ]});
+        prepare_native_window(&mut window, None, "session");
+        assert!(!window.to_string().contains("fixture-only"));
+        assert_eq!(window["items"][0]["encrypted_content"], "opaque");
+    }
 
     #[test]
     fn bash_credentials_replay_scrubs_both_protocols_before_preview() {

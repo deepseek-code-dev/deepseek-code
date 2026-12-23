@@ -24,7 +24,7 @@ const look = () => page.evaluate(() => {
   const code = codes.length > 0;
   const captcha = [...document.querySelectorAll('iframe')].some(el => /captcha|turnstile|arkoselabs|funcaptcha/i.test(el.src)
     && !/size=invisible/i.test(el.src) && el.getBoundingClientRect().height > 30 && seen(el))
-    || /verify (that )?you are (a )?human|not a robot|人机验证/i.test(text);
+    || /verify (that )?you are (a )?human|i['’]m not a robot|请完成人机验证|请验证您是真人/i.test(document.body.innerText);
   return {
     account: inputs.some(el => !codes.includes(el) && (el.type === 'email' || /user|e-?mail|login|account|phone|账号|用户名|邮箱|手机/i.test(names(el)))),
     password: inputs.some(el => el.type === 'password'),
@@ -48,4 +48,4 @@ for (let i = 0; i < 12; i++) {
   const waiting = (now.account || now.password) && !now.code && !now.captcha && !now.rejected && !now.limited;
   if (same >= 2 && !waiting) break;
 }
-return last;
+return last && {...last, stable: same >= 2};

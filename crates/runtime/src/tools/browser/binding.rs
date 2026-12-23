@@ -6,9 +6,12 @@ use sha2::{Digest, Sha256};
 use std::{fs, io::ErrorKind, path::Path};
 
 #[derive(Serialize, Deserialize)]
-struct Binding {
+pub(super) struct Binding {
     base: String,
-    id: i64,
+    pub(super) id: i64,
+    // Persist the host message ID, never the user's answer or any page data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) waiting_since: Option<String>,
 }
 
 pub(super) fn number(v: &Value) -> Result<i64> {
@@ -47,6 +50,15 @@ pub(super) fn saved(
     backend: &Backend,
     requested: Option<i64>,
 ) -> Result<Option<i64>> {
+    Ok(load(root, session, backend, requested)?.map(|bound| bound.id))
+}
+
+pub(super) fn load(
+    root: &Path,
+    session: &str,
+    backend: &Backend,
+    requested: Option<i64>,
+) -> Result<Option<Binding>> {
     ensure!(!session.is_empty(), "Browser requires a session");
     if let (Some(host), Some(id)) = (backend.host_task, requested) {
         ensure!(id == host, "task_id conflicts with DSB_TASK_ID");
@@ -67,7 +79,24 @@ pub(super) fn saved(
         "This session is already bound to dsb task {}",
         bound.id
     );
-    Ok(Some(bound.id))
+    Ok(Some(bound))
+}
+
+pub(super) fn set_waiting(
+    root: &Path,
+    session: &str,
+    backend: &Backend,
+    id: i64,
+    waiting: bool,
+) -> Result<()> {
+    let mut bound =
+        load(root, session, backend, Some(id))?.context("Browser binding disappeared")?;
+    bound.waiting_since = waiting.then(|| backend.typed_message.clone().unwrap_or_default());
+    let path = path(root, session);
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    serde_json::to_writer(&mut file, &bound)?;
+    file.persist(path)?;
+    Ok(())
 }
 
 pub(super) fn bind(
@@ -89,6 +118,7 @@ pub(super) fn bind(
         &Binding {
             base: backend.base.clone(),
             id,
+            waiting_since: None,
         },
     )?;
     match file.persist_noclobber(&path) {

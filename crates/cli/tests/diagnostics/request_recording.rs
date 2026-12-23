@@ -131,6 +131,100 @@ async fn actual_cli_switches_and_requests_listing() {
 }
 
 #[tokio::test]
+async fn login_link_is_protected_before_history_recording_and_model_dispatch() {
+    use deepseek_code_core::native_engine::provider_manager::ApiFormat;
+    use std::sync::{Arc, Mutex};
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let captured = requests.clone();
+    let app = Router::new().fallback(post(move |body: String| {
+        let first = {
+            let mut sent = captured.lock().unwrap();
+            sent.push(body);
+            sent.len() == 1
+        };
+        async move {
+            let (delta, finish) = if first {
+                let input = json!({"command":"cat fixture.txt"});
+                (
+                    json!({"tool_calls":[{"index":0,"id":"read_mail","type":"function",
+                    "function":{"name":"Bash","arguments":input.to_string()}}]}),
+                    "tool_calls",
+                )
+            } else {
+                (json!({"content":"RECORD_REPLY"}), "stop")
+            };
+            let part = json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+            let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":finish}]});
+            (
+                [("content-type", "text/event-stream")],
+                format!("data: {part}\n\ndata: {end}\n\ndata: [DONE]\n\n"),
+            )
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let temp = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::new(temp.path().join("data")).unwrap();
+    let store = SessionStore::new(paths.open_database().unwrap());
+    let id = store
+        .create(temp.path(), "fixture-model", "fixture")
+        .unwrap();
+    std::fs::write(
+        temp.path().join("fixture.txt"),
+        "https://example.test/magic-link#private-fixture-9432\nhttps://example.test/docs#hello\n",
+    )
+    .unwrap();
+    deepseek_code_core::data_layout::write_config_file(paths.data_dir.join("config/providers.json"),json!([{
+        "id":"fixture","name":"fixture","base_url":base,"api_key":"sk-test-only","api_format":"openai","enabled":true,
+        "models":[{"id":"fixture-model","name":"fixture","enabled":true,"context_window":128000,"max_tokens":4096,"supports_web_search":false}]
+    }]).to_string()).unwrap();
+    let mut command = cli(&paths.data_dir);
+    command
+        .current_dir(temp.path())
+        .args([
+            "--print",
+            "--record-requests",
+            "--yolo",
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture-model",
+            "--resume",
+            &id,
+            "inspect the test mail",
+        ])
+        .arg("--path")
+        .arg(temp.path());
+    let output = tokio::time::timeout(std::time::Duration::from_secs(45), command.output())
+        .await
+        .unwrap()
+        .unwrap();
+    server.abort();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("RECORD_REPLY")
+    );
+    let shown = cli(&paths.data_dir)
+        .args(["requests", &id, "--show", "2"])
+        .output()
+        .await
+        .unwrap();
+    assert!(shown.status.success());
+    let history = store.model_history(&id, &ApiFormat::OpenAI).unwrap();
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for text in [
+        &requests[1],
+        &String::from_utf8(shown.stdout).unwrap(),
+        &json!(history).to_string(),
+    ] {
+        assert!(!text.contains("private-fixture-9432"));
+        assert!(text.contains("protected login link") && text.contains("docs#hello"));
+    }
+}
+
+#[tokio::test]
 async fn requests_help_and_absence_are_read_only_and_reject_traversal() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("missing-data");

@@ -8,6 +8,7 @@ use std::{io::Read, process::Stdio, time::Duration};
 pub(crate) struct Backend {
     pub(super) base: String,
     pub(super) host_task: Option<i64>,
+    pub(crate) typed_message: Option<String>,
     pub(super) timeout: Duration,
     client: Client,
 }
@@ -27,6 +28,7 @@ impl Backend {
         Ok(Self {
             base: url.as_str().trim_end_matches('/').to_owned(),
             host_task,
+            typed_message: None,
             timeout: Duration::from_secs(905),
             client: Client::builder()
                 .no_proxy()
@@ -99,6 +101,10 @@ impl Backend {
     }
 
     pub(super) async fn task_active(&self, id: i64) -> Result<bool> {
+        self.task_matches(id, None).await
+    }
+
+    pub(super) async fn task_matches(&self, id: i64, profile: Option<&str>) -> Result<bool> {
         // A transient server error during discovery must not cause a second start or script.
         let tasks = || self.request("tasks", None, Duration::from_secs(10));
         let mut reply = tasks().await;
@@ -119,6 +125,10 @@ impl Backend {
             .context("Invalid dsb task list; no script sent")?;
         for task in tasks {
             if super::binding::number(&task["id"])? == id {
+                if let Some(profile) = profile {
+                    ensure!(task["profile"] == profile,
+                        "Active browser profile differs or cannot be verified. No script sent; the page was not closed.");
+                }
                 return Ok(true);
             }
         }

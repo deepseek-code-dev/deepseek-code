@@ -813,10 +813,14 @@ def reasoning_report(body):
             entry["role"] = role
         if protocol == "responses":
             if kind == "reasoning":
-                for key in ("summary", "content", "encrypted_content"):
-                    if key in item and item[key] is not None:
-                        entry[key + "_chars"] = len(block_text(item[key]))
-                carries_reasoning = any(value for key, value in entry.items() if key.endswith("_chars"))
+                fields = {key: block_text(item[key]) for key in ("summary", "content", "encrypted_content")
+                          if item.get(key) is not None}
+                entry.update({key + "_chars": len(text) for key, text in fields.items()})
+                carries_reasoning = any(fields.values())
+                # Describe overlap without changing wire lengths or printing either field.
+                summary = fields.get("summary", "")
+                if summary.strip() and summary == fields.get("content"):
+                    entry["duplicate_chars"] = len(summary)
                 assistants.append((i, carries_reasoning))
                 response_open = True
             elif kind == "function_call" or role == "assistant":

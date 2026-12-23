@@ -9,6 +9,18 @@ pub(super) fn take_read_image(
     if tool_name == "Bash" {
         return take_brush_mcp_images(value);
     }
+    if tool_name == "Browser" {
+        let Value::Array(mut blocks) = value.as_object_mut()?.remove("__browser_images")? else {
+            return None;
+        };
+        let text = value["content"].as_str()?.to_owned();
+        blocks.push(json!({"type":"text","text":text}));
+        return Some(
+            McpOutput::from_transport(&json!({"content":blocks}))
+                .map(|content| (text, content))
+                .map_err(|error| format!("Error: {error:#}")),
+        );
+    }
     if matches!(tool_name, "computer_use" | "computer_control" | "cua_js") {
         return take_computer_use_screenshot(tool_name, value);
     }
@@ -599,12 +611,33 @@ impl ToolLoopExecutor {
                 .ok_or_else(|| anyhow!("Browser requires a runtime data directory"))?;
             let session = self.conv_id.as_deref()
                 .ok_or_else(|| anyhow!("Browser requires a session"))?;
-            let backend = match &self.browser {
+            let mut backend = match &self.browser {
                 Some(backend) => backend.clone(),
                 None => crate::tools::browser::Backend::discover()?,
             };
+            // Notifications and automatic continuation must not resume a human handoff.
+            backend.typed_message = self
+                .messages
+                .iter()
+                .chain(&self.live_inputs)
+                .rfind(|row| row["role"] == "user" && row["origin"] == "typed")
+                .and_then(|row| row["id"].as_str().or_else(|| row["_delivery_id"].as_str()))
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+            if tool_input["code"] == crate::tools::login_links::OPEN {
+                self.direct_foreground_root(tool_use_id).ok_or_else(|| {
+                    anyhow!("Protected login links require a direct local foreground turn")
+                })?;
+                let run =
+                    Box::pin(backend.open_login_link(root, session, tool_input, &self.login_links));
+                return Box::pin(
+                    self.recovery
+                        .run_browser(&backend, root, session, tool_input, run),
+                )
+                .await;
+            }
             let vault = self.vault_for_call(tool_name, tool_input, tool_use_id);
-            let run = Box::pin(backend.execute(root, session, tool_input));
+            let run = Box::pin(backend.execute_with_images(root, session, tool_input));
             let run = crate::tools::vault::scope(vault, run);
             return Box::pin(self.recovery.run_browser(&backend, root, session, tool_input, run)).await;
         }

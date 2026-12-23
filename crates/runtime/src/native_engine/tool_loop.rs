@@ -235,6 +235,7 @@ pub struct ToolLoopExecutor {
     vault_frontend: bool,
     vault_waits_for_user: bool,
     vault_route_notice: Option<(Option<String>, &'static str)>,
+    login_links: crate::tools::login_links::LoginLinks,
     /// Input tokens and window, seeded by the interactive host and refreshed
     /// during the tool loop. `None` keeps CompactContext unavailable.
     context_usage: Option<(u64, u64)>,

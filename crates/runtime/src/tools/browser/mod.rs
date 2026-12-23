@@ -1,6 +1,9 @@
 //! Permission-gated dsb scripts, scoped to a single session and endpoint.
 mod binding;
+mod handoff;
 mod http;
+mod images;
+mod login;
 mod output;
 mod save;
 #[cfg(test)]
@@ -135,7 +138,10 @@ fn sign_in_state(reply: &Value) -> Option<String> {
         parts.push("the site says to wait before trying again".to_owned());
     }
     if shown("captcha") {
-        parts.push("a CAPTCHA is shown".to_owned());
+        parts.push(format!(
+            "a CAPTCHA is shown. {} Resume by checking the page, not by resubmitting",
+            handoff::PAUSED
+        ));
     }
     if shown("code") {
         let from: Vec<_> = [("email", "email"), ("phone", "phone"), ("app", "an authenticator app")]
@@ -166,15 +172,17 @@ pub(crate) fn definition() -> ToolDefinition {
         summary: Some("Run dsb JavaScript directly (like dsb -e); automatically start the local backend and reuse or open a visible page".into()),
         description: r#"Run JavaScript on the dsb server, like dsb -e. Pass code directly, not a file or method/steps. Use page, context, expect and browserUse. Example: await page.goto(browserUse.args.url); return {title: await page.title(), url: await page.evaluate(() => location.href)};
 dsb exposes a subset of Playwright. For live members use `return browserUse.help("playwright")` with ensure_page:false. page.on/once/off events: console, request, response, dialog, download (not pageerror); listeners last one script.
-Take page screenshots here too: return await page.screenshot({path:"name.png"}) saves the file and returns an object whose path field Read can open; only what is outside the page, such as a phone's status bar or a native dialog, needs another tool.
-The tool waits for the local backend and ensures a visible page if the task is missing, in the browser that is already open when there is one. No Bash health check, log read, start or binding probe needed. Omit task_id to reuse the session binding. If unbound, send page code directly; the first call allocates and binds a task. Use one controller at a time. Set ensure_page:false for attach, close or help. For a specific profile or X display, or to change it, send await browserUse.close({}); await browserUse.start({profile, display}); first, without stopping the service or using another port; browserUse.listProfiles() lists the names. dsb in this session's shell uses the same task; prefer this tool, since only its args take Vault references.
-Each call costs a model turn, so put every step you can predict into one script. First return all the controls you need (role, name, checked). Then fill, select and continue in a single script with getByRole/getByLabel locators, expect between pages and a check of the result at the end. Split only where you must decide: a CAPTCHA, an unknown dialog, or before an irreversible submit. A sign-in can be one script up to the point where it needs a code. When the user sends a one-time code, enter it right away through args. Element indexes go stale when the page changes. Return only the fields you need instead of truncating page dumps.
+For page screenshots use attach_images:true and return await page.screenshot(). For a deliverable use {path:"shots/view.png",temporary:false}; paths must be relative .png files under the task, no .. or links. Read the returned path only if no image was attached.
+Send page code directly. Omit task_id to reuse the binding; the tool starts a visible page if missing. No Bash probe needed. Use one controller. Use profile for a named profile; browserUse.listProfiles() lists names. A binding need not be active: never close before initial start. For a custom display on an inactive task use await browserUse.start({profile,display}). Set ensure_page:false for attach, close or help. Never close another task. Shell dsb shares the binding; only Browser args take Vault references.
+Group predictable steps, prefer precise getByRole/getByLabel locators and condition waits over sleeps. Check the result; indexes go stale after navigation. Return only needed fields. Pause for unexpected dialogs or irreversible submits. For a CAPTCHA leave the page open, ask the user to complete it, then recheck state without replaying. For an authorized protected login link use exactly browserUse.openLoginLink() with only args {origin,ref} on the matching sign-in page. Never log a link or code.
 Verify business results. Never replay uncertain actions or shut down the shared service."#.into(),
         input_schema: json!({"type":"object","additionalProperties":false,"required":["code"],"properties":{
             "description":{"type":"string","description":format!("{} The label and code are visible; never include secrets in either.", super::SCRIPT_LABEL_DESCRIPTION)},
             "code":{"type":"string","minLength":1,"description":"Async JavaScript body, up to 1 MiB. To save a newly issued credential on a bound HTTPS page use exactly browserUse.saveToVault() with only args {origin,selector,name,field} and optional description. See dc-vault. Never return secrets."},
             "args":{"type":"object","description":"Values accessible via browserUse.args. On an authorized local foreground turn, put vault://name/field only in args string values, never in keys or code. Vault calls return only the status, what the sign-in page asks for next and, on failure, the failed line and step; do not log, capture or return secrets."},
             "state":{"type":"boolean","description":"Return the final page state. Set it on a script that clicks, fills or navigates, so no second call is needed to see the result."},
+            "profile":{"type":"string","minLength":1,"description":"Start this named profile if absent, or require it on the active task. Never switches or closes an existing page."},
+            "attach_images":{"type":"boolean","description":"Attach up to two screenshots (PNG/JPEG, 4 MiB each) from this successful script. Use await page.screenshot() in code. Screenshots are temporary unless temporary:false is set on the screenshot. Off by default; unavailable for sensitive or Vault calls."},
             "timeout_ms":{"type":"integer","minimum":1,"maximum":900000,"description":"Server script timeout; default 300000."},
             "ensure_page":{"type":"boolean","description":"Open a visible page only if absent. Default true, or false when the code calls browserUse.start."},
             "task_id":{"description":"Only for initial handoff of an owned task. Use a decimal string for long IDs.","anyOf":[{"type":"string"},{"type":"integer"}]}
@@ -220,9 +228,17 @@ pub(crate) fn binding_hint(root: &Path, session: &str, backend: Option<&Backend>
     let current = backend
         .cloned()
         .map_or_else(Backend::discover, Ok)
-        .and_then(|b| Ok(binding::saved(root, session, &b, None)?.or(b.host_task)));
+        .and_then(|b| {
+            Ok(match binding::load(root, session, &b, None)? {
+                Some(task) if task.waiting_since.is_some() => {
+                    Some(format!("{}\n{}", bound(task.id), handoff::PAUSED))
+                }
+                Some(task) => Some(bound(task.id)),
+                None => b.host_task.map(bound),
+            })
+        });
     match current {
-        Ok(Some(id)) => bound(id),
+        Ok(Some(hint)) => hint,
         Ok(None) => UNBOUND.into(),
         Err(e) => format!("Task binding unavailable: {e}"),
     }
@@ -308,19 +324,38 @@ impl Backend {
             .context("Browser Vault references require an authorized local foreground turn")
     }
 
+    #[cfg(test)]
     pub(crate) async fn execute(
         &self,
         root: &Path,
         session: &str,
         input: &Value,
     ) -> Result<String> {
+        match self.execute_with_images(root, session, input).await? {
+            Value::String(text) => Ok(text),
+            _ => anyhow::bail!("Expected a text-only Browser result"),
+        }
+    }
+
+    pub(crate) async fn execute_with_images(
+        &self,
+        root: &Path,
+        session: &str,
+        input: &Value,
+    ) -> Result<Value> {
         // Startup or transport can fail after an ID was reserved. Report the
         // saved binding even then, without retrying an uncertain action.
         let mut sent_to = None;
         let result = self.run(root, session, input, &mut sent_to).await;
         result.map_err(|error| {
             let hint = binding_hint(root, session, Some(self));
-            let mut error = if error.to_string().contains(&hint) {
+            let message = error.to_string();
+            let hint = if message.contains(handoff::PAUSED) {
+                hint.trim_end_matches(handoff::PAUSED).trim_end()
+            } else {
+                &hint
+            };
+            let mut error = if message.contains(hint) {
                 error
             } else {
                 failure(classify_failure(&error), format!("{hint}\n{error:#}"))
@@ -344,7 +379,12 @@ impl Backend {
         session: &str,
         input: &Value,
         sent_to: &mut Option<i64>,
-    ) -> Result<String> {
+    ) -> Result<Value> {
+        let requested = input.get("task_id").map(binding::number).transpose()?;
+        let saved = binding::load(root, session, self, requested)?;
+        if let Some(status) = Box::pin(self.handoff(root, session, input, saved.as_ref())).await? {
+            return Ok(Value::String(status));
+        }
         let obj = input.as_object().context("Expected Browser input object")?;
         ensure!(
             obj.keys().all(|key| matches!(
@@ -353,6 +393,8 @@ impl Backend {
                     | "description"
                     | "args"
                     | "state"
+                    | "profile"
+                    | "attach_images"
                     | "timeout_ms"
                     | "task_id"
                     | "ensure_page"
@@ -380,7 +422,10 @@ impl Backend {
                     && !has_reference(&args)?,
                 "Vault save accepts only origin, selector, name and field in args"
             );
-            return self.save_to_vault(root, session, args, sent_to).await;
+            return self
+                .save_to_vault(root, session, args, sent_to)
+                .await
+                .map(Value::String);
         }
         let vault = if has_reference(&args)? {
             Some(self.vault_access()?)
@@ -394,25 +439,40 @@ impl Backend {
             })
         };
         let ensure_page = boolean("ensure_page", !starts_task(code))?;
+        let profile = obj
+            .get("profile")
+            .map(|v| {
+                v.as_str()
+                    .filter(|s| {
+                        !s.trim().is_empty() && s.len() <= 256 && !s.contains(char::is_control)
+                    })
+                    .context("Expected a nonempty profile name")
+            })
+            .transpose()?;
+        ensure!(
+            profile.is_none() || (ensure_page && !starts_task(code)),
+            "Use profile with page code, without browserUse.start or ensure_page:false"
+        );
         let state = boolean("state", false)?;
         // Legacy calls may still request dsb diagnostic protection.
         let sensitive = boolean("sensitive", false)?;
+        let attach = boolean("attach_images", false)? && !sensitive && vault.is_none();
         let ms = obj
             .get("timeout_ms")
             .map_or(Some(300_000), Value::as_u64)
             .filter(|ms| (1..=900_000).contains(ms))
             .context("Expected timeout_ms in 1..900000")?;
-        let requested = input.get("task_id").map(binding::number).transpose()?;
-        let saved = binding::saved(root, session, self, requested)?;
         self.ensure_ready().await?;
         let id = match saved {
-            Some(id) => id,
+            Some(task) => task.id,
             None => binding::bind(root, session, self, requested)?,
         };
-        if ensure_page && !self.task_active(id).await? {
-            let started = self
-                .command(id, "start", json!({"headless":false}), self.timeout)
-                .await?;
+        if ensure_page && !self.task_matches(id, profile).await? {
+            let mut start = json!({"headless":false});
+            if let Some(profile) = profile {
+                start["profile"] = json!(profile);
+            }
+            let started = self.command(id, "start", start, self.timeout).await?;
             if started["ok"] != true {
                 return Err(failure(
                     (started["data"]["errorCode"] == "COMMAND_BUSY")
@@ -426,9 +486,13 @@ impl Backend {
         }
         let mut params = json!({"code":code,"args":args,"state":state && vault.is_none(),
             "timeoutMs":ms,"sensitive":sensitive || vault.is_some()});
+        if attach {
+            params["attachImages"] = json!(true);
+            params["temporaryScreenshots"] = json!(true);
+        }
         let timeout = Duration::from_millis(ms + 5000).min(self.timeout);
         *sent_to = Some(id);
-        let (value, kind) = if let Some(vault) = vault {
+        let (mut value, kind) = if let Some(vault) = vault {
             expand_args(&mut params["args"], &vault)
                 .map_err(|e| anyhow::anyhow!("{}", vault.redact(&format!("{e:#}"))))?;
             // Scripts can echo transformed credentials, including screenshots. Never
@@ -452,10 +516,7 @@ impl Backend {
                 return Err(failure(kind, note));
             }
             // The script has already run, so failing to look never fails the call.
-            let look = json!({"code":include_str!("sign_in.js"),"args":{},"state":false,
-                "timeoutMs":10_000,"sensitive":true});
-            let page = self.command(id, "run_script", look, Duration::from_secs(12)).await;
-            match page.ok().as_ref().and_then(sign_in_state) {
+            match Box::pin(self.after_login(root, session, id)).await? {
                 Some(page) => note = format!("{note}\n{page}"),
                 None => note.push_str(" Look at the page in a separate call without Vault args."),
             }
@@ -463,6 +524,11 @@ impl Backend {
         } else {
             let mut reply = self.command(id, "run_script", params, timeout).await?;
             let kind = script_failure(&reply);
+            if output::human_check(&reply["data"]["state"]) {
+                binding::set_waiting(root, session, self, id, true).context(
+                    "Browser action already dispatched. Cannot save human handoff; do not retry",
+                )?;
+            }
             // Add advice only to a rejected event registration, not to text in
             // page state, logs, successful results or withheld Vault replies.
             if kind.is_none()
@@ -473,6 +539,12 @@ impl Backend {
             }
             (reply, kind)
         };
-        output::render(root, id, &value).map_err(|e| failure(kind, e.to_string()))
+        let images = images::take(&mut value, attach);
+        let text = output::render(root, id, &value).map_err(|e| failure(kind, e.to_string()))?;
+        if images.is_empty() {
+            Ok(Value::String(text))
+        } else {
+            Ok(json!({"content":text,"__browser_images":images}))
+        }
     }
 }

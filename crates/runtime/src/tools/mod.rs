@@ -15,6 +15,7 @@ pub(crate) mod command_kind;
 pub(crate) mod bash_credentials;
 pub(crate) mod bash_spill;
 pub(crate) mod browser;
+pub(crate) mod login_links;
 pub(crate) mod brush_mcp;
 pub(crate) mod shell_files;
 pub(crate) mod brush_rg;

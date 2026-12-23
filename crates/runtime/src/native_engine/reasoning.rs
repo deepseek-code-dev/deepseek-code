@@ -24,11 +24,23 @@ fn has_plaintext(item: &Value) -> bool {
     })
 }
 
-/// Only the normalized text of a reasoning block is portable across issuers.
-pub(crate) fn plaintext_parts<'a>(
-    item: &'a Value,
-    field: &'static str,
+/// For display only. Compare a single item's complete fields before trimming or
+/// adding separators: providers can split identical text at different offsets.
+pub(crate) fn display_parts<'a>(
+    summary: impl Iterator<Item = &'a str> + Clone,
+    content: impl Iterator<Item = &'a str> + Clone,
 ) -> impl Iterator<Item = &'a str> {
+    let duplicate = summary
+        .clone()
+        .flat_map(str::bytes)
+        .eq(content.clone().flat_map(str::bytes));
+    summary
+        .chain((!duplicate).then_some(content).into_iter().flatten())
+        .filter(|text| !text.trim().is_empty())
+}
+
+/// Only the normalized text of a reasoning block is portable across issuers.
+fn text_parts<'a>(item: &'a Value, field: &'static str) -> impl Iterator<Item = &'a str> + Clone {
     item[field]
         .as_array()
         .filter(|_| item["type"] == "reasoning")
@@ -42,7 +54,10 @@ pub(crate) fn plaintext_parts<'a>(
             )
         })
         .filter_map(|part| part["text"].as_str())
-        .filter(|text| !text.trim().is_empty())
+}
+
+pub(crate) fn fragment_parts(item: &Value) -> impl Iterator<Item = &str> {
+    display_parts(text_parts(item, "summary"), text_parts(item, "content"))
 }
 
 pub(crate) fn plaintext_only(item: &Value, summary_only: bool) -> Option<Value> {
@@ -52,7 +67,8 @@ pub(crate) fn plaintext_only(item: &Value, summary_only: bool) -> Option<Value> 
         if (summary_only && field == "content") || !item[field].is_array() {
             continue;
         }
-        let parts: Vec<_> = plaintext_parts(item, field)
+        let parts: Vec<_> = text_parts(item, field)
+            .filter(|text| !text.trim().is_empty())
             .map(|text| serde_json::json!({"type":kind,"text":text}))
             .collect();
         portable[field] = Value::Array(parts);

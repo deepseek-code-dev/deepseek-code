@@ -125,13 +125,13 @@ impl Recovery {
     }
 
     /// Part of the approved serial Browser body, never a new tool invocation.
-    pub(super) async fn run_browser(
+    pub(super) async fn run_browser<T: Into<Value>>(
         &self,
         backend: &crate::tools::browser::Backend,
         root: &std::path::Path,
         session: &str,
         input: &Value,
-        run: impl std::future::Future<Output = Result<String>>,
+        run: impl std::future::Future<Output = Result<T>>,
     ) -> Result<Value> {
         if let BrowserGuard::Locked(target) = &self.browser {
             if browser_inspection(input) {
@@ -154,7 +154,7 @@ impl Recovery {
                 }
                 Err(error.context(Fault::OutcomeUnknown))
             }
-            result => result.map(Value::String),
+            result => result.map(Into::into),
         }
     }
 
