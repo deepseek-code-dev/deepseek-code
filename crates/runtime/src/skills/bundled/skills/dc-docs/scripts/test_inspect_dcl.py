@@ -333,6 +333,9 @@ class ReplayTests(unittest.TestCase):
                 "wall_clock_s": 60.3, "timed_turns": 2, "turn_total_s": 2.3, "timed_requests": 1,
                 "model_total_s": 1.0, "avg_model_s": 1.0, "ttft_total_s": 0.2,
                 "generation_total_s": 0.8, "tool_total_s": 0.8,
+                "main_wall_clock_s": 60.3, "ttft_requests": 1, "generation_requests": 1,
+                "post_first_content_requests": 1, "post_first_content_s": 0.8,
+                "post_without_generation_s": None,
             })
             self.assertEqual(summary["nested_tool_calls"], 1)
             self.assertEqual(summary["bash"]["with_cwd"], 1)
@@ -340,6 +343,26 @@ class ReplayTests(unittest.TestCase):
             text = run_cli("session", db, "--top", 0).stdout
             self.assertIn("execution=2.3s", text)
             self.assertIn("1 nested", text)
+
+    def test_session_missing_generation_is_not_zero_or_a_streaming_estimate(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = Path(d) / "session.db"
+            with sqlite3.connect(str(db)) as conn:
+                conn.executescript('''
+                    CREATE TABLE model_requests(id TEXT, started_at_ms INTEGER, ended_at_ms INTEGER,
+                        total_duration_ms INTEGER, ttft_ms INTEGER, generation_ms INTEGER, cache_read_tokens INTEGER);
+                    INSERT INTO model_requests VALUES ('a',0,1255,1255,200,NULL,0),('b',1300,1400,100,0,100,0),
+                        ('side',1400,3120,1720,100,1620,800);
+                    CREATE TABLE request_metadata(request_id TEXT, value TEXT);
+                    INSERT INTO request_metadata VALUES ('side','{"kind":"suggestion"}');
+                ''')
+            report = json.loads(run_cli("session", db, "--json").stdout)
+            t = report["timing"]
+            self.assertEqual((t["main_wall_clock_s"], t["wall_clock_s"]), (1.4, 3.12))
+            self.assertEqual((t["ttft_requests"], t["generation_requests"]), (2, 1))
+            self.assertEqual((t["post_first_content_s"], t["post_without_generation_s"]), (1.155, 1.055))
+            self.assertEqual(report["side_requests"]["suggestion"]["cache_read"], 800)
+            self.assertIn("gen=0.1s (1/2)", run_cli("session", db).stdout)
 
     def test_managed_bash_outcomes_are_separate_from_launch_and_scoped_by_turn(self):
         with tempfile.TemporaryDirectory() as d:

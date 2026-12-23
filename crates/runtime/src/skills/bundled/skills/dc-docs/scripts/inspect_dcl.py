@@ -316,9 +316,12 @@ def cmd_session(args):
     tot_tc_ms = sum((t.get("tc_duration_ms") or 0) for t in top_level)
     elapsed = [t["elapsed_ms"] for t in turns if t["elapsed_ms"] is not None]
     # Keep the full request span (including idle gaps) separate from turn time.
-    starts = [r["started_at_ms"] for r in reqs if r.get("started_at_ms") is not None]
-    ends = [r["ended_at_ms"] for r in reqs if r.get("ended_at_ms") is not None]
-    wall_s = (max(ends) - min(starts)) / 1000.0 if starts and ends else None
+    def wall_seconds(rows):
+        starts = [r["started_at_ms"] for r in rows if r.get("started_at_ms") is not None]
+        ends = [r["ended_at_ms"] for r in rows if r.get("ended_at_ms") is not None]
+        return round((max(ends) - min(starts)) / 1000.0, 3) if starts and ends else None
+
+    wall_s = wall_seconds(reqs)
 
     for request in reqs:
         try:
@@ -336,8 +339,7 @@ def cmd_session(args):
             request["cache_read"] = request.get("cache_read_tokens") or 0
             request["output"] = request.get("output_tokens") or 0
 
-    # Titles, page summaries, compactions and the like have no tools and no
-    # shared prefix, so they would distort the figures of the main steps.
+    # Count side requests separately even when they reuse the main prefix.
     side_requests = {}
     for request in reqs:
         kind = kinds.get(request.get("id"))
@@ -350,8 +352,16 @@ def cmd_session(args):
     reqs = [r for r in reqs if not kinds.get(r.get("id"))]
     durations = [r["total_duration_ms"] for r in reqs if r.get("total_duration_ms") is not None]
     tot_model_ms = sum(durations)
-    tot_ttft_ms = sum(r.get("ttft_ms") or 0 for r in reqs)
-    tot_gen_ms = sum(r.get("generation_ms") or 0 for r in reqs)
+    ttfts = [r["ttft_ms"] for r in reqs if r.get("ttft_ms") is not None]
+    generations = [r["generation_ms"] for r in reqs if r.get("generation_ms") is not None]
+    # Tool arguments may arrive as a single block. The elapsed tail is not
+    # necessarily streaming generation time and must not be used for tokens/s.
+    tails = [(r["total_duration_ms"] - r["ttft_ms"], r.get("generation_ms") is None)
+             for r in reqs if r.get("ttft_ms") is not None and r.get("total_duration_ms") is not None
+             and 0 <= r["ttft_ms"] <= r["total_duration_ms"]]
+
+    def seconds(samples):
+        return round(sum(samples) / 1000.0, 3) if samples else None
 
     tot_in = sum(r["input_including_cache"] for r in reqs)
     tot_cache = sum(r["cache_read"] or 0 for r in reqs)
@@ -433,13 +443,19 @@ def cmd_session(args):
         "models": dict(Counter(r.get("model") for r in reqs)),
         "efforts": dict(Counter(str(r.get("effort")) for r in reqs)),
         "timing": {
-            "wall_clock_s": round(wall_s, 1) if wall_s is not None else None,
+            "wall_clock_s": wall_s,
+            "main_wall_clock_s": wall_seconds(reqs),
             "timed_turns": len(elapsed),
             "turn_total_s": round(sum(elapsed) / 1000.0, 1) if elapsed else None,
             "timed_requests": len(durations),
-            "model_total_s": round(tot_model_ms / 1000.0, 1),
-            "ttft_total_s": round(tot_ttft_ms / 1000.0, 1),
-            "generation_total_s": round(tot_gen_ms / 1000.0, 1),
+            "model_total_s": seconds(durations),
+            "ttft_requests": len(ttfts),
+            "ttft_total_s": seconds(ttfts),
+            "generation_requests": len(generations),
+            "generation_total_s": seconds(generations),
+            "post_first_content_requests": len(tails),
+            "post_first_content_s": seconds([ms for ms, _ in tails]),
+            "post_without_generation_s": seconds([ms for ms, missing_gen in tails if missing_gen]),
             "tool_total_s": round(tot_tc_ms / 1000.0, 1) if have_tool_times else None,
             "avg_model_s": round(tot_model_ms / len(durations) / 1000.0, 2) if durations else None,
         },
@@ -496,11 +512,18 @@ def cmd_session(args):
     wall_str = f"{t['wall_clock_s']}s ({t['wall_clock_s']/60:.1f}m)" if t["wall_clock_s"] is not None else "n/a"
     average = f"{t['avg_model_s']}s/req" if durations else "n/a"
     tool_time = f"{t['tool_total_s']}s" if have_tool_times else "n/a"
+    def duration(field):
+        return f"{t[field]}s" if t[field] is not None else "n/a"
+
     print(
-        f"Timing: wall={wall_str} (includes gaps) | model={t['model_total_s']}s "
-        f"(ttft={t['ttft_total_s']}s, gen={t['generation_total_s']}s, avg={average}, {len(durations)} timed) "
+        f"Timing: wall={wall_str} (includes gaps) | main wall={duration('main_wall_clock_s')} "
+        f"| model={duration('model_total_s')} (avg={average}, {len(durations)} timed) "
         f"| tools={tool_time}"
     )
+    print(f"Main request coverage: ttft={duration('ttft_total_s')} ({len(ttfts)}/{len(reqs)}), "
+          f"gen={duration('generation_total_s')} ({len(generations)}/{len(reqs)}), "
+          f"post-first-content={duration('post_first_content_s')} ({len(tails)}/{len(reqs)}, "
+          f"of which {duration('post_without_generation_s')} without generation timing)")
     tk = report["tokens"]
     print(
         f"Tokens: in={tk['input']:,} (cache_hit={tk['cache_hit_pct']}%, misses<50%={tk['cache_miss_spikes']}) "
