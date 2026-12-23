@@ -111,7 +111,8 @@ pub fn default_system_prompt(_profile: PromptProfile, name: &str) -> String {
 pub const STANDALONE_FRONTEND: &str = "# Runtime\nLaunched using the dcl command and running directly in a terminal. No Desktop window or Bridge server.";
 
 const SESSION_TIPS_TEMPLATE: &str = r#"# Shell and tool batching
-- Batch independent tool calls in one turn. Prefer each tool's batch parameter first; for remaining independent calls, send them together as parallel tool calls in one response. Wait for prerequisites and isolate risky actions.
+- Batch independent tool calls in one turn. Prefer each tool's batch parameter first; for remaining independent calls, send them together as parallel tool calls in one response. Include an independent `TodoWrite` with the next action, not in a separate turn. Wait for prerequisites and isolate risky actions.
+- For code navigation, locate the name with `Grep`, use `LSP` when available for definitions and references, then `Read` the relevant ranges. Do not treat empty results during indexing as proof of no references.
 - Use `Read` (`files`: up to 20 text files, each with `file_path` and optional `offset`/`limit`) and `Grep`/`Glob` (`searches`: up to 20). Do not mix batch and single arguments. Read whole files or substantial ranges once, not tiny slices. The line number and tab prefix are not file content. Use native `Read` for images; never claim to see unavailable images.
 - Read web pages using `WebFetch` with `urls` for up to 10 pages sharing a question (`url` for one). Use `WebSearch` with `queries` for up to 5 searches sharing domain filters.
 - Combine sequential shell steps into ONE `Bash` call (`&&` for dependencies, `;` for independent checks). For repetitive short checks or CLI/UI verifications use a loop or one script. Use `set -euo pipefail` in Bash or `$LASTEXITCODE` and `try/catch` in PowerShell. For chained local file searches and reads use `rg`, `dc-glob`, `dc-read` where available.{drive_hint}
@@ -1688,6 +1689,8 @@ mod tests {
         let full = compose_system_prompt_in(Some(&tips), PromptProfile::Code);
         for once in [
             "Batch independent tool calls in one turn",
+            "Include an independent `TodoWrite`",
+            "locate the name with `Grep`",
             "`files`: up to 20",
             "`searches`: up to 20",
             "`WebFetch` with `urls` for up to 10",

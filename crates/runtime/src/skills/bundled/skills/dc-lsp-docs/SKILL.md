@@ -29,10 +29,27 @@ dcl lsp install python --yes   # rust, python, typescript, html, css, vue, go, j
 An installed program is not yet a working server. Query one source file of the project:
 
 ```json
-{"operation":"documentSymbol","filePath":"src/main.py","line":1,"character":1}
+{"operation":"documentSymbol","filePath":"src/main.py"}
 ```
 
-Symbols in the result mean the server works. Then use `goToDefinition`, `findReferences` and the other operations. `line` and `character` count from 1 in the input; put `character` on the name itself. Positions inside results count from 0, so add 1 when you report or reuse them.
+`documentSymbol`, `diagnostics` and `workspaceSymbol` (supply `query`) need no position. For `goToDefinition`, `findReferences`, `goToImplementation`, `hover`, `prepareCallHierarchy`, `incomingCalls` and `outgoingCalls`, put `line` and `character` on the name itself. Both start at 1; character counts UTF-16 units. Compact locations use `path`, `line`, `character`, `end_line`, `end_character`. Only `raw:true` returns protocol ranges starting at 0. Check `position_base` when reading saved results.
+
+## Query from Bash or ToolScript
+
+Direct on-demand `LSP` calls require `ToolLoad`. Foreground Bash and ToolScript can use the same session server without loading the model schema. Neither bypasses disabled tools, permissions or path restrictions. Start with a targeted `Grep` and use `Read` only for the relevant ranges.
+
+```bash
+dc-lsp definition src/main.py 12 7
+dc-lsp search src/main.py main
+dc-lsp references src/main.py 12 7 | jq '.result | length'
+```
+
+```js
+const r = await tools.lsp({operation:'findReferences', filePath:'src/main.py', line:12, character:7});
+return {complete:r.complete, first:(r.result ?? []).slice(0, 5)};
+```
+
+Shortcuts parse JSON; `await tools.call('LSP', args)` returns JSON text. `dcl lsp` distinguishes PATH discovery from Rust's `--version` probe. `/lsp status` reports the current process's pool, not other dcl processes. Rust defaults to no build scripts, procedural macros or check-on-save; configure `initializationOptions` if the project needs them. `DEEPSEEK_CODE_LSP_MAX_SERVERS` (8), `DEEPSEEK_CODE_LSP_IDLE_TIMEOUT_SECS` (60) and `DEEPSEEK_CODE_LSP_MIN_FREE_MB` (512, Linux; 0 disables) control capacity and idle eviction.
 
 ## Python packages
 
@@ -49,7 +66,8 @@ If several fit, the result has a `note` with their paths. Repeat the call with t
 | --- | --- |
 | `is not installed` | Run the install command in the message, then repeat the call. |
 | Definition is empty for a package, but works for project code | Check the `note`, pass `pythonEnv`, and check that the package is installed in that environment. |
-| Empty result right after the first start | Large projects are still being indexed. Wait for the first useful result and repeat once. |
+| `complete:false` or `indexing:true` | Results may be partial. Retry after indexing before concluding no matches. |
+| `broken` Rust executable | Check `rustup which rust-analyzer` for the active toolchain; a rustup shim alone is not a server. |
 | `timed out` | Repeat once for a slow first start, then check `dcl lsp`. |
 | `exceeded maxRestarts` | The server keeps crashing. Report its path and the error; do not keep retrying. |
 

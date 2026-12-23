@@ -1557,6 +1557,13 @@ cargo test --locked -j 2 -p deepseek-code-cli --test super_agent toolscript_hist
 - `taskget_background::cli_task_get_pages_a_background_shell_to_its_exit_status` 专测分页执行，在独立数据目录通过 `support/tool_loading.rs` 显式开启 TaskGet，保留完整分页、字节上限和终态断言；同文件另一用例验证模型通过 `ToolLoad({"names":["TaskGet"]})` 自行加载。
 - `sdk` 全文件中的 `apply_patch_permissions::sdk_input_closed_while_the_patch_waits_for_approval_never_writes` 是监督者确认的公共 ApplyPatch 取消问题，交由运行时分支处理，不因本轮默认工具修复放宽断言。
 
+## LSP 和 ToolScript 宿主调用
+
+- `cargo test --locked -p deepseek-code-tool-lsp --lib -- --test-threads=1`：假 rustup shim、启动 stderr 脱敏、`-32801` 同进程重试一次且不重置超时、索引标志、位置转换、并发上限与内存回收。外部 TypeScript 实测为独立 ignored 用例。
+- `cargo test --locked -p deepseek-code-toolscript --lib shortcuts_` 和 `cargo test --locked -p deepseek-code-runtime --lib -- toolscript shell_files public_lsp_inputs tools::read::tests::executable_`：快捷方法解析 JSON，原始调用保留字符串。内层 LSP 不改变模型加载集合；拒绝私有启动参数、未授权工具、后台委派和 fork。核对模拟服务器 PID，防止 Bash 和脚本各起一个服务。
+- `cargo test --locked -p deepseek-code-cli --test tools_cli system_shell_commands` 和 `cargo test --locked -p deepseek-code-cli --test sessions_misc sdk_toolscript_mcp`：Brush 和系统 shell 在 ToolLoad 之前调用 `dc-lsp`，通过管道解析 JSON。SDK MCP 通过真实脚本 worker 回到拥有注册表的进程，核对每次审批来源、服务调用次数及结构化返回值。
+- `cargo test --locked -p deepseek-code-cli --bin dcl lsp_` 和 `cargo test --locked -p deepseek-code-cli --test terminal_pty background_panel::lsp::`：Linux PTY 检查操作、相对路径、行列、目标、详细视图和恢复。手工用 `/lsp status` 区分发现路径、Rust 探测失败及本进程服务；Windows ConPTY 和 macOS 需在对应主机另验。
+
 ## ToolScript 内层审批桥接（J4）
 
 内层调用的 `RequiresConfirmation` 经 job 内 UUID request/response 文件转交拥有该调用的前端，继续使用普通 `ToolPermission` mailbox、SDK `can_use_tool`、终端审批菜单和 Desktop 审批通道。请求保留实际输入与内层 occurrence ID；`toolscript` 来源包含 `parent_tool_use_id` 和 `task_id`。来源不是工具参数，不改变执行输入。父上下文处理普通审批超时、用户选择、改写输入与规则提交；worker 接收结果后再严格读取持久权限并校验输入，显式 deny 与 Super 门禁不能被批准覆盖。
