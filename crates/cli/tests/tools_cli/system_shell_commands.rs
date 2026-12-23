@@ -67,6 +67,52 @@ async fn a_system_shell_runs_todo_mcp_and_file_commands() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
+async fn dc_lsp_brush_and_system_shell_reuse_the_session_server_before_toolload() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let (data, workspace) = (root.join("data"), root.join("ws"));
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    fs::write(workspace.join("sample.py"), "abc = 1").unwrap();
+    let server = root.join("pylsp");
+    fs::write(
+        &server,
+        concat!(
+            "#!/usr/bin/env python3\n",
+            include_str!("../../../runtime/tests/fixtures/bridge-lsp.py")
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&server, fs::Permissions::from_mode(0o700)).unwrap();
+    let calls = ["brush", "bash"].map(|shell| ("Bash", json!({"shell":shell,
+        "command":"dc-lsp hover sample.py 1 1 | python3 -I -c 'import json,sys;print(json.load(sys.stdin)[\"result\"][\"contents\"])'"
+    })));
+    let (mock, base, _server) = serve("openai", calls.to_vec()).await;
+    let mut command = cli_command(&data, &workspace, &base, "openai", "bypass", "fixture");
+    let path = std::env::var_os("PATH").unwrap();
+    command.env(
+        "PATH",
+        std::env::join_paths(std::iter::once(root).chain(std::env::split_paths(&path))).unwrap(),
+    );
+    command.arg("-C").arg(&workspace);
+    command.args(["--sandbox", "danger-full-access", "--", "Query the file"]);
+    finish(command).await;
+    let requests = mock.requests.lock().unwrap();
+    let outputs = results(requests.last().unwrap());
+    assert_eq!(outputs.len(), 2);
+    let pids: Vec<_> = outputs
+        .iter()
+        .map(|text| {
+            text.lines()
+                .find_map(|line| line.trim().parse::<u32>().ok())
+        })
+        .collect();
+    assert!(pids[0].is_some() && pids[0] == pids[1], "{outputs:?}");
+}
+
+#[tokio::test]
 async fn shell_files_bash_only_mode_uses_native_versions_and_turn_receipts() {
     for shell in ["brush", "bash"] {
         let temp = tempfile::tempdir().unwrap();

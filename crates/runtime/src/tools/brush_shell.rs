@@ -810,7 +810,8 @@ pub fn run_dc_tool_from_env(tool: &str, args: &[String]) -> i32 {
 /// under `<data_dir>/state/tool-shims/` forwarding to `<dcl> tool <name>` for
 /// non-`brush` shells (bash, zsh, Git Bash, PowerShell, cmd).
 /// The commands a system shell gets, and the arguments that run them.
-const SHIMS: [(&str, &str); 11] = [
+const SHIMS: [(&str, &str); 12] = [
+    ("dc-lsp", "brush --command dc-lsp"),
     ("dc-edit", "brush --command dc-edit"),
     ("dc-write", "brush --command dc-write"),
     ("apply_patch", "brush --command apply_patch"),
@@ -910,8 +911,14 @@ pub fn ensure_non_brush_tool_shims(data_dir: &Path) -> Option<PathBuf> {
     Some(dir)
 }
 
-const DC_TOOL_BUILTINS: [&str; 6] = [
-    "dc-glob", "dc-read", "dc-edit", "dc-write", "apply_patch", "dc-apply-patch",
+const DC_TOOL_BUILTINS: [&str; 7] = [
+    "dc-glob",
+    "dc-read",
+    "dc-lsp",
+    "dc-edit",
+    "dc-write",
+    "apply_patch",
+    "dc-apply-patch",
 ];
 
 impl ParseArgs for DcToolBuiltin {
@@ -923,6 +930,7 @@ impl ParseArgs for DcToolBuiltin {
         let usage = match name {
             "dc-glob" => DC_GLOB_USAGE,
             "dc-read" => DC_READ_USAGE,
+            "dc-lsp" => super::shell_files::LSP_USAGE,
             _ => super::shell_files::USAGE,
         };
         Ok(usage.to_owned())

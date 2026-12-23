@@ -14,6 +14,7 @@ impl ToolLoopExecutor {
             && input["command"].as_str().is_some_and(|command| {
                 [
                     "dc-read",
+                    "dc-lsp",
                     "dc-edit",
                     "dc-write",
                     "apply_patch",
@@ -61,7 +62,7 @@ impl ToolLoopExecutor {
             }
         }
         for tool in [name, "FileEdit"] {
-            if tool == "FileEdit" && name == "Read" {
+            if tool == "FileEdit" && matches!(name, "Read" | "LSP") {
                 continue;
             }
             anyhow::ensure!(
@@ -97,9 +98,13 @@ impl ToolLoopExecutor {
         let ran = match prepared.step {
             CallStep::Finished(result) => result,
             CallStep::Builtin(actual, approved) => {
+                // Hooks and approval edits must not inject private launch options.
+                if name == "LSP" {
+                    crate::tools::validate_lsp_input(&actual)?;
+                }
                 let cwd = self.get_workspace_cwd().to_owned();
                 let result = Box::pin(self.run_builtin(name, &actual, &id, &cwd, approved)).await;
-                if name != "Read" {
+                if !matches!(name, "Read" | "LSP") {
                     if let Ok(value) = &result {
                         receipts.push(json!({"tool_name":name,"result":value}));
                     }

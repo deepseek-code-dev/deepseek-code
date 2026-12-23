@@ -6,6 +6,9 @@ use serde_json::{json, Value};
 use std::{future::Future, io::Read, path::Path};
 use tokio::sync::{mpsc, oneshot};
 
+mod lsp;
+pub(super) use lsp::LSP_USAGE;
+
 pub(super) const ENV: &str = "DEEPSEEK_CODE_SHELL_FILES";
 pub(super) const USAGE: &str =
     "Usage: dc-edit PATH --old-string OLD --new-string NEW [--replace-all]
@@ -79,11 +82,16 @@ pub(super) async fn run(
     reader: impl Read,
 ) -> Result<String> {
     if matches!(args, [one] if matches!(one.as_str(), "--help" | "-h")) {
-        return Ok(USAGE.into());
+        return Ok(if command == "dc-lsp" {
+            LSP_USAGE
+        } else {
+            USAGE
+        }
+        .into());
     }
     let patch = matches!(command, "apply_patch" | "dc-apply-patch");
     let needs_input = (patch && args.is_empty())
-        || matches!(args, [flag] if flag == "--stdin" && command != "dc-read")
+        || matches!(args, [flag] if flag == "--stdin" && (patch || matches!(command, "dc-write" | "dc-edit")))
         || matches!(args, [_, flag] if command == "dc-write" && flag == "--stdin");
     let stdin = if needs_input {
         let mut text = String::new();
@@ -138,6 +146,10 @@ impl Request {
             "arguments exceed 1 MiB"
         );
         let (tool, keys): (_, &[&str]) = match self.command.as_str() {
+            "dc-lsp" => {
+                ensure!(self.stdin.is_none(), "dc-lsp does not accept stdin");
+                return Ok(("LSP", lsp::parse(&self.args, cwd)?));
+            }
             "dc-read" => (
                 "Read",
                 &[
