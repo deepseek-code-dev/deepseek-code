@@ -2,9 +2,11 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import FolderFields from './FolderFields';
 import { listDirectories } from '../../api/directories';
+import { getRemoteFolders, listRemoteDirectories, openRemoteFolder } from '../../api/remoteFolders';
 import en from '../../locales/en.json';
 
 vi.mock('../../api/directories', () => ({ listDirectories: vi.fn() }));
+vi.mock('../../api/remoteFolders', () => ({ getRemoteFolders: vi.fn(), listRemoteDirectories: vi.fn(), openRemoteFolder: vi.fn() }));
 vi.mock('../../services/bridgeConnection', () => ({ hasNativeDesktop: () => false }));
 
 const listing = (path: string, names: string[], parent: string | null = '/home') => ({
@@ -62,5 +64,43 @@ describe('folder picker layering', () => {
     fireEvent.keyDown(option, { key: 'Escape' });
     expect(outerEscape).not.toHaveBeenCalled();
     await waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
+  });
+});
+
+describe('remote folder', () => {
+  const local = '/data/remote/0123456789abcdef/app';
+
+  it('shows an unknown host key first, then adds the folder chosen on the host', async () => {
+    vi.mocked(getRemoteFolders).mockResolvedValue({ hosts: ['box'], folders: {} });
+    vi.mocked(listRemoteDirectories).mockImplementation(async (_host, path, _hidden, accept) => {
+      if (!path && !accept) return { unknown_key: 'ED25519 SHA256:abc' };
+      return path === '/home/dev/app' ? listing('/home/dev/app', []) : listing('/home/dev', ['app']);
+    });
+    vi.mocked(openRemoteFolder).mockResolvedValue({ path: local, label: 'box:/home/dev/app' });
+    const onChange = vi.fn();
+    render(<FolderFields folders={[]} onChange={onChange} />);
+    fireEvent.click(screen.getByRole('button', { name: en.remoteFolder.add }));
+    fireEvent.change(await screen.findByLabelText(en.remoteFolder.host), { target: { value: 'box' } });
+    fireEvent.click(screen.getByRole('button', { name: en.remoteFolder.connect }));
+    expect(await screen.findByText('ED25519 SHA256:abc')).toBeTruthy();
+    expect(listRemoteDirectories).toHaveBeenLastCalledWith('box', undefined, false, false);
+    fireEvent.click(screen.getByRole('button', { name: en.remoteFolder.acceptKey }));
+    fireEvent.click(await screen.findByRole('option', { name: 'app' }));
+    await screen.findByText(en.folderPicker.empty);
+    fireEvent.click(screen.getByRole('button', { name: en.folderPicker.select }));
+    await waitFor(() => expect(onChange).toHaveBeenCalledWith([local]));
+    expect(openRemoteFolder).toHaveBeenCalledWith('box', '/home/dev/app');
+    expect(listDirectories).not.toHaveBeenCalled();
+  });
+
+  it('names a saved remote folder by its host and reports a failed login', async () => {
+    vi.mocked(getRemoteFolders).mockResolvedValue({ hosts: [], folders: { [local]: 'box:/home/dev/app' } });
+    vi.mocked(listRemoteDirectories).mockRejectedValue(new Error('Permission denied'));
+    render(<FolderFields folders={[local]} onChange={vi.fn()} />);
+    expect(await screen.findByText('box:/home/dev/app')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: en.remoteFolder.add }));
+    fireEvent.change(await screen.findByLabelText(en.remoteFolder.host), { target: { value: 'box' } });
+    fireEvent.click(screen.getByRole('button', { name: en.remoteFolder.connect }));
+    expect(await screen.findByText('Permission denied')).toBeTruthy();
   });
 });

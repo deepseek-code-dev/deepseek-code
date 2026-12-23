@@ -11,21 +11,37 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+/// `view` names the operation and the file to ask the host of a remote
+/// project for; an operation without it needs a folder on this computer.
 async fn in_workspace<F>(
     state: AppState,
     id: String,
+    view: Option<(&str, &str)>,
     operation: F,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)>
 where
     F: FnOnce(&std::path::Path) -> anyhow::Result<Value> + Send + 'static,
 {
-    let result = tokio::task::spawn_blocking(move || {
+    let failed = |error: String| (StatusCode::BAD_REQUEST, Json(json!({"error": error})));
+    let workspace = tokio::task::spawn_blocking(move || {
         use deepseek_code_core::db::session_store::SessionAccess;
         let shard=state.db_manager.open_session(&id)?;
         anyhow::ensure!(shard.select_session(&id)?.workspace_project()?.is_some(),"Select a project first");
-        operation(&shard.workspace()?)
+        Ok(shard.workspace()?)
     })
-    .await;
+    .await
+    .map_err(|error| failed(error.to_string()))?
+    .map_err(|error: anyhow::Error| failed(error.to_string()))?;
+    if deepseek_code_core::remote_project::Project::of(&workspace).is_some() {
+        let Some((name, file)) = view else {
+            return Err(failed("This folder is on a remote host and cannot be opened here.".into()));
+        };
+        return deepseek_code_core::remote_project::view(&workspace, name, "", file, "")
+            .await
+            .map(Json)
+            .map_err(|error| failed(error.to_string()));
+    }
+    let result = tokio::task::spawn_blocking(move || operation(&workspace)).await;
     match result {
         Ok(Ok(value)) => Ok(Json(value)),
         error => Err((
@@ -41,7 +57,7 @@ async fn changes(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    in_workspace(state, id, |cwd| {
+    in_workspace(state, id, Some(("changes", "")), |cwd| {
         Ok(serde_json::to_value(crate::worktree::changes::summary(
             cwd,
         )?)?)
@@ -58,7 +74,8 @@ async fn file_diff(
     Path(id): Path<String>,
     Query(query): Query<DiffQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    in_workspace(state, id, move |cwd| {
+    let file = query.file.clone();
+    in_workspace(state, id, Some(("change", &file)), move |cwd| {
         Ok(serde_json::to_value(crate::worktree::changes::diff(
             cwd,
             &query.file,
@@ -76,7 +93,7 @@ async fn workspace_action(
     Path(id): Path<String>,
     Json(action): Json<Action>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    in_workspace(state, id, move |cwd| {
+    in_workspace(state, id, None, move |cwd| {
         crate::worktree::changes::open_workspace(cwd, &action.action)?;
         Ok(json!({"ok": true}))
     })

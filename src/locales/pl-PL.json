@@ -1005,6 +1005,16 @@
     "hidden": "Pokaż ukryte foldery",
     "loading": "Wczytywanie…"
   },
+  "remoteFolder": {
+    "add": "Folder zdalny (SSH)",
+    "title": "Otwórz folder na hoście SSH",
+    "hint": "Polecenia i narzędzia plikowe działają na tym hoście. Modele, rozmowy i ustawienia pozostają na tym komputerze.",
+    "host": "Host SSH, alias lub user@host",
+    "connect": "Połącz",
+    "connecting": "Łączenie...",
+    "unknownKey": "Pierwsze połączenie z tym hostem. Porównaj klucz przed jego zaakceptowaniem:",
+    "acceptKey": "Zaakceptuj klucz i połącz"
+  },
   "home": {
     "suggestions": "Propozycje",
     "greeting": "W czym mogę pomóc?",

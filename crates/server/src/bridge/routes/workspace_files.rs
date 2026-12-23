@@ -5,7 +5,10 @@ use axum::{
     routing::post,
     Json, Router,
 };
-use deepseek_code_core::services::workspace_files::{self as files, FileRef, Scope};
+use deepseek_code_core::{
+    remote_project,
+    services::workspace_files::{self as files, FileRef, Scope},
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::{
@@ -32,10 +35,34 @@ async fn handle(
     Path(operation): Path<String>,
     Json(request): Json<Request>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let failed = |error: String| (StatusCode::BAD_REQUEST, Json(json!({"error": error})));
+    let (request, roots) = {
+        let db = state.db_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            db.workspace_roots(&request.scope).map(|roots| (request, roots))
+        })
+        .await
+        .map_err(|error| failed(error.to_string()))?
+        .map_err(|error| failed(error.to_string()))?
+    };
+    if operation != "roots" {
+        // The files of a remote project are on its host.
+        let query = request.query.as_deref().unwrap_or_default();
+        let remote = roots.iter().find(|root| {
+            remote_project::Project::of(&root.path).is_some()
+                && request.root_id.as_ref().is_none_or(|id| *id == root.root_id)
+        });
+        if let Some(root) = remote {
+            let path = request.relative_path.as_deref().unwrap_or_default();
+            return remote_project::view(&root.path, &operation, &root.root_id, path, query)
+                .await
+                .map(Json)
+                .map_err(|error| failed(error.to_string()));
+        }
+    }
     let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
     let cancelled = cancel.0.clone();
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
-        let roots = state.db_manager.workspace_roots(&request.scope)?;
         if operation == "roots" {
             return Ok(json!({"roots": roots}));
         }

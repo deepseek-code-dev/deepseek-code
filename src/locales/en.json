@@ -1005,6 +1005,16 @@
     "hidden": "Show hidden folders",
     "loading": "Loading..."
   },
+  "remoteFolder": {
+    "add": "Remote folder (SSH)",
+    "title": "Open a folder on an SSH host",
+    "hint": "Commands and file tools run on that host. Models, conversations and settings stay on this computer.",
+    "host": "SSH host, alias or user@host",
+    "connect": "Connect",
+    "connecting": "Connecting...",
+    "unknownKey": "First connection to this host. Compare its key before you accept it:",
+    "acceptKey": "Accept key and connect"
+  },
   "home": {
     "suggestions": "Suggestions",
     "greeting": "What can I help with?",

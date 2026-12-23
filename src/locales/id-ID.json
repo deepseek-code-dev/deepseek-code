@@ -1005,6 +1005,16 @@
     "hidden": "Tampilkan folder tersembunyi",
     "loading": "Memuat…"
   },
+  "remoteFolder": {
+    "add": "Folder jarak jauh (SSH)",
+    "title": "Buka folder di host SSH",
+    "hint": "Perintah dan alat berkas berjalan di host itu. Model, percakapan, dan pengaturan tetap di komputer ini.",
+    "host": "Host SSH, alias, atau user@host",
+    "connect": "Hubungkan",
+    "connecting": "Menghubungkan...",
+    "unknownKey": "Koneksi pertama ke host ini. Cocokkan kuncinya sebelum menerimanya:",
+    "acceptKey": "Terima kunci dan hubungkan"
+  },
   "home": {
     "suggestions": "Saran",
     "greeting": "Ada yang bisa saya bantu?",

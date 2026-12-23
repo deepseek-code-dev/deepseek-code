@@ -1005,6 +1005,16 @@
     "hidden": "显示隐藏文件夹",
     "loading": "正在加载…"
   },
+  "remoteFolder": {
+    "add": "远程文件夹（SSH）",
+    "title": "打开 SSH 主机上的文件夹",
+    "hint": "命令和文件工具在该主机上运行；模型、对话和设置仍在本机。",
+    "host": "SSH 主机、别名或 user@host",
+    "connect": "连接",
+    "connecting": "正在连接…",
+    "unknownKey": "首次连接此主机。接受前请核对它的密钥：",
+    "acceptKey": "接受密钥并连接"
+  },
   "home": {
     "suggestions": "试试这些",
     "greeting": "有什么可以帮你？",

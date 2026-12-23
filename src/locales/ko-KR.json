@@ -1005,6 +1005,16 @@
     "hidden": "숨김 폴더 표시",
     "loading": "불러오는 중…"
   },
+  "remoteFolder": {
+    "add": "원격 폴더(SSH)",
+    "title": "SSH 호스트의 폴더 열기",
+    "hint": "명령과 파일 도구는 해당 호스트에서 실행됩니다. 모델, 대화 및 설정은 이 컴퓨터에 유지됩니다.",
+    "host": "SSH 호스트, 별칭 또는 user@host",
+    "connect": "연결",
+    "connecting": "연결 중...",
+    "unknownKey": "이 호스트에 처음 연결합니다. 수락하기 전에 키를 확인하세요:",
+    "acceptKey": "키 수락 후 연결"
+  },
   "home": {
     "suggestions": "추천",
     "greeting": "무엇을 도와드릴까요?",

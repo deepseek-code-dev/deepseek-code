@@ -1005,6 +1005,16 @@
     "hidden": "Afficher les dossiers masqués",
     "loading": "Chargement…"
   },
+  "remoteFolder": {
+    "add": "Dossier distant (SSH)",
+    "title": "Ouvrir un dossier sur un hôte SSH",
+    "hint": "Les commandes et les outils de fichiers s’exécutent sur cet hôte. Les modèles, conversations et réglages restent sur cet ordinateur.",
+    "host": "Hôte SSH, alias ou user@host",
+    "connect": "Se connecter",
+    "connecting": "Connexion...",
+    "unknownKey": "Première connexion à cet hôte. Comparez sa clé avant de l’accepter :",
+    "acceptKey": "Accepter la clé et se connecter"
+  },
   "home": {
     "suggestions": "Suggestions",
     "greeting": "Comment puis-je vous aider ?",

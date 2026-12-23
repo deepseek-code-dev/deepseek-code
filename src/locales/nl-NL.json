@@ -1005,6 +1005,16 @@
     "hidden": "Verborgen mappen tonen",
     "loading": "Laden…"
   },
+  "remoteFolder": {
+    "add": "Externe map (SSH)",
+    "title": "Een map op een SSH-host openen",
+    "hint": "Opdrachten en bestandshulpmiddelen worden op die host uitgevoerd. Modellen, gesprekken en instellingen blijven op deze computer.",
+    "host": "SSH-host, alias of user@host",
+    "connect": "Verbinden",
+    "connecting": "Verbinding maken...",
+    "unknownKey": "Eerste verbinding met deze host. Vergelijk de sleutel voordat u deze accepteert:",
+    "acceptKey": "Sleutel accepteren en verbinden"
+  },
   "home": {
     "suggestions": "Suggesties",
     "greeting": "Waarmee kan ik helpen?",

@@ -1005,6 +1005,16 @@
     "hidden": "Versteckte Ordner anzeigen",
     "loading": "Wird geladen…"
   },
+  "remoteFolder": {
+    "add": "Entfernter Ordner (SSH)",
+    "title": "Ordner auf einem SSH-Host öffnen",
+    "hint": "Befehle und Dateiwerkzeuge laufen auf diesem Host. Modelle, Unterhaltungen und Einstellungen bleiben auf diesem Computer.",
+    "host": "SSH-Host, Alias oder user@host",
+    "connect": "Verbinden",
+    "connecting": "Verbindung wird hergestellt...",
+    "unknownKey": "Erste Verbindung zu diesem Host. Vergleichen Sie den Schlüssel, bevor Sie ihn akzeptieren:",
+    "acceptKey": "Schlüssel akzeptieren und verbinden"
+  },
   "home": {
     "suggestions": "Vorschläge",
     "greeting": "Wobei kann ich helfen?",

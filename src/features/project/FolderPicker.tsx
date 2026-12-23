@@ -9,11 +9,13 @@ import { describeError } from '../../utils/networkError';
  * Browses folders on the machine running the engine, one level per request,
  * for browsers and the mobile app where no native folder dialog exists.
  */
-export default function FolderPicker({ isOpen, onClose, onSelect, initialPath }: {
+export default function FolderPicker({ isOpen, onClose, onSelect, initialPath, list = listDirectories }: {
   isOpen: boolean;
   onClose: () => void;
   onSelect: (path: string) => void;
   initialPath?: string;
+  /** Another source of folders, such as an SSH host. */
+  list?: (path?: string, hidden?: boolean) => Promise<DirectoryListing>;
 }) {
   const { t } = useI18n();
   const [listing, setListing] = useState<DirectoryListing | null>(null);
@@ -26,7 +28,7 @@ export default function FolderPicker({ isOpen, onClose, onSelect, initialPath }:
     setLoading(true);
     setError('');
     try {
-      const next = await listDirectories(path, showHidden);
+      const next = await list(path, showHidden);
       setListing(next);
       setTyped(next.path);
     } catch (failure) {
@@ -34,7 +36,7 @@ export default function FolderPicker({ isOpen, onClose, onSelect, initialPath }:
     } finally {
       setLoading(false);
     }
-  }, [hidden]);
+  }, [hidden, list]);
 
   useEffect(() => {
     if (isOpen) void load(initialPath || undefined);

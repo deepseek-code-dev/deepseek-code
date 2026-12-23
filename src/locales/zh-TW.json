@@ -1005,6 +1005,16 @@
     "hidden": "顯示隱藏資料夾",
     "loading": "正在載入…"
   },
+  "remoteFolder": {
+    "add": "遠端資料夾（SSH）",
+    "title": "開啟 SSH 主機上的資料夾",
+    "hint": "命令和檔案工具在該主機上執行；模型、對話和設定仍在本機。",
+    "host": "SSH 主機、別名或 user@host",
+    "connect": "連線",
+    "connecting": "正在連線…",
+    "unknownKey": "首次連線此主機。接受前請核對它的金鑰：",
+    "acceptKey": "接受金鑰並連線"
+  },
   "home": {
     "suggestions": "試試這些",
     "greeting": "有什麼可以幫你？",

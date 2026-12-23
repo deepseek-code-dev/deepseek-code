@@ -1005,6 +1005,16 @@
     "hidden": "Hiện thư mục ẩn",
     "loading": "Đang tải…"
   },
+  "remoteFolder": {
+    "add": "Thư mục từ xa (SSH)",
+    "title": "Mở thư mục trên máy chủ SSH",
+    "hint": "Lệnh và công cụ tệp chạy trên máy chủ đó. Mô hình, cuộc trò chuyện và cài đặt vẫn ở trên máy tính này.",
+    "host": "Máy chủ SSH, bí danh hoặc user@host",
+    "connect": "Kết nối",
+    "connecting": "Đang kết nối...",
+    "unknownKey": "Kết nối lần đầu tới máy chủ này. Hãy đối chiếu khóa trước khi chấp nhận:",
+    "acceptKey": "Chấp nhận khóa và kết nối"
+  },
   "home": {
     "suggestions": "Gợi ý",
     "greeting": "Tôi có thể giúp gì?",

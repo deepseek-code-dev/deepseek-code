@@ -1005,6 +1005,16 @@
     "hidden": "Gizli klasörleri göster",
     "loading": "Yükleniyor…"
   },
+  "remoteFolder": {
+    "add": "Uzak klasör (SSH)",
+    "title": "SSH ana bilgisayarında klasör aç",
+    "hint": "Komutlar ve dosya araçları o ana bilgisayarda çalışır. Modeller, konuşmalar ve ayarlar bu bilgisayarda kalır.",
+    "host": "SSH ana bilgisayarı, takma ad veya user@host",
+    "connect": "Bağlan",
+    "connecting": "Bağlanılıyor...",
+    "unknownKey": "Bu ana bilgisayara ilk bağlantı. Kabul etmeden önce anahtarını karşılaştırın:",
+    "acceptKey": "Anahtarı kabul et ve bağlan"
+  },
   "home": {
     "suggestions": "Öneriler",
     "greeting": "Nasıl yardımcı olabilirim?",

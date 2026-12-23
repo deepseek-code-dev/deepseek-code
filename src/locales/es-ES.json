@@ -1005,6 +1005,16 @@
     "hidden": "Mostrar carpetas ocultas",
     "loading": "Cargando…"
   },
+  "remoteFolder": {
+    "add": "Carpeta remota (SSH)",
+    "title": "Abrir una carpeta en un host SSH",
+    "hint": "Los comandos y las herramientas de archivos se ejecutan en ese host. Los modelos, las conversaciones y los ajustes permanecen en este ordenador.",
+    "host": "Host SSH, alias o user@host",
+    "connect": "Conectar",
+    "connecting": "Conectando...",
+    "unknownKey": "Primera conexión a este host. Compara su clave antes de aceptarla:",
+    "acceptKey": "Aceptar la clave y conectar"
+  },
   "home": {
     "suggestions": "Sugerencias",
     "greeting": "¿En qué puedo ayudarte?",

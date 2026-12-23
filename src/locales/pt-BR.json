@@ -1005,6 +1005,16 @@
     "hidden": "Mostrar pastas ocultas",
     "loading": "Carregando…"
   },
+  "remoteFolder": {
+    "add": "Pasta remota (SSH)",
+    "title": "Abrir uma pasta em um host SSH",
+    "hint": "Os comandos e as ferramentas de arquivos são executados nesse host. Modelos, conversas e configurações permanecem neste computador.",
+    "host": "Host SSH, alias ou user@host",
+    "connect": "Conectar",
+    "connecting": "Conectando...",
+    "unknownKey": "Primeira conexão com este host. Compare a chave antes de aceitá-la:",
+    "acceptKey": "Aceitar a chave e conectar"
+  },
   "home": {
     "suggestions": "Sugestões",
     "greeting": "Como posso ajudar?",

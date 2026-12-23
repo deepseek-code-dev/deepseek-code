@@ -1005,6 +1005,16 @@
     "hidden": "Mostra cartelle nascoste",
     "loading": "Caricamento…"
   },
+  "remoteFolder": {
+    "add": "Cartella remota (SSH)",
+    "title": "Apri una cartella su un host SSH",
+    "hint": "I comandi e gli strumenti per i file vengono eseguiti su quell'host. Modelli, conversazioni e impostazioni restano su questo computer.",
+    "host": "Host SSH, alias o user@host",
+    "connect": "Connetti",
+    "connecting": "Connessione in corso...",
+    "unknownKey": "Prima connessione a questo host. Confronta la chiave prima di accettarla:",
+    "acceptKey": "Accetta la chiave e connetti"
+  },
   "home": {
     "suggestions": "Suggerimenti",
     "greeting": "Come posso aiutarti?",
