@@ -8,6 +8,8 @@ use crate::db::session_store::{FileReadStamp, SessionDb};
 use crate::native_engine::tool_loop::EngineEvent;
 use tokio::sync::mpsc;
 
+mod structured;
+
 /// Text over this size needs offset/limit or allow_large.
 const MAX_TEXT_BYTES: usize = 256 * 1024;
 const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
@@ -39,6 +41,7 @@ pub fn definition() -> super::ToolDefinition {
         name: "Read".into(),
         description: concat!(
             "Read one or more files and return text with 1-based line numbers. For one file, pass file_path. ",
+            "For JSON/TOML/YAML/XML use select:[\"package.name\",\"items.0.id\"] instead of line ranges, also per files entry. The content string is JSON {values,missing}; this projection does not count as reading before edits. ",
             "For an audio and video overview, omit start_seconds, end_seconds and fps; set them for a closer look at a range. ",
             "For exact video text use Read with resolution=original, not shell or Python. For a brief flash or vanishing window use scan=true to check every frame locally. ",
             "To read multiple text files in one call, pass files as an array of {file_path, offset?, limit?, allow_large?, raw?, force?} entries (up to 20 files, do not combine with top-level file_path), e.g. {\"files\":[{\"file_path\":\"src/a.ts\"},{\"file_path\":\"src/b.ts\",\"offset\":1,\"limit\":120}]}. Text reads 2000 lines from line 1 by default; offset and limit select another range, and rendered output over 256 KiB is refused unless allow_large is true. ",
@@ -49,6 +52,7 @@ pub fn definition() -> super::ToolDefinition {
             "type": "object",
             "properties": {
                 "file_path": {"description": "Path to a single file; relative paths resolve against the working directory.", "type": "string"},
+                "select": structured::schema(),
                 "start_seconds": {"type":"number", "minimum":0},
                 "end_seconds": {"description":"Up to 60s except scans.","type":"number", "exclusiveMinimum":0},
                 "fps": {"description":"Up to 12 frames per page.","type":"number", "exclusiveMinimum":0, "maximum":5},
@@ -70,6 +74,7 @@ pub fn definition() -> super::ToolDefinition {
                         "type": "object",
                         "properties": {
                             "file_path": {"description": "Path to the file; relative paths resolve against the working directory.", "type": "string"},
+                            "select": structured::schema(),
                             "offset": {"description": "First line to return, 1-based (0 is treated as 1); defaults to 1.", "type": "integer", "minimum": 0},
                             "limit": {"description": "Maximum lines to return; defaults to 2000 and must be greater than 0.", "type": "integer", "exclusiveMinimum": 0},
                             "allow_large": {"description": "Allow text output over the 256 KiB limit for this entry.", "type": "boolean"},
@@ -397,6 +402,7 @@ fn executable_type(
 /// Resolves, authorizes and (for ordinary files) renders a Read exactly once.
 fn prepare_read(input: Value, cwd: &str, session: Option<&SessionDb>) -> Result<PreparedRead> {
     if input.get("files").is_some_and(|v| !v.is_null()) {
+        anyhow::ensure!(input.get("select").is_none(), "Set select per files entry");
         anyhow::ensure!(
             input.get("file_path").is_none_or(Value::is_null),
             "Provide either file_path or files, not both"
@@ -409,6 +415,10 @@ fn prepare_read(input: Value, cwd: &str, session: Option<&SessionDb>) -> Result<
 fn prepare_read_single(input: Value, cwd: &str, session: Option<&SessionDb>) -> Result<PreparedRead> {
     let path = match resolve_read_target(&input, cwd)? {
         ResolvedTarget::Bundled(bytes) => {
+            if input.get("select").is_some() {
+                let ext = extension_of(Path::new(input["file_path"].as_str().unwrap()));
+                return structured::render(&bytes, &ext, &input).map(PreparedRead::Done);
+            }
             return Ok(PreparedRead::Done(text(
                 std::str::from_utf8(&bytes)?,
                 &input,
@@ -428,6 +438,10 @@ fn prepare_read_single(input: Value, cwd: &str, session: Option<&SessionDb>) -> 
         })));
     }
     let extension = extension_of(&path);
+    if input.get("select").is_some() {
+        // Never fall back to full text, or grant an edit stamp for a projection.
+        return structured::read(&path, &extension, &input).map(PreparedRead::Done);
+    }
     let detected = crate::media::sniff_file(&path);
     if detected.is_some_and(|m| m.starts_with("audio/") || m.starts_with("video/")) {
         return Ok(PreparedRead::Media(path, input));
@@ -1792,6 +1806,95 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("not been read yet")
+    }
+
+    #[test]
+    fn structured_read_selects_only_requested_values_without_granting_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let session = test_session(dir.path());
+        for (file, text, select, expected) in [
+            (
+                "a.json",
+                r#"{"x.y":[null,2],"other":"hidden"}"#,
+                json!(["/x.y/0", "/x.y/1", "absent"]),
+                json!({"/x.y/0":null,"/x.y/1":2}),
+            ),
+            (
+                "a.toml",
+                "[package]\nname='cli'\nkey='hidden'",
+                json!(["package.name", "absent"]),
+                json!({"package.name":"cli"}),
+            ),
+            (
+                "a.yml",
+                "items:\n  - id: 42\nother: hidden",
+                json!(["items.0.id", "absent"]),
+                json!({"items.0.id":42}),
+            ),
+            (
+                "a.xml",
+                "<p><v>hidden</v><v id='3'>a &amp; b</v></p>",
+                json!(["p.v.1.@id", "p.v.1.#text", "absent"]),
+                json!({"p.v.1.@id":"3","p.v.1.#text":"a & b"}),
+            ),
+        ] {
+            let path = dir.path().join(file);
+            std::fs::write(&path, text).unwrap();
+            let out = execute_bound(
+                json!({"file_path":file,"select":select}),
+                cwd,
+                Some(&session),
+            )
+            .unwrap();
+            let value: Value = serde_json::from_str(out["content"].as_str().unwrap()).unwrap();
+            assert_eq!(value, json!({"values":expected,"missing":["absent"]}));
+            assert!(not_read(&session, &path));
+        }
+        let batch = execute(
+            json!({"files":[{"file_path":"a.json","select":["/x.y/1"]},
+            {"file_path":"a.toml","select":["package.name"]}]}),
+            cwd,
+        )
+        .unwrap();
+        let content = batch["content"].as_str().unwrap();
+        assert!(
+            content.contains("cli") && content.contains("/x.y/1") && !content.contains("hidden")
+        );
+    }
+
+    #[test]
+    fn structured_read_refuses_invalid_and_oversize_inputs_without_echoing_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        for (file, text) in [
+            ("x.toml", "key=hidden"),
+            ("x.txt", "hidden"),
+            ("x.xml", "<!DOCTYPE r [<!ENTITY x 'hidden'>]><r>&x;</r>"),
+        ] {
+            std::fs::write(dir.path().join(file), text).unwrap();
+            let err = execute(json!({"file_path":file,"select":["key"]}), cwd).unwrap_err();
+            assert!(!err.to_string().contains("hidden"));
+        }
+        std::fs::write(
+            dir.path().join("x.json"),
+            json!({"k":"YWJj".repeat(MAX_TEXT_BYTES / 4), "hex":"a".repeat(MAX_TEXT_BYTES)}).to_string(),
+        )
+        .unwrap();
+        for args in [
+            json!({"select":[]}),
+            json!({"select":["k"],"raw":true}),
+            json!({"select":["hex"]}),
+            json!({"select":["k"],"offset":1}),
+            json!({"select":["k"],"pages":"1"}),
+        ] {
+            let mut input = args;
+            input["file_path"] = json!("x.json");
+            assert!(execute(input, cwd).is_err());
+        }
+        let out = execute(json!({"file_path":"x.json","select":["k"]}), cwd).unwrap();
+        let content = out["content"].as_str().unwrap();
+        assert!(content.len() < 1024 && content.contains("base64 data omitted"));
     }
 
     #[tokio::test]

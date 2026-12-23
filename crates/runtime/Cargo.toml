@@ -77,6 +77,7 @@ tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 responses-ws = { package = "ferrum-anvil-tokio-tungstenite", version = "=0.30.0", default-features = false }
 responses-codec = { package = "ferrum-anvil-tungstenite", version = "=0.30.0", features = ["deflate"] }
 serde_yaml = "0.9"
+roxmltree = "0.21"
 unsafe-libyaml = "0.2"
 scraper = "0.24"
 deepseek-code-ocr-protocol = { path = "../ocr-protocol" }

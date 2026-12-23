@@ -2853,6 +2853,7 @@ dependencies = [
  "regex",
  "reqwest 0.12.28",
  "ring",
+ "roxmltree",
  "rusqlite",
  "rustix 1.1.4",
  "rustls",
@@ -8540,6 +8541,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f35ee2729c56bb610f6dba436bf78135f728b7373bdffae2ec815b2d3eb98cc3"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "roxmltree"
+version = "0.21.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1964b10c76125c36f8afe190065a4bf9a87bf324842c05701330bba9f1cacbb"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

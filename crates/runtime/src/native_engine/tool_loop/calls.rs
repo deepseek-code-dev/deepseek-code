@@ -974,8 +974,10 @@ impl ToolLoopExecutor {
             if tool_name == "Read" && tool_input.get("files").is_some_and(Value::is_array) {
                 if self.file_state.session.is_none() {
                     if let Some(entries) = value.get("files").and_then(Value::as_array) {
-                        for entry in entries {
-                            if entry["ok"].as_bool() == Some(true) {
+                        for (index, entry) in entries.iter().enumerate() {
+                            if entry["ok"].as_bool() == Some(true)
+                                && tool_input["files"][index].get("select").is_none()
+                            {
                                 if let Some(file_path) = entry["file_path"].as_str() {
                                     self.record_seen_file(file_path);
                                 }
@@ -987,7 +989,10 @@ impl ToolLoopExecutor {
                 .as_str()
                 .or_else(|| tool_input["notebook_path"].as_str())
             {
-                if tool_name == "Read" && self.file_state.session.is_none() {
+                if tool_name == "Read"
+                    && self.file_state.session.is_none()
+                    && tool_input.get("select").is_none()
+                {
                     self.record_seen_file(file_path);
                 }
                 if tool_name != "Read" {
