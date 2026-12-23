@@ -192,6 +192,47 @@ fn invalid_lifecycle_configuration_is_rejected_without_replacing_valid_settings(
 }
 
 #[tokio::test]
+async fn admission_and_idle_retirement_obey_configured_limits() {
+    let mut fixture = Fixture::new();
+    let limits = &mut Arc::get_mut(&mut fixture.runtime).unwrap().limits;
+    limits.max = 1;
+    limits.slots = tokio::sync::Semaphore::new(1);
+    limits.idle = Duration::from_millis(120);
+    limits.minimum_free = 0;
+    fixture.configure();
+    let occupied = fixture.runtime.limits.slots.acquire().await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), fixture.query(5))
+            .await
+            .is_err()
+    );
+    assert_eq!(fixture.spawns(), 0);
+    drop(occupied);
+    fixture.query(5).await.unwrap();
+    assert_eq!(fixture.runtime.pool.lock().await.len(), 1);
+    fixture.wait_event("exit").await;
+    assert!(fixture.runtime.pool.lock().await.is_empty());
+    fixture.assert_dead(fixture.pids()).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn memory_pressure_keeps_result_but_drops_idle_process() {
+    let mut fixture = Fixture::new();
+    Arc::get_mut(&mut fixture.runtime)
+        .unwrap()
+        .limits
+        .minimum_free = u64::MAX;
+    fixture.configure();
+    assert_eq!(
+        fixture.query(5).await.unwrap()["result"]["contents"],
+        "fixture"
+    );
+    assert!(fixture.runtime.pool.lock().await.is_empty());
+    fixture.assert_dead(fixture.pids()).await;
+}
+
+#[tokio::test]
 async fn startup_timeout_kills_tree_and_is_distinct_from_total_request_timeout() {
     let mut fixture = Fixture::new();
     fixture.config["startupTimeout"] = json!(500);

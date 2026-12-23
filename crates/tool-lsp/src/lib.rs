@@ -4,18 +4,23 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock, Weak,
+    },
     time::{Duration, Instant},
 };
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
-const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_SERVERS: usize = 8;
+mod health;
 #[cfg(test)]
 mod lifecycle_tests;
+mod limits;
+mod output;
 mod process;
 pub mod servers;
 mod session;
+mod stderr;
 #[cfg(test)]
 mod tests;
 pub use session::{execute, project_summary};
@@ -38,6 +43,7 @@ impl std::error::Error for Disconnected {}
 
 struct Server {
     child: tokio::process::Child,
+    stderr: stderr::Stderr,
     _process_tree: crate::process::ProcessTree,
     writer: tokio::process::ChildStdin,
     reader: BufReader<tokio::process::ChildStdout>,
@@ -47,6 +53,16 @@ struct Server {
 }
 
 type Pool = HashMap<String, (Instant, Server)>;
+
+// Active requests own the subprocess outside the idle pool. Store only a weak
+// observation, so cancellation cannot strand a PID or keep a process alive.
+struct Activity {
+    root: std::path::PathBuf,
+    command: String,
+    pid: u32,
+    indexing: Arc<AtomicBool>,
+}
+
 #[derive(Default)]
 struct WorkspaceConfiguration {
     generation: u64,
@@ -54,6 +70,8 @@ struct WorkspaceConfiguration {
 }
 #[derive(Default)]
 struct Runtime {
+    limits: limits::Limits,
+    active: std::sync::Mutex<Vec<Weak<Activity>>>,
     pool: tokio::sync::Mutex<Pool>,
     configurations: std::sync::Mutex<HashMap<String, WorkspaceConfiguration>>,
     recovery: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<u64>>>>,
@@ -246,16 +264,29 @@ pub async fn status(workspace: &str) -> Result<Value> {
     let mut active = Vec::new();
     let mut pool = pool().lock().await;
     pool.retain(|key, _| current_generation(runtime(), key));
+    let busy = runtime()
+        .active
+        .lock()
+        .map_err(|_| anyhow::anyhow!("LSP activity lock poisoned"))?;
+    for activity in busy
+        .iter()
+        .filter_map(Weak::upgrade)
+        .filter(|a| a.root == root)
+    {
+        active.push(json!({"command": activity.command, "pid":activity.pid, "state":"busy", "idle_seconds":0,
+            "indexing":activity.indexing.load(Ordering::Relaxed),"memory_bytes":limits::memory_bytes(activity.pid)}));
+    }
     for (key, (last_used, server)) in pool.iter_mut() {
         let key: Value = serde_json::from_str(key)?;
         if key["root"] != json!(root) {
             continue;
         }
         let exited = server.child.try_wait()?.is_some();
-        active.push(json!({"command":key["server"],"pid":server.child.id(),"state":if exited {"exited"} else {"ready"},"documents":server.documents.len(),"idle_seconds":last_used.elapsed().as_secs()}));
+        let pid = server.child.id();
+        active.push(json!({"command":key["server"],"pid":pid,"state":if exited {"exited"} else {"ready"},"documents":server.documents.len(),"idle_seconds":last_used.elapsed().as_secs(),"indexing":server.state.indexing(),"memory_bytes":pid.and_then(limits::memory_bytes)}));
     }
     Ok(
-        json!({"configured":configured,"servers":active,"idle_timeout_seconds":IDLE_TIMEOUT.as_secs()}),
+        json!({"configured":configured,"servers":active,"idle_timeout_seconds":runtime().limits.idle.as_secs(),"max_servers":runtime().limits.max,"low_memory":runtime().limits.low_memory()}),
     )
 }
 
@@ -341,6 +372,7 @@ async fn shutdown_in(runtime: &Arc<Runtime>) {
 /// Best-effort feedback only from a previously approved, running server which
 /// already owns this document. Never starts a process or opens unrelated files.
 pub async fn passive_feedback(cwd: &str, file: &str) -> Option<Value> {
+    let _slot = runtime().limits.slots.try_acquire().ok()?;
     // Most file operations have no LSP session. Avoid even reading the file then.
     if pool().try_lock().ok()?.is_empty() {
         return None;
@@ -356,7 +388,7 @@ pub async fn passive_feedback(cwd: &str, file: &str) -> Option<Value> {
             let identity: Value = serde_json::from_str(key).ok()?;
             (current_generation(runtime(), key)
                 && identity["root"] == json!(root)
-                && used.elapsed() < IDLE_TIMEOUT
+                && used.elapsed() < runtime().limits.idle
                 && server.documents.contains_key(&uri))
             .then(|| key.clone())
         })?;
@@ -444,7 +476,11 @@ async fn recycle(runtime: Arc<Runtime>, key: String, server: Server) {
         if !current_generation(&runtime, &key) {
             return;
         }
-        let old = if pool.len() >= MAX_SERVERS {
+        if runtime.limits.low_memory() {
+            pool.clear();
+            return;
+        }
+        let old = if pool.len() >= runtime.limits.max {
             let oldest = pool
                 .iter()
                 .min_by_key(|(_, (time, _))| *time)
@@ -466,7 +502,25 @@ async fn recycle(runtime: Arc<Runtime>, key: String, server: Server) {
         server.shutdown().await;
     }
     tokio::spawn(async move {
-        tokio::time::sleep(IDLE_TIMEOUT).await;
+        let deadline = tokio::time::Instant::now() + runtime.limits.idle;
+        loop {
+            tokio::time::sleep_until(
+                deadline.min(tokio::time::Instant::now() + Duration::from_secs(5)),
+            )
+            .await;
+            if tokio::time::Instant::now() >= deadline || runtime.limits.low_memory() {
+                break;
+            }
+            if !runtime
+                .pool
+                .lock()
+                .await
+                .get(&key)
+                .is_some_and(|(time, _)| *time == inserted)
+            {
+                return;
+            }
+        }
         let expired = {
             let mut pool = runtime.pool.lock().await;
             if pool.get(&key).is_some_and(|(time, _)| *time == inserted) {
@@ -483,6 +537,9 @@ async fn recycle(runtime: Arc<Runtime>, key: String, server: Server) {
 
 #[derive(Default)]
 struct ClientState {
+    progress: std::collections::HashSet<String>,
+    observed_indexing: Arc<AtomicBool>,
+    busy: bool,
     pending_frame: Vec<u8>,
     reported_diagnostics: HashMap<String, Value>,
     diagnostics: std::collections::HashMap<String, Value>,
@@ -492,12 +549,35 @@ struct ClientState {
 }
 
 impl ClientState {
+    fn indexing(&self) -> bool {
+        self.busy || !self.progress.is_empty()
+    }
+
     async fn handle(
         &mut self,
         writer: &mut (impl AsyncWrite + Unpin),
         message: &Value,
     ) -> Result<()> {
         let method = message["method"].as_str().unwrap_or("");
+        let params = &message["params"];
+        if method == "$/progress" && !params["token"].is_null() {
+            let token = params["token"].to_string();
+            match params["value"]["kind"].as_str() {
+                Some("begin" | "report") if self.progress.len() < 128 && token.len() <= 512 => {
+                    self.progress.insert(token);
+                }
+                Some("end") => {
+                    self.progress.remove(&token);
+                }
+                _ => {}
+            }
+        } else if method == "experimental/serverStatus" {
+            if let Some(quiescent) = params["quiescent"].as_bool() {
+                self.busy = !quiescent;
+            }
+        }
+        self.observed_indexing
+            .store(self.indexing(), Ordering::Relaxed);
         if method == "textDocument/publishDiagnostics" {
             if let Some(uri) = message["params"]["uri"].as_str() {
                 if let Some(current_version) = self.document_versions.get(uri) {
@@ -609,6 +689,18 @@ async fn receive_buffered(
     }
 }
 
+#[derive(Debug)]
+struct ProtocolError {
+    code: i64,
+    message: String,
+}
+impl std::fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Language server error {}: {}", self.code, self.message)
+    }
+}
+impl std::error::Error for ProtocolError {}
+
 async fn response(
     reader: &mut (impl AsyncBufRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
@@ -623,7 +715,16 @@ async fn response(
         }
         if message["id"] == id {
             if let Some(error) = message.get("error") {
-                bail!("Language server error: {error}");
+                return Err(ProtocolError {
+                    code: error["code"].as_i64().unwrap_or(0),
+                    message: error["message"]
+                        .as_str()
+                        .unwrap_or("Request failed")
+                        .chars()
+                        .take(512)
+                        .collect(),
+                }
+                .into());
             }
             return Ok(message.get("result").cloned().unwrap_or(Value::Null));
         }

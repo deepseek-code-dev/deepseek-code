@@ -1,4 +1,3 @@
-
 use super::*;
 
 // Passive feedback deliberately skips busy pool locks and waits only a few
@@ -190,6 +189,129 @@ process.stdin.on('data',chunk=>{buffer=Buffer.concat([buffer,chunk]);while(true)
  }
 }});
 "#;
+
+#[tokio::test]
+async fn content_modified_retries_once_resyncs_and_preserves_pool_and_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    std::fs::write(dir.path().join("sample.ts"), "old").unwrap();
+    let script = SERVER.replace("if(m.method==='exit')", r#"
+    if(m.method==='textDocument/definition') {
+      if (!global.attempt) {
+        global.attempt=1;
+        fs.writeFileSync('sample.ts','changed');
+        send({method:'$/progress',params:{token:7,value:{kind:'begin',title:'Indexing'}}});
+        send({id:m.id,error:{code:-32801,message:'ContentModified'}});continue;
+      }
+      if (global.attempt++===1) {send({id:m.id,result:[]});continue;}
+      send({method:'$/progress',params:{token:7,value:{kind:'end'}}});
+      send({id:m.id,result:[{uri,range:{start:{line:0,character:1},end:{line:0,character:2}}}]});continue;
+    }
+    if(m.method==='textDocument/references') {send({id:m.id,error:{code:-32801,message:'changed again'}});continue;}
+    if(m.method==='textDocument/hover') {send({id:m.id,error:{code:-32800,message:'cancelled'}});continue;}
+    if(m.method==='exit')"#);
+    let mut input = json!({"filePath":"sample.ts","server":"node","args":["-e",script],"operation":"goToDefinition","line":1,"character":1});
+    let first = execute(input.clone(), cwd).await.unwrap();
+    assert_eq!(first["result"], json!([]));
+    assert_eq!(first["indexing"], true);
+    assert_eq!(first["complete"], false);
+    let snapshot = status(cwd).await.unwrap();
+    assert_eq!(snapshot["servers"][0]["indexing"], true);
+    assert!(snapshot["servers"][0]["pid"].is_number());
+    for (op, code) in [("findReferences", "-32801"), ("hover", "-32800")] {
+        input["operation"] = json!(op);
+        assert!(execute(input.clone(), cwd)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains(code));
+    }
+    input["operation"] = json!("goToDefinition");
+    let done = execute(input.clone(), cwd).await.unwrap();
+    assert_eq!(done["complete"], true);
+    assert_eq!(done["position_base"], 1);
+    assert_eq!(done["result"][0]["character"], 2);
+    input["raw"] = json!(true);
+    input["reuse"] = json!(false);
+    let raw = execute(input, cwd).await.unwrap();
+    assert_eq!(raw["position_base"], 0);
+    assert_eq!(raw["result"][0]["range"]["start"]["character"], 1);
+    let log = std::fs::read_to_string(dir.path().join("protocol.jsonl")).unwrap();
+    assert_eq!(log.matches("\"method\":\"initialize\"").count(), 1);
+    assert_eq!(log.matches("textDocument/references").count(), 2);
+    assert_eq!(log.matches("textDocument/didChange").count(), 2);
+    assert!(log.contains("\"text\":\"changed\""));
+}
+
+#[tokio::test]
+async fn status_observes_busy_pid_without_exposing_launch_options_or_stale_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    std::fs::write(dir.path().join("sample.ts"), "sample").unwrap();
+    let script = SERVER.replace(
+        "if(m.method==='exit')",
+        r#"
+    if(m.method==='textDocument/hover') {
+        send({method:'experimental/serverStatus',params:{quiescent:false}});continue;
+    }
+    if(m.method==='exit')"#,
+    );
+    let input = json!({"path":"sample.ts","operation":"hover","server":"node","args":["-e",script],"env":{"EXAMPLE":"hidden-marker"}});
+    let workspace = cwd.to_owned();
+    let task = tokio::spawn(async move { execute(input, &workspace).await });
+    let snapshot = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let snapshot = status(cwd).await.unwrap();
+            if snapshot["servers"][0]["indexing"] == true {
+                break snapshot;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(snapshot["servers"][0]["state"], "busy");
+    assert!(!snapshot.to_string().contains("hidden-marker"));
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(status(cwd).await.unwrap()["servers"], json!([]));
+}
+
+#[tokio::test]
+async fn retry_does_not_reset_deadline_and_init_stderr_is_sanitized() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    std::fs::write(dir.path().join("sample.ts"), "test").unwrap();
+    let script = SERVER.replace(
+        "if(m.method==='exit')",
+        r#"
+    if(m.method==='textDocument/hover') {
+        setTimeout(()=>send({id:m.id,error:{code:-32801,message:'retry'}}),650);continue;
+    }
+    if(m.method==='exit')"#,
+    );
+    let mut input = json!({"path":"sample.ts","server":"node","args":["-e",script],"operation":"hover","timeout_secs":1});
+    let err = execute(input.clone(), cwd).await.unwrap_err();
+    assert!(err.to_string().contains("total timeout_secs"), "{err}");
+    input["args"] = json!([
+        "-e",
+        "console.error('unknown binary rust-analyzer hidden-marker');process.exit(1)"
+    ]);
+    let err = execute(input, cwd).await.unwrap_err().to_string();
+    assert!(
+        err.contains("rustup shim") && !err.contains("hidden-marker"),
+        "{err}"
+    );
+}
+
+#[test]
+fn rust_defaults_avoid_compilation_but_allow_reload() {
+    let options = servers::initialization_options(servers::by_id("rust").unwrap()).unwrap();
+    assert_eq!(options["cargo"]["buildScripts"]["enable"], false);
+    assert_eq!(options["cargo"]["autoreload"], true);
+    assert_eq!(options["procMacro"]["enable"], false);
+    assert_eq!(options["checkOnSave"], false);
+}
 
 async fn fixture(operation: &str) -> (Value, Vec<Value>) {
     let dir = tempfile::tempdir().unwrap();

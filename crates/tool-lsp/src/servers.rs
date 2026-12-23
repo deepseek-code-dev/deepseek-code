@@ -296,6 +296,13 @@ fn npm_packages(language: &Language) -> Option<&'static [&'static str]> {
 
 /// Initialization options a server needs to start, if any.
 pub fn initialization_options(language: &Language) -> Option<Value> {
+    if language.id == "rust" {
+        return Some(json!({
+            "cargo":{"buildScripts":{"enable":false},"autoreload":true},
+            "checkOnSave":false,
+            "procMacro":{"enable":false}
+        }));
+    }
     if language.id != "vue" {
         return None;
     }
@@ -433,15 +440,15 @@ pub fn project_summary(workspace: &Path, configured: &[Value]) -> Option<String>
                     .then(|| server["command"].as_str())
                     .flatten()
             });
-            let ready = match plugin {
+            let found = match plugin {
                 Some(command) => {
                     Path::new(command).is_file() || resolve_command(command, workspace).is_some()
                 }
                 None => locate(language, workspace).is_some(),
             };
             let command = plugin.unwrap_or(language.command);
-            if ready {
-                format!("{} ready ({command})", language.name)
+            if found {
+                format!("{} found ({command}, not yet verified)", language.name)
             } else if plugin.is_none() && can_install(language) {
                 format!(
                     "{} missing, install with `{}`",
@@ -510,12 +517,36 @@ pub fn status(workspace: &Path) -> Vec<Value> {
                 "extensions": language.extensions.iter().map(|(extension, _)| format!(".{extension}")).collect::<Vec<_>>(),
                 "server": language.command,
                 "installed": launch.is_some(),
+                "health": if launch.is_some() { "found" } else { "missing" },
+                "detail": null,
                 "path": launch.map(|launch| launch.command.to_string_lossy().into_owned()),
                 "install": if can_install(language) { format!("/lsp install {}", language.id) } else { install_hint(language) },
                 "hint": install_hint(language),
             })
         })
         .collect()
+}
+
+/// Explicit status checks may probe rust-analyzer. Other commands can have
+/// side effects or start a full server on --version; leave those as found.
+pub async fn health(workspace: &Path) -> Vec<Value> {
+    let mut rows = status(workspace);
+    for row in &mut rows {
+        if row["id"] != "rust" {
+            continue;
+        }
+        if let Some(path) = row["path"].as_str() {
+            match crate::health::rust_version(Path::new(path), workspace).await {
+                Ok(()) => row["health"] = json!("ready"),
+                Err(error) => {
+                    row["health"] = json!("broken");
+                    row["detail"] = json!(error.to_string());
+                    row["installed"] = json!(false);
+                }
+            }
+        }
+    }
+    rows
 }
 
 async fn run(
@@ -530,31 +561,25 @@ async fn run(
     for (key, value) in envs {
         command.env(key, value);
     }
-    let output = command
-        .output()
-        .await
+    let mut child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
         .with_context(|| format!("Cannot run {}", program.display()))?;
-    if !output.status.success() {
+    let mut stderr =
+        crate::stderr::Stderr::drain(child.stderr.take().context("Missing installer stderr")?);
+    let mut stdout =
+        crate::stderr::Stderr::drain(child.stdout.take().context("Missing installer stdout")?);
+    let status = child.wait().await?;
+    if !status.success() {
         // Some tools (python -m venv) report failures on stdout.
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let text = if stderr.trim().is_empty() {
-            stdout
-        } else {
-            stderr
-        };
-        let tail: Vec<&str> = text
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .rev()
-            .take(8)
-            .collect();
-        bail!(
-            "{} failed ({}):\n{}",
-            program.display(),
-            output.status,
-            tail.into_iter().rev().collect::<Vec<_>>().join("\n")
-        );
+        let detail = stderr
+            .detail()
+            .await
+            .or(stdout.detail().await)
+            .unwrap_or("No diagnostic output.");
+        bail!("{} failed ({status}): {detail}", program.display());
     }
     Ok(())
 }

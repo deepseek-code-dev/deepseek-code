@@ -1,5 +1,24 @@
-
 use super::*;
+
+#[tokio::test]
+async fn installer_errors_do_not_echo_secrets() {
+    let error = run(
+        Path::new("node"),
+        &[
+            "-e",
+            "console.log('permission denied private-marker'); process.exitCode=1",
+        ],
+        &[],
+        &|_| {},
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("Permission denied") && !error.contains("private-marker"),
+        "{error}"
+    );
+}
 
 #[test]
 fn extensions_map_to_languages_and_ids_accept_aliases() {

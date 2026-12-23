@@ -35,15 +35,113 @@ pub(super) async fn execute(mut input: Value, cwd: &str) -> Result<Value> {
         .await
 }
 
-/// The reference CLI's schema. Execution still accepts this runtime's legacy
-/// fields (path, server, args, settings, …) from older transcripts and agents.
+const OPERATIONS: &[&str] = &[
+    "goToDefinition",
+    "findReferences",
+    "hover",
+    "documentSymbol",
+    "workspaceSymbol",
+    "goToImplementation",
+    "prepareCallHierarchy",
+    "incomingCalls",
+    "outgoingCalls",
+    "diagnostics",
+];
+const POSITION_OPTIONAL: &[&str] = &["documentSymbol", "workspaceSymbol", "diagnostics"];
+
+/// Nested calls must not pass private server launch or legacy replay fields.
+pub(crate) fn validate_public_input(input: &Value) -> Result<()> {
+    use anyhow::ensure;
+    let object = input.as_object().context("Expected LSP argument object")?;
+    for key in object.keys() {
+        ensure!(
+            matches!(
+                key.as_str(),
+                "operation" | "filePath" | "line" | "character" | "query" | "pythonEnv" | "raw"
+            ),
+            "Unknown LSP argument: {key}"
+        );
+    }
+    let op = input["operation"]
+        .as_str()
+        .context("LSP operation is required")?;
+    ensure!(OPERATIONS.contains(&op), "Unknown LSP operation");
+    for key in ["filePath", "pythonEnv"] {
+        if key == "filePath" || object.contains_key(key) {
+            ensure!(
+                input[key].as_str().is_some_and(
+                    |path| !path.trim().is_empty() && !path.contains(['\0', '\r', '\n'])
+                ),
+                "Invalid LSP {key}"
+            );
+        }
+    }
+    ensure!(
+        input.get("query").is_none_or(Value::is_string),
+        "query must be a string"
+    );
+    ensure!(
+        input.get("raw").is_none_or(Value::is_boolean),
+        "raw must be boolean"
+    );
+    for key in ["line", "character"] {
+        if !POSITION_OPTIONAL.contains(&op) || object.contains_key(key) {
+            ensure!(
+                input[key]
+                    .as_u64()
+                    .is_some_and(|v| (1..=u32::MAX as u64).contains(&v)),
+                "{key} must be a positive integer"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Legacy fields remain available for replay, not in the public schema.
 pub(super) fn definition() -> super::ToolDefinition {
-    super::ToolDefinition { summary: Some("Ask a language server for definitions, references or diagnostics about a file".into()), name:"LSP".into(), description:"Ask a language server about `filePath`. `goToDefinition` finds a declaration, `findReferences` lists uses, `hover` returns documentation or types, `documentSymbol` lists the file's symbols, and `workspaceSymbol` searches the workspace by `query`. `goToImplementation` finds implementations, `prepareCallHierarchy` returns the call-hierarchy item at the position, and `incomingCalls`/`outgoingCalls` list its callers or callees. The server is inferred from the file extension. `dcl lsp` in Bash shows which servers are installed, and `dcl lsp install LANGUAGE --yes` installs a missing one; no restart is needed. Starting a server needs execution approval, and the default timeout is 30 seconds.".into(), input_schema:json!({"type":"object","properties":{
-        "operation":{"description":"LSP operation to perform, using the names listed in the description.","type":"string","enum":["goToDefinition","findReferences","hover","documentSymbol","workspaceSymbol","goToImplementation","prepareCallHierarchy","incomingCalls","outgoingCalls"]},
-        "filePath":{"description":"Path to the file to query; relative paths resolve against the working directory.","type":"string"},
-        "line":{"description":"Line number, counted from 1.","type":"integer","exclusiveMinimum":0},
-        "character":{"description":"Character offset on the line, counted from 1.","type":"integer","exclusiveMinimum":0},
-        "query":{"description":"Text to match in `workspaceSymbol`; an empty query usually finds nothing.","type":"string"},
-        "pythonEnv":{"description":"Python only: virtual environment directory with the project's packages. Found automatically; set it when a result says the choice is unclear.","type":"string"}
-    },"required":["operation","filePath","line","character"],"additionalProperties":false}) }
+    super::ToolDefinition {
+        summary: Some("Ask a language server for definitions, references or diagnostics about a file".into()),
+        name:"LSP".into(),
+        description:"Query a file's language server for definitions, references, implementations, hover, symbols, diagnostics or call hierarchy. Supply 1-based line and UTF-16 character except for documentSymbol, workspaceSymbol (use query) and diagnostics. Locations are 1-based unless raw:true. When complete:false indexing is still in progress; retry before treating empty results as definitive. The file extension selects the server. Run dcl lsp to check availability and dcl lsp install LANGUAGE --yes to install. Starting a server needs execution approval. Default timeout: 30 seconds.".into(),
+        input_schema:json!({"type":"object","properties":{
+            "operation":{"type":"string","enum":OPERATIONS},
+            "filePath":{"description":"Path relative to the working directory or absolute.","type":"string","minLength":1},
+            "line":{"type":"integer","minimum":1,"maximum":u32::MAX},
+            "character":{"type":"integer","minimum":1,"maximum":u32::MAX},
+            "query":{"description":"Text to match in workspaceSymbol.","type":"string"},
+            "raw":{"description":"Return the original protocol result with 0-based positions.","type":"boolean"},
+            "pythonEnv":{"description":"Python virtual environment when automatic selection is ambiguous.","type":"string","minLength":1}
+        },"required":["operation","filePath"],"if":{"properties":{"operation":{"enum":POSITION_OPTIONAL}}},"else":{"required":["line","character"]},"additionalProperties":false})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn public_lsp_inputs_exclude_process_options_and_validate_positions() {
+        let schema = definition().input_schema;
+        for op in OPERATIONS {
+            let mut input = json!({"operation":op,"filePath":"a.rs","raw":true});
+            let optional = POSITION_OPTIONAL.contains(op);
+            assert_eq!(validate_public_input(&input).is_ok(), optional);
+            assert_eq!(jsonschema::is_valid(&schema, &input), optional);
+            input["line"] = json!(1);
+            input["character"] = json!(1);
+            validate_public_input(&input).unwrap();
+            for (key, value) in [
+                ("line", json!(0)),
+                ("character", json!(-1)),
+                ("raw", json!(1)),
+                ("server", json!("node")),
+                ("args", json!([])),
+                ("env", json!({})),
+                ("path", json!("private")),
+            ] {
+                let mut invalid = input.clone();
+                invalid[key] = value;
+                assert!(validate_public_input(&invalid).is_err(), "{invalid}");
+            }
+        }
+    }
 }

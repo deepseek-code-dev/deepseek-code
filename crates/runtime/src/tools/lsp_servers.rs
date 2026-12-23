@@ -39,6 +39,12 @@ pub fn status(workspace: &Path) -> Vec<Value> {
     INSTALL_DIR.sync_scope(install_dir().ok(), || servers::status(workspace))
 }
 
+pub async fn health(workspace: &Path) -> Vec<Value> {
+    INSTALL_DIR
+        .scope(install_dir().ok(), servers::health(workspace))
+        .await
+}
+
 pub async fn install(language: &Language, progress: &(dyn Fn(&str) + Sync)) -> Result<Launch> {
     INSTALL_DIR
         .scope(Some(install_dir()?), servers::install(language, progress))

@@ -161,14 +161,6 @@ pub(super) async fn session(runtime: &Arc<Runtime>, input: Value, cwd: &str) -> 
         cwd,
     )?)
     .canonicalize()?;
-    if tokio::fs::metadata(&path).await?.len() > 8 * 1024 * 1024 {
-        bail!("LSP document exceeds 8 MiB");
-    }
-    let bytes = tokio::fs::read(&path).await?;
-    if bytes.len() > 8 * 1024 * 1024 {
-        bail!("LSP document exceeds 8 MiB");
-    }
-    let text = String::from_utf8(bytes).context("LSP document must be UTF-8")?;
     let uri =
         reqwest::Url::from_file_path(&path).map_err(|_| anyhow::anyhow!("Invalid document URI"))?;
     let root = std::path::Path::new(cwd).canonicalize()?;
@@ -201,13 +193,34 @@ pub(super) async fn session(runtime: &Arc<Runtime>, input: Value, cwd: &str) -> 
         .or_default()
         .clone();
     let mut failures = recovery.lock().await;
+    let _slot = runtime.limits.slots.acquire().await?;
+    let mut text = read_document(&path).await?;
     if !current_generation(runtime, &key) {
         bail!("LSP configuration changed before this request started; retry the request");
     }
     let cached = {
         let mut pool = runtime.pool.lock().await;
-        pool.retain(|key, _| current_generation(runtime, key));
-        pool.remove(&key).map(|(_, server)| server)
+        pool.retain(|key, (time, _)| {
+            current_generation(runtime, key) && time.elapsed() < runtime.limits.idle
+        });
+        let cached = pool.remove(&key).map(|(_, server)| server);
+        // Reserve capacity for active requests before spawning, not merely
+        // when they return to the idle pool.
+        let remaining = if runtime.limits.low_memory() {
+            0
+        } else {
+            runtime.limits.slots.available_permits()
+        };
+        while pool.len() > remaining {
+            if let Some(oldest) = pool
+                .iter()
+                .min_by_key(|(_, (time, _))| *time)
+                .map(|(k, _)| k.clone())
+            {
+                pool.remove(&oldest);
+            }
+        }
+        cached
     };
     let (_, max_restarts) = lifecycle_options(&input)?;
     let mut server = match cached {
@@ -221,68 +234,50 @@ pub(super) async fn session(runtime: &Arc<Runtime>, input: Value, cwd: &str) -> 
         }
         _ => start_with_recovery(&input, &root, &root_uri, &mut failures, max_restarts).await?,
     };
-    let result=async {
-        let Server { writer, reader, state, capabilities, documents, .. } = &mut server;
-        let mut hash=std::collections::hash_map::DefaultHasher::new();
-        text.hash(&mut hash);
-        let hash=hash.finish();
-        match documents.get(uri.as_str()).copied() {
-            Some((previous,version)) if previous != hash => {
-                state.diagnostics.remove(uri.as_str());
-                state.document_versions.insert(uri.to_string(),version+1);
-                send(writer,&json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":uri.as_str(),"version":version+1},"contentChanges":[{"text":text}]}})).await?;
-                documents.insert(uri.to_string(),(hash,version+1));
-            }
-            None => {
-                if documents.len()>=64 {
-                    if let Some(old)=documents.keys().next().cloned() {
-                        send(writer,&json!({"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":old}}})).await?;
-                        documents.remove(&old);
-                        state.diagnostics.remove(&old);
-                        state.reported_diagnostics.remove(&old);
-                        state.document_versions.remove(&old);
-                    }
-                }
-                state.document_versions.insert(uri.to_string(),1);
-                send(writer,&json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri.as_str(),"languageId":input["language_id"].as_str().context("language_id is required")?,"version":1,"text":text}}})).await?;
-                documents.insert(uri.to_string(),(hash,1));
-            }
-            _ => {}
+    let activity = Arc::new(Activity {
+        root,
+        command: executable.to_owned(),
+        pid: server.child.id().context("Missing server PID")?,
+        indexing: server.state.observed_indexing.clone(),
+    });
+    {
+        let mut busy = runtime
+            .active
+            .lock()
+            .map_err(|_| anyhow::anyhow!("LSP activity lock poisoned"))?;
+        busy.retain(|item| item.strong_count() != 0);
+        busy.push(Arc::downgrade(&activity));
+    }
+    let mut retry = false;
+    let result = loop {
+        let result = query(&mut server, &input, method, &uri, &text, retry).await;
+        if !retry
+            && result
+                .as_ref()
+                .err()
+                .and_then(|e| e.downcast_ref::<ProtocolError>())
+                .is_some_and(|e| e.code == -32801)
+        {
+            // ContentModified: reread and force a new document version even
+            // when the bytes are unchanged, within the original deadline.
+            retry = true;
+            text = read_document(&path).await?;
+            continue;
         }
-        let mut params=json!({"textDocument":{"uri":uri.as_str()}});
-        if !matches!(method,"textDocument/documentSymbol"|"textDocument/diagnostic"|"workspace/symbol") { params["position"]=json!({"line":input["line"],"character":input["character"]}); }
-        if method=="textDocument/references" { params["context"]=json!({"includeDeclaration":input.get("include_declaration").and_then(Value::as_bool).unwrap_or(true)}); }
-        if method=="workspace/symbol" { params=json!({"query":input.get("query").and_then(Value::as_str).unwrap_or("")}); }
-        let mut value;
-        if method=="textDocument/diagnostic" && !capabilities.get("diagnosticProvider").is_some_and(|value| value.is_object() || value == &Value::Bool(true)) {
-            // Older servers publish diagnostics asynchronously rather than implement pull diagnostics.
-            loop {
-                if let Some(items) = state.diagnostics.get(uri.as_str()).cloned() {
-                    value=json!({"kind":"full","items":items});
-                    break;
-                }
-                let message=receive_buffered(reader, &mut state.pending_frame).await?;
-                state.handle(writer,&message).await?;
-            }
-        } else {
-            send(writer,&json!({"jsonrpc":"2.0","id":2,"method":method,"params":params})).await?;
-            value=response(reader,writer,2,state).await?;
-        }
-        if matches!(input["operation"].as_str(),Some("incomingCalls"|"outgoingCalls")) {
-            let mut calls=Vec::new();
-            let items = value.as_array().cloned().unwrap_or_default();
-            let calls_method=if input["operation"]=="incomingCalls" { "callHierarchy/incomingCalls" } else { "callHierarchy/outgoingCalls" };
-            for (index,item) in items.into_iter().enumerate() {
-                let id=10+index as u64;
-                send(writer,&json!({"jsonrpc":"2.0","id":id,"method":calls_method,"params":{"item":item}})).await?;
-                let result=response(reader,writer,id,state).await?;
-                if let Some(results)=result.as_array() { calls.extend(results.iter().cloned()); }
-            }
-            value=Value::Array(calls);
-        }
-        Ok::<_,anyhow::Error>(json!({"path":path,"operation":input["operation"],"result":value}))
-    }.await;
-    if result.is_ok() && input.get("reuse").and_then(Value::as_bool).unwrap_or(true) {
+        break result;
+    };
+    let result = result.map(|mut value| {
+        let raw = input["raw"].as_bool().unwrap_or(input.get("filePath").is_none() || input.get("action").is_some());
+        if !raw { output::compact(&mut value); }
+        let indexing = server.state.indexing();
+        json!({"path":path,"operation":input["operation"],"result":value,"position_base":if raw {0} else {1},"position_encoding":"utf-16","indexing":indexing,"complete":!indexing})
+    });
+    drop(activity);
+    let reusable = result
+        .as_ref()
+        .err()
+        .is_none_or(|err| err.is::<ProtocolError>());
+    if reusable && input.get("reuse").and_then(Value::as_bool).unwrap_or(true) {
         recycle(runtime.clone(), key, server).await;
     } else {
         if result
@@ -292,10 +287,137 @@ pub(super) async fn session(runtime: &Arc<Runtime>, input: Value, cwd: &str) -> 
             || (result.is_err() && server.child.try_wait()?.is_some())
         {
             *failures = failures.saturating_add(1);
+            if let Some(detail) = server.stderr.detail().await {
+                return result.map_err(|err| {
+                    err.context(format!("Language server disconnected; stderr: {detail}"))
+                });
+            }
         }
         server.shutdown().await;
     }
     result
+}
+
+async fn read_document(path: &std::path::Path) -> Result<String> {
+    use tokio::io::AsyncReadExt;
+    const MAX: u64 = 8 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    tokio::fs::File::open(path)
+        .await?
+        .take(MAX + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() > MAX as usize {
+        bail!("LSP document exceeds 8 MiB");
+    }
+    String::from_utf8(bytes).context("LSP document must be UTF-8")
+}
+
+async fn query(
+    server: &mut Server,
+    input: &Value,
+    method: &str,
+    uri: &reqwest::Url,
+    text: &str,
+    retry: bool,
+) -> Result<Value> {
+    let Server {
+        writer,
+        reader,
+        state,
+        capabilities,
+        documents,
+        ..
+    } = server;
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hash);
+    let hash = hash.finish();
+    match documents.get(uri.as_str()).copied() {
+        Some((previous, version)) if retry || previous != hash => {
+            state.diagnostics.remove(uri.as_str());
+            state.document_versions.insert(uri.to_string(), version + 1);
+            send(writer,&json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":uri.as_str(),"version":version+1},"contentChanges":[{"text":text}]}})).await?;
+            documents.insert(uri.to_string(), (hash, version + 1));
+        }
+        None => {
+            if documents.len() >= 64 {
+                if let Some(old) = documents.keys().next().cloned() {
+                    send(writer,&json!({"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":old}}})).await?;
+                    documents.remove(&old);
+                    state.diagnostics.remove(&old);
+                    state.reported_diagnostics.remove(&old);
+                    state.document_versions.remove(&old);
+                }
+            }
+            state.document_versions.insert(uri.to_string(), 1);
+            send(writer,&json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri.as_str(),"languageId":input["language_id"].as_str().context("language_id is required")?,"version":1,"text":text}}})).await?;
+            documents.insert(uri.to_string(), (hash, 1));
+        }
+        _ => {}
+    }
+    let mut params = json!({"textDocument":{"uri":uri.as_str()}});
+    if !matches!(
+        method,
+        "textDocument/documentSymbol" | "textDocument/diagnostic" | "workspace/symbol"
+    ) {
+        params["position"] = json!({"line":input["line"],"character":input["character"]});
+    }
+    if method == "textDocument/references" {
+        params["context"] = json!({"includeDeclaration":input.get("include_declaration").and_then(Value::as_bool).unwrap_or(true)});
+    }
+    if method == "workspace/symbol" {
+        params = json!({"query":input.get("query").and_then(Value::as_str).unwrap_or("")});
+    }
+    let mut value;
+    if method == "textDocument/diagnostic"
+        && !capabilities
+            .get("diagnosticProvider")
+            .is_some_and(|value| value.is_object() || value == &Value::Bool(true))
+    {
+        // Older servers publish diagnostics asynchronously rather than implement pull diagnostics.
+        loop {
+            if let Some(items) = state.diagnostics.get(uri.as_str()).cloned() {
+                value = json!({"kind":"full","items":items});
+                break;
+            }
+            let message = receive_buffered(reader, &mut state.pending_frame).await?;
+            state.handle(writer, &message).await?;
+        }
+    } else {
+        let id = if retry { 3 } else { 2 };
+        send(
+            writer,
+            &json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
+        )
+        .await?;
+        value = response(reader, writer, id, state).await?;
+    }
+    if matches!(
+        input["operation"].as_str(),
+        Some("incomingCalls" | "outgoingCalls")
+    ) {
+        let mut calls = Vec::new();
+        let items = value.as_array().cloned().unwrap_or_default();
+        let calls_method = if input["operation"] == "incomingCalls" {
+            "callHierarchy/incomingCalls"
+        } else {
+            "callHierarchy/outgoingCalls"
+        };
+        for (index, item) in items.into_iter().enumerate() {
+            let id = 10 + index as u64;
+            send(
+                writer,
+                &json!({"jsonrpc":"2.0","id":id,"method":calls_method,"params":{"item":item}}),
+            )
+            .await?;
+            let result = response(reader, writer, id, state).await?;
+            if let Some(results) = result.as_array() {
+                calls.extend(results.iter().cloned());
+            }
+        }
+        value = Value::Array(calls);
+    }
+    Ok(value)
 }
 
 async fn start_with_recovery(
@@ -376,7 +498,7 @@ async fn start_server(
         .current_dir(&root)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(0x08000000);
@@ -401,6 +523,7 @@ async fn start_server(
         child.id().context("Missing language server process ID")?,
     )?;
     let mut writer = child.stdin.take().context("Missing server stdin")?;
+    let mut stderr = stderr::Stderr::drain(child.stderr.take().context("Missing server stderr")?);
     let mut reader = BufReader::new(child.stdout.take().context("Missing server stdout")?);
     let mut state = ClientState {
         settings: input.get("settings").cloned().unwrap_or(json!({})),
@@ -408,7 +531,7 @@ async fn start_server(
         ..Default::default()
     };
     let initialize = async {
-        send(&mut writer,&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":std::process::id(),"rootUri":root_uri.as_str(),"clientInfo":{"name":"deepseek-code"},"initializationOptions":input.get("initialization_options").cloned().unwrap_or(json!({})),"capabilities":{"general":{"positionEncodings":["utf-16"]},"textDocument":{"diagnostic":{},"documentSymbol":{"hierarchicalDocumentSymbolSupport":true},"hover":{"contentFormat":["markdown","plaintext"]},"callHierarchy":{}},"workspace":{"applyEdit":false,"configuration":true,"workspaceFolders":true}},"workspaceFolders":state.workspace_folders}})).await?;
+        send(&mut writer,&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":std::process::id(),"rootUri":root_uri.as_str(),"clientInfo":{"name":"deepseek-code"},"initializationOptions":input.get("initialization_options").cloned().unwrap_or(json!({})),"capabilities":{"window":{"workDoneProgress":true},"experimental":{"serverStatusNotification":true},"general":{"positionEncodings":["utf-16"]},"textDocument":{"diagnostic":{},"documentSymbol":{"hierarchicalDocumentSymbolSupport":true},"hover":{"contentFormat":["markdown","plaintext"]},"callHierarchy":{}},"workspace":{"applyEdit":false,"configuration":true,"workspaceFolders":true}},"workspaceFolders":state.workspace_folders}})).await?;
         let initialized = response(&mut reader, &mut writer, 1, &mut state).await?;
         if let Some(encoding) = initialized["capabilities"]["positionEncoding"].as_str() {
             if encoding != "utf-16" {
@@ -430,14 +553,25 @@ async fn start_server(
                     "Language server initialization timed out after {}ms (startupTimeout)",
                     timeout.as_millis()
                 )
-            })??
+            })?
     } else {
-        initialize.await?
+        initialize.await
+    };
+    let initialized = match initialized {
+        Ok(value) => value,
+        Err(err) => {
+            if let Some(detail) = stderr.detail().await {
+                let context = format!("{err}; stderr: {detail}");
+                return Err(err.context(context));
+            }
+            return Err(err);
+        }
     };
     send(&mut writer,&json!({"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":state.settings}})).await?;
 
     Ok(Server {
         child,
+        stderr,
         _process_tree: process_tree,
         writer,
         reader,
