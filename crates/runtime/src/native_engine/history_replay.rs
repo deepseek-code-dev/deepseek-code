@@ -1716,6 +1716,19 @@ impl ToolLoopExecutor {
                 .wire_rows;
             persisted_len = prefix.len();
             let refreshed_rows = values(&prefix)?;
+            // Without an assistant segment, the loop's pre-reminder length also
+            // counts tool exchanges that flush_replay_segment cannot save. Only
+            // replace the matching shard prefix, keeping those exchanges live.
+            let durable_len = if explicit.is_none()
+                && self.parent_message_id.is_none()
+                && !gate.first_iteration()
+                && persisted_len < durable_len
+                && rows[..durable_len].starts_with(&refreshed_rows)
+            {
+                persisted_len
+            } else {
+                durable_len
+            };
             // An explicit request can carry a window that the durable shard does
             // not contain (for example a replayed conversation). Compact that
             // in-flight window instead of rewriting the stored history.

@@ -350,12 +350,21 @@ async fn oversized_required_item_keeps_the_original_window() -> anyhow::Result<(
 #[tokio::test]
 async fn leased_history_keeps_unsaved_results_across_local_compaction_cooldown(
 ) -> anyhow::Result<()> {
+    check_leased_results(true).await
+}
+
+#[tokio::test]
+async fn leased_history_keeps_unsaved_results_during_light_compression() -> anyhow::Result<()> {
+    check_leased_results(false).await
+}
+
+async fn check_leased_results(expect_deferral: bool) -> anyhow::Result<()> {
     use deepseek_code_core::db::session_store::settings::{Preferences, PREFERENCES};
     use deepseek_code_core::native_engine::request_context::ContextUsage;
     use deepseek_code_core::native_engine::tool_loop::EngineEvent;
     use deepseek_code_core::services::customization::{self, Customization, ToolLoading};
 
-    let mut f = Fixture::new(128_000).await;
+    let mut f = Fixture::new(256_000).await;
     let mut config = Customization::default();
     for name in ["TaskCreate", "TaskList"] {
         config.tool_loading.insert(
@@ -368,7 +377,11 @@ async fn leased_history_keeps_unsaved_results_across_local_compaction_cooldown(
     }
     customization::save(&f.paths.data_dir, &config, &[])?;
     f.provider.api_format = serde_json::from_value(json!("anthropic"))?;
-    f.append("user", "Investigate the builds");
+    // Leave enough history to reach the local summary tier even with a large tool catalog.
+    f.append(
+        "user",
+        &format!("Investigate the builds. {}", "word ".repeat(20_000)),
+    );
     let msg = f.store.append(&f.id, "assistant", "")?;
     // The summary reads the model's copy of each failure, which is shorter than
     // the stored output, so enough failures are needed to exceed its budget.
@@ -424,8 +437,18 @@ async fn leased_history_keeps_unsaved_results_across_local_compaction_cooldown(
         .estimated_input_tokens
         .expect("measurable ordinary request");
     let reserve = usage.sent_output_reserve.expect("Anthropic max_tokens");
-    // Leave input room for the four small live results as well as the output reserve.
-    f.provider.models[0].context_window = Some(u32::try_from(input + 2_048 + reserve)?);
+    // The local tiers use history alone against 90% of the window, whereas
+    // the hard limit includes the system prompt, tools and output reserve.
+    let history = usage.history.estimated_tokens;
+    let minimum = input + 2_048 + reserve;
+    let window = if expect_deferral {
+        minimum
+    } else {
+        // 65% of the window falls between 70% and 75% of the safe limit.
+        history * 100 / 65
+    };
+    assert!(window >= minimum, "history={history}, input={input}");
+    f.provider.models[0].context_window = Some(u32::try_from(window)?);
 
     // Make four calls so request five crosses the retry boundary with a live
     // suffix. None of these steps has an assistant segment to flush.
@@ -463,17 +486,23 @@ async fn leased_history_keeps_unsaved_results_across_local_compaction_cooldown(
         .engine()
         .send_message_with_lease(request, true, lease)
         .await?;
-    let mut deferred = false;
+    let mut notices = Vec::new();
     while let Some(event) = events.recv().await {
         match event {
             EngineEvent::Error(message) => panic!("{message}"),
-            EngineEvent::CompactionNotice(message) => {
-                deferred |= message.contains("Required summary evidence exceeds")
-            }
+            EngineEvent::CompactionNotice(message) => notices.push(message),
+            EngineEvent::CompactionCompleted(_) => panic!("unexpected compaction boundary"),
             _ => {}
         }
     }
-    assert!(deferred);
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|s| s.contains("Required summary evidence exceeds"))
+            .count(),
+        usize::from(expect_deferral),
+        "history={history}, input={input}, window={window}, notices={notices:?}"
+    );
     let tasks = deepseek_code_core::tools::tasks::execute_for_session(
         "TaskList",
         json!({}),
@@ -487,20 +516,36 @@ async fn leased_history_keeps_unsaved_results_across_local_compaction_cooldown(
     {
         let requests = live_requests.lock().unwrap();
         assert_eq!(requests.len(), 5);
+        if !expect_deferral {
+            let first = ContextUsage::from_body("anthropic-messages", &requests[0], None, 0);
+            assert!(
+                first.history.estimated_tokens < history,
+                "expected light compression"
+            );
+        }
         for (step, request) in requests.iter().enumerate().skip(1) {
-            let results: Vec<_> = request["messages"]
+            let blocks = request["messages"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .flat_map(|m| m["content"].as_array().into_iter().flatten())
+                .flat_map(|m| m["content"].as_array().into_iter().flatten());
+            let calls: Vec<_> = blocks
+                .clone()
+                .filter(|b| b["type"] == "tool_use")
+                .filter_map(|b| b["id"].as_str())
+                .filter(|id| id.starts_with("live-"))
+                .collect();
+            let results: Vec<_> = blocks
                 .filter(|b| {
                     b["type"] == "tool_result"
                         && b["tool_use_id"].as_str().unwrap().starts_with("live-")
                 })
                 .collect();
-            assert_eq!(results.len(), step);
+            assert_eq!(calls.len(), step, "request {}", step + 1);
+            assert_eq!(results.len(), step, "request {}", step + 1);
             for (n, result) in results.iter().enumerate() {
-                assert_eq!(result["tool_use_id"], format!("live-{n}"));
+                assert_eq!(calls[n], format!("live-{n}"));
+                assert_eq!(result["tool_use_id"], calls[n]);
                 assert!(result["content"].to_string().contains(id));
             }
         }
