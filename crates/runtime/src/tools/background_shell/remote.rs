@@ -105,6 +105,14 @@ impl RemoteShell {
         Start: FnOnce([std::fs::File; 2]) -> Running + Send + 'static,
         Running: Future<Output = Result<Value>> + Send + 'static,
     {
+        if BATCH_ENTRY.try_with(|_| ()).is_ok() {
+            // Keep the same cancellation semantics as an unmanaged local
+            // entry. Dropping the RPC stops the command on the host.
+            let logs = [tempfile::tempfile()?, tempfile::tempfile()?];
+            return tokio::time::timeout(self.timeout, start(logs))
+                .await
+                .context("Remote Bash batch entry timed out")?;
+        }
         let (root, session, id) = managed_session_context()
             .context("Commands on a remote host need an engine session")?;
         let limit = (self.background && self.explicit).then_some(self.timeout);
@@ -150,6 +158,14 @@ impl RemoteShell {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn bash_commands_remote_timeout_drops_rpc_without_backgrounding() {
+        let shell = RemoteShell::take(&mut json!({"command":"pwd","timeout":5})).unwrap();
+        let run = shell.run(|_| std::future::pending());
+        let err = BATCH_ENTRY.scope((), run).await.unwrap_err();
+        assert!(err.to_string().contains("timed out"));
+    }
 
     #[test]
     fn output_is_sent_once_and_again_after_a_reconnect() {

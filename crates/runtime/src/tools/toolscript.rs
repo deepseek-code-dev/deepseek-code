@@ -22,7 +22,7 @@ that can perform pure JS / data-processing tasks or orchestrate real tools with 
 (`existsSync`, `readFileSync`, `readdirSync`, `statSync`).\n\
 - No `npm` or external `node_modules`. For interactive input use top-level Bash with interaction and TaskInput outside the script.\n\
 - Await shortcuts with the tool's native argument object, e.g. `await tools.lsp({operation:'hover', filePath:'a.ts', line:1, character:1})`. \
-Shorthands: `tools.bash(command)`, `tools.read(path, {limit:20})`, `tools.glob(pattern)`, `tools.grep(pattern, {path})`, \
+Shorthands: `tools.bash(command)`, `tools.bash([{command:'pwd'},{command:'ls',cwd:'src'}])` (independent commands; check each results[i].ok), `tools.read(path, {limit:20})`, `tools.glob(pattern)`, `tools.grep(pattern, {path})`, \
 `tools.write(path, content)`, `tools.edit(path, oldText, newText)`, `tools.apply_patch(patch)` (alias `tools.apply_path`). \
 Use `tools.mcp('server','tool',args)` or `tools.mcp('mcp__server__tool',args)`, `tools.agent({description,prompt})` (foreground only, no forks).\n\
 - Discover shortcuts with `await tools.list()` (name, shortcut, loaded, nested); `await tools.has('SQLite')` tests nested availability, not approval. `return await tools.schema('SQLite')` gives native input JSON Schema or null. Discovery, LSP, MCP, Agent and messaging need the owning session. On-demand shortcuts need no ToolLoad, including via tools.call; they do not load tools for later model requests.\n\

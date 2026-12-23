@@ -2,6 +2,18 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn bash_commands_mask_inputs_echoes_and_hook_context() {
+    let mut input =
+        json!({"commands":[{"command":"echo hello"},{"command":"const pw = 'fixturePass';"}]});
+    let mut output =
+        json!({"results":[{"stdout":"fixturePass"},{"hook_context":"fixturePass"}]}).to_string();
+    completed(&mut input, &mut output);
+    assert!(!input.to_string().contains("fixturePass"));
+    assert!(!output.contains("fixturePass"));
+    assert_eq!(input["commands"][0]["command"], "echo hello");
+}
+
+#[test]
 fn login_outputs_are_masked_even_without_command_history() {
     for (raw, expected) in [
         (

@@ -31,6 +31,9 @@ tokio::task_local! { pub(super) static CONTEXT: Option<(PathBuf, String)>; }
 // The UI can inspect concurrent commands independently. The marker contains an
 // opaque call ID, never a path supplied by the provider.
 tokio::task_local! { pub(crate) static FOREGROUND_CALL: String; }
+// A commands entry cannot become an independently managed background task.
+// Keep CONTEXT intact for environment, policy and session-scoped tools.
+tokio::task_local! { pub(crate) static BATCH_ENTRY: (); }
 
 /// A shell task's log directory: its task ID, or the directory of a
 /// foreground call that was moved to the background.
@@ -1087,6 +1090,9 @@ enum Reason {
 /// Managed foreground session context `(data_root, session_id, uuid)` when running
 /// inside an owning UUID engine session.
 pub(super) fn managed_session_context() -> Option<(PathBuf, String, uuid::Uuid)> {
+    if BATCH_ENTRY.try_with(|_| ()).is_ok() {
+        return None;
+    }
     CONTEXT
         .try_with(Clone::clone)
         .ok()

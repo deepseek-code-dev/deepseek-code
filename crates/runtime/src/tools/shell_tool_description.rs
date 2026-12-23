@@ -11,7 +11,9 @@ use std::sync::Mutex;
 
 const BASH_DESCRIPTION: &str = "Run a command in a new process; exports do not persist. Foreground calls normally keep their directory; do not repeat a leading `cd`. Explicit background tasks default to the workspace root, not the foreground cwd. For nested projects, set `cwd` per call without changing the saved directory.
 
-For local files use `Read`, `Grep`, and `Glob` in parallel; for chained file searches use `rg` if available, never recursive `grep`. Combine dependent steps with `&&` and independent checks with `;` or `&&` in one compound command. Batch independent reads in parallel; fix all errors before re-running.
+Use `command` with `&&` (stop on failure) or `;` (continue) for sequential steps. For independent work use `commands:[{command:'git status'},{command:'npm test',cwd:'ui'}]` instead. Up to 8 entries, checked individually, bounded parallel execution, ordered results with ok, exit_code and duration_ms. Only description, shell, timeout and force may accompany commands. Each entry starts in its own cwd or the same saved directory and cannot change the next call's directory. Timeouts stop the command, no background or interactive runs.
+
+For local files use `Read`, `Grep`, and `Glob` in parallel; for chained file searches use `rg` if available, never recursive `grep`. Batch independent reads in parallel; fix all errors before re-running.
 
 Background tasks and timed-out managed foreground commands wake you on completion. Never poll with foreground `sleep` loops or repeated TaskGet calls; continue other work or end your turn. Read the `<output-file>` in `<task-notification>`. During managed background work a foreground `sleep` wait is refused. Unmanaged foreground timeouts stop the process tree.
 

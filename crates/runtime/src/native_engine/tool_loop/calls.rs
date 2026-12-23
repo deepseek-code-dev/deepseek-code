@@ -6,7 +6,7 @@ use std::time::Instant;
 #[derive(Clone, Copy)]
 pub(in crate::native_engine) struct BodyTime {
     started_at_ms: i64,
-    elapsed: Duration,
+    pub(super) elapsed: Duration,
 }
 
 impl BodyTime {
@@ -195,6 +195,21 @@ impl ToolLoopExecutor {
             }
             return results;
         }
+        let results = self.run_parallel_calls(calls, false).await;
+        if let Some(guard) = turn_cwd_guard {
+            guard.commit();
+        }
+        results.into_iter().map(|(result, _)| result).collect()
+    }
+
+    /// A Bash commands list has a single outer history event. Its entries go
+    /// through the same admission and hooks as separate calls, but report
+    /// their individual body durations in the result instead of extra events.
+    pub(super) async fn run_parallel_calls(
+        &mut self,
+        calls: &[PendingToolCall],
+        bash_list: bool,
+    ) -> Vec<((Value, String, bool), BodyTime)> {
         let mut prepared = Vec::with_capacity(calls.len());
         for call in calls {
             prepared.push(
@@ -207,6 +222,9 @@ impl ToolLoopExecutor {
                 .await,
             );
         }
+        let serial = bash_list
+            && (self.sandbox_may_ask()
+                || prepared.iter().any(|p| matches!(&p.step, CallStep::Builtin(input, _) if self.can_bridge_files("Bash", input))));
         let cwd = self.get_workspace_cwd();
         let mut pending = Vec::with_capacity(calls.len());
         let executor = &*self;
@@ -215,11 +233,23 @@ impl ToolLoopExecutor {
                 let CallStep::Builtin(input, approved) = &prepared.step else {
                     return None;
                 };
+                if serial {
+                    return None;
+                }
+                if bash_list {
+                    if let Err(error) = executor.ensure_permission_continuation() {
+                        return Some((Err(error), BodyTime::none()));
+                    }
+                }
                 Some(timed(executor.run_builtin(&call.name, input, &call.id, cwd, *approved)).await)
             });
         }
         let runs: Vec<_> = futures::stream::iter(pending)
-            .buffered(max_tool_concurrency())
+            .buffered(if bash_list {
+                max_tool_concurrency().min(4)
+            } else {
+                max_tool_concurrency()
+            })
             .collect()
             .await;
         let mut results = Vec::with_capacity(calls.len());
@@ -231,16 +261,25 @@ impl ToolLoopExecutor {
                         self.finish_builtin(&call.name, &input, &call.id, result);
                     ((input, output, failed), elapsed)
                 }
-                (CallStep::Builtin(_, _), None) => unreachable!("every prepared builtin ran"),
+                (CallStep::Builtin(input, approved), None) => {
+                    debug_assert!(serial);
+                    match self.ensure_permission_continuation() {
+                        Ok(()) => {
+                            self.run_prepared_builtin(&call.name, &input, &call.id, approved)
+                                .await
+                        }
+                        Err(error) => ((input, error.to_string(), true), BodyTime::none()),
+                    }
+                }
             };
-            self.emit_tool_body_duration(&call.id, elapsed).await;
-            results.push(
+            if !bash_list {
+                self.emit_tool_body_duration(&call.id, elapsed).await;
+            }
+            results.push((
                 self.complete_tool_call_with(&call.name, &call.id, prepared.pre_contexts, ran)
                     .await,
-            );
-        }
-        if let Some(guard) = turn_cwd_guard {
-            guard.commit();
+                elapsed,
+            ));
         }
         results
     }
@@ -521,6 +560,16 @@ impl ToolLoopExecutor {
         }
         if self.pending_plan_reset.is_some() {
             return finished(input.clone(), "Tool skipped: the user cleared planning context. Request it again from the approved implementation context.".into());
+        }
+        if name == "Bash" && input.get("commands").is_some() {
+            let (result, inline_duration) = timed(Box::pin(self.bash_commands(input, id))).await;
+            return PreparedCall {
+                pre_contexts: None,
+                step: CallStep::Finished(result.unwrap_or_else(|e| {
+                    (input.clone(), format!("Invalid Bash commands: {e:#}"), true)
+                })),
+                inline_duration,
+            };
         }
         use crate::services::tool_hooks::HookEvent;
         let Some(hooks) = self.hooks.clone() else {

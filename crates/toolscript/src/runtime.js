@@ -618,12 +618,14 @@
   }
 
   const applyPatch = shortcut('ApplyPatch', 'patch');
+  const bash = shortcut('Bash', 'command');
   const tools = Object.freeze({
     call: callTool,
     list: () => invoke('ToolScriptCatalog', { operation: 'list' }),
     has: name => invoke('ToolScriptCatalog', { operation: 'has', name }),
     schema: name => invoke('ToolScriptCatalog', { operation: 'schema', name }),
-    bash: shortcut('Bash', 'command'),
+    bash: (input, options) => Array.isArray(input)
+      ? invoke('Bash', { ...options, commands: input }) : bash(input, options),
     read: shortcut('Read', 'file_path'),
     write: (input, content) => invoke('Write', typeof input === 'string'
       ? { file_path: input, content } : input),

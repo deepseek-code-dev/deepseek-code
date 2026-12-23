@@ -294,6 +294,20 @@ pub(super) fn batch_label(
 
 /// `Bash(ls -la)` for previewable inputs, otherwise the tool name.
 pub fn label(name: &str, input: &Value, workspace: Option<&std::path::Path>) -> String {
+    if name == "Bash" {
+        if let Some(commands) = input["commands"].as_array() {
+            let title = input["description"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| commands.first()?.get("command")?.as_str())
+                .unwrap_or("");
+            return format!(
+                "Bash({} commands · {})",
+                commands.len(),
+                printable(&super::progress::single_line(title))
+            );
+        }
+    }
     if lsp::matches(name) {
         return lsp::label(input, workspace);
     }
@@ -515,6 +529,49 @@ pub fn result_text(output: &str) -> String {
 }
 
 fn preview_text(name: &str, input: &Value, output: &str) -> String {
+    if name == "Bash" && input["commands"].is_array() {
+        if let Ok(value) =
+            serde_json::from_str::<Value>(output.strip_prefix("Error: ").unwrap_or(output))
+        {
+            if let Some(rows) = value["results"].as_array() {
+                let mut lines = Vec::new();
+                let mut bodies = Vec::new();
+                for (i, row) in rows.iter().enumerate() {
+                    let entry = &input["commands"][i];
+                    let command = entry["command"].as_str().unwrap_or("?");
+                    let code = row["exit_code"]
+                        .as_i64()
+                        .map(|n| format!("exit {n}"))
+                        .unwrap_or_else(|| {
+                            if row["ok"] == true {
+                                "ok".into()
+                            } else {
+                                "error".into()
+                            }
+                        });
+                    let cwd = entry["cwd"]
+                        .as_str()
+                        .map(|s| format!(" [{s}]"))
+                        .unwrap_or_default();
+                    lines.push(format!(
+                        "#{} {code} · {} ms{cwd}  {}",
+                        i + 1,
+                        row["duration_ms"],
+                        super::progress::single_line(command)
+                    ));
+                    let body = raw_result_text(
+                        &row.to_string(),
+                        (input["force"] != true).then_some(command),
+                    );
+                    if !body.is_empty() {
+                        bodies.push(format!("#{} {body}", i + 1));
+                    }
+                }
+                lines.extend(bodies);
+                return plain_terminal_text(&lines.join("\n"));
+            }
+        }
+    }
     if name == "Bash" && input["force"] != true {
         return plain_terminal_text(&raw_result_text(output, input["command"].as_str()));
     }
@@ -2225,6 +2282,24 @@ mod tests {
             r#"Web Search("aa", "bb", +2 more)"#
         );
         assert!(text(&expanded("WebSearch", &many, "ok", false, None))[0].contains(r#""cc", "dd""#));
+    }
+
+    #[test]
+    fn bash_commands_preview_shows_each_exit_and_duration_before_stdout() {
+        let input = json!({"commands":[{"command":"pwd","cwd":"ui"},{"command":"exit 7"}]});
+        let out = json!({"results":[{"stdout":"path","ok":true,"exit_code":0,"duration_ms":5},
+            {"stderr":"failure","ok":false,"exit_code":7,"duration_ms":10}]})
+        .to_string();
+        assert!(label("Bash", &input, None).contains("2 commands"));
+        let preview = preview_text("Bash", &input, &out);
+        assert!(
+            preview.starts_with("#1 exit 0 · 5 ms [ui]  pwd\n#2 exit 7 · 10 ms  exit 7"),
+            "{preview}"
+        );
+        assert!(
+            preview.contains("path") && preview.contains("failure"),
+            "{preview}"
+        );
     }
 
     #[test]

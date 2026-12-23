@@ -357,6 +357,62 @@ async fn serial_tool_durations_exclude_earlier_calls_on_both_protocols() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn bash_commands_overlap_in_separate_directories_and_keep_failed_rows() {
+    crate::config::OrchestrationConfig::init_global().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut engine = executor(root.path());
+    std::fs::create_dir(root.path().join("sub")).unwrap();
+    let args = json!({"shell":"bash","commands":[
+        {"cwd":"sub", "command":"touch a; for i in {1..150}; do if test -e ../b; then pwd; exit 0; fi; sleep .02; done; exit 6"},
+        {"command":"touch b; for i in {1..150}; do if test -e sub/a; then cd sub; exit 7; fi; sleep .02; done; exit 6"},
+        {"cwd":"absent","command":"touch never"}
+    ]});
+    let (_, out, failed) = engine.execute_tool_call("Bash", &args, "group").await;
+    assert!(!failed, "{out}");
+    let value: Value = serde_json::from_str(&out).unwrap();
+    let rows = &value["results"];
+    assert_eq!(value["failed"], 2, "{value}");
+    assert!(rows[0]["stdout"]
+        .as_str()
+        .unwrap()
+        .trim_end()
+        .ends_with("/sub"));
+    assert_eq!(rows[1]["exit_code"], 7, "{value}");
+    assert!(rows[2]["error"].is_string());
+    assert!(rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|v| v["duration_ms"].is_number()));
+    assert!(!root.path().join("never").exists());
+    assert_eq!(engine.shell_result_cwd(), root.path().to_string_lossy());
+}
+
+#[tokio::test]
+async fn bash_commands_check_all_shapes_first_and_enforce_per_item_policy() {
+    crate::config::OrchestrationConfig::init_global().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut engine = executor(root.path());
+    for input in [
+        json!({"commands":[]}),
+        json!({"command":"touch never","commands":[{"command":"pwd"}]}),
+        json!({"commands":[{"command":"touch never"},{"command":"ls","detach":true}]}),
+        json!({"commands":[{"command":"touch never"}],"run_in_background":true}),
+    ] {
+        let (_, _, failed) = engine.execute_tool_call("Bash", &input, "invalid").await;
+        assert!(failed, "{input}");
+    }
+    engine.read_only_shell = true;
+    let input = json!({"commands":[{"command":"pwd"},{"command":"touch never"}]});
+    let (_, out, _) = engine.execute_tool_call("Bash", &input, "policy").await;
+    let value: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(value["results"][0]["ok"], true, "{out}");
+    assert_eq!(value["results"][1]["ok"], false, "{out}");
+    assert!(!root.path().join("never").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn a_batch_runs_together_with_hooks_and_ordered_results() {
     crate::config::OrchestrationConfig::init_global().unwrap();
     let temp = tempfile::tempdir().unwrap();

@@ -101,6 +101,21 @@ impl ToolLoopExecutor {
         if let Some(reason) = self.remote_refusal(tool_name) {
             return CallStep::Finished((tool_input.clone(), reason, true));
         }
+        // A hook or approval rewrite must not turn an approved single entry
+        // into another batch, a managed task, or a persistent directory change.
+        if tool_name == "Bash"
+            && (tool_input.get("commands").is_some()
+                || (crate::tools::background_shell::BATCH_ENTRY
+                    .try_with(|_| ())
+                    .is_ok()
+                    && !bash_batch::valid_entry(tool_input)))
+        {
+            return CallStep::Finished((
+                tool_input.clone(),
+                "Invalid rewritten Bash batch entry".into(),
+                true,
+            ));
+        }
         // Recheck hook/approval rewrites, including recursive dispatch after a
         // confirmation. Legacy server overrides are not part of either bridge.
         let nested = toolscript_bridge::is_hosted_call(tool_name);

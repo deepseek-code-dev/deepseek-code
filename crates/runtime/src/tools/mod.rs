@@ -309,6 +309,17 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {
                     "command": { "description": "Supply the script in the syntax of the selected shell.", "type": "string" },
+                    "commands": {
+                        "description": "Independent foreground commands in parallel. Entries use an optional one-off cwd. Results stay in input order. Use command instead for sequential work.",
+                        "type": "array", "minItems": 1, "maxItems": 8,
+                        "items": {
+                            "type": "object", "required": ["command"], "additionalProperties": false,
+                            "properties": {
+                                "command": {"type":"string", "minLength":1},
+                                "cwd": {"type":"string", "minLength":1}
+                            }
+                        }
+                    },
                     "cwd": { "description": "Start only this call in an existing authorized directory (absolute or relative to the workspace root). Does not read or update the saved foreground directory.", "type": "string", "minLength": 1 },
                     "force": { "description": "Skip search, test and incremental diff folding (e.g. for full review). Capture and preview limits still apply; read the saved output for omitted bytes.", "type": "boolean" },
                     "timeout": { "description": "Allow 1–600000 ms for a foreground wait (default 120000 ms; uploads and downloads move to the background after 30000 ms) or 1–86400000 ms for a background run (unlimited by default).", "type": "number", "minimum": 1, "maximum": 86400000 },
@@ -321,7 +332,7 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
                     "dangerouslyDisableSandbox": { "description": "Request execution outside the configured sandbox if policy allows it (default false).", "type": "boolean" },
                     "shell": { "description": bash_tool.shell_parameter(), "type": "string" }
                 },
-                "required": ["command"],
+                "oneOf": [{"required":["command"]}, {"required":["commands"]}],
                 "additionalProperties": false
             }),
         },

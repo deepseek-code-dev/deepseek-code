@@ -49,6 +49,7 @@ mod diff_compact;
 #[path = "read_compact.rs"]
 mod read_compact;
 mod output_coverage;
+mod bash_batch;
 mod builtins;
 mod calls;
 mod catalog;

@@ -249,6 +249,27 @@ fn shortcuts_forward_native_arguments_and_count_each_call_once() {
 }
 
 #[test]
+fn bash_commands_forward_options_and_preserve_object_form() {
+    let handler = Arc::new(RecordingHandler::new(Mode::Echo));
+    let (engine, handler) = build_engine(handler, default_limits());
+    let source = r#"
+        const commands = [{command:'pwd'}, {command:'ls',cwd:'src'}];
+        await tools.bash(commands, {timeout:1000});
+        await tools.bash({commands,timeout:1000});
+    "#;
+    block_on(engine.run(source, &json!(null), &Cancellation::new())).unwrap();
+    let records = handler.records();
+    assert_eq!(records.len(), 2);
+    for record in records {
+        assert_eq!(record.name, "Bash");
+        assert_eq!(
+            record.args,
+            json!({"commands":[{"command":"pwd"},{"command":"ls","cwd":"src"}],"timeout":1000})
+        );
+    }
+}
+
+#[test]
 fn shortcuts_discover_and_forward_deferred_tools() {
     let (engine, handler) = build_engine(
         Arc::new(RecordingHandler::new(Mode::Echo)),

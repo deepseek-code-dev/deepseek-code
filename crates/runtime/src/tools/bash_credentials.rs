@@ -267,6 +267,11 @@ fn redact(text: &str, literals: &mut Vec<String>) -> Option<String> {
 
 fn fields(value: &mut Value, keys: &[&str], literals: &mut Vec<String>) -> bool {
     let mut changed = false;
+    if let Some(commands) = value.get_mut("commands").and_then(Value::as_array_mut) {
+        for command in commands {
+            changed |= fields(command, keys, literals);
+        }
+    }
     for key in keys {
         if let Some(Value::String(text)) = value.get_mut(*key) {
             if let Some(safe) = redact(text, literals) {
@@ -350,6 +355,7 @@ fn output(raw: &mut String, literals: &mut Vec<String>) {
                     "subject",
                     "description",
                     "file_tool_results",
+                    "results",
                 ]
                 .iter()
                 .any(|key| v.get(*key).is_some())
@@ -380,6 +386,7 @@ fn shell_fields(value: &mut Value, literals: &mut Vec<String>) -> bool {
             "stderr",
             "error",
             "message",
+            "hook_context",
             "command",
             "description",
             "subject",
@@ -388,6 +395,11 @@ fn shell_fields(value: &mut Value, literals: &mut Vec<String>) -> bool {
     );
     if let Some(receipts) = value.get_mut("file_tool_results") {
         changed |= receipt_text(receipts, literals);
+    }
+    if let Some(rows) = value.get_mut("results").and_then(Value::as_array_mut) {
+        for row in rows {
+            changed |= shell_fields(row, literals);
+        }
     }
     changed
 }
