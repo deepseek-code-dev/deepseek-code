@@ -27,6 +27,75 @@ static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
+// Node prints inspected arrays with single quotes, double quotes or backticks.
+// Require a login marker, not just two strings, and keep the account visible.
+static LOGIN: LazyLock<Regex> = LazyLock::new(|| {
+    let string = r#"(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)"#;
+    let password_type = r#"\btype['"]?\s*:\s*['"]?password\b['"]?"#;
+    let value = r#"\bvalue['"]?\s*:\s*"#;
+    Regex::new(&format!(
+        r#"(?ix)
+        (?:
+            (?:\b(?:filled|login|credentials)['"]?\s*[:,=]?|
+               \[\s*\w+\s*,\s*(?:password|passwd|pass|pwd|pw)\s*\]\s*=)\s*\[\s*{string}\s*,\s*|
+            \[\s*['"][^\s'"@]+@[^\s'"@]+['"]\s*,\s*|
+            {password_type}[^{{}}]*?{value}|
+            (?P<assignment>\b(?:password|passwd|pass|pwd|pw)['"]?\s*[:=]\s*)|
+            \b(?:fill|set|type|setValue)\(\s*(?:['"](?:password|passwd)['"]|\w*inputs?\s*\[1\])\s*,\s*|
+            \b\w*inputs?\s*\[1\]\.value\s*=\s*
+        )(?P<value>{string})|
+        {value}(?P<reversed>{string})[^{{}}]*?{password_type}"#
+    ))
+    .unwrap()
+});
+
+// A bare code=, key=, port or test count is not an authentication factor.
+static OTP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"(?i)(?:\b(?:email[ _-]?code|verification[ _-]?code|otp)\b|验证码)['"]?[ \t]*"#,
+        r#"(?:key[ \t]*=[ \t]*['"]?(?P<key>[^\s,'";]+)['"]?[, \t]+code[ \t]*)?"#,
+        r#"[:=：][ \t]*['"]?(?P<value>[0-9]{4,8})\b"#,
+    ))
+    .unwrap()
+});
+
+fn remember(literals: &mut Vec<String>, inner: &str) {
+    if (6..=512).contains(&inner.len()) && literals.len() < 64 && !inner.contains(MASK) {
+        literals.push(inner.to_owned());
+    }
+}
+
+fn login_values(text: &str, pattern: &Regex, literals: &mut Vec<String>) -> Option<String> {
+    let mut result = String::new();
+    let mut last = 0;
+    for cap in pattern.captures_iter(text) {
+        let value = cap.name("value").or_else(|| cap.name("reversed"));
+        for token in [cap.name("key"), value].into_iter().flatten() {
+            let (start, end) = if token.as_str().starts_with(['\'', '"', '`']) {
+                (token.start() + 1, token.end() - 1)
+            } else {
+                (token.start(), token.end())
+            };
+            let inner = &text[start..end];
+            if inner.is_empty()
+                || inner == MASK
+                || (cap.name("assignment").is_some() && REFERENCE.is_match(inner))
+            {
+                continue;
+            }
+            result.push_str(&text[last..start]);
+            result.push_str(MASK);
+            last = end;
+            remember(literals, inner);
+        }
+    }
+    if last == 0 {
+        return None;
+    }
+    result.push_str(&text[last..]);
+    Some(result)
+}
+
 fn word(text: &str, mut quote: Option<char>, json: bool) -> &str {
     let mut escape = false;
     for (i, c) in text.char_indices() {
@@ -83,6 +152,10 @@ fn client(segment: &str, names: &[&str]) -> bool {
 }
 
 fn redact(text: &str, literals: &mut Vec<String>) -> Option<String> {
+    let login = login_values(text, &LOGIN, literals);
+    let otp = login_values(login.as_deref().unwrap_or(text), &OTP, literals);
+    let masked = otp.or(login);
+    let text = masked.as_deref().unwrap_or(text);
     let mut result = String::new();
     let mut last = 0;
     let mut segment_start = 0;
@@ -183,12 +256,10 @@ fn redact(text: &str, literals: &mut Vec<String>) -> Option<String> {
         result.push_str(&text[last..start]);
         result.push_str(MASK);
         last = start + inner.len();
-        if (6..=512).contains(&inner.len()) && literals.len() < 64 && !inner.contains(MASK) {
-            literals.push(inner.to_owned());
-        }
+        remember(literals, inner);
     }
     if last == 0 {
-        return None;
+        return masked;
     }
     result.push_str(&text[last..]);
     Some(result)

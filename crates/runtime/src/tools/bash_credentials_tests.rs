@@ -2,6 +2,87 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn login_outputs_are_masked_even_without_command_history() {
+    for (raw, expected) in [
+        (
+            r#"filled [ 'account', 'fixture\'s, ] text' ]"#,
+            "filled [ 'account', '[REDACTED]' ]",
+        ),
+        (
+            "filled: [\n  \"account\",\n  `fixture pass`\n]",
+            "filled: [\n  \"account\",\n  `[REDACTED]`\n]",
+        ),
+        (
+            r#"["name@example.test","fixture123"]"#,
+            r#"["name@example.test","[REDACTED]"]"#,
+        ),
+        (
+            "filled [ 'account', '$fixture' ]",
+            "filled [ 'account', '[REDACTED]' ]",
+        ),
+        (
+            r#"[{type:'text',value:'account'},{type:'password',id:1,value:'fixture123'}]"#,
+            r#"[{type:'text',value:'account'},{type:'password',id:1,value:'[REDACTED]'}]"#,
+        ),
+        (
+            r#"{"value":"fixture123","type":"password"}"#,
+            r#"{"value":"[REDACTED]","type":"password"}"#,
+        ),
+        (
+            "INFO email code key=fixture-key code=012345 ttl=600",
+            "INFO email code key=[REDACTED] code=[REDACTED] ttl=600",
+        ),
+        (
+            "OTP: 0123 verification_code='12345678' emailCode=012345 邮箱验证码：012345",
+            "OTP: [REDACTED] verification_code='[REDACTED]' emailCode=[REDACTED] 邮箱验证码：[REDACTED]",
+        ),
+    ] {
+        let mut preview = raw.to_owned();
+        stored(None, Some(&mut preview));
+        assert_eq!(preview, expected);
+        assert_eq!(display(&preview), expected);
+    }
+}
+
+#[test]
+fn login_scripts_mask_presentation_and_echoes_not_execution() {
+    let command = r#"node <<'JS'
+const [user, password] = ['account', 'fixturePair'];
+const pw = 'fixturePass'; set(inputs[1], 'fixtureAlt');
+inputs[1].value = `fixtureValue`; fill('password', 'fixtureField');
+JS"#;
+    let execution = json!({"command":command, "description":"login"});
+    let mut shown = execution.clone();
+    let mut output = json!({
+        "stdout":"filled [ 'account', 'fixtureOutput' ]\nfixturePass\nfixtureKey\n012345",
+        "stderr":"email code key=fixtureKey code=012345\nfixtureOutput",
+        "exit_code": 0
+    })
+    .to_string();
+    completed(&mut shown, &mut output);
+    assert_eq!(execution["command"], command);
+    assert_eq!(shown, display_input("Bash", execution.clone()));
+    assert!(!shown.to_string().contains("fixture"));
+    assert!(!output.contains("fixture") && !output.contains("012345"));
+    let result: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(result["exit_code"], 0);
+    let mut trace = json!({"name":"Bash","input":execution,"arguments":execution.to_string()});
+    block(&mut trace);
+    assert_eq!(trace["input"], shown);
+    assert_eq!(trace["arguments"], shown.to_string());
+    let mut window = json!({"items":[
+        {"type":"function_call","name":"functions.Bash","call_id":"c","arguments":execution.to_string()},
+        {"type":"function_call_output","call_id":"c","output":[
+            {"type":"output_text","text":"filled [ 'account', 'fixtureOutput' ]"},
+            {"type":"text","text":"email code key=fixtureKey code=012345"}
+        ]}
+    ]});
+    native(&mut window);
+    let safe = window.to_string();
+    assert!(!safe.contains("fixture") && !safe.contains("012345"));
+}
+
+#[test]
 fn masks_database_credentials_without_touching_execution_or_options() {
     for (command, expected) in [
         (
@@ -91,6 +172,11 @@ fn authentication_headers_and_xtrace_are_masked_before_rendering() {
 #[test]
 fn normal_flags_references_and_other_tools_are_unchanged() {
     for text in [
+        "test result: ok. 123456 passed; 0 failed; 4 ignored; code=123456",
+        "status key=123456 code=123456 port=12345 OTP tests: 123456 passed",
+        "[ 'account', 'status' ] filled [ 123456, 456789 ]",
+        "[{type:'password',id:1},{type:'text',value:'account'}]",
+        "const password = process.env.PASSWORD; const pw = '$PASS';",
         "cargo test -p crate; mkdir -pdir; ssh -p22 host",
         "echo mysql -pfoo; mysql -p database -P3306",
         "redis-cli -p 6379 CONFIG GET requirepass",
