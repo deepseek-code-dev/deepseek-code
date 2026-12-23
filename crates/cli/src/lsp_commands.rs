@@ -4,13 +4,30 @@ use deepseek_code_core::tools::lsp_servers;
 use serde_json::Value;
 use std::path::Path;
 
-pub fn status_text(workspace: &Path, plugin_servers: &[Value]) -> String {
+async fn status_text(workspace: &Path, plugin_servers: &[Value]) -> Result<String> {
+    let rows = lsp_servers::health(workspace).await;
+    let pool = deepseek_code_core::tools::lsp_status(&workspace.to_string_lossy()).await?;
+    Ok(render_status(workspace, plugin_servers, &rows, &pool))
+}
+
+fn render_status(workspace: &Path, plugin_servers: &[Value], rows: &[Value], pool: &Value) -> String {
     let mut text = String::from("Language servers (used by the LSP tool for definitions, references and diagnostics)\n");
-    for row in lsp_servers::status(workspace) {
+    for row in rows {
         let name = row["name"].as_str().unwrap_or_default();
         let server = row["server"].as_str().unwrap_or_default();
-        if let Some(path) = row["path"].as_str() {
-            text.push_str(&format!("  \u{2713} {name:<22} {server:<28} {path}\n"));
+        if row["health"] == "broken" {
+            let detail = row["detail"].as_str().unwrap_or("version check failed");
+            let path = row["path"].as_str().unwrap_or_default();
+            text.push_str(&format!(
+                "  ✗ {name:<22} {server:<28} broken: {path} · {detail}\n"
+            ));
+        } else if let Some(path) = row["path"].as_str() {
+            let state = if row["health"] == "ready" {
+                "ready"
+            } else {
+                "found"
+            };
+            text.push_str(&format!("  ✓ {name:<22} {server:<28} {state}: {path}\n"));
         } else {
             text.push_str(&format!(
                 "  \u{2717} {name:<22} {server:<28} not installed \u{b7} {}\n",
@@ -34,6 +51,35 @@ pub fn status_text(workspace: &Path, plugin_servers: &[Value]) -> String {
                 server["name"].as_str().unwrap_or_default().trim_start_matches("deepseek-code:"),
             ));
         }
+    }
+    text.push_str(&format!(
+        "This process: {} server limit, {}s idle timeout{}\n",
+        pool["max_servers"],
+        pool["idle_timeout_seconds"],
+        if pool["low_memory"] == true {
+            ", low memory: retiring idle servers"
+        } else {
+            ""
+        },
+    ));
+    for server in pool["servers"].as_array().into_iter().flatten() {
+        let memory = server["memory_bytes"]
+            .as_u64()
+            .map(|bytes| format!(", {} MiB RSS", bytes / 1_048_576))
+            .unwrap_or_default();
+        text.push_str(&format!(
+            "  {} · pid {} · {}{}{} · idle {}s\n",
+            server["command"].as_str().unwrap_or_default(),
+            server["pid"],
+            server["state"].as_str().unwrap_or_default(),
+            if server["indexing"] == true {
+                ", indexing"
+            } else {
+                ""
+            },
+            memory,
+            server["idle_seconds"],
+        ));
     }
     if let Ok(dir) = lsp_servers::install_dir() {
         text.push_str(&format!("Managed installs: {}", dir.display()));
@@ -96,7 +142,7 @@ pub async fn handle(
         (None | Some("status" | "list"), None) => {
             let context = crate::services::context(&session.paths)?;
             let plugins = deepseek_code_core::services::plugins::all_language_servers(&context)?;
-            let text = status_text(&session.workspace, &plugins);
+            let text = status_text(&session.workspace, &plugins).await?;
             crate::terminal::print_recorded(&text)?;
         }
         (Some("install"), Some(id)) => {
@@ -122,7 +168,8 @@ pub async fn command(paths: &deepseek_code_core::runtime::RuntimePaths, workspac
         (None | Some("status" | "list"), None) => {
             let context = crate::services::context(paths)?;
             let plugins = deepseek_code_core::services::plugins::all_language_servers(&context)?;
-            command_println!("{}", status_text(workspace, &plugins));
+            let text = status_text(workspace, &plugins).await?;
+            command_println!("{}", text);
             Ok(())
         }
         (Some("install"), Some(id)) => {
@@ -143,5 +190,29 @@ pub async fn command(paths: &deepseek_code_core::runtime::RuntimePaths, workspac
             install(language).await
         }
         _ => bail!("Usage: dcl lsp [status] | dcl lsp install LANGUAGE [--yes]"),
+    }
+}
+
+#[test]
+fn lsp_status_distinguishes_broken_shims_and_live_processes() {
+    use serde_json::json;
+    let rows = [
+        json!({"name":"Rust", "server":"rust-analyzer", "path":"/bin/shim", "health":"broken", "detail":"component missing"}),
+        json!({"name":"Python", "server":"pylsp", "path":"/bin/pylsp", "health":"found"}),
+    ];
+    let pool = json!({"servers":[{"command":"pylsp","pid":123,"state":"busy","memory_bytes":3145728,
+        "idle_seconds":0,"indexing":true}],"low_memory":true,"max_servers":2,"idle_timeout_seconds":10});
+    let text = render_status(Path::new("."), &[], &rows, &pool);
+    for expected in [
+        "✗ Rust",
+        "broken: /bin/shim",
+        "component missing",
+        "found: /bin/pylsp",
+        "pid 123",
+        "busy, indexing, 3 MiB RSS",
+        "low memory",
+        "10s idle timeout",
+    ] {
+        assert!(text.contains(expected), "{text}");
     }
 }
