@@ -573,6 +573,8 @@ cargo test --locked -p deepseek-code-cli --bin dcl resume_tests
 
 后台报告回归：`cargo test --locked -p deepseek-code-runtime --lib runtime::background_replay::tests:: -- agent_report_is_delivered_once_as_the_notification_result completion_receipt_is_atomic_and_survives_reopen`。检查旧记录只合并到同一任务的生成通知，普通用户输入保持原样；通知缺失时保留一份用户角色报告。新任务在重新打开会话、投递及重复收集后也只保留一份报告。
 
+长报告：同一命令追加 `agent_report_preserves_the_conclusion_and_original_result`。子代理超过 8,192 字符时只在通知中省略中段，保留开头、末尾结论和来源，转义末尾的 XML；原始结果不截断。普通后台任务仍按原上限截取。
+
 有两个后台命令时输入 `/tasks`：
 
 1. 显示 `Background`、`2 active shells`，每个任务一行（`● 命令  running`），最新的在前。标题最多占 50 列，超出部分显示 `…`，宽终端上状态仍紧跟标题。任务与 `Earlier in this session (N)` 之间空一行，底部提示为 `↑/↓ to select · Enter to view · x to stop · Esc to close`。

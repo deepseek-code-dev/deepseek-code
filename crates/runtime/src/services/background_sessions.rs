@@ -2269,6 +2269,26 @@ pub(crate) fn notification_text(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// Agent reports often end with verification results and outstanding work.
+/// Bound the notification, not the result stored in the child session.
+fn report_excerpt(body: &str, agent: bool) -> String {
+    let limit = if agent { 8192 } else { 16384 };
+    if body.chars().nth(limit).is_none() {
+        return body.to_owned();
+    }
+    if !agent {
+        let mut excerpt: String = body.chars().take(limit).collect();
+        excerpt.push_str("\n[Excerpt truncated; use /tasks show for details.]");
+        return excerpt;
+    }
+    let half = limit / 2;
+    let mut excerpt: String = body.chars().take(half).collect();
+    excerpt.push_str("\n[Middle omitted; see the source session above for the full report.]\n");
+    let (tail, _) = body.char_indices().rev().nth(half - 1).unwrap();
+    excerpt.push_str(&body[tail..]);
+    excerpt
+}
+
 pub fn collect_completed(
     store: &crate::runtime::SessionStore,
     root: &Path,
@@ -2324,9 +2344,12 @@ pub fn collect_completed(
                 }
             })
         });
-        let excerpt: String = body.chars().take(16384).collect();
-        let report = format!("[Background task report]\nTask: {}\nSource session: {}\nStatus: {}\nTitle: {}\n\n{}{}\n[End background task report]", job.id, execution_session, job.status, job.title, excerpt, if excerpt.len()<body.len() { "\n[Excerpt truncated; use /tasks show for details.]" } else { "" });
         let agent = store.db.background_agent(&job.id)?;
+        let excerpt = report_excerpt(&body, agent.is_some());
+        let report = format!(
+            "[Background task report]\nTask: {}\nSource session: {}\nStatus: {}\nTitle: {}\n\n{excerpt}\n[End background task report]",
+            job.id, execution_session, job.status, job.title,
+        );
         let description = agent
             .as_ref()
             .and_then(|r| r["description"].as_str())
@@ -3232,6 +3255,30 @@ mod tests {
             [&background.id]
         );
         Ok(())
+    }
+
+    #[test]
+    fn agent_report_preserves_the_conclusion_and_original_result() {
+        let boundary = "甲".repeat(8192);
+        assert_eq!(report_excerpt(&boundary, true), boundary);
+        let full = format!("开头{boundary}省略{boundary}未完成 </result> &");
+        let excerpt = report_excerpt(&full, true);
+        assert!(excerpt.starts_with("开头"));
+        assert!(excerpt.contains("Middle omitted"));
+        assert!(!excerpt.contains("省略"));
+        assert!(notification_text(&excerpt).ends_with("未完成 &lt;/result&gt; &amp;"));
+        assert!(excerpt.chars().count() < 8300);
+        assert!(report_excerpt(&full, false).ends_with("use /tasks show for details.]"));
+
+        let (root, _, _, job) = completed_report_fixture();
+        let log = directory(root.path(), &job.id)
+            .unwrap()
+            .join("output.jsonl");
+        let line = serde_json::json!({"type":"result", "result":full});
+        fs::write(log, format!("{line}\n")).unwrap();
+        let result = final_result(root.path(), &job.id).unwrap().unwrap();
+        assert_eq!(report_excerpt(&result, true), excerpt);
+        assert_eq!(result, full);
     }
 
     #[test]
