@@ -620,6 +620,9 @@
   const applyPatch = shortcut('ApplyPatch', 'patch');
   const tools = Object.freeze({
     call: callTool,
+    list: () => invoke('ToolScriptCatalog', { operation: 'list' }),
+    has: name => invoke('ToolScriptCatalog', { operation: 'has', name }),
+    schema: name => invoke('ToolScriptCatalog', { operation: 'schema', name }),
     bash: shortcut('Bash', 'command'),
     read: shortcut('Read', 'file_path'),
     write: (input, content) => invoke('Write', typeof input === 'string'
@@ -639,8 +642,22 @@
     todo_read: shortcut('TodoRead'),
     todo_write: shortcut('TodoWrite'),
     task_list: shortcut('TaskList'),
+    task_create: shortcut('TaskCreate', 'subject'),
+    task_update: shortcut('TaskUpdate', 'id'),
     task_get: shortcut('TaskGet', 'task_id'),
     task_stop: shortcut('TaskStop', 'task_id'),
+    context_search: shortcut('ContextSearch', 'query'),
+    sqlite: shortcut('SQLite', 'sql'),
+    mysql: shortcut('MySQL', 'sql'),
+    postgres: shortcut('Postgres', 'sql'),
+    notebook_edit: shortcut('NotebookEdit'),
+    ocr_image: shortcut('OcrImage'),
+    ssh: shortcut('SSH'),
+    github: shortcut('GitHub'),
+    browser: shortcut('Browser', 'code'),
+    send_message: shortcut('SendMessage'),
+    list_agents: shortcut('ListAgents'),
+    brief: shortcut('brief'),
     node: shortcut('Node', 'code'),
     python: shortcut('Python', 'code'),
   });

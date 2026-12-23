@@ -187,6 +187,9 @@ fn stdio_server(root: &Path) {
 async fn sdk_toolscript_mcp_uses_owner_registry_and_inner_approval_once() {
     let root = tempfile::tempdir().unwrap();
     let source = r#"
+        if (!(await tools.has('mcp__first__echo'))) throw Error('missing owner MCP');
+        const schema = await tools.schema('mcp__first__echo');
+        if (schema.type !== 'object') throw Error('missing owner schema');
         const result = await tools.mcp('first', 'echo', {value:'NESTED'});
         const raw = await tools.call('mcp__first__echo', {value:'RAW'});
         return [result.text, JSON.parse(raw).text];

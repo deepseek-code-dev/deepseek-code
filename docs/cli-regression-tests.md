@@ -1563,6 +1563,7 @@ cargo test --locked -j 2 -p deepseek-code-cli --test super_agent toolscript_hist
 
 ## LSP 和 ToolScript 宿主调用
 
+- `cargo test --locked -p deepseek-code-runtime --lib toolscript_bridge_tests`：`list/has/schema` 只暴露当前会话可见工具；核对仅白名单直接授权的加载状态、SQLite 快捷和原始调用、拒绝规则与后续模型目录不变。SDK `sdk_toolscript_mcp` 同时检查独立 worker 能从所属进程读取 MCP 参数定义。
 - `cargo test --locked -p deepseek-code-tool-lsp --lib -- --test-threads=1`：假 rustup shim、启动 stderr 脱敏、`-32801` 同进程重试一次且不重置超时、索引标志、位置转换、并发上限与内存回收。外部 TypeScript 实测为独立 ignored 用例。
 - `cargo test --locked -p deepseek-code-toolscript --lib shortcuts_` 和 `cargo test --locked -p deepseek-code-runtime --lib -- toolscript shell_files public_lsp_inputs tools::read::tests::executable_`：快捷方法解析 JSON，原始调用保留字符串。内层 LSP 不改变模型加载集合；拒绝私有启动参数、未授权工具、后台委派和 fork。核对模拟服务器 PID，防止 Bash 和脚本各起一个服务。
 - `cargo test --locked -p deepseek-code-cli --test tools_cli system_shell_commands` 和 `cargo test --locked -p deepseek-code-cli --test sessions_misc sdk_toolscript_mcp`：Brush 和系统 shell 在 ToolLoad 之前调用 `dc-lsp`，通过管道解析 JSON。SDK MCP 通过真实脚本 worker 回到拥有注册表的进程，核对每次审批来源、服务调用次数及结构化返回值。

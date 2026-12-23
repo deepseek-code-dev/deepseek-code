@@ -511,7 +511,7 @@ impl ToolLoopExecutor {
                 format!("{canonical} is not part of this response; it becomes available from the next model request.")
             });
         }
-        // A script can name its host-backed operation without first sending
+        // A script can name a reviewed nested operation without first sending
         // the schema to the model. Do not mutate the next request's catalog.
         if nested
             && customization.can_offer_builtin(
@@ -538,6 +538,78 @@ impl ToolLoopExecutor {
             format!(
                 "{canonical} is not loaded. Pass its exact name in the ToolLoad names array and use it in the next request."
             )
+        })
+    }
+
+    /// Introspection only: never publish schemas into the next model request.
+    /// Permission for a particular input is still decided at execution time.
+    pub(super) fn toolscript_catalog(&self, input: &Value) -> Result<Value> {
+        let operation = input["operation"].as_str().unwrap_or_default();
+        let requested = match operation {
+            "list" => None,
+            "has" | "schema" => Some(
+                input["name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .context("Pass an exact, non-empty tool name")?,
+            ),
+            _ => anyhow::bail!("Expected list, has or schema"),
+        };
+        let settings = self.customization()?;
+        let mut catalog = self.builtin_catalog();
+        catalog.extend(
+            self.mcp_tools
+                .iter()
+                .filter(|t| !is_resource_tool(&t.name))
+                .cloned(),
+        );
+        let mut entries = Vec::new();
+        let exposed = self.exposed_tools.clone().unwrap_or_default();
+        for tool in settings.described(catalog) {
+            let name = tool.name.as_str();
+            if requested.is_some_and(|target| target != name)
+                || !self.tool_is_allowed(name)
+                || settings.custom_tool(name).is_some()
+                || self.remote_refusal(name).is_some()
+                || (self.super_agent_role.is_router()
+                    && crate::super_agent::crp::is_forbidden_router_tool(name))
+            {
+                continue;
+            }
+            let loaded = self
+                .exposed_tools
+                .as_ref()
+                .is_none_or(|set| set.contains(name))
+                && (self.tool_is_available_to_call(name, &settings, &exposed)
+                    || (self.restricted_without_discovery()
+                        && self.builtin_names().contains(name)
+                        && settings.loading(name).on_demand));
+            let deferred = self.tool_is_loadable(&tool, &settings, &exposed)
+                && (crate::mcp::states::server_of(name).is_some()
+                    || settings.can_offer_builtin(name, self.allowed_tools.as_deref(), false));
+            if !loaded && !deferred {
+                continue;
+            }
+            let shortcut = toolscript_bridge::shortcut(name);
+            let nested = (loaded || shortcut.is_some())
+                && toolscript_bridge::unsupported_nested_tool(name, &json!({})).is_none();
+            match operation {
+                "has" => return Ok(json!(nested)),
+                "schema" => {
+                    return Ok(if nested {
+                        tool.input_schema
+                    } else {
+                        Value::Null
+                    })
+                }
+                _ => entries
+                    .push(json!({"name":name,"loaded":loaded,"nested":nested,"shortcut":shortcut})),
+            }
+        }
+        Ok(match operation {
+            "has" => Value::Bool(false),
+            "schema" => Value::Null,
+            _ => Value::Array(entries),
         })
     }
 

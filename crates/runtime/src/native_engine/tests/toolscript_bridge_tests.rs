@@ -436,6 +436,85 @@ async fn plan_mode_denies_edit_without_a_file_effect() {
 }
 
 #[tokio::test]
+async fn toolscript_discovery_respects_scope_and_does_not_load_schemas() {
+    crate::config::OrchestrationConfig::init_global().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let mut h = harness(temp.path(), PermissionMode::BypassPermissions);
+    h.executor.allowed_tools = Some(
+        ["ToolScript", "ToolLoad", "Read", "SQLite", "Node"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    );
+    h.executor.exposed_tools = Some(
+        ["ToolScript", "ToolLoad", "Read"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    );
+    let before = h.executor.loaded_tools.clone();
+    assert!(h.executor.loading_violation("SQLite").is_some());
+    let outcome = run(
+        &mut h,
+        r#"
+        const catalog = await tools.list();
+        const schema = await tools.schema('SQLite');
+        const result = await tools.sqlite('SELECT 42', {path:'fixture.db'});
+        const raw = await tools.call('SQLite', {sql:'SELECT 43', path:'fixture.db'});
+        return [catalog.find(t=>t.name==='SQLite'), await tools.has('Node'),
+                await tools.has('ToolLoad'), await tools.schema('Bash'),
+                catalog.some(t=>t.name==='Bash'), schema.properties.sql.type,
+                JSON.stringify(result).includes('42'), raw.includes('43')];
+    "#,
+        Value::Null,
+        "discovery",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome.value,
+        json!([
+            {"name":"SQLite","loaded":false,"nested":true,"shortcut":"sqlite"},
+            true, false, null, false, "string", true, true
+        ])
+    );
+    assert_eq!(before, h.executor.loaded_tools);
+    assert!(h.executor.loading_violation("SQLite").is_some());
+    h.manager.set_session_rules(
+        "toolscript-fixture",
+        [(
+            "SQLite".into(),
+            crate::permissions::rules::PermissionAction::Deny,
+        )]
+        .into(),
+    );
+    let denied = run(
+        &mut h,
+        "try {await tools.sqlite('select 1', {path:'fixture.db'})} catch(e) {return e.code}",
+        Value::Null,
+        "denied",
+    )
+    .await
+    .unwrap();
+    assert_eq!(denied.value, "permission_denied");
+    h.executor.allowed_tools = Some(vec!["Node".into(), "ToolScript".into()]);
+    h.executor
+        .exposed_tools
+        .as_mut()
+        .unwrap()
+        .insert("Node".into());
+    let catalog = h
+        .executor
+        .toolscript_catalog(&json!({"operation":"list"}))
+        .unwrap();
+    assert!(catalog
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == "Node" && t["loaded"] == true));
+}
+
+#[tokio::test]
 async fn toolscript_hosted_names_do_not_relax_direct_or_disabled_tools() {
     crate::config::OrchestrationConfig::init_global().unwrap();
     let temp = tempfile::tempdir().unwrap();
@@ -546,6 +625,11 @@ async fn unloaded_and_lifecycle_tools_are_refused_before_side_effects() {
             ["Agent", { prompt: "x", run_in_background: true }],
             ["Workflow", { script: "return 1;" }],
             ["Bash", { command: "touch sentinel.txt", run_in_background: true }],
+            ["Python", {code:"pass", run_in_background:true}],
+            ["TaskUpdate", {handledFailures:['missing']}],
+            ["ToolLoad", {names:['Node']}],
+            ["Restart", {}],
+            ["AskUserQuestion", {}],
         ]) {
             try { await tools.call(name, args); codes.push("ran"); }
             catch (error) { codes.push(error.code); }
@@ -560,13 +644,12 @@ async fn unloaded_and_lifecycle_tools_are_refused_before_side_effects() {
 
     let codes = outcome.value.as_array().unwrap();
     assert_eq!(codes[0], json!("tool_unavailable"));
-    assert_eq!(codes[1], json!("unsupported_tool"));
-    assert_eq!(codes[2], json!("unsupported_tool"));
-    assert_eq!(codes[3], json!("unsupported_tool"));
+    assert_eq!(codes.len(), 9);
+    assert!(codes[1..].iter().all(|code| code == "unsupported_tool"));
     assert!(!root.join("sentinel.txt").exists());
     let seen = observed(&take_events(&h));
-    assert_eq!(seen.starts.len(), 4, "every attempt is visible");
-    assert_eq!(seen.dones.len(), 4);
+    assert_eq!(seen.starts.len(), codes.len(), "every attempt is visible");
+    assert_eq!(seen.dones.len(), codes.len());
     assert!(seen.dones.iter().all(|done| done.is_error));
 }
 

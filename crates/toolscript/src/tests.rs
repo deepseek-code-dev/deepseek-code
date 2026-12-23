@@ -249,6 +249,62 @@ fn shortcuts_forward_native_arguments_and_count_each_call_once() {
 }
 
 #[test]
+fn shortcuts_discover_and_forward_deferred_tools() {
+    let (engine, handler) = build_engine(
+        Arc::new(RecordingHandler::new(Mode::Echo)),
+        default_limits(),
+    );
+    let source = r#"
+        await tools.list();
+        await tools.has('SQLite');
+        await tools.schema('SQLite');
+        await tools.context_search('needle');
+        await tools.sqlite('select 1', {path:'test.db'});
+        await tools.task_create('test');
+        await tools.task_update('abc', {status:'completed'});
+        for (const name of ['notebook_edit','ocr_image','mysql','postgres','ssh','github',
+                            'browser','send_message','list_agents','brief']) {
+            await tools[name]({fixture:true});
+        }
+    "#;
+    block_on(engine.run(source, &json!(null), &Cancellation::new())).unwrap();
+    let records = handler.records();
+    assert_eq!(records[0].args, json!({"operation":"list"}));
+    assert_eq!(records[1].args, json!({"operation":"has","name":"SQLite"}));
+    assert_eq!(
+        records[2].args,
+        json!({"operation":"schema","name":"SQLite"})
+    );
+    assert_eq!(records[3].args, json!({"query":"needle"}));
+    assert_eq!(records[4].args, json!({"sql":"select 1","path":"test.db"}));
+    assert_eq!(records[5].args, json!({"subject":"test"}));
+    assert_eq!(records[6].args, json!({"id":"abc","status":"completed"}));
+    assert_eq!(
+        records
+            .iter()
+            .skip(7)
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "NotebookEdit",
+            "OcrImage",
+            "MySQL",
+            "Postgres",
+            "SSH",
+            "GitHub",
+            "Browser",
+            "SendMessage",
+            "ListAgents",
+            "brief"
+        ]
+    );
+    assert!(records
+        .iter()
+        .skip(7)
+        .all(|r| r.args == json!({"fixture":true})));
+}
+
+#[test]
 fn shortcuts_decode_json_without_changing_raw_calls_or_plain_text() {
     for (raw, decoded) in [
         (r#"{"content":[1,2]}"#, json!({"content":[1,2]})),

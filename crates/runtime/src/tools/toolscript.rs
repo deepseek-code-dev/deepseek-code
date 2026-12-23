@@ -24,8 +24,9 @@ that can perform pure JS / data-processing tasks or orchestrate real tools with 
 - Await shortcuts with the tool's native argument object, e.g. `await tools.lsp({operation:'hover', filePath:'a.ts', line:1, character:1})`. \
 Shorthands: `tools.bash(command)`, `tools.read(path, {limit:20})`, `tools.glob(pattern)`, `tools.grep(pattern, {path})`, \
 `tools.write(path, content)`, `tools.edit(path, oldText, newText)`, `tools.apply_patch(patch)` (alias `tools.apply_path`). \
-For on-demand LSP, MCP and Agent, no separate ToolLoad is needed inside the script. Use `tools.mcp('server','tool',args)` or `tools.mcp('mcp__server__tool',args)`, `tools.agent({description,prompt})` (foreground only, no forks). These calls need the owning session. Other shortcuts when available: \
-`tools.web_fetch`, `tools.web_search`, `tools.todo_read`, `tools.todo_write`, `tools.task_list`, `tools.task_get`, `tools.task_stop`, `tools.node`, `tools.python`.\n\
+Use `tools.mcp('server','tool',args)` or `tools.mcp('mcp__server__tool',args)`, `tools.agent({description,prompt})` (foreground only, no forks).\n\
+- Discover shortcuts with `await tools.list()` (name, shortcut, loaded, nested); `await tools.has('SQLite')` tests nested availability, not approval. `return await tools.schema('SQLite')` gives native input JSON Schema or null. Discovery, LSP, MCP, Agent and messaging need the owning session. On-demand shortcuts need no ToolLoad, including via tools.call; they do not load tools for later model requests.\n\
+- Example: `const [g,r] = await Promise.all([tools.bash('git status --short'),tools.read('README.md',{limit:5})]); return {status:g.stdout,preview:r.content}`. Other shortcuts include `tools.context_search`, `tools.sqlite`, `tools.task_create`, `tools.task_update`, `tools.notebook_edit`, `tools.ocr_image`, `tools.node`, `tools.python`.\n\
 - Shortcuts parse JSON results automatically and otherwise return text. `tools.call(name, args)` keeps the raw result string. Both throw on failure. \
 `Read` adds line numbers to its `content`; use `fs.readFileSync` for plain file text.\n\
 - Return only the data you need, not whole tool envelopes. Strings and console logs are shown as text; objects remain JSON.\n\
@@ -33,7 +34,7 @@ For on-demand LSP, MCP and Agent, no separate ToolLoad is needed inside the scri
 sequential, conditional, or `Promise.all` fan-out (mutations still run one at a time). \
 One call's arguments are limited to 32 KiB; split larger patches or file contents across calls.\n\
 - On desktop, set `run_in_background: true` to return a durable task id immediately (use TaskGet / TaskStop). \
-The script cannot call ToolScript, Workflow, or a managed background Bash, Node or SSH."
+The script cannot call ToolScript, ToolLoad, Workflow, interactive lifecycle tools, or a managed background Bash, Python, Node or SSH."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",

@@ -179,6 +179,7 @@ impl ToolLoopExecutor {
         host.fallback_cwd = self.fallback_cwd.clone();
         host.read_only_shell = self.read_only_shell;
         host.exposed_tools = self.exposed_tools.clone();
+        host.browser = self.browser.clone();
         host.loaded_tools = self.loaded_tools.clone();
         host.mcp_tools = self.mcp_tools.clone();
         host.mcp_states = self.mcp_states.clone();
@@ -316,7 +317,12 @@ impl ToolLoopExecutor {
         if tool == "LSP" {
             crate::tools::validate_lsp_input(input)?;
         }
-        if let Some(reason) = self.permission_hard_denial(tool, input) {
+        let permission_tool = if tool == toolscript_bridge::CATALOG {
+            "ToolScript"
+        } else {
+            tool
+        };
+        if let Some(reason) = self.permission_hard_denial(permission_tool, input) {
             anyhow::bail!("Permission denied: {reason}");
         }
         let reply = self

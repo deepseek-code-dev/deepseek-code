@@ -11,10 +11,13 @@ async fn node_policy_nested_loading_and_plan_mode_use_normal_admission() {
     let temp = tempfile::tempdir().unwrap();
     let mut h = harness(temp.path(), PermissionMode::BypassPermissions);
     let input = json!({"code":"console.log('nested', 6 * 7)"});
-    let denied = run(&mut h, CALL, input.clone(), "unloaded").await.unwrap();
-    assert_eq!(denied.value["code"], "tool_unavailable");
-    assert!(denied.value["message"]
-        .as_str()
+    let nested = run(&mut h, CALL, input.clone(), "unloaded").await.unwrap();
+    assert_eq!(nested.calls_succeeded, 1, "{}", nested.value);
+    assert!(nested.value.as_str().unwrap().contains("nested 42"));
+    assert!(!h.executor.loaded_tools.contains("Node"));
+    assert!(h
+        .executor
+        .loading_violation("Node")
         .unwrap()
         .contains("ToolLoad"));
 

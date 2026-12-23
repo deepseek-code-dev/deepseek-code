@@ -109,6 +109,13 @@ const UNSUPPORTED_LIFECYCLE: &[&str] = &[
     // A script must not recursively start another script.
     "ToolScript",
     "Workflow",
+    "ToolLoad",
+    "AskUserQuestion",
+    "Restart",
+    "CompactContext",
+    "ProposeGoal",
+    "McpInstall",
+    "team",
     "Skill",
     "PluginRun",
     "EnterPlanMode",
@@ -125,10 +132,55 @@ const UNSUPPORTED_LIFECYCLE: &[&str] = &[
     "ExitWorktree",
 ];
 
-// Only these calls need the owning process's live registry, child ownership
-// or language-server pool. Grant no loading exception to a sibling call.
+// Metadata queries need the owner's actual registry, not the private worker's.
+pub(super) const CATALOG: &str = "ToolScriptCatalog";
+
+// The set of builtins reviewed for script-local on-demand loading. Adding a
+// new builtin to the general catalog must not silently opt it in.
+pub(super) fn shortcut(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "Bash" => "bash",
+        "Read" => "read",
+        "Write" => "write",
+        "Edit" => "edit",
+        "ApplyPatch" => "apply_patch",
+        "Grep" => "grep",
+        "Glob" => "glob",
+        "LSP" => "lsp",
+        "Agent" => "agent",
+        "WebSearch" => "web_search",
+        "WebFetch" => "web_fetch",
+        "TodoRead" => "todo_read",
+        "TodoWrite" => "todo_write",
+        "TaskList" => "task_list",
+        "TaskGet" => "task_get",
+        "TaskStop" => "task_stop",
+        "TaskCreate" => "task_create",
+        "TaskUpdate" => "task_update",
+        "Node" => "node",
+        "Python" => "python",
+        "ContextSearch" => "context_search",
+        "SQLite" => "sqlite",
+        "MySQL" => "mysql",
+        "Postgres" => "postgres",
+        "NotebookEdit" => "notebook_edit",
+        "OcrImage" => "ocr_image",
+        "SSH" => "ssh",
+        "GitHub" => "github",
+        "Browser" => "browser",
+        "SendMessage" => "send_message",
+        "ListAgents" => "list_agents",
+        "brief" => "brief",
+        _ if crate::mcp::states::server_of(name).is_some() => "mcp",
+        _ => return None,
+    })
+}
+
 pub(super) fn hosted(name: &str) -> bool {
-    matches!(name, "LSP" | "Agent") || crate::mcp::states::server_of(name).is_some()
+    matches!(
+        name,
+        CATALOG | "LSP" | "Agent" | "SendMessage" | "ListAgents"
+    ) || crate::mcp::states::server_of(name).is_some()
 }
 
 tokio::task_local! {
@@ -155,7 +207,10 @@ pub(super) fn unsupported_nested_tool(name: &str, input: &Value) -> Option<Strin
                     .into()
             });
     }
-    if matches!(name, "Bash" | "Node" | "SSH")
+    if name == "TaskUpdate" && input.get("handledFailures").is_some() {
+        return Some("Acknowledge failure notifications in the owning turn, not a script".into());
+    }
+    if matches!(name, "Bash" | "Node" | "Python" | "SSH")
         && (input["run_in_background"] == true || input["detach"] == true)
     {
         return Some(format!(
@@ -293,7 +348,9 @@ fn script_outcome(
 
 fn failure_code(output: &str) -> &'static str {
     let lower = output.to_ascii_lowercase();
-    if lower.contains("permission denied")
+    if lower.contains("is not supported inside a toolscript") {
+        "unsupported_tool"
+    } else if lower.contains("permission denied")
         || lower.starts_with("tool approval failed:")
         || lower.starts_with("hook requested permission:")
     {
@@ -590,6 +647,12 @@ impl ToolLoopExecutor {
         input: &Value,
         id: &str,
     ) -> (Value, String, bool) {
+        if name == CATALOG {
+            return match self.toolscript_catalog(input) {
+                Ok(value) => (input.clone(), value.to_string(), false),
+                Err(error) => (input.clone(), error.to_string(), true),
+            };
+        }
         let mut result = HOSTED_NAME
             .scope(
                 name.into(),
@@ -606,7 +669,12 @@ impl ToolLoopExecutor {
 
     async fn prepare_nested_call(&mut self, name: &str, input: &Value, id: &str) -> PreparedCall {
         if !hosted(name) {
-            return self.prepare_tool_call_with(name, input, id, id).await;
+            let prepare = self.prepare_tool_call_with(name, input, id, id);
+            return if shortcut(name).is_some() {
+                HOSTED_NAME.scope(name.into(), prepare).await
+            } else {
+                prepare.await
+            };
         }
         // Run both hook phases in one place. A mobile or in-process VM already
         // has the owner's executor and doesn't need the worker transport.
