@@ -595,7 +595,55 @@
     );
   }
 
-  const tools = Object.freeze({ call: callTool });
+  // Keep the original host boundary (including errors and call IDs). Only
+  // shortcuts decode JSON text; tools.call always returns the host value.
+  async function invoke(name, input = {}) {
+    const result = await callTool(name, input);
+    if (typeof result !== 'string') return result;
+    try { return parse(result); } catch (_) { return result; }
+  }
+
+  function shortcut(name, field) {
+    return (input, options) => invoke(name, field && typeof input === 'string'
+      ? { ...options, [field]: input } : input);
+  }
+
+  async function mcp(server, tool, input) {
+    const split = typeof tool === 'string';
+    const name = split && typeof server === 'string' ? `mcp__${server}__${tool}` : server;
+    if (typeof name !== 'string' || !/^mcp__\S+?__\S+$/.test(name)) {
+      throw new ToolScriptError('invalid_tool_name', 'Expected tools.mcp(server, tool, args) or tools.mcp("mcp__server__tool", args)');
+    }
+    return invoke(name, split ? input : tool);
+  }
+
+  const applyPatch = shortcut('ApplyPatch', 'patch');
+  const tools = Object.freeze({
+    call: callTool,
+    bash: shortcut('Bash', 'command'),
+    read: shortcut('Read', 'file_path'),
+    write: (input, content) => invoke('Write', typeof input === 'string'
+      ? { file_path: input, content } : input),
+    edit: (input, oldText, newText) => invoke('Edit', typeof input === 'string'
+      ? { file_path: input, old_string: oldText, new_string: newText } : input),
+    lsp: shortcut('LSP', 'operation'),
+    glob: shortcut('Glob', 'pattern'),
+    grep: shortcut('Grep', 'pattern'),
+    apply_patch: applyPatch,
+    apply_path: applyPatch,
+    mcp,
+    agent: shortcut('Agent', 'prompt'),
+    web_fetch: (input, prompt) => invoke('WebFetch', typeof input === 'string'
+      ? { url: input, prompt } : input),
+    web_search: shortcut('WebSearch', 'query'),
+    todo_read: shortcut('TodoRead'),
+    todo_write: shortcut('TodoWrite'),
+    task_list: shortcut('TaskList'),
+    task_get: shortcut('TaskGet', 'task_id'),
+    task_stop: shortcut('TaskStop', 'task_id'),
+    node: shortcut('Node', 'code'),
+    python: shortcut('Python', 'code'),
+  });
   const console = Object.freeze({ log, info: log, warn: log, error: log, debug: log });
 
   function expose(name, value) {

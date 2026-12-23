@@ -190,6 +190,110 @@ fn real_quickjs_runs_sequential_calls_with_conditions_and_transforms() {
 }
 
 #[test]
+fn shortcuts_forward_native_arguments_and_count_each_call_once() {
+    let handler = Arc::new(RecordingHandler::new(Mode::Echo));
+    let (engine, handler) = build_engine(handler, default_limits());
+    let source = r#"
+        await tools.bash('pwd', {cwd:'src'});
+        await tools.read('a', {limit:2});
+        await tools.write('a', 'hello');
+        await tools.edit('a', 'hello', '');
+        await tools.lsp({operation:'hover', filePath:'a', line:1, character:2});
+        await tools.glob('*.rs');
+        await tools.grep({searches:[{pattern:'test'}]});
+        await tools.apply_patch('patch1');
+        await tools.apply_path({patch:'patch2'});
+        await tools.mcp('server', 'tool', {a:1});
+        await tools.mcp('mcp__server__tool', {a:2});
+        await tools.agent({description:'inspect', prompt:'review it'});
+        await tools.todo_read();
+        await tools.web_search('test');
+        return [tools.apply_path === tools.apply_patch, await tools.task_get('abc')];
+    "#;
+    let outcome = block_on(engine.run(source, &json!(null), &Cancellation::new())).unwrap();
+    assert_eq!(outcome.value, json!([true, {"task_id":"abc"}]));
+    let expected = [
+        ("Bash", json!({"command":"pwd","cwd":"src"})),
+        ("Read", json!({"file_path":"a","limit":2})),
+        ("Write", json!({"file_path":"a","content":"hello"})),
+        (
+            "Edit",
+            json!({"file_path":"a","old_string":"hello","new_string":""}),
+        ),
+        (
+            "LSP",
+            json!({"operation":"hover","filePath":"a","line":1,"character":2}),
+        ),
+        ("Glob", json!({"pattern":"*.rs"})),
+        ("Grep", json!({"searches":[{"pattern":"test"}]})),
+        ("ApplyPatch", json!({"patch":"patch1"})),
+        ("ApplyPatch", json!({"patch":"patch2"})),
+        ("mcp__server__tool", json!({"a":1})),
+        ("mcp__server__tool", json!({"a":2})),
+        (
+            "Agent",
+            json!({"description":"inspect","prompt":"review it"}),
+        ),
+        ("TodoRead", json!({})),
+        ("WebSearch", json!({"query":"test"})),
+        ("TaskGet", json!({"task_id":"abc"})),
+    ];
+    let records = handler.records();
+    assert_eq!(outcome.calls_started, expected.len() as u64);
+    assert_eq!(outcome.calls_succeeded, outcome.calls_started);
+    assert_eq!(records.len(), expected.len());
+    for (record, (name, args)) in records.iter().zip(expected) {
+        assert_eq!(record.name, name);
+        assert_eq!(record.args, args);
+    }
+}
+
+#[test]
+fn shortcuts_decode_json_without_changing_raw_calls_or_plain_text() {
+    for (raw, decoded) in [
+        (r#"{"content":[1,2]}"#, json!({"content":[1,2]})),
+        ("plain output\n", json!("plain output\n")),
+    ] {
+        let handler = Arc::new(RecordingHandler::new(Mode::Fixed(json!(raw))));
+        let (engine, _) = build_engine(handler, default_limits());
+        let source = r#"
+            return await Promise.all([tools.read('x'), tools.call('Read', {file_path:'x'})]);
+        "#;
+        let outcome = block_on(engine.run(source, &json!(null), &Cancellation::new())).unwrap();
+        assert_eq!(outcome.value, json!([decoded, raw]));
+    }
+}
+
+#[test]
+fn shortcuts_preserve_host_errors_and_reject_non_mcp_names() {
+    let handler = Arc::new(RecordingHandler::new(Mode::Error {
+        code: "permission_denied",
+        message: "denied",
+    }));
+    let (engine, handler) = build_engine(handler, default_limits());
+    let source = r#"
+        const errors = [];
+        try { await tools.mcp('Bash', {}); } catch (e) { errors.push(e.code); }
+        try { await tools.agent({prompt:'test'}); }
+        catch (e) { errors.push(e.code, e.message, e.tool, e.callId); }
+        return errors;
+    "#;
+    let outcome = block_on(engine.run(source, &json!(null), &Cancellation::new())).unwrap();
+    assert_eq!(
+        outcome.value,
+        json!([
+            "invalid_tool_name",
+            "permission_denied",
+            "denied",
+            "Agent",
+            1
+        ])
+    );
+    assert_eq!(outcome.calls_failed, 1);
+    assert_eq!(handler.records().len(), 1);
+}
+
+#[test]
 fn promise_all_preserves_result_order_and_bounds_peak_concurrency() {
     let handler = Arc::new(RecordingHandler::new(Mode::Echo).with_delay(Duration::from_millis(20)));
     let mut limits = default_limits();
