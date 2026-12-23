@@ -14,6 +14,7 @@
 - `cargo test --locked -p deepseek-code-cli --test diagnostics --test tools_cli -- write_receipt`：连续写入子项目后让后台通知唤醒下一轮，检查 Responses WebSocket 仍只发送新增输入；重启后检查两批回执各在原位一次。Chat 和 Anthropic 也要保留上一轮前缀，不把旧路径当作新一轮的写入。跨项目索引仍按实时权限读取，不随回执保存。
 - `cargo test --locked -p deepseek-code-runtime --lib -- turn_writes private_connection_links` 和 `cargo test --locked -p deepseek-code-cli --test super_agent toolscript_receipts`：ToolScript 内的 Write 和 ApplyPatch 要进入主回合的写入回执，脚本随后失败时也一样；普通 Bash 写入不计入。转到后台或跨回合完成的脚本，用 TaskGet 核对 `files_written`，完成通知中也列出路径。合成的私有连接链接写入文件时保持原文，`output.log` 和嵌套工具记录中只能出现 `[REDACTED]`；顶层调用会回放给模型，必须保持原文。`tasks/toolscript-jobs` 为 0700，日志为 0600。
 - `python3 crates/runtime/src/skills/bundled/skills/dc-docs/scripts/test_inspect_dcl.py -v`：用本地 SQLite 和请求记录检查执行耗时与空闲间隔、未计时中断、嵌套工具、显式 `cwd`、各类工具失败以及 WebSocket 增量与全量发送原因。`--last-turn`、`--turn`、`--since` 须同时限定请求、工具、消息和耗时，不匹配时报错而不是显示整个会话。
+- 同一脚本还要区分 Bash 启动结果与 `data/session-tasks` 中的任务终态，按启动回合筛选，任务库缺失显示 `unknown`，不把后台耗时重复加进工具耗时。用 `contents` 格式的请求检查 `--show-tools` 和 `--prefix-diff` 识别系统指令、工具声明与实际消息差异，不输出思考正文或签名。
 - 交互终端检查 Bash 长输出、短 Read、失败工具：耗时位于折叠行数之前，无折叠时仍可见；恢复缺少计时的历史记录不显示虚假耗时。另在 Bash 模式检查前台 `dc-read` 后可 `dc-edit`，普通 shell 写入和独立 TodoWrite 不改变。
 - `bash_credentials` 使用合成登录表单数组、密码控件和带标签的验证码；核对执行原文不变，双流回显、历史、快照和 Responses 原生副本均脱敏，普通测试计数与非登录数组不变。
 
@@ -2661,7 +2662,7 @@ cargo test --locked -p deepseek-code-cli --bin dcl -- repl:: prompt_history set_
 改动范围：`crates/runtime/src/tools/managed_work.rs`、`crates/runtime/src/tools/sleep_guard.rs`、`crates/runtime/src/tools/mod.rs`、`crates/runtime/src/tools/background_shell.rs`、`crates/runtime/src/tools/shell_tool_description.rs`、`crates/runtime/src/tools/shell_notifications.rs`、`crates/runtime/src/services/background_sessions.rs`、`crates/cli/src/background_commands.rs`、`crates/cli/src/main.rs`、`crates/cli/src/sdk.rs`、`crates/cli/tests/worker_sessions/background_wakeup.rs`。
 
 1. `-p`/`--print` 与 SDK `stream-json` 在任何托管后台工作（managed shell、Monitor、后台 Agent）结束前不退出：每轮正常结束后以约 150 ms 的零模型请求轮询收集完成通知，收到通知后继续下一轮；SDK 在首轮 `result` 后上游关闭 stdin（`steer_run.py` 行为）时仍保持流打开，直到通知轮完成且没有托管工作。非托管的 `Bash(detach: true)` 服务不阻塞退出。
-2. `<task-notification>` 只带 task ID、`<output-file>`、状态与摘要，不包含 `stdout.log` / `stderr.log` 正文；模型被唤醒后用 `Read`、`Grep` 或管道按需读取输出文件。TaskGet 读到终态托管 shell 时同时声明该完成通知，因此已经读到最终快照的任务不会再触发一次唤醒。
+2. `<task-notification>` 只带 task ID、`<output-file>`、状态与摘要，不包含 `stdout.log` / `stderr.log` 正文；模型被唤醒后用 `Read`、`Grep` 或管道按需读取输出文件。仅标准错误有内容时，`<output-file>` 指向 `stderr.log`；双流均有内容或均空仍用 `stdout.log`。`failed_shell_wakes_with_the_stderr_only_diagnostic` 用真实 CLI 验证失败通知和随后的读取。TaskGet 读到终态托管 shell 时同时声明该完成通知，因此已经读到最终快照的任务不会再触发一次唤醒。
 3. 当前会话有运行中的托管工作时，前台 `Bash` 的前导 `sleep <dur>`、`Start-Sleep`、`timeout /t`、`ping -n/-c ... 127.0.0.1` 或前导轮询循环返回 `blocked` 引导错误且不执行命令；`run_in_background: true`、`detach: true`、作为参数/引号文本出现的 `sleep`、以及无托管工作时的 `sleep` 均放行。错误列出正在运行的任务 ID 与 subject。
 
 自动回归：

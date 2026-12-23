@@ -117,6 +117,45 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(inspect.extract_system_text(ANTHROPIC), "guide")
         self.assertEqual(inspect.request_protocol({"messages": ANTHROPIC["messages"]}), "anthropic")
 
+    def test_google_contents_tools_and_prefix_are_not_empty(self):
+        body = {
+            "systemInstruction": {"parts": [{"text": "guide"}]},
+            "generationConfig": {"maxOutputTokens": 1024},
+            "tools": [{"functionDeclarations": [{"name": "lookup"}, {"name": "read"}]}],
+            "contents": [
+                {"role": "user", "parts": [{"text": "start"}]},
+                {"role": "model", "parts": [{"text": "private", "thought": True},
+                                            {"functionCall": {"name": "lookup"}, "thoughtSignature": "opaque"}]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "lookup"}}]},
+                {"role": "user", "parts": [{"text": "<system-reminder>notice</system-reminder>"}]},
+            ],
+        }
+        replay = inspect.reasoning_report(body)
+        self.assertEqual(replay["last_user_index"], 0)
+        self.assertEqual(replay["counts"]["after_last_user"]["with_reasoning"], 1)
+        self.assertEqual(len(replay["sequence"]), 4)
+        with tempfile.TemporaryDirectory() as d:
+            changed = dict(body, systemInstruction={"parts": [{"text": "different"}]},
+                           contents=[body["contents"][0], {"role": "model", "parts": [{"text": "answer"}]}])
+            for seq, request in enumerate((body, changed), 1):
+                (Path(d) / f"{seq}.meta.json").write_text(json.dumps({"model": "fixture"}))
+                (Path(d) / f"{seq}.request.json").write_text(json.dumps(request))
+            info = json.loads(run_cli("requests", d, "--show-tools", 1, "--json").stdout)
+            self.assertEqual(info["protocol"], "google-generative-ai")
+            self.assertEqual((info["messages"], info["system_chars"], info["max_tokens"]), (4, 5, 1024))
+            self.assertEqual(info["tool_names"], ["lookup", "read"])
+            self.assertEqual(info["model"], "fixture")
+            args = ("requests", d, "--prefix-diff", 1, 2)
+            diff = json.loads(run_cli(*args, "--json").stdout)
+            self.assertFalse(diff["system_identical"])
+            self.assertTrue(diff["tools_identical"])
+            self.assertEqual(diff["lengths"], [4, 2])
+            self.assertEqual(diff["first_different_item"], 1)
+            text = run_cli(*args).stdout
+            self.assertIn("functionCall", text)
+            for private in ("private", "opaque"):
+                self.assertNotIn(private, text + json.dumps(replay))
+
     def test_chat_with_top_level_thinking(self):
         # DeepSeek Chat requests carry "thinking" next to the Chat markers.
         body = {"model": "m", "thinking": {"type": "enabled"}, "reasoning_effort": "max",
@@ -301,6 +340,58 @@ class ReplayTests(unittest.TestCase):
             text = run_cli("session", db, "--top", 0).stdout
             self.assertIn("execution=2.3s", text)
             self.assertIn("1 nested", text)
+
+    def test_managed_bash_outcomes_are_separate_from_launch_and_scoped_by_turn(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = Path(d) / "data/sessions/session-id/session.db"
+            db.parent.mkdir(parents=True)
+            conn = sqlite3.connect(str(db))
+            with conn:
+                conn.executescript('''
+                    CREATE TABLE execution_turns(id TEXT, started_at TEXT);
+                    INSERT INTO execution_turns VALUES ('a','2026-01-01'), ('b','2026-01-02');
+                    CREATE TABLE message_turns(message_id TEXT, turn_id TEXT);
+                    INSERT INTO message_turns VALUES ('m1','a'), ('m2','b');
+                    CREATE TABLE tool_calls(id TEXT, message_id TEXT, name TEXT, input TEXT, output TEXT, is_error INTEGER);
+                    CREATE TABLE tool_call_timings(tool_call_id TEXT, duration_ms INTEGER);
+                    INSERT INTO tool_call_timings VALUES ('first',20), ('retry',80);
+                ''')
+                for task, message in [("first", "m1"), ("retry", "m2"), ("stop", "m2"), ("missing", "m2")]:
+                    conn.execute("INSERT INTO tool_calls VALUES (?,?,'Bash',?,?,0)",
+                                 (task, message, json.dumps({"run_in_background": task != "retry"}),
+                                  json.dumps({"status": "running", "task_id": task})))
+            conn.close()
+            def stats(*args):
+                result = run_cli("session", db, "--json", *args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("log-body", result.stdout)
+                return json.loads(result.stdout)
+            tasks = Path(d) / "data/session-tasks/session-id.sqlite3"
+            self.assertEqual(stats()["bash"]["managed_tasks"]["statuses"], {"unknown": 4})
+            self.assertFalse(tasks.exists())
+            tasks.parent.mkdir()
+            conn = sqlite3.connect(str(tasks))
+            with conn:
+                conn.execute("CREATE TABLE deepseek_code_tasks(id TEXT PRIMARY KEY, body TEXT)")
+                for task, status, ms in [("first", "failed", 123), ("retry", "completed", 96661),
+                                         ("stop", "cancelled", None), ("unrelated", "failed", 1000)]:
+                    body = {"metadata": {"managed_shell": True}, "status": status,
+                            "output": json.dumps({"duration_ms": ms, "stderr": "log-body"})}
+                    conn.execute("INSERT INTO deepseek_code_tasks VALUES (?,?)", (task, json.dumps(body)))
+            conn.close()
+            summary = stats()
+            self.assertEqual(summary["tools"]["Bash"]["errors"], 0)
+            self.assertEqual(summary["timing"]["tool_total_s"], 0.1)
+            self.assertEqual(summary["bash"]["managed_tasks"], {
+                "statuses": {"failed": 1, "completed": 1, "cancelled": 1, "unknown": 1},
+                "total_s": 96.784, "timed_tasks": 2})
+            first = stats("--turn", "a")["bash"]["managed_tasks"]
+            self.assertEqual(first["statuses"], {"failed": 1})
+            self.assertEqual(first["total_s"], 0.123)
+            self.assertNotIn("failed", stats("--last-turn")["bash"]["managed_tasks"]["statuses"])
+            text = run_cli("session", db, "--show-bash", 4).stdout
+            self.assertIn("BG STARTED", text)
+            self.assertIn("runtime=96.784s", text)
 
     def test_turn_selection_limits_every_figure(self):
         with tempfile.TemporaryDirectory() as d:

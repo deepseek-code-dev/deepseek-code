@@ -12,6 +12,7 @@ Examples:
 """
 
 from collections import Counter, defaultdict
+from contextlib import closing
 from datetime import datetime
 import argparse
 import json
@@ -135,6 +136,47 @@ def max_consecutive_run(names, target="Bash"):
         else:
             cur = 0
     return best
+
+
+def json_object(text):
+    try:
+        value = json.loads(text or "{}")
+    except (ValueError, TypeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def managed_shell_stats(db_path, task_ids):
+    """Look up only tasks launched by the selected Bash calls, not notification text."""
+    statuses = Counter()
+    durations = []
+    sessions = db_path.parent.parent
+    path = sessions.parent / "session-tasks" / (db_path.parent.name + ".sqlite3")
+    if sessions.name == "sessions" and path.is_file():
+        try:
+            with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=1)) as db:
+                tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                table = "deepseek_code_tasks" if "deepseek_code_tasks" in tables else "tasks"
+                for task_id in task_ids:
+                    row = db.execute(f"SELECT body FROM {table} WHERE id=?", (task_id,)).fetchone()
+                    task = json_object(row[0]) if row else {}
+                    metadata = task.get("metadata")
+                    if not isinstance(metadata, dict) or not metadata.get("managed_shell"):
+                        continue
+                    status = task.get("status")
+                    if status not in ("running", "completed", "failed", "cancelled"):
+                        continue
+                    statuses[status] += 1
+                    ms = json_object(task.get("output")).get("duration_ms")
+                    if status != "running" and type(ms) is int and ms >= 0:
+                        durations.append(ms)
+        except sqlite3.Error as exc:
+            print(f"Note: incomplete background task data: {exc}", file=sys.stderr)
+    missing = len(task_ids) - sum(statuses.values())
+    if missing:
+        statuses["unknown"] = missing
+    return {"statuses": dict(statuses), "timed_tasks": len(durations),
+            "total_s": sum(durations) / 1000 if durations else None}
 
 
 def parse_since(text):
@@ -348,29 +390,30 @@ def cmd_session(args):
     tool_dur = defaultdict(int)
     tool_errors = Counter()
     bash_rows = []
+    shell_ids = set()
     for t in tcs:
         tool_dur[t["name"]] += t.get("tc_duration_ms") or 0
         failed = t.get("is_error")
+        result = json_object(t.get("output")) if failed is None or t["name"] == "Bash" else {}
         if failed is None:
-            try:
-                failed = json.loads(t.get("output") or "{}").get("success") is False
-            except (ValueError, AttributeError):
-                failed = False
+            failed = result.get("success") is False
         if failed:
             tool_errors[t["name"]] += 1
         if t["name"] != "Bash":
             continue
-        try:
-            inp = json.loads(t.get("input") or "{}")
-        except Exception:
-            inp = {}
-        if not isinstance(inp, dict):
-            inp = {}
+        inp = json_object(t.get("input"))
         cmd = inp.get("command") or ""
         has_cwd = isinstance(inp.get("cwd"), str) and bool(inp["cwd"].strip())
-        bash_rows.append((cmd, t.get("tc_duration_ms") or 0, failed, bool(inp.get("run_in_background")), has_cwd))
+        background = bool(inp.get("run_in_background"))
+        task_id = result.get("task_id")
+        if not failed and result.get("status") == "running" and isinstance(task_id, str) and task_id:
+            shell_ids.add(task_id)
+            background = True  # A foreground command can also be moved to the background.
+        bash_rows.append((cmd, t.get("tc_duration_ms") or 0, failed, background, has_cwd))
 
     bash_stats = classify_bash_commands(bash_rows)
+    if shell_ids:
+        bash_stats["managed_tasks"] = managed_shell_stats(db_path, shell_ids)
     bash_stats["max_consecutive_bash"] = max_consecutive_run([t["name"] for t in tcs], "Bash")
 
     cwd_file = data_dir / "state" / "shell-cwd" / session_id
@@ -493,6 +536,11 @@ def cmd_session(args):
         )
         if bs["top_cd_targets"]:
             print(f"  Top cd targets: {bs['top_cd_targets']}")
+        if "managed_tasks" in bs:
+            tasks = bs["managed_tasks"]
+            total = f"{tasks['total_s']}s" if tasks["timed_tasks"] else "n/a"
+            print(f"  Managed Bash tasks: {tasks['statuses']} | runtime={total} "
+                  f"({tasks['timed_tasks']} timed, separate from tool calls; may overlap)")
 
     if cache_misses:
         print(f"\n--- Cache Miss Spikes (<50% hit, >10k input): {len(cache_misses)} ---")
@@ -518,7 +566,7 @@ def cmd_session(args):
         print(f"\n--- Last {min(n, len(bash_rows))} Bash Commands ---")
         start = max(0, len(bash_rows) - n)
         for idx, (cmd, dur_ms, is_err, is_bg, has_cwd) in enumerate(bash_rows[start:], start=start):
-            flags = ("BG " if is_bg else "FG ") + ("ERR" if is_err else "OK ")
+            flags = ("BG " if is_bg else "FG ") + ("ERR" if is_err else "STARTED" if is_bg else "OK ")
             preview = cmd.replace(chr(10), ' \\n ')[:140]
             print(f"  [{idx:3d}] {dur_ms/1000:5.1f}s {flags} | {preview}")
 
@@ -787,6 +835,8 @@ def load_request_records(rec_dir):
 
 
 def request_protocol(body):
+    if "contents" in body:
+        return "google-generative-ai"
     if "input" in body or "instructions" in body:
         return "responses"
     if "system" in body or "anthropic_version" in body:
@@ -817,6 +867,8 @@ def request_protocol(body):
 
 
 def request_history(body):
+    if "contents" in body:
+        return body["contents"] or []
     if "input" in body:
         history = body["input"]
         if isinstance(history, str):
@@ -829,6 +881,9 @@ def extract_tool_names(body):
     names = []
     for tool in body.get("tools") or []:
         if isinstance(tool, dict):
+            if "functionDeclarations" in tool:
+                names.extend(f["name"] for f in tool["functionDeclarations"] if f.get("name"))
+                continue
             # Chat wraps function definitions; Responses and Anthropic use name.
             name = tool.get("name") or (tool.get("function") or {}).get("name") or tool.get("type")
             if name:
@@ -837,7 +892,7 @@ def extract_tool_names(body):
 
 
 def system_parts(body):
-    parts = [body[k] for k in ("instructions", "system") if k in body]
+    parts = [body[k] for k in ("instructions", "system", "systemInstruction") if k in body]
     parts.extend(item for item in request_history(body)
                  if item.get("role") in ("system", "developer"))
     return parts
@@ -853,7 +908,7 @@ def block_text(value):
 
 
 def extract_system_text(body):
-    return "\n".join(block_text(part.get("content") if isinstance(part, dict) else part)
+    return "\n".join(block_text(part.get("content", part.get("parts")) if isinstance(part, dict) else part)
                      for part in system_parts(body))
 
 
@@ -879,6 +934,16 @@ def anthropic_block(block):
         details["chars"] = len(block.get(field) or "")
         details["signature_chars"] = len(block.get("signature") or "")
     return details
+
+
+def google_part(part):
+    # Signatures can be attached to a function call, not just a thought.
+    kind = next((k for k in ("functionCall", "functionResponse", "inlineData", "fileData", "text")
+                 if k in part), "unknown")
+    if part.get("thought") or part.get("thoughtSignature"):
+        return {"type": "thought" if part.get("thought") else kind,
+                "chars": len(part.get("text") or ""), "signature_chars": len(part.get("thoughtSignature") or "")}
+    return {"type": kind}
 
 
 def reasoning_report(body):
@@ -917,6 +982,14 @@ def reasoning_report(body):
                 response_open = True
             else:
                 response_open = False
+        elif protocol == "google-generative-ai":
+            parts = item.get("parts") or []
+            entry["blocks"] = [google_part(p) for p in parts]
+            if role == "user" and any(has_user_input(p.get("text")) or "inlineData" in p or "fileData" in p
+                                      for p in parts):
+                last_user = i
+            if role == "model":
+                assistants.append((i, any(p.get("thought") or p.get("thoughtSignature") for p in parts)))
         elif protocol == "chat":
             if role == "assistant":
                 chars = len(block_text(item.get("reasoning_content")))
@@ -1013,10 +1086,14 @@ def cmd_requests(args):
     if args.show_tools is not None:
         match, body = read_request(records, args.show_tools)
         tools = extract_tool_names(body)
+        generation = body.get("generationConfig") or {}
         info = {
-            "seq": match["seq"], "protocol": request_protocol(body), "model": body.get("model"),
-            "max_tokens": body.get("max_tokens") or body.get("max_completion_tokens") or body.get("max_output_tokens"),
-            "reasoning": body.get("reasoning") or body.get("reasoning_effort") or body.get("thinking"),
+            "seq": match["seq"], "protocol": request_protocol(body),
+            "model": body.get("model") or match["meta"].get("model"),
+            "max_tokens": (body.get("max_tokens") or body.get("max_completion_tokens")
+                           or body.get("max_output_tokens") or generation.get("maxOutputTokens")),
+            "reasoning": (body.get("reasoning") or body.get("reasoning_effort")
+                          or body.get("thinking") or generation.get("thinkingConfig")),
             "system_chars": len(extract_system_text(body)), "messages": len(request_history(body)), "tool_names": tools,
         }
         if args.json:
@@ -1061,8 +1138,11 @@ def cmd_requests(args):
             print(f"shared message prefix identical across all {min(len(msgs_a), len(msgs_b))} messages (len {len(msgs_a)} -> {len(msgs_b)})")
         else:
             print(f"FIRST MESSAGE DIVERGENCE at index {first_diff} (of {len(msgs_a)} -> {len(msgs_b)}):")
-            print(f"  A[{first_diff}]: {json.dumps(msgs_a[first_diff], ensure_ascii=False)[:240]}")
-            print(f"  B[{first_diff}]: {json.dumps(msgs_b[first_diff], ensure_ascii=False)[:240]}")
+            for label, messages, protocol in zip("AB", (msgs_a, msgs_b), protocols):
+                item = messages[first_diff]
+                if protocol == "google-generative-ai":
+                    item = {"role": item.get("role"), "parts": [google_part(p) for p in item.get("parts", [])]}
+                print(f"  {label}[{first_diff}]: {json.dumps(item, ensure_ascii=False)[:240]}")
         return 0
 
     rows = []

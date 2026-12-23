@@ -175,6 +175,23 @@ pub fn claim(root: &Path, session: &str, task_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Keep stdout as the primary log unless only stderr has something to read.
+/// Use the actual log files, not the bounded previews in the task record.
+fn output_file(directory: &Path) -> std::path::PathBuf {
+    let nonempty = |path: &Path| {
+        path.symlink_metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    };
+    let stdout = directory.join("stdout.log");
+    if !nonempty(&stdout) {
+        let stderr = directory.join("stderr.log");
+        if nonempty(&stderr) {
+            return stderr;
+        }
+    }
+    stdout
+}
+
 /// Claims every managed shell of the session that finished since the last
 /// call; each is returned exactly once, across processes.
 pub fn collect_finished(root: &Path, session: &str) -> Result<Vec<Finished>> {
@@ -271,7 +288,7 @@ pub fn collect_finished(root: &Path, session: &str) -> Result<Vec<Finished>> {
             status,
             exit_code,
             no_failure,
-            output_file: directory.join("stdout.log"),
+            output_file: output_file(&directory),
             missing_path,
             masked_failure,
         });
@@ -529,6 +546,20 @@ mod tests {
         ] {
             assert!(!missing_path(&output, command));
         }
+    }
+
+    #[test]
+    fn notification_log_prefers_stdout_but_skips_an_empty_file() {
+        let root = tempfile::tempdir().unwrap();
+        let stdout = root.path().join("stdout.log");
+        let stderr = root.path().join("stderr.log");
+        assert_eq!(output_file(root.path()), stdout);
+        std::fs::write(&stderr, "diagnostic").unwrap();
+        assert_eq!(output_file(root.path()), stderr);
+        std::fs::write(&stdout, "").unwrap();
+        assert_eq!(output_file(root.path()), stderr);
+        std::fs::write(&stdout, "result").unwrap();
+        assert_eq!(output_file(root.path()), stdout);
     }
 
     #[test]

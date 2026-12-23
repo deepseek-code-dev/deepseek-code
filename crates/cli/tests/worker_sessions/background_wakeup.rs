@@ -20,6 +20,8 @@ mod agent_resume;
 enum Script {
     /// Start a managed shell, then read its output after the notification.
     Wake,
+    /// The only diagnostic from a failed shell is in stderr.log.
+    WakeStderr,
     /// Start an unmanaged service that must not keep the process alive.
     Detach,
     Agent(agent_resume::Scenario),
@@ -94,11 +96,16 @@ async fn respond(State(fixture): State<Fixture>, Json(body): Json<Value>) -> axu
         return tool_call("call-read", "Read", json!({"file_path":output}));
     }
     let shell = if cfg!(windows) { "bash" } else { "sh" };
+    let command = if fixture.script == Script::WakeStderr {
+        "sleep 0.4; echo NOTIFY_READY >&2; exit 1"
+    } else {
+        "sleep 0.4; echo NOTIFY_READY"
+    };
     tool_call(
         "call-bash",
         "Bash",
         json!({
-            "command":"sleep 0.4; echo NOTIFY_READY",
+            "command":command,
             "description":"wake fixture",
             "run_in_background":true,
             "shell":shell,
@@ -193,10 +200,19 @@ fn write_settings(data: &Path) {
 
 #[tokio::test]
 async fn print_mode_waits_for_a_managed_shell_and_reads_its_output_after_waking() {
+    check_wake_log(Script::Wake, "completed", "stdout.log").await;
+}
+
+#[tokio::test]
+async fn failed_shell_wakes_with_the_stderr_only_diagnostic() {
+    check_wake_log(Script::WakeStderr, "failed", "stderr.log").await;
+}
+
+async fn check_wake_log(script: Script, status: &str, log: &str) {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("data");
     std::fs::create_dir_all(data.join("config")).unwrap();
-    let (url, fixture, task) = server(Script::Wake).await;
+    let (url, fixture, task) = server(script).await;
     write_settings(&data);
     let mut cli = command(&data, temp.path(), &url);
     cli.args([
@@ -228,7 +244,8 @@ async fn print_mode_waits_for_a_managed_shell_and_reads_its_output_after_waking(
         .filter_map(|message| message["content"].as_str())
         .find(|text| text.contains("<task-notification>"))
         .expect("the wake request carries the notification");
-    assert!(notification.contains("<output-file>"), "{notification}");
+    assert!(notification.contains(&format!("{log}</output-file>")));
+    assert!(notification.contains(&format!("<status>{status}</status>")));
     // The notification names the task and its log; it never carries the log.
     assert!(!notification.contains("NOTIFY_READY"), "{notification}");
     task.abort();
