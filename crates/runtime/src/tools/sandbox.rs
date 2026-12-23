@@ -881,7 +881,7 @@ fn bridge_executable() -> Result<PathBuf> {
 }
 
 fn bubblewrap() -> Option<PathBuf> {
-    super::lsp_servers::find_on_path("bwrap")
+    deepseek_code_foundation::executable::find_on_path("bwrap")
 }
 
 /// bwrap's own isolation on top of the mounts: its own user namespace.
@@ -1471,7 +1471,7 @@ mod tests {
     /// sandboxed as a role of the dcl binary, which this test binary lacks.
     fn real_backend() -> bool {
         if cfg!(target_os = "linux") {
-            super::super::lsp_servers::find_on_path("bwrap").is_some()
+            deepseek_code_foundation::executable::find_on_path("bwrap").is_some()
         } else {
             cfg!(target_os = "macos") && backend_usable()
         }
@@ -1824,7 +1824,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn sandboxed_commands_get_seccomp_and_die_on_timeout() {
-        if super::super::lsp_servers::find_on_path("bwrap").is_none() {
+        if deepseek_code_foundation::executable::find_on_path("bwrap").is_none() {
             return;
         }
         crate::config::OrchestrationConfig::init_global().unwrap();
@@ -1844,7 +1844,7 @@ mod tests {
             )
         };
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        if super::super::lsp_servers::find_on_path("python3").is_some() {
+        if deepseek_code_foundation::executable::find_on_path("python3").is_some() {
             let script = format!(
                 "import ctypes,socket\nlibc=ctypes.CDLL(None,use_errno=True)\nprint(libc.syscall({},0,0,0,0,0), ctypes.get_errno())\ntry:\n    socket.socket()\nexcept PermissionError:\n    print('no inet')",
                 libc::SYS_ptrace

@@ -272,7 +272,7 @@ pub(crate) fn removed_read_message(operation: &str) -> Option<String> {
 
 /// Runs one operation with the `gh` found on PATH.
 pub(super) async fn execute(input: Value, cwd: &str) -> Result<Value> {
-    let program = super::lsp_servers::find_on_path("gh");
+    let program = deepseek_code_foundation::executable::find_on_path("gh");
     execute_with(program.as_deref(), input, cwd).await
 }
 

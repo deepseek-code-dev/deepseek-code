@@ -70,7 +70,7 @@ pub(super) fn definitions() -> Vec<super::ToolDefinition> {
     AGENTS
         .iter()
         .filter(|agent| !(agent.command == "dcl" && std::env::var_os(NESTED_ENV).is_some()))
-        .filter(|agent| super::lsp_servers::find_on_path(agent.command).is_some())
+        .filter(|agent| deepseek_code_foundation::executable::find_on_path(agent.command).is_some())
         .map(|agent| super::ToolDefinition {
             summary: Some(format!("Delegate a self-contained task to {}", agent.name)),
             name: agent.tool.into(),
@@ -608,12 +608,13 @@ pub(crate) async fn execute_bound_with_progress(
     let agent = agent(tool).context("Unknown external agent")?;
     // Report a missing prompt before looking for the executable.
     prompt(&input)?;
-    let program = super::lsp_servers::find_on_path(agent.command).with_context(|| {
-        format!(
-            "{} is not installed: `{}` was not found on PATH",
-            agent.name, agent.command
-        )
-    })?;
+    let program =
+        deepseek_code_foundation::executable::find_on_path(agent.command).with_context(|| {
+            format!(
+                "{} is not installed: `{}` was not found on PATH",
+                agent.name, agent.command
+            )
+        })?;
     let timeout = input["timeout_secs"]
         .as_u64()
         .unwrap_or(DEFAULT_TIMEOUT_SECS)

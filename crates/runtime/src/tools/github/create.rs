@@ -8,8 +8,8 @@ fn summary(repo: &Repo, branch: &str) -> String {
 /// Approval hosts display these exact arguments, including when head was omitted.
 /// Recheck the destination on execution if the checkout or gh host changes.
 pub(crate) async fn push_approval_input(cwd: &str, input: &Value) -> Result<Value> {
-    let gh =
-        super::super::lsp_servers::find_on_path("gh").context("Cannot preview push: gh missing")?;
+    let gh = deepseek_code_foundation::executable::find_on_path("gh")
+        .context("Cannot preview push: gh missing")?;
     let cmd = Commands::new(&gh, cwd, Duration::from_secs(15));
     approval_input(&cmd, input).await
 }

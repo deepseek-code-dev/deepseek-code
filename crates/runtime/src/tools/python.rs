@@ -184,7 +184,7 @@ fn launcher_args(program: &Path) -> Vec<String> {
 }
 
 fn find_on_path(name: &str) -> Option<PathBuf> {
-    crate::tools::lsp_servers::find_on_path(name)
+    deepseek_code_foundation::executable::find_on_path(name)
         .filter(|path| path.is_file())
         .filter(|path| !is_windows_store_alias(path))
 }

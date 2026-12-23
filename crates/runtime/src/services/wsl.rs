@@ -10,7 +10,7 @@ pub fn executable() -> Result<String> {
         .map(std::path::PathBuf::from)
         .map(|root| root.join("System32/wsl.exe"))
         .filter(|path| path.is_file())
-        .or_else(|| crate::tools::lsp_servers::find_on_path("wsl"))
+        .or_else(|| deepseek_code_foundation::executable::find_on_path("wsl"))
         .context("wsl.exe not found; install WSL first")?;
     Ok(path.to_string_lossy().into_owned())
 }

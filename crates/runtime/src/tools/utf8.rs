@@ -44,7 +44,7 @@ mod tests {
     #[test]
     fn powershell_prefix_reads_utf8_files_without_a_bom() {
         // Runs wherever PowerShell 7 is installed; Windows PowerShell has its own test below.
-        let Some(pwsh) = crate::tools::lsp_servers::find_on_path("pwsh") else {
+        let Some(pwsh) = deepseek_code_foundation::executable::find_on_path("pwsh") else {
             return;
         };
         let path = std::env::temp_dir().join(format!("claude-ps-utf8-{}.txt", std::process::id()));

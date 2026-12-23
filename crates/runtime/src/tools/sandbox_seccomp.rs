@@ -191,7 +191,7 @@ mod tests {
 
     #[test]
     fn socket_families_follow_the_network_choice() {
-        if crate::tools::lsp_servers::find_on_path("python3").is_none() {
+        if deepseek_code_foundation::executable::find_on_path("python3").is_none() {
             return;
         }
         let offline = run(outer(false), SOCKET);
@@ -213,7 +213,7 @@ mod tests {
 
     #[test]
     fn tracing_and_io_uring_are_refused_with_eperm() {
-        if crate::tools::lsp_servers::find_on_path("python3").is_none() {
+        if deepseek_code_foundation::executable::find_on_path("python3").is_none() {
             return;
         }
         let script = format!(

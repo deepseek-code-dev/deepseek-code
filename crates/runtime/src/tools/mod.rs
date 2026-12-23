@@ -3240,10 +3240,10 @@ pub fn find_shell(shell_name: &str) -> Option<String> {
         if let Some(path) = candidates.into_iter().find(|path| path.is_file()) {
             return Some(path.to_string_lossy().into_owned());
         }
-        return lsp_servers::find_on_path(shell_name)
+        return deepseek_code_foundation::executable::find_on_path(shell_name)
             .or_else(|| {
                 (shell_name == "pwsh")
-                    .then(|| lsp_servers::find_on_path("powershell"))
+                    .then(|| deepseek_code_foundation::executable::find_on_path("powershell"))
                     .flatten()
             })
             .map(|path| path.to_string_lossy().into_owned());
