@@ -352,6 +352,48 @@ struct PreparedPdf {
     stamp: Option<FileReadStamp>,
 }
 
+// Probe before the tracked read, which would otherwise copy and hash the entire binary.
+fn executable_type(
+    mut file: impl std::io::Read + std::io::Seek,
+) -> std::io::Result<Option<&'static str>> {
+    use std::io::{Read, SeekFrom};
+    let mut header = Vec::with_capacity(64);
+    file.by_ref().take(64).read_to_end(&mut header)?;
+    Ok(match header.get(..4) {
+        Some(b"\x7fELF") => Some("ELF"),
+        Some(
+            b"\xfe\xed\xfa\xce" | b"\xce\xfa\xed\xfe" | b"\xfe\xed\xfa\xcf" | b"\xcf\xfa\xed\xfe",
+        ) => Some("Mach-O"),
+        // Java class files share CAFEBABE, but their version is not a small architecture count.
+        Some(b"\xca\xfe\xba\xbe" | b"\xca\xfe\xba\xbf")
+            if matches!(header.get(4..8), Some([0, 0, 0, 1..=32])) =>
+        {
+            Some("universal Mach-O")
+        }
+        Some(b"\xbe\xba\xfe\xca" | b"\xbf\xba\xfe\xca")
+            if matches!(header.get(4..8), Some([1..=32, 0, 0, 0])) =>
+        {
+            Some("universal Mach-O")
+        }
+        _ if header.starts_with(b"MZ") && header.len() == 64 => {
+            let offset = u32::from_le_bytes(header[60..64].try_into().unwrap());
+            if offset < 64 {
+                return Ok(None);
+            }
+            file.seek(SeekFrom::Start(offset.into()))?;
+            let mut signature = [0; 4];
+            match file.read_exact(&mut signature) {
+                Ok(()) if &signature == b"PE\0\0" => Some("Windows PE"),
+                Err(error) if error.kind() != std::io::ErrorKind::UnexpectedEof => {
+                    return Err(error)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    })
+}
+
 /// Resolves, authorizes and (for ordinary files) renders a Read exactly once.
 fn prepare_read(input: Value, cwd: &str, session: Option<&SessionDb>) -> Result<PreparedRead> {
     if input.get("files").is_some_and(|v| !v.is_null()) {
@@ -377,6 +419,13 @@ fn prepare_read_single(input: Value, cwd: &str, session: Option<&SessionDb>) -> 
     pause_resolution_for_test(&path);
     if let Some(problem) = target_problem(&path) {
         return Ok(PreparedRead::Done(problem));
+    }
+    if let Some(kind) = executable_type(std::fs::File::open(&path)?)? {
+        let display = super::format_path(&path, super::uses_brush_shell());
+        return Ok(PreparedRead::Done(json!({
+            "content": format!("{display} is a {kind} binary, not text. Use Bash `file` for its type, `stat` for metadata or `sha256sum` for a checksum."),
+            "is_error": true,
+        })));
     }
     let extension = extension_of(&path);
     let detected = crate::media::sniff_file(&path);
@@ -890,6 +939,61 @@ mod tests {
     use std::pin::Pin;
     use std::sync::Arc;
     use tokio::sync::oneshot;
+
+    #[test]
+    fn executable_headers_stop_before_rendering_or_reading_the_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let mut pe = vec![0; 132];
+        pe[..2].copy_from_slice(b"MZ");
+        pe[60] = 128;
+        pe[128..].copy_from_slice(b"PE\0\0");
+        for (kind, magic) in [
+            ("ELF", b"\x7fELF".as_slice()),
+            ("Mach-O", b"\xfe\xed\xfa\xce"),
+            ("Mach-O", b"\xce\xfa\xed\xfe"),
+            ("Mach-O", b"\xfe\xed\xfa\xcf"),
+            ("Mach-O", b"\xcf\xfa\xed\xfe"),
+            ("Mach-O", b"\xca\xfe\xba\xbe\0\0\0\x02"),
+            ("Mach-O", b"\xbf\xba\xfe\xca\x02\0\0\0"),
+            ("PE", pe.as_slice()),
+        ] {
+            let bytes = [magic, b"PRIVATE_PAYLOAD"].concat();
+            std::fs::write(dir.path().join("tool.pdf"), &bytes).unwrap();
+            let out = execute(
+                json!({"file_path":"tool.pdf","raw":true,"allow_large":true}),
+                cwd,
+            )
+            .unwrap();
+            assert_eq!(out["is_error"], true);
+            let message = out["content"].as_str().unwrap();
+            for expected in [kind, "file", "stat", "sha256sum"] {
+                assert!(message.contains(expected), "{message}");
+            }
+            assert!(!out.to_string().contains("PRIVATE_PAYLOAD"));
+            let mut large = bytes;
+            large.resize(1024 * 1024, 0);
+            let mut cursor = std::io::Cursor::new(large);
+            assert!(executable_type(&mut cursor).unwrap().is_some());
+            assert_eq!(cursor.position(), if kind == "PE" { 132 } else { 64 });
+        }
+    }
+
+    #[test]
+    fn executable_probe_rejects_lookalikes() {
+        for bytes in [b"MZ".as_slice(), b"\xca\xfe\xba\xbe\0\0\0\x3d", b"\x7fEL"] {
+            assert_eq!(executable_type(std::io::Cursor::new(bytes)).unwrap(), None);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let content = "MZ".to_owned() + &"ordinary text".repeat(10);
+        std::fs::write(dir.path().join("text.exe"), &content).unwrap();
+        let out = execute(
+            json!({"file_path":"text.exe"}),
+            dir.path().to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(out["content"], format!("     1\t{content}"));
+    }
 
     #[test]
     fn reads_ranges_notebooks_images_and_reports_limits() {
