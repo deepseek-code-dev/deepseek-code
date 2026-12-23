@@ -77,6 +77,8 @@ struct Request {
     tool: String,
     input: Value,
     allow_host_rule: bool,
+    #[serde(default)]
+    hosted: bool,
 }
 #[derive(Serialize, Deserialize)]
 struct Reply {
@@ -105,14 +107,39 @@ impl ToolLoopExecutor {
         policy_error: Arc<std::sync::Mutex<Option<String>>>,
     ) -> Self {
         self.permission_host_available = interactive;
-        if interactive {
-            self.toolscript_approval = Some(WorkerApproval {
-                directory: directory.to_path_buf(),
-                token,
-                policy_error,
-            });
-        }
+        self.toolscript_approval = Some(WorkerApproval {
+            directory: directory.to_path_buf(),
+            token,
+            policy_error,
+        });
         self
+    }
+
+    // Box the owner dispatch boundary: a normal tool call can itself create a
+    // ToolScript host. The allowlist here prevents recursion at runtime.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn run_hosted_tool<'a>(
+        &'a mut self,
+        request: &'a Request,
+    ) -> futures::future::BoxFuture<'a, Result<Value>> {
+        Box::pin(async move {
+            let name = request.tool.as_str();
+            anyhow::ensure!(
+                toolscript_bridge::hosted(name),
+                "Unsupported ToolScript host request"
+            );
+            let mut directories = self.allowed_directories.clone();
+            if let Some(manager) = &self.permission_manager {
+                directories.extend(manager.session_directories(&request.session));
+            }
+            let run = self.execute_hosted_call(name, &request.input, &request.tool_use_id);
+            let result = crate::tools::path_scope::scope(
+                directories,
+                crate::super_agent::tester::assignment::NESTED_CALL.scope((), Box::pin(run)),
+            )
+            .await;
+            Ok(serde_json::to_value(result)?)
+        })
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -122,8 +149,8 @@ impl ToolLoopExecutor {
         parent: &str,
         lease: HostLease,
     ) {
-        // This executor is only an approval context; it never dispatches a
-        // tool body. Shared mailboxes deliver the usual host UI.
+        // Keep registry handles, provider bindings and child ownership in the
+        // parent. None of these are serialized to the worker's job spec.
         let mut host = ToolLoopExecutor::new(
             self.provider.clone(),
             Vec::new(),
@@ -134,6 +161,28 @@ impl ToolLoopExecutor {
             self.reasoning_mode.clone(),
         );
         host.conv_id = self.conv_id.clone();
+        host.permission_host_available = self.permission_host_available;
+        host.auto_manual_interactive = self.auto_manual_interactive;
+        host.mode_override = self.mode_override.clone();
+        host.edit_tool_profile = self.edit_tool_profile;
+        host.prompt_profile = self.prompt_profile;
+        host.model_selector = self.model_selector.clone();
+        host.provider_manager = self.provider_manager.clone();
+        host.executor_history = self.executor_history.clone();
+        host.parent_message_id = self.parent_message_id.clone();
+        host.owned_children = self.owned_children.clone();
+        host.child_resumes = self.child_resumes.clone();
+        host.delegation_depth = self.delegation_depth;
+        host.delegation_parent = self.delegation_parent.clone();
+        host.runtime_agents = self.runtime_agents.clone();
+        host.remote = self.remote.clone();
+        host.fallback_cwd = self.fallback_cwd.clone();
+        host.read_only_shell = self.read_only_shell;
+        host.exposed_tools = self.exposed_tools.clone();
+        host.loaded_tools = self.loaded_tools.clone();
+        host.mcp_tools = self.mcp_tools.clone();
+        host.mcp_states = self.mcp_states.clone();
+        host.mcp_generation = self.mcp_generation;
         host.permission_manager = self.permission_manager.clone();
         host.approval_notes = self.approval_notes.clone();
         host.permission_interrupted = self.permission_interrupted.clone();
@@ -177,6 +226,10 @@ impl ToolLoopExecutor {
                             || request.parent_tool_use_id != host.approval_origin.as_ref().unwrap().parent_tool_use_id { continue; }
                         let approval = async {
                             host.refresh_member_policy()?;
+                            if request.hosted {
+                                return host.run_hosted_tool(&request).await;
+                            }
+                            anyhow::ensure!(host.permission_host_available, "ToolScript approval host is unavailable");
                             if let Some(reason) = host.permission_hard_denial(&request.tool, &request.input) { anyhow::bail!("{reason}"); }
                             // SDK session patches live in the owning process.
                             // They can resolve a default prompt, but cannot
@@ -248,8 +301,46 @@ impl ToolLoopExecutor {
                 decision.origin == crate::permissions::DecisionOrigin::DefaultPrompt
                     && matches!(decision.result, PermissionResult::RequiresConfirmation(_))
             });
+        self.toolscript_request(bridge, tool, input, id, allow_host_rule, false)
+            .await
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub(super) async fn request_hosted_tool(
+        &self,
+        bridge: &WorkerApproval,
+        tool: &str,
+        input: &Value,
+        id: &str,
+    ) -> Result<(Value, String, bool)> {
+        if tool == "LSP" {
+            crate::tools::validate_lsp_input(input)?;
+        }
+        if let Some(reason) = self.permission_hard_denial(tool, input) {
+            anyhow::bail!("Permission denied: {reason}");
+        }
+        let reply = self
+            .toolscript_request(bridge, tool, input, id, false, true)
+            .await?;
+        Ok(serde_json::from_value(reply)?)
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    async fn toolscript_request(
+        &self,
+        bridge: &WorkerApproval,
+        tool: &str,
+        input: &Value,
+        id: &str,
+        allow_host_rule: bool,
+        hosted: bool,
+    ) -> Result<Value> {
         let directory = bridge.directory.as_path();
         let token = &bridge.token;
+        anyhow::ensure!(
+            !hosted || host_live(directory),
+            "ToolScript requires a live owning session for {tool}"
+        );
         let state = toolscript_job::state(directory)?;
         let approvals = directory.join("approvals");
         std::fs::create_dir_all(&approvals)?;
@@ -267,6 +358,7 @@ impl ToolLoopExecutor {
                 tool: tool.into(),
                 input: input.clone(),
                 allow_host_rule,
+                hosted,
             },
         )?;
         loop {
@@ -304,7 +396,9 @@ impl ToolLoopExecutor {
                 let session = self.conv_id.as_deref().unwrap_or_default();
                 manager.set_edit_session_allowed(session, reply.edits_session);
                 manager.set_bash_session_allowed(session, reply.bash_session);
-                self.validate_approved_input(tool, &actual).await?;
+                if !hosted {
+                    self.validate_approved_input(tool, &actual).await?;
+                }
                 return Ok(actual);
             }
             tokio::select! {

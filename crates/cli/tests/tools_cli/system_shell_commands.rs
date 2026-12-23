@@ -68,7 +68,7 @@ async fn a_system_shell_runs_todo_mcp_and_file_commands() {
 
 #[tokio::test]
 #[cfg(unix)]
-async fn dc_lsp_brush_and_system_shell_reuse_the_session_server_before_toolload() {
+async fn dc_lsp_shells_and_toolscript_worker_reuse_the_session_server_before_toolload() {
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -89,7 +89,12 @@ async fn dc_lsp_brush_and_system_shell_reuse_the_session_server_before_toolload(
     let calls = ["brush", "bash"].map(|shell| ("Bash", json!({"shell":shell,
         "command":"dc-lsp hover sample.py 1 1 | python3 -I -c 'import json,sys;print(json.load(sys.stdin)[\"result\"][\"contents\"])'"
     })));
-    let (mock, base, _server) = serve("openai", calls.to_vec()).await;
+    let mut calls = calls.to_vec();
+    calls.push(("ToolScript", json!({
+        "source": "const typed = await tools.lsp(args); const raw = await tools.call('LSP', args); return 'pid=' + typed.result.contents + '/' + JSON.parse(raw).result.contents;",
+        "args": {"operation":"hover","filePath":"sample.py","line":1,"character":1}
+    })));
+    let (mock, base, _server) = serve("openai", calls).await;
     let mut command = cli_command(&data, &workspace, &base, "openai", "bypass", "fixture");
     let path = std::env::var_os("PATH").unwrap();
     command.env(
@@ -101,8 +106,8 @@ async fn dc_lsp_brush_and_system_shell_reuse_the_session_server_before_toolload(
     finish(command).await;
     let requests = mock.requests.lock().unwrap();
     let outputs = results(requests.last().unwrap());
-    assert_eq!(outputs.len(), 2);
-    let pids: Vec<_> = outputs
+    assert_eq!(outputs.len(), 3, "{outputs:?}");
+    let pids: Vec<_> = outputs[..2]
         .iter()
         .map(|text| {
             text.lines()
@@ -110,6 +115,11 @@ async fn dc_lsp_brush_and_system_shell_reuse_the_session_server_before_toolload(
         })
         .collect();
     assert!(pids[0].is_some() && pids[0] == pids[1], "{outputs:?}");
+    let pid = pids[0].unwrap();
+    assert!(
+        outputs[2].contains(&format!("pid={pid}/{pid}")),
+        "{outputs:?}"
+    );
 }
 
 #[tokio::test]

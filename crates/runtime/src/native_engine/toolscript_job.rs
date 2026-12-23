@@ -385,7 +385,9 @@ pub(super) async fn start_bound_job(
         );
     }
 
-    let approval_host = if spec.interactive {
+    // Bound jobs also need the owner's live MCP, LSP and delegation state in
+    // noninteractive mode. A transport lease does not enable prompts.
+    let approval_host = if spec.interactive || provider.is_some() {
         match super::tool_loop::toolscript_approval::HostLease::acquire(&directory) {
             Ok(lease) => Some(lease),
             Err(error) => {

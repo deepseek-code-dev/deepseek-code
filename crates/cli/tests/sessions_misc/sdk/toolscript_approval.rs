@@ -250,6 +250,40 @@ async fn sdk_toolscript_approval_allow_and_deny_keep_input_and_history() {
 }
 
 #[tokio::test]
+async fn sdk_toolscript_agent_routes_to_owner_and_respects_denial() {
+    let root = tempfile::tempdir().unwrap();
+    let server = ScriptServer::start(
+        root.path(),
+        r#"
+        try { await tools.agent({description:'test', prompt:'fixture'}); }
+        catch (error) { return error.code; }
+        return 'unexpected success';
+    "#,
+        false,
+    )
+    .await;
+    std::fs::write(
+        root.path().join("data/config/settings.json"),
+        json!({"permissions":{"allow":["ToolScript"],"ask":["Agent"]}}).to_string(),
+    )
+    .unwrap();
+    let mut client = server.client(root.path());
+    client.send(user("run the script")).await;
+    let pending = client.frame("control_request").await;
+    assert_eq!(pending["request"]["tool_name"], "Agent", "{pending}");
+    assert_eq!(pending["request"]["input"]["prompt"], "fixture");
+    assert!(pending["request"]["toolscript"]["parent_tool_use_id"].is_string());
+    client.send(answer(&pending, false)).await;
+    assert_eq!(client.result().await["is_error"], false);
+    assert!(client.finish().await.0.success());
+    let result: Value =
+        serde_json::from_slice(&std::fs::read(jobs(root.path())[0].join("result.json")).unwrap())
+            .unwrap();
+    assert_eq!(result["value"], "permission_denied", "{result}");
+    assert_eq!(server.fixture.requests.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn sdk_resident_browser_reaches_toolscript_worker() {
     let root = tempfile::tempdir().unwrap();
     let dsb = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

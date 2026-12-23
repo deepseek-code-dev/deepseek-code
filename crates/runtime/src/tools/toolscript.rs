@@ -20,16 +20,20 @@ that can perform pure JS / data-processing tasks or orchestrate real tools with 
 `atob`/`btoa`, `URL`/`URLSearchParams`, `setTimeout`/`clearTimeout`, `path` (`node:path`), `crypto` (`node:crypto`: \
 `randomUUID`, `randomBytes`, `createHash` for sha256/sha512/md5), and read-only workspace-sandboxed `fs` / `fs/promises` \
 (`existsSync`, `readFileSync`, `readdirSync`, `statSync`).\n\
-- Does NOT support `npm` or external `node_modules`. For file writes/edits, call an available file editing tool with `await tools.call(name, args)`; \
-for foreground commands use `await tools.call('Bash', {command: '...'})`. For interactive input use top-level Bash with interaction and TaskInput outside the script.\n\
-- `tools.call` resolves to the result as a string and throws when the call fails. Structured results \
-(such as `Read` and `ApplyPatch`) are JSON text for `JSON.parse`. `Read` adds line numbers to its `content`; use `fs.readFileSync` for plain file text.\n\
+- No `npm` or external `node_modules`. For interactive input use top-level Bash with interaction and TaskInput outside the script.\n\
+- Await shortcuts with the tool's native argument object, e.g. `await tools.lsp({operation:'hover', filePath:'a.ts', line:1, character:1})`. \
+Shorthands: `tools.bash(command)`, `tools.read(path, {limit:20})`, `tools.glob(pattern)`, `tools.grep(pattern, {path})`, \
+`tools.write(path, content)`, `tools.edit(path, oldText, newText)`, `tools.apply_patch(patch)` (alias `tools.apply_path`). \
+For on-demand LSP, MCP and Agent, no separate ToolLoad is needed inside the script. Use `tools.mcp('server','tool',args)` or `tools.mcp('mcp__server__tool',args)`, `tools.agent({description,prompt})` (foreground only, no forks). These calls need the owning session. Other shortcuts when available: \
+`tools.web_fetch`, `tools.web_search`, `tools.todo_read`, `tools.todo_write`, `tools.task_list`, `tools.task_get`, `tools.task_stop`, `tools.node`, `tools.python`.\n\
+- Shortcuts parse JSON results automatically and otherwise return text. `tools.call(name, args)` keeps the raw result string. Both throw on failure. \
+`Read` adds line numbers to its `content`; use `fs.readFileSync` for plain file text.\n\
 - Return only the data you need, not whole tool envelopes. Strings and console logs are shown as text; objects remain JSON.\n\
-- Each `tools.call` runs with the same permissions, hooks, and history records as a direct tool call, and supports \
+- Each call runs with the same permissions, hooks, and history records as a direct tool call, and supports \
 sequential, conditional, or `Promise.all` fan-out (mutations still run one at a time). \
 One call's arguments are limited to 32 KiB; split larger patches or file contents across calls.\n\
 - On desktop, set `run_in_background: true` to return a durable task id immediately (use TaskGet / TaskStop). \
-The script cannot call ToolScript, Agent, Workflow, or a managed background Bash."
+The script cannot call ToolScript, Workflow, or a managed background Bash, Node or SSH."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
@@ -61,6 +65,15 @@ The script cannot call ToolScript, Agent, Workflow, or a managed background Bash
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcuts_are_advertised_alongside_raw_calls() {
+        let description = definition().description;
+        for method in ["call", "apply_patch", "apply_path", "mcp", "agent"] {
+            assert!(description.contains(&format!("tools.{method}")));
+        }
+        assert!(!description.contains("cannot call ToolScript, Agent"));
+    }
 
     #[test]
     fn the_definition_is_discoverable_and_requires_a_source() {

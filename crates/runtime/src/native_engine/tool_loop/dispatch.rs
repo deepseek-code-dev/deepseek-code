@@ -101,6 +101,20 @@ impl ToolLoopExecutor {
         if let Some(reason) = self.remote_refusal(tool_name) {
             return CallStep::Finished((tool_input.clone(), reason, true));
         }
+        // Recheck hook/approval rewrites, including recursive dispatch after a
+        // confirmation. Legacy server overrides are not part of either bridge.
+        let nested = toolscript_bridge::is_hosted_call(tool_name);
+        if tool_name == "LSP" && nested {
+            if let Err(error) = crate::tools::validate_lsp_input(tool_input) {
+                return CallStep::Finished((tool_input.clone(), error.to_string(), true));
+            }
+        }
+        if nested {
+            if let Some(reason) = toolscript_bridge::unsupported_nested_tool(tool_name, tool_input)
+            {
+                return CallStep::Finished((tool_input.clone(), reason, true));
+            }
+        }
         // A batch has no single host for domain rules or dontAsk to evaluate.
         // Its builtin checks all hard gates and permissions on each single input.
         if tool_name == "WebFetch" && tool_input.get("urls").is_some() {
@@ -474,14 +488,10 @@ impl ToolLoopExecutor {
         }
         if tool_name == "Agent" {
             *body_start = Some(std::time::Instant::now());
-            let normalized = if tool_name == "Agent" {
-                delegation::normalize_agent_input(
-                    tool_input,
-                    self.delegation_depth == 0 && self.conv_id.is_some(),
-                )
-            } else {
-                tool_input.clone()
-            };
+            let normalized = delegation::normalize_agent_input(
+                tool_input,
+                !nested && self.delegation_depth == 0 && self.conv_id.is_some(),
+            );
             let result =
                 Box::pin(self.execute_delegated_invocation(&normalized, _tool_use_id)).await;
             let failed = result.is_err();

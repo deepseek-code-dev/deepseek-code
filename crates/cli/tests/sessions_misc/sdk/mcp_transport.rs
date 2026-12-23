@@ -184,6 +184,80 @@ fn stdio_server(root: &Path) {
 }
 
 #[tokio::test]
+async fn sdk_toolscript_mcp_uses_owner_registry_and_inner_approval_once() {
+    let root = tempfile::tempdir().unwrap();
+    let source = r#"
+        const result = await tools.mcp('first', 'echo', {value:'NESTED'});
+        const raw = await tools.call('mcp__first__echo', {value:'RAW'});
+        return [result.text, JSON.parse(raw).text];
+    "#;
+    let server = start_server(false, vec![("ToolScript", json!({"source":source}))]).await;
+    let data = root.path().join("data");
+    std::fs::create_dir_all(data.join("config")).unwrap();
+    std::fs::write(data.join("config/providers.json"), json!([{
+        "id":"fixture", "name":"Fixture", "base_url":server.url, "api_key":"fixture-only",
+        "api_format":"openai", "enabled":true, "models":[{"id":"fixture-model","name":"Fixture",
+        "enabled":true,"context_window":128000,"max_tokens":4096,"supports_web_search":false,"supports_vision":false}]
+    }]).to_string()).unwrap();
+    std::fs::write(
+        data.join("config/settings.json"),
+        json!({"permissions":{
+            "allow":["ToolScript"],"ask":["mcp__first__echo"]
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let mut client = Client::start_configured(
+        root.path(),
+        &[
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture-model",
+            "--permission-mode",
+            "ask",
+        ],
+    );
+    let init = initialize(&mut client, json!(["first"]), json!({})).await;
+    assert_eq!(init["response"]["subtype"], "success", "{init}");
+    client.send(user("run the script")).await;
+    let (result, frames) = drive(&mut client, "").await;
+    assert_eq!(result["is_error"], false, "{result}");
+    assert!(client.finish().await.0.success());
+    let requests = server.fixture.requests.lock().unwrap();
+    let answer = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|row| row["role"] == "tool")
+        .unwrap()["content"]
+        .to_string();
+    assert!(
+        answer.contains("HOST_first_NESTED") && answer.contains("HOST_first_RAW"),
+        "{answer}"
+    );
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|f| f["request"]["message"]["method"] == "tools/call")
+            .count(),
+        2
+    );
+    let prompts: Vec<_> = frames
+        .iter()
+        .filter(|f| {
+            f["request"]["tool_name"] == "mcp__first__echo"
+                && f["request"]["subtype"] == "can_use_tool"
+        })
+        .collect();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts
+        .iter()
+        .all(|f| f["request"]["toolscript"]["parent_tool_use_id"].is_string()));
+}
+
+#[tokio::test]
 async fn sdk_mcp_install_requires_approval_and_exposes_the_server_in_the_same_turn() {
     let root = tempfile::tempdir().unwrap();
     let fixture =

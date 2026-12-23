@@ -436,6 +436,99 @@ async fn plan_mode_denies_edit_without_a_file_effect() {
 }
 
 #[tokio::test]
+async fn toolscript_hosted_names_do_not_relax_direct_or_disabled_tools() {
+    crate::config::OrchestrationConfig::init_global().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let mut h = harness(temp.path(), PermissionMode::BypassPermissions);
+    let executor = &mut h.executor;
+    assert!(executor
+        .loading_violation("LSP")
+        .unwrap()
+        .contains("ToolLoad"));
+    let scope = &toolscript_bridge::HOSTED_NAME;
+    scope.sync_scope("LSP".into(), || {
+        assert_eq!(executor.loading_violation("LSP"), None);
+        assert!(executor.loading_violation("Node").is_some());
+        executor.allowed_tools = Some(vec!["Bash".into()]);
+        assert!(executor
+            .loading_violation("LSP")
+            .unwrap()
+            .contains("not allowed"));
+        executor.allowed_tools = None;
+    });
+    assert!(!executor.loaded_tools.contains("LSP"));
+    assert!(executor.loading_violation("LSP").is_some());
+    let mcp = "mcp__local__query";
+    executor.mcp_tools.push(crate::tools::ToolDefinition {
+        name: mcp.into(),
+        summary: None,
+        description: "local query".into(),
+        input_schema: json!({"type":"object"}),
+    });
+    for state in [McpState::OnDemand, McpState::Off, McpState::UserOnly] {
+        executor.mcp_states.insert("local".into(), state);
+        assert!(executor.loading_violation(mcp).is_some());
+        scope.sync_scope(mcp.into(), || {
+            assert_eq!(
+                executor.loading_violation(mcp).is_none(),
+                state == McpState::OnDemand
+            );
+        });
+    }
+    assert!(
+        toolscript_bridge::unsupported_nested_tool("Agent", &json!({"prompt":"fixture"})).is_none()
+    );
+    let result = run(&mut h, r#"
+        const errors = [];
+        for (const [tool, input] of [['LSP', {operation:'documentSymbol', filePath:'a.rs', server:'bad'}],
+            ['lsp', {}], ['Agent', {subagent_type:'fork'}], ['Bash', {command:'true', detach:true}]]) {
+            try { await tools.call(tool, input); } catch(e) { errors.push(e.message); }
+        }
+        return errors;
+    "#, json!(null), "guard").await.unwrap();
+    assert_eq!(result.calls_failed, 4, "{}", result.value);
+    assert!(result.value[0]
+        .as_str()
+        .unwrap()
+        .contains("Unknown LSP argument"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn toolscript_lsp_uses_the_session_pool_without_loading_the_model_schema() {
+    crate::config::OrchestrationConfig::init_global().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().to_str().unwrap();
+    std::fs::write(temp.path().join("src.fixture"), "abc").unwrap();
+    let server = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/bridge-lsp.py");
+    crate::tools::configure_lsp_servers(
+        cwd,
+        vec![json!({
+            "command":"python3", "args":["-I",server], "extensionToLanguage":{".fixture":"fixture"}
+        })],
+    )
+    .unwrap();
+    let mut h = harness(temp.path(), PermissionMode::BypassPermissions);
+    let result = run(
+        &mut h,
+        "return await tools.lsp(args)",
+        json!({
+            "operation":"hover", "filePath":"src.fixture", "line":1, "character":1
+        }),
+        "hover",
+    )
+    .await
+    .unwrap();
+    let pid = &result.value["result"]["contents"];
+    assert!(pid.is_string(), "{}", result.value);
+    let pool = crate::tools::lsp_status(cwd).await.unwrap();
+    assert_eq!(pool["servers"].as_array().unwrap().len(), 1);
+    assert_eq!(pool["servers"][0]["pid"].to_string(), pid.as_str().unwrap());
+    assert!(h.executor.loading_violation("LSP").is_some());
+    crate::tools::configure_lsp_servers(cwd, vec![]).unwrap();
+}
+
+#[tokio::test]
 async fn unloaded_and_lifecycle_tools_are_refused_before_side_effects() {
     crate::config::OrchestrationConfig::init_global().unwrap();
     let temp = tempfile::tempdir().unwrap();
@@ -450,7 +543,7 @@ async fn unloaded_and_lifecycle_tools_are_refused_before_side_effects() {
         const codes = [];
         for (const [name, args] of [
             ["Read", { file_path: "a.txt" }],
-            ["Agent", { prompt: "x" }],
+            ["Agent", { prompt: "x", run_in_background: true }],
             ["Workflow", { script: "return 1;" }],
             ["Bash", { command: "touch sentinel.txt", run_in_background: true }],
         ]) {

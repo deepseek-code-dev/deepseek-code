@@ -452,6 +452,14 @@ impl ToolLoopExecutor {
             Ok(customization) => customization,
             Err(error) => return Some(format!("Tool settings could not be read: {error:#}")),
         };
+        let nested = toolscript_bridge::is_hosted_call(name);
+        if nested
+            && (customization.custom_tool(name).is_some()
+                || (!self.builtin_names().contains(name)
+                    && !self.mcp_tools.iter().any(|t| t.name == name)))
+        {
+            return Some(format!("{name} is not available in this session."));
+        }
         if !self.builtin_names().contains(canonical) {
             // An MCP tool follows its server's state before the legacy switch.
             if let Some(server) = crate::mcp::states::server_of(name) {
@@ -462,6 +470,7 @@ impl ToolLoopExecutor {
                         ))
                     }
                     McpState::Off => return Some(format!("{name} is turned off.")),
+                    McpState::OnDemand if nested => {}
                     McpState::OnDemand if !self.loaded_tools.contains(name) => {
                         return Some(format!(
                             "{name} is not loaded; pass its exact name in the ToolLoad names array first."
@@ -502,8 +511,18 @@ impl ToolLoopExecutor {
                 format!("{canonical} is not part of this response; it becomes available from the next model request.")
             });
         }
-        // On demand. A restricted agent with no discovery entry receives its
-        // granted tools directly, which is the one case that needs no search.
+        // A script can name its host-backed operation without first sending
+        // the schema to the model. Do not mutate the next request's catalog.
+        if nested
+            && customization.can_offer_builtin(
+                canonical,
+                self.allowed_tools.as_deref(),
+                self.loaded_tools.contains(canonical),
+            )
+        {
+            return None;
+        }
+        // A restricted agent with no discovery entry gets granted tools directly.
         let granted_directly = self.restricted_without_discovery()
             && self.allowed_tools.as_ref().is_some_and(|names| {
                 names

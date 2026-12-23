@@ -457,7 +457,11 @@ impl ToolLoopExecutor {
         id: &str,
         hook_asks: bool,
     ) -> Result<Value> {
-        if let Some(bridge) = &self.toolscript_approval {
+        if let Some(bridge) = self
+            .toolscript_approval
+            .as_ref()
+            .filter(|_| self.permission_host_available)
+        {
             return self
                 .request_toolscript_approval(bridge, tool, input, id, hook_asks)
                 .await;

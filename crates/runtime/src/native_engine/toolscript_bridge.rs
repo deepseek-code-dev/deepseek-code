@@ -109,7 +109,6 @@ const UNSUPPORTED_LIFECYCLE: &[&str] = &[
     // A script must not recursively start another script.
     "ToolScript",
     "Workflow",
-    "Agent",
     "Skill",
     "PluginRun",
     "EnterPlanMode",
@@ -126,17 +125,39 @@ const UNSUPPORTED_LIFECYCLE: &[&str] = &[
     "ExitWorktree",
 ];
 
-fn unsupported_nested_tool(name: &str, input: &Value) -> Option<String> {
+// Only these calls need the owning process's live registry, child ownership
+// or language-server pool. Grant no loading exception to a sibling call.
+pub(super) fn hosted(name: &str) -> bool {
+    matches!(name, "LSP" | "Agent") || crate::mcp::states::server_of(name).is_some()
+}
+
+tokio::task_local! {
+    pub(super) static HOSTED_NAME: String;
+}
+
+pub(super) fn is_hosted_call(name: &str) -> bool {
+    HOSTED_NAME.try_with(|tool| tool == name).unwrap_or(false)
+}
+
+pub(super) fn unsupported_nested_tool(name: &str, input: &Value) -> Option<String> {
     if crate::super_agent::tester::assignment::tester_tool(name, input) {
         return Some("Call this tool directly from the assigned Tester turn".into());
     }
-    if name.starts_with("mcp__") {
-        return Some(
-            "MCP tools are not supported inside a ToolScript job: the durable owner has no MCP registry, OAuth callback route or elicitation host, so the call was refused before any side effect."
-                .to_owned(),
-        );
+    if name == "lsp" || (name.starts_with("mcp__") && !hosted(name)) {
+        return Some("Use the exact LSP or mcp__server__tool name".into());
     }
-    if matches!(name, "Bash" | "Node" | "SSH") && input["run_in_background"] == true {
+    if name == "Agent" {
+        return (input["run_in_background"] == true
+            || input["subagent_type"] == "fork"
+            || input["agent_type"] == "fork")
+            .then(|| {
+                "ToolScript only supports foreground Agent calls, not forks or background agents"
+                    .into()
+            });
+    }
+    if matches!(name, "Bash" | "Node" | "SSH")
+        && (input["run_in_background"] == true || input["detach"] == true)
+    {
         return Some(format!(
             "{name} run_in_background is not supported inside a ToolScript; the managed shell would outlive the script."
         ));
@@ -563,6 +584,49 @@ impl ToolLoopExecutor {
         Ok(!interrupted)
     }
 
+    pub(super) async fn execute_hosted_call(
+        &mut self,
+        name: &str,
+        input: &Value,
+        id: &str,
+    ) -> (Value, String, bool) {
+        let mut result = HOSTED_NAME
+            .scope(
+                name.into(),
+                Box::pin(self.execute_tool_call(name, input, id)),
+            )
+            .await;
+        if let Some(content) = self.mcp_outputs.remove(id) {
+            // The UI summary can discard structuredContent. Use the normalized
+            // post-hook payload without server metadata or binary images.
+            result.1 = content.openai_text();
+        }
+        result
+    }
+
+    async fn prepare_nested_call(&mut self, name: &str, input: &Value, id: &str) -> PreparedCall {
+        if !hosted(name) {
+            return self.prepare_tool_call_with(name, input, id, id).await;
+        }
+        // Run both hook phases in one place. A mobile or in-process VM already
+        // has the owner's executor and doesn't need the worker transport.
+        let run = async {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            if let Some(bridge) = &self.toolscript_approval {
+                return self.request_hosted_tool(bridge, name, input, id).await;
+            }
+            Ok::<_, anyhow::Error>(self.execute_hosted_call(name, input, id).await)
+        };
+        let (result, inline_duration) = timed(run).await;
+        PreparedCall {
+            pre_contexts: None,
+            step: CallStep::Finished(
+                result.unwrap_or_else(|e| (input.clone(), format!("{e:#}"), true)),
+            ),
+            inline_duration,
+        }
+    }
+
     /// Runs the prepare step for every slot in admission order. Returns whether
     /// whole-script cancellation interrupted it.
     async fn prepare_nested_slots(
@@ -603,10 +667,9 @@ impl ToolLoopExecutor {
                             None => futures::future::pending::<()>().await,
                         }
                     } => Prepared::Abandoned,
-                    prepared = crate::super_agent::tester::assignment::NESTED_CALL.scope((), self.prepare_tool_call_with(
+                    prepared = crate::super_agent::tester::assignment::NESTED_CALL.scope((), self.prepare_nested_call(
                         &name,
                         &effective,
-                        &occurrence,
                         &occurrence,
                     )) => Prepared::Done(Box::new(prepared)),
                 }
@@ -783,6 +846,11 @@ impl ToolLoopExecutor {
                 BodyResult::Finished(actual, output, failed) => {
                     if let Some(time) = slot.inline_time {
                         self.emit_tool_body_duration(&slot.occurrence, time).await;
+                    }
+                    if hosted(&slot.name) {
+                        self.reply_after_completion(slot, actual, output, failed)
+                            .await;
+                        continue;
                     }
                     let contexts = slot.pre_contexts.take();
                     let (actual, output, failed) = self
