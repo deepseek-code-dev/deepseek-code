@@ -17,15 +17,23 @@ impl Drop for Stderr {
 impl Stderr {
     pub fn drain(mut stream: impl AsyncRead + Unpin + Send + 'static) -> Self {
         Self(tokio::spawn(async move {
-            let mut prefix = Vec::new();
-            let mut buffer = [0; 4096];
+            // The launcher can fail before a noisy backtrace, or the actual
+            // failure can follow pages of progress messages.
+            const WINDOW: usize = 4096;
+            let mut bytes = Vec::with_capacity(2 * WINDOW);
+            let mut buffer = [0; WINDOW];
             while let Ok(n) = stream.read(&mut buffer).await {
                 if n == 0 {
                     break;
                 }
-                prefix.extend_from_slice(&buffer[..n.min(4096 - prefix.len())]);
+                let excess = (bytes.len() + n).saturating_sub(2 * WINDOW);
+                if excess > 0 {
+                    bytes.drain(WINDOW..WINDOW + excess);
+                    bytes[WINDOW - 1] = b'\n';
+                }
+                bytes.extend_from_slice(&buffer[..n]);
             }
-            prefix
+            bytes
         }))
     }
 
@@ -65,4 +73,12 @@ pub(crate) fn classify(bytes: &[u8]) -> Option<&'static str> {
             "Server diagnostics redacted."
         },
     )
+}
+
+#[tokio::test]
+async fn stderr_classifies_a_late_failure_without_disclosing_server_output() {
+    let mut data = vec![b'x'; 1_000_000];
+    data.extend_from_slice(b"\nprivate-marker: out of memory\n");
+    let mut stderr = Stderr::drain(std::io::Cursor::new(data));
+    assert_eq!(stderr.detail().await, Some("Out of memory."));
 }
