@@ -49,7 +49,9 @@ const r = await tools.lsp({operation:'findReferences', filePath:'src/main.py', l
 return {complete:r.complete, first:(r.result ?? []).slice(0, 5)};
 ```
 
-Shortcuts parse JSON; `await tools.call('LSP', args)` returns JSON text. `dcl lsp` distinguishes PATH discovery from Rust's `--version` probe. `/lsp status` reports the current process's pool, not other dcl processes. Rust defaults to no build scripts, procedural macros or check-on-save; configure `initializationOptions` if the project needs them. `DEEPSEEK_CODE_LSP_MAX_SERVERS` (8), `DEEPSEEK_CODE_LSP_IDLE_TIMEOUT_SECS` (60) and `DEEPSEEK_CODE_LSP_MIN_FREE_MB` (512, Linux; 0 disables) control capacity and idle eviction.
+Shortcuts parse JSON; `await tools.call('LSP', args)` returns JSON text. `dcl lsp` distinguishes PATH discovery from Rust's `--version` probe. If that fails, it checks `rustup which rust-analyzer`. In the terminal, `/lsp status` shows the current session worker's server PIDs, indexing, idle time and Linux RSS. If no worker can report, it labels the frontend-only view instead of starting a worker.
+
+Rust defaults to two main worker threads, one cache-priming thread and one Cargo build job for the language server only. Build scripts, procedural macros and check-on-save are off. Set plugin `initializationOptions` to override these defaults. `DEEPSEEK_CODE_LSP_MAX_SERVERS` (8), `DEEPSEEK_CODE_LSP_IDLE_TIMEOUT_SECS` (60) and `DEEPSEEK_CODE_LSP_MIN_FREE_MB` (512, Linux; 0 disables) control capacity and idle eviction.
 
 ## Python packages
 

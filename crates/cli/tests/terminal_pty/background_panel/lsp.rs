@@ -88,6 +88,9 @@ async fn lsp_definition_title_and_result_survive_resume() {
             |rows| {
                 idle(rows)
                     && rows.iter().any(|r| r.contains("LSP_DONE"))
+                    // Streaming already shows the reply and a queue prompt. Only
+                    // the completed turn accepts idle commands like /lsp.
+                    && (flag == "--resume" || rows.iter().any(|r| r.contains(" · done ")))
                     && rows.iter().any(|r| {
                         r.contains("LSP(goToDefinition, src/main.rs:2:4)")
                             && r.contains("src/main.rs:1:4")
@@ -105,6 +108,29 @@ async fn lsp_definition_title_and_result_survive_resume() {
         assert!(!detail.join("\n").contains("mock_server.py"));
         tty.send(b"\x0f");
         screen(&mut tty, "back to editor", idle).await;
+        if flag == "--session-id" {
+            submit_idle(&mut tty, "/lsp status").await;
+            // The editor's fixed PTY cursor reply can overwrite the last rows
+            // of a long listing. Check the command's own output, not history.
+            let start = tty.transcript.len();
+            tty.wait_output_since(start, " · idle ".as_bytes(), true)
+                .await;
+            let status = String::from_utf8_lossy(&tty.transcript[start..]);
+            assert!(status.contains("Session worker:"), "{status}");
+            assert!(
+                status.lines().any(|line| {
+                    line.split_once("LSP 1 · pid ")
+                        .and_then(|(_, rest)| rest.split_once(" · ready"))
+                        .is_some_and(|(pid, _)| pid.parse::<u32>().is_ok())
+                }),
+                "{status}"
+            );
+            assert!(!status.contains("mock_server.py"));
+            screen(&mut tty, "idle after /lsp status", |rows| {
+                idle(rows) && rows.iter().any(|r| r.contains("Session worker:"))
+            })
+            .await;
+        }
         tty.submit("exit", false).await;
         tty.wait_success_for(READY_TIMEOUT).await;
     }

@@ -1,17 +1,51 @@
 //! `/lsp` and `dcl lsp`: language server status and opt-in managed installs.
 use anyhow::{bail, Context, Result};
+use deepseek_code_core::services::{runtime_status::LspPool, session_worker};
 use deepseek_code_core::tools::lsp_servers;
 use serde_json::Value;
 use std::path::Path;
 
-async fn status_text(workspace: &Path, plugin_servers: &[Value]) -> Result<String> {
+async fn status_text(
+    workspace: &Path,
+    plugin_servers: &[Value],
+    session: Option<&crate::session::Session>,
+) -> Result<String> {
     let rows = lsp_servers::health(workspace).await;
+    let scope = if let Some(session) = session {
+        let worker = session_worker::runtime_status(&session.paths.data_dir, &session.id).await;
+        if let Some(pool) = worker.tools.and_then(|tools| tools.lsp_pool) {
+            return Ok(render_status(
+                workspace,
+                plugin_servers,
+                &rows,
+                "Session worker",
+                &pool,
+            ));
+        }
+        "Frontend only (session worker not observed)"
+    } else {
+        "This process"
+    };
     let pool = deepseek_code_core::tools::lsp_status(&workspace.to_string_lossy()).await?;
-    Ok(render_status(workspace, plugin_servers, &rows, &pool))
+    Ok(render_status(
+        workspace,
+        plugin_servers,
+        &rows,
+        scope,
+        &serde_json::from_value(pool)?,
+    ))
 }
 
-fn render_status(workspace: &Path, plugin_servers: &[Value], rows: &[Value], pool: &Value) -> String {
-    let mut text = String::from("Language servers (used by the LSP tool for definitions, references and diagnostics)\n");
+fn render_status(
+    workspace: &Path,
+    plugin_servers: &[Value],
+    rows: &[Value],
+    scope: &str,
+    pool: &LspPool,
+) -> String {
+    let mut text = String::from(
+        "Language servers (used by the LSP tool for definitions, references and diagnostics)\n",
+    );
     for row in rows {
         let name = row["name"].as_str().unwrap_or_default();
         let server = row["server"].as_str().unwrap_or_default();
@@ -53,32 +87,28 @@ fn render_status(workspace: &Path, plugin_servers: &[Value], rows: &[Value], poo
         }
     }
     text.push_str(&format!(
-        "This process: {} server limit, {}s idle timeout{}\n",
-        pool["max_servers"],
-        pool["idle_timeout_seconds"],
-        if pool["low_memory"] == true {
+        "{scope}: {} server limit, {}s idle timeout{}\n",
+        pool.max_servers,
+        pool.idle_timeout_seconds,
+        if pool.low_memory {
             ", low memory: retiring idle servers"
         } else {
             ""
         },
     ));
-    for server in pool["servers"].as_array().into_iter().flatten() {
-        let memory = server["memory_bytes"]
-            .as_u64()
+    for (index, server) in pool.servers.iter().enumerate() {
+        let memory = server
+            .memory_bytes
             .map(|bytes| format!(", {} MiB RSS", bytes / 1_048_576))
             .unwrap_or_default();
         text.push_str(&format!(
-            "  {} · pid {} · {}{}{} · idle {}s\n",
-            server["command"].as_str().unwrap_or_default(),
-            server["pid"],
-            server["state"].as_str().unwrap_or_default(),
-            if server["indexing"] == true {
-                ", indexing"
-            } else {
-                ""
-            },
+            "  LSP {} · pid {} · {}{}{} · idle {}s\n",
+            index + 1,
+            server.pid.map_or_else(|| "-".into(), |pid| pid.to_string()),
+            server.state,
+            if server.indexing { ", indexing" } else { "" },
             memory,
-            server["idle_seconds"],
+            server.idle_seconds,
         ));
     }
     if let Ok(dir) = lsp_servers::install_dir() {
@@ -142,7 +172,7 @@ pub async fn handle(
         (None | Some("status" | "list"), None) => {
             let context = crate::services::context(&session.paths)?;
             let plugins = deepseek_code_core::services::plugins::all_language_servers(&context)?;
-            let text = status_text(&session.workspace, &plugins).await?;
+            let text = status_text(&session.workspace, &plugins, Some(session)).await?;
             crate::terminal::print_recorded(&text)?;
         }
         (Some("install"), Some(id)) => {
@@ -168,7 +198,7 @@ pub async fn command(paths: &deepseek_code_core::runtime::RuntimePaths, workspac
         (None | Some("status" | "list"), None) => {
             let context = crate::services::context(paths)?;
             let plugins = deepseek_code_core::services::plugins::all_language_servers(&context)?;
-            let text = status_text(workspace, &plugins).await?;
+            let text = status_text(workspace, &plugins, None).await?;
             command_println!("{}", text);
             Ok(())
         }
@@ -202,12 +232,14 @@ fn lsp_status_distinguishes_broken_shims_and_live_processes() {
     ];
     let pool = json!({"servers":[{"command":"pylsp","pid":123,"state":"busy","memory_bytes":3145728,
         "idle_seconds":0,"indexing":true}],"low_memory":true,"max_servers":2,"idle_timeout_seconds":10});
-    let text = render_status(Path::new("."), &[], &rows, &pool);
+    let pool = serde_json::from_value(pool).unwrap();
+    let text = render_status(Path::new("."), &[], &rows, "Session worker", &pool);
     for expected in [
         "✗ Rust",
         "broken: /bin/shim",
         "component missing",
         "found: /bin/pylsp",
+        "Session worker: 2 server limit",
         "pid 123",
         "busy, indexing, 3 MiB RSS",
         "low memory",

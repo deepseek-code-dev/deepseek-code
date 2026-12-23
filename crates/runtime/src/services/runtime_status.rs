@@ -22,12 +22,34 @@ pub struct RuntimeStatus {
     pub lsp_state: String,
     pub lsp_configured: usize,
     pub lsp_pooled: Vec<ToolStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lsp_pool: Option<LspPool>,
     pub native_tools: usize,
     #[serde(default)]
     pub native_tools_on_demand: usize,
     #[serde(default)]
     pub native_tools_total: usize,
 }
+
+// Only telemetry crosses the worker socket. In particular, neither the launch
+// command nor the configured servers (which can include env) belong here.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LspPool {
+    pub max_servers: u64,
+    pub idle_timeout_seconds: u64,
+    pub low_memory: bool,
+    pub servers: Vec<LspProcess>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LspProcess {
+    pub pid: Option<u32>,
+    pub state: String,
+    pub idle_seconds: u64,
+    pub indexing: bool,
+    pub memory_bytes: Option<u64>,
+}
+
 #[derive(Clone)]
 pub struct RuntimeSource {
     pub mcp: Option<Arc<McpServerManager>>,
@@ -81,6 +103,7 @@ impl RuntimeSource {
             lsp_state: "unavailable".into(),
             lsp_configured: 0,
             lsp_pooled: Vec::new(),
+            lsp_pool: None,
             native_tools,
             native_tools_on_demand,
             native_tools_total,
@@ -110,6 +133,7 @@ impl RuntimeSource {
                     tools: 0,
                 })
                 .collect();
+            report.lsp_pool = serde_json::from_value(value).ok();
         }
         report
     }
@@ -233,6 +257,22 @@ pub async fn http_reachability(endpoint: &str, timeout: Duration) -> HttpReachab
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lsp_pool_only_transports_process_metrics() {
+        let value = serde_json::json!({
+            "configured":[{"env":{"KEY":"private-env"}}],
+            "max_servers":3, "idle_timeout_seconds":60, "low_memory":false,
+            "servers":[{"pid":123, "state":"busy", "idle_seconds":0,
+                "indexing":true, "memory_bytes":1024, "command":"private-command"},
+                {"pid":null, "state":"exited", "idle_seconds":1, "indexing":false}]
+        });
+        let pool: LspPool = serde_json::from_value(value).unwrap();
+        assert_eq!(pool.servers[0].memory_bytes, Some(1024));
+        assert!(pool.servers[0].indexing);
+        assert!(pool.servers[1].pid.is_none());
+        assert!(!serde_json::to_string(&pool).unwrap().contains("private-"));
+    }
+
     #[tokio::test]
     async fn configured_tools_remain_unchecked_and_secrets_are_not_serialized() {
         let dir = tempfile::tempdir().unwrap();

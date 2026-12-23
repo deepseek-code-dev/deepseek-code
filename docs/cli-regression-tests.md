@@ -1562,7 +1562,7 @@ cargo test --locked -j 2 -p deepseek-code-cli --test super_agent toolscript_hist
 - `cargo test --locked -p deepseek-code-tool-lsp --lib -- --test-threads=1`：假 rustup shim、启动 stderr 脱敏、`-32801` 同进程重试一次且不重置超时、索引标志、位置转换、并发上限与内存回收。外部 TypeScript 实测为独立 ignored 用例。
 - `cargo test --locked -p deepseek-code-toolscript --lib shortcuts_` 和 `cargo test --locked -p deepseek-code-runtime --lib -- toolscript shell_files public_lsp_inputs tools::read::tests::executable_`：快捷方法解析 JSON，原始调用保留字符串。内层 LSP 不改变模型加载集合；拒绝私有启动参数、未授权工具、后台委派和 fork。核对模拟服务器 PID，防止 Bash 和脚本各起一个服务。
 - `cargo test --locked -p deepseek-code-cli --test tools_cli system_shell_commands` 和 `cargo test --locked -p deepseek-code-cli --test sessions_misc sdk_toolscript_mcp`：Brush 和系统 shell 在 ToolLoad 之前调用 `dc-lsp`，通过管道解析 JSON。SDK MCP 通过真实脚本 worker 回到拥有注册表的进程，核对每次审批来源、服务调用次数及结构化返回值。
-- `cargo test --locked -p deepseek-code-cli --bin dcl lsp_` 和 `cargo test --locked -p deepseek-code-cli --test terminal_pty background_panel::lsp::`：Linux PTY 检查操作、相对路径、行列、目标、详细视图和恢复。手工用 `/lsp status` 区分发现路径、Rust 探测失败及本进程服务；Windows ConPTY 和 macOS 需在对应主机另验。
+- `cargo test --locked -p deepseek-code-cli --bin dcl lsp_` 和 `cargo test --locked -p deepseek-code-cli --test terminal_pty background_panel::lsp::`：Linux PTY 检查操作、相对路径、行列、目标、详细视图、会话进程 PID 和恢复。手工在交互会话中查询 Rust 符号，等本轮完成后执行 `/lsp status`，检查 `Session worker` 的 PID、就绪或索引状态、空闲时长和 Linux RSS；无可观察的 worker 时应明确标出仅前端，独立 `dcl lsp` 只报告本进程。Windows ConPTY 和 macOS 需在对应主机另验。
 
 ## ToolScript 内层审批桥接（J4）
 
