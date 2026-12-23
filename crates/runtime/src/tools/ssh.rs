@@ -314,6 +314,8 @@ fn client(ssh: &Path, profile: &Profile) -> Result<Command> {
     let mut cmd = Command::new(ssh);
     cmd.args(["-T", "-o", "ConnectTimeout=10"]);
     cmd.args(["-o", "ServerAliveInterval=15"]);
+    // Output and files are mostly text; this cuts their transfer time.
+    cmd.args(["-o", "Compression=yes"]);
     // Records a new host's key; a changed key is still refused.
     cmd.args(["-o", "StrictHostKeyChecking=accept-new"]);
     if let Some(password) = &profile.password {

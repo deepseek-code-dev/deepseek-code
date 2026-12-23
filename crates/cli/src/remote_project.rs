@@ -214,7 +214,10 @@ pub(crate) async fn open(data_dir: &Path, value: &str, single: bool) -> Result<P
     };
     // The host resolves links, so one folder is always the same project.
     let folder = remote::browse(data_dir, &host, &folder).await?.path;
-    Ok(Project::open(data_dir, &host, &folder)?.local)
+    let project = Project::open(data_dir, &host, &folder)?;
+    // The skills of the folder are listed from the first screen on.
+    remote::refresh(&project.local).await?;
+    Ok(project.local)
 }
 
 #[cfg(test)]

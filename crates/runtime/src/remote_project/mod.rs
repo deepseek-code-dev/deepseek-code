@@ -21,7 +21,8 @@ pub(crate) mod protocol;
 
 pub(crate) use client::call;
 pub use client::{browse, copy_progress, prepare, unknown_host_key, user_command, Folder};
-pub(crate) use context::{environment, git_status, instructions, refresh};
+pub use context::refresh;
+pub(crate) use context::{environment, git_status, instructions};
 
 const RECORD: &str = "remote.json";
 
@@ -87,6 +88,13 @@ pub(crate) fn place(tool: &str) -> Place {
         Place::Unavailable
     } else {
         Place::Local
+    }
+}
+
+/// Leaves out what a remote project cannot use, so that it is not offered.
+pub(crate) fn retain_available(workspace: &Path, tools: &mut Vec<crate::tools::ToolDefinition>) {
+    if Project::of(workspace).is_some() {
+        tools.retain(|tool| place(&tool.name) != Place::Unavailable);
     }
 }
 

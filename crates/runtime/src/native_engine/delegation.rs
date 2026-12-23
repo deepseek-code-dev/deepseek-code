@@ -1351,7 +1351,8 @@ impl ToolLoopExecutor {
                 .as_ref()
                 .is_none_or(|tools| tools.iter().any(|name| name == "ToolLoad"))
         {
-            let catalog = customization.described(self.builtin_catalog());
+            let mut catalog = customization.described(self.builtin_catalog());
+            crate::remote_project::retain_available(&workspace, &mut catalog);
             let mcp_tools = match &self.mcp_registry {
                 Some(registry) => super::discover_mcp_tools(registry).await?.0,
                 None => Vec::new(),

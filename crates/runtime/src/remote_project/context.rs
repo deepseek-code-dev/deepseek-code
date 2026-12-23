@@ -80,7 +80,7 @@ fn definitions(root: &Path, directory: &Path, depth: usize, out: &mut Vec<(Strin
 }
 
 /// Reads the project's facts again. Does nothing for a local project.
-pub(crate) async fn refresh(workspace: &Path) -> Result<()> {
+pub async fn refresh(workspace: &Path) -> Result<()> {
     let Some(project) = Project::of(workspace) else {
         return Ok(());
     };
@@ -88,7 +88,6 @@ pub(crate) async fn refresh(workspace: &Path) -> Result<()> {
         .await
         .with_context(|| format!("Remote project {}", project.label()))?;
     let facts: Facts = serde_json::from_value(value)?;
-    let (project, facts) = (project, facts);
     tokio::task::spawn_blocking(move || store(&project, &facts)).await?
 }
 
@@ -96,7 +95,8 @@ pub(crate) async fn refresh(workspace: &Path) -> Result<()> {
 /// hooks and MCP servers would run commands on this computer, so a remote host
 /// must not be able to supply them.
 fn store(project: &Project, facts: &Facts) -> Result<()> {
-    for scope in [".claude", ".agents"] {
+    // Only these: `.agents` also holds the identity file of the project.
+    for scope in [".claude/skills", ".claude/commands", ".agents/skills", ".agents/commands"] {
         match std::fs::remove_dir_all(project.local.join(scope)) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
             _ => {}
@@ -191,12 +191,16 @@ mod tests {
             ],
             ..Default::default()
         };
+        std::fs::create_dir_all(project.local.join(".agents")).unwrap();
+        std::fs::write(project.local.join(".agents/project.json"), "identity").unwrap();
         store(&project, &facts).unwrap();
         assert!(project.local.join(".agents/skills/build/SKILL.md").is_file());
         assert!(!project.local.join(".claude").exists());
         assert!(!data.path().join("escape.md").exists());
         // A skill removed on the host disappears here too.
         store(&project, &Facts::default()).unwrap();
-        assert_eq!(std::fs::read_dir(&project.local).unwrap().count(), 0);
+        assert!(!project.local.join(".agents/skills").exists());
+        // The identity file of the project is not the host's to remove.
+        assert!(project.local.join(".agents/project.json").is_file());
     }
 }

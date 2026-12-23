@@ -1633,6 +1633,7 @@ impl QueryEngine {
             if self.mcp_registry.is_none() {
                 catalog.retain(|tool| tool.name != "McpInstall");
             }
+            crate::remote_project::retain_available(&workspace, &mut catalog);
             let catalog = customization.described(catalog);
             crate::native_engine::tool_loop::loadable_tool_lists(
                 &customization,

@@ -185,7 +185,10 @@ pub fn home_path(path: &std::path::Path) -> String {
 /// The startup header, as in the reference CLI: product and version, the
 /// model, and the workspace with the home directory shortened to `~`.
 pub fn banner(model: &str, workspace: &std::path::Path) -> String {
-    let path = home_path(workspace);
+    let path = match deepseek_code_core::remote_project::Project::of(workspace) {
+        Some(_) => deepseek_code_core::remote_project::display(workspace),
+        None => home_path(workspace),
+    };
     let model: String = model.chars().filter(|ch| !ch.is_control()).collect();
     let path: String = path.chars().filter(|ch| !ch.is_control()).collect();
     let title = format!("DeepSeek Code v{}", env!("CARGO_PKG_VERSION"));
