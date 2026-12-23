@@ -44,6 +44,7 @@ pub fn refused_for_agent(command: &str) -> Option<String> {
         segment_read_only(words)
             || match words.split_first() {
                 Some((program, _)) if program == "dc-repos" => true,
+                Some((program, arguments)) if program == "codegraph" => codegraph_query(arguments),
                 Some((program, arguments)) if program == "gh" => gh_read_only(arguments),
                 _ => false,
             }
@@ -258,6 +259,42 @@ fn sed_prints_lines(arguments: &[String]) -> bool {
         })
 }
 
+/// Only index lookups, never index management, daemon control or installation.
+/// Do not allow a project override or silently accept new CLI options.
+fn codegraph_query(arguments: &[String]) -> bool {
+    let mut args = arguments.iter().map(String::as_str);
+    if !matches!(
+        args.next(),
+        Some("explore" | "query" | "node" | "callers" | "callees" | "impact" | "implementations")
+    ) {
+        return false;
+    }
+    while let Some(arg) = args.next() {
+        match arg {
+            "--json" | "-j" | "--symbols-only" | "--help" | "-h" => {}
+            "--file" | "-f" | "--kind" | "-k" => {
+                let Some(value) = args.next() else {
+                    return false;
+                };
+                if value.starts_with(['-', '~', '/', '\\'])
+                    || value.contains([':', '$', '%'])
+                    || value.split(['/', '\\']).any(|part| part == "..")
+                {
+                    return false;
+                }
+            }
+            "--limit" | "-l" | "--offset" | "--depth" | "-d" | "--max-files" => {
+                if !args.next().is_some_and(|n| n.parse::<u32>().is_ok()) {
+                    return false;
+                }
+            }
+            _ if arg.starts_with('-') || arg.contains(['$', '%']) => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
 fn gh_read_only(arguments: &[String]) -> bool {
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     match arguments.as_slice() {
@@ -403,6 +440,38 @@ mod tests {
         assert_eq!(super::refused_for_agent("rg -g '{a,b}.rs' key src"), None);
         for command in ["{ touch x; }", "(rm x)", "rg key src > out"] {
             assert!(super::refused_for_agent(command).is_some());
+        }
+    }
+
+    #[test]
+    fn read_only_agent_can_query_but_not_manage_codegraph() {
+        for command in [
+            "codegraph explore 'chat settings' --max-files 4 | head -40",
+            "codegraph node save --file src/mobile/ChatSetting.vue",
+            "codegraph node -f src/chat.rs --offset 2 --limit 10",
+            "codegraph callers save --json && codegraph callees save -l 5",
+            "codegraph query save --kind function; codegraph impact save -d 3",
+        ] {
+            assert_eq!(super::refused_for_agent(command), None, "{command}");
+            assert!(!is_read_only(command), "asks elsewhere: {command}");
+        }
+        for command in [
+            "codegraph init -y",
+            "codegraph sync",
+            "codegraph uninit",
+            "codegraph daemon",
+            "codegraph install",
+            "codegraph node save --path ../other",
+            "codegraph node -f ../other/src.rs",
+            "codegraph node --file=/etc/passwd",
+            "codegraph node -f $FILE",
+            "codegraph explore --output=result",
+            "codegraph node save > result",
+            "codegraph impact save | sh",
+            "codegraph callers save && codegraph index",
+            "./codegraph query save",
+        ] {
+            assert!(super::refused_for_agent(command).is_some(), "{command}");
         }
     }
 

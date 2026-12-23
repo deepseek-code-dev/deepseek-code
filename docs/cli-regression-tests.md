@@ -3033,6 +3033,7 @@ cargo test --locked -p deepseek-code-cli --bin dcl shell_mode
 1. 引号内的 `|`、`;`、`>`、`{}` 是普通文字：`ls src && rg -n "a|b" src -g "*.rs" | head` 判为只读。
 2. 引号不能掩盖写入或执行：`$(…)`、反引号、`rg --pre`、`git -c`、`git diff --output`、`sort -o`、`uniq 输入 输出` 不算只读。
 3. 拒绝时写明是哪一段命令不符合。
+4. 只读代理可用 `codegraph explore/node/callers/callees/impact` 和相对路径 `--file` 查询现有索引；建索引、同步、指定其他项目、未知参数和管道写入仍拒绝。查询不改变普通会话的审批和并行判断。
 
 ```bash
 cargo test --locked -p deepseek-code-runtime --lib -- shell_read_only read_only_agent
