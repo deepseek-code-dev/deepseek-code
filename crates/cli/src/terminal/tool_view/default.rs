@@ -97,7 +97,11 @@ pub(super) fn finished(
             return with_elapsed(lines, elapsed);
         }
     }
-    let (shown, hidden) = summary(name, input, output, failed);
+    let (shown, hidden) = if lsp::matches(name) {
+        (vec![lsp::summary(input, output, failed, workspace)], 0)
+    } else {
+        summary(name, input, output, failed)
+    };
     let mut lines = vec![change_view::tool_call(
         &result_label(name, input, output, workspace),
         "",

@@ -225,7 +225,18 @@ impl TurnProgress {
                 title,
             )
         });
-        self.notice(&format!("{summary_prefix}{number}{}", tool_result_summary(label.as_deref().unwrap_or(name), output, failed, elapsed).trim_start()));
+        let mut summary =
+            tool_result_summary(label.as_deref().unwrap_or(name), output, failed, elapsed);
+        if super::tool_view::lsp::matches(name) {
+            summary.push_str(" · ");
+            summary.push_str(&super::tool_view::lsp::summary(
+                &effective_input,
+                output,
+                failed,
+                self.workspace.as_deref(),
+            ));
+        }
+        self.notice(&format!("{summary_prefix}{number}{}", summary.trim_start()));
         self.set_activity("Working");
     }
     pub fn agent_progress(&mut self, id: &str, agent_type: &str, status: &str, tool: Option<&str>) {
@@ -618,15 +629,27 @@ fn notice_rows(message: &str, width: usize, wrap: bool) -> Vec<String> {
         super::tool_view::wrap_call(message, width)
     } else {
         let line = single_line(message);
-        if let Some((number, label)) = line
-            .strip_prefix(RUNNING_MARKER)
-            .and_then(|notice| notice.strip_prefix('#'))
-            .and_then(|notice| notice.split_once(' '))
-        {
-            if let Some(fitted) =
-                fit_tool_load_with_prefix(&format!("{RUNNING_MARKER}#{number} "), label, width)
-            {
-                return vec![fitted];
+        for marker in [RUNNING_MARKER, FINISHED_MARKER] {
+            let Some((number, label)) = line
+                .strip_prefix(marker)
+                .and_then(|notice| notice.strip_prefix('#'))
+                .and_then(|notice| notice.split_once(' '))
+            else {
+                continue;
+            };
+            let prefix = format!("{marker}#{number} ");
+            if let Some(args) = label.strip_prefix("LSP(").filter(|_| line.width() > width) {
+                let args = args
+                    .split_once(") · ")
+                    .map_or(args.trim_end_matches(')'), |(args, _)| args);
+                let room = width.saturating_sub(prefix.width() + 3);
+                let fitted = super::tool_view::lsp::fit(&format!("({args})"), room);
+                return vec![clipped(&format!("{prefix}LSP{fitted}"), width)];
+            }
+            if marker == RUNNING_MARKER {
+                if let Some(fitted) = fit_tool_load_with_prefix(&prefix, label, width) {
+                    return vec![fitted];
+                }
             }
         }
         vec![clipped(&line, width)]
@@ -679,7 +702,7 @@ pub(crate) fn tool_preview(name: &str, input: &Value) -> String {
 }
 
 fn show_call_arguments(name: &str) -> bool {
-    matches!(name, "Bash" | "Grep" | "Glob" | "WebSearch" | "WebFetch")
+    matches!(name, "Bash" | "Grep" | "Glob" | "WebSearch" | "WebFetch" | "LSP" | "lsp")
 }
 
 /// The name the reference CLI shows for a tool.
@@ -723,7 +746,7 @@ pub(crate) fn tool_preview_in_workspace(name: &str, input: &Value, workspace: Op
     if name == "Restart" {
         return super::tool_view::restart_label(input);
     }
-    if name == "Skill" {
+    if name == "Skill" || super::tool_view::lsp::matches(name) {
         return super::tool_view::label(name, input, workspace);
     }
     if name == deepseek_code_core::tools::TOOL_LOAD_NAME {

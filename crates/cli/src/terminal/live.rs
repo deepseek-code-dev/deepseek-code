@@ -6791,7 +6791,10 @@ impl TurnDisplay {
                 || (name == "SSH" && input["command"].is_string()
                     && matches!(input["action"].as_str(), None | Some("run"))
                     && input["run_in_background"] != true);
-            if super::presentation::current().compact && !shell {
+            if super::tool_view::lsp::matches(name) {
+                let shown = super::tool_view::lsp::safe_input(input);
+                live.detail(id, name, &format!("Input:\n{shown:#}"));
+            } else if super::presentation::current().compact && !shell {
                 let _ = live.updates.send(Update::Detail(
                     id.into(),
                     name.into(),

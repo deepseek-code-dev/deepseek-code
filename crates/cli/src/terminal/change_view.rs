@@ -260,9 +260,16 @@ pub(super) fn render_with_theme(line: &Line, width: usize, color: bool, theme: u
     let mut result = String::new();
     let mut cells = 0;
     let tool_load = super::tool_view::is_tool_load_header(line);
-    let hint = disclosure_hint(line);
+    let lsp_args = super::tool_view::lsp::header(line);
+    // On a narrow screen the target position matters more than the click hint.
+    let hide_hint = lsp_args.is_some() && disclosure_hint(line).is_some()
+        && line.0.iter().map(|span| span.text.width()).sum::<usize>() > width;
+    let hint = disclosure_hint(line).filter(|_| !hide_hint);
     let e_ink = super::presentation::current().e_ink;
     for (index, segment) in line.0.iter().enumerate() {
+        if hide_hint && index + 1 == line.0.len() {
+            break;
+        }
         let is_hint = hint.is_some() && index + 1 == line.0.len();
         let printable: String = segment
             .text
@@ -278,7 +285,9 @@ pub(super) fn render_with_theme(line: &Line, width: usize, color: bool, theme: u
         } else if cells == 0 {
             printable = printable.trim_start();
         }
-        let fitted = if tool_load && printable.starts_with('(') {
+        let fitted = if lsp_args == Some(segment.text.as_str()) && printable.width() > remaining {
+            Some(super::tool_view::lsp::fit(printable, remaining))
+        } else if tool_load && printable.starts_with('(') {
             super::tool_view::fit_tool_load_label(
                 &format!("ToolLoad{printable}"),
                 remaining + "ToolLoad".len(),

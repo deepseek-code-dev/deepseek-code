@@ -2,6 +2,7 @@
 #[cfg(test)]
 use compact::result_note;
 mod default;
+pub(super) mod lsp;
 pub(super) mod compact;
 
 use super::change_view::{self, Line};
@@ -293,6 +294,9 @@ pub(super) fn batch_label(
 
 /// `Bash(ls -la)` for previewable inputs, otherwise the tool name.
 pub fn label(name: &str, input: &Value, workspace: Option<&std::path::Path>) -> String {
+    if lsp::matches(name) {
+        return lsp::label(input, workspace);
+    }
     if name == deepseek_code_core::tools::TOOL_LOAD_NAME {
         return super::progress::tool_load_label(input, 80);
     }
@@ -413,6 +417,9 @@ pub(super) fn restart_label(input: &Value) -> String {
 }
 
 pub(crate) fn compact_label(name: &str, input: &Value) -> String {
+    if lsp::matches(name) {
+        return lsp::label(input, None);
+    }
     if name == "Restart" {
         return restart_label(input);
     }
@@ -636,7 +643,14 @@ pub fn named_result_text(name: &str, output: &str) -> String {
 }
 
 pub(super) fn detail_body(name: &str, input: &Value, output: &str) -> String {
-    if name == "TodoRead" {
+    if lsp::matches(name) {
+        format!(
+            "Input:\n{:#}\n\nOutput:\n{}\n{}",
+            lsp::safe_input(input),
+            lsp::summary(input, output, false, None),
+            plain_terminal_text(output)
+        )
+    } else if name == "TodoRead" {
         named_result_text(name, output)
     } else {
         format!("Input:\n{input}\n\nOutput:\n{output}")
@@ -644,6 +658,9 @@ pub(super) fn detail_body(name: &str, input: &Value, output: &str) -> String {
 }
 
 pub(crate) fn copy_command(name: &str, input: &Value) -> String {
+    if lsp::matches(name) {
+        return format!("LSP({})", lsp::safe_input(input));
+    }
     input["command"]
         .as_str()
         .map(str::to_owned)
@@ -1495,7 +1512,9 @@ fn expanded_header(
         if failed { "error" } else { "" },
         failed,
     )];
-    if name == "McpInstall" {
+    let shown = if lsp::matches(name) {
+        Some(lsp::safe_input(input))
+    } else if name == "McpInstall" {
         let mut shown = input.clone();
         for key in ["env", "headers"] {
             if let Some(field) = shown.get_mut(key) {
@@ -1508,10 +1527,19 @@ fn expanded_header(
                 }
             }
         }
+        Some(shown)
+    } else {
+        None
+    };
+    if let Some(shown) = shown {
         lines.push(change_view::muted("  Input:"));
         lines.extend(format!("{shown:#}").lines().map(|row| {
             change_view::styled(&format!("  {row}"), change_view::Style::CommandContinuation)
         }));
+    }
+    if lsp::matches(name) {
+        let summary = lsp::summary(input, output, failed, workspace);
+        lines.push(change_view::tool_output(&summary, true, failed));
     }
     lines
 }

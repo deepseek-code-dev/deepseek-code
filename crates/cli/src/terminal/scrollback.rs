@@ -3,7 +3,7 @@
 //! rows below the clicked block are redrawn; scrollback stays as it was.
 use super::change_view::{self, Line};
 use super::tool_view::{
-    fit_tool_load_label, is_tool_load_header, TOOL_LOAD_MIN_WIDTH, TOOL_LOAD_PREFIX,
+    fit_tool_load_label, is_tool_load_header, lsp, TOOL_LOAD_MIN_WIDTH, TOOL_LOAD_PREFIX,
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,6 +18,18 @@ fn fit_group_summary(parts: &[(String, usize)], tail: &str, width: usize) -> Opt
     let mut labels = Vec::with_capacity(parts.len());
     for (label, _) in parts {
         if overflow > 0 {
+            if let Some(args) = label.strip_prefix("LSP(") {
+                let room = label.width().saturating_sub(overflow + 3);
+                let (args, suffix) = args.rsplit_once(')')?;
+                let fitted = lsp::fit(&format!("({args})"), room.saturating_sub(suffix.width()));
+                if fitted.width() < 8 || fitted.starts_with("(…") {
+                    return None;
+                }
+                let shortened = format!("LSP{fitted}{suffix}");
+                overflow = overflow.saturating_sub(label.width().saturating_sub(shortened.width()));
+                labels.push(shortened);
+                continue;
+            }
             if let Some((_, repeated)) = label
                 .strip_prefix(TOOL_LOAD_PREFIX)
                 .and_then(|s| s.rsplit_once(')'))
@@ -527,7 +539,11 @@ impl Scrollback {
     pub(crate) fn bind_tool(&mut self, id: usize, name: &str, failed: bool) {
         // Messages stay visible between tool groups in compact mode as well.
         if !super::tool_view::is_message_block(&self.blocks[id].short) {
-            self.blocks[id].tool = Some((name.to_owned(), failed));
+            // The rendered header already knows the workspace (including restored calls).
+            let label = self.blocks[id].short.first().and_then(lsp::header)
+                .map(|args| format!("LSP{args}"))
+                .unwrap_or_else(|| name.to_owned());
+            self.blocks[id].tool = Some((label, failed));
         }
     }
     pub(crate) fn tool_block(
@@ -1105,7 +1121,7 @@ impl Scrollback {
         let suffix = format!("{failure}{hint}");
         let available = width.saturating_sub(2 + suffix.width());
         for keep in (0..=parts.len()).rev() {
-            if keep == 0 && parts.len() == 1 && parts[0].0.starts_with(TOOL_LOAD_PREFIX) {
+            if keep == 0 && parts.len() == 1 && (parts[0].0.starts_with(TOOL_LOAD_PREFIX) || parts[0].0.starts_with("LSP(")) {
                 let without_hint = width.saturating_sub(2 + failure.width());
                 if let Some(summary) = fit_group_summary(&parts, "", without_hint) {
                     return format!("  {summary}{failure}");
@@ -1399,7 +1415,7 @@ fn collapsed_at_width(lines: &[Line], width: usize) -> Vec<String> {
                 let text = change_view::render(line, usize::MAX, color);
                 return super::tool_view::wrap_call(&text, width);
             }
-            if is_tool_load_header(line) {
+            if is_tool_load_header(line) || lsp::header(line).is_some() {
                 return vec![change_view::render(line, width, color)];
             }
             let plain = change_view::plain(std::slice::from_ref(line));
@@ -2025,6 +2041,26 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].text, "  Ran 2 shell commands, read 1 file, searched for 1 pattern, found files with 1 pattern, updated 5 files  [click to expand]");
         assert!(!rows[0].text.contains("director"));
+    }
+
+    #[test]
+    fn lsp_compact_group_uses_rendered_workspace_and_keeps_the_leaf() {
+        use crate::terminal::tool_view;
+        let root = std::env::temp_dir().join("lsp-workspace");
+        let input = serde_json::json!({"operation":"findReferences",
+            "filePath":root.join("src/very/long/path/to/lib.rs"), "line":42,"character":5});
+        let short = tool_view::finished("LSP", &input, "[]", false, None, Some(&root));
+        let mut history = Scrollback::default();
+        let (id, rows) = history.tool_block(
+            &tool_view::compact_label("LSP", &input), false, short.clone(), short,
+        );
+        for row in rows {
+            history.push(row, Some(id));
+        }
+        let wide = history.compact_layout(120, 0);
+        assert!(wide[0].text.contains("LSP(findReferences, src/very/long/path/to/lib.rs:42:5)"));
+        let narrow = history.compact_layout(30, 0);
+        assert!(narrow[0].text.contains("lib.rs:42:5"), "{}", narrow[0].text);
     }
 
     #[test]

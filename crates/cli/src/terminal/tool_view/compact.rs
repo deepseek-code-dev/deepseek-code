@@ -81,7 +81,9 @@ pub(super) fn finished(
     } else {
         change_view::EXPAND_HINT
     };
-    let detail = if failed && name == "TodoWrite" {
+    let detail = if lsp::matches(name) {
+        lsp::summary(input, output, failed, workspace)
+    } else if failed && name == "TodoWrite" {
         let outcome = result_note(name, output, failed).unwrap_or_else(|| result_text(output));
         printable(
             outcome
