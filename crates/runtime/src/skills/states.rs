@@ -105,7 +105,13 @@ const USER_ONLY_BY_DEFAULT: [&str; 2] = ["translate-zh-en", "translate-en-zh"];
 /// Built-in skills that explain a built-in tool. The tool, its load reminder
 /// or the system prompt names them, so they need no line in the skill list,
 /// and a mode that leaves them out still lets the model load them.
-const TOOL_GUIDES: [&str; 4] = ["computer-use", "dc-lsp-docs", "dc-vault", "paddle-ocr-docs"];
+const TOOL_GUIDES: [&str; 5] = [
+    "computer-use",
+    "dc-lsp-docs",
+    "dc-toolscript-docs",
+    "dc-vault",
+    "paddle-ocr-docs",
+];
 
 /// Whether `name` is a tool guide. A mode cannot turn one off, only its stored
 /// state can.
@@ -138,6 +144,7 @@ pub fn bundled_default_state(name: &str) -> SkillState {
         | "dc-im-larksuite-docs"
         | "dc-im-wechat-docs"
         | "dc-lsp-docs"
+        | "dc-toolscript-docs"
         | "dc-vault"
         | "llm-proxy-data-troubleshooting"
         | "paddle-ocr-docs"
@@ -476,6 +483,7 @@ mod tests {
             "dc-im-larksuite-docs",
             "dc-im-wechat-docs",
             "dc-lsp-docs",
+            "dc-toolscript-docs",
             "dc-vault",
             "llm-proxy-data-troubleshooting",
             "project-docs",

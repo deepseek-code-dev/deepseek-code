@@ -1204,6 +1204,24 @@ impl ToolLoopExecutor {
                 }
             }
         }
+        // Tool guides stay out of the general skill list. Do not scan all
+        // installed skills or inject a guide into every model request.
+        if tools.iter().any(|tool| tool.name == "Skill") {
+            if let Some(script) = tools.iter_mut().find(|tool| tool.name == "ToolScript") {
+                use crate::skills::states::{self, SkillState};
+                if let Some(root) = self
+                    .search_config_path
+                    .as_deref()
+                    .and_then(crate::data_layout::data_root_of)
+                {
+                    let state =
+                        states::effective_in(&states::load(root), "dc-toolscript-docs", true);
+                    if matches!(state, SkillState::User | SkillState::NameOnly) {
+                        script.description.push_str("\nFor worked examples, call `Skill({\"skill\":\"dc-toolscript-docs\"})` outside the script.");
+                    }
+                }
+            }
+        }
         // The resident tools keep one alphabetical order that a rediscovery or
         // registry reordering cannot rewrite. Tools that exist only because
         // ToolLoad loaded them follow in load order, so loading one never moves

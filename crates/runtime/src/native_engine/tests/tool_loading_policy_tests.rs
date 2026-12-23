@@ -1024,6 +1024,33 @@ fn tool_load_cua_js_skips_the_skill_reminder_only_when_the_user_disabled_it() {
 }
 
 #[tokio::test]
+async fn toolscript_guide_is_invocable_and_only_recommended_when_available() {
+    let (root, mut executor) = setup();
+    let hint = |executor: &ToolLoopExecutor| {
+        executor.tool_definitions().unwrap().iter().any(|tool| {
+            tool.name == "ToolScript" && tool.description.contains("dc-toolscript-docs")
+        })
+    };
+    assert!(hint(&executor));
+    let (_, output, failed) = executor
+        .execute_tool_call("Skill", &json!({"skill":"dc-toolscript-docs"}), "guide")
+        .await;
+    assert!(
+        !failed && output.contains("tools.schema") && output.contains("tools.bash"),
+        "{output}"
+    );
+    use crate::skills::states::{self, SkillState};
+    for state in [SkillState::UserOnly, SkillState::Off] {
+        states::set(root.path(), "dc-toolscript-docs", state).unwrap();
+        assert!(!hint(&executor));
+        assert!(!executor.model_can_load_skill("dc-toolscript-docs"));
+    }
+    states::set(root.path(), "dc-toolscript-docs", SkillState::User).unwrap();
+    write_switches(root.path(), &[("Skill", false, false)]);
+    assert!(!hint(&executor));
+}
+
+#[tokio::test]
 async fn tool_load_lsp_names_its_guide_unless_the_user_disabled_it() {
     let (_root, mut executor) = setup();
     let load = json!({"names":["LSP"]});
