@@ -88,6 +88,7 @@ Windows 调试构建需要较大的栈：工具调用会嵌套很深的 future�
 
 ## 跨模型交接与压缩请求头重建
 
+- `whole_summary_separates_instructions_only_for_plain_responses` 与 `compaction_cache_prefix::responses_tool_loop_prefix_`：普通 Responses 的整体文本摘要应使用非空 `instructions`，末条 user 只保留目标和关注点。重启或轮中压缩不得夹带主会话系统提示或重复摘要指令；Codex、Azure 沿用各自协议。
 - 在可达的 dsb 宿主上运行 core 的 `--test compaction -- compaction_cache_prefix:: compaction_history:: cross_model_native_compaction::`。比较发给本地模拟提供商的请求：无快照时摘要也须使用普通轮次的 Browser 工具定义，交接后保留的 token 数须与下一条请求去掉新输入后的前缀一致。
 - 切换到不能使用当前 Responses 原生窗口的模型：原模型用普通 `/responses` 请求把原生窗口和之后已完成的对话转为文字摘要，不执行工具。目标模型只收到摘要和一次新输入。核对 `/compact [focus]`、仅有一个原生边界、重启复用、小目标窗口、并发写入、取消、同端点回退和跨供应商拒绝。保留原生记录，检查 `portableSummaryV1` 覆盖范围与实际用量。
 - core `--lib -- native_engine::handoff_approval:: native_engine::request_recording::tests`，CLI `--bin dcl -- repl::handoff_tests:: terminal::progress::compaction:: compaction::tests::`：核对一次性确认、失败和取消诊断、普通压缩及窄屏显示。源模型不可用且回放会跨供应商或端点时，只允许在交互 `/compact` 中明确确认后发送可读历史；YOLO、排队输入、空回答、非交互调用不得代替确认。

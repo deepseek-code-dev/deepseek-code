@@ -1222,6 +1222,31 @@ pub(crate) async fn summarize(
         .map(|summary| summary.text)
 }
 
+fn append_whole_summary_instruction(
+    wire: &mut WireRequest,
+    provider: &ResolvedProvider,
+    system: &str,
+    prompt: &str,
+    focus: &str,
+) -> Result<()> {
+    let focus = focus.trim();
+    let instruction = if focus.is_empty() {
+        prompt.trim_end().to_owned()
+    } else {
+        format!("{prompt}Summary focus requested by the user:\n{focus}")
+    };
+    // Some Responses providers require nonempty instructions. Codex and Azure
+    // share the wire API but have separate protocol conventions.
+    if wire.api == "openai-responses"
+        && super::provider_runtime::resolved_transport(provider)?.0 == "openai-responses"
+    {
+        wire.body["instructions"] = system.into();
+        wire.append_instruction(&instruction)
+    } else {
+        wire.append_instruction(&format!("{system}\n\n{instruction}"))
+    }
+}
+
 async fn summarize_history(
     mut provider: ResolvedProvider,
     system: &str,
@@ -1276,13 +1301,7 @@ async fn summarize_history(
         media = rows;
         let limit = input_budget_for(u64::from(window), final_output);
         let prompt = targets.prompt(Stage::Final);
-        let focus = focus.trim();
-        let instruction = if focus.is_empty() {
-            format!("{system}\n\n{}", prompt.trim_end())
-        } else {
-            format!("{system}\n\n{prompt}Summary focus requested by the user:\n{focus}")
-        };
-        wire.append_instruction(&instruction)?;
+        append_whole_summary_instruction(&mut wire, &provider, system, &prompt, focus)?;
         wire.set_output_budget(final_output);
         let usage = super::request_context::ContextUsage::with_native_window(
             &wire.api,
@@ -2039,6 +2058,38 @@ mod tests {
         )
         .resolve_selected("p", "fixture-uncatalogued-model")
         .unwrap()
+    }
+
+    #[test]
+    fn whole_summary_separates_instructions_only_for_plain_responses() {
+        use serde_json::json;
+
+        let mut provider = provider(128_000, Some(4096));
+        provider.provider.builtin_id = Some("openai".into());
+        for protocol in [
+            "openai-responses",
+            "openai-codex-responses",
+            "azure-openai-responses",
+        ] {
+            provider.model.api = Some(protocol.into());
+            let mut wire = WireRequest {
+                api: "openai-responses".into(),
+                body: json!({"instructions":"", "input":[]}),
+                builtin_vision: None,
+            };
+            append_whole_summary_instruction(&mut wire, &provider, "summary", "write\n\n", " ")
+                .unwrap();
+            let (system, user) = if protocol == "openai-responses" {
+                ("summary", "write")
+            } else {
+                ("", "summary\n\nwrite")
+            };
+            assert_eq!(
+                wire.body,
+                json!({"instructions":system, "input":[{"role":"user","content":[{"type":"input_text","text":user}]}]}),
+                "{protocol}"
+            );
+        }
     }
 
     #[test]

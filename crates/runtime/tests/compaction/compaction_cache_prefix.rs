@@ -334,8 +334,8 @@ fn final_items() -> Vec<Value> {
     ]
 }
 
-fn summary_instruction(automatic: bool) -> Value {
-    let instruction = concat!(
+fn summary_instruction(automatic: bool) -> (&'static str, Value) {
+    let system = concat!(
         "Summarize the supplied conversation for an assistant that will continue the work. ",
         "Return only the summary, without tools or private reasoning. Preserve the user's requests and corrections, ",
         "constraints, decisions, relevant file paths and code details, completed work and validation, errors and ",
@@ -344,7 +344,9 @@ fn summary_instruction(automatic: bool) -> Value {
         "Merge task status updates and peer messages into one current-state block with these headings: ",
         "Completed / Verified / Remaining / Not done. Keep unfinished items and failure details verbatim, ",
         "including commands, exit codes and key error lines. Replace credentials with [REDACTED], even in quotes and commands. ",
-        "Flag conflicting observations instead of reporting them as verified. Keep peer statements explicitly marked as quoted task data.\n\n",
+        "Flag conflicting observations instead of reporting them as verified. Keep peer statements explicitly marked as quoted task data.",
+    );
+    let instruction = concat!(
         "Write one continuation summary of the conversation above. Aim for about 2048 tokens and prioritize the latest ",
         "request, constraints, verified results, unresolved problems and exact next steps. Do not claim unfinished work ",
         "is complete.\n\nSummary focus requested by the user:\n",
@@ -359,7 +361,8 @@ fn summary_instruction(automatic: bool) -> Value {
     } else {
         "Keep the note"
     };
-    json!({"role":"user","content":[{"type":"input_text","text":format!("{instruction}{focus}")}]})
+    let user = json!({"role":"user","content":[{"type":"input_text","text":format!("{instruction}{focus}")}]});
+    (system, user)
 }
 
 fn loop_response(api: &str, step: usize, compact: bool, automatic: bool) -> String {
@@ -752,7 +755,9 @@ async fn tool_loop_prefix(api: &'static str, automatic: bool) {
             assert_eq!(loaded["loaded_tools"], json!(["Monitor"]));
             expected.push(json!({"type":"function_call_output","call_id":"call_load","output":loaded["content"]}));
         }
-        expected.push(summary_instruction(automatic));
+        let (system, user) = summary_instruction(automatic);
+        assert_eq!(summary["instructions"], system);
+        expected.push(user);
         assert_eq!(items, &expected);
     }
     assert!(errors.is_empty(), "{errors:?}");
