@@ -3051,6 +3051,7 @@ cargo test --locked -p deepseek-code-runtime --lib -- shell_read_only read_only_
 1. 脚本失败时返回行号、方法名和固定说明，例如 `Failed: line 3, in press(), …` 或 `Failed: URL is not defined in scripts`。错误原文、调用栈、日志、截图和页面状态仍不返回，名称只在脚本原文中出现过时才返回。
 2. 脚本成功时说明结果已隐藏，并提示另用一次不带 Vault 参数的调用检查页面。
 3. 已有用命名 profile 打开的浏览器时，未绑定任务直接发送页面代码，应在该浏览器中打开页签，不报 `BROWSER_CONFIG_CONFLICT`。
+4. `tools::browser::tests::discovery_and_invalid_input_do_not_start_a_task` 核对外部 WebView 说明：先列出目标，使用精确 targetId 单独绑定，传 ensure_page:false，不启动第二个控制器。
 
 ```bash
 cargo test --locked -p deepseek-code-runtime --lib -- browser vault

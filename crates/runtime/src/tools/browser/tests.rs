@@ -565,7 +565,16 @@ async fn ownership_stale_binding_and_failed_start() -> Result<()> {
 async fn discovery_and_invalid_input_do_not_start_a_task() -> Result<()> {
     let (mut b, calls) = mock().await;
     let tmp = tempfile::tempdir()?;
-    let schema = definition().input_schema;
+    let tool = definition();
+    for hint in [
+        "browserUse.targets",
+        "browserUse.attach",
+        "ensure_page:false",
+        "targetId",
+    ] {
+        assert!(tool.description.contains(hint), "{hint}");
+    }
+    let schema = tool.input_schema;
     assert_eq!(schema["required"], json!(["code"]));
     assert!(schema["properties"].get("method").is_none());
     assert!(schema["properties"].get("steps").is_none());
