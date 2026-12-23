@@ -333,6 +333,17 @@ impl ToolLoopExecutor {
             .into_iter()
             .find(|definition| definition.name == tool)
             .map(|definition| definition.input_schema);
+        // An approved nested tool need not appear in the provider request.
+        // Both the worker and the owner validate against the scoped catalog.
+        if schema.is_none()
+            && (self.approval_origin.is_some() || toolscript_bridge::is_hosted_call(tool))
+            && toolscript_bridge::shortcut(tool).is_some()
+        {
+            let nested = self.toolscript_catalog(&json!({"operation":"schema","name":tool}))?;
+            if !nested.is_null() {
+                schema = Some(nested);
+            }
+        }
         // Not a model tool: the host a sandboxed command wants to reach.
         if tool == "SandboxNetwork" {
             schema = Some(

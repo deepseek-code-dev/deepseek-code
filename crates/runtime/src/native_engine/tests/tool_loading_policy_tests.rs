@@ -897,6 +897,44 @@ fn a_resident_tool_enabled_after_the_request_waits_for_the_next_one() {
 }
 
 #[test]
+fn toolscript_mode_has_one_schema_and_respects_inner_policy() {
+    let (root, mut executor) = setup();
+    let mode = crate::modes::set_active_mode(root.path(), "toolscript").unwrap();
+    assert!(mode.tool_guidance().unwrap().contains("tools.schema"));
+    let mcp = "mcp__fixture__tool";
+    executor.mcp_tools.push(crate::tools::ToolDefinition {
+        summary: None,
+        name: mcp.into(),
+        description: "test".into(),
+        input_schema: json!({"type":"object"}),
+    });
+    executor.exposed_tools = Some(["ToolScript".into()].into());
+    executor.loaded_tools.insert("SQLite".into());
+    assert_eq!(request_names(&executor), ["ToolScript"]);
+    let has = |e: &ToolLoopExecutor, name: &str| {
+        e.toolscript_catalog(&json!({"operation":"has","name":name}))
+            .unwrap()
+            == true
+    };
+    for name in ["Read", "Bash", "SQLite", mcp] {
+        assert!(executor.loading_violation(name).is_some(), "{name}");
+        assert!(has(&executor, name), "{name}");
+    }
+    for name in ["ToolLoad", "ToolScript", "Skill", "Restart"] {
+        assert!(!has(&executor, name));
+    }
+    write_switches(root.path(), &[("Read", false, false)]);
+    assert!(!has(&executor, "Read"));
+    executor.allowed_tools = Some(vec!["ToolScript".into(), "Bash".into()]);
+    assert!(!has(&executor, mcp));
+    assert!(!has(&executor, "SQLite"));
+    let mut custom = mode;
+    custom.id = "restricted".into();
+    executor.mode_override = Some(custom);
+    assert!(!has(&executor, "Bash"));
+}
+
+#[test]
 fn names_outside_the_catalog_keep_their_legacy_meaning() {
     let (root, mut executor) = setup();
     crate::data_layout::write_config_file(

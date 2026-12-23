@@ -448,11 +448,16 @@ impl ToolLoopExecutor {
         }) {
             return Some(format!("{name} is not allowed for this agent."));
         }
-        let customization = match self.customization() {
-            Ok(customization) => customization,
+        let nested = toolscript_bridge::is_hosted_call(name);
+        let (customization, script_only) = match self.call_settings(nested) {
+            Ok(settings) => settings,
             Err(error) => return Some(format!("Tool settings could not be read: {error:#}")),
         };
-        let nested = toolscript_bridge::is_hosted_call(name);
+        if script_only && !nested && name != "ToolScript" {
+            return Some(format!(
+                "{name} is not a direct tool in toolscript mode. Use ToolScript."
+            ));
+        }
         if nested
             && (customization.custom_tool(name).is_some()
                 || (!self.builtin_names().contains(name)
@@ -499,6 +504,9 @@ impl ToolLoopExecutor {
         let loading = customization.loading(canonical);
         if !loading.enabled && !loading.on_demand {
             return Some(format!("{canonical} is turned off in the tool settings."));
+        }
+        if script_only && nested && toolscript_bridge::shortcut(name).is_some() {
+            return None;
         }
         let in_request = self
             .exposed_tools
@@ -555,7 +563,7 @@ impl ToolLoopExecutor {
             ),
             _ => anyhow::bail!("Expected list, has or schema"),
         };
-        let settings = self.customization()?;
+        let (settings, script_only) = self.call_settings(true)?;
         let mut catalog = self.builtin_catalog();
         catalog.extend(
             self.mcp_tools
@@ -576,21 +584,38 @@ impl ToolLoopExecutor {
             {
                 continue;
             }
-            let loaded = self
-                .exposed_tools
-                .as_ref()
-                .is_none_or(|set| set.contains(name))
+            let shortcut = toolscript_bridge::shortcut(name);
+            if script_only && shortcut.is_none() {
+                continue;
+            }
+            let loaded = !script_only
+                && self
+                    .exposed_tools
+                    .as_ref()
+                    .is_none_or(|set| set.contains(name))
                 && (self.tool_is_available_to_call(name, &settings, &exposed)
                     || (self.restricted_without_discovery()
                         && self.builtin_names().contains(name)
                         && settings.loading(name).on_demand));
-            let deferred = self.tool_is_loadable(&tool, &settings, &exposed)
-                && (crate::mcp::states::server_of(name).is_some()
-                    || settings.can_offer_builtin(name, self.allowed_tools.as_deref(), false));
+            let deferred = if script_only {
+                if let Some(server) = crate::mcp::states::server_of(name) {
+                    !settings.is_disabled(name)
+                        && matches!(
+                            crate::mcp::states::effective(&self.mcp_states, server),
+                            McpState::User | McpState::OnDemand
+                        )
+                } else {
+                    let loading = settings.loading(name);
+                    loading.enabled || loading.on_demand
+                }
+            } else {
+                self.tool_is_loadable(&tool, &settings, &exposed)
+                    && (crate::mcp::states::server_of(name).is_some()
+                        || settings.can_offer_builtin(name, self.allowed_tools.as_deref(), false))
+            };
             if !loaded && !deferred {
                 continue;
             }
-            let shortcut = toolscript_bridge::shortcut(name);
             let nested = (loaded || shortcut.is_some())
                 && toolscript_bridge::unsupported_nested_tool(name, &json!({})).is_none();
             match operation {
@@ -866,22 +891,42 @@ impl ToolLoopExecutor {
     /// quietly reopening every tool. An executor without a data directory has
     /// no file to read, so it uses the same defaults as a fresh install.
     pub(super) fn customization(&self) -> Result<crate::services::customization::Customization> {
-        let base = match self
+        Ok(self.call_settings(false)?.0)
+    }
+
+    /// Only the built-in single-entry mode separates model visibility from
+    /// script execution. A custom mode selecting ToolScript is still a filter.
+    fn call_settings(
+        &self,
+        nested: bool,
+    ) -> Result<(crate::services::customization::Customization, bool)> {
+        let root = self
             .search_config_path
             .as_deref()
-            .and_then(crate::data_layout::data_root_of)
-        {
-            Some(root) => match &self.mode_override {
-                Some(mode) => crate::services::customization::load(root)?.with_mode(mode),
-                None => crate::services::customization::load_for_workspace(
+            .and_then(crate::data_layout::data_root_of);
+        let mode = self.mode_override.clone().or_else(|| {
+            root.map(|root| {
+                crate::modes::active_mode_for_workspace(
                     root,
-                    std::path::Path::new(&self.workspace_cwd),
-                )?,
-            },
-            None => Default::default(),
-        };
-        Ok(base.with_browser_available(self.browser.is_some())
-            .with_edit_profile(self.edit_tool_profile))
+                    Some(std::path::Path::new(&self.workspace_cwd)),
+                )
+            })
+        });
+        let script_only = mode
+            .as_ref()
+            .is_some_and(crate::modes::ModeConfig::toolscript_only);
+        let mut base = root
+            .map(crate::services::customization::load)
+            .transpose()?
+            .unwrap_or_default();
+        if let Some(mode) = mode.filter(|_| !(nested && script_only)) {
+            base = base.with_mode(&mode);
+        }
+        Ok((
+            base.with_browser_available(self.browser.is_some())
+                .with_edit_profile(self.edit_tool_profile),
+            script_only,
+        ))
     }
 
     /// Every built-in tool this environment can offer, before the loading
@@ -1049,9 +1094,7 @@ impl ToolLoopExecutor {
     /// directory it reads describe the same state. Execution still re-reads the
     /// settings and rechecks permission when a tool is actually called.
     pub(super) fn prepare_request(&self) -> Result<PreparedRequest> {
-        let customization = self.customization()?;
-        let catalog = customization.described(self.builtin_catalog());
-        let tools = self.prepare_tool_definitions(&customization, catalog)?;
+        let tools = self.tool_definitions()?;
         let system_prompt = self.request_system_prompt(&tools)?;
         Ok(PreparedRequest {
             anthropic_cache_breakpoints: None,
@@ -1061,9 +1104,13 @@ impl ToolLoopExecutor {
     }
 
     pub(crate) fn tool_definitions(&self) -> Result<Vec<crate::tools::ToolDefinition>> {
-        let customization = self.customization()?;
+        let (customization, script_only) = self.call_settings(false)?;
         let catalog = customization.described(self.builtin_catalog());
-        self.prepare_tool_definitions(&customization, catalog)
+        let mut tools = self.prepare_tool_definitions(&customization, catalog)?;
+        if script_only {
+            tools.retain(|tool| tool.name == "ToolScript");
+        }
+        Ok(tools)
     }
 
     /// What the next request carries: core tools, the tools that are on demand

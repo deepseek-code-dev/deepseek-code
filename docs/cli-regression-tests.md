@@ -827,7 +827,9 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 `cargo test --locked -p deepseek-code-cli --bins -- tab_queue_and_enter_steer several_queued_messages title_and_unfinished_items_use`。手工在真实终端里确认：任务运行时按上键能取回当前这条消息；运行中发送的斜杠命令和引导消息，在任务结束后的输入框里也能用上键取回；等待中的消息下方显示 `⎿  Queued · ctrl+x ctrl+s to send now`。
 
 
-### H7. Mode 的工具列表与内置 `bash`、`pi` 模式
+### H7. Mode 的工具列表与内置 `bash`、`pi`、`toolscript` 模式
+
+`cargo test --locked -p deepseek-code-runtime --lib -- toolscript_mode toolscript_guide bundled_defaults_enable` 检查模型只看到 ToolScript，脚本内仍过滤被禁用的工具、白名单外的工具和自定义模式不允许的工具；普通模式可加载 `dc-toolscript-docs`，关闭或仅供用户使用后不再推荐。`cargo test --locked -p deepseek-code-cli --bin dcl --test sessions_misc -- mode_panel::tests:: sdk_toolscript_mode sdk_toolscript_approval_allow_and_deny` 用本地模型检查两轮请求、脚本读取、Write 审批允许与拒绝、父子历史。隔离终端用 `/mode use toolscript` 切换，`/mode list` 确认激活项，重开同一项目检查持久化，再用 `/mode use code` 切回。
 
 `cargo test --locked -p deepseek-code-runtime --lib -- modes:: customization a_mode_decides` 与 `cargo test --locked -p deepseek-code-cli --bins -- mode_panel plugins_panel tool_settings`。覆盖：旧 `modes.json` 没有工具列表时跟随全局；内置 `code`、`bash`、`pi` 总是存在且不能删除；`bash` 只发 `Bash`，`pi` 只发 `Bash`、`Read`、`Edit`、`Write`，调用其他工具被拒绝；OpenAI 模型的编辑工具档案只在两种编辑方式都被勾选时生效；未勾选的自定义工具被隐藏并拒绝；session worktree 沿用原仓库的模式。手工在真实终端里确认：`/mode use bash` 后发一条需要读文件的任务，模型用 Bash 完成，请求记录里只有 `Bash` 一个工具定义且系统提示词末尾有 `# Tools in this mode`；`/tools` 在 `pi` 模式下按 `Space` 只改该模式列表；`/mode` 编辑页的 `Tools` 标签页能搜索、勾选并保存。
 ### H8. ACP 服务（`dcl acp`）

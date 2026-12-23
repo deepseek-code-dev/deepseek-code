@@ -3,7 +3,7 @@
 //! A mode controls which tools, MCP servers and skills are active during
 //! sessions. The built-in modes are always present: `code` is the default and
 //! inherits everything enabled globally, `bash` offers only Bash, and `pi`
-//! offers only Bash, Read, Edit and Write.
+//! offers only Bash, Read, Edit and Write. `toolscript` offers one JS entry point.
 use crate::mcp::states::{self as mcp_states, McpState};
 use crate::mcp::tool_executor::normalize_name;
 use crate::skills::states::{self as skill_states, SkillState};
@@ -15,6 +15,7 @@ use std::path::Path;
 pub const DEFAULT_MODE_ID: &str = "code";
 const BASH_MODE_ID: &str = "bash";
 const PI_MODE_ID: &str = "pi";
+const TOOLSCRIPT_MODE_ID: &str = "toolscript";
 const FILE_NAME: &str = "modes.json";
 
 fn default_mode_id() -> String {
@@ -139,17 +140,48 @@ impl ModeConfig {
                 "Only Bash, Read, Edit and Write",
                 &["Bash", "Read", "Edit", "Write"],
             ),
+            Self {
+                // Servers remain available to tools.mcp, never as direct schemas.
+                mcp_servers: ResourceFilter::All,
+                ..Self::with_only_tools(
+                    TOOLSCRIPT_MODE_ID,
+                    "ToolScript",
+                    "Only ToolScript; call allowed tools from JavaScript",
+                    &["ToolScript"],
+                )
+            },
         ]
     }
 
     pub fn is_builtin(&self) -> bool {
-        [DEFAULT_MODE_ID, BASH_MODE_ID, PI_MODE_ID].contains(&self.id.as_str())
+        [
+            DEFAULT_MODE_ID,
+            BASH_MODE_ID,
+            PI_MODE_ID,
+            TOOLSCRIPT_MODE_ID,
+        ]
+        .contains(&self.id.as_str())
+    }
+
+    pub(crate) fn toolscript_only(&self) -> bool {
+        self.id == TOOLSCRIPT_MODE_ID
+            && matches!(self.tools.selected_items(), Some([name]) if name == "ToolScript")
     }
 
     /// What the model is told when this mode limits the tools. The built-in
     /// prompt names tools that such a mode leaves out.
     pub fn tool_guidance(&self) -> Option<String> {
         let tools = self.tools.selected_items()?;
+        if self.toolscript_only() {
+            return Some(concat!(
+                "# Tools in this mode\nThe only direct tool is `ToolScript`. Use its `source` field ",
+                "for JavaScript with top-level await and return. Example: `return (await tools.read('README.md',{limit:5})).content`. ",
+                "Use `return (await tools.list()).filter(t=>t.nested)` to discover available calls and ",
+                "`return await tools.schema('Bash')` to check native arguments. No ToolLoad or Skill calls. ",
+                "Use the corresponding tools.* methods for other tool instructions. Keep normal permissions, ",
+                "read existing files before edits, and return only the fields needed."
+            ).into());
+        }
         // FileEdit can expand to different concrete tools for each session.
         let mut names: Vec<_> = tools
             .iter()
@@ -648,7 +680,7 @@ mod tests {
         let store = load(dir.path());
         assert_eq!(store.active_mode, "code");
         let ids: Vec<_> = store.modes.iter().map(|mode| mode.id.as_str()).collect();
-        assert_eq!(ids, ["code", "bash", "pi"]);
+        assert_eq!(ids, ["code", "bash", "pi", "toolscript"]);
         assert_eq!(store.active().id, "code");
         assert!(store.active().is_builtin());
         assert!(store.active().mcp_servers.is_all());
@@ -679,14 +711,14 @@ mod tests {
         assert_eq!(active_mode_id(dir.path()), "research-mode");
 
         // Built-in code mode cannot be deleted.
-        for id in ["code", "bash", "pi"] {
+        for id in ["code", "bash", "pi", "toolscript"] {
             assert!(delete_mode(dir.path(), id).is_err());
         }
 
         // Deleting active custom mode falls back to code.
         delete_mode(dir.path(), "research-mode").unwrap();
         assert_eq!(active_mode_id(dir.path()), "code");
-        assert_eq!(load(dir.path()).modes.len(), 3);
+        assert_eq!(load(dir.path()).modes.len(), 4);
     }
 
     #[test]

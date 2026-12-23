@@ -1587,7 +1587,7 @@ mod tests {
             test_catalog(),
         );
 
-        for id in ["code", "bash", "pi"] {
+        for id in ["code", "bash", "pi", "toolscript"] {
             handle_key(&paths, &mut state, KeyCode::Delete, KeyModifiers::NONE);
             assert!(matches!(state.view, View::Overview));
             assert_eq!(

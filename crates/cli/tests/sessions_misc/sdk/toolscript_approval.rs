@@ -25,7 +25,10 @@ async fn model(State(f): State<ScriptFixture>, Json(body): Json<Value>) -> Respo
         r.push(body.clone());
         r.len() - 1
     };
-    let call = match index {
+    let script_only = body["tools"]
+        .as_array()
+        .is_some_and(|tools| tools.len() == 1 && tools[0]["function"]["name"] == "ToolScript");
+    let call = match index + usize::from(script_only) {
         0 => Some(("search", "ToolLoad", json!({"names":["ToolScript"]}))),
         1 => Some((
             "script",
@@ -196,6 +199,62 @@ fn check_row(rows: &[Value], id: &str, parent: &str, error: bool) {
         .unwrap()
         .ends_with(&format!(":{parent}")));
     assert!(found[0]["output"].as_str().is_some_and(|s| !s.is_empty()));
+}
+
+#[tokio::test]
+async fn sdk_toolscript_mode_limits_requests_and_preserves_inner_approval() {
+    for allow in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let source = r#"
+            const schema = await tools.schema('Read');
+            const r = await tools.read('sample.json', {select:['name']});
+            const name = JSON.parse(r.content).values.name;
+            if (!schema.properties.select || name !== 'selected') return 'bad-read';
+            try { await tools.write('approved.txt', name); return 'wrote'; }
+            catch (e) { return e.code; }
+        "#;
+        let server = ScriptServer::start(root.path(), source, false).await;
+        std::fs::write(root.path().join("sample.json"), r#"{"name":"selected"}"#).unwrap();
+        deepseek_code_core::modes::set_active_mode(&root.path().join("data"), "toolscript")
+            .unwrap();
+        let mut client = server.client(root.path());
+        client.send(user("run the script")).await;
+        let pending = client.frame("control_request").await;
+        let (id, parent) = origin(&pending);
+        assert!(!root.path().join("approved.txt").exists());
+        client.send(answer(&pending, allow)).await;
+        assert_eq!(client.result().await["is_error"], false);
+        assert!(client.finish().await.0.success());
+        assert_eq!(terminal(root.path()).await["status"], "completed");
+        check_row(&rows(root.path()), id, parent, !allow);
+        assert_eq!(root.path().join("approved.txt").exists(), allow);
+        if allow {
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("approved.txt")).unwrap(),
+                "selected"
+            );
+        }
+        let requests = server.fixture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for req in requests.iter() {
+            let tools = req["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), 1);
+            assert_eq!(tools[0]["function"]["name"], "ToolScript");
+            assert!(!tools[0].to_string().contains("dc-toolscript-docs"));
+        }
+        let expected = if allow { "wrote" } else { "permission_denied" };
+        // A write receipt can follow the tool result in the next request.
+        let reply = requests[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == "script")
+            .unwrap();
+        assert!(
+            reply["content"].as_str().unwrap().contains(expected),
+            "{reply}"
+        );
+    }
 }
 
 #[tokio::test]
