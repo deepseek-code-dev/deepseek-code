@@ -49,6 +49,15 @@ fn extensions_map_to_languages_and_ids_accept_aliases() {
 }
 
 #[test]
+fn rust_indexing_and_cargo_have_separate_concurrency_limits() {
+    let options = initialization_options(by_id("rust").unwrap()).unwrap();
+    assert_eq!(options["numThreads"], 2);
+    assert_eq!(options["cachePriming"]["numThreads"], 1);
+    assert_eq!(options["cargo"]["extraEnv"]["CARGO_BUILD_JOBS"], "1");
+    assert!(initialization_options(by_id("python").unwrap()).is_none());
+}
+
+#[test]
 fn missing_servers_explain_how_to_install() {
     let java = by_id("java").unwrap();
     let message = missing_message(java);

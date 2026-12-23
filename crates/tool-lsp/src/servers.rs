@@ -298,7 +298,10 @@ fn npm_packages(language: &Language) -> Option<&'static [&'static str]> {
 pub fn initialization_options(language: &Language) -> Option<Value> {
     if language.id == "rust" {
         return Some(json!({
-            "cargo":{"buildScripts":{"enable":false},"autoreload":true},
+            "numThreads":2,
+            "cachePriming":{"numThreads":1},
+            "cargo":{"buildScripts":{"enable":false},"autoreload":true,
+                     "extraEnv":{"CARGO_BUILD_JOBS":"1"}},
             "checkOnSave":false,
             "procMacro":{"enable":false}
         }));
