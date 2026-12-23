@@ -264,11 +264,7 @@ fn normalize_fragment_row(row: &mut Value) {
             .as_array()
             .into_iter()
             .flatten()
-            .flat_map(|item| {
-                ["summary", "content"].into_iter().flat_map(move |field| {
-                    crate::native_engine::reasoning::plaintext_parts(item, field)
-                })
-            })
+            .flat_map(crate::native_engine::reasoning::fragment_parts)
             .collect();
         if !text.is_empty() {
             row["reasoning_content"] = json!(text.join("\n"));
@@ -291,6 +287,27 @@ mod tests {
         assert_eq!(content[0]["content"][0]["text"], "screen");
         assert_eq!(content[0]["content"][1]["attached_image"], 1);
         assert!(!content.to_string().contains("fixture"));
+    }
+
+    #[test]
+    fn fragment_deduplicates_complete_matching_fields_only_within_one_item() {
+        let mut row = json!({"provider_content":{"api":"openai-responses","items":[
+            {"type":"reasoning","encrypted_content":"opaque",
+             "summary":[{"type":"summary_text","text":"计划"}],
+             "content":[{"type":"reasoning_text","text":"计"},{"type":"reasoning_text","text":"划"}]},
+            {"type":"reasoning","summary":[{"text":"计划"}],"content":[{"text":"计划"}]},
+            {"type":"reasoning","summary":[{"text":"start"}],"content":[{"text":"start"},{"text":"end"}]},
+            {"type":"reasoning","summary":[{"text":"a"},{"text":" "},{"text":"b"}],"content":[{"text":"ab"}]}
+        ]}});
+        let mut normalized = row.clone();
+        normalized["reasoning_content"] = json!("preferred");
+        normalize_fragment_row(&mut normalized);
+        assert_eq!(normalized, json!({"reasoning_content":"preferred"}));
+        normalize_fragment_row(&mut row);
+        assert_eq!(
+            row["reasoning_content"],
+            "计划\n计划\nstart\nstart\nend\na\nb\nab"
+        );
     }
 
     #[test]

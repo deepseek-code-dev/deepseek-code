@@ -174,10 +174,13 @@ fn replay_preserves_native_state_and_masks_both_argument_copies() {
         {"type":"function_call_output","call_id":"a","output":"+ redis-cli -a fixture123 ping"},
         {"type":"reasoning","encrypted_content":"opaque"},
         {"type":"function_call","name":"Read","call_id":"a","arguments":"{}"},
-        {"type":"function_call_output","call_id":"a","output":"password=visible"}
+        {"type":"function_call_output","call_id":"a","output":"password=visible https://example.test/magic-link#sample"}
     ]});
     native(&mut window);
     assert!(!window.to_string().contains("fixture123"));
     assert_eq!(window["items"][2]["encrypted_content"], "opaque");
-    assert_eq!(window["items"][4]["output"], "password=visible");
+    assert_eq!(
+        window["items"][4]["output"],
+        "password=visible https://example.test/magic-link#sample"
+    );
 }

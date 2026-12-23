@@ -171,6 +171,9 @@ impl ToolLoopExecutor {
         for (call, (input, output, _)) in calls.iter().zip(&mut results) {
             if call.name == "Bash" {
                 crate::tools::bash_credentials::completed(input, output);
+            } else if call.name == "Browser" {
+                crate::tools::login_links::scrub_value(input);
+                crate::tools::login_links::scrub(output);
             }
         }
         results
@@ -916,6 +919,7 @@ impl ToolLoopExecutor {
                     None => format!("Error: {error}"),
                 };
                 if tool_name == "Bash" {
+                    crate::tools::login_links::scrub(&mut output);
                     self.bash_coaching.append_missing_command_notice(
                         &error,
                         tool_input["command"].as_str().unwrap_or_default(),
@@ -927,6 +931,21 @@ impl ToolLoopExecutor {
             }
         };
         if tool_name == "Bash" {
+            // Only successful local foreground output can mint a short-lived
+            // ticket. Redact errors, stderr and other copies without one.
+            if succeeded
+                && is_foreground_bash_call(tool_name, tool_input)
+                && tool_input["interaction"].is_null()
+                && value["backgrounded"] != true
+                && value["stdout_truncated"] != true
+                && value["exit_code"] == 0
+                && self.direct_foreground_root(Some(tool_use_id)).is_some()
+            {
+                if let Some(Value::String(stdout)) = value.get_mut("stdout") {
+                    self.login_links.protect(stdout);
+                }
+            }
+            crate::tools::login_links::scrub_value(&mut value);
             self.bash_coaching.observe_compound_result(
                 tool_input["command"].as_str().unwrap_or_default(),
                 &value,

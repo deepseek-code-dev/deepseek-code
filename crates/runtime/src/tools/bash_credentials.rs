@@ -224,6 +224,9 @@ fn echoes(text: &mut String, literals: &[String]) -> bool {
 }
 
 pub(crate) fn display_input(name: &str, mut input: Value) -> Value {
+    if matches!(name, "Browser" | "Bash") {
+        super::login_links::scrub_value(&mut input);
+    }
     if name == "Bash" {
         fields(&mut input, &["command", "description"], &mut Vec::new());
     }
@@ -234,13 +237,15 @@ pub(crate) fn display(text: &str) -> std::borrow::Cow<'_, str> {
     let mut literals = Vec::new();
     if let Some(mut safe) = redact(text, &mut literals) {
         echoes(&mut safe, &literals);
+        super::login_links::scrub(&mut safe);
         std::borrow::Cow::Owned(safe)
     } else {
-        std::borrow::Cow::Borrowed(text)
+        super::login_links::mask(text)
     }
 }
 
 pub(crate) fn task(value: &mut Value) {
+    super::login_links::scrub_value(value);
     let mut literals = Vec::new();
     if let Some(metadata) = value.get_mut("metadata") {
         fields(metadata, &["command"], &mut literals);
@@ -344,6 +349,8 @@ fn receipt_text(value: &mut Value, literals: &mut Vec<String>) -> bool {
 }
 
 pub(crate) fn completed(input: &mut Value, raw: &mut String) {
+    super::login_links::scrub_value(input);
+    super::login_links::scrub(raw);
     let mut literals = Vec::new();
     fields(input, &["command", "description"], &mut literals);
     output(raw, &mut literals);
@@ -352,6 +359,7 @@ pub(crate) fn completed(input: &mut Value, raw: &mut String) {
 pub(crate) fn stored(input: Option<&mut String>, raw: Option<&mut String>) {
     let mut literals = Vec::new();
     if let Some(input) = input {
+        super::login_links::scrub(input);
         if let Ok(mut args) = serde_json::from_str::<Value>(input) {
             if fields(&mut args, &["command", "description"], &mut literals) {
                 *input = args.to_string();
@@ -361,11 +369,19 @@ pub(crate) fn stored(input: Option<&mut String>, raw: Option<&mut String>) {
         }
     }
     if let Some(raw) = raw {
+        super::login_links::scrub(raw);
         output(raw, &mut literals);
     }
 }
 
 pub(crate) fn block(block: &mut Value) {
+    if matches!(
+        block["name"].as_str(),
+        Some("Browser" | "functions.Browser")
+    ) {
+        super::login_links::scrub_value(block);
+        return;
+    }
     if !matches!(block["name"].as_str(), Some("Bash" | "functions.Bash")) {
         return;
     }
@@ -373,6 +389,7 @@ pub(crate) fn block(block: &mut Value) {
         match block.get_mut(key) {
             Some(Value::String(text)) => stored(Some(text), None),
             Some(input) => {
+                super::login_links::scrub_value(input);
                 fields(input, &["command", "description"], &mut Vec::new());
             }
             None => (),
@@ -400,23 +417,34 @@ pub(crate) fn result_content(value: &mut Value) {
 }
 
 pub(crate) fn native(value: &mut Value) {
-    let mut bash = std::collections::HashSet::new();
+    let mut tools = std::collections::HashMap::new();
     if let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) {
         for item in items {
-            if item["type"] == "function_call" {
-                if let Some(id) = item["call_id"].as_str() {
-                    if matches!(item["name"].as_str(), Some("Bash" | "functions.Bash")) {
-                        bash.insert(id.to_owned());
-                    } else {
-                        bash.remove(id);
+            if item["type"] == "reasoning" {
+                for key in ["content", "summary"] {
+                    if let Some(value) = item.get_mut(key) {
+                        super::login_links::scrub_value(value);
                     }
                 }
+            } else if item["type"] == "function_call" {
+                if let Some(id) = item["call_id"].as_str() {
+                    match item["name"].as_str() {
+                        Some("Bash" | "functions.Bash") => tools.insert(id.to_owned(), "Bash"),
+                        Some("Browser" | "functions.Browser") => {
+                            tools.insert(id.to_owned(), "Browser")
+                        }
+                        _ => tools.remove(id),
+                    };
+                }
                 block(item);
-            } else if item["type"] == "function_call_output"
-                && item["call_id"].as_str().is_some_and(|id| bash.contains(id))
-            {
+            } else if item["type"] == "function_call_output" {
+                let name = item["call_id"].as_str().and_then(|id| tools.get(id));
                 if let Some(output) = item.get_mut("output") {
-                    result_content(output);
+                    match name.copied() {
+                        Some("Bash") => result_content(output),
+                        Some("Browser") => super::login_links::scrub_value(output),
+                        _ => (),
+                    }
                 }
             }
         }

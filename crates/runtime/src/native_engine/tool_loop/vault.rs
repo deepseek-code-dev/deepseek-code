@@ -201,10 +201,9 @@ impl ToolLoopExecutor {
         Vault::frontend(self.vault_root_for_call(name, input, tool_use_id)?).ok()
     }
 
-    fn vault_root_for_call(
+    // Login tickets share the local-turn boundary, not the Vault or its lock.
+    pub(super) fn direct_foreground_root(
         &self,
-        name: &str,
-        input: &Value,
         tool_use_id: Option<&str>,
     ) -> Option<&std::path::Path> {
         tool_use_id?;
@@ -224,7 +223,16 @@ impl ToolLoopExecutor {
         {
             return None;
         }
-        let root = self.goal_db.as_ref()?.data_dir();
+        Some(self.goal_db.as_ref()?.data_dir())
+    }
+
+    fn vault_root_for_call(
+        &self,
+        name: &str,
+        input: &Value,
+        tool_use_id: Option<&str>,
+    ) -> Option<&std::path::Path> {
+        let root = self.direct_foreground_root(tool_use_id)?;
         if name == "cua_js" {
             if !cfg!(any(target_os = "macos", target_os = "linux"))
                 || !crate::tools::cua_repl::is_vault_fill(input)
@@ -475,6 +483,35 @@ mod tests {
         ex.vault_waits_for_user = true;
         assert_eq!(ex.vault_route_reminder().as_deref(), Some(WAIT_NOTICE));
         assert!(ex.vault_route_reminder().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn login_link_tickets_require_successful_untruncated_direct_foreground_stdout() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (executor, _rx, _) = auto_permission_tests::executor(root.path(), "http://127.0.0.1:1");
+        let db = Arc::new(crate::db::session_store::Stores::open(root.path())?);
+        let mut ex = executor.with_goal_state(db);
+        let url = "https://example.test/magic-link#fixture-only";
+        let input = json!({"command":"mail-test"});
+        let value = json!({"exit_code":0,"stdout":url,"stderr":url});
+        for (frontend, depth, key, flag, expect) in [
+            (false, 0, "success", true, false),
+            (true, 1, "success", true, false),
+            (true, 0, "success", false, false),
+            (true, 0, "backgrounded", true, false),
+            (true, 0, "stdout_truncated", true, false),
+            (true, 0, "success", true, true),
+        ] {
+            ex.vault_frontend = frontend;
+            ex.delegation_depth = depth;
+            let mut body = value.clone();
+            body[key] = json!(flag);
+            let (text, _) = ex.finish_builtin("Bash", &input, "read", Ok(body));
+            assert!(!text.contains("fixture-only"));
+            assert_eq!(text.matches("ref=").count(), usize::from(expect));
+        }
+        assert!(ex.direct_foreground_root(None).is_none());
         Ok(())
     }
 

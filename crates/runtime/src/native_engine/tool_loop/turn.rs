@@ -398,6 +398,7 @@ impl ToolLoopExecutor {
         {
             self.vault_frontend = false;
             self.vault_waits_for_user = true;
+            self.login_links = Default::default();
         }
     }
 

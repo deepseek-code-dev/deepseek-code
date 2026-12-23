@@ -47,6 +47,9 @@ as active control, including inside ToolScript. Never stop the shared service.
    only if absent. Never forward another task's details to the model. Use
    `ensure_page:false` for `attach`, `close` or help. Code that calls
    `browserUse.start` gets no page opened before it.
+   Set `profile` on ordinary page code to start a named profile or require
+   that exact name on the existing task. A different or unverifiable name
+   stops dispatch; never close a task to discover its profile.
    Closing a task preserves the session ID. A subsequent page call can reopen it.
 6. POST the original code once to `/playwright/command` with `method:run_script`
    and envelope-level `responseMode:compact`. Keep results, failed-step info,
@@ -55,6 +58,59 @@ as active control, including inside ToolScript. Never stop the shared service.
    Exception: on authorized local foreground calls with `vault://name/field`
    in `args` values, resolve only at dispatch to loopback dsb. Suppress diagnostics
    and page state, return status and binding only, and do not cache the payload.
+
+## Screenshots and page changes
+
+Use `{"code":"return await page.screenshot()","attach_images":true}` for a
+visual check. A compatible dsb can attach the two latest PNG/JPEG captures
+(4 MiB each) to a successful call. DCL validates the capture bytes and digest;
+script-returned paths are not file-read permissions. Legacy servers still
+return text. Sensitive and Vault calls never attach images. For a deliverable,
+use `page.screenshot({path:'shots/view.png',temporary:false})`. Use relative
+paths only. The updated dsb can expire unchanged, marked temporary files in
+inactive tasks after 24 hours; unsupported filesystems keep them. Use the
+`screenshots` cleanup scope with `dryRun:true` to preview eligible files.
+
+If a locator read reports `PAGE_CHANGED`, inspect the new page rather than
+repeating a preceding action.
+
+## Human verification
+
+Use `state:true` on ordinary navigation and form actions. When the returned
+visible page text or a fixed sign-in check shows a human challenge, DCL
+pauses Browser on that binding. A script result or log alone does not trigger
+the pause. No page is closed, reopened or refreshed. Tell the user to finish
+verification in the open browser and wait. Do not switch controllers.
+
+After the user confirms, call `Browser` with only
+`{"code":"browserUse.resumeAfterVerification()"}`. This is a fixed DCL
+operation, not a dsb method. A new typed message permits one read-only check
+on the original active task, not a retry of the submitted action. Task
+notifications and automatic continuation do not count. On an unstable read
+or a remaining challenge the pause persists. If the task is gone DCL reports
+the loss without opening a replacement. When the prompt clears, inspect the
+actual result before continuing. Clearing the challenge does not prove that
+sign-in or the previous operation succeeded.
+
+## Protected login links
+
+DCL recognizes specific magic-link, magic-login, login-link and sign-in-link
+URL paths in Bash output, including fragment credentials. A successful,
+untruncated, direct local foreground stdout can yield a temporary `ref` for
+an HTTPS URL instead of the URL itself. For an authorized sign-in, verify the
+site and sender first. On the already bound matching origin use only:
+
+```json
+{"code":"browserUse.openLoginLink()","args":{"origin":"https://example.org","ref":"<ref from the current turn>"}}
+```
+
+This is a fixed DCL operation, not a dsb method. One ticket is good for a
+single dispatch, for at most five minutes in that foreground turn. It cannot
+be expanded in JavaScript or restored from history. Navigation is not proof
+of login. Check the resulting account, not the URL. Do not print a login
+link, copy it into a prompt or tool arguments, or fetch it in a background job.
+This targeted masking is not a general secret scanner. Raw transport recordings
+are still wire copies; existing records and external logs are not rewritten.
 
 ## Save a newly issued credential
 
@@ -84,12 +140,19 @@ desktop. Do not use an inherited task or interrupt another service. Set
 `DSB_BASE_URL` to the private loopback endpoint for the test process only.
 
 ```sh
-cargo test --locked -p deepseek-code-core --lib tools::browser::tests::live_owned_blank_page -- --ignored --exact --nocapture
+cargo test --locked -p deepseek-code-runtime --lib tools::browser::tests::live_owned_blank_page -- --ignored --exact --nocapture
+cargo test --locked -p deepseek-code-runtime --lib tools::browser::tests::live_owned_screenshot_attachment -- --ignored --exact --nocapture
+cargo test --locked -p deepseek-code-runtime --lib tools::browser::tests::live_owned_human_handoff -- --ignored --exact --nocapture
 ```
 
 Check that the initial probe is offline, the first call sets the title on
 `about:blank`, the next reads it on the same task, and the test releases only
-that task. Verify that the backend survives the call. Stop only the test
+that task. With the updated server already running, the second test checks
+that a local fixture returns a PNG in the image channel, not in the text.
+The third simulates a prompt and completion on `about:blank`: submit, close
+and automatic checks are blocked, early confirmation cannot clear it, and
+the same document, draft and single submission survive the final recheck.
+Each test releases its own task. Stop only the test
 backend, using the same endpoint and `dsb server stop --when-idle`.
 
 For a CLI check, point a disposable CLI profile at the local OpenAI fixture

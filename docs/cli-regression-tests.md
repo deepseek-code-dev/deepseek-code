@@ -728,6 +728,12 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 
 `only_task_discovery_retries_a_transient_server_error`：仅任务列表 GET 在 5xx 后再读一次，持续失败或 403 不启动浏览器；`run_script` 的 POST 即使返回 500 也只发送一次。
 
+`cargo test --locked -p deepseek-code-runtime --lib -- human_handoff handoff_uses_visible_challenge_only`：仅网页状态和固定登录检查能触发暂停。对照模拟后端 POST，重建执行器、任务通知、再次提交、开关页面、带额外参数的复查均不得解除暂停。新的用户回复只允许 `browserUse.resumeAfterVerification()` 在原任务做一次固定只读检查；状态不稳或仍有验证时继续暂停，任务丢失不重开。按 [隔离页面验收](browser-tool.md#live-verification) 另跑 `live_owned_human_handoff`，对照同一任务、表单草稿和提交计数。
+
+`cargo test --locked -p deepseek-code-cli --test sessions_misc responses_browser_human_handoff_survives_cli_resume`：两个 CLI 进程用同一会话，第一次收到模拟验证提示后拒绝再次提交；第二次 `--resume` 收到确认后，固定复查不返回网页原文，后续操作复用原任务。
+
+`cargo test --locked -p deepseek-code-runtime --lib -- login_link bash_credentials bash_spill tools::browser:: browser_screenshot_attaches_image_without_requiring_read`：假登录链接只能在当前前台回合同源、单次使用，过期、后台、失败和截断不签发可用引用；检查拆包、长输出落盘、历史回放及请求快照。`cargo test --locked -p deepseek-code-cli --test diagnostics login_link_is_protected_before_history` 对照真实 CLI 的模拟网关请求、`requests --show` 和数据库回放。只用假数据。另查命名 profile 不匹配不发脚本；截图只从当前非敏感脚本的可信内联字节接收，校验格式、大小和摘要；仅页面状态中的人机验证提示触发交接。隔离 dsb 实测见 [Browser](browser-tool.md#live-verification)。
+
 **Browser（dsb）**：运行 `tools::browser::tests::`，核对 `run_script` 的代码、参数、自动启动范围、绑定复用、后端重启、失败不重放及长输出落盘。`browser_branch_and_denied_call_share_normal_dispatch` 验证 QuickJS 分支和拒绝后没有 POST；`sdk::responses_offline_browser_loads_with_binding_hint` 检查后端离线时仍能发现并加载 Browser；`sdk::responses_browser_exposes_binding_and_sends_code` 核对真实 CLI 请求里的未绑定和已绑定提示；Unix 另跑 `sdk::toolscript_approval::sdk_resident_browser_reaches_toolscript_worker`。`browser_shows_description_references_and_code_without_argument_values` 核对 CLI 折叠和展开，旧调用也显示脚本。默认 SDK fixture 使用不可达的 `DSB_BASE_URL`。按 [验收步骤](browser-tool.md) 在独立端口单独运行 `tools::browser::tests::live_owned_blank_page -- --ignored --exact --nocapture`，验证本地冷启动和可见页面复用。
 
 `cargo test --locked -p deepseek-code-cli --test diagnostics stable_prefix::`：用真实 dcl、模拟 dsb 和 Responses 服务检查首次绑定及后台任务唤醒。WebSocket 后续请求只发新增输入和 `previous_response_id`；HTTP 发送完整历史，已有前缀不变。比较 `instructions`、工具定义、Deep 规则和已有输入；另查恢复及原生压缩后绑定提示在末尾，只有一次 `start`。
@@ -2693,7 +2699,7 @@ cargo check --locked -p deepseek-code-desktop --all-targets
 
 改动范围：`crates/runtime/src/native_engine/image_context.rs`，以及 `tool_loop/anthropic.rs`、`tool_loop/openai.rs` 中调用它的地方。
 
-1. 工具图片（Read 读的图片、MCP 截图等）累积到 12 张后，下一张到来时一次省略到只剩最近 4 张；合计超过约 18 MB（按缩放后的大小估算）也会触发。省略的图片在本次请求里换成一行文字，说明可以重新读取。用户自己附加的图片始终保留。省略哪些只由图片顺序和大小决定，两次清理之间请求前缀不变，缓存不会每次截图都失效。
+1. 工具图片（Read 读的图片、Browser 或 MCP 截图等）超过 12 张或编码输入合计超过 3,000,000 字节后，一次省略至最近 4 张以内，必要时只留最新一张。另按历史起点每 16 个 assistant 步骤批量淘汰旧图，保留上一个完整批次和当前未满批次。`image_context::age_tests` 对照 Responses、Chat、Anthropic：49 步稀疏 8 图的已有前缀只在第 32 和 48 步改变，预算淘汰的旧图不会再出现。省略的图片换成一行可重读的提示，用户图片始终保留。
 2. 模型直接看图（未处于 OCR 模式）时，长边超过 1568 像素或总像素超过约 115 万的 PNG、JPEG、WebP，会按比例缩小后发送。PNG 和 WebP 输出为 PNG，JPEG 仍为 JPEG；GIF 不缩放，以免丢失动画。缩放结果按内容缓存，同一会话的后续请求不再重复解码。
 3. 只改本次请求的副本：保存的消息和工具输出仍是原图。OCR 模式不缩图，本地 OCR 读取原始分辨率（见 I51 第 4 条）。
 

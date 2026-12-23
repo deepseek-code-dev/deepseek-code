@@ -484,6 +484,9 @@ impl RequestTrace {
         }
         for block in &mut self.blocks {
             crate::tools::bash_credentials::block(block);
+            if block["type"] == "thinking" || block["type"] == "text" {
+                crate::tools::login_links::scrub_value(block);
+            }
         }
         let tokens = self.tokens;
         let input = tokens.input_including_cache();
@@ -517,8 +520,9 @@ impl RequestTrace {
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
         if status == "completed" && error.is_none() {
-            if let Some(output) = self.responses_output.take() {
+            if let Some(mut output) = self.responses_output.take() {
                 // The trajectory column also contains legacy reasoning-only envelopes.
+                crate::tools::bash_credentials::native(&mut output);
                 self.snapshot["providerReasoning"] = output;
             }
         }
@@ -529,6 +533,25 @@ impl RequestTrace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_link_snapshot_scrubs_assembled_browser_args_and_native_reasoning() {
+        let mut trace = RequestTrace::new(json!({"id":"request"}));
+        let url = "https://example.test/magic-link#fixture-only";
+        let input = json!({"code":"return browserUse.args","args":{"url":url}}).to_string();
+        trace.observe_openai(&json!({"choices":[{"delta":{"reasoning_content":url}}]}));
+        trace.observe_openai(&json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call","function":{"name":"Browser","arguments":input}}]},"finish_reason":"tool_calls"}]}));
+        trace.set_responses_output(
+            &json!({"api":"openai-responses","model":"test","provider":"test","items":[
+                {"type":"reasoning","summary":[{"text":url}]},
+                {"type":"function_call","name":"Browser","arguments":input}
+            ]}),
+        );
+        let result = trace.finish("completed", None);
+        assert!(!result.to_string().contains("fixture-only"));
+        assert!(result["providerReasoning"]["items"].is_array());
+        assert_eq!(result["responseBlocks"].as_array().unwrap().len(), 2);
+    }
 
     #[test]
     fn bash_credentials_snapshot_redacts_split_arguments_only_after_assembly() {

@@ -81,6 +81,26 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(inspect.extract_system_text(RESPONSES), "guide\nextra")
         self.assertEqual(inspect.request_history({"input": "one message"}), [{"role": "user", "content": "one message"}])
 
+    def test_responses_duplicate_lengths_are_item_local_and_private(self):
+        body = {"input": [
+            {"type": "reasoning", "summary": [{"text": "秘密"}],
+             "content": [{"text": "秘"}, {"text": "密"}], "encrypted_content": "opaque"},
+            {"type": "reasoning", "summary": [{"text": "秘密"}], "content": [{"text": "不同"}]},
+            {"type": "reasoning", "content": [{"text": "秘密"}]},
+            {"type": "reasoning", "summary": [], "content": [], "encrypted_content": "opaque"},
+            {"type": "reasoning", "summary": [], "content": []},
+        ]}
+        replay = inspect.reasoning_report(body)
+        first, *others = replay["sequence"]
+        self.assertEqual(first, {"type": "reasoning", "summary_chars": 2, "content_chars": 2,
+                                 "encrypted_content_chars": 6, "duplicate_chars": 2})
+        self.assertEqual(inspect.entry_label(first),
+                         "reasoning[summary=2, content=2, encrypted_content=6, duplicate=2]")
+        self.assertTrue(all("duplicate_chars" not in entry for entry in others))
+        self.assertEqual(replay["counts"]["no_user"], {"with_reasoning": 4, "without_reasoning": 1})
+        for private in ("秘", "密", "不同", "opaque"):
+            self.assertNotIn(private, json.dumps(replay, ensure_ascii=False))
+
     def test_chat(self):
         self.check_replay(CHAT, "chat", [
             "system", "user", "assistant[reasoning_content=0 chars, tool_calls=0]", "user",

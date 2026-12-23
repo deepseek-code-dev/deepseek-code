@@ -438,6 +438,29 @@ async fn image_reads_preserve_content_with_legacy_text_only_metadata() {
     assert!(content.has_images());
 }
 
+#[tokio::test]
+async fn browser_screenshot_attaches_image_without_requiring_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let (backend, calls) = crate::tools::browser::tests::mock().await;
+    let input = json!({"code":"await page.screenshot()","task_id":72,"attach_images":true});
+    let mut value = backend
+        .execute_with_images(temp.path(), "shot", &input)
+        .await
+        .unwrap();
+    let (text, content) = take_read_image("Browser", &mut value).unwrap().unwrap();
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    assert!(text.contains("result: Fixture") && !text.contains("iVBOR"));
+    assert_eq!(content.openai_text(), text);
+    assert!(content.has_images());
+    let parts = content.openai_images("shot");
+    assert_eq!(parts.len(), 2);
+    assert!(parts[1]["image_url"]["url"]
+        .as_str()
+        .unwrap()
+        .starts_with("data:image/png;base64,iVBOR"));
+    assert!(value.get("__browser_images").is_none());
+}
+
 #[test]
 fn computer_use_screenshot_attaches_image_without_requiring_read() {
     let temp = tempfile::tempdir().unwrap();
