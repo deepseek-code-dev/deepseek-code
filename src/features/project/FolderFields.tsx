@@ -1,13 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useI18n } from '../../hooks/useI18n';
 import { Folder, FolderPlus, Server, X } from 'lucide-react';
 import { hasNativeDesktop } from '../../services/bridgeConnection';
-import { getRemoteFolders } from '../../api/remoteFolders';
 import FolderPicker from './FolderPicker';
 import RemoteFolderPicker from './RemoteFolderPicker';
-
-/** The local directory that stands for a remote folder. */
-const standsForRemote = (path: string) => /[\\/]remote[\\/][0-9a-f]{16}[\\/]/.test(path);
+import { standsForRemote, useRemoteFolderLabels } from './useRemoteFolderLabels';
 
 export default function FolderFields({ folders, onChange, disabled = false, compact = false }: {
   folders: string[]; onChange: (paths: string[]) => void; disabled?: boolean; compact?: boolean;
@@ -18,16 +15,7 @@ export default function FolderFields({ folders, onChange, disabled = false, comp
   const [adding, setAdding] = useState(false);
   const [picking, setPicking] = useState(false);
   const [remote, setRemote] = useState(false);
-  const [labels, setLabels] = useState<Record<string, string>>({});
-  const unnamed = folders.some(folder => standsForRemote(folder) && !labels[folder]);
-  useEffect(() => {
-    if (!unnamed) return;
-    let current = true;
-    getRemoteFolders()
-      .then(known => { if (current) setLabels(labels => ({ ...known.folders, ...labels })); })
-      .catch(() => { /* The local path is shown instead. */ });
-    return () => { current = false; };
-  }, [unnamed]);
+  const [labels, setLabels] = useRemoteFolderLabels(folders);
   const add = (paths: string[]) => {
     onChange([...new Set([...folders, ...paths.map(p => p.trim()).filter(Boolean)])]);
     setPath('');

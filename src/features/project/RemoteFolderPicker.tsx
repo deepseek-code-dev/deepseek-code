@@ -21,10 +21,13 @@ export default function RemoteFolderPicker({ isOpen, onClose, onOpened }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const opening = useRef(false);
+  const input = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!isOpen) return;
     setKey(''); setFirst(null); setError('');
+    // The dialog takes the focus when it opens; typing belongs in the field.
+    input.current?.focus();
     getRemoteFolders().then(known => setHosts(known.hosts)).catch(failure => setError(describeError(failure)));
   }, [isOpen]);
 
@@ -69,7 +72,7 @@ export default function RemoteFolderPicker({ isOpen, onClose, onOpened }: {
       <form className="flex flex-col gap-3 text-sm text-deepseek-text" onSubmit={event => { event.preventDefault(); event.stopPropagation(); void connect(!!key); }}>
         <p className="text-deepseek-textSecondary">{t('remoteFolder.hint')}</p>
         <input
-          autoFocus
+          ref={input}
           list="remote-folder-hosts"
           aria-label={t('remoteFolder.host')}
           placeholder={t('remoteFolder.host')}

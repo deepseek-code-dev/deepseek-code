@@ -1,5 +1,8 @@
 use anyhow::{ensure, Context, Result};
-use deepseek_code_core::services::workspace_files::{self as files, FileRef, Scope};
+use deepseek_code_core::{
+    remote_project::Project,
+    services::workspace_files::{self as files, FileRef, Scope},
+};
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
@@ -13,7 +16,21 @@ fn scoped_path(app: &tauri::AppHandle, scope: &Scope, file: &FileRef) -> Result<
         .try_state::<Arc<crate::db::session_store::Stores>>()
         .context("Database is unavailable")?;
     let roots = db.workspace_roots(scope)?;
+    let root = roots.iter().find(|root| root.root_id == file.root_id);
+    if let Some(root) = root.filter(|root| Project::of(&root.path).is_some()) {
+        // The directory here only stands for the one on the host.
+        return Err(OnHost(deepseek_code_core::remote_project::display(&root.path)).into());
+    }
     files::resolve(&roots, file, false)
+}
+
+/// Programs of this computer cannot open a file of an SSH host.
+#[derive(Debug, thiserror::Error)]
+#[error("Not available for {0}, which is on an SSH host")]
+struct OnHost(String);
+
+fn no_capabilities(reason: String) -> Value {
+    json!({"reveal":false,"defaultApp":false,"terminal":false,"saveAs":false,"wslDistributions":[],"reason":reason})
 }
 
 fn display_path(path: &Path) -> PathBuf {
@@ -136,7 +153,11 @@ pub async fn workspace_file_capabilities(
     scope: Scope,
     file: FileRef,
 ) -> Result<Value, String> {
-    let path = scoped_path(&app, &scope, &file).map_err(|error| error.to_string())?;
+    let path = match scoped_path(&app, &scope, &file) {
+        Ok(path) => path,
+        Err(error) if error.is::<OnHost>() => return Ok(no_capabilities(error.to_string())),
+        Err(error) => return Err(error.to_string()),
+    };
     let mut reason: Option<String> = None;
     let mut wsl_distributions = Vec::<String>::new();
     #[cfg(windows)]

@@ -1,12 +1,16 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import FolderFields from './FolderFields';
+import ProjectWorkspaceBar from './ProjectWorkspaceBar';
+import TrustProjectDialog from './TrustProjectDialog';
+import { getProject, getProjects, type Project } from '../../api';
 import { listDirectories } from '../../api/directories';
 import { getRemoteFolders, listRemoteDirectories, openRemoteFolder } from '../../api/remoteFolders';
 import en from '../../locales/en.json';
 
 vi.mock('../../api/directories', () => ({ listDirectories: vi.fn() }));
 vi.mock('../../api/remoteFolders', () => ({ getRemoteFolders: vi.fn(), listRemoteDirectories: vi.fn(), openRemoteFolder: vi.fn() }));
+vi.mock('../../api', () => ({ getProject: vi.fn(), getProjects: vi.fn(), updateProject: vi.fn(), createProject: vi.fn(), trustProjectFolders: vi.fn() }));
 vi.mock('../../services/bridgeConnection', () => ({ hasNativeDesktop: () => false }));
 
 const listing = (path: string, names: string[], parent: string | null = '/home') => ({
@@ -80,6 +84,7 @@ describe('remote folder', () => {
     const onChange = vi.fn();
     render(<FolderFields folders={[]} onChange={onChange} />);
     fireEvent.click(screen.getByRole('button', { name: en.remoteFolder.add }));
+    expect(document.activeElement).toBe(screen.getByLabelText(en.remoteFolder.host));
     fireEvent.change(await screen.findByLabelText(en.remoteFolder.host), { target: { value: 'box' } });
     fireEvent.click(screen.getByRole('button', { name: en.remoteFolder.connect }));
     expect(await screen.findByText('ED25519 SHA256:abc')).toBeTruthy();
@@ -102,5 +107,22 @@ describe('remote folder', () => {
     fireEvent.change(await screen.findByLabelText(en.remoteFolder.host), { target: { value: 'box' } });
     fireEvent.click(screen.getByRole('button', { name: en.remoteFolder.connect }));
     expect(await screen.findByText('Permission denied')).toBeTruthy();
+  });
+
+  it('names the host in the trust question and beside the message box', async () => {
+    vi.mocked(getRemoteFolders).mockResolvedValue({ hosts: [], folders: { [local]: 'box:/srv/app' } });
+    const project = { id: 'p', name: 'app', folders: [{ path: local, trusted: false }] } as unknown as Project;
+    const { unmount } = render(<TrustProjectDialog project={project} onTrusted={vi.fn()} onClose={vi.fn()} />);
+    expect(await screen.findByText('box:/srv/app')).toBeTruthy();
+    expect(screen.queryByText(local)).toBeNull();
+    unmount();
+
+    const trusted = { ...project, folders: [{ path: local, trusted: true }] } as unknown as Project;
+    vi.mocked(getProjects).mockResolvedValue([trusted]);
+    vi.mocked(getProject).mockResolvedValue(trusted);
+    render(<ProjectWorkspaceBar projectId="p" onSelect={vi.fn()}><span>branches</span></ProjectWorkspaceBar>);
+    expect(await screen.findByText('box')).toBeTruthy();
+    expect(screen.queryByText(en.chatChrome.local)).toBeNull();
+    expect(screen.getByText('branches').parentElement?.hidden).toBe(true);
   });
 });

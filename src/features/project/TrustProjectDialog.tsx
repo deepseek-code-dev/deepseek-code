@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useI18n } from '../../hooks/useI18n';
 import { X } from 'lucide-react';
 import { Project, trustProjectFolders } from '../../api';
+import { useRemoteFolderLabels } from './useRemoteFolderLabels';
 
 export default function TrustProjectDialog({ project, onTrusted, onClose }: {
   project: Project; onTrusted: (project: Project) => void | Promise<void>; onClose: () => void;
@@ -10,6 +11,7 @@ export default function TrustProjectDialog({ project, onTrusted, onClose }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const folders = (project.folders || []).filter(f => !f.trusted);
+  const [labels] = useRemoteFolderLabels(folders.map(f => f.path));
   const trust = async () => {
     setBusy(true); setError('');
     try { await onTrusted(await trustProjectFolders(project.id, folders.map(f => f.path))); }
@@ -20,7 +22,7 @@ export default function TrustProjectDialog({ project, onTrusted, onClose }: {
     <div role="dialog" aria-modal="true" aria-labelledby="trust-project-title" className="relative w-[420px] max-w-full rounded-2xl bg-deepseek-input border border-deepseek-border p-6 shadow-xl text-center">
       <button type="button" disabled={busy} aria-label={t('projectDialogs.closeTrust')} onClick={onClose} className="absolute right-4 top-4 text-deepseek-textSecondary"><X size={16} /></button>
       <h2 id="trust-project-title" className="text-lg font-semibold text-deepseek-text">{t(folders.length === 1 ? 'projectDialogs.trustOneTitle' : 'projectDialogs.trustManyTitle')}</h2>
-      <div className="my-4 max-h-40 overflow-y-auto space-y-2 text-sm text-deepseek-textSecondary">{folders.map(f => <p key={f.path} className="break-all">{f.path}</p>)}</div>
+      <div className="my-4 max-h-40 overflow-y-auto space-y-2 text-sm text-deepseek-textSecondary">{folders.map(f => <p key={f.path} className="break-all">{labels[f.path] || f.path}</p>)}</div>
       <p className="mb-5 text-sm leading-relaxed text-deepseek-textSecondary">{t('projectDialogs.trustDescription')}</p>
       {error && <p role="alert" className="mb-3 text-sm text-red-500">{error}</p>}
       <button type="button" disabled={busy || !folders.length} onClick={trust} className="w-full rounded-md bg-accent text-accent-on hover:bg-accent-hover py-2 text-sm font-medium disabled:opacity-50">{busy ? t('projectDialogs.saving') : t(folders.length === 1 ? 'projectDialogs.trustOne' : 'projectDialogs.trustMany')}</button>

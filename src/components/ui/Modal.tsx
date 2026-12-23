@@ -1,4 +1,4 @@
-import React, { useEffect, useCallback, useId, useRef } from 'react';
+import React, { useEffect, useId, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 
@@ -41,16 +41,16 @@ const Modal: React.FC<ModalProps> = ({
 }) => {
   const titleId = useId();
   const panelRef = useRef<HTMLDivElement>(null);
-  const handleEscape = useCallback((e: KeyboardEvent) => {
-    if (e.key === 'Escape') {
-      onClose();
-    }
-  }, [onClose]);
+  // Callers often pass a new function on each render. That must not run the
+  // effect below again, which would take the focus out of a field in use.
+  const close = useRef(onClose);
+  useEffect(() => { close.current = onClose; });
 
   useEffect(() => {
     if (!isOpen) return;
 
     const previous = document.activeElement as HTMLElement | null;
+    const handleEscape = (e: KeyboardEvent) => { if (e.key === 'Escape') close.current(); };
     document.addEventListener('keydown', handleEscape);
     document.body.style.overflow = 'hidden';
     // Move focus into the dialog so keyboard users start inside it.
@@ -61,7 +61,7 @@ const Modal: React.FC<ModalProps> = ({
       document.body.style.overflow = '';
       previous?.focus?.();
     };
-  }, [isOpen, handleEscape]);
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
