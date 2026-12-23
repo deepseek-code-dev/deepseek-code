@@ -1,5 +1,5 @@
-//! Direct write receipts for one executor turn, not a workspace diff. Keep
-//! reminders in the live prefix only: replaying them would mislabel old work.
+//! Write receipts stay with the tool batch that produced them. Replaying
+//! history must never seed the next turn's list of changed files.
 use serde_json::Value;
 use std::path::Path;
 
@@ -7,6 +7,13 @@ mod projects;
 
 const MAX_PATHS: usize = 16;
 const MAX_BYTES: usize = 1024;
+
+#[derive(Default)]
+pub(super) struct Reminders {
+    pub(super) receipt: Option<String>,
+    // A project index is read under the current grants, not a durable receipt.
+    pub(super) index: Option<String>,
+}
 
 #[derive(Default)]
 pub(super) struct TurnWrites {
@@ -120,7 +127,7 @@ impl TurnWrites {
     }
 
     // Send each path once, restoring the bounded list after a context cut.
-    pub(super) fn reminder(&mut self, boundary: Option<&str>) -> Option<String> {
+    pub(super) fn reminders(&mut self, boundary: Option<&str>) -> Reminders {
         if self.boundary.as_deref() != boundary {
             self.boundary = boundary.map(str::to_owned);
             self.sent = 0;
@@ -129,12 +136,13 @@ impl TurnWrites {
                 projects.restore();
             }
         }
-        let experience = self
+        let mut reminders = self
             .projects
             .as_mut()
-            .and_then(projects::Projects::reminder);
+            .map(projects::Projects::reminders)
+            .unwrap_or_default();
         if self.sent == self.paths.len() && self.sent_omitted == self.omitted {
-            return experience;
+            return reminders;
         }
         let paths = self.paths[self.sent..].join(", ");
         let scope = if self.sent == 0 && !self.sent_omitted {
@@ -150,13 +158,14 @@ impl TurnWrites {
         self.sent = self.paths.len();
         self.sent_omitted = self.omitted;
         let mut text = format!(
-            "<system-reminder>\nDirect file writes this turn (newly reported paths): [{paths}]{note}.{scope}\n</system-reminder>"
+            "<system-reminder>\nDirect file writes this turn (newly reported paths): [{paths}]{note}. This receipt belongs only to the turn above, not later turns.{scope}\n</system-reminder>"
         );
-        if let Some(experience) = experience {
+        if let Some(advice) = reminders.receipt {
             text.push('\n');
-            text.push_str(&experience);
+            text.push_str(&advice);
         }
-        Some(text)
+        reminders.receipt = Some(text);
+        reminders
     }
 }
 
@@ -178,19 +187,19 @@ mod tests {
         for name in ["Read", "Bash", "Agent"] {
             writes.observe(name, &result, "root");
         }
-        assert!(writes.reminder(None).is_none());
+        assert!(writes.reminders(None).receipt.is_none());
         writes.observe("Edit", &result, "root");
-        let first = writes.reminder(None).unwrap();
+        let first = writes.reminders(None).receipt.unwrap();
         assert!(first.contains("\"file\"") && first.contains("pre-existing"));
         writes.observe("Write", &result, "root");
-        assert!(writes.reminder(None).is_none());
+        assert!(writes.reminders(None).receipt.is_none());
         writes.observe("ApplyPatch", &result, "root");
-        let more = writes.reminder(None).unwrap();
+        let more = writes.reminders(None).receipt.unwrap();
         assert!(more.contains(r#"["old", "new", "deleted"]"#));
         assert!(!more.contains("skip"));
-        let restored = writes.reminder(Some("cut")).unwrap();
+        let restored = writes.reminders(Some("cut")).receipt.unwrap();
         assert!(restored.contains(r#"["file", "old", "new", "deleted"]"#));
-        assert!(writes.reminder(Some("cut")).is_none());
+        assert!(writes.reminders(Some("cut")).receipt.is_none());
     }
 
     #[test]
@@ -206,7 +215,7 @@ mod tests {
         for i in 0..50 {
             writes.add(&json!(format!("file{i}")), "root");
         }
-        let text = writes.reminder(None).unwrap();
+        let text = writes.reminders(None).receipt.unwrap();
         assert_eq!(text.matches("</system-reminder>").count(), 1);
         assert!(text.contains("paths omitted") && !text.contains('长'));
         assert_eq!(writes.paths.len(), MAX_PATHS);

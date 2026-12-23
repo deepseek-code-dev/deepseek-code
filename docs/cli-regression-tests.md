@@ -11,6 +11,8 @@
 - `cargo test --locked -p deepseek-code-runtime --lib -- tool_json turn_budget_tests request_context::tests`：三种协议下，工具 JSON 字符串外连续 1024 个空白中止整批调用，有限恢复；字符串内空白不变。检查快照的实际发送上限与配置预算分开，未发送时不伪造上限。
 - `cargo test --locked -p deepseek-code-runtime --lib -- directory_edit_regressions bash_one_off_cwd turn_writes pinned_project_memory bash_credentials services::checkpoints:: coaching inline_skill_blocks`：异常字段不落盘，单次 cwd 按实时授权验证；成功读写后按项目加载 Experience；修改前的脏文件可恢复，后续外部更改不被覆盖。项目记忆只在条目 `metadata.type: project` 且 `metadata.pinned: true` 时加载正文，限可见索引中前 8 个标记、合计 4096 字节，不截断单篇。修改正文、取消固定不能改写既有回放。
 - `cargo test --locked -p deepseek-code-cli --test sessions_misc --test tools_cli -- responses_bypass_sibling responses_scoped_bash shell_files repeated_incomplete_edit rewind_files`：真实 CLI 配合本地端点，验证授权兄弟目录、`cd` 保留、Edit 原子拒绝、Brush 原生命令与回退。
+- `cargo test --locked -p deepseek-code-cli --test diagnostics --test tools_cli -- write_receipt`：连续写入子项目后让后台通知唤醒下一轮，检查 Responses WebSocket 仍只发送新增输入；重启后检查两批回执各在原位一次。Chat 和 Anthropic 也要保留上一轮前缀，不把旧路径当作新一轮的写入。跨项目索引仍按实时权限读取，不随回执保存。
+- `python3 crates/runtime/src/skills/bundled/skills/dc-docs/scripts/test_inspect_dcl.py -v`：用本地 SQLite 和请求记录检查执行耗时与空闲间隔、未计时中断、嵌套工具、显式 `cwd`、各类工具失败以及 WebSocket 增量与全量发送原因。
 - 交互终端检查 Bash 长输出、短 Read、失败工具：耗时位于折叠行数之前，无折叠时仍可见；恢复缺少计时的历史记录不显示虚假耗时。另在 Bash 模式检查前台 `dc-read` 后可 `dc-edit`，普通 shell 写入和独立 TodoWrite 不改变。
 - `bash_credentials` 使用合成登录表单数组、密码控件和带标签的验证码；核对执行原文不变，双流回显、历史、快照和 Responses 原生副本均脱敏，普通测试计数与非登录数组不变。
 

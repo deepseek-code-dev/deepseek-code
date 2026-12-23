@@ -103,7 +103,8 @@ async fn shell_files_respects_versions_denies_and_keeps_receipts_after_failure()
     assert_eq!(std::fs::read_to_string(&file)?, "done\n");
     assert!(engine
         .turn_writes
-        .reminder(None)
+        .reminders(None)
+        .receipt
         .unwrap()
         .contains("existing"));
 
@@ -120,7 +121,7 @@ async fn shell_files_respects_versions_denies_and_keeps_receipts_after_failure()
     let (_, text, failed) = engine.execute_tool_call("Bash", &write, "denied").await;
     assert!(failed, "{text}");
     assert_eq!(std::fs::read_to_string(&file)?, "done\n");
-    assert!(engine.turn_writes.reminder(None).is_none());
+    assert!(engine.turn_writes.reminders(None).receipt.is_none());
     Ok(())
 }
 

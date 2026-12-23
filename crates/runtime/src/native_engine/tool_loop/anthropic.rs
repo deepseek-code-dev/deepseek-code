@@ -278,7 +278,14 @@ impl ToolLoopExecutor {
                 self.push_anthropic_reminder(&mut conversation_messages, reminder.clone());
                 append_anthropic_user_reminder(&mut request_messages, reminder);
             }
-            if let Some(reminder) = self.turn_writes.reminder(self.context_boundary_id.as_deref()) {
+            let writes = self
+                .turn_writes
+                .reminders(self.context_boundary_id.as_deref());
+            if let Some(receipt) = writes.receipt {
+                self.push_anthropic_reminder(&mut conversation_messages, receipt.clone());
+                append_anthropic_user_reminder(&mut request_messages, receipt);
+            }
+            if let Some(reminder) = writes.index {
                 append_anthropic_user_reminder(&mut conversation_messages, reminder.clone());
                 append_anthropic_user_reminder(&mut request_messages, reminder);
             }

@@ -271,6 +271,61 @@ async fn browser_and_notification_http() {
 mod goal;
 
 #[tokio::test]
+async fn write_receipts_keep_the_next_turn_incremental() {
+    let write = |i, path: &str| {
+        let patch = format!("*** Begin Patch\n*** Add File: {path}\n+fixture\n*** End Patch");
+        call(i, "ApplyPatch", json!({"patch":patch}))
+    };
+    let session = Session::new(vec![
+        write(0, "repo/first.txt"),
+        write(1, "repo/second.txt"),
+        background_job(),
+        mock::answer(),
+        mock::answer(),
+        mock::answer(),
+    ])
+    .await;
+    fs::create_dir_all(session.root.path().join("repo/.git")).unwrap();
+    assert_eq!(session.run("auto", false, "Write both files").await, 2);
+    assert_eq!(session.run("http", true, "Review the work").await, 1);
+    let log = session.server.log.lock().unwrap();
+    assert_eq!(log.sends.len(), 6);
+    let sends = &log.sends;
+    let marker = "Direct file writes";
+    for (i, path) in [(1, "first.txt"), (2, "second.txt")] {
+        let input = &sends[i].body["input"];
+        let receipt = input.as_array().unwrap().last().unwrap().to_string();
+        assert!(
+            receipt.contains(marker) && receipt.contains(path),
+            "{receipt}"
+        );
+        assert_eq!(receipt.contains("save new Experience in"), i == 1);
+    }
+    let wake = &sends[4];
+    assert_eq!(wake.socket, Some(1));
+    assert_eq!(wake.body["previous_response_id"], "resp_final");
+    let delta = wake.body["input"].to_string();
+    assert!(delta.contains("<task-notification>") && !delta.contains(marker));
+    let resumed = sends[5].body["input"].as_array().unwrap();
+    let receipts: Vec<_> = resumed
+        .iter()
+        .filter(|item| item.to_string().contains(marker))
+        .collect();
+    assert_eq!(receipts.len(), 2);
+    for (i, receipt) in receipts.into_iter().enumerate() {
+        assert_eq!(
+            Some(receipt),
+            sends[i + 1].body["input"].as_array().unwrap().last()
+        );
+    }
+    assert!(resumed
+        .last()
+        .unwrap()
+        .to_string()
+        .contains("Review the work"));
+}
+
+#[tokio::test]
 async fn notification_after_mid_turn_compaction_keeps_the_new_prefix() {
     let mut first = browser(0);
     first[3]["response"]["usage"]["input_tokens"] = json!(125000);

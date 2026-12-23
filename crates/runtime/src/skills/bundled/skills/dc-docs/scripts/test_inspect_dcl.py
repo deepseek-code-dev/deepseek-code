@@ -152,6 +152,22 @@ class ReplayTests(unittest.TestCase):
                 expected = inspect.reasoning_report((RESPONSES, CHAT, ANTHROPIC)[seq - 1])
                 self.assertEqual(replay["sequence"], expected["sequence"])
 
+    def test_transport_distinguishes_recorded_and_sent_bytes(self):
+        with tempfile.TemporaryDirectory() as d:
+            for seq, delta, sent in [(1, True, 32), (2, False, 1024)]:
+                meta = {"purpose": "main", "transport": "websocket", "incremental": delta,
+                        "full_reason": None if delta else "input_changed", "bytes_sent": sent}
+                (Path(d) / f"{seq}.meta.json").write_text(json.dumps(meta))
+                (Path(d) / f"{seq}.request.json").write_text(json.dumps(RESPONSES))
+            rows = json.loads(run_cli("requests", d, "--json").stdout)["requests"]
+            self.assertEqual(rows[0]["req_bytes"], rows[1]["req_bytes"])
+            self.assertEqual(rows[0]["bytes_sent"], 32)
+            self.assertTrue(rows[0]["incremental"])
+            self.assertEqual(rows[1]["full_reason"], "input_changed")
+            text = run_cli("requests", d).stdout
+            self.assertIn("websocket delta sent=32B", text)
+            self.assertIn("websocket full (input_changed) sent=1024B", text)
+
     def test_bodies_in_shared_parts(self):
         with tempfile.TemporaryDirectory() as d:
             text = json.dumps(CHAT, ensure_ascii=False)
@@ -245,6 +261,46 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual(summary["tool_calls"], 1)
             self.assertNotIn("missing_tables", summary)
             self.assertAlmostEqual(summary["timing"]["tool_total_s"], 1.2, places=1)
+
+    def test_session_gaps_cancelled_request_and_nested_tools(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = Path(d) / "session.db"
+            conn = sqlite3.connect(str(db))
+            with conn:
+                conn.executescript('''
+                    CREATE TABLE execution_turns(status TEXT, elapsed_ms INTEGER, source_turn_id TEXT);
+                    INSERT INTO execution_turns VALUES ('completed', 2000, NULL), ('cancelled', 300, NULL),
+                        ('completed', 9999, 'inherited'), ('running', NULL, NULL);
+                    CREATE TABLE model_requests(id TEXT, status TEXT, started_at_ms INTEGER, ended_at_ms INTEGER,
+                        total_duration_ms INTEGER, ttft_ms INTEGER, generation_ms INTEGER);
+                    INSERT INTO model_requests VALUES ('one','completed',0,1000,1000,200,800),
+                        ('two','interrupted',60000,60300,NULL,NULL,NULL), ('side','completed',0,2000,2000,500,1500);
+                    CREATE TABLE request_metadata(request_id TEXT, value TEXT);
+                    INSERT INTO request_metadata VALUES ('side','{"kind":"suggestion"}');
+                    CREATE TABLE tool_calls(id TEXT, name TEXT, input TEXT, output TEXT, is_error INTEGER);
+                    INSERT INTO tool_calls VALUES ('a','Bash','{"cwd":"app"}','{}',1),
+                        ('b','Bash','{}','cwd: app',0), ('c','ToolScript','{}','{}',0),
+                        ('d','Python','{}','{}',1);
+                    CREATE TABLE tool_call_timings(tool_call_id TEXT, duration_ms INTEGER);
+                    INSERT INTO tool_call_timings VALUES ('c',800),('d',600);
+                    CREATE TABLE tool_call_origins(tool_call_id TEXT, parent_tool_call_id TEXT);
+                    INSERT INTO tool_call_origins VALUES ('d','c');
+                ''')
+            conn.close()
+            summary = json.loads(run_cli("session", db, "--json").stdout)
+            self.assertEqual(summary["turn_statuses"], {"completed": 1, "cancelled": 1, "running": 1})
+            self.assertEqual(summary["request_statuses"], {"completed": 1, "interrupted": 1})
+            self.assertEqual(summary["timing"], {
+                "wall_clock_s": 60.3, "timed_turns": 2, "turn_total_s": 2.3, "timed_requests": 1,
+                "model_total_s": 1.0, "avg_model_s": 1.0, "ttft_total_s": 0.2,
+                "generation_total_s": 0.8, "tool_total_s": 0.8,
+            })
+            self.assertEqual(summary["nested_tool_calls"], 1)
+            self.assertEqual(summary["bash"]["with_cwd"], 1)
+            self.assertEqual(summary["tools"]["Python"]["errors"], 1)
+            text = run_cli("session", db, "--top", 0).stdout
+            self.assertIn("execution=2.3s", text)
+            self.assertIn("1 nested", text)
 
     def test_side_requests_stay_out_of_the_main_figures(self):
         with tempfile.TemporaryDirectory() as d:

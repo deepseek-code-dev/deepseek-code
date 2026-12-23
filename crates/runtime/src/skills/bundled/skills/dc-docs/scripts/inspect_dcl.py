@@ -167,6 +167,8 @@ def cmd_session(args):
         t_tool_calls = resolve_table("tool_calls")
         t_tool_call_timings = resolve_table("tool_call_timings")
         t_request_metadata = resolve_table("request_metadata")
+        t_turns = resolve_table("execution_turns")
+        t_origins = resolve_table("tool_call_origins")
 
         missing = {
             name
@@ -183,6 +185,16 @@ def cmd_session(args):
                   + "; corresponding statistics are unavailable.", file=sys.stderr)
 
         reqs, tcs, msgs = [], [], []
+        turns = []
+        if t_turns:
+            columns = {r[1] for r in conn.execute(f"PRAGMA table_info({t_turns})")}
+            if {"status", "elapsed_ms"} <= columns:
+                # A fork copies earlier turns, but didn't run them itself.
+                own = " WHERE source_turn_id IS NULL" if "source_turn_id" in columns else ""
+                turns = list(conn.execute(f"SELECT status, elapsed_ms FROM {t_turns}{own}"))
+        nested = set()
+        if t_origins:
+            nested = {r[0] for r in conn.execute(f"SELECT tool_call_id FROM {t_origins} WHERE parent_tool_call_id IS NOT NULL")}
         if t_model_requests:
             request_columns = {r[1] for r in conn.execute(f"PRAGMA table_info({t_model_requests})")}
             sql = f"SELECT * FROM {t_model_requests} ORDER BY rowid"
@@ -213,14 +225,14 @@ def cmd_session(args):
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
     have_tool_times = not ({"tool_calls", "tool_call_timings"} & missing)
-    tot_model_ms = sum((r.get("total_duration_ms") or 0) for r in reqs)
-    tot_ttft_ms = sum((r.get("ttft_ms") or 0) for r in reqs)
-    tot_gen_ms = sum((r.get("generation_ms") or 0) for r in reqs)
-    tot_tc_ms = sum((t.get("tc_duration_ms") or 0) for t in tcs)
-
-    wall_s = None
-    if reqs and reqs[0].get("started_at_ms") and reqs[-1].get("ended_at_ms"):
-        wall_s = (reqs[-1]["ended_at_ms"] - reqs[0]["started_at_ms"]) / 1000.0
+    # The parent tool's duration already includes calls it made itself.
+    top_level = [t for t in tcs if t.get("id") not in nested]
+    tot_tc_ms = sum((t.get("tc_duration_ms") or 0) for t in top_level)
+    elapsed = [t["elapsed_ms"] for t in turns if t["elapsed_ms"] is not None]
+    # Keep the full request span (including idle gaps) separate from turn time.
+    starts = [r["started_at_ms"] for r in reqs if r.get("started_at_ms") is not None]
+    ends = [r["ended_at_ms"] for r in reqs if r.get("ended_at_ms") is not None]
+    wall_s = (max(ends) - min(starts)) / 1000.0 if starts and ends else None
 
     for request in reqs:
         try:
@@ -250,7 +262,10 @@ def cmd_session(args):
             for key, field in (("input", "input_including_cache"), ("cache_read", "cache_read"), ("output", "output")):
                 side[key] += request[field] or 0
     reqs = [r for r in reqs if not kinds.get(r.get("id"))]
-    tot_model_ms = sum((r.get("total_duration_ms") or 0) for r in reqs)
+    durations = [r["total_duration_ms"] for r in reqs if r.get("total_duration_ms") is not None]
+    tot_model_ms = sum(durations)
+    tot_ttft_ms = sum(r.get("ttft_ms") or 0 for r in reqs)
+    tot_gen_ms = sum(r.get("generation_ms") or 0 for r in reqs)
 
     tot_in = sum(r["input_including_cache"] for r in reqs)
     tot_cache = sum(r["cache_read"] or 0 for r in reqs)
@@ -287,22 +302,29 @@ def cmd_session(args):
 
     tool_counts = Counter(t["name"] for t in tcs)
     tool_dur = defaultdict(int)
-    for t in tcs:
-        tool_dur[t["name"]] += t.get("tc_duration_ms") or 0
-
+    tool_errors = Counter()
     bash_rows = []
     for t in tcs:
+        tool_dur[t["name"]] += t.get("tc_duration_ms") or 0
+        failed = t.get("is_error")
+        if failed is None:
+            try:
+                failed = json.loads(t.get("output") or "{}").get("success") is False
+            except (ValueError, AttributeError):
+                failed = False
+        if failed:
+            tool_errors[t["name"]] += 1
         if t["name"] != "Bash":
             continue
         try:
             inp = json.loads(t.get("input") or "{}")
         except Exception:
             inp = {}
+        if not isinstance(inp, dict):
+            inp = {}
         cmd = inp.get("command") or ""
-        out = t.get("output") or ""
-        has_cwd = '"cwd"' in out or "cwd:" in out
-        is_err = bool(t.get("is_error")) or '"success":false' in out
-        bash_rows.append((cmd, t.get("tc_duration_ms") or 0, is_err, bool(inp.get("run_in_background")), has_cwd))
+        has_cwd = isinstance(inp.get("cwd"), str) and bool(inp["cwd"].strip())
+        bash_rows.append((cmd, t.get("tc_duration_ms") or 0, failed, bool(inp.get("run_in_background")), has_cwd))
 
     bash_stats = classify_bash_commands(bash_rows)
     bash_stats["max_consecutive_bash"] = max_consecutive_run([t["name"] for t in tcs], "Bash")
@@ -316,17 +338,23 @@ def cmd_session(args):
         "saved_shell_cwd": saved_cwd,
         "messages": len(msgs),
         "model_requests": len(reqs),
+        "request_statuses": dict(Counter(r.get("status") or "unknown" for r in reqs)),
+        "turn_statuses": dict(Counter(t["status"] for t in turns)),
         "side_requests": side_requests,
         "tool_calls": len(tcs),
+        "nested_tool_calls": len(tcs) - len(top_level) if t_origins else None,
         "models": dict(Counter(r.get("model") for r in reqs)),
         "efforts": dict(Counter(str(r.get("effort")) for r in reqs)),
         "timing": {
             "wall_clock_s": round(wall_s, 1) if wall_s is not None else None,
+            "timed_turns": len(elapsed),
+            "turn_total_s": round(sum(elapsed) / 1000.0, 1) if elapsed else None,
+            "timed_requests": len(durations),
             "model_total_s": round(tot_model_ms / 1000.0, 1),
             "ttft_total_s": round(tot_ttft_ms / 1000.0, 1),
             "generation_total_s": round(tot_gen_ms / 1000.0, 1),
             "tool_total_s": round(tot_tc_ms / 1000.0, 1) if have_tool_times else None,
-            "avg_model_s": round((tot_model_ms / max(1, len(reqs))) / 1000.0, 2),
+            "avg_model_s": round(tot_model_ms / len(durations) / 1000.0, 2) if durations else None,
         },
         "tokens": {
             "input": tot_in,
@@ -346,6 +374,7 @@ def cmd_session(args):
         "tools": {
             name: {
                 "count": cnt,
+                "errors": tool_errors[name],
                 "total_s": round(tool_dur[name] / 1000.0, 1) if have_tool_times else None,
                 "avg_ms": round(tool_dur[name] / cnt) if have_tool_times else None,
             }
@@ -367,11 +396,16 @@ def cmd_session(args):
         print(f"Saved shell-cwd: {saved_cwd}")
     print(f"Models: {report['models']} | Efforts: {report['efforts']}")
     t = report["timing"]
+    print(f"Main requests: {report['request_statuses']}")
+    if turns:
+        turn_time = f"{t['turn_total_s']}s" if elapsed else "n/a"
+        print(f"Turns: {report['turn_statuses']} | execution={turn_time} ({len(elapsed)} timed, excludes gaps)")
     wall_str = f"{t['wall_clock_s']}s ({t['wall_clock_s']/60:.1f}m)" if t["wall_clock_s"] is not None else "n/a"
+    average = f"{t['avg_model_s']}s/req" if durations else "n/a"
     tool_time = f"{t['tool_total_s']}s" if have_tool_times else "n/a"
     print(
-        f"Timing: wall={wall_str} | model={t['model_total_s']}s "
-        f"(ttft={t['ttft_total_s']}s, gen={t['generation_total_s']}s, avg={t['avg_model_s']}s/req) "
+        f"Timing: wall={wall_str} (includes gaps) | model={t['model_total_s']}s "
+        f"(ttft={t['ttft_total_s']}s, gen={t['generation_total_s']}s, avg={average}, {len(durations)} timed) "
         f"| tools={tool_time}"
     )
     tk = report["tokens"]
@@ -384,11 +418,12 @@ def cmd_session(args):
         print(f"Side {kind}: {side['count']} requests, {side['model_s']}s, in={side['input']:,} "
               f"(cached={side['cache_read']:,}), out={side['output']:,}")
 
-    print(f"\n--- Tool Breakdown ({len(tcs)} calls across {len(reqs)} requests) ---")
+    detail = f", {report['nested_tool_calls']} nested" if t_origins else ""
+    print(f"\n--- Tool Breakdown ({len(tcs)} calls{detail} across {len(reqs)} requests) ---")
     for name, info in report["tools"].items():
         duration = (f"total={info['total_s']:7.1f}s | avg={info['avg_ms']:6d}ms"
                     if have_tool_times else "timing unavailable")
-        print(f"  {name:24s}: {info['count']:4d} calls | {duration}")
+        print(f"  {name:24s}: {info['count']:4d} calls | err={info['errors']} | {duration}")
 
     b = report["batching"]
     print(
@@ -995,6 +1030,10 @@ def cmd_requests(args):
                 "completed": m.get("stream_completed"),
                 "duration_s": round(dur_s, 2) if dur_s is not None else None,
                 "req_bytes": r["request_bytes"],
+                "transport": m.get("transport"),
+                "incremental": m.get("incremental"),
+                "full_reason": m.get("full_reason"),
+                "bytes_sent": m.get("bytes_sent"),
                 "error": m.get("error") or m.get("recording_error"),
             }
         )
@@ -1009,10 +1048,17 @@ def cmd_requests(args):
         first = row["first_event_ms"]
         dur += f" (first {first / 1000:.2f}s)" if first is not None else ""
         err = f" ERR={row['error']}" if row["error"] else ""
+        transport = row["transport"] or ""
+        if transport == "websocket" and row["incremental"] is not None:
+            transport += " delta" if row["incremental"] else " full"
+            if row["full_reason"]:
+                transport += f" ({row['full_reason']})"
+        if row["bytes_sent"] is not None:
+            transport += f" sent={row['bytes_sent']}B"
         print(
             f"  #{row['seq']:04d} a{row['attempt']} | {str(row['purpose']):10s} | "
             f"HTTP {str(row['http_status']):>3s} | ok={str(row['completed']):5s} | "
-            f"{dur} | {row['req_bytes']:8d}B | {row['model']}{err}"
+            f"{dur} | {row['req_bytes']:8d}B {transport} | {row['model']}{err}"
         )
     if compactions:
         print("Compaction files:", ", ".join(c.name for c in compactions))

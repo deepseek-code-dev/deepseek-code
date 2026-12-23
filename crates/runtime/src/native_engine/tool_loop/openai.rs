@@ -311,7 +311,14 @@ impl ToolLoopExecutor {
                 self.push_openai_reminder(&mut conversation_messages, reminder.clone());
                 request_messages.push(rendering::openai_user_text(reminder));
             }
-            if let Some(reminder) = self.turn_writes.reminder(self.context_boundary_id.as_deref()) {
+            let writes = self
+                .turn_writes
+                .reminders(self.context_boundary_id.as_deref());
+            if let Some(receipt) = writes.receipt {
+                self.push_openai_reminder(&mut conversation_messages, receipt.clone());
+                request_messages.push(rendering::openai_user_text(receipt));
+            }
+            if let Some(reminder) = writes.index {
                 let message = rendering::openai_user_text(reminder);
                 conversation_messages.push(message.clone());
                 request_messages.push(message);

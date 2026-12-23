@@ -69,12 +69,15 @@ async fn respond(
     Json(body): Json<Value>,
 ) -> impl axum::response::IntoResponse {
     let deployment = body["messages"].to_string().contains("deploy fixture");
+    let write = body["messages"].to_string().contains("write fixture");
     let index = {
         let mut requests = state.requests.lock().unwrap();
         requests.push(body);
         requests.len() - 1
     };
-    let calls: &[(&str, &str)] = if index == 0 && deployment {
+    let calls: &[(&str, &str)] = if index == 0 && write {
+        &[("fixture-write", "dc-write receipt.txt --content one")]
+    } else if index == 0 && deployment {
         &[(
             "fixture-install",
             "true || ssh fixture 'opkg install fixture'",
@@ -248,6 +251,25 @@ async fn post_answer_reminder_stays_between_replies_after_resume() {
         }
         assert!(next[n].to_string().contains("Reply 2"));
         assert!(!next[n].to_string().contains("Reply 1"));
+    }
+}
+
+#[tokio::test]
+async fn write_receipt_stays_with_its_tool_batch_on_resume() {
+    for format in ["openai", "anthropic"] {
+        let env = start(format).await;
+        let first = run(&env, "write fixture", &[]).await;
+        run(&env, "Follow up", &["--resume", &session_id(&first)]).await;
+        let requests = env.fixture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3, "{format}");
+        let sent = history(format, &requests[1]);
+        let next = history(format, &requests[2]);
+        let receipt = sent.last().unwrap().to_string();
+        assert!(receipt.contains("Direct file writes") && receipt.contains("receipt.txt"));
+        assert!(next.starts_with(&sent), "{format}: write receipt moved");
+        assert!(next[sent.len()..]
+            .iter()
+            .all(|row| !row.to_string().contains("Direct file writes")));
     }
 }
 
