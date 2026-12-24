@@ -647,6 +647,102 @@ struct BundledCoreutil {
     args: Vec<String>,
 }
 
+enum InProcess {
+    Done(u8),
+    /// The bundled version has to run, with this input if there is one.
+    Restart(Option<std::fs::File>),
+}
+
+/// Runs the command without a process of its own, if it can.
+fn run_in_process<SE: brush_core::ShellExtensions>(
+    context: &ExecutionContext<'_, SE>,
+    args: &[String],
+) -> InProcess {
+    use super::shell_commands as commands;
+    let fallback = !crate::subprocess::off();
+    let fd = |fd| context.try_fd(fd);
+    let (stdin, stdout, stderr) =
+        (fd(OpenFiles::STDIN_FD), fd(OpenFiles::STDOUT_FD), fd(OpenFiles::STDERR_FD));
+    // On a terminal the output differs and may be asked for confirmation. A
+    // reference to a secret is only filled in for a program.
+    let terminal = [&stdin, &stdout].into_iter().flatten().any(is_terminal);
+    let secret = args.iter().any(|arg| arg.contains("vault://") || arg.contains("vault-literal://"));
+    if !commands::NAMES.contains(&context.command_name.as_str()) || fallback && (terminal || secret) {
+        return InProcess::Restart(None);
+    }
+    let (Some(stdout), Some(mut stderr)) = (stdout, stderr) else {
+        return InProcess::Restart(None);
+    };
+    let language = commands::language(|name| context.shell.env_str(name).map(|value| value.into_owned()));
+    let ended = || context.shell.process().is_ended();
+    let stdin = stdin.map(|file| commands::Stdin {
+        file: match &file {
+            OpenFile::File(file) if file.metadata().is_ok_and(|meta| meta.is_file()) => {
+                file.try_clone().ok()
+            }
+            _ => None,
+        },
+        read: Box::new(file),
+    });
+    let name = context.command_name.as_str();
+    let mut command = commands::Context {
+        name,
+        cwd: context.shell.working_dir(),
+        stdin,
+        out: std::io::BufWriter::with_capacity(64 * 1024, Box::new(stdout)),
+        err: Box::new(stderr.clone()),
+        ended: &ended,
+        memory: if fallback { commands::MEMORY } else { 4 * commands::MEMORY },
+        fallback,
+        language,
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        commands::run(&mut command, args)
+    }));
+    // What a failed write left in the buffer must not be tried again.
+    let _ = command.out.into_parts();
+    let status = match result {
+        Ok(Ok(status)) => status,
+        Ok(Err(commands::Stop::Unsupported(what))) => {
+            if fallback {
+                return InProcess::Restart(None);
+            }
+            let _ = writeln!(stderr, "{name}: {what} is not supported while programs are turned off");
+            2
+        }
+        Ok(Err(commands::Stop::TooLarge(input))) => {
+            if fallback {
+                return InProcess::Restart(Some(input));
+            }
+            let _ = writeln!(stderr, "{name}: the input is too large");
+            2
+        }
+        Ok(Err(commands::Stop::Ended)) => 143,
+        // As if ended by SIGPIPE.
+        Ok(Err(commands::Stop::Output(error))) if error.kind() == std::io::ErrorKind::BrokenPipe => 141,
+        Ok(Err(commands::Stop::Output(error))) => {
+            let _ = writeln!(stderr, "{name}: write error: {}", commands::reason(&error));
+            1
+        }
+        Err(_) => {
+            let _ = writeln!(stderr, "{name}: stopped by an internal error");
+            1
+        }
+    };
+    InProcess::Done(status)
+}
+
+fn is_terminal(file: &OpenFile) -> bool {
+    use std::io::IsTerminal as _;
+    match file {
+        OpenFile::Stdin(file) => file.is_terminal(),
+        OpenFile::Stdout(file) => file.is_terminal(),
+        OpenFile::Stderr(file) => file.is_terminal(),
+        OpenFile::File(file) => file.is_terminal(),
+        _ => false,
+    }
+}
+
 impl ParseArgs for BundledCoreutil {
     fn content(
         name: &str,
@@ -668,8 +764,15 @@ impl<SE: brush_core::ShellExtensions> Builtin<SE> for BundledCoreutil {
 
     async fn execute(
         self,
-        context: ExecutionContext<'_, SE>,
+        mut context: ExecutionContext<'_, SE>,
     ) -> std::result::Result<ExecutionResult, Self::Error> {
+        match run_in_process(&context, &self.args) {
+            InProcess::Done(status) => return Ok(ExecutionResult::new(status)),
+            InProcess::Restart(Some(input)) => {
+                context.params.set_fd(OpenFiles::STDIN_FD, input.into());
+            }
+            InProcess::Restart(None) => {}
+        }
         // `dcl applet` is a public CLI, not worker IPC. Using /proc/self/exe
         // here would also change Linux's process name from dcl to exe.
         let exe = crate::executable::installed()?;

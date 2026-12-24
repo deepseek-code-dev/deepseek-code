@@ -83,6 +83,7 @@ crates/runtime/src/services/local_coordination/store.rs	Connection::open	5	a21bd
 crates/runtime/src/services/memory_files/prompt.rs	peripheral_settings	4	5d50b45bd6323563c83c2f547aae7d79d2ca74bb2eaae4497cdb8ec59d41b35c	Memory prompt lifecycle reads and writes the per-session peripheral settings row
 crates/runtime/src/services/mod.rs	peripheral_settings	2	7566759d0520d0961dc58220875346f636dab3dc0aba25191a2310e4cf178e43	ServiceContext<DbManager> fixture setting adapters
 crates/runtime/src/services/mod.rs	with_conn	2	3eaea3f074a7ba4bccd75c03f8fd2213d8f37d69ea9b3e63bf1c3325f1624cf9	ServiceContext<DbManager> fixture setting adapters
+crates/runtime/src/services/observed_changes_tests.rs	Connection::open	1	d849c666e12efc320e1fdf4641bfe1f99ec60ef1cf2fd1a2cd345ec5b623f61e	Test fixture: an open WAL database that change detection must leave alone
 crates/runtime/src/services/permission_authority.rs	with_conn	1	bb5a8ce5afccd0e5afa26a1fb60e28129d536f826d665dca848eedca5eef43dc	DbManager parent-child inheritance adapter
 crates/runtime/src/services/plan_approval.rs	peripheral_settings	1	ae253e3d6da863296802d11ee96b7e8a2b556a167d3fce09f1f08b7a29c7f12b	DbManager plan boundary and response placement adapter
 crates/runtime/src/services/plan_approval.rs	with_conn	1	cbaffb7a37a2f0375a2fc6f3352c713b104e803c6fc021c851e86e86a5acc5d8	DbManager plan boundary and response placement adapter
@@ -115,6 +116,7 @@ crates/runtime/src/tools/context_search.rs	with_conn	2	49ff362213df73d8092aa1c3c
 crates/runtime/src/tools/coordination.rs	Connection::open	1	4b6545bb10cd46282f5a60377bd075729f223f32c8c66260c37c1cdcb1dd8893	Independent coordination registry fixture
 crates/runtime/src/tools/database.rs	Connection::open	1	b9aa17612b65ddde975519bd1672eb927ffdf127c9de5e23d57d45457efbf3dd	The database file the user asked the SQLite tool to query
 crates/runtime/src/tools/live_sqlite.rs	Connection::open	1	9cae8ffe754950e5ce63c88327b30113cc1ac399a82a753e8a5514ce32f4d093	Test fixture: an open WAL database that must be recognised by name
+crates/runtime/src/tools/shell_commands/mod.rs	Connection::open	1	d849c666e12efc320e1fdf4641bfe1f99ec60ef1cf2fd1a2cd345ec5b623f61e	Test fixture: an open WAL database that commands in this process must refuse
 crates/runtime/src/tools/monitor.rs	Connection::open	3	7221756bfec45b8b06b1bccfdca3d8a430c14818b12de04abb30190f7670351b	Standalone task database for monitor state
 crates/runtime/src/tools/monitor_completion.rs	Connection::open	1	0be7acd37e776769f8229416b233309ab333a5af6f2f7b9c6e54452054765c6c	Close monitor records in the standalone task database
 crates/runtime/src/tools/plan_import.rs	Connection::open	14	6b4b29b931044aa29edd9c06f3635eaa32560b1f48e0859d4608619c2003fa53	Explicit standalone task database import and rollback fixtures

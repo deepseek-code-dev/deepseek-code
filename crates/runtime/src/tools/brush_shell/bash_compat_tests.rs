@@ -9,6 +9,14 @@ use std::time::{Duration, Instant};
 type Case = (&'static str, i32, &'static str);
 
 const CASES: &[Case] = &[
+    // A stage ends when nothing reads its output any more.
+    ("while :; do echo y; done | head -n 2; echo done", 0, "y\ny\ndone\n"),
+    ("(while :; do printf 'y\\n'; done; : > no) | head -n 1; ls no 2>/dev/null; echo done", 0, "y\ndone\n"),
+    (
+        "{ trap '' PIPE; while echo y; do :; done 2>/dev/null; echo left > on; } | head -n 1; cat on",
+        0,
+        "y\nleft\n",
+    ),
     // Job control.
     ("(exit 4) & wait $!; echo $?", 0, "4\n"),
     ("(exit 4) & p=$!; (exit 5) & q=$!; wait $p; echo $?; wait $q; echo $?", 0, "4\n5\n"),

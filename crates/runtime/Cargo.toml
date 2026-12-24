@@ -100,6 +100,8 @@ subprocess = "1.2.3"
 brush-winnow-args-adapter = "0.1"
 winnow-args = { version = "0.6", features = ["derive", "help-text"] }
 findutils = "0.11"
+# The bundled coreutils sort with it, so commands in this process agree with them.
+uucore = { version = "0.12", default-features = false, features = ["i18n-collator"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }

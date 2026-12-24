@@ -2877,6 +2877,7 @@ dependencies = [
  "unicode-normalization",
  "unsafe-libyaml",
  "urlencoding",
+ "uucore",
  "uuid",
  "walkdir",
  "windows 0.58.0",

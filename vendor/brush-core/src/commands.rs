@@ -779,6 +779,11 @@ async fn execute_builtin_command<SE: extensions::ShellExtensions>(
 ) -> Result<ExecutionResult, error::Error> {
     // In POSIX mode, special builtins that return errors are to be treated as fatal.
     let mark_errors_fatal = builtin.is_special() && context.shell.options().posix_mode;
+    // SIGPIPE ends the process of a subshell that doesn't trap it, so `while :; do echo; done`
+    // stops once nothing reads its output.
+    let ends_on_broken_pipe = context.shell.is_subshell()
+        && !traps::TrapSignal::try_from("PIPE")
+            .is_ok_and(|pipe| context.shell.traps().get_handler(pipe).is_some());
 
     match builtin.execute(context, args).await {
         Ok(result) => Ok(result),
@@ -786,7 +791,11 @@ async fn execute_builtin_command<SE: extensions::ShellExtensions>(
             // Broken pipe errors should silently return the appropriate exit code
             if let Some(io_err) = e.as_io_error() {
                 if io_err.kind() == std::io::ErrorKind::BrokenPipe {
-                    return Ok(ExecutionExitCode::from(io_err).into());
+                    let mut result = ExecutionResult::from(ExecutionExitCode::from(io_err));
+                    if ends_on_broken_pipe {
+                        result.next_control_flow = crate::results::ExecutionControlFlow::ExitShell;
+                    }
+                    return Ok(result);
                 }
             }
 

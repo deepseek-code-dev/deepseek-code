@@ -17,6 +17,7 @@ mod node_tool;
 mod output_errors;
 mod peripheral;
 mod persistent_mode;
+mod shell_commands;
 mod skills;
 mod final_reply;
 mod standalone;
