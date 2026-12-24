@@ -20,7 +20,9 @@ export function useConversationGit(id: string | null, projectId: string | null, 
       } finally { pending = false; }
     };
     void update();
-    const timer = window.setInterval(() => { if (document.visibilityState !== 'hidden') void update(); }, 5000);
+    // Each update starts Git several times. Files change mostly while a turn runs; its end, the
+    // window getting focus and a manual refresh update at once.
+    const timer = window.setInterval(() => { if (document.visibilityState !== 'hidden') void update(); }, loading ? 5000 : 30000);
     window.addEventListener('focus', update);
     window.addEventListener('projectsChanged', update);
     return () => { cancelled = true; window.clearInterval(timer); window.removeEventListener('focus', update); window.removeEventListener('projectsChanged', update); };

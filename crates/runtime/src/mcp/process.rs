@@ -26,7 +26,8 @@ impl ServerProcess {
         #[cfg(unix)]
         command.process_group(0);
         #[cfg(windows)]
-        command.creation_flags(0x00000004 | 0x00000200); // suspended, new process group
+        // Suspended, new process group, no console window.
+        command.creation_flags(0x00000004 | 0x00000200 | crate::hidden_window::CREATE_NO_WINDOW);
         #[cfg(target_os = "linux")]
         let (child, tree) = linux::spawn(command, _server)?;
         #[cfg(not(target_os = "linux"))]

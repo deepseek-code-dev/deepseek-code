@@ -1,3 +1,4 @@
+use deepseek_code_core::hidden_window::HideWindow as _;
 use anyhow::Result;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use futures::StreamExt;
@@ -132,6 +133,7 @@ impl AutoUpdater {
         {
             use std::process::Command;
             Command::new("cmd.exe")
+                .hide_window()
                 .args(["/C", "start", "", file_path.to_str().unwrap_or("")])
                 .spawn()?;
         }

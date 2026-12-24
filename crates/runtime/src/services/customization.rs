@@ -1,6 +1,7 @@
 //! User overrides of the system prompt and tools, shared by Desktop and the CLI.
 //! Saved as one JSON file in the data directory and read at the start of each use,
 //! so a change applies to the next model request without a restart.
+use crate::hidden_window::HideWindow as _;
 use crate::tools::ToolDefinition;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -665,6 +666,7 @@ pub async fn run_custom_tool(tool: &CustomTool, input: &Value, cwd: &str) -> Res
     let payload = input.to_string();
     let mut command = if cfg!(windows) {
         let mut command = tokio::process::Command::new("powershell");
+        command.hide_window();
         // Read the JSON payload and files as UTF-8, not the ANSI code page.
         command.args(["-NoProfile", "-Command", &crate::tools::powershell_command(&tool.command)]);
         command

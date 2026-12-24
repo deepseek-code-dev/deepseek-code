@@ -1,3 +1,4 @@
+use crate::hidden_window::HideWindow as _;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -74,6 +75,7 @@ impl GitIntegration {
 
     fn run_git(&self, args: &[&str]) -> Result<String> {
         let output = Command::new("git")
+            .hide_window()
             .args(args)
             .current_dir(&self.working_dir)
             .output()?;
@@ -89,6 +91,7 @@ impl GitIntegration {
     #[allow(dead_code)]
     async fn run_git_async(&self, args: &[&str]) -> Result<String> {
         let mut cmd = AsyncCommand::new("git");
+        cmd.hide_window();
         cmd.args(args).current_dir(&self.working_dir);
 
         let output = cmd.output().await?;
@@ -103,6 +106,7 @@ impl GitIntegration {
 
     pub fn is_repo(&self) -> bool {
         Command::new("git")
+            .hide_window()
             .args(["rev-parse", "--git-dir"])
             .current_dir(&self.working_dir)
             .output()

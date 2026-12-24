@@ -1,3 +1,4 @@
+use crate::hidden_window::HideWindow as _;
 use crate::native_engine::engine_core::ChatRequest;
 use crate::streaming::{consume_sse_payloads, merge_tool_args, try_parse_tool_input};
 use anyhow::Result;
@@ -157,6 +158,7 @@ impl EnginePool {
 
         let engine_bin = self.find_claude_engine_binary()?;
         let mut cmd = Command::new("bun");
+        cmd.hide_window();
         cmd.arg("run")
             .arg(&engine_bin)
             .env("MODEL", model)

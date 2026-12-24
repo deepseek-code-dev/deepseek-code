@@ -1,5 +1,6 @@
 //! The Python tool: write a source file and run it with a selected interpreter,
 //! without a shell between the tool and the process.
+use crate::hidden_window::HideWindow as _;
 use crate::services::python_settings;
 use crate::tools::background_shell::{self, Interaction};
 use crate::tools::{sandbox, sync_runtime};
@@ -275,6 +276,7 @@ fn conda_envs(conda: &Path) -> Result<Vec<(String, PathBuf)>> {
         }
     }
     let output = std::process::Command::new(conda)
+        .hide_window()
         .args(["env", "list", "--json"])
         .stdin(Stdio::null())
         .output()

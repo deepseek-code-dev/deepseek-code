@@ -12,6 +12,7 @@ pub mod open_design;
 #[cfg(test)]
 mod skill_creator;
 
+use crate::hidden_window::HideWindow as _;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_yaml;
@@ -583,6 +584,7 @@ impl SkillsManager {
     pub async fn install_superpowers_skills(&self) -> Result<SuperpowersInstallResult> {
         let scratch = tempfile::tempdir()?;
         let output = tokio::process::Command::new(self.find_npm_path())
+            .hide_window()
             .args([
                 "pack",
                 "@complexthings/superpowers-agent",
@@ -608,6 +610,7 @@ impl SkillsManager {
             })
             .ok_or_else(|| anyhow!("Missing Superpowers package archive"))?;
         let output = tokio::process::Command::new(self.find_tar_path())
+            .hide_window()
             .arg("-xzf")
             .arg(archive)
             .arg("-C")

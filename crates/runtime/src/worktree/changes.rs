@@ -114,24 +114,61 @@ fn github_url(remote: &str) -> Option<String> {
     Some(format!("https://github.com/{path}"))
 }
 
+/// Root and comparison base of the work tree, or `None` outside a repository.
+fn work_tree(cwd: &Path) -> Result<Option<(PathBuf, String)>> {
+    let probe = command(
+        cwd,
+        &[
+            "rev-parse",
+            "--is-inside-work-tree",
+            "--show-toplevel",
+            "HEAD^{commit}",
+        ],
+    )?;
+    let text = String::from_utf8_lossy(&probe.stdout);
+    let mut lines = text.trim_end().lines();
+    let inside = lines.next();
+    if !probe.status.success() && inside.is_none() {
+        // Permission/corruption errors should be visible, not mistaken for a non-Git folder.
+        let error = String::from_utf8_lossy(&probe.stderr);
+        ensure!(error.contains("not a git repository"), "{}", error.trim());
+        return Ok(None);
+    }
+    ensure!(inside == Some("true"), "Select a Git working directory");
+    if probe.status.success() {
+        let commit = lines
+            .next_back()
+            .context("Cannot resolve repository HEAD")?;
+        let root = lines.collect::<Vec<_>>().join("\n");
+        return Ok(Some((root.into(), commit.into())));
+    }
+    // No commit yet: the longer way finds the empty tree or the real error.
+    let root = root(cwd)?;
+    let base = base(&root)?;
+    Ok(Some((root, base)))
+}
+
+/// Desktop repeats this while a conversation is open, and starting a program is
+/// slow on Windows, so it asks Git as few times as it can.
 pub fn summary(cwd: &Path) -> Result<RepositoryChanges> {
-    let state = super::session::branches(cwd)?;
+    let found = work_tree(cwd)?;
     let mut result = RepositoryChanges {
         workspace_path: cwd.to_string_lossy().into_owned(),
-        is_repository: state.is_repository,
-        branch: state.current_branch,
+        is_repository: found.is_some(),
+        branch: None,
         github_url: None,
         compare_url: None,
         added: 0,
         removed: 0,
         files: vec![],
     };
-    if !result.is_repository {
+    let Some((repo, base)) = found else {
         return Ok(result);
-    }
-    let repo = root(cwd)?;
-    let base = base(&repo)?;
+    };
+    result.branch = git(&repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
     let mut files = BTreeMap::new();
+    // `--raw` includes mode-only changes, empty files, deletions and conflicts;
+    // its rows come first and start with a colon, then the line counts follow.
     let stats = git_raw(
         &repo,
         &[
@@ -139,63 +176,48 @@ pub fn summary(cwd: &Path) -> Result<RepositoryChanges> {
             "--no-ext-diff",
             "--no-textconv",
             "--no-renames",
+            "--raw",
             "--numstat",
             "-z",
             &base,
             "--",
         ],
     )?;
-    for row in stats.split('\0').filter(|s| !s.is_empty()) {
-        let mut parts = row.splitn(3, '\t');
-        let added = parts.next().context("Invalid Git diff")?;
-        let removed = parts.next().context("Invalid Git diff")?;
-        let path = parts.next().context("Invalid Git filename")?;
-        files.insert(
-            path.to_owned(),
-            ChangedFile {
-                path: path.into(),
-                added: added.parse().unwrap_or(0),
-                removed: removed.parse().unwrap_or(0),
-                binary: added == "-",
-                status: "modified".into(),
-            },
-        );
-    }
-    // Name/status includes mode-only changes, empty files, deletions and conflicts.
-    let names = git_raw(
-        &repo,
-        &[
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            "--name-status",
-            "-z",
-            &base,
-            "--",
-        ],
-    )?;
-    let mut parts = names.split('\0').filter(|s| !s.is_empty());
-    while let (Some(status), Some(path)) = (parts.next(), parts.next()) {
-        let file = files.entry(path.into()).or_insert(ChangedFile {
+    let mut rows = stats.split('\0').filter(|s| !s.is_empty());
+    while let Some(row) = rows.next() {
+        let changed = |path: &str| ChangedFile {
             path: path.into(),
             added: 0,
             removed: 0,
             binary: false,
-            status: String::new(),
-        });
-        file.status = match status {
-            "A" => "added",
-            "D" => "deleted",
-            "U" => "conflict",
-            "T" => "type",
-            _ => "modified",
+            status: "modified".into(),
+        };
+        if let Some(raw) = row.strip_prefix(':') {
+            let path = rows.next().context("Invalid Git filename")?;
+            let status = match raw.rsplit(' ').next() {
+                Some("A") => "added",
+                Some("D") => "deleted",
+                Some("U") => "conflict",
+                Some("T") => "type",
+                _ => "modified",
+            };
+            // A conflicted file has a second row for its content.
+            let file = files.entry(path.to_owned()).or_insert(changed(path));
+            file.status = status.into();
+            continue;
         }
-        .into();
+        let mut parts = row.splitn(3, '\t');
+        let added = parts.next().context("Invalid Git diff")?;
+        let removed = parts.next().context("Invalid Git diff")?;
+        let path = parts.next().context("Invalid Git filename")?;
+        let file = files.entry(path.to_owned()).or_insert(changed(path));
+        file.added = added.parse().unwrap_or(0);
+        file.removed = removed.parse().unwrap_or(0);
+        file.binary = added == "-";
     }
     let status = git_raw(
         &repo,
-        &["status", "--porcelain=v1", "--untracked-files=no", "-z"],
+        &["status", "--porcelain=v1", "--untracked-files=all", "-z"],
     )?;
     let mut entries = status.split('\0').filter(|s| !s.is_empty());
     while let Some(entry) = entries.next() {
@@ -204,6 +226,21 @@ pub fn summary(cwd: &Path) -> Result<RepositoryChanges> {
         }
         let code = &entry[..2];
         let path = &entry[3..];
+        if code == "??" {
+            // Never follow untracked symlinks out of the working tree.
+            let (added, binary) = untracked_stats(&repo.join(path))?;
+            files.insert(
+                path.into(),
+                ChangedFile {
+                    path: path.into(),
+                    added,
+                    removed: 0,
+                    binary,
+                    status: "untracked".into(),
+                },
+            );
+            continue;
+        }
         if code.contains('R') || code.contains('C') {
             entries.next();
         }
@@ -217,22 +254,6 @@ pub fn summary(cwd: &Path) -> Result<RepositoryChanges> {
         if code.contains('U') || code == "AA" || code == "DD" {
             file.status = "conflict".into();
         }
-    }
-    let untracked = git_raw(&repo, &["ls-files", "--others", "--exclude-standard", "-z"])?;
-    for path in untracked.split('\0').filter(|s| !s.is_empty()) {
-        let full = repo.join(path);
-        // Never follow untracked symlinks out of the working tree.
-        let (added, binary) = untracked_stats(&full)?;
-        files.insert(
-            path.into(),
-            ChangedFile {
-                path: path.into(),
-                added,
-                removed: 0,
-                binary,
-                status: "untracked".into(),
-            },
-        );
     }
     result.files = files.into_values().collect();
     result.added = result.files.iter().map(|f| f.added).sum();
@@ -713,6 +734,50 @@ mod tests {
         assert!(diff(root, "../secret").is_err());
         assert!(diff(root, "--output=evil").is_err());
     }
+    #[test]
+    fn lists_conflicts_renames_and_unusual_names_from_a_subfolder() {
+        let repo = fixture();
+        let root = repo.path();
+        for (name, text) in [("both.txt", "start\n"), ("old.txt", "text\n")] {
+            std::fs::write(root.join(name), text).unwrap();
+        }
+        git(root, &["add", "."]).unwrap();
+        git(root, &["commit", "-m", "files"]).unwrap();
+        git(root, &["checkout", "-b", "other"]).unwrap();
+        std::fs::write(root.join("both.txt"), "other\n").unwrap();
+        git(root, &["commit", "-am", "other"]).unwrap();
+        git(root, &["checkout", "main"]).unwrap();
+        std::fs::write(root.join("both.txt"), "main\n").unwrap();
+        git(root, &["commit", "-am", "main"]).unwrap();
+        assert!(git(root, &["merge", "other"]).is_err());
+        git(root, &["mv", "old.txt", "new.txt"]).unwrap();
+        std::fs::create_dir(root.join("sub dir")).unwrap();
+        std::fs::write(root.join("sub dir/\u{6587}.txt"), "a\nb\n").unwrap();
+
+        let changes = summary(&root.join("sub dir")).unwrap();
+        assert_eq!(changes.branch.as_deref(), Some("main"));
+        let found: Vec<_> = changes
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.status.as_str(), f.removed))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("both.txt", "conflict", 0),
+                ("new.txt", "added", 0),
+                ("old.txt", "deleted", 1),
+                ("sub dir/\u{6587}.txt", "untracked", 0),
+            ]
+        );
+        assert_eq!(changes.files[3].added, 2);
+        assert!(
+            !summary(tempfile::tempdir().unwrap().path())
+                .unwrap()
+                .is_repository
+        );
+    }
+
     #[test]
     fn unborn_repo_and_worktrees_use_their_own_changes() {
         let empty = tempfile::tempdir().unwrap();

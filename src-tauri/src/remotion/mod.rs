@@ -1,3 +1,4 @@
+use deepseek_code_core::hidden_window::HideWindow as _;
 use serde::{Serialize, Deserialize};
 use std::process::Command;
 use std::path::PathBuf;
@@ -58,6 +59,7 @@ pub async fn remotion_create_project(
     let template_arg = template.unwrap_or_else(|| "blank".to_string());
 
     let output = Command::new("npx")
+        .hide_window()
         .args([
             "--yes",  // skip npx install prompt
             "create-video@latest",
@@ -92,6 +94,7 @@ pub async fn remotion_create_project(
 #[tauri::command]
 pub async fn remotion_install_deps(project_path: String) -> Result<String, String> {
     let output = Command::new("npm")
+        .hide_window()
         .args(["install"])
         .stdin(std::process::Stdio::null())
         .current_dir(&project_path)
@@ -118,6 +121,7 @@ pub async fn remotion_start_studio(
 
     // Run npx remotion studio
     let _child = Command::new("npx")
+        .hide_window()
         .args(["remotion", "studio", "--port", &port_str])
         .current_dir(&project_path)
         .spawn()
@@ -129,6 +133,7 @@ pub async fn remotion_start_studio(
     #[cfg(target_os = "windows")]
     {
         Command::new("cmd")
+            .hide_window()
             .args(["/c", "start", &url])
             .spawn()
             .ok();
@@ -183,6 +188,7 @@ pub async fn remotion_render(
     }
 
     let output = Command::new("npx")
+        .hide_window()
         .args(&args)
         .stdin(std::process::Stdio::null())
         .current_dir(&request.project_path)
@@ -215,6 +221,7 @@ pub async fn remotion_list_compositions(
     project_path: String,
 ) -> Result<Vec<CompositionInfo>, String> {
     let output = Command::new("npx")
+        .hide_window()
         .args(["remotion", "compositions", "--json"])
         .current_dir(&project_path)
         .stdin(std::process::Stdio::null())
@@ -297,6 +304,7 @@ pub async fn remotion_scan_projects(scan_dir: String) -> Result<Vec<RemotionProj
 #[tauri::command]
 pub async fn remotion_open_in_editor(project_path: String) -> Result<String, String> {
     let _output = Command::new("code")
+        .hide_window()
         .arg(&project_path)
         .output()
         .map_err(|_| "VS Code not found. Install it or use 'code' CLI.".to_string())?;
@@ -315,6 +323,7 @@ pub async fn remotion_still(
     let frame_str = frame.unwrap_or(0).to_string();
     
     let output = Command::new("npx")
+        .hide_window()
         .args([
             "remotion", "still",
             &composition_id,

@@ -1,3 +1,4 @@
+use deepseek_code_core::hidden_window::HideWindow as _;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -74,6 +75,7 @@ fn process_alive(pid: u32) -> bool {
     #[cfg(windows)]
     {
         std::process::Command::new("tasklist")
+            .hide_window()
             .args(&["/FI", &format!("PID eq {}", pid), "/NH"])
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
@@ -114,6 +116,7 @@ fn read_bridge_credentials() -> Result<Option<FeishuCredentials>, String> {
     let secrets_getter = lark_channel_dir().join("secrets-getter");
     let app_secret = if secrets_getter.exists() {
         let output = std::process::Command::new(&secrets_getter)
+            .hide_window()
             .arg("get")
             .arg(format!("app-{}", app_id))
             .stdout(std::process::Stdio::piped())
@@ -178,6 +181,7 @@ pub async fn bridge_get_status(id: Option<String>) -> Result<BridgeInstanceInfo,
 #[tauri::command]
 pub async fn bridge_start() -> Result<String, String> {
     let child = std::process::Command::new("npx")
+        .hide_window()
         .args(&["-y", "lark-channel-bridge@latest", "start"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -203,6 +207,7 @@ pub async fn bridge_stop(id: Option<String>) -> Result<(), String> {
     match instance {
         Some(inst) => {
             std::process::Command::new("npx")
+                .hide_window()
                 .args(&["-y", "lark-channel-bridge@latest", "kill", &inst.pid.map(|p| p.to_string()).unwrap_or_default()])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -225,6 +230,7 @@ pub async fn bridge_get_credentials() -> Result<Option<FeishuCredentials>, Strin
 pub async fn bridge_start_auth() -> Result<String, String> {
     // Step 1: Try using lark-cli auth login --no-wait --json
     let output = std::process::Command::new("lark-cli")
+        .hide_window()
         .args(&["auth", "login", "--no-wait", "--json"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

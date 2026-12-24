@@ -2,6 +2,7 @@
 //! No inferred ownership from absence: a durable removal intent is required.
 //! External Git writers do not honor our lock; every destructive step therefore
 //! rechecks the assets, and Git itself must accept a non-forced removal.
+use crate::hidden_window::HideWindow as _;
 use crate::db::session_store::TaskState;
 use super::{
     delivery::{self, DeliveryPlan},
@@ -373,6 +374,7 @@ fn run_cleanup(
 
 fn git_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let output = Command::new("git")
+        .hide_window()
         .current_dir(root)
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")

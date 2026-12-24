@@ -153,7 +153,7 @@ pub fn run_internal_pty_role() -> anyhow::Result<Option<i32>> {
 }
 
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use crate::hidden_window::CREATE_NO_WINDOW;
 
 fn is_unfiltered_recursive_grep(command: &str) -> bool {
     if command.contains("--exclude-dir") {

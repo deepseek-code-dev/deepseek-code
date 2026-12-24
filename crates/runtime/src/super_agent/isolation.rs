@@ -4,6 +4,8 @@
 //! non-Git target is modified in place, so it is snapshotted first and guarded
 //! by a path lock. Restoring a snapshot refuses to overwrite changes the user
 //! made after the task started.
+#[cfg(windows)]
+use crate::hidden_window::HideWindow as _;
 use super::{
     discovery::{select_target_branch, source_state, Discovery, GitRepository},
     model::{NonGitStatus, NonGitTarget, RepoTarget, VerificationStatus},
@@ -487,6 +489,7 @@ pub(super) fn link_directory(target: &Path, link: &Path) -> Result<()> {
         let parent = dunce::canonicalize(link.parent().context("Missing workspace directory")?)?;
         let link = parent.join(link.file_name().context("Missing junction name")?);
         let output = std::process::Command::new("cmd")
+            .hide_window()
             .args(["/D", "/V:OFF", "/C"])
             .raw_arg(r#"mklink /J "%DC_WORKSPACE_LINK%" "%DC_WORKSPACE_TARGET%""#)
             .env("DC_WORKSPACE_LINK", link)

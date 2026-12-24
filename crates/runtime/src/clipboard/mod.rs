@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use crate::hidden_window::HideWindow as _;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +21,7 @@ impl ClipboardManager {
     pub fn read_text(&self) -> Result<String> {
         use std::process::Command;
         let output = Command::new("powershell")
+            .hide_window()
             .args(["-Command", "Get-Clipboard -Text"])
             .output()?;
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
@@ -36,6 +39,7 @@ impl ClipboardManager {
     pub fn write_text(&self, text: &str) -> Result<()> {
         use std::process::Command;
         Command::new("powershell")
+            .hide_window()
             .args(["-Command", &format!("Set-Clipboard -Value '{}'", text.replace("'", "''"))])
             .output()?;
         Ok(())

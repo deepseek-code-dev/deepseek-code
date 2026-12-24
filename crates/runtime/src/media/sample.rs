@@ -1,5 +1,6 @@
 //! Bounded, cancellable, shell-free decoders for snapshots and authorized local
 //! files. Never infer a playlist demuxer from untrusted input.
+use crate::hidden_window::HideWindow as _;
 use super::*;
 use std::{process::Stdio, time::Duration};
 use tokio::{
@@ -68,6 +69,7 @@ pub(super) struct Info {
 
 pub(super) async fn probe(path: &Path, mime: &str) -> Result<Info> {
     let mut cmd = Command::new("ffprobe");
+    cmd.hide_window();
     cmd.args([
         "-show_entries",
         "format=duration:stream=codec_type,avg_frame_rate:stream_disposition=attached_pic",
@@ -104,6 +106,7 @@ pub(super) async fn probe(path: &Path, mime: &str) -> Result<Info> {
 
 fn seek(path: &Path, mime: &str, start: f64) -> Command {
     let mut cmd = Command::new("ffmpeg");
+    cmd.hide_window();
     cmd.args(["-nostdin", "-threads", "1", "-ss", &format!("{start:.6}")]);
     input(&mut cmd, mime, path);
     cmd
@@ -111,6 +114,7 @@ fn seek(path: &Path, mime: &str, start: f64) -> Command {
 
 pub(super) fn video(path: &Path, mime: &str, start: f64, filter: &str) -> Command {
     let mut cmd = Command::new("ffmpeg");
+    cmd.hide_window();
     cmd.args([
         "-nostdin",
         "-hide_banner",
@@ -373,6 +377,7 @@ pub(super) async fn page(path: &Path, digest: &str, page: usize) -> Result<Vec<u
     if let Some(service) = crate::ocr::service() {
         let config = service.config();
         let mut cmd = Command::new(&config.worker);
+        cmd.hide_window();
         cmd.arg("--render-page").arg(path).arg(&number);
         if let Some(dll) = &config.pdfium_dll {
             cmd.arg(dll);
@@ -392,6 +397,7 @@ pub(super) async fn page(path: &Path, digest: &str, page: usize) -> Result<Vec<u
     #[cfg(unix)]
     {
         let mut cmd = Command::new("pdftoppm");
+        cmd.hide_window();
         cmd.args([
             "-f",
             &number,

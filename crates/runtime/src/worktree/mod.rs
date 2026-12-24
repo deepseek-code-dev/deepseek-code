@@ -1,3 +1,4 @@
+use crate::hidden_window::HideWindow as _;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -106,6 +107,7 @@ impl WorktreeManager {
         let root = git_path_text(&root);
         let args: Vec<String> = args.iter().map(|arg| git_path_text(arg).to_string()).collect();
         let output = Command::new("git")
+            .hide_window()
             .args(&args)
             .current_dir(root)
             .output()?;

@@ -1,3 +1,4 @@
+use crate::hidden_window::HideWindow as _;
 use crate::cache::FileCache;
 use anyhow::Result;
 use regex::Regex;
@@ -142,6 +143,7 @@ impl PrefetchEngine {
                 // "index.lock: File exists". Observation must never take an
                 // optional lock; the host's real safety checks are unchanged.
                 let output = std::process::Command::new("git")
+                    .hide_window()
                     .args(["status", "--porcelain"])
                     .current_dir(cwd)
                     .env("GIT_OPTIONAL_LOCKS", "0")

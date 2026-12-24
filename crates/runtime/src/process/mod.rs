@@ -1,3 +1,4 @@
+use crate::hidden_window::HideWindow as _;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -88,6 +89,7 @@ impl ProcessManager {
         };
 
         let mut cmd = Command::new(shell);
+        cmd.hide_window();
         cmd.arg(arg).arg(command);
         cmd.current_dir(cwd);
         cmd.stdout(std::process::Stdio::piped());
@@ -160,6 +162,7 @@ impl ProcessManager {
         #[cfg(windows)]
         {
             Command::new("taskkill")
+                .hide_window()
                 .args(["/F", "/PID", &pid.to_string()])
                 .output()
                 .await?;

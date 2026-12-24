@@ -1,5 +1,7 @@
 pub mod management;
 
+#[cfg(windows)]
+use crate::hidden_window::HideWindow as _;
 use crate::db::session_store::Schedules;
 use crate::db::task_repo::ScheduledTaskRow;
 use anyhow::Result;
@@ -303,6 +305,7 @@ impl ScheduledTaskScheduler {
 
         #[cfg(target_os = "windows")]
         let output = tokio::process::Command::new("cmd")
+            .hide_window()
             .args(["/C", &command])
             .output()
             .await;

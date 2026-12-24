@@ -1,3 +1,4 @@
+use crate::hidden_window::HideWindow as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -168,6 +169,7 @@ impl CodeSandbox {
                     #[cfg(windows)]
                     {
                         let _ = std::process::Command::new("taskkill")
+                            .hide_window()
                             .args(["/F", "/T", "/PID", &pid_val.to_string()])
                             .output();
                     }
@@ -206,6 +208,7 @@ impl CodeSandbox {
         }
 
         let mut cmd = tokio::process::Command::new("python");
+        cmd.hide_window();
         cmd.arg(&script_path);
         if let Some(env_vars) = env {
             for (key, value) in env_vars {
@@ -261,6 +264,7 @@ impl CodeSandbox {
         }
 
         let mut cmd = tokio::process::Command::new("node");
+        cmd.hide_window();
         cmd.arg(&script_path);
         if let Some(env_vars) = env {
             for (key, value) in env_vars {
@@ -303,6 +307,7 @@ impl CodeSandbox {
         let start_time = std::time::Instant::now();
 
         let mut cmd = tokio::process::Command::new("bash");
+        cmd.hide_window();
         cmd.arg("-c").arg(code);
         if let Some(env_vars) = env {
             for (key, value) in env_vars {
@@ -344,6 +349,7 @@ impl CodeSandbox {
         let start_time = std::time::Instant::now();
 
         let mut cmd = tokio::process::Command::new("powershell");
+        cmd.hide_window();
         cmd.arg("-Command").arg(code);
         if let Some(env_vars) = env {
             for (key, value) in env_vars {
@@ -400,6 +406,7 @@ impl CodeSandbox {
         }
 
         let mut compile_cmd = tokio::process::Command::new("rustc");
+        compile_cmd.hide_window();
         compile_cmd.arg(&source_path).arg("-o").arg(&exe_path);
         compile_cmd.stdout(std::process::Stdio::piped());
         compile_cmd.stderr(std::process::Stdio::piped());
@@ -428,6 +435,7 @@ impl CodeSandbox {
                 }
 
                 let mut run_cmd = tokio::process::Command::new(&exe_path);
+                run_cmd.hide_window();
                 if let Some(env_vars) = env {
                     for (key, value) in env_vars {
                         run_cmd.env(key, value);
@@ -500,6 +508,7 @@ impl CodeSandbox {
         }
 
         let mut cmd = tokio::process::Command::new("go");
+        cmd.hide_window();
         cmd.arg("run").arg(&source_path);
         if let Some(env_vars) = env {
             for (key, value) in env_vars {

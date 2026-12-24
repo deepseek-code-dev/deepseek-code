@@ -2,6 +2,7 @@
 //! starts. It is taken once per session and reused for every later request,
 //! so the prompt prefix stays stable for caching. A workspace that is not a
 //! repository reports its immediate subdirectory repositories instead.
+use crate::hidden_window::HideWindow as _;
 use std::path::Path;
 
 const MAX_STATUS_CHARS: usize = 2000;
@@ -15,7 +16,7 @@ const MAX_SUBDIR_REPOS: usize = 8;
 const MAX_SNAPSHOT_CHARS: usize = 8000;
 
 fn git(cwd: &Path, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new("git").arg("--no-optional-locks").args(args).current_dir(cwd).stdin(std::process::Stdio::null()).output().ok()?;
+    let output = std::process::Command::new("git").hide_window().arg("--no-optional-locks").args(args).current_dir(cwd).stdin(std::process::Stdio::null()).output().ok()?;
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim_end().to_owned())
 }
 

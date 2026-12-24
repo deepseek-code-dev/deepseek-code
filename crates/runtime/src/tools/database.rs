@@ -1,6 +1,7 @@
 //! On-demand native database tools (`MySQL`, `Postgres`, `SQLite`) backed by a
 //! local SQLite connection profile store (`<data_dir>/data/connections.sqlite`).
 
+use crate::hidden_window::HideWindow as _;
 use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::{params, types::ValueRef, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -566,6 +567,7 @@ async fn execute_mysql_with_store(store_path: &Path, input: Value) -> Result<Val
                 .or(profile.database_name.as_deref());
 
             let mut cmd = Command::new(&bin);
+            cmd.hide_window();
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -711,6 +713,7 @@ async fn execute_postgres_with_store(store_path: &Path, input: Value) -> Result<
                 .or(profile.database_name.as_deref());
 
             let mut cmd = Command::new(&bin);
+            cmd.hide_window();
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())

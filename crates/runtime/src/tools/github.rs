@@ -14,6 +14,7 @@
 //! accepted, and only a follow-up read that *shows* the merge is reported as
 //! merged: gh exits 0 for an enqueued or auto-merge too.
 
+use crate::hidden_window::HideWindow as _;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
@@ -414,6 +415,7 @@ async fn run_gh(
     timeout: Duration,
 ) -> Result<Value> {
     let mut command = tokio::process::Command::new(program);
+    command.hide_window();
     command
         .args(args)
         .current_dir(cwd)

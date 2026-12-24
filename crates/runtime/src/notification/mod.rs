@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use crate::hidden_window::HideWindow as _;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +33,7 @@ impl NotificationManager {
         );
 
         Command::new("powershell")
+            .hide_window()
             .args(["-WindowStyle", "Hidden", "-Command", &script])
             .spawn()?;
 
