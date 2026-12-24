@@ -7,10 +7,15 @@ export function pageBefore(visited: string[], index: number): number {
   return -1;
 }
 
-/** On phones the settings are a list, a page, and for providers one entry: the address one level up, or null. */
+/**
+ * On phones the settings are a list, a page, and below it one provider, or a section of
+ * Customize and one of its entries: the address one level up, or null.
+ */
 export function settingsParent(pathname: string, search: string): string | null {
+  if (pathname !== '/settings' && pathname !== '/customize') return null;
   const params = new URLSearchParams(search);
-  const tab = params.get('tab');
-  if (pathname !== '/settings' || !tab) return null;
-  return params.get('provider') ? `/settings?tab=${tab}` : '/settings';
+  const deepest = ['item', 'section', 'provider', 'tab'].find(level => params.get(level));
+  if (!deepest) return null;
+  params.delete(deepest);
+  return `${pathname}${params.size ? `?${params}` : ''}`;
 }

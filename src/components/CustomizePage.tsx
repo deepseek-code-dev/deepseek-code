@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import PageTitle from './PageTitle';
 import Switch from './ui/Switch';
 import { useNarrowScreen } from '../hooks/useNarrowScreen';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft, Plus, Search, Trash2, Sparkles, LayoutGrid, FileText,
   ChevronRight, ChevronDown, Folder, File, Info, Eye, Code,
@@ -171,14 +171,34 @@ const FileTreeNode: React.FC<FileTreeNodeProps> = ({
   );
 };
 
+type CustomizeTab = 'overview' | 'skills' | 'mcp' | 'connectors' | 'plugins' | 'prompts' | 'tools';
+const CUSTOMIZE_TABS: string[] = ['skills', 'mcp', 'connectors', 'plugins', 'prompts', 'tools'];
+
 const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWithDeepSeek?: () => void; embedded?: boolean }) => {
   const { t } = useI18n();
   const navigate = useNavigate();
-  const [tab, setTab] = useState<'overview' | 'skills' | 'mcp' | 'connectors' | 'plugins' | 'prompts' | 'tools'>('overview');
+  const [openedTab, setTab] = useState<CustomizeTab>('overview');
   const narrow = useNarrowScreen();
-  // The list beside a skill or connector. On phones it and the detail take turns.
-  const [listOpen, setListOpen] = useState(true);
-  const openTab = (next: typeof tab) => { setTab(next); setListOpen(true); };
+  // Phones show one level at a time: the overview, a section, one of its entries. The address
+  // names the level, so the back button of the title bar goes up by one.
+  const [params, setParams] = useSearchParams();
+  const section = params.get('section') ?? '';
+  const item = narrow ? params.get('item') : null;
+  const tab = !narrow ? openedTab : CUSTOMIZE_TABS.includes(section) ? section as CustomizeTab : 'overview';
+  const openLevel = (nextSection: CustomizeTab, nextItem?: string) => setParams(current => {
+    const next = new URLSearchParams(current);
+    next.set('section', nextSection);
+    if (nextItem) next.set('item', nextItem); else next.delete('item');
+    return next;
+  });
+  // Wide windows show the list of skills or connectors beside the entry, and can close it.
+  const [listVisible, setListVisible] = useState(true);
+  const listOpen = narrow ? !item : listVisible;
+  const openTab = (next: CustomizeTab) => {
+    if (narrow) return openLevel(next);
+    setTab(next);
+    setListVisible(true);
+  };
   const [examples, setExamples] = useState<Skill[]>([]);
   const [mySkills, setMySkills] = useState<Skill[]>([]);
   const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
@@ -292,7 +312,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
   };
 
   const selectSkill = async (id: string) => {
-    if (narrow) setListOpen(false);
+    if (narrow && item !== id) openLevel('skills', id);
     const request = ++selectionRequest.current;
     setSkillError('');
     setCreating(false);
@@ -353,6 +373,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
       setMySkills(prev => [s, ...prev]);
       setCreating(false);
       setSelectedSkillId(s.id);
+      if (narrow) openLevel('skills', s.id);
       setDetail(s);
       setEditContent(s.content || '');
     } catch (e) { setSkillError(String(e)); }
@@ -383,7 +404,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
   };
 
   const startCreate = () => {
-    if (narrow) setListOpen(false);
+    if (narrow && item !== 'new') openLevel('skills', 'new');
     ++selectionRequest.current;
     setSkillError('');
     setEditing(false);
@@ -423,16 +444,20 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
     }
   };
 
-  const selectFile = (name: string) => { setSelectedFile(name); if (narrow) setListOpen(false); };
-  const selectConnector = (id: typeof selectedConnector) => { setSelectedConnector(id); if (narrow) setListOpen(false); };
+  const selectFileOf = (id: string) => { setSelectedSkillId(id); if (narrow) openLevel('skills', id); };
+  const selectConnector = (id: typeof selectedConnector) => { setSelectedConnector(id); if (narrow) openLevel('connectors', id); };
+  useEffect(() => {
+    if (!narrow) return;
+    if (tab === 'connectors' && (item === 'github' || item === 'gdrive')) setSelectedConnector(item);
+    if (tab !== 'skills') return;
+    if (!item) { setCreating(false); setEditing(false); }
+    else if (item === 'new') { if (!creating) startCreate(); }
+    // The address can name a skill that is not open yet, for example after a reload.
+    else if (item !== selectedSkillId) void selectSkill(item);
+  }, [narrow, tab, item]);
   const hasList = tab === 'skills' || tab === 'connectors';
   const listColumn = narrow ? 'w-full flex-1' : 'w-[220px] 2xl:w-[300px] border-r';
   const entryLabel = entries.find(item => item.id === tab)?.label;
-  const goBack = () => {
-    if (tab === 'overview') navigate(-1);
-    else if (narrow && hasList && !listOpen) { setListOpen(true); setCreating(false); setEditing(false); }
-    else openTab('overview');
-  };
 
   const q = search.toLowerCase();
   const filteredExamples = examples.filter(s => s.name.toLowerCase().includes(q));
@@ -442,18 +467,17 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
     <div className={`h-full min-h-0 w-full overflow-hidden bg-deepseek-bg text-deepseek-text font-sans ${narrow ? 'flex flex-col' : embedded ? 'grid grid-cols-[auto_minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)]' : 'flex'}`}>
 
       {/* In Settings, keep the section switcher above the list and detail panes. */}
-      <div className={narrow ? `flex-shrink-0 ${tab === 'overview' ? '' : 'border-b border-deepseek-border px-2'}` : embedded ? 'col-span-full min-w-0 border-b border-deepseek-border px-4 pt-6 md:px-8 md:pt-8' : 'w-[160px] xl:w-[200px] 2xl:w-[240px] border-r border-deepseek-border flex flex-col pt-4 pb-4 flex-shrink-0 bg-deepseek-bg'}>
-        {narrow && <PageTitle as="h2">{entryLabel ?? t('customize.title')}</PageTitle>}
-        {!(narrow && tab === 'overview') && <div className={narrow ? '' : embedded ? 'mb-3' : 'px-4 mb-6'}>
+      {narrow ? <PageTitle as="h2">{entryLabel ?? t('customize.title')}</PageTitle> : <div className={embedded ? 'col-span-full min-w-0 border-b border-deepseek-border px-4 pt-6 md:px-8 md:pt-8' : 'w-[160px] xl:w-[200px] 2xl:w-[240px] border-r border-deepseek-border flex flex-col pt-4 pb-4 flex-shrink-0 bg-deepseek-bg'}>
+        <div className={embedded ? 'mb-3' : 'px-4 mb-6'}>
           {embedded && tab === 'overview' ? <PageTitle as="h2">{t('customize.title')}</PageTitle> : (
-            <button onClick={goBack}
-              className={`flex items-center gap-2 text-deepseek-text font-medium hover:text-deepseek-text/80 transition-colors ${narrow ? 'px-2' : ''}`}>
+            <button onClick={() => tab === 'overview' ? navigate(-1) : setTab('overview')}
+              className="flex items-center gap-2 text-deepseek-text font-medium hover:text-deepseek-text/80 transition-colors">
               <ArrowLeft size={20} />
-              <span className={narrow ? 'text-[15px]' : 'text-lg font-semibold'}>{narrow && hasList && !listOpen ? entryLabel : t('customize.title')}</span>
+              <span className="text-lg font-semibold">{t('customize.title')}</span>
             </button>
           )}
-        </div>}
-        {!narrow && <nav aria-label={t('customize.title')} className={embedded ? 'flex gap-1 overflow-x-auto pb-2' : 'flex-1 px-2 space-y-1 overflow-y-auto'}>
+        </div>
+        <nav aria-label={t('customize.title')} className={embedded ? 'flex gap-1 overflow-x-auto pb-2' : 'flex-1 px-2 space-y-1 overflow-y-auto'}>
           {entries.map(item => (
             <button key={item.id} aria-current={tab === item.id ? 'page' : undefined} onClick={() => openTab(item.id)}
               className={`${embedded ? 'shrink-0 gap-2 text-[13px]' : 'w-full gap-3 text-[15px]'} flex items-center px-3 py-2 font-medium rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${tab === item.id ? 'bg-deepseek-hover text-deepseek-text' : 'text-deepseek-text hover:bg-deepseek-hover'}`}>
@@ -461,15 +485,15 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
               {item.label}
             </button>
           ))}
-        </nav>}
-      </div>
+        </nav>
+      </div>}
 
       {/* 2. Middle Column: Skills List or Connectors List */}
       {!listOpen ? null : tab === 'skills' ? (
         <div className={`${listColumn} min-h-0 border-deepseek-border flex flex-col flex-shrink-0 bg-deepseek-bg`}>
           {/* Header */}
-          <div className="h-14 px-4 flex items-center justify-between border-b border-deepseek-border">
-            <span className="font-semibold text-deepseek-text">{t('customize.skills')}</span>
+          <div className="h-14 px-4 flex items-center justify-between border-b border-deepseek-border max-md:h-11 max-md:justify-end max-md:border-0">
+            {!narrow && <span className="font-semibold text-deepseek-text">{t('customize.skills')}</span>}
             <div className="flex items-center gap-2 relative">
               <button
                 aria-label={t('customize.filterSkills')}
@@ -506,7 +530,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
                   </>
                 )}
               </div>
-              {!narrow && <button aria-label={t('shell.collapseSidebar')} title={t('shell.collapseSidebar')} onClick={() => setListOpen(false)}
+              {!narrow && <button aria-label={t('shell.collapseSidebar')} title={t('shell.collapseSidebar')} onClick={() => setListVisible(false)}
                 className="p-1.5 rounded-md hover:bg-deepseek-hover text-deepseek-textSecondary hover:text-deepseek-text transition-colors">
                 <PanelLeftClose size={20} />
               </button>}
@@ -551,8 +575,8 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
                         detail={detail}
                         selectSkill={selectSkill}
                         selectedFile={selectedFile}
-                        setSelectedFile={selectFile}
-                        setSelectedSkillId={setSelectedSkillId}
+                        setSelectedFile={setSelectedFile}
+                        setSelectedSkillId={selectFileOf}
                         loadFileContent={loadFileContent}
                         t={t}
                       />
@@ -587,8 +611,8 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
                             detail={detail}
                             selectSkill={selectSkill}
                             selectedFile={selectedFile}
-                            setSelectedFile={selectFile}
-                            setSelectedSkillId={setSelectedSkillId}
+                            setSelectedFile={setSelectedFile}
+                            setSelectedSkillId={selectFileOf}
                             loadFileContent={loadFileContent}
                             t={t}
                           />
@@ -610,13 +634,13 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
         </div>
       ) : tab === 'connectors' ? (
         <div className={`${listColumn} min-h-0 border-deepseek-border flex flex-col flex-shrink-0 bg-deepseek-bg`}>
-          <div className="h-14 px-4 flex items-center justify-between border-b border-deepseek-border">
+          {!narrow && <div className="h-14 px-4 flex items-center justify-between border-b border-deepseek-border">
             <span className="font-semibold text-deepseek-text">{t('customize.connectors')}</span>
-              {!narrow && <button aria-label={t('shell.collapseSidebar')} title={t('shell.collapseSidebar')} onClick={() => setListOpen(false)}
-                className="p-1.5 rounded-md hover:bg-deepseek-hover text-deepseek-textSecondary hover:text-deepseek-text transition-colors">
-                <PanelLeftClose size={20} />
-              </button>}
-          </div>
+            <button aria-label={t('shell.collapseSidebar')} title={t('shell.collapseSidebar')} onClick={() => setListVisible(false)}
+              className="p-1.5 rounded-md hover:bg-deepseek-hover text-deepseek-textSecondary hover:text-deepseek-text transition-colors">
+              <PanelLeftClose size={20} />
+            </button>
+          </div>}
           <div className="flex-1 overflow-y-auto pt-4 px-2">
             {githubConnected && (
               <div className="mb-2">
@@ -671,7 +695,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
       {/* 3. Right Column: Detail / Create / Overview */}
       {!(narrow && hasList && listOpen) && <div className={`${hasList && !listOpen ? 'col-span-full' : 'col-start-2'} flex-1 flex flex-col min-w-0 min-h-0`}>
         {!narrow && hasList && !listOpen && <div className="flex h-14 shrink-0 items-center gap-2 border-b border-deepseek-border px-4">
-          <button aria-label={t('shell.expandSidebar')} title={t('shell.expandSidebar')} onClick={() => setListOpen(true)}
+          <button aria-label={t('shell.expandSidebar')} title={t('shell.expandSidebar')} onClick={() => setListVisible(true)}
             className="p-1.5 rounded-md hover:bg-deepseek-hover text-deepseek-textSecondary hover:text-deepseek-text transition-colors">
             <PanelLeftOpen size={20} />
           </button>
@@ -809,7 +833,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
                   className="px-4 py-2 rounded-lg bg-blue-600 text-white font-medium hover:bg-blue-700 disabled:opacity-50 transition-colors">
                   {saving ? t('common.loading') : t(editing ? 'customize.save' : 'customize.createSkillBtn')}
                 </button>
-                <button onClick={() => { if (creating) setListOpen(true); setCreating(false); setEditing(false); }}
+                <button onClick={() => { if (narrow && creating) openLevel('skills'); setCreating(false); setEditing(false); }}
                   className="px-4 py-2 rounded-lg border border-deepseek-border text-deepseek-text hover:bg-deepseek-hover transition-colors">
                   {t('customize.cancel')}
                 </button>

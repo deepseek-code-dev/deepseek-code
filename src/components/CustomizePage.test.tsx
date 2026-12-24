@@ -1,5 +1,5 @@
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import CustomizePage from './CustomizePage';
 import * as api from '../api';
@@ -71,9 +71,23 @@ describe('Customize management', () => {
     vi.mocked(api.toggleSkill).mockResolvedValue({} as never);
     await act(async () => fireEvent.click(screen.getByRole('switch', { name: en.customize.enable })));
     expect(api.toggleSkill).toHaveBeenCalledWith('skill_1', true);
-    fireEvent.click(screen.getByRole('button', { name: 'Skills' }));
-    expect(screen.getByLabelText(en.customize.createNewSkills)).toBeInTheDocument();
-    expect(screen.queryByText('Actual instructions')).not.toBeInTheDocument();
+  });
+
+  it('opens the level a phone address names and starts a new skill as its own page', async ({ onTestFinished }) => {
+    vi.stubGlobal('matchMedia', (query: string) => ({ matches: query.includes('767px'), addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    const Address = () => <output>{useLocation().search}</output>;
+    await act(async () => { render(<MemoryRouter initialEntries={['/settings?tab=customize&section=skills&item=skill_1']}><CustomizePage embedded /><Address /></MemoryRouter>); });
+    expect(await screen.findByText('Actual instructions')).toBeInTheDocument();
+    cleanup();
+    await act(async () => { render(<MemoryRouter initialEntries={['/settings?tab=customize&section=skills']}><CustomizePage embedded /><Address /></MemoryRouter>); });
+    fireEvent.click(screen.getByLabelText(en.customize.createNewSkills));
+    fireEvent.click(screen.getByText(en.customize.writeSkillInstructions));
+    expect(screen.getByRole('status')).toHaveTextContent('?tab=customize&section=skills&item=new');
+    expect(screen.getByLabelText(en.customize.name)).toBeInTheDocument();
+    fireEvent.click(screen.getByText(en.customize.cancel));
+    expect(screen.getByRole('status')).toHaveTextContent('?tab=customize&section=skills');
+    expect(screen.getByText('review')).toBeInTheDocument();
   });
 
   it('previews a selected Markdown skill in the editable create form before saving', async () => {
