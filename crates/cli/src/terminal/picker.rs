@@ -162,6 +162,11 @@ impl PickerState {
                 self.selected = 0;
                 PickerStep::Continue
             }
+            KeyCode::Char('u') if picker.search && control => {
+                self.query.clear();
+                self.selected = 0;
+                PickerStep::Continue
+            }
             KeyCode::Char(ch) if picker.search && !control => {
                 self.query.push(ch);
                 self.selected = 0;
@@ -216,6 +221,48 @@ pub(super) fn is_panel_command(command: &str) -> bool {
     matches!(command, "/tasks" | "/mcp" | "/model" | "/hooks" | "/permissions" | "/rewind" | "/messages" | "/persistent")
 }
 
+/// `None` outside a [`Group`], else whether the group is on the alternate screen.
+static GROUP: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+
+fn group() -> std::sync::MutexGuard<'static, Option<bool>> {
+    GROUP.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Menus that lead to each other. They stay on one alternate screen; without
+/// this each step would leave it and enter it again, flashing the conversation.
+pub(crate) struct Group;
+
+impl Group {
+    pub(crate) fn enter() -> Self {
+        group().get_or_insert(false);
+        Self
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        let _ = leave_group_screen();
+        *group() = None;
+    }
+}
+
+/// Goes back to the conversation, for output that belongs there.
+pub(super) fn leave_group_screen() -> io::Result<()> {
+    if let Some(alternate) = group().as_mut() {
+        if std::mem::take(alternate) {
+            crossterm::execute!(
+                crate::terminal_output::stderr(),
+                terminal::LeaveAlternateScreen
+            )?;
+        }
+        crossterm::execute!(
+            crate::terminal_output::stderr(),
+            terminal::EndSynchronizedUpdate
+        )?;
+    }
+    Ok(())
+}
+
 /// Restore the caller's terminal mode even when a picker fails or is cancelled.
 pub(crate) struct PickerMode {
     raw: bool,
@@ -233,13 +280,20 @@ impl PickerMode {
             raw: restore,
             alternate: false,
         };
-        if super::scrollback::Scrollback::inline_panel() && !super::screen_mode::is_fullscreen() {
+        let mut group = group();
+        if *group != Some(true)
+            && super::scrollback::Scrollback::inline_panel()
+            && !super::screen_mode::is_fullscreen()
+        {
             crossterm::execute!(
                 crate::terminal_output::stderr(),
                 terminal::EnterAlternateScreen,
                 crossterm::cursor::MoveTo(0, 0)
             )?;
-            mode.alternate = true;
+            match group.as_mut() {
+                Some(alternate) => *alternate = true,
+                None => mode.alternate = true,
+            }
         }
         Ok(mode)
     }
@@ -267,19 +321,139 @@ fn with_raw<T>(run: impl FnOnce(&mut dyn FnMut() -> io::Result<Option<Event>>) -
     let mut mode = PickerMode::enter()?;
     let mut reader = super::paste_input::Reader::new()?;
     let result = run(&mut || reader.next(std::time::Duration::from_millis(100)));
-    // A picker returns on key-down. Give the terminal time to deliver the
-    // matching key-up, then discard it: a half-arrived escape sequence read
-    // by the next picker looks like a bare Esc and closes the panel.
+    discard(&mut reader);
+    drop(reader);
+    mode.restore()?;
+    result
+}
+
+/// A picker returns on key-down. Give the terminal time to deliver the
+/// matching key-up, which [`discard`] then removes: a half-arrived escape
+/// sequence read by the next picker looks like a bare Esc and closes the panel.
+fn settle() {
     std::thread::sleep(std::time::Duration::from_millis(40));
+}
+
+/// Settles while the frame is still shown, so that what follows replaces it at
+/// once instead of after a blank pause. In a [`Group`] the terminal also holds
+/// the old picture until the next menu is drawn or the group ends.
+fn finish(screen: &mut Screen) -> io::Result<()> {
+    settle();
+    if group().is_some() {
+        crossterm::execute!(
+            crate::terminal_output::stderr(),
+            terminal::BeginSynchronizedUpdate
+        )?;
+    }
+    screen.suspend()
+}
+
+fn discard(reader: &mut super::paste_input::Reader) {
     for _ in 0..64 {
         match reader.next(std::time::Duration::ZERO) {
             Ok(Some(_)) => continue,
             _ => break,
         }
     }
-    drop(reader);
-    mode.restore()?;
-    result
+}
+
+/// Lists that follow each other in one place, such as the folders of a host.
+/// The frame stays on screen, at one height, while the next list is loaded, so
+/// only the rows that differ are written and nothing blinks or moves.
+pub(crate) struct Browser {
+    screen: Screen,
+    /// The frame on screen, with its cursor.
+    shown: (Vec<DisplayLine>, usize, usize),
+    reader: super::paste_input::Reader,
+    _mode: PickerMode,
+}
+
+impl Browser {
+    /// Eight entries, two of them with a second line, the heading, the search
+    /// box and the hint.
+    const HEIGHT: usize = 16;
+
+    pub(crate) fn enter() -> io::Result<Self> {
+        let mode = PickerMode::enter()?;
+        Ok(Self {
+            screen: Screen::default(),
+            shown: Default::default(),
+            reader: super::paste_input::Reader::new()?,
+            _mode: mode,
+        })
+    }
+
+    /// The chosen entry's index, or None after Esc or Ctrl+C.
+    pub(crate) fn pick(&mut self, picker: &Picker<'_>) -> io::Result<Option<usize>> {
+        let mut state = PickerState {
+            selected: picker.selected,
+            query: String::new(),
+        };
+        loop {
+            let (cols, rows) = crate::terminal::size();
+            self.shown = picker.steady_lines(&state, cols as usize, rows as usize, Self::HEIGHT);
+            self.screen
+                .draw(&self.shown.0, self.shown.1, self.shown.2)?;
+            match self.reader.next(std::time::Duration::from_millis(100))? {
+                Some(Event::Key(key)) if key.kind != KeyEventKind::Release => {
+                    match state.handle_key(picker, key) {
+                        PickerStep::Continue => {}
+                        PickerStep::Chosen(index) => return Ok(Some(index)),
+                        PickerStep::Cancel => return Ok(None),
+                    }
+                }
+                Some(Event::Paste(text)) if picker.search => {
+                    state
+                        .query
+                        .extend(text.chars().filter(|ch| !matches!(ch, '\r' | '\n')));
+                    state.selected = 0;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Runs `work` with the last list on screen, and names it in the hint once
+    /// it takes noticeable time. None after Esc or Ctrl+C.
+    pub(crate) async fn wait<T>(
+        &mut self,
+        what: &str,
+        work: impl std::future::Future<Output = T>,
+    ) -> io::Result<Option<T>> {
+        const TICK: std::time::Duration = std::time::Duration::from_millis(50);
+        tokio::pin!(work);
+        let mut ticks = 0;
+        loop {
+            tokio::select! {
+                done = &mut work => return Ok(Some(done)),
+                _ = tokio::time::sleep(TICK) => ticks += 1,
+            }
+            while let Some(event) = self.reader.next(std::time::Duration::ZERO)? {
+                let Event::Key(key) = event else { continue };
+                let control = key.modifiers.contains(KeyModifiers::CONTROL);
+                let cancels = key.code == KeyCode::Esc || control && key.code == KeyCode::Char('c');
+                if cancels && key.kind != KeyEventKind::Release {
+                    return Ok(None);
+                }
+            }
+            if ticks == 4 {
+                let width = usize::from(crate::terminal::size().0).saturating_sub(1);
+                if let Some(hint) = self.shown.0.last_mut() {
+                    let text = format!(" {what} \u{b7} Esc to cancel");
+                    *hint = (clipped(&text, width), TextStyle::Muted);
+                    self.screen
+                        .draw(&self.shown.0, self.shown.1, self.shown.2)?;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        let _ = finish(&mut self.screen);
+        discard(&mut self.reader);
+    }
 }
 
 impl Picker<'_> {
@@ -378,6 +552,26 @@ impl Picker<'_> {
             let mut screen = Screen::default();
             self.drive_keys_with_search(keys, false, &mut screen, next, false, initial_query, fallback, &[])
         })
+    }
+
+    /// The frame and cursor with blank rows above the hint, so that lists of
+    /// different lengths are equally high.
+    fn steady_lines(
+        &self,
+        state: &PickerState,
+        width: usize,
+        rows: usize,
+        height: usize,
+    ) -> (Vec<DisplayLine>, usize, usize) {
+        let shown = self.matching(&state.query);
+        let selected = state.selected.min(shown.len().saturating_sub(1));
+        let (mut lines, row, col) =
+            self.lines_with_cursor(&shown, selected, &state.query, width, rows, false, None);
+        let hints = wrap_hint(self.hint, width.saturating_sub(1).max(20)).len();
+        let at = lines.len().saturating_sub(hints);
+        let blank = height.min(rows).saturating_sub(lines.len());
+        lines.splice(at..at, vec![(String::new(), TextStyle::Plain); blank]);
+        (lines, row, col)
     }
 
     fn drive(&self, next_event: &mut dyn FnMut() -> io::Result<Option<Event>>) -> io::Result<Option<usize>> {
@@ -504,8 +698,11 @@ impl Picker<'_> {
             if let Some(extra) = extra.filter(|extra| keys.contains(extra)) {
                 // A picker-owned alternate screen disappears on return, so the
                 // next effort/tab selection must draw a fresh frame.
-                if !keep_frame_on_key || super::scrollback::Scrollback::inline_panel() {
-                    screen.suspend()?;
+                let own_screen = super::scrollback::Scrollback::inline_panel() && group().is_none();
+                if !keep_frame_on_key || own_screen {
+                    finish(screen)?;
+                } else {
+                    settle();
                 }
                 return Ok(SearchPicked::Key(extra, shown.get(selected).copied()));
             }
@@ -514,10 +711,10 @@ impl Picker<'_> {
                 KeyCode::Char('c') if control => break,
                 KeyCode::Enter => {
                     if let Some(index) = shown.get(selected) {
-                        screen.suspend()?;
+                        finish(screen)?;
                         return Ok(SearchPicked::Entry(*index));
                     } else if self.search && fallback.is_some() && !query.trim().is_empty() {
-                        screen.suspend()?;
+                        finish(screen)?;
                         return Ok(SearchPicked::EmptyAction(query.trim().to_owned()));
                     }
                 }
@@ -528,7 +725,7 @@ impl Picker<'_> {
                 // In a numbered list, as in the reference CLI, a digit picks its option.
                 KeyCode::Char(ch) if !self.search && !control && ch.is_ascii_digit() => {
                     if let Some(index) = shown.iter().find(|index| self.entries[**index].title.starts_with(&format!("{ch}. "))) {
-                        screen.suspend()?;
+                        finish(screen)?;
                         return Ok(SearchPicked::Entry(*index));
                     }
                 }
@@ -547,7 +744,7 @@ impl Picker<'_> {
                 _ => {}
             }
         }
-        screen.suspend()?;
+        finish(screen)?;
         Ok(SearchPicked::Cancel)
     }
 
@@ -821,6 +1018,7 @@ impl TablePicker<'_> {
                 _ => None,
             };
             if let Some(extra) = extra.filter(|extra| keys.contains(extra)) {
+                settle();
                 return Ok(Picked::Key(extra, shown.get(selected).copied()));
             }
             match key.code {
@@ -828,7 +1026,8 @@ impl TablePicker<'_> {
                 KeyCode::Char('c') if control => break,
                 KeyCode::Enter => {
                     if let Some(index) = shown.get(selected) {
-                        screen.suspend()?;
+                        // The caller's frame stays: most rows change in place.
+                        settle();
                         return Ok(Picked::Entry(*index));
                     }
                 }
@@ -855,7 +1054,7 @@ impl TablePicker<'_> {
                 _ => {}
             }
         }
-        screen.suspend()?;
+        finish(screen)?;
         Ok(Picked::Cancel)
     }
 
@@ -1235,7 +1434,7 @@ fn edit_text(heading: &str, initial: &str, next_event: &mut dyn FnMut() -> io::R
             _ => {}
         }
     };
-    screen.suspend()?;
+    finish(&mut screen)?;
     Ok(result)
 }
 
@@ -1387,7 +1586,10 @@ fn show_details(
             _ => {}
         }
     };
-    screen.suspend()?;
+    // The next tab or range draws over a frame that starts at the top.
+    if !(from_top && result.is_some()) {
+        screen.suspend()?;
+    }
     Ok(result)
 }
 
@@ -1468,6 +1670,33 @@ mod tests {
             .iter()
             .map(|title| Entry { title: title.to_string(), detail: "1 minute ago".into() })
             .collect()
+    }
+
+    #[test]
+    fn a_browsed_list_keeps_its_height_and_the_place_of_its_hint() {
+        let entries = entries();
+        let frame = |count: usize| {
+            let picker = Picker {
+                heading: "box: choose a folder",
+                subtitle: Some("/srv"),
+                entries: &entries[..count],
+                search: true,
+                hint: "Enter to select",
+                selected: 0,
+            };
+            let state = PickerState {
+                selected: 0,
+                query: String::new(),
+            };
+            picker.steady_lines(&state, 80, 24, Browser::HEIGHT).0
+        };
+        let (short, long) = (frame(1), frame(3));
+        assert_eq!(
+            (short.len(), long.len()),
+            (Browser::HEIGHT, Browser::HEIGHT)
+        );
+        assert_eq!(short.last(), long.last());
+        assert!(short.last().unwrap().0.contains("Enter to select"));
     }
 
     #[test]

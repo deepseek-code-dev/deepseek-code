@@ -377,6 +377,17 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions prompt_submit_st
 
 **前台 Brush 更新 Todos**（进程内和沙箱子进程）：原生 `TodoWrite` 建立清单后，用 Bash 执行 `dc-todo-write --completed A --in-progress B`，活动行与本轮页脚应保留两项。下一轮执行 `true && dc-todo-write --completed A --completed B`，确认活动行与本轮页脚均不再显示清单。`--resume` 后第一轮仍显示当时的两项，第二轮不再显示。另验写入后执行 `false` 仍反映已提交的写入，而只打印 `No todos.` 或写入参数无效不能清空未完成项。
 
+### A3a. 菜单和列表切换时不清屏
+
+自动化：`cargo test --locked -p deepseek-code-cli --test terminal_pty menu_screen` 检查连续的菜单只进入一次备用屏；`terminal_pty remote_interrupt::opening_a_folder` 检查 `dcl --ssh` 进入目录时不清屏、不滚动。修改 `terminal/picker.rs` 或在菜单循环里新增选择器后运行。
+
+人工检查（慢速 SSH 终端最明显）：
+
+1. `/permissions`、`/hooks`、`/mcp`、`/model`、`/messages`、`/rewind` 中切换标签、进入下一级、返回：画面直接变成下一个，不闪出对话内容，也没有空白停顿。退出后对话和输入框位置不变。
+2. 在 `/permissions` 输入一条无效规则：错误显示在对话区，菜单随后继续可用。
+3. `/config` 打开模型、搜索、Shell 等子选择器再返回，外层面板完整。
+4. `/rewind` 恢复对话、切换会话、改 `/config color-scheme` 后，屏幕一次换成新内容；`/rewind` 不清除终端里更早的滚动历史。
+
 ### A4. 斜杠补全菜单输入不闪烁、不残留
 
 修改 `crates/cli/src/terminal/editor.rs` 的 `CommandOverlay` 或空闲输入事件循环后执行：

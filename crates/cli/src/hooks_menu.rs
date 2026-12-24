@@ -56,6 +56,7 @@ pub fn run(hooks: &[ActiveHook]) -> Result<()> {
         format!("{} hook{}", hooks.len(), if hooks.len() == 1 { "" } else { "s" })
     };
     let subtitle = format!("{total} \u{b7} This menu is read-only. To add or change a hook, edit settings.json or ask DeepSeek Code.");
+    let _menus = crate::terminal::picker::Group::enter();
     let top = [Entry { title: "All events".into(), detail: String::new() }];
     loop {
         let picker = Picker { heading: "Hooks", subtitle: Some(&subtitle), entries: &top, search: false, hint: "Enter to view \u{b7} Esc to close", selected: 0 };

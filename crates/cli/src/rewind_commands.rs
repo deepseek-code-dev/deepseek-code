@@ -159,6 +159,7 @@ async fn pick(paths: &RuntimePaths, session: &mut Session) -> Result<bool> {
         .collect();
     entries.push(Entry { title: "(current)".into(), detail: String::new() });
     let current = entries.len() - 1;
+    let menus = crate::terminal::picker::Group::enter();
     let picker = Picker {
         heading: "Rewind",
         subtitle: Some("Restore the code and/or conversation to the point before\u{2026}"),
@@ -208,6 +209,7 @@ async fn pick(paths: &RuntimePaths, session: &mut Session) -> Result<bool> {
     let Some(action) = confirm.run()?.map(|choice| choices[choice].0).filter(|action| !action.is_empty()) else {
         return Ok(true);
     };
+    drop(menus);
     let prompt = messages.iter().find(|message| message.id == checkpoint.message_id).map(|message| message.content.clone()).unwrap_or_default();
     if action == "from" || action == "up-to" {
         let part = if action == "from" { compaction::Part::From } else { compaction::Part::UpTo };
@@ -285,14 +287,18 @@ fn ago(created_at: &str) -> String {
     }
 }
 
-/// Clears the screen and shows the conversation as it now is.
+/// Replaces the screen with the conversation as it now is. What the terminal
+/// scrolled away earlier, also before dcl started, is left alone.
 fn redraw(session: &Session) -> Result<()> {
-    eprint!("\x1b[2J\x1b[3J\x1b[H");
-    command_eprintln!("{}", crate::terminal::banner(&session.binding_state().model, &session.workspace));
+    let mut text = crate::terminal::banner(&session.binding_state().model, &session.workspace);
     let color = std::env::var_os("NO_COLOR").is_none();
     let width = (crate::terminal::size().0 as usize).saturating_sub(1);
     for line in crate::repl::transcript_of(session, &session.id)? {
-        command_eprintln!("{}", crate::terminal::change_view::render(&line, width, color));
+        text.push('\n');
+        text.push_str(&crate::terminal::change_view::render(&line, width, color));
     }
+    eprint!("\x1b[?2026h\x1b[H\x1b[J");
+    command_eprintln!("{text}");
+    eprint!("\x1b[?2026l");
     Ok(())
 }

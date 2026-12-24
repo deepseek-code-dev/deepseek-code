@@ -1,6 +1,6 @@
 //! `dcl --ssh [HOST[:FOLDER]]`: choose a host and a folder there, then start an
 //! ordinary session whose project is that folder.
-use crate::terminal::picker::{self, Entry, Picker};
+use crate::terminal::picker::{self, Browser, Entry, Picker};
 use anyhow::{bail, ensure, Context, Result};
 use deepseek_code_core::{
     remote_project::{self as remote, Project},
@@ -32,16 +32,15 @@ fn entry(title: impl Into<String>, detail: impl Into<String>) -> Entry {
     Entry { title: title.into(), detail: detail.into() }
 }
 
-fn pick(heading: &str, subtitle: Option<&str>, entries: &[Entry]) -> Result<usize> {
-    let picker = Picker {
+fn list<'a>(heading: &'a str, subtitle: Option<&'a str>, entries: &'a [Entry]) -> Picker<'a> {
+    Picker {
         heading,
         subtitle,
         entries,
         search: true,
         hint: "Type to search \u{b7} Enter to select \u{b7} Esc to cancel",
         selected: 0,
-    };
-    picker.run()?.context("Nothing selected")
+    }
 }
 
 enum Choice {
@@ -70,7 +69,8 @@ fn choose_host(data_dir: &Path) -> Result<Choice> {
         }
         entries.push(entry("Add or edit a host\u{2026}", "opens the /ssh-config panel"));
         choices.push(Choice::Add);
-        let chosen = choices.swap_remove(pick("Remote project: choose a host", None, &entries)?);
+        let picked = list("Remote project: choose a host", None, &entries).run()?;
+        let chosen = choices.swap_remove(picked.context("Nothing selected")?);
         if !matches!(chosen, Choice::Add) {
             return Ok(chosen);
         }
@@ -83,28 +83,38 @@ fn choose_host(data_dir: &Path) -> Result<Choice> {
 }
 
 async fn choose_folder(data_dir: &Path, host: &str, home: &str) -> Result<String> {
+    let heading = format!("{host}: choose a folder");
+    let mut browser = Browser::enter()?;
     let recent = Project::recent(data_dir, Some(host));
     if !recent.is_empty() {
         let mut entries: Vec<_> =
             recent.iter().map(|(_, folder)| entry(folder, "recent folder")).collect();
         entries.push(entry("Another folder\u{2026}", ""));
-        let index = pick(&format!("{host}: choose a folder"), None, &entries)?;
+        let index = browser
+            .pick(&list(&heading, None, &entries))?
+            .context("Nothing selected")?;
         if let Some((_, folder)) = recent.into_iter().nth(index) {
             return Ok(folder);
         }
     }
-    let mut at = home.to_owned();
+    let opening = |at: &str| format!("Opening {at}\u{2026}");
+    let mut folder = browser
+        .wait(&opening(home), remote::browse(data_dir, host, home))
+        .await?
+        .context("Nothing selected")??;
+    let mut failed = None;
     loop {
-        let folder = remote::browse(data_dir, host, &at).await?;
         let mut entries = vec![entry("Open this folder", &folder.path)];
         if folder.path != "/" {
             entries.push(entry("..", "parent folder"));
         }
         let first = entries.len();
         entries.extend(folder.folders.iter().map(|name| entry(format!("{name}/"), "")));
-        let index = pick(&format!("{host}: choose a folder"), Some(&folder.path), &entries)?;
+        let subtitle = failed.take().unwrap_or_else(|| folder.path.clone());
+        let picker = list(&heading, Some(&subtitle), &entries);
+        let index = browser.pick(&picker)?.context("Nothing selected")?;
         let base = folder.path.trim_end_matches('/');
-        at = match index {
+        let at = match index {
             0 => return Ok(folder.path),
             _ if index < first => match base.rsplit_once('/') {
                 Some((parent, _)) if !parent.is_empty() => parent.to_owned(),
@@ -112,6 +122,15 @@ async fn choose_folder(data_dir: &Path, host: &str, home: &str) -> Result<String
             },
             _ => format!("{base}/{}", folder.folders[index - first]),
         };
+        // A folder that cannot be opened leaves the list as it was.
+        match browser
+            .wait(&opening(&at), remote::browse(data_dir, host, &at))
+            .await?
+            .context("Nothing selected")?
+        {
+            Ok(opened) => folder = opened,
+            Err(error) => failed = Some(format!("{}\nCannot open {at}: {error:#}", folder.path)),
+        }
     }
 }
 

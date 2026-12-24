@@ -48,6 +48,7 @@ fn recently_denied(session: &Session) -> Result<Vec<Entry>> {
 }
 
 pub async fn run(session: &mut Session) -> Result<()> {
+    let _menus = crate::terminal::picker::Group::enter();
     let mut tab = 1;
     let mut selected = 0;
     loop {
@@ -146,7 +147,7 @@ pub async fn run(session: &mut Session) -> Result<()> {
                             rules.insert(rule, wanted);
                             crate::permission_commands::save_rules(session, &rules)?;
                         }
-                        Err(error) => eprintln!("Invalid rule: {error:#}"),
+                        Err(error) => command_eprintln!("Invalid rule: {error:#}"),
                     }
                 } else if tab == 1 && index == 1 {
                     crate::permission_commands::bash_session(session, true).await?;
@@ -155,7 +156,7 @@ pub async fn run(session: &mut Session) -> Result<()> {
                 } else if tab == 5 && index == 0 {
                     if let Some(path) = text_input("Add directory:", "")?.filter(|path| !path.is_empty()) {
                         if let Err(error) = crate::session_commands::handle("/add-dir", &path, &session.paths.clone(), session).await {
-                            eprintln!("Could not add {path}: {error:#}");
+                            command_eprintln!("Could not add {path}: {error:#}");
                         }
                     }
                 } else if let Some(Some(rule)) = editable.get(index) {

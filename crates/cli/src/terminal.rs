@@ -67,6 +67,15 @@ pub fn release_handoff() {
     }
 }
 
+/// Output that takes the place of everything on screen. Each row is cleared as
+/// it is written, so rows that stay the same never go blank.
+pub(crate) fn replacing_screen(text: &str) -> String {
+    format!(
+        "\x1b[?2026h\x1b[0m\x1b[H\x1b[K{}\x1b[0m\x1b[J\x1b[?2026l",
+        text.replace('\n', "\n\x1b[K")
+    )
+}
+
 /// The cursor position reported by the terminal, or `NotConnected` when this
 /// process is not driving it in raw mode. `crossterm::cursor::position` switches
 /// `/dev/tty` into raw mode itself: from a background process group the kernel
@@ -647,6 +656,7 @@ fn print_local(text: &str, wrap: bool) -> std::io::Result<()> {
     use std::io::Write;
     let text = deepseek_code_core::fs::display_paths(text);
     release_handoff();
+    picker::leave_group_screen()?;
     scrollback::Scrollback::finish_panel(true)?;
     let mut history = scrollback::Scrollback::take();
     let mut out = crate::terminal_output::stderr_locked();

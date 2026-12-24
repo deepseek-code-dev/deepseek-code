@@ -2539,6 +2539,7 @@ pub async fn handle(
                 .unwrap_or(0);
             let mut query = String::new();
             let mut screen = Screen::top_anchored();
+            let _menus = crate::terminal::picker::Group::enter();
             loop {
                 let entries: Vec<_> = candidates
                     .iter()

@@ -747,6 +747,7 @@ pub(crate) async fn execute_live_command(session: &Session, line: &str) -> Resul
 }
 
 pub async fn run(session: &Session) -> Result<()> {
+    let _menus = crate::terminal::picker::Group::enter();
     let mut selected = 0;
     loop {
         // A worker-backed session lists the servers its worker actually owns.

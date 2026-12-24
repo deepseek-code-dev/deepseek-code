@@ -87,6 +87,56 @@ async fn ctrl_c_ends_the_first_copy_to_a_host() {
 }
 
 #[tokio::test]
+async fn opening_a_folder_of_a_host_never_blanks_the_list() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let [data, here, bin, host] = ["data", "here", "bin", "host"].map(|name| root.join(name));
+    for directory in [
+        &data,
+        &here,
+        &bin,
+        &host.join("alpha/inner"),
+        &host.join("beta"),
+    ] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    write_provider(&data, "http://127.0.0.1:9");
+    let known = root.join("known_hosts");
+    fs::write(&known, "box ssh-ed25519 AAAA\n").unwrap();
+    ssh_host::program(&bin.join("ssh"), ssh_host::SSH);
+    ssh_host::program(&bin.join("ssh-keygen"), "#!/bin/sh\necho known\n");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_dcl"), bin.join("dcl")).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    fs::write(host.join(".profile"), format!("export PATH='{path}'\n")).unwrap();
+    let _agents = ssh_host::Agents(host.clone());
+
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_dcl"));
+    command.args(["--ssh", "box"]);
+    let mut command = Terminal::command(command, &here, &data, &root.join("coord"), true, false);
+    command.env("PATH", &path);
+    command.env("FAKE_HOME", &host);
+    command.env("FAKE_KNOWN", &known);
+    let mut tty = Terminal::spawn(command);
+    tty.wait_output(b"beta", true).await;
+    tty.clear_output();
+    tty.send(b"alpha");
+    tty.wait_output(b"alpha", true).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    tty.pump(true);
+    tty.clear_output();
+    tty.send(b"\r");
+    tty.wait_output(b"inner", true).await;
+    let shown = String::from_utf8_lossy(&tty.transcript).into_owned();
+    // Rows are replaced one by one: nothing is erased and nothing scrolls.
+    for clear in ["\x1b[J", "\x1b[2J", "\x1b[?1049", "\n"] {
+        assert!(!shown.contains(clear), "{clear:?} in {shown:?}");
+    }
+    tty.send(b"\x1b");
+    let dcl = tty.pid().to_string();
+    until(&mut tty, "dcl kept running", || !alive(&dcl)).await;
+}
+
+#[tokio::test]
 async fn ctrl_c_ends_a_command_on_the_host_even_when_the_connection_is_lost() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();

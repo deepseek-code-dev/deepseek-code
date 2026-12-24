@@ -356,8 +356,6 @@ async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut Termina
             };
             Box::pin(crate::interactive_config::handle(&command, paths, session, input)).await.map(|_| ())
         };
-        // The line-oriented prompt drew over the alternate screen; repaint this frame.
-        frame.reflow();
         result
     } else {
         // As in the reference CLI, Enter or Space moves to the next value in place.
@@ -399,6 +397,8 @@ async fn config(paths: &RuntimePaths, session: &mut Session, input: &mut Termina
             _ => Ok(()),
         }
     };
+    // The prompt, or a message of the setting, drew over this frame.
+    frame.reflow();
     let mut notice = outcome_notice(label, &result);
     if result.is_ok() {
         match *key {

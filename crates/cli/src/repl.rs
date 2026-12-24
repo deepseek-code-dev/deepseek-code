@@ -90,11 +90,12 @@ pub(crate) fn refresh_transcript(session: &Session, layout_changed: bool) -> Res
     if !layout_changed {
         let mut history = crate::terminal::scrollback::Scrollback::take();
         history.rerender_blocks(crate::terminal::size().0 as usize);
-        eprint!(
-            "\x1b[2J\x1b[H{}\n{}\n",
+        let text = format!(
+            "{}\n{}\n",
             crate::terminal::banner(&session.binding_state().model, &session.workspace),
             replay_rows(&history).join("\n")
         );
+        eprint!("{}", crate::terminal::replacing_screen(&text));
         history.save();
         return Ok(());
     }
@@ -160,9 +161,12 @@ fn draw_history(session: &Session, display: HistoryDisplay) -> Result<()> {
         restart_continue: display == HistoryDisplay::RestartContinue && !read_only,
         ..Default::default()
     };
-    let mut out = String::from("\x1b[?2026h\x1b[0m");
-    if matches!(display, HistoryDisplay::SwitchSession | HistoryDisplay::Refresh) {
-        out.push_str("\x1b[2J\x1b[H");
+    let replaces = matches!(
+        display,
+        HistoryDisplay::SwitchSession | HistoryDisplay::Refresh
+    );
+    let mut out = String::new();
+    if replaces {
         out.push_str(&crate::terminal::banner(&session.binding_state().model, &session.workspace));
         out.push_str("\x1b[0m\n");
     }
@@ -183,7 +187,11 @@ fn draw_history(session: &Session, display: HistoryDisplay) -> Result<()> {
         out.push_str(&row);
         out.push_str("\x1b[0m\n");
     }
-    out.push_str("\x1b[0m\x1b[?2026l");
+    let out = if replaces {
+        crate::terminal::replacing_screen(&out)
+    } else {
+        format!("\x1b[?2026h\x1b[0m{out}\x1b[0m\x1b[?2026l")
+    };
     {
         use std::io::Write;
         let mut err = crate::terminal_output::stderr_locked();

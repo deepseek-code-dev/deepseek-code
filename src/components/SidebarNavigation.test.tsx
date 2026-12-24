@@ -6,7 +6,15 @@ import { useGeneralSettingsStore } from '../stores/useGeneralSettingsStore';
 import { useUIStore } from '../stores/useUIStore';
 import en from '../locales/en.json';
 
+const native = vi.hoisted(() => ({ desktop: true }));
+vi.mock('../services/bridgeConnection', async original => ({
+  ...await original<typeof import('../services/bridgeConnection')>(),
+  hasNativeDesktop: () => native.desktop,
+}));
+
 beforeEach(() => {
+  native.desktop = true;
+  useUIStore.setState({ subprocess: true });
   useUIStore.getState().setLanguage('en');
   useGeneralSettingsStore.setState({ showCodingView: true });
 });
@@ -28,6 +36,18 @@ describe('sidebar tools', () => {
     fireEvent.click(screen.getByRole('menuitem', { name: en.shell.agentWorktree }));
     expect(panel).toHaveBeenCalledWith('worktrees');
     expect(tools).toHaveAttribute('aria-expanded', 'false');
+  });
+  it('leaves out the tools a phone cannot run', () => {
+    native.desktop = false;
+    useUIStore.setState({ subprocess: false });
+    render(<MemoryRouter><SidebarNavigation collapsed={false} onNewChat={vi.fn()} onSearch={vi.fn()} onPanel={vi.fn()} onNavigate={vi.fn()} onSwarm={vi.fn()} /></MemoryRouter>);
+    fireEvent.click(screen.getByRole('button', { name: 'Tools' }));
+    for (const name of [en.sidebar.terminal, 'GitHub', en.shell.agentWorktree, en.sidebar.appStudio]) {
+      expect(screen.queryByRole('menuitem', { name })).toBeNull();
+    }
+    for (const name of [en.sidebar.browser, en.sidebar.code, en.sidebar.memory, en.sidebar.knowledge]) {
+      expect(screen.getByRole('menuitem', { name })).toBeInTheDocument();
+    }
   });
   it('hides both agent entries when Coding View is disabled', () => {
     useGeneralSettingsStore.setState({ showCodingView: false });

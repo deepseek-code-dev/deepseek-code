@@ -4,6 +4,8 @@ import { ChevronDown, Folder, Search, Wrench, SquarePen, Terminal, Cpu, Eye, Cod
 import { useNavigate } from 'react-router-dom';
 import { useI18n } from '../hooks/useI18n';
 import { useGeneralSettingsStore } from '../stores/useGeneralSettingsStore';
+import { useUIStore } from '../stores/useUIStore';
+import { hasNativeDesktop } from '../services/bridgeConnection';
 
 const isMacPlatform = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
 export const SEARCH_SHORTCUT_LABEL = isMacPlatform ? '⌘K' : 'Ctrl K';
@@ -17,6 +19,10 @@ export default function SidebarNavigation({ collapsed, onNewChat, onSearch, onPa
   const navigate = useNavigate();
   const { t } = useI18n();
   const showCodingView = useGeneralSettingsStore(state => state.showCodingView);
+  // Tools that cannot work here are left out: a phone cannot start programs such
+  // as a shell or git, and two panels only have commands in the Desktop app.
+  const subprocess = useUIStore(state => state.subprocess);
+  const desktop = hasNativeDesktop();
   const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -43,16 +49,16 @@ export default function SidebarNavigation({ collapsed, onNewChat, onSearch, onPa
   }, [position]);
   const groups = [
     [
-      { label: t('sidebar.terminal'), icon: Terminal, action: () => onPanel('terminal') },
+      ...(subprocess ? [{ label: t('sidebar.terminal'), icon: Terminal, action: () => onPanel('terminal') }] : []),
       { label: t('sidebar.browser'), icon: Globe, action: () => onPanel('browser') },
       { label: t('sidebar.preview'), icon: Eye, action: () => onPanel('preview') },
       { label: t('sidebar.code'), icon: Code, action: () => onNavigate('Code') },
-      { label: 'GitHub', icon: Github, action: () => onPanel('github') },
+      ...(desktop ? [{ label: 'GitHub', icon: Github, action: () => onPanel('github') }] : []),
     ],
     [
       ...(showCodingView ? [
         { label: t('sidebar.agent'), icon: Cpu, action: () => onPanel('agent') },
-        { label: t('shell.agentWorktree'), icon: GitBranch, action: () => onPanel('worktrees') },
+        ...(subprocess ? [{ label: t('shell.agentWorktree'), icon: GitBranch, action: () => onPanel('worktrees') }] : []),
       ] : []),
       { label: t('sidebar.swarmCollaboration'), icon: Users, action: onSwarm },
     ],
@@ -61,7 +67,7 @@ export default function SidebarNavigation({ collapsed, onNewChat, onSearch, onPa
       { label: t('sidebar.artifacts'), icon: Sparkles, action: () => onNavigate('Artifacts') },
       { label: t('sidebar.memory'), icon: Brain, action: () => onNavigate('Memory') },
       { label: t('sidebar.knowledge'), icon: BookOpen, action: () => onPanel('knowledge') },
-      { label: t('sidebar.appStudio'), icon: LayoutGrid, action: () => onPanel('appstudio') },
+      ...(desktop ? [{ label: t('sidebar.appStudio'), icon: LayoutGrid, action: () => onPanel('appstudio') }] : []),
     ],
   ];
   const rowClass = `flex h-8 w-full items-center gap-2.5 rounded-md text-left text-[13px] text-deepseek-navActive transition-colors hover:bg-deepseek-hover hover:text-deepseek-text ${collapsed ? 'justify-center px-0' : 'px-2'}`;

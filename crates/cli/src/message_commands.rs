@@ -87,6 +87,7 @@ pub(crate) fn handle(
         }
         return Ok(None);
     }
+    let _menus = picker::Group::enter();
     let index = if let Some(id) = target {
         rows.iter()
             .position(|m| m.id == id)
