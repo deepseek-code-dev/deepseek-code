@@ -1,12 +1,8 @@
 //! Per-skill states stored in `<data dir>/config/skill-states.json`.
 //!
-//! A skill without an entry gets its default state: [`SkillState::User`], except
-//! the bundled translation skills, which default to [`SkillState::UserOnly`],
-//! and installed built-in skills, which default to [`SkillState::Off`] except
-//! `skill-creator`, `dc-vault`, the repository tooling skills, and `codegraph` or
-//! `model-tool` when their CLI is installed. Existing installations keep a stored user choice
-//! until the user changes it, while a built-in the user never touched follows
-//! the current defaults.
+//! Personal skills follow [`default_state`]. Installed built-ins follow
+//! [`bundled_default_state`]: most are off, while `/reframe` is user-only.
+//! A stored user choice takes precedence across upgrades and reinstalls.
 use crate::skills::discovery::SkillCommand;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -136,6 +132,7 @@ pub fn default_state(name: &str) -> SkillState {
 /// over this function, so a user choice survives upgrades and reinstallation.
 pub fn bundled_default_state(name: &str) -> SkillState {
     match name {
+        "reframe" => SkillState::UserOnly,
         "skill-creator"
         | "computer-use"
         | "dc-docs"

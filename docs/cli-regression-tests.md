@@ -1327,7 +1327,8 @@ cargo test --locked -p deepseek-code-cli --test worker_sessions session_worker::
 
 ### O3. 内置技能默认状态与安装速度
 
-1. 全新数据目录中只有 `skill-creator` 默认启用；`codegraph` 仅当 `PATH` 上能找到可执行的 `codegraph`（Windows 也接受 `codegraph.cmd` / `codegraph.exe`）时默认启用；其余内置技能在 `dcl skills list` 中以 `state: "off"` 出现，但不在模型的 `Available skills` 中，模型调用被拒绝。用户可通过 `dcl skills state <NAME> user|off`、`/plugins` 面板或 Desktop 面板启用。
+1. 全新数据目录中的默认状态见 `skills::states::bundled_default_state`。`skill-creator` 默认启用；`codegraph` 仅当 `PATH` 上能找到可执行的 `codegraph`（Windows 也接受 `codegraph.cmd` / `codegraph.exe`）时默认启用。默认关闭的内置技能在 `dcl skills list` 中以 `state: "off"` 出现，但不在模型的 `Available skills` 中，模型调用被拒绝。用户可通过 `dcl skills state <NAME> user|off`、`/plugins` 面板或 Desktop 面板启用。
+   - `reframe` 默认是 `user-only`。用本地模拟接口运行 `dcl --print "/reframe 设计一个任务队列"`，请求应包含原始描述和 `Give 8 to 12 terms`，不应把 MIT 许可写成 Apache-2.0。普通请求的 `Available skills` 不列出 `reframe`，模型调用 `Skill` 应被拒绝。执行 `dcl skills state reframe off` 后斜杠命令不再可用。自动回归：`cargo test --locked -p deepseek-code-runtime --lib reframe_is_available_by_slash_only_and_keeps_its_mit_license`。
 2. 用户的显式选择写入 `<数据目录>/skill-states.json`，升级或重新安装 `<数据目录>/skills/bundled` 后保持不变；删除整个 bundled 目录后会重新安装；版本记录匹配时跳过单个文件的修复。
 3. 安装器在同级隐藏目录准备整棵技能树及安装记录，刷盘后原子发布。Linux/Android 在发布前用一次 syncfs，发布后 fsync 父目录。版本或整树摘要匹配时跳过安装。运行 `cargo test --locked -p deepseek-code-runtime --lib skills::bundled_install` 检查首次安装、升级、整树替换、保留独立用户目录和二进制资源，以及改名前后中断再启动时只出现完整版本。真实磁盘上的耗时另外测量。
 4. 同一组测试在记录暂存目录名后、创建空目录后分别中断，重试应清除暂存目录。在 Linux 上还检查被替换的根目录和嵌套目录的模式与命名访问 ACL、默认 ACL。需要核查刷盘顺序时，对空数据目录的 `dcl skills list` 跟踪 `openat,close,syncfs`，确认首个暂存文件创建前打开的目录描述符一直保留到 `syncfs`。

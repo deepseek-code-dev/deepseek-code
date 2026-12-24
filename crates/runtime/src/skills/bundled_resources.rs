@@ -90,7 +90,7 @@ impl Resources {
         bundles.insert(name.into(), bundle);
         drop(bundles);
         let provenance = if registered(name, "NOTICE.md") {
-            "Bundled skill embedded in DeepSeek Code; no network or prior install is required. See NOTICE.md in the base directory for provenance and license terms; the upstream material is Apache-2.0."
+            "Bundled skill embedded in DeepSeek Code; no network or prior install is required. See NOTICE.md in the base directory for provenance and license terms."
         } else {
             "Bundled skill embedded in DeepSeek Code; no network or prior install is required."
         };
@@ -204,6 +204,33 @@ mod tests {
             path.exists(),
             "the installed file survives Process teardown"
         );
+    }
+
+    #[test]
+    fn reframe_is_available_by_slash_only_and_keeps_its_mit_license() {
+        use crate::skills::{discovery::discover, states};
+
+        let (temp, bundled) = installed();
+        let workspace = tempfile::tempdir().unwrap();
+        let commands = discover(temp.path(), workspace.path()).unwrap();
+        let skill = &commands["reframe"];
+        assert!(skill.user_invocable && !skill.model_invocable() && !skill.listed());
+        let directory = bundled.join("reframe");
+        assert_eq!(skill.path, directory.join("SKILL.md"));
+        let prompt = Resources::default()
+            .prepare("reframe", "设计一个任务队列", workspace.path(), &directory)
+            .unwrap();
+        assert!(prompt.contains("Give 8 to 12 terms"));
+        assert!(prompt.contains("设计一个任务队列"));
+        assert!(prompt.contains("NOTICE.md") && !prompt.contains("Apache-2.0"));
+        assert!(std::fs::read_to_string(directory.join("LICENSE.txt"))
+            .unwrap()
+            .starts_with("MIT License"));
+
+        states::set(temp.path(), "reframe", states::SkillState::Off).unwrap();
+        assert!(!discover(temp.path(), workspace.path())
+            .unwrap()
+            .contains_key("reframe"));
     }
 
     #[test]
