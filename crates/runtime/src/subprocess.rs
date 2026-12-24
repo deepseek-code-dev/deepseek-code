@@ -88,6 +88,28 @@ pub fn ignore_broken_pipes() {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
 }
 
+/// Raises the number of files this process may have open to `wanted`, or to what
+/// the system allows. An iOS app starts with 256, and a script's subshells alone
+/// can take more. Programs would inherit it, so this is for a host that starts none.
+#[cfg(unix)]
+pub fn raise_open_files(wanted: u64) -> std::io::Result<u64> {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: `limit` outlives both calls.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let target = (wanted as libc::rlim_t).min(limit.rlim_max);
+        if target > limit.rlim_cur {
+            limit.rlim_cur = target;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(limit.rlim_cur as u64)
+}
+
 /// Whether this process must not start programs.
 pub fn off() -> bool {
     match OFF.get() {
@@ -124,6 +146,15 @@ pub(crate) fn refusal(tool: &str, custom: impl FnOnce() -> bool) -> Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_open_file_limit_only_goes_up() {
+        let now = raise_open_files(0).unwrap();
+        assert!(now > 0);
+        assert_eq!(raise_open_files(now + 1).unwrap().max(now), raise_open_files(0).unwrap());
+        assert!(raise_open_files(0).unwrap() >= now);
+    }
 
     #[test]
     fn ios_wins_over_the_environment_and_that_over_the_setting() {

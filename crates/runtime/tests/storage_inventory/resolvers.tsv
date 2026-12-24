@@ -119,6 +119,7 @@
 1	crates/runtime/src/db/session_store/children.rs	fork_agent	open_session(parent)
 1	crates/runtime/src/db/session_store/children.rs	is_agent_fork	open_session(session)
 1	crates/runtime/src/db/session_store/children.rs	set_child_description	select_session(id)
+1	crates/runtime/src/db/session_store/container.rs	projects_follow_the_apps_directory	open_session(&id)
 1	crates/runtime/src/db/session_store/conversations.rs	branch_conversation	open_session(id)
 1	crates/runtime/src/db/session_store/conversations.rs	rewind_messages	open_session(id)
 1	crates/runtime/src/db/session_store/delete_message.rs	first_message_invalidates_summaries_and_usage_but_backup_replays_original	open_session("edit")

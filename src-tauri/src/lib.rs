@@ -57,6 +57,11 @@ pub fn mobile_main() {
         .with_ansi(false)
         .with_env_filter(tracing_subscriber::EnvFilter::new("warn,LinuxEnv=info,Bridge=info"))
         .try_init();
+    // Darwin refuses more than 10240 even where it reports no limit.
+    #[cfg(target_os = "ios")]
+    if let Err(error) = deepseek_code_core::subprocess::raise_open_files(10_240) {
+        tracing::warn!("Cannot raise the open file limit: {error}");
+    }
     use_large_stack_runtime();
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
