@@ -1020,7 +1020,15 @@
     "greeting": "ให้ช่วยอะไรดี?",
     "greetingNamed": "{name} ให้ช่วยอะไรดี?",
     "codeGreeting": "วันนี้จะสร้างอะไรดี?",
+    "projectGreeting": "วันนี้จะทำอะไรใน {project} ดี?",
     "disclaimer": "DeepSeek Code อาจผิดพลาดได้ โปรดตรวจสอบข้อมูลสำคัญ"
+  },
+  "windowControls": {
+    "group": "ปุ่มควบคุมหน้าต่าง",
+    "minimize": "ย่อ",
+    "maximize": "ขยาย",
+    "restore": "คืนค่า",
+    "close": "ปิดหน้าต่าง"
   },
   "shell": {
     "expandSidebar": "ขยายแถบด้านข้าง",

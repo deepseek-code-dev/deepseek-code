@@ -1020,7 +1020,15 @@
     "greeting": "Wobei kann ich helfen?",
     "greetingNamed": "Wobei kann ich helfen, {name}?",
     "codeGreeting": "Was bauen wir heute?",
+    "projectGreeting": "Woran sollen wir in {project} arbeiten?",
     "disclaimer": "DeepSeek Code kann Fehler machen. Prüfe wichtige Informationen."
+  },
+  "windowControls": {
+    "group": "Fenstersteuerung",
+    "minimize": "Minimieren",
+    "maximize": "Maximieren",
+    "restore": "Wiederherstellen",
+    "close": "Fenster schließen"
   },
   "shell": {
     "expandSidebar": "Seitenleiste einblenden",

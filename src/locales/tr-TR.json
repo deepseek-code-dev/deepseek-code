@@ -1020,7 +1020,15 @@
     "greeting": "Nasıl yardımcı olabilirim?",
     "greetingNamed": "Nasıl yardımcı olabilirim, {name}?",
     "codeGreeting": "Bugün ne geliştiriyoruz?",
+    "projectGreeting": "{project} içinde ne üzerinde çalışalım?",
     "disclaimer": "DeepSeek Code hata yapabilir. Önemli bilgileri kontrol edin."
+  },
+  "windowControls": {
+    "group": "Pencere denetimleri",
+    "minimize": "Simge durumuna küçült",
+    "maximize": "Ekranı kapla",
+    "restore": "Geri yükle",
+    "close": "Pencereyi kapat"
   },
   "shell": {
     "expandSidebar": "Kenar çubuğunu genişlet",

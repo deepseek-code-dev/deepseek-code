@@ -423,7 +423,7 @@ const Sidebar = ({ overlay = false, isCollapsed, toggleSidebar, refreshTrigger, 
             }}
             className={`flex w-full items-center gap-2.5 overflow-hidden whitespace-nowrap rounded-lg transition-colors hover:bg-deepseek-hover ${isCollapsed ? 'justify-center p-1.5' : 'px-2 py-1.5'} ${showUserMenu ? 'bg-deepseek-hover' : ''}`}
           >
-            <span className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full bg-deepseek-avatar text-[13px] font-semibold text-deepseek-avatarText">
+            <span className="flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full bg-deepseek-avatar text-[11px] font-semibold text-deepseek-avatarText">
               {displayName.charAt(0).toUpperCase()}
             </span>
             {!isCollapsed && (
@@ -458,7 +458,7 @@ const Sidebar = ({ overlay = false, isCollapsed, toggleSidebar, refreshTrigger, 
               style={{ bottom: `${userMenuPos.bottom}px`, left: `${userMenuPos.left}px` }}
             >
               <div className="flex items-center gap-2.5 px-2 py-2">
-                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-deepseek-avatar text-[13px] font-semibold text-deepseek-avatarText">{displayName.charAt(0).toUpperCase()}</span>
+                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-deepseek-avatar text-[11px] font-semibold text-deepseek-avatarText">{displayName.charAt(0).toUpperCase()}</span>
                 <span className="min-w-0">
                   <span className="block truncate text-[13px] font-medium text-deepseek-text">{displayName}</span>
                   <span className="block truncate text-[12px] text-deepseek-textTertiary">{accountLabel || userUser?.email || (selfHosted ? t('sidebar.selfHosted') : planLabel)}</span>

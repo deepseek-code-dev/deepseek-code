@@ -1020,7 +1020,15 @@
     "greeting": "Ada yang bisa saya bantu?",
     "greetingNamed": "Ada yang bisa saya bantu, {name}?",
     "codeGreeting": "Apa yang kita bangun hari ini?",
+    "projectGreeting": "Apa yang akan kita kerjakan di {project}?",
     "disclaimer": "DeepSeek Code bisa keliru. Periksa informasi penting."
+  },
+  "windowControls": {
+    "group": "Kontrol jendela",
+    "minimize": "Perkecil",
+    "maximize": "Perbesar",
+    "restore": "Pulihkan",
+    "close": "Tutup jendela"
   },
   "shell": {
     "expandSidebar": "Perluas bilah sisi",

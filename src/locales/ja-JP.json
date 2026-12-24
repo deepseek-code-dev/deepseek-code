@@ -1020,7 +1020,15 @@
     "greeting": "何をお手伝いしましょうか？",
     "greetingNamed": "{name}さん、何をお手伝いしましょうか？",
     "codeGreeting": "今日は何を作りますか？",
+    "projectGreeting": "{project} で何をしましょうか？",
     "disclaimer": "DeepSeek Code は間違えることがあります。重要な情報は確認してください。"
+  },
+  "windowControls": {
+    "group": "ウィンドウ操作",
+    "minimize": "最小化",
+    "maximize": "最大化",
+    "restore": "元に戻す",
+    "close": "ウィンドウを閉じる"
   },
   "shell": {
     "expandSidebar": "サイドバーを展開",

@@ -1020,7 +1020,15 @@
     "greeting": "Чем могу помочь?",
     "greetingNamed": "{name}, чем могу помочь?",
     "codeGreeting": "Что будем создавать сегодня?",
+    "projectGreeting": "Над чем поработаем в {project}?",
     "disclaimer": "DeepSeek Code может ошибаться. Проверяйте важную информацию."
+  },
+  "windowControls": {
+    "group": "Управление окном",
+    "minimize": "Свернуть",
+    "maximize": "Развернуть",
+    "restore": "Восстановить",
+    "close": "Закрыть окно"
   },
   "shell": {
     "expandSidebar": "Показать боковую панель",

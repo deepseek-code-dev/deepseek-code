@@ -17,7 +17,7 @@
         "height": 700,
         "minWidth": 800,
         "minHeight": 480,
-        "preventOverflow": { "width": 16, "height": 72 },
+        "preventOverflow": true,
         "visible": true,
         "center": true,
         "decorations": true,

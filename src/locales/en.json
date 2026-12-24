@@ -1020,7 +1020,15 @@
     "greeting": "What can I help with?",
     "greetingNamed": "What can I help with, {name}?",
     "codeGreeting": "What are we building today?",
+    "projectGreeting": "What should we work on in {project}?",
     "disclaimer": "DeepSeek Code can make mistakes. Check important information."
+  },
+  "windowControls": {
+    "group": "Window controls",
+    "minimize": "Minimize",
+    "maximize": "Maximize",
+    "restore": "Restore",
+    "close": "Close window"
   },
   "shell": {
     "expandSidebar": "Expand sidebar",

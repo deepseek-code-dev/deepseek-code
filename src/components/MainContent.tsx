@@ -344,8 +344,17 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
 
   // Landing greeting: a fixed, localized line; it includes the user's name when one is set.
   const welcomeName = (user?.display_name || user?.nickname || '').trim();
+  const welcomeProjectId = messages.length === 0 ? (activeId ? currentProjectId : pendingProjectId) : null;
+  const [loadedProject, setLoadedProject] = useState<{ id: string; name: string } | null>(null);
+  useEffect(() => {
+    if (!welcomeProjectId) return;
+    let cancelled = false;
+    getProject(welcomeProjectId).then((project: Project) => { if (!cancelled) setLoadedProject({ id: welcomeProjectId, name: project.name }); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [welcomeProjectId]);
+  const welcomeProject = welcomeProjectId && loadedProject?.id === welcomeProjectId ? loadedProject.name : '';
   const welcomeGreeting = isCodeMode
-    ? t('home.codeGreeting')
+    ? welcomeProject ? t('home.projectGreeting', { project: welcomeProject }) : t('home.codeGreeting')
     : welcomeName ? t('home.greetingNamed', { name: welcomeName }) : t('home.greeting');
 
   // 输入栏参数
@@ -1939,6 +1948,25 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
     onOpenResearch: useCommittedCallback((id: string) => setOpenedResearchMsgId(id)),
   };
 
+  const emptyConversation = !!activeId && readyConversationId === activeId && messages.length === 0 && !loading;
+  const welcome = (
+    <div className="flex w-full min-w-0 shrink-0 flex-col items-start gap-5 px-3">
+      <div className="h-9 w-9 shrink-0">
+        <DeepSeekCodeLogo color="var(--bg-deepseek-accent)" />
+      </div>
+      <h1 className="min-w-0 max-w-full text-balance break-words text-[34px] font-semibold leading-[1.15] tracking-[-0.032em] text-deepseek-text">
+        {welcomeGreeting}
+      </h1>
+    </div>
+  );
+  const suggestions = (
+    <PromptSuggestionsPanel key={isCodeMode ? 'code' : 'home'} mode={isCodeMode ? 'code' : 'home'} onSelectPrompt={(prompt) => {
+      setInputText(prompt);
+      setSlashCommandFilter(null);
+      inputRef.current?.focus();
+    }} />
+  );
+
   // MODE 1: Landing Page (No ID)
   if (!activeId && messages.length === 0) {
     return (
@@ -1952,14 +1980,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
           }}
         >
 
-          <div className="mt-auto mb-7 flex w-full min-w-0 shrink-0 flex-col items-start gap-5 px-3">
-            <div className="h-9 w-9 shrink-0">
-              <DeepSeekCodeLogo color="var(--bg-deepseek-accent)" />
-            </div>
-            <h1 className="min-w-0 text-balance text-[34px] font-semibold leading-[1.15] tracking-[-0.032em] text-deepseek-text">
-              {welcomeGreeting}
-            </h1>
-          </div>
+          <div className="mt-auto mb-7 w-full shrink-0">{welcome}</div>
 
           {/* 输入框区域 */}
           <div ref={slashCommandAnchorRef} className="w-full relative z-20 group shrink-0 bg-deepseek-bg pt-2">
@@ -2108,11 +2129,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
             {!isCodeMode && showAiDisclaimer && <p className="pt-2 pb-2 text-center text-[12px] text-deepseek-textTertiary font-sans">{t('home.disclaimer')}</p>}
           </div>
           <div className="w-full shrink-0 mb-auto pb-4">
-            <PromptSuggestionsPanel key={isCodeMode ? 'code' : 'home'} mode={isCodeMode ? 'code' : 'home'} onSelectPrompt={(prompt) => {
-              setInputText(prompt);
-              setSlashCommandFilter(null);
-              inputRef.current?.focus();
-            }} />
+            {suggestions}
           </div>
         </div>
         <AddFromGithubModal
@@ -2141,8 +2158,12 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
           tabIndex={0}
           ref={scrollContainerRef}
         >
+          {/* Only once the history has loaded: a chat with messages must not flash the greeting. */}
+          {emptyConversation && (
+            <div className="chat-composer-column mx-auto flex min-h-full flex-col justify-center py-6">{welcome}{suggestions}</div>
+          )}
           <div
-            className="chat-transcript mx-auto px-4 py-8 pb-2"
+            className={`chat-transcript mx-auto px-4 py-8 pb-2 ${emptyConversation ? 'hidden' : ''}`}
           >
             <MessageList
               readingMode={conversationView === 'reading'}

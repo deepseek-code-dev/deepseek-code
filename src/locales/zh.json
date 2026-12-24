@@ -1020,7 +1020,15 @@
     "greeting": "有什么可以帮你？",
     "greetingNamed": "{name}，有什么可以帮你？",
     "codeGreeting": "今天要开发什么？",
+    "projectGreeting": "想在 {project} 里做点什么？",
     "disclaimer": "DeepSeek Code 也可能出错，请核实重要信息。"
+  },
+  "windowControls": {
+    "group": "窗口控制",
+    "minimize": "最小化",
+    "maximize": "最大化",
+    "restore": "还原",
+    "close": "关闭窗口"
   },
   "shell": {
     "expandSidebar": "展开侧边栏",

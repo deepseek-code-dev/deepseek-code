@@ -1,0 +1,17 @@
+{
+  "app": {
+    "windows": [
+      {
+        "title": "DeepSeek Code Desktop",
+        "width": 1150,
+        "height": 700,
+        "minWidth": 800,
+        "minHeight": 480,
+        "preventOverflow": true,
+        "visible": false,
+        "center": true,
+        "decorations": false
+      }
+    ]
+  }
+}

@@ -1020,7 +1020,15 @@
     "greeting": "मैं किसमें मदद करूँ?",
     "greetingNamed": "{name}, मैं किसमें मदद करूँ?",
     "codeGreeting": "आज हम क्या बनाएँ?",
+    "projectGreeting": "{project} में किस पर काम करें?",
     "disclaimer": "DeepSeek Code से गलती हो सकती है। ज़रूरी जानकारी जाँच लें।"
+  },
+  "windowControls": {
+    "group": "विंडो नियंत्रण",
+    "minimize": "छोटा करें",
+    "maximize": "बड़ा करें",
+    "restore": "पहले जैसा करें",
+    "close": "विंडो बंद करें"
   },
   "shell": {
     "expandSidebar": "साइडबार खोलें",

@@ -5,7 +5,7 @@ import App from '../App';
 import MainContent from './MainContent';
 import ModelSelector from './ModelSelector';
 import VoiceInput from './VoiceInput';
-import { getConversation, getProject, getStreamStatus, updateHostPermissionMode } from '../api';
+import { getConversation, getGenerationStatus, getProject, getStreamStatus, updateHostPermissionMode } from '../api';
 import { newChatPermission } from '../stores/newChatPermission';
 import { useGeneralSettingsStore } from '../stores/useGeneralSettingsStore';
 import { useWorkspaceModeStore } from '../stores/useWorkspaceModeStore';
@@ -76,6 +76,38 @@ describe('home and composer controls with the English interface', () => {
     await screen.findByText('First question');
     expect(landing).not.toBeInTheDocument();
     expect(document.querySelector('textarea')).toHaveFocus();
+  });
+
+  it('greets with the project name in a chat without messages, never while it loads', async () => {
+    Element.prototype.scrollTo = vi.fn();
+    vi.mocked(getStreamStatus).mockResolvedValue({ active: false, eventCount: 0 });
+    vi.mocked(getGenerationStatus).mockResolvedValue({ active: false } as never);
+    let finish!: () => void;
+    vi.mocked(getConversation).mockImplementation(id => new Promise(resolve => {
+      finish = () => resolve({ id, title: 'New Chat', workspace_mode: 'code', project_id: 'p1', messages: id === 'full' ? [{ id: 'u1', role: 'user', content: 'Earlier question' }] : [] } as never);
+    }));
+    vi.mocked(getProject).mockResolvedValue({ id: 'p1', name: 'webapp' } as never);
+    const greeting = en.home.projectGreeting.replace('{project}', 'webapp');
+    render(<MemoryRouter initialEntries={['/chat/empty']}>
+      <Link to="/chat/full">Full</Link>
+      <Routes><Route path="/chat/:id" element={<MainContent onNewChat={vi.fn()} />} /></Routes>
+    </MemoryRouter>);
+    try {
+      expect(screen.queryByRole('heading', { level: 1 })).not.toBeInTheDocument();
+      await waitFor(() => expect(getConversation).toHaveBeenCalled());
+      finish();
+      expect(await screen.findByRole('heading', { name: greeting })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('region', { name: en.home.suggestions }).querySelector('button')!);
+      expect(document.querySelector('textarea')!.value).not.toBe('');
+      fireEvent.click(screen.getByText('Full'));
+      await waitFor(() => expect(getConversation).toHaveBeenCalledWith('full'));
+      finish();
+      await screen.findByText('Earlier question');
+      expect(screen.queryByRole('heading', { name: greeting })).not.toBeInTheDocument();
+    } finally {
+      vi.mocked(getProject).mockImplementation(() => new Promise(() => {}));
+      useWorkspaceModeStore.getState().setMode('chat');
+    }
   });
 
   it('names the Stop generation button while a response is streaming', async () => {

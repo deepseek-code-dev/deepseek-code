@@ -1,18 +1,45 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Minus, Square, Copy, X } from 'lucide-react';
+import { useI18n } from '../hooks/useI18n';
 
-// Only Windows uses a frameless window (see tauri.windows.conf.json).
+// Windows and Linux use a frameless window (tauri.windows.conf.json, tauri.linux.conf.json).
 export const hasCustomTitleBar = () =>
   typeof window !== 'undefined' && !!(window as any).__TAURI_INTERNALS__ &&
-  /Windows/i.test(navigator.userAgent);
+  /Windows|Linux/i.test(navigator.userAgent) && !/Android/i.test(navigator.userAgent);
 
 export const hasMacTitleBar = () =>
   typeof window !== 'undefined' && !!(window as any).__TAURI_INTERNALS__ &&
   /Macintosh/i.test(navigator.userAgent);
 
+const DRAG_DISTANCE = 4;
+
 export function WindowDragRegion() {
-  return <div data-tauri-drag-region={hasCustomTitleBar() || hasMacTitleBar() || undefined} className="min-w-4 flex-1 self-stretch" />;
+  const pressed = useRef<{ x: number; y: number } | null>(null);
+  // Tauri moves the window from the first press on. On Linux the window manager
+  // then takes the mouse and a double click never arrives, so there the move
+  // starts with the first real movement.
+  const linux = hasCustomTitleBar() && /Linux/i.test(navigator.userAgent);
+  const call = (action: 'startDragging' | 'toggleMaximize') => {
+    void getCurrentWindow()[action]().catch(error => console.error(`Window ${action} failed:`, error));
+  };
+  const handlers = linux ? {
+    onMouseDown: (event: React.MouseEvent) => {
+      event.stopPropagation(); // Keeps Tauri's own handler out.
+      pressed.current = event.button === 0 ? { x: event.clientX, y: event.clientY } : null;
+    },
+    onMouseMove: (event: React.MouseEvent) => {
+      const from = pressed.current;
+      if (!from) return;
+      if (!(event.buttons & 1)) { pressed.current = null; return; }
+      if (Math.hypot(event.clientX - from.x, event.clientY - from.y) < DRAG_DISTANCE) return;
+      pressed.current = null;
+      call('startDragging');
+    },
+    onMouseUp: () => { pressed.current = null; },
+    onDoubleClick: () => call('toggleMaximize'),
+  } : {};
+  return <div data-tauri-drag-region={hasCustomTitleBar() || hasMacTitleBar() || undefined} {...handlers} className="min-w-4 flex-1 self-stretch" />;
 }
 
 export default function AppTitleBar({ children, workspace, trailing }: {
@@ -22,6 +49,7 @@ export default function AppTitleBar({ children, workspace, trailing }: {
   trailing?: React.ReactNode;
 }) {
   const custom = hasCustomTitleBar();
+  const { t } = useI18n();
   const [maximized, setMaximized] = useState(false);
 
   useEffect(() => {
@@ -57,12 +85,12 @@ export default function AppTitleBar({ children, workspace, trailing }: {
       {workspace ?? <WindowDragRegion />}
       {trailing}
       {custom && (
-        <div className="flex h-11 shrink-0 text-deepseek-text" role="group" aria-label="窗口控制">
-          <button type="button" aria-label="最小化" title="最小化" onClick={() => run('minimize')} className="w-[46px] flex items-center justify-center hover:bg-black/5 dark:hover:bg-white/10"><Minus size={15} strokeWidth={1.5} /></button>
-          <button type="button" aria-label={maximized ? '还原' : '最大化'} title={maximized ? '还原' : '最大化'} onClick={() => run('toggleMaximize')} className="w-[46px] flex items-center justify-center hover:bg-black/5 dark:hover:bg-white/10">
+        <div className="flex h-11 shrink-0 text-deepseek-text" role="group" aria-label={t('windowControls.group')}>
+          <button type="button" aria-label={t('windowControls.minimize')} title={t('windowControls.minimize')} onClick={() => run('minimize')} className="w-[46px] flex items-center justify-center hover:bg-black/5 dark:hover:bg-white/10"><Minus size={15} strokeWidth={1.5} /></button>
+          <button type="button" aria-label={t(maximized ? 'windowControls.restore' : 'windowControls.maximize')} title={t(maximized ? 'windowControls.restore' : 'windowControls.maximize')} onClick={() => run('toggleMaximize')} className="w-[46px] flex items-center justify-center hover:bg-black/5 dark:hover:bg-white/10">
             {maximized ? <Copy size={13} strokeWidth={1.5} /> : <Square size={13} strokeWidth={1.5} />}
           </button>
-          <button type="button" aria-label="关闭窗口" title="关闭窗口" onClick={() => run('close')} className="w-[46px] flex items-center justify-center hover:bg-[#c42b1c] hover:text-white"><X size={17} strokeWidth={1.5} /></button>
+          <button type="button" aria-label={t('windowControls.close')} title={t('windowControls.close')} onClick={() => run('close')} className="w-[46px] flex items-center justify-center hover:bg-[#c42b1c] hover:text-white"><X size={17} strokeWidth={1.5} /></button>
         </div>
       )}
     </div>

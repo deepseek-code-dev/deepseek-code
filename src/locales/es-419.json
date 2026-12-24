@@ -1020,7 +1020,15 @@
     "greeting": "¿En qué puedo ayudarte?",
     "greetingNamed": "¿En qué puedo ayudarte, {name}?",
     "codeGreeting": "¿Qué vamos a construir hoy?",
+    "projectGreeting": "¿En qué trabajamos en {project}?",
     "disclaimer": "DeepSeek Code puede cometer errores. Verifica la información importante."
+  },
+  "windowControls": {
+    "group": "Controles de la ventana",
+    "minimize": "Minimizar",
+    "maximize": "Maximizar",
+    "restore": "Restaurar",
+    "close": "Cerrar ventana"
   },
   "shell": {
     "expandSidebar": "Mostrar barra lateral",

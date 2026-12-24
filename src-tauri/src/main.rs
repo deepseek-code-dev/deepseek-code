@@ -202,6 +202,12 @@ fn main() {
         .manage(Arc::new(std::sync::Mutex::new(None::<String>)))
         .manage(Arc::new(Mutex::new(None::<Arc<PermissionManager>>)))
         .setup(move |app| {
+            // Created hidden (tauri.linux.conf.json): a window shown at once is placed
+            // for a system title bar and stays too low when that is taken away.
+            #[cfg(target_os = "linux")]
+            if let Some(window) = tauri::Manager::get_webview_window(app, "main") {
+                window.show()?;
+            }
             app.manage(commands::peripheral::PeripheralHost::default());
             let data_dir = paths.data_dir.clone();
             tracing::info!(module = "App", "Data dir: {:?}", data_dir);

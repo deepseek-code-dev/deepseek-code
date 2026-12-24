@@ -1020,7 +1020,15 @@
     "greeting": "有什麼可以幫你？",
     "greetingNamed": "{name}，有什麼可以幫你？",
     "codeGreeting": "今天要開發什麼？",
+    "projectGreeting": "想在 {project} 裡做點什麼？",
     "disclaimer": "DeepSeek Code 也可能出錯，請核實重要資訊。"
+  },
+  "windowControls": {
+    "group": "視窗控制",
+    "minimize": "最小化",
+    "maximize": "最大化",
+    "restore": "還原",
+    "close": "關閉視窗"
   },
   "shell": {
     "expandSidebar": "展開側邊欄",

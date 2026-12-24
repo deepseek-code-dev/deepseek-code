@@ -1020,7 +1020,15 @@
     "greeting": "Waarmee kan ik helpen?",
     "greetingNamed": "Waarmee kan ik helpen, {name}?",
     "codeGreeting": "Wat gaan we vandaag bouwen?",
+    "projectGreeting": "Waar werken we aan in {project}?",
     "disclaimer": "DeepSeek Code kan fouten maken. Controleer belangrijke informatie."
+  },
+  "windowControls": {
+    "group": "Vensterknoppen",
+    "minimize": "Minimaliseren",
+    "maximize": "Maximaliseren",
+    "restore": "Herstellen",
+    "close": "Venster sluiten"
   },
   "shell": {
     "expandSidebar": "Zijbalk uitvouwen",

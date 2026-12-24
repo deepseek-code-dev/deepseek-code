@@ -1020,7 +1020,15 @@
     "greeting": "كيف يمكنني المساعدة؟",
     "greetingNamed": "كيف يمكنني المساعدة يا {name}؟",
     "codeGreeting": "ماذا سنبني اليوم؟",
+    "projectGreeting": "على ماذا نعمل في {project}؟",
     "disclaimer": "قد يخطئ DeepSeek Code. تحقق من المعلومات المهمة."
+  },
+  "windowControls": {
+    "group": "عناصر التحكم في النافذة",
+    "minimize": "تصغير",
+    "maximize": "تكبير",
+    "restore": "استعادة",
+    "close": "إغلاق النافذة"
   },
   "shell": {
     "expandSidebar": "توسيع الشريط الجانبي",
