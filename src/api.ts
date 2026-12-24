@@ -542,9 +542,10 @@ export function getProjects(): Promise<Project[]> {
 }
 
 export async function createProject(name: string, description: string = "", folders: string[] = []): Promise<Project> {
+  // Without folders the engine makes one for the project.
   const res = await request('/projects', {
     method: 'POST',
-    body: JSON.stringify({ name, description, folders }),
+    body: JSON.stringify(folders.length ? { name, description, folders } : { name, description, create_folder: true }),
   });
   return res.json();
 }

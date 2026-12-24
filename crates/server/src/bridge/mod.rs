@@ -228,6 +228,50 @@ pub struct BridgeServer {
     data_dir: Arc<PathBuf>,
 }
 
+/// Where the app makes folders for projects that were created with a name only.
+fn projects_dir(data_dir: &std::path::Path) -> PathBuf {
+    // iOS shows and backs up Documents. Android keeps an app's own files in `files`.
+    match std::env::var_os("HOME") {
+        Some(home) if cfg!(target_os = "ios") => PathBuf::from(home).join("Documents"),
+        _ if cfg!(target_os = "android") => data_dir.join("files"),
+        _ => data_dir.join("data/projects"),
+    }
+}
+
+/// Makes a new, empty folder named after a project, numbered when the name is taken.
+fn create_project_folder(data_dir: &std::path::Path, name: &str) -> std::io::Result<PathBuf> {
+    let root = projects_dir(data_dir);
+    std::fs::create_dir_all(&root)?;
+    let mut base: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || r#"/\:*?"<>|"#.contains(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .take(60)
+        .collect();
+    base = base
+        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_owned();
+    if base.is_empty() {
+        base = "Project".into();
+    }
+    for number in 1.. {
+        let folder = match number {
+            1 => root.join(&base),
+            _ => root.join(format!("{base} {number}")),
+        };
+        match std::fs::create_dir(&folder) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            result => return result.map(|()| folder),
+        }
+    }
+    unreachable!("some number is free")
+}
+
 /// Code needs a project, and a phone has no folder to choose: gives an app
 /// without projects one in its own files.
 fn prepare_first_project(stores: &Stores, data_dir: &std::path::Path) -> Result<()> {
@@ -236,12 +280,7 @@ fn prepare_first_project(stores: &Stores, data_dir: &std::path::Path) -> Result<
         session_store::{ProjectEdit, Projects as _},
     };
     const NAME: &str = "My Project";
-    // iOS shows and backs up Documents. Android keeps an app's own files in `files`.
-    let folder = match std::env::var_os("HOME") {
-        Some(home) if cfg!(target_os = "ios") => PathBuf::from(home).join("Documents"),
-        _ => data_dir.join("files"),
-    }
-    .join(NAME);
+    let folder = projects_dir(data_dir).join(NAME);
     let mut projects = stores.projects()?;
     let project = if projects.is_empty() {
         std::fs::create_dir_all(&folder)?;

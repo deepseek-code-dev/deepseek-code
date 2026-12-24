@@ -273,6 +273,7 @@ Desktop 与 CLI 共用 `crates/runtime` 的监控服务。Bridge 在 `src-tauri/
 12. iPhone 真机：打开设置→供应商，填到一半切到别的应用并锁屏 30 秒以上，再回来点「添加」，能保存，不出现 “Load failed”。
 13. 手机：设置各页点输入框和下拉框，页面不放大、不能左右拖动，整页没有回弹。开关为横向圆角形，勾选框约 20px。
 14. 设置→自定义→技能：手机上概览、列表、详情逐级打开，各占整页，标题栏的返回键每次回到上一级；长说明和正文能一直滚到底；宽屏上列表可以收起和展开。连接器相同。
+15. 网页和手机上新建项目：对话框只有名称，创建后直接选中，不询问是否信任；重名时文件夹加编号。手机本机模式下，项目栏和编辑项目里没有添加文件夹的入口。桌面端仍需选文件夹并确认信任。引擎不能启动子进程时（iOS，或 `DEEPSEEK_CODE_NO_SUBPROCESS=1`），不显示 SSH 文件夹和 SSH 远程操作。
 
 真实 PTY 自动化：`cargo test --locked -p deepseek-code-runtime --lib configured_bash_and_wsl -- --ignored --test-threads=1`，需要 Git Bash 和已安装的 `dcl-linux-test`。
 

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ChevronDown, Folder, FolderPlus, Laptop, Plus, Server, X } from 'lucide-react';
 import { getProject, getProjects, Project, updateProject } from '../../api';
+import { hasPhoneEngine } from '../../services/bridgeConnection';
 import CreateProjectDialog from './CreateProjectDialog';
 import TrustProjectDialog from './TrustProjectDialog';
 import FolderFields from './FolderFields';
@@ -96,7 +97,7 @@ export default function ProjectWorkspaceBar({ projectId, onSelect, disabled = fa
         <Folder size={13} className="shrink-0" /><span className="truncate">{folderName(folder.path)}</span>
         <button type="button" disabled={disabled || busy || folders.length <= 1} aria-label={t('chatChrome.removeFolder', { path: folder.path })} title={folders.length <= 1 ? t('chatChrome.keepOneFolder') : t('chatChrome.removeFolderTitle')} onClick={() => saveFolders(folders.filter(f => f.path !== folder.path).map(f => f.path))} className="rounded hover:bg-deepseek-hover disabled:opacity-25"><X size={12} /></button>
       </span>)}
-      {selected && <button type="button" aria-label={t('chatChrome.addFolders')} title={t('chatChrome.addFoldersTitle')} disabled={disabled || busy} onClick={() => setEditingFolders(folders.map(f => f.path))} className={buttonClass}><FolderPlus size={14} /></button>}
+      {selected && !hasPhoneEngine() && <button type="button" aria-label={t('chatChrome.addFolders')} title={t('chatChrome.addFoldersTitle')} disabled={disabled || busy} onClick={() => setEditingFolders(folders.map(f => f.path))} className={buttonClass}><FolderPlus size={14} /></button>}
       {folders.some(f => !f.trusted) && <button type="button" disabled={disabled || busy} onClick={() => setTrusting(selected)} className="text-xs text-warning underline">{t('chatChrome.trustFolders')}</button>}
     </div>
     {error && <p role="alert" className="mt-2 text-xs text-danger">{error}</p>}

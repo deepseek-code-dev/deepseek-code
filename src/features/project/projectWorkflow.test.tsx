@@ -3,8 +3,15 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import CreateProjectDialog from './CreateProjectDialog';
 import ProjectWorkspaceBar from './ProjectWorkspaceBar';
 import { createProject, getProject, getProjects, trustProjectFolders, updateProject } from '../../api';
+import EditProjectDialog from './EditProjectDialog';
+import { useUIStore } from '../../stores/useUIStore';
 import { useWorkspaceModeStore } from '../../stores/useWorkspaceModeStore';
 
+const connection = vi.hoisted(() => ({ mode: 'desktop' }));
+vi.mock('../../services/bridgeConnection', async importOriginal => ({
+  ...await importOriginal<typeof import('../../services/bridgeConnection')>(),
+  hasNativeDesktop: () => connection.mode === 'desktop', hasPhoneEngine: () => connection.mode === 'local',
+}));
 vi.mock('../../api', () => ({
   createProject: vi.fn(), getProject: vi.fn(), getProjects: vi.fn(),
   trustProjectFolders: vi.fn(), updateProject: vi.fn(),
@@ -17,12 +24,50 @@ const project = {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  connection.mode = 'desktop';
+  useUIStore.setState({ subprocess: true });
   useWorkspaceModeStore.setState({ mode: 'chat', lastCodeProjectId: null });
   vi.mocked(getProjects).mockResolvedValue([project]);
   vi.mocked(getProject).mockResolvedValue(project);
 });
 
 describe('project creation and trust', () => {
+  it.each(['web', 'local'])('asks for a name only in %s mode and skips the trust question', async mode => {
+    connection.mode = mode;
+    const onCreated = vi.fn();
+    const onClose = vi.fn();
+    const own = { ...project, folders: [{ path: '/data/projects/Notes', trusted: true }] };
+    vi.mocked(createProject).mockResolvedValue(own);
+    render(<CreateProjectDialog onCreated={onCreated} onClose={onClose} />);
+    expect(screen.queryByLabelText('Folder path')).not.toBeInTheDocument();
+    const submit = screen.getByRole('button', { name: 'Create project' });
+    expect(submit).toBeDisabled();
+    fireEvent.change(screen.getByLabelText('Project name'), { target: { value: 'Notes' } });
+    fireEvent.click(submit);
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    expect(createProject).toHaveBeenCalledWith('Notes', '', []);
+    expect(onCreated).toHaveBeenCalledWith(own);
+    expect(screen.queryByText('Trust this folder?')).not.toBeInTheDocument();
+  });
+
+  it('offers SSH folders only where the engine can start ssh', () => {
+    const { unmount } = render(<CreateProjectDialog onCreated={vi.fn()} onClose={vi.fn()} />);
+    expect(screen.getByRole('button', { name: /SSH/ })).toBeInTheDocument();
+    unmount();
+    useUIStore.setState({ subprocess: false });
+    render(<CreateProjectDialog onCreated={vi.fn()} onClose={vi.fn()} />);
+    expect(screen.queryByRole('button', { name: /SSH/ })).not.toBeInTheDocument();
+  });
+
+  it('has no folder controls where the phone runs the engine', async () => {
+    connection.mode = 'local';
+    render(<EditProjectDialog project={project} onClose={vi.fn()} onRemove={vi.fn()} />);
+    expect(screen.queryByRole('button', { name: 'Add folder' })).not.toBeInTheDocument();
+    render(<ProjectWorkspaceBar projectId={project.id} onSelect={vi.fn()} />);
+    await screen.findByRole('button', { name: `Remove folder ${project.workspace_path}` });
+    expect(screen.queryByRole('button', { name: 'Add project folders' })).not.toBeInTheDocument();
+  });
+
   it('requires a folder, preserves an explicit name, and does not trust on cancel', async () => {
     const onCreated = vi.fn();
     const onClose = vi.fn();

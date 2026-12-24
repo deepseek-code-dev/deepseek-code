@@ -39,6 +39,9 @@ export function connectionMode(): ConnectionMode {
 /** Whether native Desktop commands (windows, tray, local dialogs) are available. */
 export const hasNativeDesktop = () => connectionMode() === 'desktop';
 
+/** Whether the engine runs inside this phone app, where there are no other folders to choose. */
+export const hasPhoneEngine = () => connectionMode() === 'local';
+
 /**
  * Whether a Bridge stores conversations and runs the engine for this page. Every
  * mode has one: Desktop's own, the development proxy, or a dc-server.

@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { useUIStore } from '../../stores/useUIStore';
 import { useI18n } from '../../hooks/useI18n';
 import { Folder, FolderPlus, Server, X } from 'lucide-react';
 import { hasNativeDesktop } from '../../services/bridgeConnection';
@@ -10,6 +11,8 @@ export default function FolderFields({ folders, onChange, disabled = false, comp
   folders: string[]; onChange: (paths: string[]) => void; disabled?: boolean; compact?: boolean;
 }) {
   const { t } = useI18n();
+  // Folders on another host are reached with the ssh program.
+  const subprocess = useUIStore(s => s.subprocess);
   const [path, setPath] = useState('');
   const [error, setError] = useState('');
   const [adding, setAdding] = useState(false);
@@ -40,7 +43,7 @@ export default function FolderFields({ folders, onChange, disabled = false, comp
       </div>)}
       {!folders.length && <p className="py-3 text-center text-sm text-deepseek-textSecondary">{t('projectDialogs.needFolder')}</p>}
       {compact ? <button type="button" disabled={disabled} onClick={browse} className="flex w-full items-center gap-2 border-t border-deepseek-border pt-3 text-sm text-deepseek-text"><FolderPlus size={15} /> {t('projectDialogs.addFolder')}</button> : <button type="button" disabled={disabled} onClick={browse} className="mx-auto flex items-center gap-2 rounded-lg bg-deepseek-hover px-3 py-1.5 text-sm text-deepseek-text"><FolderPlus size={15} /> {t('projectDialogs.browseFolders')}</button>}
-      <button type="button" disabled={disabled} onClick={() => setRemote(true)} className={compact ? 'flex w-full items-center gap-2 pt-2 text-sm text-deepseek-text' : 'mx-auto flex items-center gap-2 rounded-lg bg-deepseek-hover px-3 py-1.5 text-sm text-deepseek-text'}><Server size={15} /> {t('remoteFolder.add')}</button>
+      {subprocess && <button type="button" disabled={disabled} onClick={() => setRemote(true)} className={compact ? 'flex w-full items-center gap-2 pt-2 text-sm text-deepseek-text' : 'mx-auto flex items-center gap-2 rounded-lg bg-deepseek-hover px-3 py-1.5 text-sm text-deepseek-text'}><Server size={15} /> {t('remoteFolder.add')}</button>}
       {(!compact || adding) && <div className="flex gap-2 pt-2">
         <input aria-label={t('projectDialogs.folderPath')} placeholder={t('projectDialogs.absolutePath')} value={path} disabled={disabled} onChange={e => setPath(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); if (path.trim()) add([path]); } }} className="min-w-0 flex-1 rounded-lg border border-deepseek-border bg-transparent px-3 py-2 text-sm text-deepseek-text outline-none focus:border-blue-500" />
         <button type="button" disabled={disabled || !path.trim()} onClick={() => add([path])} className="rounded-lg bg-deepseek-hover px-3 text-sm text-deepseek-text disabled:opacity-40">{t('projectDialogs.add')}</button>

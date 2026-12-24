@@ -11,7 +11,7 @@ import en from '../../locales/en.json';
 vi.mock('../../api/directories', () => ({ listDirectories: vi.fn() }));
 vi.mock('../../api/remoteFolders', () => ({ getRemoteFolders: vi.fn(), listRemoteDirectories: vi.fn(), openRemoteFolder: vi.fn() }));
 vi.mock('../../api', () => ({ getProject: vi.fn(), getProjects: vi.fn(), updateProject: vi.fn(), createProject: vi.fn(), trustProjectFolders: vi.fn() }));
-vi.mock('../../services/bridgeConnection', () => ({ hasNativeDesktop: () => false }));
+vi.mock('../../services/bridgeConnection', () => ({ hasNativeDesktop: () => false, hasPhoneEngine: () => false }));
 
 const listing = (path: string, names: string[], parent: string | null = '/home') => ({
   path, parent, home: '/home/dev', roots: ['/'], truncated: 0,

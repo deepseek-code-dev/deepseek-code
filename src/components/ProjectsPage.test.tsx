@@ -7,6 +7,9 @@ import type { Provider } from '../api';
 import { useChatStore } from '../stores/useChatStore';
 import { modelKey } from '../utils/modelConfig';
 
+vi.mock('../services/bridgeConnection', async importOriginal => ({
+  ...await importOriginal<typeof import('../services/bridgeConnection')>(), hasNativeDesktop: () => true,
+}));
 vi.mock('../api', () => ({
   getProject: vi.fn(), getProjects: vi.fn(), getProviders: vi.fn(), getUserModels: vi.fn(),
   createProjectConversation: vi.fn(), updateProject: vi.fn(), deleteProject: vi.fn(),

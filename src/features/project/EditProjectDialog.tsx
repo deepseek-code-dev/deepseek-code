@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useI18n } from "../../hooks/useI18n";
 import { Folder, X } from "lucide-react";
 import { Project, updateProject } from "../../api";
+import { hasPhoneEngine } from "../../services/bridgeConnection";
 import FolderFields from "./FolderFields";
 import { useDialogFocus } from "./useDialogFocus";
 
@@ -79,12 +80,14 @@ export default function EditProjectDialog({
             className="w-full bg-transparent py-2.5 text-sm outline-none"
           />
         </label>
-        <FolderFields
-          folders={folders}
-          onChange={setFolders}
-          disabled={busy}
-          compact
-        />
+        {!hasPhoneEngine() && (
+          <FolderFields
+            folders={folders}
+            onChange={setFolders}
+            disabled={busy}
+            compact
+          />
+        )}
         {error && (
           <p role="alert" className="mt-3 text-[13px] text-danger">
             {error}

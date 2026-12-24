@@ -45,6 +45,9 @@ struct ProjectInput {
     instructions: Option<String>,
     folders: Option<Vec<String>>,
     is_archived: Option<Value>,
+    /// Only when creating: makes a folder for the project instead of taking `folders`.
+    #[serde(default)]
+    create_folder: bool,
 }
 impl From<ProjectInput> for ProjectEdit {
     fn from(input: ProjectInput) -> Self {
@@ -64,8 +67,31 @@ async fn list(State(state): State<AppState>) -> ApiResult {
     Ok(Json(json!({"projects":rows})))
 }
 async fn create(State(state): State<AppState>, Json(input): Json<ProjectInput>) -> ApiResult {
+    let data_dir = state.data_dir.clone();
     let project = database(&state, move |db| {
-        db.create_project(&uuid::Uuid::new_v4().to_string(), &input.into())
+        let id = uuid::Uuid::new_v4().to_string();
+        let own_folder = input.create_folder;
+        let mut edit = ProjectEdit::from(input);
+        if !own_folder {
+            return db.create_project(&id, &edit);
+        }
+        let name = edit.name.as_deref().unwrap_or_default();
+        anyhow::ensure!(!name.is_empty(), "Project name is required");
+        let folder = super::super::create_project_folder(&data_dir, name)?;
+        edit.folders = Some(vec![folder.to_string_lossy().into_owned()]);
+        let created = db.create_project(&id, &edit).and_then(|project| {
+            // The folder is new and empty, so there is nothing in it to review.
+            let folders: Vec<_> = project
+                .folders
+                .iter()
+                .map(|folder| folder.path.clone())
+                .collect();
+            db.trust_project(&project.id, &folders)
+        });
+        if created.is_err() {
+            let _ = std::fs::remove_dir(&folder);
+        }
+        created
     })
     .await?;
     Ok(Json(json!(project)))

@@ -454,6 +454,53 @@ fn a_phone_without_projects_gets_one_trusted_project_once() -> anyhow::Result<()
     Ok(())
 }
 
+#[tokio::test]
+async fn a_project_created_by_name_gets_its_own_trusted_folder() -> anyhow::Result<()> {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt as _;
+    crate::config::OrchestrationConfig::init_global()?;
+    let app = tempfile::tempdir()?;
+    let bridge = super::BridgeServer::open_mobile(app.path().to_owned())?;
+    let router = super::routes::projects::routes().with_state(bridge.app_state());
+    let create = |body: serde_json::Value| {
+        let request = Request::post("/api/projects")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let router = router.clone();
+        async move {
+            let response = router.oneshot(request).await.unwrap();
+            let status = response.status().as_u16();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            )
+        }
+    };
+    let mut names = Vec::new();
+    for name in ["Notes", "Notes", "../a/b", ".."] {
+        let (status, project) =
+            create(serde_json::json!({"name": name, "create_folder": true})).await;
+        assert_eq!(status, 200, "{project}");
+        assert_eq!(project["name"], name);
+        assert_eq!(project["folders"][0]["trusted"], true);
+        let folder = std::path::PathBuf::from(project["folders"][0]["path"].as_str().unwrap());
+        assert!(folder.is_dir());
+        assert_eq!(
+            folder.parent().unwrap(),
+            super::projects_dir(app.path()).canonicalize()?
+        );
+        names.push(folder.file_name().unwrap().to_string_lossy().into_owned());
+    }
+    assert_eq!(names, ["Notes", "Notes 2", "a b", "Project"]);
+    let (status, _) = create(serde_json::json!({"name": " ", "create_folder": true})).await;
+    assert_eq!(status, 400);
+    Ok(())
+}
+
 #[test]
 fn a_phone_trusts_its_own_untrusted_project_but_no_other() -> anyhow::Result<()> {
     use deepseek_code_core::db::session_store::{ProjectEdit, Projects as _};

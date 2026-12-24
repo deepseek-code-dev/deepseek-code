@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   act,
   fireEvent,
@@ -29,6 +29,10 @@ vi.mock("../../api/directories", () => ({
 }));
 vi.mock("../../api/remoteFolders", () => ({
   getRemoteFolders: vi.fn(async () => ({ hosts: [], folders: { "/data/remote/0123456789abcdef/webapp": "devbox:/srv/webapp" } })),
+}));
+const connection = vi.hoisted(() => ({ native: false }));
+vi.mock('../../services/bridgeConnection', async importOriginal => ({
+  ...await importOriginal<typeof import('../../services/bridgeConnection')>(), hasNativeDesktop: () => connection.native,
 }));
 vi.mock("../../api", () => ({
   getProjects: vi.fn(),
@@ -127,6 +131,8 @@ const projectMenu = () =>
 
 describe("project sidebar", () => {
   it("opens Chat with the created project after folder trust succeeds", async () => {
+    connection.native = true;
+    onTestFinished(() => { connection.native = false; });
     vi.mocked(createProject).mockResolvedValue({ ...project, folders: [{ path: project.workspace_path, trusted: false }] });
     vi.mocked(trustProjectFolders).mockResolvedValue(project);
     await setup();

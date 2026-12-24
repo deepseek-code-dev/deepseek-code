@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { invokeDesktop as invoke } from '../platform/native';
 import { useI18n } from '../hooks/useI18n';
+import { useUIStore } from '../stores/useUIStore';
 
 const field = 'field-control w-full';
 const button = 'btn btn-secondary';
@@ -14,6 +15,7 @@ export default function ProjectRemotePanel() {
   const [git, setGit] = useState(true); const [vscode, setVscode] = useState(false);
   const [plan, setPlan] = useState<Plan | null>(null); const [allowCommands, setAllowCommands] = useState(false);
   const [busy, setBusy] = useState(false); const [error, setError] = useState(''); const [result, setResult] = useState('');
+  const subprocess = useUIStore(s => s.subprocess);
   const [kind, setKind] = useState('http'); const [confirmed, setConfirmed] = useState(false);
   const [networkJson, setNetworkJson] = useState('{"endpoint":"http://127.0.0.1:8080/","method":"GET","headers":{},"body":null,"timeout_secs":30}');
   const [sshConfig, setSshConfig] = useState('{"host":"localhost","username":"user","port":22,"timeout_secs":30}');
@@ -43,7 +45,7 @@ export default function ProjectRemotePanel() {
     {plan && <div className="space-y-2"><p>{plan.destination}</p>{plan.files.map(f=><details key={f.path}><summary>{f.path}</summary><pre className="max-h-60 overflow-auto whitespace-pre-wrap">{f.content}</pre></details>)}{plan.commands.length>0 && <><pre>{plan.commands.join('\n')}</pre><label className={check}><input type="checkbox" disabled={busy} checked={allowCommands} onChange={e=>setAllowCommands(e.target.checked)} />{t('services.project.allowCommands')}</label></>}</div>}
     <button className="btn btn-primary" disabled={busy||!plan||(plan.commands.length>0&&!allowCommands)} onClick={()=>void run(()=>scaffold(false))}>{t('services.project.create')}</button>
     <h4 className="pt-2 font-medium">{t('services.project.remoteTitle')}</h4><p className="text-deepseek-textSecondary">{t('services.project.remoteDescription')}</p>
-    <select aria-label={t('services.project.remoteKind')} className={field} disabled={busy} value={kind} onChange={e=>{setKind(e.target.value);setConfirmed(false);}}><option value="http">HTTP</option><option value="ssh">SSH</option></select>
+    <select aria-label={t('services.project.remoteKind')} className={field} disabled={busy} value={kind} onChange={e=>{setKind(e.target.value);setConfirmed(false);}}><option value="http">HTTP</option>{subprocess && <option value="ssh">SSH</option>}</select>
     {kind==='http' ? <textarea aria-label={t('services.project.httpJson')} className={field} rows={5} disabled={busy} value={networkJson} onChange={e=>{setNetworkJson(e.target.value);setConfirmed(false);}} /> : <><textarea aria-label={t('services.project.sshConfig')} className={field} rows={4} disabled={busy} value={sshConfig} onChange={e=>{setSshConfig(e.target.value);setConfirmed(false);}} /><textarea aria-label={t('services.project.sshOperation')} className={field} rows={4} disabled={busy} value={sshOperation} onChange={e=>{setSshOperation(e.target.value);setConfirmed(false);}} /></>}
     <label className={check}><input type="checkbox" disabled={busy} checked={confirmed} onChange={e=>setConfirmed(e.target.checked)} />{t('services.project.confirm')}</label>
     <div className="flex flex-wrap gap-2">
