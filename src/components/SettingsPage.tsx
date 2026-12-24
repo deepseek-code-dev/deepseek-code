@@ -8,6 +8,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import { getUserProfile, updateUserProfile, getUserUsage, getGatewayUsage, getSessions, deleteSession, logoutOtherSessions, changePassword, deleteAccount, logout, getProviderModels } from '../api';
 import ProviderSettings from './ProviderSettings';
 import ModelSettings from './ModelSettings';
+import { useNarrowScreen } from '../hooks/useNarrowScreen';
 import SearchSettings from './SearchSettings';
 import ServicesSettings from './ServicesSettings';
 import CustomizePage from './CustomizePage';
@@ -52,6 +53,14 @@ const SettingsPage = ({ onCreateWithDeepSeek }: { onCreateWithDeepSeek?: () => v
     }
   }, [requestedTab]);
   const [openModel, setOpenModel] = useState<{ providerId: string; modelId: string }>();
+  // Phones show the list of settings first, and each one as a page of its own.
+  const narrow = useNarrowScreen();
+  const listing = narrow && !requestedTab;
+  const providerPage = searchParams.get('provider');
+  const openTab = (id: Tab, provider?: string) => {
+    setTab(id);
+    if (narrow) navigate(`/settings?tab=${id}${provider ? `&provider=${encodeURIComponent(provider)}` : ''}`);
+  };
   const [profile, setProfile] = useState<any>(null);
   const [usage, setUsage] = useState<any>(null);
   const [saving, setSaving] = useState(false);
@@ -296,8 +305,8 @@ const SettingsPage = ({ onCreateWithDeepSeek }: { onCreateWithDeepSeek?: () => v
   return (
     <div className="flex-1 flex flex-col min-h-0 h-full overflow-hidden bg-deepseek-bg text-deepseek-text">
       <div className="flex flex-1 min-h-0 flex-col overflow-hidden md:flex-row">
-        {/* Navigation: a scrollable tab row on phones, a sidebar on wider screens. */}
-        <nav aria-label={t('settings.title')} className="settings-navigation flex w-full flex-shrink-0 flex-row gap-0.5 overflow-x-auto border-b border-deepseek-border px-3 py-2 md:w-[232px] md:flex-col md:overflow-x-visible md:overflow-y-auto md:border-b-0 md:border-r md:px-3 md:py-5">
+        {/* Navigation: on phones a list that fills the page, a sidebar on wider screens. */}
+        {(!narrow || listing) && <nav aria-label={t('settings.title')} className={`settings-navigation flex w-full flex-col ${narrow ? 'min-h-0 flex-1 gap-1 overflow-y-auto px-4 pb-[calc(env(safe-area-inset-bottom)+1.5rem)] pt-5' : 'flex-shrink-0 gap-0.5 overflow-y-auto border-r border-deepseek-border px-3 py-5 md:w-[232px]'}`}>
           <button
             onClick={() => navigate('/')}
             className="mb-3 hidden h-7 items-center gap-1.5 rounded-md px-2 text-[12px] text-deepseek-textSecondary transition-colors hover:bg-deepseek-hover hover:text-deepseek-text md:flex"
@@ -305,25 +314,25 @@ const SettingsPage = ({ onCreateWithDeepSeek }: { onCreateWithDeepSeek?: () => v
             <ArrowLeft size={14} />
             <span>{t('common.back')}</span>
           </button>
-          <h1 className="mb-3 hidden px-2 text-[18px] font-semibold tracking-[-0.01em] text-deepseek-text md:block">{t('settings.title')}</h1>
+          <h1 className="mb-3 px-2 text-[22px] font-semibold tracking-[-0.01em] text-deepseek-text md:text-[18px]">{t('settings.title')}</h1>
           {navItems.filter(item => item.visible).map(item => (
-            <button key={item.id} onClick={() => { setOpenModel(undefined); setTab(item.id); }} aria-current={tab === item.id ? 'page' : undefined}
-              className={`flex h-8 shrink-0 items-center gap-2.5 whitespace-nowrap rounded-md px-2 text-left text-[13px] transition-colors ${tab === item.id ? 'bg-deepseek-btnHover font-medium text-deepseek-text' : 'text-deepseek-navActive hover:bg-deepseek-hover hover:text-deepseek-text'}`}>
-              <item.icon size={15} className={tab === item.id ? 'text-accent' : 'text-deepseek-textSecondary'} />{item.label}
+            <button key={item.id} onClick={() => { setOpenModel(undefined); openTab(item.id); }} aria-current={!listing && tab === item.id ? 'page' : undefined}
+              className={`flex shrink-0 items-center rounded-md px-2 text-left transition-colors ${narrow ? 'h-12 gap-3 text-[16px]' : 'h-8 gap-2.5 whitespace-nowrap text-[13px]'} ${!listing && tab === item.id ? 'bg-deepseek-btnHover font-medium text-deepseek-text' : 'text-deepseek-navActive hover:bg-deepseek-hover hover:text-deepseek-text'}`}>
+              <item.icon size={narrow ? 20 : 15} className={!listing && tab === item.id ? 'text-accent' : 'text-deepseek-textSecondary'} />{item.label}{narrow && <ChevronRight size={18} className="ml-auto text-deepseek-textSecondary" />}
             </button>
           ))}
-        </nav>
+        </nav>}
 
         {/* Right Content Area */}
-        <div className={`flex-1 min-w-0 ${tab === 'customize' ? 'overflow-hidden' : 'overflow-y-auto'}`}>
+        {!listing && <div className={`flex-1 min-w-0 ${tab === 'customize' ? 'overflow-hidden' : 'overflow-y-auto'}`}>
           {tab === 'customize' ? <CustomizePage embedded onCreateWithDeepSeek={onCreateWithDeepSeek} /> : <div className="mx-auto max-w-[800px] px-4 pt-6 pb-24 md:px-8 md:pt-8">
             {activeNav && tab !== 'tasks' && tab !== 'im' && <div className="mb-6"><h2 className="page-title">{activeNav.label}</h2></div>}
-            {tab === 'im' && <IMIntegrationPanel onClose={() => setTab('general')} />}
+            {tab === 'im' && <IMIntegrationPanel onClose={() => narrow ? navigate('/settings') : setTab('general')} />}
             {tab === 'computerUse' && <ComputerUsePermissionCard />}
             {tab === 'general' && renderGeneral()}
             {tab === 'about' && renderAbout()}
-            {tab === 'providers' && <ProviderSettings target={openModel} />}
-            {tab === 'models' && <ModelSettings onOpen={target => { setOpenModel(target); setTab('providers'); }} />}
+            {tab === 'providers' && <ProviderSettings target={openModel} split={narrow ? { open: providerPage, onOpen: id => navigate(`/settings?tab=providers${id ? `&provider=${encodeURIComponent(id)}` : ''}`) } : undefined} />}
+            {tab === 'models' && <ModelSettings onOpen={target => { setOpenModel(target); openTab('providers', target.providerId); }} />}
             {tab === 'search' && <SearchSettings />}
             {tab === 'services' && <ServicesSettings />}
             {tab === 'account' && renderAccount()}
@@ -354,7 +363,7 @@ const SettingsPage = ({ onCreateWithDeepSeek }: { onCreateWithDeepSeek?: () => v
               </div>
             )}
           </div>}
-        </div>
+        </div>}
       </div>
     </div>
   );

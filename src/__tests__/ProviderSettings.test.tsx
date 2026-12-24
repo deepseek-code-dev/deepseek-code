@@ -181,3 +181,19 @@ describe('protocol choice', () => {
     })));
   });
 });
+
+it('shows the providers and the open one as separate pages on a phone', async () => {
+  useUIStore.setState({ language: 'en' });
+  vi.mocked(getProviders).mockResolvedValue([provider, { ...provider, id: 'second', name: 'Second' }]);
+  const onOpen = vi.fn();
+  const user = userEvent.setup();
+  const view = render(<ProviderSettings split={{ open: null, onOpen }} />);
+  const second = await screen.findByRole('button', { name: /Second/ });
+  expect(screen.getByLabelText('API URL').closest('.hidden')).not.toBeNull();
+  await user.click(second);
+  expect(onOpen).toHaveBeenCalledWith('second');
+  view.rerender(<ProviderSettings split={{ open: 'second', onOpen }} />);
+  expect(screen.getByLabelText('API URL').closest('.hidden')).toBeNull();
+  expect(screen.getByLabelText('Provider name')).toHaveValue('Second');
+  expect(second.closest('.hidden')).not.toBeNull();
+});

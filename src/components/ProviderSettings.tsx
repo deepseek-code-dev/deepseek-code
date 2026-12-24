@@ -97,7 +97,11 @@ function TokenField({ label, placeholder, value, onChange }: { label: string; pl
 }
 
 /** `target` opens one model of a provider, chosen in the models page. */
-export default function ProviderSettings({ target }: { target?: { providerId: string; modelId: string } }) {
+export default function ProviderSettings({ target, split }: {
+  target?: { providerId: string; modelId: string };
+  /** Phones show the list and the open provider (`new` while adding) as separate pages. */
+  split?: { open: string | null; onOpen: (id: string | null) => void };
+}) {
   const { t } = useI18n();
   const [providers, setProviders] = useState<Provider[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -116,7 +120,7 @@ export default function ProviderSettings({ target }: { target?: { providerId: st
   const [search, setSearch] = useState('');
   const pageSize = 10;
   const select = (p: Provider) => { setSelectedId(p.id); setDraft(hydrateCustomTransport(structuredClone(p))); setAdding(false); setError(''); setNotice(''); setPage(0); setSearch(''); setShowKey(false); };
-  useEffect(() => { getProviders().then(list => { setProviders(list); const opened = list.find(p => p.id === target?.providerId); if (opened ?? list[0]) select(opened ?? list[0]); if (opened && target) setSearch(target.modelId); }).catch(e => setError(e.message)); }, []);
+  useEffect(() => { getProviders().then(list => { setProviders(list); const opened = list.find(p => p.id === (target?.providerId ?? split?.open)); if (opened ?? list[0]) select(opened ?? list[0]); if (opened && target) setSearch(target.modelId); }).catch(e => setError(e.message)); }, []);
   const edit = (patch: Partial<Provider>) => { setDraft(p => p ? { ...p, ...patch } : p); setNotice(''); };
   const chooseBuiltin = (id: string) => {
     const entry = catalog.providers.find(p => p.id === id)!;
@@ -126,7 +130,7 @@ export default function ProviderSettings({ target }: { target?: { providerId: st
     setPage(0);
   };
   const resetCatalog = () => { setCatalogOpen(false); setCatalogKeyHint(null); };
-  const beginAdd = () => { resetCatalog(); setAdding(true); setSelectedId(null); setCategory('builtin'); chooseBuiltin(builtinId); setError(''); setNotice(''); setSearch(''); setShowKey(false); };
+  const beginAdd = () => { resetCatalog(); setAdding(true); setSelectedId(null); setCategory('builtin'); chooseBuiltin(builtinId); setError(''); setNotice(''); setSearch(''); setShowKey(false); split?.onOpen('new'); };
   const chooseThirdParty = (p: ThirdPartyProvider) => {
     setDraft({ ...emptyProvider(), id: p.id.replace(/[^A-Za-z0-9_\s-]/g, '').toLowerCase().replace(/[\s-]+/g, '-').replace(/^-|-$/g, '') || 'custom-provider',
       name: p.name, baseUrl: p.base_url, format: formatForApi(p.protocol), api: p.protocol, protocol: p.protocol,
@@ -147,13 +151,14 @@ export default function ProviderSettings({ target }: { target?: { providerId: st
       const data = { ...draft, id: draft.id.trim(), name: draft.name.trim(), baseUrl: draft.baseUrl.trim(), models: draft.models.map(m => ({ ...m, id: m.id.trim(), name: m.name.trim() || m.id.trim() })) };
       const saved = adding ? await createProvider(data) : await updateProvider(selectedId!, data);
       setProviders(prev => adding ? [...prev, saved] : prev.map(p => p.id === selectedId ? saved : p));
+      if (adding) split?.onOpen(saved.id);
       setSelectedId(saved.id); setDraft(hydrateCustomTransport(saved)); setAdding(false); setNotice(t('providerSettings.saved'));
     } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
   };
   const remove = async () => {
     if (!selectedId || !window.confirm(t('providerSettings.confirmDelete'))) return;
     setBusy(true); setError('');
-    try { await deleteProvider(selectedId); const next = providers.filter(p => p.id !== selectedId); setProviders(next); setDraft(null); setSelectedId(null); if (next[0]) select(next[0]); }
+    try { await deleteProvider(selectedId); const next = providers.filter(p => p.id !== selectedId); setProviders(next); setDraft(null); setSelectedId(null); if (next[0]) select(next[0]); split?.onOpen(null); }
     catch (e) { setError((e as Error).message); } finally { setBusy(false); }
   };
   const fetchModels = async () => {
@@ -190,14 +195,14 @@ export default function ProviderSettings({ target }: { target?: { providerId: st
     {error && <div role="alert" className="alert-danger mb-4">{error}</div>}
     <div className="flex flex-col gap-6 min-h-[400px] animate-fade-in min-[1360px]:flex-row">
       {/* Below 1360px the settings column is too narrow for both, so the list stacks above the editor. */}
-      <div className="w-full shrink-0 flex flex-col gap-2 min-[1360px]:w-[220px]">
+      <div className={`w-full shrink-0 flex-col gap-2 min-[1360px]:w-[220px] ${split?.open ? 'hidden' : 'flex'}`}>
         <div className="mb-1 flex items-center justify-between px-1"><span className="section-label">{t('providerSettings.providers')}</span><button title={t('providerSettings.addProvider')} aria-label={t('providerSettings.addProvider')} onClick={beginAdd} className="rounded-md p-1 text-deepseek-textSecondary hover:bg-deepseek-hover hover:text-deepseek-text"><Plus size={15} /></button></div>
-        {providers.map(p => <button key={p.id} onClick={() => select(p)} className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg border text-left transition-colors ${selectedId === p.id ? 'bg-deepseek-input border-deepseek-border shadow-xs' : 'border-transparent hover:bg-deepseek-hover'}`}>
+        {providers.map(p => <button key={p.id} onClick={() => { if (!split || selectedId !== p.id) select(p); split?.onOpen(p.id); }} className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg border text-left transition-colors ${selectedId === p.id ? 'bg-deepseek-input border-deepseek-border shadow-xs' : 'border-transparent hover:bg-deepseek-hover'}`}>
           <span className="grid h-7 w-7 shrink-0 place-items-center rounded-md bg-accent-subtle text-[12px] font-semibold text-accent-text">{p.name.charAt(0).toUpperCase()}</span>
           <span className="min-w-0"><span className="block text-[13px] truncate">{p.name}</span><span className="block truncate text-[11px] text-deepseek-textSecondary">{[...new Set(protocolsInUse(p).map(protocolName))].concat(addressHost(p.baseUrl)).filter(Boolean).join(' · ')}</span><span className="text-[11px] text-deepseek-textSecondary">{t('providerSettings.modelCount', { count: p.models.length })}{!p.enabled && ` · ${t('providerSettings.disabled')}`}</span></span>
         </button>)}
       </div>
-      <div className="flex-1 min-w-0">
+      <div className={`flex-1 min-w-0 ${split && !split.open ? 'hidden' : ''}`}>
         {draft && <form onSubmit={save} className="surface-card space-y-5 p-5">
           {adding ? <>
             <div className="segmented" role="tablist">
@@ -263,7 +268,7 @@ export default function ProviderSettings({ target }: { target?: { providerId: st
             {!visibleModels.length && <p className="text-[13px] text-deepseek-textSecondary">{t('providerSettings.noModels')}</p>}
             {visibleModels.length > pageSize && <div className="flex justify-between items-center text-xs"><button type="button" disabled={!page} onClick={() => setPage(page - 1)} className={buttonClass}>{t('providerSettings.prevPage')}</button>{page + 1} / {Math.ceil(visibleModels.length / pageSize)}<button type="button" disabled={(page + 1) * pageSize >= visibleModels.length} onClick={() => setPage(page + 1)} className={buttonClass}>{t('providerSettings.nextPage')}</button></div>}
           </div>
-          <div className="flex justify-end items-center gap-2 border-t border-deepseek-border pt-4"><span role="status" className="text-xs text-deepseek-textSecondary flex-1">{notice}</span><button type="button" disabled={busy} className={buttonClass} onClick={() => { const original = providers.find(p => p.id === selectedId) || providers[0]; if (original) select(original); else { setDraft(null); setAdding(false); } }}>{t('providerSettings.cancel')}</button><button type="submit" disabled={busy} className="btn btn-primary">{busy ? t('providerSettings.saving') : adding ? t('providerSettings.apply') : t('providerSettings.save')}</button></div>
+          <div className="flex justify-end items-center gap-2 border-t border-deepseek-border pt-4"><span role="status" className="text-xs text-deepseek-textSecondary flex-1">{notice}</span><button type="button" disabled={busy} className={buttonClass} onClick={() => { const original = providers.find(p => p.id === selectedId) || providers[0]; if (original) select(original); else { setDraft(null); setAdding(false); } if (adding) split?.onOpen(null); }}>{t('providerSettings.cancel')}</button><button type="submit" disabled={busy} className="btn btn-primary">{busy ? t('providerSettings.saving') : adding ? t('providerSettings.apply') : t('providerSettings.save')}</button></div>
           </>}
         </form>}
       </div>

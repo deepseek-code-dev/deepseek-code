@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import SettingsPage from './SettingsPage';
@@ -45,7 +45,10 @@ async function renderSettings() {
   return view;
 }
 
+const screenIs = (narrow: boolean) => vi.stubGlobal('matchMedia', () => ({ matches: narrow, addEventListener: () => {}, removeEventListener: () => {} }));
+
 beforeEach(() => {
+  screenIs(false);
   localStorage.clear();
   localStorage.setItem('user_mode', 'selfhosted');
   useUIStore.getState().setLanguage('en');
@@ -71,6 +74,7 @@ it('persists an occupation-only change without waiting for a different field to 
 afterEach(() => {
   delete (window as any).__TAURI_INTERNALS__;
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe('general preferences', () => {
@@ -357,5 +361,22 @@ describe('settings interface language', () => {
     expect(screen.getByTestId('other-consumer')).toHaveTextContent(en.common.newChat);
     expect(localStorage.getItem('app_language')).toBe('en');
     expect(document.documentElement.lang).toBe('en-US');
+  });
+});
+
+describe('on a phone', () => {
+  const Address = () => { const { search } = useLocation(); return <output>{search}</output>; };
+  beforeEach(() => screenIs(true));
+
+  it('lists the settings first and opens each one as its own page', async () => {
+    await act(async () => { render(<MemoryRouter initialEntries={['/settings']}><SettingsPage /><Address /></MemoryRouter>); });
+    const list = screen.getByRole('navigation', { name: en.settings.title });
+    const names = within(list).getAllByRole('button').map(button => button.textContent);
+    expect(names.indexOf(en.providerSettings.providers)).toBe(names.indexOf(en.settings.models) - 1);
+    expect(screen.queryByText('Services content')).not.toBeInTheDocument();
+    await act(async () => { fireEvent.click(within(list).getByRole('button', { name: en.services.nav })); });
+    expect(screen.getByText('Services content')).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('?tab=services');
+    expect(screen.queryByRole('navigation', { name: en.settings.title })).not.toBeInTheDocument();
   });
 });

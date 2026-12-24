@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { loginEnabled } from './utils/login';
-import { pageBefore } from './utils/pageBefore';
+import { pageBefore, settingsParent } from './utils/pageBefore';
 import { HashRouter, Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { BellRing, ArrowLeft, ArrowRight, ZoomIn } from 'lucide-react';
 import Modal from './components/ui/Modal';
@@ -174,8 +174,10 @@ const Layout = () => {
     if (canGoBack) goBackTo(navIndex - 1);
   };
 
-  // Phones have no page list beside the page: go to the page before this one, or home.
+  // Phones have no page list beside the page: go up inside the settings, then to the page before this one, or home.
   const leavePage = () => {
+    const parent = settingsParent(location.pathname, location.search);
+    if (parent) return navigate(parent);
     const previous = pageBefore(navHistory, navIndex);
     if (previous >= 0) goBackTo(previous);
     else navigate('/');
