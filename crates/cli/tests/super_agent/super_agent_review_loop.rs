@@ -477,8 +477,13 @@ fn integration_tool_calls(state: &MockState) -> usize {
 fn tool_output(result: &str) -> String {
     result
         .split_once("stdout:\n")
-        .map(|(_, output)| output.trim().to_owned())
-        .unwrap_or_else(|| result.trim().to_owned())
+        .map_or(result, |(_, output)| output)
+        // What the command changed is listed after its output.
+        .split("\n\nFiles changed while this command ran")
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
 }
 
 /// A rendered shell result no longer leads with `Exit code: 0`, so a successful

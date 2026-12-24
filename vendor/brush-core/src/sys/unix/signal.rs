@@ -200,7 +200,7 @@ fn waitid_for(
     waitid_all(flags)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "netbsd", target_os = "openbsd")))]
+#[cfg(not(any(target_vendor = "apple", target_os = "netbsd", target_os = "openbsd")))]
 fn waitid_one(
     pid: sys::process::ProcessId,
     flags: nix::sys::wait::WaitPidFlag,
@@ -237,7 +237,7 @@ fn waitid_all(
 // remove this code.
 //
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn waitid_one(
     pid: sys::process::ProcessId,
     flags: nix::sys::wait::WaitPidFlag,
@@ -246,7 +246,7 @@ fn waitid_one(
     waitid_macos(nix::libc::P_PID, pid as nix::libc::id_t, flags)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn waitid_macos(
     idtype: nix::libc::idtype_t,
     id: nix::libc::id_t,
@@ -268,7 +268,7 @@ fn waitid_macos(
     siginfo_to_wait_status(siginfo)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn siginfo_to_wait_status(
     siginfo: nix::libc::siginfo_t,
 ) -> Result<nix::sys::wait::WaitStatus, nix::errno::Errno> {

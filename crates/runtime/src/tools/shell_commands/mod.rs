@@ -16,14 +16,32 @@ use std::path::{Path, PathBuf};
 mod files;
 mod find;
 mod list;
+mod pattern;
+mod search;
 mod sort;
 mod text;
+mod time;
+mod web;
 
-/// Commands with a version here.
-pub(super) const NAMES: &[&str] = &[
+/// Commands that always run here if they can.
+const NAMES: &[&str] = &[
     "basename", "cat", "cp", "cut", "dirname", "find", "head", "ls", "mkdir", "mv", "rm", "rmdir",
-    "sort", "tail", "tee", "touch", "tr", "uniq", "wc",
+    "sleep", "sort", "tail", "tee", "touch", "tr", "uniq", "wc",
 ];
+
+/// Commands that computers have, so the versions here serve only where
+/// programs are turned off.
+const SPARE: &[&str] = &["curl", "date", "egrep", "fgrep", "grep", "sed", "seq"];
+
+/// Whether [`run`] knows the command.
+pub(super) fn has(name: &str) -> bool {
+    NAMES.contains(&name) || crate::subprocess::off() && SPARE.contains(&name)
+}
+
+/// Every command there is where no program can be started.
+pub(super) fn alone() -> impl Iterator<Item = &'static str> {
+    NAMES.iter().chain(SPARE).copied()
+}
 
 /// What [`Context::memory`] is where another version can take over.
 pub(super) const MEMORY: usize = 64 * 1024 * 1024;
@@ -374,21 +392,29 @@ fn parse(args: &[String], spec: &str, long: &[(&str, char)]) -> Run<Parsed> {
     Ok(parsed)
 }
 
-/// Runs a command of [`NAMES`]. Everything it wrote is out when it returns.
+/// Runs a command that [`has`] knows. Everything it wrote is out when it returns.
 pub(super) fn run(context: &mut Context<'_>, args: &[String]) -> Run {
     let status = match context.name {
         "basename" => files::basename(context, args),
         "cat" => text::cat(context, args),
         "cp" => files::cp(context, args),
+        "curl" => web::curl(context, args),
         "cut" => text::cut(context, args),
+        "date" => time::date(context, args),
         "dirname" => files::dirname(context, args),
+        "egrep" => search::grep(context, &[&["-E".to_owned()], args].concat()),
+        "fgrep" => search::grep(context, &[&["-F".to_owned()], args].concat()),
         "find" => find::find(context, args),
+        "grep" => search::grep(context, args),
         "head" => text::head(context, args),
         "ls" => list::ls(context, args),
         "mkdir" => files::mkdir(context, args),
         "mv" => files::mv(context, args),
         "rm" => files::rm(context, args),
         "rmdir" => files::rmdir(context, args),
+        "sed" => search::sed(context, args),
+        "seq" => time::seq(context, args),
+        "sleep" => time::sleep(context, args),
         "sort" => sort::sort(context, args),
         "tail" => text::tail(context, args),
         "tee" => text::tee(context, args),

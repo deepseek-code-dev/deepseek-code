@@ -3500,10 +3500,12 @@ async fn responses_bypass_sibling_cwd_and_invalid_edit_batch() {
     let requests = server.requests.lock().unwrap();
     let sent = requests.last().unwrap()["input"].to_string();
     assert!(sent.contains("SIBLING_OK") && sent.contains("unknown field"), "{sent}");
-    assert!(!requests[3].to_string().contains("SIBLING_EXPERIENCE"));
-    assert!(requests[4].to_string().contains("SIBLING_EXPERIENCE"));
-    assert_eq!(sent.matches("SIBLING_EXPERIENCE").count(), 1);
-    assert!(!sent.contains("NOT_INDEX_BODY"));
+    // The first Read there names the folder; its entries stay out of the history.
+    let pointer = "This project has its own Experience in";
+    assert!(!requests[3].to_string().contains(pointer));
+    assert!(requests[4].to_string().contains(pointer));
+    assert_eq!(sent.matches(pointer).count(), 1);
+    assert!(!sent.contains("SIBLING_EXPERIENCE") && !sent.contains("NOT_INDEX_BODY"));
     assert!(sent.contains("save new Experience in"));
     assert_eq!(std::fs::read_to_string(sibling.join("name.txt")).unwrap(), "updated");
     assert_eq!(std::fs::read_to_string(workspace.join("fixture.txt")).unwrap(), "SDK_READ_SENTINEL");

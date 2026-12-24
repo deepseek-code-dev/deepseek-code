@@ -264,7 +264,7 @@ async fn compressed_chat(large: bool, edited: bool) {
     let (window, reported) = match (large, edited) {
         (false, _) => (12_800, 1_300),
         (true, true) => (12_800, 6_000),
-        (true, false) => (14_100, 10_000),
+        (true, false) => (14_200, 10_000),
     };
     let server = fixture
         .serve(window, move |body, compact| {

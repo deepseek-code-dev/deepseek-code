@@ -965,6 +965,12 @@ impl ToolLoopExecutor {
         let succeeded = result.as_ref().is_ok_and(|value| value["success"] != false);
         self.deploy_record.observe(tool_name, tool_input, succeeded);
         self.remind_vault_guide(tool_name, tool_input);
+        if tool_name == "ApplyPatch" {
+            // A patch that failed arrives as an error with the result as text.
+            let failure = result.as_ref().err().map(ToString::to_string);
+            let failure = failure.and_then(|text| serde_json::from_str(&text).ok());
+            self.file_state.record_patch(tool_input, &failure.unwrap_or(Value::Null));
+        }
         let mut value = match result {
             Ok(value) => value,
             Err(error) => {
@@ -1011,9 +1017,6 @@ impl ToolLoopExecutor {
                 tool_input["command"].as_str().unwrap_or_default(),
                 &value,
             );
-        }
-        if tool_name == "ApplyPatch" {
-            self.file_state.record_patch(tool_input, &value);
         }
         let root = self.tool_root().to_owned();
         self.turn_writes

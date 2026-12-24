@@ -95,11 +95,9 @@ pdf-extract = "0.12.1"
 globset = "0.4"
 brush-core = "0.6"
 brush-builtins = "0.3"
-brush-coreutils-builtins = { version = "0.2", features = ["coreutils.all"] }
 subprocess = "1.2.3"
 brush-winnow-args-adapter = "0.1"
 winnow-args = { version = "0.6", features = ["derive", "help-text"] }
-findutils = "0.11"
 # The bundled coreutils sort with it, so commands in this process agree with them.
 uucore = { version = "0.12", default-features = false, features = ["i18n-collator"] }
 
@@ -115,6 +113,11 @@ notify = { version = "6", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = ["Data_Pdf", "Foundation", "Storage_Streams", "Win32_Storage_FileSystem", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_JobObjects", "Win32_System_IO", "Win32_System_Threading", "Win32_System_WinRT", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Authorization", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_SystemInformation"] }
+
+# Each of these commands needs a process of its own, which iOS does not allow.
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+brush-coreutils-builtins = { version = "0.2", features = ["coreutils.all"] }
+findutils = "0.11"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 open = "5"

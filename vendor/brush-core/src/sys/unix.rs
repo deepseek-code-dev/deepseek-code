@@ -13,6 +13,7 @@ pub mod resource;
 pub mod signal;
 pub(crate) use crate::sys::tokio_tasks as tasks;
 pub mod terminal;
+#[cfg_attr(target_os = "ios", path = "unix/users_ios.rs")]
 pub(crate) mod users;
 
 /// Platform-specific errors.

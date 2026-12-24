@@ -2230,7 +2230,18 @@ pub(crate) async fn tool_bash_async(
     mut input: serde_json::Value,
     cwd: &str,
 ) -> Result<serde_json::Value> {
-    crate::subprocess::check()?;
+    if crate::subprocess::off() {
+        // Only the built-in shell runs here, and only as part of this process.
+        let other = input["shell"].as_str().is_some_and(|shell| shell != "brush");
+        let apart = input["detach"] == true
+            || input["interaction"] == "pty"
+            || input["__sandbox"].is_object()
+            || bash_process::OBSERVATION.try_with(|_| ()).is_ok();
+        if other || apart {
+            crate::subprocess::check()?;
+        }
+        input["shell"] = "brush".into();
+    }
     let one_off = bash_call_directory(&input, cwd)?;
     if one_off.is_some() {
         // Neither a parallel batch snapshot nor a saved cd may override a one-off call.

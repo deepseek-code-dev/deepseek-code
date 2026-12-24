@@ -11,7 +11,7 @@ async fn model(Json(body): Json<Value>) -> impl IntoResponse {
         .find(|m| m["role"] == "tool")
     {
         let result = result["content"].to_string();
-        let label = if result.contains("BATCH_OK") && result.contains("exit_code") {
+        let label = if result.contains("BATCH_OK") && result.contains("[command 2 failed]") {
             "BATCH_DONE"
         } else {
             "BATCH_NOT_DELIVERED"

@@ -536,6 +536,8 @@ async fn ambiguous_hunk_reports_read_positions_and_is_retried_alone() {
     assert!(error.contains("hunk 3"), "{error}");
     assert!(error.contains("lines 264, 281, 293"), "{error}");
     assert!(error.contains("*** Retry Hunk: app.mjs"), "{error}");
+    let retried = last_tool_output(&requests[3]).unwrap();
+    assert!(!retried.contains("Error"), "{retried}");
     assert_eq!(
         std::fs::read(env.workspace.join("marker.txt")).unwrap(),
         b"ready\n"

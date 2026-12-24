@@ -46,6 +46,15 @@ struct Parser<'a> {
     open: usize,
 }
 
+/// A set that matches names by any of the patterns.
+pub(super) fn globs(patterns: &[String]) -> Run<globset::GlobSet> {
+    let mut set = globset::GlobSetBuilder::new();
+    for pattern in patterns {
+        set.add(glob(pattern, false)?.glob().clone());
+    }
+    set.build().or_else(|_| unsupported("these patterns"))
+}
+
 fn glob(pattern: &str, ignore_case: bool) -> Run<globset::GlobMatcher> {
     // The shell's patterns have no alternatives in braces.
     let pattern = pattern.replace('{', "[{]").replace('}', "[}]");

@@ -7,6 +7,16 @@ use std::io::{Seek, SeekFrom};
 fn lines(
     context: &mut Context<'_>,
     input: &mut Input,
+    each: impl FnMut(&mut Context<'_>, &[u8], bool) -> Run<()>,
+) -> Run<io::Result<()>> {
+    lines_until(context, input, &std::cell::Cell::new(false), each)
+}
+
+/// As [`lines`], until `each` sets `done`.
+pub(super) fn lines_until(
+    context: &mut Context<'_>,
+    input: &mut Input,
+    done: &std::cell::Cell<bool>,
     mut each: impl FnMut(&mut Context<'_>, &[u8], bool) -> Run<()>,
 ) -> Run<io::Result<()>> {
     let mut chunk = vec![0; CHUNK];
@@ -33,6 +43,10 @@ fn lines(
                 rest.clear();
             }
             data = &data[end + 1..];
+            if done.get() {
+                input.unread(data.len());
+                return Ok(Ok(()));
+            }
         }
         rest.extend_from_slice(data);
     }

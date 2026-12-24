@@ -97,9 +97,23 @@ pub fn run_brush_subcommand(args: &[OsString]) -> i32 {
     run_exec_role(args)
 }
 
+/// None: iOS starts no process for them.
+#[cfg(target_os = "ios")]
+fn bundled_utility_names() -> Vec<String> {
+    Vec::new()
+}
+
+#[cfg(target_os = "ios")]
+fn dispatch_applet(_: &[OsString], _: bool) -> i32 {
+    eprintln!("dcl applet: {}", crate::subprocess::MESSAGE);
+    127
+}
+
 /// Extra cross-platform GNU utilities bundled alongside `uutils/coreutils`.
+#[cfg(not(target_os = "ios"))]
 const EXTRA_BUNDLED_UTILITIES: &[&str] = &["find", "xargs"];
 
+#[cfg(not(target_os = "ios"))]
 fn bundled_utility_names() -> Vec<String> {
     let mut names: Vec<String> = brush_coreutils_builtins::bundled_commands()
         .into_keys()
@@ -125,6 +139,7 @@ pub fn run_bundled_coreutil(args: &[OsString]) -> i32 {
     dispatch_applet(args, false)
 }
 
+#[cfg(not(target_os = "ios"))]
 fn dispatch_applet(args: &[OsString], at_startup: bool) -> i32 {
     let Some(name) = args.first().and_then(|s| s.to_str()) else {
         eprintln!("dcl applet: missing utility name");
@@ -535,6 +550,7 @@ impl ProcessLauncher for JobProcessLauncher {
         &self,
         mut request: LaunchRequest,
     ) -> std::result::Result<ChildProcess, std::io::Error> {
+        crate::subprocess::check()?;
         vault_builtin::prepare(self, &mut request)?;
         let keep_daemon_alive = is_persistent_daemon_client(&request.program);
         #[cfg(target_os = "linux")]
@@ -667,7 +683,7 @@ fn run_in_process<SE: brush_core::ShellExtensions>(
     // reference to a secret is only filled in for a program.
     let terminal = [&stdin, &stdout].into_iter().flatten().any(is_terminal);
     let secret = args.iter().any(|arg| arg.contains("vault://") || arg.contains("vault-literal://"));
-    if !commands::NAMES.contains(&context.command_name.as_str()) || fallback && (terminal || secret) {
+    if !commands::has(&context.command_name) || fallback && (terminal || secret) {
         return InProcess::Restart(None);
     }
     let (Some(stdout), Some(mut stderr)) = (stdout, stderr) else {
@@ -1650,8 +1666,16 @@ async fn build_brush_shell(
             Registration::of::<managed_exec::ManagedExec>().special(),
         );
     }
-    let bundled = if standalone || BUNDLED_COREUTILS_ENABLED.load(Ordering::Acquire) {
-        let names = bundled_utility_names();
+    let bundled = if standalone
+        || crate::subprocess::off()
+        || BUNDLED_COREUTILS_ENABLED.load(Ordering::Acquire)
+    {
+        let mut names = bundled_utility_names();
+        if crate::subprocess::off() {
+            names.extend(super::shell_commands::alone().map(str::to_owned));
+            names.sort();
+            names.dedup();
+        }
         for name in &names {
             if !existing.contains_key(name) {
                 builder = builder.builtin(name.clone(), Registration::of::<BundledCoreutil>());

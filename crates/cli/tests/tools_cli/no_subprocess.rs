@@ -26,7 +26,7 @@ async fn respond(
     let call = match step {
         1 => Some((
             "Bash",
-            json!({"command":"echo ran > ran.txt","description":"fixture"}),
+            json!({"command":"printf 'b\na\n' | sort > ran.txt; git --version","description":"fixture"}),
         )),
         2 => Some((
             "Write",
@@ -135,23 +135,17 @@ async fn the_saved_switch_hides_programs_and_keeps_file_tools() {
     let requests = turn(data.path(), workspace.path()).await;
     let names = tool_names(&requests[0]);
     assert!(
-        names.contains(&"Read") && names.contains(&"Write"),
+        names.contains(&"Read") && names.contains(&"Write") && names.contains(&"Bash"),
         "{names:?}"
     );
-    let programs = [
-        "Bash",
-        "PowerShell",
-        "Python",
-        "Node",
-        "GitHub",
-        "Monitor",
-        "LSP",
-    ];
+    let programs = ["PowerShell", "Python", "Node", "GitHub", "Monitor", "LSP"];
     for name in programs {
         assert!(!names.contains(&name), "{names:?}");
     }
     let first = requests[0]["messages"].to_string();
     assert!(first.contains("Programs: none can be started"), "{first}");
+    let bash = requests[0]["tools"].to_string();
+    assert!(bash.contains("No program can be started on this device") && bash.contains("`sort`"));
     assert!(!first.contains(" - Shell: ") && !first.contains(" - Node.js version: "));
     // The list of loadable tools names each one at the start of a line.
     for name in programs {
@@ -167,12 +161,16 @@ async fn the_saved_switch_hides_programs_and_keeps_file_tools() {
         refused.contains("Starting programs is turned off"),
         "{refused}"
     );
+    // The built-in shell and its commands need no program.
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("ran.txt")).unwrap(),
+        "a\nb\n"
+    );
     // ToolScript runs in this process, and its own calls still work.
     let messages = requests[3]["messages"].as_array().unwrap();
     let script: Value =
         serde_json::from_str(messages.last().unwrap()["content"].as_str().unwrap()).unwrap();
     assert_eq!(script["value"], json!({"read":true,"sum":42}), "{script}");
-    assert!(!workspace.path().join("ran.txt").exists());
     assert!(!workspace.path().join("mcp.txt").exists());
     assert_eq!(
         fs::read_to_string(workspace.path().join("note.txt")).unwrap(),

@@ -27,6 +27,15 @@ Foreground `dc-lsp definition FILE LINE CHARACTER`, `dc-lsp symbols FILE` and `d
 
 Capture keeps up to 1 MiB per stream; long results show head and tail (100 KiB default). Permission checks apply outside the sandbox.";
 
+/// The whole description where no program can be started; the commands follow.
+const ALONE_DESCRIPTION: &str = "Run a Bash script in the built-in shell. No program can be started on this device: there is no Git, Python, Node, compiler or package manager, and `detach`, a PTY and another `shell` are refused. Exports do not persist; the directory does, so do not repeat a leading `cd`.
+
+Pipes, redirections, here-documents, loops, functions, `$(...)`, `&&`, arrays and arithmetic work as in Bash. Use `command` for sequential steps, or `commands:[{command:'...'},{command:'...'}]` for up to 8 independent ones. For local files prefer `Read`, `Grep`, `Glob` and `Edit`. `run_in_background: true` moves a long script to the background, and you are told when it ends; never poll with `sleep`.
+
+Foreground results list files changed meanwhile, with diffs of small changes. `apply_patch`, `dc-write PATH --stdin` and `dc-edit PATH --old-string OLD --new-string NEW` change files too. Status 141 means that a pipeline reader closed early.
+
+Besides Bash builtins there are only these commands, each with its common options; one that lacks an option says so: `rg`, `dc-glob`, `dc-read`, ";
+
 const GIT_BASH_NOTE: &str = "The default is Git Bash. Use $NAME for variables, /dev/null for discarded output and slash-separated paths. Native Windows executables receive translated path arguments. Set MSYS_NO_PATHCONV=1 for a command that needs its arguments verbatim, or use cygpath -w to supply a Windows path explicitly.";
 const BRUSH_NOTE: &str = "The default is brush (built-in Rust brush-core POSIX/Bash shell). Use $NAME for variables, /dev/null for discarded output and Windows drive paths like D:/... (not MSYS2 /d/...). Standard Bash builtins and the full cross-platform GNU-compatible coreutils + findutils suite (including ls, find, xargs, cat, cp, mv, rm, mkdir, touch, head, tail, wc, sort, uniq, tr, cut, tee, date, du, df, env, dirname, basename, realpath, mktemp, split, tac, nl, comm, paste, base64, sha256sum, md5sum, nproc, uname, whoami, sleep) are built in and take precedence over Windows built-ins (such as cmd date/sort/find), so run them directly without PowerShell/cmd fallbacks or spawning WSL/Git Bash. `rg` (built-in ripgrep), `dc-glob`, and `dc-read` are built in so you can chain file search and read directly with pipes and `&&` (honoring `.gitignore` with 1-based line numbers; pass `--help` for flags; e.g. `rg \"HeaderBar\" src -g \"*.vue\" | head -20 && dc-read src/App.vue --offset 1 --limit 60`; use the native `Read` tool for images). `dc-todo-read` and `dc-todo-write` read and replace the session todo list, the same list as `TodoRead`/`TodoWrite`: `dc-todo-write` replaces the whole list with items in flag order (`--completed <text>`, `--in-progress <text>`, `--pending <text>`, or `--json '<todos>'`/`--stdin`/`--clear`) and prints it, so a step can be marked done right after the command that verifies it (e.g. `cargo test && dc-todo-write --completed \"Add tests\" --in-progress \"Update docs\"`). `dc-repos TEXT` lists this machine's Git repositories by name, path or clone URL. `dc-vault` is a builtin too: run it directly by name (e.g. `dc-vault list NAME --json`). `which` cannot find it, and `dcl vault` or a path to it starts another process that does not share this session's unlocked Vault. Active MCP tools (`mcp__<server>__<tool>`) are also registered without the `mcp__` prefix as `<server>__<tool>` commands so you can chain multiple MCP calls with `&&`, loops, variables, and pipes (pass schema-typed `--key value` flags, `--json '{...}'`, `--stdin`, or `--help`; e.g. `mobile-mcp__mobile_list_available_devices && mobile-mcp__mobile_click_on_screen_at_coordinates --device <id> --ref @e5 && sleep 1 && mobile-mcp__mobile_take_screenshot --device <id>`). Image blocks returned by MCP commands inside brush are both saved to a temp path and automatically attached (up to the newest 2) to the Bash tool result for visual inspection, so you can chain action + wait + screenshot in a single Bash call; prefer element `--ref` from `list_elements` over guessing pixel coordinates.";
 const HOST_COMMANDS_NOTE: &str = " These commands are also available: `rg`, `dc-glob` and `dc-read` search and read files; `dc-todo-read` and `dc-todo-write` read and replace the session todo list (e.g. `cargo test && dc-todo-write --completed \"Add tests\" --in-progress \"Update docs\"`); `dc-repos TEXT` lists this machine's Git repositories by name, path or clone URL; `dc-vault` uses Vault entries, with `vault://NAME/FIELD` references resolved only in `dc-vault run -- PROGRAM ARGS...`; and active MCP tools (`mcp__<server>__<tool>`) run as `<server>__<tool>` with `--key value` flags, `--json '{...}'` or `--stdin`, except in detached and PTY commands. Pass `--help` for flags.";
@@ -74,6 +83,11 @@ pub(super) fn bash_tool() -> BashTool {
             return tool.clone();
         }
     }
+    if crate::subprocess::off() {
+        let tool = alone();
+        *cache = Some((generation, tool.clone()));
+        return tool;
+    }
     let settings = background_shell::shell_settings().unwrap_or_default();
     let resolved = settings.resolve(None, false).ok();
     let tool = build(
@@ -84,6 +98,16 @@ pub(super) fn bash_tool() -> BashTool {
     );
     *cache = Some((generation, tool.clone()));
     tool
+}
+
+fn alone() -> BashTool {
+    let mut names: Vec<_> = super::shell_commands::alone().collect();
+    names.sort_unstable();
+    BashTool {
+        description: format!("{ALONE_DESCRIPTION}`{}`.", names.join("`, `")),
+        monitor_suffix: String::new(),
+        shell_parameter: "Only brush, the built-in shell.".into(),
+    }
 }
 
 fn build(

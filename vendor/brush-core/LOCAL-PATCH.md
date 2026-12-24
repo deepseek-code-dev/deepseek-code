@@ -23,6 +23,7 @@ scripts behave as in bash there, and keeps them from taking the host down.
   `<(...)` reads its output, so `rg` leaves out its default line numbers there.
 - **Closed pipes** (`execute_builtin_command`): a builtin that writes to a pipe nothing
   reads ends its subshell or pipeline stage, as SIGPIPE does, unless the script traps it.
+- **iOS** (`sys/unix/users_ios.rs`): the crate builds there; it can't start programs.
 - **Language**: `select` (with the patched `brush-parser`), `globstar`, and substitution
   output that isn't UTF-8.
 - **Files** (`src/shell/fs.rs`): the host can refuse to let redirections and `source`

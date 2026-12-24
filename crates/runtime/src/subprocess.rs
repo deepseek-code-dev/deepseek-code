@@ -7,6 +7,8 @@
 //!
 //! Tools that need a program are not offered to the model, local MCP servers do
 //! not start, and every launch that is still reached fails with [`MESSAGE`].
+//! Bash stays: its built-in shell runs scripts and common commands in this
+//! process.
 //! dcl's own session worker is not covered: the terminal needs it, and iOS has
 //! no dcl.
 use std::path::Path;
@@ -20,7 +22,6 @@ static OFF: OnceLock<bool> = OnceLock::new();
 
 /// Built-in tools that cannot work without starting a program.
 const TOOLS: &[&str] = &[
-    "Bash",
     "PowerShell",
     "Monitor",
     "TaskInput",
