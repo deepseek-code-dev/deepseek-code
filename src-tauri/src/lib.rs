@@ -51,6 +51,7 @@ pub fn start_resource_monitor(
 #[tauri::mobile_entry_point]
 pub fn mobile_main() {
     use tauri::Manager;
+    deepseek_code_core::subprocess::ignore_broken_pipes();
     // stderr reaches logcat (tag RustStdoutStderr) on Android.
     let _ = tracing_subscriber::fmt()
         .with_ansi(false)

@@ -221,6 +221,10 @@ pub(super) enum Language {
     Other,
 }
 
+/// Variables that change what `ls` prints, which only the bundled version follows.
+pub(super) const LIST_STYLES: [&str; 5] =
+    ["QUOTING_STYLE", "TIME_STYLE", "LS_BLOCK_SIZE", "BLOCK_SIZE", "BLOCKSIZE"];
+
 /// The language a command run with these variables has.
 pub(super) fn language(variable: impl Fn(&str) -> Option<String>) -> Language {
     use uucore::i18n::{collator, get_locale_encoding, UEncoding};

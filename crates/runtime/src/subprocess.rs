@@ -79,6 +79,15 @@ pub fn init(data_dir: &Path) {
     OFF.get_or_init(|| resolve(ios, environment().as_deref(), saved(data_dir)));
 }
 
+/// Makes a write to a pipe or connection whose reader has gone fail instead of
+/// ending the process. Rust's own `main` does this; the entry point of a mobile
+/// app does not, and `while :; do echo; done | head` would close the app.
+#[cfg(unix)]
+pub fn ignore_broken_pipes() {
+    // SAFETY: SIG_IGN installs no handler.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+}
+
 /// Whether this process must not start programs.
 pub fn off() -> bool {
     match OFF.get() {

@@ -683,7 +683,9 @@ fn run_in_process<SE: brush_core::ShellExtensions>(
     // reference to a secret is only filled in for a program.
     let terminal = [&stdin, &stdout].into_iter().flatten().any(is_terminal);
     let secret = args.iter().any(|arg| arg.contains("vault://") || arg.contains("vault-literal://"));
-    if !commands::has(&context.command_name) || fallback && (terminal || secret) {
+    let styled = context.command_name == "ls"
+        && commands::LIST_STYLES.iter().any(|name| context.shell.env_str(name).is_some());
+    if !commands::has(&context.command_name) || fallback && (terminal || secret || styled) {
         return InProcess::Restart(None);
     }
     let (Some(stdout), Some(mut stderr)) = (stdout, stderr) else {
