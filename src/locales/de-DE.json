@@ -51,6 +51,8 @@
     "standard": "Standard",
     "detailed": "Detailliert",
     "verbose": "Ausführlich",
+    "showHome": "Startseite anzeigen",
+    "showHomeDescription": "Zeigt Chat, Arbeit und Lernen neben Code. Unterhaltungen der Startseite bleiben beim Ausschalten erhalten.",
     "codingView": "Codeansicht anzeigen",
     "codingViewDescription": "Zeigt Ablauf, Codeänderungen und alle Agent-Vorlagen",
     "shortcuts": "Tastenkombinationen",

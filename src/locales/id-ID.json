@@ -51,6 +51,8 @@
     "standard": "Standar",
     "detailed": "Terperinci",
     "verbose": "Lengkap",
+    "showHome": "Tampilkan Beranda",
+    "showHomeDescription": "Menambahkan Obrolan, Kerja, dan Belajar di samping Kode. Percakapan Beranda tetap tersimpan saat dimatikan.",
     "codingView": "Tampilkan tampilan kode",
     "codingViewDescription": "Menampilkan alur kerja, perubahan kode, dan semua preset Agent",
     "shortcuts": "Pintasan keyboard",

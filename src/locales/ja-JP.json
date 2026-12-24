@@ -51,6 +51,8 @@
     "standard": "標準",
     "detailed": "詳細",
     "verbose": "すべて",
+    "showHome": "ホームを表示",
+    "showHomeDescription": "コードの横にチャット、仕事、学習を表示します。オフにしてもホームの会話は保持されます。",
     "codingView": "コーディングビューを表示",
     "codingViewDescription": "実行履歴、コードの差分、すべての Agent プリセットを表示",
     "shortcuts": "キーボードショートカット",

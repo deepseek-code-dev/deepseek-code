@@ -43,6 +43,7 @@ it('selects the created project after reset and consumes navigation state once',
 
 it.each(['p2', null])('consumes an explicit sidebar selection (%s) after resetting the old chat', async projectId => {
   useWorkspaceModeStore.setState({ lastCodeProjectId: projectId });
+  if (!projectId) vi.mocked(getProjects).mockResolvedValue([]);
   useProjectStore.setState({ currentProjectId: 'old', pendingProjectId: projectId });
   render(<MemoryRouter initialEntries={[{ pathname: '/', state: { selectedProjectId: projectId } }]}><Chat /></MemoryRouter>);
   await waitFor(() => expect(screen.getByTestId('state')).toHaveTextContent('null'));

@@ -7,7 +7,8 @@ import { useI18n } from '../hooks/useI18n';
 import { useUIStore } from '../stores/useUIStore';
 import en from '../locales/en.json';
 import zh from '../locales/zh.json';
-import { normalizeGeneralSettings, useGeneralSettingsStore } from '../stores/useGeneralSettingsStore';
+import { leaveHiddenHome, normalizeGeneralSettings, useGeneralSettingsStore } from '../stores/useGeneralSettingsStore';
+import { useWorkspaceModeStore } from '../stores/useWorkspaceModeStore';
 import { useChatStore } from '../stores/useChatStore';
 
 vi.unmock('../platform/native');
@@ -258,6 +259,7 @@ describe('general preferences', () => {
   });
 
   it('persists independent mode details and Queue / Steer across remounts', async () => {
+    useGeneralSettingsStore.getState().update({ showHome: true });
     const view = await renderSettings();
     const details = screen.getByRole('combobox', { name: 'Chat · Work details' });
     expect(details).toHaveValue('compact');
@@ -279,6 +281,7 @@ describe('general preferences', () => {
   });
 
   it('toggles usage independently for all modes and preserves choices across remounts', async () => {
+    useGeneralSettingsStore.getState().update({ showHome: true });
     const view = await renderSettings();
     for (const mode of ['Chat', 'Work', 'Study', 'Code']) {
       expect(screen.getByRole('switch', { name: `${mode} · Usage statistics` })).toHaveAttribute('aria-checked', mode === 'Code' ? 'true' : 'false');
@@ -291,6 +294,24 @@ describe('general preferences', () => {
     for (const mode of ['Chat', 'Work', 'Study', 'Code']) {
       expect(screen.getByRole('switch', { name: `${mode} · Usage statistics` })).toHaveAttribute('aria-checked', mode === 'Work' ? 'true' : 'false');
     }
+  });
+
+  it('is Code only until Home is turned on, and returns to Code when it is hidden again', async () => {
+    useGeneralSettingsStore.setState(normalizeGeneralSettings({}));
+    useWorkspaceModeStore.getState().setMode('chat');
+    leaveHiddenHome('/chat/old-home-chat');
+    expect(useWorkspaceModeStore.getState().mode).toBe('chat');
+    leaveHiddenHome('/');
+    expect(useWorkspaceModeStore.getState().mode).toBe('code');
+    await renderSettings();
+    const home = screen.getByRole('switch', { name: en.general.showHome });
+    expect(home).toHaveAttribute('aria-checked', 'false');
+    expect(screen.queryByRole('switch', { name: 'Chat · Usage statistics' })).not.toBeInTheDocument();
+    fireEvent.click(home);
+    expect(screen.getByRole('switch', { name: 'Chat · Usage statistics' })).toBeInTheDocument();
+    useWorkspaceModeStore.getState().setMode('work');
+    leaveHiddenHome('/');
+    expect(useWorkspaceModeStore.getState().mode).toBe('work');
   });
 
   it('changes the default permission without modifying an active session', async () => {

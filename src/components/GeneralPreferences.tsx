@@ -34,6 +34,7 @@ export default function GeneralPreferences({ chatFont }: { chatFont?: React.Reac
     return () => { document.removeEventListener('keydown', handleTab); previous?.focus(); };
   }, [shortcutsOpen]);
   const control = 'field-control w-auto min-w-[140px]';
+  const modes = (['chat', 'work', 'study', 'code'] as const).filter(mode => settings.showHome || mode === 'code');
   const modeLabel = (mode: string) => mode[0].toUpperCase() + mode.slice(1);
   return (
     <section>
@@ -89,6 +90,9 @@ export default function GeneralPreferences({ chatFont }: { chatFont?: React.Reac
           }} className="field-control w-20 text-center tabular-nums" /><span className="text-[13px] text-deepseek-textSecondary">px</span></div>
         </SettingsRow>
         {chatFont}
+        <SettingsRow label={t('general.showHome')} description={t('general.showHomeDescription')}>
+          <Switch aria-label={t('general.showHome')} checked={settings.showHome} onChange={value => settings.update({ showHome: value })} />
+        </SettingsRow>
         <SettingsRow label={t('general.codingView')} description={t('general.codingViewDescription')}>
           <Switch aria-label={t('general.codingView')} checked={settings.showCodingView} onChange={value => settings.update({ showCodingView: value })} />
         </SettingsRow>
@@ -102,7 +106,7 @@ export default function GeneralPreferences({ chatFont }: { chatFont?: React.Reac
           <legend className="float-left w-full text-[13px] font-medium text-deepseek-text">{t('general.workDetails')}</legend>
           <p className="clear-both pt-0.5 text-[12px] text-deepseek-textSecondary">{t('general.workDetailsDescription')}</p>
           <div className="mt-3 grid gap-2 sm:grid-cols-2">
-            {(['chat', 'work', 'study', 'code'] as const).map(mode => <label key={mode} className="flex items-center justify-between gap-3 rounded-md border border-deepseek-border px-3 py-2">
+            {modes.map(mode => <label key={mode} className="flex items-center justify-between gap-3 rounded-md border border-deepseek-border px-3 py-2">
               <span className="text-[13px]">{modeLabel(mode)}</span>
               <select aria-label={`${modeLabel(mode)} · ${t('general.workDetails')}`} className="field-control h-8 w-auto min-w-[120px]" value={settings.workDetailsByMode[mode]} onChange={event => settings.update({ workDetailsByMode: { ...settings.workDetailsByMode, [mode]: event.target.value as typeof settings.workDetailsByMode[typeof mode] } })}>
                 {['compact', 'standard', 'detailed', 'verbose'].map(value => <option key={value} value={value}>{t(`general.${value}`)}</option>)}
@@ -114,7 +118,7 @@ export default function GeneralPreferences({ chatFont }: { chatFont?: React.Reac
           <legend className="float-left w-full text-[13px] font-medium text-deepseek-text">{t('general.showUsage')}</legend>
           <p className="clear-both pt-0.5 text-[12px] text-deepseek-textSecondary">{t('general.showUsageDescription')}</p>
           <div className="mt-3 grid gap-2 sm:grid-cols-2">
-            {(['chat', 'work', 'study', 'code'] as const).map(mode => <div key={mode} className="flex items-center justify-between gap-3 rounded-md border border-deepseek-border px-3 py-2.5">
+            {modes.map(mode => <div key={mode} className="flex items-center justify-between gap-3 rounded-md border border-deepseek-border px-3 py-2.5">
               <span className="text-[13px]">{modeLabel(mode)}</span>
               <Switch aria-label={`${modeLabel(mode)} · ${t('general.showUsage')}`} checked={settings.showUsageByMode[mode]} onChange={value => settings.update({ showUsageByMode: { ...settings.showUsageByMode, [mode]: value } })} />
             </div>)}

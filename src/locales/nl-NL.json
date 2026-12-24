@@ -51,6 +51,8 @@
     "standard": "Standaard",
     "detailed": "Gedetailleerd",
     "verbose": "Volledig",
+    "showHome": "Startpagina tonen",
+    "showHomeDescription": "Voegt Chat, Werk en Studie toe naast Code. Gesprekken van Start blijven bewaard als dit uit staat.",
     "codingView": "Codeweergave tonen",
     "codingViewDescription": "Toont het verloop, codeverschillen en alle Agent-voorinstellingen",
     "shortcuts": "Sneltoetsen",

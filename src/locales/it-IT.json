@@ -51,6 +51,8 @@
     "standard": "Standard",
     "detailed": "Dettagliato",
     "verbose": "Completo",
+    "showHome": "Mostra Home",
+    "showHomeDescription": "Aggiunge Chat, Lavoro e Studio accanto a Codice. Le conversazioni di Home restano salvate se disattivato.",
     "codingView": "Mostra vista codice",
     "codingViewDescription": "Mostra il flusso, le differenze nel codice e tutti i preset Agent",
     "shortcuts": "Scorciatoie da tastiera",

@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { invokeDesktop as invoke } from '../platform/native';
 import { useUIStore } from './useUIStore';
-import type { WorkspaceMode } from './useWorkspaceModeStore';
+import { useWorkspaceModeStore, type WorkspaceMode } from './useWorkspaceModeStore';
 import { hasNativeDesktop } from '../services/bridgeConnection';
 
 export type WorkDetails = 'compact' | 'standard' | 'detailed' | 'verbose';
@@ -15,6 +15,8 @@ export interface GeneralSettings {
   typographyVersion: number;
   workDetailsByMode: Record<WorkspaceMode, WorkDetails>;
   showCodingView: boolean;
+  /** Home (Chat, Work and Study) beside Code. Off by default: the app is Code only. */
+  showHome: boolean;
   showUsageByMode: Record<WorkspaceMode, boolean>;
   showAiDisclaimer: boolean;
   chatLinks: 'sidebar' | 'browser';
@@ -30,7 +32,7 @@ const newlineKeys = [...sendKeys, 'shift_enter'];
 const defaults: GeneralSettings = {
   defaultPermissionMode: 'auto', theme: 'light', fontSize: 14, typographyVersion: 1,
   workDetailsByMode: { chat: 'compact', work: 'standard', study: 'standard', code: 'detailed' },
-  showCodingView: true, chatLinks: 'sidebar',
+  showCodingView: true, showHome: false, chatLinks: 'sidebar',
   showUsageByMode: { chat: false, work: false, study: false, code: true }, showAiDisclaimer: true,
   busySendBehavior: 'queue', sendKey: 'enter', newlineKey: 'shift_enter',
   defaultModelByMode: { chat: null, work: null, study: null },
@@ -51,6 +53,7 @@ export function normalizeGeneralSettings(value: unknown): GeneralSettings {
       return [mode, level && ['compact', 'standard', 'detailed', 'verbose'].includes(level) ? level : defaults.workDetailsByMode[mode]];
     })) as Record<WorkspaceMode, WorkDetails>,
     showCodingView: typeof v.showCodingView === 'boolean' ? v.showCodingView : defaults.showCodingView,
+    showHome: v.showHome === true,
     showUsageByMode: Object.fromEntries((['chat', 'work', 'study', 'code'] as const).map(mode => {
       const visible = v.showUsageByMode?.[mode];
       return [mode, typeof visible === 'boolean' ? visible : defaults.showUsageByMode[mode]];
@@ -95,6 +98,12 @@ export function applyGeneralSettings(settings: GeneralSettings) {
   localStorage.setItem('general_settings', JSON.stringify(settings));
 }
 
+/** Without Home everything is Code, except an old Home conversation while it is open. */
+export function leaveHiddenHome(pathname: string) {
+  if (useGeneralSettingsStore.getState().showHome || pathname.startsWith('/chat/')) return;
+  if (useWorkspaceModeStore.getState().mode !== 'code') useWorkspaceModeStore.getState().setMode('code');
+}
+
 let fileWrites = Promise.resolve();
 let loadingFile = false;
 function saveFile(settings: GeneralSettings) {
@@ -132,6 +141,7 @@ export async function initializeGeneralSettings() {
     } catch (error) { useGeneralSettingsStore.setState({ saveError: String(error) }); }
   }
   applyGeneralSettings(useGeneralSettingsStore.getState());
+  leaveHiddenHome(window.location.hash.slice(1));
   loadingFile = false;
 }
 

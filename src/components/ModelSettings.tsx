@@ -3,12 +3,14 @@ import { getProviders, type Provider } from '../api';
 import { useI18n } from '../hooks/useI18n';
 import { formatTokenLimit } from '../utils/modelConfig';
 import { protocolName } from '../utils/providerProtocol';
+import { useGeneralSettingsStore } from '../stores/useGeneralSettingsStore';
 import ModeModelDefaults from './ModeModelDefaults';
 
-/** The default model of each mode, and the enabled models of all providers. */
+/** The default model of each Home mode, and the enabled models of all providers. */
 export default function ModelSettings({ onOpen }: { onOpen: (target: { providerId: string; modelId: string }) => void }) {
   const { t } = useI18n();
   const [providers, setProviders] = useState<Provider[] | null>(null);
+  const showHome = useGeneralSettingsStore(state => state.showHome);
   const [error, setError] = useState('');
   const [search, setSearch] = useState('');
   useEffect(() => { getProviders().then(setProviders).catch(e => setError(e.message)); }, []);
@@ -17,7 +19,7 @@ export default function ModelSettings({ onOpen }: { onOpen: (target: { providerI
     .filter(({ provider, model }) => `${provider.name} ${model.id} ${model.name}`.toLowerCase().includes(search.trim().toLowerCase()));
   return <>
     {error && <div role="alert" className="alert-danger mb-4">{error}</div>}
-    <ModeModelDefaults providers={providers ?? []} />
+    {showHome && <ModeModelDefaults providers={providers ?? []} />}
     <input aria-label={t('providerSettings.selectorSearch')} placeholder={t('providerSettings.selectorSearch')} className="field-control mb-3" value={search} onChange={e => setSearch(e.target.value)} />
     {providers && !models.length && <p className="text-[13px] text-deepseek-textSecondary">{t(search ? 'search.noResults' : 'providerSettings.selectorEmpty')}</p>}
     <ul className="space-y-1">

@@ -438,6 +438,23 @@ async fn mobile_local_bridge_reopens_history_from_its_app_directory() -> anyhow:
 }
 
 #[test]
+fn a_phone_without_projects_gets_one_trusted_project_once() -> anyhow::Result<()> {
+    use deepseek_code_core::db::session_store::Projects as _;
+    crate::config::OrchestrationConfig::init_global()?;
+    let app = tempfile::tempdir()?;
+    for _ in 0..2 {
+        let bridge = super::BridgeServer::open_mobile(app.path().to_owned())?;
+        let projects = bridge.db_manager.projects()?;
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].folders.len(), 1);
+        assert!(projects[0].folders[0].trusted);
+        assert!(std::path::Path::new(&projects[0].folders[0].path).is_dir());
+        bridge.db_manager.trusted_project(&projects[0].id)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn desktop_starts_in_auto_and_launch_flags_can_still_select_bypass() {
     use deepseek_code_core::permissions::PermissionMode;
     crate::config::OrchestrationConfig::init_global().unwrap();

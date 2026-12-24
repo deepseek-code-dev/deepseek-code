@@ -51,6 +51,8 @@
     "standard": "Tiêu chuẩn",
     "detailed": "Chi tiết",
     "verbose": "Đầy đủ",
+    "showHome": "Hiện Trang chủ",
+    "showHomeDescription": "Thêm Trò chuyện, Công việc và Học tập bên cạnh Mã. Khi tắt, các cuộc trò chuyện ở Trang chủ vẫn được giữ.",
     "codingView": "Hiện chế độ lập trình",
     "codingViewDescription": "Hiện tiến trình, thay đổi mã và mọi thiết lập sẵn của Agent",
     "shortcuts": "Phím tắt",

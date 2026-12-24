@@ -86,6 +86,8 @@
     "standard": "Standard",
     "detailed": "Detailed",
     "verbose": "Verbose",
+    "showHome": "Show Home",
+    "showHomeDescription": "Adds Chat, Work and Study beside Code. Home conversations are kept while this is off.",
     "codingView": "Show coding view",
     "showUsage": "Usage statistics",
     "showUsageDescription": "Choose whether to show usage statistics below the composer in each mode",

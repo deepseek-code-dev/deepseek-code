@@ -43,6 +43,7 @@ export const SIDEBAR_COLLAPSED_WIDTH = 52;
 const Sidebar = ({ overlay = false, isCollapsed, toggleSidebar, refreshTrigger, onNewChatClick, onOpenSettings, onCloseOverlays, header }: SidebarProps) => {
   const { t } = useI18n();
   const showCodingView = useGeneralSettingsStore(state => state.showCodingView);
+  const showHome = useGeneralSettingsStore(state => state.showHome);
   const navigate = useNavigate();
   const location = useLocation();
   const [chats, setChats] = useState<any[]>([]);
@@ -343,7 +344,7 @@ const Sidebar = ({ overlay = false, isCollapsed, toggleSidebar, refreshTrigger, 
           <span className="flex items-center gap-2 text-sm font-semibold"><span className="h-5 w-5"><DeepSeekCodeLogo color="var(--bg-deepseek-accent)" /></span>DeepSeek Code</span>
           <button type="button" aria-label={t('common.close')} onClick={toggleSidebar} className="flex h-11 w-11 items-center justify-center rounded-lg hover:bg-deepseek-hover"><X size={20} /></button>
         </div>}
-        {!isCollapsed && (
+        {!isCollapsed && showHome && (
           <div className="flex-shrink-0 px-3 pt-1">
             <div className="segmented" role="group" aria-label={t('sidebar.workspaceMode')}>
               {[

@@ -37,6 +37,19 @@ describe('last Code project', () => {
     expect(useProjectStore.getState().pendingProjectId).toBeNull();
   });
 
+  it('selects the only project there is, and leaves a choice between several to the user', async () => {
+    useWorkspaceModeStore.setState({ lastCodeProjectId: null });
+    const other = { ...project, id: 'other' };
+    vi.mocked(getProjects).mockResolvedValue([project, other]);
+    const view = renderHook(() => useLastCodeProject(null));
+    await act(async () => {});
+    expect(useProjectStore.getState().pendingProjectId).toBeNull();
+    view.unmount();
+    vi.mocked(getProjects).mockResolvedValue([project, { ...other, is_archived: 1 }]);
+    renderHook(() => useLastCodeProject(null));
+    await waitFor(() => expect(useProjectStore.getState().pendingProjectId).toBe(project.id));
+  });
+
   it('does not change the project of an existing conversation', () => {
     useProjectStore.getState().setCurrentProjectId('conversation-project');
     renderHook(() => useLastCodeProject('conversation-1'));

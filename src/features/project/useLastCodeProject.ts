@@ -9,15 +9,17 @@ export function useLastCodeProject(activeConversationId: string | null) {
   const pendingProjectId = useProjectStore(s => s.pendingProjectId);
 
   useEffect(() => {
-    if (mode !== 'code' || activeConversationId || pendingProjectId || !lastProjectId) return;
+    if (mode !== 'code' || activeConversationId || pendingProjectId) return;
     let cancelled = false;
     getProjects().then(projects => {
       if (cancelled || useProjectStore.getState().pendingProjectId) return;
-      const project = projects.find(p => p.id === lastProjectId && !p.is_archived);
+      const usable = projects.filter(p => !p.is_archived);
+      // With nothing remembered, the only project there is needs no choice.
+      const project = lastProjectId ? usable.find(p => p.id === lastProjectId) : usable.length === 1 ? usable[0] : undefined;
       if (project) {
         // Selecting a default does not grant folder trust; sending still checks it.
         useProjectStore.getState().setPendingProjectId(project.id);
-      } else {
+      } else if (lastProjectId) {
         useWorkspaceModeStore.getState().setLastCodeProjectId(null);
       }
     }).catch(() => { /* Keep the preference if the backend is temporarily unavailable. */ });

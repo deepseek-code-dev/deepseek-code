@@ -51,6 +51,8 @@
     "standard": "Estándar",
     "detailed": "Detallado",
     "verbose": "Completo",
+    "showHome": "Mostrar Inicio",
+    "showHomeDescription": "Agrega Chat, Trabajo y Estudio junto a Código. Las conversaciones de Inicio se conservan al desactivarlo.",
     "codingView": "Mostrar vista de código",
     "codingViewDescription": "Muestra el proceso, las diferencias de código y todos los ajustes de Agent",
     "shortcuts": "Atajos de teclado",

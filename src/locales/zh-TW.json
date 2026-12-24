@@ -90,6 +90,8 @@
     "standard": "標準",
     "detailed": "詳細",
     "verbose": "完整",
+    "showHome": "顯示首頁",
+    "showHomeDescription": "在「程式碼」旁顯示聊天、工作和學習。關閉後，首頁對話仍會保留。",
     "codingView": "顯示編碼檢視",
     "codingViewDescription": "顯示執行軌跡、程式碼差異及所有 Agent 預設",
     "shortcuts": "鍵盤快捷鍵",

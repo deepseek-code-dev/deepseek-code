@@ -51,6 +51,8 @@
     "standard": "Standardowy",
     "detailed": "Szczegółowy",
     "verbose": "Pełny",
+    "showHome": "Pokaż stronę główną",
+    "showHomeDescription": "Dodaje Czat, Pracę i Naukę obok Kodu. Po wyłączeniu rozmowy ze strony głównej są zachowane.",
     "codingView": "Pokaż widok kodowania",
     "codingViewDescription": "Pokazuje przebieg pracy, różnice w kodzie i wszystkie ustawienia Agent",
     "shortcuts": "Skróty klawiaturowe",

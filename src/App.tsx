@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { loginEnabled } from './utils/login';
 import { pageBefore, settingsParent } from './utils/pageBefore';
 import { HashRouter, Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom';
-import { BellRing, ArrowLeft, ArrowRight, ZoomIn } from 'lucide-react';
+import { BellRing, ArrowLeft, ArrowRight, ZoomIn, PanelLeft } from 'lucide-react';
 import Modal from './components/ui/Modal';
 import Sidebar, { SIDEBAR_COLLAPSED_WIDTH } from './components/Sidebar';
 import AppTitleBar, { hasCustomTitleBar, hasMacTitleBar, WindowDragRegion, WindowFrame } from './components/AppTitleBar';
@@ -14,7 +14,7 @@ import Auth from './components/Auth';
 import SettingsPage from './components/SettingsPage';
 import SearchStartupReminder from './components/SearchStartupReminder';
 import AgentPanel from './components/AgentPanel';
-import { useGeneralSettingsStore } from './stores/useGeneralSettingsStore';
+import { leaveHiddenHome, useGeneralSettingsStore } from './stores/useGeneralSettingsStore';
 import AnalyticsPanel from './components/AnalyticsPanel';
 import UpgradePlan from './components/UpgradePlan';
 import CodeWorkspace from './components/CodeWorkspace';
@@ -142,6 +142,9 @@ const Layout = () => {
   useEffect(() => {
     if (narrowScreen) setIsSidebarCollapsed(true);
   }, [narrowScreen, location.pathname, setIsSidebarCollapsed]);
+
+  const showHome = useGeneralSettingsStore(s => s.showHome);
+  useEffect(() => { leaveHiddenHome(location.pathname); }, [showHome, location.pathname]);
 
   const [navHistory, setNavHistory] = useState<string[]>([location.pathname + location.search + location.hash]);
   const [navIndex, setNavIndex] = useState(0);
@@ -408,7 +411,7 @@ const Layout = () => {
   const navigation = (
     <div dir="ltr" className="flex h-11 shrink-0 items-center gap-1 pr-2" style={{ paddingLeft: isMac ? Math.max(8, 84 / zoomLevel - railWidth) : 8 }}>
       <Tooltip position="bottom" content={isSidebarCollapsed ? t('shell.expandSidebar') : t('shell.collapseSidebar')}>
-        <button type="button" aria-label={isSidebarCollapsed ? t('shell.expandSidebar') : t('shell.collapseSidebar')} aria-expanded={!isSidebarCollapsed} onClick={() => setIsSidebarCollapsed(!isSidebarCollapsed)} className={titleButtonClass}><IconSidebarToggle size={20} className="dark:invert opacity-80" /></button>
+        <button type="button" aria-label={isSidebarCollapsed ? t('shell.expandSidebar') : t('shell.collapseSidebar')} aria-expanded={!isSidebarCollapsed} onClick={() => setIsSidebarCollapsed(!isSidebarCollapsed)} className={titleButtonClass}>{narrowScreen ? <PanelLeft size={20} strokeWidth={1.5} /> : <IconSidebarToggle size={20} className="dark:invert opacity-80" />}</button>
       </Tooltip>
       {narrowScreen && !/^\/($|chat\/)/.test(location.pathname) && (
         <button type="button" aria-label={t('shell.back')} onClick={leavePage} className={titleButtonClass}><ArrowLeft size={20} strokeWidth={1.75} /></button>
@@ -423,7 +426,7 @@ const Layout = () => {
 
   return (
     <>
-      <div className="safe-area relative flex w-full h-dvh overflow-hidden bg-deepseek-sidebar font-sans antialiased" style={{ zoom: zoomLevel }}>
+      <div className={`safe-area relative flex w-full h-dvh overflow-hidden font-sans antialiased ${narrowScreen ? 'bg-deepseek-bg' : 'bg-deepseek-sidebar'}`} style={{ zoom: zoomLevel }}>
         {showZoomIndicator && (
           <div role="status" className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[300] flex items-center gap-2 rounded-lg bg-deepseek-tooltipBg px-3 py-2 text-[13px] font-medium tabular-nums text-deepseek-tooltipText shadow-elev-lg animate-fade-in">
             <ZoomIn size={14} />
@@ -445,12 +448,12 @@ const Layout = () => {
               style={showTabs && !rightSidebar.fullView ? { width: rightSidebar.width - windowControls, maxWidth: `calc(var(--right-panel-limit) - ${windowControls}px)` } : undefined}
             >
               {showTabs && <div ref={setTabHost} className="min-w-0 flex-1" />}
-              <RightSidebarToggle expanded={rightSidebar.visible} onToggle={rightSidebar.toggle} shortcutLabel={isMac ? '⌘⌥B' : 'Ctrl+Alt+B'} />
+              <RightSidebarToggle large={narrowScreen} expanded={rightSidebar.visible} onToggle={rightSidebar.toggle} shortcutLabel={isMac ? '⌘⌥B' : 'Ctrl+Alt+B'} />
             </div>}
           >
             {!sidebarHeader && navigation}
           </AppTitleBar>
-          <div className={`flex-1 flex overflow-hidden relative bg-deepseek-bg border-deepseek-border ${narrowScreen ? 'border-t' : 'mb-2 mr-2 rounded-xl border shadow-xs'}`} ref={contentContainerRef}>
+          <div className={`flex-1 flex overflow-hidden relative bg-deepseek-bg border-deepseek-border ${narrowScreen ? '' : 'mb-2 mr-2 rounded-xl border shadow-xs'}`} ref={contentContainerRef}>
             <div className={`flex-1 flex-col h-full min-w-0 ${rightSidebar.fullView ? 'hidden' : 'flex'}`}>
               <SearchStartupReminder />
               {showUpgrade ? (

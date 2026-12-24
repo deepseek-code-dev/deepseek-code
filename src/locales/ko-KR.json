@@ -51,6 +51,8 @@
     "standard": "표준",
     "detailed": "자세하게",
     "verbose": "전체",
+    "showHome": "홈 표시",
+    "showHomeDescription": "코드 옆에 채팅, 업무, 학습을 표시합니다. 꺼도 홈 대화는 유지됩니다.",
     "codingView": "코딩 보기 표시",
     "codingViewDescription": "실행 과정, 코드 차이 및 모든 Agent 사전 설정 표시",
     "shortcuts": "키보드 단축키",

@@ -51,6 +51,8 @@
     "standard": "Padrão",
     "detailed": "Detalhado",
     "verbose": "Completo",
+    "showHome": "Mostrar Início",
+    "showHomeDescription": "Adiciona Conversa, Trabalho e Estudo ao lado de Código. As conversas de Início são mantidas ao desativar.",
     "codingView": "Mostrar visualização de código",
     "codingViewDescription": "Mostra o fluxo, as diferenças de código e todas as predefinições Agent",
     "shortcuts": "Atalhos de teclado",

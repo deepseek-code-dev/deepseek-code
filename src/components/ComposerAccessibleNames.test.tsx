@@ -22,6 +22,7 @@ vi.mock('../api', async importOriginal => {
 beforeEach(() => {
   localStorage.clear();
   useUIStore.getState().setLanguage('en');
+  useWorkspaceModeStore.getState().setMode('chat');
 });
 
 describe('home and composer controls with the English interface', () => {

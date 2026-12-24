@@ -3,9 +3,11 @@ import Tooltip from '../../components/ui/Tooltip';
 import { useI18n } from '../../hooks/useI18n';
 import { RIGHT_SIDEBAR_ID } from './RightSidebar';
 
-export default function RightSidebarToggle({ expanded, onToggle, shortcutLabel = 'Ctrl+Alt+B' }: {
+export default function RightSidebarToggle({ expanded, onToggle, large = false, shortcutLabel = 'Ctrl+Alt+B' }: {
   expanded: boolean;
   onToggle: () => void;
+  /** A touch-sized button for phones. */
+  large?: boolean;
   shortcutLabel?: string;
 }) {
   const { t } = useI18n();
@@ -19,9 +21,9 @@ export default function RightSidebarToggle({ expanded, onToggle, shortcutLabel =
         aria-controls={expanded ? RIGHT_SIDEBAR_ID : undefined}
         aria-keyshortcuts={shortcutLabel.startsWith('Ctrl') ? 'Control+Alt+B' : 'Meta+Alt+B'}
         onClick={onToggle}
-        className={`p-1.5 rounded-md transition-colors hover:bg-black/5 dark:hover:bg-white/5 ${expanded ? 'text-deepseek-text' : 'text-deepseek-textSecondary hover:text-deepseek-text'}`}
+        className={`flex items-center justify-center ${large ? 'h-11 w-11' : 'p-1.5'} rounded-md transition-colors hover:bg-black/5 dark:hover:bg-white/5 ${expanded ? 'text-deepseek-text' : 'text-deepseek-textSecondary hover:text-deepseek-text'}`}
       >
-        <Icon size={16} strokeWidth={1.5} />
+        <Icon size={large ? 20 : 16} strokeWidth={1.5} />
       </button>
     </Tooltip>
   );

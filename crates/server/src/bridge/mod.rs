@@ -227,6 +227,33 @@ pub struct BridgeServer {
     data_dir: Arc<PathBuf>,
 }
 
+/// Code needs a project, and a phone has no folder to choose: gives an app
+/// without projects one in its own files.
+fn prepare_first_project(stores: &Stores, data_dir: &std::path::Path) -> Result<()> {
+    use deepseek_code_core::db::session_store::{ProjectEdit, Projects as _};
+    const NAME: &str = "My Project";
+    if !stores.projects()?.is_empty() {
+        return Ok(());
+    }
+    // iOS shows and backs up Documents. Android keeps an app's own files in `files`.
+    let folder = match std::env::var_os("HOME") {
+        Some(home) if cfg!(target_os = "ios") => PathBuf::from(home).join("Documents"),
+        _ => data_dir.join("files"),
+    }
+    .join(NAME);
+    std::fs::create_dir_all(&folder)?;
+    let edit = ProjectEdit {
+        name: Some(NAME.into()),
+        folders: Some(vec![folder.to_string_lossy().into_owned()]),
+        ..Default::default()
+    };
+    let project = stores.create_project(&uuid::Uuid::new_v4().to_string(), &edit)?;
+    // The app made this folder itself, so there is nothing in it to review.
+    let folders: Vec<_> = project.folders.iter().map(|folder| folder.path.clone()).collect();
+    stores.trust_project(&project.id, &folders)?;
+    Ok(())
+}
+
 impl BridgeServer {
     pub fn open_mobile(data_dir: PathBuf) -> Result<Self> {
         let paths = deepseek_code_core::runtime::RuntimePaths::new(data_dir.clone())?;
@@ -236,6 +263,9 @@ impl BridgeServer {
             if let Err(error) = stores.follow_container(std::path::Path::new(&home)) {
                 tracing::error!(module = "Bridge", "Cannot update project folders: {error:#}");
             }
+        }
+        if let Err(error) = prepare_first_project(&stores, &data_dir) {
+            tracing::error!(module = "Bridge", "Cannot prepare the first project: {error:#}");
         }
         Ok(Self::new(data_dir, stores))
     }
