@@ -102,16 +102,7 @@ pub(crate) fn auxiliary_effort(provider: &ResolvedProvider) -> Option<Option<&'s
             .into_iter()
             .find_map(|vendor| lookup(vendor, id))
         })
-        .or_else(|| {
-            // Versioned GPT-6 reasoning models share the base family's floor.
-            if matches!(gpt_version(id), Some((6, _)))
-                && matches!(id.rsplit('-').next(), Some("astra" | "sol" | "luna"))
-            {
-                lookup("openai", "gpt-6-astra")
-            } else {
-                None
-            }
-        })
+        .or_else(|| family_model(id))
         .or_else(|| super::opencode_catalog::model(id))?;
     if model["reasoning"] != true {
         return Some(None);
@@ -175,6 +166,20 @@ fn gpt_version(model: &str) -> Option<(u32, u32)> {
         .and_then(|s| s.split('-').next())?;
     let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
     major.parse::<u32>().ok().zip(minor.parse::<u32>().ok())
+}
+
+/// Versioned GPT-6 reasoning models share the levels of the base model.
+pub(super) fn family_model(id: &str) -> Option<&'static Value> {
+    let id = super::opencode_catalog::normalize(id);
+    if !matches!(gpt_version(id), Some((6, _)))
+        || !matches!(id.rsplit('-').next(), Some("astra" | "sol" | "luna"))
+    {
+        return None;
+    }
+    catalog_entry("openai")?["models"]
+        .as_array()?
+        .iter()
+        .find(|model| model["id"] == "gpt-6-astra")
 }
 
 pub(super) fn metadata(provider: &ResolvedProvider) -> Result<(&'static Value, &'static Value)> {

@@ -15,7 +15,11 @@ function catalogModel(model: EffortModel): EffortModel | undefined {
   const models = catalog.providers.find(p => p.id === vendor)?.models as EffortModel[] | undefined;
   const id = model.modelId ?? key.modelId;
   const bare = id.split('/').pop()!.replace(/:batch$/, '').replace(/\[1m\]$/i, '');
-  return models?.find(m => m.id === id) ?? models?.find(m => m.id === bare);
+  return models?.find(m => m.id === id) ?? models?.find(m => m.id === bare)
+    // A version the catalog does not list yet has the levels of its family, as in effort.rs.
+    ?? (/^gpt-6(\.\d+)?-(.+-)?(astra|sol|luna)$/.test(bare)
+      ? (catalog.providers.find(p => p.id === 'openai')?.models as EffortModel[] | undefined)?.find(m => m.id === 'gpt-6-astra')
+      : undefined);
 }
 
 /** The picker uses logical names only. Rust translates them to protocol-specific values. */

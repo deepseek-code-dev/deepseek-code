@@ -36,7 +36,10 @@ impl EffortPolicy {
                     .iter()
                     .find(|m| m["id"] == model.id)
                     .or_else(|| models.iter().find(|m| m["id"] == bare))
-            });
+            })
+            // A new version is on sale before the catalog lists it. Its family
+            // refuses `none`, so guessing the general levels fails every turn.
+            .or_else(|| super::provider_runtime::family_model(&model.id));
         if let Some(entry) = entry {
             if model.reasoning.is_none() && entry["reasoning"] == false {
                 return disabled;
@@ -177,6 +180,43 @@ mod tests {
         p.model.api = None;
         p.model.effort = Some("low".into());
         assert_eq!(body(&p)["reasoning_effort"], "small");
+    }
+
+    #[test]
+    fn an_unlisted_version_uses_the_levels_of_its_family() {
+        for (vendor, id) in [
+            (Some("openai"), "gpt-6.3-astra"),
+            (None, "gpt-6.3-astra"),
+            (Some("openai-codex"), "openai/gpt-6.9-astra"),
+        ] {
+            let mut p = model(id);
+            p.provider.builtin_id = vendor.map(Into::into);
+            p.model.api = Some("openai-responses".into());
+            assert!(!p.effort_policy().levels().contains(&"off"), "{id}");
+            let sent = |p: &ResolvedProvider| {
+                let body = body(p);
+                let nested = body["reasoning"]["effort"].clone();
+                if nested.is_null() {
+                    body["reasoning_effort"].clone()
+                } else {
+                    nested
+                }
+            };
+            // Off is what Desktop starts with; the endpoint answers it with 400.
+            p.model.effort = Some("off".into());
+            assert_eq!(sent(&p), "low", "{vendor:?} {id}");
+            p.model.effort = Some("xhigh".into());
+            assert_eq!(sent(&p), "xhigh", "{vendor:?} {id}");
+        }
+        // A declared list still wins, and other models keep the general levels.
+        let mut p = model("gpt-6.3-astra");
+        p.provider.builtin_id = Some("openai".into());
+        p.model.thinking_level_map =
+            Some(serde_json::from_value(json!({"off":"none", "high":"high"})).unwrap());
+        assert_eq!(p.effort_policy().resolve(Some("off")), Some("off"));
+        let mut p = model("my-own-model");
+        p.provider.builtin_id = Some("openai".into());
+        assert_eq!(p.effort_policy().resolve(Some("off")), Some("off"));
     }
 
     #[test]

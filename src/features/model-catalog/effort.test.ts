@@ -21,3 +21,11 @@ it('only fills undeclared base levels in partial catalog maps, never explicit ma
   expect(effectiveEffort(['low', 'high'], 'medium')).toBe('low');
   expect(effectiveEffort(['minimal', 'high'], 'off')).toBe('minimal');
 });
+
+it('gives a version the catalog does not list the levels of its family', () => {
+  const levels = effortLevels({ id: 'my-proxy::gpt-6.3-astra', builtinId: 'openai' }, 'off');
+  expect(levels).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+  expect(effectiveEffort(levels, 'off')).toBe('low');
+  expect(effortLevels({ id: 'my-proxy::gpt-6.3-astra' })).toEqual(levels);
+  expect(effortLevels({ id: 'openai::gpt-6.3-mini' })).toContain('off');
+});
