@@ -943,7 +943,12 @@ html.dark .glass-panel {
 
 @media (max-width: 767px) {
   .composer-toolbar { padding: 4px 8px 8px; gap: 4px; }
-  .composer-actions { gap: 2px; }
+  /* One row: long names are shortened before the send button would wrap. */
+  .composer-actions { flex: 1 1 0; flex-wrap: nowrap; gap: 2px; min-width: 0; }
+  .composer-actions > div { min-width: 0; flex: 0 1 auto; }
+  .composer-actions > div > button { max-width: 100%; }
+  .composer-actions > div > button > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .composer-actions > button, .composer-actions > div > button > svg { flex-shrink: 0; }
   .composer-toolbar > div > button,
   .composer-actions > button { min-width: 40px; min-height: 44px; }
   .composer-model-selector > button { padding: 8px; min-height: 44px; }
