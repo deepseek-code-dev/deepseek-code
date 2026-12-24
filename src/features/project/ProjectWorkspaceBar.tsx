@@ -76,10 +76,10 @@ export default function ProjectWorkspaceBar({ projectId, onSelect, disabled = fa
   const folderName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() || path;
   const projectRepresentsFolder = folders.length === 1 && folderName(folders[0].path) === selected?.name;
   const visibleFolders = projectRepresentsFolder ? [] : folders;
-  const buttonClass = 'flex h-8 items-center gap-1.5 rounded-md border border-deepseek-border bg-deepseek-input px-2.5 text-[13px] text-deepseek-text transition-colors hover:border-deepseek-borderStrong hover:bg-deepseek-hover disabled:opacity-40';
+  const buttonClass = 'flex h-7 items-center gap-1.5 rounded-md px-2 text-[13px] text-deepseek-text transition-colors hover:bg-deepseek-btnHover disabled:opacity-40';
   return <div className="mb-2 text-deepseek-text" data-project-workspace>
-    <div className="flex flex-wrap items-center gap-2">
-      <span title={remote && place(remote.path)} className="flex h-8 max-w-[260px] items-center gap-1.5 rounded-md border border-deepseek-border bg-deepseek-subtle px-2.5 text-[13px] text-deepseek-textSecondary">
+    <div className="flex flex-wrap items-center gap-0.5">
+      <span title={remote && place(remote.path)} className="flex h-7 max-w-[260px] items-center gap-1.5 px-2 text-[13px] text-deepseek-textSecondary">
         {remote ? <><Server size={14} className="shrink-0" /><span className="truncate">{labels[remote.path]?.split(':/')[0] || 'SSH'}</span></> : <><Laptop size={14} /> {t('chatChrome.local')}</>}
       </span>
       <div className="relative" ref={menuRef}>
@@ -92,7 +92,7 @@ export default function ProjectWorkspaceBar({ projectId, onSelect, disabled = fa
       </div>
       {/* Branches and worktrees are chosen in local repositories only. */}
       {remote ? <div hidden>{children}</div> : children}
-      {visibleFolders.map(folder => <span key={folder.path} title={place(folder.path)} className="flex h-8 max-w-[220px] items-center gap-1 rounded-md border border-deepseek-border bg-deepseek-input px-2.5 text-[13px]">
+      {visibleFolders.map(folder => <span key={folder.path} title={place(folder.path)} className="flex h-7 max-w-[220px] items-center gap-1 px-2 text-[13px]">
         <Folder size={13} className="shrink-0" /><span className="truncate">{folderName(folder.path)}</span>
         <button type="button" disabled={disabled || busy || folders.length <= 1} aria-label={t('chatChrome.removeFolder', { path: folder.path })} title={folders.length <= 1 ? t('chatChrome.keepOneFolder') : t('chatChrome.removeFolderTitle')} onClick={() => saveFolders(folders.filter(f => f.path !== folder.path).map(f => f.path))} className="rounded hover:bg-deepseek-hover disabled:opacity-25"><X size={12} /></button>
       </span>)}

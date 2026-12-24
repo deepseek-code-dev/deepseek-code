@@ -1408,7 +1408,8 @@
     "copyFailed": "Kopyalama başarısız oldu",
     "noChanges": "Değişiklik yok.",
     "diffTruncated": "Fark kısaltıldı",
-    "failedCount": "{n} başarısız oldu"
+    "failedCount": "{n} başarısız oldu",
+    "declined": "Siz reddettiniz"
   },
   "queueDock": {
     "region": "Kuyruktaki mesajlar",

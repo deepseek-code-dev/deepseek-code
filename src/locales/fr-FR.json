@@ -1408,7 +1408,8 @@
     "copyFailed": "Échec de la copie",
     "noChanges": "Aucun changement.",
     "diffTruncated": "Différent tronqué",
-    "failedCount": "{n} a échoué"
+    "failedCount": "{n} a échoué",
+    "declined": "Refusé par vous"
   },
   "queueDock": {
     "region": "Messages en attente",

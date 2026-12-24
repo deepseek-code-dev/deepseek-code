@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { AlertTriangle, X } from 'lucide-react';
+import { Globe, X } from 'lucide-react';
 import { getSearchSettings, type SearchSettings } from '../api';
 import { useI18n } from '../hooks/useI18n';
+
+const DISMISSED = 'search_reminder_dismissed';
 
 export function isSearchConfigured(settings: SearchSettings): boolean {
   return Boolean(
@@ -17,12 +19,14 @@ export default function SearchStartupReminder() {
   const location = useLocation();
   const navigate = useNavigate();
   const [missing, setMissing] = useState(false);
-  const [dismissed, setDismissed] = useState(false);
+  // Search is optional: once waved away, the note does not come back.
+  const [dismissed, setDismissed] = useState(() => localStorage.getItem(DISMISSED) === 'true');
 
-  const isSettingsPage = location.pathname === '/settings';
+  // Only where a chat starts: it must not take room from work in progress.
+  const hidden = location.pathname !== '/';
 
   useEffect(() => {
-    if (isSettingsPage || dismissed) return;
+    if (hidden || dismissed) return;
     let cancelled = false;
     getSearchSettings()
       .then((settings) => {
@@ -36,22 +40,21 @@ export default function SearchStartupReminder() {
     return () => {
       cancelled = true;
     };
-  }, [isSettingsPage, dismissed, location.pathname]);
+  }, [hidden, dismissed, location.pathname]);
 
-  if (isSettingsPage || dismissed || !missing) {
+  if (hidden || dismissed || !missing) {
     return null;
   }
 
   return (
     <div
       role="status"
-      className="mx-4 mt-3 mb-1 flex shrink-0 items-center gap-3 rounded-lg border border-warning/30 bg-warning-subtle px-3 py-2 text-[13px] text-deepseek-text"
+      className="mx-4 mt-3 mb-1 flex shrink-0 items-center gap-3 rounded-lg bg-deepseek-subtle px-3 py-1.5 text-[13px] text-deepseek-text"
     >
-      <AlertTriangle size={15} className="shrink-0 text-warning" />
+      <Globe size={15} className="shrink-0 text-deepseek-textTertiary" />
       <div className="min-w-0 flex-1 truncate">
         <span className="font-medium">{t('searchReminder.title')}</span>
-        <span className="mx-1.5 text-deepseek-textTertiary">·</span>
-        <span className="text-deepseek-textSecondary">{t('searchReminder.line')}</span>
+        <span className="ml-2 text-deepseek-textSecondary">{t('searchReminder.line')}</span>
       </div>
       <div className="flex shrink-0 items-center gap-1">
         <button
@@ -64,7 +67,7 @@ export default function SearchStartupReminder() {
         <button
           type="button"
           aria-label={t('searchReminder.dismiss')}
-          onClick={() => setDismissed(true)}
+          onClick={() => { localStorage.setItem(DISMISSED, 'true'); setDismissed(true); }}
           className="btn-icon"
         >
           <X size={14} />

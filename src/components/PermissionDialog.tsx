@@ -159,7 +159,7 @@ export default function PermissionDialog({
         <div className="px-5 pb-5">
           <div className={`rounded-xl border ${riskColors.border} ${riskColors.bg} p-4 mb-4`}>
             <div className="flex items-center gap-2 mb-3">
-              <span className={`text-[11px] font-semibold uppercase tracking-wider ${riskColors.text}`}>
+              <span className={`text-[11px] font-semibold ${riskColors.text}`}>
                 {riskLabel}
               </span>
             </div>

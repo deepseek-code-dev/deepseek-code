@@ -38,7 +38,7 @@ export default function EditProjectDialog({
   };
   return (
     <div
-      className="fixed inset-0 z-[220] flex items-center justify-center bg-black/25 p-4"
+      className="fixed inset-0 z-[220] flex items-center justify-center bg-[var(--bg-overlay)] p-4"
       onKeyDown={(event) => {
         if (event.key === "Escape" && !busy) onClose();
       }}
@@ -52,10 +52,10 @@ export default function EditProjectDialog({
           event.preventDefault();
           void save();
         }}
-        className="w-[500px] max-w-full max-h-[85vh] overflow-y-auto rounded-2xl border border-deepseek-border bg-deepseek-bg p-4 shadow-xl text-deepseek-text"
+        className="w-[500px] max-w-full max-h-[85vh] overflow-y-auto rounded-2xl border border-deepseek-border bg-deepseek-input p-6 shadow-elev-xl text-deepseek-text"
       >
         <div className="mb-3 flex items-center justify-between">
-          <h2 id="edit-project-title" className="text-lg font-semibold">
+          <h2 id="edit-project-title" className="text-[17px] font-semibold tracking-[-0.01em]">
             {t("sidebar.editProject")}
           </h2>
           <button
@@ -63,11 +63,12 @@ export default function EditProjectDialog({
             disabled={busy}
             aria-label={t("projectDialogs.closeEdit")}
             onClick={onClose}
+            className="btn-icon -mr-1.5"
           >
             <X size={16} />
           </button>
         </div>
-        <label className="mb-3 flex items-center gap-3 rounded-xl border border-deepseek-border bg-deepseek-input px-3 focus-within:border-blue-500">
+        <label className="mb-3 flex items-center gap-3 rounded-md border border-deepseek-border bg-deepseek-input px-3 focus-within:border-accent focus-within:shadow-focus">
           <Folder size={16} />
           <input
             autoFocus
@@ -85,16 +86,16 @@ export default function EditProjectDialog({
           compact
         />
         {error && (
-          <p role="alert" className="mt-3 text-sm text-red-500">
+          <p role="alert" className="mt-3 text-[13px] text-danger">
             {error}
           </p>
         )}
-        <div className="mt-5 flex items-center gap-3 text-sm">
+        <div className="mt-5 flex items-center gap-2">
           <button
             type="button"
             disabled={busy}
             onClick={onRemove}
-            className="mr-auto rounded-lg bg-red-500/10 px-3 py-2 text-red-500"
+            className="btn mr-auto -ml-2 text-danger hover:bg-danger-subtle"
           >
             {t("projectDialogs.removeLocal")}
           </button>
@@ -102,14 +103,14 @@ export default function EditProjectDialog({
             type="button"
             disabled={busy}
             onClick={onClose}
-            className="text-deepseek-textSecondary"
+            className="btn btn-secondary"
           >
             {t("common.cancel")}
           </button>
           <button
             type="submit"
             disabled={busy || !name.trim() || !folders.length}
-            className="rounded-lg bg-deepseek-text px-4 py-2 text-deepseek-bg disabled:opacity-40"
+            className="btn btn-primary"
           >
             {busy ? t("sidebar.saving") : t("common.save")}
           </button>

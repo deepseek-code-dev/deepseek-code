@@ -1408,7 +1408,8 @@
     "copyFailed": "การคัดลอกล้มเหลว",
     "noChanges": "ไม่มีการเปลี่ยนแปลง",
     "diffTruncated": "ส่วนต่างถูกตัดทอน",
-    "failedCount": "{n} ล้มเหลว"
+    "failedCount": "{n} ล้มเหลว",
+    "declined": "คุณปฏิเสธ"
   },
   "queueDock": {
     "region": "ข้อความในคิว",

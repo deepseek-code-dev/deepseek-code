@@ -215,7 +215,7 @@ const DesignPanel: React.FC<DesignPanelProps> = ({
           <div className="p-3 space-y-4">
             {COMPONENT_CATEGORIES.map(cat => (
               <div key={cat.id}>
-                <h4 className="text-[11px] font-semibold text-deepseek-textSecondary uppercase tracking-wider mb-2">
+                <h4 className="text-[11px] font-semibold text-deepseek-textSecondary mb-2">
                   {t(`designSkills.panel.categories.${cat.id}`)}
                 </h4>
                 <div className="grid grid-cols-2 gap-1.5">
@@ -238,7 +238,7 @@ const DesignPanel: React.FC<DesignPanelProps> = ({
         {activeTab === 'styles' && (
           <div className="p-3 space-y-4">
             <div>
-              <h4 className="text-[11px] font-semibold text-deepseek-textSecondary uppercase tracking-wider mb-2">
+              <h4 className="text-[11px] font-semibold text-deepseek-textSecondary mb-2">
                 {t('designSkills.panel.stylePresets')}
               </h4>
               <div className="space-y-1">
@@ -259,7 +259,7 @@ const DesignPanel: React.FC<DesignPanelProps> = ({
             </div>
 
             <div>
-              <h4 className="text-[11px] font-semibold text-deepseek-textSecondary uppercase tracking-wider mb-2">
+              <h4 className="text-[11px] font-semibold text-deepseek-textSecondary mb-2">
                 {t('designSkills.panel.customColors')}
               </h4>
               <div className="space-y-2">
@@ -290,7 +290,7 @@ const DesignPanel: React.FC<DesignPanelProps> = ({
             </div>
 
             <div>
-              <h4 className="text-[11px] font-semibold text-deepseek-textSecondary uppercase tracking-wider mb-2">
+              <h4 className="text-[11px] font-semibold text-deepseek-textSecondary mb-2">
                 {t('designSkills.panel.typography')}
               </h4>
               <div className="space-y-2">
@@ -334,7 +334,7 @@ const DesignPanel: React.FC<DesignPanelProps> = ({
             </div>
 
             <div>
-              <h4 className="text-[11px] font-semibold text-deepseek-textSecondary uppercase tracking-wider mb-2">
+              <h4 className="text-[11px] font-semibold text-deepseek-textSecondary mb-2">
                 {t('designSkills.panel.spacing')}
               </h4>
               <div className="space-y-2">
@@ -371,7 +371,7 @@ const DesignPanel: React.FC<DesignPanelProps> = ({
 
         {activeTab === 'layout' && (
           <div className="p-3 space-y-3">
-            <h4 className="text-[11px] font-semibold text-deepseek-textSecondary uppercase tracking-wider mb-2">
+            <h4 className="text-[11px] font-semibold text-deepseek-textSecondary mb-2">
               {t('designSkills.panel.layoutsTitle')}
             </h4>
             <div className="space-y-1.5">
@@ -420,7 +420,7 @@ const DesignPanel: React.FC<DesignPanelProps> = ({
 
             <div className="border-t border-deepseek-border pt-3">
               <div className="flex items-center justify-between mb-2">
-                <h4 className="text-[11px] font-semibold text-deepseek-textSecondary uppercase tracking-wider">
+                <h4 className="text-[11px] font-semibold text-deepseek-textSecondary">
                   {t('designSkills.panel.savedCount', { count: savedDesigns.length })}
                 </h4>
               </div>

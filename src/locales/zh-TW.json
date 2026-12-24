@@ -1408,7 +1408,8 @@
     "copyFailed": "複製失敗",
     "noChanges": "沒有變更。",
     "diffTruncated": "差異已截斷",
-    "failedCount": "{n} 個失敗"
+    "failedCount": "{n} 個失敗",
+    "declined": "已被你拒絕"
   },
   "queueDock": {
     "region": "待傳送訊息",

@@ -42,6 +42,7 @@ import {
 import { useProjectStore } from "../../stores/useProjectStore";
 import { useWorkspaceModeStore } from "../../stores/useWorkspaceModeStore";
 import { tauriAPI } from "../../utils/tauriAPI";
+import { standsForRemote, useRemoteFolderLabels } from "./useRemoteFolderLabels";
 import CreateProjectDialog from "./CreateProjectDialog";
 import EditProjectDialog from "./EditProjectDialog";
 import TrustProjectDialog from "./TrustProjectDialog";
@@ -421,6 +422,11 @@ export default function SidebarProjects({
   const pathFor = (chat: SidebarChat) =>
     chat.workspace_path ||
     projects.find((project) => project.id === chat.project_id)?.workspace_path;
+  const [remoteLabels] = useRemoteFolderLabels(
+    projects.flatMap((project) => (project.folders || []).map((folder) => folder.path)),
+  );
+  // A remote folder has only an empty stand-in on this computer.
+  const cannotOpen = (path?: string | null) => !path || standsForRemote(path);
   const openFolder = (path?: string | null) =>
     perform(async () => {
       if (!path)
@@ -632,7 +638,7 @@ export default function SidebarProjects({
       icon: <FolderOpen size={15} />,
       separator: true,
       action: () => void openFolder(project.workspace_path),
-      disabled: !project.workspace_path,
+      disabled: cannotOpen(project.workspace_path),
     },
     {
       label: t("sidebar.archiveChats"),
@@ -732,7 +738,7 @@ export default function SidebarProjects({
           icon: <Copy size={15} />,
           shortcut: "Ctrl+Shift+C",
           disabled: !pathFor(chat),
-          action: () => void perform(() => copy(pathFor(chat)!)),
+          action: () => void perform(() => copy(remoteLabels[pathFor(chat)!] || pathFor(chat)!)),
         },
       ],
     },
@@ -744,7 +750,7 @@ export default function SidebarProjects({
         {
           label: t("sidebar.fileExplorer"),
           icon: <FolderOpen size={15} />,
-          disabled: !pathFor(chat),
+          disabled: cannotOpen(pathFor(chat)),
           action: () => void openFolder(pathFor(chat)),
         },
       ],
@@ -1009,6 +1015,7 @@ export default function SidebarProjects({
                     <button
                       type="button"
                       key={folder.path}
+                      disabled={standsForRemote(folder.path)}
                       onClick={() => void openFolder(folder.path)}
                       className="my-1 flex w-full items-start gap-2 text-left"
                     >
@@ -1016,7 +1023,7 @@ export default function SidebarProjects({
                         size={14}
                         className="mt-0.5 shrink-0 text-deepseek-textSecondary"
                       />
-                      <span className="break-all">{folder.path}</span>
+                      <span className="break-all">{remoteLabels[folder.path] || folder.path}</span>
                     </button>
                   ))}
                 </div>
@@ -1075,7 +1082,7 @@ export default function SidebarProjects({
       {(removing || renaming) &&
         createPortal(
           <div
-            className="fixed inset-0 z-[220] flex items-center justify-center bg-black/25 p-4"
+            className="fixed inset-0 z-[220] flex items-center justify-center bg-[var(--bg-overlay)] p-4"
             onKeyDown={(event) => {
               if (event.key === "Escape" && !busy) {
                 setRemoving(null);
@@ -1088,7 +1095,7 @@ export default function SidebarProjects({
               role="dialog"
               aria-modal="true"
               aria-labelledby="sidebar-dialog-title"
-              className="w-[440px] max-w-full rounded-2xl border border-deepseek-border bg-deepseek-bg p-5 shadow-xl text-deepseek-text"
+              className="w-[440px] max-w-full rounded-2xl border border-deepseek-border bg-deepseek-input p-6 shadow-elev-xl text-deepseek-text"
               onSubmit={(event) => {
                 event.preventDefault();
                 void perform(async () => {
@@ -1115,7 +1122,7 @@ export default function SidebarProjects({
             >
               <h2
                 id="sidebar-dialog-title"
-                className="mb-4 text-lg font-semibold"
+                className="mb-4 text-[17px] font-semibold tracking-[-0.01em]"
               >
                 {removing ? t("sidebar.removeNamedProject", { name: removing.name }) : t("sidebar.renameChat")}
               </h2>
@@ -1129,7 +1136,7 @@ export default function SidebarProjects({
                   aria-label={t("sidebar.chatName")}
                   value={name}
                   onChange={(event) => setName(event.target.value)}
-                  className="w-full rounded-lg border border-deepseek-border bg-deepseek-input px-3 py-2 outline-none focus:border-blue-500"
+                  className="field-control"
                 />
               )}
               {error && (
@@ -1137,10 +1144,11 @@ export default function SidebarProjects({
                   {error}
                 </p>
               )}
-              <div className="mt-5 flex justify-end gap-3 text-sm">
+              <div className="mt-6 flex justify-end gap-2">
                 <button
                   autoFocus={!!removing}
                   type="button"
+                  className="btn btn-secondary"
                   disabled={busy}
                   onClick={() => {
                     setRemoving(null);
@@ -1152,7 +1160,7 @@ export default function SidebarProjects({
                 <button
                   type="submit"
                   disabled={busy || (!!renaming && !name.trim())}
-                  className="rounded-lg bg-deepseek-text px-4 py-2 text-deepseek-bg disabled:opacity-40"
+                  className={`btn ${removing ? "btn-danger" : "btn-primary"}`}
                 >
                   {busy ? t("sidebar.saving") : removing ? t("sidebar.removeProject") : t("common.save")}
                 </button>

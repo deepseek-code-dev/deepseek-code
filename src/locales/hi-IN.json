@@ -1408,7 +1408,8 @@
     "copyFailed": "प्रतिलिपि विफल",
     "noChanges": "कोई परिवर्तन नहीं.",
     "diffTruncated": "अंतर छोटा कर दिया गया",
-    "failedCount": "{n} विफल"
+    "failedCount": "{n} विफल",
+    "declined": "आपने अस्वीकार किया"
   },
   "queueDock": {
     "region": "कतार में संदेश",

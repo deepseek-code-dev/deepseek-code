@@ -1408,7 +1408,8 @@
     "copyFailed": "Penyalinan gagal",
     "noChanges": "Tidak ada perubahan.",
     "diffTruncated": "Perbedaan terpotong",
-    "failedCount": "{n} gagal"
+    "failedCount": "{n} gagal",
+    "declined": "Anda menolak"
   },
   "queueDock": {
     "region": "Pesan dalam antrean",

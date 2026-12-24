@@ -28,29 +28,22 @@ const PromptSuggestionsPanel: React.FC<PromptSuggestionsPanelProps> = ({ onSelec
   const items = getPromptSuggestions(mode, language);
 
   return (
-    <section aria-label={t('home.suggestions')} className="relative z-0 w-full min-w-0 max-w-full mt-8">
-      <h2 className="section-label mb-3 px-1">{t('home.suggestions')}</h2>
-      <div className="grid w-full min-w-0 grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-        {items.map(item => {
-          const Icon = ICONS[item.icon];
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => onSelectPrompt(item.prompt)}
-              className="group flex min-w-0 items-start gap-3 rounded-lg border border-deepseek-border bg-deepseek-input px-3.5 py-3 text-left transition-[border-color,box-shadow,background-color] duration-150 hover:border-deepseek-borderStrong hover:shadow-xs"
-            >
-              <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-accent-subtle text-accent-text transition-colors group-hover:bg-accent-subtle-hover">
-                <Icon size={15} strokeWidth={1.75} />
-              </span>
-              <span className="min-w-0">
-                <span className="block truncate text-[13px] font-medium text-deepseek-text">{item.title}</span>
-                <span className="mt-0.5 block line-clamp-2 text-[12px] leading-[17px] text-deepseek-textSecondary">{item.description}</span>
-              </span>
-            </button>
-          );
-        })}
-      </div>
+    <section aria-label={t('home.suggestions')} className="relative z-0 mt-4 grid w-full min-w-0 max-w-full grid-cols-[auto_auto_minmax(0,1fr)] gap-x-3">
+      {items.map(item => {
+        const Icon = ICONS[item.icon];
+        return (
+          <button
+            key={item.id}
+            type="button"
+            onClick={() => onSelectPrompt(item.prompt)}
+            className="group col-span-3 grid h-10 min-w-0 grid-cols-subgrid items-center rounded-lg px-3 text-left text-[13.5px] transition-colors hover:bg-deepseek-hover"
+          >
+            <span className="shrink-0 text-deepseek-textTertiary transition-colors group-hover:text-accent-text"><Icon size={16} strokeWidth={1.75} /></span>
+            <span className="font-medium text-deepseek-text">{item.title}</span>
+            <span className="min-w-0 truncate text-deepseek-textTertiary">{item.description}</span>
+          </button>
+        );
+      })}
     </section>
   );
 };

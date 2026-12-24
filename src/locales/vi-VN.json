@@ -1408,7 +1408,8 @@
     "copyFailed": "Sao chép không thành công",
     "noChanges": "Không có thay đổi.",
     "diffTruncated": "sự khác biệt bị cắt ngắn",
-    "failedCount": "{n} thất bại"
+    "failedCount": "{n} thất bại",
+    "declined": "Bạn đã từ chối"
   },
   "queueDock": {
     "region": "Tin nhắn trong hàng đợi",

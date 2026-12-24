@@ -332,10 +332,9 @@ const Sidebar = ({ overlay = false, isCollapsed, toggleSidebar, refreshTrigger, 
       <aside
         aria-label={t('sidebar.mainNavigation')}
         inert={overlay && isCollapsed}
-        className={`h-dvh bg-deepseek-sidebar border-r border-deepseek-border flex-shrink-0 text-deepseek-text antialiased flex flex-col transition-[width] duration-200 ease-out overflow-hidden ${overlay ? 'fixed left-0 top-0 z-50 shadow-elev-xl' : 'relative'}`}
+        className={`app-shell-nav h-dvh bg-deepseek-sidebar flex-shrink-0 text-deepseek-text antialiased flex flex-col transition-[width] duration-200 ease-out overflow-hidden ${overlay ? 'fixed left-0 top-0 z-50 shadow-elev-xl' : 'relative'}`}
         style={{
           width: overlay ? (isCollapsed ? '0px' : `min(${SIDEBAR_WIDTH}px, 85vw)`) : `${sidebarWidth}px`,
-          borderRightWidth: overlay && isCollapsed ? 0 : undefined,
         }}
       >
         {header}
@@ -408,7 +407,7 @@ const Sidebar = ({ overlay = false, isCollapsed, toggleSidebar, refreshTrigger, 
         )}
 
         {/* Account */}
-        <div className={`mt-auto flex-shrink-0 border-t border-deepseek-border ${isCollapsed ? 'px-1.5 py-2' : 'p-2'}`}>
+        <div className={`mt-auto flex-shrink-0 ${isCollapsed ? 'px-1.5 py-2' : 'p-2'}`}>
           <button
             ref={userBtnRef}
             type="button"

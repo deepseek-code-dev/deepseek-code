@@ -27,18 +27,18 @@ export default function CreateProjectDialog({ onCreated, onClose }: {
     finally { setBusy(false); }
   };
   if (created) return <TrustProjectDialog project={created} onClose={onClose} onTrusted={onCreated} />;
-  return <div className="fixed inset-0 z-[220] flex items-center justify-center bg-black/40 p-4" onKeyDown={e => { if (e.key === 'Escape' && !busy) { e.stopPropagation(); onClose(); } }}>
-    <form role="dialog" aria-modal="true" aria-labelledby="create-project-title" onSubmit={e => { e.preventDefault(); create(); }} className="w-[520px] max-w-full max-h-[85vh] overflow-y-auto rounded-2xl border border-deepseek-border bg-deepseek-bg p-5 shadow-xl">
+  return <div className="fixed inset-0 z-[220] flex items-center justify-center bg-[var(--bg-overlay)] p-4" onKeyDown={e => { if (e.key === 'Escape' && !busy) { e.stopPropagation(); onClose(); } }}>
+    <form role="dialog" aria-modal="true" aria-labelledby="create-project-title" onSubmit={e => { e.preventDefault(); create(); }} className="w-[520px] max-w-full max-h-[85vh] overflow-y-auto rounded-2xl border border-deepseek-border bg-deepseek-input p-6 shadow-elev-xl">
       <div className="flex items-center justify-between mb-4">
-        <h2 id="create-project-title" className="text-xl font-semibold text-deepseek-text">{t('sidebar.createProject')}</h2>
-        <button type="button" disabled={busy} aria-label={t('projectDialogs.closeCreate')} onClick={onClose} className="text-deepseek-textSecondary"><X size={18} /></button>
+        <h2 id="create-project-title" className="text-[17px] font-semibold tracking-[-0.01em] text-deepseek-text">{t('sidebar.createProject')}</h2>
+        <button type="button" disabled={busy} aria-label={t('projectDialogs.closeCreate')} onClick={onClose} className="btn-icon -mr-1.5"><X size={18} /></button>
       </div>
-      <input autoFocus aria-label={t('projectDialogs.name')} placeholder={defaultName || t('projectDialogs.name')} value={name} disabled={busy} onChange={e => setName(e.target.value)} className="w-full mb-4 rounded-xl border border-deepseek-border bg-deepseek-input px-4 py-3 text-sm text-deepseek-text outline-none focus:border-blue-500" />
+      <input autoFocus aria-label={t('projectDialogs.name')} placeholder={defaultName || t('projectDialogs.name')} value={name} disabled={busy} onChange={e => setName(e.target.value)} className="field-control mb-5" />
       <FolderFields folders={folders} onChange={setFolders} disabled={busy} />
-      {error && <p role="alert" className="mt-3 text-sm text-red-500">{error}</p>}
-      <div className="flex justify-end gap-3 mt-6">
-        <button type="button" disabled={busy} onClick={onClose} className="px-4 py-2 text-sm text-deepseek-textSecondary">{t('common.cancel')}</button>
-        <button type="submit" disabled={busy || !projectName || !folders.length} className="rounded-xl bg-deepseek-text px-4 py-2 text-sm font-medium text-deepseek-bg disabled:opacity-40">{busy ? t('projectDialogs.creating') : t('sidebar.createProject')}</button>
+      {error && <p role="alert" className="mt-3 text-[13px] text-danger">{error}</p>}
+      <div className="flex justify-end gap-2 mt-6">
+        <button type="button" disabled={busy} onClick={onClose} className="btn btn-secondary">{t('common.cancel')}</button>
+        <button type="submit" disabled={busy || !projectName || !folders.length} className="btn btn-primary">{busy ? t('projectDialogs.creating') : t('sidebar.createProject')}</button>
       </div>
     </form>
   </div>;

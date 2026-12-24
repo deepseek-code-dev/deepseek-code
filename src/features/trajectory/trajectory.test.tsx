@@ -245,6 +245,21 @@ describe('ordered process events', () => {
     }
     expect(buildTrace([message]).filter(record => record.role === 'tool')).toHaveLength(1);
   });
+  it('says the user declined a command instead of calling it a failure', () => {
+    const message = (result: string) => ({ role: 'assistant', content: '', toolCalls: [{ id: 'a', name: 'Bash', input: { command: 'ls' }, status: 'error', result }], processSteps: [{ id: 'tool:a', kind: 'tool', toolId: 'a' }] });
+    const refusal = "Tool approval failed: User denied the operation (Tool 'Bash' requires user confirmation before execution)";
+    const { unmount } = render(<WorkDetails message={message(refusal)} index={0} live={false} />);
+    const group = screen.getByRole('button', { name: /^Ran commands/ });
+    expect(group).toHaveTextContent('You declined');
+    fireEvent.click(group);
+    expect(screen.getByRole('button', { name: /^Bash/ })).toHaveTextContent('You declined');
+    expect(screen.queryByRole('img', { name: 'Failed' })).not.toBeInTheDocument();
+    unmount();
+    // A command that only prints those words did fail.
+    render(<WorkDetails message={message('exit 1: User denied the operation')} index={0} live={false} />);
+    expect(screen.getByRole('button', { name: /^Ran commands/ })).not.toHaveTextContent('You declined');
+    expect(screen.getByRole('img', { name: 'Failed' })).toBeInTheDocument();
+  });
   it('keeps auxiliary search output out of the reply while preserving its detailed request', () => {
     const base = { number: 1, startedAt: 100, model: 'test', systemPrompt: '', systemMessages: [], tools: [] };
     const message = { role: 'assistant', content: 'Answer.', requestSnapshots: [

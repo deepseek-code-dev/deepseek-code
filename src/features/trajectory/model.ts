@@ -487,6 +487,10 @@ export interface ToolCallGroupItem {
   /** Interrupted calls count as failed but are labelled differently. */
   interrupted?: boolean;
 }
+/** The user said no: nothing ran, so nothing failed. */
+export function toolDeclined(tool: any): boolean {
+  return /^(?:Error: )?(?:Tool approval failed: )?User denied the operation(?: \(|$)/.test(toolOutput(tool).trim());
+}
 export interface ToolCallGroup {
   /** Derived from the first step, so streaming updates keep the same group. */
   id: string;

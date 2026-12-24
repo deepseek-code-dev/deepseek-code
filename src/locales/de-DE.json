@@ -1408,7 +1408,8 @@
     "copyFailed": "Der Kopiervorgang ist fehlgeschlagen",
     "noChanges": "Keine Änderungen.",
     "diffTruncated": "Diff abgeschnitten",
-    "failedCount": "{n} fehlgeschlagen"
+    "failedCount": "{n} fehlgeschlagen",
+    "declined": "Von dir abgelehnt"
   },
   "queueDock": {
     "region": "Nachrichten in der Warteschlange",

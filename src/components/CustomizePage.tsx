@@ -515,7 +515,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
               <div className="mb-2">
                 <button
                   onClick={() => toggleSection('examples')}
-                  className="w-full flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-deepseek-textSecondary hover:text-deepseek-text uppercase tracking-wider"
+                  className="w-full flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-deepseek-textSecondary hover:text-deepseek-text"
                 >
                   <ChevronDown size={14} className={`transition-transform ${expandedSections.has('examples') ? '' : '-rotate-90'}`} />
                   {t('customize.examples')}
@@ -549,7 +549,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
               <div>
                 <button
                   onClick={() => toggleSection('myskills')}
-                  className="w-full flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-deepseek-textSecondary hover:text-deepseek-text uppercase tracking-wider"
+                  className="w-full flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-deepseek-textSecondary hover:text-deepseek-text"
                 >
                   <ChevronDown size={14} className={`transition-transform ${expandedSections.has('myskills') ? '' : '-rotate-90'}`} />
                   {t('customize.mySkills')}
@@ -598,7 +598,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
           <div className="flex-1 overflow-y-auto pt-4 px-2">
             {githubConnected && (
               <div className="mb-2">
-                <button className="w-full flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-deepseek-textSecondary/80 uppercase tracking-wider">
+                <button className="w-full flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-deepseek-textSecondary/80">
                   <ChevronDown size={14} className="stroke-[2px] opacity-70" />
                   {t('customize.connected')}
                 </button>
@@ -616,7 +616,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
             )}
             {(!githubConnected || true) && (
               <div className="mb-2">
-                <button className="w-full flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-deepseek-textSecondary/80 uppercase tracking-wider">
+                <button className="w-full flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-deepseek-textSecondary/80">
                   <ChevronDown size={14} className="stroke-[2px] opacity-70" />
                   {githubConnected ? t('customize.available') : t('customize.notConnected')}
                 </button>

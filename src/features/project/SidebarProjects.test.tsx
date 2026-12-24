@@ -27,6 +27,9 @@ vi.mock("../../api/directories", () => ({
     path: path || "C:\\Users\\dev", parent: null, home: "C:\\Users\\dev", roots: ["C:\\"], directories: [], truncated: 0,
   })),
 }));
+vi.mock("../../api/remoteFolders", () => ({
+  getRemoteFolders: vi.fn(async () => ({ hosts: [], folders: { "/data/remote/0123456789abcdef/webapp": "devbox:/srv/webapp" } })),
+}));
 vi.mock("../../api", () => ({
   getProjects: vi.fn(),
   updateConversation: vi.fn(),
@@ -375,5 +378,15 @@ describe("project sidebar", () => {
         "# Project task\n\n## assistant\n\nFull answer",
       ),
     );
+  });
+
+  it("names the host of a remote folder and does not open its local stand-in", async () => {
+    const path = "/data/remote/0123456789abcdef/webapp";
+    vi.mocked(getProjects).mockResolvedValue([{ ...project, workspace_path: path, folders: [{ path, trusted: true }] }]);
+    await setup();
+    fireEvent.mouseEnter(screen.getByRole("button", { name: "Desktop" }).closest(".project-sidebar-row")!);
+    const folder = (await screen.findByText("devbox:/srv/webapp")).closest("button");
+    expect(folder).toBeDisabled();
+    expect(screen.queryByText(path)).not.toBeInTheDocument();
   });
 });

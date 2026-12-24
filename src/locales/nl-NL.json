@@ -1408,7 +1408,8 @@
     "copyFailed": "Kopiëren mislukt",
     "noChanges": "Geen wijzigingen.",
     "diffTruncated": "Verschil afgekapt",
-    "failedCount": "{n} mislukt"
+    "failedCount": "{n} mislukt",
+    "declined": "Door jou geweigerd"
   },
   "queueDock": {
     "region": "Berichten in de wachtrij",

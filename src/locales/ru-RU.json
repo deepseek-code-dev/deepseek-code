@@ -1408,7 +1408,8 @@
     "copyFailed": "Не удалось скопировать",
     "noChanges": "Никаких изменений.",
     "diffTruncated": "Дифференциал усечен",
-    "failedCount": "{n} не удалось"
+    "failedCount": "{n} не удалось",
+    "declined": "Вы отклонили"
   },
   "queueDock": {
     "region": "Сообщения в очереди",

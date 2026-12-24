@@ -1952,17 +1952,18 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
           }}
         >
 
-          <div className="flex w-full min-w-0 shrink-0 flex-col items-center gap-4 mt-auto mb-6">
-            <div className="h-11 w-11 shrink-0">
+          <div className="mt-auto mb-7 flex w-full min-w-0 shrink-0 flex-col items-start gap-5 px-3">
+            <div className="h-9 w-9 shrink-0">
               <DeepSeekCodeLogo color="var(--bg-deepseek-accent)" />
             </div>
-            <h1 className="min-w-0 text-center text-[26px] font-semibold leading-tight tracking-[-0.015em] text-deepseek-text">
+            <h1 className="min-w-0 text-balance text-[34px] font-semibold leading-[1.15] tracking-[-0.032em] text-deepseek-text">
               {welcomeGreeting}
             </h1>
           </div>
 
           {/* 输入框区域 */}
           <div ref={slashCommandAnchorRef} className="w-full relative z-20 group shrink-0 bg-deepseek-bg pt-2">
+            <div className="composer-bench">
             <ProjectWorkspaceBar projectId={pendingProjectId} onSelect={handleAttachToProject} disabled={loading || modeChanging}>
               {isCodeMode && pendingProjectId && <SessionGitSettings key={`${pendingProjectId}:${resetKey}`} projectId={pendingProjectId} disabled={loading || modeChanging} initialSelection={sessionGit} onChange={setSessionGit} />}
             </ProjectWorkspaceBar>
@@ -2095,12 +2096,13 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
                     disabled={codeProjectRequired || gitSetupPending || modeChanging || (!inputText.trim() && !pendingFiles.some(f => f.status === 'done')) || pendingFiles.some(f => f.status === 'uploading')}
                     title={t('chat.send')}
                     aria-label={t('chat.send')}
-                    className="flex h-9 w-9 items-center justify-center bg-accent text-accent-on rounded-lg shadow-xs hover:bg-accent-hover active:bg-accent-active transition-colors disabled:bg-deepseek-btnHover disabled:text-deepseek-textTertiary disabled:shadow-none disabled:cursor-not-allowed"
+                    className="flex h-9 w-9 items-center justify-center bg-accent text-accent-on rounded-full shadow-xs hover:bg-accent-hover active:bg-accent-active transition-colors disabled:bg-deepseek-btnHover disabled:text-deepseek-textTertiary disabled:shadow-none disabled:cursor-not-allowed"
                   >
                     <ArrowUp size={18} strokeWidth={2.25} />
                   </button>
                 </div>
               </div>
+            </div>
             </div>
             {modeError && <p role="alert" className="text-xs text-red-500">{modeError}</p>}
             {!isCodeMode && showAiDisclaimer && <p className="pt-2 pb-2 text-center text-[12px] text-deepseek-textTertiary font-sans">{t('home.disclaimer')}</p>}
@@ -2182,6 +2184,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
             className="chat-composer-column mx-auto pointer-events-auto"
           >
             <div className="w-full relative group" ref={inputWrapperRef}>
+              <div className="composer-bench">
               {activeId && isCodeMode && currentProjectId ? <ConversationWorkspaceBar key={`workspace:${activeId}`} id={activeId} projectId={currentProjectId} data={conversationGit.data} error={conversationGit.error} disabled={loading || modeChanging} onSelect={handleAttachToProject} onViewChanges={() => { setShowGitChanges(true); conversationGit.refresh(); }} onRefresh={conversationGit.refresh} /> :
                 <ProjectWorkspaceBar projectId={activeId ? currentProjectId : pendingProjectId} onSelect={handleAttachToProject} disabled={loading || modeChanging}>
                   {!activeId && isCodeMode && pendingProjectId && <SessionGitSettings key={`${pendingProjectId}:${resetKey}`} projectId={pendingProjectId} disabled={loading || modeChanging} initialSelection={sessionGit} onChange={setSessionGit} />}
@@ -2319,7 +2322,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
                         disabled={codeProjectRequired || gitSetupPending || modeChanging || (!inputText.trim() && !pendingFiles.some(f => f.status === 'done')) || pendingFiles.some(f => f.status === 'uploading')}
                         title={t('chat.send')}
                         aria-label={t('chat.send')}
-                        className="flex h-9 w-9 items-center justify-center bg-accent text-accent-on rounded-lg shadow-xs hover:bg-accent-hover active:bg-accent-active transition-colors disabled:bg-deepseek-btnHover disabled:text-deepseek-textTertiary disabled:shadow-none disabled:cursor-not-allowed"
+                        className="flex h-9 w-9 items-center justify-center bg-accent text-accent-on rounded-full shadow-xs hover:bg-accent-hover active:bg-accent-active transition-colors disabled:bg-deepseek-btnHover disabled:text-deepseek-textTertiary disabled:shadow-none disabled:cursor-not-allowed"
                       >
                         <ArrowUp size={18} strokeWidth={2.25} />
                       </button>
@@ -2327,6 +2330,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
                     )}
                   </div>
                 </div>
+              </div>
               </div>
               {modeError && <p role="alert" className="text-xs text-red-500">{modeError}</p>}
               {showUsage && messages.some(message => message.role === 'user') && <SessionUsageBar key={`usage:${activeId || 'new'}`} messages={messages} contextLimit={selectorModels.find(model => model.id === currentModelString)?.contextWindow} />}

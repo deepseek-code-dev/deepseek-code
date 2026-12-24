@@ -1408,7 +1408,8 @@
     "copyFailed": "Kopiowanie nie powiodło się",
     "noChanges": "Żadnych zmian.",
     "diffTruncated": "Różnica obcięta",
-    "failedCount": "{n} nie powiodło się"
+    "failedCount": "{n} nie powiodło się",
+    "declined": "Odrzucono przez Ciebie"
   },
   "queueDock": {
     "region": "Wiadomości w kolejce",

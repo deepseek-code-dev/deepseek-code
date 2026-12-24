@@ -1408,7 +1408,8 @@
     "copyFailed": "Falha na cópia",
     "noChanges": "Sem alterações.",
     "diffTruncated": "Diferença truncada",
-    "failedCount": "{n} falhou"
+    "failedCount": "{n} falhou",
+    "declined": "Você recusou"
   },
   "queueDock": {
     "region": "Mensagens na fila",

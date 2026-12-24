@@ -65,7 +65,7 @@ export default function SessionGitSettings({ projectId, disabled, onChange, init
     onChange(initial.current);
   };
 
-  return <div ref={menuRef} className="relative flex h-9 items-center gap-3 rounded-lg border border-deepseek-border bg-deepseek-input px-3 text-sm" aria-label={t('sessionGit.settings')}>
+  return <div ref={menuRef} className="relative flex h-7 items-center gap-3 px-2 text-[13px]" aria-label={t('sessionGit.settings')}>
     <button type="button" aria-label={t('sessionGit.branch')} aria-haspopup="listbox" aria-expanded={open} disabled={disabled || (!repository?.is_repository && !error)}
       onClick={() => { setOpen(!open); setSearch(''); }} title={error || t('sessionGit.branchHint')} className="flex max-w-48 items-center gap-1.5 disabled:opacity-50">
       <GitBranch size={15} /><span className="truncate">{branch || (error ? t('sessionGit.refresh') : !repository ? '…' : !repository.is_repository ? t('sessionGit.notRepository') : repository.current_branch || 'HEAD')}</span>

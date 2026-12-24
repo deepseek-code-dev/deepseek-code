@@ -446,10 +446,10 @@ const markdownComponents = {
             return <tr className="chat-table-row" {...props}>{children}</tr>;
           },
           th({ node, children, ...props }: any) {
-            return <th className="text-left py-2 pr-4 font-semibold" style={{ color: 'var(--text-deepseek-model-body)' }} {...props}>{children}</th>;
+            return <th className="px-3 py-2 text-left font-semibold" style={{ color: 'var(--text-deepseek-model-body)' }} {...props}>{children}</th>;
           },
           td({ node, children, ...props }: any) {
-            return <td className="py-2 pr-4" style={{ color: 'var(--text-deepseek-model-body)' }} {...props}>{children}</td>;
+            return <td className="px-3 py-2" style={{ color: 'var(--text-deepseek-model-body)' }} {...props}>{children}</td>;
           },
           code({ node, className, children, ...props }: any) {
             return (

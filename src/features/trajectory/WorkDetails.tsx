@@ -2,7 +2,7 @@ import ViewSubagentButton from './ViewSubagentButton';
 import TypedToolAttachments from './TypedToolAttachments';
 import { memo, useId, useState } from 'react';
 import GridDisclosure from '../../components/ui/GridDisclosure';
-import { ChevronRight, Code2, Brain } from 'lucide-react';
+import { ChevronRight, CircleSlash, Code2, Brain } from 'lucide-react';
 import { useGeneralSettingsStore, type WorkDetails as DetailLevel } from '../../stores/useGeneralSettingsStore';
 import { useWorkspaceModeStore } from '../../stores/useWorkspaceModeStore';
 import MarkdownRenderer from '../../components/MarkdownRenderer';
@@ -19,7 +19,7 @@ const GROUP_TITLE_KEYS: Record<ToolGroupTitle, string> = {
 import ToolOutput from './ToolOutput';
 import { interpreterDetailLines, interpreterOutput, isInterpreterTool } from '../../components/interpreterDisplay';
 import FileChangeView, { fileChangeOf, shortPath } from './FileChangeView';
-import { commandRunState, commandStreams, elapsedMs, groupWorkSteps, messageSteps, recordId, toolCategory, toolCommand, toolInput, toolOutput, toolStatus, toolDisplayTitle, rawText, type ProcessStep, type ToolCallGroup, type ToolCallGroupItem, type ToolCallStatus } from './model';
+import { commandRunState, commandStreams, elapsedMs, groupWorkSteps, messageSteps, recordId, toolCategory, toolCommand, toolInput, toolOutput, toolStatus, toolDeclined, toolDisplayTitle, rawText, type ProcessStep, type ToolCallGroup, type ToolCallGroupItem, type ToolCallStatus } from './model';
 
 export function InspectButton({ id, onInspect }: { id: string; onInspect?: (id: string) => void }) {
   if (!onInspect) return null;
@@ -45,7 +45,8 @@ function ToolBlock({ conversationId, messageId, tool, level, live, id, onInspect
   const input = toolInput(tool);
   const status = toolStatus(tool);
   const duration = elapsedMs(tool);
-  const failed = status === 'error';
+  const declined = status === 'error' && toolDeclined(tool);
+  const failed = status === 'error' && !declined;
   const running = live && status === 'running';
   const command = toolCommand(tool);
   const output = toolOutput(tool);
@@ -68,10 +69,10 @@ function ToolBlock({ conversationId, messageId, tool, level, live, id, onInspect
   const description = title !== tool.name ? '' : input.description || (filePath ? shortPath(String(filePath)) : '') || input.pattern || command || tool.name;
   return <div className="group/process relative min-w-0">
     <button type="button" aria-controls={panelId} aria-expanded={open} onClick={() => setExpanded(!open)} className={`flex w-full min-w-0 items-center gap-2 text-left text-[13px] leading-6 ${failed ? 'text-red-500' : 'text-deepseek-textSecondary'}`}>
-      <Connector last={last} /><StatusDot status={status === 'running' && !live ? 'interrupted' : status} />
+      <Connector last={last} />{declined ? <CircleSlash size={11} aria-hidden="true" className="shrink-0" /> : <StatusDot status={status === 'running' && !live ? 'interrupted' : status} />}
       <span className={`text-deepseek-text/80 ${tool.name === 'ToolLoad' ? 'min-w-0 [overflow-wrap:anywhere]' : 'shrink-0'}`}>{title !== tool.name ? title : displayName(tool.name)}</span>
       {description && <span className="min-w-0 truncate" title={filePath ? String(filePath) : undefined}>· {rawText(description).split('\n')[0]}</span>}
-      {running && <span className="ml-auto animate-pulse">{t('toolPanel.statusRunning')}</span>}{failed && <span className="ml-auto">{t('toolPanel.failed')}</span>}
+      {running && <span className="ml-auto animate-pulse">{t('toolPanel.statusRunning')}</span>}{failed && <span className="ml-auto">{t('toolPanel.failed')}</span>}{declined && <span className="ml-auto">{t('toolPanel.declined')}</span>}
       {status === 'running' && !live && <span className="ml-auto">{t('toolPanel.statusInterrupted')}</span>}
     </button>
     <GridDisclosure open={open} id={panelId}><div className="chat-tool-panel mt-1 overflow-hidden rounded-xl text-xs">
@@ -127,10 +128,11 @@ const ToolCallGroupView = memo(function ToolCallGroupView({ conversationId, grou
   const open = userOpen ?? group.isExpanded;
   const toolItems = group.items.filter(item => item.tool);
   const calls = toolItems.length;
-  const failedCount = toolItems.filter(item => item.status === 'failed').length;
+  const declined = calls > 0 && toolItems[calls - 1].status === 'failed' && toolDeclined(toolItems[calls - 1].tool);
+  const failedCount = toolItems.filter(item => item.status === 'failed' && !toolDeclined(item.tool)).length;
   // The run counts as failed only when it ended on a failed call; earlier
   // failures that later calls recovered from are reported as a count.
-  const failed = group.status === 'failed' && toolItems[toolItems.length - 1]?.status === 'failed';
+  const failed = !declined && group.status === 'failed' && toolItems[toolItems.length - 1]?.status === 'failed';
   return <div className="chat-tool-run my-1.5" data-group-status={group.status}>
     <button type="button" aria-controls={panelId} aria-expanded={open} onClick={() => setUserOpen(!open)}
       className={`flex max-w-full items-center gap-1.5 py-1 text-left text-[13px] ${failed ? 'text-red-500' : 'text-deepseek-textSecondary'} hover:text-deepseek-text`}>
@@ -139,6 +141,7 @@ const ToolCallGroupView = memo(function ToolCallGroupView({ conversationId, grou
       {calls > 1 && <span className="text-deepseek-textSecondary/70">· {calls}</span>}
       {group.status === 'running' && <span className="animate-pulse">{t('chatChrome.running')}</span>}
       {failed && <StatusDot status="error" />}
+      {declined && <span className="inline-flex items-center gap-1"><CircleSlash size={12} aria-hidden="true" />{t('toolPanel.declined')}</span>}
       {!failed && failedCount > 0 && <span className="text-danger">· {t('toolPanel.failedCount', { n: failedCount })}</span>}
     </button>
     <GridDisclosure open={open} id={panelId}><div className="ml-[7px] space-y-0.5 pl-2">

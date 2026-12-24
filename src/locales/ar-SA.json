@@ -1408,7 +1408,8 @@
     "copyFailed": "فشل النسخ",
     "noChanges": "لا تغييرات.",
     "diffTruncated": "الفرق مقطوع",
-    "failedCount": "{n} فشل"
+    "failedCount": "{n} فشل",
+    "declined": "لقد رفضت"
   },
   "queueDock": {
     "region": "رسائل في قائمة الانتظار",

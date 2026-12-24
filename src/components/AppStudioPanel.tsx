@@ -153,12 +153,12 @@ const AppStudioPanel: React.FC<{ onClose: () => void }> = ({ onClose }) => {
         <div className="w-[300px] border-l border-deepseek-border overflow-y-auto shrink-0">
           {activeTab === 'design' && (
             <div className="p-3 space-y-3">
-              <div className="text-[11px] font-semibold text-deepseek-text uppercase tracking-wider">新建项目</div>
+              <div className="text-[11px] font-semibold text-deepseek-text">新建项目</div>
               <div className="space-y-2">
                 <input value={projectName} onChange={e => setProjectName(e.target.value)}
                   placeholder="项目名称" className="w-full bg-deepseek-hover text-[12px] text-deepseek-text px-2.5 py-2 rounded-lg outline-none" />
               </div>
-              <div className="text-[11px] font-semibold text-deepseek-text uppercase tracking-wider">模板</div>
+              <div className="text-[11px] font-semibold text-deepseek-text">模板</div>
               <div className="space-y-1.5">
                 {TEMPLATES.map(t => (
                   <button key={t.id} onClick={() => setSelectedTemplate(t.id)}
@@ -184,7 +184,7 @@ const AppStudioPanel: React.FC<{ onClose: () => void }> = ({ onClose }) => {
           {activeTab === 'code' && (
             <div className="p-3 space-y-2">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] font-semibold text-deepseek-text uppercase tracking-wider">生成的文件</span>
+                <span className="text-[11px] font-semibold text-deepseek-text">生成的文件</span>
                 {generatedFiles.length > 0 && <span className="text-[10px] text-deepseek-textSecondary">{generatedFiles.length} 个文件</span>}
               </div>
               {generatedFiles.length > 0 ? (
@@ -212,7 +212,7 @@ const AppStudioPanel: React.FC<{ onClose: () => void }> = ({ onClose }) => {
 
           {activeTab === 'api' && (
             <div className="p-4 space-y-3">
-              <div className="text-[11px] font-semibold text-deepseek-text uppercase tracking-wider">API 端点</div>
+              <div className="text-[11px] font-semibold text-deepseek-text">API 端点</div>
               {project ? (
                 <div className="space-y-1.5">
                   {['GET /api/users', 'POST /api/auth/login', 'GET /api/profile', 'PUT /api/profile', 'DELETE /api/users/:id'].map(ep => (

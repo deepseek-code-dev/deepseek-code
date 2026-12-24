@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useLayoutEffect, useCallback } from 'react';
 
 export interface TooltipProps {
   content: string;
@@ -31,14 +31,17 @@ const Tooltip: React.FC<TooltipProps> = ({
   content,
   children,
   position = 'top',
-  delay = 200,
+  delay = 500,
   className = '',
 }) => {
   const [isVisible, setIsVisible] = useState(false);
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const triggerRef = useRef<HTMLDivElement>(null);
+  const bubbleRef = useRef<HTMLDivElement>(null);
+  const [shift, setShift] = useState(0);
 
   const showTooltip = useCallback(() => {
+    if (timeoutRef.current) clearTimeout(timeoutRef.current);
     timeoutRef.current = setTimeout(() => {
       setIsVisible(true);
     }, delay);
@@ -59,6 +62,25 @@ const Tooltip: React.FC<TooltipProps> = ({
     };
   }, []);
 
+  // The browser sends no leave event when the hovered button is replaced or moves
+  // away, as the sidebar buttons do on a click.
+  useEffect(() => {
+    if (!isVisible) return;
+    const leave = (event: MouseEvent) => {
+      if (!triggerRef.current?.contains(event.target as Node)) hideTooltip();
+    };
+    document.addEventListener('mousemove', leave);
+    return () => document.removeEventListener('mousemove', leave);
+  }, [isVisible, hideTooltip]);
+
+  // Keep the text inside the window; the arrow stays on the button.
+  useLayoutEffect(() => {
+    if (!isVisible || !bubbleRef.current) { setShift(0); return; }
+    const box = bubbleRef.current.getBoundingClientRect();
+    if (box.right > window.innerWidth - 8) setShift(window.innerWidth - 8 - box.right);
+    else if (box.left < 8) setShift(8 - box.left);
+  }, [isVisible, content]);
+
   const posStyle = positionStyles[position];
 
   return (
@@ -67,15 +89,19 @@ const Tooltip: React.FC<TooltipProps> = ({
       className="relative inline-block"
       onMouseEnter={showTooltip}
       onMouseLeave={hideTooltip}
+      onMouseDown={hideTooltip}
     >
       {children}
       {isVisible && content && (
         <div
-          className={`absolute z-50 ${posStyle.container} px-2.5 py-1.5 bg-tooltip text-tooltip text-[12px] rounded-md shadow-lg whitespace-nowrap pointer-events-none animate-fade-in ${className}`}
+          ref={bubbleRef}
+          style={shift ? { marginLeft: shift } : undefined}
+          className={`absolute z-50 ${posStyle.container} px-2.5 py-1.5 bg-deepseek-tooltipBg text-deepseek-tooltipText text-[12px] rounded-md shadow-lg whitespace-nowrap pointer-events-none animate-fade-in ${className}`}
         >
           {content}
           <div
-            className={`absolute w-2 h-2 bg-tooltip transform rotate-45 ${posStyle.arrow}`}
+            className={`absolute w-2 h-2 bg-deepseek-tooltipBg transform rotate-45 ${posStyle.arrow}`}
+            style={shift ? { marginLeft: -shift } : undefined}
           />
         </div>
       )}

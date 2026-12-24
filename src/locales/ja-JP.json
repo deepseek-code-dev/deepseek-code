@@ -1408,7 +1408,8 @@
     "copyFailed": "コピーに失敗しました",
     "noChanges": "変更はありません。",
     "diffTruncated": "差分切り捨て",
-    "failedCount": "{n} が失敗しました"
+    "failedCount": "{n} が失敗しました",
+    "declined": "あなたが拒否しました"
   },
   "queueDock": {
     "region": "待機中のメッセージ",

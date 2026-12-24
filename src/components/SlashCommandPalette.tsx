@@ -147,7 +147,7 @@ export default function SlashCommandPalette({ isOpen, onClose, onSelect, inputVa
           ) : (
             Object.entries(groupedCommands).map(([category, cmds]) => (
               <div key={category}>
-                <div className="px-4 py-1.5 text-[11px] font-semibold text-deepseek-textSecondary uppercase tracking-wider flex items-center gap-1.5">
+                <div className="px-4 py-1.5 text-[11px] font-semibold text-deepseek-textSecondary flex items-center gap-1.5">
                   {CATEGORY_ICONS[category] || <Zap size={14} />}
                   {category}
                 </div>

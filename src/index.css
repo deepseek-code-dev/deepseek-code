@@ -16,7 +16,7 @@
  * hex colors in components.
  */
 :root {
-  --font-ui: -apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans SC', 'Noto Sans CJK SC', 'Helvetica Neue', Helvetica, Arial, sans-serif;
+  --font-ui: 'Figtree Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans SC', 'Noto Sans CJK SC', 'Helvetica Neue', Helvetica, Arial, sans-serif;
   --font-mono: 'SF Mono', 'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, 'Liberation Mono', Menlo, monospace;
   --chat-serif-family: 'Source Serif 4 Variable', 'Source Serif 4', Georgia, 'Songti SC', SimSun, 'Noto Serif SC', serif;
   --chat-sans-family: 'Figtree Variable', 'Figtree', var(--font-ui);
@@ -24,37 +24,38 @@
   --assistant-code-family: var(--font-mono);
   --conversation-font-size: 14px;
 
-  /* Surfaces */
+  /* Surfaces: a cool shell carries one white sheet with the work on it. */
+  --bg-shell: #EDF0F5;
   --bg-deepseek-main: #FFFFFF;
-  --bg-deepseek-sidebar: #F7F8FA;
+  --bg-deepseek-sidebar: #EDF0F5;
   --bg-deepseek-input: #FFFFFF;
-  --bg-deepseek-hover: #F0F2F5;
-  --bg-deepseek-btn-hover: #E8EBF0;
-  --bg-subtle: #F7F8FA;
-  --bg-overlay: rgba(15, 18, 25, 0.45);
+  --bg-deepseek-hover: #F1F4F8;
+  --bg-deepseek-btn-hover: #E6EAF1;
+  --bg-subtle: #F6F8FB;
+  --bg-overlay: rgba(13, 20, 38, 0.36);
 
   /* Borders */
-  --border-deepseek: #E3E6EB;
-  --border-strong: #CDD2DA;
-  --border-subtle: rgba(15, 18, 25, 0.06);
+  --border-deepseek: #E2E6ED;
+  --border-strong: #C6CDD9;
+  --border-subtle: rgba(13, 20, 38, 0.06);
 
   /* Text */
-  --text-deepseek-main: #14171F;
-  --text-deepseek-model-body: #14171F;
-  --text-deepseek-secondary: #5E6675;
-  --text-tertiary: #8A919E;
-  --text-nav-active: #3F4553;
-  --text-nav-disabled: #B8BDC6;
+  --text-deepseek-main: #0F1729;
+  --text-deepseek-model-body: #1A2336;
+  --text-deepseek-secondary: #546077;
+  --text-tertiary: #717C91;
+  --text-nav-active: #36415A;
+  --text-nav-disabled: #A9B2C1;
 
   /* Brand */
-  --bg-deepseek-accent: #4D6BFE;
-  --accent-hover: #3B58EB;
-  --accent-active: #2F49CC;
+  --bg-deepseek-accent: #3F5EF7;
+  --accent-hover: #304DE3;
+  --accent-active: #253FC4;
   --accent-subtle: #EEF1FF;
   --accent-subtle-hover: #E0E6FF;
-  --accent-text: #3550E0;
+  --accent-text: #2F4BDB;
   --on-accent: #FFFFFF;
-  --focus-ring: rgba(77, 107, 254, 0.35);
+  --focus-ring: rgba(63, 94, 247, 0.28);
 
   /* Status */
   --success: #12A150;
@@ -68,14 +69,14 @@
   --info-subtle: var(--accent-subtle);
 
   /* Components */
-  --bg-deepseek-avatar: #4D6BFE;
+  --bg-deepseek-avatar: #1B2540;
   --text-deepseek-avatar: #FFFFFF;
-  --bg-mode-tabs: #EDEFF3;
+  --bg-mode-tabs: #E0E5ED;
   --bg-mode-tab-active: #FFFFFF;
-  --bg-tooltip: #1F232B;
+  --bg-tooltip: #141B2D;
   --text-tooltip: #FFFFFF;
-  --msg-user-bg: #F0F2F5;
-  --msg-user-radius: 14px;
+  --msg-user-bg: #EFF2F7;
+  --msg-user-radius: 16px;
   --msg-gap: 20px;
 
   /* Shape */
@@ -86,11 +87,11 @@
   --radius-xl: 16px;
 
   /* Elevation */
-  --shadow-xs: 0 1px 2px rgba(15, 18, 25, 0.05);
-  --shadow-sm: 0 1px 3px rgba(15, 18, 25, 0.08), 0 1px 2px rgba(15, 18, 25, 0.04);
-  --shadow-md: 0 4px 12px rgba(15, 18, 25, 0.08), 0 1px 3px rgba(15, 18, 25, 0.05);
-  --shadow-lg: 0 12px 28px rgba(15, 18, 25, 0.12), 0 2px 6px rgba(15, 18, 25, 0.06);
-  --shadow-xl: 0 24px 48px rgba(15, 18, 25, 0.18);
+  --shadow-xs: 0 1px 2px rgba(13, 20, 38, 0.06);
+  --shadow-sm: 0 1px 2px rgba(13, 20, 38, 0.05), 0 4px 12px -4px rgba(13, 20, 38, 0.06);
+  --shadow-md: 0 2px 4px rgba(13, 20, 38, 0.04), 0 10px 24px -8px rgba(13, 20, 38, 0.12);
+  --shadow-lg: 0 2px 6px rgba(13, 20, 38, 0.05), 0 18px 40px -12px rgba(13, 20, 38, 0.2);
+  --shadow-xl: 0 4px 12px rgba(13, 20, 38, 0.06), 0 36px 72px -20px rgba(13, 20, 38, 0.32);
 
   /* Motion */
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
@@ -102,22 +103,23 @@
 
 .dark {
   color-scheme: dark;
-  --bg-deepseek-main: #15171C;
-  --bg-deepseek-sidebar: #101216;
-  --bg-deepseek-input: #1C1F25;
-  --bg-deepseek-hover: #22262D;
-  --bg-deepseek-btn-hover: #2A2F37;
-  --bg-subtle: #1A1D22;
+  --bg-shell: #0C0E13;
+  --bg-deepseek-main: #14171E;
+  --bg-deepseek-sidebar: #0C0E13;
+  --bg-deepseek-input: #1A1E27;
+  --bg-deepseek-hover: #212631;
+  --bg-deepseek-btn-hover: #2A303D;
+  --bg-subtle: #181C24;
   --bg-overlay: rgba(0, 0, 0, 0.6);
 
-  --border-deepseek: #2A2E36;
-  --border-strong: #3A3F49;
+  --border-deepseek: #262C38;
+  --border-strong: #3A4252;
   --border-subtle: rgba(255, 255, 255, 0.06);
 
-  --text-deepseek-main: #E8EAEE;
-  --text-deepseek-model-body: #E2E5EA;
-  --text-deepseek-secondary: #9BA3B1;
-  --text-tertiary: #6F7786;
+  --text-deepseek-main: #E9ECF3;
+  --text-deepseek-model-body: #DCE1EB;
+  --text-deepseek-secondary: #98A2B6;
+  --text-tertiary: #788298;
   --text-nav-active: #C4C9D2;
   --text-nav-disabled: #4E5562;
 
@@ -138,13 +140,13 @@
   --danger-hover: #FF8A82;
   --danger-subtle: rgba(255, 107, 97, 0.12);
 
-  --bg-deepseek-avatar: #5B78FF;
+  --bg-deepseek-avatar: #2C3650;
   --text-deepseek-avatar: #FFFFFF;
-  --bg-mode-tabs: #1C1F25;
+  --bg-mode-tabs: #171B24;
   --bg-mode-tab-active: #2A2F37;
-  --bg-tooltip: #E8EAEE;
-  --text-tooltip: #15171C;
-  --msg-user-bg: #22262D;
+  --bg-tooltip: #E9ECF3;
+  --text-tooltip: #14171E;
+  --msg-user-bg: #212631;
 
   --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.3);
   --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.4);
@@ -299,8 +301,7 @@ html.dark .sidebar-scroll:hover::-webkit-scrollbar-thumb:hover {
 /* Standard inline code */
 .inline-code {
   background-color: var(--bg-deepseek-hover) !important;
-  border-color: var(--border-deepseek) !important;
-  color: var(--accent-text) !important;
+  color: var(--text-deepseek-main) !important;
 }
 
 /* KaTeX display math */
@@ -894,8 +895,44 @@ html.dark .glass-panel {
 }
 .chat-composer.chat-composer:focus-within {
   outline: none;
+  /* It holds the caret most of the time: a clear edge, not a permanent glow. */
+  border-color: color-mix(in srgb, var(--bg-deepseek-accent) 62%, var(--border-strong));
+  box-shadow: var(--shadow-md);
+}
+/* Drawn here: the native box stays white in dark mode on Linux. */
+.composer-bench input[type="checkbox"] {
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: var(--bg-deepseek-input) center / 10px no-repeat;
+}
+.composer-bench input[type="checkbox"]:checked {
   border-color: var(--bg-deepseek-accent);
-  box-shadow: 0 0 0 1px var(--focus-ring), var(--shadow-sm);
+  background-color: var(--bg-deepseek-accent);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2 5.2 4.2 7.4 8 3'/%3E%3C/svg%3E");
+}
+
+/* The message box and where it runs (host, project, branch) are one object. */
+.composer-bench {
+  padding: 5px;
+  border-radius: 19px;
+  background-color: var(--bg-deepseek-hover);
+}
+.composer-bench [data-project-workspace] { margin: 0; padding: 1px 4px 5px; }
+.dark .composer-bench { background-color: var(--bg-shell); }
+
+/* The shell is darker than the sheet, so its hover and selection are too. */
+.app-shell-nav {
+  --bg-deepseek-hover: #E0E5ED;
+  --bg-deepseek-btn-hover: #D5DBE6;
+  --border-deepseek: #D9DFE8;
+}
+.dark .app-shell-nav {
+  --bg-deepseek-hover: #1A1F29;
+  --bg-deepseek-btn-hover: #242A37;
+  --border-deepseek: #1F2430;
 }
 .chat-composer textarea:focus { outline: none; box-shadow: none; }
 
@@ -1000,10 +1037,10 @@ html.dark .glass-panel {
   }
   .page-title {
     font-family: var(--font-ui);
-    font-size: 22px;
-    line-height: 30px;
+    font-size: 26px;
+    line-height: 34px;
     font-weight: 600;
-    letter-spacing: -0.01em;
+    letter-spacing: -0.022em;
     color: var(--text-deepseek-main);
   }
   .page-subtitle {
@@ -1012,11 +1049,9 @@ html.dark .glass-panel {
     color: var(--text-deepseek-secondary);
   }
   .section-label {
-    font-size: 11px;
+    font-size: 12px;
     line-height: 16px;
-    font-weight: 600;
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
+    font-weight: 500;
     color: var(--text-tertiary);
   }
   .surface-card {
@@ -1071,4 +1106,6 @@ select:not([multiple]):not([size]) {
   outline: 2px solid var(--bg-deepseek-accent);
   outline-offset: 2px;
 }
+/* The frame around the field already shows focus. */
+[class*="focus-within:"] > input:focus-visible { outline: none; }
 ::selection { background: var(--accent-subtle-hover); }

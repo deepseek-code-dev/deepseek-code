@@ -1408,7 +1408,8 @@
     "copyFailed": "Copy failed",
     "noChanges": "No changes.",
     "diffTruncated": "Diff truncated",
-    "failedCount": "{n} failed"
+    "failedCount": "{n} failed",
+    "declined": "You declined"
   },
   "queueDock": {
     "region": "Queued messages",

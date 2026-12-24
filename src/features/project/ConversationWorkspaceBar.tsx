@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
-import { ChevronDown, Folder, RefreshCw, X } from 'lucide-react';
+import { ChevronDown, Folder, RefreshCw, Server, X } from 'lucide-react';
 import { getProject, type Project } from '../../api';
 import { openConversationWorkspace, type RepositoryChanges } from '../../api/git';
 import { copyToClipboard } from '../../utils/clipboard';
 import { useI18n } from '../../hooks/useI18n';
 import ProjectWorkspaceBar from './ProjectWorkspaceBar';
+import { standsForRemote, useRemoteFolderLabels } from './useRemoteFolderLabels';
 
 export default function ConversationWorkspaceBar({ id, projectId, data, error, disabled, onSelect, onViewChanges, onRefresh }: {
   id: string; projectId: string; data: RepositoryChanges | null; error: string; disabled: boolean;
@@ -13,14 +14,19 @@ export default function ConversationWorkspaceBar({ id, projectId, data, error, d
   const { t } = useI18n();
   const [menu, setMenu] = useState<'project' | 'branch' | 'pr' | null>(null);
   const [name, setName] = useState('');
+  const [folder, setFolder] = useState('');
+  const [labels] = useRemoteFolderLabels(folder ? [folder] : []);
+  // The work happens on another computer; this one has only an empty stand-in.
+  const remote = standsForRemote(folder);
+  const place = (remote ? labels[folder] : '') || data?.workspace_path;
   const [changing, setChanging] = useState(false);
   const [hidden, setHidden] = useState(false);
   const [actionError, setActionError] = useState('');
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     let cancelled = false;
-    setName(''); setHidden(false); setChanging(false); setMenu(null); setActionError('');
-    getProject(projectId).then((p: Project) => { if (!cancelled) setName(p.name); }).catch(() => {});
+    setName(''); setFolder(''); setHidden(false); setChanging(false); setMenu(null); setActionError('');
+    getProject(projectId).then((p: Project) => { if (!cancelled) { setName(p.name); setFolder(p.folders?.[0]?.path || p.workspace_path || ''); } }).catch(() => {});
     return () => { cancelled = true; };
   }, [id, projectId]);
   useEffect(() => {
@@ -42,25 +48,26 @@ export default function ConversationWorkspaceBar({ id, projectId, data, error, d
   const menuClass = 'absolute bottom-full left-0 mb-2 w-56 rounded-xl border border-deepseek-border bg-deepseek-input p-1 shadow-xl z-50 text-deepseek-text';
   const item = 'block w-full rounded-lg px-3 py-2 text-left hover:bg-deepseek-hover disabled:opacity-40';
   if (hidden) return <button type="button" onClick={() => setHidden(false)} className="mb-2 flex items-center gap-1 text-xs text-deepseek-textSecondary"><Folder size={12} />{t('sessionGit.showWorkspace')}</button>;
-  return <div ref={ref} className="relative mb-2 text-sm">
-    <div className="flex flex-wrap items-center gap-1 rounded-xl bg-deepseek-hover px-2 py-1.5 text-deepseek-textSecondary">
+  return <div ref={ref} className="relative mb-1 text-[13px]">
+    <div className="flex flex-wrap items-center gap-1 px-2 pb-1 pt-0.5 text-deepseek-textSecondary">
+      {remote && <span title={place} className="flex min-w-0 max-w-[260px] items-center gap-1.5 px-1.5 py-1"><Server size={14} className="shrink-0" /><span className="truncate">{labels[folder]?.split(':/')[0] || 'SSH'}</span></span>}
       <div className="relative min-w-0">
-        <button type="button" aria-expanded={menu === 'project'} title={data?.workspace_path} onClick={() => setMenu(menu === 'project' ? null : 'project')} className="block max-w-48 truncate rounded-md px-1.5 py-1 hover:bg-deepseek-hover">{name || t('sessionGit.settings')}</button>
+        <button type="button" aria-expanded={menu === 'project'} title={place} onClick={() => setMenu(menu === 'project' ? null : 'project')} className="block max-w-48 truncate rounded-md px-1.5 py-1 hover:bg-deepseek-btnHover">{name || t('sessionGit.settings')}</button>
         {menu === 'project' && <div role="menu" className={menuClass}>
-          <button role="menuitem" className={item} onClick={() => action('explorer')}>{t('sessionGit.explorer')}</button>
+          <button role="menuitem" className={item} disabled={remote} onClick={() => action('explorer')}>{t('sessionGit.explorer')}</button>
           <button role="menuitem" className={item} disabled={!data?.github_url} onClick={() => action('github')}>{t('sessionGit.github')}</button>
           <div className="my-1 border-t border-deepseek-border" />
-          <button role="menuitem" className={item} disabled={!data} onClick={() => copy(data!.workspace_path)}>{t('sessionGit.copyPath')}</button>
+          <button role="menuitem" className={item} disabled={!place} onClick={() => copy(place!)}>{t('sessionGit.copyPath')}</button>
           <button role="menuitem" className={item} disabled={disabled} onClick={() => { setMenu(null); setChanging(true); }}>{t('sessionGit.changeFolder')}</button>
           <div className="my-1 border-t border-deepseek-border" />
-          <button role="menuitem" className={item} onClick={() => action('terminal')}>{t('sessionGit.terminal')}</button>
+          <button role="menuitem" className={item} disabled={remote} onClick={() => action('terminal')}>{t('sessionGit.terminal')}</button>
         </div>}
       </div>
       <div className="relative min-w-0">
         <button type="button" aria-label={t('sessionGit.branch')} aria-expanded={menu === 'branch'} title={data?.branch || undefined} onClick={() => setMenu(menu === 'branch' ? null : 'branch')} disabled={!data?.is_repository} className="max-w-40 truncate rounded-md px-1.5 py-1 text-deepseek-text hover:bg-deepseek-hover disabled:opacity-40">{data?.branch || (data?.is_repository ? 'HEAD' : '—')}</button>
         {menu === 'branch' && <div role="menu" className={menuClass}>
           <button role="menuitem" className={item} disabled={!data?.branch} onClick={() => copy(data!.branch!)}>{t('sessionGit.copyBranch')}</button>
-          <button role="menuitem" className={item} onClick={() => action('terminal')}>{t('sessionGit.terminal')}</button>
+          <button role="menuitem" className={item} disabled={remote} onClick={() => action('terminal')}>{t('sessionGit.terminal')}</button>
         </div>}
       </div>
       <div className="ml-auto flex shrink-0 items-center gap-1">
