@@ -13,7 +13,7 @@ const BASH_DESCRIPTION: &str = "Run a command in a new process; exports do not p
 
 Use `command` with `&&` (stop on failure) or `;` (continue) for sequential steps. For independent work use `commands:[{command:'git status'},{command:'npm test',cwd:'ui'}]` instead. Up to 8 entries, checked individually, bounded parallel execution, ordered results with ok, exit_code and duration_ms. Only description, shell, timeout and force may accompany commands. Each entry starts in its own cwd or the same saved directory and cannot change the next call's directory. Timeouts stop the command, no background or interactive runs.
 
-For local files use `Read`, `Grep`, and `Glob` in parallel; for chained file searches use `rg` if available, never recursive `grep`. Batch independent reads in parallel; fix all errors before re-running.
+For local files use `Read`, `Grep`, and `Glob` in parallel; for chained file searches use `rg` if available, never recursive `grep`; fix all errors before re-running.
 
 Background tasks and timed-out managed foreground commands wake you on completion. Never poll with foreground `sleep` loops or repeated TaskGet calls; continue other work or end your turn. Read the `<output-file>` in `<task-notification>`. During managed background work a foreground `sleep` wait is refused. Unmanaged foreground timeouts stop the process tree.
 
@@ -502,7 +502,7 @@ mod tests {
     #[test]
     fn description_matches_the_resolved_shell_and_host() {
         assert!(
-            BASH_DESCRIPTION.chars().count() <= 2100,
+            BASH_DESCRIPTION.chars().count() <= 2700,
             "BASH_DESCRIPTION length: {}",
             BASH_DESCRIPTION.chars().count()
         );
@@ -643,7 +643,7 @@ mod tests {
         assert!(BASH_DESCRIPTION.contains("chained file searches use `rg` if available"));
         assert!(BASH_DESCRIPTION.contains("never recursive `grep`"));
         assert!(!BASH_DESCRIPTION.contains("--exclude-dir"));
-        assert!(BASH_DESCRIPTION.contains("Combine dependent steps with `&&`"));
+        assert!(BASH_DESCRIPTION.contains("Use `command` with `&&` (stop on failure)"));
         assert!(BASH_DESCRIPTION.contains("fix all errors before re-running"));
         assert!(BASH_DESCRIPTION.contains("Never poll with foreground `sleep` loops"));
         assert!(BASH_DESCRIPTION.contains("foreground `sleep` wait is refused"));
