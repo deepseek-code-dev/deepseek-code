@@ -781,7 +781,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
                 const planMode = planModeFromTool(toolEvent);
                 if (planMode !== null) setPlanMode(planMode);
                 const approvedMode = approvedPermissionModeFromTool(toolEvent);
-                if (approvedMode) useChatStore.getState().setPermissionMode(approvedMode);
+                if (approvedMode && viewingIdRef.current === convId) useChatStore.getState().setPermissionMode(approvedMode);
                 setMessagesFor(convId, prev => {
                   const newMsgs = [...prev];
                   const lastMsg = newMsgs[newMsgs.length - 1];
@@ -1340,7 +1340,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
         // 不传临时标题，让后端生成
         console.log("Creating conversation with model:", modelForCreate);
         const newConv = pendingProjectId
-          ? await createProjectConversation(pendingProjectId, undefined, modelForCreate, isCodeMode && sessionGit?.projectId === pendingProjectId ? { branch: sessionGit.branch, use_worktree: sessionGit.use_worktree } : undefined)
+          ? await createProjectConversation(pendingProjectId, undefined, modelForCreate, isCodeMode && sessionGit?.projectId === pendingProjectId ? { branch: sessionGit.branch, use_worktree: sessionGit.use_worktree } : undefined, true)
           : await createConversation(undefined, modelForCreate, { research_mode: researchMode });
         console.log("Created conversation response:", newConv);
 

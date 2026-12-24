@@ -632,7 +632,7 @@ export function createStreamCallbacks(ctx: StreamContext) {
     const planMode = planModeFromTool(toolEvent);
     if (planMode !== null) setPlanMode(planMode);
                 const approvedMode = approvedPermissionModeFromTool(toolEvent);
-                if (approvedMode) useChatStore.getState().setPermissionMode(approvedMode);
+                if (approvedMode && viewingIdRef.current === conversationId) useChatStore.getState().setPermissionMode(approvedMode);
 
     setMessagesFor(conversationId, prev => {
       const newMsgs = [...prev];

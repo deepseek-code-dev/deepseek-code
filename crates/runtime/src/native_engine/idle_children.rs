@@ -149,6 +149,11 @@ impl QueryEngine {
                         .collect()
                 })
                 .unwrap_or_default();
+            let permissions = crate::services::session_permission_mode::manager(
+                &self.db_manager,
+                owner,
+                &self.permission_manager,
+            )?;
             let host = ToolLoopExecutor::idle_owner_for_child(
                 self.owned_children.clone(),
                 owner,
@@ -158,7 +163,7 @@ impl QueryEngine {
             .with_allowed_tools(tools)
             .with_read_only_shell(read_only_shell)
             .with_allowed_directories(directories)
-            .with_permission_manager(self.permission_manager.clone())
+            .with_permission_manager(permissions)
             .with_answer_waiters(self.answer_waiters.clone())
             .with_permission_mailbox(self.permission_mailbox.clone());
             let mut result = Box::pin(host.resume_owned_child(child, None, true)).await?;

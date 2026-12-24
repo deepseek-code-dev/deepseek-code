@@ -5,7 +5,9 @@ import App from '../App';
 import MainContent from './MainContent';
 import ModelSelector from './ModelSelector';
 import VoiceInput from './VoiceInput';
-import { getConversation, getHostPermissionMode, getProject, getStreamStatus, updateHostPermissionMode } from '../api';
+import { getConversation, getProject, getStreamStatus, updateHostPermissionMode } from '../api';
+import { newChatPermission } from '../stores/newChatPermission';
+import { useGeneralSettingsStore } from '../stores/useGeneralSettingsStore';
 import { useWorkspaceModeStore } from '../stores/useWorkspaceModeStore';
 import { useProjectStore } from '../stores/useProjectStore';
 import { useUIStore } from '../stores/useUIStore';
@@ -23,16 +25,20 @@ beforeEach(() => {
 });
 
 describe('home and composer controls with the English interface', () => {
-  it('does not switch the code composer locally when Ctrl+Shift+P requests auto', async () => {
+  it('keeps the mode of a new chat in the composer until the chat is created', async () => {
     useWorkspaceModeStore.getState().setMode('code');
-    vi.mocked(getHostPermissionMode).mockResolvedValueOnce({ mode: 'accept_edits', bypass_available: true });
+    useGeneralSettingsStore.setState({ defaultPermissionMode: 'accept_edits' });
     try {
       render(<MemoryRouter><MainContent onNewChat={vi.fn()} /></MemoryRouter>);
       await screen.findByRole('button', { name: en.permissionMode.accept_edits });
       fireEvent.keyDown(window, { key: 'P', ctrlKey: true, shiftKey: true });
-      expect(updateHostPermissionMode).toHaveBeenCalledWith('auto');
-      expect(localStorage.getItem('permission_mode')).toBe('accept_edits');
+      await screen.findByRole('button', { name: en.permissionMode.auto });
+      expect(updateHostPermissionMode).not.toHaveBeenCalled();
+      expect(newChatPermission(true)).toEqual({ permission_mode: 'auto' });
+      // A chat made from the sidebar does not take over what the box shows.
+      expect(newChatPermission(false)).toEqual({ permission_mode: 'accept_edits' });
     } finally {
+      useGeneralSettingsStore.setState({ defaultPermissionMode: 'auto' });
       useWorkspaceModeStore.getState().setMode('chat');
     }
   });

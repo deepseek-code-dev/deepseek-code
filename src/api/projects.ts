@@ -1,4 +1,5 @@
 import { useWorkspaceModeStore } from '../stores/useWorkspaceModeStore';
+import { newChatPermission } from '../stores/newChatPermission';
 import { request } from './client';
 import { shareInFlight } from '../utils/inflight';
 
@@ -119,10 +120,10 @@ export async function getProjectBranches(projectId: string): Promise<ProjectBran
   return res.json();
 }
 
-export async function createProjectConversation(projectId: string, title?: string, model?: string, gitOptions?: ProjectGitOptions) {
+export async function createProjectConversation(projectId: string, title?: string, model?: string, gitOptions?: ProjectGitOptions, fromComposer = false) {
   const res = await request(`/projects/${projectId}/conversations`, {
     method: 'POST',
-    body: JSON.stringify({ title, model, workspace_mode: useWorkspaceModeStore.getState().mode, ...gitOptions }),
+    body: JSON.stringify({ title, model, workspace_mode: useWorkspaceModeStore.getState().mode, ...newChatPermission(fromComposer), ...gitOptions }),
   });
   return res.json();
 }

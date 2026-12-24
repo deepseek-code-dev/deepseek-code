@@ -1607,6 +1607,11 @@ impl QueryEngine {
             })
             .map(|tool| crate::prompt::catalog_revision(&tool.name, tool))
             .collect::<Result<Vec<_>>>()?;
+        let permissions = crate::services::session_permission_mode::manager_for_turn(
+            &self.db_manager,
+            &conv_id,
+            &self.permission_manager,
+        )?;
         let vault_frontend = self.vault_frontend.load(std::sync::atomic::Ordering::Relaxed)
             && self
                 .permission_host_available
@@ -1620,7 +1625,7 @@ impl QueryEngine {
                     &conv_id,
                     &plugin_context.paths.data_dir,
                     &workspace,
-                    &self.permission_manager,
+                    &permissions,
                 );
             let compaction_requests = self
                 .context_usage
@@ -2266,7 +2271,7 @@ impl QueryEngine {
         .with_parent_message_id_option(request.assistant_message_id.clone())
         .with_answer_waiters(self.answer_waiters.clone())
         .with_permission_mailbox(self.permission_mailbox.clone())
-        .with_permission_manager(self.permission_manager.clone())
+        .with_permission_manager(permissions.clone())
         .with_auto_manual_interactive(
             self.auto_manual_interactive
                 .load(std::sync::atomic::Ordering::Relaxed),

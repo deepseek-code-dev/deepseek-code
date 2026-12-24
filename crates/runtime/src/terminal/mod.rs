@@ -213,6 +213,16 @@ pub struct PtyManager {
     sessions: Arc<Mutex<HashMap<String, Arc<ManagedSession>>>>,
 }
 
+/// What a terminal runs.
+#[derive(Default)]
+struct Launch {
+    program: String,
+    args: Vec<String>,
+    environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    /// Shell and folder to show, when they are on another computer.
+    shown: Option<(String, String)>,
+}
+
 fn output(id: &str, kind: &str, data: String, code: Option<u32>) -> PtyOutput {
     PtyOutput {
         session_id: id.into(),
@@ -287,6 +297,14 @@ impl PtyManager {
         shell: Option<String>,
         data_dir: &std::path::Path,
     ) -> Result<PtySession> {
+        let remote = cwd
+            .as_deref()
+            .and_then(|cwd| crate::remote_project::Project::of(std::path::Path::new(cwd)));
+        if let Some(project) = remote {
+            // The directory here is an empty stand-in for the one on the host.
+            let command = crate::remote_project::shell(&project).await?;
+            return self.create_remote(&project, command).await;
+        }
         let settings = crate::services::shell_settings::load(data_dir)?;
         if shell.is_none() && settings.terminal_default == "auto" {
             return self.create_session(cwd, None).await;
@@ -311,6 +329,24 @@ impl PtyManager {
         }
     }
 
+    async fn create_remote(
+        &self,
+        project: &crate::remote_project::Project,
+        command: std::process::Command,
+    ) -> Result<PtySession> {
+        let text = |value: &std::ffi::OsStr| value.to_string_lossy().into_owned();
+        let launch = Launch {
+            program: text(command.get_program()),
+            args: command.get_args().map(text).collect(),
+            environment: command
+                .get_envs()
+                .filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned())))
+                .collect(),
+            shown: Some((project.target.clone(), project.label())),
+        };
+        self.launch(Some(project.local.to_string_lossy().into_owned()), launch, None).await
+    }
+
     async fn create_launch(
         &self,
         cwd: Option<String>,
@@ -318,6 +354,17 @@ impl PtyManager {
         args: Vec<String>,
         wsl_guard: Option<crate::services::wsl::Guard>,
     ) -> Result<PtySession> {
+        let launch = Launch { program: shell, args, ..Default::default() };
+        self.launch(cwd, launch, wsl_guard).await
+    }
+
+    async fn launch(
+        &self,
+        cwd: Option<String>,
+        launch: Launch,
+        wsl_guard: Option<crate::services::wsl::Guard>,
+    ) -> Result<PtySession> {
+        let Launch { program: shell, args, environment, shown } = launch;
         let session = tokio::task::spawn_blocking(move || -> Result<ManagedSession> {
             let cwd = cwd
                 .map(std::path::PathBuf::from)
@@ -356,6 +403,9 @@ impl PtyManager {
             command.args(args);
             command.cwd(&cwd);
             command.env("TERM", "xterm-256color");
+            for (name, value) in environment {
+                command.env(name, value);
+            }
             let mut child = pair.slave.spawn_command(command)?;
             #[cfg(windows)]
             let job = match TerminalJob::new(child.as_ref()) {
@@ -367,9 +417,11 @@ impl PtyManager {
                 }
             };
             drop(pair.slave);
+            let (shell, cwd) =
+                shown.unwrap_or_else(|| (shell, cwd.to_string_lossy().into_owned()));
             let info = PtySession {
                 id: uuid::Uuid::new_v4().to_string(),
-                cwd: cwd.to_string_lossy().into_owned(),
+                cwd,
                 pid: child.process_id().unwrap_or(0),
                 shell,
             };
@@ -579,6 +631,32 @@ mod tests {
             .await
             .is_err());
         assert!(manager.list_sessions().await.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_remote_terminal_names_the_host_and_gets_the_login_environment() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = crate::remote_project::Project {
+            target: "box".into(),
+            root: "/srv/app".into(),
+            local: directory.path().into(),
+        };
+        let mut ssh = std::process::Command::new("sh");
+        ssh.args(["-c", "test -t 0 && echo \"got=$LOGIN_HELPER\""]).env("LOGIN_HELPER", "yes");
+        let manager = PtyManager::new();
+        let session = manager.create_remote(&project, ssh).await.unwrap();
+        assert_eq!([session.shell.as_str(), session.cwd.as_str()], ["box", "box:/srv/app"]);
+        let subscription = manager.subscribe(&session.id).await.unwrap();
+        let (mut events, mut receiver) = (subscription.replay, subscription.receiver);
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while !events.iter().any(|event| event.kind == "exit") {
+                events.push(receiver.recv().await.unwrap());
+            }
+        })
+        .await
+        .unwrap();
+        assert!(events.iter().any(|event| event.data.contains("got=yes")));
     }
 
     #[tokio::test]

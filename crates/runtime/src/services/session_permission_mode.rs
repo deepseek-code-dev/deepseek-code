@@ -4,6 +4,7 @@ use crate::{
     permissions::{PermissionManager, PermissionMode},
 };
 use anyhow::{Context, Result};
+use std::sync::Arc;
 #[cfg(test)] use crate::db::DbManager;
 pub fn parse(value: &str) -> Result<PermissionMode> {
     PermissionMode::parse(value)
@@ -23,6 +24,33 @@ pub fn load(db:&impl SessionAccess,session:&str)->Result<Option<PermissionMode>>
 }
 pub fn set(db:&impl SessionAccess,session:&str,manager:&PermissionManager,mode:PermissionMode)->Result<()> {
     manager.change_policy(session, || db.select_session(session)?.commit_mode(manager,mode)).context("Saving session permission mode")
+}
+/// The manager that decides for one conversation, in the mode saved for it. A
+/// host with a single mode gets its own manager back.
+pub fn manager(db: &impl SessionAccess, session: &str, host: &Arc<PermissionManager>) -> Result<Arc<PermissionManager>> {
+    let Some(own) = host.conversation(session) else {
+        return Ok(host.clone());
+    };
+    loop {
+        let before = own.mode_snapshot();
+        let mode = match load(db, session)? {
+            Some(PermissionMode::BypassPermissions) if !own.bypass_available() => PermissionMode::AskPermissions,
+            Some(mode) => mode,
+            None => host.get_mode(),
+        };
+        // A change made since then has been saved: read it.
+        if mode == before.mode || own.commit_mode_transition(before, mode, || Ok(())).is_ok() {
+            return Ok(own);
+        }
+    }
+}
+/// The same for a turn that starts: a conversation keeps the mode of its first turn.
+pub fn manager_for_turn(db: &impl SessionAccess, session: &str, host: &Arc<PermissionManager>) -> Result<Arc<PermissionManager>> {
+    let own = manager(db, session, host)?;
+    if !Arc::ptr_eq(&own, host) && load(db, session)?.is_none() {
+        set(db, session, &own, own.get_mode())?;
+    }
+    Ok(own)
 }
 pub fn plan_returns_to_bypass(db:&impl SessionAccess,session:&str,manager:&PermissionManager)->Result<bool>{
     Ok(manager.bypass_available() && manager.get_mode()==PermissionMode::PlanMode && db.select_session(session)?.saved_plan_origin()?)
@@ -94,6 +122,41 @@ mod tests {
         let stored = load(&db, session).unwrap().unwrap();
         assert_ne!(stored, initial);
         assert_eq!(manager.get_mode(), stored);
+    }
+
+    #[test]
+    fn conversations_of_one_host_keep_their_own_mode() {
+        use PermissionMode::*;
+        let temp = tempfile::tempdir().unwrap();
+        let db = DbManager::new(temp.path().join("modes.sqlite")).unwrap();
+        db.init().unwrap();
+        let host = Arc::new(crate::runtime::default_permissions());
+        assert!(Arc::ptr_eq(&manager(&db, "a", &host).unwrap(), &host), "a single mode by default");
+        host.keep_mode_per_conversation();
+        host.set_mode(Auto);
+        let a = manager_for_turn(&db, "a", &host).unwrap();
+        let b = manager_for_turn(&db, "b", &host).unwrap();
+        let open_question = b.policy_snapshot();
+        set(&db, "a", &a, AskPermissions).unwrap();
+        host.set_mode(DontAsk);
+        assert_eq!([a.get_mode(), b.get_mode()], [AskPermissions, Auto]);
+        assert_eq!(b.policy_snapshot(), open_question);
+        // Approvals and rules belong to the host, whoever records them.
+        a.set_bash_session_allowed("a", true);
+        assert!(host.bash_session_allowed("a"));
+
+        let restarted = Arc::new(crate::runtime::default_permissions());
+        restarted.keep_mode_per_conversation();
+        restarted.set_mode(Auto);
+        assert_eq!(manager(&db, "a", &restarted).unwrap().get_mode(), AskPermissions);
+        // Another process changed it.
+        set(&db, "a", &crate::runtime::default_permissions(), BypassPermissions).unwrap();
+        restarted.set_plan_launch_permissions(false, false);
+        assert_eq!(manager(&db, "a", &restarted).unwrap().get_mode(), AskPermissions);
+        restarted.set_plan_launch_permissions(true, false);
+        assert_eq!(manager(&db, "a", &restarted).unwrap().get_mode(), BypassPermissions);
+        assert_eq!(manager(&db, "new", &restarted).unwrap().get_mode(), Auto);
+        assert_eq!(load(&db, "new").unwrap(), None, "only a turn or a choice saves it");
     }
 
     #[test]

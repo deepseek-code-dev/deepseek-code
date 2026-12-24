@@ -37,6 +37,25 @@ impl Host {
         })
     }
 
+    /// The client process for the user's own shell in a remote folder: program,
+    /// arguments and environment, for a caller that opens the terminal.
+    pub(crate) async fn shell(&self, folder: &str) -> Result<std::process::Command> {
+        let folder = folder.replace('\'', r"'\''");
+        let command = self
+            .command(&format!("cd '{folder}' && exec \"$SHELL\" -l"))
+            .await?;
+        let plain = command.as_std();
+        let mut shell = std::process::Command::new(plain.get_program());
+        // `-T` is for commands without a terminal.
+        shell.arg("-tt").args(plain.get_args().filter(|arg| *arg != "-T"));
+        for (name, value) in plain.get_envs() {
+            if let Some(value) = value {
+                shell.env(name, value);
+            }
+        }
+        Ok(shell)
+    }
+
     /// The client process for one remote command, logged in. The standard
     /// input is closed; a caller that needs it replaces it.
     pub(crate) async fn command(&self, command: &str) -> Result<Command> {

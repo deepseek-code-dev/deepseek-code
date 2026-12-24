@@ -17,6 +17,9 @@ function terminalTitle(cwd: string | undefined, id: string, fallback: string) {
   // A private chat workspace has a generated directory, not a project name.
   const folder = cwd?.split(/[/\\]/).filter(Boolean).pop();
   const label = folder && !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(folder) ? folder : fallback;
+  // A shell on an SSH host says so: both computers may have the same prompt.
+  const host = cwd?.match(/^(?:[^/\\]*@)?([^/\\:@]{2,}):\//)?.[1];
+  if (host) return id === 'terminal' ? `${host}: ${folder}` : `${host}: ${folder} ${id.split(':')[1]}`;
   return id === 'terminal' ? label : `${label} ${id.split(':')[1]}`;
 }
 

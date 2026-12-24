@@ -4,6 +4,7 @@ import { authExpiredError, handleUnauthorized } from '../utils/login';
 import { formatChatStreamError } from '../utils/chatErrors';
 import { processMetadata, restoreProcessMetadata } from '../features/trajectory/model';
 import { useWorkspaceModeStore, conversationWorkspaceMode } from '../stores/useWorkspaceModeStore';
+import { newChatPermission } from '../stores/newChatPermission';
 import { request, API_BASE, getToken, waitForApiReady, isTauriApp, getUserModeForConversation, resolveEnvCreds } from './client';
 import {
   getLocalConversations,
@@ -104,6 +105,7 @@ export async function createConversation(title?: string, model?: string, extras?
       const body: any = { model: modelName, workspace_mode: workspaceMode };
       if (title !== undefined) body.title = title;
       if (researchMode) body.research_mode = researchMode;
+      Object.assign(body, newChatPermission(true));
       const token = getToken();
       const res = await fetch(`${API_BASE}/conversations`, {
         method: 'POST',

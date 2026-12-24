@@ -739,6 +739,14 @@ pub async fn unknown_host_key(data_dir: &Path, target: &str) -> Result<Option<St
     crate::tools::ssh::dev::unknown_key(data_dir, target).await
 }
 
+/// The login shell of the remote folder, to run in a terminal of this computer.
+pub(crate) async fn shell(project: &Project) -> Result<std::process::Command> {
+    let data_dir = project.local.ancestors().nth(3).context("Remote project record")?;
+    crate::tools::ssh::dev::Host::open(data_dir, &project.target)?
+        .shell(&project.root)
+        .await
+}
+
 /// Runs a command the user typed. `None` when the workspace is local.
 pub async fn user_command(
     workspace: &Path,

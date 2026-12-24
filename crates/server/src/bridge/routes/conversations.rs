@@ -20,6 +20,7 @@ struct CreateConversationBody {
     research_mode: Option<bool>,
     #[serde(default)]
     workspace_mode: crate::db::conversation_repo::WorkspaceMode,
+    permission_mode: Option<String>,
 }
 
 async fn conversations_list(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -42,7 +43,14 @@ async fn conversations_create(State(state): State<AppState>, Json(body): Json<Cr
     let title_clone = body.title.clone();
     let model_clone = body.model.clone();
     let workspace_mode = body.workspace_mode.as_str();
-    tokio::task::spawn_blocking(move || db.create_conversation(&id_clone,title_clone,model_clone,body.research_mode.unwrap_or(false),body.workspace_mode))
+    let permissions = state.permission_manager.clone();
+    tokio::task::spawn_blocking(move || {
+        db.create_conversation(&id_clone,title_clone,model_clone,body.research_mode.unwrap_or(false),body.workspace_mode)?;
+        match &body.permission_mode {
+            Some(mode) => super::permission_mode::save_initial(&db, &permissions, &id_clone, mode),
+            None => Ok(()),
+        }
+    })
         .await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?.map_err(|_|StatusCode::INTERNAL_SERVER_ERROR)?;
     let now = chrono::Utc::now().to_rfc3339();
     Ok(Json(serde_json::json!({

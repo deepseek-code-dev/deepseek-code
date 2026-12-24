@@ -4,6 +4,7 @@ import { readChatResponseError, formatChatStreamError } from './utils/chatErrors
 import { pendingMarkerLength } from './utils/streamMarkers';
 import { processMetadata, restoreProcessMetadata } from './features/trajectory/model';
 import { useWorkspaceModeStore, conversationWorkspaceMode } from './stores/useWorkspaceModeStore';
+import { newChatPermission } from './stores/newChatPermission';
 import { splitModelKey } from './utils/modelConfig';
 import { chatModelFields } from './features/model-catalog/chatModelFields';
 import { getErrorMessage } from './utils/errorHelpers';
@@ -603,10 +604,10 @@ export async function getProjectConversations(projectId: string) {
   return res.json();
 }
 
-export async function createProjectConversation(projectId: string, title?: string, model?: string, gitOptions?: import('./api/projects').ProjectGitOptions) {
+export async function createProjectConversation(projectId: string, title?: string, model?: string, gitOptions?: import('./api/projects').ProjectGitOptions, fromComposer = false) {
   const res = await request(`/projects/${projectId}/conversations`, {
     method: 'POST',
-    body: JSON.stringify({ title, model, workspace_mode: useWorkspaceModeStore.getState().mode, ...gitOptions }),
+    body: JSON.stringify({ title, model, workspace_mode: useWorkspaceModeStore.getState().mode, ...newChatPermission(fromComposer), ...gitOptions }),
   });
   return res.json();
 }
@@ -736,6 +737,7 @@ export async function createConversation(title?: string, model?: string, extras?
       const body: any = { model: modelName, workspace_mode: workspaceMode };
       if (title !== undefined) body.title = title;
       if (researchMode) body.research_mode = researchMode;
+      Object.assign(body, newChatPermission(true));
       const token = getToken();
       const res = await fetch(`${API_BASE}/conversations`, {
         method: 'POST',
@@ -1048,14 +1050,14 @@ export async function respondToolPermission(
   return res.json();
 }
 
-/** The execution host's permission mode (shared by Desktop and server clients). */
-export async function getHostPermissionMode(): Promise<{ mode: string; bypass_available: boolean }> {
-  const res = await request('/permissions/mode');
+/** The permission mode of a conversation, or the execution host's own. */
+export async function getHostPermissionMode(conversationId?: string | null): Promise<{ mode: string; bypass_available: boolean }> {
+  const res = await request(`/permissions/mode${conversationId ? `?conversation_id=${encodeURIComponent(conversationId)}` : ''}`);
   return res.json();
 }
 
-export async function updateHostPermissionMode(mode: string): Promise<{ mode: string; bypass_available: boolean }> {
-  const res = await request('/permissions/mode', { method: 'PUT', body: JSON.stringify({ mode }) });
+export async function updateHostPermissionMode(mode: string, conversationId: string): Promise<{ mode: string; bypass_available: boolean }> {
+  const res = await request('/permissions/mode', { method: 'PUT', body: JSON.stringify({ mode, conversation_id: conversationId }) });
   return res.json();
 }
 

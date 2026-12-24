@@ -41,7 +41,16 @@ Vite 默认只绑定 `127.0.0.1`。需要从另一台机器打开界面时，用
 1. 新建项目，点“远程文件夹（SSH）”。打开后光标就在主机输入框，可只用键盘完成连接。未登录过的主机先显示密钥，关闭窗口不登录；接受后列出主目录，可进入子目录、返回上一级、显示隐藏文件夹。主机不可达或登录失败时显示原因，窗口不关闭。
 2. 选中后项目里显示 `主机:/目录`，信任对话框也显示它而不是本机目录；编辑项目时仍显示远程名称。输入框上方显示主机名，不显示“本地”、分支和 worktree 选项。
 3. 发送让模型运行 `hostname` 的消息，结果来自远程。文件树、文件预览、全文搜索和 Git 更改与远程一致；双击文件只显示内容，没有报错；“打开”及其菜单全部禁用，不打开本机空目录。
-4. 远程没有 `dcl` 时提示先安装，不会上传 Desktop 自己的程序。多账号服务器的账号请求 `/api/filesystem/remote` 返回 403。
+4. 右侧“终端”标签直接打开远程目录里的登录 Shell，标签名为 `主机: 目录`；`hostname; pwd` 来自远程。关闭标签后主机上不留该 Shell。本机项目的终端仍在本机。
+5. 远程没有 `dcl` 时提示先安装，不会上传 Desktop 自己的程序。多账号服务器的账号请求 `/api/filesystem/remote` 返回 403。
+
+### 每个对话的权限模式
+
+自动检查：`npx vitest run src/components/PermissionModeSelector.test.tsx src/components/ComposerAccessibleNames.test.tsx`；`cargo test --locked -p deepseek-code-runtime --lib -- session_permission_mode permissions::`；`cargo test --locked -p deepseek-code-server --lib -- permission_mode`。
+
+1. 对话甲选“询问权限”，对话乙保持“自动权限”。来回切换，各自显示自己的模式；重启应用后仍然如此，甲运行 `echo x > a.txt` 时会询问，乙不受影响。
+2. 新对话使用设置里的默认模式；发送前改动只影响这个新对话。从侧栏或项目页直接新建的对话总是用默认模式，不沿用当前打开的对话。已有对话保存过的模式优先于启动参数，包括 `--dangerously-skip-permissions`；定时任务从应用的默认模式开始。
+3. 甲正在等待确认时切到乙并修改乙的模式，甲的确认仍然有效。后台对话批准计划后，当前显示的对话模式不变。
 
 ### A. 记忆
 

@@ -120,6 +120,7 @@ struct ChatInput {
     branch: Option<String>,
     #[serde(default)]
     use_worktree: bool,
+    permission_mode: Option<String>,
 }
 
 async fn git_branches(Path(id): Path<String>, State(state): State<AppState>) -> ApiResult {
@@ -138,15 +139,20 @@ async fn create_chat(
     State(state): State<AppState>,
     Json(input): Json<ChatInput>,
 ) -> ApiResult {
+    let permissions = state.permission_manager.clone();
     let chat = database(&state, move |db| {
-        db.create_project_chat(
+        let chat = db.create_project_chat(
             &id,
             input.title.as_deref(),
             input.model.as_deref(),
             input.workspace_mode,
             input.branch.as_deref(),
             input.use_worktree,
-        )
+        )?;
+        if let Some(mode) = &input.permission_mode {
+            super::permission_mode::save_initial(&db, &permissions, &chat.id, mode)?;
+        }
+        Ok(chat)
     })
     .await?;
     Ok(Json(json!(chat.with_desktop_model_key())))

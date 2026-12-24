@@ -77,6 +77,8 @@ pub struct ModeSnapshot {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PolicySnapshot {
+    /// Counts its own changes, so that a change in one conversation does not
+    /// invalidate a question that is open in another.
     pub mode: ModeSnapshot,
     revision: u64,
 }
@@ -92,7 +94,17 @@ mod router_policy;
 pub use router_policy::RouterPolicy;
 use router_policy::{MemberPolicy, Publication};
 
+/// The rules and approvals of a host, and the mode they are applied with.
 pub struct PermissionManager {
+    policy: Arc<SharedPolicy>,
+    mode: Mutex<ModeSnapshot>,
+    /// Set on a host whose conversations each have their own mode.
+    conversations: std::sync::OnceLock<Mutex<HashMap<String, Arc<PermissionManager>>>>,
+}
+
+/// Everything but the mode: one copy for all conversations of a host.
+#[doc(hidden)]
+pub struct SharedPolicy {
     publication: std::sync::OnceLock<Mutex<HashMap<String, Publication>>>,
     member_policy: std::sync::OnceLock<Mutex<HashMap<String, MemberPolicy>>>,
     bypass_available: std::sync::atomic::AtomicBool,
@@ -105,12 +117,18 @@ pub struct PermissionManager {
     tool_permissions: Mutex<HashMap<String, ToolPermission>>,
     audit_logger: AuditLoggerRef,
     confirmations: Mutex<HashMap<String, bool>>,
-    mode: Mutex<ModeSnapshot>,
     session_rules: Mutex<HashMap<String, HashMap<String, PermissionAction>>>,
     runtime_rules: Mutex<HashMap<String, Vec<HashMap<String, PermissionAction>>>>,
     launch_rules: Mutex<HashMap<String, HashMap<String, PermissionAction>>>,
     session_directories: Mutex<HashMap<String, Vec<PathBuf>>>,
     always_allow_checker: Mutex<Option<Arc<dyn Fn(&str, &str) -> bool + Send + Sync>>>,
+}
+
+impl std::ops::Deref for PermissionManager {
+    type Target = SharedPolicy;
+    fn deref(&self) -> &SharedPolicy {
+        &self.policy
+    }
 }
 
 /// Copy a single session's policy layer while holding its map lock.
@@ -121,6 +139,30 @@ fn session_value<T: Clone + Default>(values: &Mutex<HashMap<String, T>>, session
         .get(session)
         .cloned()
         .unwrap_or_default()
+}
+
+impl SharedPolicy {
+    fn new(audit_logger: AuditLoggerRef) -> Self {
+        Self {
+            bypass_available: std::sync::atomic::AtomicBool::new(false),
+            full_access_available: std::sync::atomic::AtomicBool::new(false),
+            policy_revision: Mutex::new(0),
+            publication: Default::default(),
+            member_policy: Default::default(),
+            bash_sessions: Mutex::new(Default::default()),
+            edit_sessions: Mutex::new(Default::default()),
+            auto_stats: Mutex::new(HashMap::new()),
+            ruleset: Mutex::new(PermissionRuleset::new()),
+            tool_permissions: Mutex::new(HashMap::new()),
+            audit_logger,
+            confirmations: Mutex::new(HashMap::new()),
+            session_rules: Mutex::new(HashMap::new()),
+            runtime_rules: Mutex::new(HashMap::new()),
+            launch_rules: Mutex::new(HashMap::new()),
+            session_directories: Mutex::new(HashMap::new()),
+            always_allow_checker: Mutex::new(None),
+        }
+    }
 }
 
 impl PermissionManager {
@@ -369,7 +411,7 @@ impl PermissionManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let rules = session_value(&self.session_rules, parent);
-        Self {
+        let policy = SharedPolicy {
             ruleset: Mutex::new(
                 self.ruleset
                     .lock()
@@ -382,10 +424,6 @@ impl PermissionManager {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone(),
             ),
-            mode: Mutex::new(ModeSnapshot {
-                mode: self.get_mode(),
-                revision: 0,
-            }),
             session_rules: Mutex::new(HashMap::from([(child.to_owned(), rules)])),
             runtime_rules: Mutex::new(HashMap::from([(
                 child.to_owned(),
@@ -407,34 +445,39 @@ impl PermissionManager {
             ),
             // Counts only while this manager is in bypass mode.
             full_access_available: self.full_access_available().into(),
-            ..Self::new(self.audit_logger.clone())
-        }
+            ..SharedPolicy::new(self.audit_logger.clone())
+        };
+        Self::with_policy(Arc::new(policy), self.get_mode())
     }
 
     pub fn new(audit_logger: AuditLoggerRef) -> Self {
+        Self::with_policy(Arc::new(SharedPolicy::new(audit_logger)), PermissionMode::default())
+    }
+
+    fn with_policy(policy: Arc<SharedPolicy>, mode: PermissionMode) -> Self {
         Self {
-            bypass_available: std::sync::atomic::AtomicBool::new(false),
-            full_access_available: std::sync::atomic::AtomicBool::new(false),
-            policy_revision: Mutex::new(0),
-            publication: Default::default(),
-            member_policy: Default::default(),
-            bash_sessions: Mutex::new(Default::default()),
-            edit_sessions: Mutex::new(Default::default()),
-            auto_stats: Mutex::new(HashMap::new()),
-            ruleset: Mutex::new(PermissionRuleset::new()),
-            tool_permissions: Mutex::new(HashMap::new()),
-            audit_logger,
-            confirmations: Mutex::new(HashMap::new()),
-            mode: Mutex::new(ModeSnapshot {
-                mode: PermissionMode::default(),
-                revision: 0,
-            }),
-            session_rules: Mutex::new(HashMap::new()),
-            runtime_rules: Mutex::new(HashMap::new()),
-            launch_rules: Mutex::new(HashMap::new()),
-            session_directories: Mutex::new(HashMap::new()),
-            always_allow_checker: Mutex::new(None),
+            policy,
+            mode: Mutex::new(ModeSnapshot { mode, revision: 0 }),
+            conversations: Default::default(),
         }
+    }
+
+    /// For a host that serves many conversations at once: changing the mode of
+    /// one must not change what another may do.
+    pub fn keep_mode_per_conversation(&self) {
+        self.conversations.get_or_init(Default::default);
+    }
+
+    /// The manager of one conversation, with the rules and approvals of this
+    /// host. `None` when the host has a single mode.
+    pub(crate) fn conversation(&self, id: &str) -> Option<Arc<Self>> {
+        let mut known = self
+            .conversations
+            .get()?
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let new = || Arc::new(Self::with_policy(self.policy.clone(), self.get_mode()));
+        Some(known.entry(id.to_owned()).or_insert_with(new).clone())
     }
 
     pub fn set_always_allow_checker(&self, checker: AlwaysAllowCheckerFn) {
@@ -475,7 +518,7 @@ impl PermissionManager {
     }
 
     pub fn set_mode(&self, mode: PermissionMode) {
-        let mut policy_revision = self
+        let _policy = self
             .policy_revision
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -483,7 +526,6 @@ impl PermissionManager {
         if m.mode != mode {
             m.mode = mode;
             m.revision = m.revision.wrapping_add(1);
-            *policy_revision = policy_revision.wrapping_add(1);
         }
         tracing::info!(module = "Permission", "Mode changed to: {}", mode.as_str());
     }
@@ -556,7 +598,7 @@ impl PermissionManager {
         next: PermissionMode,
         commit: impl FnOnce() -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        let mut policy_revision = self
+        let _policy = self
             .policy_revision
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -568,7 +610,6 @@ impl PermissionManager {
         let result = commit()?;
         current.mode = next;
         current.revision = current.revision.wrapping_add(1);
-        *policy_revision = policy_revision.wrapping_add(1);
         Ok(result)
     }
     /// Explicit host selection; same DB-before-mode lock order as plan approval.
@@ -577,7 +618,7 @@ impl PermissionManager {
         next: PermissionMode,
         commit: impl FnOnce() -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        let mut policy_revision = self
+        let _policy = self
             .policy_revision
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -586,7 +627,6 @@ impl PermissionManager {
         if current.mode != next {
             current.mode = next;
             current.revision = current.revision.wrapping_add(1);
-            *policy_revision = policy_revision.wrapping_add(1);
         }
         Ok(result)
     }

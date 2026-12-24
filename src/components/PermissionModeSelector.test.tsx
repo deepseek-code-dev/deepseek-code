@@ -9,6 +9,7 @@ vi.mock('../api', () => ({ sessionBashPermission: vi.fn(), getHostPermissionMode
 beforeEach(() => {
   vi.resetAllMocks();
   localStorage.clear();
+  vi.mocked(sessionBashPermission).mockResolvedValue({ allowed: false });
   useChatStore.getState().setPermissionMode('ask_permissions');
   vi.mocked(getHostPermissionMode).mockResolvedValue({ mode: 'ask_permissions', bypass_available: true });
 });
@@ -25,7 +26,7 @@ it('reads and revokes Bash permission for the selected conversation', async () =
 it('keeps the current mode when the backend rejects bypass and displays the reason', async () => {
   localStorage.setItem('permission_bypass_confirmed', 'true');
   vi.mocked(updateHostPermissionMode).mockRejectedValue(new Error('Start Desktop with --allow-dangerously-skip-permissions to enable bypass'));
-  render(<PermissionModeSelector />);
+  render(<PermissionModeSelector conversationId="c" />);
   fireEvent.click(screen.getByRole('button', { name: 'Ask permissions' }));
   fireEvent.click(screen.getByRole('button', { name: /Bypass permissions/ }));
   expect(await screen.findByRole('alert')).toHaveTextContent('--allow-dangerously-skip-permissions');
@@ -37,20 +38,35 @@ it('changes the label only after backend confirmation', async () => {
   localStorage.setItem('permission_bypass_confirmed', 'true');
   let resolve!: (value: { mode: string; bypass_available: boolean }) => void;
   vi.mocked(updateHostPermissionMode).mockImplementation(() => new Promise(done => { resolve = done; }));
-  render(<PermissionModeSelector />);
+  render(<PermissionModeSelector conversationId="c" />);
   fireEvent.click(screen.getByRole('button', { name: 'Ask permissions' }));
   fireEvent.click(screen.getByRole('button', { name: /Bypass permissions/ }));
   expect(useChatStore.getState().permissionMode).toBe('ask_permissions');
   expect(screen.getByRole('button', { name: /Bypass permissions/ })).toBeDisabled();
   resolve({ mode: 'bypass_permissions', bypass_available: true });
   await waitFor(() => expect(useChatStore.getState().permissionMode).toBe('bypass_permissions'));
-  expect(updateHostPermissionMode).toHaveBeenCalledWith('bypass_permissions');
+  expect(updateHostPermissionMode).toHaveBeenCalledWith('bypass_permissions', 'c');
 });
 
-it('shows the mode the execution host reports, also outside Desktop', async () => {
-  vi.mocked(getHostPermissionMode).mockResolvedValue({ mode: 'plan_mode', bypass_available: false });
-  render(<PermissionModeSelector />);
+it('shows the mode of the open conversation, also after switching to another', async () => {
+  vi.mocked(getHostPermissionMode).mockImplementation(async id => ({ mode: id === 'a' ? 'plan_mode' : 'dont_ask', bypass_available: false }));
+  const { rerender } = render(<PermissionModeSelector conversationId="a" />);
   expect(await screen.findByRole('button', { name: 'Plan mode' })).toBeInTheDocument();
+  rerender(<PermissionModeSelector conversationId="b" />);
+  await waitFor(() => expect(useChatStore.getState().permissionMode).toBe('dont_ask'));
+});
+
+it('keeps the default for a new chat and saves nothing on the host until it is created', async () => {
+  vi.mocked(getHostPermissionMode).mockResolvedValue({ mode: 'auto', bypass_available: false });
+  localStorage.setItem('permission_bypass_confirmed', 'true');
+  await act(async () => { render(<PermissionModeSelector />); });
+  fireEvent.click(screen.getByRole('button', { name: 'Ask permissions' }));
+  fireEvent.click(screen.getByRole('button', { name: /Bypass permissions/ }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('Bypass is unavailable');
+  expect(useChatStore.getState().permissionMode).toBe('ask_permissions');
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Accept edits/ })); });
+  expect(useChatStore.getState().permissionMode).toBe('accept_edits');
+  expect(updateHostPermissionMode).not.toHaveBeenCalled();
 });
 
 const cycle = () => fireEvent.keyDown(window, { key: 'P', ctrlKey: true, shiftKey: true });
@@ -67,10 +83,10 @@ it('shows the localized bypass exceptions without promising to run every tool', 
 
 it('cycles all six live modes in menu order, confirming bypass before the host request', async () => {
   vi.mocked(updateHostPermissionMode).mockImplementation(async mode => ({ mode, bypass_available: true }));
-  await act(async () => { render(<PermissionModeSelector />); });
+  await act(async () => { render(<PermissionModeSelector conversationId="c" />); });
   for (const mode of ['accept_edits', 'auto', 'plan_mode', 'dont_ask']) {
     await act(async () => { cycle(); });
-    expect(updateHostPermissionMode).toHaveBeenLastCalledWith(mode);
+    expect(updateHostPermissionMode).toHaveBeenLastCalledWith(mode, 'c');
     expect(useChatStore.getState().permissionMode).toBe(mode);
   }
   cycle();
@@ -82,14 +98,14 @@ it('cycles all six live modes in menu order, confirming bypass before the host r
   fireEvent.click(screen.getByRole('button', { name: 'Turn on' }));
   await waitFor(() => expect(useChatStore.getState().permissionMode).toBe('bypass_permissions'));
   await act(async () => { cycle(); });
-  expect(updateHostPermissionMode).toHaveBeenLastCalledWith('ask_permissions');
+  expect(updateHostPermissionMode).toHaveBeenLastCalledWith('ask_permissions', 'c');
   expect(updateHostPermissionMode).toHaveBeenCalledTimes(6);
 });
 
 it('ignores repeated shortcuts while pending and keeps the accepted mode on rejection', async () => {
   let reject!: (error: Error) => void;
   vi.mocked(updateHostPermissionMode).mockImplementation(() => new Promise((_, fail) => { reject = fail; }));
-  await act(async () => { render(<PermissionModeSelector />); });
+  await act(async () => { render(<PermissionModeSelector conversationId="c" />); });
   cycle();
   cycle();
   expect(updateHostPermissionMode).toHaveBeenCalledTimes(1);

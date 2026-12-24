@@ -59,6 +59,8 @@ export default function PermissionModeSelector({ className = '', value, onChange
   const [modeError, setModeError] = useState('');
   const [changingMode, setChangingMode] = useState(false);
   const hostUpdated = useRef(false);
+  const shown = useRef(conversationId);
+  shown.current = conversationId;
   const [bashAllowed, setBashAllowed] = useState<boolean | null>(null);
   useEffect(() => {
     if (!isOpen || !conversationId) return;
@@ -77,23 +79,32 @@ export default function PermissionModeSelector({ className = '', value, onChange
   useEffect(() => {
     if (value !== undefined) return;
     let cancelled = false;
-    getHostPermissionMode().then(({ mode }) => {
-      if (!cancelled && !hostUpdated.current) setPermissionMode(mode);
+    hostUpdated.current = false;
+    setModeError('');
+    getHostPermissionMode(conversationId).then(({ mode }) => {
+      if (cancelled || hostUpdated.current) return;
+      // A new chat starts with the default from the settings, unless the app
+      // itself was started without permission checks.
+      if (conversationId || mode === 'bypass_permissions') setPermissionMode(mode);
     }).catch(error => { if (!cancelled) setModeError(errorText(error)); });
     return () => { cancelled = true; };
-  }, [value, setPermissionMode]);
+  }, [value, conversationId, setPermissionMode]);
 
   const applyMode = async (mode: PermissionMode) => {
     if (onChange) { onChange(mode); setIsOpen(false); setShowBypassWarning(false); return; }
     setChangingMode(true);
     setModeError('');
     try {
-      const accepted = await updateHostPermissionMode(mode);
+      let accepted = mode as string;
+      if (conversationId) accepted = (await updateHostPermissionMode(mode, conversationId)).mode;
+      // Creating the chat saves the choice.
+      else if (mode === 'bypass_permissions' && !(await getHostPermissionMode()).bypass_available) throw new Error('Bypass is unavailable for this execution host');
+      if (shown.current !== conversationId) return;
       hostUpdated.current = true;
-      setPermissionMode(accepted.mode);
+      setPermissionMode(accepted);
       setIsOpen(false);
       setShowBypassWarning(false);
-      if (accepted.mode === 'bypass_permissions') localStorage.setItem('permission_bypass_confirmed', 'true');
+      if (accepted === 'bypass_permissions') localStorage.setItem('permission_bypass_confirmed', 'true');
     } catch (error) {
       setModeError(errorText(error));
       setShowBypassWarning(false);
@@ -183,12 +194,12 @@ export default function PermissionModeSelector({ className = '', value, onChange
 
   const getModeBadgeColor = (mode: PermissionMode) => {
     switch (mode) {
-      case 'ask_permissions': return 'rounded-xs px-1.5 py-px bg-deepseek-hover text-deepseek-textSecondary';
+      case 'ask_permissions': return 'text-deepseek-text';
       case 'accept_edits': return 'rounded-xs px-1.5 py-px bg-success-subtle text-success';
-      case 'dont_ask': return 'rounded-xs px-1.5 py-px bg-deepseek-hover text-deepseek-textSecondary';
+      case 'dont_ask': return 'text-deepseek-text';
       case 'plan_mode': return 'rounded-xs px-1.5 py-px bg-accent-subtle text-accent-text';
       case 'bypass_permissions': return 'rounded-xs px-1.5 py-px bg-warning-subtle text-warning';
-      default: return 'rounded-xs px-1.5 py-px bg-deepseek-hover text-deepseek-textSecondary';
+      default: return 'text-deepseek-text';
     }
   };
 
@@ -218,7 +229,7 @@ export default function PermissionModeSelector({ className = '', value, onChange
             style={menuStyle}
           >
             <div className="px-3 py-2 border-b border-deepseek-border">
-              <span className="text-[11px] font-medium text-deepseek-textSecondary uppercase tracking-wide">
+              <span className="text-[11px] font-medium text-deepseek-textSecondary">
                 {t('permissionMode.title')}
               </span>
             </div>
