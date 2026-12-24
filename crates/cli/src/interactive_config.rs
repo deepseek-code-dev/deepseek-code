@@ -8,6 +8,7 @@ use anyhow::{bail, ensure, Context, Result};
 use clap::Parser;
 use deepseek_code_core::{
     config::{assistant_name, ConfigManager, DeepSeekSearchConfig, ProviderConfig, WebFetchConfig},
+    native_engine::provider_manager::default_api,
     runtime::RuntimePaths,
 };
 use serde_json::{json, Value};
@@ -306,7 +307,7 @@ fn infer_provider_api_and_protocol(provider: Option<&ProviderConfig>) -> (&'stat
             "anthropic" | "claude" => "anthropic-messages",
             "gemini" => "google-generative-ai",
             "responses" => "openai-responses",
-            _ => "openai-completions",
+            kind => default_api(kind, &provider.base_url).unwrap_or("openai-completions"),
         },
     };
     (api, existing)

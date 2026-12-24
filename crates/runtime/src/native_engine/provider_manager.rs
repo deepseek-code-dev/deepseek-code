@@ -304,6 +304,40 @@ impl ModelConfig {
     }
 }
 
+/// Whether the URL is the OpenAI-compatible endpoint of DeepSeek's own platform.
+pub(crate) fn deepseek_platform(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url.trim()).is_ok_and(|url| {
+        url.host_str() == Some("api.deepseek.com") && !url.path().starts_with("/anthropic")
+    })
+}
+
+/// The protocol of a saved model that names none. Other servers may only have
+/// Chat Completions, which `None` stands for.
+pub fn default_api(provider_type: &str, base_url: &str) -> Option<&'static str> {
+    (matches!(provider_type, "" | "openai") && deepseek_platform(base_url))
+        .then_some("openai-responses")
+}
+
+/// The protocol a saved model uses. A provider added from the catalog keeps a
+/// copy of the catalog's protocol; unless the user chose it, it follows the default.
+pub fn saved_api(provider: &crate::config::ProviderConfig, api: Option<&str>) -> Option<String> {
+    let copied = provider.provider_type == "harness"
+        && provider
+            .settings
+            .get("builtinId")
+            .and_then(serde_json::Value::as_str)
+            == Some("deepseek")
+        && deepseek_platform(&provider.base_url)
+        && !provider.settings.contains_key("protocolChosen")
+        && api == Some("openai-completions");
+    if copied {
+        return Some("openai-responses".into());
+    }
+    api.filter(|api| !api.is_empty())
+        .or_else(|| default_api(&provider.provider_type, &provider.base_url))
+        .map(String::from)
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolvedProvider {
     pub provider: Provider,
@@ -744,6 +778,72 @@ impl ProviderManager {
 #[cfg(test)]
 mod provider_selection_tests {
     use super::*;
+
+    #[test]
+    fn deepseeks_platform_defaults_to_responses_unless_a_protocol_was_chosen() {
+        let api = |kind: &str, url: &str, settings: serde_json::Value, api: Option<&str>| {
+            let config: crate::config::ProviderConfig = serde_json::from_value(serde_json::json!({
+                "id":"p","name":"p","provider_type":kind,"api_key":"k","base_url":url,"enabled":true,
+                "is_default":true,"settings":settings,
+                "supports_web_search":false,
+                "models":[{"id":"deepseek-flash","name":"m","enabled":true,"supports_tools":true,
+                    "supports_streaming":true,"api":api}]}))
+            .unwrap();
+            crate::runtime::provider_from_config(&config).models[0]
+                .api
+                .clone()
+        };
+        let none = || serde_json::json!({});
+        let platform = "https://api.deepseek.com";
+        let responses = Some("openai-responses".to_owned());
+        let chat = Some("openai-completions".to_owned());
+        assert_eq!(api("openai", platform, none(), None), responses);
+        assert_eq!(
+            api("openai", "https://api.deepseek.com/v1/", none(), None),
+            responses
+        );
+        // Chosen by the user, or another server.
+        assert_eq!(api("openai", platform, none(), chat.as_deref()), chat);
+        assert_eq!(
+            api("openai", "https://gateway.example/v1", none(), None),
+            None
+        );
+        assert_eq!(
+            api(
+                "openai",
+                "https://api.deepseek.com.example/v1",
+                none(),
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            api(
+                "anthropic",
+                "https://api.deepseek.com/anthropic",
+                none(),
+                None
+            ),
+            None
+        );
+        // Copied from an older catalog when the provider was added.
+        let copied = || serde_json::json!({"builtinId":"deepseek"});
+        assert_eq!(
+            api("harness", platform, copied(), chat.as_deref()),
+            responses
+        );
+        assert_eq!(
+            api(
+                "harness",
+                "https://gateway.example",
+                copied(),
+                chat.as_deref()
+            ),
+            chat
+        );
+        let chosen = serde_json::json!({"builtinId":"deepseek","protocolChosen":true});
+        assert_eq!(api("harness", platform, chosen, chat.as_deref()), chat);
+    }
 
     #[tokio::test]
     async fn provider_cache_rebinds_bare_and_qualified_models_on_update_reload_and_delete() {

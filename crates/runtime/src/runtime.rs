@@ -4,7 +4,7 @@ use crate::{
     config::{AppConfig, ProviderConfig},
     db::{conversation_repo, message_repo, project_repo, DbManager},
     native_engine::{
-        provider_manager::{ApiFormat, ModelConfig, Provider, ProviderManager},
+        provider_manager::{self, ApiFormat, ModelConfig, Provider, ProviderManager},
         NativeEngine,
     },
     permissions::{AuditLogger, PermissionManager},
@@ -288,7 +288,7 @@ pub fn provider_from_config(p: &ProviderConfig) -> Provider {
                 catalog_input: m.catalog_input.clone(),
                 pdf_text_only: m.pdf_text_only,
                 image_mode: m.image_mode.clone(),
-                api: m.api.clone(),
+                api: provider_manager::saved_api(p, m.api.as_deref()),
                 effort: None,
                 fast: false,
                 supports_web_search: false,

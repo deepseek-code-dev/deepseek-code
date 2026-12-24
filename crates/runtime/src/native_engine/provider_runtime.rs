@@ -530,6 +530,9 @@ pub(super) fn request_body(
             "openai-completions" => {
                 crate::structured_output::append_openai_instruction(&mut body, schema)
             }
+            "openai-responses" => {
+                crate::structured_output::append_responses_instruction(&mut body, schema)
+            }
             "anthropic-messages" => {
                 crate::structured_output::append_anthropic_instruction(&mut body, schema)
             }
@@ -742,6 +745,10 @@ fn resolve_endpoint(
             } else {
                 endpoint(base, "/chat/completions")
             }
+        }
+        // DeepSeek serves this API under its own path, also to one model of a provider.
+        "anthropic-messages" if super::provider_manager::deepseek_platform(base) => {
+            messages_url(&format!("{}/anthropic", base.trim_end_matches("/v1")))
         }
         "anthropic-messages" => messages_url(base),
         "openai-responses" if protocol == "openai-codex-responses" => {

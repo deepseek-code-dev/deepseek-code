@@ -137,3 +137,47 @@ describe('provider web search settings', () => {
     expect(screen.getAllByText(heading).length).toBeGreaterThan(0);
   });
 });
+
+describe('protocol choice', () => {
+  beforeEach(() => {
+    useUIStore.setState({ language: 'en' });
+    vi.clearAllMocks();
+    vi.mocked(updateProvider).mockImplementation(async (_id, updates) => ({ ...provider, ...updates }));
+  });
+  const model = (id: string, api: string) => ({ id, name: id, api });
+
+  it('lets a built-in provider and each of its models use another protocol', async () => {
+    const user = userEvent.setup();
+    vi.mocked(getProviders).mockResolvedValue([{ ...provider, id: 'deepseek', category: 'builtin', builtinId: 'deepseek', format: 'harness',
+      models: [model('one', 'openai-responses'), model('two', 'openai-responses')] }]);
+    render(<ProviderSettings />);
+    expect(await screen.findByLabelText('Protocol')).toHaveValue('openai-responses');
+    await user.selectOptions(screen.getByLabelText('API two'), 'openai-completions');
+    expect(screen.getByLabelText('Protocol two')).toHaveValue('openai-completions');
+    expect(screen.getByLabelText('Protocol one')).toHaveValue('openai-responses');
+    // The models differ now, so the provider shows no single protocol.
+    expect(screen.getByLabelText('API')).toHaveValue('');
+    expect(screen.getByLabelText('Protocol')).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(updateProvider).toHaveBeenCalledWith('deepseek', expect.objectContaining({
+      format: 'harness', models: [expect.objectContaining({ api: 'openai-responses' }), expect.objectContaining({ api: 'openai-completions' })],
+    })));
+    await user.selectOptions(screen.getByLabelText('API'), 'anthropic-messages');
+    expect(screen.getByLabelText('Protocol one')).toHaveValue('anthropic-messages');
+    expect(screen.getByLabelText('Protocol two')).toHaveValue('anthropic-messages');
+  });
+
+  it('changes one model of a custom provider and updates the provider once they agree', async () => {
+    const user = userEvent.setup();
+    vi.mocked(getProviders).mockResolvedValue([{ ...provider, api: 'openai-responses', protocol: 'openai-responses',
+      models: [model('one', 'openai-responses'), model('two', 'openai-codex-responses')] }]);
+    render(<ProviderSettings />);
+    expect(await screen.findByLabelText('Protocol two')).toHaveValue('openai-codex-responses');
+    await user.selectOptions(screen.getByLabelText('API one'), 'anthropic-messages');
+    await user.selectOptions(screen.getByLabelText('API two'), 'anthropic-messages');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(updateProvider).toHaveBeenCalledWith('gateway', expect.objectContaining({
+      format: 'anthropic', protocol: 'anthropic-messages',
+    })));
+  });
+});

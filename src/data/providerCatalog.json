@@ -5567,7 +5567,7 @@
           "inputTypes": [
             "text"
           ],
-          "api": "openai-completions",
+          "api": "openai-responses",
           "reasoning": true,
           "thinkingLevelMap": {
             "minimal": null,
@@ -5595,7 +5595,7 @@
             "text",
             "image"
           ],
-          "api": "openai-completions",
+          "api": "openai-responses",
           "reasoning": true,
           "thinkingLevelMap": {
             "minimal": null,
@@ -5622,7 +5622,7 @@
           "inputTypes": [
             "text"
           ],
-          "api": "openai-completions",
+          "api": "openai-responses",
           "reasoning": true,
           "thinkingLevelMap": {
             "minimal": null,

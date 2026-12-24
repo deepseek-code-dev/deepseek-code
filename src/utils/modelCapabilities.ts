@@ -73,6 +73,7 @@ export function mergeDiscoveredModel(fetched: ProviderModel, previous?: Provider
     ...previous,
     ...fetched,
     name: previous?.name || fetched.name,
+    api: previous?.api ?? fetched.api,
     enabled: previous?.enabled ?? fetched.enabled,
     reasoning: previous?.reasoning ?? (previous?.thinkingLevelMap ? undefined : fetched.reasoning),
     thinkingLevelMap: previous?.thinkingLevelMap ?? fetched.thinkingLevelMap,

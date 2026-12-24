@@ -13,7 +13,10 @@ use anyhow::{bail, ensure, Context, Result};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use deepseek_code_core::{
     config::{ConfigManager, ModelConfig, ProviderConfig},
-    native_engine::model_listing::{self, ListedModel},
+    native_engine::{
+        model_listing::{self, ListedModel},
+        provider_manager::default_api,
+    },
     runtime::RuntimePaths,
     services::anthropic_auth,
 };
@@ -152,6 +155,11 @@ impl Protocol {
         {
             return Protocol::Gemini;
         }
+        if provider.models.iter().all(|m| m.api.is_none())
+            && default_api(&provider.provider_type, &provider.base_url).is_some()
+        {
+            return Protocol::OpenAIResponses;
+        }
         Protocol::OpenAI
     }
 
@@ -211,9 +219,9 @@ const CONNECTION_PRESETS: &[ConnectionPreset] = &[
     ConnectionPreset {
         id: "deepseek",
         name: "DeepSeek",
-        protocols_display: "OpenAI",
+        protocols_display: "OpenAI Responses / OpenAI",
         host: "api.deepseek.com",
-        default_protocol: Protocol::OpenAI,
+        default_protocol: Protocol::OpenAIResponses,
         default_url: "https://api.deepseek.com",
         key_env: "DEEPSEEK_API_KEY",
         key_prompt: "Get an API key at https://platform.deepseek.com/api_keys",

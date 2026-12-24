@@ -11,7 +11,9 @@ const providers = builtinProviders().map(p => ({
   id: p.id, name: p.name, baseUrl: p.baseUrl || '',
   models: p.getModels().map(m => ({
     id: m.id, name: m.name, enabled: true, contextWindow: m.contextWindow,
-    maxTokens: m.maxTokens, inputTypes: m.input, api: m.api,
+    maxTokens: m.maxTokens, inputTypes: m.input,
+    // DeepSeek's platform serves Responses at the same URL.
+    api: p.id === 'deepseek' ? 'openai-responses' : m.api,
     reasoning: m.reasoning, thinkingLevelMap: m.thinkingLevelMap,
     baseUrl: m.baseUrl, compat: m.compat,
   })),

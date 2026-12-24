@@ -4,10 +4,10 @@ import { getProviders, createProvider, updateProvider, deleteProvider, fetchProv
 import catalog from '../data/providerCatalog.json';
 import { formatTokenLimit, parseTokenLimit } from '../utils/modelConfig';
 import { inferModelCapabilities, mergeDiscoveredModel } from '../utils/modelCapabilities';
-import ModeModelDefaults from './ModeModelDefaults';
 import ThirdPartyProviders from './ThirdPartyProviders';
 import type { ThirdPartyProvider } from '../api';
 import { useI18n } from '../hooks/useI18n';
+import { addressForApi, addressHost, inferApiFromProtocol, protocolName, protocolsInUse } from '../utils/providerProtocol';
 
 const inputClass = 'field-control';
 // Builtin effort maps can be partial. Don't turn them into explicit user overrides on save.
@@ -16,45 +16,61 @@ function presetModel({ thinkingLevelMap, reasoning, ...model }: ProviderModel): 
 }
 const buttonClass = 'btn btn-secondary';
 const API_OPTIONS = [
-  { value: 'openai-responses', label: 'OpenAI Responses (openai-responses)' },
-  { value: 'openai-completions', label: 'OpenAI Chat Completions (openai-completions)' },
-  { value: 'anthropic-messages', label: 'Anthropic Messages (anthropic-messages)' },
-  { value: 'google-generative-ai', label: 'Google Gemini (google-generative-ai)' },
+  { value: 'openai-responses', label: 'OpenAI Responses' },
+  { value: 'openai-completions', label: 'OpenAI Chat Completions' },
+  { value: 'anthropic-messages', label: 'Anthropic Messages' },
+  { value: 'google-generative-ai', label: 'Google Gemini' },
 ] as const;
 
 const PROTOCOLS_BY_API: Record<string, { value: string; label: string }[]> = {
   'openai-responses': [
-    { value: 'openai-responses', label: 'OpenAI Responses (openai-responses)' },
-    { value: 'openai-codex-responses', label: 'Codex Responses — cache reuse (openai-codex-responses)' },
-    { value: 'azure-openai-responses', label: 'Azure OpenAI Responses (azure-openai-responses)' },
+    { value: 'openai-responses', label: 'openai-responses' },
+    { value: 'openai-codex-responses', label: 'openai-codex-responses' },
+    { value: 'azure-openai-responses', label: 'azure-openai-responses' },
   ],
   'openai-completions': [
-    { value: 'openai-completions', label: 'OpenAI Chat Completions (openai-completions)' },
-    { value: 'mistral-conversations', label: 'Mistral Conversations (mistral-conversations)' },
+    { value: 'openai-completions', label: 'openai-completions' },
+    { value: 'mistral-conversations', label: 'mistral-conversations' },
   ],
   'anthropic-messages': [
-    { value: 'anthropic-messages', label: 'Anthropic Messages (anthropic-messages)' },
+    { value: 'anthropic-messages', label: 'anthropic-messages' },
   ],
   'google-generative-ai': [
-    { value: 'google-generative-ai', label: 'Google Gemini (google-generative-ai)' },
-    { value: 'google-vertex', label: 'Google Vertex AI (google-vertex)' },
+    { value: 'google-generative-ai', label: 'google-generative-ai' },
+    { value: 'google-vertex', label: 'google-vertex' },
   ],
 };
-
-function inferApiFromProtocol(protocol?: string, format?: Provider['format']): string {
-  if (protocol === 'openai-responses' || protocol === 'openai-codex-responses' || protocol === 'azure-openai-responses') return 'openai-responses';
-  if (protocol === 'openai-completions' || protocol === 'mistral-conversations') return 'openai-completions';
-  if (protocol === 'anthropic-messages') return 'anthropic-messages';
-  if (protocol === 'google-generative-ai' || protocol === 'google-vertex') return 'google-generative-ai';
-  if (format === 'anthropic') return 'anthropic-messages';
-  if (format === 'gemini') return 'google-generative-ai';
-  return 'openai-completions';
-}
 
 function formatForApi(api: string): Provider['format'] {
   if (api === 'anthropic-messages') return 'anthropic';
   if (api === 'google-generative-ai') return 'gemini';
   return 'openai';
+}
+
+const BEDROCK = { value: 'bedrock-converse-stream', label: 'Amazon Bedrock' };
+
+/** API and protocol of one model, or of a whole provider whose models may differ. */
+function ProtocolFields({ used, name, bedrock, onChange }: { used: string[]; name?: string; bedrock?: boolean; onChange: (protocol: string) => void }) {
+  const { t } = useI18n();
+  const mixed = used.length !== 1;
+  const api = mixed ? '' : used[0] === BEDROCK.value ? BEDROCK.value : inferApiFromProtocol(used[0]);
+  const protocols = api === BEDROCK.value ? [{ ...BEDROCK, label: BEDROCK.value }] : PROTOCOLS_BY_API[api] || [];
+  const suffix = name ? ` ${name}` : '';
+  const several = (names: string[]) => mixed && <option disabled value="">{[...new Set(names)].join(', ') || t('providerSettings.nativeProtocol')}</option>;
+  return <div className="grid grid-cols-2 gap-3">
+    <div className="block min-w-0 text-[12px] font-medium text-deepseek-textSecondary">API
+      <select aria-label={`API${suffix}`} className={`${inputClass} mt-1`} value={api} onChange={e => onChange(PROTOCOLS_BY_API[e.target.value]?.[0].value ?? e.target.value)}>
+        {several(used.map(protocolName))}
+        {[...API_OPTIONS, ...(bedrock ? [BEDROCK] : [])].map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+      </select>
+    </div>
+    <div className="block min-w-0 text-[12px] font-medium text-deepseek-textSecondary">{t('providerSettings.protocol')}
+      <select aria-label={`Protocol${suffix}`} disabled={mixed} className={`${inputClass} mt-1`} value={mixed ? '' : used[0]} onChange={e => onChange(e.target.value)}>
+        {several(used)}
+        {protocols.map(opt => <option key={opt.value} value={opt.value}>{opt.value === 'openai-codex-responses' ? t('providerSettings.codexCache') : opt.label}</option>)}
+      </select>
+    </div>
+  </div>;
 }
 
 function hydrateCustomTransport(p: Provider): Provider {
@@ -63,7 +79,7 @@ function hydrateCustomTransport(p: Provider): Provider {
   const api = p.api || inferApiFromProtocol(protocol, p.format);
   const options = PROTOCOLS_BY_API[api] || PROTOCOLS_BY_API['openai-responses'];
   const resolvedProtocol = protocol && options.some(o => o.value === protocol) ? protocol : options[0].value;
-  return { ...p, api, protocol: resolvedProtocol };
+  return { ...p, api, protocol: resolvedProtocol, models: p.models.map(m => ({ ...m, api: m.api || resolvedProtocol })) };
 }
 
 const emptyProvider = (): Provider => ({ id: '', name: '', baseUrl: '', apiKey: '', format: 'openai', api: 'openai-responses', protocol: 'openai-responses', category: 'custom', enabled: true, models: [], webSearchStrategy: 'auto' });
@@ -80,9 +96,9 @@ function TokenField({ label, placeholder, value, onChange }: { label: string; pl
   </label>;
 }
 
-export default function ProviderSettings() {
+/** `target` opens one model of a provider, chosen in the models page. */
+export default function ProviderSettings({ target }: { target?: { providerId: string; modelId: string } }) {
   const { t } = useI18n();
-  const protocolLabel = (opt: { value: string; label: string }) => opt.value === 'openai-codex-responses' ? t('providerSettings.codexCache') : opt.label;
   const [providers, setProviders] = useState<Provider[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [draft, setDraft] = useState<Provider | null>(null);
@@ -100,7 +116,7 @@ export default function ProviderSettings() {
   const [search, setSearch] = useState('');
   const pageSize = 10;
   const select = (p: Provider) => { setSelectedId(p.id); setDraft(hydrateCustomTransport(structuredClone(p))); setAdding(false); setError(''); setNotice(''); setPage(0); setSearch(''); setShowKey(false); };
-  useEffect(() => { getProviders().then(list => { setProviders(list); if (list[0]) select(list[0]); }).catch(e => setError(e.message)); }, []);
+  useEffect(() => { getProviders().then(list => { setProviders(list); const opened = list.find(p => p.id === target?.providerId); if (opened ?? list[0]) select(opened ?? list[0]); if (opened && target) setSearch(target.modelId); }).catch(e => setError(e.message)); }, []);
   const edit = (patch: Partial<Provider>) => { setDraft(p => p ? { ...p, ...patch } : p); setNotice(''); };
   const chooseBuiltin = (id: string) => {
     const entry = catalog.providers.find(p => p.id === id)!;
@@ -151,6 +167,16 @@ export default function ProviderSettings() {
       setNotice(t('providerSettings.modelsLoaded'));
     } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
   };
+  // Without a model index, the choice applies to every model.
+  const chooseProtocol = (protocol: string, index?: number) => {
+    if (!draft) return;
+    const models = draft.models.map((m, i) => index === undefined || i === index ? { ...m, api: protocol } : m);
+    const used = index === undefined ? [protocol] : protocolsInUse({ ...draft, models });
+    if (draft.category === 'builtin' || used.length !== 1) return edit({ models });
+    const api = inferApiFromProtocol(used[0]);
+    const baseUrl = index === undefined ? addressForApi(draft.baseUrl, api) : draft.baseUrl;
+    edit({ models, protocol: used[0], api, format: formatForApi(api), baseUrl });
+  };
   const updateModel = (index: number, patch: Partial<ProviderModel>) => { if (draft) edit({ models: draft.models.map((m, i) => {
     if (i !== index) return m;
     const updated = { ...m, ...patch };
@@ -161,7 +187,6 @@ export default function ProviderSettings() {
   const searchBox = <input aria-label={searchLabel} className={inputClass} value={search} placeholder={searchLabel} onChange={e => { setSearch(e.target.value); setPage(0); }} />;
 
   return <div>
-    <ModeModelDefaults providers={providers} />
     {error && <div role="alert" className="alert-danger mb-4">{error}</div>}
     <div className="flex flex-col gap-6 min-h-[400px] animate-fade-in min-[1360px]:flex-row">
       {/* Below 1360px the settings column is too narrow for both, so the list stacks above the editor. */}
@@ -169,7 +194,7 @@ export default function ProviderSettings() {
         <div className="mb-1 flex items-center justify-between px-1"><span className="section-label">{t('providerSettings.providers')}</span><button title={t('providerSettings.addProvider')} aria-label={t('providerSettings.addProvider')} onClick={beginAdd} className="rounded-md p-1 text-deepseek-textSecondary hover:bg-deepseek-hover hover:text-deepseek-text"><Plus size={15} /></button></div>
         {providers.map(p => <button key={p.id} onClick={() => select(p)} className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg border text-left transition-colors ${selectedId === p.id ? 'bg-deepseek-input border-deepseek-border shadow-xs' : 'border-transparent hover:bg-deepseek-hover'}`}>
           <span className="grid h-7 w-7 shrink-0 place-items-center rounded-md bg-accent-subtle text-[12px] font-semibold text-accent-text">{p.name.charAt(0).toUpperCase()}</span>
-          <span className="min-w-0"><span className="block text-[13px] truncate">{p.name}</span><span className="text-[11px] text-deepseek-textSecondary">{t('providerSettings.modelCount', { count: p.models.length })}{!p.enabled && ` · ${t('providerSettings.disabled')}`}</span></span>
+          <span className="min-w-0"><span className="block text-[13px] truncate">{p.name}</span><span className="block truncate text-[11px] text-deepseek-textSecondary">{[...new Set(protocolsInUse(p).map(protocolName))].concat(addressHost(p.baseUrl)).filter(Boolean).join(' · ')}</span><span className="text-[11px] text-deepseek-textSecondary">{t('providerSettings.modelCount', { count: p.models.length })}{!p.enabled && ` · ${t('providerSettings.disabled')}`}</span></span>
         </button>)}
       </div>
       <div className="flex-1 min-w-0">
@@ -190,32 +215,10 @@ export default function ProviderSettings() {
             <label className="text-[12px] font-medium text-deepseek-textSecondary">{t('providerSettings.id')}<input required readOnly={!adding} pattern="[A-Za-z0-9._-]+" aria-label={t('providerSettings.id')} className={`${inputClass} mt-1`} value={draft.id} onChange={e => edit({ id: e.target.value })} /></label>
             {adding && <label className="text-[12px] font-medium text-deepseek-textSecondary">{t('providerSettings.name')}<input required aria-label={t('providerSettings.name')} className={`${inputClass} mt-1`} value={draft.name} onChange={e => edit({ name: e.target.value })} /></label>}
           </div>
+          <ProtocolFields used={protocolsInUse(draft)} bedrock={draft.builtinId === 'amazon-bedrock'} onChange={protocol => chooseProtocol(protocol)} />
           <label className="block text-[12px] font-medium text-deepseek-textSecondary">{t('providerSettings.baseUrl')}<input required={draft.category !== 'builtin'} type="url" aria-label={t('providerSettings.baseUrl')} className={`${inputClass} mt-1 font-mono`} value={draft.baseUrl} onChange={e => edit({ baseUrl: e.target.value })} placeholder="https://api.example.com/v1" /></label>
           <label className="block text-[12px] font-medium text-deepseek-textSecondary">{t('providerSettings.apiKey')}<span className="flex items-center gap-2 mt-1"><input aria-label={t('providerSettings.apiKey')} aria-describedby={adding && catalogKeyHint ? 'catalog-key-hint' : undefined} autoFocus={adding && category === 'custom' && !!catalogKeyHint} type={showKey ? 'text' : 'password'} className={inputClass} value={draft.apiKey || ''} onChange={e => edit({ apiKey: e.target.value })} placeholder={draft.category === 'builtin' ? t('providerSettings.apiKeyBuiltinPlaceholder') : t('providerSettings.apiKeyCustomPlaceholder')} autoComplete="off" /><button type="button" aria-label={t('providerSettings.toggleKey')} onClick={() => setShowKey(!showKey)} className="btn-icon p-2">{showKey ? <EyeOff size={16} /> : <Eye size={16} />}</button></span></label>
           {adding && catalogKeyHint && <p id="catalog-key-hint" className="text-xs text-deepseek-textSecondary">{t('providerSettings.catalogKeyHint', { env: catalogKeyHint })}</p>}
-          {draft.category === 'builtin' ? (
-            <label className="block text-[12px] font-medium text-deepseek-textSecondary">{t('providerSettings.protocol')}<div className="mt-2 font-normal text-deepseek-text">{[...new Set(draft.models.map(m => m.api))].filter(Boolean).join(', ') || t('providerSettings.nativeProtocol')}</div></label>
-          ) : (
-            <div className="grid grid-cols-2 gap-3">
-              <label className="block text-[12px] font-medium text-deepseek-textSecondary">API
-                <select aria-label="API" className={`${inputClass} mt-1`} value={draft.api || 'openai-responses'} onChange={e => {
-                  const nextApi = e.target.value;
-                  const nextProtocol = (PROTOCOLS_BY_API[nextApi] || PROTOCOLS_BY_API['openai-responses'])[0].value;
-                  edit({ api: nextApi, protocol: nextProtocol, format: formatForApi(nextApi), models: draft.models.map(m => ({ ...m, api: nextProtocol })) });
-                }}>
-                  {API_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
-                </select>
-              </label>
-              <label className="block text-[12px] font-medium text-deepseek-textSecondary">{t('providerSettings.protocol')}
-                <select aria-label="Protocol" className={`${inputClass} mt-1`} value={draft.protocol || 'openai-responses'} onChange={e => {
-                  const nextProtocol = e.target.value;
-                  edit({ protocol: nextProtocol, models: draft.models.map(m => ({ ...m, api: nextProtocol })) });
-                }}>
-                  {(PROTOCOLS_BY_API[draft.api || 'openai-responses'] || PROTOCOLS_BY_API['openai-responses']).map(opt => <option key={opt.value} value={opt.value}>{protocolLabel(opt)}</option>)}
-                </select>
-              </label>
-            </div>
-          )}
           <div>
             <label className="block text-[12px] font-medium text-deepseek-textSecondary">{t('providerSettings.webSearch')}<select aria-label={t('providerSettings.webSearch')} aria-describedby="web-search-help" className={`${inputClass} mt-1`} value={draft.webSearchStrategy || 'auto'} onChange={e => edit({ webSearchStrategy: e.target.value as Provider['webSearchStrategy'] })}>
               <option value="auto">{t('providerSettings.searchAuto')}</option>
@@ -229,12 +232,13 @@ export default function ProviderSettings() {
             <p id="web-search-help" className="mt-2 text-[12px] leading-[18px] text-deepseek-textSecondary">{t('providerSettings.searchHelp')}</p>
           </div>
           <div className="border-t border-deepseek-border pt-4 space-y-3">
-            <div className="flex items-center gap-2"><h4 className="flex-1 text-[14px] font-semibold">{t('providerSettings.models')}</h4><button type="button" disabled={busy || (adding && draft.category !== 'builtin')} onClick={fetchModels} className={buttonClass}><RefreshCw size={12} className="inline mr-1" />{t('providerSettings.fetchModels')}</button><button type="button" onClick={() => { edit({ models: [...draft.models, { id: `model-${Date.now()}`, name: t('providerSettings.newModel'), enabled: true, api: draft.category === 'builtin' ? draft.models[0]?.api : (draft.protocol || 'openai-responses') }] }); setSearch(''); setPage(Math.floor(draft.models.length / pageSize)); }} className={buttonClass}>{t('providerSettings.addModel')}</button></div>
+            <div className="flex items-center gap-2"><h4 className="flex-1 text-[14px] font-semibold">{t('providerSettings.models')}</h4><button type="button" disabled={busy || (adding && draft.category !== 'builtin')} onClick={fetchModels} className={buttonClass}><RefreshCw size={12} className="inline mr-1" />{t('providerSettings.fetchModels')}</button><button type="button" onClick={() => { edit({ models: [...draft.models, { id: `model-${Date.now()}`, name: t('providerSettings.newModel'), enabled: true, api: draft.category === 'builtin' ? (draft.models[0]?.api || 'openai-responses') : (draft.protocol || 'openai-responses') }] }); setSearch(''); setPage(Math.floor(draft.models.length / pageSize)); }} className={buttonClass}>{t('providerSettings.addModel')}</button></div>
             {searchBox}
             <p className="text-[12px] leading-[18px] text-deepseek-textSecondary">{t('providerSettings.modelsHelp')}</p>
             {visibleModels.slice(page * pageSize, (page + 1) * pageSize).map(({ m, index }) => <div key={index} className="border border-deepseek-border rounded-lg p-3 space-y-3">
               <div className="flex gap-2 items-center"><input type="checkbox" aria-label={t('providerSettings.enableModel', { name: m.name })} checked={m.enabled !== false} onChange={e => updateModel(index, { enabled: e.target.checked })} /><input required aria-label={t('providerSettings.modelId')} className={inputClass} value={m.id} onChange={e => updateModel(index, { id: e.target.value })} /><input required aria-label={t('providerSettings.modelName')} className={inputClass} value={m.name} onChange={e => updateModel(index, { name: e.target.value })} /><button type="button" className="btn-icon btn-icon-danger p-2" aria-label={t('providerSettings.deleteModel', { name: m.name })} onClick={() => { edit({ models: draft.models.filter((_, i) => i !== index) }); setPage(0); }}><Trash2 size={14} /></button></div>
               <div className="grid grid-cols-2 gap-2"><TokenField label={t('providerSettings.contextWindow')} placeholder="256K / 1M" value={m.contextWindow} onChange={value => updateModel(index, { contextWindow: value })} /><TokenField label={t('providerSettings.maxOutput')} placeholder="32K" value={m.maxTokens} onChange={value => updateModel(index, { maxTokens: value })} /></div>
+              <ProtocolFields used={m.api ? [m.api] : protocolsInUse({ ...draft, models: [] })} name={m.name} bedrock={draft.builtinId === 'amazon-bedrock'} onChange={protocol => chooseProtocol(protocol, index)} />
               <fieldset className="text-[12px] font-medium text-deepseek-textSecondary col-span-full">
                 <legend>{t('providerSettings.inputTypes')} {!m.input && !m.inputTypes && `· ${t('providerSettings.unknownInput')}`}</legend>
                 <div className="flex flex-wrap gap-4 mt-1 text-deepseek-text">

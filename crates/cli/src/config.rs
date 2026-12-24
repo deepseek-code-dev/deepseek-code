@@ -431,6 +431,18 @@ pub fn select(
     if let Some(url) = base_url {
         p.base_url = url;
         p.builtin_id = None;
+        if cli.api_format.is_none()
+            && cli.bound_builtin.is_none()
+            && p.api_format == ApiFormat::OpenAI
+        {
+            let api = deepseek_code_core::native_engine::provider_manager::default_api(
+                "openai",
+                &p.base_url,
+            );
+            for model in p.models.iter_mut().filter(|model| model.api.is_none()) {
+                model.api = api.map(String::from);
+            }
+        }
     }
     if let Some(format) = cli.api_format {
         p.api_format = match format {

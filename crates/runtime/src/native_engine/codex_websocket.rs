@@ -706,6 +706,8 @@ pub(super) async fn open(
         || options.compact
         || options.suggestion_guard.is_some()
         || !matches!(options.purpose.as_str(), "main" | "subagent")
+        // It only has HTTP. A refused upgrade every 30 seconds delays the answer.
+        || super::provider_manager::deepseek_platform(&provider.provider.base_url)
     {
         return Ok(None);
     }

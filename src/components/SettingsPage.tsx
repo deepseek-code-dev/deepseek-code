@@ -3,10 +3,11 @@ import ServerAccountPanel from '../features/accounts/ServerAccountPanel';
 import { serverAccount } from '../services/bridgeConnection';
 import { loginEnabled } from '../utils/login';
 import React, { useState, useEffect } from 'react';
-import { ArrowLeft, ChevronRight, Smartphone, MonitorIcon, LogOut, MoreHorizontal, Check, X, Puzzle, Globe, Clock, Settings, Cpu, UserRound, Info, BarChart3, Users, Network } from 'lucide-react';
+import { ArrowLeft, ChevronRight, Smartphone, MonitorIcon, LogOut, MoreHorizontal, Check, X, Puzzle, Globe, Clock, Settings, Cpu, UserRound, Info, BarChart3, Users, Network, Server } from 'lucide-react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { getUserProfile, updateUserProfile, getUserUsage, getGatewayUsage, getSessions, deleteSession, logoutOtherSessions, changePassword, deleteAccount, logout, getProviderModels } from '../api';
 import ProviderSettings from './ProviderSettings';
+import ModelSettings from './ModelSettings';
 import SearchSettings from './SearchSettings';
 import ServicesSettings from './ServicesSettings';
 import CustomizePage from './CustomizePage';
@@ -33,9 +34,9 @@ const WORK_OPTIONS = [
   { value: '其他', key: 'other' },
 ];
 
-type Tab = 'about' | 'general' | 'account' | 'usage' | 'models' | 'search' | 'customize' | 'tasks' | 'services' | 'im' | 'computerUse';
+type Tab = 'about' | 'general' | 'account' | 'usage' | 'providers' | 'models' | 'search' | 'customize' | 'tasks' | 'services' | 'im' | 'computerUse';
 
-const VALID_TABS: Tab[] = ['about', 'general', 'account', 'usage', 'models', 'search', 'customize', 'tasks', 'services', 'im', 'computerUse'];
+const VALID_TABS: Tab[] = ['about', 'general', 'account', 'usage', 'providers', 'models', 'search', 'customize', 'tasks', 'services', 'im', 'computerUse'];
 
 const SettingsPage = ({ onCreateWithDeepSeek }: { onCreateWithDeepSeek?: () => void }) => {
   const { t, locale } = useI18n();
@@ -50,6 +51,7 @@ const SettingsPage = ({ onCreateWithDeepSeek }: { onCreateWithDeepSeek?: () => v
       setTab(requestedTab);
     }
   }, [requestedTab]);
+  const [openModel, setOpenModel] = useState<{ providerId: string; modelId: string }>();
   const [profile, setProfile] = useState<any>(null);
   const [usage, setUsage] = useState<any>(null);
   const [saving, setSaving] = useState(false);
@@ -278,6 +280,7 @@ const SettingsPage = ({ onCreateWithDeepSeek }: { onCreateWithDeepSeek?: () => v
   const navItems = [
     { id: 'account' as const, label: t('settings.account'), icon: UserRound, visible: true },
     { id: 'general' as const, label: t('settings.general'), icon: Settings, visible: true },
+    { id: 'providers' as const, label: t('providerSettings.providers'), icon: Server, visible: isSelfHostedMode },
     { id: 'models' as const, label: t('settings.models'), icon: Cpu, visible: isSelfHostedMode },
     { id: 'search' as const, label: t('searchSettings.nav'), icon: Globe, visible: true },
     { id: 'usage' as const, label: t('settings.usage'), icon: BarChart3, visible: !isSelfHostedMode },
@@ -304,7 +307,7 @@ const SettingsPage = ({ onCreateWithDeepSeek }: { onCreateWithDeepSeek?: () => v
           </button>
           <h1 className="mb-3 hidden px-2 text-[18px] font-semibold tracking-[-0.01em] text-deepseek-text md:block">{t('settings.title')}</h1>
           {navItems.filter(item => item.visible).map(item => (
-            <button key={item.id} onClick={() => setTab(item.id)} aria-current={tab === item.id ? 'page' : undefined}
+            <button key={item.id} onClick={() => { setOpenModel(undefined); setTab(item.id); }} aria-current={tab === item.id ? 'page' : undefined}
               className={`flex h-8 shrink-0 items-center gap-2.5 whitespace-nowrap rounded-md px-2 text-left text-[13px] transition-colors ${tab === item.id ? 'bg-deepseek-btnHover font-medium text-deepseek-text' : 'text-deepseek-navActive hover:bg-deepseek-hover hover:text-deepseek-text'}`}>
               <item.icon size={15} className={tab === item.id ? 'text-accent' : 'text-deepseek-textSecondary'} />{item.label}
             </button>
@@ -319,7 +322,8 @@ const SettingsPage = ({ onCreateWithDeepSeek }: { onCreateWithDeepSeek?: () => v
             {tab === 'computerUse' && <ComputerUsePermissionCard />}
             {tab === 'general' && renderGeneral()}
             {tab === 'about' && renderAbout()}
-            {tab === 'models' && <ProviderSettings />}
+            {tab === 'providers' && <ProviderSettings target={openModel} />}
+            {tab === 'models' && <ModelSettings onOpen={target => { setOpenModel(target); setTab('providers'); }} />}
             {tab === 'search' && <SearchSettings />}
             {tab === 'services' && <ServicesSettings />}
             {tab === 'account' && renderAccount()}

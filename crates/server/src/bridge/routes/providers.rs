@@ -35,8 +35,8 @@ fn model_json(m: &ModelConfig) -> Value {
 }
 fn infer_transport_fields(p: &ProviderConfig) -> (&'static str, String) {
     let model_api = p.models.iter().find_map(|m| m.api.as_deref());
-    let protocol = match model_api {
-        Some(value) if !value.is_empty() => value.to_string(),
+    let protocol = match crate::native_engine::provider_manager::saved_api(p, model_api) {
+        Some(value) => value,
         _ => match p.provider_type.as_str() {
             "anthropic" => "anthropic-messages".to_string(),
             "gemini" => "google-generative-ai".to_string(),
@@ -53,12 +53,47 @@ fn infer_transport_fields(p: &ProviderConfig) -> (&'static str, String) {
     };
     (api, protocol)
 }
+/// The protocols a provider's models can use.
+const PROTOCOLS: [&str; 8] = [
+    "openai-responses",
+    "openai-codex-responses",
+    "azure-openai-responses",
+    "openai-completions",
+    "mistral-conversations",
+    "anthropic-messages",
+    "google-generative-ai",
+    "google-vertex",
+];
+
+/// The catalog entry that carries a custom provider's requests. `None` is the
+/// direct client, which speaks one protocol: the one of the provider's type.
+fn custom_transport(base_url: &str, protocols: &[&str]) -> Option<&'static str> {
+    let responses = |protocol: &&str| protocol.ends_with("responses");
+    match protocols {
+        ["google-generative-ai" | "google-vertex"] => Some("google"),
+        ["mistral-conversations"] => Some("mistral"),
+        ["openai-completions" | "anthropic-messages"] | [] => None,
+        // The catalog transport follows each model's own protocol.
+        _ if !protocols.iter().any(responses) => Some("openai"),
+        _ if !base_url.contains("opencode.ai") => Some("openai"),
+        _ if base_url.contains("opencode.ai/inference/")
+            && !base_url.contains("opencode.ai/inference/go/") =>
+        {
+            Some("opencode")
+        }
+        _ => Some("opencode-go"),
+    }
+}
 fn provider_json(p: &ProviderConfig) -> Value {
     let (api, protocol) = infer_transport_fields(p);
     json!({"id":p.id,"name":p.name,"baseUrl":p.base_url,"apiKey":p.api_key.clone().unwrap_or_default(),"format":p.provider_type,
         "api":api,"protocol":protocol,
         "category":p.settings.get("category").unwrap_or(&json!("custom")),"builtinId":p.settings.get("builtinId"),
-        "models":p.models.iter().map(model_json).collect::<Vec<_>>(),"enabled":p.enabled,"supportsWebSearch":p.supports_web_search,
+        "models":p.models.iter().map(|m| {
+            let mut model = model_json(m);
+            model["api"] = json!(crate::native_engine::provider_manager::saved_api(p, m.api.as_deref()));
+            model
+        }).collect::<Vec<_>>(),"enabled":p.enabled,"supportsWebSearch":p.supports_web_search,
         "webSearchStrategy":p.web_search_strategy,"webSearchTestedAt":p.web_search_tested_at,"webSearchTestReason":p.web_search_test_reason})
 }
 fn token_limit(value: Option<&Value>) -> Result<Option<u32>, String> {
@@ -297,64 +332,65 @@ fn parse_provider(v: Value, old: Option<&ProviderConfig>) -> Result<ProviderConf
     } else if p.provider_type != "harness" {
         return Err("API URL is required".into());
     }
-    if let Some(models) = v.get("models") {
-        p.models = parse_models(models, &p.models)?;
-    }
-    if p.provider_type != "harness" {
-        let selected_protocol = v
-            .get("protocol")
+    let chosen = |value: &Value, key: &str| {
+        value
+            .get(key)
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or_else(|| {
-                v.get("api")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-            .map(str::to_string);
-        if let Some(protocol) = selected_protocol {
-            if ![
-                "openai-responses",
-                "openai-codex-responses",
-                "azure-openai-responses",
-                "openai-completions",
-                "mistral-conversations",
-                "anthropic-messages",
-                "google-generative-ai",
-                "google-vertex",
-            ]
-            .contains(&protocol.as_str())
-            {
-                return Err("Unsupported protocol".into());
-            }
-            for model in &mut p.models {
+            .map(str::to_string)
+    };
+    let mut own_protocol = std::collections::HashSet::new();
+    if let Some(models) = v.get("models") {
+        p.models = parse_models(models, &p.models)?;
+        own_protocol.extend(
+            models
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|model| chosen(model, "api").is_some())
+                .filter_map(|model| chosen(model, "id")),
+        );
+    }
+    let builtin = p.provider_type == "harness";
+    if let Some(protocol) = chosen(&v, "protocol")
+        .or_else(|| chosen(&v, "api"))
+        .filter(|_| !builtin)
+    {
+        if !PROTOCOLS.contains(&protocol.as_str()) {
+            return Err("Unsupported protocol".into());
+        }
+        // The provider's protocol is for the models that name none themselves.
+        for model in &mut p.models {
+            if !own_protocol.contains(&model.id) {
                 model.api = Some(protocol.clone());
             }
-            match protocol.as_str() {
-                "openai-responses" | "openai-codex-responses" | "azure-openai-responses" => {
-                    let builtin = if p.base_url.contains("opencode.ai/inference/")
-                        && !p.base_url.contains("opencode.ai/inference/go/")
-                    {
-                        "opencode"
-                    } else if p.base_url.contains("opencode.ai") {
-                        "opencode-go"
-                    } else {
-                        "openai"
-                    };
-                    p.settings.insert("builtinId".into(), json!(builtin));
-                }
-                "google-generative-ai" | "google-vertex" => {
-                    p.settings.insert("builtinId".into(), json!("google"));
-                }
-                "mistral-conversations" => {
-                    p.settings.insert("builtinId".into(), json!("mistral"));
-                }
-                _ => {
-                    p.settings.remove("builtinId");
-                }
-            }
         }
+        let mut used: Vec<&str> = p.models.iter().filter_map(|m| m.api.as_deref()).collect();
+        if used.is_empty() {
+            used.push(&protocol);
+        }
+        used.sort_unstable();
+        used.dedup();
+        if used.len() > 1 {
+            p.provider_type = "openai".into();
+        }
+        match custom_transport(&p.base_url, &used) {
+            Some(entry) => p.settings.insert("builtinId".into(), json!(entry)),
+            None => p.settings.remove("builtinId"),
+        };
+    }
+    if p.models.iter().any(|m| {
+        own_protocol.contains(&m.id)
+            && m.api.as_deref().is_some_and(|api| {
+                !PROTOCOLS.contains(&api) && !(builtin && api == "bedrock-converse-stream")
+            })
+    }) {
+        return Err("Unsupported protocol".into());
+    }
+    if builtin && !own_protocol.is_empty() {
+        // The editor shows and sends every model's protocol, so these are choices.
+        p.settings.insert("protocolChosen".into(), json!(true));
     }
     Ok(p)
 }
@@ -751,6 +787,76 @@ mod provider_configuration_tests {
         assert!(value.get("thinkingLevelMap").is_none());
         assert!(parse_models(&json!([{"id":"m", "thinkingLevelMap":{"high":1}}]), &[]).is_err());
     }
+    #[test]
+    fn each_model_keeps_its_own_protocol_and_the_transport_follows() {
+        let parse = |models: Value, protocol: &str| {
+            parse_provider(
+                json!({"id":"gw","name":"GW","format":"openai","baseUrl":"https://gateway.example/v1",
+                    "protocol":protocol,"models":models}),
+                None,
+            )
+        };
+        let mixed = parse(
+            json!([{"id":"a","api":"openai-responses"},{"id":"b","api":"anthropic-messages"},{"id":"c"}]),
+            "openai-completions",
+        )
+        .unwrap();
+        let apis: Vec<_> = mixed
+            .models
+            .iter()
+            .map(|m| m.api.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            apis,
+            [
+                "openai-responses",
+                "anthropic-messages",
+                "openai-completions"
+            ]
+        );
+        assert_eq!(mixed.settings["builtinId"], "openai");
+
+        let chat = parse(
+            json!([{"id":"a","api":"openai-completions"}]),
+            "openai-completions",
+        )
+        .unwrap();
+        assert!(!chat.settings.contains_key("builtinId"));
+        // Without per-model choices the provider's protocol applies to all of them.
+        let all = parse_provider(json!({"protocol":"openai-responses"}), Some(&chat)).unwrap();
+        assert_eq!(all.models[0].api.as_deref(), Some("openai-responses"));
+        assert!(parse(json!([{"id":"a","api":"unknown"}]), "openai-completions").is_err());
+        assert!(parse(json!([{"id":"a"}]), "bedrock-converse-stream").is_err());
+    }
+
+    #[test]
+    fn a_built_in_provider_shows_the_protocol_in_use_and_keeps_a_chosen_one() {
+        // Saved from an older catalog, before a protocol could be chosen.
+        let old: ProviderConfig = serde_json::from_value(json!({"id":"deepseek","name":"DeepSeek",
+            "provider_type":"harness","api_key":null,"base_url":"https://api.deepseek.com","enabled":true,
+            "is_default":true,"settings":{"category":"builtin","builtinId":"deepseek"},
+            "supports_web_search":false,"models":[{"id":"deepseek-flash","name":"Flash","enabled":true,
+                "supports_tools":true,"supports_streaming":true,"api":"openai-completions"}]}))
+        .unwrap();
+        let shown = provider_json(&old);
+        assert_eq!(shown["protocol"], "openai-responses");
+        assert_eq!(shown["models"][0]["api"], "openai-responses");
+
+        let mut edited = shown;
+        edited["models"][0]["api"] = json!("openai-completions");
+        let saved = parse_provider(edited, Some(&old)).unwrap();
+        assert_eq!(
+            provider_json(&saved)["models"][0]["api"],
+            "openai-completions"
+        );
+        assert_eq!(
+            crate::runtime::provider_from_config(&saved).models[0]
+                .api
+                .as_deref(),
+            Some("openai-completions")
+        );
+    }
+
     #[test]
     fn provider_discovery_keeps_metadata_and_missing_fields_distinct() {
         let bare = discovered_model(&json!({"id":"gpt-4o"})).unwrap();

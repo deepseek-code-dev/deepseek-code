@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { loginEnabled } from './utils/login';
+import { pageBefore } from './utils/pageBefore';
 import { HashRouter, Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { BellRing, ArrowLeft, ArrowRight, ZoomIn } from 'lucide-react';
 import Modal from './components/ui/Modal';
@@ -164,12 +165,20 @@ const Layout = () => {
   const canGoBack = navIndex > 0;
   const canGoForward = navIndex < navHistory.length - 1;
 
-  const handleNavBack = () => {
-    if (!canGoBack) return;
+  const goBackTo = (newIndex: number) => {
     isNavAction.current = true;
-    const newIndex = navIndex - 1;
     setNavIndex(newIndex);
     navigate(navHistory[newIndex]);
+  };
+  const handleNavBack = () => {
+    if (canGoBack) goBackTo(navIndex - 1);
+  };
+
+  // Phones have no page list beside the page: go to the page before this one, or home.
+  const leavePage = () => {
+    const previous = pageBefore(navHistory, navIndex);
+    if (previous >= 0) goBackTo(previous);
+    else navigate('/');
   };
 
   const handleNavForward = () => {
@@ -372,7 +381,7 @@ const Layout = () => {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
-  const titleButtonClass = 'flex items-center justify-center rounded-md p-1.5 text-deepseek-textSecondary transition-colors hover:bg-deepseek-hover hover:text-deepseek-text disabled:pointer-events-none disabled:text-deepseek-navDisabled';
+  const titleButtonClass = `${narrowScreen ? 'h-11 w-11' : 'p-1.5'} ` + 'flex items-center justify-center rounded-md text-deepseek-textSecondary transition-colors hover:bg-deepseek-hover hover:text-deepseek-text disabled:pointer-events-none disabled:text-deepseek-navDisabled';
 
   if (needsGitBash) {
     return <WindowFrame><GitBashRequiredModal onResolved={() => setNeedsGitBash(false)} /></WindowFrame>;
@@ -399,6 +408,9 @@ const Layout = () => {
       <Tooltip position="bottom" content={isSidebarCollapsed ? t('shell.expandSidebar') : t('shell.collapseSidebar')}>
         <button type="button" aria-label={isSidebarCollapsed ? t('shell.expandSidebar') : t('shell.collapseSidebar')} aria-expanded={!isSidebarCollapsed} onClick={() => setIsSidebarCollapsed(!isSidebarCollapsed)} className={titleButtonClass}><IconSidebarToggle size={20} className="dark:invert opacity-80" /></button>
       </Tooltip>
+      {narrowScreen && !/^\/($|chat\/)/.test(location.pathname) && (
+        <button type="button" aria-label={t('shell.back')} onClick={leavePage} className={titleButtonClass}><ArrowLeft size={20} strokeWidth={1.75} /></button>
+      )}
       {!narrowScreen && <>
         {sidebarHeader && <WindowDragRegion />}
         <Tooltip position="bottom" content={t('shell.back')}><button type="button" aria-label={t('shell.back')} disabled={!canGoBack} onClick={handleNavBack} className={titleButtonClass}><ArrowLeft size={16} strokeWidth={1.75} /></button></Tooltip>

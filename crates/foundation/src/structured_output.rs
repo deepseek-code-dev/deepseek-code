@@ -48,6 +48,16 @@ pub fn append_openai_instruction(body: &mut Value, schema: &Value) {
     }
 }
 
+/// Appends the schema instruction to the `instructions` of a Responses body.
+pub fn append_responses_instruction(body: &mut Value, schema: &Value) {
+    let text = prompt_instruction(schema);
+    body["instructions"] = match body["instructions"].as_str() {
+        Some(system) if !system.is_empty() => format!("{system}\n\n{text}"),
+        _ => text,
+    }
+    .into();
+}
+
 /// Removes surrounding whitespace and one enclosing Markdown code fence, which
 /// prompt-guided models still add occasionally.
 pub fn strip_code_fence(text: &str) -> &str {
@@ -165,6 +175,17 @@ mod tests {
         append_openai_instruction(&mut bare, &schema);
         assert_eq!(bare["messages"][0]["role"], "system");
         assert_eq!(bare["messages"].as_array().unwrap().len(), 2);
+
+        for system in [json!({"instructions":"base"}), json!({})] {
+            let mut responses = system.clone();
+            append_responses_instruction(&mut responses, &schema);
+            let text = responses["instructions"].as_str().unwrap();
+            assert_eq!(
+                text.starts_with("base\n\n"),
+                system["instructions"] == "base"
+            );
+            assert!(text.contains("<json_schema>"));
+        }
     }
     #[test]
     fn local_refs_work_and_remote_refs_or_invalid_schema_fail() {

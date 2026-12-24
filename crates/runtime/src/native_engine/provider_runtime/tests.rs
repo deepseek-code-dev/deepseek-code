@@ -2697,6 +2697,46 @@ fn native_compaction_resolves_the_main_catalog_endpoint_and_excludes_aliases() {
 }
 
 #[test]
+fn deepseeks_platform_serves_each_protocol_at_its_own_path() {
+    let base = "https://api.deepseek.com";
+    for (configured, protocol, url) in [
+        (
+            base,
+            "openai-responses",
+            "https://api.deepseek.com/responses",
+        ),
+        (
+            base,
+            "openai-completions",
+            "https://api.deepseek.com/chat/completions",
+        ),
+        (
+            base,
+            "anthropic-messages",
+            "https://api.deepseek.com/anthropic/v1/messages",
+        ),
+        (
+            "https://api.deepseek.com/v1",
+            "anthropic-messages",
+            "https://api.deepseek.com/anthropic/v1/messages",
+        ),
+        (
+            "https://api.deepseek.com/anthropic",
+            "anthropic-messages",
+            "https://api.deepseek.com/anthropic/v1/messages",
+        ),
+    ] {
+        let p = provider("deepseek", protocol, configured);
+        assert_eq!(
+            resolve_endpoint(&p, protocol, protocol, "key").unwrap().0,
+            url
+        );
+    }
+    let responses = provider("deepseek", "openai-responses", base);
+    assert!(!crate::services::compaction::native::supports(&responses));
+}
+
+#[test]
 fn codex_responses_moves_instructions_to_developer_input_and_supports_proxy_token() {
     let custom_codex = provider(
         "openai",

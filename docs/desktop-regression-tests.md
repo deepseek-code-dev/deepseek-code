@@ -72,7 +72,7 @@ Vite 默认只绑定 `127.0.0.1`。需要从另一台机器打开界面时，用
 2. 编译：`cargo check --locked -p deepseek-code-desktop --lib --target aarch64-apple-ios`；`npx tauri ios build --debug --target aarch64-sim --ci`。
 3. 在模拟器安装并启动，用本地模拟模型新建项目对话，批准后依次运行：带管道、循环、函数和 `$(...)` 的脚本；`while :; do echo y; done | head -n 2`（应用不能退出）；`curl` 访问 Mac 上的本地服务；`sed -i` 修改文件并 `rm -r` 目录（结果末尾列出改动的文件）；`git status` 和 `/bin/ls`（报错，应用继续运行）。
 4. 再安装一次同一个应用：系统会更换应用目录，原项目仍在且可以继续对话。自动检查：`cargo test --locked -p deepseek-code-runtime --lib -- container::`。
-5. 在带刘海的机型上看首页、展开的侧边栏和设置页：标题栏完整显示在状态栏下方，左上角的菜单按钮能点开侧边栏，底部内容不被主屏幕横条遮挡。
+5. 在带刘海的机型上看首页、展开的侧边栏和设置页：标题栏完整显示在状态栏下方，左上角的菜单按钮能点开侧边栏，底部内容不被主屏幕横条遮挡。首页和对话以外的页面在菜单按钮旁有返回按钮：进入设置并切换几个标签后点一次，回到进入设置前的页面。
 6. 真机另需签名。系统的后台限制、键盘和安全区只能在真机上确认。
 
 ### 界面外观
@@ -367,9 +367,17 @@ npm run test:run -- src/components/ToolPermissionPrompt.test.tsx
 
 本机（macOS）只执行了 core/CLI 自动化；Desktop WebView、Windows 与真实 Tauri 窗口的上述步骤尚未在本轮验证。
 
+## 供应商与模型
+
+自动检查：`npx vitest run src/__tests__/ProviderSettings.test.tsx src/__tests__/ModelSettings.test.tsx src/utils/providerProtocol.test.ts`，`cargo test --locked -p deepseek-code-server --lib -- provider`。
+
+1. 设置里“供应商”在“模型”上方。供应商页的字段顺序与 CLI 的 `/provider` 一致：名称、API、协议、地址、密钥。模型页列出全部已启用的模型，点一项跳到它在供应商页的配置。
+2. 内置 DeepSeek 默认 OpenAI Responses。把供应商改成 Chat Completions，保存后重开仍是 Chat Completions，请求发往 `/chat/completions`。
+3. 只改一个模型的 API：其他模型不变，供应商处列出两种协议；用两个模型各发一条消息，请求分别使用各自的协议。
+
 ## models.dev 第三方供应商目录
 
-1. 在隔离数据目录启动 Desktop，打开设置 → 模型 → 加号。内置供应商选择框下方的“已知第三方供应商”默认收起，此时不请求目录。展开时检查加载提示；每行显示名称、协议、主机、模型数，不应出现与内置或已保存供应商同 ID 或同主机的条目。
+1. 在隔离数据目录启动 Desktop，打开设置 → 供应商 → 加号。内置供应商选择框下方的“已知第三方供应商”默认收起，此时不请求目录。展开时检查加载提示；每行显示名称、协议、主机、模型数，不应出现与内置或已保存供应商同 ID 或同主机的条目。
 2. 每页最多 8 项。用上一页、下一页及列表获得焦点时的 ←/→ 翻页，核对页码和首尾按钮；在非首页按名称、ID 或主机搜索，检查回到第一页、无匹配提示、清空后恢复全部结果。搜索框中的左右键只移动光标。
 3. 选择一项，确认进入自定义表单，名称、URL、API/协议、上下文、最大输出和图片输入均来自目录。密钥为空，有环境变量名时只显示提示。取消不新增；重新选择、填入测试密钥并保存，重开设置确认模型参数保留，目录不再列出该供应商。
 4. 在过期缓存且无法联网时展开，检查显示缓存日期；在没有缓存且无法联网时检查错误和“重试”。恢复网络后重试应显示列表。至少验证中英文布局。
