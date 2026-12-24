@@ -93,7 +93,9 @@ Bash（含 PowerShell）与 TaskGet 的 stdout 和 stderr 合计达到 12,000 �
 
 `dcl config set no_subprocess true` 让 dcl 和 Desktop 不再启动其他程序，重启后生效；环境变量 `DEEPSEEK_CODE_NO_SUBPROCESS=1`（或 `0`）优先于该设置。iOS 不允许应用启动子进程，所以固定打开。
 
-打开后，Bash、Python、Node、GitHub、SSH、LSP、worktree 等需要程序的工具和自定义命令工具不再提供给模型，stdio MCP 服务不启动，Hook 命令、终端和 Git 功能不可用；Desktop 隐藏终端和 Git 栏。对话、读写和搜索文件、网页工具和远程 MCP 照常使用；ToolScript 改在当前进程内运行，等脚本结束才返回，不支持后台运行。仍然走到启动程序的地方时返回 `Starting programs is turned off (no_subprocess)`。
+打开后，Python、Node、GitHub、SSH、LSP、worktree 等需要程序的工具和自定义命令工具不再提供给模型，stdio MCP 服务不启动，Hook 命令、终端和 Git 功能不可用；Desktop 隐藏终端和 Git 栏。对话、读写和搜索文件、网页工具和远程 MCP 照常使用；ToolScript 改在当前进程内运行，等脚本结束才返回，不支持后台运行。仍然走到启动程序的地方时返回 `Starting programs is turned off (no_subprocess)`。
+
+Bash 仍然可用，由内置 shell 在当前进程内执行：管道、重定向、循环、函数等语法照常，另有 `cat`、`ls`、`cp`、`mv`、`rm`、`find`、`sort`、`grep`、`sed`、`curl`、`date` 等常用命令和 `rg`、`dc-*` 命令。没有 Git、解释器、编译器和包管理器；PTY、`detach` 和其他 shell 会被拒绝，命令不支持某个选项时会直接说明。
 
 dcl 自己的会话进程，以及用户在终端里主动使用的外部编辑器和系统剪贴板不受影响。
 

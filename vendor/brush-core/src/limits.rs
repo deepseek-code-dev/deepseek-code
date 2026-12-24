@@ -21,6 +21,8 @@ static LIMITS: OnceLock<Limits> = OnceLock::new();
 
 impl Limits {
     const MIB: u64 = 1024 * 1024;
+    /// What a live shell takes, nearly all of it stack. Unoptimized code needs more.
+    const SHELL: u64 = if cfg!(debug_assertions) { 5 } else { 2 } * Self::MIB;
     const LARGEST: Self = Self {
         value: 128 * 1024 * 1024,
         elements: 4_000_000,
@@ -41,7 +43,8 @@ impl Limits {
         Self {
             value: share(16, 1024 * 1024, Self::LARGEST.value),
             elements: share(512, 50_000, Self::LARGEST.elements),
-            shells: share(2 * Self::MIB, 32, shells),
+            // Together they may take a quarter of the memory.
+            shells: share(4 * Self::SHELL, 32, shells),
         }
     }
 
@@ -150,9 +153,9 @@ mod tests {
     fn small_devices_get_smaller_limits() {
         let router = Limits::for_memory(128 * Limits::MIB);
         assert_eq!(router.value, 8 * 1024 * 1024);
-        assert_eq!((router.elements, router.shells), (262_144, 64));
+        assert_eq!((router.elements, router.shells), (262_144, 32));
         #[cfg(target_pointer_width = "64")]
-        assert_eq!(Limits::for_memory(8192 * Limits::MIB), Limits::LARGEST);
+        assert_eq!(Limits::for_memory(65_536 * Limits::MIB), Limits::LARGEST);
         assert!(Limits::for_memory(0).value > 0);
     }
 

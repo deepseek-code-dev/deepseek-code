@@ -195,6 +195,8 @@ fn reviewed_self_lookup(file: &str, function: &str) -> bool {
             | ("script_workflow.rs", "workflow_child_command")
             | ("toolscript_job.rs", "start_bound_job")
             | ("request_identity.rs", "build")
+            // Only the name, to tell which program runs the channels.
+            | ("im_runtime.rs", "initialize")
             | ("checks.rs", "current")
             | ("pty_gate.rs", "gate_command")
             | ("pty_supervisor.rs", "supervisor_command")
