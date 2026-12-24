@@ -6,6 +6,7 @@ use super::{
     protocol::{Call, Event, Request, Work, READY},
     Project,
 };
+use crate::hidden_window::HideWindow as _;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::Engine as _;
 use serde::Deserialize;
@@ -563,6 +564,7 @@ impl Drop for Copying {
 /// third smaller than gzip. False when that is not possible.
 fn pack_xz(path: &Path, to: &Path, wanted: impl Fn() -> std::io::Result<()>) -> Result<bool> {
     let Ok(mut child) = std::process::Command::new("xz")
+        .hide_window()
         .args(["-6", "-T0", "--memlimit-compress=40%", "-c"])
         .stdin(std::fs::File::open(path)?)
         .stdout(std::fs::File::create(to)?)
@@ -642,11 +644,8 @@ async fn upload(
         local_platform(),
         env!("CARGO_PKG_VERSION")
     );
-    let program = if binary.path.starts_with("/proc") {
-        std::env::current_exe().unwrap_or_else(|_| binary.path.clone())
-    } else {
-        binary.path.clone()
-    };
+    // The link to the running file says where that file is.
+    let program = binary.path.canonicalize().unwrap_or_else(|_| binary.path.clone());
     let _copying = Copying;
     *lock(&PLAN) = Some(CopyPlan {
         program,

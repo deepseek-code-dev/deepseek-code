@@ -14,7 +14,11 @@ fn sync_bash_without_runtime() {
     assert!(output["stdout"].as_str().unwrap().contains("runtime-ok"));
 }
 
+/// `cua_js` keeps one session per process, and a reset would end the other test's.
+static SESSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn worker_tools() {
+    let _session = SESSION.lock().await;
     let cwd = tempfile::tempdir().unwrap();
     let cwd = cwd.path().to_str().unwrap();
     let input = json!({"code": "var n = 6 * 7; nodeRepl.write(String(n)); return n;"});
