@@ -26,7 +26,7 @@ impl Continuation {
 #[derive(Debug, Parser)]
 #[command(
     name = "dcl",
-    version,
+    version = crate::VERSION,
     args_override_self = true,
     disable_help_subcommand = true,
     about = "DeepSeek Code — standalone CLI using the Desktop engine",

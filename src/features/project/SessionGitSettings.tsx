@@ -43,7 +43,9 @@ export default function SessionGitSettings({ projectId, disabled, onChange, init
   useEffect(() => {
     let cancelled = false;
     const previous = initial.current?.projectId === projectId ? initial.current : undefined;
-    setRepository(null); setError(''); setBranch(''); setWorktree(false);
+    // A refresh keeps what is shown until the answer arrives.
+    if (!previous) { setRepository(null); setBranch(''); setWorktree(false); }
+    setError('');
     onChange({ ...previous, projectId, ready: false });
     getProjectBranches(projectId).then(result => {
       if (cancelled) return;
@@ -65,14 +67,16 @@ export default function SessionGitSettings({ projectId, disabled, onChange, init
     onChange(initial.current);
   };
 
+  // A folder without Git has no branches or worktrees to choose.
+  if (!repository?.is_repository && !error) return null;
   return <div ref={menuRef} className="relative flex h-7 items-center gap-3 px-2 text-[13px]" aria-label={t('sessionGit.settings')}>
-    <button type="button" aria-label={t('sessionGit.branch')} aria-haspopup="listbox" aria-expanded={open} disabled={disabled || (!repository?.is_repository && !error)}
+    <button type="button" aria-label={t('sessionGit.branch')} aria-haspopup="listbox" aria-expanded={open} disabled={disabled}
       onClick={() => { setOpen(!open); setSearch(''); }} title={error || t('sessionGit.branchHint')} className="flex max-w-48 items-center gap-1.5 disabled:opacity-50">
-      <GitBranch size={15} /><span className="truncate">{branch || (error ? t('sessionGit.refresh') : !repository ? '…' : !repository.is_repository ? t('sessionGit.notRepository') : repository.current_branch || 'HEAD')}</span>
+      <GitBranch size={15} /><span className="truncate">{branch || (error ? t('sessionGit.refresh') : repository?.current_branch || 'HEAD')}</span>
     </button>
-    <label className="flex items-center gap-1 cursor-pointer text-deepseek-textSecondary" title={t('sessionGit.worktreeHint')}>
-      <input aria-label={t('sessionGit.worktree')} type="checkbox" checked={worktree} disabled={disabled || !repository?.is_repository || !repository.branches.length} onChange={event => update(branch, event.target.checked)} className="h-3.5 w-3.5 accent-deepseek-accent" />worktree
-    </label>
+    {repository?.is_repository && <label className="flex items-center gap-1 cursor-pointer text-deepseek-textSecondary" title={t('sessionGit.worktreeHint')}>
+      <input aria-label={t('sessionGit.worktree')} type="checkbox" checked={worktree} disabled={disabled || !repository.branches.length} onChange={event => update(branch, event.target.checked)} className="h-3.5 w-3.5 accent-deepseek-accent" />worktree
+    </label>}
     {open && <div className="absolute bottom-full left-0 z-50 mb-2 w-64 rounded-xl border border-deepseek-border bg-deepseek-input p-1.5 shadow-xl">
       <div role="listbox" aria-label={t('sessionGit.branch')} className="max-h-52 overflow-y-auto">
         {repository?.branches.filter(name => name.toLowerCase().includes(search.toLowerCase())).map(name => <button type="button" role="option" aria-selected={name === branch} key={name} onClick={() => { update(name, worktree); setOpen(false); }} className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-deepseek-hover"><span className="truncate">{name}</span>{name === branch && <Check size={13} className="text-deepseek-accent" />}</button>)}

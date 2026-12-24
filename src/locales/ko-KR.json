@@ -840,7 +840,6 @@
     "worktree": "worktree 사용",
     "refresh": "브랜치 새로 고침",
     "loading": "브랜치 로딩 중…",
-    "notRepository": "Git 저장소가 아닙니다",
     "currentHead": "현재 HEAD(분리됨)",
     "unavailable": "여기서 세션을 시작할 수 있습니다. 브랜치와 worktree에는 Git 저장소가 필요합니다.",
     "branchHint": "프로젝트의 첫 번째 폴더에 적용됩니다. 메시지를 보내면 이 폴더가 선택한 로컬 브랜치로 전환됩니다.",

@@ -840,7 +840,6 @@
     "worktree": "Dùng worktree",
     "refresh": "Làm mới nhánh",
     "loading": "Đang tải nhánh…",
-    "notRepository": "Không phải kho Git",
     "currentHead": "HEAD hiện tại (tách rời)",
     "unavailable": "Bạn có thể bắt đầu phiên tại đây. Nhánh và worktree cần có kho Git.",
     "branchHint": "Áp dụng cho thư mục đầu tiên của dự án. Khi gửi, thư mục này chuyển sang nhánh cục bộ đã chọn.",

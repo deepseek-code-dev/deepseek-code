@@ -840,7 +840,6 @@
     "worktree": "Gunakan worktree",
     "refresh": "Segarkan cabang",
     "loading": "Memuat cabang…",
-    "notRepository": "Bukan repositori Git",
     "currentHead": "HEAD saat ini (terlepas)",
     "unavailable": "Anda dapat memulai sesi di sini. Cabang dan worktree memerlukan repositori Git.",
     "branchHint": "Berlaku untuk folder pertama proyek. Saat mengirim, folder ini beralih ke cabang lokal yang dipilih.",

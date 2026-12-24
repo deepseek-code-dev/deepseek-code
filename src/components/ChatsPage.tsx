@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import PageTitle from './PageTitle';
 import { useNavigate } from 'react-router-dom';
 import { createPortal } from 'react-dom';
 import { Search, Plus, MoreHorizontal, Pencil, Trash2, X, Minus, Check, FolderInput, MessageSquare } from 'lucide-react';
@@ -169,7 +170,7 @@ const ChatsPage = () => {
     <div className="flex-1 h-full bg-deepseek-bg overflow-y-auto">
       <div className="max-w-[800px] mx-auto px-4 py-8 md:px-8 md:py-12">
         <div className="flex items-center justify-between mb-6">
-          <h1 className="page-title">{t('chatsPage.title')}</h1>
+          <PageTitle>{t('chatsPage.title')}</PageTitle>
           <button onClick={() => navigate('/')} className="btn btn-primary">
             <Plus size={15} strokeWidth={2.25} />
             {t('chatsPage.newChat')}

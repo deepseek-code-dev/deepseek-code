@@ -67,8 +67,19 @@ pub(super) fn can_serve() -> bool {
     CAN_SERVE.load(Ordering::Relaxed)
 }
 
+static SOURCE: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+
+/// Stands for the source this program was built from, when that is known.
+pub(super) fn source() -> Option<&'static str> {
+    SOURCE.get().copied()
+}
+
 /// Handles `dcl remote-agent [--serve]` before the CLI parses its arguments.
-pub fn run_from_args() -> Option<std::process::ExitCode> {
+/// `source` is equal for two builds exactly when their source is.
+pub fn run_from_args(source: Option<&'static str>) -> Option<std::process::ExitCode> {
+    if let Some(source) = source {
+        let _ = SOURCE.set(source);
+    }
     CAN_SERVE.store(true, Ordering::Relaxed);
     let mut args = std::env::args_os().skip(1);
     if args.next()? != "remote-agent" {

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import PageTitle from './PageTitle';
 import { useNavigate } from 'react-router-dom';
 import { ArrowLeft, Plus, Trash2, Play, Sparkles, Monitor, Smartphone, FileText, Video, Palette, Zap, Eye, RotateCcw, Loader2, Send, X, Grid3X3 } from 'lucide-react';
 import { previewService, skillService, type SkillInfo } from '../services/previewService';
@@ -412,7 +413,7 @@ const DesignPage = () => {
 
         <div className="mb-5 flex flex-wrap items-end justify-between gap-3">
           <div className="min-w-0">
-            <h1 className="page-title">{t('designPage.title')}</h1>
+            <PageTitle>{t('designPage.title')}</PageTitle>
             <p className="page-subtitle mt-1">{t('designPage.subtitle')}</p>
           </div>
           <div className="flex items-center gap-2">

@@ -1,4 +1,5 @@
 import { getErrorMessage } from '../utils/errorHelpers';
+import PageTitle from './PageTitle';
 import ServerAccountPanel from '../features/accounts/ServerAccountPanel';
 import { serverAccount } from '../services/bridgeConnection';
 import { loginEnabled } from '../utils/login';
@@ -314,7 +315,7 @@ const SettingsPage = ({ onCreateWithDeepSeek }: { onCreateWithDeepSeek?: () => v
             <ArrowLeft size={14} />
             <span>{t('common.back')}</span>
           </button>
-          <h1 className="mb-3 px-2 text-[22px] font-semibold tracking-[-0.01em] text-deepseek-text md:text-[18px]">{t('settings.title')}</h1>
+          <PageTitle className="mb-3 px-2 text-[22px] font-semibold tracking-[-0.01em] text-deepseek-text md:text-[18px]">{t('settings.title')}</PageTitle>
           {navItems.filter(item => item.visible).map(item => (
             <button key={item.id} onClick={() => { setOpenModel(undefined); openTab(item.id); }} aria-current={!listing && tab === item.id ? 'page' : undefined}
               className={`flex shrink-0 items-center rounded-md px-2 text-left transition-colors ${narrow ? 'h-12 gap-3 text-[16px]' : 'h-8 gap-2.5 whitespace-nowrap text-[13px]'} ${!listing && tab === item.id ? 'bg-deepseek-btnHover font-medium text-deepseek-text' : 'text-deepseek-navActive hover:bg-deepseek-hover hover:text-deepseek-text'}`}>
@@ -326,7 +327,7 @@ const SettingsPage = ({ onCreateWithDeepSeek }: { onCreateWithDeepSeek?: () => v
         {/* Right Content Area */}
         {!listing && <div className={`flex-1 min-w-0 ${tab === 'customize' ? 'overflow-hidden' : 'overflow-y-auto'}`}>
           {tab === 'customize' ? <CustomizePage embedded onCreateWithDeepSeek={onCreateWithDeepSeek} /> : <div className="mx-auto max-w-[800px] px-4 pt-6 pb-24 md:px-8 md:pt-8">
-            {activeNav && tab !== 'tasks' && tab !== 'im' && <div className="mb-6"><h2 className="page-title">{activeNav.label}</h2></div>}
+            {activeNav && tab !== 'tasks' && tab !== 'im' && <div className="mb-6 empty:mb-0"><PageTitle as="h2">{activeNav.label}</PageTitle></div>}
             {tab === 'im' && <IMIntegrationPanel onClose={() => narrow ? navigate('/settings') : setTab('general')} />}
             {tab === 'computerUse' && <ComputerUsePermissionCard />}
             {tab === 'general' && renderGeneral()}

@@ -41,6 +41,7 @@ import { useUIStore } from './stores';
 import { useI18n } from './hooks/useI18n';
 import { useNarrowScreen } from './hooks/useNarrowScreen';
 import RightPanelSlot from './features/rightSidebar/RightPanelSlot';
+import { TitleBarSlot } from './components/PageTitle';
 import RightSidebarToggle from './features/rightSidebar/RightSidebarToggle';
 import { useRightSidebarController } from './features/rightSidebar/useRightSidebarController';
 import { isRightSidebarRoute } from './stores/useRightSidebarStore';
@@ -330,6 +331,7 @@ const Layout = () => {
   }, [setIsSidebarCollapsed]);
 
   const rightSidebarAllowed = !showUpgrade && isRightSidebarRoute(location.pathname);
+  const [titleSlot, setTitleSlot] = useState<HTMLDivElement | null>(null);
   const [tabHost, setTabHost] = useState<HTMLDivElement | null>(null);
   const rightSidebar = useRightSidebarController({
     allowed: rightSidebarAllowed,
@@ -452,9 +454,10 @@ const Layout = () => {
             </div>}
           >
             {!sidebarHeader && navigation}
+            {narrowScreen && !(isChatMode && rightSidebarAllowed) && <div ref={setTitleSlot} className="pointer-events-none absolute inset-x-24 top-0 flex h-11 items-center justify-center gap-2" />}
           </AppTitleBar>
           <div className={`flex-1 flex overflow-hidden relative bg-deepseek-bg border-deepseek-border ${narrowScreen ? '' : 'mb-2 mr-2 rounded-xl border shadow-xs'}`} ref={contentContainerRef}>
-            <div className={`flex-1 flex-col h-full min-w-0 ${rightSidebar.fullView ? 'hidden' : 'flex'}`}>
+            <div className={`flex-1 flex-col h-full min-w-0 ${rightSidebar.fullView ? 'hidden' : 'flex'}`}><TitleBarSlot.Provider value={titleSlot}>
               <SearchStartupReminder />
               {showUpgrade ? (
                 <UpgradePlan onClose={() => setShowUpgrade(false)} />
@@ -482,7 +485,7 @@ const Layout = () => {
               ) : (
                 <MainContent onNewChat={refreshSidebar} resetKey={newChatKey} onOpenDocument={handleOpenDocument} onArtifactsUpdate={handleArtifactsUpdate} onOpenArtifacts={handleOpenArtifacts} onTitleChange={handleTitleChange} onChatModeChange={handleChatModeChange} />
               )}
-            </div>
+            </TitleBarSlot.Provider></div>
             <RightPanelSlot
               containerRef={contentContainerRef}
               documentPanelDoc={documentPanelDoc}

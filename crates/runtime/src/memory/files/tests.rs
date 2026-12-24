@@ -644,6 +644,29 @@ fn hardlinks_are_never_read_modified_or_deleted_by_the_store() {
     assert_eq!(fs::read(outside).unwrap(), bytes);
 }
 
+/// An app on a phone may pass through the directories above its own, but not
+/// read them.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_root_below_unreadable_directories_opens_and_still_rejects_a_later_link() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let temp = tempfile::tempdir().unwrap();
+    let above = temp.path().canonicalize().unwrap().join("above");
+    let app = above.join("app");
+    fs::create_dir_all(&app).unwrap();
+    fs::set_permissions(&above, fs::Permissions::from_mode(0o311)).unwrap();
+    let root = safe_dir::SafeDir::root(&app).unwrap();
+    root.child("notes")
+        .unwrap()
+        .create("a.md", b"text")
+        .unwrap();
+    assert_eq!(fs::read(app.join("notes/a.md")).unwrap(), b"text");
+    fs::rename(&above, temp.path().join("moved")).unwrap();
+    symlink(temp.path().join("moved"), &above).unwrap();
+    assert!(root.verify().is_err());
+    fs::set_permissions(temp.path().join("moved"), fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn symlink_files_and_directory_swaps_never_follow_outside_targets() {

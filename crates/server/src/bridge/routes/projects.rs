@@ -16,7 +16,8 @@ type ApiResult = Result<Json<Value>, ApiError>;
 fn invalid(error: impl std::fmt::Display) -> ApiError {
     (
         StatusCode::BAD_REQUEST,
-        Json(json!({"error": error.to_string()})),
+        // The alternate form of an anyhow error names its cause too.
+        Json(json!({"error": format!("{error:#}")})),
     )
 }
 

@@ -455,6 +455,34 @@ fn a_phone_without_projects_gets_one_trusted_project_once() -> anyhow::Result<()
 }
 
 #[test]
+fn a_phone_trusts_its_own_untrusted_project_but_no_other() -> anyhow::Result<()> {
+    use deepseek_code_core::db::session_store::{ProjectEdit, Projects as _};
+    crate::config::OrchestrationConfig::init_global()?;
+    let (app, other) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let bridge = super::BridgeServer::open_mobile(app.path().to_owned())?;
+    let project = bridge.db_manager.projects()?.remove(0);
+    let own = project.folders[0].path.clone();
+    // A folder that is added again is no longer trusted.
+    let select = |bridge: &super::BridgeServer, folder: String| {
+        let edit = ProjectEdit {
+            folders: Some(vec![folder]),
+            ..Default::default()
+        };
+        bridge.db_manager.edit_project(&project.id, &edit)
+    };
+    let foreign = select(&bridge, other.path().to_string_lossy().into_owned())?;
+    assert!(!foreign.folders[0].trusted);
+    drop(bridge);
+    let bridge = super::BridgeServer::open_mobile(app.path().to_owned())?;
+    assert!(!bridge.db_manager.projects()?[0].folders[0].trusted);
+    assert!(!select(&bridge, own)?.folders[0].trusted);
+    drop(bridge);
+    let bridge = super::BridgeServer::open_mobile(app.path().to_owned())?;
+    assert!(bridge.db_manager.projects()?[0].folders[0].trusted);
+    Ok(())
+}
+
+#[test]
 fn desktop_starts_in_auto_and_launch_flags_can_still_select_bypass() {
     use deepseek_code_core::permissions::PermissionMode;
     crate::config::OrchestrationConfig::init_global().unwrap();

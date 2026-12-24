@@ -1,4 +1,5 @@
 import { contentBlocks, hasUnavailableImages, replaceUserText, type UserContent } from '../utils/userContent';
+import { InTitleBar } from './PageTitle';
 import { appendPdfManifestsToMessage } from '../utils/pdfManifest';
 import { useComposerDrop } from '../features/chat/useComposerDrop';
 import PlanApprovalController from '../features/chat/PlanApprovalController';
@@ -198,7 +199,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
   const subprocess = useUIStore(s => s.subprocess);
   const conversationGit = useConversationGit(activeId, isCodeMode && subprocess ? currentProjectId : null, loading);
   useEffect(() => { setShowGitChanges(false); }, [activeId, currentProjectId, isCodeMode]);
-  const gitSetupPending = !activeId && isCodeMode && !!pendingProjectId && (sessionGit?.projectId !== pendingProjectId || !sessionGit.ready);
+  const gitSetupPending = !activeId && isCodeMode && subprocess && !!pendingProjectId && (sessionGit?.projectId !== pendingProjectId || !sessionGit.ready);
   const codeProjectRequired = isCodeMode && !(activeId ? currentProjectId : pendingProjectId);
 
   useEffect(() => {
@@ -1962,9 +1963,10 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
   const emptyConversation = !!activeId && readyConversationId === activeId && messages.length === 0 && !loading;
   const welcome = (
     <div className="flex w-full min-w-0 shrink-0 flex-col items-start gap-5 px-3">
-      <div className="h-9 w-9 shrink-0">
-        <DeepSeekCodeLogo color="var(--bg-deepseek-accent)" />
-      </div>
+      <InTitleBar fallback={<div className="h-9 w-9 shrink-0"><DeepSeekCodeLogo color="var(--bg-deepseek-accent)" /></div>}>
+        <span className="h-6 w-6 shrink-0"><DeepSeekCodeLogo color="var(--bg-deepseek-accent)" /></span>
+        <span className="truncate text-[17px] font-semibold text-deepseek-text">DeepSeek Code</span>
+      </InTitleBar>
       <h1 className="min-w-0 max-w-full text-balance break-words text-[34px] font-semibold leading-[1.15] tracking-[-0.032em] text-deepseek-text">
         {welcomeGreeting}
       </h1>
@@ -1984,10 +1986,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
 
         {/* Centered Content */}
         <div
-          className="chat-landing-column flex flex-col items-center min-w-0 w-full mx-auto px-4 py-6 flex-1 min-h-0 overflow-y-auto"
-          style={{
-            paddingTop: '24px',
-          }}
+          className="chat-landing-column flex flex-col items-center min-w-0 w-full mx-auto px-4 pb-6 pt-3 md:pt-6 flex-1 min-h-0 overflow-y-auto"
         >
 
           <div className="mt-auto mb-7 w-full shrink-0">{welcome}</div>
@@ -1996,7 +1995,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
           <div ref={slashCommandAnchorRef} className="w-full relative z-20 group shrink-0 bg-deepseek-bg pt-2">
             <div className="composer-bench">
             <ProjectWorkspaceBar projectId={pendingProjectId} onSelect={handleAttachToProject} disabled={loading || modeChanging}>
-              {isCodeMode && pendingProjectId && <SessionGitSettings key={`${pendingProjectId}:${resetKey}`} projectId={pendingProjectId} disabled={loading || modeChanging} initialSelection={sessionGit} onChange={setSessionGit} />}
+              {isCodeMode && pendingProjectId && subprocess && <SessionGitSettings key={`${pendingProjectId}:${resetKey}`} projectId={pendingProjectId} disabled={loading || modeChanging} initialSelection={sessionGit} onChange={setSessionGit} />}
             </ProjectWorkspaceBar>
             {slashSuggestions(slashCommandAnchorRef)}
             <input

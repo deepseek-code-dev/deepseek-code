@@ -59,7 +59,6 @@
     "worktree": "使用 worktree",
     "refresh": "刷新分支",
     "loading": "正在加载分支…",
-    "notRepository": "不是 Git 仓库",
     "currentHead": "当前 HEAD（分离状态）",
     "unavailable": "可以在此启动会话。分支和 worktree 需要 Git 仓库。",
     "branchHint": "适用于项目的第一个文件夹。发送消息时会将此文件夹切换到所选本地分支。",

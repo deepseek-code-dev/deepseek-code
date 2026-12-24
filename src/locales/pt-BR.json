@@ -840,7 +840,6 @@
     "worktree": "Usar worktree",
     "refresh": "Atualizar branches",
     "loading": "Carregando branches…",
-    "notRepository": "Não é um repositório Git",
     "currentHead": "HEAD atual (desanexado)",
     "unavailable": "Você pode iniciar uma sessão aqui. Branches e worktrees exigem um repositório Git.",
     "branchHint": "Aplica-se à primeira pasta do projeto. Ao enviar, essa pasta muda para a branch local selecionada.",

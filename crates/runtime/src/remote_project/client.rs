@@ -381,10 +381,12 @@ fn complete_logs(logs: &mut [std::fs::File; 2], received: [u64; 2], result: &Rep
     }
 }
 
-/// The executable to run on the host, named by its content there.
+/// The executable to run on the host.
 struct Binary {
     path: PathBuf,
     sha256: String,
+    /// What the executable was built from, or `None` when that is not known.
+    source: Option<&'static str>,
 }
 
 impl Binary {
@@ -393,8 +395,16 @@ impl Binary {
     async fn find(data_dir: &Path) -> Result<Self> {
         #[cfg(unix)]
         if std::env::var_os(BINARY_ENV).is_none() && !super::agent::can_serve() {
-            return Ok(Self { path: PathBuf::new(), sha256: "0".repeat(64) });
+            return Ok(Self {
+                path: PathBuf::new(),
+                sha256: "0".repeat(64),
+                source: None,
+            });
         }
+        #[cfg(unix)]
+        let source = super::agent::source().filter(|_| std::env::var_os(BINARY_ENV).is_none());
+        #[cfg(not(unix))]
+        let source = None;
         let cache = data_dir.join("cache/remote-agent.json");
         tokio::task::spawn_blocking(move || {
             let path = match std::env::var_os(BINARY_ENV) {
@@ -419,7 +429,11 @@ impl Binary {
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<Saved>(&bytes).ok());
             if let Some((_, sha256)) = saved.filter(|(known, _)| *known == stamp) {
-                return Ok(Self { path, sha256 });
+                return Ok(Self {
+                    path,
+                    sha256,
+                    source,
+                });
             }
             use sha2::{Digest, Sha256};
             let mut digest = Sha256::new();
@@ -429,14 +443,25 @@ impl Binary {
                 std::fs::create_dir_all(parent)?;
             }
             std::fs::write(&cache, serde_json::to_vec(&(stamp, &sha256))?)?;
-            Ok(Self { path, sha256 })
+            Ok(Self {
+                path,
+                sha256,
+                source,
+            })
         })
         .await?
     }
 
-    /// Expanded by the remote shell, inside double quotes.
+    /// Expanded by the remote shell, inside double quotes. Two builds of the same
+    /// source differ in their bytes but serve alike, so they share a directory
+    /// and only the first is copied. Otherwise the content names it.
     fn directory(&self) -> String {
-        format!("$HOME/.deepseek-code/remote-agent/{}", &self.sha256[..16])
+        use sha2::{Digest, Sha256};
+        let name = self
+            .source
+            .map(|source| format!("{:x}", Sha256::digest(source)));
+        let name = name.as_deref().unwrap_or(&self.sha256);
+        format!("$HOME/.deepseek-code/remote-agent/{}", &name[..16])
     }
 }
 
@@ -863,4 +888,26 @@ pub async fn user_command(
             _ => Err(error),
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_of_one_source_share_the_copy_on_the_host() {
+        let binary = |content: &str, source| {
+            Binary {
+                path: PathBuf::new(),
+                sha256: content.repeat(32),
+                source,
+            }
+            .directory()
+        };
+        assert_eq!(binary("a1", Some("one")), binary("b2", Some("one")));
+        assert_ne!(binary("a1", Some("one")), binary("a1", Some("two")));
+        // Without a known source only the same file is the same program.
+        assert_ne!(binary("a1", None), binary("b2", None));
+        assert!(binary("a1", None).ends_with("/a1a1a1a1a1a1a1a1"));
+    }
 }

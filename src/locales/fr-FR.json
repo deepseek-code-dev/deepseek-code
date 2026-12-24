@@ -840,7 +840,6 @@
     "worktree": "Utiliser un worktree",
     "refresh": "Actualiser les branches",
     "loading": "Chargement des branches…",
-    "notRepository": "Ce dossier n’est pas un dépôt Git",
     "currentHead": "HEAD actuel (détaché)",
     "unavailable": "Vous pouvez démarrer une session ici. Les branches et worktrees nécessitent un dépôt Git.",
     "branchHint": "S’applique au premier dossier du projet. L’envoi bascule ce dossier vers la branche locale sélectionnée.",

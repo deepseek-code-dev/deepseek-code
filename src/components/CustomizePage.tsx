@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
+import PageTitle from './PageTitle';
 import { useNavigate } from 'react-router-dom';
 import {
   ArrowLeft, Plus, Search, Trash2, Sparkles, LayoutGrid, FileText,
@@ -431,7 +432,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
       {/* In Settings, keep the section switcher above the list and detail panes. */}
       <div className={embedded ? 'col-span-full min-w-0 border-b border-deepseek-border px-4 pt-6 md:px-8 md:pt-8' : 'w-[160px] xl:w-[200px] 2xl:w-[240px] border-r border-deepseek-border flex flex-col pt-4 pb-4 flex-shrink-0 bg-deepseek-bg'}>
         <div className={embedded ? 'mb-3' : 'px-4 mb-6'}>
-          {embedded && tab === 'overview' ? <h2 className="page-title">{t('customize.title')}</h2> : (
+          {embedded && tab === 'overview' ? <PageTitle as="h2">{t('customize.title')}</PageTitle> : (
             <button onClick={() => tab === 'overview' ? navigate(-1) : setTab('overview')}
               className="flex items-center gap-2 text-deepseek-text font-medium hover:text-deepseek-text/80 transition-colors">
               <ArrowLeft size={20} />

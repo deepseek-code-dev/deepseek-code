@@ -358,13 +358,35 @@ mod platform {
         .union(OFlags::NOFOLLOW)
         .union(OFlags::CLOEXEC);
 
+    /// The directories above the root are only passed through. They need not be
+    /// readable: an app on a phone may not read `/` or `/data`.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const ANCESTOR_FLAGS: OFlags = DIR_FLAGS.union(OFlags::PATH);
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    const ANCESTOR_FLAGS: OFlags = DIR_FLAGS;
+
+    /// iOS refuses to open any directory above the app's own. `O_NOFOLLOW_ANY`
+    /// makes the kernel reject a link in every component instead.
+    #[cfg(target_os = "ios")]
     pub fn open_root(path: &Path) -> Result<File> {
-        let mut current = fs::open("/", DIR_FLAGS, Mode::empty()).map_err(std::io::Error::from)?;
-        for component in path.components() {
+        const NOFOLLOW_ANY: OFlags = OFlags::from_bits_retain(libc::O_NOFOLLOW_ANY as u32);
+        let flags = DIR_FLAGS.difference(OFlags::NOFOLLOW).union(NOFOLLOW_ANY);
+        Ok(fs::open(path, flags, Mode::empty())
+            .map_err(std::io::Error::from)?
+            .into())
+    }
+    #[cfg(not(target_os = "ios"))]
+    pub fn open_root(path: &Path) -> Result<File> {
+        let mut current =
+            fs::open("/", ANCESTOR_FLAGS, Mode::empty()).map_err(std::io::Error::from)?;
+        let mut components = path.components().peekable();
+        while let Some(component) = components.next() {
             match component {
                 std::path::Component::RootDir => {}
                 std::path::Component::Normal(name) => {
-                    current = fs::openat(&current, name, DIR_FLAGS, Mode::empty())
+                    let last = components.peek().is_none();
+                    let flags = if last { DIR_FLAGS } else { ANCESTOR_FLAGS };
+                    current = fs::openat(&current, name, flags, Mode::empty())
                         .map_err(std::io::Error::from)?;
                 }
                 _ => {

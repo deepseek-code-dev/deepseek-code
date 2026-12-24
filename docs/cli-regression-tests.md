@@ -808,6 +808,12 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 4. `/mcp` 中把服务在本机和远程之间切换，用 `ps` 确认进程所在的主机，退出 dcl 后进程结束。远程的进程参数里不应出现 MCP 环境变量的值。
 5. `/diff`、`@` 补全和 `!命令` 显示远程的内容；权限确认显示远程路径，拒绝后远程没有变化。
 
+源码标识（`crates/cli/build.rs`，只在 release 构建中生效）：
+
+1. 干净的提交上构建：`dcl --version` 显示提交号。改动 `crates/` 后重新构建显示 `-dirty`；只改 `docs/` 不影响远程目录名。
+2. 用不同的 `CARGO_TARGET_DIR` 把同一提交构建两次：文件 SHA-256 可以不同，但第二个构建连接同一主机时直接使用已有副本，不再复制。
+3. 不在 Git 目录里构建（例如 `git archive` 导出）：不显示提交号，仍按文件内容比较。
+
 ### H4a. Vault 凭据保管与授权
 
 补充检查：`node --test crates/runtime/src/tools/browser/save.test.mjs` 验证独立数字文本与复制控件，拒绝多值和隐藏内容。在本地模拟模型中先提交前台请求，再追加输入，检查 Vault 授权收回且不推断锁状态；普通任务完成通知不撤权。比较前台、worker 和恢复后的请求，路由提醒随消息回放，不改系统策略。在 Linux 无 DISPLAY 和 WAYLAND_DISPLAY 的隔离终端运行 `zenity --help-forms`，检查显示连接失败后只提示一次，不猜测其他会话的显示地址。

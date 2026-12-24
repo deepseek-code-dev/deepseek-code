@@ -840,7 +840,6 @@
     "worktree": "Użyj worktree",
     "refresh": "Odśwież gałęzie",
     "loading": "Wczytywanie gałęzi…",
-    "notRepository": "To nie jest repozytorium Git",
     "currentHead": "Bieżący HEAD (odłączony)",
     "unavailable": "Możesz tutaj rozpocząć sesję. Gałęzie i worktree wymagają repozytorium Git.",
     "branchHint": "Dotyczy pierwszego folderu projektu. Wysłanie przełącza ten folder na wybraną lokalną gałąź.",

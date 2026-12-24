@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import PageTitle from './PageTitle';
 import { Search, Plus, ChevronDown, MoreVertical, Star, ArrowUp, FileText, Trash, Pencil, MessageSquare, X, Upload, Check, AudioLines, ChevronRight, Archive } from 'lucide-react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Paperclip, ListCollapse } from 'lucide-react';
@@ -576,7 +577,7 @@ const ProjectsPage = () => {
     <div className="flex-1 h-full bg-deepseek-bg overflow-y-auto">
       <div className="max-w-[800px] mx-auto px-8 py-12">
         <div className="flex items-center justify-between mb-8">
-          <h1 className="page-title">{t('projects.title')}</h1>
+          <PageTitle>{t('projects.title')}</PageTitle>
           <button
             onClick={() => setIsCreating(true)}
             className="flex items-center gap-2 px-3.5 py-1.5 bg-accent text-accent-on hover:bg-accent-hover rounded-lg transition-colors font-medium"

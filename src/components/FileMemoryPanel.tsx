@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import PageTitle from './PageTitle';
 import { memoryErrorText } from './memoryErrors';
 import { fileMemoryApi, type FileMemoryItem, type FileMemoryList } from '../api/fileMemory';
 import { useChatStore } from '../stores/useChatStore';
@@ -49,7 +50,7 @@ export function FileMemoryPanel() {
   return <div className="h-full flex-1 overflow-y-auto bg-deepseek-bg">
     <section className="mx-auto max-w-[800px] space-y-5 px-4 py-8 text-deepseek-text md:px-8 md:py-12">
       <header>
-        <h1 className="page-title">{t('memoryPage.title')}</h1>
+        <PageTitle>{t('memoryPage.title')}</PageTitle>
         <p className="page-subtitle mt-1">{t('memoryPage.subtitle')}</p>
       </header>
       <div role="tablist" className="segmented inline-flex">

@@ -59,7 +59,6 @@
     "worktree": "Use worktree",
     "refresh": "Refresh branches",
     "loading": "Loading branches…",
-    "notRepository": "Not a Git repository",
     "currentHead": "Current HEAD (detached)",
     "unavailable": "You can start a session here. Branches and worktrees require a Git repository.",
     "branchHint": "Applies to the first project folder. Sending switches this folder to the selected local branch.",

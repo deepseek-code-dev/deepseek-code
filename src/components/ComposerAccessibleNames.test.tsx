@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../App';
@@ -40,6 +40,23 @@ describe('home and composer controls with the English interface', () => {
       expect(newChatPermission(false)).toEqual({ permission_mode: 'accept_edits' });
     } finally {
       useGeneralSettingsStore.setState({ defaultPermissionMode: 'auto' });
+      useWorkspaceModeStore.getState().setMode('chat');
+    }
+  });
+
+  it('lets a phone send a message although it has no Git to ask about branches', async () => {
+    useWorkspaceModeStore.getState().setMode('code');
+    useProjectStore.getState().setPendingProjectId('p1');
+    try {
+      render(<MemoryRouter><MainContent onNewChat={vi.fn()} /></MemoryRouter>);
+      fireEvent.change(document.querySelector('textarea')!, { target: { value: 'Hello' } });
+      // With Git the branches have to arrive first.
+      expect(screen.getByRole('button', { name: en.chat.send })).toBeDisabled();
+      act(() => useUIStore.getState().setSubprocess(false));
+      expect(screen.getByRole('button', { name: en.chat.send })).toBeEnabled();
+    } finally {
+      act(() => useUIStore.getState().setSubprocess(true));
+      useProjectStore.getState().setPendingProjectId(null);
       useWorkspaceModeStore.getState().setMode('chat');
     }
   });

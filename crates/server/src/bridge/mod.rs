@@ -230,24 +230,42 @@ pub struct BridgeServer {
 /// Code needs a project, and a phone has no folder to choose: gives an app
 /// without projects one in its own files.
 fn prepare_first_project(stores: &Stores, data_dir: &std::path::Path) -> Result<()> {
-    use deepseek_code_core::db::session_store::{ProjectEdit, Projects as _};
+    use deepseek_code_core::db::{
+        project_repo::ProjectRow,
+        session_store::{ProjectEdit, Projects as _},
+    };
     const NAME: &str = "My Project";
-    if !stores.projects()?.is_empty() {
-        return Ok(());
-    }
     // iOS shows and backs up Documents. Android keeps an app's own files in `files`.
     let folder = match std::env::var_os("HOME") {
         Some(home) if cfg!(target_os = "ios") => PathBuf::from(home).join("Documents"),
         _ => data_dir.join("files"),
     }
     .join(NAME);
-    std::fs::create_dir_all(&folder)?;
-    let edit = ProjectEdit {
-        name: Some(NAME.into()),
-        folders: Some(vec![folder.to_string_lossy().into_owned()]),
-        ..Default::default()
+    let mut projects = stores.projects()?;
+    let project = if projects.is_empty() {
+        std::fs::create_dir_all(&folder)?;
+        let edit = ProjectEdit {
+            name: Some(NAME.into()),
+            folders: Some(vec![folder.to_string_lossy().into_owned()]),
+            ..Default::default()
+        };
+        stores.create_project(&uuid::Uuid::new_v4().to_string(), &edit)?
+    } else {
+        // An earlier start may have made the project and then failed to trust it.
+        let Ok(folder) = folder.canonicalize() else {
+            return Ok(());
+        };
+        let own = |project: &ProjectRow| match &project.folders[..] {
+            [only] => {
+                !only.trusted && std::fs::canonicalize(&only.path).is_ok_and(|path| path == folder)
+            }
+            _ => false,
+        };
+        match projects.iter().position(own) {
+            Some(index) => projects.swap_remove(index),
+            None => return Ok(()),
+        }
     };
-    let project = stores.create_project(&uuid::Uuid::new_v4().to_string(), &edit)?;
     // The app made this folder itself, so there is nothing in it to review.
     let folders: Vec<_> = project.folders.iter().map(|folder| folder.path.clone()).collect();
     stores.trust_project(&project.id, &folders)?;

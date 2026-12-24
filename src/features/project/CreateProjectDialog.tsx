@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useI18n } from '../../hooks/useI18n';
 import { X } from 'lucide-react';
 import { createProject, Project } from '../../api';
@@ -27,7 +28,8 @@ export default function CreateProjectDialog({ onCreated, onClose }: {
     finally { setBusy(false); }
   };
   if (created) return <TrustProjectDialog project={created} onClose={onClose} onTrusted={onCreated} />;
-  return <div className="fixed inset-0 z-[220] flex items-center justify-center bg-[var(--bg-overlay)] p-4" onKeyDown={e => { if (e.key === 'Escape' && !busy) { e.stopPropagation(); onClose(); } }}>
+  // The page may scroll or be offset; the dialog covers the whole window.
+  return createPortal(<div className="fixed inset-0 z-[220] flex items-center justify-center bg-[var(--bg-overlay)] p-4" onKeyDown={e => { if (e.key === 'Escape' && !busy) { e.stopPropagation(); onClose(); } }}>
     <form role="dialog" aria-modal="true" aria-labelledby="create-project-title" onSubmit={e => { e.preventDefault(); create(); }} className="w-[520px] max-w-full max-h-[85vh] overflow-y-auto rounded-2xl border border-deepseek-border bg-deepseek-input p-6 shadow-elev-xl">
       <div className="flex items-center justify-between mb-4">
         <h2 id="create-project-title" className="text-[17px] font-semibold tracking-[-0.01em] text-deepseek-text">{t('sidebar.createProject')}</h2>
@@ -41,5 +43,5 @@ export default function CreateProjectDialog({ onCreated, onClose }: {
         <button type="submit" disabled={busy || !projectName || !folders.length} className="btn btn-primary">{busy ? t('projectDialogs.creating') : t('sidebar.createProject')}</button>
       </div>
     </form>
-  </div>;
+  </div>, document.body);
 }

@@ -840,7 +840,6 @@
     "worktree": "Usar worktree",
     "refresh": "Actualizar ramas",
     "loading": "Cargando ramas…",
-    "notRepository": "No es un repositorio Git",
     "currentHead": "HEAD actual (separado)",
     "unavailable": "Puedes iniciar una sesión aquí. Las ramas y los worktrees requieren un repositorio Git.",
     "branchHint": "Se aplica a la primera carpeta del proyecto. Al enviar, esta carpeta cambia a la rama local seleccionada.",

@@ -63,20 +63,20 @@ export default function ConversationWorkspaceBar({ id, projectId, data, error, d
           <button role="menuitem" className={item} disabled={remote} onClick={() => action('terminal')}>{t('sessionGit.terminal')}</button>
         </div>}
       </div>
-      <div className="relative min-w-0">
-        <button type="button" aria-label={t('sessionGit.branch')} aria-expanded={menu === 'branch'} title={data?.branch || undefined} onClick={() => setMenu(menu === 'branch' ? null : 'branch')} disabled={!data?.is_repository} className="max-w-40 truncate rounded-md px-1.5 py-1 text-deepseek-text hover:bg-deepseek-hover disabled:opacity-40">{data?.branch || (data?.is_repository ? 'HEAD' : '—')}</button>
+      {data?.is_repository && <div className="relative min-w-0">
+        <button type="button" aria-label={t('sessionGit.branch')} aria-expanded={menu === 'branch'} title={data?.branch || undefined} onClick={() => setMenu(menu === 'branch' ? null : 'branch')} className="max-w-40 truncate rounded-md px-1.5 py-1 text-deepseek-text hover:bg-deepseek-hover disabled:opacity-40">{data.branch || 'HEAD'}</button>
         {menu === 'branch' && <div role="menu" className={menuClass}>
           <button role="menuitem" className={item} disabled={!data?.branch} onClick={() => copy(data!.branch!)}>{t('sessionGit.copyBranch')}</button>
           <button role="menuitem" className={item} disabled={remote} onClick={() => action('terminal')}>{t('sessionGit.terminal')}</button>
         </div>}
-      </div>
+      </div>}
       <div className="ml-auto flex shrink-0 items-center gap-1">
         {data?.is_repository && <button type="button" aria-label={t('sessionGit.viewChanges')} title={t('sessionGit.viewChanges')} onClick={onViewChanges} className="flex items-center gap-1 rounded-md border border-deepseek-border px-2 py-1 font-mono hover:bg-deepseek-hover"><span className="text-green-600">+{data.added.toLocaleString()}</span><span className="text-rose-500">−{data.removed.toLocaleString()}</span></button>}
-        <div className="relative flex rounded-md border border-deepseek-border">
-          <button type="button" disabled={!data?.compare_url} title={t('sessionGit.prHint')} onClick={() => action('compare')} className="px-2 py-1 disabled:opacity-40 hover:bg-deepseek-hover">{t('chatChrome.createPr')}</button>
+        {data?.is_repository && <div className="relative flex rounded-md border border-deepseek-border">
+          <button type="button" disabled={!data.compare_url} title={t('sessionGit.prHint')} onClick={() => action('compare')} className="px-2 py-1 disabled:opacity-40 hover:bg-deepseek-hover">{t('chatChrome.createPr')}</button>
           <button type="button" disabled={!data?.github_url} aria-label={t('sessionGit.prOptions')} onClick={() => setMenu(menu === 'pr' ? null : 'pr')} className="border-l border-deepseek-border px-1 disabled:opacity-40"><ChevronDown size={12} /></button>
           {menu === 'pr' && <div role="menu" className={`${menuClass} !left-auto right-0`}><button role="menuitem" className={item} onClick={() => action('compare')}>{t('sessionGit.prHint')}</button><button role="menuitem" className={item} onClick={() => action('github')}>{t('sessionGit.github')}</button></div>}
-        </div>
+        </div>}
         <button type="button" aria-label={t('sessionGit.hideWorkspace')} onClick={() => setHidden(true)} className="p-1 hover:text-deepseek-text"><X size={14} /></button>
       </div>
     </div>

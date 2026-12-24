@@ -30,14 +30,13 @@ describe('new session Git settings', () => {
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
   });
-  it('disables Git options in non-Git folders without blocking ordinary sessions', async () => {
+  it('hides Git options in non-Git folders without blocking ordinary sessions', async () => {
     vi.mocked(getProjectBranches).mockResolvedValue({ is_repository: false, current_branch: null, branches: [] });
     const onChange = vi.fn();
     render(<SessionGitSettings projectId="one" disabled={false} onChange={onChange} />);
-    await screen.findByText('Not a Git repository');
-    expect(screen.getByRole('button', { name: 'Branch' })).toBeDisabled();
-    expect(screen.getByRole('checkbox')).toBeDisabled();
-    expect(onChange).toHaveBeenLastCalledWith({ projectId: 'one', ready: true, branch: undefined, use_worktree: false });
+    await waitFor(() => expect(onChange).toHaveBeenLastCalledWith({ projectId: 'one', ready: true, branch: undefined, use_worktree: false }));
+    expect(screen.queryByRole('button', { name: 'Branch' })).toBeNull();
+    expect(screen.queryByRole('checkbox')).toBeNull();
   });
   it('ignores stale responses and lets the user retry an error', async () => {
     let resolveFirst!: (value: any) => void;

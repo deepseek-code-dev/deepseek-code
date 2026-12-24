@@ -840,7 +840,6 @@
     "worktree": "Worktree gebruiken",
     "refresh": "Branches vernieuwen",
     "loading": "Branches laden…",
-    "notRepository": "Geen Git-repository",
     "currentHead": "Huidige HEAD (losgekoppeld)",
     "unavailable": "Je kunt hier een sessie starten. Branches en worktrees vereisen een Git-repository.",
     "branchHint": "Geldt voor de eerste projectmap. Bij verzenden wordt deze map naar de geselecteerde lokale branch omgeschakeld.",

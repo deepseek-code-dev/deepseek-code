@@ -840,7 +840,6 @@
     "worktree": "Worktree kullan",
     "refresh": "Dalları yenile",
     "loading": "Dallar yükleniyor…",
-    "notRepository": "Git deposu değil",
     "currentHead": "Geçerli HEAD (ayrık)",
     "unavailable": "Burada oturum başlatabilirsiniz. Dallar ve worktree için Git deposu gerekir.",
     "branchHint": "Projenin ilk klasörüne uygulanır. Gönderirken bu klasör seçilen yerel dala geçirilir.",

@@ -840,7 +840,6 @@
     "worktree": "worktree を使用",
     "refresh": "ブランチを更新",
     "loading": "ブランチを読み込み中…",
-    "notRepository": "Git リポジトリではありません",
     "currentHead": "現在の HEAD（分離状態）",
     "unavailable": "ここでセッションを開始できます。ブランチと worktree には Git リポジトリが必要です。",
     "branchHint": "プロジェクトの最初のフォルダーに適用されます。送信時に、このフォルダーを選択したローカルブランチに切り替えます。",

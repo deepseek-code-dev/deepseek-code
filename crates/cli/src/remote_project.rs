@@ -184,7 +184,7 @@ fn copy_help(plan: &remote::CopyPlan, host: &str) -> String {
     let path = &plan.path;
     let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
     format!(
-        "\n{host} has no dcl that can serve this version, so dcl copies itself there, once per version.\n\
+        "\n{host} has no dcl that can serve this version, so dcl copies itself there, once for each version of its source code.\n\
          \x20 What:  {program} (dcl {}, {}), compressed\n\
          \x20 How:   through this SSH login; the host downloads nothing. A copy that stops continues next time.\n\
          \x20 Where: {host}:~/{path}\n\
@@ -192,7 +192,7 @@ fn copy_help(plan: &remote::CopyPlan, host: &str) -> String {
          \x20   scp {program} {host}:dcl-copy\n\
          \x20   ssh {host} 'mkdir -p ~/{folder} && install -m 700 dcl-copy ~/{path} && rm dcl-copy'\n\
          \x20 A dcl {} installed on the host itself (on its PATH) also works.\n",
-        env!("CARGO_PKG_VERSION"),
+        crate::VERSION,
         plan.platform,
         env!("CARGO_PKG_VERSION"),
     )

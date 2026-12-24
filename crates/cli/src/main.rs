@@ -349,13 +349,18 @@ pub(crate) fn worker_executable() -> std::io::Result<std::path::PathBuf> {
     deepseek_code_core::executable::installed()
 }
 
+/// The version, and the commit when `build.rs` knows it.
+pub(crate) const VERSION: &str = env!("DCL_VERSION");
+
 fn cli_main(parse_cli: fn() -> Result<Cli, clap::Error>) -> std::process::ExitCode {
     if let Some(code) = deepseek_code_core::tools::brush_shell::run_internal_role_from_args() {
         return std::process::ExitCode::from(code.clamp(0, 255) as u8);
     }
     deepseek_code_core::tools::brush_shell::enable_bundled_coreutils();
     #[cfg(unix)]
-    if let Some(code) = deepseek_code_core::remote_project::agent::run_from_args() {
+    if let Some(code) =
+        deepseek_code_core::remote_project::agent::run_from_args(option_env!("DCL_SOURCE"))
+    {
         return code;
     }
     terminal_output::capture_terminals();
@@ -705,7 +710,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
     if cli.info {
         println!(
             "dcl {}\nOS: {}\nProject: {}\nData: {}\nEngine: deepseek-code-runtime (direct; no Bridge)",
-            env!("CARGO_PKG_VERSION"),
+            VERSION,
             std::env::consts::OS,
             std::env::current_dir()?.display(),
             paths.data_dir.display()

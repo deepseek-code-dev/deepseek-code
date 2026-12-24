@@ -243,7 +243,7 @@ pub async fn text(session: &Session, argument: &str) -> Result<String> {
         deepseek_code_core::services::compaction::count(&session.store.db, &session.id)?;
     let mut sections = vec![
         vec![
-            ("Version", env!("CARGO_PKG_VERSION").to_owned()),
+            ("Version", crate::VERSION.to_owned()),
             ("Session name", runtime_status::label(&title)),
             ("Session ID", runtime_status::label(&session.id)),
             (

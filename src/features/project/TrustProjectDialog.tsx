@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useI18n } from '../../hooks/useI18n';
 import { X } from 'lucide-react';
 import { Project, trustProjectFolders } from '../../api';
@@ -18,7 +19,8 @@ export default function TrustProjectDialog({ project, onTrusted, onClose }: {
     catch (error) { setError(error instanceof Error ? error.message : String(error)); }
     finally { setBusy(false); }
   };
-  return <div className="fixed inset-0 z-[250] flex items-center justify-center bg-[var(--bg-overlay)] p-4" onKeyDown={e => { if (e.key === 'Escape' && !busy) { e.stopPropagation(); onClose(); } }}>
+  // The page may scroll or be offset; the dialog covers the whole window.
+  return createPortal(<div className="fixed inset-0 z-[250] flex items-center justify-center bg-[var(--bg-overlay)] p-4" onKeyDown={e => { if (e.key === 'Escape' && !busy) { e.stopPropagation(); onClose(); } }}>
     <div role="dialog" aria-modal="true" aria-labelledby="trust-project-title" className="relative w-[460px] max-w-full rounded-2xl border border-deepseek-border bg-deepseek-input p-6 shadow-elev-xl">
       <button type="button" disabled={busy} aria-label={t('projectDialogs.closeTrust')} onClick={onClose} className="btn-icon absolute right-4 top-4"><X size={16} /></button>
       <h2 id="trust-project-title" className="pr-8 text-[17px] font-semibold tracking-[-0.01em] text-deepseek-text">{t(folders.length === 1 ? 'projectDialogs.trustOneTitle' : 'projectDialogs.trustManyTitle')}</h2>
@@ -30,5 +32,5 @@ export default function TrustProjectDialog({ project, onTrusted, onClose }: {
         <button type="button" disabled={busy || !folders.length} onClick={trust} className="btn btn-primary">{busy ? t('projectDialogs.saving') : t(folders.length === 1 ? 'projectDialogs.trustOne' : 'projectDialogs.trustMany')}</button>
       </div>
     </div>
-  </div>;
+  </div>, document.body);
 }

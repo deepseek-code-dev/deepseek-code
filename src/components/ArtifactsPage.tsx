@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
+import PageTitle from './PageTitle';
 import { ArrowLeft, Copy, Check, ExternalLink, RefreshCw, Loader2, FileCode, MessageSquare } from 'lucide-react';
 import inspirationsData from '../data/inspirations.json';
 import { copyToClipboard } from '../utils/clipboard';
@@ -274,11 +275,7 @@ const ArtifactsPage: React.FC<ArtifactsPageProps> = ({ onTryPrompt }) => {
     <div className="flex-1 h-full bg-deepseek-bg overflow-y-auto">
       <div className="max-w-[800px] mx-auto px-4 py-8 md:px-8 md:py-12">
         <div className="flex items-center justify-between mb-8">
-          <h1
-            className="page-title"
-          >
-            {t('artifacts.title')}
-          </h1>
+          <PageTitle>{t('artifacts.title')}</PageTitle>
           <button
             onClick={() => handleTryIt('Create a new interactive artifact.')}
             className="flex items-center gap-2 px-3.5 py-1.5 bg-accent text-accent-on hover:bg-accent-hover rounded-lg transition-colors font-medium"

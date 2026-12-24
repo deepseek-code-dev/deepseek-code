@@ -840,7 +840,6 @@
     "worktree": "Worktree verwenden",
     "refresh": "Branches aktualisieren",
     "loading": "Branches werden geladen…",
-    "notRepository": "Kein Git-Repository",
     "currentHead": "Aktueller HEAD (losgelöst)",
     "unavailable": "Hier kann eine Sitzung gestartet werden. Branches und Worktrees erfordern ein Git-Repository.",
     "branchHint": "Gilt für den ersten Projektordner. Beim Senden wird dieser Ordner auf den gewählten lokalen Branch umgestellt.",
