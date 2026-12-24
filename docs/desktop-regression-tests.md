@@ -270,6 +270,7 @@ Desktop 与 CLI 共用 `crates/runtime` 的监控服务。Bridge 在 `src-tauri/
 9. 手机宽度下标题栏中间不留空：首页显示标志和名称，设置、记忆、对话、项目等页显示页名（页内不再重复），会话显示标题。左右按钮与内容同底色、没有分隔线。
 10. 项目目录不是 Git 仓库，或引擎不能启动子进程时，输入框上方不显示分支、worktree 和 PR 按钮；消息仍能发送。
 11. iPhone 真机（模拟器没有同样的目录限制）：首次启动后 My Project 已信任，不出现「信任文件夹」；新建项目时能信任应用目录里的文件夹；记忆页能保存一条记忆。
+12. iPhone 真机：打开设置→供应商，填到一半切到别的应用并锁屏 30 秒以上，再回来点「添加」，能保存，不出现 “Load failed”。
 
 真实 PTY 自动化：`cargo test --locked -p deepseek-code-runtime --lib configured_bash_and_wsl -- --ignored --test-threads=1`，需要 Git Bash 和已安装的 `dcl-linux-test`。
 

@@ -1,6 +1,7 @@
 const DEFAULT_BRIDGE_PORT = 30085;
 const STARTUP_TIMEOUT_MS = 300_000;
 const RETRY_INTERVAL_MS = 1500;
+const LOCAL_RETRY_INTERVAL_MS = 300;
 const SERVER_URL_KEY = 'dcd_server_url';
 const ACCESS_TOKEN_KEY = 'dcd_access_token';
 
@@ -302,7 +303,7 @@ async function connect(): Promise<void> {
       }
     }
     const remaining = deadline - Date.now();
-    if (remaining > 0) await new Promise(resolve => setTimeout(resolve, Math.min(RETRY_INTERVAL_MS, remaining)));
+    if (remaining > 0) await new Promise(resolve => setTimeout(resolve, Math.min(connectionMode() === 'local' ? LOCAL_RETRY_INTERVAL_MS : RETRY_INTERVAL_MS, remaining)));
   }
   throw new Error('等待后端启动超时，请检查启动终端中的编译或运行错误，然后重试。');
 }
@@ -317,6 +318,17 @@ export function waitForApiReady(): Promise<void> {
     apiReady = pending;
   }
   return apiReady;
+}
+
+// A phone takes the port of an app in the background away. The engine listens again
+// after the return, and requests wait for that instead of failing.
+if (connectionMode() === 'local' && typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && detectedBridgePort !== null) {
+      detectedBridgePort = null;
+      apiReady = null;
+    }
+  });
 }
 
 export async function detectBridgePort(): Promise<number> {

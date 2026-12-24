@@ -2,6 +2,7 @@ pub mod accounts;
 pub mod im_runtime;
 pub mod routes;
 pub mod server_mode;
+mod suspension;
 
 use deepseek_code_core::db::session_store::HostAccess;
 use crate::clipboard::ClipboardManager;
@@ -688,6 +689,9 @@ pub async fn serve_app(
     }
     match &options.tls {
         Some(tls) => server_mode::serve_tls(listener, app, tls).await?,
+        None if cfg!(any(target_os = "ios", target_os = "android")) => {
+            suspension::serve(listener, app).await?
+        }
         None => axum::serve(listener, app).await?,
     }
     Ok(())

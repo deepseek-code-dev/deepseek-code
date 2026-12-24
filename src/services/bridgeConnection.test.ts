@@ -81,6 +81,33 @@ describe('backend readiness', () => {
     expect(bridge.API_BASE).toBe('http://127.0.0.1:30086/api');
     expect(localStorage.getItem('bridge_api_key')).toBe('test-bridge-key');
   });
+
+  it('waits for the engine of a phone again after the app was in the background', async () => {
+    (window as any).__TAURI_INTERNALS__ = {};
+    const agent = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)');
+    try {
+      vi.mocked(invoke).mockResolvedValue([30085, 'phone-key']);
+      const fetchMock = vi.fn().mockResolvedValue(response('healthy', true));
+      vi.stubGlobal('fetch', fetchMock);
+      const { waitForApiReady } = await import('./bridgeConnection');
+      await waitForApiReady();
+      await waitForApiReady();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      fetchMock.mockRejectedValueOnce(new TypeError('Load failed'));
+      document.dispatchEvent(new Event('visibilitychange'));
+      const ready = vi.fn();
+      const pending = waitForApiReady().then(ready);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(ready).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(200);
+      await pending;
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    } finally {
+      agent.mockRestore();
+      vi.mocked(invoke).mockReset();
+    }
+  });
 });
 
 describe('dc-server connection', () => {
