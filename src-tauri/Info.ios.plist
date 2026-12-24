@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- An app linked with the iOS 27 SDK does not launch without scenes. -->
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+	</dict>
+	<!-- The page talks to the engine in the app over loopback, and to a dc-server
+	     on the local network. -->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Connects to a DeepSeek Code server on your network.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Scans the QR code of a DeepSeek Code server.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Turns your speech into text for a message.</string>
+</dict>
+</plist>
