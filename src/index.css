@@ -173,6 +173,21 @@ html, body {
   overscroll-behavior: none;
 }
 
+/* Phone keyboard open (platform/phoneKeyboard.ts): the page is the part above it.
+   The transform makes fixed dialogs and drawers fit that part too. */
+html[data-keyboard] body {
+  height: var(--app-height);
+  transform: translateZ(0);
+}
+
+html[data-keyboard] :is(.h-screen, .h-dvh) {
+  height: var(--app-height);
+}
+
+html[data-keyboard] [role="dialog"] {
+  max-height: calc(var(--app-height) - 24px);
+}
+
 html, body, #root, section, article, nav, aside, header, footer, main {
   transition: background-color var(--duration-normal) var(--ease-out),
               color var(--duration-normal) var(--ease-out),

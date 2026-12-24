@@ -6,6 +6,7 @@ import { loginEnabled } from './utils/login';
 import BackendStartup from './components/BackendStartup';
 import ServerGate from './features/server/ServerGate';
 import SecureContextDialog from './components/SecureContextDialog';
+import { followPhoneKeyboard } from './platform/phoneKeyboard';
 import './index.css';
 import { initializeGeneralSettings, useGeneralSettingsStore } from './stores/useGeneralSettingsStore';
 import { useChatStore } from './stores/useChatStore';
@@ -14,6 +15,8 @@ import { useChatStore } from './stores/useChatStore';
 if (!loginEnabled || !localStorage.getItem('user_mode')) {
   localStorage.setItem('user_mode', 'selfhosted');
 }
+
+followPhoneKeyboard();
 
 console.log('[Main] Starting application...');
 console.log('[Main] __TAURI_INTERNALS__:', !!(window as any).__TAURI_INTERNALS__);
