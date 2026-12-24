@@ -1189,7 +1189,14 @@
     "reasonType": "metadata.type 只能是 user、feedback、project 或 reference",
     "reasonCredential": "內容看起來包含憑證，記憶裡不能儲存憑證",
     "reasonTooLarge": "單則記憶最大 64 KiB",
-    "reasonDescription": "description 最長 512 位元組"
+    "reasonDescription": "description 最長 512 位元組",
+    "sharedTab": "共用記憶",
+    "sharedHint": "所有專案共用這些記憶。這裡只能檢視，如需修改請在對話中提出。",
+    "profile": "關於你",
+    "global": "所有專案",
+    "deploy": "部署",
+    "off": "已在設定中關閉",
+    "chooseProject": "選擇專案"
   },
   "codeWorkspace": {
     "title": "程式碼",
@@ -3188,7 +3195,13 @@
       "notStarted": "橋接服務未運作。啟動後即可管理連線。"
     },
     "webhookAddress": "Webhook 回呼位址",
-    "webhookHint": "將此位址設為即時通訊平台的 Webhook 回呼位址，即可接收訊息。"
+    "webhookHint": "將此位址設為即時通訊平台的 Webhook 回呼位址，即可接收訊息。",
+    "channels": "頻道",
+    "saved": "帳號已儲存，未在本應用程式中連線",
+    "notSetUp": "尚未設定。請在終端機執行 {command}。",
+    "service": "背景服務（{command}）正在使用這些帳號執行。",
+    "webhooks": "Webhook 設定",
+    "channelsFailed": "無法載入頻道：{message}"
   },
   "legacyAgent": {
     "title": "匯入舊版 CLI Agent 檔案",
@@ -3207,5 +3220,32 @@
     "origin": "舊名：{name} · 用途：{purpose}",
     "runtime": "舊模型：{model} · 舊目錄：{directory}",
     "backup": "備份：{path}"
+  },
+  "slashMenu": {
+    "label": "斜線指令",
+    "commands": "指令",
+    "skills": "技能",
+    "command": {
+      "help": "顯示可用指令",
+      "model": "檢視或切換模型",
+      "cost": "檢視 token 用量",
+      "compact": "壓縮對話",
+      "clear": "清空對話",
+      "rewind": "回到先前的訊息",
+      "branch": "從目前對話建立分支",
+      "stats": "檢視用量統計",
+      "usage": "檢視詳細 token 用量",
+      "theme": "切換主題",
+      "config": "檢視設定",
+      "skills": "列出可用技能",
+      "tasks": "檢視進行中的任務",
+      "doctor": "執行系統診斷",
+      "resume": "繼續上次對話",
+      "plan": "開啟或關閉計畫模式",
+      "mcp": "管理 MCP 伺服器",
+      "worktree": "管理 Git 工作樹",
+      "search": "搜尋網頁",
+      "export": "將對話匯出為 Markdown"
+    }
   }
 }

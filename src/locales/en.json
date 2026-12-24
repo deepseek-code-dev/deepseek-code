@@ -1189,7 +1189,14 @@
     "reasonType": "metadata.type must be user, feedback, project or reference",
     "reasonCredential": "it looks like it contains a credential, which memories must not store",
     "reasonTooLarge": "a memory can be at most 64 KiB",
-    "reasonDescription": "the description can be at most 512 bytes"
+    "reasonDescription": "the description can be at most 512 bytes",
+    "sharedTab": "Shared memories",
+    "sharedHint": "All projects share these memories. They are shown read-only; ask in a conversation to change them.",
+    "profile": "About you",
+    "global": "All projects",
+    "deploy": "Deployment",
+    "off": "Turned off in settings",
+    "chooseProject": "Choose a project"
   },
   "codeWorkspace": {
     "title": "Code",
@@ -3188,7 +3195,13 @@
       "approve": "Could not approve the {platform} pairing request. Check pending requests and try again.",
       "reject": "Could not reject the {platform} pairing request. Check pending requests and try again.",
       "withDetail": "{message} Details: {detail}"
-    }
+    },
+    "channels": "Channels",
+    "saved": "Account saved, not connected in this app",
+    "notSetUp": "Not set up. Run {command} in a terminal.",
+    "service": "The background service ({command}) is running with these accounts.",
+    "webhooks": "Webhook setup",
+    "channelsFailed": "Could not load the channels: {message}"
   },
   "legacyAgent": {
     "title": "Import a legacy CLI agent file",
@@ -3207,5 +3220,32 @@
     "origin": "Legacy name: {name} · Purpose: {purpose}",
     "runtime": "Legacy model: {model} · Legacy directory: {directory}",
     "backup": "Backup: {path}"
+  },
+  "slashMenu": {
+    "label": "Slash commands",
+    "commands": "Commands",
+    "skills": "Skills",
+    "command": {
+      "help": "Show available commands",
+      "model": "Show or switch the model",
+      "cost": "Show token usage",
+      "compact": "Compact the conversation",
+      "clear": "Clear the conversation",
+      "rewind": "Go back to an earlier message",
+      "branch": "Branch the conversation",
+      "stats": "Show usage statistics",
+      "usage": "Show detailed token usage",
+      "theme": "Switch the theme",
+      "config": "Show the configuration",
+      "skills": "List available skills",
+      "tasks": "Show active tasks",
+      "doctor": "Run system diagnostics",
+      "resume": "Resume the last conversation",
+      "plan": "Turn plan mode on or off",
+      "mcp": "Manage MCP servers",
+      "worktree": "Manage Git worktrees",
+      "search": "Search the web",
+      "export": "Export the conversation as Markdown"
+    }
   }
 }

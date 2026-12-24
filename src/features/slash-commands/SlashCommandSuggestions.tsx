@@ -1,14 +1,19 @@
 import { useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
+import { useI18n } from '../../hooks/useI18n';
+import type { SlashItem } from './useSlashMenu';
 
 interface SlashCommandSuggestionsProps {
   anchorRef: RefObject<HTMLDivElement | null>;
   boundaryRef: RefObject<HTMLDivElement | null>;
-  commands: { name: string; description: string }[];
-  onSelect: (command: string) => void;
+  items: SlashItem[];
+  index: number;
+  onHover: (index: number) => void;
+  onSelect: (item: SlashItem) => void;
 }
 
-export default function SlashCommandSuggestions({ anchorRef, boundaryRef, commands, onSelect }: SlashCommandSuggestionsProps) {
+export default function SlashCommandSuggestions({ anchorRef, boundaryRef, items, index, onHover, onSelect }: SlashCommandSuggestionsProps) {
+  const { t } = useI18n();
   const menuRef = useRef<HTMLDivElement>(null);
   const [menuStyle, setMenuStyle] = useState<CSSProperties>({ visibility: 'hidden' });
 
@@ -59,24 +64,35 @@ export default function SlashCommandSuggestions({ anchorRef, boundaryRef, comman
     };
   }, [anchorRef, boundaryRef]);
 
+  useLayoutEffect(() => {
+    menuRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: 'nearest' });
+  }, [index, items]);
+
   return createPortal(
     <div
       ref={menuRef}
-      aria-label="Slash commands"
-      className="fixed z-[120] max-h-[320px] overflow-y-auto overflow-x-hidden overscroll-contain bg-deepseek-bg border border-deepseek-border rounded-xl shadow-lg text-deepseek-text chat-font-scope"
+      role="listbox"
+      aria-label={t('slashMenu.label')}
+      className="fixed z-[120] max-h-[320px] overflow-y-auto overflow-x-hidden overscroll-contain rounded-xl border border-deepseek-border bg-deepseek-bg p-1.5 text-deepseek-text shadow-lg chat-font-scope"
       style={menuStyle}
     >
-      {commands.map(command => (
-        <button
-          type="button"
-          key={command.name}
-          className="w-full flex items-center gap-3 px-4 py-2.5 hover:bg-deepseek-hover transition-colors text-left"
-          onMouseDown={event => event.preventDefault()}
-          onClick={() => onSelect(command.name)}
-        >
-          <span className="shrink-0 text-[14px] font-mono font-semibold text-accent-text">{command.name}</span>
-          <span className="min-w-0 text-[13px] text-deepseek-textSecondary">{command.description}</span>
-        </button>
+      {items.map((item, i) => (
+        <div key={item.name} role="presentation">
+          {item.kind !== items[i - 1]?.kind && <div role="presentation" className="px-2.5 pb-1 pt-1.5 text-[12px] text-deepseek-textSecondary">{t(item.kind === 'skill' ? 'slashMenu.skills' : 'slashMenu.commands')}</div>}
+          <button
+            type="button"
+            role="option"
+            tabIndex={-1}
+            aria-selected={i === index}
+            className={`flex w-full items-center gap-3 rounded-lg px-2.5 py-1.5 text-left text-[13px] ${i === index ? 'bg-deepseek-hover' : ''}`}
+            onMouseDown={event => event.preventDefault()}
+            onMouseMove={() => { if (i !== index) onHover(i); }}
+            onClick={() => onSelect(item)}
+          >
+            <span className="shrink-0 font-medium">{item.name.slice(1)}</span>
+            <span className="min-w-0 truncate text-deepseek-textSecondary">{item.description}</span>
+          </button>
+        </div>
       ))}
     </div>,
     document.body,

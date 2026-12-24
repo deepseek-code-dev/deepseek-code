@@ -10,6 +10,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/memory/clear", post(file_unsupported))
         .route("/api/memory/search", post(file_search))
         .route("/api/memory/stats", get(file_stats))
+        .route("/api/memory/shared", get(shared))
         .route("/api/memory/ingest", post(file_ingest))
         .route(
             "/api/memory/items/{id}",
@@ -151,6 +152,11 @@ async fn set_config(
     deepseek_code_core::services::memory_files::save_config(&context(&state), &config)
         .map_err(error)?;
     Ok(axum::Json(serde_json::json!({"status":"updated"})))
+}
+async fn shared(axum::extract::State(state): axum::extract::State<AppState>) -> FileResponse {
+    deepseek_code_core::services::memory_files::shared(&context(&state))
+        .map(axum::Json)
+        .map_err(error)
 }
 fn file_service(state: &AppState, scope: &Selection) -> anyhow::Result<FileMemory> {
     FileMemory::select(&context(state), scope)

@@ -5,7 +5,8 @@ import { fileMemoryApi } from '../api/fileMemory';
 import { useChatStore } from '../stores/useChatStore';
 import { useProjectStore } from '../stores/useProjectStore';
 import { useUIStore } from '../stores/useUIStore';
-vi.mock('../api/fileMemory', () => ({ fileMemoryApi: { list: vi.fn(), save: vi.fn(), remove: vi.fn() } }));
+vi.mock('../api/fileMemory', () => ({ fileMemoryApi: { shared: vi.fn(), list: vi.fn(), save: vi.fn(), remove: vi.fn() } }));
+vi.mock('../api', () => ({ getProjects: vi.fn().mockResolvedValue([{ id: 'project-2', name: 'Second' }]) }));
 vi.mock('./MemoryPanel', () => ({ MemoryPanel: () => <div>Legacy archive panel</div> }));
 const item = { id: 'tests.md', name: 'Testing', description: 'Testing preferences', type: 'user' as const, content: 'original Markdown', version: 'hash-1' };
 beforeEach(() => {
@@ -51,4 +52,23 @@ it('keeps the memory when deletion is cancelled', async () => {
   render(<FileMemoryPanel />);
   fireEvent.click(await screen.findByRole('button', { name: 'Delete Testing' }));
   expect(fileMemoryApi.remove).not.toHaveBeenCalled();
+});
+
+it('opens the memories of a project chosen on the page', async () => {
+  useChatStore.setState({ conversationId: null }); useProjectStore.setState({ currentProjectId: null });
+  render(<FileMemoryPanel />);
+  fireEvent.change(await screen.findByLabelText('Choose a project'), { target: { value: 'project-2' } });
+  expect(await screen.findByText('Testing')).toBeInTheDocument();
+  expect(fileMemoryApi.list).toHaveBeenCalledWith({ project_id: 'project-2' }, '');
+});
+
+it('shows the memories all projects share', async () => {
+  vi.mocked(fileMemoryApi.shared).mockResolvedValue({ groups: [
+    { kind: 'profile', directory: '/p', enabled: false, items: [] },
+    { kind: 'deploy', directory: '/d', enabled: true, items: [{ id: 'api.md', name: 'API', description: 'Where it runs', content: 'body text' }] },
+  ] });
+  render(<FileMemoryPanel />);
+  fireEvent.click(screen.getByRole('tab', { name: 'Shared memories' }));
+  expect(await screen.findByText('body text')).toBeInTheDocument();
+  expect(screen.getByText('Turned off in settings')).toBeInTheDocument();
 });

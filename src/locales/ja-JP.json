@@ -1189,7 +1189,14 @@
     "reasonType": "metadata.type は、user、feedback、project、または reference でなければなりません",
     "reasonCredential": "記憶に保存してはならない資格情報が含まれているようです",
     "reasonTooLarge": "メモリは最大 64 KiB まで可能",
-    "reasonDescription": "説明は最大 512 バイトにすることができます"
+    "reasonDescription": "説明は最大 512 バイトにすることができます",
+    "sharedTab": "共有メモリ",
+    "sharedHint": "すべてのプロジェクトで共有されるメモリです。ここでは閲覧のみです。変更は会話で依頼してください。",
+    "profile": "あなたについて",
+    "global": "すべてのプロジェクト",
+    "deploy": "デプロイ",
+    "off": "設定でオフになっています",
+    "chooseProject": "プロジェクトを選択"
   },
   "codeWorkspace": {
     "title": "コード",
@@ -3188,7 +3195,13 @@
       "approve": "{platform} ペアリング要求を承認できませんでした。保留中のリクエストを確認して、再試行してください。",
       "reject": "{platform} ペアリング要求を拒否できませんでした。保留中のリクエストを確認して、再試行してください。",
       "withDetail": "{message} 詳細: {detail}"
-    }
+    },
+    "channels": "チャンネル",
+    "saved": "アカウントは保存済みですが、このアプリでは未接続です",
+    "notSetUp": "未設定です。ターミナルで {command} を実行してください。",
+    "service": "バックグラウンドサービス（{command}）がこれらのアカウントで動作中です。",
+    "webhooks": "Webhook の設定",
+    "channelsFailed": "チャンネルを読み込めませんでした: {message}"
   },
   "legacyAgent": {
     "title": "レガシー CLI エージェント ファイルをインポートする",
@@ -3207,5 +3220,32 @@
     "origin": "従来の名前: {name} · 目的: {purpose}",
     "runtime": "レガシー モデル: {model} · レガシー ディレクトリ: {directory}",
     "backup": "バックアップ: {path}"
+  },
+  "slashMenu": {
+    "label": "スラッシュコマンド",
+    "commands": "コマンド",
+    "skills": "スキル",
+    "command": {
+      "help": "使用できるコマンドを表示",
+      "model": "モデルを表示または切り替え",
+      "cost": "トークン使用量を表示",
+      "compact": "会話を圧縮",
+      "clear": "会話を消去",
+      "rewind": "以前のメッセージに戻る",
+      "branch": "会話を分岐",
+      "stats": "使用統計を表示",
+      "usage": "詳しいトークン使用量を表示",
+      "theme": "テーマを切り替え",
+      "config": "設定を表示",
+      "skills": "使用できるスキルを一覧表示",
+      "tasks": "実行中のタスクを表示",
+      "doctor": "システム診断を実行",
+      "resume": "前回の会話を再開",
+      "plan": "プランモードを切り替え",
+      "mcp": "MCP サーバーを管理",
+      "worktree": "Git ワークツリーを管理",
+      "search": "ウェブを検索",
+      "export": "会話を Markdown で書き出す"
+    }
   }
 }

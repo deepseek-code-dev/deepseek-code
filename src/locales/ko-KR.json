@@ -1189,7 +1189,14 @@
     "reasonType": "metadata.type은(는) user, feedback, project 또는 reference이어야 합니다.",
     "reasonCredential": "메모리에 저장하면 안 되는 자격 증명이 포함된 것 같습니다.",
     "reasonTooLarge": "메모리는 최대 64KiB일 수 있습니다.",
-    "reasonDescription": "설명은 최대 512바이트일 수 있습니다."
+    "reasonDescription": "설명은 최대 512바이트일 수 있습니다.",
+    "sharedTab": "공유 메모리",
+    "sharedHint": "모든 프로젝트가 공유하는 메모리입니다. 여기서는 보기만 가능합니다. 변경은 대화에서 요청하세요.",
+    "profile": "나에 대한 정보",
+    "global": "모든 프로젝트",
+    "deploy": "배포",
+    "off": "설정에서 꺼짐",
+    "chooseProject": "프로젝트 선택"
   },
   "codeWorkspace": {
     "title": "코드",
@@ -3188,7 +3195,13 @@
       "approve": "{platform} 페어링 요청을 승인할 수 없습니다. 대기 중인 요청을 확인하고 다시 시도하세요.",
       "reject": "{platform} 페어링 요청을 거부할 수 없습니다. 대기 중인 요청을 확인하고 다시 시도하세요.",
       "withDetail": "{message} 세부정보: {detail}"
-    }
+    },
+    "channels": "채널",
+    "saved": "계정이 저장되었지만 이 앱에서 연결되지 않음",
+    "notSetUp": "설정되지 않았습니다. 터미널에서 {command}을(를) 실행하세요.",
+    "service": "백그라운드 서비스({command})가 이 계정으로 실행 중입니다.",
+    "webhooks": "Webhook 설정",
+    "channelsFailed": "채널을 불러올 수 없습니다: {message}"
   },
   "legacyAgent": {
     "title": "레거시 CLI 에이전트 파일 가져오기",
@@ -3207,5 +3220,32 @@
     "origin": "레거시 이름: {name} · 목적: {purpose}",
     "runtime": "레거시 모델: {model} · 레거시 디렉터리: {directory}",
     "backup": "백업: {path}"
+  },
+  "slashMenu": {
+    "label": "슬래시 명령",
+    "commands": "명령",
+    "skills": "스킬",
+    "command": {
+      "help": "사용 가능한 명령 표시",
+      "model": "모델 확인 또는 전환",
+      "cost": "토큰 사용량 표시",
+      "compact": "대화 압축",
+      "clear": "대화 지우기",
+      "rewind": "이전 메시지로 돌아가기",
+      "branch": "대화 분기",
+      "stats": "사용 통계 표시",
+      "usage": "자세한 토큰 사용량 표시",
+      "theme": "테마 전환",
+      "config": "구성 표시",
+      "skills": "사용 가능한 스킬 목록",
+      "tasks": "진행 중인 작업 표시",
+      "doctor": "시스템 진단 실행",
+      "resume": "마지막 대화 이어가기",
+      "plan": "계획 모드 켜기 또는 끄기",
+      "mcp": "MCP 서버 관리",
+      "worktree": "Git 작업 트리 관리",
+      "search": "웹 검색",
+      "export": "대화를 Markdown으로 내보내기"
+    }
   }
 }

@@ -5,6 +5,8 @@ import { useChatStore } from '../stores/useChatStore';
 import { useProjectStore } from '../stores/useProjectStore';
 import { Pencil, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { MemoryPanel } from './MemoryPanel';
+import { SharedMemories } from './SharedMemories';
+import { getProjects, type Project } from '../api';
 import { useI18n } from '../hooks/useI18n';
 
 const template = '---\nname: \ndescription: \nmetadata:\n  type: user\n---\n';
@@ -12,9 +14,13 @@ export function FileMemoryPanel() {
   const { t } = useI18n();
   const session = useChatStore(s => s.conversationId);
   const project = useProjectStore(s => s.currentProjectId);
-  const scope = useMemo(() => session ? { session_id: session } : project ? { project_id: project } : null, [session, project]);
+  // A project chosen here wins over the open conversation, only on this page.
+  const [chosen, setChosen] = useState('');
+  const [projects, setProjects] = useState<Project[]>([]);
+  useEffect(() => { getProjects().then(list => setProjects(list.filter(p => !p.is_archived))).catch(() => {}); }, []);
+  const scope = useMemo(() => chosen ? { project_id: chosen } : session ? { session_id: session } : project ? { project_id: project } : null, [chosen, session, project]);
   const epoch = useRef(0);
-  const [legacy, setLegacy] = useState(false);
+  const [tab, setTab] = useState<'project' | 'shared' | 'legacy'>('project');
   const [list, setList] = useState<FileMemoryList | null>(null);
   const [editing, setEditing] = useState<FileMemoryItem | null>(null);
   const [name, setName] = useState('');
@@ -26,13 +32,13 @@ export function FileMemoryPanel() {
   useEffect(() => {
     const request = ++epoch.current;
     setList(null); setEditing(null); setName(''); setContent(template); setError('');
-    if (!scope || legacy) return;
+    if (!scope || tab !== 'project') return;
     setBusy(true);
     fileMemoryApi.list(scope, query).then(value => { if (epoch.current === request) setList(value); })
       .catch(e => { if (epoch.current === request) setError(String(e.message || e)); })
       .finally(() => { if (epoch.current === request) setBusy(false); });
     return () => { ++epoch.current; };
-  }, [scope, query, revision, legacy]);
+  }, [scope, query, revision, tab]);
   const mutate = async (action: () => Promise<unknown>) => {
     const request = epoch.current;
     setBusy(true); setError('');
@@ -47,14 +53,19 @@ export function FileMemoryPanel() {
         <p className="page-subtitle mt-1">{t('memoryPage.subtitle')}</p>
       </header>
       <div role="tablist" className="segmented inline-flex">
-        <button role="tab" aria-selected={!legacy} className="segmented-item" onClick={() => setLegacy(false)}>{t('memoryPage.projectTab')}</button>
-        <button role="tab" aria-selected={legacy} className="segmented-item" onClick={() => setLegacy(true)}>{t('memoryPage.legacyTab')}</button>
+        <button role="tab" aria-selected={tab === 'project'} className="segmented-item" onClick={() => setTab('project')}>{t('memoryPage.projectTab')}</button>
+        <button role="tab" aria-selected={tab === 'shared'} className="segmented-item" onClick={() => setTab('shared')}>{t('memoryPage.sharedTab')}</button>
+        <button role="tab" aria-selected={tab === 'legacy'} className="segmented-item" onClick={() => setTab('legacy')}>{t('memoryPage.legacyTab')}</button>
       </div>
-      {legacy ? <>
+      {tab === 'project' && projects.length > 0 && <select aria-label={t('memoryPage.chooseProject')} className="field-control" value={chosen || (session ? '' : project || '')} onChange={e => setChosen(e.target.value)}>
+        <option value="">{session ? t('memoryPage.scopeSession') : t('memoryPage.chooseProject')}</option>
+        {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+      </select>}
+      {tab === 'shared' ? <SharedMemories /> : tab === 'legacy' ? <>
         <p className="text-[13px] text-deepseek-textSecondary">{t('memoryPage.legacyHint')}</p>
         <MemoryPanel />
       </> : !scope ? <div className="surface-card px-4 py-10 text-center text-[13px] text-deepseek-textSecondary">{t('memoryPage.noScope')}</div> : <>
-        <p className="text-[13px] text-deepseek-textSecondary">{session ? t('memoryPage.scopeSession') : t('memoryPage.scopeProject')}</p>
+        <p className="text-[13px] text-deepseek-textSecondary">{session && !chosen ? t('memoryPage.scopeSession') : t('memoryPage.scopeProject')}</p>
         <div className="flex items-center gap-2">
           <div className="relative flex-1">
             <Search size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-deepseek-textTertiary" />

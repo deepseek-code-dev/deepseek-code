@@ -98,6 +98,30 @@ pub(crate) fn deploy_location(root: &Path, enabled: bool) -> Option<String> {
     })
 }
 
+/// The memories every project shares, as conversations see them. Read-only.
+pub fn shared(context: &ServiceContext) -> Result<Value> {
+    let root = context.paths.data_dir.canonicalize()?;
+    let config = config(context)?;
+    let files = crate::data_layout::DataLayout::from_root(&root).memory_files();
+    let profile = profile_path(&root);
+    let groups = [
+        ("profile", profile.parent().unwrap().to_owned(), config.profile_enabled),
+        ("global", files.join("global"), config.global_enabled),
+        ("deploy", deploy_directory(&root), config.deploy_enabled),
+    ];
+    let groups = groups
+        .into_iter()
+        .map(|(kind, directory, enabled)| {
+            let (items, error) = match crate::memory::files::shared_entries(&root, &directory) {
+                Ok(items) => (items, None),
+                Err(error) => (vec![], Some(error.to_string())),
+            };
+            json!({"kind":kind,"directory":directory,"enabled":enabled,"items":items,"error":error})
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({"groups":groups}))
+}
+
 /// Bootstrap only the index files; opening a writable catalog would also run recovery.
 pub fn initialize_startup_indexes(context: &ServiceContext, shard: &SessionDb) -> Result<()> {
     let root = context.paths.data_dir.canonicalize()?;
@@ -1867,6 +1891,31 @@ mod tests {
         assert!(memory
             .tool("Write", &json!({"content":"no"}), &target, false)
             .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn shared_memories_are_listed_without_creating_or_hiding_files() -> Result<()> {
+        let (_tmp, memory) = fixture();
+        let context = &memory.context;
+        let root = &context.paths.data_dir;
+        let group = |kind: &str| -> Result<Value> {
+            let value = shared(context)?;
+            Ok(value["groups"].as_array().unwrap().iter().find(|g| g["kind"] == kind).unwrap().clone())
+        };
+        let deploy = root.join("data/memory/deploy");
+        assert_eq!(group("deploy")?["items"], json!([]));
+        assert!(!deploy.exists(), "Listing must not create folders");
+        crate::memory::files::ensure_empty_index(&root.canonicalize()?, &deploy_directory(&root.canonicalize()?))?;
+        std::fs::write(deploy.join("MEMORY.md"), "index only")?;
+        assert_eq!(group("deploy")?["items"][0]["id"], "MEMORY.md");
+        std::fs::write(deploy.join("api.md"), note("api").replace("type: user", "type: reference"))?;
+        std::fs::write(deploy.join("plain.md"), "no frontmatter")?;
+        let items = group("deploy")?["items"].clone();
+        assert_eq!(items.as_array().unwrap().len(), 2, "{items}");
+        assert_eq!(items[0]["name"], "中文 preferences");
+        assert_eq!(items[1]["name"], "plain.md");
+        assert_eq!(items[1]["content"], "no frontmatter");
         Ok(())
     }
 

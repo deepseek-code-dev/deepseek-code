@@ -1189,7 +1189,14 @@
     "reasonType": "metadata.type phải là user, feedback, project hoặc reference",
     "reasonCredential": "có vẻ như nó chứa thông tin xác thực mà bộ nhớ không được lưu trữ",
     "reasonTooLarge": "bộ nhớ có thể tối đa là 64 KiB",
-    "reasonDescription": "mô tả có thể dài nhất là 512 byte"
+    "reasonDescription": "mô tả có thể dài nhất là 512 byte",
+    "sharedTab": "Bộ nhớ dùng chung",
+    "sharedHint": "Mọi dự án dùng chung bộ nhớ này. Ở đây chỉ có thể xem; hãy yêu cầu thay đổi trong cuộc trò chuyện.",
+    "profile": "Về bạn",
+    "global": "Tất cả dự án",
+    "deploy": "Triển khai",
+    "off": "Đã tắt trong cài đặt",
+    "chooseProject": "Chọn dự án"
   },
   "codeWorkspace": {
     "title": "Mã",
@@ -3188,7 +3195,13 @@
       "approve": "Không thể phê duyệt yêu cầu ghép nối {platform}. Kiểm tra các yêu cầu đang chờ xử lý và thử lại.",
       "reject": "Không thể từ chối yêu cầu ghép nối {platform}. Kiểm tra các yêu cầu đang chờ xử lý và thử lại.",
       "withDetail": "{message} Chi tiết: {detail}"
-    }
+    },
+    "channels": "Kênh",
+    "saved": "Đã lưu tài khoản, chưa kết nối trong ứng dụng này",
+    "notSetUp": "Chưa thiết lập. Hãy chạy {command} trong terminal.",
+    "service": "Dịch vụ nền ({command}) đang chạy với các tài khoản này.",
+    "webhooks": "Thiết lập webhook",
+    "channelsFailed": "Không thể tải các kênh: {message}"
   },
   "legacyAgent": {
     "title": "Nhập tệp tác nhân CLI cũ",
@@ -3207,5 +3220,32 @@
     "origin": "Tên kế thừa: {name} · Mục đích: {purpose}",
     "runtime": "Model kế thừa: {model} · Thư mục kế thừa: {directory}",
     "backup": "Dự phòng: {path}"
+  },
+  "slashMenu": {
+    "label": "Lệnh gạch chéo",
+    "commands": "Lệnh",
+    "skills": "Kỹ năng",
+    "command": {
+      "help": "Hiện các lệnh có sẵn",
+      "model": "Xem hoặc đổi mô hình",
+      "cost": "Xem mức dùng token",
+      "compact": "Nén cuộc trò chuyện",
+      "clear": "Xóa cuộc trò chuyện",
+      "rewind": "Quay lại tin nhắn trước",
+      "branch": "Tạo nhánh cuộc trò chuyện",
+      "stats": "Xem thống kê sử dụng",
+      "usage": "Xem chi tiết mức dùng token",
+      "theme": "Đổi giao diện",
+      "config": "Xem cấu hình",
+      "skills": "Liệt kê kỹ năng có sẵn",
+      "tasks": "Xem tác vụ đang chạy",
+      "doctor": "Chạy chẩn đoán hệ thống",
+      "resume": "Tiếp tục cuộc trò chuyện gần nhất",
+      "plan": "Bật hoặc tắt chế độ lập kế hoạch",
+      "mcp": "Quản lý máy chủ MCP",
+      "worktree": "Quản lý Git worktree",
+      "search": "Tìm kiếm trên web",
+      "export": "Xuất cuộc trò chuyện sang Markdown"
+    }
   }
 }

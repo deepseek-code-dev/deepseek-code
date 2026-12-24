@@ -1189,7 +1189,14 @@
     "reasonType": "metadata.type user, feedback, project veya reference olmalıdır",
     "reasonCredential": "anıların saklamaması gereken bir kimlik bilgisi içeriyor gibi görünüyor",
     "reasonTooLarge": "bir bellek en fazla 64 KiB olabilir",
-    "reasonDescription": "açıklama en fazla 512 bayt olabilir"
+    "reasonDescription": "açıklama en fazla 512 bayt olabilir",
+    "sharedTab": "Paylaşılan bellekler",
+    "sharedHint": "Tüm projeler bu bellekleri paylaşır. Burada salt okunurdur; değişiklikleri bir konuşmada isteyin.",
+    "profile": "Hakkınızda",
+    "global": "Tüm projeler",
+    "deploy": "Dağıtım",
+    "off": "Ayarlarda kapalı",
+    "chooseProject": "Bir proje seçin"
   },
   "codeWorkspace": {
     "title": "Kod",
@@ -3188,7 +3195,13 @@
       "approve": "{platform} eşleştirme isteği onaylanamadı. Bekleyen istekleri kontrol edin ve tekrar deneyin.",
       "reject": "{platform} eşleştirme isteği reddedilemedi. Bekleyen istekleri kontrol edin ve tekrar deneyin.",
       "withDetail": "{message} Ayrıntılar: {detail}"
-    }
+    },
+    "channels": "Kanallar",
+    "saved": "Hesap kaydedildi, bu uygulamada bağlı değil",
+    "notSetUp": "Ayarlanmadı. Terminalde {command} komutunu çalıştırın.",
+    "service": "Arka plan hizmeti ({command}) bu hesaplarla çalışıyor.",
+    "webhooks": "Webhook kurulumu",
+    "channelsFailed": "Kanallar yüklenemedi: {message}"
   },
   "legacyAgent": {
     "title": "Eski bir CLI aracı dosyasını içe aktarın",
@@ -3207,5 +3220,32 @@
     "origin": "Eski ad: {name} · Amaç: {purpose}",
     "runtime": "Eski model: {model} · Eski dizin: {directory}",
     "backup": "Yedekleme: {path}"
+  },
+  "slashMenu": {
+    "label": "Eğik çizgi komutları",
+    "commands": "Komutlar",
+    "skills": "Beceriler",
+    "command": {
+      "help": "Kullanılabilir komutları göster",
+      "model": "Modeli göster veya değiştir",
+      "cost": "Token kullanımını göster",
+      "compact": "Konuşmayı sıkıştır",
+      "clear": "Konuşmayı temizle",
+      "rewind": "Önceki bir mesaja dön",
+      "branch": "Konuşmayı dallandır",
+      "stats": "Kullanım istatistiklerini göster",
+      "usage": "Ayrıntılı token kullanımını göster",
+      "theme": "Temayı değiştir",
+      "config": "Yapılandırmayı göster",
+      "skills": "Kullanılabilir becerileri listele",
+      "tasks": "Etkin görevleri göster",
+      "doctor": "Sistem tanılamasını çalıştır",
+      "resume": "Son konuşmayı sürdür",
+      "plan": "Plan modunu aç veya kapat",
+      "mcp": "MCP sunucularını yönet",
+      "worktree": "Git çalışma ağaçlarını yönet",
+      "search": "Web’de ara",
+      "export": "Konuşmayı Markdown olarak dışa aktar"
+    }
   }
 }

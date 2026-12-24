@@ -70,11 +70,12 @@ export const IconIM = ({ size = 24, className = "" }: { size?: number, className
 );
 
 // Platform icon wrapper with consistent sizing
-export const PlatformIcon = ({ platform, size = 24, className = "" }: { platform: 'telegram' | 'wechat' | 'feishu' | 'dingtalk' | 'lark_bridge', size?: number, className?: string }) => {
+export const PlatformIcon = ({ platform, size = 24, className = "" }: { platform: string, size?: number, className?: string }) => {
   switch (platform) {
     case 'telegram': return <IconTelegram size={size} className={className} />;
     case 'wechat': return <IconWeChat size={size} className={className} />;
     case 'feishu':
+    case 'lark':
     case 'lark_bridge': return <IconFeishu size={size} className={className} />;
     case 'dingtalk': return <IconDingTalk size={size} className={className} />;
     default: return <IconIM size={size} className={className} />;

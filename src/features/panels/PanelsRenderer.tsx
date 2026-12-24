@@ -3,7 +3,6 @@ import ResearchPanel from '../../components/ResearchPanel';
 import McpManagementPanel from '../../components/McpManagementPanel';
 import H5AccessPanel from '../../components/H5AccessPanel';
 import TerminalPanel from '../../components/TerminalPanel';
-import SlashCommandPalette from '../../components/SlashCommandPalette';
 
 interface PanelsRendererProps {
   openedResearchMsgId: string | null;
@@ -15,12 +14,6 @@ interface PanelsRendererProps {
   setShowH5Panel: (show: boolean) => void;
   showTerminalPanel: boolean;
   setShowTerminalPanel: (show: boolean) => void;
-  showSlashPalette: boolean;
-  setShowSlashPalette: (show: boolean) => void;
-  slashPaletteInput: string;
-  setSlashPaletteInput: (v: string) => void;
-  setInputText: (v: string) => void;
-  inputRef: React.RefObject<HTMLTextAreaElement | null>;
   activeId: string | null;
 }
 
@@ -29,9 +22,7 @@ export default function PanelsRenderer({
   showMcpPanel, setShowMcpPanel,
   showH5Panel, setShowH5Panel,
   showTerminalPanel, setShowTerminalPanel,
-  showSlashPalette, setShowSlashPalette,
-  slashPaletteInput, setSlashPaletteInput,
-  setInputText, inputRef, activeId,
+  activeId,
 }: PanelsRendererProps) {
   return (
     <>
@@ -51,18 +42,6 @@ export default function PanelsRenderer({
           </>
         );
       })()}
-
-      {/* Slash Command Palette */}
-      <SlashCommandPalette
-        isOpen={showSlashPalette}
-        onClose={() => { setShowSlashPalette(false); setSlashPaletteInput(''); }}
-        onSelect={(cmd) => {
-          setShowSlashPalette(false);
-          setInputText(cmd + ' ');
-          inputRef.current?.focus();
-        }}
-        inputValue={slashPaletteInput}
-      />
 
       {/* MCP Management Panel */}
       {showMcpPanel && (

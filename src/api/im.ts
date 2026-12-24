@@ -29,6 +29,7 @@ export interface ImChannelStatus {
   state: ImAuthState;
   capabilities: ImChannelCapabilities;
   active_account_id?: string | null;
+  accounts?: { account_id: string; display_name?: string | null }[];
 }
 
 export interface ImLoginResponse {
@@ -39,7 +40,7 @@ export interface ImLoginResponse {
   message?: string;
 }
 
-export async function listImChannels(): Promise<{ channels: ImChannelStatus[] }> {
+export async function listImChannels(): Promise<{ channels: ImChannelStatus[]; service_running?: boolean }> {
   return (await request('/im/channels')).json();
 }
 
