@@ -22,6 +22,7 @@
 
 - 改动 `crates/runtime/src/{subprocess,foreground,hidden_window}.rs`，或新增启动程序的代码时：`cargo test --locked -p deepseek-code-runtime --lib -- subprocess::` 与 `cargo test --locked -p deepseek-code-cli --test tools_cli no_subprocess::`。后者用真实 dcl 和本地模型核对：保存开关后请求里没有 Python 等工具，stdio MCP 没有启动，Write 照常写入；Bash 仍提供，内置命令能执行，外部程序、PTY、`detach` 和其他 shell 被拒绝；开关关闭时 Bash 照常执行。
 - 改动 `crates/runtime/src/tools/shell_commands/` 或 `brush_shell.rs` 时：`cargo test --locked -p deepseek-code-runtime --lib -- shell_commands bash_compat brush_shell` 与 `cargo test --locked -p deepseek-code-cli --test tools_cli shell_commands::`。后者逐条比较进程内命令与随附的 uutils 版本（C 与 en_US.UTF-8），grep、sed、seq、date 与系统工具比较，curl 使用本机回环服务器。进程内版本不支持的选项必须在读写任何文件之前交给 uutils 进程，不能给出不同的结果。
+- 改动 `crates/runtime/src/tools/host_commands.rs`（宿主程序加进 Bash 的进程内命令，如内置 Python）时：`cargo test --locked -p deepseek-code-runtime --lib -- host_commands`。核对管道、导出变量、退出码、崩溃隔离和超时后停止。
 - 新的启动点用 `foreground::launch`、`hide_window()` 或 `subprocess::check()`；需要程序的新内置工具加入 `subprocess.rs` 的列表。
 
 ### 普通 Bash 改动的文件

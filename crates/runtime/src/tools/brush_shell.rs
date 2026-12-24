@@ -1701,6 +1701,13 @@ async fn build_brush_shell(
     for name in mcp_command_names_for_shell(&existing, &bundled) {
         builder = builder.builtin(name, Registration::of::<McpToolBuiltin>());
     }
+    #[cfg(unix)]
+    for command in super::host_commands::all() {
+        builder = builder.builtin(
+            command.name,
+            Registration::of::<super::host_commands::HostBuiltin>(),
+        );
+    }
     let mut shell = builder
         .build()
         .await
