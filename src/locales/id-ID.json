@@ -3199,7 +3199,7 @@
     "channels": "Saluran",
     "saved": "Akun tersimpan, tidak terhubung di aplikasi ini",
     "notSetUp": "Belum disiapkan. Jalankan {command} di terminal.",
-    "service": "Layanan latar belakang ({command}) berjalan dengan akun ini.",
+    "owner": "{program} menangani pesan untuk akun ini. Aplikasi ini mengambil alih saat program itu berhenti.",
     "webhooks": "Penyiapan webhook",
     "channelsFailed": "Tidak dapat memuat saluran: {message}"
   },

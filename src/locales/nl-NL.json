@@ -3199,7 +3199,7 @@
     "channels": "Kanalen",
     "saved": "Account opgeslagen, niet verbonden in deze app",
     "notSetUp": "Niet ingesteld. Voer {command} uit in een terminal.",
-    "service": "De achtergrondservice ({command}) draait met deze accounts.",
+    "owner": "{program} verwerkt de berichten van deze accounts. Deze app neemt het over zodra het stopt.",
     "webhooks": "Webhook instellen",
     "channelsFailed": "Kan de kanalen niet laden: {message}"
   },

@@ -3199,7 +3199,7 @@
     "channels": "Kanallar",
     "saved": "Hesap kaydedildi, bu uygulamada bağlı değil",
     "notSetUp": "Ayarlanmadı. Terminalde {command} komutunu çalıştırın.",
-    "service": "Arka plan hizmeti ({command}) bu hesaplarla çalışıyor.",
+    "owner": "Bu hesapların iletilerini {program} işliyor. Durduğunda bu uygulama devralır.",
     "webhooks": "Webhook kurulumu",
     "channelsFailed": "Kanallar yüklenemedi: {message}"
   },

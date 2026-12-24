@@ -187,29 +187,54 @@ impl Default for ImStateSnapshot {
     }
 }
 
+/// The IM state file. Several programs may have it open, so a change locks the
+/// file, starts from what is on disk and writes the result back.
 pub struct ImStateStore {
     path: PathBuf,
-    inner: Mutex<ImStateSnapshot>,
-    last_mtime: Mutex<Option<std::time::SystemTime>>,
+    inner: Mutex<Loaded>,
+}
+
+struct Loaded {
+    snapshot: ImStateSnapshot,
+    version: Option<Version>,
+}
+
+/// Tells one written file from the next. Two writes within a few milliseconds
+/// can share a modification time, but each write puts a new file in place.
+#[derive(PartialEq)]
+struct Version {
+    modified: std::time::SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+fn version(path: &Path) -> Option<Version> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(Version {
+        modified: metadata.modified().ok()?,
+        len: metadata.len(),
+        #[cfg(unix)]
+        inode: std::os::unix::fs::MetadataExt::ino(&metadata),
+    })
 }
 
 impl ImStateStore {
     /// Load state from `path` (creating an empty snapshot if it doesn't exist yet).
     pub fn open(path: impl Into<PathBuf>) -> ImResult<Self> {
         let path = path.into();
-        let (snapshot, mtime) = if path.exists() {
-            let mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+        let (snapshot, version) = if path.exists() {
+            let version = version(&path);
             let raw = std::fs::read_to_string(&path)?;
             let snap = serde_json::from_str::<ImStateSnapshot>(&raw)
                 .map_err(|e| ImError::Protocol(format!("corrupt IM state file {}: {e}", path.display())))?;
-            (snap, mtime)
+            (snap, version)
         } else {
             (ImStateSnapshot::default(), None)
         };
         Ok(Self {
             path,
-            inner: Mutex::new(snapshot),
-            last_mtime: Mutex::new(mtime),
+            inner: Mutex::new(Loaded { snapshot, version }),
         })
     }
 
@@ -222,54 +247,60 @@ impl ImStateStore {
         F: FnOnce(&ImStateSnapshot) -> R,
     {
         let guard = self.inner.lock().await;
-        f(&guard)
+        f(&guard.snapshot)
     }
 
-    /// Merge any accounts added/updated on disk by another process (e.g. `dcl im login wechat`
-    /// while `dcl im run` is already running). Returns `true` if `accounts` changed.
+    /// Pick up what another process wrote (e.g. `dcl im login wechat` while
+    /// `dcl im run` is already running). Returns `true` if `accounts` changed.
     pub async fn sync_accounts_from_disk(&self) -> ImResult<bool> {
-        let disk_mtime = std::fs::metadata(&self.path)
-            .ok()
-            .and_then(|m| m.modified().ok());
-        let mut last_mtime = self.last_mtime.lock().await;
-        if disk_mtime.is_none() || disk_mtime == *last_mtime {
-            return Ok(false);
-        }
-        let Ok(raw) = std::fs::read_to_string(&self.path) else {
-            return Ok(false);
-        };
-        let Ok(disk_snap) = serde_json::from_str::<ImStateSnapshot>(&raw) else {
-            return Ok(false);
-        };
         let mut guard = self.inner.lock().await;
-        let mut changed = false;
-        for (k, v) in disk_snap.accounts {
-            let should_update = match guard.accounts.get(&k) {
-                None => true,
-                Some(cur) => v.updated_at > cur.updated_at,
-            };
-            if should_update {
-                guard.accounts.insert(k, v);
-                changed = true;
-            }
+        let version = version(&self.path);
+        if version.is_none() || version == guard.version {
+            return Ok(false);
         }
-        *last_mtime = disk_mtime;
-        Ok(changed)
+        Ok(self.reload(&mut guard))
     }
 
-    /// Mutate the snapshot and persist atomically to disk.
+    /// Replace the loaded state with the file's. Every change is written at
+    /// once, so nothing here is newer. An unreadable file changes nothing.
+    fn reload(&self, loaded: &mut Loaded) -> bool {
+        let version = version(&self.path);
+        let Some(snapshot) = std::fs::read_to_string(&self.path).ok()
+            .and_then(|raw| serde_json::from_str::<ImStateSnapshot>(&raw).ok())
+        else {
+            return false;
+        };
+        let versions = |s: &ImStateSnapshot| -> HashMap<String, DateTime<Utc>> {
+            s.accounts.iter().map(|(key, account)| (key.clone(), account.updated_at)).collect()
+        };
+        let changed = versions(&snapshot) != versions(&loaded.snapshot);
+        *loaded = Loaded { snapshot, version };
+        changed
+    }
+
+    /// Changes take milliseconds; a longer wait means that something is wrong.
+    async fn lock_file(&self) -> ImResult<deepseek_code_foundation::fs::OwnedFileLock> {
+        let path = self.path.with_extension("lock");
+        for _ in 0..1000 {
+            if let Some(lock) = crate::ownership::try_lock(&path)? {
+                return Ok(lock);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        Err(ImError::Protocol(format!("{} stays locked", path.display())))
+    }
+
+    /// Mutate the state and persist it atomically to disk.
     pub async fn update<F, R>(&self, f: F) -> ImResult<R>
     where
         F: FnOnce(&mut ImStateSnapshot) -> R,
     {
-        // Before mutating & writing, pull any newer accounts written by `dcl im login` so we never clobber them.
-        let _ = self.sync_accounts_from_disk().await;
         let mut guard = self.inner.lock().await;
-        let result = f(&mut guard);
-        self.persist_locked(&guard)?;
-        if let Ok(m) = std::fs::metadata(&self.path).and_then(|m| m.modified()) {
-            *self.last_mtime.lock().await = Some(m);
-        }
+        let _lock = self.lock_file().await?;
+        self.reload(&mut guard);
+        let result = f(&mut guard.snapshot);
+        self.persist_locked(&guard.snapshot)?;
+        guard.version = version(&self.path);
         Ok(result)
     }
 
@@ -467,6 +498,7 @@ impl ImStateStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn atomic_roundtrip_and_dedupe() {
@@ -481,5 +513,33 @@ mod tests {
         let reopened = ImStateStore::open(&path).unwrap();
         assert_eq!(reopened.get_cursor("wechat", "acc1").await.as_deref(), Some("buf-42"));
         assert!(reopened.mark_seen("wechat", "m1").await.unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_programs_keep_each_others_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let a = Arc::new(ImStateStore::open(&path).unwrap());
+        let b = Arc::new(ImStateStore::open(&path).unwrap());
+        let write = |store: Arc<ImStateStore>, name: &'static str| tokio::spawn(async move {
+            for i in 0..40 {
+                store.set_cursor(name, &i.to_string(), "x".into()).await.unwrap();
+            }
+        });
+        let (first, second) = (write(a.clone(), "a"), write(b.clone(), "b"));
+        first.await.unwrap();
+        second.await.unwrap();
+        assert_eq!(ImStateStore::open(&path).unwrap().read(|s| s.cursors.len()).await, 80);
+
+        let account = AccountRecord {
+            channel_id: "slack".into(), account_id: "1".into(), display_name: None,
+            data: serde_json::json!({}), updated_at: Utc::now(),
+        };
+        a.save_account(account).await.unwrap();
+        assert!(b.sync_accounts_from_disk().await.unwrap());
+        assert_eq!(b.list_channel_accounts("slack").await.len(), 1);
+        a.remove_account("slack", "1").await.unwrap();
+        b.set_cursor("b", "later", "x".into()).await.unwrap();
+        assert!(b.list_channel_accounts("slack").await.is_empty(), "a removed account does not come back");
     }
 }

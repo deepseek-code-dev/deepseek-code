@@ -3199,7 +3199,7 @@
     "channels": "Kanały",
     "saved": "Konto zapisane, niepołączone w tej aplikacji",
     "notSetUp": "Nie skonfigurowano. Uruchom {command} w terminalu.",
-    "service": "Usługa w tle ({command}) działa z tymi kontami.",
+    "owner": "{program} obsługuje wiadomości tych kont. Ta aplikacja przejmie je po jego zatrzymaniu.",
     "webhooks": "Konfiguracja webhooków",
     "channelsFailed": "Nie udało się wczytać kanałów: {message}"
   },

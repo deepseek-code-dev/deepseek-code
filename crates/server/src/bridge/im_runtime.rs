@@ -21,9 +21,9 @@ use deepseek_code_im::channels::feishu::FeishuChannel;
 use deepseek_code_im::channels::qq::QqChannel;
 use deepseek_code_im::channels::slack::SlackChannel;
 use deepseek_code_im::channels::telegram::TelegramChannel;
-use deepseek_code_im::channels::BUILTIN_CHANNELS;
 use deepseek_code_im::channels::wechat::WeChatChannel;
 use deepseek_code_im::hub::ImHub;
+use deepseek_code_im::ownership::Host;
 use deepseek_code_im::state::ImStateStore;
 use deepseek_code_im::{ImError, ImResult};
 use futures::stream::BoxStream;
@@ -789,12 +789,14 @@ pub struct ActiveQrLogin {
 /// Singleton IM runtime shared across `AppState` (both Desktop `dcd` and `dc-server`).
 pub struct ImRuntime {
     pub hub: Arc<ImHub>,
+    /// Decides whether this process runs the channels.
+    pub host: Arc<Host>,
     active_logins: Mutex<HashMap<String, ActiveQrLogin>>,
 }
 
 impl ImRuntime {
     /// Initialize the singleton `ImRuntime`, register all built-in channels (WeChat iLink),
-    /// and auto-start any channel with saved credentials.
+    /// and run the channels with saved credentials unless another program does.
     pub fn initialize(
         data_dir: &Path,
         db: Arc<Stores>,
@@ -824,12 +826,17 @@ impl ImRuntime {
         deepseek_code_im::i18n::set_language_source(deepseek_code_core::config::ui_language::is_chinese);
         let hub = ImHub::new(agent, state_store.clone(), media_dir.clone());
 
+        let program = std::env::current_exe().ok()
+            .and_then(|path| path.file_stem().map(|name| name.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "DeepSeek Code".into());
+        let host = Arc::new(Host::new(hub.clone(), im_dir, program));
         let runtime = Arc::new(Self {
             hub: hub.clone(),
+            host: host.clone(),
             active_logins: Mutex::new(HashMap::new()),
         });
 
-        // Register built-in channels and auto-start saved accounts on the Tokio runtime.
+        // Register built-in channels, then run them while no other program does.
         let hub_init = hub.clone();
         let state_init = state_store.clone();
         tokio::spawn(async move {
@@ -837,10 +844,10 @@ impl ImRuntime {
                 hub_init.register_channel(Arc::new(wechat)).await;
             }
             if let Ok(feishu) = FeishuChannel::feishu(state_init.clone()) {
-                hub_init.register_channel(Arc::new(feishu)).await;
+                hub_init.register_channel(Arc::new(feishu.with_long_connection())).await;
             }
             if let Ok(lark) = FeishuChannel::lark(state_init.clone()) {
-                hub_init.register_channel(Arc::new(lark)).await;
+                hub_init.register_channel(Arc::new(lark.with_long_connection())).await;
             }
             if let Ok(dingtalk) = DingTalkChannel::new(state_init.clone()) {
                 hub_init.register_channel(Arc::new(dingtalk)).await;
@@ -854,13 +861,7 @@ impl ImRuntime {
             if let Ok(qq) = QqChannel::new(state_init.clone()) {
                 hub_init.register_channel(Arc::new(qq)).await;
             }
-            for &ch_id in BUILTIN_CHANNELS {
-                if !state_init.list_channel_accounts(ch_id).await.is_empty() {
-                    if let Err(e) = hub_init.start_channel(ch_id).await {
-                        tracing::warn!(module = "IM_Runtime", channel = %ch_id, "Auto-start skipped: {e}");
-                    }
-                }
-            }
+            host.run().await;
         });
 
         runtime
@@ -890,7 +891,7 @@ impl ImRuntime {
 
         let initial_state = latest.read().await.clone();
         let latest_bg = latest.clone();
-        let hub_bg = self.hub.clone();
+        let host_bg = self.host.clone();
         let ch_id = channel_id.to_string();
 
         tokio::spawn(async move {
@@ -898,9 +899,9 @@ impl ImRuntime {
                 let connected = matches!(ev, AuthState::Connected { .. });
                 *latest_bg.write().await = ev;
                 if connected {
-                    // Auto-start channel monitor once QR login succeeds!
-                    if let Err(e) = hub_bg.start_channel(&ch_id).await {
-                        tracing::error!(module = "IM_Runtime", channel = %ch_id, "Failed to start channel after login: {e}");
+                    // The program that has the accounts picks the new one up by itself.
+                    if let Err(e) = host_bg.start_channel(&ch_id).await {
+                        tracing::info!(module = "IM_Runtime", channel = %ch_id, "Not started here after login: {e}");
                     }
                     break;
                 }

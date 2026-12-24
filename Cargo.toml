@@ -36,6 +36,11 @@ debug = 0
 [profile.test.package."*"]
 debug = 0
 
+# The symbol table is about a fifth of dcl and dcd. Crash backtraces show only
+# addresses; for names build with CARGO_PROFILE_RELEASE_STRIP=false.
+[profile.release]
+strip = true
+
 [profile.lite]
 inherits = "release"
 opt-level = "z"

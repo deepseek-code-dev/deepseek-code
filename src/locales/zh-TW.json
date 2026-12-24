@@ -3199,7 +3199,7 @@
     "channels": "頻道",
     "saved": "帳號已儲存，未在本應用程式中連線",
     "notSetUp": "尚未設定。請在終端機執行 {command}。",
-    "service": "背景服務（{command}）正在使用這些帳號執行。",
+    "owner": "這些帳號的訊息由 {program} 處理。它停止後，本應用程式會自動接手。",
     "webhooks": "Webhook 設定",
     "channelsFailed": "無法載入頻道：{message}"
   },

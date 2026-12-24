@@ -338,25 +338,15 @@ async fn im_channels_list(State(state): State<AppState>) -> Json<serde_json::Val
         channel["accounts"] = json!(accounts);
         channels.push(channel);
     }
-    let service_running = store.path().parent().is_some_and(service_running);
-    Json(json!({ "channels": channels, "service_running": service_running }))
-}
-
-/// Whether `dcl im run` serves the same accounts in another process. It removes
-/// its record when it ends; after a crash the process is gone as well.
-fn service_running(im_dir: &std::path::Path) -> bool {
-    let pid = std::fs::read(im_dir.join("daemon.json")).ok()
-        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
-        .and_then(|record| record["pid"].as_u64())
-        .and_then(|pid| u32::try_from(pid).ok());
-    pid.is_some_and(|pid| !deepseek_code_core::services::session_worker::process_exited(pid))
+    let owner = state.im_runtime.host.other_owner().await;
+    Json(json!({ "channels": channels, "owner": owner }))
 }
 
 async fn im_channel_start(
     Path(id): Path<String>,
     State(state): State<AppState>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    match state.im_runtime.hub.start_channel(&id).await {
+    match state.im_runtime.host.start_channel(&id).await {
         Ok(()) => (StatusCode::OK, Json(json!({ "status": "ok", "channel_id": id }))),
         Err(e) => (
             StatusCode::BAD_REQUEST,
@@ -519,22 +509,4 @@ pub fn routes() -> Router<AppState> {
         .route("/api/im/permissions", get(im_permissions_handler))
         .route("/api/im/logs", get(im_logs_handler))
         .route("/api/im/status/stream", get(im_status_stream_handler))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::service_running;
-
-    #[test]
-    fn the_background_service_counts_only_while_its_process_lives() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(!service_running(dir.path()));
-        let record = dir.path().join("daemon.json");
-        std::fs::write(&record, format!(r#"{{"pid":{}}}"#, std::process::id())).unwrap();
-        assert!(service_running(dir.path()));
-        std::fs::write(&record, r#"{"pid":2147483646}"#).unwrap();
-        assert!(!service_running(dir.path()));
-        std::fs::write(&record, "broken").unwrap();
-        assert!(!service_running(dir.path()));
-    }
 }

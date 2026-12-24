@@ -3199,7 +3199,7 @@
     "channels": "Kênh",
     "saved": "Đã lưu tài khoản, chưa kết nối trong ứng dụng này",
     "notSetUp": "Chưa thiết lập. Hãy chạy {command} trong terminal.",
-    "service": "Dịch vụ nền ({command}) đang chạy với các tài khoản này.",
+    "owner": "{program} đang xử lý tin nhắn của các tài khoản này. Ứng dụng này sẽ tiếp quản khi nó dừng.",
     "webhooks": "Thiết lập webhook",
     "channelsFailed": "Không thể tải các kênh: {message}"
   },
