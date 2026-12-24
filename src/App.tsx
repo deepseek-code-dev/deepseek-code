@@ -409,7 +409,7 @@ const Layout = () => {
 
   return (
     <>
-      <div className="relative flex w-full h-dvh overflow-hidden bg-deepseek-sidebar font-sans antialiased" style={{ zoom: zoomLevel }}>
+      <div className="safe-area relative flex w-full h-dvh overflow-hidden bg-deepseek-sidebar font-sans antialiased" style={{ zoom: zoomLevel }}>
         {showZoomIndicator && (
           <div role="status" className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[300] flex items-center gap-2 rounded-lg bg-deepseek-tooltipBg px-3 py-2 text-[13px] font-medium tabular-nums text-deepseek-tooltipText shadow-elev-lg animate-fade-in">
             <ZoomIn size={14} />

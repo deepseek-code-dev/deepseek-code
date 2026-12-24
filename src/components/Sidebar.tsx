@@ -332,7 +332,7 @@ const Sidebar = ({ overlay = false, isCollapsed, toggleSidebar, refreshTrigger, 
       <aside
         aria-label={t('sidebar.mainNavigation')}
         inert={overlay && isCollapsed}
-        className={`app-shell-nav h-dvh bg-deepseek-sidebar flex-shrink-0 text-deepseek-text antialiased flex flex-col transition-[width] duration-200 ease-out overflow-hidden ${overlay ? 'fixed left-0 top-0 z-50 shadow-elev-xl' : 'relative'}`}
+        className={`app-shell-nav bg-deepseek-sidebar flex-shrink-0 text-deepseek-text antialiased flex flex-col transition-[width] duration-200 ease-out overflow-hidden ${overlay ? `fixed left-0 top-0 z-50 h-dvh shadow-elev-xl ${isCollapsed ? '' : 'safe-area !pr-0'}` : 'relative h-full'}`}
         style={{
           width: overlay ? (isCollapsed ? '0px' : `min(${SIDEBAR_WIDTH}px, 85vw)`) : `${sidebarWidth}px`,
         }}

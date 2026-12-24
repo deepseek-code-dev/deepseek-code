@@ -36,7 +36,7 @@ export default function PanelsRenderer({
               className="fixed inset-0 z-[60] bg-black/20"
               onClick={() => setOpenedResearchMsgId(null)}
             />
-            <div className="fixed top-0 right-0 bottom-0 w-[440px] z-[61] bg-deepseek-bg border-l border-deepseek-border shadow-2xl flex flex-col">
+            <div className="safe-area fixed top-0 right-0 bottom-0 w-[440px] max-w-full z-[61] bg-deepseek-bg border-l border-deepseek-border shadow-2xl flex flex-col">
               <ResearchPanel research={liveMsg.research as any} onClose={() => setOpenedResearchMsgId(null)} />
             </div>
           </>
