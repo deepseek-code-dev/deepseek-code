@@ -538,7 +538,7 @@ describe('work details and inspect', () => {
     // Mixed tools share one group, open while it runs.
     expect(screen.getByRole('button', { name: /Used tools · 4/ })).toHaveAttribute('aria-expanded', 'true');
     expect(screen.queryByRole('button', { name: 'Inspect' })).not.toBeInTheDocument();
-    for (const row of screen.getAllByRole('button', { name: /^Succeeded (Pwsh|Bash) ·/ })) fireEvent.click(row);
+    for (const row of screen.getAllByRole('button', { name: /^Succeeded (Pwsh|Bash)$/ })) fireEvent.click(row);
     const buttons = screen.getAllByRole('button', { name: 'Inspect' });
     expect(buttons).toHaveLength(2);
     fireEvent.click(buttons[1]);

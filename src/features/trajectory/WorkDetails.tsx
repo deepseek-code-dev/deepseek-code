@@ -18,7 +18,8 @@ const GROUP_TITLE_KEYS: Record<ToolGroupTitle, string> = {
 };
 import ToolOutput from './ToolOutput';
 import { interpreterDetailLines, interpreterOutput, isInterpreterTool } from '../../components/interpreterDisplay';
-import FileChangeView, { fileChangeOf, shortPath } from './FileChangeView';
+import FileChangeView, { fileChangeOf } from './FileChangeView';
+import { toolArguments, toolSummary } from './toolArguments';
 import { commandRunState, commandStreams, elapsedMs, groupWorkSteps, messageSteps, recordId, toolCategory, toolCommand, toolInput, toolOutput, toolStatus, toolDeclined, toolDisplayTitle, rawText, type ProcessStep, type ToolCallGroup, type ToolCallGroupItem, type ToolCallStatus } from './model';
 
 export function InspectButton({ id, onInspect }: { id: string; onInspect?: (id: string) => void }) {
@@ -66,25 +67,32 @@ function ToolBlock({ conversationId, messageId, tool, level, live, id, onInspect
   const outputColor = hasStdout && hasStderr ? 'text-yellow-600 dark:text-yellow-400' : hasStderr ? 'text-red-500' : 'text-deepseek-textSecondary';
   const title = toolDisplayTitle(tool);
   const filePath = input.file_path || input.path;
-  const description = title !== tool.name ? '' : input.description || (filePath ? shortPath(String(filePath)) : '') || input.pattern || command || tool.name;
+  const description = title !== tool.name ? '' : toolSummary(tool);
+  // Commands and scripts show their text; other tools show their main arguments by name.
+  const hasCommand = isCommand && !Array.isArray(input.commands) || [input.command, input.cmd, input.script, input.code].some(value => value != null);
+  const args = hasCommand ? [] : toolArguments(tool);
   return <div className="group/process relative min-w-0">
     <button type="button" aria-controls={panelId} aria-expanded={open} onClick={() => setExpanded(!open)} className={`flex w-full min-w-0 items-center gap-2 text-left text-[13px] leading-6 ${failed ? 'text-red-500' : 'text-deepseek-textSecondary'}`}>
       <Connector last={last} />{declined ? <CircleSlash size={11} aria-hidden="true" className="shrink-0" /> : <StatusDot status={status === 'running' && !live ? 'interrupted' : status} />}
       <span className={`text-deepseek-text/80 ${tool.name === 'ToolLoad' ? 'min-w-0 [overflow-wrap:anywhere]' : 'shrink-0'}`}>{title !== tool.name ? title : displayName(tool.name)}</span>
-      {description && <span className="min-w-0 truncate" title={filePath ? String(filePath) : undefined}>· {rawText(description).split('\n')[0]}</span>}
+      {description && <span className="min-w-0 truncate" title={filePath ? String(filePath) : description}>· {description}</span>}
       {running && <span className="ml-auto animate-pulse">{t('toolPanel.statusRunning')}</span>}{failed && <span className="ml-auto">{t('toolPanel.failed')}</span>}{declined && <span className="ml-auto">{t('toolPanel.declined')}</span>}
       {status === 'running' && !live && <span className="ml-auto">{t('toolPanel.statusInterrupted')}</span>}
     </button>
     <GridDisclosure open={open} id={panelId}><div className="chat-tool-panel mt-1 overflow-hidden rounded-xl text-xs">
       {showDiffOnly ? <div className="p-2">{change ? <FileChangeView change={change} /> : <ToolDiffView toolName={tool.name} input={input} result={tool.result} />}</div> : <>
       <div className="flex items-start justify-between gap-3 border-b border-deepseek-border p-3">
-        <pre className="max-h-48 flex-1 overflow-auto whitespace-pre-wrap break-words font-mono">{command || t('toolPanel.noArgs')}</pre>
-        {level !== 'compact' && <CopyButton text={command} label={t('toolPanel.copyCommand')} />}
+        {args.length > 0
+          ? <dl className="grid max-h-48 min-w-0 flex-1 grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 overflow-auto font-mono">
+              {args.map(arg => <div key={arg.name} className="contents"><dt className="text-deepseek-textSecondary">{arg.name}</dt><dd className="whitespace-pre-wrap [overflow-wrap:anywhere]">{arg.lines.join('\n')}</dd></div>)}
+            </dl>
+          : <pre className="max-h-48 flex-1 overflow-auto whitespace-pre-wrap break-words font-mono">{hasCommand && command !== '{}' && command || t('toolPanel.noArgs')}</pre>}
+        {level !== 'compact' && <CopyButton text={hasCommand ? command : rawText(tool.input)} label={t(hasCommand ? 'toolPanel.copyCommand' : 'toolPanel.copyArgs')} />}
       </div>
       {detailLines.length > 0 && <div className="space-y-0.5 border-b border-deepseek-border p-3 font-mono text-[11px] text-deepseek-textSecondary">
         {detailLines.map((line, i) => <div key={`${i}:${line}`} className="break-all">{line}</div>)}
       </div>}
-      {level === 'verbose' && command !== rawText(tool.input) && <div className="border-b border-deepseek-border p-3"><CopyButton text={rawText(tool.input)} label={t('toolPanel.copyArgs')} /><pre className="max-h-64 overflow-auto whitespace-pre-wrap">{rawText(tool.input)}</pre></div>}
+      {level === 'verbose' && (args.length > 0 || command !== rawText(tool.input)) && <div className="border-b border-deepseek-border p-3"><CopyButton text={rawText(tool.input)} label={t('toolPanel.copyArgs')} /><pre className="max-h-64 overflow-auto whitespace-pre-wrap">{rawText(tool.input)}</pre></div>}
       <div className="p-3"><div className="mb-2 flex items-center justify-between"><span className={outputColor}>{outputLabel}</span>{level !== 'compact' && <CopyButton text={output} label={t('toolPanel.copyOutput')} />}</div>
         {(runState?.signal || runState?.taskId || (runState?.exitCode != null && runState.exitCode !== 0)) && <div className="mb-2 flex flex-wrap gap-x-3 font-mono text-[11px] text-deepseek-textSecondary">
           {runState?.exitCode != null && runState.exitCode !== 0 && <span>exit code: {runState.exitCode}</span>}
