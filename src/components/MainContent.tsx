@@ -814,6 +814,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
                     let tc = toolCalls.find((t: any) => t.id === toolEvent.tool_use_id);
                     if (!tc) { tc = { id: toolEvent.tool_use_id, name: toolEvent.tool_name || 'unknown', input: {}, status: 'done' as const, result: toolEvent.content }; toolCalls.push(tc); }
                     else { tc.status = toolEvent.is_error ? 'error' as const : 'done' as const; tc.result = toolEvent.content; }
+                    if (toolEvent.tool_input && Object.keys(toolEvent.tool_input).length > 0) tc.input = toolEvent.tool_input;
                   }
                   lastMsg.toolCalls = toolCalls;
                   return newMsgs;
