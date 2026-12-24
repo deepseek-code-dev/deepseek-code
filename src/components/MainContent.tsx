@@ -2012,7 +2012,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
             <div
               className="chat-composer border flex flex-col max-h-[60vh] font-sans"
               style={{ borderRadius: `${inputBarRadius}px` }}
-              ref={composerRef}
+              ref={composerRef} data-composer
               data-dragging={isDragging}
               onDragOver={handleDragOver}
               onDragLeave={handleDragLeave}
@@ -2222,7 +2222,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
               <div
                 className="chat-composer border flex flex-col font-sans"
                 style={{ borderRadius: `${inputBarRadius}px` }}
-                ref={composerRef}
+                ref={composerRef} data-composer
                 data-dragging={isDragging}
               onDragOver={handleDragOver}
                 onDragLeave={handleDragLeave}

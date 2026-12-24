@@ -184,6 +184,11 @@ html[data-keyboard] :is(.h-screen, .h-dvh) {
   height: var(--app-height);
 }
 
+/* The keyboard covers the home indicator. */
+html[data-keyboard] .safe-area {
+  padding-bottom: 0;
+}
+
 html[data-keyboard] [role="dialog"] {
   max-height: calc(var(--app-height) - 24px);
 }

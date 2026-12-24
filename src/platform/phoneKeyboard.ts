@@ -27,7 +27,9 @@ export function followPhoneKeyboard(): () => void {
     height = visible;
     root.setAttribute('data-keyboard', '');
     root.style.setProperty('--app-height', `${visible}px`);
-    document.activeElement?.scrollIntoView?.({ block: 'nearest' });
+    // The composer's buttons are below its text.
+    const field = document.activeElement;
+    (field?.closest('[data-composer]') ?? field)?.scrollIntoView?.({ block: 'nearest' });
   };
   viewport.addEventListener('resize', update);
   viewport.addEventListener('scroll', update);

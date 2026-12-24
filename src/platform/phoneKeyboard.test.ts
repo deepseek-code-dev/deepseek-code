@@ -30,6 +30,16 @@ describe('phone keyboard', () => {
     expect(root.style.getPropertyValue('--app-height')).toBe('');
   });
 
+  it('shows the whole composer, not only its text', () => {
+    document.body.innerHTML = '<div data-composer><textarea></textarea><button>Send</button></div>';
+    const composer = document.querySelector<HTMLElement>('[data-composer]')!;
+    composer.scrollIntoView = vi.fn();
+    document.querySelector('textarea')!.focus();
+    show(480);
+    expect(composer.scrollIntoView).toHaveBeenCalledWith({ block: 'nearest' });
+    document.body.innerHTML = '';
+  });
+
   it('ignores zooming and browser toolbars', () => {
     show(437, 2);
     expect(root).not.toHaveAttribute('data-keyboard');

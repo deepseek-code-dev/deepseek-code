@@ -142,7 +142,7 @@ const Layout = () => {
   const narrowScreen = useNarrowScreen();
   useEffect(() => {
     if (narrowScreen) setIsSidebarCollapsed(true);
-  }, [narrowScreen, location.pathname, setIsSidebarCollapsed]);
+  }, [narrowScreen, location.key, setIsSidebarCollapsed]);
 
   const showHome = useGeneralSettingsStore(s => s.showHome);
   useEffect(() => { leaveHiddenHome(location.pathname); }, [showHome, location.pathname]);
