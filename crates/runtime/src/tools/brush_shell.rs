@@ -1165,7 +1165,7 @@ impl<SE: brush_core::ShellExtensions> Builtin<SE> for RgBuiltin {
             _ => false,
         };
         let stop = || context.shell.process().is_ended();
-        let (stdout, stderr, code) = super::brush_rg::run(&self.args, &cwd, stdin_is_piped, &stop, || {
+        let (stdout, stderr, code) = super::brush_rg::run_in(&self.args, &cwd, stdin_is_piped, context.shell.in_substitution(), &stop, || {
             let mut buf = Vec::new();
             context
                 .stdin()
@@ -1953,6 +1953,34 @@ mod tests {
         );
     }
 
+    /// A model copies `V=$(rg -o ...)` from ripgrep habits, where piped output
+    /// carries no line numbers. It still wants them when it reads the matches.
+    #[tokio::test]
+    async fn rg_numbers_lines_only_where_a_reader_sees_them() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.toml"), "name = x\nversion = 12\n").unwrap();
+        let out = execute(
+            "v=$(rg -o '[0-9]+' a.toml | head -1); echo \"v=$v\"\n\
+             echo \"n=$(rg -no '[0-9]+' a.toml)\"\n\
+             while read -r l; do echo \"p=$l\"; done < <(rg version a.toml)\n\
+             (rg version a.toml)\n\
+             rg version a.toml | cat\n\
+             cat a.toml | rg version\n\
+             rg version < a.toml",
+            dir.path(),
+            Duration::from_secs(20),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out.stdout,
+            "v=12\nn=2:12\np=version = 12\n2:version = 12\n2:version = 12\nversion = 12\nversion = 12\n",
+            "stderr={}",
+            out.stderr
+        );
+    }
+
     #[tokio::test]
     async fn brush_core_preserves_nonzero_exit_code_and_stderr() {
         let dir = tempfile::tempdir().unwrap();
@@ -2168,7 +2196,8 @@ dc-read alpha.rs --offset 2 --limit 1
             (r#"rg -F "a||b" pkg"#, &["a||b"]),
             (r#"rg -e hello -e notice pkg"#, &["hello", "notice"]),
             (r#"rg -v "alpha" pkg/alpha.rs"#, &["let marker = 42;"]),
-            (r#"printf "line1\nfind-me\n" | rg "find-me""#, &["2:find-me"]),
+            (r#"printf "line1\nfind-me\n" | rg "find-me""#, &["find-me"]),
+            (r#"printf "line1\nfind-me\n" | rg -n "find-me""#, &["2:find-me"]),
         ] {
             let out = execute(command, dir.path(), Duration::from_secs(10), None).await.unwrap();
             assert_eq!(out.exit_code, 0, "{command}: {}", out.stderr);

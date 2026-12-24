@@ -215,7 +215,8 @@ pub(crate) fn parse_patch(patch: &str) -> Result<ParsedPatch, PatchError> {
                 contents.push('\n');
             }
             let contents = contents.into_bytes();
-            if matches!(operations.last(), Some(PatchOperation::Delete { path: old }) if old == &path) {
+            if matches!(operations.last(), Some(PatchOperation::Delete { path: old }) if old == &path)
+            {
                 operations.pop();
                 operations.push(PatchOperation::Replace { path, contents });
             } else {
@@ -235,6 +236,14 @@ pub(crate) fn parse_patch(patch: &str) -> Result<ParsedPatch, PatchError> {
             operations.push(PatchOperation::Delete { path });
             index += 1;
             continue;
+        }
+        if line.starts_with(RETRY_HUNK_PREFIX) {
+            return Err(PatchError::Syntax {
+                line: line_number,
+                message:
+                    "no rejected hunk of this file is waiting for a retry; send the whole patch"
+                        .into(),
+            });
         }
         if line.starts_with("*** ") {
             return Err(PatchError::Syntax {
@@ -801,7 +810,7 @@ fn find_unique_match(
         [] => Err(PatchError::Update {
             path: path.to_string(),
             hunk,
-            mismatch: single_difference(lines, pattern, original_start),
+            mismatch: closest_difference(lines, pattern, original_start),
             message: format!(
                 "context/removal lines were not found (searched from line {}); first expected line: {:?}",
                 original_start + 1,
@@ -814,7 +823,7 @@ fn find_unique_match(
             hunk,
             mismatch: None,
             message: format!(
-                "context/removal lines match {} locations (lines {}); include distinctive adjacent lines from the original file as space-prefixed context, then retry the whole patch",
+                "context/removal lines match {} locations (lines {}); include distinctive adjacent lines from the original file as space-prefixed context",
                 matches.len(),
                 line_list(&matches, original_start)
             ),
@@ -822,51 +831,172 @@ fn find_unique_match(
     }
 }
 
-/// Diagnostic only. Require one unique window differing in exactly one line;
-/// report only its original line number and the caller's expected text. File
-/// contents must not escape preflight before access and Read are checked.
-fn single_difference(
+/// Diagnostic only: where the hunk was most likely meant to go, as the original
+/// number of the first line that differs and the text the caller expected there.
+/// File contents must not escape preflight before access and Read are checked.
+fn closest_difference(
     lines: &[SourceLine],
     pattern: &[&str],
     original_start: usize,
 ) -> Option<(usize, String)> {
-    // Bound the extra comparison work on repetitive input.
+    // Bound the extra comparison work on long hunks.
     if pattern.len() > 64 {
         return None;
     }
-    let mut candidate = None;
-    for (at, window) in lines.windows(pattern.len()).enumerate() {
-        let mut differences = window
-            .iter()
-            .zip(pattern)
-            .enumerate()
-            .filter(|(_, (line, text))| line.text != **text);
-        let Some((offset, (_, expected))) = differences.next() else {
-            continue;
-        };
-        if differences.next().is_some() {
-            continue;
-        }
-        if candidate.is_some() {
-            return None;
-        }
-        candidate = Some((original_start + at + offset + 1, diagnostic_line(expected)));
-    }
-    candidate
+    let differs_at = |at: usize| {
+        let same = lines[at..].iter().zip(pattern);
+        same.take_while(|(line, text)| line.text == **text).count()
+    };
+    // A line missing from the hunk shifts everything below it, so what matches
+    // from the top says more than what matches overall.
+    let start = unique_best((0..lines.len()).map(|at| match differs_at(at) {
+        same if same >= 2 && at + same < lines.len() => same as f64,
+        _ => 0.0,
+    }))
+    .or_else(|| {
+        let least = 0.6 * pattern.len() as f64;
+        unique_best(lines.windows(pattern.len()).map(|window| {
+            let pairs = window.iter().zip(pattern);
+            let score: f64 = pairs.map(|(line, text)| similarity(&line.text, text)).sum();
+            if score >= least {
+                score
+            } else {
+                0.0
+            }
+        }))
+    })?;
+    let offset = differs_at(start);
+    Some((
+        original_start + start + offset + 1,
+        (*pattern.get(offset)?).to_owned(),
+    ))
 }
 
-pub(super) fn diagnostic_line(text: &str) -> String {
-    let redacted = crate::services::compaction::credentials::redact(text);
-    let mut chars = redacted.chars();
-    let mut snippet: String = chars
-        .by_ref()
-        .take(160)
-        .map(|c| if c.is_control() { '�' } else { c })
-        .collect();
-    if chars.next().is_some() {
-        snippet.push('…');
+fn unique_best(scores: impl Iterator<Item = f64>) -> Option<usize> {
+    let mut best = (0.0, None);
+    for (at, score) in scores.enumerate() {
+        if score > best.0 {
+            best = (score, Some(at));
+        } else if score == best.0 {
+            best.1 = None;
+        }
     }
-    snippet
+    best.1
+}
+
+/// The share of a line that is the same from either end; unrelated lines get 0.
+fn similarity(a: &str, b: &str) -> f64 {
+    let (a, b) = (a.trim().as_bytes(), b.trim().as_bytes());
+    let longest = a.len().max(b.len());
+    if longest == 0 {
+        return 1.0;
+    }
+    let shortest = a.len().min(b.len());
+    let head = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+    let ends = a.iter().rev().zip(b.iter().rev());
+    let tail = ends
+        .take(shortest - head)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let share = (head + tail) as f64 / longest as f64;
+    if share >= 0.6 {
+        share
+    } else {
+        0.0
+    }
+}
+
+/// Characters shown of a line, and how many of them come before a difference.
+const SHOWN_CHARS: usize = 160;
+const LEAD_CHARS: usize = 60;
+
+fn shown(redacted: &str, from: usize) -> String {
+    let mut chars = redacted.chars().skip(from);
+    let mut text = String::from(if from > 0 { "…" } else { "" });
+    for c in chars.by_ref().take(SHOWN_CHARS) {
+        match c {
+            // Tabs and spaces are a common reason for a mismatch.
+            '\t' => text.push_str("\\t"),
+            c if c.is_control() => text.push('�'),
+            c => text.push(c),
+        }
+    }
+    if chars.next().is_some() {
+        text.push('…');
+    }
+    text
+}
+
+fn diagnostic_line(text: &str) -> String {
+    shown(&crate::services::compaction::credentials::redact(text), 0)
+}
+
+/// Both lines around their first difference, and its 1-based column.
+pub(super) fn diagnostic_pair(expected: &str, actual: &str) -> (String, String, Option<usize>) {
+    use crate::services::compaction::credentials::redact;
+    let (expected, actual) = (redact(expected), redact(actual));
+    if expected == actual {
+        return (shown(&expected, 0), shown(&actual, 0), None);
+    }
+    let same = expected
+        .chars()
+        .zip(actual.chars())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let from = if same < SHOWN_CHARS - LEAD_CHARS {
+        0
+    } else {
+        same - LEAD_CHARS
+    };
+    (shown(&expected, from), shown(&actual, from), Some(same + 1))
+}
+
+/// Resends one rejected hunk instead of the whole patch.
+pub(crate) const RETRY_HUNK_PREFIX: &str = "*** Retry Hunk: ";
+
+/// The path and corrected hunk of a retry.
+pub(crate) fn retried_hunk(patch: &str) -> Option<(&str, Vec<&str>)> {
+    let mut lines = patch.trim_end().lines();
+    if lines.next()? != BEGIN_PATCH_MARKER {
+        return None;
+    }
+    let path = lines.next()?.strip_prefix(RETRY_HUNK_PREFIX)?;
+    let mut hunk: Vec<_> = lines.collect();
+    if hunk.pop()? != END_PATCH_MARKER || hunk.is_empty() {
+        return None;
+    }
+    Some((path, hunk))
+}
+
+/// `patch` with hunk `number` (from 1) of the update to `path` replaced.
+pub(crate) fn with_hunk(patch: &str, path: &str, number: usize, hunk: &[&str]) -> Option<String> {
+    let lines: Vec<&str> = patch.lines().collect();
+    let header = format!("{UPDATE_FILE_PREFIX}{path}");
+    let mut start = lines.iter().position(|line| *line == header)? + 1;
+    if lines.get(start)?.starts_with(MOVE_TO_PREFIX) {
+        start += 1;
+    }
+    let anchor = |line: &str| line == "@@" || line.starts_with("@@ ");
+    let ends =
+        |line: &str| anchor(line) || (line.starts_with("*** ") && line != END_OF_FILE_MARKER);
+    let mut end = start;
+    for _ in 0..number {
+        start = end;
+        if start >= lines.len() || (ends(lines[start]) && !anchor(lines[start])) {
+            return None;
+        }
+        end = start + 1;
+        while end < lines.len() && !ends(lines[end]) {
+            end += 1;
+        }
+    }
+    let mut output = lines[..start].to_vec();
+    if !anchor(hunk[0]) {
+        output.push("@@");
+    }
+    output.extend(hunk);
+    output.extend(&lines[end..]);
+    Some(output.join("\n"))
 }
 
 fn line_list(matches: &[usize], original_start: usize) -> String {
@@ -1401,6 +1531,66 @@ mod tests {
         }
         assert!(!diagnostic_line("api_key=mock_secret").contains("mock_secret"));
         assert_eq!(diagnostic_line(&"中".repeat(500)).chars().count(), 161);
+    }
+
+    #[test]
+    fn the_closest_place_is_found_for_similar_and_missing_lines() {
+        let source =
+            "fn a() {\n    let one = compute(1);\n    log();\n    finish(one);\n}\nother\n";
+        for (removed, expected) in [
+            // One similar line on its own.
+            (
+                "-    let one = compute(2);",
+                (2, "    let one = compute(2);"),
+            ),
+            // `log();` was left out, which shifts the lines after it.
+            (
+                "-fn a() {\n-    let one = compute(1);\n-    finish(one);\n-}",
+                (3, "    finish(one);"),
+            ),
+        ] {
+            let patch =
+                format!("*** Begin Patch\n*** Update File: f\n@@\n{removed}\n+x\n*** End Patch");
+            let PatchError::Update { mismatch, .. } =
+                plan_text(&patch, &[("f", source)]).unwrap_err()
+            else {
+                panic!("expected an update error");
+            };
+            assert_eq!(mismatch, Some((expected.0, expected.1.to_owned())));
+        }
+    }
+
+    #[test]
+    fn a_difference_deep_in_a_long_line_is_shown() {
+        let line = "x".repeat(300);
+        let (expected, actual, column) = diagnostic_pair(&format!("{line}a"), &format!("{line}b"));
+        assert_eq!(column, Some(301));
+        assert!(
+            expected.starts_with('…') && expected.ends_with("xa"),
+            "{expected}"
+        );
+        assert!(actual.ends_with("xb"), "{actual}");
+        let (_, actual, column) = diagnostic_pair("    a", "\ta");
+        assert_eq!((actual.as_str(), column), ("\\ta", Some(1)));
+        let (_, actual, _) = diagnostic_pair("x", "api_key=mock_secret");
+        assert!(!actual.contains("mock_secret"));
+    }
+
+    #[test]
+    fn a_retry_replaces_only_the_rejected_hunk() {
+        let patch = "*** Begin Patch\n*** Add File: n\n+@@\n*** Update File: f\n*** Move to: g\n-a\n+b\n@@ fn x\n-c\n+d\n*** End of File\n*** Delete File: z\n*** End Patch\n";
+        let retry = "*** Begin Patch\n*** Retry Hunk: f\n-C\n+d\n*** End Patch\n";
+        let (path, hunk) = retried_hunk(retry).unwrap();
+        assert_eq!(
+            with_hunk(patch, path, 2, &hunk).unwrap(),
+            "*** Begin Patch\n*** Add File: n\n+@@\n*** Update File: f\n*** Move to: g\n-a\n+b\n@@\n-C\n+d\n*** Delete File: z\n*** End Patch"
+        );
+        assert!(with_hunk(patch, path, 1, &hunk)
+            .unwrap()
+            .contains("Move to: g\n@@\n-C\n+d\n@@ fn x"));
+        assert!(with_hunk(patch, path, 3, &hunk).is_none());
+        assert!(with_hunk(patch, "n", 1, &hunk).is_none());
+        assert!(retried_hunk(patch).is_none());
     }
 
     #[test]

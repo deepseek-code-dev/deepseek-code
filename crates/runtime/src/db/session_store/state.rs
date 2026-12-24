@@ -407,6 +407,28 @@ impl SessionDb {
         self.commit_file_read(&stamp)?;
         Ok(result)
     }
+    /// Moves a recorded read from one known content to the next. Does nothing
+    /// unless the session had read `from` and the file now holds `to`.
+    pub(crate) fn advance_file_read(&self, path: &Path, from: &str, to: &str) -> Result<()> {
+        let hex = |digest: &[u8]| digest.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let key = path.canonicalize()?;
+        let read: Option<Vec<u8>> = self.read(|r| {
+            Ok(r.0
+                .query_row(
+                    "SELECT digest FROM deepseek_code_file_read_stamps WHERE path=?1",
+                    [key.as_os_str().as_encoded_bytes()],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten())
+        })?;
+        if read.is_none_or(|digest| hex(&digest) != from) {
+            return Ok(());
+        }
+        let (_, stamp) = self.capture_tracked_file(path)?;
+        ensure!(hex(&stamp.digest) == to, "File changed again");
+        self.commit_file_read(&stamp)
+    }
     pub fn check_file_write(&self, path: &Path) -> Result<()> {
         layout::allow_entry()?;
         let path = match path.canonicalize() {

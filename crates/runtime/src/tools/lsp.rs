@@ -102,7 +102,7 @@ pub(super) fn definition() -> super::ToolDefinition {
     super::ToolDefinition {
         summary: Some("Ask a language server for definitions, references or diagnostics about a file".into()),
         name:"LSP".into(),
-        description:"Query a file's language server for definitions, references, implementations, hover, symbols, diagnostics or call hierarchy. Supply 1-based line and UTF-16 character except for documentSymbol, workspaceSymbol (use query) and diagnostics. Locations are 1-based unless raw:true. When complete:false indexing is still in progress; retry before treating empty results as definitive. The file extension selects the server. Run dcl lsp to check availability and dcl lsp install LANGUAGE --yes to install. Starting a server needs execution approval. Default timeout: 30 seconds.".into(),
+        description:"Query a file's language server for definitions, references, implementations, hover, symbols, diagnostics or call hierarchy. Supply 1-based line and UTF-16 character except for documentSymbol, workspaceSymbol (use query) and diagnostics. Locations are 1-based unless raw:true. Waits for indexing within the timeout. When complete:false it is still in progress; retry before treating empty results as definitive. The file extension selects the server. Run dcl lsp to check availability and dcl lsp install LANGUAGE --yes to install. Starting a server needs execution approval. Default timeout: 30 seconds.".into(),
         input_schema:json!({"type":"object","properties":{
             "operation":{"type":"string","enum":OPERATIONS},
             "filePath":{"description":"Path relative to the working directory or absolute.","type":"string","minLength":1},

@@ -58,6 +58,7 @@ mod command_patterns;
 mod deploy_record;
 mod dispatch;
 mod events;
+mod observed_files;
 mod openai;
 mod permission_check;
 mod questions;
@@ -67,6 +68,8 @@ mod remote;
 #[cfg(unix)]
 pub(crate) use remote::RemoteSession;
 mod rendering;
+#[cfg(test)]
+pub(super) use rendering::UsageReminder;
 mod setup;
 mod shell_cwd;
 mod shell_files;

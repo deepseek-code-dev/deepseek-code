@@ -209,6 +209,9 @@ fn expanded_result(
             false,
         ));
     }
+    if name == "Bash" {
+        lines.extend(changed_file_diffs(output));
+    }
     lines
 }
 

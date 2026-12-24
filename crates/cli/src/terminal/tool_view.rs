@@ -568,6 +568,7 @@ fn preview_text(name: &str, input: &Value, output: &str) -> String {
                     }
                 }
                 lines.extend(bodies);
+                lines.extend(changed_files(&value[CHANGES]));
                 return plain_terminal_text(&lines.join("\n"));
             }
         }
@@ -1028,6 +1029,12 @@ fn raw_result_text(output: &str, search_command: Option<&str>) -> String {
                 text.push_str(&format!(" ({reason})"));
             }
         }
+        if let Some(files) = changed_files(fields.get(CHANGES).unwrap_or(&Value::Null)) {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&files);
+        }
         return text;
     }
     if let Some(entries) = fields
@@ -1438,6 +1445,30 @@ fn reported_cwd(name: &str, output: &str) -> Option<String> {
         .filter(|name| !name.is_empty())
         .unwrap_or(cwd);
     Some(printable(name))
+}
+
+const CHANGES: &str = "observed_file_changes";
+
+/// Files that changed while a Bash command ran, on one row.
+fn changed_files(changes: &Value) -> Option<String> {
+    let files = deepseek_code_core::services::observed_changes::summary(changes);
+    (!files.is_empty()).then(|| format!("Changed files: {}", files.join(", ")))
+}
+
+/// Their diffs, for the expanded block.
+fn changed_file_diffs(output: &str) -> Vec<Line> {
+    let body = output.strip_prefix("Error: ").unwrap_or(output);
+    let value: Value = serde_json::from_str(body).unwrap_or_default();
+    let files = value[CHANGES]["files"].as_array();
+    let mut lines = Vec::new();
+    for file in files.into_iter().flatten() {
+        let path = file["path"].as_str().unwrap_or_default();
+        if let Some(rows) = change_view::diff_rows(file, path) {
+            lines.push(change_view::muted(&format!("  {}", printable(path))));
+            lines.extend(rows);
+        }
+    }
+    lines
 }
 
 /// Keep the useful part of a rejected hunk visible even when its full path
@@ -2282,6 +2313,29 @@ mod tests {
             r#"Web Search("aa", "bb", +2 more)"#
         );
         assert!(text(&expanded("WebSearch", &many, "ok", false, None))[0].contains(r#""cc", "dd""#));
+    }
+
+    #[test]
+    fn bash_shows_the_files_it_changed() {
+        let changes = json!({"files":[
+            {"path":"a.rs","kind":"modified","added":1,"removed":1,"rows":[
+                {"kind":"removed","text":"old text","old_line":3,"new_line":null},
+                {"kind":"added","text":"new text","old_line":null,"new_line":3}]},
+            {"path":"b.rs","kind":"created","added":2,"removed":0}]});
+        let line = "Changed files: a.rs (+1 -1), b.rs (created, +2)";
+        let input = json!({"command":"sed -i s/old/new/ a.rs"});
+        let output = json!({"stdout":"","exit_code":0,"observed_file_changes":changes}).to_string();
+        assert_eq!(preview_text("Bash", &input, &output), line);
+        let failed = format!("Error: {}", json!({"stdout":"","exit_code":1,"observed_file_changes":changes}));
+        for (output, failed) in [(&output, false), (&failed, true)] {
+            let rows = text(&expanded("Bash", &input, output, failed, None)).join("\n");
+            assert!(rows.contains(line), "{rows}");
+            assert!(rows.contains("old text") && rows.contains("new text"), "{rows}");
+        }
+        let batch = json!({"commands":[{"command":"true"}]});
+        let output = json!({"results":[{"stdout":"","ok":true,"exit_code":0,"duration_ms":5}],
+            "observed_file_changes":changes}).to_string();
+        assert!(preview_text("Bash", &batch, &output).ends_with(line));
     }
 
     #[test]

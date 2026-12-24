@@ -2194,6 +2194,7 @@ async fn setup_process_substitution(
     let target_file = match kind {
         ast::ProcessSubstitutionKind::Read => {
             child_params.open_files.set_fd(OpenFiles::STDOUT_FD, writer);
+            subshell.enter_substitution();
             reader
         }
         ast::ProcessSubstitutionKind::Write => {

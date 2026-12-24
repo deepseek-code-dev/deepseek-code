@@ -1,5 +1,6 @@
 import { fireEvent, render, screen } from '@testing-library/react';
-import { beforeEach, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import ToolOutput from './ToolOutput';
 import WorkDetails from './WorkDetails';
 import { fileChangeOf, shortPath } from './FileChangeView';
 import { useGeneralSettingsStore } from '../../stores/useGeneralSettingsStore';
@@ -57,4 +58,22 @@ it('parses file_change from objects and JSON strings and rejects other results',
   expect(fileChangeOf({ file_change: { path } })).toBeNull();
   expect(shortPath(path)).toBe('…/sample-repo/src/math.ts');
   expect(shortPath('src/math.ts')).toBe('src/math.ts');
+});
+
+describe('files changed by a Bash command', () => {
+  const observed_file_changes = { files: [
+    { path: 'src/a.ts', kind: 'modified', added: 1, removed: 0, rows: [{ kind: 'added', text: 'new text', old_line: null, new_line: 3 }] },
+    { path: 'src/b.ts', kind: 'created', added: 7, removed: 0 },
+  ] };
+  it('shows diffs and counts below the output', () => {
+    render(<ToolOutput name="Bash" result={JSON.stringify({ stdout: 'done', exit_code: 0, observed_file_changes })} />);
+    expect(screen.getByText('done')).toBeTruthy();
+    expect(screen.getByText('new text')).toBeTruthy();
+    expect(screen.getByText('src/b.ts')).toBeTruthy();
+    expect(screen.getByText('+7')).toBeTruthy();
+  });
+  it('is shown when the command printed nothing', () => {
+    render(<ToolOutput name="Bash" result={{ stdout: '', stderr: '', observed_file_changes }} />);
+    expect(screen.getByText('new text')).toBeTruthy();
+  });
 });

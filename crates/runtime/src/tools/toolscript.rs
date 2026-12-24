@@ -32,7 +32,7 @@ Use `tools.mcp('server','tool',args)` or `tools.mcp('mcp__server__tool',args)`, 
 - Return only the data you need, not whole tool envelopes. Strings and console logs are shown as text; objects remain JSON.\n\
 - Each call runs with the same permissions, hooks, and history records as a direct tool call, and supports \
 sequential, conditional, or `Promise.all` fan-out (mutations still run one at a time). \
-One call's arguments are limited to 32 KiB; split larger patches or file contents across calls.\n\
+One call's arguments are limited to 256 KiB. The script itself is limited to 64 KiB: load a larger patch or file with `fs.readFileSync`.\n\
 - On desktop, set `run_in_background: true` to return a durable task id immediately (use TaskGet / TaskStop). \
 The script cannot call ToolScript, ToolLoad, Workflow, interactive lifecycle tools, or a managed background Bash, Python, Node or SSH."
             .into(),

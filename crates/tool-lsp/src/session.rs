@@ -152,6 +152,9 @@ pub fn project_summary(cwd: &str) -> Option<String> {
 }
 
 pub(super) async fn session(runtime: &Arc<Runtime>, input: Value, cwd: &str) -> Result<Value> {
+    // The rest of the total deadline is left for asking again.
+    let seconds = input["timeout_secs"].as_u64().unwrap_or(30);
+    let settle_by = tokio::time::Instant::now() + Duration::from_millis(seconds * 750);
     let executable = input["server"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -249,8 +252,18 @@ pub(super) async fn session(runtime: &Arc<Runtime>, input: Value, cwd: &str) -> 
         busy.push(Arc::downgrade(&activity));
     }
     let mut retry = false;
+    // Symbols of one file come from its syntax and need no index.
+    let mut waited = method == "textDocument/documentSymbol";
     let result = loop {
         let result = query(&mut server, &input, method, &uri, &text, retry).await;
+        // An answer given while the server still indexes misses results. Ask
+        // again once it is done, or keep this one when time runs short.
+        if !waited && result.is_ok() && server.state.indexing() {
+            waited = true;
+            if settled(&mut server, settle_by).await? {
+                continue;
+            }
+        }
         if !retry
             && result
                 .as_ref()
@@ -311,6 +324,24 @@ async fn read_document(path: &std::path::Path) -> Result<String> {
         bail!("LSP document exceeds 8 MiB");
     }
     String::from_utf8(bytes).context("LSP document must be UTF-8")
+}
+
+/// Wait for indexing to end; false if `deadline` came first.
+async fn settled(server: &mut Server, deadline: tokio::time::Instant) -> Result<bool> {
+    let Server {
+        writer,
+        reader,
+        state,
+        ..
+    } = server;
+    while state.indexing() {
+        let next = receive_buffered(reader, &mut state.pending_frame);
+        match tokio::time::timeout_at(deadline, next).await {
+            Ok(message) => state.handle(writer, &message?).await?,
+            Err(_) => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 async fn query(

@@ -98,6 +98,9 @@ impl ToolLoopExecutor {
             self.shell_result_cwd()
         };
         let calls = entries(input, &cwd, id)?;
+        // Entries can overlap, so their changes are reported once for the call.
+        let inputs: Vec<_> = calls.iter().map(|call| &call.input).collect();
+        let before = self.files_before("Bash", &inputs).await;
         let results = BATCH_ENTRY
             .scope((), Box::pin(self.run_parallel_calls(&calls, true)))
             .await;
@@ -111,7 +114,12 @@ impl ToolLoopExecutor {
             rows.push(row(&output, failed, time.elapsed.as_millis() as u64));
         }
         let failures = rows.iter().filter(|row| row["ok"] == false).count();
-        let mut result = json!({"results":rows,"failed":failures,"success":failures==0}).to_string();
+        let mut result = json!({"results":rows,"failed":failures,"success":failures==0});
+        if let Some(changes) = self.file_changes(before, &result).await {
+            result[crate::services::observed_changes::FIELD] = changes;
+        }
+        crate::tools::login_links::scrub_value(&mut result);
+        let mut result = result.to_string();
         // A literal from one entry can be echoed in another entry's output.
         crate::tools::bash_credentials::completed(&mut actual, &mut result);
         // As with batch Read, successful entries remain available to scripts.

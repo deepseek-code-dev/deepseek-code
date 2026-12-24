@@ -315,20 +315,22 @@ impl ToolLoopExecutor {
             let writes = self
                 .turn_writes
                 .reminders(self.context_boundary_id.as_deref(), &root);
-            if let Some(receipt) = writes.receipt {
+            if let Some(receipt) = writes {
                 self.push_openai_reminder(&mut conversation_messages, receipt.clone());
                 request_messages.push(rendering::openai_user_text(receipt));
             }
-            if let Some(reminder) = writes.index {
-                let message = rendering::openai_user_text(reminder);
-                conversation_messages.push(message.clone());
-                request_messages.push(message);
-            }
-            // Keep the sent prefix in this loop, but never replay stale usage after a cut.
-            if let Some(reminder) = self.context_usage_reminder(&tools) {
-                let message = rendering::openai_user_text(reminder);
-                conversation_messages.push(message.clone());
-                request_messages.push(message);
+            match self.context_usage_reminder(&tools) {
+                Some(rendering::UsageReminder::Advisory(text)) => {
+                    self.push_openai_reminder(&mut conversation_messages, text.clone());
+                    request_messages.push(rendering::openai_user_text(text));
+                }
+                // Keep the sent prefix in this loop, but never replay the order to compact.
+                Some(rendering::UsageReminder::CompactNow(text)) => {
+                    let message = rendering::openai_user_text(text);
+                    conversation_messages.push(message.clone());
+                    request_messages.push(message);
+                }
+                None => {}
             }
             if let Some(reminder) = self.recovery_reminder(iteration, &queued, &tools)? {
                 self.push_openai_reminder(&mut conversation_messages, reminder.clone());

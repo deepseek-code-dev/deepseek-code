@@ -136,17 +136,19 @@ pub(crate) fn execute_bound(
         })) => {
             let detail = mismatch.and_then(|(line, expected)| {
                 let actual = checked_line(&roots, cwd, session?, &path, line)?;
-                Some((line, expected, actual))
+                let (expected, actual, column) = apply_patch::diagnostic_pair(&expected, &actual);
+                Some((line, expected, actual, column))
             });
             let reason = match &detail {
-                Some((line, expected, actual)) => format!(
-                    "Context mismatch: {path}:{line} (hunk {hunk})\nExpected: {expected}\nActual: {actual}"
+                Some((line, expected, actual, column)) => format!(
+                    "Context mismatch: {path}:{line} (hunk {hunk})\nExpected: {expected}\nActual: {actual}{}",
+                    column.map(|at| format!("\nFirst difference: column {at}")).unwrap_or_default()
                 ),
                 None => format!("Context mismatch: {path} (hunk {hunk}): {message}"),
             };
             let mut result = failure(
                 "context_mismatch",
-                format!("{reason}\nNo files changed. Call Read to verify the context and retry the whole patch."),
+                format!("{reason}\nNo files changed. Call Read to verify the context, then resend only this hunk; the rest of the patch is kept:\n*** Begin Patch\n{}{path}\n@@\n(corrected hunk lines)\n*** End Patch", apply_patch::RETRY_HUNK_PREFIX),
                 None,
                 Vec::new(),
                 Vec::new(),
@@ -154,7 +156,7 @@ pub(crate) fn execute_bound(
             let error = &mut result["error"];
             error["path"] = json!(path);
             error["hunk"] = json!(hunk);
-            if let Some((line, expected, actual)) = detail {
+            if let Some((line, expected, actual, _)) = detail {
                 error["line"] = json!(line);
                 error["expected"] = json!(expected);
                 error["actual"] = json!(actual);
@@ -267,7 +269,7 @@ fn checked_line(
     session.check_file_write(&path).ok()?;
     let text = std::str::from_utf8(&bytes).ok()?;
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
-    Some(apply_patch::diagnostic_line(body.lines().nth(line - 1)?))
+    Some(body.lines().nth(line - 1)?.to_owned())
 }
 
 /// Resolve the effective patch's canonical paths and aggregate the explicit

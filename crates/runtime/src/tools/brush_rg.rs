@@ -35,7 +35,8 @@ Options:
   -v, --invert-match         Select non-matching lines
   -U, --multiline            Enable matching across multiple lines
       --multiline-dotall     Make '.' match newlines in multiline mode
-  -n, --line-number          Show 1-based line numbers (default)
+  -n, --line-number          Show 1-based line numbers (default when searching
+                             files, except inside $(...) and <(...))
   -N, --no-line-number       Suppress line numbers
   -H, --with-filename        Print file path for each match
   -I, --no-filename          Suppress file path prefix
@@ -445,7 +446,20 @@ pub fn run(
     stop: &dyn Fn() -> bool,
     read_stdin: impl FnOnce() -> Result<Vec<u8>>,
 ) -> (String, String, i32) {
-    match run_inner(args, cwd, stdin_is_piped, stop, read_stdin) {
+    run_in(args, cwd, stdin_is_piped, false, stop, read_stdin)
+}
+
+/// `run` for a command that may be inside `$(...)`. Line numbers help a model
+/// open a match, but would corrupt a value that a script goes on to use.
+pub fn run_in(
+    args: &[String],
+    cwd: &str,
+    stdin_is_piped: bool,
+    substitution: bool,
+    stop: &dyn Fn() -> bool,
+    read_stdin: impl FnOnce() -> Result<Vec<u8>>,
+) -> (String, String, i32) {
+    match run_inner(args, cwd, stdin_is_piped, substitution, stop, read_stdin) {
         Ok((stdout, stderr, code)) => (stdout, stderr, code),
         Err(err) => (String::new(), format!("rg: {err:#}\n"), 2),
     }
@@ -455,6 +469,7 @@ fn run_inner(
     args: &[String],
     cwd: &str,
     stdin_is_piped: bool,
+    substitution: bool,
     stop: &dyn Fn() -> bool,
     read_stdin: impl FnOnce() -> Result<Vec<u8>>,
 ) -> Result<(String, String, i32)> {
@@ -588,7 +603,9 @@ fn run_inner(
     let multiple_targets =
         targets.len() > 1 || opts.paths.iter().any(|p| p != "-" && Path::new(p).is_dir()) || opts.paths.is_empty();
     let show_path = opts.with_filename.unwrap_or(multiple_targets && !(targets.len() == 1 && targets[0].0.is_none()));
-    let show_line_number = opts.line_number.unwrap_or(true);
+    // Lines from a pipe have no file to open at that number.
+    let searches_files = targets.iter().any(|(path, _)| path.is_some());
+    let show_line_number = opts.line_number.unwrap_or(opts.column || (searches_files && !substitution));
 
     let mut searcher_builder = SearcherBuilder::new();
     searcher_builder
@@ -859,7 +876,6 @@ mod tests {
             &["-M", "3"][..],
             &["-M3"],
             &["-M=3"],
-            &["-nM3"],
             &["--max-columns", "3"],
             &["--max-columns=3"],
         ] {
@@ -871,8 +887,8 @@ mod tests {
             assert_eq!((code, err.as_str()), (0, ""), "{flags:?}");
             assert_eq!(
                 out,
-                "1-[Omitted long context line]\n2:xx\n3:[Omitted long matching line]\n\
-                 4:[Omitted long matching line]\n5-[Omitted long context line]\n",
+                "[Omitted long context line]\nxx\n[Omitted long matching line]\n\
+                 [Omitted long matching line]\n[Omitted long context line]\n",
                 "{flags:?}"
             );
         }
@@ -912,6 +928,14 @@ mod tests {
             Ok(b"first line\nfound needle here\nlast line\n".to_vec())
         });
         assert_eq!((code, err.as_str()), (0, ""));
-        assert_eq!(out.trim(), "2:found needle here");
+        assert_eq!(out, "found needle here\n");
+        for (flags, expected) in [
+            (&["-n", "needle"][..], "2:found needle here\n"),
+            (&["--column", "needle"], "2:7:found needle here\n"),
+            (&["-o", "needle"], "needle\n"),
+        ] {
+            let (out, _, code) = run(&args(flags), cwd, true, &|| false, || Ok(b"first\nfound needle here\n".to_vec()));
+            assert_eq!((code, out.as_str()), (0, expected), "{flags:?}");
+        }
     }
 }

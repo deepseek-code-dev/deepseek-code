@@ -210,7 +210,7 @@ async fn content_modified_retries_once_resyncs_and_preserves_pool_and_progress()
     if(m.method==='textDocument/references') {send({id:m.id,error:{code:-32801,message:'changed again'}});continue;}
     if(m.method==='textDocument/hover') {send({id:m.id,error:{code:-32800,message:'cancelled'}});continue;}
     if(m.method==='exit')"#);
-    let mut input = json!({"filePath":"sample.ts","server":"node","args":["-e",script],"operation":"goToDefinition","line":1,"character":1});
+    let mut input = json!({"filePath":"sample.ts","server":"node","args":["-e",script],"operation":"goToDefinition","line":1,"character":1,"timeout_secs":4});
     let first = execute(input.clone(), cwd).await.unwrap();
     assert_eq!(first["result"], json!([]));
     assert_eq!(first["indexing"], true);
@@ -241,6 +241,25 @@ async fn content_modified_retries_once_resyncs_and_preserves_pool_and_progress()
     assert_eq!(log.matches("textDocument/references").count(), 2);
     assert_eq!(log.matches("textDocument/didChange").count(), 2);
     assert!(log.contains("\"text\":\"changed\""));
+}
+
+#[tokio::test]
+async fn an_answer_given_while_indexing_is_asked_again_when_it_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("sample.ts"), "text").unwrap();
+    let script = SERVER.replace("if(m.method==='exit')", r#"
+    if(m.method==='textDocument/references') {
+      if (global.indexed) {send({id:m.id,result:[{uri,range:{start:{line:0,character:1},end:{line:0,character:2}}}]});continue;}
+      send({method:'$/progress',params:{token:7,value:{kind:'begin',title:'Indexing'}}});
+      send({id:m.id,result:[]});
+      setTimeout(()=>{global.indexed=true;send({method:'$/progress',params:{token:7,value:{kind:'end'}}});},300);
+      continue;
+    }
+    if(m.method==='exit')"#);
+    let input = json!({"filePath":"sample.ts","server":"node","args":["-e",script],"operation":"findReferences","line":1,"character":1});
+    let found = execute(input, dir.path().to_str().unwrap()).await.unwrap();
+    assert_eq!(found["complete"], true);
+    assert_eq!(found["result"].as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]

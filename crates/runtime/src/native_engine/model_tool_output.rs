@@ -1,4 +1,5 @@
 //! Model-only rendering. Stored results, hooks and UI events keep their original data.
+use crate::services::observed_changes;
 use crate::performance::{
     preview_with_ranges, retain_tool_output_with_ranges, PreviewRanges, LONG_COMMAND_OUTPUT_BYTES,
     MODEL_TOOL_OUTPUT_BYTES,
@@ -492,7 +493,14 @@ fn render_with_spans(
     let Some(Ok(Value::Object(mut fields))) = stream.next() else {
         return output.into();
     };
-    let suffix = &json[stream.byte_offset()..];
+    let mut suffix = std::borrow::Cow::Borrowed(&json[stream.byte_offset()..]);
+    // After the output, so the ranges of its body stay where they are.
+    if let Some(text) = fields
+        .remove(observed_changes::FIELD)
+        .and_then(|value| observed_changes::model_text(&value))
+    {
+        suffix = format!("\n{text}{suffix}").into();
+    }
     if name == "SendMessage" {
         // The TUI and SDK keep the complete receipt. Only send acknowledgements
         // echo the model's own input; inbox and sent-mail queries need the body.
@@ -575,6 +583,11 @@ fn render_with_spans(
         }
         bodies.push(content);
     } else {
+        if name == "Bash" {
+            if let Some(text) = bash_batch_content(&fields) {
+                return finish_model_text(prefix, text, &suffix);
+            }
+        }
         let interpreter = matches!(name, "Python" | "Node");
         let running = matches!(name, "Node" | "SSH")
             && fields.get("task_id").is_some_and(Value::is_string)
@@ -805,6 +818,32 @@ fn render_with_spans(
     }
     parts.extend(bodies);
     format!("{prefix}{}{suffix}", parts.join("\n"))
+}
+
+/// A `commands` call: each entry reads like a call of its own.
+fn bash_batch_content(fields: &serde_json::Map<String, Value>) -> Option<String> {
+    let rows = fields.get("results")?.as_array()?;
+    let mut text = Vec::with_capacity(rows.len());
+    for (index, row) in rows.iter().enumerate() {
+        let mut row = row.as_object()?.clone();
+        let ok = row.remove("ok")?.as_bool()?;
+        let elapsed = row.remove("duration_ms").and_then(|ms| ms.as_u64()).unwrap_or(0);
+        let hook = row.remove("hook_context");
+        let mut body = render("Bash", &Value::Object(row).to_string(), None);
+        if let Some(note) = hook.as_ref().and_then(Value::as_str) {
+            body.push('\n');
+            body.push_str(note);
+        }
+        let status = if ok { "ok" } else { "failed" };
+        // Short runs take no time worth reading, as for a single command.
+        let time = if elapsed >= 10_000 {
+            format!(", {:.1}s", elapsed as f64 / 1000.0)
+        } else {
+            String::new()
+        };
+        text.push(format!("[command {} {status}{time}]\n{}", index + 1, body.trim_end()));
+    }
+    Some(text.join("\n"))
 }
 
 /// ToolLoad's model-visible text: the result's own `content` line. A hook

@@ -440,6 +440,7 @@ impl ToolLoopExecutor {
         cwd: &str,
         approved: bool,
     ) -> Result<Value> {
+        let before = self.files_before(tool_name, &[tool_input]).await;
         // Keep the builtin's large future out of the nested per-call capture scopes.
         let run = Box::pin(self.run_builtin_inner_with_id(
             tool_name,
@@ -467,7 +468,7 @@ impl ToolLoopExecutor {
             if tool_name == "Bash" {
                 let _ = execution(None).await;
             }
-            result
+            self.with_file_changes(before, result).await
         } else {
             run.await
         }

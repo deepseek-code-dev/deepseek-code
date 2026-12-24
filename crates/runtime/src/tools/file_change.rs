@@ -25,8 +25,65 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// Contents that file tools replaced while a turn can still be rewound. They
+/// are found by digest, so sessions sharing this process cannot mix them up.
+#[derive(Default)]
+struct Kept {
+    turns: usize,
+    room: usize,
+    contents: std::collections::HashMap<String, Vec<u8>>,
+}
+
+fn kept() -> std::sync::MutexGuard<'static, Kept> {
+    static KEPT: std::sync::OnceLock<std::sync::Mutex<Kept>> = std::sync::OnceLock::new();
+    KEPT.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Held by a turn's checkpoint. Nothing is kept without one.
+pub(crate) struct Replaced(usize);
+
+impl Replaced {
+    pub(crate) fn new(room: usize) -> Self {
+        let mut kept = kept();
+        kept.turns += 1;
+        kept.room += room;
+        Self(room)
+    }
+
+    pub(crate) fn get(&self, digest: &str) -> Option<Vec<u8>> {
+        kept().contents.get(digest).cloned()
+    }
+
+    pub(crate) fn keep(bytes: &[u8]) {
+        let mut kept = kept();
+        if kept.turns > 0 && bytes.len() <= kept.room {
+            let digest = digest(bytes);
+            if !kept.contents.contains_key(&digest) {
+                kept.room -= bytes.len();
+                kept.contents.insert(digest, bytes.to_owned());
+            }
+        }
+    }
+}
+
+impl Drop for Replaced {
+    fn drop(&mut self) {
+        let mut kept = kept();
+        kept.turns -= 1;
+        kept.room = kept.room.saturating_sub(self.0);
+        if kept.turns == 0 {
+            *kept = Kept::default();
+        }
+    }
+}
+
 impl Baseline {
     pub(super) fn new(before: Option<&[u8]>, after: Option<&[u8]>) -> Self {
+        if let Some(before) = before {
+            Replaced::keep(before);
+        }
         Self {
             before: before.map(digest),
             after: after.map(digest),

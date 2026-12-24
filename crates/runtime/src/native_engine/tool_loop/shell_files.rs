@@ -1,5 +1,6 @@
 //! Drive the shell and its file requests on the same turn. Only the shell
 //! future sees the sender; a nested tool never inherits the Bash approval.
+use super::observed_files::with_field;
 use super::*;
 use crate::tools::shell_files::{Request, HOST};
 
@@ -132,6 +133,7 @@ impl ToolLoopExecutor {
         cwd: &str,
         approved: bool,
     ) -> Result<Value> {
+        let before = self.files_before("Bash", &[input]).await;
         let (tx, mut requests) = mpsc::channel(8);
         let (run, mut asker) = self
             .prepare_regular_builtin("Bash", input, Some(id), cwd, approved)
@@ -187,23 +189,11 @@ impl ToolLoopExecutor {
             })
             .await;
         if receipts.is_empty() {
-            return result;
+            return self.with_file_changes(before, result).await;
         }
         // These are host receipts, not parsed stdout. Keep successful writes
         // even if a later command failed, timed out or redirected all output.
-        match result {
-            Ok(mut value) => {
-                value["file_tool_results"] = Value::Array(receipts);
-                Ok(value)
-            }
-            Err(error) => {
-                let mut value = serde_json::from_str::<Value>(&error.to_string())
-                    .ok()
-                    .filter(Value::is_object)
-                    .unwrap_or_else(|| json!({"success":false,"stderr":error.to_string()}));
-                value["file_tool_results"] = Value::Array(receipts);
-                Err(anyhow!(value.to_string()))
-            }
-        }
+        let result = with_field(result, "file_tool_results", Value::Array(receipts));
+        self.with_file_changes(before, result).await
     }
 }

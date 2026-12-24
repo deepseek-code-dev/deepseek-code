@@ -33,6 +33,17 @@ export function fileChangeOf(result: unknown): FileChange | null {
   return change as FileChange;
 }
 
+/** Files that changed while a Bash command ran. */
+export function observedChangesOf(result: unknown): (FileChange & { kind?: string })[] {
+  let value: any = result;
+  if (typeof value === 'string') {
+    if (!value.includes('"observed_file_changes"')) return [];
+    try { value = JSON.parse(value.replace(/^Error: /, '')); } catch { return []; }
+  }
+  const files = value?.observed_file_changes?.files;
+  return Array.isArray(files) ? files.filter(file => typeof file?.path === 'string') : [];
+}
+
 /** Long absolute paths keep their last three segments; the full path stays in the tooltip. */
 export function shortPath(path: string): string {
   const parts = path.split(/[\\/]/).filter(Boolean);

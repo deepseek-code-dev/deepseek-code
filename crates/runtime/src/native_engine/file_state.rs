@@ -2,6 +2,7 @@
 //! reference CLI: Edit and overwriting Write need a read, and fail when the
 //! file has changed on disk since then. Kept per session under the runtime
 //! directory, so a change made between turns is caught too.
+use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -33,6 +34,8 @@ pub(super) struct FileState {
     pub(super) views: CodegraphViews,
     loaded: bool,
     pub(super) session: Option<crate::db::session_store::SessionDb>,
+    /// The last patch whose hunk did not match: its text, file and hunk number.
+    rejected: Option<(String, String, usize)>,
 }
 
 pub(super) fn store(root: &Path, session: &str) -> PathBuf {
@@ -41,6 +44,30 @@ pub(super) fn store(root: &Path, session: &str) -> PathBuf {
 }
 
 impl FileState {
+    /// Keep a patch that failed on one hunk, so that only the hunk is resent.
+    pub fn record_patch(&mut self, input: &Value, result: &Value) {
+        let error = &result["error"];
+        self.rejected = (error["kind"] == "context_mismatch")
+            .then(|| {
+                let patch = input["patch"].as_str()?.to_owned();
+                let path = error["path"].as_str()?.to_owned();
+                Some((patch, path, error["hunk"].as_u64()? as usize))
+            })
+            .flatten();
+    }
+
+    /// The whole patch for a call that resends one hunk. Everything after this
+    /// (hooks, permissions, history) sees only the whole patch.
+    pub fn whole_patch(&self, input: &Value) -> Option<Value> {
+        let (path, hunk) = crate::tools::apply_patch::retried_hunk(input["patch"].as_str()?)?;
+        let (patch, rejected, number) = self.rejected.as_ref()?;
+        if path != rejected {
+            return None;
+        }
+        let patch = crate::tools::apply_patch::with_hunk(patch, path, *number, &hunk)?;
+        Some(serde_json::json!({ "patch": patch }))
+    }
+
     /// Recognize only source fences whose numbered lines still match disk.
     /// Paths mentioned in call graphs or summaries are not read evidence.
     pub fn record_codegraph(&mut self, root: &Path, output: &str, store: Option<&Path>) {

@@ -829,8 +829,12 @@ async fn compact_context_repeats_at_the_live_tail_until_requested_or_automatic_c
                     "{protocol:?} {failure:?}: rewrote the prefix at step {step}"
                 );
             }
+            // The summary request repeats the advisory in place, so it can use
+            // the cached prefix, but not the order to compact.
+            let summary = calls[5].2.to_string();
             assert!(
-                !calls[5].2.to_string().contains(HINT),
+                !summary.contains("Call `CompactContext` once now")
+                    && summary.matches(HINT).count() <= 1,
                 "{protocol:?} {failure:?}: repeated reminder instead of compacting"
             );
             assert_eq!(calls.len(), 7, "expected five steps, cut, continuation");

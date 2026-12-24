@@ -19,6 +19,8 @@ scripts behave as in bash there, and keeps them from taking the host down.
   or exhaust memory, which aborts the process. The limits shrink with the device's memory.
 - **Failed pipeline** (`Shell::last_failed_pipeline`): the host can tell which command
   set the script's status, so a search without matches is not reported as a failure.
+- **Substitutions** (`Shell::in_substitution`): a builtin can tell that `$(...)` or
+  `<(...)` reads its output, so `rg` leaves out its default line numbers there.
 - **Language**: `select` (with the patched `brush-parser`), `globstar`, and substitution
   output that isn't UTF-8.
 - **Files** (`src/shell/fs.rs`): the host can refuse to let redirections and `source`

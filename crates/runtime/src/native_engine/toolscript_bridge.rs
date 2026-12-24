@@ -86,7 +86,7 @@ fn bridge_limits() -> ToolScriptLimits {
     ToolScriptLimits {
         max_source_bytes: 64 * 1024,
         max_script_args_bytes: 256 * 1024,
-        max_args_bytes: 32 * 1024,
+        max_args_bytes: 256 * 1024,
         max_call_result_bytes: 2 * 1024 * 1024,
         max_script_result_bytes: 2 * 1024 * 1024,
         max_log_bytes: 64 * 1024,

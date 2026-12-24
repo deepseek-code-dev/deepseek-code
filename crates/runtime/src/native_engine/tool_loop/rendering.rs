@@ -47,6 +47,13 @@ fn legacy_batch_ends(messages: &[Value]) -> HashMap<&str, usize> {
     fallback
 }
 
+/// An advisory states usage at its place in the history, so later turns repeat
+/// it. An order to compact is only valid for the request that carries it.
+pub(in crate::native_engine) enum UsageReminder {
+    Advisory(String),
+    CompactNow(String),
+}
+
 impl ToolLoopExecutor {
     /// Split before restoring archived ToolLoad results. Memory receipts, Git
     /// and invoked skills belong to a particular window, not the session.
@@ -382,7 +389,7 @@ impl ToolLoopExecutor {
     pub(super) fn context_usage_reminder(
         &self,
         tools: &[crate::tools::ToolDefinition],
-    ) -> Option<String> {
+    ) -> Option<UsageReminder> {
         use crate::db::session_store::{settings, SessionAccess};
 
         if self.requested_compaction.is_some() || !self.compaction_gate.may_start() {
@@ -412,12 +419,17 @@ impl ToolLoopExecutor {
             {
                 return None;
             }
-            return Some(format!(
+            return Some(UsageReminder::Advisory(format!(
                 "<system-reminder>\nEstimated context-window usage is now {percent}% ({used}/{window} tokens).\n\n\
                  If the task is nearly complete, finish without compacting. If substantial work remains, consider calling `CompactContext` at a natural task boundary before usage reaches {threshold}%.\n</system-reminder>"
-            ));
+            )));
         }
-        Some(compact_now(percent, used, window, &format!("{threshold}%")))
+        Some(UsageReminder::CompactNow(compact_now(
+            percent,
+            used,
+            window,
+            &format!("{threshold}%"),
+        )))
     }
 
     pub(super) fn message_additions(&self, messages: &[Value]) -> Vec<MessageAdditions> {

@@ -285,7 +285,14 @@ async fn write_receipts_keep_the_next_turn_incremental() {
         mock::answer(),
     ])
     .await;
-    fs::create_dir_all(session.root.path().join("repo/.git")).unwrap();
+    let repo = session.root.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(repo.join(".agents/experience")).unwrap();
+    fs::write(
+        repo.join(".agents/experience/fix.md"),
+        "---\nname: old-fix\ndescription: private symptom\n---\nBody\n",
+    )
+    .unwrap();
     assert_eq!(session.run("auto", false, "Write both files").await, 2);
     assert_eq!(session.run("http", true, "Review the work").await, 1);
     let log = session.server.log.lock().unwrap();
@@ -300,6 +307,9 @@ async fn write_receipts_keep_the_next_turn_incremental() {
             "{receipt}"
         );
         assert_eq!(receipt.contains("save new Experience in"), i == 1);
+        // The project is named once; its records stay out of saved history.
+        assert_eq!(receipt.contains("has its own Experience in"), i == 1);
+        assert!(!receipt.contains("private symptom"));
     }
     let wake = &sends[4];
     assert_eq!(wake.socket, Some(1));

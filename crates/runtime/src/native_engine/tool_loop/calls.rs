@@ -535,6 +535,8 @@ impl ToolLoopExecutor {
         if !input.is_object() {
             return finished(input.clone(), format!("Invalid {name} arguments: expected a complete JSON object; resend the call with all required fields. Tool was not executed."));
         }
+        let whole = (name == "ApplyPatch").then(|| self.file_state.whole_patch(input)).flatten();
+        let input = whole.as_ref().unwrap_or(input);
         if let Some(violation) = self.loading_violation(name) {
             // Hidden Super schemas must still report the common hard gate.
             // Loaded tools keep their ordinary input-rewriting hook order.
@@ -1000,6 +1002,9 @@ impl ToolLoopExecutor {
                 tool_input["command"].as_str().unwrap_or_default(),
                 &value,
             );
+        }
+        if tool_name == "ApplyPatch" {
+            self.file_state.record_patch(tool_input, &value);
         }
         let root = self.tool_root().to_owned();
         self.turn_writes

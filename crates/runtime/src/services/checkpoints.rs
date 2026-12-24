@@ -3,21 +3,22 @@ use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs,
     io::{Read, Write},
     path::{Component, Path, PathBuf},
-    process::Command,
 };
 const MAX_BYTES: usize = 64 * 1024 * 1024;
-const MAX_FILES: usize = 5000;
 
 pub struct Capture {
     data_root: PathBuf,
     session_id: String,
     message_id: String,
     workspace: PathBuf,
-    before: BTreeMap<String, Vec<u8>>,
+    /// Makes the file tools keep what they replace while the turn runs.
+    replaced: crate::tools::file_change::Replaced,
+    /// Content before the turn's first edit of each file.
+    originals: BTreeMap<String, Option<Vec<u8>>>,
     tracked: BTreeMap<String, Option<String>>,
     conflict: Option<String>,
 }
@@ -126,11 +127,20 @@ impl Capture {
         let relative = relative.to_str().context("Checkpoint path is not UTF-8")?;
         let relative = relative.replace(std::path::MAIN_SEPARATOR, "/");
         scoped(&self.workspace, &relative)?;
-        let expected = self.tracked.entry(relative.clone()).or_insert_with(|| {
-            self.before
-                .get(&relative)
-                .map(|bytes| crate::tools::file_change::digest(bytes))
-        });
+        if !self.tracked.contains_key(&relative) {
+            // Taken at the edit itself, so an earlier change by the user is
+            // part of what a rewind returns to.
+            let original = before.as_deref().map(|digest| self.replaced.get(digest));
+            if original.as_ref().is_some_and(Option::is_none) {
+                self.conflict = Some(relative.clone());
+                anyhow::bail!(
+                    "{relative} was too large to back up (64 MiB per turn); rewind disabled for this turn"
+                );
+            }
+            self.originals.insert(relative.clone(), original.flatten());
+            self.tracked.insert(relative.clone(), before.clone());
+        }
+        let expected = self.tracked.get_mut(&relative).context("Untracked edit")?;
         if *expected != before {
             self.conflict = Some(relative.clone());
             anyhow::bail!(
@@ -226,91 +236,53 @@ fn scoped(workspace: &Path, name: &str) -> Result<PathBuf> {
     no_links(&path)?;
     Ok(path)
 }
-fn git_paths(workspace: &Path, args: &[&str]) -> Result<BTreeSet<String>> {
-    let mut command = Command::new("git");
-    command.arg("-C").arg(workspace).args(args);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let output = command
-        .output()
-        .context("Listing checkpoint files with git")?;
-    ensure!(
-        output.status.success(),
-        "Checkpoint requires a Git worktree: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    ensure!(
-        output.stdout.len() <= 4 * 1024 * 1024,
-        "Checkpoint file listing exceeds 4 MiB"
-    );
-    output
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|name| !name.is_empty())
-        .map(|name| {
-            String::from_utf8(name.to_vec()).context("Checkpoint paths must be valid UTF-8")
-        })
-        .collect()
+/// The repository a workspace belongs to. Read from disk, since iOS cannot
+/// start `git`.
+fn repository(workspace: &Path) -> Option<&Path> {
+    workspace.ancestors().find(|dir| dir.join(".git").exists())
 }
-fn files(workspace: &Path, data_root: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
-    let paths = git_paths(
-        workspace,
-        &[
-            "ls-files",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "-z",
-        ],
-    )?;
-    let ignored = git_paths(
-        workspace,
-        &[
-            "ls-files",
-            "--cached",
-            "--ignored",
-            "--exclude-standard",
-            "-z",
-        ],
-    )?;
-    ensure!(
-        paths.len() <= MAX_FILES,
-        "Checkpoint exceeds {MAX_FILES} files; no checkpoint created"
-    );
-    let mut result = BTreeMap::new();
-    let mut total = 0;
-    for name in paths.difference(&ignored) {
-        let path = scoped(workspace, name)?;
-        if path.starts_with(data_root) {
-            continue;
+
+/// The rules of `.git/info/exclude`, which linked worktrees share.
+fn exclude_file(root: &Path) -> PathBuf {
+    let mut dir = root.join(".git");
+    if let Ok(link) = fs::read_to_string(&dir) {
+        if let Some(target) = link.trim().strip_prefix("gitdir: ") {
+            dir = root.join(target);
         }
-        let metadata = match fs::metadata(&path) {
-            Ok(value) => value,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        };
-        ensure!(
-            metadata.is_file(),
-            "Checkpoint cannot capture directory/submodule {}",
-            path.display()
-        );
-        ensure!(
-            metadata.len() <= MAX_BYTES as u64,
-            "Checkpoint file exceeds 64 MiB: {}",
-            path.display()
-        );
-        let bytes = read_bounded(&path)?;
-        total += bytes.len();
-        ensure!(
-            total <= MAX_BYTES,
-            "Checkpoint exceeds 64 MiB; no checkpoint created"
-        );
-        result.insert(name.clone(), bytes);
     }
-    Ok(result)
+    if let Ok(common) = fs::read_to_string(dir.join("commondir")) {
+        dir = dir.join(common.trim());
+    }
+    dir.join("info/exclude")
+}
+
+/// Whether Git ignores `path`, tracked or not. Such files are never backed up.
+fn ignored(root: &Path, path: &Path) -> bool {
+    use ignore::gitignore::{Gitignore, GitignoreBuilder};
+    let Ok(relative) = path.strip_prefix(root) else {
+        return true;
+    };
+    let mut general = GitignoreBuilder::new(root);
+    general.add(exclude_file(root));
+    // The narrowest file decides, and nothing below an ignored folder returns.
+    let mut rules = vec![Gitignore::global().0];
+    rules.extend(general.build());
+    let mut current = root.to_owned();
+    for part in relative.components() {
+        if current.join(".gitignore").is_file() {
+            rules.push(Gitignore::new(current.join(".gitignore")).0);
+        }
+        current.push(part);
+        let decided = rules
+            .iter()
+            .rev()
+            .map(|rules| rules.matched(&current, current != path))
+            .find(|found| !found.is_none());
+        if decided.is_some_and(|found| found.is_ignore()) {
+            return true;
+        }
+    }
+    false
 }
 pub fn capture(
     data_root: &Path,
@@ -329,13 +301,17 @@ pub fn capture(
     } else {
         data_root.to_owned()
     };
-    let before = files(&workspace, &data_root)?;
+    ensure!(
+        repository(&workspace).is_some(),
+        "Checkpoint requires a Git worktree"
+    );
     Ok(Capture {
         data_root,
         session_id: session_id.into(),
         message_id: message_id.into(),
         workspace,
-        before,
+        replaced: crate::tools::file_change::Replaced::new(MAX_BYTES),
+        originals: BTreeMap::new(),
         tracked: BTreeMap::new(),
         conflict: None,
     })
@@ -362,11 +338,14 @@ pub fn finish(capture: Capture) -> Result<Checkpoint> {
     if let Some(path) = capture.conflict {
         anyhow::bail!("Cannot rewind across an external edit: {path}");
     }
-    let after = files(&capture.workspace, &capture.data_root)?;
+    let root = repository(&capture.workspace).context("Checkpoint requires a Git worktree")?;
     let mut changes = Vec::new();
     for (name, expected) in capture.tracked {
-        let original = capture.before.get(&name);
-        let final_bytes = after.get(&name);
+        let original = capture.originals.get(&name).and_then(Option::as_ref);
+        let path = scoped(&capture.workspace, &name)?;
+        let excluded = path.starts_with(&capture.data_root) || ignored(root, &path);
+        let final_bytes = if excluded { None } else { current(&path)? };
+        let final_bytes = final_bytes.as_ref();
         ensure!(
             final_bytes.map(|bytes| crate::tools::file_change::digest(bytes)) == expected,
             "File changed after native edit or is excluded from checkpoints: {name}; refusing unsafe rewind"
@@ -419,7 +398,9 @@ pub fn get(root: &Path, session: &str, id: &str) -> Result<Checkpoint> {
 /// Lines added and removed by a change, as its diff counts them.
 pub fn line_counts(change: &Change) -> Result<(usize, usize)> {
     let text = |value: &Option<String>| -> Result<String> {
-        Ok(bytes(value)?.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default())
+        Ok(bytes(value)?
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default())
     };
     let (before, after) = (text(&change.before)?, text(&change.after)?);
     let patch = diffy::create_patch(&before, &after);
@@ -576,15 +557,22 @@ pub fn restore(root: &Path, session: &str, id: &str) -> Result<RestorePreview> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
     #[test]
     fn line_counts_follow_the_diff() {
         let change = Change {
             path: "app.py".into(),
             before: Some(STANDARD.encode("def greet():\n    return \"hi\"\n")),
-            after: Some(STANDARD.encode("def greet():\n    return \"hello\"\n\n\ndef bye():\n    return \"bye\"\n")),
+            after: Some(STANDARD.encode(
+                "def greet():\n    return \"hello\"\n\n\ndef bye():\n    return \"bye\"\n",
+            )),
         };
         assert_eq!(line_counts(&change).unwrap(), (5, 1));
-        let created = Change { path: "new.txt".into(), before: None, after: Some(STANDARD.encode("a\nb\n")) };
+        let created = Change {
+            path: "new.txt".into(),
+            before: None,
+            after: Some(STANDARD.encode("a\nb\n")),
+        };
         assert_eq!(line_counts(&created).unwrap(), (2, 0));
     }
     fn fixture() -> (tempfile::TempDir, tempfile::TempDir, String) {
@@ -647,17 +635,97 @@ mod tests {
                 .unwrap();
                 assert_eq!(edit["success"], true);
                 let recorded = turn.record_result("Edit", &edit.to_string(), false);
-                if at == i {
-                    assert!(recorded.is_err());
-                }
+                // Before the first edit it is simply what the edit replaced.
+                assert_eq!(recorded.is_err(), at == 1 && i == 1);
             }
             if at == 2 {
                 fs::write(&path, "peer: c").unwrap();
+            }
+            if at == 0 {
+                let checkpoint = finish(turn).unwrap();
+                restore(data.path(), &session, &checkpoint.id).unwrap();
+                assert_eq!(fs::read_to_string(&path).unwrap(), "peer: a");
+                continue;
             }
             assert!(finish(turn).is_err());
             assert!(list(data.path(), &session).unwrap().is_empty());
             assert_eq!(fs::read_to_string(&path).unwrap(), "peer: c");
         }
+    }
+
+    /// The project around an edit must not decide whether it can be undone.
+    #[test]
+    fn a_large_project_and_a_subfolder_still_get_a_checkpoint() {
+        let (work, data, session) = fixture();
+        let folder = work.path().join("sub");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("a.txt"), "one\r\ntwo\r\n").unwrap();
+        fs::File::create(folder.join("huge.bin"))
+            .unwrap()
+            .set_len(MAX_BYTES as u64 + 1)
+            .unwrap();
+        let mut turn = capture(data.path(), &session, "edit", &folder).unwrap();
+        let edit = crate::tools::execute_tool(
+            "Edit",
+            serde_json::json!({"file_path":"a.txt","old_string":"two","new_string":"2"}),
+            folder.to_str().unwrap(),
+        )
+        .unwrap();
+        turn.record_result("Edit", &edit.to_string(), false)
+            .unwrap();
+        let checkpoint = finish(turn).unwrap();
+        restore(data.path(), &session, &checkpoint.id).unwrap();
+        assert_eq!(fs::read(folder.join("a.txt")).unwrap(), b"one\r\ntwo\r\n");
+    }
+
+    #[test]
+    fn ignored_files_match_git() {
+        let (work, _data, _session) = fixture();
+        let root = work.path();
+        fs::create_dir_all(root.join("sub/build")).unwrap();
+        fs::create_dir_all(root.join("logs")).unwrap();
+        fs::write(
+            root.join(".gitignore"),
+            "*.log\nbuild/\n/top\nlogs/*\n!logs/keep\n",
+        )
+        .unwrap();
+        fs::write(root.join("sub/.gitignore"), "!kept.log\nlocal\n").unwrap();
+        fs::write(root.join(".git/info/exclude"), "private\n").unwrap();
+        for name in [
+            "a.rs",
+            "a.log",
+            "top",
+            "sub/top",
+            "sub/kept.log",
+            "sub/other.log",
+            "sub/local",
+            "local",
+            "sub/build/a.rs",
+            "logs/a",
+            "logs/keep",
+            "private",
+            "sub/private",
+        ] {
+            fs::write(root.join(name), "x").unwrap();
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["check-ignore", "--quiet", "--no-index", name])
+                .status()
+                .unwrap();
+            assert_eq!(ignored(root, &root.join(name)), status.success(), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_edit_over_the_limit_leaves_no_checkpoint() {
+        let (work, data, session) = fixture();
+        let mut turn = capture(data.path(), &session, "edit", work.path()).unwrap();
+        let error = turn
+            .record_path("big", Some("unkept".into()), None)
+            .unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
+        assert!(finish(turn).is_err());
     }
 
     #[test]
@@ -688,6 +756,9 @@ mod tests {
             .success());
         let mut before = capture(data.path(), &session, "message", work.path()).unwrap();
         let hash = |s: &str| Some(crate::tools::file_change::digest(s.as_bytes()));
+        for text in ["before", "restore"] {
+            crate::tools::file_change::Replaced::keep(text.as_bytes());
+        }
         before
             .record_path("中文.txt", hash("before"), hash("after"))
             .unwrap();
@@ -781,6 +852,7 @@ mod tests {
         fs::write(work.path().join("a"), "before").unwrap();
         let mut before = capture(data.path(), &session, "message", work.path()).unwrap();
         let hash = |s: &str| Some(crate::tools::file_change::digest(s.as_bytes()));
+        crate::tools::file_change::Replaced::keep(b"before");
         before
             .record_path("a", hash("before"), hash("after"))
             .unwrap();

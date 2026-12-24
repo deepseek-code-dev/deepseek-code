@@ -491,7 +491,7 @@ async fn mismatch_shows_only_tracked_context_and_retry_writes_exact_bytes() {
 }
 
 #[tokio::test]
-async fn ambiguous_hunk_reports_read_positions_and_allows_a_whole_patch_retry() {
+async fn ambiguous_hunk_reports_read_positions_and_is_retried_alone() {
     let mut lines = vec![""; 293];
     lines[261..265].copy_from_slice(&["function a() {", "old", "}", "function b() {"]);
     lines[280..282].copy_from_slice(&["}", "function c() {"]);
@@ -518,7 +518,8 @@ async fn ambiguous_hunk_reports_read_positions_and_allows_a_whole_patch_retry() 
  }
 +inserted
 *** End Patch";
-    let retry = patch.replace("+inserted\n", "+inserted\n function b() {\n");
+    // Only the ambiguous hunk is sent again.
+    let retry = "*** Begin Patch\n*** Retry Hunk: app.mjs\n@@\n }\n+inserted\n function b() {\n*** End Patch";
     let env = start(vec![
         ("Read", json!({"file_path":"app.mjs"})),
         ("ApplyPatch", json!({"patch":patch})),
@@ -534,7 +535,7 @@ async fn ambiguous_hunk_reports_read_positions_and_allows_a_whole_patch_retry() 
     let error = last_tool_output(&requests[2]).unwrap();
     assert!(error.contains("hunk 3"), "{error}");
     assert!(error.contains("lines 264, 281, 293"), "{error}");
-    assert!(error.contains("retry the whole patch"), "{error}");
+    assert!(error.contains("*** Retry Hunk: app.mjs"), "{error}");
     assert_eq!(
         std::fs::read(env.workspace.join("marker.txt")).unwrap(),
         b"ready\n"

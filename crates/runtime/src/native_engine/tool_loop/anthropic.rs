@@ -282,18 +282,21 @@ impl ToolLoopExecutor {
             let writes = self
                 .turn_writes
                 .reminders(self.context_boundary_id.as_deref(), &root);
-            if let Some(receipt) = writes.receipt {
+            if let Some(receipt) = writes {
                 self.push_anthropic_reminder(&mut conversation_messages, receipt.clone());
                 append_anthropic_user_reminder(&mut request_messages, receipt);
             }
-            if let Some(reminder) = writes.index {
-                append_anthropic_user_reminder(&mut conversation_messages, reminder.clone());
-                append_anthropic_user_reminder(&mut request_messages, reminder);
-            }
-            // Keep the sent prefix in this loop, but never replay stale usage after a cut.
-            if let Some(reminder) = self.context_usage_reminder(&tools) {
-                append_anthropic_user_reminder(&mut conversation_messages, reminder.clone());
-                append_anthropic_user_reminder(&mut request_messages, reminder);
+            match self.context_usage_reminder(&tools) {
+                Some(rendering::UsageReminder::Advisory(text)) => {
+                    self.push_anthropic_reminder(&mut conversation_messages, text.clone());
+                    append_anthropic_user_reminder(&mut request_messages, text);
+                }
+                // Keep the sent prefix in this loop, but never replay the order to compact.
+                Some(rendering::UsageReminder::CompactNow(text)) => {
+                    append_anthropic_user_reminder(&mut conversation_messages, text.clone());
+                    append_anthropic_user_reminder(&mut request_messages, text);
+                }
+                None => {}
             }
             if let Some(reminder) = self.recovery_reminder(iteration, &queued, &tools)? {
                 self.push_anthropic_reminder(&mut conversation_messages, reminder.clone());

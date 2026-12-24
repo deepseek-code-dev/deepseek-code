@@ -25,6 +25,7 @@ pub mod session_messages;
 pub mod input_queue;
 pub mod batch;
 pub mod checkpoints;
+pub mod observed_changes;
 pub mod tool_hooks;
 pub mod tool_history;
 pub mod hook_progress;

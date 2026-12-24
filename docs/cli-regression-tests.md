@@ -11,12 +11,18 @@
 - `cargo test --locked -p deepseek-code-runtime --lib -- tool_json turn_budget_tests request_context::tests`：三种协议下，工具 JSON 字符串外连续 1024 个空白中止整批调用，有限恢复；字符串内空白不变。检查快照的实际发送上限与配置预算分开，未发送时不伪造上限。
 - `cargo test --locked -p deepseek-code-runtime --lib -- directory_edit_regressions bash_one_off_cwd turn_writes pinned_project_memory bash_credentials services::checkpoints:: coaching inline_skill_blocks`：异常字段不落盘，单次 cwd 按实时授权验证；成功读写后按项目加载 Experience；修改前的脏文件可恢复，后续外部更改不被覆盖。项目记忆只在条目 `metadata.type: project` 且 `metadata.pinned: true` 时加载正文，限可见索引中前 8 个标记、合计 4096 字节，不截断单篇。修改正文、取消固定不能改写既有回放。
 - `cargo test --locked -p deepseek-code-cli --test sessions_misc --test tools_cli -- responses_bypass_sibling responses_scoped_bash shell_files repeated_incomplete_edit rewind_files`：真实 CLI 配合本地端点，验证授权兄弟目录、`cd` 保留、Edit 原子拒绝、Brush 原生命令与回退。
-- `cargo test --locked -p deepseek-code-cli --test diagnostics --test tools_cli -- write_receipt`：连续写入子项目后让后台通知唤醒下一轮，检查 Responses WebSocket 仍只发送新增输入；重启后检查两批回执各在原位一次。Chat 和 Anthropic 也要保留上一轮前缀，不把旧路径当作新一轮的写入。跨项目索引仍按实时权限读取，不随回执保存。
+- `cargo test --locked -p deepseek-code-cli --test diagnostics --test tools_cli -- write_receipt`：连续写入子项目后让后台通知唤醒下一轮，检查 Responses WebSocket 仍只发送新增输入；重启后检查两批回执各在原位一次。Chat 和 Anthropic 也要保留上一轮前缀，不把旧路径当作新一轮的写入。跨项目 Experience 只在回执里留一句固定的指引，不保存条目内容；它在后续请求中原样重放，不能让历史前缀变化。
 - `cargo test --locked -p deepseek-code-runtime --lib -- turn_writes private_connection_links` 和 `cargo test --locked -p deepseek-code-cli --test super_agent toolscript_receipts`：ToolScript 内的 Write 和 ApplyPatch 要进入主回合的写入回执，脚本随后失败时也一样；普通 Bash 写入不计入。转到后台或跨回合完成的脚本，用 TaskGet 核对 `files_written`，完成通知中也列出路径。合成的私有连接链接写入文件时保持原文，`output.log` 和嵌套工具记录中只能出现 `[REDACTED]`；顶层调用会回放给模型，必须保持原文。`tasks/toolscript-jobs` 为 0700，日志为 0600。
 - `python3 crates/runtime/src/skills/bundled/skills/dc-docs/scripts/test_inspect_dcl.py -v`：用本地 SQLite 和请求记录检查执行耗时与空闲间隔、未计时中断、嵌套工具、显式 `cwd`、各类工具失败以及 WebSocket 增量与全量发送原因。`--last-turn`、`--turn`、`--since` 须同时限定请求、工具、消息和耗时，不匹配时报错而不是显示整个会话。
 - 同一脚本还要区分 Bash 启动结果与 `data/session-tasks` 中的任务终态，按启动回合筛选，任务库缺失显示 `unknown`，不把后台耗时重复加进工具耗时。用 `contents` 格式的请求检查 `--show-tools` 和 `--prefix-diff` 识别系统指令、工具声明与实际消息差异，不输出思考正文或签名。
 - 交互终端检查 Bash 长输出、短 Read、失败工具：耗时位于折叠行数之前，无折叠时仍可见；恢复缺少计时的历史记录不显示虚假耗时。另在 Bash 模式检查前台 `dc-read` 后可 `dc-edit`，普通 shell 写入和独立 TodoWrite 不改变。
 - `bash_credentials` 使用合成登录表单数组、密码控件和带标签的验证码；核对执行原文不变，双流回显、历史、快照和 Responses 原生副本均脱敏，普通测试计数与非登录数组不变。
+
+### 普通 Bash 改动的文件
+
+- `cargo test --locked -p deepseek-code-runtime --lib -- observed_changes checkpoints file_change model_tool_output`：命令前后在进程内扫描比较，不启动 `git`，非 Git 目录同样有效。核对忽略规则、用户原有的未提交修改、相同内容重写、二进制与数据库、无读取权限的文件，以及没有保留原文时只列名称。检查点只备份编辑工具实际替换的内容，大仓库、大文件和子目录都能回退；忽略规则与 `git check-ignore` 一致。
+- `cargo test --locked -p deepseek-code-cli --bin dcl bash_shows_the_files_it_changed`，以及 `npx vitest run src/features/trajectory/FileChangeView.test.tsx`：终端和 Desktop 显示改动列表与差异。
+- 手工：在仓库里让模型用一次 Bash 执行 `sed -i` 加测试，结果末尾出现 `Changed files: …`，展开可见差异；命令失败时也要出现。iOS 与 Android 没有自动化覆盖，发布前在真机上确认同一场景。
 
 ### Bash 文件命令
 
@@ -1401,7 +1407,7 @@ stream-json 宿主在一轮进行中发送的普通用户消息不再只等这�
 
 `multi_hunk_errors_use_original_line_numbers_and_require_unique_context`：前段增删行后，后段仅凭 `}` 匹配三处时拒绝整份补丁，候选行号必须和 `Read` 看到的原文件一致。补上唯一相邻行再提交，只改目标位置；重复锚点和找不到正文也按原文定位。
 
-`apply_patch_tool::ambiguous_hunk_reports_read_positions_and_allows_a_whole_patch_retry`：真实 CLI 对本地 mock 返回第 3 段匹配原文 264、281、293 行，而非前两段预演后偏移的行号；用相邻函数签名消歧后重试，核对两个文件的最终字节。
+`apply_patch_tool::ambiguous_hunk_reports_read_positions_and_is_retried_alone`：真实 CLI 对本地 mock 返回第 3 段匹配原文 264、281、293 行，而非前两段预演后偏移的行号；随后只用 `*** Retry Hunk: app.mjs` 重发这一段，核对两个文件的最终字节，另一个文件的改动不必重发。
 
 `only_full_access_can_patch_an_external_file_after_reading_it` 使用临时工作区外的配置文件。用绝对路径执行同一补丁，`--yolo` 下未读拒绝、读后成功，普通 bypass 在读后仍拒绝。检查 Windows 诊断文本和发送给模型的补丁摘要使用普通路径，结构化工具记录保留规范路径。`full_access_allows_absolute_targets_but_keeps_link_and_traversal_checks` 另测移动目标、`..` 和指向外部的目录链接，Windows 使用目录联接。
 
@@ -1569,7 +1575,7 @@ cargo test --locked -j 2 -p deepseek-code-cli --test super_agent toolscript_hist
 - `cargo test --locked -p deepseek-code-runtime -p deepseek-code-toolscript --lib -- bash_commands a_batch_runs_together bash_one_off_cwd bash_credentials`：检查批次参数、互等标记、逐条权限和脱敏、目录隔离、快捷方法和失败保留。`cargo test --locked -p deepseek-code-cli --bin dcl --test terminal_pty bash_commands`：检查 CLI 预览和 Linux PTY 混合退出状态、模型收到的结果。
 - `cargo test --locked -p deepseek-code-runtime --lib -- structured_read`：检查四类配置、单项与批量、缺失字段、超限、解析错误和先读后写。`cargo test --locked -p deepseek-code-runtime --lib -- codex_websocket:: request_recording::tests`：核实连接复用、关闭码、退回 HTTP、请求记录与重试边界。
 - `cargo test --locked -p deepseek-code-runtime --lib toolscript_bridge_tests`：`list/has/schema` 只暴露当前会话可见工具；核对仅白名单直接授权的加载状态、SQLite 快捷和原始调用、拒绝规则与后续模型目录不变。SDK `sdk_toolscript_mcp` 同时检查独立 worker 能从所属进程读取 MCP 参数定义。
-- `cargo test --locked -p deepseek-code-tool-lsp --lib -- --test-threads=1`：假 rustup shim、启动 stderr 脱敏、`-32801` 同进程重试一次且不重置超时、索引标志、位置转换、并发上限与内存回收。外部 TypeScript 实测为独立 ignored 用例。
+- `cargo test --locked -p deepseek-code-tool-lsp --lib -- --test-threads=1`：假 rustup shim、启动 stderr 脱敏、`-32801` 同进程重试一次且不重置超时、索引结束后自动再问一次（超时则保留 `complete:false`）、索引标志、位置转换、并发上限与内存回收。外部 TypeScript 实测为独立 ignored 用例。
 - `cargo test --locked -p deepseek-code-toolscript --lib shortcuts_` 和 `cargo test --locked -p deepseek-code-runtime --lib -- toolscript shell_files public_lsp_inputs tools::read::tests::executable_`：快捷方法解析 JSON，原始调用保留字符串。内层 LSP 不改变模型加载集合；拒绝私有启动参数、未授权工具、后台委派和 fork。核对模拟服务器 PID，防止 Bash 和脚本各起一个服务。
 - `cargo test --locked -p deepseek-code-cli --test tools_cli system_shell_commands` 和 `cargo test --locked -p deepseek-code-cli --test sessions_misc sdk_toolscript_mcp`：Brush 和系统 shell 在 ToolLoad 之前调用 `dc-lsp`，通过管道解析 JSON。SDK MCP 通过真实脚本 worker 回到拥有注册表的进程，核对每次审批来源、服务调用次数及结构化返回值。
 - `cargo test --locked -p deepseek-code-cli --bin dcl lsp_` 和 `cargo test --locked -p deepseek-code-cli --test terminal_pty background_panel::lsp::`：Linux PTY 检查操作、相对路径、行列、目标、详细视图、会话进程 PID 和恢复。手工在交互会话中查询 Rust 符号，等本轮完成后执行 `/lsp status`，检查 `Session worker` 的 PID、就绪或索引状态、空闲时长和 Linux RSS；无可观察的 worker 时应明确标出仅前端，独立 `dcl lsp` 只报告本进程。Windows ConPTY 和 macOS 需在对应主机另验。

@@ -1565,7 +1565,16 @@ async fn compact_context_runs_without_tool_load() {
 }
 
 fn compact_reminder(executor: &ToolLoopExecutor) -> Option<String> {
-    executor.context_usage_reminder(&executor.tool_definitions().unwrap())
+    match executor.context_usage_reminder(&executor.tool_definitions().unwrap())? {
+        UsageReminder::Advisory(text) => {
+            assert!(!text.contains("once now"), "{text}");
+            Some(text)
+        }
+        UsageReminder::CompactNow(text) => {
+            assert!(text.contains("once now"), "{text}");
+            Some(text)
+        }
+    }
 }
 
 fn expected_context_usage_reminder(used: u64, threshold: u8) -> String {

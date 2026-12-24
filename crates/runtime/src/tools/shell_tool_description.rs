@@ -21,7 +21,7 @@ After verifying a fix or retry, use `TaskUpdate` (`handledFailures` only) for re
 
 When a call ends, every process it started is stopped, including background children and auto-spawned helper daemons. For services that must survive across calls, set `detach: true` (returns PID and log paths; stop explicitly). Use `run_in_background: true` only for finite tasks.
 
-Foreground session commands: `dc-write PATH --content TEXT` (or `--stdin`), `dc-edit PATH --old-string OLD --new-string NEW [--replace-all]`, `apply_patch` (alias `dc-apply-patch`, pipe a native patch or use a quoted heredoc). All accept `--json` with native tool arguments. These run through native file permissions, not shell approval. Use Read or `dc-read` before changing existing files; re-read after external changes. Paths follow the shell cwd. No background or detached writes through this bridge.
+One call may edit files and test them: start with `set -e`, then use `sed -i`, `cat > FILE <<'EOF'`, a script or `apply_patch <<'EOF'`, then the check. Foreground results list files changed meanwhile, with diffs of small changes. `apply_patch`, `dc-write PATH --stdin` and `dc-edit PATH --old-string OLD --new-string NEW` use native file permissions instead of shell approval; read existing files first. They do not work in background or detached commands.
 
 Foreground `dc-lsp definition FILE LINE CHARACTER`, `dc-lsp symbols FILE` and `dc-lsp search FILE QUERY` use the session LSP tool and print JSON for pipes. Positions start at 1. See `dc-lsp --help` for other operations and `--json` input.
 
@@ -502,7 +502,7 @@ mod tests {
     #[test]
     fn description_matches_the_resolved_shell_and_host() {
         assert!(
-            BASH_DESCRIPTION.chars().count() <= 2100,
+            BASH_DESCRIPTION.chars().count() <= 2700,
             "BASH_DESCRIPTION length: {}",
             BASH_DESCRIPTION.chars().count()
         );
@@ -643,7 +643,7 @@ mod tests {
         assert!(BASH_DESCRIPTION.contains("chained file searches use `rg` if available"));
         assert!(BASH_DESCRIPTION.contains("never recursive `grep`"));
         assert!(!BASH_DESCRIPTION.contains("--exclude-dir"));
-        assert!(BASH_DESCRIPTION.contains("Combine dependent steps with `&&`"));
+        assert!(BASH_DESCRIPTION.contains("Use `command` with `&&` (stop on failure)"));
         assert!(BASH_DESCRIPTION.contains("fix all errors before re-running"));
         assert!(BASH_DESCRIPTION.contains("Never poll with foreground `sleep` loops"));
         assert!(BASH_DESCRIPTION.contains("foreground `sleep` wait is refused"));

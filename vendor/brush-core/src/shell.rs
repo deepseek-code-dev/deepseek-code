@@ -122,6 +122,9 @@ pub struct Shell<SE: extensions::ShellExtensions = extensions::DefaultShellExten
     /// kept only while one of them failed.
     last_failed_pipeline: Option<(brush_parser::ast::Pipeline, Vec<u8>)>,
 
+    /// Whether the shell runs in a substitution that reads its output.
+    substitution: bool,
+
     /// Clone depth from the original ancestor shell.
     depth: usize,
 
@@ -197,6 +200,7 @@ impl<SE: extensions::ShellExtensions> Clone for Shell<SE> {
             last_exit_status_change_count: self.last_exit_status_change_count,
             last_pipeline_statuses: self.last_pipeline_statuses.clone(),
             last_failed_pipeline: None,
+            substitution: self.substitution,
             name: self.name.clone(),
             args: self.args.clone(),
             version: self.version.clone(),
@@ -389,6 +393,16 @@ impl<SE: extensions::ShellExtensions> Shell<SE> {
     }
 
     /// Records the last pipeline if one of its commands failed, and forgets it otherwise.
+    /// Whether this shell's output is the text of a command or process substitution, so a
+    /// builtin can print bare data where it would otherwise add notes for a reader.
+    pub const fn in_substitution(&self) -> bool {
+        self.substitution
+    }
+
+    pub(crate) const fn enter_substitution(&mut self) {
+        self.substitution = true;
+    }
+
     pub(crate) fn set_last_failed_pipeline(
         &mut self,
         pipeline: Option<(brush_parser::ast::Pipeline, Vec<u8>)>,

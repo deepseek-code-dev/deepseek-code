@@ -10,13 +10,6 @@ const MAX_PATHS: usize = 16;
 const MAX_BYTES: usize = 1024;
 
 #[derive(Default)]
-pub(super) struct Reminders {
-    pub(super) receipt: Option<String>,
-    // A project index is read under the current grants, not a durable receipt.
-    pub(super) index: Option<String>,
-}
-
-#[derive(Default)]
 pub(super) struct TurnWrites {
     paths: Vec<String>,
     omitted: bool,
@@ -65,6 +58,11 @@ impl super::ToolLoopExecutor {
 impl TurnWrites {
     pub(super) fn follow_job(&mut self, job: &Path) {
         self.jobs.push(journal::Reader::new(job));
+    }
+
+    /// Whether this executor runs for a ToolScript job.
+    pub(super) fn in_job(&self) -> bool {
+        self.journal.is_some()
     }
 
     /// Takes over the receipts of this turn's jobs, finished or still running.
@@ -169,7 +167,7 @@ impl TurnWrites {
     }
 
     // Send each path once, restoring the bounded list after a context cut.
-    pub(super) fn reminders(&mut self, boundary: Option<&str>, workspace: &str) -> Reminders {
+    pub(super) fn reminders(&mut self, boundary: Option<&str>, workspace: &str) -> Option<String> {
         self.poll_jobs(workspace);
         if self.boundary.as_deref() != boundary {
             self.boundary = boundary.map(str::to_owned);
@@ -179,13 +177,12 @@ impl TurnWrites {
                 projects.restore();
             }
         }
-        let mut reminders = self
+        let advice = self
             .projects
             .as_mut()
-            .map(projects::Projects::reminders)
-            .unwrap_or_default();
+            .and_then(projects::Projects::reminders);
         if self.sent == self.paths.len() && self.sent_omitted == self.omitted {
-            return reminders;
+            return advice;
         }
         let paths = self.paths[self.sent..].join(", ");
         let scope = if self.sent == 0 && !self.sent_omitted {
@@ -203,12 +200,11 @@ impl TurnWrites {
         let mut text = format!(
             "<system-reminder>\nDirect file writes this turn (newly reported paths): [{paths}]{note}. This receipt belongs only to the turn above, not later turns.{scope}\n</system-reminder>"
         );
-        if let Some(advice) = reminders.receipt {
+        if let Some(advice) = advice {
             text.push('\n');
             text.push_str(&advice);
         }
-        reminders.receipt = Some(text);
-        reminders
+        Some(text)
     }
 }
 
@@ -230,19 +226,19 @@ mod tests {
         for name in ["Read", "Bash", "Agent"] {
             writes.observe(name, &result, "root");
         }
-        assert!(writes.reminders(None, "root").receipt.is_none());
+        assert!(writes.reminders(None, "root").is_none());
         writes.observe("Edit", &result, "root");
-        let first = writes.reminders(None, "root").receipt.unwrap();
+        let first = writes.reminders(None, "root").unwrap();
         assert!(first.contains("\"file\"") && first.contains("pre-existing"));
         writes.observe("Write", &result, "root");
-        assert!(writes.reminders(None, "root").receipt.is_none());
+        assert!(writes.reminders(None, "root").is_none());
         writes.observe("ApplyPatch", &result, "root");
-        let more = writes.reminders(None, "root").receipt.unwrap();
+        let more = writes.reminders(None, "root").unwrap();
         assert!(more.contains(r#"["old", "new", "deleted"]"#));
         assert!(!more.contains("skip"));
-        let restored = writes.reminders(Some("cut"), "root").receipt.unwrap();
+        let restored = writes.reminders(Some("cut"), "root").unwrap();
         assert!(restored.contains(r#"["file", "old", "new", "deleted"]"#));
-        assert!(writes.reminders(Some("cut"), "root").receipt.is_none());
+        assert!(writes.reminders(Some("cut"), "root").is_none());
     }
 
     #[test]
@@ -265,18 +261,18 @@ mod tests {
         let mut turn = TurnWrites::default();
         turn.add(&json!("root/a"), "root");
         turn.follow_job(job.path());
-        let text = turn.reminders(None, "root").receipt.unwrap();
+        let text = turn.reminders(None, "root").unwrap();
         assert!(text.contains(r#"["a", "/other/b"]"#), "{text}");
-        assert!(turn.reminders(None, "root").receipt.is_none());
+        assert!(turn.reminders(None, "root").is_none());
 
         // A job in the background reports later writes while the turn goes on.
         let late = json!({"success":true,"file_change":{"path":"root/late"}});
         owner.observe_receipt("Write", &Value::Null, &late, "root");
-        let text = turn.reminders(None, "root").receipt.unwrap();
+        let text = turn.reminders(None, "root").unwrap();
         assert!(text.contains(r#"["late"]"#), "{text}");
         // The next turn starts empty, but the job's own result keeps the list.
         turn.reset();
-        assert!(turn.reminders(None, "root").receipt.is_none());
+        assert!(turn.reminders(None, "root").is_none());
         let (files, omitted) = job_files(job.path(), "root");
         assert_eq!(files, [r#""a""#, r#""/other/b""#, r#""late""#]);
         assert!(!omitted);
@@ -309,7 +305,7 @@ mod tests {
         for i in 0..50 {
             writes.add(&json!(format!("file{i}")), "root");
         }
-        let text = writes.reminders(None, "root").receipt.unwrap();
+        let text = writes.reminders(None, "root").unwrap();
         assert_eq!(text.matches("</system-reminder>").count(), 1);
         assert!(text.contains("paths omitted") && !text.contains('长'));
         assert_eq!(writes.paths.len(), MAX_PATHS);
