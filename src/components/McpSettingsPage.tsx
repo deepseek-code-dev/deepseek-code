@@ -437,20 +437,20 @@ const McpSettingsPage = () => {
                 server.enabled ? 'border-deepseek-border' : 'border-deepseek-border opacity-60'
               }`}
             >
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                  <div className={`w-2.5 h-2.5 rounded-full ${
+              <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+                <div className="flex min-w-0 items-center gap-3">
+                  <div className={`w-2.5 h-2.5 shrink-0 rounded-full ${
                     server.running ? 'bg-success' : server.enabled ? 'bg-deepseek-textSecondary' : 'bg-deepseek-border'
                   }`} />
-                  <div>
+                  <div className="min-w-0">
                     <h4 className="text-[15px] font-medium text-deepseek-text">{server.name}</h4>
-                    <p className="text-[12px] text-deepseek-textSecondary font-mono mt-0.5">
+                    <p className="text-[12px] text-deepseek-textSecondary font-mono mt-0.5 [overflow-wrap:anywhere]">
                       {server.url ? `${server.transport_type} ${server.url}` : `${server.command} ${(server.args || []).join(' ')}`}
                     </p>
                   </div>
                 </div>
 
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <span className="whitespace-nowrap text-[12px] text-deepseek-textSecondary mr-2">
                     {t('mcpPage.toolCount', { n: server.tools_count })}
                     {server.resources_count > 0 && `, ${server.resources_count} resources`}
@@ -501,7 +501,7 @@ const McpSettingsPage = () => {
                     <Trash2 size={14} />
                   </button>
 
-                  <div className="ml-2 flex flex-col items-end">
+                  <div className="ml-2 flex flex-col items-end max-md:ml-0 max-md:w-full max-md:items-start">
                     <select
                       aria-label={t('mcpPage.stateLabel', { name: server.name })}
                       value={shownState(server)}

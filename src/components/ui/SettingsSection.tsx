@@ -43,9 +43,9 @@ export function SettingsRow({ label, description, children, stacked = false, htm
   );
   if (stacked) return <div className="px-4 py-3.5">{text}{children && <div className="mt-3">{children}</div>}</div>;
   return (
-    <div className="flex items-center justify-between gap-6 px-4 py-3.5">
+    <div className="flex items-center justify-between gap-6 max-md:gap-4 px-4 py-3.5">
       {text}
-      {children && <div className="shrink-0">{children}</div>}
+      {children && <div className="shrink-0 max-md:max-w-[55%] max-md:[&_select]:w-full">{children}</div>}
     </div>
   );
 }

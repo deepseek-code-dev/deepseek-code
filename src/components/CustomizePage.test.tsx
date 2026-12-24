@@ -50,6 +50,32 @@ describe('Customize management', () => {
     expect(screen.getByText('Home')).toBeVisible();
   });
 
+  it('closes and reopens the list beside a skill', async () => {
+    await openSkills();
+    fireEvent.click(screen.getByRole('button', { name: en.shell.collapseSidebar }));
+    expect(screen.queryByText('review')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: en.shell.expandSidebar }));
+    expect(screen.getByText('review')).toBeInTheDocument();
+  });
+
+  it('shows either the list or one skill on a phone', async ({ onTestFinished }) => {
+    vi.stubGlobal('matchMedia', (query: string) => ({ matches: query.includes('767px'), addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    await act(async () => { render(<MemoryRouter><CustomizePage embedded /></MemoryRouter>); });
+    expect(screen.queryByRole('navigation')).not.toBeInTheDocument();
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: /^Skills/ })));
+    expect(screen.queryByText(en.customize.selectSkillPrompt)).not.toBeInTheDocument();
+    await act(async () => fireEvent.click(await screen.findByText('review')));
+    expect(await screen.findByText('Actual instructions')).toBeInTheDocument();
+    expect(screen.queryByLabelText(en.customize.createNewSkills)).not.toBeInTheDocument();
+    vi.mocked(api.toggleSkill).mockResolvedValue({} as never);
+    await act(async () => fireEvent.click(screen.getByRole('switch', { name: en.customize.enable })));
+    expect(api.toggleSkill).toHaveBeenCalledWith('skill_1', true);
+    fireEvent.click(screen.getByRole('button', { name: 'Skills' }));
+    expect(screen.getByLabelText(en.customize.createNewSkills)).toBeInTheDocument();
+    expect(screen.queryByText('Actual instructions')).not.toBeInTheDocument();
+  });
+
   it('previews a selected Markdown skill in the editable create form before saving', async () => {
     await openSkills();
     fireEvent.click(screen.getByLabelText(en.customize.createNewSkills));
@@ -124,7 +150,7 @@ describe('Customize management', () => {
     vi.mocked(api.getSkills).mockResolvedValue({ skills: [skill, { ...skill, id: 'bundled', name: 'bundled-skill', source: 'bundled' }] });
     await openSkills();
     expect(screen.getByText('Examples')).toBeInTheDocument();
-    await act(async () => fireEvent.click(screen.getByText('review')));
+    await act(async () => fireEvent.click(await screen.findByText('review')));
     expect(screen.getByText('Actual instructions')).toBeInTheDocument();
     const toggle = screen.getByRole('switch');
     expect(toggle).toHaveAttribute('aria-checked', 'false');
@@ -161,9 +187,9 @@ describe('Customize management', () => {
   it('shows detail failures and allows selecting the same skill to retry', async () => {
     vi.mocked(api.getSkillDetail).mockRejectedValueOnce(new Error('Detail unavailable'));
     await openSkills();
-    await act(async () => fireEvent.click(screen.getByText('review')));
+    await act(async () => fireEvent.click(await screen.findByText('review')));
     expect(screen.getByRole('alert')).toHaveTextContent('Detail unavailable');
-    await act(async () => fireEvent.click(screen.getByText('review')));
+    await act(async () => fireEvent.click(await screen.findByText('review')));
     expect(screen.getByText('Actual instructions')).toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });

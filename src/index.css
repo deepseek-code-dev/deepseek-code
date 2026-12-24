@@ -166,6 +166,13 @@ body {
 }
 
 /* Smooth transition on theme change — only for layout containers */
+/* The window itself never scrolls; without this iOS lets the whole page bounce. */
+html, body {
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
 html, body, #root, section, article, nav, aside, header, footer, main {
   transition: background-color var(--duration-normal) var(--ease-out),
               color var(--duration-normal) var(--ease-out),
@@ -739,13 +746,19 @@ html[data-chat-font] .chat-font-scope input {
   }
 
   /* Input area adjustments */
-  textarea {
+  textarea, select,
+  input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"]) {
     font-size: 16px !important; /* Prevent iOS zoom on focus */
     touch-action: manipulation;
   }
+  input[type="checkbox"], input[type="radio"] {
+    width: 20px;
+    height: 20px;
+    flex-shrink: 0;
+  }
 
   /* Button touch targets */
-  button, [role="button"] {
+  button:not([role="switch"]), [role="button"] {
     min-height: 44px;
     touch-action: manipulation;
   }

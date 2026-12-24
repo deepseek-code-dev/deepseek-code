@@ -24,7 +24,7 @@ export default function McpLegacyImport({ onImported }: { onImported: () => Prom
       <p className="mt-1 text-[12px] leading-[18px] text-deepseek-textSecondary">{t('mcpPage.importHint')}</p>
     </div>
     <div className="flex flex-wrap gap-2">
-      <input aria-label={t('mcpPage.importPath')} placeholder="/path/to/settings.json" className="field-control min-w-0 flex-1 font-mono" value={source} disabled={busy}
+      <input aria-label={t('mcpPage.importPath')} placeholder="/path/to/settings.json" className="field-control min-w-0 flex-1 font-mono max-md:basis-full" value={source} disabled={busy}
         onChange={e => { setSource(e.target.value); setReport(null); setError(''); }} />
       <button className="btn btn-secondary" disabled={busy || !source.trim()} onClick={() => void run(true)}>{t('mcpPage.importPreview')}</button>
       <button className="btn btn-primary" disabled={busy || !report?.preview || report.imported.length === 0} onClick={() => void run(false)}>{t('mcpPage.importConfirm')}</button>

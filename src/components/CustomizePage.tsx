@@ -1,10 +1,12 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import PageTitle from './PageTitle';
+import Switch from './ui/Switch';
+import { useNarrowScreen } from '../hooks/useNarrowScreen';
 import { useNavigate } from 'react-router-dom';
 import {
   ArrowLeft, Plus, Search, Trash2, Sparkles, LayoutGrid, FileText,
   ChevronRight, ChevronDown, Folder, File, Info, Eye, Code,
-  Settings, Check, MessageSquare, ClipboardList, Upload, Github, X, FolderPlus, Server, Puzzle, Wrench } from 'lucide-react';
+  Settings, Check, MessageSquare, ClipboardList, Upload, Github, X, FolderPlus, PanelLeftClose, PanelLeftOpen, Server, Puzzle, Wrench } from 'lucide-react';
 import AgentCustomization from './AgentCustomization';
 import Modal from './ui/Modal';
 import MarkdownRenderer, { CodeBlock } from './MarkdownRenderer';
@@ -173,6 +175,10 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
   const { t } = useI18n();
   const navigate = useNavigate();
   const [tab, setTab] = useState<'overview' | 'skills' | 'mcp' | 'connectors' | 'plugins' | 'prompts' | 'tools'>('overview');
+  const narrow = useNarrowScreen();
+  // The list beside a skill or connector. On phones it and the detail take turns.
+  const [listOpen, setListOpen] = useState(true);
+  const openTab = (next: typeof tab) => { setTab(next); setListOpen(true); };
   const [examples, setExamples] = useState<Skill[]>([]);
   const [mySkills, setMySkills] = useState<Skill[]>([]);
   const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
@@ -286,6 +292,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
   };
 
   const selectSkill = async (id: string) => {
+    if (narrow) setListOpen(false);
     const request = ++selectionRequest.current;
     setSkillError('');
     setCreating(false);
@@ -376,6 +383,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
   };
 
   const startCreate = () => {
+    if (narrow) setListOpen(false);
     ++selectionRequest.current;
     setSkillError('');
     setEditing(false);
@@ -415,45 +423,50 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
     }
   };
 
+  const selectFile = (name: string) => { setSelectedFile(name); if (narrow) setListOpen(false); };
+  const selectConnector = (id: typeof selectedConnector) => { setSelectedConnector(id); if (narrow) setListOpen(false); };
+  const hasList = tab === 'skills' || tab === 'connectors';
+  const listColumn = narrow ? 'w-full flex-1' : 'w-[220px] 2xl:w-[300px] border-r';
+  const entryLabel = entries.find(item => item.id === tab)?.label;
+  const goBack = () => {
+    if (tab === 'overview') navigate(-1);
+    else if (narrow && hasList && !listOpen) { setListOpen(true); setCreating(false); setEditing(false); }
+    else openTab('overview');
+  };
+
   const q = search.toLowerCase();
   const filteredExamples = examples.filter(s => s.name.toLowerCase().includes(q));
   const filteredMy = mySkills.filter(s => s.name.toLowerCase().includes(q));
 
-  const ToggleSwitch = ({ enabled, onToggle, size = 'md' }: { enabled: boolean; onToggle: (e: React.MouseEvent) => void, size?: 'sm' | 'md' }) => (
-    <button role="switch" aria-checked={enabled} aria-label={enabled ? t('customize.disable') : t('customize.enable')} onClick={onToggle}
-      className={`relative inline-flex items-center rounded-full transition-colors duration-300 ease-[cubic-bezier(0.4,0,0.2,1)] ${enabled ? 'bg-blue-600' : 'bg-gray-200 dark:bg-gray-600'} ${size === 'sm' ? 'h-4 w-7' : 'h-5 w-9'}`}>
-      <span className={`inline-block rounded-full bg-white shadow-sm transition-all duration-300 ease-[cubic-bezier(0.4,0,0.2,1)] ${size === 'sm' ? 'h-3 w-3' : 'h-4 w-4'} ${enabled ? (size === 'sm' ? 'translate-x-[14px]' : 'translate-x-[18px]') : 'translate-x-[2px]'}`} />
-    </button>
-  );
-
   return (
-    <div className={`h-full min-h-0 w-full overflow-hidden bg-deepseek-bg text-deepseek-text font-sans ${embedded ? 'grid grid-cols-[auto_minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)]' : 'flex'}`}>
+    <div className={`h-full min-h-0 w-full overflow-hidden bg-deepseek-bg text-deepseek-text font-sans ${narrow ? 'flex flex-col' : embedded ? 'grid grid-cols-[auto_minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)]' : 'flex'}`}>
 
       {/* In Settings, keep the section switcher above the list and detail panes. */}
-      <div className={embedded ? 'col-span-full min-w-0 border-b border-deepseek-border px-4 pt-6 md:px-8 md:pt-8' : 'w-[160px] xl:w-[200px] 2xl:w-[240px] border-r border-deepseek-border flex flex-col pt-4 pb-4 flex-shrink-0 bg-deepseek-bg'}>
-        <div className={embedded ? 'mb-3' : 'px-4 mb-6'}>
+      <div className={narrow ? `flex-shrink-0 ${tab === 'overview' ? '' : 'border-b border-deepseek-border px-2'}` : embedded ? 'col-span-full min-w-0 border-b border-deepseek-border px-4 pt-6 md:px-8 md:pt-8' : 'w-[160px] xl:w-[200px] 2xl:w-[240px] border-r border-deepseek-border flex flex-col pt-4 pb-4 flex-shrink-0 bg-deepseek-bg'}>
+        {narrow && <PageTitle as="h2">{entryLabel ?? t('customize.title')}</PageTitle>}
+        {!(narrow && tab === 'overview') && <div className={narrow ? '' : embedded ? 'mb-3' : 'px-4 mb-6'}>
           {embedded && tab === 'overview' ? <PageTitle as="h2">{t('customize.title')}</PageTitle> : (
-            <button onClick={() => tab === 'overview' ? navigate(-1) : setTab('overview')}
-              className="flex items-center gap-2 text-deepseek-text font-medium hover:text-deepseek-text/80 transition-colors">
+            <button onClick={goBack}
+              className={`flex items-center gap-2 text-deepseek-text font-medium hover:text-deepseek-text/80 transition-colors ${narrow ? 'px-2' : ''}`}>
               <ArrowLeft size={20} />
-              <span className="text-lg font-semibold">{t('customize.title')}</span>
+              <span className={narrow ? 'text-[15px]' : 'text-lg font-semibold'}>{narrow && hasList && !listOpen ? entryLabel : t('customize.title')}</span>
             </button>
           )}
-        </div>
-        <nav aria-label={t('customize.title')} className={embedded ? 'flex gap-1 overflow-x-auto pb-2' : 'flex-1 px-2 space-y-1 overflow-y-auto'}>
+        </div>}
+        {!narrow && <nav aria-label={t('customize.title')} className={embedded ? 'flex gap-1 overflow-x-auto pb-2' : 'flex-1 px-2 space-y-1 overflow-y-auto'}>
           {entries.map(item => (
-            <button key={item.id} aria-current={tab === item.id ? 'page' : undefined} onClick={() => setTab(item.id)}
+            <button key={item.id} aria-current={tab === item.id ? 'page' : undefined} onClick={() => openTab(item.id)}
               className={`${embedded ? 'shrink-0 gap-2 text-[13px]' : 'w-full gap-3 text-[15px]'} flex items-center px-3 py-2 font-medium rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${tab === item.id ? 'bg-deepseek-hover text-deepseek-text' : 'text-deepseek-text hover:bg-deepseek-hover'}`}>
               {'image' in item ? <img src={item.image} alt="" className="w-[22px] h-[22px] dark:invert" /> : <item.icon size={22} />}
               {item.label}
             </button>
           ))}
-        </nav>
+        </nav>}
       </div>
 
       {/* 2. Middle Column: Skills List or Connectors List */}
-      {tab === 'skills' ? (
-        <div className="w-[220px] 2xl:w-[300px] border-r border-deepseek-border flex flex-col flex-shrink-0 bg-deepseek-bg">
+      {!listOpen ? null : tab === 'skills' ? (
+        <div className={`${listColumn} min-h-0 border-deepseek-border flex flex-col flex-shrink-0 bg-deepseek-bg`}>
           {/* Header */}
           <div className="h-14 px-4 flex items-center justify-between border-b border-deepseek-border">
             <span className="font-semibold text-deepseek-text">{t('customize.skills')}</span>
@@ -493,6 +506,10 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
                   </>
                 )}
               </div>
+              {!narrow && <button aria-label={t('shell.collapseSidebar')} title={t('shell.collapseSidebar')} onClick={() => setListOpen(false)}
+                className="p-1.5 rounded-md hover:bg-deepseek-hover text-deepseek-textSecondary hover:text-deepseek-text transition-colors">
+                <PanelLeftClose size={20} />
+              </button>}
             </div>
           </div>
 
@@ -534,7 +551,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
                         detail={detail}
                         selectSkill={selectSkill}
                         selectedFile={selectedFile}
-                        setSelectedFile={setSelectedFile}
+                        setSelectedFile={selectFile}
                         setSelectedSkillId={setSelectedSkillId}
                         loadFileContent={loadFileContent}
                         t={t}
@@ -570,7 +587,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
                             detail={detail}
                             selectSkill={selectSkill}
                             selectedFile={selectedFile}
-                            setSelectedFile={setSelectedFile}
+                            setSelectedFile={selectFile}
                             setSelectedSkillId={setSelectedSkillId}
                             loadFileContent={loadFileContent}
                             t={t}
@@ -592,9 +609,13 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
           </div>
         </div>
       ) : tab === 'connectors' ? (
-        <div className="w-[220px] 2xl:w-[300px] border-r border-deepseek-border flex flex-col flex-shrink-0 bg-deepseek-bg">
+        <div className={`${listColumn} min-h-0 border-deepseek-border flex flex-col flex-shrink-0 bg-deepseek-bg`}>
           <div className="h-14 px-4 flex items-center justify-between border-b border-deepseek-border">
             <span className="font-semibold text-deepseek-text">{t('customize.connectors')}</span>
+              {!narrow && <button aria-label={t('shell.collapseSidebar')} title={t('shell.collapseSidebar')} onClick={() => setListOpen(false)}
+                className="p-1.5 rounded-md hover:bg-deepseek-hover text-deepseek-textSecondary hover:text-deepseek-text transition-colors">
+                <PanelLeftClose size={20} />
+              </button>}
           </div>
           <div className="flex-1 overflow-y-auto pt-4 px-2">
             {githubConnected && (
@@ -605,7 +626,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
                 </button>
                 <div className="mt-1 px-1 space-y-1">
                   <div
-                    onClick={() => setSelectedConnector('github')}
+                    onClick={() => selectConnector('github')}
                     className={`flex items-center gap-3 px-3 py-2.5 rounded-[10px] cursor-pointer transition-colors ${selectedConnector === 'github' ? 'bg-deepseek-hover' : 'hover:bg-deepseek-hover/50'}`}
                   >
                     <Github size={20} className="fill-current stroke-none opacity-80" />
@@ -624,7 +645,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
                 <div className="mt-1 px-1 space-y-1">
                   {!githubConnected && (
                     <div
-                      onClick={() => setSelectedConnector('github')}
+                      onClick={() => selectConnector('github')}
                       className={`flex items-center gap-3 px-3 py-2.5 rounded-[10px] cursor-pointer transition-colors ${selectedConnector === 'github' ? 'bg-deepseek-hover' : 'hover:bg-deepseek-hover/50'}`}
                     >
                       <Github size={20} className="fill-current stroke-none opacity-80" />
@@ -632,7 +653,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
                     </div>
                   )}
                   <div
-                    onClick={() => setSelectedConnector('gdrive')}
+                    onClick={() => selectConnector('gdrive')}
                     className={`flex items-center gap-3 px-3 py-2.5 rounded-[10px] cursor-pointer transition-colors ${selectedConnector === 'gdrive' ? 'bg-deepseek-hover' : 'hover:bg-deepseek-hover/50'}`}
                   >
                     <div className="w-5 h-5 flex items-center justify-center">
@@ -648,19 +669,26 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
       ) : null}
 
       {/* 3. Right Column: Detail / Create / Overview */}
-      <div className="col-start-2 flex-1 flex flex-col min-w-0 min-h-0">
+      {!(narrow && hasList && listOpen) && <div className={`${hasList && !listOpen ? 'col-span-full' : 'col-start-2'} flex-1 flex flex-col min-w-0 min-h-0`}>
+        {!narrow && hasList && !listOpen && <div className="flex h-14 shrink-0 items-center gap-2 border-b border-deepseek-border px-4">
+          <button aria-label={t('shell.expandSidebar')} title={t('shell.expandSidebar')} onClick={() => setListOpen(true)}
+            className="p-1.5 rounded-md hover:bg-deepseek-hover text-deepseek-textSecondary hover:text-deepseek-text transition-colors">
+            <PanelLeftOpen size={20} />
+          </button>
+          <span className="font-semibold">{entryLabel}</span>
+        </div>}
         {tab === 'skills' && skillError && <div role="alert" className="m-4 p-3 rounded-lg border border-red-500/30 text-red-500 text-sm">
           {skillError}
           <button onClick={fetchList} className="ml-3 underline">{t('customize.refresh')}</button>
         </div>}
         {tab === 'mcp' ? (
-          <div className="flex-1 min-h-0 overflow-y-auto p-6 lg:p-8"><McpSettingsPage /></div>
+          <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-4 md:p-6 lg:p-8"><McpSettingsPage /></div>
         ) : tab === 'plugins' ? (
-          <div className="flex-1 min-h-0 overflow-y-auto p-6 lg:p-8"><PluginsPage /></div>
+          <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-4 md:p-6 lg:p-8"><PluginsPage /></div>
         ) : tab === 'prompts' ? (
-          <div className="flex-1 min-h-0 overflow-y-auto p-6 lg:p-8"><AgentCustomization section="prompts" /></div>
+          <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-4 md:p-6 lg:p-8"><AgentCustomization section="prompts" /></div>
         ) : tab === 'tools' ? (
-          <div className="flex-1 min-h-0 overflow-y-auto p-6 lg:p-8"><AgentCustomization section="tools" /></div>
+          <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-4 md:p-6 lg:p-8"><AgentCustomization section="tools" /></div>
         ) : tab === 'overview' ? (
           <div className="flex flex-col items-center h-full w-full overflow-y-auto max-w-2xl mx-auto px-6 py-12">
             <div className="mb-6">
@@ -672,7 +700,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
 
             <div aria-label={t('customize.manageContext')} className="w-full space-y-4">
               {entries.map(item => (
-                <button key={item.id} onClick={() => setTab(item.id)}
+                <button key={item.id} onClick={() => openTab(item.id)}
                   className="w-full min-h-[96px] flex items-center gap-4 p-4 border border-deepseek-border bg-black/[0.02] dark:bg-white/[0.04] rounded-[24px] hover:bg-black/[0.05] dark:hover:bg-white/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 focus-visible:ring-offset-claude-bg transition-colors text-left group">
                   <span className="w-11 h-11 shrink-0 rounded-xl bg-deepseek-bg/50 border border-deepseek-border flex items-center justify-center text-deepseek-textSecondary group-hover:border-deepseek-textSecondary/30 transition-colors">
                     {'image' in item ? <img src={item.image} className="w-7 h-7 dark:invert opacity-70" alt="" /> : <item.icon size={28} />}
@@ -721,7 +749,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
                   </div>
                 </div>
               ) : (
-                <div className="flex flex-col items-center justify-center h-full mt-[-10vh]">
+                <div className="flex flex-col items-center justify-center h-full px-4 md:mt-[-10vh]">
                   <div className="w-[68px] h-[68px] bg-black/[0.03] dark:bg-white/[0.04] border border-deepseek-border rounded-[18px] flex items-center justify-center mb-6 shadow-sm">
                     <Github size={36} className="text-deepseek-text fill-current stroke-none" />
                   </div>
@@ -739,7 +767,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
                 </div>
               )
             ) : (
-              <div className="flex flex-col items-center mt-[-10vh]">
+              <div className="flex flex-col items-center px-4 pt-10 md:mt-[-10vh]">
                 <div className="w-[68px] h-[68px] bg-black/[0.03] dark:bg-white/[0.04] border border-deepseek-border rounded-[18px] flex items-center justify-center mb-6 shadow-sm">
                   <img src="https://upload.wikimedia.org/wikipedia/commons/1/12/Google_Drive_icon_%282020%29.svg" className="w-9 h-9" alt="" />
                 </div>
@@ -749,7 +777,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
           </div>
         ) : creating || editing ? (
           // Create Form
-          <div className="max-w-3xl mx-auto w-full p-8 space-y-6 overflow-y-auto">
+          <div className="max-w-3xl mx-auto w-full p-4 md:p-8 space-y-6 overflow-y-auto">
             <h2 className="text-2xl font-semibold text-deepseek-text">{t(editing ? 'customize.editDetails' : 'customize.createSkillTitle')}</h2>
             <div className="space-y-4">
               <div>
@@ -781,7 +809,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
                   className="px-4 py-2 rounded-lg bg-blue-600 text-white font-medium hover:bg-blue-700 disabled:opacity-50 transition-colors">
                   {saving ? t('common.loading') : t(editing ? 'customize.save' : 'customize.createSkillBtn')}
                 </button>
-                <button onClick={() => { setCreating(false); setEditing(false); }}
+                <button onClick={() => { if (creating) setListOpen(true); setCreating(false); setEditing(false); }}
                   className="px-4 py-2 rounded-lg border border-deepseek-border text-deepseek-text hover:bg-deepseek-hover transition-colors">
                   {t('customize.cancel')}
                 </button>
@@ -790,15 +818,16 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
           </div>
         ) : detail ? (
           // Detail View
-          <div className="flex flex-col h-full overflow-hidden">
-            {/* Header */}
-            <div className="flex-shrink-0 px-8 py-6 border-b border-transparent">
-              <div className="flex items-start justify-between mb-4">
-                <h2 className="text-xl font-bold text-deepseek-text">{detail.name}</h2>
-                <div className="flex items-center gap-4">
-                  <ToggleSwitch
-                    enabled={detail.enabled}
-                    onToggle={(e) => handleToggle(detail.id, detail.enabled, e)}
+          <div className="flex-1 min-h-0 overflow-y-auto md:flex md:flex-col md:overflow-hidden">
+            {/* Header. On phones it scrolls with the content, however long the description is. */}
+            <div className="flex-shrink-0 px-4 py-4 md:px-8 md:py-6 border-b border-transparent">
+              <div className="flex items-start justify-between gap-3 mb-4">
+                <h2 className="min-w-0 break-words text-xl font-bold text-deepseek-text">{detail.name}</h2>
+                <div className="flex shrink-0 items-center gap-4">
+                  <Switch
+                    checked={detail.enabled}
+                    aria-label={t(detail.enabled ? 'customize.disable' : 'customize.enable')}
+                    onChange={() => void handleToggle(detail.id, detail.enabled)}
                   />
                   {!detail.isExample && detail.source !== 'bundled' && <button onClick={() => setEditing(true)} className="text-sm text-deepseek-textSecondary hover:text-deepseek-text">
                     {t('customize.editDetails')}
@@ -827,7 +856,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
             </div>
 
             {/* Content Area */}
-            <div className="flex-1 overflow-y-auto px-8 pb-8">
+            <div className="px-4 pb-8 md:flex-1 md:overflow-y-auto md:px-8">
               <div className="border border-deepseek-border rounded-xl bg-white dark:bg-[#30302E] overflow-hidden shadow-sm">
                 <div className="flex items-center justify-end px-4 py-2 border-b border-deepseek-border bg-deepseek-bg/50">
                   <button
@@ -839,7 +868,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
                   </button>
                 </div>
 
-                <div className="p-6 min-h-[400px]">
+                <div className="p-4 md:p-6 min-h-[400px]">
                   {viewMode === 'preview' ? (
                     <div className="prose prose-sm max-w-none dark:prose-invert">
                       <MarkdownRenderer content={stripFrontmatter(selectedFile === 'SKILL.md' ? (detail.content || '') : (fileContent || ''))} />
@@ -873,7 +902,7 @@ const CustomizePage = ({ onCreateWithDeepSeek, embedded = false }: { onCreateWit
             </div>
           </div>
         )}
-      </div>
+      </div>}
 
       {showUploadModal && <Modal isOpen title={t('customize.uploadSkillTitle')} onClose={() => {
         ++uploadRequest.current;
