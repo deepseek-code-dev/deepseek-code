@@ -3199,7 +3199,7 @@
     "channels": "渠道",
     "saved": "账号已保存，未在本应用中连接",
     "notSetUp": "尚未设置。请在终端运行 {command}。",
-    "service": "后台服务（{command}）正在使用这些账号运行。",
+    "owner": "这些账号的消息由 {program} 处理。它停止后，本应用会自动接手。",
     "webhooks": "Webhook 设置",
     "channelsFailed": "无法加载渠道：{message}"
   },

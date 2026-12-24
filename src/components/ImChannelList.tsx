@@ -38,7 +38,7 @@ export function ImChannelList() {
   return <section aria-label={t('imIntegration.channels')} className="space-y-2">
     <h3 className="text-[13px] font-semibold text-deepseek-text">{t('imIntegration.channels')}</h3>
     {error && <p role="alert" className="alert-danger">{t('imIntegration.channelsFailed', { message: error })}</p>}
-    {data?.service_running && <p className="text-[12px] text-deepseek-textSecondary">{t('imIntegration.service', { command: 'dcl im run' })}</p>}
+    {data?.owner && <p className="text-[12px] text-deepseek-textSecondary">{t('imIntegration.owner', { program: data.owner })}</p>}
     {data && <ul className="surface-card divide-y divide-deepseek-border overflow-hidden">
       {data.channels.map(channel => {
         const { tone, text } = describe(channel);

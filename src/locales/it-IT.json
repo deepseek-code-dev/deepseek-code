@@ -3199,7 +3199,7 @@
     "channels": "Canali",
     "saved": "Account salvato, non connesso in questa app",
     "notSetUp": "Non configurato. Esegui {command} in un terminale.",
-    "service": "Il servizio in background ({command}) è in esecuzione con questi account.",
+    "owner": "{program} gestisce i messaggi di questi account. Questa app subentra quando si arresta.",
     "webhooks": "Configurazione dei webhook",
     "channelsFailed": "Impossibile caricare i canali: {message}"
   },

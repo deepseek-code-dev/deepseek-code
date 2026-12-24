@@ -30,6 +30,7 @@ use deepseek_code_im::channels::{is_builtin, normalize_channel_id, BUILTIN_CHANN
 use deepseek_code_im::channels::telegram::{TelegramAccount, TelegramChannel};
 use deepseek_code_im::channels::wechat::{render_qr_terminal, WeChatChannel};
 use deepseek_code_im::hub::ImHub;
+use deepseek_code_im::ownership;
 use deepseek_code_im::state::{AccountRecord, ImStateStore};
 use deepseek_code_im::{ImError, ImResult};
 use futures::stream::BoxStream;
@@ -879,6 +880,12 @@ async fn run_daemon(
     workspace: Option<PathBuf>,
     model_override: Option<String>,
 ) -> Result<()> {
+    let Some(service) = ownership::try_service(im_dir).await? else {
+        bail!("{}", t(
+            "`dcl im run` is already running for this data directory. Use `dcl im restart` to replace it.",
+            "此数据目录已有 `dcl im run` 在运行。如需替换，请使用 `dcl im restart`。"
+        ));
+    };
     let mut any_configured = false;
     for ch_id in BUILTIN_CHANNELS {
         if !state.list_channel_accounts(ch_id).await.is_empty() {
@@ -953,6 +960,28 @@ async fn run_daemon(
     hub.register_channel(Arc::new(TelegramChannel::new(state.clone())?)).await;
     hub.register_channel(Arc::new(SlackChannel::new(state.clone())?)).await;
     hub.register_channel(Arc::new(QqChannel::new(state.clone())?)).await;
+
+    // Desktop or dc-server hands the accounts over once it sees this service.
+    let mut told = false;
+    let owner = loop {
+        if let Some(owner) = ownership::try_own(im_dir, "dcl im run")? {
+            break owner;
+        }
+        if !std::mem::replace(&mut told, true) {
+            println!("{}", t(
+                "Waiting for another DeepSeek Code program to hand over the IM accounts...",
+                "正在等待另一个 DeepSeek Code 程序交出 IM 账号…"
+            ));
+        }
+        tokio::select! {
+            res = wait_for_shutdown_signal() => {
+                res?;
+                return Ok(());
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+        }
+    };
+    state.sync_accounts_from_disk().await?;
 
     let mut started = Vec::new();
     for &ch_id in BUILTIN_CHANNELS {
@@ -1032,6 +1061,9 @@ async fn run_daemon(
         }
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         drop(pid_guard);
+        // The new process needs both; on Unix it replaces this one.
+        drop(owner);
+        drop(service);
         return relaunch_im_run(paths, default_ws.as_deref(), model_override.as_deref());
     }
 
@@ -1047,6 +1079,8 @@ async fn run_daemon(
     }
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     drop(pid_guard);
+    drop(owner);
+    drop(service);
     Ok(())
 }
 

@@ -5,6 +5,7 @@ edition.workspace = true
 description = "Unified IM channel standard, shared hub, and built-in channel adapters (WeChat iLink, Feishu, Lark, DingTalk, Telegram, Slack, QQ) for deepseek-code"
 
 [dependencies]
+deepseek-code-foundation = { path = "../foundation" }
 anyhow = "1"
 async-trait = "0.1"
 base64 = "0.22"

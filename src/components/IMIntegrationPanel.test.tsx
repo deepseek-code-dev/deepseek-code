@@ -109,7 +109,7 @@ it('opens webhook setup instead of submitting unsupported credentials and report
 it('lists every real channel with its account and state', async () => {
   useUIStore.getState().setLanguage('en');
   const channel = (channel_id: string, display_name: string, extra = {}) => ({ channel_id, display_name, connected: false, state: { state: 'disconnected' }, accounts: [], ...extra }) as any;
-  vi.mocked(listImChannels).mockResolvedValueOnce({ service_running: true, channels: [
+  vi.mocked(listImChannels).mockResolvedValueOnce({ owner: 'dcl im run', channels: [
     channel('feishu', 'Feishu CN', { connected: true, accounts: [{ account_id: 'a1', display_name: 'Bot' }] }),
     channel('slack', 'Slack', { accounts: [{ account_id: 'a2' }] }),
     channel('qq', 'QQ'),
@@ -121,5 +121,5 @@ it('lists every real channel with its account and state', async () => {
   expect(list.getByText('a2 (Account saved, not connected in this app)')).toBeInTheDocument();
   expect(list.getByText(/dcl im login qq/)).toBeInTheDocument();
   expect(list.getByText(/sign in again/)).toBeInTheDocument();
-  expect(list.getByText(/dcl im run/)).toBeInTheDocument();
+  expect(list.getByText(/^dcl im run handles/)).toBeInTheDocument();
 });

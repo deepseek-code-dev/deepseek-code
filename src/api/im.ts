@@ -40,7 +40,7 @@ export interface ImLoginResponse {
   message?: string;
 }
 
-export async function listImChannels(): Promise<{ channels: ImChannelStatus[]; service_running?: boolean }> {
+export async function listImChannels(): Promise<{ channels: ImChannelStatus[]; owner?: string | null }> {
   return (await request('/im/channels')).json();
 }
 

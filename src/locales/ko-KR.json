@@ -3199,7 +3199,7 @@
     "channels": "채널",
     "saved": "계정이 저장되었지만 이 앱에서 연결되지 않음",
     "notSetUp": "설정되지 않았습니다. 터미널에서 {command}을(를) 실행하세요.",
-    "service": "백그라운드 서비스({command})가 이 계정으로 실행 중입니다.",
+    "owner": "{program}이(가) 이 계정의 메시지를 처리합니다. 중지되면 이 앱이 이어받습니다.",
     "webhooks": "Webhook 설정",
     "channelsFailed": "채널을 불러올 수 없습니다: {message}"
   },

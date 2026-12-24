@@ -3199,7 +3199,7 @@
     "channels": "Canaux",
     "saved": "Compte enregistré, non connecté dans cette application",
     "notSetUp": "Non configuré. Exécutez {command} dans un terminal.",
-    "service": "Le service en arrière-plan ({command}) fonctionne avec ces comptes.",
+    "owner": "{program} traite les messages de ces comptes. Cette application prend le relais lorsqu’il s’arrête.",
     "webhooks": "Configuration des webhooks",
     "channelsFailed": "Impossible de charger les canaux : {message}"
   },

@@ -68,6 +68,18 @@ fn select_model(
         .ok_or_else(|| anyhow::anyhow!("No enabled model is available for this task; check the model settings"))
 }
 
+fn lock_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    crate::data_layout::DataLayout::from_root(data_dir).state_root().join("scheduler.lock")
+}
+
+fn try_lock(path: &std::path::Path) -> std::io::Result<Option<crate::fs::OwnedFileLock>> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
+    crate::fs::OwnedFileLock::try_acquire(file)
+}
+
 struct TaskState {
     run_id: String,
     started_at: std::time::Instant,
@@ -352,6 +364,10 @@ impl ScheduledTaskScheduler {
 
         tokio::spawn(async move {
             let mut ticker = interval(Duration::from_secs(30));
+            let lock_path = data_dir.as_deref().map(lock_path);
+            // Held by running tasks as well: another program must not see a
+            // task as due before this one has recorded its result.
+            let mut lock = None;
 
             loop {
                 ticker.tick().await;
@@ -359,6 +375,18 @@ impl ScheduledTaskScheduler {
                 if *should_stop.lock().await {
                     info!("[Scheduler] Scheduler stopped");
                     break;
+                }
+
+                if let (Some(path), None) = (&lock_path, &lock) {
+                    match try_lock(path) {
+                        Ok(Some(taken)) => lock = Some(Arc::new(taken)),
+                        // Another program on this data directory runs the tasks.
+                        Ok(None) => continue,
+                        Err(e) => {
+                            error!("[Scheduler] Failed to lock {}: {}", path.display(), e);
+                            continue;
+                        }
+                    }
                 }
 
                 let now = chrono::Utc::now().to_rfc3339();
@@ -384,7 +412,10 @@ impl ScheduledTaskScheduler {
                     let task_clone = task.clone();
                     let data_dir_clone = data_dir.clone();
 
+                    let lock_clone = lock.clone();
+
                     tokio::spawn(async move {
+                        let _lock = lock_clone;
                         let scheduler = ScheduledTaskScheduler {
                             db_manager: db_clone,
                             running_tasks: running_clone,
@@ -534,6 +565,31 @@ mod tests {
         assert_eq!(scheduler.request_generation("hello", "system").await.unwrap(), "ANSWER");
         server.abort();
         let _=server.await;
+    }
+
+    #[tokio::test]
+    async fn only_one_program_runs_due_tasks_and_the_next_takes_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::runtime::RuntimePaths::new(dir.path().to_path_buf()).unwrap();
+        let db = Arc::new(paths.open_stores().unwrap());
+        let past = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+        // Fails at once for want of a prompt, which is enough to see it ran.
+        db.insert_scheduled_task("due", "due", None, "0 9 * * *", "prompt", " ", None, true, Some(&past), &past, &past).unwrap();
+        let ran = || db.get_scheduled_task("due").unwrap().unwrap().last_run_status.is_some();
+        let other = try_lock(&lock_path(dir.path())).unwrap().unwrap();
+        let start = || ScheduledTaskScheduler::new(db.clone()).with_data_dir(dir.path().to_path_buf());
+        let waiting = start();
+        waiting.start().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        waiting.stop().await;
+        assert!(!ran(), "the other program has the tasks");
+        drop(other);
+        start().start().await;
+        for _ in 0..100 {
+            if ran() { break; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(ran());
     }
 
     #[tokio::test]
