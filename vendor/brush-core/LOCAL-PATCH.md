@@ -17,6 +17,8 @@ scripts behave as in bash there, and keeps them from taking the host down.
 - **Limits** (`src/limits.rs`): recursion, nesting, live subshells, and the size of
   values, arrays and brace expansions end in an error. They used to overflow the stack
   or exhaust memory, which aborts the process. The limits shrink with the device's memory.
+  Live subshells may together take a quarter of it, counted at what one takes on its
+  stack in this kind of build.
 - **Failed pipeline** (`Shell::last_failed_pipeline`): the host can tell which command
   set the script's status, so a search without matches is not reported as a failure.
 - **Substitutions** (`Shell::in_substitution`): a builtin can tell that `$(...)` or

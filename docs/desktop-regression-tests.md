@@ -62,7 +62,17 @@ Vite 默认只绑定 `127.0.0.1`。需要从另一台机器打开界面时，用
 ### 不使用子进程
 
 1. 自动检查：`npx vitest run src/features/rightSidebar`。
-2. 用 `DEEPSEEK_CODE_NO_SUBPROCESS=1` 启动 Desktop（iOS 上固定如此）：右侧栏没有终端，项目对话没有 Git 栏和 Git 设置，也没有反复出现的 Git 错误；让模型新建一个文件，能正常写入；让它运行命令，它说明当前不能运行。去掉变量重启后终端和 Git 栏恢复。
+2. 用 `DEEPSEEK_CODE_NO_SUBPROCESS=1` 启动 Desktop（iOS 上固定如此）：右侧栏没有终端，项目对话没有 Git 栏和 Git 设置，也没有反复出现的 Git 错误；让模型新建一个文件，能正常写入；让它用 Bash 运行 `ls | wc -l`，正常得到结果；运行 `git status`，返回找不到命令。去掉变量重启后终端和 Git 栏恢复。
+
+### iOS
+
+改动 `src-tauri/`、移动端入口、`crates/runtime/src/tools/{brush_shell,shell_commands}` 或 Tauri 版本后，在 Mac 上执行：
+
+1. 准备：`rustup target add aarch64-apple-ios aarch64-apple-ios-sim`、`rustup component add llvm-tools`（Xcode 27 需要，缺少时链接报 Swift 符号未定义）、`npm ci`、`npx tauri ios init --ci --skip-targets-install`。生成的 `src-tauri/gen/apple` 不提交；`npx tauri icon src-tauri/icons/icon.png` 会顺带改写其他平台的图标，这些改动也不要提交。
+2. 编译：`cargo check --locked -p deepseek-code-desktop --lib --target aarch64-apple-ios`；`npx tauri ios build --debug --target aarch64-sim --ci`。
+3. 在模拟器安装并启动，用本地模拟模型新建项目对话，批准后依次运行：带管道、循环、函数和 `$(...)` 的脚本；`while :; do echo y; done | head -n 2`（应用不能退出）；`curl` 访问 Mac 上的本地服务；`sed -i` 修改文件并 `rm -r` 目录（结果末尾列出改动的文件）；`git status` 和 `/bin/ls`（报错，应用继续运行）。
+4. 再安装一次同一个应用：系统会更换应用目录，原项目仍在且可以继续对话。自动检查：`cargo test --locked -p deepseek-code-runtime --lib -- container::`。
+5. 真机另需签名。系统的后台限制、键盘和安全区只能在真机上确认。
 
 ### 界面外观
 

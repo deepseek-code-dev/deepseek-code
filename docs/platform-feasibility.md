@@ -6,11 +6,11 @@
 
 - **浏览器 + 桌面同时运行：可行，难度中等，约 2 到 4 周。** 页面已经能在浏览器运行，Bridge 不依赖 Tauri，主要工作是替换原生调用和增加登录。
 - **Android：可行。** dcl 引擎已在 Android 14 模拟器上实测通过，dcd 的 Rust 代码已能通过 Android 编译检查。完整 App 难度中高，约 4 到 8 周。
-- **iOS：只建议做远程客户端，约 2 到 3 周。** App Store 应用不能启动子进程，本地跑不了 Bash 这类工具。本机没有 Mac，这部分未实测。
+- **iOS：可以在手机上本地运行，但不能启动其他程序。** 应用和引擎已在 iOS 模拟器上运行：对话、读写文件、联网，以及由内置 shell 在进程内执行的 Bash 都可用；Git、解释器、编译器和包管理器不可用。真机尚未验证。
 
 ## 改造进展（2026-11-05）
 
-浏览器 + 桌面的第 1 到 4 步已完成；Android 第 2、3 阶段已完成（远程模式、进程内引擎、PRoot + Ubuntu、前台服务、APK 构建），发布签名与分发渠道需要维护者的签名密钥；iOS 可用手机浏览器添加到主屏幕，或用同一移动端入口构建（未在 iOS 上验证）。用户说明见文档站“在浏览器和手机上使用”。
+浏览器 + 桌面的第 1 到 4 步已完成；Android 第 2、3 阶段已完成（远程模式、进程内引擎、PRoot + Ubuntu、前台服务、APK 构建），发布签名与分发渠道需要维护者的签名密钥；iOS 用同一移动端入口构建，已在模拟器上运行，见 [iOS](#ios)。用户说明见文档站“在浏览器和手机上使用”。
 
 - **服务程序**：`dcd-server` 运行 Bridge 并托管 `dist`，单页应用的路由回退到 `index.html`。默认只监听本机且不换端口；监听网络地址时必须 `--tls-cert/--tls-key` 或 `--behind-https-proxy`，否则拒绝启动。
 - **认证**：访问令牌保存在数据目录的 `server-token`（0600）。接口接受 `x-api-key`、Bearer 和登录后的 HttpOnly、SameSite=Strict Cookie，任一有效即通过。服务器模式下 `/metrics`、`/api/workspace-config`、`/api/system-status` 也需要令牌。规则集中在 Bridge 的 `server_mode` 模块，有单元测试和真实服务器的集成测试。
@@ -34,7 +34,7 @@
 - 两种模式通过用户菜单和登录页来回切换，切换后会话保留，不出现误报提示；界面不被状态栏和键盘遮挡。
 - 测试注意：宿主机 `adb` 与容器共用 5037 端口（host 网络），构建会启动宿主机 adb 抢走设备，测试前先 `adb kill-server`；容器重启会因 `/dev/kvm` 权限失败，需要删除后重建。
 
-没有验证：真实手机、arm64（arm64 的 PRoot 组件已打包，未在 arm64 设备上运行）、发布版签名与分发渠道、iOS（没有 Mac，iOS 只完成了相同入口和配置；App Store 应用不能启动子进程，iOS 本机模式只能对话和读写沙箱文件）。
+没有验证：真实手机、arm64（arm64 的 PRoot 组件已打包，未在 arm64 设备上运行）、发布版签名与分发渠道。iOS 见 [iOS](#ios)。
 
 实测（Linux，Chrome 无头，deepseek-browser-use）：令牌登录、真实模型对话、Bash 工具审批与执行、新建项目（填写服务器路径）、390×844 手机视口的布局与抽屉；`curl` 验证 HTTPS（HTTP/2、Secure Cookie）和跨源拒绝。
 
@@ -50,7 +50,7 @@
 
 Android 版 dcl 目前没有这些功能，调用时会明确报错：麦克风录音、键鼠控制、工作流脚本（`rquickjs` 没有 Android 绑定，生成绑定需要可用的 libclang）。
 
-没有验证：真实手机、arm64 上实际运行、Android 上的 PTY 交互界面长时间使用、任何 iOS 内容。
+没有验证：真实手机、arm64 上实际运行、Android 上的 PTY 交互界面长时间使用。
 
 ## 代码现状
 
@@ -93,11 +93,15 @@ Android 版 dcl 目前没有这些功能，调用时会明确报错：麦克风�
 ## iOS
 
 - App Store 应用不能 `fork`/`exec`，也不能使用 JIT，PRoot 方案走不通。
-- 本地能做的只有不依赖子进程的工具（读写沙箱内文件、网络请求、模型对话），写代码场景价值有限。
-- 引擎有“不使用子进程”开关（`crates/runtime/src/subprocess.rs`），iOS 上固定打开：不向模型提供 Bash 等工具，不启动 stdio MCP，界面隐藏终端和 Git 栏。电脑上可用 `DEEPSEEK_CODE_NO_SUBPROCESS=1` 验证同样的行为。Git 功能调用系统的 `git` 程序，因此在 iOS 上不可用；命令改动检测和检查点在进程内完成，不依赖 Git。
-- 建议做远程客户端：Tauri iOS 或 PWA 复用页面，连接电脑或服务器上的 Bridge。依赖“浏览器 + 桌面”第 1、4 步。
-- 需要 Mac、Xcode 和 Apple 开发者账号，本机无法构建和测试。
+- 本地可以对话、读写和搜索文件、联网、使用远程 MCP，并用 Bash 处理文件和调用网络接口。编译、测试和 Git 操作需要连接电脑或服务器。
+- 引擎有“不使用子进程”开关（`crates/runtime/src/subprocess.rs`），iOS 上固定打开：Bash 由内置 shell 在应用进程内执行，常用命令（`crates/runtime/src/tools/shell_commands/`）也在进程内运行，外部程序返回错误；不向模型提供 Python 等依赖程序的工具，不启动 stdio MCP，界面隐藏终端和 Git 栏。电脑上可用 `DEEPSEEK_CODE_NO_SUBPROCESS=1` 验证同样的行为。Git 功能调用系统的 `git` 程序，因此在 iOS 上不可用；命令改动检测和检查点在进程内完成，不依赖 Git。
+- 应用更新后系统可能更换应用私有目录的路径。启动时会把项目、文件夹和对话里保存的旧路径改为新路径（`session_store/container.rs`）。
+- 移动端入口不经过 Rust 的 `main`，要自己忽略 `SIGPIPE`（`subprocess::ignore_broken_pipes`），否则 `while :; do echo; done | head` 会让整个应用退出。
+- 最低 iOS 15。用 Xcode 27 的 SDK 构建时系统要求场景生命周期，需要 Tauri 2.12 以上和 `src-tauri/Info.ios.plist` 里的场景声明，否则启动即崩溃。
+- 构建需要 Mac 和 Xcode，装到手机还需要开发者签名。步骤见[桌面回归测试](desktop-regression-tests.md#ios)。
+
+没有验证：真机安装与运行、切到后台后的行为、App Store 审核。
 
 ## 建议顺序
 
-先做浏览器版的服务拆分和认证，因为 Android 远程模式和 iOS 都复用这部分；再做 Android 本地引擎；iOS 最后，以远程客户端形式发布。
+先做浏览器版的服务拆分和认证，因为 Android 远程模式和 iOS 都复用这部分；再做 Android 本地引擎；iOS 最后。
