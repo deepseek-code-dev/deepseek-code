@@ -275,6 +275,7 @@ Desktop 与 CLI 共用 `crates/runtime` 的监控服务。Bridge 在 `src-tauri/
 14. 设置→自定义→技能：手机上概览、列表、详情逐级打开，各占整页，标题栏的返回键每次回到上一级；长说明和正文能一直滚到底；宽屏上列表可以收起和展开。连接器相同。
 15. 网页和手机上新建项目：对话框只有名称，创建后直接选中，不询问是否信任；重名时文件夹加编号。手机本机模式下，项目栏和编辑项目里没有添加文件夹的入口。桌面端仍需选文件夹并确认信任。引擎不能启动子进程时（iOS，或 `DEEPSEEK_CODE_NO_SUBPROCESS=1`），不显示 SSH 文件夹和 SSH 远程操作。
 16. 手机弹出键盘：标题栏和返回键留在原位，页面缩到键盘上方，内容可滚动，正在输入的框可见；收起键盘后恢复整屏。设置各页、对话框和聊天输入框都要看。
+17. 手机上添加一个 ID 已存在的供应商：页面自动滚到顶部的错误提示，写明 ID 已存在。
 
 真实 PTY 自动化：`cargo test --locked -p deepseek-code-runtime --lib configured_bash_and_wsl -- --ignored --test-threads=1`，需要 Git Bash 和已安装的 `dcl-linux-test`。
 

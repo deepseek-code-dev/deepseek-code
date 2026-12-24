@@ -230,7 +230,10 @@ pub struct BridgeServer {
 
 /// Where the app makes folders for projects that were created with a name only.
 fn projects_dir(data_dir: &std::path::Path) -> PathBuf {
-    // iOS shows and backs up Documents. Android keeps an app's own files in `files`.
+    if let Some(account) = deepseek_code_core::runtime::account_scope() {
+        return account.workspace();
+    }
+    // iOS backs up Documents. Android keeps an app's own files in `files`.
     match std::env::var_os("HOME") {
         Some(home) if cfg!(target_os = "ios") => PathBuf::from(home).join("Documents"),
         _ if cfg!(target_os = "android") => data_dir.join("files"),

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Plus, Trash2, Eye, EyeOff, RefreshCw } from 'lucide-react';
 import { getProviders, createProvider, updateProvider, deleteProvider, fetchProviderModels, Provider, ProviderModel } from '../api';
 import catalog from '../data/providerCatalog.json';
@@ -116,6 +116,9 @@ export default function ProviderSettings({ target, split }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const alertRef = useRef<HTMLDivElement>(null);
+  // The buttons are at the end of a long form and the message is at its start.
+  useEffect(() => { if (error) alertRef.current?.scrollIntoView?.({ block: 'center' }); }, [error]);
   const [page, setPage] = useState(0);
   const [search, setSearch] = useState('');
   const pageSize = 10;
@@ -192,7 +195,7 @@ export default function ProviderSettings({ target, split }: {
   const searchBox = <input aria-label={searchLabel} className={inputClass} value={search} placeholder={searchLabel} onChange={e => { setSearch(e.target.value); setPage(0); }} />;
 
   return <div>
-    {error && <div role="alert" className="alert-danger mb-4">{error}</div>}
+    {error && <div ref={alertRef} role="alert" className="alert-danger mb-4">{error}</div>}
     <div className="flex flex-col gap-6 min-h-[400px] animate-fade-in min-[1360px]:flex-row">
       {/* Below 1360px the settings column is too narrow for both, so the list stacks above the editor. */}
       <div className={`w-full shrink-0 flex-col gap-2 min-[1360px]:w-[220px] ${split?.open ? 'hidden' : 'flex'}`}>

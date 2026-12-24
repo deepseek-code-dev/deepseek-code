@@ -454,6 +454,21 @@ fn a_phone_without_projects_gets_one_trusted_project_once() -> anyhow::Result<()
     Ok(())
 }
 
+#[test]
+fn an_account_gets_project_folders_in_its_workspace() -> anyhow::Result<()> {
+    let data = tempfile::tempdir()?;
+    let account = deepseek_code_core::runtime::AccountScope {
+        data_dir: data.path().join("alice"),
+        confined: true,
+    };
+    let folder = deepseek_code_core::runtime::with_scope_sync(account.clone(), || {
+        super::create_project_folder(data.path(), "Notes")
+    })?;
+    assert_eq!(folder, account.workspace().join("Notes"));
+    assert!(folder.is_dir());
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_project_created_by_name_gets_its_own_trusted_folder() -> anyhow::Result<()> {
     use axum::{body::Body, http::Request};

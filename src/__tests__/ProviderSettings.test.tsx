@@ -37,6 +37,21 @@ describe('provider web search settings', () => {
     expect(search).toHaveValue('deepseek_native');
   });
 
+  it('brings the reason of a refused save into view', async () => {
+    const user = userEvent.setup();
+    const shown = vi.fn();
+    const original = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = function () { shown(this.textContent); };
+    try {
+      vi.mocked(updateProvider).mockRejectedValue(new Error('Provider ID already exists'));
+      render(<ProviderSettings />);
+      await screen.findByLabelText('联网搜索');
+      await user.click(screen.getAllByRole('button', { name: '保存' })[0]);
+      expect(await screen.findByRole('alert')).toHaveTextContent('Provider ID already exists');
+      expect(shown).toHaveBeenCalledWith('Provider ID already exists');
+    } finally { Element.prototype.scrollIntoView = original; }
+  });
+
   it('preserves an explicit public search choice when loading settings', async () => {
     vi.mocked(getProviders).mockResolvedValue([{ ...provider, webSearchStrategy: 'public' }]);
     render(<ProviderSettings />);
