@@ -111,6 +111,7 @@ const Layout = () => {
         if (!cancelled && attempt < 5) timer = setTimeout(() => check(attempt + 1), 1500 * 2 ** attempt);
         return;
       }
+      if (!cancelled) useUIStore.getState().setSubprocess(status.subprocess !== false);
       if (!cancelled && status.gitBash?.required && !status.gitBash.found) setNeedsGitBash(true);
     };
     void check(0);

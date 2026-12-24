@@ -234,6 +234,7 @@ impl BridgeServer {
     }
 
     pub fn new(data_dir: PathBuf, db_manager: Arc<Stores>) -> Self {
+        deepseek_code_core::subprocess::init(&data_dir);
         let skills_dir = data_dir.join("skills");
         let log_dir = data_dir.join("diagnostics/logs");
         let analytics_dir =
@@ -683,6 +684,7 @@ async fn system_status() -> Json<SystemStatus> {
     Json(SystemStatus {
         platform,
         version: env!("CARGO_PKG_VERSION").to_string(),
+        subprocess: !deepseek_code_core::subprocess::off(),
     })
 }
 

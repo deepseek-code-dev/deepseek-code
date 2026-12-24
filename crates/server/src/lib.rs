@@ -34,6 +34,8 @@ pub fn app_data_dir() -> Result<std::path::PathBuf, String> {
 pub struct SystemStatus {
     pub platform: String,
     pub version: String,
+    /// Whether the engine may start programs, such as a shell or Git.
+    pub subprocess: bool,
 }
 
 /// Stack size for async worker threads. Tool calls nest deep futures; the 2 MiB

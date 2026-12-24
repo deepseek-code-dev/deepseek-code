@@ -279,6 +279,21 @@ describe('right sidebar', () => {
     expect(output).toBeVisible();
   });
 
+  it('offers no terminal when the engine must not start programs', () => {
+    useUIStore.setState({ subprocess: false });
+    try {
+      useRightSidebarStore.setState({ open: true, tabs: useRightSidebarStore.getInitialState().tabs });
+      render(<Harness />);
+      expect(screen.getByRole('tab', { name: 'Browser' })).toBeInTheDocument();
+      expect(screen.queryByRole('tab', { name: 'Terminal' })).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: 'Open panel tab' }));
+      expect(screen.queryByRole('button', { name: 'Terminal' })).toBeNull();
+      expect(terminalMock.mounts).toBe(0);
+    } finally {
+      useUIStore.setState({ subprocess: true });
+    }
+  });
+
   it('keeps browser and terminal mounted when switching and hiding, but awaits confirmed close', async () => {
     render(<Harness />);
     await act(async () => { await openChatLink('https://example.com/'); });

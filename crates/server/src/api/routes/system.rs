@@ -16,6 +16,7 @@ async fn system_status() -> Json<SystemStatus> {
     Json(SystemStatus {
         platform,
         version: env!("CARGO_PKG_VERSION").to_string(),
+        subprocess: !deepseek_code_core::subprocess::off(),
     })
 }
 

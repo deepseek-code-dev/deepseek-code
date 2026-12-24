@@ -18,6 +18,11 @@
 - 交互终端检查 Bash 长输出、短 Read、失败工具：耗时位于折叠行数之前，无折叠时仍可见；恢复缺少计时的历史记录不显示虚假耗时。另在 Bash 模式检查前台 `dc-read` 后可 `dc-edit`，普通 shell 写入和独立 TodoWrite 不改变。
 - `bash_credentials` 使用合成登录表单数组、密码控件和带标签的验证码；核对执行原文不变，双流回显、历史、快照和 Responses 原生副本均脱敏，普通测试计数与非登录数组不变。
 
+### 不使用子进程
+
+- 改动 `crates/runtime/src/{subprocess,foreground,hidden_window}.rs`，或新增启动程序的代码时：`cargo test --locked -p deepseek-code-runtime --lib -- subprocess::` 与 `cargo test --locked -p deepseek-code-cli --test tools_cli no_subprocess::`。后者用真实 dcl 和本地模型核对：保存开关后请求里没有 Bash 等工具，模型仍调用 Bash 时返回明确错误且命令没有执行，stdio MCP 没有启动，Write 照常写入；开关关闭时 Bash 照常执行。
+- 新的启动点用 `foreground::launch`、`hide_window()` 或 `subprocess::check()`；需要程序的新内置工具加入 `subprocess.rs` 的列表。
+
 ### 普通 Bash 改动的文件
 
 - `cargo test --locked -p deepseek-code-runtime --lib -- observed_changes checkpoints file_change model_tool_output`：命令前后在进程内扫描比较，不启动 `git`，非 Git 目录同样有效。核对忽略规则、用户原有的未提交修改、相同内容重写、二进制与数据库、无读取权限的文件，以及没有保留原文时只列名称。检查点只备份编辑工具实际替换的内容，大仓库、大文件和子目录都能回退；忽略规则与 `git check-ignore` 一致。

@@ -159,6 +159,7 @@ pub(crate) fn bounded_output_with_timeout(
     })
 }
 fn git(cwd: &Path, args: &[&str]) -> Result<String> {
+    crate::subprocess::check()?;
     let mut command = Command::new("git");
     command.current_dir(cwd).args(args).stdin(Stdio::null());
     #[cfg(windows)]
@@ -497,6 +498,7 @@ fn inspect_completion(
     if !batch.publish {
         return Ok((Some(head), None, None));
     }
+    crate::subprocess::check()?;
     let mut command = Command::new("gh");
     command
         .current_dir(&worker.worktree)

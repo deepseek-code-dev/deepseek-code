@@ -4,6 +4,7 @@ use std::{path::Path, process::Stdio, time::Duration};
 use tokio::io::AsyncReadExt;
 
 async fn git(workspace: &Path, args: &[&str]) -> Result<(bool, String)> {
+    crate::subprocess::check()?;
     let mut command = tokio::process::Command::new("git");
     command
         .args(["--no-pager", "-C"])

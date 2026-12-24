@@ -10,7 +10,7 @@ use std::{
 const TIMEOUT: Duration = Duration::from_secs(2);
 
 fn git(root: &Path, args: &[&str], paths: &[String], timeout: Duration) -> Option<String> {
-    if timeout.is_zero() {
+    if timeout.is_zero() || crate::subprocess::off() {
         return None;
     }
     let mut cmd = Command::new("git");

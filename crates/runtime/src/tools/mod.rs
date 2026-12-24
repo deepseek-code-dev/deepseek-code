@@ -2229,6 +2229,7 @@ pub(crate) async fn tool_bash_async(
     mut input: serde_json::Value,
     cwd: &str,
 ) -> Result<serde_json::Value> {
+    crate::subprocess::check()?;
     let one_off = bash_call_directory(&input, cwd)?;
     if one_off.is_some() {
         // Neither a parallel batch snapshot nor a saved cd may override a one-off call.
@@ -3314,7 +3315,7 @@ pub fn find_shell(shell_name: &str) -> Option<String> {
         }
     }
 
-    if !cfg!(target_os = "windows") {
+    if !cfg!(target_os = "windows") && !crate::subprocess::off() {
         if let Ok(output) = std::process::Command::new("which").arg(shell_name).output() {
             let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
             if !path.is_empty() && std::path::Path::new(&path).exists() {

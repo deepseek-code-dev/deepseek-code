@@ -630,6 +630,8 @@ pub fn run(paths: &RuntimePaths, action: &ConfigCommands) -> Result<()> {
                     Some(&paths.data_dir),
                     &std::env::current_dir()?,
                 ));
+            value[deepseek_code_core::subprocess::KEY] =
+                json!(deepseek_code_core::subprocess::off());
             value["superAgent"] =
                 serde_json::to_value(deepseek_code_core::super_agent::SuperAgentConfig::load(
                     &crate::services::context(paths)?,
@@ -673,6 +675,12 @@ pub fn run(paths: &RuntimePaths, action: &ConfigCommands) -> Result<()> {
                 let enabled = value.parse::<bool>().context("Expected true or false")?;
                 deepseek_code_core::config::command_output::set(&paths.data_dir, enabled)?;
                 eprintln!("Updated {key}");
+                return Ok(());
+            }
+            if key == deepseek_code_core::subprocess::KEY {
+                let on = value.parse::<bool>().context("Expected true or false")?;
+                deepseek_code_core::subprocess::set(&paths.data_dir, on)?;
+                eprintln!("Updated {key}; restart dcl and Desktop to apply it");
                 return Ok(());
             }
             if matches!(key.as_str(), "experience.enabled" | "knowledge.enabled") {

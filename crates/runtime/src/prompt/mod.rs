@@ -1073,6 +1073,11 @@ fn environment_section(workspace: Option<&Path>) -> String {
     }
     lines.push(format!(" - Platform: {}", std::env::consts::OS));
     lines.push(format!(" - Architecture: {}", architecture_label(std::env::consts::ARCH)));
+    if crate::subprocess::off() {
+        // The facts below describe programs, and some are read by running one.
+        lines.push(" - Programs: none can be started. There is no shell, Git or local MCP server; use the file and web tools.".to_string());
+        return lines.join("\n");
+    }
     if let Some(shell) = crate::services::shell_settings::resolved_tool_program() {
         lines.push(format!(" - Shell: {shell}"));
     }

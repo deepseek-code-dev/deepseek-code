@@ -384,6 +384,9 @@ pub(crate) async fn model_label(session: &Session) -> String {
 
 /// Read the live branch without allowing Git to stall the input prompt.
 async fn status_branch(workspace: &std::path::Path) -> String {
+    if deepseek_code_core::subprocess::off() {
+        return "default".into();
+    }
     let mut command = tokio::process::Command::new("git");
     command
         .args(["symbolic-ref", "--quiet", "--short", "HEAD"])

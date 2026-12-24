@@ -105,6 +105,7 @@ async fn helper(command: &mut Command) -> Option<String> {
 /// What to show before the first login to a host whose key is not known yet;
 /// `None` for a known host.
 pub(crate) async fn unknown_key(data_dir: &Path, target: &str) -> Result<Option<String>> {
+    crate::subprocess::check()?;
     let host = Host::open(data_dir, target)?;
     let mut query = Command::new(&host.ssh);
     query.arg("-G");

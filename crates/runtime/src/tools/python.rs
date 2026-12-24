@@ -371,6 +371,9 @@ pub(crate) fn environment_line(workspace: Option<&Path>) -> Option<String> {
 }
 
 fn version_of(interpreter: &ResolvedInterpreter) -> Option<String> {
+    if crate::subprocess::off() {
+        return None;
+    }
     let mut command = std::process::Command::new(&interpreter.program);
     command
         .args(&interpreter.args)

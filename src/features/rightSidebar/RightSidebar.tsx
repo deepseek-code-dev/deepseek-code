@@ -1,10 +1,11 @@
 import SubagentPanel from './SubagentPanel';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Maximize2, Minimize2, Plus, Terminal, X } from 'lucide-react';
 import { WindowDragRegion } from '../../components/AppTitleBar';
 import { useI18n } from '../../hooks/useI18n';
 import { RIGHT_SIDEBAR_TABS, useRightSidebarStore } from '../../stores/useRightSidebarStore';
+import { useUIStore } from '../../stores/useUIStore';
 import type { WorkspaceScope } from '../../api/workspaceFiles';
 import TerminalPanel, { type TerminalPanelHandle } from '../../components/TerminalPanel';
 import RightSidebarFilesTab from './RightSidebarFilesTab';
@@ -43,7 +44,11 @@ export default function RightSidebar({ onClose, active, tabHost, fullView, onTog
   onToggleFullView: () => void;
 }) {
   const { t } = useI18n();
-  const { tab, tabs, setTab, openTab, addTerminal, closeTab } = useRightSidebarStore();
+  const { tab, tabs: allTabs, setTab, openTab, addTerminal, closeTab } = useRightSidebarStore();
+  const subprocess = useUIStore(s => s.subprocess);
+  // A terminal needs a program. Its tab is hidden rather than closed: the engine may allow it after a restart.
+  const tabs = useMemo(() => subprocess ? allTabs : allTabs.filter(item => item.kind !== 'terminal'), [allTabs, subprocess]);
+  const addable = RIGHT_SIDEBAR_TABS.filter(id => subprocess || id !== 'terminal');
   const terminals = useRef(new Map<string, TerminalPanelHandle>());
   const [shells, setShells] = useState<Record<string, { scope: WorkspaceScope; cwd?: string }>>({});
   const tabRefs = useRef(new Map<string, HTMLButtonElement>());
@@ -110,7 +115,7 @@ export default function RightSidebar({ onClose, active, tabHost, fullView, onTog
         onKeyDown={event => { if (adding && event.key === 'Escape') { event.stopPropagation(); setAdding(false); } }}>
         <button type="button" title={t('rightSidebar.openTab')} aria-label={t('rightSidebar.openTab')} aria-expanded={adding} onClick={() => setAdding(value => !value)} className="rounded p-1 text-deepseek-textSecondary hover:bg-deepseek-hover"><Plus size={16} /></button>
         {adding && <div className="absolute right-0 top-full z-30 rounded-lg border border-deepseek-border bg-deepseek-bg p-1 shadow-lg">
-          {RIGHT_SIDEBAR_TABS.map(id => <button key={id} type="button" className="block w-full rounded px-4 py-2 text-left text-xs hover:bg-deepseek-hover" onClick={() => {
+          {addable.map(id => <button key={id} type="button" className="block w-full rounded px-4 py-2 text-left text-xs hover:bg-deepseek-hover" onClick={() => {
             if (id === 'terminal' && Object.keys(shells).length) addTerminal();
             else openTab(id);
             setAdding(false);
@@ -126,7 +131,7 @@ export default function RightSidebar({ onClose, active, tabHost, fullView, onTog
     {active && (tabHost ? createPortal(header, tabHost) : header)}
     {error && <p role="alert" className="px-3 text-xs text-red-600">{error}</p>}
     <div role="tabpanel" id={`${RIGHT_SIDEBAR_ID}-content`} aria-labelledby={tab ? `${RIGHT_SIDEBAR_ID}-tab-${tab}` : undefined} className="min-h-0 flex-1 overflow-hidden">
-      {!tabs.length && <div className="flex h-full items-center justify-center gap-2">{RIGHT_SIDEBAR_TABS.map(id => <button type="button" key={id} onClick={() => { openTab(id); }} className="rounded-md bg-deepseek-hover px-3 py-2 text-xs">{id === 'terminal' ? t('chatChrome.terminal') : t(`rightSidebar.${id}`)}</button>)}</div>}
+      {!tabs.length && <div className="flex h-full items-center justify-center gap-2">{addable.map(id => <button type="button" key={id} onClick={() => { openTab(id); }} className="rounded-md bg-deepseek-hover px-3 py-2 text-xs">{id === 'terminal' ? t('chatChrome.terminal') : t(`rightSidebar.${id}`)}</button>)}</div>}
       {tabs.map(item => item.kind === 'subagent' && <div key={item.id} hidden={tab !== item.id} className="h-full"><SubagentPanel invocation={item.invocation} active={active && tab === item.id} /></div>)}
       {hasFiles && <div hidden={!fileActive} className="h-full"><RightSidebarFilesTab /></div>}
       {tabs.some(item => item.kind === 'browser') && <div hidden={tab !== 'browser'} className="h-full"><RightSidebarBrowserTab /></div>}

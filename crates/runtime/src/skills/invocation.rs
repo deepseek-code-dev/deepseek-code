@@ -84,6 +84,7 @@ pub fn authorize(
 }
 
 pub async fn execute(permit: ShellPermit, workspace: &Path) -> Result<String> {
+    crate::subprocess::check()?;
     let script = permit.input["command"]
         .as_str()
         .context("Missing command")?;

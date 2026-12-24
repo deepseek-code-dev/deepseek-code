@@ -89,6 +89,14 @@ Bash（含 PowerShell）与 TaskGet 的 stdout 和 stderr 合计达到 12,000 �
 
 摘要默认开启。运行 `dcl config set summarize_long_command_output false` 可以关闭，环境变量 `DEEPSEEK_CODE_SUMMARIZE_LONG_COMMAND_OUTPUT=false` 也可关闭。该选项只影响发送给模型的预览，原始工具事件和保存的命令输出仍可查看。
 
+## 不使用子进程
+
+`dcl config set no_subprocess true` 让 dcl 和 Desktop 不再启动其他程序，重启后生效；环境变量 `DEEPSEEK_CODE_NO_SUBPROCESS=1`（或 `0`）优先于该设置。iOS 不允许应用启动子进程，所以固定打开。
+
+打开后，Bash、Python、Node、GitHub、SSH、LSP、worktree 等需要程序的工具和自定义命令工具不再提供给模型，stdio MCP 服务不启动，Hook 命令、终端和 Git 功能不可用；Desktop 隐藏终端和 Git 栏。对话、读写和搜索文件、网页工具和远程 MCP 照常使用；ToolScript 改在当前进程内运行，等脚本结束才返回，不支持后台运行。仍然走到启动程序的地方时返回 `Starting programs is turned off (no_subprocess)`。
+
+dcl 自己的会话进程，以及用户在终端里主动使用的外部编辑器和系统剪贴板不受影响。
+
 ## 权限
 
 默认 `--permission-mode ask`。交互会话在终端确认工具操作；单次脚本遇到需要批准的操作立即失败，不自动授权，也不等待五分钟。

@@ -116,6 +116,7 @@ fn github_url(remote: &str) -> Option<String> {
 
 /// Root and comparison base of the work tree, or `None` outside a repository.
 fn work_tree(cwd: &Path) -> Result<Option<(PathBuf, String)>> {
+    crate::subprocess::check()?;
     let probe = command(
         cwd,
         &[
@@ -277,6 +278,7 @@ pub struct FileDiff {
 }
 
 pub fn diff(cwd: &Path, path: &str) -> Result<FileDiff> {
+    crate::subprocess::check()?;
     diff_at(cwd, path, &base(cwd)?)
 }
 
@@ -572,6 +574,7 @@ pub fn open_console(cwd: &Path, program: &Path, args: &[&str]) -> Result<()> {
 }
 
 pub fn open_workspace(cwd: &Path, action: &str) -> Result<()> {
+    crate::subprocess::check()?;
     match action {
         "explorer" => {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]

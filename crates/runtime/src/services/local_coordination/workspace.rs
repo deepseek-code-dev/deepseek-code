@@ -143,6 +143,9 @@ pub async fn observe_workspace(cwd: &Path, now_ms: i64) -> CoordResult<Workspace
 /// can be unavailable: a non-repository error, a timeout, or oversized output.
 #[cfg(unix)]
 fn run_git(cwd: &Path, args: &[&str], deadline: Instant) -> Option<Vec<u8>> {
+    if crate::subprocess::off() {
+        return None;
+    }
     let mut command = Command::new("git");
     command
         .arg("-C")

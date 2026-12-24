@@ -100,6 +100,7 @@ trait Runner {
 struct Process;
 impl Runner for Process {
     async fn run(&self, cwd: &Path, program: &str, args: &[String]) -> Result<String> {
+        crate::subprocess::check()?;
         let mut command = Command::new(program);
         command
             .args(args)

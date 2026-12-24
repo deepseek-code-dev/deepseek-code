@@ -74,6 +74,7 @@ impl GitIntegration {
     }
 
     fn run_git(&self, args: &[&str]) -> Result<String> {
+        crate::subprocess::check()?;
         let output = Command::new("git")
             .hide_window()
             .args(args)
@@ -90,6 +91,7 @@ impl GitIntegration {
 
     #[allow(dead_code)]
     async fn run_git_async(&self, args: &[&str]) -> Result<String> {
+        crate::subprocess::check()?;
         let mut cmd = AsyncCommand::new("git");
         cmd.hide_window();
         cmd.args(args).current_dir(&self.working_dir);

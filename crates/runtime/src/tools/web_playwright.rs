@@ -519,6 +519,7 @@ fn spawn_detached_daemon(
     proxy_arg: &str,
     idle_ms: u64,
 ) -> Result<()> {
+    crate::subprocess::check()?;
     let err_path = PathBuf::from(format!("{}.err", state_path.display()));
     let _ = std::fs::remove_file(&err_path);
 

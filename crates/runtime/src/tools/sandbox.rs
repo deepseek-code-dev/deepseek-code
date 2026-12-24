@@ -926,6 +926,9 @@ pub fn harden(command: &mut tokio::process::Command, policy: &Value) {
 /// Probe the OS facility before asking permission for a pinned shell. Never
 /// retry the member command outside a sandbox after it has been dispatched.
 pub(crate) fn available_backend(_policy: &Value) -> Option<&'static str> {
+    if crate::subprocess::off() {
+        return None;
+    }
     #[cfg(target_os = "linux")]
     {
         let bwrap = bubblewrap()?;

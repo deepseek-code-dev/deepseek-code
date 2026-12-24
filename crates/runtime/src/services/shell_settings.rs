@@ -282,6 +282,7 @@ impl ResolvedShell {
         text: &str,
         cwd: &Path,
     ) -> Result<(tokio::process::Command, Option<super::wsl::Guard>)> {
+        crate::subprocess::check()?;
         if let Some(settings) = &self.wsl {
             let (command, guard) = super::wsl::launch(settings, cwd, Some(text))
                 .await?

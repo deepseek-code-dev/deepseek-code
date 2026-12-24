@@ -22,6 +22,7 @@ impl NotificationManager {
 
     #[cfg(windows)]
     pub fn show(&self, options: &NotificationOptions) -> Result<()> {
+        crate::subprocess::check()?;
         use std::process::Command;
 
         let title = options.title.replace("\"", "\\\"");

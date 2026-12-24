@@ -311,6 +311,7 @@ fn ssh_command(
 
 /// The client with its login options, up to but not including the host.
 fn client(ssh: &Path, profile: &Profile) -> Result<Command> {
+    crate::subprocess::check()?;
     let mut cmd = Command::new(ssh);
     cmd.args(["-T", "-o", "ConnectTimeout=10"]);
     cmd.args(["-o", "ServerAliveInterval=15"]);

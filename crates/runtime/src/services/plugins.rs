@@ -263,6 +263,7 @@ pub async fn run(
     input: Value,
     workspace: &Path,
 ) -> Result<Value> {
+    crate::subprocess::check()?;
     let bundle = enabled_bundle(context, id)?;
     let command = bundle
         .commands

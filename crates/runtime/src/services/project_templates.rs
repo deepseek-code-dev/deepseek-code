@@ -208,6 +208,7 @@ pub async fn create(plan: ProjectPlan, allow_commands: bool) -> Result<PathBuf> 
         }
     }
     if plan.git {
+        crate::subprocess::check()?;
         let mut command = tokio::process::Command::new("git");
         command
             .arg("init")
@@ -228,6 +229,7 @@ pub async fn create(plan: ProjectPlan, allow_commands: bool) -> Result<PathBuf> 
         }
     }
     for command in &plan.commands {
+        crate::subprocess::check()?;
         #[cfg(windows)]
         let mut child = {
             let mut c = tokio::process::Command::new("powershell.exe");

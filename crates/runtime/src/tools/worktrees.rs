@@ -6,6 +6,7 @@ pub(super) fn definition() -> super::ToolDefinition {
 }
 
 async fn git(cwd: &str, args: &[String]) -> Result<String> {
+    crate::subprocess::check()?;
     let mut command = tokio::process::Command::new("git");
     command
         .args(args)

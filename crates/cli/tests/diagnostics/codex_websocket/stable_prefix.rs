@@ -277,15 +277,16 @@ async fn write_receipts_keep_the_next_turn_incremental() {
         call(i, "ApplyPatch", json!({"patch":patch}))
     };
     let session = Session::new(vec![
-        write(0, "repo/first.txt"),
-        write(1, "repo/second.txt"),
+        write(0, "work/repo/first.txt"),
+        write(1, "work/repo/second.txt"),
         background_job(),
         mock::answer(),
         mock::answer(),
         mock::answer(),
     ])
     .await;
-    let repo = session.root.path().join("repo");
+    // Deeper than a direct child, which the first message already lists.
+    let repo = session.root.path().join("work/repo");
     fs::create_dir_all(repo.join(".git")).unwrap();
     fs::create_dir_all(repo.join(".agents/experience")).unwrap();
     fs::write(

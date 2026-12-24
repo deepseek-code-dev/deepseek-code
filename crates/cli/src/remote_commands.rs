@@ -440,6 +440,9 @@ fn protocol_mode(mode: &str) -> &str {
 }
 
 fn git(session: &Session, args: &[&str]) -> Option<String> {
+    if deepseek_code_core::subprocess::off() {
+        return None;
+    }
     let output = std::process::Command::new("git")
         .args(["-c", "core.fsmonitor=false"])
         .args(args)

@@ -57,6 +57,7 @@ pub async fn select_directory() -> Result<Option<String>, String> {
 
 #[tauri::command]
 pub fn show_item_in_folder(path: String) -> Result<(), String> {
+    deepseek_code_core::subprocess::check().map_err(|error| error.to_string())?;
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new("explorer")
@@ -83,6 +84,7 @@ pub fn show_item_in_folder(path: String) -> Result<(), String> {
 
 #[tauri::command]
 pub fn open_folder(path: String) -> Result<(), String> {
+    deepseek_code_core::subprocess::check().map_err(|error| error.to_string())?;
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new("explorer")
@@ -139,6 +141,7 @@ pub fn get_system_status() -> SystemStatus {
     SystemStatus {
         platform: std::env::consts::OS.to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        subprocess: !deepseek_code_core::subprocess::off(),
     }
 }
 

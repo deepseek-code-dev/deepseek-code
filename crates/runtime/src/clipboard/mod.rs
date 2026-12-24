@@ -19,6 +19,7 @@ impl ClipboardManager {
 
     #[cfg(windows)]
     pub fn read_text(&self) -> Result<String> {
+        crate::subprocess::check()?;
         use std::process::Command;
         let output = Command::new("powershell")
             .hide_window()
@@ -37,6 +38,7 @@ impl ClipboardManager {
 
     #[cfg(windows)]
     pub fn write_text(&self, text: &str) -> Result<()> {
+        crate::subprocess::check()?;
         use std::process::Command;
         Command::new("powershell")
             .hide_window()

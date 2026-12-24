@@ -9,9 +9,12 @@ impl ToolLoopExecutor {
         self.remote.as_ref().map_or(&self.workspace_cwd, |project| &project.root)
     }
 
-    pub(super) fn remote_refusal(&self, name: &str) -> Option<String> {
-        self.remote.as_ref()?;
+    pub(super) fn place_refusal(&self, name: &str) -> Option<String> {
         let custom = || self.customization().is_ok_and(|saved| saved.custom_tool(name).is_some());
+        if let Some(reason) = crate::subprocess::refusal(name, custom) {
+            return Some(reason);
+        }
+        self.remote.as_ref()?;
         (place(name) == Place::Unavailable || custom()).then(|| unavailable(name))
     }
 

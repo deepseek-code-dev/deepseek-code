@@ -339,6 +339,8 @@ fn failure_disposition(
 
 impl Worker {
     async fn spawn(config: &OcrConfig) -> Result<Self, OcrError> {
+        crate::subprocess::check()
+            .map_err(|error| OcrError::new(ErrorCode::Unavailable, error.to_string()))?;
         let mut command = Command::new(&config.worker);
         command
             .arg("--model-dir")

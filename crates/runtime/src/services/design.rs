@@ -929,6 +929,7 @@ fn node_path(path: PathBuf) -> PathBuf {
     path
 }
 pub async fn convert(root: &Path, recipe: &ConvertRecipe) -> Result<Conversion> {
+    crate::subprocess::check()?;
     let workspace = node_path(recipe.workspace.canonicalize()?);
     let converter = node_path(match &recipe.converter {
         Some(path) => path.canonicalize()?,
@@ -1082,6 +1083,7 @@ pub fn install_converter_assets(root: &Path) -> Result<PathBuf> {
     Ok(directory)
 }
 pub async fn setup_converter(root: &Path, browser: bool) -> Result<PathBuf> {
+    crate::subprocess::check()?;
     let directory = install_converter_assets(root)?;
     let log = directory.join("install.log");
     let mut command = tokio::process::Command::new(if cfg!(windows) { "npm.cmd" } else { "npm" });

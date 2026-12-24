@@ -103,6 +103,7 @@ impl WorktreeManager {
     }
 
     fn run_git(&self, args: &[&str]) -> Result<String> {
+        crate::subprocess::check()?;
         let root = self.repo_root.to_string_lossy();
         let root = git_path_text(&root);
         let args: Vec<String> = args.iter().map(|arg| git_path_text(arg).to_string()).collect();

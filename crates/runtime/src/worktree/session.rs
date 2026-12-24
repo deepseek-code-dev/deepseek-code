@@ -29,6 +29,7 @@ pub(crate) fn git_command(cwd: &Path, args: &[&str]) -> Command {
 }
 
 pub(crate) fn command(cwd: &Path, args: &[&str]) -> Result<Output> {
+    crate::subprocess::check()?;
     git_command(cwd, args)
         .output()
         .context("Could not run Git. Check that Git is installed")

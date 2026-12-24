@@ -44,6 +44,7 @@ pub mod ide;
 pub mod analytics;
 #[cfg(feature = "desktop")]
 pub mod slash_commands;
+pub mod subprocess;
 pub use deepseek_code_foundation::cost_tracker;
 pub mod native_engine;
 pub mod ocr;

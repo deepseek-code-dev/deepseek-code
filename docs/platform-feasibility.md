@@ -94,6 +94,7 @@ Android 版 dcl 目前没有这些功能，调用时会明确报错：麦克风�
 
 - App Store 应用不能 `fork`/`exec`，也不能使用 JIT，PRoot 方案走不通。
 - 本地能做的只有不依赖子进程的工具（读写沙箱内文件、网络请求、模型对话），写代码场景价值有限。
+- 引擎有“不使用子进程”开关（`crates/runtime/src/subprocess.rs`），iOS 上固定打开：不向模型提供 Bash 等工具，不启动 stdio MCP，界面隐藏终端和 Git 栏。电脑上可用 `DEEPSEEK_CODE_NO_SUBPROCESS=1` 验证同样的行为。Git 功能调用系统的 `git` 程序，因此在 iOS 上不可用；命令改动检测和检查点在进程内完成，不依赖 Git。
 - 建议做远程客户端：Tauri iOS 或 PWA 复用页面，连接电脑或服务器上的 Bridge。依赖“浏览器 + 桌面”第 1、4 步。
 - 需要 Mac、Xcode 和 Apple 开发者账号，本机无法构建和测试。
 

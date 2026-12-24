@@ -709,7 +709,7 @@ async fn write_admitted(stream: &mut LocalStream, bytes: &[u8]) -> std::io::Resu
     use std::future::{poll_fn, Future};
     let write = stream.write_all(bytes);
     tokio::pin!(write);
-    poll_fn(|cx| crate::foreground::launch(|| std::io::Result::Ok(write.as_mut().poll(cx)))?).await
+    poll_fn(|cx| crate::foreground::admit(|| std::io::Result::Ok(write.as_mut().poll(cx)))?).await
 }
 
 /// `sockaddr_un::sun_path` holds this many bytes including the terminator.
@@ -859,7 +859,7 @@ async fn start_worker(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = match crate::foreground::launch(|| {
+    let mut child = match crate::foreground::admit(|| {
         command.spawn().map_err(crate::executable::start_error)
     }) {
         Ok(child) => child,

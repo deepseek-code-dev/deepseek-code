@@ -248,7 +248,11 @@ fn startup_mode_and_tools(
     let tools = tool_settings::rows(paths, Some(workspace))
         .unwrap_or_default()
         .into_iter()
-        .filter(|row| row.enabled && remote_project::offers(workspace, &row.name))
+        .filter(|row| {
+            row.enabled
+                && remote_project::offers(workspace, &row.name)
+                && deepseek_code_core::subprocess::offers(&row.name)
+        })
         .map(|row| row.name)
         .collect();
     (mode.name, tools)
@@ -688,6 +692,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
         None => deepseek_code_core::runtime::resolve_default_data_dir()?,
     };
     let paths = RuntimePaths::new(absolute(data_dir)?)?;
+    deepseek_code_core::subprocess::init(&paths.data_dir);
     if let Some(Commands::Vault { action }) = &cli.command {
         ensure!(cli.prompt.is_none(), "Do not pass a prompt with dcl vault.");
         return forward_exit(vault_panel::run(&paths, action.as_ref())?);

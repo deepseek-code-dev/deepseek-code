@@ -12,6 +12,7 @@ mod magic_docs;
 mod memory_compaction;
 mod memory_files;
 mod model_tips;
+mod no_subprocess;
 mod node_tool;
 mod output_errors;
 mod peripheral;

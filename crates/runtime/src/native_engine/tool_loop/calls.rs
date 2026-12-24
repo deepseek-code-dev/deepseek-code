@@ -312,13 +312,14 @@ impl ToolLoopExecutor {
         ((input.clone(), output, failed), elapsed)
     }
 
-    /// Runs one ToolScript job through its durable owner.
-    ///
-    /// A background call returns the task id after admission. A foreground call
-    /// waits a bounded time for the result without ever cancelling the script;
-    /// if the wait elapses it returns the running task id instead.
     #[cfg(any(target_os = "android", target_os = "ios"))]
     pub(super) async fn execute_toolscript_tool(&mut self, input: &Value, id: &str) -> (Value, String, bool) {
+        self.run_toolscript_here(input, id).await
+    }
+
+    /// Runs the script in this process and waits for it, where a job of its
+    /// own cannot be started.
+    async fn run_toolscript_here(&mut self, input: &Value, id: &str) -> (Value, String, bool) {
         let failed = |message: String| (input.clone(), message, true);
         let source = input["source"].as_str().unwrap_or_default();
         if source.trim().is_empty() {
@@ -347,8 +348,16 @@ impl ToolLoopExecutor {
         }
     }
 
+    /// Runs one ToolScript job through its durable owner.
+    ///
+    /// A background call returns the task id after admission. A foreground call
+    /// waits a bounded time for the result without ever cancelling the script;
+    /// if the wait elapses it returns the running task id instead.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub(super) async fn execute_toolscript_tool(&mut self, input: &Value, id: &str) -> (Value, String, bool) {
+        if crate::subprocess::off() {
+            return self.run_toolscript_here(input, id).await;
+        }
         let failed = |message: String| (input.clone(), message, true);
         let Some(root) = self
             .search_config_path

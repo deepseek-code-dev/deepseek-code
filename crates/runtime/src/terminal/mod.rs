@@ -354,6 +354,7 @@ impl PtyManager {
         args: Vec<String>,
         wsl_guard: Option<crate::services::wsl::Guard>,
     ) -> Result<PtySession> {
+        crate::subprocess::check()?;
         let launch = Launch { program: shell, args, ..Default::default() };
         self.launch(cwd, launch, wsl_guard).await
     }
@@ -842,6 +843,7 @@ pub async fn execute_bash_command(
     timeout_secs: u64,
     env_vars: Option<HashMap<String, String>>,
 ) -> Result<String> {
+    crate::subprocess::check()?;
     let cwd = cwd.unwrap_or(".");
     let is_win = cfg!(windows);
 

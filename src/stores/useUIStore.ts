@@ -25,6 +25,8 @@ interface UIState {
   terminalPanelHeight: number;
   zoomLevel: number;
   language: string;
+  /** False when the engine must not start programs: no terminal and no Git. */
+  subprocess: boolean;
 
   toggleSidebar: () => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
@@ -49,6 +51,7 @@ interface UIState {
   setTerminalPanelHeight: (height: number) => void;
   setZoomLevel: (level: number) => void;
   setLanguage: (lang: string) => void;
+  setSubprocess: (available: boolean) => void;
 }
 
 const initialLanguage = getInitialLanguage();
@@ -78,6 +81,7 @@ export const useUIStore = create<UIState>()(
     terminalPanelHeight: 300,
     zoomLevel: 1,
     language: initialLanguage,
+    subprocess: true,
 
     toggleSidebar: () => set((state) => ({ sidebarCollapsed: !state.sidebarCollapsed })),
     setSidebarCollapsed: (sidebarCollapsed) => set({ sidebarCollapsed }),
@@ -110,6 +114,7 @@ export const useUIStore = create<UIState>()(
     setDocumentPanelWidth: (documentPanelWidth) => set({ documentPanelWidth }),
     setTerminalPanelHeight: (terminalPanelHeight) => set({ terminalPanelHeight }),
     setZoomLevel: (zoomLevel) => set({ zoomLevel }),
+    setSubprocess: (subprocess) => set({ subprocess }),
     setLanguage: (value) => {
       const language = resolveLanguage(value) || 'en';
       set({ language });

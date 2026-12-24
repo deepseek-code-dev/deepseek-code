@@ -196,7 +196,8 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
   const [permissionApproval, setPermissionApproval] = useState<ApprovalInfo | null>(null);
   const [sessionGit, setSessionGit] = useState<SessionGitSelection | null>(null);
   const [showGitChanges, setShowGitChanges] = useState(false);
-  const conversationGit = useConversationGit(activeId, isCodeMode ? currentProjectId : null, loading);
+  const subprocess = useUIStore(s => s.subprocess);
+  const conversationGit = useConversationGit(activeId, isCodeMode && subprocess ? currentProjectId : null, loading);
   useEffect(() => { setShowGitChanges(false); }, [activeId, currentProjectId, isCodeMode]);
   const gitSetupPending = !activeId && isCodeMode && !!pendingProjectId && (sessionGit?.projectId !== pendingProjectId || !sessionGit.ready);
   const codeProjectRequired = isCodeMode && !(activeId ? currentProjectId : pendingProjectId);
@@ -2206,9 +2207,9 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
           >
             <div className="w-full relative group" ref={inputWrapperRef}>
               <div className="composer-bench">
-              {activeId && isCodeMode && currentProjectId ? <ConversationWorkspaceBar key={`workspace:${activeId}`} id={activeId} projectId={currentProjectId} data={conversationGit.data} error={conversationGit.error} disabled={loading || modeChanging} onSelect={handleAttachToProject} onViewChanges={() => { setShowGitChanges(true); conversationGit.refresh(); }} onRefresh={conversationGit.refresh} /> :
+              {activeId && isCodeMode && currentProjectId && subprocess ? <ConversationWorkspaceBar key={`workspace:${activeId}`} id={activeId} projectId={currentProjectId} data={conversationGit.data} error={conversationGit.error} disabled={loading || modeChanging} onSelect={handleAttachToProject} onViewChanges={() => { setShowGitChanges(true); conversationGit.refresh(); }} onRefresh={conversationGit.refresh} /> :
                 <ProjectWorkspaceBar projectId={activeId ? currentProjectId : pendingProjectId} onSelect={handleAttachToProject} disabled={loading || modeChanging}>
-                  {!activeId && isCodeMode && pendingProjectId && <SessionGitSettings key={`${pendingProjectId}:${resetKey}`} projectId={pendingProjectId} disabled={loading || modeChanging} initialSelection={sessionGit} onChange={setSessionGit} />}
+                  {!activeId && isCodeMode && pendingProjectId && subprocess && <SessionGitSettings key={`${pendingProjectId}:${resetKey}`} projectId={pendingProjectId} disabled={loading || modeChanging} initialSelection={sessionGit} onChange={setSessionGit} />}
                 </ProjectWorkspaceBar>}
               <input
                 type="file"
@@ -2510,7 +2511,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
         setShowMcpPanel={setShowMcpPanel}
         showH5Panel={showH5Panel}
         setShowH5Panel={setShowH5Panel}
-        showTerminalPanel={showTerminalPanel}
+        showTerminalPanel={showTerminalPanel && subprocess}
         setShowTerminalPanel={setShowTerminalPanel}
         showSlashPalette={showSlashPalette}
         setShowSlashPalette={setShowSlashPalette}
@@ -2521,7 +2522,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
         activeId={activeId}
       />
     </div>
-    {showGitChanges && activeId && <GitChangesPanel key={activeId} id={activeId} data={conversationGit.data} error={conversationGit.error} onRefresh={conversationGit.refresh} onClose={() => setShowGitChanges(false)} />}
+    {showGitChanges && activeId && subprocess && <GitChangesPanel key={activeId} id={activeId} data={conversationGit.data} error={conversationGit.error} onRefresh={conversationGit.refresh} onClose={() => setShowGitChanges(false)} />}
     </div>
   );
 };

@@ -114,6 +114,9 @@ impl Evidence {
 }
 
 async fn git(workspace: &Path, args: &[&str]) -> Option<String> {
+    if crate::subprocess::off() {
+        return None;
+    }
     let mut command = tokio::process::Command::new("git");
     command
         .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false"])

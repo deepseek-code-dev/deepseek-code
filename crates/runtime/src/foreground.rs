@@ -32,7 +32,15 @@ pub fn check() -> io::Result<()> {
     }
 }
 
+/// Starts a program, unless the frontend closed admission or the user turned
+/// programs off.
 pub fn launch<T, E: From<io::Error>>(start: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    crate::subprocess::check()?;
+    admit(start)
+}
+
+/// `launch` for the parts of dcl itself, which run even without other programs.
+pub fn admit<T, E: From<io::Error>>(start: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
     check()?;
     start()
 }

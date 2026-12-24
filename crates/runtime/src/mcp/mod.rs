@@ -52,6 +52,11 @@ impl McpServerConfig {
             _ => "stdio",
         }
     }
+
+    /// A local server that cannot start because programs are turned off.
+    fn needs_program(&self) -> bool {
+        self.transport_name() == "stdio" && crate::subprocess::off()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -288,7 +293,7 @@ impl McpServerManager {
             .cloned()
             .ok_or_else(|| anyhow!("Server not found: {id}"))?;
         state.ensure_unfenced()?;
-        if state.plugin_start_failed {
+        if state.plugin_start_failed || state.config.needs_program() {
             return Ok(false);
         }
         if state.status.running {
@@ -686,7 +691,7 @@ impl McpServerManager {
         let state = self.servers.read().await.get(id).cloned()
             .ok_or_else(|| anyhow!("Server not found: {id}"))?;
         state.ensure_unfenced()?;
-        if !state.config.enabled || state.plugin_start_failed {
+        if !state.config.enabled || state.plugin_start_failed || state.config.needs_program() {
             return Ok(false);
         }
         if state.status.running {
@@ -1165,6 +1170,7 @@ impl McpConnector {
         let url = || self.config.url.as_deref().filter(|url| !url.is_empty()).ok_or_else(|| anyhow!("MCP server {} needs a url for the {} transport", self.config.name, self.config.transport_name()));
         let channel = match self.config.transport_name() {
             "stdio" => {
+                crate::subprocess::check()?;
                 let remote = crate::remote_project::mcp::launch(&self.config).await?;
                 let on_host = remote.is_some();
                 let (mut cmd, setup) = remote.unwrap_or_else(|| {

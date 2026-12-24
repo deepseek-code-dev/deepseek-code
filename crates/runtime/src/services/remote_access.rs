@@ -94,6 +94,7 @@ impl SshConfig {
 /// Uses OpenSSH key/agent authentication and strict host verification. Check runs a real
 /// remote command; no synthetic connected status is stored. Cancellation drops the child.
 pub async fn ssh(config: &SshConfig, operation: SshOperation) -> Result<CommandResult> {
+    crate::subprocess::check()?;
     let scp = matches!(
         operation,
         SshOperation::Upload { .. } | SshOperation::Download { .. }

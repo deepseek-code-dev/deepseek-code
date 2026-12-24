@@ -13,6 +13,7 @@ async fn run_with_budget(
     payload: &serde_json::Value,
     budget: Duration,
 ) -> Result<String> {
+    crate::subprocess::check()?;
     let payload = serde_json::to_vec(payload)?;
     ensure!(payload.len() <= 65536, "Status line input exceeds 64 KiB");
     let utf8_script = format!("[Console]::InputEncoding = [Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; {script}");

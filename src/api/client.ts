@@ -117,6 +117,7 @@ export async function request(path: string, options: RequestInit = {}) {
 export async function getSystemStatus(): Promise<{
   platform: string;
   gitBash?: { required: boolean; found: boolean; path: string | null };
+  subprocess?: boolean;
 }> {
   await waitForApiReady();
   const res = await fetch(`${API_BASE}/system-status`);

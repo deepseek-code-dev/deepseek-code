@@ -148,6 +148,7 @@ pub(crate) fn builtin_catalog_for_session(
     if workflow {
         tools.push(script_workflow::definition());
     }
+    tools.retain(|tool| crate::subprocess::offers(&tool.name));
     let mut tools = adapt_tools(tools, profile);
     tools.sort_by(|a, b| a.name.cmp(&b.name));
     tools.dedup_by(|a, b| a.name == b.name);
@@ -578,7 +579,7 @@ impl ToolLoopExecutor {
             if requested.is_some_and(|target| target != name)
                 || !self.tool_is_allowed(name)
                 || settings.custom_tool(name).is_some()
-                || self.remote_refusal(name).is_some()
+                || self.place_refusal(name).is_some()
                 || (self.super_agent_role.is_router()
                     && crate::super_agent::crp::is_forbidden_router_tool(name))
             {
@@ -977,6 +978,7 @@ impl ToolLoopExecutor {
         if self.search_config_path.is_some() && self.delegation_depth == 0 {
             tools.push(script_workflow::definition());
         }
+        tools.retain(|tool| crate::subprocess::offers(&tool.name));
         adapt_tools(tools, self.prompt_profile)
     }
 
@@ -1175,7 +1177,7 @@ impl ToolLoopExecutor {
                 }),
         );
         tools.retain(|tool| allowed(&tool.name));
-        tools.retain(|tool| self.remote_refusal(&tool.name).is_none());
+        tools.retain(|tool| self.place_refusal(&tool.name).is_none());
         if self.super_agent_role.is_router() {
             tools.retain(|tool| !crate::super_agent::crp::is_forbidden_router_tool(&tool.name));
         }

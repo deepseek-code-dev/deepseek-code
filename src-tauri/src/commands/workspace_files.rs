@@ -71,6 +71,7 @@ fn decode_wsl(bytes: &[u8]) -> String {
 }
 #[cfg(windows)]
 async fn wsl_output(args: &[&str]) -> Result<String> {
+    deepseek_code_core::subprocess::check()?;
     let mut command = tokio::process::Command::new(wsl_program().context("WSL is not installed")?);
     command.args(args).kill_on_drop(true);
     command.creation_flags(0x08000000);
@@ -209,6 +210,7 @@ fn reveal_launch(path: &Path, platform: &str) -> Result<Launch> {
     })
 }
 fn launch(spec: Launch) -> Result<()> {
+    deepseek_code_core::subprocess::check()?;
     let mut command = std::process::Command::new(spec.program);
     command.args(spec.args).current_dir(spec.cwd);
     #[cfg(windows)]

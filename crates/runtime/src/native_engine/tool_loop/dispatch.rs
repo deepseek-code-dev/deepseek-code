@@ -98,7 +98,7 @@ impl ToolLoopExecutor {
         if let Err(error) = self.refresh_provider() {
             return CallStep::Finished((tool_input.clone(), error.to_string(), true));
         }
-        if let Some(reason) = self.remote_refusal(tool_name) {
+        if let Some(reason) = self.place_refusal(tool_name) {
             return CallStep::Finished((tool_input.clone(), reason, true));
         }
         // A hook or approval rewrite must not turn an approved single entry
