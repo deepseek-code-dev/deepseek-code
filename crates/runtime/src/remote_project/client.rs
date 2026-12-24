@@ -533,11 +533,54 @@ pub fn copy_progress() -> Option<(u64, u64)> {
     (total > 0).then(|| (COPIED[0].load(Ordering::Acquire), total))
 }
 
+/// What is copied to a host, for the user who waits for it.
+#[derive(Debug, Clone)]
+pub struct CopyPlan {
+    /// The program on this computer.
+    pub program: PathBuf,
+    /// Where the host keeps it, below the home directory there.
+    pub path: String,
+    pub platform: String,
+}
+
+static PLAN: Mutex<Option<CopyPlan>> = Mutex::new(None);
+
+/// The copy that is prepared or running.
+pub fn copy_plan() -> Option<CopyPlan> {
+    lock(&PLAN).clone()
+}
+
 struct Copying;
 
 impl Drop for Copying {
     fn drop(&mut self) {
         COPIED[1].store(0, Ordering::Release);
+        *lock(&PLAN) = None;
+    }
+}
+
+/// Packs the program with the `xz` of this computer, which makes the copy a
+/// third smaller than gzip. False when that is not possible.
+fn pack_xz(path: &Path, to: &Path, wanted: impl Fn() -> std::io::Result<()>) -> Result<bool> {
+    let Ok(mut child) = std::process::Command::new("xz")
+        .args(["-6", "-T0", "--memlimit-compress=40%", "-c"])
+        .stdin(std::fs::File::open(path)?)
+        .stdout(std::fs::File::create(to)?)
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return Ok(false);
+    };
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status.success());
+        }
+        if let Err(error) = wanted() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error.into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -599,18 +642,49 @@ async fn upload(
         local_platform(),
         env!("CARGO_PKG_VERSION")
     );
-    let (path, packed) = (
+    let program = if binary.path.starts_with("/proc") {
+        std::env::current_exe().unwrap_or_else(|_| binary.path.clone())
+    } else {
+        binary.path.clone()
+    };
+    let _copying = Copying;
+    *lock(&PLAN) = Some(CopyPlan {
+        program,
+        path: format!("{}/dcl", binary.directory().replacen("$HOME/", "", 1)),
+        platform: platform.to_owned(),
+    });
+    let tools = run(
+        host,
+        "command -v xz >/dev/null 2>&1 && echo HAS xz; exit 0",
+        None,
+    )
+    .await?;
+    let xz = tools.lines().any(|line| line == "HAS xz");
+    let (path, base) = (
         binary.path.clone(),
-        data_dir.join(format!("cache/remote-agent-{}.gz", &binary.sha256[..16])),
+        data_dir.join(format!("cache/remote-agent-{}", &binary.sha256[..16])),
     );
+    // Exiting waits for a blocking step, so that step ends with this future.
+    let waiting = Arc::new(());
+    let waited = Arc::downgrade(&waiting);
     let (_lease, packed, total, part) = tokio::task::spawn_blocking(move || {
+        let wanted = || match waited.strong_count() {
+            0 => Err(std::io::Error::other("Cancelled")),
+            _ => Ok(()),
+        };
         // Two local processes must not append to the same remote file.
         let mut lease = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
             .append(true)
-            .open(packed.with_extension("lock"))?;
-        lease.lock()?;
+            .open(base.with_extension("lock"))?;
+        while let Err(error) = lease.try_lock() {
+            match error {
+                std::fs::TryLockError::WouldBlock => wanted()?,
+                std::fs::TryLockError::Error(error) => return Err(error.into()),
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
         // Another computer can copy to the same host at the same time, so
         // each source continues only its own file there.
         let mut source = String::new();
@@ -624,13 +698,28 @@ async fn upload(
                 source
             }
         };
+        let part = base.with_extension("part");
+        let mut packed = base.with_extension("xz");
+        if xz && (packed.is_file() || pack_xz(&path, &part, wanted)?) {
+            if !packed.is_file() {
+                std::fs::File::open(&part)?.sync_all()?;
+                std::fs::rename(part, &packed)?;
+            }
+            let total = packed.metadata()?.len();
+            return Ok((lease, packed, total, format!("dcl-{source}.xz")));
+        }
+        packed.set_extension("gz");
         if !packed.is_file() {
-            let part = packed.with_extension("part");
             let mut packer = flate2::write::GzEncoder::new(
                 std::fs::File::create(&part)?,
                 flate2::Compression::best(),
             );
-            std::io::copy(&mut std::fs::File::open(path)?, &mut packer)?;
+            let mut file = std::fs::File::open(path)?;
+            let mut chunk = vec![0; 256 * 1024];
+            while let read @ 1.. = std::io::Read::read(&mut file, &mut chunk)? {
+                wanted()?;
+                std::io::Write::write_all(&mut packer, &chunk[..read])?;
+            }
             packer.finish()?.sync_all()?;
             std::fs::rename(part, &packed)?;
         }
@@ -638,8 +727,9 @@ async fn upload(
         anyhow::Ok((lease, packed, total, format!("dcl-{source}.gz")))
     })
     .await??;
+    drop(waiting);
     let directory = binary.directory();
-    let _copying = Copying;
+    let unpack = if part.ends_with(".xz") { "xz" } else { "gzip" };
     let mut last = None;
     loop {
         let known = run(
@@ -677,7 +767,7 @@ async fn upload(
     let finished = run(
         host,
         &format!(
-            r#"d="{directory}"; [ -x "$d/dcl" ] && {{ rm -f "$d/{part}"; exit 0; }}; t="$d/unpacked.$$"; gzip -dc "$d/{part}" >"$t" && s=$( (sha256sum "$t" 2>/dev/null || shasum -a 256 "$t") | cut -c1-64) && [ "$s" = "{}" ] && chmod 700 "$t" && mv "$t" "$d/dcl"; r=$?; rm -f "$t" "$d/{part}"; [ $r = 0 ] || echo "The copied file is damaged; try again" >&2; exit $r"#,
+            r#"d="{directory}"; [ -x "$d/dcl" ] && {{ rm -f "$d/{part}"; exit 0; }}; t="$d/unpacked.$$"; {unpack} -dc "$d/{part}" >"$t" && s=$( (sha256sum "$t" 2>/dev/null || shasum -a 256 "$t") | cut -c1-64) && [ "$s" = "{}" ] && chmod 700 "$t" && mv "$t" "$d/dcl"; r=$?; rm -f "$t" "$d/{part}"; [ $r = 0 ] || echo "The copied file is damaged; try again" >&2; exit $r"#,
             binary.sha256
         ),
         None,

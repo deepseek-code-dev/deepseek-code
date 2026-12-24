@@ -22,7 +22,7 @@ pub(crate) mod protocol;
 
 pub(crate) use client::call;
 pub(crate) use client::shell;
-pub use client::{browse, copy_progress, prepare, unknown_host_key, user_command, view, Folder};
+pub use client::{browse, copy_plan, copy_progress, prepare, CopyPlan, unknown_host_key, user_command, view, Folder};
 pub use context::{refresh, refresh_files};
 pub(crate) use context::known_files;
 pub(crate) use context::{environment, git_status, instructions};

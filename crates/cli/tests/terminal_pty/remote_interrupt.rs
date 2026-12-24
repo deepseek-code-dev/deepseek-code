@@ -38,6 +38,55 @@ async fn run(tty: &mut Terminal, file: &Path) -> String {
 }
 
 #[tokio::test]
+async fn ctrl_c_ends_the_first_copy_to_a_host() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let [data, here, bin, host] = ["data", "here", "bin", "host"].map(|name| root.join(name));
+    for directory in [&data, &here, &bin, &host] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    write_provider(&data, "http://127.0.0.1:9");
+    let known = root.join("known_hosts");
+    fs::write(&known, "box ssh-ed25519 AAAA\n").unwrap();
+    ssh_host::program(&bin.join("ssh"), ssh_host::SSH);
+    ssh_host::program(&bin.join("ssh-keygen"), "#!/bin/sh\necho known\n");
+    // A slow link: the host never finishes reading the file.
+    ssh_host::program(
+        &bin.join("cat"),
+        "#!/bin/sh\necho $$ >\"$HOME/copying\"\nexec sleep 60\n",
+    );
+    fs::write(host.join(".profile"), "export PATH=/usr/bin:/bin\n").unwrap();
+    let agent = root.join("agent");
+    ssh_host::program(&agent, "#!/bin/sh\nexit 1\n");
+
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_dcl"));
+    command.args(["--ssh", "box:/"]);
+    let mut command = Terminal::command(command, &here, &data, &root.join("coord"), true, false);
+    command.env(
+        "PATH",
+        format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+    );
+    command.env("FAKE_HOME", &host);
+    command.env("FAKE_KNOWN", &known);
+    command.env("DEEPSEEK_CODE_REMOTE_BINARY", &agent);
+    let mut tty = Terminal::spawn(command);
+    tty.wait_output(b"box:~/.deepseek-code/remote-agent/", true)
+        .await;
+    tty.wait_output(b"Copying dcl to the host: ", true).await;
+    let copying = || {
+        fs::read_to_string(host.join("copying"))
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    };
+    until(&mut tty, "the copy did not start", || !copying().is_empty()).await;
+    tty.send(b"\x03");
+    tty.wait_output(b"continues the copy", true).await;
+    let dcl = tty.pid().to_string();
+    until(&mut tty, "dcl kept running", || !alive(&dcl)).await;
+}
+
+#[tokio::test]
 async fn ctrl_c_ends_a_command_on_the_host_even_when_the_connection_is_lost() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();

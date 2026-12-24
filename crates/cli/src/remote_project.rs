@@ -136,6 +136,49 @@ async fn confirm_key(data_dir: &Path, host: &str, interactive: bool) -> Result<(
     Ok(())
 }
 
+/// One line that fits the terminal: a wrapped line could not be drawn over.
+fn copy_text(sent: u64, total: u64, speed: Option<f64>, width: usize) -> String {
+    let mib = |bytes: u64| bytes as f64 / 1_048_576.0;
+    let percent = (sent.min(total) * 100).checked_div(total).unwrap_or(0);
+    let rate = match speed.filter(|speed| *speed >= 1024.0) {
+        Some(speed) => {
+            let left = (total.saturating_sub(sent) as f64 / speed).ceil() as u64;
+            let left = match left {
+                0..=99 => format!("{left} s"),
+                _ => format!("{} min", left.div_ceil(60)),
+            };
+            format!(" \u{b7} {:.1} MiB/s, {left} left", speed / 1_048_576.0)
+        }
+        None => String::new(),
+    };
+    let text = format!(
+        "Copying dcl to the host: {percent}% ({:.1} of {:.1} MiB){rate} \u{b7} Ctrl+C to cancel",
+        mib(sent),
+        mib(total)
+    );
+    crate::terminal::input::editor::clipped(&text, width)
+}
+
+/// What is copied, how and where to, and how to put it there another way.
+fn copy_help(plan: &remote::CopyPlan, host: &str) -> String {
+    let program = plan.program.display();
+    let path = &plan.path;
+    let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+    format!(
+        "\n{host} has no dcl that can serve this version, so dcl copies itself there, once per version.\n\
+         \x20 What:  {program} (dcl {}, {}), compressed\n\
+         \x20 How:   through this SSH login; the host downloads nothing. A copy that stops continues next time.\n\
+         \x20 Where: {host}:~/{path}\n\
+         \x20 Slow?  Press Ctrl+C and put the same file there in any faster way, then connect again. For example:\n\
+         \x20   scp {program} {host}:dcl-copy\n\
+         \x20   ssh {host} 'mkdir -p ~/{folder} && install -m 700 dcl-copy ~/{path} && rm dcl-copy'\n\
+         \x20 A dcl {} installed on the host itself (on its PATH) also works.\n",
+        env!("CARGO_PKG_VERSION"),
+        plan.platform,
+        env!("CARGO_PKG_VERSION"),
+    )
+}
+
 /// Connects and shows how far the first copy of dcl to the host is.
 async fn connect(data_dir: &Path, host: &str) -> Result<String> {
     eprintln!("Connecting to {host}\u{2026}");
@@ -144,6 +187,9 @@ async fn connect(data_dir: &Path, host: &str) -> Result<String> {
     let live = std::io::IsTerminal::is_terminal(&std::io::stderr());
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(if live { 1 } else { 30 }));
     let mut shown = false;
+    let mut explained = false;
+    // The first bytes only fill the pipe, so the speed counts recent seconds.
+    let mut recent = std::collections::VecDeque::new();
     loop {
         tokio::select! {
             result = &mut work => {
@@ -152,16 +198,26 @@ async fn connect(data_dir: &Path, host: &str) -> Result<String> {
                 }
                 return result;
             }
-            _ = tick.tick() => if let Some((sent, total)) = remote::copy_progress() {
-                let mib = |bytes: u64| bytes as f64 / 1_048_576.0;
-                let text = format!(
-                    "Copying dcl to the host, only needed once per version: {:.1} of {:.1} MiB",
-                    mib(sent), mib(total)
-                );
+            _ = tick.tick() => {
+                if let Some(plan) = remote::copy_plan().filter(|_| !explained) {
+                    eprintln!("{}", copy_help(&plan, host));
+                    eprintln!("Compressing dcl\u{2026}");
+                    explained = true;
+                }
+                let Some((sent, total)) = remote::copy_progress() else { continue };
+                let now = tokio::time::Instant::now();
+                recent.push_back((now, sent));
+                if recent.len() > 10 {
+                    recent.pop_front();
+                }
+                let (since, from) = recent[0];
+                let seconds = now.duration_since(since).as_secs_f64();
+                let speed = (seconds > 2.0).then(|| sent.saturating_sub(from) as f64 / seconds);
                 if live {
-                    eprint!("\r{text}\x1b[K");
+                    let width = usize::from(crate::terminal::size().0.saturating_sub(1));
+                    eprint!("\r{}\x1b[K", copy_text(sent, total, speed, width));
                 } else {
-                    eprintln!("{text}");
+                    eprintln!("{}", copy_text(sent, total, speed, usize::MAX));
                 }
                 shown = true;
             }
@@ -169,8 +225,22 @@ async fn connect(data_dir: &Path, host: &str) -> Result<String> {
     }
 }
 
-/// Returns the local directory that stands for the chosen folder.
+/// Returns the local directory that stands for the chosen folder. Ctrl+C stops
+/// at any step; what was copied to the host stays there for the next time.
 pub(crate) async fn open(data_dir: &Path, value: &str, single: bool) -> Result<PathBuf> {
+    tokio::select! {
+        result = open_folder(data_dir, value, single) => result,
+        _ = crate::signals::interrupted() => {
+            if remote::copy_plan().is_some() {
+                eprintln!();
+                bail!("Cancelled. The next connection continues the copy where it stopped.");
+            }
+            bail!("Cancelled")
+        }
+    }
+}
+
+async fn open_folder(data_dir: &Path, value: &str, single: bool) -> Result<PathBuf> {
     let interactive = !single && picker::available();
     let (host, folder) = split(value.trim());
     ensure!(!host.contains(char::is_whitespace), "Invalid host for --ssh: {host}. Put the prompt after the host: dcl --ssh HOST \"prompt\"");
@@ -199,6 +269,41 @@ pub(crate) async fn open(data_dir: &Path, value: &str, single: bool) -> Result<P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_copy_shows_a_percentage_and_stays_on_one_line() {
+        let total = 60 * 1_048_576;
+        let text = copy_text(total / 4, total, None, usize::MAX);
+        assert!(text.contains(" 25% (15.0 of 60.0 MiB)"), "{text}");
+        assert_eq!(
+            copy_text(total / 4, total, None, 28),
+            "Copying dcl to the host: 25%"
+        );
+        assert!(copy_text(total + 1, total, None, usize::MAX).contains(" 100% "));
+        assert!(copy_text(0, 0, None, usize::MAX).contains(" 0% "));
+        let mib = 1_048_576.0;
+        let text = copy_text(total / 4, total, Some(mib), usize::MAX);
+        assert!(text.contains("1.0 MiB/s, 45 s left"), "{text}");
+        let text = copy_text(total / 4, total, Some(mib / 4.0), usize::MAX);
+        assert!(text.contains("3 min left"), "{text}");
+    }
+
+    #[test]
+    fn the_copy_says_what_goes_where_and_how_to_do_it_by_hand() {
+        let plan = remote::CopyPlan {
+            program: "/usr/local/bin/dcl".into(),
+            path: ".deepseek-code/remote-agent/abc/dcl".into(),
+            platform: "Linux x86_64".into(),
+        };
+        let text = copy_help(&plan, "me@box");
+        for part in [
+            "me@box:~/.deepseek-code/remote-agent/abc/dcl\n",
+            "scp /usr/local/bin/dcl me@box:dcl-copy\n",
+            "mkdir -p ~/.deepseek-code/remote-agent/abc && install -m 700 dcl-copy ~/.deepseek-code/remote-agent/abc/dcl",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+    }
 
     #[test]
     fn hosts_and_folders_are_parsed() {
