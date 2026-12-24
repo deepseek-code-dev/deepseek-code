@@ -808,7 +808,7 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 4. `/mcp` 中把服务在本机和远程之间切换，用 `ps` 确认进程所在的主机，退出 dcl 后进程结束。远程的进程参数里不应出现 MCP 环境变量的值。
 5. `/diff`、`@` 补全和 `!命令` 显示远程的内容；权限确认显示远程路径，拒绝后远程没有变化。
 
-源码标识（`crates/cli/build.rs`，只在 release 构建中生效）：
+源码标识（`crates/cli/build.rs`，debug 构建只显示提交号和 `debug`，不检查未提交的修改，`--ssh` 仍按文件内容比较；以下适用于 release 构建）：
 
 1. 干净的提交上构建：`dcl --version` 显示提交号。改动 `crates/` 后重新构建显示 `-dirty`；只改 `docs/` 不影响远程目录名。
 2. 用不同的 `CARGO_TARGET_DIR` 把同一提交构建两次：文件 SHA-256 可以不同，但第二个构建连接同一主机时直接使用已有副本，不再复制。

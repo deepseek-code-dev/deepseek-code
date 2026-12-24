@@ -6,11 +6,8 @@ fn main() {
     #[cfg(all(windows, target_env = "msvc"))]
     println!("cargo:rustc-link-arg-bins=/STACK:8388608");
     println!("cargo:rerun-if-changed=build.rs");
-    // Only release builds are named after their source: a debug build would have
-    // to start Git and compile this crate again after every edit.
-    let release = std::env::var("PROFILE").as_deref() == Ok("release");
     let version = std::env::var("CARGO_PKG_VERSION").unwrap();
-    match release.then(name_source).flatten() {
+    match name_source() {
         Some(commit) => println!("cargo:rustc-env=DCL_VERSION={version} ({commit})"),
         None => println!("cargo:rustc-env=DCL_VERSION={version}"),
     }
@@ -38,14 +35,19 @@ fn name_source() -> Option<String> {
         return None;
     }
     let commit = git(&["rev-parse", "--short=8", "HEAD"])?;
-    for path in SOURCES {
-        println!("cargo:rerun-if-changed=../../{path}");
-    }
     // The log of HEAD grows with every commit, checkout and reset.
     for name in ["HEAD", "logs/HEAD"] {
         if let Some(path) = git(&["rev-parse", "--path-format=absolute", "--git-path", name]) {
             println!("cargo:rerun-if-changed={path}");
         }
+    }
+    // Following every edit would compile this crate again each time, so a debug
+    // build only names the commit it started from.
+    if std::env::var("PROFILE").as_deref() != Ok("release") {
+        return Some(format!("{commit}, debug"));
+    }
+    for path in SOURCES {
+        println!("cargo:rerun-if-changed=../../{path}");
     }
     let status = [&["status", "--porcelain", "--"], &SOURCES[..]].concat();
     if git(&status).as_deref() != Some("") {
