@@ -47,7 +47,9 @@ pub(super) fn render(bytes: &[u8], extension: &str, input: &Value) -> Result<Val
     let text = std::str::from_utf8(bytes)?.trim_start_matches('\u{feff}');
     // Parser errors (especially TOML) may quote lines containing unrelated secrets.
     let root: Value = match extension {
-        "json" => serde_json::from_str(text)
+        "json" | "jsonc" => serde_json::from_str(text)
+            // tsconfig.json and editor settings allow comments.
+            .or_else(|_| serde_json::from_str(&plain_json(text)))
             .map_err(|e| anyhow!("Invalid JSON at {}:{}", e.line(), e.column()))?,
         "toml" => toml::from_str(text).map_err(|_| anyhow!("Invalid TOML"))?,
         "yaml" | "yml" => serde_yaml::from_str(text).map_err(|_| anyhow!("Invalid YAML"))?,
@@ -65,7 +67,7 @@ pub(super) fn render(bytes: &[u8], extension: &str, input: &Value) -> Result<Val
                 element(root, 0)?,
             )]))
         }
-        _ => bail!("select supports .json, .toml, .yaml, .yml and .xml files"),
+        _ => bail!("select supports .json, .jsonc, .toml, .yaml, .yml and .xml files"),
     };
     let mut values = Map::new();
     let mut missing = Vec::new();
@@ -109,6 +111,57 @@ pub(super) fn render(bytes: &[u8], extension: &str, input: &Value) -> Result<Val
     Ok(json!({"content":content}))
 }
 
+/// Replaces comments and trailing commas with spaces, so positions stay right.
+fn plain_json(text: &str) -> String {
+    let mut out = text.as_bytes().to_vec();
+    let mut comma = None;
+    // The last byte that is neither space nor comment.
+    let mut last = b'[';
+    let mut at = 0;
+    while at < out.len() {
+        let end = match (out[at], out.get(at + 1)) {
+            (b'"', _) => {
+                let mut end = at + 1;
+                while end < out.len() && out[end] != b'"' {
+                    end += if out[end] == b'\\' { 2 } else { 1 };
+                }
+                comma = None;
+                last = b'"';
+                at = end + 1;
+                continue;
+            }
+            (b'/', Some(b'/')) => {
+                text[at..].find(['\n', '\r']).map_or(out.len(), |length| at + length)
+            }
+            (b'/', Some(b'*')) => match text[at + 2..].find("*/") {
+                Some(length) => at + length + 4,
+                None => return text.to_owned(),
+            },
+            (byte, _) => {
+                match byte {
+                    // Only after a value: `[,]` stays an error.
+                    b',' => comma = (!matches!(last, b'[' | b'{' | b',')).then_some(at),
+                    b']' | b'}' => {
+                        if let Some(comma) = comma.take() {
+                            out[comma] = b' ';
+                        }
+                    }
+                    _ if byte.is_ascii_whitespace() => {}
+                    _ => comma = None,
+                }
+                if !byte.is_ascii_whitespace() {
+                    last = byte;
+                }
+                at += 1;
+                continue;
+            }
+        };
+        out[at..end].iter_mut().filter(|byte| !matches!(byte, b'\n' | b'\r')).for_each(|byte| *byte = b' ');
+        at = end;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
+}
+
 fn collapse(value: &mut Value) {
     match value {
         Value::Array(items) => items.iter_mut().for_each(collapse),
@@ -146,4 +199,24 @@ fn element(node: roxmltree::Node<'_, '_>, depth: usize) -> Result<Value> {
         fields.insert("#text".into(), Value::from(text.trim()));
     }
     Ok(Value::Object(fields))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_with_comments_and_trailing_commas_is_readable() {
+        let text = "{\n  // \u{4e2d} \"x\": 1,\n  \"url\": \"http://a/*b*/,]\\\"//\", /* c, */\n  \"list\": [1, 2, // last\n  ],\n}\n";
+        for extension in ["json", "jsonc"] {
+            let input = json!({"select":["url", "list"]});
+            let out = render(text.as_bytes(), extension, &input).unwrap();
+            let out: Value = serde_json::from_str(out["content"].as_str().unwrap()).unwrap();
+            assert_eq!(out["values"], json!({"url":"http://a/*b*/,]\"//","list":[1, 2]}));
+        }
+        for (bad, position) in [("{\n// x\n\"a\" 1}", "3:5"), ("[,]", "1:"), ("{} /* x", "1:"), ("[1,,]", "1:"), ("\"a\\", "1:")] {
+            let error = render(bad.as_bytes(), "json", &json!({"select":["a"]})).unwrap_err();
+            assert!(error.to_string().contains(position), "{bad}: {error}");
+        }
+    }
 }

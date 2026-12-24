@@ -16,11 +16,12 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 pub mod agent;
 mod client;
+mod compact;
 mod context;
 pub mod mcp;
 pub(crate) mod protocol;
 
-pub(crate) use client::call;
+pub(crate) use client::{call, call_shell};
 pub(crate) use client::shell;
 pub use client::{browse, copy_plan, copy_progress, prepare, CopyPlan, unknown_host_key, user_command, view, Folder};
 pub use context::{refresh, refresh_files};

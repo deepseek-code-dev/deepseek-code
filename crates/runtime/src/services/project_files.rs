@@ -121,7 +121,7 @@ pub async fn attach(workspace: &Path, mentions: Vec<String>, limit: usize) -> Ve
         return attach_here(workspace, &mentions, limit);
     };
     let work = crate::remote_project::protocol::Work::Mentions { paths: mentions, limit };
-    match crate::remote_project::call(&project, None, work, None).await {
+    match crate::remote_project::call(&project, None, work).await {
         Ok(Value::Array(texts)) => {
             texts.iter().filter_map(|text| text.as_str().map(str::to_owned)).collect()
         }

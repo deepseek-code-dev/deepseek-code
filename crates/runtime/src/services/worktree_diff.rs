@@ -50,7 +50,7 @@ async fn git(workspace: &Path, args: &[&str]) -> Result<(bool, String)> {
 pub async fn snapshot(workspace: &Path, staged: bool) -> Result<String> {
     if let Some(project) = crate::remote_project::Project::of(workspace) {
         let work = crate::remote_project::protocol::Work::Diff { staged };
-        let diff = crate::remote_project::call(&project, None, work, None).await?;
+        let diff = crate::remote_project::call(&project, None, work).await?;
         return Ok(diff.as_str().unwrap_or_default().to_owned());
     }
     ensure!(

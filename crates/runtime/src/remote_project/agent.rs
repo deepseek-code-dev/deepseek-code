@@ -2,6 +2,7 @@
 //! detached agent process, so a dropped connection stops neither the agent nor
 //! the commands it runs. The agent serves every local dcl of this user through
 //! a private socket and ends by itself when it has had nothing to do.
+use super::compact::{self, Streamed};
 use super::protocol::{Call, Event, Request, Work, READY};
 use crate::native_engine::tool_loop::RemoteSession;
 use anyhow::{Context, Result};
@@ -198,6 +199,8 @@ struct Running {
     /// Bytes of each stream the client has confirmed or been sent.
     sent: Arc<[AtomicU64; 2]>,
     task: tokio::task::AbortHandle,
+    /// What was sent of each stream, when the client takes compact results.
+    streamed: Option<Arc<Mutex<[Streamed; 2]>>>,
     result: Option<Result<Value, String>>,
 }
 
@@ -356,7 +359,8 @@ impl Agent {
                 // Confirmed also for an unknown call. If the queue is full, the
                 // client asks again on its next connection.
                 let frames = registry.clients.get(client).and_then(|c| c.connection.as_ref());
-                let event = Event::Done { id, result: Err("Stopped".to_owned()) };
+                let event =
+                    Event::Done { id, result: Err("Stopped".to_owned()), omitted: Default::default() };
                 if let (Some((_, frames)), Ok(frame)) = (frames, serde_json::to_string(&event)) {
                     let _ = frames.try_send(frame);
                 }
@@ -378,10 +382,12 @@ impl Agent {
                 let sent = Arc::new(call.received.map(AtomicU64::new));
                 // The task cannot finish before it is registered: its result
                 // needs the lock held here.
-                let task = tokio::spawn(self.clone().run(*call, sent.clone())).abort_handle();
+                let streamed = call.compact.then(Arc::default);
+                let task = tokio::spawn(self.clone().run(*call, sent.clone(), streamed.clone()))
+                    .abort_handle();
                 registry.calls.insert(
                     id,
-                    Running { client: client.to_owned(), sent, task, result: None },
+                    Running { client: client.to_owned(), sent, task, streamed, result: None },
                 );
             }
         }
@@ -397,9 +403,16 @@ impl Agent {
         let Some(frames) = self.connection(id) else {
             return;
         };
-        let result = lock(&self.registry).calls.get(id).and_then(|call| call.result.clone());
-        if let Some(result) = result {
-            let event = Event::Done { id: id.to_owned(), result };
+        let result = lock(&self.registry).calls.get(id).and_then(|call| {
+            // A client that connected again has set `sent` to what it has.
+            let sent = [0, 1].map(|stream: usize| call.sent[stream].load(Ordering::Acquire));
+            Some((call.result.clone()?, call.streamed.clone(), sent))
+        });
+        if let Some((mut result, streamed, sent)) = result {
+            let omitted = streamed
+                .map(|streamed| compact::pack(&mut result, &lock(&streamed), sent))
+                .unwrap_or_default();
+            let event = Event::Done { id: id.to_owned(), result, omitted };
             if let Ok(frame) = serde_json::to_string(&event) {
                 // A failed send is repeated when the client connects again.
                 let _ = frames.send(frame).await;
@@ -407,10 +420,17 @@ impl Agent {
         }
     }
 
-    async fn run(self: Arc<Self>, call: Call, sent: Arc<[AtomicU64; 2]>) {
+    async fn run(
+        self: Arc<Self>,
+        mut call: Call,
+        sent: Arc<[AtomicU64; 2]>,
+        streamed: Option<Arc<Mutex<[Streamed; 2]>>>,
+    ) {
         let id = call.id.clone();
-        let result = Box::pin(self.execute(call, sent))
+        let known = std::mem::take(&mut call.known);
+        let result = Box::pin(self.execute(call, sent, streamed))
             .await
+            .map(|value| if known.is_empty() { value } else { compact::omit_known(value, &known) })
             .map_err(|error| error.to_string());
         if let Some(running) = lock(&self.registry).calls.get_mut(&id) {
             running.result = Some(result);
@@ -418,7 +438,12 @@ impl Agent {
         self.deliver(&id).await;
     }
 
-    async fn execute(self: &Arc<Self>, call: Call, sent: Arc<[AtomicU64; 2]>) -> Result<Value> {
+    async fn execute(
+        self: &Arc<Self>,
+        call: Call,
+        sent: Arc<[AtomicU64; 2]>,
+        streamed: Option<Arc<Mutex<[Streamed; 2]>>>,
+    ) -> Result<Value> {
         let root = Path::new(&call.root)
             .canonicalize()
             .with_context(|| format!("The remote folder {} is not available", call.root))?;
@@ -460,18 +485,29 @@ impl Agent {
                         let agent = self.clone();
                         let id = call.id.clone();
                         Arc::new(move |stream, at, data: &[u8]| {
+                            let text = streamed
+                                .as_ref()
+                                .and_then(|_| std::str::from_utf8(data).ok())
+                                .map(str::to_owned);
                             let event = Event::Output {
                                 id: id.clone(),
                                 stream,
                                 at,
-                                data: base64::engine::general_purpose::STANDARD.encode(data),
+                                text: text.is_some(),
+                                data: text.unwrap_or_else(|| {
+                                    base64::engine::general_purpose::STANDARD.encode(data)
+                                }),
                             };
                             let Ok(frame) = serde_json::to_string(&event) else {
                                 return false;
                             };
-                            agent
+                            let sent = agent
                                 .connection(&id)
-                                .is_some_and(|frames| frames.try_send(frame).is_ok())
+                                .is_some_and(|frames| frames.try_send(frame).is_ok());
+                            if let Some(streamed) = streamed.as_ref().filter(|_| sent) {
+                                lock(streamed)[stream].add(at, data);
+                            }
+                            sent
                         })
                     },
                 };
