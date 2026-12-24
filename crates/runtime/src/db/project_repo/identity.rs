@@ -242,6 +242,19 @@ pub(super) fn bind_primary(conn: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Binds a project to its directory again after both moved together. The marker
+/// must still name the project.
+pub(crate) fn rebind_moved(conn: &Connection, id: &str) -> Result<()> {
+    let project = get_project(conn, id)?.context("Project not found")?;
+    if stored(conn, id)?.is_none() {
+        return Ok(());
+    }
+    let path = project.workspace_path.context("Missing project root")?;
+    let marker = read(&SafeDir::root(Path::new(&path))?)?;
+    ensure!(marker.as_deref() == Some(id), "Project identity file changed");
+    bind_primary(conn, id)
+}
+
 pub(crate) fn verify_primary(conn: &Connection, project: &ProjectRow) -> Result<()> {
     let Some(saved) = stored(conn, &project.id)? else {
         return Ok(());

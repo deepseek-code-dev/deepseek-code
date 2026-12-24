@@ -15,6 +15,7 @@ pub(crate) use compaction::CompactionToolResult;
 pub(crate) use compaction::CompactionWindow;
 mod directory;
 pub mod diagnostics;
+mod container;
 mod conversations;
 mod conversation_edit;
 mod delete_message;

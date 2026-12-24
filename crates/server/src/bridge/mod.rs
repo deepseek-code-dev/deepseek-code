@@ -230,7 +230,14 @@ pub struct BridgeServer {
 impl BridgeServer {
     pub fn open_mobile(data_dir: PathBuf) -> Result<Self> {
         let paths = deepseek_code_core::runtime::RuntimePaths::new(data_dir.clone())?;
-        Ok(Self::new(data_dir, paths.open_database()?))
+        let stores = paths.open_database()?;
+        #[cfg(target_os = "ios")]
+        if let Some(home) = std::env::var_os("HOME") {
+            if let Err(error) = stores.follow_container(std::path::Path::new(&home)) {
+                tracing::error!(module = "Bridge", "Cannot update project folders: {error:#}");
+            }
+        }
+        Ok(Self::new(data_dir, stores))
     }
 
     pub fn new(data_dir: PathBuf, db_manager: Arc<Stores>) -> Self {
