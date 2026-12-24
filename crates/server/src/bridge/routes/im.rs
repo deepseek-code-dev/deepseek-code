@@ -14,6 +14,7 @@ use tokio::time::Duration;
 use tracing;
 
 use super::super::{AppState, set_sse_content_type};
+use deepseek_code_im::channels::BUILTIN_CHANNELS;
 
 #[derive(Deserialize)]
 struct ImSendRequest {
@@ -319,8 +320,36 @@ async fn im_status_stream_handler(
 // ---- Unified `deepseek-code-im` channel & QR login routes ----
 
 async fn im_channels_list(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let channels = state.im_runtime.hub.list_statuses().await;
-    Json(json!({ "channels": channels }))
+    let store = state.im_runtime.hub.state().clone();
+    // Accounts added by `dcl im login` since the start belong in the list too.
+    if let Err(error) = store.sync_accounts_from_disk().await {
+        tracing::warn!(module = "IM_Runtime", %error, "Could not read new accounts");
+    }
+    let mut statuses = state.im_runtime.hub.list_statuses().await;
+    let order = |id: &str| BUILTIN_CHANNELS.iter().position(|known| *known == id).unwrap_or(usize::MAX);
+    statuses.sort_by_key(|status| order(&status.channel_id));
+    let mut channels = Vec::with_capacity(statuses.len());
+    for status in statuses {
+        // Names only: the records also hold credentials.
+        let accounts: Vec<_> = store.list_channel_accounts(&status.channel_id).await.into_iter()
+            .map(|account| json!({ "account_id": account.account_id, "display_name": account.display_name }))
+            .collect();
+        let mut channel = json!(status);
+        channel["accounts"] = json!(accounts);
+        channels.push(channel);
+    }
+    let service_running = store.path().parent().is_some_and(service_running);
+    Json(json!({ "channels": channels, "service_running": service_running }))
+}
+
+/// Whether `dcl im run` serves the same accounts in another process. It removes
+/// its record when it ends; after a crash the process is gone as well.
+fn service_running(im_dir: &std::path::Path) -> bool {
+    let pid = std::fs::read(im_dir.join("daemon.json")).ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|record| record["pid"].as_u64())
+        .and_then(|pid| u32::try_from(pid).ok());
+    pid.is_some_and(|pid| !deepseek_code_core::services::session_worker::process_exited(pid))
 }
 
 async fn im_channel_start(
@@ -490,4 +519,22 @@ pub fn routes() -> Router<AppState> {
         .route("/api/im/permissions", get(im_permissions_handler))
         .route("/api/im/logs", get(im_logs_handler))
         .route("/api/im/status/stream", get(im_status_stream_handler))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::service_running;
+
+    #[test]
+    fn the_background_service_counts_only_while_its_process_lives() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!service_running(dir.path()));
+        let record = dir.path().join("daemon.json");
+        std::fs::write(&record, format!(r#"{{"pid":{}}}"#, std::process::id())).unwrap();
+        assert!(service_running(dir.path()));
+        std::fs::write(&record, r#"{"pid":2147483646}"#).unwrap();
+        assert!(!service_running(dir.path()));
+        std::fs::write(&record, "broken").unwrap();
+        assert!(!service_running(dir.path()));
+    }
 }

@@ -2,10 +2,12 @@ import { fireEvent, render, screen, within } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
 import { useUIStore } from '../stores/useUIStore';
 import { bridgeAPI, imAPI } from '../utils/tauriAPI';
+import { listImChannels } from '../api/im';
 import IMIntegrationPanel from './IMIntegrationPanel';
 
 vi.mock('../api', () => ({ detectBridgePort: vi.fn().mockResolvedValue(30085) }));
 vi.mock('../api/im', () => ({
+  listImChannels: vi.fn().mockResolvedValue({ channels: [] }),
   startImChannelLogin: vi.fn(), getImChannelLoginStatus: vi.fn(),
   cancelImChannelLogin: vi.fn(), disconnectImChannel: vi.fn(),
 }));
@@ -102,4 +104,22 @@ it('opens webhook setup instead of submitting unsupported credentials and report
   fireEvent.change(feishu.getByLabelText('Webhook URL'), { target: { value: 'https://example.invalid/hook' } });
   fireEvent.click(feishu.getByRole('button', { name: 'Connect' }));
   expect(await screen.findByRole('alert')).toHaveTextContent('Could not connect to Feishu');
+});
+
+it('lists every real channel with its account and state', async () => {
+  useUIStore.getState().setLanguage('en');
+  const channel = (channel_id: string, display_name: string, extra = {}) => ({ channel_id, display_name, connected: false, state: { state: 'disconnected' }, accounts: [], ...extra }) as any;
+  vi.mocked(listImChannels).mockResolvedValueOnce({ service_running: true, channels: [
+    channel('feishu', 'Feishu CN', { connected: true, accounts: [{ account_id: 'a1', display_name: 'Bot' }] }),
+    channel('slack', 'Slack', { accounts: [{ account_id: 'a2' }] }),
+    channel('qq', 'QQ'),
+    channel('lark', 'Lark', { state: { state: 'token_expired', account_id: 'a3', message: 'sign in again' } }),
+  ] });
+  render(<IMIntegrationPanel onClose={vi.fn()} />);
+  const list = within(await screen.findByRole('region', { name: 'Channels' }));
+  expect(await list.findByText('Connected as Bot')).toBeInTheDocument();
+  expect(list.getByText('a2 (Account saved, not connected in this app)')).toBeInTheDocument();
+  expect(list.getByText(/dcl im login qq/)).toBeInTheDocument();
+  expect(list.getByText(/sign in again/)).toBeInTheDocument();
+  expect(list.getByText(/dcl im run/)).toBeInTheDocument();
 });

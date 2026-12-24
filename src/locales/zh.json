@@ -1189,7 +1189,14 @@
     "reasonType": "metadata.type 只能是 user、feedback、project 或 reference",
     "reasonCredential": "内容看起来包含凭据，记忆里不能保存凭据",
     "reasonTooLarge": "单条记忆最大 64 KiB",
-    "reasonDescription": "description 最长 512 字节"
+    "reasonDescription": "description 最长 512 字节",
+    "sharedTab": "共享记忆",
+    "sharedHint": "所有项目共用这些记忆。这里只能查看，如需修改请在对话中提出。",
+    "profile": "关于你",
+    "global": "所有项目",
+    "deploy": "部署",
+    "off": "已在设置中关闭",
+    "chooseProject": "选择项目"
   },
   "codeWorkspace": {
     "title": "代码",
@@ -3188,7 +3195,13 @@
       "approve": "无法批准{platform}配对请求。请检查待审核请求后重试。",
       "reject": "无法拒绝{platform}配对请求。请检查待审核请求后重试。",
       "withDetail": "{message} 详情：{detail}"
-    }
+    },
+    "channels": "渠道",
+    "saved": "账号已保存，未在本应用中连接",
+    "notSetUp": "尚未设置。请在终端运行 {command}。",
+    "service": "后台服务（{command}）正在使用这些账号运行。",
+    "webhooks": "Webhook 设置",
+    "channelsFailed": "无法加载渠道：{message}"
   },
   "legacyAgent": {
     "title": "导入旧 CLI Agent 文件",
@@ -3207,5 +3220,32 @@
     "origin": "旧名称：{name} · 用途：{purpose}",
     "runtime": "旧模型：{model} · 旧目录：{directory}",
     "backup": "备份：{path}"
+  },
+  "slashMenu": {
+    "label": "斜杠命令",
+    "commands": "命令",
+    "skills": "技能",
+    "command": {
+      "help": "显示可用命令",
+      "model": "查看或切换模型",
+      "cost": "查看 token 用量",
+      "compact": "压缩对话",
+      "clear": "清空对话",
+      "rewind": "回到之前的消息",
+      "branch": "从当前对话创建分支",
+      "stats": "查看用量统计",
+      "usage": "查看详细 token 用量",
+      "theme": "切换主题",
+      "config": "查看配置",
+      "skills": "列出可用技能",
+      "tasks": "查看进行中的任务",
+      "doctor": "运行系统诊断",
+      "resume": "恢复上次对话",
+      "plan": "开启或关闭计划模式",
+      "mcp": "管理 MCP 服务器",
+      "worktree": "管理 Git 工作树",
+      "search": "搜索网页",
+      "export": "将对话导出为 Markdown"
+    }
   }
 }

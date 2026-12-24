@@ -24,7 +24,7 @@ import { useStreamingStore } from '../stores/useStreamingStore';
 import { useUIStore } from '../stores/useUIStore';
 import { useAuthStore } from '../stores/useAuthStore';
 import { useProjectStore } from '../stores/useProjectStore';
-import { mergeSkillMenu } from '../features/plus-menu/skillMenu';
+import { mergeSkillMenu, type MenuSkill } from '../features/plus-menu/skillMenu';
 import { useToolStore } from '../stores/useToolStore';
 import MarkdownRenderer from './MarkdownRenderer';
 import ModelSelector, { SelectableModel } from './ModelSelector';
@@ -47,6 +47,7 @@ import { useLastCodeProject } from '../features/project/useLastCodeProject';
 import MessageList, { draftsStore } from '../features/message-list/MessageList';
 import { handleSlashCommand, SLASH_COMMANDS } from '../features/slash-commands/registry';
 import SlashCommandSuggestions from '../features/slash-commands/SlashCommandSuggestions';
+import { useSlashMenu, type SlashItem } from '../features/slash-commands/useSlashMenu';
 import { createReconnectSystemCallback, createStreamCallbacks } from '../features/streaming/createStreamCallbacks';
 import { nextResourceAlertToast, type ResourceAlertToast } from '../features/streaming/resourceAlert';
 import { useStreamSession } from '../features/streaming/useStreamSession';
@@ -166,8 +167,6 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
     showGithubModal, setShowGithubModal,
     showCompactDialog, setShowCompactDialog,
     showMcpPanel, setShowMcpPanel,
-    showSlashPalette, setShowSlashPalette,
-    slashPaletteInput, setSlashPaletteInput,
   } = useUIStore();
   const {
     user, setUser,
@@ -484,13 +483,19 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
     const timer = setTimeout(() => setResourceAlertToast(null), 8000);
     return () => clearTimeout(timer);
   }, [resourceAlertToast?.id]);
-  const [slashCommandFilter, setSlashCommandFilter] = useState<string | null>(null);
   const slashCommandAnchorRef = useRef<HTMLDivElement>(null);
   const slashCommandBoundaryRef = useRef<HTMLDivElement>(null);
 
-  const filteredCommands = slashCommandFilter !== null
-    ? SLASH_COMMANDS.filter(c => c.name.startsWith(slashCommandFilter))
-    : [];
+  const pickSlashItem = (item: SlashItem) => {
+    if (item.skill) setSelectedSkill({ name: item.skill.name, slug: item.skill.slug, description: item.skill.description });
+    setInputText(`${item.name} `);
+    inputRef.current?.focus();
+  };
+  const slashCommands = useMemo(() => SLASH_COMMANDS.map(({ name }) => ({ name, description: t(`slashMenu.command.${name.slice(1)}`) })), [t]);
+  const slashMenu = useSlashMenu(inputText, slashCommands, enabledSkills as MenuSkill[], pickSlashItem);
+  const slashSuggestions = (anchorRef: React.RefObject<HTMLDivElement | null>) => slashMenu.items.length > 0 && <SlashCommandSuggestions
+    anchorRef={anchorRef} boundaryRef={slashCommandBoundaryRef} items={slashMenu.items} index={slashMenu.index}
+    onHover={slashMenu.setSelected} onSelect={pickSlashItem} />;
 
   const [showH5Panel, setShowH5Panel] = useState(false);
   const [showTerminalPanel, setShowTerminalPanel] = useState(false);
@@ -558,17 +563,21 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
     return () => observer.disconnect();
   }, [activeId, messages.length]);
 
-  // Load enabled skills and core slash skills for the plus menu
+  // Load enabled skills and core slash skills for the plus menu and the "/" menu
+  const typingSlash = /^\/[\w-]*$/.test(inputText);
   useEffect(() => {
-    if (!showPlusMenu) { setShowSkillsSubmenu(false); setShowProjectsSubmenu(false); return; }
-    const loadSkills = async () => {
-      const [manager, commands] = await Promise.allSettled([getSkills(), listSkillCommands()]);
-      setEnabledSkills(mergeSkillMenu(
+    if (!showPlusMenu && !typingSlash) return;
+    let cancelled = false;
+    void Promise.allSettled([getSkills(), listSkillCommands()]).then(([manager, commands]) => {
+      if (!cancelled) setEnabledSkills(mergeSkillMenu(
         manager.status === 'fulfilled' ? manager.value : {},
         commands.status === 'fulfilled' ? commands.value : {},
       ));
-    };
-    loadSkills().catch(() => {});
+    });
+    return () => { cancelled = true; };
+  }, [showPlusMenu, typingSlash]);
+  useEffect(() => {
+    if (!showPlusMenu) { setShowSkillsSubmenu(false); setShowProjectsSubmenu(false); return; }
     getProjects().then((data: Project[]) => {
       setProjectList((data || []).filter(p => !p.is_archived));
     }).catch(() => {});
@@ -1964,7 +1973,6 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
   const suggestions = (
     <PromptSuggestionsPanel key={isCodeMode ? 'code' : 'home'} mode={isCodeMode ? 'code' : 'home'} onSelectPrompt={(prompt) => {
       setInputText(prompt);
-      setSlashCommandFilter(null);
       inputRef.current?.focus();
     }} />
   );
@@ -1990,18 +1998,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
             <ProjectWorkspaceBar projectId={pendingProjectId} onSelect={handleAttachToProject} disabled={loading || modeChanging}>
               {isCodeMode && pendingProjectId && <SessionGitSettings key={`${pendingProjectId}:${resetKey}`} projectId={pendingProjectId} disabled={loading || modeChanging} initialSelection={sessionGit} onChange={setSessionGit} />}
             </ProjectWorkspaceBar>
-            {filteredCommands.length > 0 && (
-              <SlashCommandSuggestions
-                anchorRef={slashCommandAnchorRef}
-                boundaryRef={slashCommandBoundaryRef}
-                commands={filteredCommands}
-                onSelect={command => {
-                  setInputText(command + ' ');
-                  setSlashCommandFilter(null);
-                  inputRef.current?.focus();
-                }}
-              />
-            )}
+            {slashSuggestions(slashCommandAnchorRef)}
             <input
               type="file"
               ref={fileInputRef}
@@ -2039,8 +2036,6 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
                     onChange={(e) => {
                       const val = e.target.value;
                       setInputText(val);
-                      const slashMatch = val.match(/^(\/[a-zA-Z0-9_-]*)$/);
-                      setSlashCommandFilter(slashMatch ? slashMatch[1].toLowerCase() : null);
                       e.target.style.height = 'auto';
                       e.target.style.height = Math.min(e.target.scrollHeight, 300) + 'px';
                       e.target.style.overflowY = e.target.scrollHeight > 300 ? 'auto' : 'hidden';
@@ -2057,7 +2052,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
                           return;
                         }
                       }
-                      handleKeyDown(e);
+                      if (!slashMenu.handleKey(e)) handleKeyDown(e);
                     }}
                     onPaste={handlePaste}
                   />
@@ -2223,6 +2218,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
                   e.target.value = '';
                 }}
               />
+              {slashSuggestions(composerRef)}
               {activeId && <QueueDock key={activeId} session={activeId} executing={loading} />}
               <div
                 className="chat-composer border flex flex-col font-sans"
@@ -2261,13 +2257,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
                           return;
                         }
                       }
-                      if (e.key === '/' && inputText === '' && !showSlashPalette) {
-                        e.preventDefault();
-                        setShowSlashPalette(true);
-                        setSlashPaletteInput('/');
-                        return;
-                      }
-                      handleKeyDown(e);
+                      if (!slashMenu.handleKey(e)) handleKeyDown(e);
                     }}
                     onPaste={handlePaste}
                   />
@@ -2514,12 +2504,6 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
         setShowH5Panel={setShowH5Panel}
         showTerminalPanel={showTerminalPanel && subprocess}
         setShowTerminalPanel={setShowTerminalPanel}
-        showSlashPalette={showSlashPalette}
-        setShowSlashPalette={setShowSlashPalette}
-        slashPaletteInput={slashPaletteInput}
-        setSlashPaletteInput={setSlashPaletteInput}
-        setInputText={setInputText}
-        inputRef={inputRef}
         activeId={activeId}
       />
     </div>

@@ -114,6 +114,38 @@ pub(crate) fn resident_index(root: &Path, directory: &Path) -> Result<Option<(Ve
     scoped_directory(root, directory, true)?.index_prefix(IndexLimits::default().bytes + 1)
 }
 
+/// Entries of a folder shared by all projects, for display. The index is
+/// listed only where nothing else holds its text.
+pub(crate) fn shared_entries(root: &Path, directory: &Path) -> Result<Vec<serde_json::Value>> {
+    let dir = match scoped_directory(root, directory, true) {
+        Err(MemoryFileError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        other => other?,
+    };
+    let mut names = dir.list()?;
+    names.sort();
+    let mut entries = Vec::new();
+    for name in names.iter().filter(|name| valid_filename(name)) {
+        let Some(bytes) = dir.read(name, MAX_FILE_BYTES)? else {
+            continue;
+        };
+        let content = String::from_utf8_lossy(&bytes);
+        // A file that does not follow the format is still shown, by its filename.
+        entries.push(match MemoryDocument::parse(&bytes) {
+            Ok(document) => serde_json::json!({"id":name,"name":document.name,"description":document.description,"content":content}),
+            Err(_) => serde_json::json!({"id":name,"name":name,"description":"","content":content}),
+        });
+    }
+    if entries.is_empty() {
+        if let Some((bytes, _)) = dir.index_prefix(MAX_FILE_BYTES)? {
+            let content = String::from_utf8_lossy(&bytes);
+            if !content.trim().is_empty() {
+                entries.push(serde_json::json!({"id":"MEMORY.md","name":"MEMORY.md","description":"","content":content}));
+            }
+        }
+    }
+    Ok(entries)
+}
+
 /// Read only explicitly indexed short project notes, never scan the directory.
 pub(crate) fn pinned_project_notes(root: &Path, directory: &Path, excerpt: &str) -> String {
     let mut notes = String::new();

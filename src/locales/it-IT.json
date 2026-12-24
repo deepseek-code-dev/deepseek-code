@@ -1189,7 +1189,14 @@
     "reasonType": "metadata.type deve essere user, feedback, project o reference",
     "reasonCredential": "sembra che contenga una credenziale, che i ricordi non devono conservare",
     "reasonTooLarge": "una memoria può essere al massimo 64 KiB",
-    "reasonDescription": "la descrizione può essere lunga al massimo 512 byte"
+    "reasonDescription": "la descrizione può essere lunga al massimo 512 byte",
+    "sharedTab": "Memorie condivise",
+    "sharedHint": "Tutti i progetti condividono queste memorie. Qui sono in sola lettura; chiedi le modifiche in una conversazione.",
+    "profile": "Informazioni su di te",
+    "global": "Tutti i progetti",
+    "deploy": "Distribuzione",
+    "off": "Disattivato nelle impostazioni",
+    "chooseProject": "Scegli un progetto"
   },
   "codeWorkspace": {
     "title": "Codice",
@@ -3188,7 +3195,13 @@
       "approve": "Impossibile approvare la richiesta di accoppiamento {platform}. Controlla le richieste in sospeso e riprova.",
       "reject": "Impossibile rifiutare la richiesta di accoppiamento {platform}. Controlla le richieste in sospeso e riprova.",
       "withDetail": "{message} Dettagli: {detail}"
-    }
+    },
+    "channels": "Canali",
+    "saved": "Account salvato, non connesso in questa app",
+    "notSetUp": "Non configurato. Esegui {command} in un terminale.",
+    "service": "Il servizio in background ({command}) è in esecuzione con questi account.",
+    "webhooks": "Configurazione dei webhook",
+    "channelsFailed": "Impossibile caricare i canali: {message}"
   },
   "legacyAgent": {
     "title": "Importa un file dell'agente CLI legacy",
@@ -3207,5 +3220,32 @@
     "origin": "Nome precedente: {name} · Scopo: {purpose}",
     "runtime": "Modello precedente: {model} · Directory precedente: {directory}",
     "backup": "Riserva: {path}"
+  },
+  "slashMenu": {
+    "label": "Comandi slash",
+    "commands": "Comandi",
+    "skills": "Competenze",
+    "command": {
+      "help": "Mostra i comandi disponibili",
+      "model": "Mostra o cambia il modello",
+      "cost": "Mostra l’utilizzo dei token",
+      "compact": "Compatta la conversazione",
+      "clear": "Cancella la conversazione",
+      "rewind": "Torna a un messaggio precedente",
+      "branch": "Crea un ramo della conversazione",
+      "stats": "Mostra le statistiche di utilizzo",
+      "usage": "Mostra l’utilizzo dettagliato dei token",
+      "theme": "Cambia tema",
+      "config": "Mostra la configurazione",
+      "skills": "Elenca le competenze disponibili",
+      "tasks": "Mostra le attività in corso",
+      "doctor": "Esegui la diagnostica di sistema",
+      "resume": "Riprendi l’ultima conversazione",
+      "plan": "Attiva o disattiva la modalità piano",
+      "mcp": "Gestisci i server MCP",
+      "worktree": "Gestisci i worktree Git",
+      "search": "Cerca sul Web",
+      "export": "Esporta la conversazione in Markdown"
+    }
   }
 }

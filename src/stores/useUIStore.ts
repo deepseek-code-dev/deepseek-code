@@ -16,9 +16,7 @@ interface UIState {
   showProjectsSubmenu: boolean;
   showGithubModal: boolean;
   showCompactDialog: boolean;
-  showSlashPalette: boolean;
   showTerminalPanel: boolean;
-  slashPaletteInput: string;
   inputHeight: number;
   isDragging: boolean;
   documentPanelWidth: number;
@@ -42,9 +40,7 @@ interface UIState {
   setShowProjectsSubmenu: (show: boolean | ((prev: boolean) => boolean)) => void;
   setShowGithubModal: (show: boolean) => void;
   setShowCompactDialog: (show: boolean) => void;
-  setShowSlashPalette: (show: boolean) => void;
   setShowTerminalPanel: (show: boolean) => void;
-  setSlashPaletteInput: (input: string) => void;
   setInputHeight: (height: number) => void;
   setIsDragging: (dragging: boolean) => void;
   setDocumentPanelWidth: (width: number) => void;
@@ -72,9 +68,7 @@ export const useUIStore = create<UIState>()(
     showProjectsSubmenu: false,
     showGithubModal: false,
     showCompactDialog: false,
-    showSlashPalette: false,
     showTerminalPanel: false,
-    slashPaletteInput: '',
     inputHeight: 0,
     isDragging: false,
     documentPanelWidth: 400,
@@ -106,9 +100,7 @@ export const useUIStore = create<UIState>()(
       })),
     setShowGithubModal: (showGithubModal) => set({ showGithubModal }),
     setShowCompactDialog: (showCompactDialog) => set({ showCompactDialog }),
-    setShowSlashPalette: (showSlashPalette) => set({ showSlashPalette }),
     setShowTerminalPanel: (showTerminalPanel) => set({ showTerminalPanel }),
-    setSlashPaletteInput: (slashPaletteInput) => set({ slashPaletteInput }),
     setInputHeight: (inputHeight) => set({ inputHeight }),
     setIsDragging: (isDragging) => set({ isDragging }),
     setDocumentPanelWidth: (documentPanelWidth) => set({ documentPanelWidth }),
@@ -130,8 +122,6 @@ export function useSidebarCollapsed() { return useUIStore(s => s.sidebarCollapse
 export function useShowAgentPanel() { return useUIStore(s => s.showAgentPanel); }
 export function useShowMcpPanel() { return useUIStore(s => s.showMcpPanel); }
 export function useShowTerminalPanel() { return useUIStore(s => s.showTerminalPanel); }
-export function useShowSlashPalette() { return useUIStore(s => s.showSlashPalette); }
-export function useSlashPaletteInput() { return useUIStore(s => s.slashPaletteInput); }
 export function useZoomLevel() { return useUIStore(s => s.zoomLevel); }
 export function useDocumentPanelWidth() { return useUIStore(s => s.documentPanelWidth); }
 export function useTerminalPanelHeight() { return useUIStore(s => s.terminalPanelHeight); }

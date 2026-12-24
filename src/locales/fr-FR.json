@@ -1189,7 +1189,14 @@
     "reasonType": "metadata.type doit être user, feedback, project ou reference",
     "reasonCredential": "on dirait qu'il contient un identifiant que les mémoires ne doivent pas stocker",
     "reasonTooLarge": "une mémoire ne peut pas dépasser 64 KiB",
-    "reasonDescription": "la description peut faire au maximum 512 octets"
+    "reasonDescription": "la description peut faire au maximum 512 octets",
+    "sharedTab": "Mémoires partagées",
+    "sharedHint": "Tous les projets partagent ces mémoires. Elles sont en lecture seule ici ; demandez une modification dans une conversation.",
+    "profile": "À propos de vous",
+    "global": "Tous les projets",
+    "deploy": "Déploiement",
+    "off": "Désactivé dans les paramètres",
+    "chooseProject": "Choisir un projet"
   },
   "codeWorkspace": {
     "title": "Code",
@@ -3188,7 +3195,13 @@
       "approve": "Impossible d'approuver la demande d'association {platform}. Vérifiez les demandes en attente et réessayez.",
       "reject": "Impossible de rejeter la demande d'association {platform}. Vérifiez les demandes en attente et réessayez.",
       "withDetail": "{message} Détails : {detail}"
-    }
+    },
+    "channels": "Canaux",
+    "saved": "Compte enregistré, non connecté dans cette application",
+    "notSetUp": "Non configuré. Exécutez {command} dans un terminal.",
+    "service": "Le service en arrière-plan ({command}) fonctionne avec ces comptes.",
+    "webhooks": "Configuration des webhooks",
+    "channelsFailed": "Impossible de charger les canaux : {message}"
   },
   "legacyAgent": {
     "title": "Importer un ancien fichier d'agent CLI",
@@ -3207,5 +3220,32 @@
     "origin": "Nom hérité : {name} · Objectif : {purpose}",
     "runtime": "Modèle hérité : {model} · Répertoire hérité : {directory}",
     "backup": "Sauvegarde : {path}"
+  },
+  "slashMenu": {
+    "label": "Commandes slash",
+    "commands": "Commandes",
+    "skills": "Compétences",
+    "command": {
+      "help": "Afficher les commandes disponibles",
+      "model": "Afficher ou changer le modèle",
+      "cost": "Afficher l’utilisation de tokens",
+      "compact": "Compacter la conversation",
+      "clear": "Effacer la conversation",
+      "rewind": "Revenir à un message précédent",
+      "branch": "Créer une branche de la conversation",
+      "stats": "Afficher les statistiques d’utilisation",
+      "usage": "Afficher l’utilisation détaillée de tokens",
+      "theme": "Changer de thème",
+      "config": "Afficher la configuration",
+      "skills": "Lister les compétences disponibles",
+      "tasks": "Afficher les tâches en cours",
+      "doctor": "Lancer un diagnostic du système",
+      "resume": "Reprendre la dernière conversation",
+      "plan": "Activer ou désactiver le mode plan",
+      "mcp": "Gérer les serveurs MCP",
+      "worktree": "Gérer les worktrees Git",
+      "search": "Rechercher sur le Web",
+      "export": "Exporter la conversation en Markdown"
+    }
   }
 }

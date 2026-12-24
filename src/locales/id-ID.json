@@ -1189,7 +1189,14 @@
     "reasonType": "metadata.type harus user, feedback, project atau reference",
     "reasonCredential": "sepertinya itu berisi kredensial, yang tidak boleh disimpan oleh kenangan",
     "reasonTooLarge": "memori bisa maksimal 64 KiB",
-    "reasonDescription": "deskripsinya maksimal 512 byte"
+    "reasonDescription": "deskripsinya maksimal 512 byte",
+    "sharedTab": "Memori bersama",
+    "sharedHint": "Semua proyek berbagi memori ini. Di sini hanya dapat dilihat; minta perubahan dalam percakapan.",
+    "profile": "Tentang Anda",
+    "global": "Semua proyek",
+    "deploy": "Penerapan",
+    "off": "Dinonaktifkan di pengaturan",
+    "chooseProject": "Pilih proyek"
   },
   "codeWorkspace": {
     "title": "Kode",
@@ -3188,7 +3195,13 @@
       "approve": "Tidak dapat menyetujui permintaan penyandingan {platform}. Periksa permintaan yang tertunda dan coba lagi.",
       "reject": "Tidak dapat menolak permintaan penyandingan {platform}. Periksa permintaan yang tertunda dan coba lagi.",
       "withDetail": "{message} Detail: {detail}"
-    }
+    },
+    "channels": "Saluran",
+    "saved": "Akun tersimpan, tidak terhubung di aplikasi ini",
+    "notSetUp": "Belum disiapkan. Jalankan {command} di terminal.",
+    "service": "Layanan latar belakang ({command}) berjalan dengan akun ini.",
+    "webhooks": "Penyiapan webhook",
+    "channelsFailed": "Tidak dapat memuat saluran: {message}"
   },
   "legacyAgent": {
     "title": "Impor file agen CLI lama",
@@ -3207,5 +3220,32 @@
     "origin": "Nama warisan: {name} · Tujuan: {purpose}",
     "runtime": "Model lama: {model} · Direktori lama: {directory}",
     "backup": "Cadangan: {path}"
+  },
+  "slashMenu": {
+    "label": "Perintah garis miring",
+    "commands": "Perintah",
+    "skills": "Keahlian",
+    "command": {
+      "help": "Tampilkan perintah yang tersedia",
+      "model": "Lihat atau ganti model",
+      "cost": "Lihat penggunaan token",
+      "compact": "Ringkas percakapan",
+      "clear": "Bersihkan percakapan",
+      "rewind": "Kembali ke pesan sebelumnya",
+      "branch": "Buat cabang percakapan",
+      "stats": "Lihat statistik penggunaan",
+      "usage": "Lihat rincian penggunaan token",
+      "theme": "Ganti tema",
+      "config": "Lihat konfigurasi",
+      "skills": "Daftar keahlian yang tersedia",
+      "tasks": "Lihat tugas aktif",
+      "doctor": "Jalankan diagnostik sistem",
+      "resume": "Lanjutkan percakapan terakhir",
+      "plan": "Aktifkan atau nonaktifkan mode rencana",
+      "mcp": "Kelola server MCP",
+      "worktree": "Kelola worktree Git",
+      "search": "Cari di web",
+      "export": "Ekspor percakapan sebagai Markdown"
+    }
   }
 }

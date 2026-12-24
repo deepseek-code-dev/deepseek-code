@@ -1189,7 +1189,14 @@
     "reasonType": "metadata.type musi wynosić user, feedback, project lub reference",
     "reasonCredential": "wygląda na to, że zawiera dane uwierzytelniające, których pamięć nie może przechowywać",
     "reasonTooLarge": "pamięć może mieć maksymalnie 64 KiB",
-    "reasonDescription": "opis może mieć maksymalnie 512 bajtów"
+    "reasonDescription": "opis może mieć maksymalnie 512 bajtów",
+    "sharedTab": "Wspólna pamięć",
+    "sharedHint": "Wszystkie projekty korzystają z tej pamięci. Tutaj jest tylko do odczytu; o zmiany poproś w rozmowie.",
+    "profile": "O Tobie",
+    "global": "Wszystkie projekty",
+    "deploy": "Wdrożenia",
+    "off": "Wyłączone w ustawieniach",
+    "chooseProject": "Wybierz projekt"
   },
   "codeWorkspace": {
     "title": "Kod",
@@ -3188,7 +3195,13 @@
       "approve": "Nie można zatwierdzić żądania parowania {platform}. Sprawdź oczekujące żądania i spróbuj ponownie.",
       "reject": "Nie można odrzucić żądania parowania {platform}. Sprawdź oczekujące żądania i spróbuj ponownie.",
       "withDetail": "{message} Szczegóły: {detail}"
-    }
+    },
+    "channels": "Kanały",
+    "saved": "Konto zapisane, niepołączone w tej aplikacji",
+    "notSetUp": "Nie skonfigurowano. Uruchom {command} w terminalu.",
+    "service": "Usługa w tle ({command}) działa z tymi kontami.",
+    "webhooks": "Konfiguracja webhooków",
+    "channelsFailed": "Nie udało się wczytać kanałów: {message}"
   },
   "legacyAgent": {
     "title": "Zaimportuj starszy plik agenta CLI",
@@ -3207,5 +3220,32 @@
     "origin": "Starsza nazwa: {name} · Cel: {purpose}",
     "runtime": "Starszy model: {model} · Starszy katalog: {directory}",
     "backup": "Kopia zapasowa: {path}"
+  },
+  "slashMenu": {
+    "label": "Polecenia z ukośnikiem",
+    "commands": "Polecenia",
+    "skills": "Umiejętności",
+    "command": {
+      "help": "Pokaż dostępne polecenia",
+      "model": "Pokaż lub zmień model",
+      "cost": "Pokaż użycie tokenów",
+      "compact": "Skompresuj rozmowę",
+      "clear": "Wyczyść rozmowę",
+      "rewind": "Wróć do wcześniejszej wiadomości",
+      "branch": "Utwórz odgałęzienie rozmowy",
+      "stats": "Pokaż statystyki użycia",
+      "usage": "Pokaż szczegółowe użycie tokenów",
+      "theme": "Zmień motyw",
+      "config": "Pokaż konfigurację",
+      "skills": "Pokaż dostępne umiejętności",
+      "tasks": "Pokaż aktywne zadania",
+      "doctor": "Uruchom diagnostykę systemu",
+      "resume": "Wznów ostatnią rozmowę",
+      "plan": "Włącz lub wyłącz tryb planowania",
+      "mcp": "Zarządzaj serwerami MCP",
+      "worktree": "Zarządzaj drzewami roboczymi Git",
+      "search": "Szukaj w sieci",
+      "export": "Eksportuj rozmowę jako Markdown"
+    }
   }
 }

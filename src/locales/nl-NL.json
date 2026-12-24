@@ -1189,7 +1189,14 @@
     "reasonType": "metadata.type moet user, feedback, project of reference zijn",
     "reasonCredential": "het lijkt erop dat er een referentie in zit, die herinneringen niet mogen opslaan",
     "reasonTooLarge": "een geheugen kan maximaal 64 KiB groot zijn",
-    "reasonDescription": "de beschrijving kan maximaal 512 bytes groot zijn"
+    "reasonDescription": "de beschrijving kan maximaal 512 bytes groot zijn",
+    "sharedTab": "Gedeelde herinneringen",
+    "sharedHint": "Alle projecten delen deze herinneringen. Je kunt ze hier alleen bekijken; vraag wijzigingen aan in een gesprek.",
+    "profile": "Over jou",
+    "global": "Alle projecten",
+    "deploy": "Implementatie",
+    "off": "Uitgeschakeld in de instellingen",
+    "chooseProject": "Kies een project"
   },
   "codeWorkspace": {
     "title": "Code",
@@ -3188,7 +3195,13 @@
       "approve": "Kan het koppelingsverzoek {platform} niet goedkeuren. Controleer openstaande verzoeken en probeer het opnieuw.",
       "reject": "Kan het koppelingsverzoek {platform} niet weigeren. Controleer openstaande verzoeken en probeer het opnieuw.",
       "withDetail": "{message} Details: {detail}"
-    }
+    },
+    "channels": "Kanalen",
+    "saved": "Account opgeslagen, niet verbonden in deze app",
+    "notSetUp": "Niet ingesteld. Voer {command} uit in een terminal.",
+    "service": "De achtergrondservice ({command}) draait met deze accounts.",
+    "webhooks": "Webhook instellen",
+    "channelsFailed": "Kan de kanalen niet laden: {message}"
   },
   "legacyAgent": {
     "title": "Importeer een verouderd CLI-agentbestand",
@@ -3207,5 +3220,32 @@
     "origin": "Oude naam: {name} · Doel: {purpose}",
     "runtime": "Verouderd model: {model} · Verouderde directory: {directory}",
     "backup": "Back-up: {path}"
+  },
+  "slashMenu": {
+    "label": "Slash-opdrachten",
+    "commands": "Opdrachten",
+    "skills": "Vaardigheden",
+    "command": {
+      "help": "Beschikbare opdrachten tonen",
+      "model": "Model tonen of wisselen",
+      "cost": "Tokengebruik tonen",
+      "compact": "Gesprek comprimeren",
+      "clear": "Gesprek wissen",
+      "rewind": "Terug naar een eerder bericht",
+      "branch": "Gesprek vertakken",
+      "stats": "Gebruiksstatistieken tonen",
+      "usage": "Gedetailleerd tokengebruik tonen",
+      "theme": "Thema wisselen",
+      "config": "Configuratie tonen",
+      "skills": "Beschikbare vaardigheden tonen",
+      "tasks": "Actieve taken tonen",
+      "doctor": "Systeemdiagnose uitvoeren",
+      "resume": "Laatste gesprek hervatten",
+      "plan": "Planmodus in- of uitschakelen",
+      "mcp": "MCP-servers beheren",
+      "worktree": "Git-worktrees beheren",
+      "search": "Zoeken op het web",
+      "export": "Gesprek exporteren als Markdown"
+    }
   }
 }

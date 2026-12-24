@@ -1189,7 +1189,14 @@
     "reasonType": "metadata.type muss user, feedback, project oder reference sein",
     "reasonCredential": "Es sieht so aus, als ob es einen Ausweis enthält, der nicht im Gedächtnis gespeichert werden darf",
     "reasonTooLarge": "Ein Speicher darf höchstens 64 KiB groß sein",
-    "reasonDescription": "Die Beschreibung darf höchstens 512 Byte lang sein"
+    "reasonDescription": "Die Beschreibung darf höchstens 512 Byte lang sein",
+    "sharedTab": "Gemeinsame Erinnerungen",
+    "sharedHint": "Alle Projekte nutzen diese Erinnerungen. Sie sind hier schreibgeschützt; Änderungen kannst du in einer Unterhaltung anfordern.",
+    "profile": "Über dich",
+    "global": "Alle Projekte",
+    "deploy": "Bereitstellung",
+    "off": "In den Einstellungen ausgeschaltet",
+    "chooseProject": "Projekt auswählen"
   },
   "codeWorkspace": {
     "title": "Code",
@@ -3188,7 +3195,13 @@
       "approve": "Die Kopplungsanfrage {platform} konnte nicht genehmigt werden. Überprüfen Sie die ausstehenden Anfragen und versuchen Sie es erneut.",
       "reject": "Die Kopplungsanfrage {platform} konnte nicht abgelehnt werden. Überprüfen Sie die ausstehenden Anfragen und versuchen Sie es erneut.",
       "withDetail": "{message} Details: {detail}"
-    }
+    },
+    "channels": "Kanäle",
+    "saved": "Konto gespeichert, in dieser App nicht verbunden",
+    "notSetUp": "Nicht eingerichtet. Führe {command} in einem Terminal aus.",
+    "service": "Der Hintergrunddienst ({command}) läuft mit diesen Konten.",
+    "webhooks": "Webhook-Einrichtung",
+    "channelsFailed": "Kanäle konnten nicht geladen werden: {message}"
   },
   "legacyAgent": {
     "title": "Importieren Sie eine ältere CLI-Agentendatei",
@@ -3207,5 +3220,32 @@
     "origin": "Legacy-Name: {name} · Zweck: {purpose}",
     "runtime": "Legacy-Modell: {model} · Legacy-Verzeichnis: {directory}",
     "backup": "Sicherung: {path}"
+  },
+  "slashMenu": {
+    "label": "Slash-Befehle",
+    "commands": "Befehle",
+    "skills": "Fähigkeiten",
+    "command": {
+      "help": "Verfügbare Befehle anzeigen",
+      "model": "Modell anzeigen oder wechseln",
+      "cost": "Token-Verbrauch anzeigen",
+      "compact": "Unterhaltung komprimieren",
+      "clear": "Unterhaltung leeren",
+      "rewind": "Zu einer früheren Nachricht zurückgehen",
+      "branch": "Unterhaltung verzweigen",
+      "stats": "Nutzungsstatistik anzeigen",
+      "usage": "Detaillierten Token-Verbrauch anzeigen",
+      "theme": "Design wechseln",
+      "config": "Konfiguration anzeigen",
+      "skills": "Verfügbare Skills auflisten",
+      "tasks": "Aktive Aufgaben anzeigen",
+      "doctor": "Systemdiagnose ausführen",
+      "resume": "Letzte Unterhaltung fortsetzen",
+      "plan": "Planmodus ein- oder ausschalten",
+      "mcp": "MCP-Server verwalten",
+      "worktree": "Git-Worktrees verwalten",
+      "search": "Im Web suchen",
+      "export": "Unterhaltung als Markdown exportieren"
+    }
   }
 }

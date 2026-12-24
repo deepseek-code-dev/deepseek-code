@@ -13,6 +13,7 @@ import {
 } from '../utils/tauriAPI';
 import type { BridgeInstanceInfo, FeishuCredentials } from '../utils/tauriAPI';
 import { PlatformIcon } from './BrandIcons';
+import { ImChannelList } from './ImChannelList';
 import { detectBridgePort } from '../api';
 import {
   startImChannelLogin,
@@ -1076,6 +1077,8 @@ const IMIntegrationPanel: React.FC<IMIntegrationPanelProps> = ({ onClose }) => {
           </div>
         )}
 
+        <ImChannelList />
+        <h3 className="pt-2 text-[13px] font-semibold text-deepseek-text">{t('imIntegration.webhooks')}</h3>
         {PLATFORMS.map(platform => {
           const conn = getConnection(platform.key);
           const connected = isConnected(platform.key);
