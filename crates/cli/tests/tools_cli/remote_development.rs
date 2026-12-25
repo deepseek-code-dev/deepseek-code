@@ -166,3 +166,60 @@ async fn two_sources_copy_the_agent_to_a_host_without_dcl_at_the_same_time() {
         .collect();
     assert!(left.is_empty(), "{left:?}");
 }
+
+/// A command runs in the sandbox of the host unless Full Access is on or the
+/// call, allowed as on this computer, asks to run outside of it.
+#[tokio::test]
+async fn full_access_and_unsandboxed_calls_reach_the_host() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let [data, here, bin, host] = ["data", "here", "bin", "host"].map(|name| root.join(name));
+    let project = host.join("app");
+    for directory in [&data, &here, &bin, &project] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    let known = root.join("known_hosts");
+    fs::write(&known, "box ssh-ed25519 AAAA\n").unwrap();
+    program(&bin.join("ssh"), SSH);
+    program(&bin.join("ssh-keygen"), "#!/bin/sh\necho known\n");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_dcl"), bin.join("dcl")).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    fs::write(host.join(".profile"), format!("export PATH='{path}'\n")).unwrap();
+    let _agents = Agents(host.clone());
+
+    // A sandboxed command has a mount namespace of its own.
+    let own = fs::read_link("/proc/self/ns/mnt").unwrap().display().to_string();
+    let usable = std::process::Command::new("bwrap")
+        .args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-user", "--unshare-pid", "/bin/true"])
+        .status()
+        .is_ok_and(|status| status.success());
+    let outside = json!({"command":"/bin/readlink /proc/self/ns/mnt","dangerouslyDisableSandbox":true});
+    let plain = json!({"command":"/bin/readlink /proc/self/ns/mnt"});
+    let cases: [(&str, &[&str], &serde_json::Value, bool); 4] = [
+        ("bypass", &["--yolo"], &plain, false),
+        ("bypass", &["--yolo"], &outside, false),
+        // The agent that served Full Access still sandboxes other sessions.
+        ("bypass", &[], &plain, true),
+        ("ask", &["--allowed-tools", "Bash"], &outside, false),
+    ];
+    for (mode, options, call, sandboxed) in cases {
+        let (mock, base, _server) = serve("openai", vec![("Bash", call.clone())]).await;
+        let mut command = cli_command(&data, &here, &base, "openai", mode, "fixture");
+        command
+            .env("PATH", &path)
+            .env("FAKE_HOME", &host)
+            .env("FAKE_KNOWN", &known)
+            .args(options)
+            .arg("--ssh")
+            .arg(format!("box:{}", project.display()))
+            .args(["--", "go"]);
+        let output = finish(command).await;
+        let requests = mock.requests.lock().unwrap();
+        let messages = requests.last().unwrap()["messages"].as_array().unwrap();
+        let result = messages.iter().rfind(|message| message["role"] == "tool");
+        let result = result.map(|message| message["content"].to_string()).unwrap_or_default();
+        let shown = format!("{mode} {options:?} {call}: {result} {}", String::from_utf8_lossy(&output.stderr));
+        assert!(result.contains("mnt:["), "{shown}");
+        assert_eq!(!result.contains(&own), sandboxed && usable, "{shown}");
+    }
+}

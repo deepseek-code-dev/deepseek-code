@@ -810,6 +810,8 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 5. `/diff`、`@` 补全和 `!命令` 显示远程的内容；权限确认显示远程路径，拒绝后远程没有变化。
 6. 流量：模型在本机请求，SSH 只应传工具参数、结果和变化的项目信息。`cargo test --locked -p deepseek-code-runtime --lib -- remote_project::compact` 检查未变的文件列表与项目信息不重传、Bash 输出和补丁差异只传一次、重连后补齐。真实主机上用 `ss -tnpi` 比较共享 `ssh` 进程的 `bytes_received`，用 `/proc/<pid>/io` 的 `wchar` 看压缩前的量；第二轮起不应再出现与 `files.json` 同样大小的传输。新旧版本混用时应回到完整传输。
 7. 一次 Read 同时读取 dcl 自己的文件（如后台任务日志、记忆）和项目文件，各在所在的主机读取，顺序不变：`cargo test --locked -p deepseek-code-runtime --lib -- tool_loop::remote::` 与第 1 项的集成测试。
+8. `/new`（`/clear`）的提示显示新会话在哪里执行：远程项目显示 `Runs on the remote host: 主机:目录`，本机项目显示 `Runs on this computer: 目录`。`/resume` 到另一个项目后再 `/new`，应显示恢复后的项目。
+9. 沙箱：`--yolo` 时远程命令也不进沙箱，同一主机上其他会话的命令仍在沙箱里；`ask` 或 `bypass` 下已放行的命令带 `dangerouslyDisableSandbox` 时与本机一样执行，不再报 `This command needs approval`（第 1 项的 `full_access_and_unsandboxed_calls_reach_the_host`，需要可用的 `bwrap`）。
 
 源码标识（`crates/cli/build.rs`，debug 构建只显示提交号和 `debug`，不检查未提交的修改，`--ssh` 仍按文件内容比较；以下适用于 release 构建）：
 

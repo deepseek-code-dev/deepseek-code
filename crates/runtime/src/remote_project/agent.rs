@@ -477,7 +477,7 @@ impl Agent {
                 })
                 .await?
             }
-            Work::Tool { name, input, mode, approved } => {
+            Work::Tool { name, input, mode, approved, full_access } => {
                 let session = self.session(&call.session, &root).await?;
                 let relay = crate::tools::background_shell::Relay {
                     sent,
@@ -511,7 +511,8 @@ impl Agent {
                         })
                     },
                 };
-                session.run(&call.id, &name, &input, &mode, approved, relay).await
+                let run = session.run(&call.id, &name, &input, &mode, approved, relay);
+                crate::permissions::with_full_access(full_access, run).await
             }
         }
     }

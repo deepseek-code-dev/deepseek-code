@@ -29,8 +29,20 @@ pub fn set_full_access(on: bool) {
     FULL_ACCESS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+tokio::task_local! {
+    /// The Full Access of the client whose call this task runs. A remote agent
+    /// serves several sessions, so it cannot use the flag of the process.
+    static CALL_FULL_ACCESS: bool;
+}
+
 pub fn full_access() -> bool {
-    FULL_ACCESS.load(std::sync::atomic::Ordering::Relaxed)
+    CALL_FULL_ACCESS
+        .try_with(|on| *on)
+        .unwrap_or_else(|_| FULL_ACCESS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+pub(crate) async fn with_full_access<T>(on: bool, run: impl std::future::Future<Output = T>) -> T {
+    CALL_FULL_ACCESS.scope(on, run).await
 }
 pub use rules::{PermissionScope, PermissionLevel};
 pub use audit::AuditLogger;

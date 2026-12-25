@@ -104,6 +104,7 @@ impl ToolLoopExecutor {
             input,
             mode: crate::services::session_permission_mode::name(mode).to_owned(),
             approved,
+            full_access: crate::permissions::full_access(),
         };
         let session = self.conv_id.clone();
         if name != "Bash" || input["detach"] == true {
@@ -112,10 +113,6 @@ impl ToolLoopExecutor {
         anyhow::ensure!(
             input["interaction"].is_null(),
             "interaction is not available for commands on a remote host yet"
-        );
-        anyhow::ensure!(
-            input["dangerouslyDisableSandbox"] != true || approved,
-            "This command needs approval"
         );
         // The task, its logs and its completion notice belong to this computer.
         // The host only runs the command, for as long as it is wanted.

@@ -47,6 +47,9 @@ pub(crate) enum Work {
         /// mode for its own command filter.
         mode: String,
         approved: bool,
+        /// Full Access applies to commands on the host too.
+        #[serde(default)]
+        full_access: bool,
     },
     /// Facts, instructions and skills of the project for the model's prompt.
     Context,

@@ -927,6 +927,7 @@ pub async fn user_command(
         )
         .into(),
         approved: true,
+        full_access: crate::permissions::full_access(),
     };
     let run = async {
         let data_dir = crate::runtime::resolve_default_data_dir()?;
