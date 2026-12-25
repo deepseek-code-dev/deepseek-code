@@ -525,7 +525,9 @@ mod tests {
         // A local project knows no second computer.
         let local = executor(&data);
         assert!(local.host_error("Read", &json!({"file_path":"a","host":"local"})).is_none());
-        assert!(local.builtin_catalog().iter().all(|tool| !tool.input_schema.to_string().contains("\"host\":{\"desc")));
+        let catalog = local.builtin_catalog();
+        let mut both = catalog.iter().filter(|tool| takes_host(&tool.name));
+        assert!(both.all(|tool| tool.input_schema["properties"].get("host").is_none()));
     }
 
     #[test]
