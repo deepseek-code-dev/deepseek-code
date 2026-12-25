@@ -461,7 +461,12 @@ impl ImHub {
         }
 
         // 3. Flush any pending proactive notifications now that reply window is open
-        Self::flush_pending_notifications(&self.state, ch.as_ref(), &msg.target).await?;
+        // A queue that cannot be saved must not cost the user this message.
+        if let Err(error) =
+            Self::flush_pending_notifications(&self.state, ch.as_ref(), &msg.target).await
+        {
+            tracing::warn!(module = "IM_Hub", %error, "Pending notifications not saved");
+        }
 
         let conv_key = msg.target.conversation_key();
 
