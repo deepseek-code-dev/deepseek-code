@@ -324,6 +324,48 @@ fn commands_run_without_asking_unless_the_chat_asks() {
 }
 
 #[test]
+fn compact_replaces_the_conversation_by_a_summary() {
+    let (base, requests) = model(vec![
+        answer("first answer"),
+        json!(500),
+        answer("THE SUMMARY"),
+        json!(500),
+        answer("second answer"),
+    ]);
+    let mut terminal = Terminal::start(&base, 100, "");
+    terminal.keys("/compact\r");
+    terminal.wait("Nothing to compress.");
+    terminal.keys("remember 41\r");
+    terminal.wait("first answer");
+    terminal.wait_input("");
+    // A failure keeps the conversation as it is.
+    terminal.keys("/compact\r");
+    terminal.wait("Cannot compress the context");
+    terminal.wait_input("");
+    terminal.keys("/compact\r");
+    terminal.wait("Context compressed");
+    let asked = messages(&requests, 2)[0]["content"].to_string();
+    assert!(
+        asked.contains("remember 41") && asked.contains("first answer"),
+        "{asked}"
+    );
+    terminal.wait_input("");
+    // Taking back an unanswered prompt does not lose the summary.
+    terminal.keys("next\r");
+    terminal.wait("Model request failed");
+    terminal.wait_input("next");
+    terminal.keys("\r");
+    terminal.wait("second answer");
+    let sent = messages(&requests, 4);
+    assert_eq!(sent.len(), 1);
+    let sent = sent[0]["content"].as_str().unwrap();
+    assert!(
+        sent.contains("THE SUMMARY") && sent.ends_with("next"),
+        "{sent}"
+    );
+}
+
+#[test]
 fn long_input_survives_a_narrower_terminal() {
     let (base, requests) = model(vec![answer("ok")]);
     let mut terminal = Terminal::start(&base, 60, "--ask");

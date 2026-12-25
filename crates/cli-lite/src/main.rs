@@ -11,6 +11,7 @@ use std::path::PathBuf;
 mod agent;
 #[cfg(unix)]
 mod bash;
+mod context;
 #[cfg(unix)]
 mod prompt;
 #[cfg(unix)]
@@ -76,6 +77,7 @@ fn client(
     )?;
     client.effort = m.wire_effort(catalog.effort.as_deref());
     client.max_tokens = m.max_tokens;
+    client.context_window = m.context_window;
     let name = if p.id == "dc-env" {
         m.id.clone()
     } else {
@@ -117,6 +119,10 @@ impl Host for OneShot {
         io::stdin().read_line(&mut reply)?;
         ensure!(reply.trim().eq_ignore_ascii_case("y"), "Bash denied");
         Ok(())
+    }
+
+    fn compacted(&mut self, before: usize, after: usize) {
+        eprintln!("Context compressed: about {before} -> {after} tokens");
     }
 }
 
@@ -166,7 +172,7 @@ fn main() -> Result<()> {
         None if ask => OneShot::Ask,
         None => OneShot::Bypass,
     };
-    let answer = agent::turn(&model, &mut Vec::new(), prompt, &mut host, 8)?;
+    let answer = agent::turn(&model, &mut Default::default(), prompt, &mut host, 8)?;
     println!(
         "{}",
         answer.replace(|c: char| c.is_control() && c != '\n' && c != '\t', "")

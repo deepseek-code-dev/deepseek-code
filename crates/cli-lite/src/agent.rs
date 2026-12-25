@@ -1,4 +1,5 @@
 //! The turn loop. The host asks the person and shows progress.
+use crate::context::Conversation;
 use anyhow::{bail, ensure, Context, Result};
 use deepseek_code_agent_core::{drive, ToolRegistry};
 use deepseek_code_provider_client::Client;
@@ -27,6 +28,8 @@ pub trait Host {
     /// What the model says before its tool calls.
     fn note(&mut self, _text: &str) {}
     fn finished(&mut self, _result: &Result<Value>) {}
+    /// The context was compressed; sizes are in tokens and partly estimated.
+    fn compacted(&mut self, _before: usize, _after: usize) {}
     /// Whether a failed call goes back to the model instead of ending the turn.
     fn continues_after_failure(&self) -> bool {
         false
@@ -68,7 +71,7 @@ fn call(registry: &ToolRegistry<Tool>, call: &Value, host: &mut dyn Host) -> Res
 }
 
 /// Text next to tool calls: a string, Anthropic blocks or Responses items.
-fn spoken(message: &Value) -> String {
+pub fn spoken(message: &Value) -> String {
     if let Some(text) = message["content"].as_str() {
         return text.trim().to_owned();
     }
@@ -83,11 +86,11 @@ fn spoken(message: &Value) -> String {
         .to_owned()
 }
 
-/// Answers `prompt`. Whatever happens, every tool call kept in `history` has
+/// Answers `prompt`. Whatever happens, every tool call kept in `talk` has
 /// its result, so the conversation can go on.
 pub fn turn(
     model: &Client,
-    history: &mut Vec<Value>,
+    talk: &mut Conversation,
     prompt: String,
     host: &mut dyn Host,
     limit: usize,
@@ -105,14 +108,17 @@ pub fn turn(
             })
         })
         .collect();
-    history.push(json!({"role":"user", "content":prompt}));
+    talk.messages.push(json!({"role":"user", "content":prompt}));
     let (tools, registry) = (&tools, &registry);
     let result = futures_executor::block_on(drive(
         0,
         Some(limit),
-        (history, host),
-        |round, (history, host)| async move {
-            let mut choice = host.wait("Thinking", &|| model.chat(history, tools))?;
+        (talk, host),
+        |round, (talk, host)| async move {
+            talk.fit(model, host)?;
+            let request = talk.request();
+            let mut choice = host.wait("Thinking", &|| model.chat(&request, tools))?;
+            let reported = choice["tokens"].as_u64().unwrap_or(0) as usize;
             let message = choice
                 .get_mut("message")
                 .context("Missing assistant reply")?
@@ -127,7 +133,7 @@ pub fn turn(
                     .as_str()
                     .context("Missing final text")?
                     .to_owned();
-                history.push(message);
+                talk.reply(message, reported);
                 return Ok::<_, anyhow::Error>(ControlFlow::Break(text));
             }
             ensure!(
@@ -174,11 +180,11 @@ pub fn turn(
                 );
             }
             // Preserve provider fields such as reasoning_content on the assistant turn.
-            history.push(message);
-            history.extend(outputs);
+            talk.reply(message, reported);
+            talk.messages.extend(outputs);
             match stopped {
                 Some(error) => Err(error),
-                None => Ok(ControlFlow::Continue((history, host))),
+                None => Ok(ControlFlow::Continue((talk, host))),
             }
         },
     ))?;

@@ -4,6 +4,7 @@
 //! command runs, the terminal only stops echoing: Ctrl+C then reaches curl as
 //! a signal, and `bash` ends the group of its command.
 use crate::agent::{turn, Host, Stop};
+use crate::context::Conversation;
 use crate::prompt::Input;
 use anyhow::Result;
 use crossterm::event::{
@@ -26,8 +27,8 @@ use unicode_width::UnicodeWidthStr;
 /// The person watches and can stop it, so a turn may take more steps than `-p`.
 const REQUESTS: usize = 32;
 const OUTPUT_ROWS: usize = 8;
-const HELP: &str =
-    "/new starts over, /exit leaves. Alt+Enter or \\ then Enter adds a line, Up recalls a prompt.
+const HELP: &str = "/new starts over, /compact compresses the context, /exit leaves.
+Alt+Enter or \\ then Enter adds a line, Up recalls a prompt.
 Ctrl+C clears the input, stops a turn, and pressed twice on an empty input leaves.
 The chat is kept in memory only. Commands run as you, without a sandbox.";
 
@@ -105,6 +106,15 @@ fn say(color: Color, text: &str) {
             println!("{}", paint(color, &row));
         }
     }
+}
+
+fn report(error: &anyhow::Error) {
+    let color = if error.is::<Stop>() {
+        style::muted()
+    } else {
+        Color::Red
+    };
+    say(color, &format!("{error:#}."));
 }
 
 fn show_markdown(source: &str) {
@@ -280,6 +290,13 @@ impl Host for Chat {
         if !notes.is_empty() {
             println!("  {}", paint(style::muted(), &notes.join(" · ")));
         }
+    }
+
+    fn compacted(&mut self, before: usize, after: usize) {
+        say(
+            style::muted(),
+            &format!("Context compressed: about {before} → {after} tokens."),
+        );
     }
 
     fn continues_after_failure(&self) -> bool {
@@ -478,7 +495,7 @@ pub fn run(model: &Client, name: &str, ask: bool) -> Result<()> {
         },
     );
     let mut input = Input::default();
-    let mut history = Vec::new();
+    let mut talk = Conversation::default();
     let mut chat = Chat {
         confirms: ask,
         asking: ask,
@@ -492,9 +509,18 @@ pub fn run(model: &Client, name: &str, ask: bool) -> Result<()> {
         match prompt.trim() {
             "/exit" | "/quit" => return Ok(()),
             "/new" | "/clear" => {
-                history.clear();
+                talk = Conversation::default();
                 chat.asking = chat.confirms;
                 say(style::muted(), "New chat.");
+                continue;
+            }
+            "/compact" => {
+                chat.interrupted.store(false, Ordering::Relaxed);
+                match talk.compact(model, &mut chat, true) {
+                    Ok(true) => {}
+                    Ok(false) => say(style::muted(), "Nothing to compress."),
+                    Err(error) => report(&error),
+                }
                 continue;
             }
             "/help" => {
@@ -510,19 +536,12 @@ pub fn run(model: &Client, name: &str, ask: bool) -> Result<()> {
         }
         println!();
         chat.interrupted.store(false, Ordering::Relaxed);
-        let before = history.len();
-        match turn(model, &mut history, prompt.clone(), &mut chat, REQUESTS) {
+        match turn(model, &mut talk, prompt.clone(), &mut chat, REQUESTS) {
             Ok(answer) => show_markdown(&answer),
             Err(error) => {
-                let color = if error.is::<Stop>() {
-                    style::muted()
-                } else {
-                    Color::Red
-                };
-                say(color, &format!("{error}."));
-                if history.len() == before + 1 {
+                report(&error);
+                if talk.retract() {
                     // Nothing was answered, so offer the prompt again.
-                    history.pop();
                     input.set(&prompt);
                 }
             }

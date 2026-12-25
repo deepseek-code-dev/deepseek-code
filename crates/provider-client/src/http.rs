@@ -15,6 +15,7 @@ pub struct Client {
     session: Option<String>,
     pub effort: Option<String>,
     pub max_tokens: Option<u32>,
+    pub context_window: Option<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -98,6 +99,7 @@ impl Client {
             official_codex,
             effort: None,
             max_tokens: None,
+            context_window: None,
         })
     }
 

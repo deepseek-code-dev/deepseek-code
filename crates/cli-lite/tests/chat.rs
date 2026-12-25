@@ -356,6 +356,52 @@ fn gemini_runs_bash_and_keeps_the_thought_signature() {
 }
 
 #[test]
+fn a_long_turn_is_compressed_before_the_window_is_full() {
+    let choice = |choice: Value| json!({"choices":[choice]}).to_string();
+    let stop = |text: &str| {
+        choice(json!({"finish_reason":"stop","message":{"role":"assistant","content":text}}))
+    };
+    let (result, requests) = exchange(
+        Some("bypass"),
+        &[
+            choice(call("Bash", "printf 'FOUND%05000d' 1")),
+            stop("SUMMARY of FOUND"),
+            choice(call("Bash", "printf second")),
+            stop("done"),
+        ],
+        "/proxy/v1/chat/completions",
+        |_, base, home| {
+            saved(home, base, "openai-completions");
+            let path = home.join(".deepseek-code/config/config.json");
+            let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            config["providers"][1]["models"][1]["context_window"] = json!(2000);
+            config["providers"][1]["settings"] = json!({});
+            std::fs::write(path, config.to_string()).unwrap();
+        },
+    );
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"done\n");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("Context compressed"));
+    // The summary request offers no tools and holds the command and its output.
+    assert!(requests[1].get("tools").is_none());
+    let asked = requests[1]["messages"].as_array().unwrap();
+    assert_eq!(asked.len(), 1);
+    let asked = asked[0]["content"].as_str().unwrap();
+    assert!(asked.contains("FOUND0") && asked.contains("check \"quoted\" text"));
+    // The turn goes on from the summary and the prompt, then keeps its steps.
+    let resumed = requests[2]["messages"].as_array().unwrap();
+    assert_eq!(resumed.len(), 1);
+    let resumed = resumed[0]["content"].as_str().unwrap();
+    assert!(
+        resumed.contains("SUMMARY of FOUND") && resumed.ends_with("check \"quoted\" text\nnext")
+    );
+    let last = requests[3]["messages"].as_array().unwrap();
+    assert_eq!(last.len(), 3);
+    assert!(last[0]["content"].as_str().unwrap().contains("SUMMARY"));
+    assert!(last[2]["content"].as_str().unwrap().contains("second"));
+}
+
+#[test]
 fn dc_protocol_selects_the_protocol_of_a_temporary_endpoint() {
     let message = json!({"type":"message","content":[{"type":"output_text","text":"ok"}]});
     let response = json!({"status":"completed","output":[message]});

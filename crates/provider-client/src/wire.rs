@@ -78,6 +78,10 @@ pub(super) fn request(
         }
         Protocol::Gemini => return gemini_request(model, history, tools, effort, limit),
     }
+    // Services refuse an empty tool list.
+    if tools.is_empty() {
+        body.as_object_mut().unwrap().remove("tools");
+    }
     Ok(body)
 }
 
@@ -136,6 +140,9 @@ fn gemini_request(
         })
         .collect();
     let mut body = json!({"contents":contents, "tools":[{"functionDeclarations":declarations}], "generationConfig":{}});
+    if tools.is_empty() {
+        body.as_object_mut().unwrap().remove("tools");
+    }
     if let Some(limit) = limit {
         body["generationConfig"]["maxOutputTokens"] = json!(limit);
     }
@@ -149,8 +156,7 @@ fn gemini_request(
     Ok(body)
 }
 
-fn gemini_choice(bytes: &[u8]) -> Result<(Value, Vec<Value>, String)> {
-    let body: Value = serde_json::from_slice(bytes).context("Invalid model JSON")?;
+fn gemini_choice(body: &Value) -> Result<(Value, Vec<Value>, String)> {
     ensure!(
         body["promptFeedback"]["blockReason"].is_null(),
         "Gemini blocked the prompt"
@@ -191,6 +197,30 @@ fn gemini_choice(bytes: &[u8]) -> Result<(Value, Vec<Value>, String)> {
     Ok((message, calls, text))
 }
 
+/// The size of the request with its reply, or 0 when the service does not tell.
+fn tokens(body: &Value) -> u64 {
+    let usage = match &body["usageMetadata"] {
+        Value::Null => &body["usage"],
+        gemini => gemini,
+    };
+    let count = |name: &str| usage[name].as_u64();
+    count("total_tokens")
+        .or_else(|| count("totalTokenCount"))
+        .unwrap_or_else(|| {
+            [
+                "prompt_tokens",
+                "completion_tokens",
+                "input_tokens",
+                "cache_creation_input_tokens",
+                "cache_read_input_tokens",
+                "output_tokens",
+            ]
+            .into_iter()
+            .filter_map(count)
+            .sum()
+        })
+}
+
 fn responses_body(bytes: &[u8]) -> Result<Value> {
     let text = std::str::from_utf8(bytes)?.trim_start();
     if text.starts_with('{') {
@@ -229,17 +259,25 @@ fn responses_body(bytes: &[u8]) -> Result<Value> {
 pub(super) fn choice(protocol: Protocol, bytes: &[u8]) -> Result<Value> {
     if protocol == Protocol::Chat {
         let mut body: Value = serde_json::from_slice(bytes).context("Invalid model JSON")?;
-        return body
+        let tokens = tokens(&body);
+        let mut choice = body
             .get_mut("choices")
             .and_then(|v| v.get_mut(0))
             .map(Value::take)
-            .context("No model choice");
+            .context("No model choice")?;
+        if let Some(fields) = choice.as_object_mut() {
+            fields.insert("tokens".into(), json!(tokens));
+        }
+        return Ok(choice);
     }
     let mut calls = Vec::new();
     let mut text = String::new();
     let mut message = json!({"role":"assistant"});
+    let body = match protocol {
+        Protocol::Responses | Protocol::Codex => responses_body(bytes)?,
+        _ => serde_json::from_slice(bytes).context("Invalid model JSON")?,
+    };
     if protocol == Protocol::Anthropic {
-        let body: Value = serde_json::from_slice(bytes)?;
         ensure!(
             body["role"] == "assistant"
                 && matches!(
@@ -265,9 +303,8 @@ pub(super) fn choice(protocol: Protocol, bytes: &[u8]) -> Result<Value> {
         );
         message["content"] = body["content"].clone();
     } else if protocol == Protocol::Gemini {
-        (message, calls, text) = gemini_choice(bytes)?;
+        (message, calls, text) = gemini_choice(&body)?;
     } else {
-        let body = responses_body(bytes)?;
         ensure!(
             body["status"] == "completed" && body["error"].is_null(),
             "Incomplete Responses reply"
@@ -319,7 +356,7 @@ pub(super) fn choice(protocol: Protocol, bytes: &[u8]) -> Result<Value> {
         message["tool_calls"] = Value::Array(calls);
         "tool_calls"
     };
-    Ok(json!({"message":message,"finish_reason":finish}))
+    Ok(json!({"message":message, "finish_reason":finish, "tokens":tokens(&body)}))
 }
 
 #[cfg(test)]
@@ -381,6 +418,36 @@ mod tests {
             send("gemini-2.5-flash", Some("none"))["generationConfig"]["thinkingConfig"],
             json!({"thinkingBudget":0})
         );
+    }
+
+    #[test]
+    fn every_protocol_reports_the_tokens_in_use() {
+        for (usage, total) in [
+            (
+                json!({"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}),
+                7,
+            ),
+            (json!({"usage":{"input_tokens":3,"output_tokens":4}}), 7),
+            (
+                json!({"usage":{"input_tokens":1,"cache_read_input_tokens":5,"cache_creation_input_tokens":2,"output_tokens":4}}),
+                12,
+            ),
+            (json!({"usageMetadata":{"totalTokenCount":9}}), 9),
+            (json!({}), 0),
+        ] {
+            assert_eq!(tokens(&usage), total, "{usage}");
+        }
+        for protocol in [
+            Protocol::Chat,
+            Protocol::Responses,
+            Protocol::Anthropic,
+            Protocol::Gemini,
+        ] {
+            assert!(request(protocol, "m", &[], &[], None, None)
+                .unwrap()
+                .get("tools")
+                .is_none());
+        }
     }
 
     #[test]

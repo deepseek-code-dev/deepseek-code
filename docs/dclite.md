@@ -35,9 +35,11 @@ sha256sum target/aarch64-unknown-linux-musl/lite/dclite
 | ↑ / ↓ | 在多行间移动，到顶后翻阅发过的提问 |
 | y / a / n | 仅 `--ask`：运行；本次对话后续命令都运行，`/new` 后恢复确认；拒绝。提问出现前按下的键不算 |
 | Ctrl+C | 清空输入；停止模型请求或命令；空输入时连按两次退出 |
-| `/new`、`/help`、`/exit` | 重新开始、帮助、退出 |
+| `/new`、`/compact`、`/help`、`/exit` | 重新开始、压缩上下文、帮助、退出 |
 
 拒绝、超时和出错的命令会作为结果告诉模型，对话可以继续。请求没有得到回答就中断或失败时，提问放回输入框。命令中的控制字符和方向控制字符以转义形式显示。`NO_COLOR` 关闭颜色。
+
+上下文压缩在 `crates/cli-lite/src/context.rs`：用量取服务返回的 token 数，之后新增的消息按字符估算；超过 `context_window` 的 80%（并给 `max_tokens` 留出空间，未配置窗口时按 128000）就在下一次请求前请模型总结。摘要请求只发送纯文本记录，不带工具，因此对各协议相同。摘要并入第一条用户消息，压缩出错时历史不变。它与 `dcl` 的压缩（`crates/runtime/src/services/compaction`，依赖会话数据库）是两份实现。
 
 界面用 `crates/tui`（`deepseek-code-tui`）渲染 Markdown、按终端宽度换行和取主题颜色，`dcl` 使用同一份代码。该 crate 不依赖引擎、会话和数据库。
 
