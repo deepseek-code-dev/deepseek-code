@@ -144,7 +144,7 @@ fn pid_from(path: &Path) -> Option<u32> {
 }
 
 async fn wait_for_pid(path: &Path) -> u32 {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
         if let Some(pid) = pid_from(path).filter(|pid| alive(*pid)) {
             return pid;

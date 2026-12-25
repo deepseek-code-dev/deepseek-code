@@ -50,6 +50,16 @@ pub fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
     std::fs::copy(from, to)
 }
 
+/// The program under a path of its own, for tests that never write to it or
+/// compare its inode. A debug build has hundreds of megabytes, and copies of it
+/// in parallel tests keep the disk so busy that other tests run out of time.
+pub fn share(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
+    if cfg!(unix) && std::fs::hard_link(from.as_ref(), to.as_ref()).is_ok() {
+        return Ok(());
+    }
+    copy(from, to).map(drop)
+}
+
 #[cfg(unix)]
 fn check(output: std::process::Output) -> io::Result<()> {
     if output.status.success() {

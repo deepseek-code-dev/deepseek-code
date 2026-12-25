@@ -60,7 +60,7 @@ async fn live_mode_change_applies_to_tool_after_inflight_model_request() {
     let endpoint=format!("http://{}",listener.local_addr().unwrap());
     let server=tokio::spawn(async move { axum::serve(listener,app).await.unwrap() });
     let executable=temp.path().join(if cfg!(windows){"live-mode.exe"}else{"live-mode"});
-    crate::test_executable::copy(test_cli_executable(),&executable).unwrap();
+    crate::test_executable::share(test_cli_executable(),&executable).unwrap();
     let host=worker::ensure_worker(&paths.data_dir,&executable,&session,&workspace).await.unwrap();
     let _cleanup=Cleanup(vec![host.supervisor_pid.unwrap()]);
     let id=submit(&host,&endpoint,"check mode","fixture",128).await;
@@ -148,7 +148,7 @@ async fn respond(
 }
 
 async fn completed(root: &Path, id: &str) -> jobs::Job {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let job = jobs::get(root, id).unwrap();
             if job.finished_ms.is_some() {
@@ -191,7 +191,7 @@ async fn turns_submitted_right_after_completion_are_admitted() {
     } else {
         "immediate"
     });
-    crate::test_executable::copy(test_cli_executable(), &executable).unwrap();
+    crate::test_executable::share(test_cli_executable(), &executable).unwrap();
     let host = worker::ensure_worker(&paths.data_dir, &executable, &session, &workspace)
         .await
         .unwrap();
@@ -218,7 +218,7 @@ async fn bash_session_grant_survives_live_reconnect_but_not_revoke_or_cold_resta
     let app = Router::new().route("/v1/chat/completions", post(scope_respond)).with_state(Arc::new(Mutex::new(Vec::new())));
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let executable = temp.path().join(if cfg!(windows) { "session-grant.exe" } else { "session-grant" });
-    crate::test_executable::copy(test_cli_executable(), &executable).unwrap();
+    crate::test_executable::share(test_cli_executable(), &executable).unwrap();
     let mut host = worker::ensure_worker(&paths.data_dir, &executable, &session, &workspace).await.unwrap();
     let mut cleanup = Cleanup(vec![host.supervisor_pid.unwrap()]);
     for (name, approve, expected_before) in [("first", Some("2"), false), ("second", None, true), ("danger", Some("1"), true), ("revoked", Some("2"), false), ("cold", Some("1"), false)] {
@@ -274,7 +274,7 @@ async fn edit_session_grant_survives_live_reconnect_but_not_revoke_or_cold_resta
     } else {
         "session-grant"
     });
-    crate::test_executable::copy(test_cli_executable(), &executable).unwrap();
+    crate::test_executable::share(test_cli_executable(), &executable).unwrap();
     let mut host = worker::ensure_worker(&paths.data_dir, &executable, &session, &workspace)
         .await
         .unwrap();
@@ -531,7 +531,7 @@ async fn added_directory_survives_worker_resume_without_granting_other_sessions(
     } else {
         "scope-worker"
     });
-    crate::test_executable::copy(test_cli_executable(), &executable).unwrap();
+    crate::test_executable::share(test_cli_executable(), &executable).unwrap();
     let output = tokio::process::Command::new(&executable)
         .current_dir(&workspace)
         .args([
@@ -720,7 +720,7 @@ async fn persistent_engine_reuses_mcp_refreshes_settings_and_recovers_after_cras
     } else {
         "worker-fixture"
     });
-    crate::test_executable::copy(test_cli_executable(), &executable_copy).unwrap();
+    crate::test_executable::share(test_cli_executable(), &executable_copy).unwrap();
     let executable = executable_copy.as_path();
     let host = worker::ensure_worker(&paths.data_dir, executable, &session, &workspace)
         .await
@@ -888,7 +888,7 @@ async fn ensure_worker_replaces_a_predecessor_that_stops_before_ready() {
     } else {
         "recovery-fixture"
     });
-    crate::test_executable::copy(test_cli_executable(), &executable).unwrap();
+    crate::test_executable::share(test_cli_executable(), &executable).unwrap();
     let base = paths.data_dir.join("state/workers").join(&session);
     let id = uuid::Uuid::new_v4().to_string();
     let dir = base.join(&id);
@@ -1086,7 +1086,7 @@ async fn calls_before_a_compaction_inside_the_turn_keep_their_timing() {
     } else {
         "compact-timing"
     });
-    crate::test_executable::copy(test_cli_executable(), &executable).unwrap();
+    crate::test_executable::share(test_cli_executable(), &executable).unwrap();
     let host = worker::ensure_worker(&paths.data_dir, &executable, &session, &workspace)
         .await
         .unwrap();
@@ -1179,7 +1179,7 @@ async fn compact_context_is_offered_in_a_worker_terminal_session() {
     } else {
         "compact-context"
     });
-    crate::test_executable::copy(test_cli_executable(), &executable).unwrap();
+    crate::test_executable::share(test_cli_executable(), &executable).unwrap();
     let host = worker::ensure_worker(&paths.data_dir, &executable, &session, &workspace)
         .await
         .unwrap();

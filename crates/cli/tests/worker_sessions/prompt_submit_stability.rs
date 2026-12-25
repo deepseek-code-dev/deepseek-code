@@ -221,7 +221,7 @@ impl PtySession {
             }
             if pos > 0 {
                 self.sync_tail.drain(..pos);
-            } else if !self.sync_tail.windows(8).any(|w| w == b"\x1b[?2026h") {
+            } else if !open_frame(&self.sync_tail) {
                 let pending = std::mem::take(&mut self.sync_tail);
                 self.parser.process(&pending);
                 let rows = self.screen_rows();
@@ -268,6 +268,20 @@ fn format_screen(rows: &[String]) -> String {
         .map(|(idx, line)| format!("{idx:02}: {line}"))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Whether a synchronized frame has begun, or a read ended inside the sequence
+/// that begins one: what is on screen then is not a complete frame.
+fn open_frame(bytes: &[u8]) -> bool {
+    const BEGIN: &[u8] = b"\x1b[?2026h";
+    bytes.windows(BEGIN.len()).any(|window| window == BEGIN)
+        || (1..BEGIN.len()).any(|length| bytes.ends_with(&BEGIN[..length]))
+}
+
+#[test]
+fn a_frame_split_inside_its_first_sequence_is_not_complete() {
+    assert!(open_frame(b"text\x1b[?20") && open_frame(b"\x1b[?2026hrow") && open_frame(b"\x1b"));
+    assert!(!open_frame(b"text\x1b[?25l") && !open_frame(b""));
 }
 
 fn is_horizontal_rule(line: &str) -> bool {

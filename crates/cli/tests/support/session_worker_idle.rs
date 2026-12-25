@@ -171,7 +171,7 @@ impl Fixture {
         } else {
             "idle-worker"
         });
-        crate::test_executable::copy(test_cli_executable(), &executable).unwrap();
+        crate::test_executable::share(test_cli_executable(), &executable).unwrap();
         let host = worker::ensure_worker(&context.paths.data_dir, &executable, &owner, &workspace)
             .await
             .unwrap();
@@ -247,7 +247,7 @@ impl Fixture {
     /// bookkeeping that never completed.
     async fn await_completed(&self, id: &str) -> jobs::Job {
         let started = std::time::Instant::now();
-        match tokio::time::timeout(Duration::from_secs(20), async {
+        match tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let job = jobs::get(&self.context.paths.data_dir, id).unwrap();
                 if job.finished_ms.is_some() {
@@ -357,7 +357,7 @@ impl Fixture {
     }
 
     async fn next_job(&self, after: usize) -> jobs::Job {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let jobs = jobs::list(&self.context.paths.data_dir, Some(&self.owner)).unwrap();
                 if jobs.len() > after {
@@ -611,7 +611,7 @@ async fn idle_child_live_mode_is_scoped_to_child_and_respects_owner_plan() {
         fixture.send("IDLE_MODE");
         let job = fixture.next_job(1).await;
         tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(60),
             fixture.model.slow_started.notified(),
         )
         .await

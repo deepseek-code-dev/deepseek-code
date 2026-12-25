@@ -432,7 +432,7 @@ fn read_only_mcp_mode_directory_preserves_disabled_server() {
     if as_root {
         fs::set_permissions(programs.path(), fs::Permissions::from_mode(0o755)).unwrap();
         let copy = programs.path().join("dcl");
-        crate::test_executable::copy(&program, &copy).unwrap();
+        crate::test_executable::share(&program, &copy).unwrap();
         program = copy;
     }
     let run = |args: &[&str]| {

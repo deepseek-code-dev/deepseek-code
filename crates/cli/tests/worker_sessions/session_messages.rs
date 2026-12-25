@@ -164,7 +164,7 @@ async fn submit(host: &worker::Worker, endpoint: &str, format: &str, prompt: &st
     id
 }
 async fn completed(root: &Path, id: &str) -> jobs::Job {
-    tokio::time::timeout(Duration::from_secs(25), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let state = jobs::get(root, id).unwrap();
             if state.finished_ms.is_some() {
@@ -236,7 +236,7 @@ async fn messages_cross_real_workers_at_complete_tool_boundaries_on_both_protoco
         } else {
             "message-fixture"
         });
-        crate::test_executable::copy(env!("CARGO_BIN_EXE_dcl"), &executable).unwrap();
+        crate::test_executable::share(env!("CARGO_BIN_EXE_dcl"), &executable).unwrap();
         let target = worker::ensure_worker(&paths.data_dir, &executable, &recipient, &workspace)
             .await
             .unwrap();
@@ -246,7 +246,7 @@ async fn messages_cross_real_workers_at_complete_tool_boundaries_on_both_protoco
             .unwrap();
         cleanup.0.push(source.supervisor_pid.unwrap());
         let target_job = submit(&target, &endpoint, format, "recipient task").await;
-        tokio::time::timeout(Duration::from_secs(10), state.started.notified())
+        tokio::time::timeout(Duration::from_secs(60), state.started.notified())
             .await
             .unwrap();
         let source_job = submit(&source, &endpoint, format, "sender task").await;
@@ -401,7 +401,7 @@ async fn managed_worktree_owned_child_can_message_parent_without_new_source_trus
     } else {
         "child-fixture"
     });
-    crate::test_executable::copy(env!("CARGO_BIN_EXE_dcl"), &executable).unwrap();
+    crate::test_executable::share(env!("CARGO_BIN_EXE_dcl"), &executable).unwrap();
     let host = worker::ensure_worker(&paths.data_dir, &executable, &parent, &prepared.path)
         .await
         .unwrap();
@@ -479,7 +479,7 @@ async fn resident_owner_resumes_same_child_with_original_provider_after_switch()
     } else {
         "resume-fixture"
     });
-    crate::test_executable::copy(env!("CARGO_BIN_EXE_dcl"), &executable).unwrap();
+    crate::test_executable::share(env!("CARGO_BIN_EXE_dcl"), &executable).unwrap();
     let host = worker::ensure_worker(&paths.data_dir, &executable, &parent, &workspace)
         .await
         .unwrap();

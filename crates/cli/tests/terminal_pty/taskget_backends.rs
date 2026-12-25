@@ -292,7 +292,7 @@ fn assert_turn_results(output: &std::process::Output, state: &Fixture) {
 
 const WORKFLOW_WAITING: &str = r#"export const meta = { name: 'fixture-flow', description: 'TaskGet workflow fixture' }
 log('workflow-start')
-const end = Date.now() + 2500
+const end = Date.now() + 6000
 while (Date.now() < end) {}
 return { ok: true, marker: 'workflow-finished' }
 "#;
@@ -574,7 +574,9 @@ async fn workflow_respond(
             tool_call_frame(
                 "call-get-timeout",
                 "TaskGet",
-                &json!({"task_id":started["task_id"],"block":true,"timeout":100}),
+                // Long enough for the workflow's process to start and write its
+                // first line, and shorter than its run.
+                &json!({"task_id":started["task_id"],"block":true,"timeout":3000}),
             )
         }
         2 => {
@@ -584,7 +586,7 @@ async fn workflow_respond(
             tool_call_frame(
                 "call-get-completed",
                 "TaskGet",
-                &json!({"task_id":started["task_id"],"block":true,"timeout":10000}),
+                &json!({"task_id":started["task_id"],"block":true,"timeout":30000}),
             )
         }
         3 => {
