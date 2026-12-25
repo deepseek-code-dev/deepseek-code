@@ -1,4 +1,4 @@
-package com.deepseek.code
+package dev.deepseek_code.code
 
 import android.Manifest
 import android.content.pm.PackageManager

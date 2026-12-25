@@ -2,7 +2,7 @@
   "productName": "dcd",
   "mainBinaryName": "dcd",
   "version": "3.1.0",
-  "identifier": "com.deepseek.code",
+  "identifier": "dev.deepseek-code.code",
   "build": {
     "beforeDevCommand": "npm run dev -- --port 5200",
     "devUrl": "http://127.0.0.1:5200",
@@ -32,6 +32,7 @@
   },
   "bundle": {
     "active": true,
+    "publisher": "deepseek",
     "targets": "all",
     "icon": [
       "icons/icon.png",
