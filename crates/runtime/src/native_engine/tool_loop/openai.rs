@@ -198,12 +198,8 @@ impl ToolLoopExecutor {
                 self.push_openai_reminder(&mut conversation_messages, reminder);
             }
             if iteration == 0 {
-                let last_called_todo =
-                    openai_last_assistant_called_todo_write(&conversation_messages);
-                if let Some(reminder) = self
-                    .build_turn_start_todo_reminder(last_called_todo)
-                    .await
-                {
+                let trail = TodoTrail::of_openai(&conversation_messages);
+                if let Some(reminder) = self.build_turn_start_todo_reminder(trail).await {
                     self.push_openai_reminder(&mut conversation_messages, reminder);
                 }
             }

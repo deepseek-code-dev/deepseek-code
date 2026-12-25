@@ -19,6 +19,14 @@ impl TodoReminderState {
         self.cooldown = 0;
     }
 
+    /// Continues the count of earlier turns, so short turns reach it as well.
+    fn resume(&mut self, trail: &TodoTrail) {
+        self.turns_since_update = trail.since_update.unwrap_or(trail.steps);
+        self.cooldown = trail
+            .since_reminder
+            .map_or(0, |steps| STALE_TODO_COOLDOWN_TURNS.saturating_sub(steps));
+    }
+
     fn record_turn(&mut self, updated_todo: bool) -> Option<usize> {
         if updated_todo {
             self.reset();
@@ -34,6 +42,89 @@ impl TodoReminderState {
             return Some(self.turns_since_update);
         }
         None
+    }
+}
+
+const STALE_HEADER: &str = "The session todo list still has ";
+const ACTIVE_HEADER: &str = "Active session todo list (";
+
+/// What the visible history says of the todo list, in tool steps.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct TodoTrail {
+    steps: usize,
+    since_update: Option<usize>,
+    /// Only a reminder sent after the last update counts.
+    since_reminder: Option<usize>,
+}
+
+impl TodoTrail {
+    fn step(&mut self, updated: bool) {
+        self.steps += 1;
+        for since in [&mut self.since_update, &mut self.since_reminder].into_iter().flatten() {
+            *since += 1;
+        }
+        if updated {
+            (self.since_update, self.since_reminder) = (Some(0), None);
+        }
+    }
+
+    fn text(&mut self, text: &str) {
+        if text.contains(STALE_HEADER) || text.contains(ACTIVE_HEADER) {
+            self.since_reminder = Some(0);
+        }
+    }
+
+    pub(super) fn of_anthropic(messages: &[AnthropicMessage]) -> Self {
+        let mut trail = Self::default();
+        for message in messages {
+            match &message.content {
+                AnthropicContent::Text(text) if message.role == "user" => trail.text(text),
+                AnthropicContent::Text(_) => {}
+                AnthropicContent::Blocks(blocks) if message.role == "user" => {
+                    for block in blocks {
+                        if let ContentBlock::Text { text } = block {
+                            trail.text(text);
+                        }
+                    }
+                }
+                AnthropicContent::Blocks(blocks) => {
+                    let calls = blocks.iter().filter_map(|block| match block {
+                        ContentBlock::ToolUse { name, input, .. } => Some(is_todo_write_call(name, input)),
+                        _ => None,
+                    });
+                    if let Some(updated) = calls.reduce(|a, b| a || b) {
+                        trail.step(updated);
+                    }
+                }
+            }
+        }
+        trail
+    }
+
+    pub(super) fn of_openai(messages: &[OpenAIMessage]) -> Self {
+        let mut trail = Self::default();
+        for message in messages {
+            if message.role == "user" {
+                match &message.content {
+                    OpenAIContent::Text(text) => trail.text(text),
+                    OpenAIContent::Multi(parts) => {
+                        for part in parts {
+                            if let crate::native_engine::openai_client::OpenAIContentPart::Text { text } = part {
+                                trail.text(text);
+                            }
+                        }
+                    }
+                }
+            }
+            let calls = message.tool_calls.iter().flatten().map(|call| {
+                let input = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
+                is_todo_write_call(&call.function.name, &input)
+            });
+            if let Some(updated) = calls.reduce(|a, b| a || b) {
+                trail.step(updated);
+            }
+        }
+        trail
     }
 }
 
@@ -69,11 +160,11 @@ fn format_stale_todo_reminder(
     let body = lines.join("\n");
     let header = match turns_since_update {
         Some(turns) => format!(
-            "The session todo list still has {} incomplete item(s) ({completed}/{total} completed) and has not been updated for {turns} tool turn(s):",
+            "{STALE_HEADER}{} incomplete item(s) ({completed}/{total} completed) and has not been updated for {turns} tool turn(s):",
             incomplete.len()
         ),
         None => format!(
-            "Active session todo list ({completed}/{total} completed, {} remaining):",
+            "{ACTIVE_HEADER}{completed}/{total} completed, {} remaining):",
             incomplete.len()
         ),
     };
@@ -112,19 +203,6 @@ pub(super) fn append_anthropic_user_reminder(messages: &mut Vec<AnthropicMessage
     });
 }
 
-pub(super) fn anthropic_last_assistant_called_todo_write(messages: &[AnthropicMessage]) -> bool {
-    messages
-        .iter()
-        .rev()
-        .find(|msg| msg.role == "assistant")
-        .is_some_and(|msg| match &msg.content {
-            AnthropicContent::Blocks(blocks) => blocks.iter().any(|block| {
-                matches!(block, ContentBlock::ToolUse { name, input, .. } if is_todo_write_call(name, input))
-            }),
-            AnthropicContent::Text(_) => false,
-        })
-}
-
 /// Whether a tool call replaces the todo list: `TodoWrite` itself, or a `Bash`
 /// command that runs the `dc-todo-write` brush builtin.
 pub(super) fn is_todo_write_call(name: &str, input: &Value) -> bool {
@@ -133,21 +211,6 @@ pub(super) fn is_todo_write_call(name: &str, input: &Value) -> bool {
             && input["command"]
                 .as_str()
                 .is_some_and(|command| command.contains(crate::tools::brush_todo::WRITE_COMMAND)))
-}
-
-pub(super) fn openai_last_assistant_called_todo_write(messages: &[OpenAIMessage]) -> bool {
-    messages
-        .iter()
-        .rev()
-        .find(|msg| msg.role == "assistant")
-        .is_some_and(|msg| {
-            msg.tool_calls.as_ref().is_some_and(|calls| {
-                calls.iter().any(|call| {
-                    let input = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
-                    is_todo_write_call(&call.function.name, &input)
-                })
-            })
-        })
 }
 
 impl ToolLoopExecutor {
@@ -175,11 +238,14 @@ impl ToolLoopExecutor {
         .unwrap_or_default()
     }
 
-    pub(super) async fn build_turn_start_todo_reminder(
-        &mut self,
-        last_assistant_called_todo_write: bool,
-    ) -> Option<String> {
-        if last_assistant_called_todo_write || !self.todo_write_available_or_loadable() {
+    /// Shows an unfinished list that the history no longer has, as after a
+    /// compaction. Otherwise only the count of steps without an update goes on.
+    pub(super) async fn build_turn_start_todo_reminder(&mut self, trail: TodoTrail) -> Option<String> {
+        self.todo_reminder.resume(&trail);
+        if trail.since_update.is_some()
+            || trail.since_reminder.is_some()
+            || !self.todo_write_available_or_loadable()
+        {
             return None;
         }
         let todos = self.read_session_todos().await;
@@ -226,6 +292,57 @@ mod todo_reminder_tests {
             assert_eq!(state.record_turn(false), None);
         }
         assert_eq!(state.record_turn(false), Some(STALE_TODO_TURN_THRESHOLD));
+    }
+
+    #[test]
+    fn the_count_of_steps_goes_on_in_the_next_turn() {
+        let mut trail = TodoTrail::default();
+        trail.step(true);
+        for _ in 0..8 {
+            trail.step(false);
+        }
+        let mut state = TodoReminderState::default();
+        state.resume(&trail);
+        assert_eq!((0..4).find_map(|_| state.record_turn(false)), Some(12));
+
+        // A reminder of an earlier turn keeps its distance to the next one.
+        for _ in 0..4 {
+            trail.step(false);
+        }
+        trail.text(&format!("<system-reminder>\n{STALE_HEADER}1 incomplete"));
+        for _ in 0..5 {
+            trail.step(false);
+        }
+        state.resume(&trail);
+        assert_eq!((0..7).find_map(|_| state.record_turn(false)), None);
+        assert_eq!(state.record_turn(false), Some(25));
+        trail.step(true);
+        assert_eq!((trail.since_update, trail.since_reminder), (Some(0), None));
+    }
+
+    #[tokio::test]
+    async fn a_new_message_shows_the_list_only_when_the_history_lost_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (executor, _rx, _) = auto_permission_tests::executor(root.path(), "http://127.0.0.1:1");
+        let session = uuid::Uuid::new_v4().to_string();
+        let mut ex = executor.with_conv_id(session.clone());
+        let tasks = root.path().join("data/data/session-tasks");
+        std::fs::create_dir_all(&tasks).unwrap();
+        let db = rusqlite::Connection::open(tasks.join(format!("{session}.sqlite3"))).unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE deepseek_code_todo (singleton INTEGER PRIMARY KEY, body TEXT);
+            INSERT INTO deepseek_code_todo VALUES (1, '[{"content":"Deploy","status":"pending"}]');"#,
+        )
+        .unwrap();
+        let mut trail = TodoTrail::default();
+        trail.step(true);
+        assert!(ex.build_turn_start_todo_reminder(trail).await.is_none());
+        let compacted = ex.build_turn_start_todo_reminder(TodoTrail::default()).await.unwrap();
+        assert!(compacted.contains("- [pending] Deploy"));
+        // The list just shown is in the history of the next message.
+        let mut trail = TodoTrail::default();
+        trail.text(&compacted);
+        assert!(ex.build_turn_start_todo_reminder(trail).await.is_none());
     }
 
     #[test]
@@ -286,7 +403,7 @@ mod todo_reminder_tests {
                 content: AnthropicContent::Text("continue".into()),
             },
         ];
-        assert!(anthropic_last_assistant_called_todo_write(&anthropic_msgs));
+        assert_eq!(TodoTrail::of_anthropic(&anthropic_msgs).since_update, Some(0));
         append_anthropic_user_reminder(&mut anthropic_msgs, "<system-reminder>hi</system-reminder>".into());
         assert_eq!(anthropic_msgs.len(), 2);
         match &anthropic_msgs[1].content {
@@ -319,7 +436,7 @@ mod todo_reminder_tests {
                 provider_content: None,
             },
         ];
-        assert!(!openai_last_assistant_called_todo_write(&openai_msgs));
+        assert_eq!(TodoTrail::of_openai(&openai_msgs), TodoTrail { steps: 1, ..Default::default() });
 
         let bash_todo_msgs = vec![
             OpenAIMessage {
@@ -346,7 +463,7 @@ mod todo_reminder_tests {
                 provider_content: None,
             },
         ];
-        assert!(openai_last_assistant_called_todo_write(&bash_todo_msgs));
+        assert_eq!(TodoTrail::of_openai(&bash_todo_msgs).since_update, Some(0));
     }
 
     #[test]

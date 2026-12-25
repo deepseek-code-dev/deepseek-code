@@ -1354,6 +1354,14 @@ SQLite 管理的主库、`-wal`、`-shm` 与回滚日志不再由本进程用独
 3. 远程装有 dsb 时，`Browser` 带 `host:"remote"` 能打开该主机的 `http://127.0.0.1:端口` 页面并返回截图，与该主机 Bash 中的 `dsb` 使用同一任务。
 4. 带 `vault://`、`saveToVault` 或登录链接的远程调用被拒绝，脚本不发送。
 
+### I65d. 待办提醒不随每条消息重复
+
+改动范围：`tool_loop/todo_reminder.rs`。
+
+1. 让模型建立三项待办并只完成一项，再连发两条短消息。请求中不得出现 `Active session todo list`。
+2. 连续 12 次工具请求（可跨多条消息）没有更新待办时，出现一次 `has not been updated for`。
+3. 执行 `/compact` 后再发一条消息，未完成的列表应出现一次。
+
 ### I66. `!` 命令边运行边显示输出
 
 改动范围：`crates/cli/src/shell_mode.rs`、`crates/runtime/src/tools/brush_shell.rs`。
