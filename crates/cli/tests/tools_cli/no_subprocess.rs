@@ -170,7 +170,7 @@ async fn the_saved_switch_hides_programs_and_keeps_file_tools() {
     let messages = requests[3]["messages"].as_array().unwrap();
     let script: Value =
         serde_json::from_str(messages.last().unwrap()["content"].as_str().unwrap()).unwrap();
-    assert_eq!(script["value"], json!({"read":true,"sum":42}), "{script}");
+    assert_eq!(script, json!({"read":true,"sum":42}));
     assert!(!workspace.path().join("mcp.txt").exists());
     assert_eq!(
         fs::read_to_string(workspace.path().join("note.txt")).unwrap(),
