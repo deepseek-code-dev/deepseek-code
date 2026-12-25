@@ -496,7 +496,8 @@ pub(crate) use model_projection::{
     eligible, has_qualifying_result, monitor_notification, project_for_model, Projected, Recovery,
 };
 
-pub(crate) fn model_tool_output(tool_name: &str, output: &str) -> String {
+/// A tool result as the model reads it, without the fields kept for hosts.
+pub fn model_tool_output(tool_name: &str, output: &str) -> String {
     model_output::render(tool_name, output, None)
 }
 
