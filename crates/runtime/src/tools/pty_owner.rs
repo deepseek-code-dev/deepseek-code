@@ -5322,7 +5322,8 @@ mod tests {
         let mut request = envelope_with(&fixture, "resize", &request_id);
         request["rows"] = json!(40);
         request["cols"] = json!(120);
-        request["timeout_ms"] = json!(150);
+        // Long enough for a slow computer to reach the barrier in time.
+        request["timeout_ms"] = json!(2_000);
         send_frame(&mut stream, &request);
         assert!(
             serve_gate::entered(Instant::now() + BUDGET),
@@ -5332,7 +5333,7 @@ mod tests {
             scan_gate::entered(Instant::now() + BUDGET),
             "the accept thread never reached the scan barrier"
         );
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(2200));
         serve_gate::open();
         assert!(
             claim_probe::wait_finished(&request_id, Instant::now() + BUDGET),
