@@ -61,7 +61,7 @@ zipalign -f -p 4 app-universal-release-unsigned.apk aligned.apk
 apksigner sign --ks <你的密钥库> --out app-release.apk aligned.apk
 ```
 
-排查问题时优先装调试版：可以 `adb shell run-as com.deepseek.code` 进入数据目录，`adb logcat` 能看到 Rust 日志（标签 `RustStdoutStderr`）和页面日志（标签 `Tauri/Console`）。
+排查问题时优先装调试版：可以 `adb shell run-as dev.deepseek_code.code` 进入数据目录，`adb logcat` 能看到 Rust 日志（标签 `RustStdoutStderr`）和页面日志（标签 `Tauri/Console`）。
 
 ## 测试步骤
 
@@ -70,7 +70,7 @@ apksigner sign --ks <你的密钥库> --out app-release.apk aligned.apk
 1. 安装后首次打开：直接进入聊天页，没有登录页；系统询问通知权限时允许。
 2. 左下角用户菜单 → 设置 → Models → 供应商右侧“+” → 填写 DeepSeek 的地址、密钥和模型，保存。返回聊天页，模型选择器显示该模型。
 3. 发送“回复 OK”：流式显示回答。
-4. 等待 Ubuntu 环境安装完成（首次约 1～3 分钟，取决于网速）。调试版可用 `adb shell run-as com.deepseek.code ls linux/rootfs/.deepseek-ready` 确认。
+4. 等待 Ubuntu 环境安装完成（首次约 1～3 分钟，取决于网速）。调试版可用 `adb shell run-as dev.deepseek_code.code ls linux/rootfs/.deepseek-ready` 确认。
 5. 让模型用 Bash 执行 `head -2 /etc/os-release`：允许后结果应为 Ubuntu 24.04。安装完成前执行，会显示 Android 自带 Shell 的结果，这是预期行为。
 6. 让模型执行 `apt-get update && apt-get install -y git nodejs npm python3 && git --version && node --version && npm --version && python3 --version`（超时设为 600000）：成功输出版本号。下载慢时可将 `etc/apt/sources.list.d/ubuntu.sources` 中的 Ubuntu ports 地址切换到国内镜像，保留发行套件、组件和签名密钥配置。
 7. 发送一个耗时任务（如 `sleep 60; echo done`），立刻切到其他应用：通知栏显示“正在本机运行”，1 分钟后回来，任务已完成。从最近任务划掉应用后，通知消失。

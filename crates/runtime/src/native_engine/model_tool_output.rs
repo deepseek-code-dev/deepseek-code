@@ -1196,20 +1196,31 @@ fn file_edit_model_content(output: &str) -> Option<String> {
 /// are protocols of their own; leave them and the stored transcript intact.
 fn toolscript_model_content(output: &str) -> Option<String> {
     let (prefix, fields, suffix) = split_json_object_output(output)?;
-    if fields.get("status")? != "completed"
-        || fields.get("termination")? != "script_completed"
-        || !fields.get("error")?.is_null()
-    {
+    if fields.get("status")? != "completed" {
         return None;
     }
-    let result = fields.get("result")?.as_object()?;
+    // Without other programs the script runs in this process, and its result
+    // comes without the envelope of a job.
+    let result = if fields.contains_key("termination") {
+        if fields["termination"] != "script_completed" || !fields.get("error")?.is_null() {
+            return None;
+        }
+        fields.get("result")?.as_object()?
+    } else {
+        &fields
+    };
     let mut lines = Vec::new();
     for (key, label) in [
         ("calls_failed", "failed"),
         ("calls_cancelled", "cancelled"),
         ("abandoned_calls", "abandoned"),
     ] {
-        let count = result.get(key)?.as_u64()?;
+        // The result in this process has no such count.
+        let count = match result.get(key) {
+            Some(count) => count.as_u64()?,
+            None if !fields.contains_key("termination") => 0,
+            None => return None,
+        };
         if count > 0 {
             lines.push(format!("Nested calls {label}: {count}"));
         }
@@ -2352,6 +2363,20 @@ mod tests {
         let raw = json!({"stdout":"line\n".repeat(3000), "exit_code":0}).to_string();
         let original = render("Bash", &raw, None);
         assert_eq!(command_preview("Bash", &raw, None, None, false), original);
+    }
+
+    #[test]
+    fn model_tool_output_script_in_this_process_is_plain_text() {
+        let raw = |value: Value, logs: &str, failed: u64| {
+            json!({"calls_failed":failed,"calls_started":1,"calls_succeeded":1,"logs":logs,"status":"completed","value":value}).to_string()
+        };
+        let render = |raw: String| render("ToolScript", &raw, None);
+        assert_eq!(render(raw(json!("hi\n"), "", 0)), "hi\n");
+        assert_eq!(render(raw(Value::Null, "log\n", 0)), "log");
+        assert_eq!(
+            render(raw(json!({"a":1}), "", 1)),
+            "Nested calls failed: 1\n{\"a\":1}"
+        );
     }
 
     #[test]

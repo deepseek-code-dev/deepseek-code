@@ -147,6 +147,7 @@ fn main() {
     });
     let log_dir = paths.layout().logs();
     init_tracing(&log_dir);
+    webview_data::adopt_former();
     use_large_stack_runtime();
 
     std::panic::set_hook(Box::new(move |info| {

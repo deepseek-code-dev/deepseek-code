@@ -8,6 +8,7 @@ pub use deepseek_code_server::{
 pub mod commands;
 pub mod remotion;
 pub mod secure_storage;
+pub mod webview_data;
 
 /// Makes Tauri run its async work on `build_runtime()`. Call before the Tauri
 /// builder starts; the runtime lives for the rest of the process.
