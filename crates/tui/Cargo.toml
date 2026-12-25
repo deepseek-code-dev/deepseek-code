@@ -1,0 +1,11 @@
+[package]
+name = "deepseek-code-tui"
+version.workspace = true
+edition.workspace = true
+description = "Terminal rendering shared by dcl and dclite"
+
+[dependencies]
+crossterm = "0.28"
+pulldown-cmark = { version = "0.13", default-features = false }
+unicode-segmentation = "1"
+unicode-width = "0.2"

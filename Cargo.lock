@@ -2488,6 +2488,7 @@ dependencies = [
  "deepseek-code-im",
  "deepseek-code-provider-config",
  "deepseek-code-runtime",
+ "deepseek-code-tui",
  "deepseek-code-vault",
  "dirs 5.0.1",
  "futures",
@@ -2495,7 +2496,6 @@ dependencies = [
  "plist",
  "png 0.18.1",
  "portable-pty",
- "pulldown-cmark",
  "reqwest 0.12.28",
  "ring",
  "rquickjs",
@@ -2521,14 +2521,20 @@ name = "deepseek-code-cli-lite"
 version = "3.1.0"
 dependencies = [
  "anyhow",
+ "crossterm 0.28.1",
  "deepseek-code-core",
  "deepseek-code-provider-client",
  "deepseek-code-provider-config",
+ "deepseek-code-tui",
  "futures-executor",
  "libc",
+ "portable-pty",
  "serde_json",
  "signal-hook",
  "tempfile",
+ "unicode-segmentation",
+ "unicode-width",
+ "vt100",
 ]
 
 [[package]]
@@ -3002,6 +3008,16 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "deepseek-code-tui"
+version = "3.1.0"
+dependencies = [
+ "crossterm 0.28.1",
+ "pulldown-cmark",
+ "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]

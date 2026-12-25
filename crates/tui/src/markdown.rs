@@ -566,7 +566,8 @@ fn track_style(open: &mut Vec<String>, sequence: &str) {
     });
 }
 
-pub(crate) fn plain_rendered(rendered: &str) -> String {
+/// The text of a rendered line without its style escapes.
+pub fn plain_rendered(rendered: &str) -> String {
     let mut visible = String::new();
     let mut chars = rendered.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -818,7 +819,7 @@ mod tests {
                     assert!(stream.line(line).is_empty());
                 }
                 let output = stream.finish();
-                let plain: Vec<_> = output.iter().map(|line| super::super::tool_view::result_text(line)).collect();
+                let plain: Vec<_> = output.iter().map(|line| plain_rendered(line)).collect();
                 assert!(plain.iter().all(|line| line.width() <= width));
                 let positions: Vec<Vec<usize>> = plain.iter().filter(|line| line.contains('│')).map(|line| {
                     line.match_indices('│').map(|(at, _)| line[..at].width()).collect()

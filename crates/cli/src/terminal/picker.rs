@@ -1617,24 +1617,7 @@ fn details_window(rows: &[String], room: usize, offset: usize) -> Vec<String> {
 }
 
 /// A paragraph over as many rows as it needs, broken between words.
-pub(crate) fn wrap_words(text: &str, width: usize) -> Vec<String> {
-    use unicode_width::UnicodeWidthStr;
-    let width = width.max(1);
-    let mut rows = vec![String::new()];
-    for word in text.split_whitespace() {
-        let row = rows.last_mut().unwrap();
-        if !row.is_empty() && row.width() + 1 + word.width() <= width {
-            row.push(' ');
-            row.push_str(word);
-        } else {
-            if row.is_empty() {
-                rows.pop();
-            }
-            rows.extend(crate::terminal::input::editor::wrap_detail(word, width));
-        }
-    }
-    rows
-}
+pub(crate) use deepseek_code_tui::text::wrap_words;
 
 /// Keep an action together when possible, then wrap its words on small screens.
 pub(crate) fn wrap_actions(hint: &str, width: usize) -> Vec<String> {

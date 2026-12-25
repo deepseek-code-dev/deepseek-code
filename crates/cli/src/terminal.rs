@@ -440,7 +440,7 @@ pub mod title;
 pub mod picker;
 pub mod plan_view;
 pub mod tips;
-pub mod markdown;
+pub use deepseek_code_tui::markdown;
 pub mod vim;
 mod display_path;
 mod file_review;
