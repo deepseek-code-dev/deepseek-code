@@ -51,7 +51,9 @@ fn capture(command: &str, timeout: Duration, interrupted: &AtomicBool) -> Result
     let mut buf = [0; 4096];
     let mut truncated = false;
     let status = loop {
-        ensure!(!interrupted.load(Ordering::Relaxed), "Bash interrupted");
+        if interrupted.load(Ordering::Relaxed) {
+            return Err(crate::agent::Stop("Bash interrupted").into());
+        }
         ensure!(start.elapsed() < timeout, "Bash timed out");
         match reader.read(&mut buf) {
             Ok(0) => {

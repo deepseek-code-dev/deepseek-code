@@ -71,7 +71,7 @@ Linux 上先加载本机构建环境（`source ~/.local/dcl-build-env.sh`）。C
 git diff --check
 cargo test --locked --no-fail-fast -p deepseek-code-foundation -p deepseek-code-toolscript -p deepseek-code-computer-use --lib
 cargo test --locked -p deepseek-code-core --lib
-cargo test --locked -p deepseek-code-cli-lite  # Linux，要求 /bin/bash 和 curl
+cargo test --locked -p deepseek-code-tui -p deepseek-code-cli-lite  # Linux，要求 /bin/bash 和 curl；tests/tui.rs 在伪终端里测试对话界面
 cargo test --locked --no-fail-fast -p deepseek-code-runtime --lib --tests
 cargo test --locked --no-fail-fast -p deepseek-code-cli
 cargo check --locked -p deepseek-code-desktop --all-targets

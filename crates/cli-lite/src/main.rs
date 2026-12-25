@@ -1,26 +1,34 @@
-//! One prompt, one in-memory conversation. No Desktop, database or plugin discovery.
+//! One in-memory conversation. No Desktop, database or plugin discovery.
+use agent::Host;
 use anyhow::{bail, ensure, Context, Result};
-use deepseek_code_agent_core::{drive, ToolRegistry};
 use deepseek_code_provider_client::Client;
 use deepseek_code_provider_config::{Catalog, Overrides};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::env;
 use std::io::{self, IsTerminal, Write};
-use std::ops::ControlFlow;
 use std::path::PathBuf;
-use std::time::Duration;
 
+mod agent;
 #[cfg(unix)]
 mod bash;
+#[cfg(unix)]
+mod prompt;
+#[cfg(unix)]
+mod tui;
 
 const HELP: &str = "dclite [--data-dir DIR] [--provider ID] [--model [PROVIDER::]MODEL]
-       [--allow-command 'exact Bash command'] -p 'prompt'
+       [--allow-command 'exact Bash command'] [-p 'prompt']
+Without -p, open a chat in the terminal. With -p, answer once and exit.
 Read config/config.json under DEEPSEEK_CODE_DATA_DIR or ~/.deepseek-code.
 Overrides: DC_PROVIDER, DC_MODEL, DC_BASE_URL (or DC_URL), DC_API_KEY.
 Bash runs as the current user, without a sandbox. Its output goes to the model.
 Each command requires terminal confirmation, or one exact, one-use approval.";
 
-fn client(root: Option<PathBuf>, provider: Option<&str>, model: Option<&str>) -> Result<Client> {
+fn client(
+    root: Option<PathBuf>,
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> Result<(Client, String)> {
     let root = root
         .or_else(|| {
             env::var_os("DEEPSEEK_CODE_DATA_DIR")
@@ -64,13 +72,19 @@ fn client(root: Option<PathBuf>, provider: Option<&str>, model: Option<&str>) ->
     )?;
     client.effort = m.wire_effort(catalog.effort.as_deref());
     client.max_tokens = m.max_tokens;
-    Ok(client)
+    let name = if p.id == "dc-env" {
+        m.id.clone()
+    } else {
+        format!("{}::{}", p.id, m.id)
+    };
+    Ok((client, name))
 }
 
-struct Approval(Option<String>);
+/// One prompt from the command line. Any failed or refused call ends the run.
+struct OneShot(Option<String>);
 
-impl Approval {
-    fn authorize(&mut self, command: &str) -> Result<()> {
+impl Host for OneShot {
+    fn approve(&mut self, command: &str) -> Result<()> {
         if let Some(allowed) = self.0.take() {
             ensure!(allowed == command, "Bash command does not match approval");
             return Ok(());
@@ -85,101 +99,6 @@ impl Approval {
         io::stdin().read_line(&mut reply)?;
         ensure!(reply.trim().eq_ignore_ascii_case("y"), "Bash denied");
         Ok(())
-    }
-}
-
-type Tool = fn(&Value, &mut Approval) -> Result<Value>;
-
-fn run_bash(args: &Value, approval: &mut Approval) -> Result<Value> {
-    let command = args["command"]
-        .as_str()
-        .context("Expected a Bash command")?;
-    ensure!(
-        args.as_object().is_some_and(|v| v.len() == 1)
-            && !command.trim().is_empty()
-            && !command.contains('\0')
-            && command.len() <= 8192,
-        "Invalid Bash arguments"
-    );
-    approval.authorize(command)?;
-    #[cfg(unix)]
-    return bash::execute(command, Duration::from_secs(30));
-    #[cfg(not(unix))]
-    bail!("dclite requires a Unix host with /bin/bash");
-}
-
-fn run(model: Client, prompt: String, approval: Approval) -> Result<String> {
-    let mut registry = ToolRegistry::<Tool>::default();
-    ensure!(registry.register("Bash", run_bash), "Duplicate tool");
-    let tools: Vec<_> = registry.iter().map(|(name, _)| json!({
-        "type":"function", "function": {"name":name,
-            "description":"Run one confirmed Bash command. No persistent shell. Timeout 30 seconds.",
-            "parameters":{"type":"object", "properties":{"command":{"type":"string"}},
-                "required":["command"], "additionalProperties":false}}
-    })).collect();
-    let messages = vec![json!({"role":"user", "content":prompt})];
-    let model = &model;
-    let tools = &tools;
-    let registry = &registry;
-    let result = futures_executor::block_on(drive(
-        0,
-        Some(8),
-        (messages, approval),
-        |round, (mut history, mut approval)| async move {
-            let mut choice = model.chat(&history, tools)?;
-            let message = choice
-                .get_mut("message")
-                .context("Missing assistant reply")?
-                .take();
-            ensure!(message["role"] == "assistant", "Missing assistant reply");
-            if choice["finish_reason"] == "stop" {
-                ensure!(
-                    message["tool_calls"].is_null() || message["tool_calls"] == json!([]),
-                    "Unexpected tool calls in final reply"
-                );
-                let text = message["content"].as_str().context("Missing final text")?;
-                return Ok::<_, anyhow::Error>(ControlFlow::Break(text.to_owned()));
-            }
-            ensure!(
-                choice["finish_reason"] == "tool_calls",
-                "Incomplete or unsupported model reply"
-            );
-            ensure!(
-                round.can_continue,
-                "Model request limit reached before tool execution"
-            );
-            let calls = message["tool_calls"]
-                .as_array()
-                .context("Missing tool calls")?;
-            ensure!(
-                (1..=4).contains(&calls.len()),
-                "Expected one to four tool calls"
-            );
-            let mut outputs = Vec::new();
-            for call in calls {
-                let id = call["id"].as_str().context("Missing call ID")?;
-                ensure!(!id.is_empty() && call["type"] == "function", "Invalid call");
-                let function = &call["function"];
-                let name = function["name"].as_str().context("Missing tool name")?;
-                let tool = registry.get(name).context("Unregistered tool")?;
-                let args = serde_json::from_str(
-                    function["arguments"]
-                        .as_str()
-                        .context("Missing arguments")?,
-                )?;
-                let output = tool(&args, &mut approval)?;
-                outputs
-                    .push(json!({"role":"tool", "tool_call_id":id, "content":output.to_string()}));
-            }
-            // Preserve provider fields such as reasoning_content on the assistant turn.
-            history.push(message);
-            history.extend(outputs);
-            Ok(ControlFlow::Continue((history, approval)))
-        },
-    ))?;
-    match result {
-        ControlFlow::Break(answer) => Ok(answer),
-        ControlFlow::Continue(_) => bail!("Model request limit reached"),
     }
 }
 
@@ -210,12 +129,18 @@ fn main() -> Result<()> {
             _ => bail!(HELP),
         }
     }
+    #[cfg(unix)]
+    if prompt.is_none()
+        && allow.is_none()
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+    {
+        let (model, name) = client(root, provider.as_deref(), model.as_deref())?;
+        return tui::run(&model, &name);
+    }
     let prompt = prompt.filter(|s| !s.trim().is_empty()).context(HELP)?;
-    let answer = run(
-        client(root, provider.as_deref(), model.as_deref())?,
-        prompt,
-        Approval(allow),
-    )?;
+    let (model, _) = client(root, provider.as_deref(), model.as_deref())?;
+    let answer = agent::turn(&model, &mut Vec::new(), prompt, &mut OneShot(allow), 8)?;
     println!(
         "{}",
         answer.replace(|c: char| c.is_control() && c != '\n' && c != '\t', "")

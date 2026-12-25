@@ -4,7 +4,8 @@
 
 - `src/`: React/TypeScript UI, API adapters, hooks, stores, and colocated tests. Assets live in `src/assets/` and `public/`.
 - `crates/core/`: dependency-free agent loop and tool registry.
-- `crates/cli-lite/`: Bash-only `dclite`, independent of the full runtime.
+- `crates/cli-lite/`: Bash-only `dclite` (one-shot and a small chat), independent of the full runtime.
+- `crates/tui/`: terminal rendering shared by `dcl` and `dclite` (Markdown, wrapping, theme); no engine or I/O.
 - `crates/runtime/`: shared Rust engine, persistence, permissions, and services. Keep business logic here, independent of Tauri.
 - `crates/computer-use/`: cross-platform Accessibility-first Rust Computer Use engine (Windows/Linux/macOS) and stdio MCP server (`dcl cua mcp`).
 - `crates/computer-control/`: legacy global-coordinate + full-screen screenshot desktop control crate (`computer_control` on-demand tool).
