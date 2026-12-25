@@ -1437,6 +1437,18 @@ mod tests {
         assert!(guide.contains(r#"ImNotify({"action":"list_targets","channel":"lark"})"#));
         assert!(guide.contains(r#"ImNotify({"action":"send","channel":"lark""#));
         assert!(guide.contains(r#""file_path":"#));
+        let telegram = &found["dc-im-telegram-docs"];
+        assert!(telegram.listed() && telegram.model_invocable() && telegram.user_invocable);
+        assert!(found["dc-docs"]
+            .content
+            .contains(r#"Skill({"skill":"dc-im-telegram-docs"})"#));
+        let guide = telegram.render("", "session").unwrap();
+        assert!(guide.contains("DCL_IM_TELEGRAM_TOKEN="));
+        assert!(guide.contains("im login telegram --robot-code"));
+        assert!(guide.contains(r#"ImNotify({"action":"list_targets","channel":"telegram"})"#));
+        assert!(guide.contains(r#"ImNotify({"action":"send","channel":"telegram""#));
+        assert!(guide.contains(r#""file_path":"./report.zip""#));
+        assert!(guide.contains("settings.allowed_senders.telegram"));
         let wechat = &found["dc-im-wechat-docs"];
         assert!(wechat.listed() && wechat.model_invocable() && wechat.user_invocable);
         assert!(found["dc-docs"]

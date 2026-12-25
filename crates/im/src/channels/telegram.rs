@@ -5,6 +5,12 @@
 //! - Native inline keyboard approval buttons (`callback_query` + `answerCallbackQuery`)
 //! - In-place streaming edits (`StreamMode::EditInPlace` via `editMessageText`)
 //! - Typing indicator (`sendChatAction`)
+//! - Native multipart media and document uploads with optional captions
+
+mod outbound;
+
+#[cfg(test)]
+mod tests;
 
 use crate::channel::{
     AuthState, ButtonMode, CardActionEvent, ChannelCapabilities, ChannelStatus, ChatTarget,
@@ -39,6 +45,7 @@ pub struct TelegramChannel {
 impl TelegramChannel {
     pub fn new(state: Arc<ImStateStore>) -> ImResult<Self> {
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| ImError::Transport(format!("reqwest build failed: {e}")))?;
         Ok(Self {
@@ -259,11 +266,11 @@ impl ImChannel for TelegramChannel {
             stream_mode: StreamMode::EditInPlace,
             buttons: ButtonMode::NativeCallback,
             supports_typing: true,
-            supports_media_send: false,
+            supports_media_send: true,
             supports_quote: true,
             supports_qr_login: false,
             max_text_chars: 4_096,
-            max_file_bytes: 50 * 1024 * 1024,
+            max_file_bytes: outbound::MAX_FILE_BYTES,
             reply_window_quota: None,
         }
     }
@@ -367,52 +374,8 @@ impl ImChannel for TelegramChannel {
 
     async fn send(&self, target: &ChatTarget, msg: OutboundMessage) -> ImResult<DeliveryReceipt> {
         let account = self.load_account(&target.account_id).await?;
-        let mut body = json!({
-            "chat_id": target.chat_id,
-            "text": msg.text,
-        });
-        if let Some(ref tid) = target.thread_id {
-            if let Ok(n) = tid.parse::<i64>() {
-                body["message_thread_id"] = json!(n);
-            }
-        }
-        if !msg.buttons.is_empty() {
-            let row: Vec<Value> = msg
-                .buttons
-                .iter()
-                .map(|b| json!({ "text": b.label, "callback_data": b.callback_data }))
-                .collect();
-            body["reply_markup"] = json!({ "inline_keyboard": [row] });
-        }
-
-        let resp: Value = self
-            .client
-            .post(Self::api_url(&account.bot_token, "sendMessage"))
-            .timeout(Duration::from_secs(15))
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| ImError::Transport(format!("telegram sendMessage failed: {e}")))?
-            .json()
-            .await
-            .map_err(|e| ImError::Protocol(format!("telegram sendMessage decode failed: {e}")))?;
-
-        if !resp["ok"].as_bool().unwrap_or(false) {
-            return Err(ImError::Protocol(format!(
-                "telegram sendMessage refused: {}",
-                resp["description"].as_str().unwrap_or("unknown")
-            )));
-        }
-
-        let message_id = resp
-            .pointer("/result/message_id")
-            .and_then(|v| v.as_i64())
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        Ok(DeliveryReceipt {
-            message_id,
-            sent_at: Utc::now(),
-        })
+        let base = Self::api_url(&account.bot_token, "");
+        outbound::send(&self.client, &base, target, msg).await
     }
 
     async fn edit(
