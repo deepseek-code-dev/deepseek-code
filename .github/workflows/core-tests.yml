@@ -56,8 +56,8 @@ jobs:
               --test chat --test tui --test tools_cli --test worker_sessions
             filters: ''
           - name: runtime
-            tests: -p deepseek-code-runtime --lib --test session_db
-            filters: 'db:: permissions:: config:: session_db'
+            tests: -p deepseek-code-runtime --lib --test session_db --test session_store
+            filters: 'db:: permissions:: config:: session_db inventory'
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux dependencies
