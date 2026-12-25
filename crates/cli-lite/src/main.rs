@@ -17,12 +17,13 @@ mod prompt;
 mod tui;
 
 const HELP: &str = "dclite [--data-dir DIR] [--provider ID] [--model [PROVIDER::]MODEL]
-       [--allow-command 'exact Bash command'] [-p 'prompt']
+       [--ask | --allow-command 'exact Bash command'] [-p 'prompt']
 Without -p, open a chat in the terminal. With -p, answer once and exit.
 Read config/config.json under DEEPSEEK_CODE_DATA_DIR or ~/.deepseek-code.
 Overrides: DC_PROVIDER, DC_MODEL, DC_BASE_URL (or DC_URL), DC_API_KEY.
 Bash runs as the current user, without a sandbox. Its output goes to the model.
-Each command requires terminal confirmation, or one exact, one-use approval.";
+Commands run without asking. --ask confirms each one in the terminal;
+--allow-command, with -p, allows only that command, once.";
 
 fn client(
     root: Option<PathBuf>,
@@ -81,13 +82,27 @@ fn client(
 }
 
 /// One prompt from the command line. Any failed or refused call ends the run.
-struct OneShot(Option<String>);
+enum OneShot {
+    Bypass,
+    Ask,
+    /// The one command allowed, until it is used.
+    Only(Option<String>),
+}
 
 impl Host for OneShot {
     fn approve(&mut self, command: &str) -> Result<()> {
-        if let Some(allowed) = self.0.take() {
-            ensure!(allowed == command, "Bash command does not match approval");
-            return Ok(());
+        match self {
+            Self::Bypass => {
+                eprintln!("Bash {command:?}");
+                return Ok(());
+            }
+            Self::Only(allowed) => {
+                if let Some(allowed) = allowed.take() {
+                    ensure!(allowed == command, "Bash command does not match approval");
+                    return Ok(());
+                }
+            }
+            Self::Ask => {}
         }
         ensure!(
             io::stdin().is_terminal() && io::stderr().is_terminal(),
@@ -105,6 +120,7 @@ impl Host for OneShot {
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let mut allow = None;
+    let mut ask = false;
     let mut prompt = None;
     let mut root = None;
     let mut provider = None;
@@ -119,6 +135,7 @@ fn main() -> Result<()> {
                 println!("{} {}", env!("CARGO_BIN_NAME"), env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
+            "--ask" => ask = true,
             "--allow-command" if allow.is_none() => allow = Some(args.next().context(HELP)?),
             "--data-dir" if root.is_none() => {
                 root = Some(PathBuf::from(args.next().context(HELP)?))
@@ -136,11 +153,17 @@ fn main() -> Result<()> {
         && io::stdout().is_terminal()
     {
         let (model, name) = client(root, provider.as_deref(), model.as_deref())?;
-        return tui::run(&model, &name);
+        return tui::run(&model, &name, ask);
     }
+    ensure!(!ask || allow.is_none(), HELP);
     let prompt = prompt.filter(|s| !s.trim().is_empty()).context(HELP)?;
     let (model, _) = client(root, provider.as_deref(), model.as_deref())?;
-    let answer = agent::turn(&model, &mut Vec::new(), prompt, &mut OneShot(allow), 8)?;
+    let mut host = match allow {
+        Some(command) => OneShot::Only(Some(command)),
+        None if ask => OneShot::Ask,
+        None => OneShot::Bypass,
+    };
+    let answer = agent::turn(&model, &mut Vec::new(), prompt, &mut host, 8)?;
     println!(
         "{}",
         answer.replace(|c: char| c.is_control() && c != '\n' && c != '\t', "")

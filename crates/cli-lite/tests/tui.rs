@@ -78,7 +78,7 @@ struct Terminal {
 }
 
 impl Terminal {
-    fn start(base: &str, columns: u16) -> Self {
+    fn start(base: &str, columns: u16, options: &str) -> Self {
         let home = tempfile::tempdir().unwrap();
         let size = PtySize {
             rows: 30,
@@ -89,8 +89,9 @@ impl Terminal {
         let pair = native_pty_system().openpty(size).unwrap();
         let mut command = CommandBuilder::new("/bin/bash");
         // The shell shows afterwards whether the terminal was restored.
-        command.args(["-c", "\"$0\"; echo \"left=$?\"; stty -a; exec sleep 60"]);
+        command.args(["-c", "\"$0\" $1; echo \"left=$?\"; stty -a; exec sleep 60"]);
         command.arg(env!("CARGO_BIN_EXE_dclite"));
+        command.arg(options);
         command.env_clear();
         for (key, value) in [
             ("PATH", "/usr/local/bin:/usr/bin:/bin"),
@@ -175,7 +176,7 @@ fn a_chat_runs_approved_commands_and_remembers_the_conversation() {
         answer("second"),
         answer("third"),
     ]);
-    let mut terminal = Terminal::start(&base, 60);
+    let mut terminal = Terminal::start(&base, 60, "--ask");
     // A paste keeps its line break and is not sent by it.
     terminal.keys("\x1b[200~first\rline 中文\x1b[201~");
     terminal.wait("  line 中文");
@@ -218,7 +219,7 @@ fn a_chat_runs_approved_commands_and_remembers_the_conversation() {
 #[test]
 fn a_refused_command_never_runs_and_the_chat_goes_on() {
     let (base, requests) = model(vec![call("touch ran"), answer("understood")]);
-    let mut terminal = Terminal::start(&base, 80);
+    let mut terminal = Terminal::start(&base, 80, "--ask");
     // The y typed before the question must not answer it.
     terminal.keys("go\ryyy");
     terminal.wait("y = run");
@@ -244,7 +245,7 @@ fn ctrl_c_stops_a_request_and_a_command_and_leaves_from_an_empty_input() {
         call("sleep 47.25"),
         answer("ok"),
     ]);
-    let mut terminal = Terminal::start(&base, 80);
+    let mut terminal = Terminal::start(&base, 80, "--ask");
     terminal.keys("slow\r");
     terminal.wait("Thinking");
     terminal.until("request", |_| requests.lock().unwrap().len() == 1);
@@ -286,9 +287,46 @@ fn ctrl_c_stops_a_request_and_a_command_and_leaves_from_an_empty_input() {
 }
 
 #[test]
+fn commands_run_without_asking_unless_the_chat_asks() {
+    let (base, requests) = model(vec![call("echo by-default"), answer("first")]);
+    let mut terminal = Terminal::start(&base, 100, "");
+    terminal.wait("without asking");
+    terminal.keys("go\r");
+    terminal.wait("first");
+    let shown = terminal.text();
+    assert!(
+        shown.contains("  echo by-default") && !shown.contains("y = run"),
+        "{shown}"
+    );
+    let result = messages(&requests, 1)[2]["content"].to_string();
+    assert!(result.contains("by-default"), "{result}");
+
+    // `a` covers the rest of one chat only.
+    let (base, _) = model(vec![
+        call("echo one"),
+        call("echo two"),
+        answer("done"),
+        call("echo three"),
+    ]);
+    let mut terminal = Terminal::start(&base, 100, "--ask");
+    terminal.keys("go\r");
+    terminal.wait("y = run");
+    terminal.keys("a");
+    terminal.wait("done");
+    assert_eq!(terminal.text().matches("y = run").count(), 1);
+    terminal.wait_input("");
+    terminal.keys("/new\r");
+    terminal.wait("New chat.");
+    terminal.keys("go\r");
+    terminal.until("a second question", |shown| {
+        shown.matches("y = run").count() == 2
+    });
+}
+
+#[test]
 fn long_input_survives_a_narrower_terminal() {
     let (base, requests) = model(vec![answer("ok")]);
-    let mut terminal = Terminal::start(&base, 60);
+    let mut terminal = Terminal::start(&base, 60, "--ask");
     let text = "0123456789".repeat(9);
     terminal.keys(&text);
     terminal.until("two rows", |shown| {

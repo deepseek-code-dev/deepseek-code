@@ -23,7 +23,7 @@ use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
-/// Every command is confirmed, so a turn may take more steps than `-p`.
+/// The person watches and can stop it, so a turn may take more steps than `-p`.
 const REQUESTS: usize = 32;
 const OUTPUT_ROWS: usize = 8;
 const HELP: &str =
@@ -142,6 +142,10 @@ fn control(key: &KeyEvent, code: char) -> bool {
 }
 
 struct Chat {
+    /// Started with `--ask`.
+    confirms: bool,
+    /// Asks before the next command.
+    asking: bool,
     interrupted: Arc<AtomicBool>,
 }
 
@@ -162,9 +166,12 @@ impl Host for Chat {
         for row in text::wrap_detail(&visible(command), width() - 2) {
             println!("  {row}");
         }
+        if !self.asking {
+            return Ok(());
+        }
         say(
             style::muted(),
-            "Run it and send its output to the model? y = run, n = refuse",
+            "Run it and send its output to the model? y = run, a = run all in this chat, n = refuse",
         );
         let _raw = Raw::enter()?;
         // Keys typed before the question was visible do not answer it.
@@ -190,6 +197,10 @@ impl Host for Chat {
             }
             match key.code {
                 KeyCode::Char('y' | 'Y') => return Ok(()),
+                KeyCode::Char('a' | 'A') => {
+                    self.asking = false;
+                    return Ok(());
+                }
                 KeyCode::Char('n' | 'N') | KeyCode::Esc => {
                     return Err(Stop("Command refused").into())
                 }
@@ -427,7 +438,7 @@ fn read(input: &mut Input) -> Result<Option<String>> {
     Ok(None)
 }
 
-pub fn run(model: &Client, name: &str) -> Result<()> {
+pub fn run(model: &Client, name: &str, ask: bool) -> Result<()> {
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
     if let Some(state) = attributes() {
         let _ = ORIGINAL.set(state);
@@ -458,11 +469,21 @@ pub fn run(model: &Client, name: &str) -> Result<()> {
     );
     say(
         style::muted(),
-        "Asks before every Bash command. /help for keys.",
+        &match (ask, unsafe { libc::geteuid() }) {
+            (true, _) => "Asks before every Bash command. /help for keys.".to_owned(),
+            (_, user) => format!(
+                "Runs Bash commands without asking{}. Start with --ask to confirm them. /help for keys.",
+                if user == 0 { ", as root" } else { "" }
+            ),
+        },
     );
     let mut input = Input::default();
     let mut history = Vec::new();
-    let mut chat = Chat { interrupted };
+    let mut chat = Chat {
+        confirms: ask,
+        asking: ask,
+        interrupted,
+    };
     loop {
         println!();
         let Some(prompt) = read(&mut input)? else {
@@ -472,6 +493,7 @@ pub fn run(model: &Client, name: &str) -> Result<()> {
             "/exit" | "/quit" => return Ok(()),
             "/new" | "/clear" => {
                 history.clear();
+                chat.asking = chat.confirms;
                 say(style::muted(), "New chat.");
                 continue;
             }

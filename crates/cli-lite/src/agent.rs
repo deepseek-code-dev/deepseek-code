@@ -94,12 +94,17 @@ pub fn turn(
 ) -> Result<String> {
     let mut registry = ToolRegistry::<Tool>::default();
     ensure!(registry.register("Bash", run_bash), "Duplicate tool");
-    let tools: Vec<_> = registry.iter().map(|(name, _)| json!({
-        "type":"function", "function": {"name":name,
-            "description":"Run one confirmed Bash command. No persistent shell. Timeout 30 seconds.",
-            "parameters":{"type":"object", "properties":{"command":{"type":"string"}},
-                "required":["command"], "additionalProperties":false}}
-    })).collect();
+    let tools: Vec<_> = registry
+        .iter()
+        .map(|(name, _)| {
+            json!({
+                "type":"function", "function": {"name":name,
+                    "description":"Run one Bash command. No persistent shell. Timeout 30 seconds.",
+                    "parameters":{"type":"object", "properties":{"command":{"type":"string"}},
+                        "required":["command"], "additionalProperties":false}}
+            })
+        })
+        .collect();
     history.push(json!({"role":"user", "content":prompt}));
     let (tools, registry) = (&tools, &registry);
     let result = futures_executor::block_on(drive(

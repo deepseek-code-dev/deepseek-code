@@ -67,9 +67,11 @@ fn exchange(
     );
     let config = dir.path().join(".deepseek-code/config/config.json");
     let saved = std::fs::read(&config).ok();
-    if let Some(approval) = allow {
-        cli.args(["--allow-command", approval]);
-    }
+    match allow {
+        Some("bypass") => &mut cli,
+        Some(approval) => cli.args(["--allow-command", approval]),
+        None => cli.arg("--ask"),
+    };
     let mut child = cli.spawn().unwrap();
     let mut requests = vec![];
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -182,6 +184,23 @@ fn no_unapproved_unknown_repeated_or_incomplete_calls() {
             "{result:?}"
         );
     }
+}
+
+#[test]
+fn commands_run_by_default_and_are_named_on_stderr() {
+    let done = json!({"finish_reason":"stop", "message":{"role":"assistant", "content":"done"}});
+    let (result, requests) = chat(
+        Some("bypass"),
+        &[call("Bash", "echo one"), call("Bash", "echo two"), done],
+    );
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"done\n");
+    let shown = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        shown.contains("echo one") && shown.contains("echo two"),
+        "{shown}"
+    );
+    assert!(requests[2]["messages"].to_string().contains("two"));
 }
 
 #[test]
